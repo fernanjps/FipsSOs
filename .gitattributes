@@ -1,0 +1,4 @@
+# Excluir scripts de Python de las estadísticas de lenguajes de GitHub
+*.py linguist-vendored
+test_*.py linguist-vendored
+tools/*.py linguist-vendored
