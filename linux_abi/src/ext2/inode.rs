@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::alloc::{alloc_block, free_block};
+use super::alloc::{alloc_block, alloc_block_raw, free_block};
 use super::superblock::{
     le16, le32, put_le16, put_le32, read_block, write_block, Ext2Fs, EXT2_S_IFDIR, EXT2_S_IFLNK,
     EXT2_S_IFMT, EXT2_S_IFREG,
@@ -139,7 +139,7 @@ pub fn write_inode(fs: &Ext2Fs, ino: u32, inode: &Ext2Inode) -> Result<(), i64> 
     write_block(&fs.span, blk_no, bs, &blk).map_err(|_| -5i64)
 }
 
-/// Resolves logical block `lblk` using direct (`0..12`) and single-indirect (`12`) pointers.
+/// Resolves logical block `lblk` using direct (`0..12`), single-indirect (`12`), and double-indirect (`13`).
 pub fn map_data_block(fs: &Ext2Fs, inode: &Ext2Inode, lblk: u32) -> Result<Option<u32>, i64> {
     let bs = fs.block_size();
     let ptrs_per_blk = (bs / 4) as u32;
@@ -158,14 +158,42 @@ pub fn map_data_block(fs: &Ext2Fs, inode: &Ext2Inode, lblk: u32) -> Result<Optio
         let p = le32(&blk, (ind_idx as usize) * 4);
         return Ok(if p != 0 { Some(p) } else { None });
     }
-    Err(-27) // -EFBIG (double/triple indirect not needed for <= 4 MiB files)
+    let dind_rel = ind_idx - ptrs_per_blk;
+    let dind_cap = ptrs_per_blk.saturating_mul(ptrs_per_blk);
+    if dind_rel < dind_cap {
+        let dind_blk = inode.i_block[13];
+        if dind_blk == 0 {
+            return Ok(None);
+        }
+        let mut blk = vec![0u8; bs];
+        read_block(&fs.span, dind_blk, bs, &mut blk).map_err(|_| -5i64)?;
+        let outer_idx = (dind_rel / ptrs_per_blk) as usize;
+        let inner_blk = le32(&blk, outer_idx * 4);
+        if inner_blk == 0 {
+            return Ok(None);
+        }
+        read_block(&fs.span, inner_blk, bs, &mut blk).map_err(|_| -5i64)?;
+        let inner_idx = (dind_rel % ptrs_per_blk) as usize;
+        let p = le32(&blk, inner_idx * 4);
+        return Ok(if p != 0 { Some(p) } else { None });
+    }
+    Err(-27) // -EFBIG (triple indirect unsupported)
 }
 
-/// Maps or allocates physical block for `lblk` (supporting direct `0..11` + single indirect `12`).
+/// Maps or allocates physical block for `lblk` (direct `0..11`, single indirect `12`, double indirect `13`).
 pub fn get_or_alloc_data_block(
     fs: &mut Ext2Fs,
     inode: &mut Ext2Inode,
     lblk: u32,
+) -> Result<u32, i64> {
+    get_or_alloc_data_block_raw(fs, inode, lblk, true)
+}
+
+fn get_or_alloc_data_block_raw(
+    fs: &mut Ext2Fs,
+    inode: &mut Ext2Inode,
+    lblk: u32,
+    zero_fill: bool,
 ) -> Result<u32, i64> {
     let bs = fs.block_size();
     let sectors_per_blk = (bs / 512) as u32;
@@ -176,32 +204,63 @@ pub fn get_or_alloc_data_block(
         if cur != 0 {
             return Ok(cur);
         }
-        let new_blk = alloc_block(fs)?;
+        let new_blk = alloc_block_raw(fs, zero_fill)?;
         inode.i_block[lblk as usize] = new_blk;
         inode.i_blocks = inode.i_blocks.saturating_add(sectors_per_blk);
         return Ok(new_blk);
     }
 
     let ind_idx = lblk - 12;
-    if ind_idx >= ptrs_per_blk {
+    let mut blk = vec![0u8; bs];
+    if ind_idx < ptrs_per_blk {
+        if inode.i_block[12] == 0 {
+            let ind_blk = alloc_block(fs)?;
+            inode.i_block[12] = ind_blk;
+            inode.i_blocks = inode.i_blocks.saturating_add(sectors_per_blk);
+        }
+        let ind_blk = inode.i_block[12];
+        read_block(&fs.span, ind_blk, bs, &mut blk).map_err(|_| -5i64)?;
+        let off = (ind_idx as usize) * 4;
+        let cur = le32(&blk, off);
+        if cur != 0 {
+            return Ok(cur);
+        }
+        let new_blk = alloc_block_raw(fs, zero_fill)?;
+        put_le32(&mut blk, off, new_blk);
+        write_block(&fs.span, ind_blk, bs, &blk).map_err(|_| -5i64)?;
+        inode.i_blocks = inode.i_blocks.saturating_add(sectors_per_blk);
+        return Ok(new_blk);
+    }
+
+    let dind_rel = ind_idx - ptrs_per_blk;
+    let dind_cap = ptrs_per_blk.saturating_mul(ptrs_per_blk);
+    if dind_rel >= dind_cap {
         return Err(-27); // -EFBIG
     }
-    if inode.i_block[12] == 0 {
-        let ind_blk = alloc_block(fs)?;
-        inode.i_block[12] = ind_blk;
+    if inode.i_block[13] == 0 {
+        let dind_blk = alloc_block(fs)?;
+        inode.i_block[13] = dind_blk;
         inode.i_blocks = inode.i_blocks.saturating_add(sectors_per_blk);
     }
-    let ind_blk = inode.i_block[12];
-    let mut blk = vec![0u8; bs];
-    read_block(&fs.span, ind_blk, bs, &mut blk).map_err(|_| -5i64)?;
-    let off = (ind_idx as usize) * 4;
-    let cur = le32(&blk, off);
+    let dind_blk = inode.i_block[13];
+    read_block(&fs.span, dind_blk, bs, &mut blk).map_err(|_| -5i64)?;
+    let outer_off = ((dind_rel / ptrs_per_blk) as usize) * 4;
+    let mut inner_blk = le32(&blk, outer_off);
+    if inner_blk == 0 {
+        inner_blk = alloc_block(fs)?;
+        put_le32(&mut blk, outer_off, inner_blk);
+        write_block(&fs.span, dind_blk, bs, &blk).map_err(|_| -5i64)?;
+        inode.i_blocks = inode.i_blocks.saturating_add(sectors_per_blk);
+    }
+    read_block(&fs.span, inner_blk, bs, &mut blk).map_err(|_| -5i64)?;
+    let inner_off = ((dind_rel % ptrs_per_blk) as usize) * 4;
+    let cur = le32(&blk, inner_off);
     if cur != 0 {
         return Ok(cur);
     }
-    let new_blk = alloc_block(fs)?;
-    put_le32(&mut blk, off, new_blk);
-    write_block(&fs.span, ind_blk, bs, &blk).map_err(|_| -5i64)?;
+    let new_blk = alloc_block_raw(fs, zero_fill)?;
+    put_le32(&mut blk, inner_off, new_blk);
+    write_block(&fs.span, inner_blk, bs, &blk).map_err(|_| -5i64)?;
     inode.i_blocks = inode.i_blocks.saturating_add(sectors_per_blk);
     Ok(new_blk)
 }
@@ -244,6 +303,10 @@ pub fn write_inode_data(
     offset: usize,
     src: &[u8],
 ) -> Result<usize, i64> {
+    let end_u64 = (offset as u64).saturating_add(src.len() as u64);
+    if end_u64 > (u32::MAX as u64) {
+        return Err(-27); // -EFBIG (ext2 32-bit i_size limit)
+    }
     let bs = fs.block_size();
     let mut blk = vec![0u8; bs];
     let mut done = 0usize;
@@ -253,7 +316,7 @@ pub fn write_inode_data(
         let lblk = (pos / bs) as u32;
         let in_blk = pos % bs;
         let put = (src.len() - done).min(bs - in_blk);
-        let pblk = get_or_alloc_data_block(fs, inode, lblk)?;
+        let pblk = get_or_alloc_data_block_raw(fs, inode, lblk, in_blk != 0 || put < bs)?;
         if in_blk != 0 || put < bs {
             read_block(&fs.span, pblk, bs, &mut blk).map_err(|_| -5i64)?;
         }
@@ -288,10 +351,10 @@ pub fn truncate_inode_blocks(
             inode.i_block[slot] = 0;
         }
     }
+    let bs = fs.block_size();
+    let mut blk = vec![0u8; bs];
     let ind_blk = inode.i_block[12];
     if ind_blk != 0 {
-        let bs = fs.block_size();
-        let mut blk = vec![0u8; bs];
         if read_block(&fs.span, ind_blk, bs, &mut blk).is_ok() {
             for idx in 0..(bs / 4) {
                 let p = le32(&blk, idx * 4);
@@ -302,6 +365,28 @@ pub fn truncate_inode_blocks(
         }
         free_block(fs, ind_blk)?;
         inode.i_block[12] = 0;
+    }
+    let dind_blk = inode.i_block[13];
+    if dind_blk != 0 {
+        let mut inner = vec![0u8; bs];
+        if read_block(&fs.span, dind_blk, bs, &mut blk).is_ok() {
+            for outer_idx in 0..(bs / 4) {
+                let ind_p = le32(&blk, outer_idx * 4);
+                if ind_p != 0 {
+                    if read_block(&fs.span, ind_p, bs, &mut inner).is_ok() {
+                        for inner_idx in 0..(bs / 4) {
+                            let dp = le32(&inner, inner_idx * 4);
+                            if dp != 0 {
+                                free_block(fs, dp)?;
+                            }
+                        }
+                    }
+                    free_block(fs, ind_p)?;
+                }
+            }
+        }
+        free_block(fs, dind_blk)?;
+        inode.i_block[13] = 0;
     }
     inode.i_size = 0;
     inode.i_blocks = 0;

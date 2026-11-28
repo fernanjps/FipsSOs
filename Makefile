@@ -76,7 +76,7 @@ c_user:
 	$(CC) $(CFLAGS) c_std_userland/beep.c -o $(BEEP_ELF)
 	$(CC) $(CFLAGS) c_std_userland/iwctl_fips.c -o $(IWCTL_ELF)
 	$(CC) $(CFLAGS) c_std_userland/sandbox_probe.c -o $(SANDBOX_PROBE)
-	$(CC) $(CFLAGS) c_std_userland/docker_fips.c c_std_userland/docker_build.c -o $(DOCKER_ELF)
+	$(CC) $(CFLAGS) -Werror c_std_userland/docker_fips.c c_std_userland/docker_build.c -o $(DOCKER_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/vm_cow_probe.c -o $(VM_COW_PROBE)
 	$(CC) $(CFLAGS) -Werror c_std_userland/smp_thread_probe.c -o $(SMP_TH_PROBE)
 	$(CC) $(CFLAGS) -Werror c_std_userland/io_net_probe.c -o $(IO_NET_PROBE)
@@ -119,7 +119,7 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/etc $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
-	printf "[MOTD] Bienvenido a FipSOs v7.2 Framekernel (x86_64 SMP | Split Dock | Super | XSAVE64)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "[MOTD] Bienvenido a FipSOs v7.3 Framekernel (x86_64 SMP | Alpine musl | Split Dock | XSAVE64)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf
 	cp -v $(AVATAR_CPP_ELF) $(INITRAMFS_ROOT)/bin/avatar_cpp.elf

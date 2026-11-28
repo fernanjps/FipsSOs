@@ -21,6 +21,10 @@ pub const PATH_MOUSE0: &str = "/dev/input/mouse0";
 pub const PATH_NET0: &str = "/dev/net/eth0";
 pub const PATH_AUDIO: &str = "/dev/audio";
 pub const PATH_DEV_NULL: &str = "/dev/null";
+pub const PATH_DEV_ZERO: &str = "/dev/zero";
+pub const PATH_DEV_URANDOM: &str = "/dev/urandom";
+pub const PATH_DEV_RANDOM: &str = "/dev/random";
+pub const PATH_DEV_TTY: &str = "/dev/tty";
 pub const PATH_DOWNLOAD_PKG: &str = "/downloads/fipsos_pkg.txt";
 pub const PATH_INDEX_HTML: &str = "/disk/index.html";
 pub const PATH_AI_MODEL_V2: &str = "/disk/ai_model_v2.bin";
@@ -175,7 +179,7 @@ pub fn build_hwmon_text() -> String {
     let nexts = ostd::net::net_ext_stats();
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v7.2 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v7.3 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -287,7 +291,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 7.2.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #12 SMP\n",
+        "FipSOs version 7.3.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #13 SMP\n",
     )
 }
 

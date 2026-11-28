@@ -276,7 +276,7 @@ void draw_start_menu() noexcept {
     }
 
     fill_rect(sx + 18, sy + sh - 48, sw - 36, 1, 0x3D2948U);
-    draw_text("FipSOs v7.2", sx + 18, sy + sh - 30, 0xFCD34DU);
+    draw_text("FipSOs v7.3", sx + 18, sy + sh - 30, 0xFCD34DU);
     draw_button(sx + 114, sy + sh - 39, 102, 27, "Volver TTY", 0x2B193DU, 0xA855F7U, 0xF8FAFCU);
     draw_button(sx + 222, sy + sh - 39, 94,  27, "Reiniciar",  0x3D2414U, 0xF59E0BU, 0xFEF3C7U);
     draw_button(sx + 322, sy + sh - 39, 100, 27, "Apagar",     0x45121EU, 0xF43F5EU, 0xFFE4E6U);

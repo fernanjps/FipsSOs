@@ -1,10 +1,11 @@
 //! x86_64 Hardware Entropy (`RDSEED` / `RDRAND`) and RFC 8439 ChaCha20 CSPRNG.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use crate::sync::SpinLock;
 
 static HAS_RDRAND: AtomicBool = AtomicBool::new(false);
 static HAS_RDSEED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SOURCE: AtomicU8 = AtomicU8::new(0); // 0=FALLBACK, 1=RDSEED, 2=RDRAND
 static CSPRNG: SpinLock<ChaCha20State> = SpinLock::new(ChaCha20State::unseeded());
 
 fn hw_rdseed_u64() -> Option<u64> {
@@ -118,13 +119,71 @@ impl ChaCha20State {
         }
     }
 
+    /// Seeds ChaCha20 from `RDSEED`/`RDRAND`, or uses documented boot-time TSC+HPET+RTC fallback
+    /// ONLY when the hypervisor/CPU lacks hardware RNG so `getrandom` never hangs in `-EAGAIN`.
+    fn reseed_fallback(&mut self) -> bool {
+        let dt = super::rtc_power::read_rtc();
+        let hpet0 = super::ioapic::hpet_counter();
+        let ticks = super::idt::timer_ticks();
+        let cpu = super::current_cpu_index() as u64;
+        let rtc_packed = ((dt.year as u64) << 40)
+            ^ ((dt.month as u64) << 32)
+            ^ ((dt.day as u64) << 24)
+            ^ ((dt.hour as u64) << 16)
+            ^ ((dt.minute as u64) << 8)
+            ^ (dt.second as u64);
+
+        let mut mix = [
+            0x6A09_E667u32, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A,
+            0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
+            (rtc_packed ^ hpet0) as u32,
+            ((rtc_packed ^ hpet0) >> 32) as u32,
+            (ticks ^ cpu ^ 0x9E37_79B9_7F4A_7C15) as u32,
+        ];
+        for i in 0..12usize {
+            let t0 = crate::time::read_tsc();
+            for _ in 0..((i & 7) + 3) {
+                core::hint::spin_loop();
+            }
+            let sample = crate::time::read_tsc() ^ t0.rotate_left(13) ^ super::ioapic::hpet_counter();
+            mix[i % 11] ^= (sample as u32).wrapping_add((sample >> 32) as u32);
+            mix[(i + 5) % 11] = mix[(i + 5) % 11].rotate_left(7) ^ (sample >> 16) as u32;
+        }
+        for i in 0..8 {
+            self.key[i] ^= mix[i];
+        }
+        for i in 0..3 {
+            self.nonce[i] ^= mix[8 + i];
+        }
+        let whitened = chacha20_block(&self.key, 0, &self.nonce);
+        for i in 0..8 {
+            self.key[i] = u32::from_le_bytes(whitened[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        self.counter = 1;
+        self.bytes_since_reseed = 0;
+        self.seeded = true;
+        ACTIVE_SOURCE.store(0, Ordering::Release);
+        true
+    }
+
     fn reseed(&mut self) -> bool {
         let mut raw_words = [0u32; 12];
+        let mut used_rdseed = false;
+        let mut used_rdrand = false;
         for i in 0..6 {
-            let Some(s) = hw_rdseed_u64().or_else(hw_rdrand_u64) else { return false };
+            let s = if let Some(v) = hw_rdseed_u64() {
+                used_rdseed = true;
+                v
+            } else if let Some(v) = hw_rdrand_u64() {
+                used_rdrand = true;
+                v
+            } else {
+                return self.reseed_fallback();
+            };
             raw_words[i * 2] = s as u32;
             raw_words[i * 2 + 1] = (s >> 32) as u32;
         }
+        ACTIVE_SOURCE.store(if used_rdseed && !used_rdrand { 1 } else if used_rdseed { 1 } else { 2 }, Ordering::Release);
         for i in 0..8 {
             self.key[i] ^= raw_words[i];
         }
@@ -142,13 +201,8 @@ impl ChaCha20State {
         true
     }
 
-    fn fill(&mut self, dst: &mut [u8]) -> Result<(), ()> {
-        if !self.seeded && !self.reseed() {
-            return Err(());
-        }
+    fn rekey_if_needed(&mut self) {
         if self.bytes_since_reseed >= 65536 && !self.reseed() {
-            // A previously seeded generator remains usable. Rekey without
-            // depending on the availability of a fresh hardware sample.
             let next = chacha20_block(&self.key, self.counter, &self.nonce);
             for (word, bytes) in self.key.iter_mut().zip(next.chunks_exact(4)) {
                 *word = u32::from_le_bytes(bytes.try_into().unwrap());
@@ -156,8 +210,15 @@ impl ChaCha20State {
             self.counter = 1;
             self.bytes_since_reseed = 0;
         }
+    }
+
+    fn fill(&mut self, dst: &mut [u8]) -> Result<(), ()> {
+        if !self.seeded && !self.reseed() {
+            return Err(());
+        }
         let mut off = 0usize;
         while off < dst.len() {
+            self.rekey_if_needed();
             let block = chacha20_block(&self.key, self.counter, &self.nonce);
             self.counter = self.counter.wrapping_add(1);
             let n = (dst.len() - off).min(64);
@@ -202,16 +263,14 @@ pub fn fill_bytes(dst: &mut [u8]) -> Result<(), ()> {
 
 /// Returns the active primary entropy source identifier.
 pub fn entropy_source_name() -> &'static str {
-    if HAS_RDSEED.load(Ordering::Relaxed) {
-        "RDSEED"
-    } else if HAS_RDRAND.load(Ordering::Relaxed) {
-        "RDRAND"
-    } else {
-        "UNAVAILABLE"
+    match ACTIVE_SOURCE.load(Ordering::Relaxed) {
+        1 => "RDSEED",
+        2 => "RDRAND",
+        _ => "FALLBACK_TSC_HPET_RTC",
     }
 }
 
 /// Returns `true` when hardware entropy instructions (`RDSEED` or `RDRAND`) are supported.
 pub fn hw_rng_available() -> bool {
-    HAS_RDSEED.load(Ordering::Relaxed) || HAS_RDRAND.load(Ordering::Relaxed)
+    ACTIVE_SOURCE.load(Ordering::Relaxed) != 0
 }

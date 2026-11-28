@@ -28,7 +28,7 @@ pub const EXT2_FT_SYMLINK: u8 = 7;
 
 pub const DEFAULT_BLOCK_SIZE: usize = 4096;
 pub const DEFAULT_INODE_SIZE: u16 = 128;
-pub const DEFAULT_INODES_PER_GROUP: u32 = 2048;
+pub const DEFAULT_INODES_PER_GROUP: u32 = 4096;
 
 #[inline]
 pub(crate) fn le16(b: &[u8], off: usize) -> u16 {

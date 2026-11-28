@@ -532,6 +532,37 @@ pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
     map.insert(child_slot, parent_table);
 }
 
+/// Closes all `FD_CLOEXEC` (`0x80000`) descriptors belonging to `slot` on POSIX `execve`.
+pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
+    let slot = owner(slot);
+    let mut closed = alloc::vec::Vec::new();
+    let mut map = PROCESS_FD_MAP.lock();
+    let Some(table) = map.get_mut(&slot) else {
+        return closed;
+    };
+    let fds: alloc::vec::Vec<u64> = table
+        .descriptors
+        .iter()
+        .filter(|(_, n)| (n.flags & 0x80000) != 0)
+        .map(|(&fd, _)| fd)
+        .collect();
+    for fd in fds {
+        if let Some(node) = table.descriptors.remove(&fd) {
+            if let Some(ref p) = node.pipe {
+                let mut pipe = p.lock();
+                if node.is_pipe_write {
+                    pipe.writers_count = pipe.writers_count.saturating_sub(1);
+                } else {
+                    pipe.readers_count = pipe.readers_count.saturating_sub(1);
+                }
+            } else {
+                closed.push(node);
+            }
+        }
+    }
+    closed
+}
+
 /// Cleans up all open file descriptors for process `slot` upon termination,
 /// returning closed regular file nodes so their VMO handles/dirty state can be flushed.
 pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {

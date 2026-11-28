@@ -137,10 +137,15 @@ pub fn seed_default_images() {
     });
 }
 
+fn is_allowed_container_root(p: &str) -> bool {
+    (p.starts_with("/containers/") && p.len() > "/containers/".len())
+        || (p.starts_with("/mnt/ext2/containers/") && p.len() > "/mnt/ext2/containers/".len())
+}
+
 fn clone_vfs_rootfs_zerocopy(src_raw: &str, dst_raw: &str) -> i64 {
     let src_root = normalize_path(src_raw);
     let dst_root = normalize_path(dst_raw);
-    if !dst_root.starts_with("/containers/") || dst_root.len() <= "/containers/".len() {
+    if !is_allowed_container_root(&dst_root) {
         return -22; // -EINVAL
     }
     let mut vfs = GLOBAL_VFS.lock();
@@ -188,7 +193,7 @@ pub fn dispatch_image_op(op: u32, data_ptr: u64, src_hint: &str, dst_root: &str)
             let mem_mb = u32::from_le_bytes(raw[4..8].try_into().unwrap());
             let repo_tag = read_cstr(&raw[8..56]);
             let root_path = normalize_path(&read_cstr(&raw[56..120]));
-            if repo_tag.is_empty() || !root_path.starts_with("/containers/") {
+            if repo_tag.is_empty() || !is_allowed_container_root(&root_path) {
                 return -22;
             }
             if !GLOBAL_VFS.lock().is_directory(&root_path) {

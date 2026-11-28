@@ -18,7 +18,7 @@ pub fn sys_getcwd(buf_addr: u64, size: usize) -> i64 {
     if write_user_bytes(buf_addr, bytes).is_err() || write_user_bytes(buf_addr + (bytes.len() as u64), &[0u8]).is_err() {
         return -14; // -EFAULT
     }
-    buf_addr as i64
+    (bytes.len() + 1) as i64
 }
 
 
@@ -39,42 +39,35 @@ pub fn sys_chdir(path_addr: u64) -> i64 {
 
 
 /// Linux `sys_mkdir` (syscall 83): creates a new directory.
-pub fn sys_mkdir(path_addr: u64, _mode: u64) -> i64 {
+pub fn sys_mkdir(path_addr: u64, mode: u64) -> i64 {
     let resolved = match read_user_resolved_follow(path_addr, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) {
+    create_dir_resolved(&resolved, mode)
+}
+
+pub(super) fn create_dir_resolved(resolved: &str, mode: u64) -> i64 {
+    if let Err(e) = super::sandbox::check_write_path_sandbox(resolved) {
         return e;
     }
-    if crate::ext2::split_ext2_path(&resolved).is_some() && resolved != "/mnt/ext2" {
-        return match crate::ext2::mkdir(&resolved, _mode as u16) {
-            Ok(()) => 0,
-            Err(e) => e,
-        };
+    if crate::ext2::split_ext2_path(resolved).is_some() && resolved != "/mnt/ext2" {
+        return crate::ext2::mkdir(resolved, mode as u16).map_or_else(|e| e, |()| 0);
     }
-    if crate::fat32::is_fat32_path(&resolved) && resolved != "/mnt/fat0" && resolved != "/mnt/nvme0" {
-        if let Err(e) = crate::fat32::mkdir(&resolved) {
+    if crate::fat32::is_fat32_path(resolved) && resolved != "/mnt/fat0" && resolved != "/mnt/nvme0" {
+        if let Err(e) = crate::fat32::mkdir(resolved) {
             ostd::early_println!("[linux_abi::syscall] sys_mkdir error on fat32: {}", e);
-            if e.contains("ya existe") {
-                return -17; // -EEXIST
-            } else if e.contains("no encontrado") {
-                return -2; // -ENOENT
-            }
-            return -5; // -EIO
+            return if e.contains("ya existe") { -17 } else if e.contains("no encontrado") { -2 } else { -5 };
         }
         return 0;
     }
     if resolved.starts_with("/disk/") || resolved == "/disk" {
-        if let Err(e) = crate::diskfs::create_directory(&resolved) {
+        if let Err(e) = crate::diskfs::create_directory(resolved) {
             ostd::early_println!("[linux_abi::syscall] sys_mkdir error on diskfs: {}", e);
-            if e.contains("ya existe") {
-                return -17; // -EEXIST
-            }
-            return -5; // -EIO
+            return if e.contains("ya existe") { -17 } else { -5 };
         }
     }
-    GLOBAL_VFS.lock().add_directory(&resolved);
+    GLOBAL_VFS.lock().add_directory(resolved);
     0
 }
 
@@ -364,7 +357,7 @@ pub(crate) fn read_user_cstr_path(path_user_addr: u64) -> Result<alloc::string::
     if path_user_addr == 0 {
         return Err(-14); // -EFAULT
     }
-    let mut path_buf = [0u8; 128];
+    let mut path_buf = [0u8; 256];
     let mut len = 0usize;
     let mut nul_found = false;
     while len < path_buf.len() {
@@ -512,35 +505,47 @@ pub fn sys_truncate(path_user_addr: u64, length: i64) -> i64 {
     }
 }
 
-/// Linux `sys_chmod` (90): validates target path exists and updates POSIX mode (capabilities preserved).
-pub fn sys_chmod(path_user_addr: u64) -> i64 {
-    let resolved = match read_user_resolved_follow(path_user_addr, true) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    if GLOBAL_VFS.lock().path_exists(&resolved) {
+fn chmod_resolved(resolved: &str, mode: u64) -> i64 {
+    if crate::ext2::split_ext2_path(resolved).is_some() && resolved != "/mnt/ext2" {
+        return crate::ext2::chmod(resolved, mode as u16).map_or_else(|e| e, |()| 0);
+    }
+    if GLOBAL_VFS.lock().path_exists(resolved)
+        || crate::vfs::ext2_io::is_any_virtual_char_dev(resolved)
+    {
         0
     } else {
         -2 // -ENOENT
     }
 }
 
-/// Linux `sys_fchmod` (91): validates open descriptor exists.
-pub fn sys_fchmod(fd: u64) -> i64 {
+/// Linux `sys_chmod` (90): validates target path exists and updates POSIX mode (real on `ext2`).
+pub fn sys_chmod(path_user_addr: u64, mode: u64) -> i64 {
+    let resolved = match read_user_resolved_follow(path_user_addr, true) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    chmod_resolved(&resolved, mode)
+}
+
+/// Linux `sys_fchmod` (91): updates mode of an open descriptor (real on `ext2`).
+pub fn sys_fchmod(fd: u64, mode: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
-    if crate::vfs::get_process_node(slot, fd).is_some() || GLOBAL_VFS.lock().get_node(fd).is_some() {
-        0
-    } else {
-        -9 // -EBADF
+    let path_opt = crate::vfs::get_process_node(slot, fd)
+        .map(|n| n.path)
+        .or_else(|| GLOBAL_VFS.lock().get_node(fd).map(|n| n.path.clone()));
+    match path_opt {
+        Some(p) => chmod_resolved(&p, mode),
+        None => -9, // -EBADF
     }
 }
 
-/// Linux `sys_fchmodat` (268): validates `AT_FDCWD`-relative or absolute path exists.
-pub fn sys_fchmodat(dirfd: i64, path_user_addr: u64) -> i64 {
-    if let Err(e) = validate_dirfd_or_abs(dirfd, path_user_addr) {
-        return e;
-    }
-    sys_chmod(path_user_addr)
+/// Linux `sys_fchmodat` (268): resolves `dirfd`-relative path and updates POSIX mode.
+pub fn sys_fchmodat(dirfd: i64, path_user_addr: u64, mode: u64) -> i64 {
+    let resolved = match super::link_sys::resolve_at_dirfd_user(dirfd, path_user_addr, true) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    chmod_resolved(&resolved, mode)
 }
 
 /// Linux `sys_unlinkat` (263): unlinks a file or removes an empty directory (`AT_REMOVEDIR`).

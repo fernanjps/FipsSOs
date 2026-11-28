@@ -2,7 +2,14 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use ostd::mm::{map_user_segment, protect_user_segment, write_user_bytes, VirtAddr};
+use ostd::mm::{map_user_segment_preserve, protect_user_segment, write_user_bytes, VirtAddr};
+
+#[inline]
+fn elf_map_seg(vaddr: VirtAddr, size: usize, writable: bool, exec: bool) -> Result<(), ElfError> {
+    map_user_segment_preserve(vaddr, size, writable, exec)
+        .map(|_| ())
+        .map_err(ElfError::MappingFailed)
+}
 
 /// Standard ELF64 constants (`x86_64` System V ABI).
 pub const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -13,6 +20,7 @@ pub const ET_DYN: u16 = 3;
 pub const EM_X86_64: u16 = 0x3E;
 pub const PT_LOAD: u32 = 1;
 pub const PT_INTERP: u32 = 3;
+pub const PT_GNU_RELRO: u32 = 0x6474_e552;
 
 /// Default base addresses when loading `ET_DYN` main PIE binaries and `PT_INTERP` linkers.
 pub const DEFAULT_PIE_BASE: VirtAddr = 0x0000_0000_0040_0000;
@@ -51,6 +59,10 @@ pub struct LoadedElf64 {
     pub phentsize: u16,
     pub phnum: u16,
     pub interp_path: Option<String>,
+    pub min_vaddr: VirtAddr,
+    pub max_vaddr: VirtAddr,
+    pub relro_vaddr: VirtAddr,
+    pub relro_size: usize,
 }
 
 /// Safe ELF64 (`ET_EXEC` / `ET_DYN` `x86_64`) parser and loader for `linux_abi`.
@@ -89,6 +101,52 @@ impl Elf64Loader {
         }
 
         Ok(())
+    }
+
+    /// Selects a non-overlapping PIE base for `ET_DYN` images relative to the user stack and heap.
+    pub fn choose_pie_base(elf_bytes: &[u8]) -> VirtAddr {
+        let Ok(e_type) = read_u16_le(elf_bytes, 16) else {
+            return DEFAULT_PIE_BASE;
+        };
+        if e_type != ET_DYN {
+            return 0;
+        }
+        let (Ok(e_phoff_u), Ok(e_phentsize_u), Ok(e_phnum_u)) = (
+            read_u64_le(elf_bytes, 32),
+            read_u16_le(elf_bytes, 54),
+            read_u16_le(elf_bytes, 56),
+        ) else {
+            return DEFAULT_PIE_BASE;
+        };
+        let (e_phoff, e_phentsize, e_phnum) = (e_phoff_u as usize, e_phentsize_u as usize, e_phnum_u as usize);
+        if e_phentsize < ELF64_PHDR_SIZE
+            || e_phoff.checked_add(e_phentsize.saturating_mul(e_phnum)).is_none_or(|e| e > elf_bytes.len())
+        {
+            return DEFAULT_PIE_BASE;
+        }
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        for i in 0..e_phnum {
+            let ph = e_phoff + i * e_phentsize;
+            if read_u32_le(elf_bytes, ph).ok() == Some(PT_LOAD) {
+                if let (Ok(v), Ok(m)) = (read_u64_le(elf_bytes, ph + 16), read_u64_le(elf_bytes, ph + 40)) {
+                    if m > 0 {
+                        lo = lo.min(v & !0xFFF);
+                        hi = hi.max(v.saturating_add(m));
+                    }
+                }
+            }
+        }
+        let span = hi.saturating_sub(lo);
+        if lo >= DEFAULT_PIE_BASE && hi <= ostd::mm::USER_STACK_MIN_VADDR {
+            0
+        } else if span <= 0x0020_0000 {
+            DEFAULT_PIE_BASE
+        } else if span <= 0x0160_0000 {
+            0x0090_0000
+        } else {
+            0x5555_0000_0000
+        }
     }
 
     /// Parses an ELF64 binary image from `elf_bytes` and maps all `PT_LOAD` segments
@@ -136,16 +194,29 @@ impl Elf64Loader {
 
         let raw_pie = if pie_base_offset != 0 { pie_base_offset } else { DEFAULT_PIE_BASE };
         let load_bias = if e_type == ET_DYN { raw_pie } else { 0 };
-        let entry_point = raw_entry + load_bias;
+        let entry_point = raw_entry
+            .checked_add(load_bias)
+            .ok_or(ElfError::SegmentOutOfBounds)?;
 
         let mut segments_loaded = 0usize;
         let mut total_mapped_bytes = 0usize;
         let mut phdr_vaddr = 0u64;
         let mut interp_path: Option<String> = None;
+        let mut min_vaddr = u64::MAX;
+        let mut max_vaddr = 0u64;
+        let mut relro_vaddr = 0u64;
+        let mut relro_size = 0usize;
 
         for i in 0..e_phnum {
             let ph_base = e_phoff + i * e_phentsize;
             let p_type = read_u32_le(elf_bytes, ph_base)?;
+            if p_type == PT_GNU_RELRO {
+                relro_vaddr = read_u64_le(elf_bytes, ph_base + 16)?
+                    .checked_add(load_bias)
+                    .ok_or(ElfError::SegmentOutOfBounds)?;
+                relro_size = read_u64_le(elf_bytes, ph_base + 40)? as usize;
+                continue;
+            }
             if p_type == PT_INTERP {
                 let p_offset = read_u64_le(elf_bytes, ph_base + 8)? as usize;
                 let p_filesz = read_u64_le(elf_bytes, ph_base + 32)? as usize;
@@ -169,7 +240,9 @@ impl Elf64Loader {
 
             let p_flags = read_u32_le(elf_bytes, ph_base + 4)?;
             let p_offset = read_u64_le(elf_bytes, ph_base + 8)? as usize;
-            let p_vaddr = read_u64_le(elf_bytes, ph_base + 16)? + load_bias;
+            let p_vaddr = read_u64_le(elf_bytes, ph_base + 16)?
+                .checked_add(load_bias)
+                .ok_or(ElfError::SegmentOutOfBounds)?;
             let p_filesz = read_u64_le(elf_bytes, ph_base + 32)? as usize;
             let p_memsz = read_u64_le(elf_bytes, ph_base + 40)? as usize;
 
@@ -178,6 +251,11 @@ impl Elf64Loader {
             }
             if p_filesz > p_memsz {
                 return Err(ElfError::SegmentOutOfBounds);
+            }
+            if (p_vaddr & 0xFFF) != ((p_offset as u64) & 0xFFF) {
+                return Err(ElfError::MappingFailed(
+                    "Segmento PT_LOAD desalineado respecto a pagina 4 KiB",
+                ));
             }
 
             let file_end = p_offset
@@ -200,9 +278,8 @@ impl Elf64Loader {
                 ));
             }
 
-            // Map temporarily as RW+NX while copying ELF segment bytes into user memory
-            map_user_segment(p_vaddr, p_memsz, true, false)
-                .map_err(ElfError::MappingFailed)?;
+            // Map temporarily as RW+NX while copying ELF segment bytes into user memory (preserving shared tail)
+            elf_map_seg(p_vaddr, p_memsz, true, false)?;
 
             if p_filesz > 0 {
                 write_user_bytes(p_vaddr, &elf_bytes[p_offset..file_end])
@@ -227,6 +304,10 @@ impl Elf64Loader {
             protect_user_segment(p_vaddr, p_memsz, writable, executable)
                 .map_err(ElfError::MappingFailed)?;
 
+            let seg_start_pg = p_vaddr & !0xFFF;
+            let seg_end_pg = (p_vaddr.saturating_add(p_memsz as u64) + 0xFFF) & !0xFFF;
+            min_vaddr = min_vaddr.min(seg_start_pg);
+            max_vaddr = max_vaddr.max(seg_end_pg);
             segments_loaded += 1;
             total_mapped_bytes += p_memsz;
         }
@@ -237,6 +318,9 @@ impl Elf64Loader {
 
         if phdr_vaddr == 0 {
             phdr_vaddr = load_bias + (e_phoff as u64);
+        }
+        if min_vaddr == u64::MAX {
+            min_vaddr = 0;
         }
 
         ostd::early_println!(
@@ -257,6 +341,10 @@ impl Elf64Loader {
             phentsize: e_phentsize as u16,
             phnum: e_phnum as u16,
             interp_path,
+            min_vaddr,
+            max_vaddr,
+            relro_vaddr,
+            relro_size,
         })
     }
 
@@ -268,7 +356,7 @@ impl Elf64Loader {
         rodata_offset: usize,
         rodata_bytes: &[u8],
     ) -> Vec<u8> {
-        let segment_file_offset: usize = 0x100; // Place PT_LOAD payload at file offset 256
+        let segment_file_offset: usize = 0x1000; // Page-aligned PT_LOAD payload matching vaddr % 4096 == 0
         let payload_size = rodata_offset + rodata_bytes.len();
         let total_file_size = segment_file_offset + payload_size;
 

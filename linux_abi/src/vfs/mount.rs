@@ -184,8 +184,16 @@ impl CapabilityVfs {
             ),
         );
 
-        self.record_parent_dirs(PATH_DEV_NULL);
-        self.register_file(String::from(PATH_DEV_NULL), kernel_objects::HandleId::null(), 0, true);
+        for dev_path in [
+            PATH_DEV_NULL,
+            PATH_DEV_ZERO,
+            PATH_DEV_URANDOM,
+            PATH_DEV_RANDOM,
+            PATH_DEV_TTY,
+        ] {
+            self.record_parent_dirs(dev_path);
+            self.register_file(String::from(dev_path), kernel_objects::HandleId::null(), 0, true);
+        }
 
         // --- FASE v2.3: Zero-Syscall Shared Ring VMO (/dev/shm/io_ring & /dev/ipc/ring0) ---
         const RING_VMO_SIZE: usize = 64 * 1024;
@@ -469,7 +477,7 @@ impl CapabilityVfs {
 
         // 3. Mount /bin/fault_test.elf
         let fault_elf = build_fault_test_elf();
-        let fault_vmo = Vmo::new(4096, VmoUsage::InitramfsFile)
+        let fault_vmo = Vmo::new(fault_elf.len().div_ceil(4096) * 4096, VmoUsage::InitramfsFile)
             .expect("Fallo al reservar VMO para /bin/fault_test.elf");
         let _ = fault_vmo.write(0, &fault_elf);
         let fault_handle = self.handle_table.insert(

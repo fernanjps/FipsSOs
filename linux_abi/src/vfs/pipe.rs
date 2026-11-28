@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+const PIPE_CAPACITY: usize = 16384;
+
 /// Circular memory buffer representing an anonymous POSIX pipe between processes.
 pub struct KernelPipe {
-    pub buffer: [u8; 4096],
+    pub buffer: alloc::vec::Vec<u8>,
     pub read_pos: usize,
     pub write_pos: usize,
     pub count: usize,
@@ -13,7 +15,7 @@ pub struct KernelPipe {
 impl KernelPipe {
     pub fn new() -> Self {
         Self {
-            buffer: [0u8; 4096],
+            buffer: alloc::vec![0u8; PIPE_CAPACITY],
             read_pos: 0,
             write_pos: 0,
             count: 0,
@@ -26,14 +28,15 @@ impl KernelPipe {
         if self.readers_count == 0 {
             return Err(-32); // -EPIPE
         }
-        let space = 4096 - self.count;
+        let cap = self.buffer.len();
+        let space = cap.saturating_sub(self.count);
         if space == 0 {
             return Ok(0);
         }
         let to_write = src.len().min(space);
         for &b in &src[..to_write] {
             self.buffer[self.write_pos] = b;
-            self.write_pos = (self.write_pos + 1) % 4096;
+            self.write_pos = (self.write_pos + 1) % cap;
         }
         self.count += to_write;
         Ok(to_write)
@@ -43,10 +46,11 @@ impl KernelPipe {
         if self.count == 0 {
             return 0;
         }
+        let cap = self.buffer.len();
         let to_read = dst.len().min(self.count);
         for byte in &mut dst[..to_read] {
             *byte = self.buffer[self.read_pos];
-            self.read_pos = (self.read_pos + 1) % 4096;
+            self.read_pos = (self.read_pos + 1) % cap;
         }
         self.count -= to_read;
         to_read
@@ -56,4 +60,3 @@ impl KernelPipe {
         self.count == 0 && self.writers_count == 0
     }
 }
-

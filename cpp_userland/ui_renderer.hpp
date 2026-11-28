@@ -184,6 +184,7 @@ struct CompositorState {
     static constexpr int kMaxHwmonLines   = 8;
 
     char     exp_dir[64];
+    char     exp_win_title[64];
     VfsEntry exp_entries[kMaxDirEntries];
     int      exp_count;
     int      exp_selected;

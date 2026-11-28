@@ -2,6 +2,13 @@
 
 use ostd::arch::syscall::SyscallAction;
 
+use super::musl_compat::{
+    active_pgid, sys_chown_at, sys_faccessat, sys_fchdir, sys_fchown, sys_getpgid, sys_getresuid,
+    sys_madvise, sys_prctl, sys_setpgid, sys_setsid, sys_statx, sys_umask, sys_utimensat,
+    SYS_CHOWN, SYS_FACCESSAT2, SYS_FCHDIR, SYS_FCHOWN, SYS_FCHOWNAT, SYS_GETGROUPS, SYS_GETPGID,
+    SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETSID, SYS_LCHOWN, SYS_MADVISE, SYS_PRCTL,
+    SYS_SETGID, SYS_SETPGID, SYS_SETSID, SYS_SETUID, SYS_STATX, SYS_UMASK, SYS_UTIMENSAT,
+};
 use super::{
     sys_accept, sys_arch_prctl, sys_bind, sys_clock_gettime, sys_clock_nanosleep, sys_connect,
     sys_epoll_create, sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_fips_sandbox,
@@ -84,7 +91,32 @@ pub fn dispatch_ext_syscall(
         }
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => SyscallAction::Continue(0),
         SYS_GETPPID => SyscallAction::Continue(ostd::scheduler::get_active_ppid()),
-        SYS_GETPGRP => SyscallAction::Continue(1),
+        SYS_GETPGRP => SyscallAction::Continue(active_pgid()),
+        SYS_UMASK => SyscallAction::Continue(sys_umask(arg0) as u64),
+        SYS_GETRLIMIT => SyscallAction::Continue(sys_prlimit64(0, arg0, 0, arg1) as u64),
+        SYS_SETPGID => SyscallAction::Continue(sys_setpgid(arg0 as i64, arg1 as i64) as u64),
+        SYS_GETPGID => SyscallAction::Continue(sys_getpgid(arg0 as i64) as u64),
+        SYS_SETSID => SyscallAction::Continue(sys_setsid() as u64),
+        SYS_GETSID => SyscallAction::Continue(sys_getpgid(arg0 as i64) as u64),
+        SYS_GETGROUPS => SyscallAction::Continue(0),
+        SYS_SETUID | SYS_SETGID => SyscallAction::Continue(if arg0 == 0 { 0 } else { (-1i64) as u64 }),
+        SYS_GETRESUID | SYS_GETRESGID => {
+            SyscallAction::Continue(sys_getresuid(arg0, arg1, arg2) as u64)
+        }
+        SYS_FCHDIR => SyscallAction::Continue(sys_fchdir(arg0) as u64),
+        SYS_STATX => SyscallAction::Continue(sys_statx(arg0 as i64, arg1, arg2, arg3, arg4) as u64),
+        SYS_FACCESSAT2 => {
+            SyscallAction::Continue(sys_faccessat(arg0 as i64, arg1, arg2, arg3) as u64)
+        }
+        SYS_MADVISE => SyscallAction::Continue(sys_madvise(arg0, arg1 as usize, arg2 as i32) as u64),
+        SYS_PRCTL => SyscallAction::Continue(sys_prctl(arg0, arg1) as u64),
+        SYS_UTIMENSAT => {
+            SyscallAction::Continue(sys_utimensat(arg0 as i64, arg1, arg2, arg3) as u64)
+        }
+        SYS_CHOWN => SyscallAction::Continue(sys_chown_at(-100, arg0, 0) as u64),
+        SYS_LCHOWN => SyscallAction::Continue(sys_chown_at(-100, arg0, 0x100) as u64),
+        SYS_FCHOWN => SyscallAction::Continue(sys_fchown(arg0) as u64),
+        SYS_FCHOWNAT => SyscallAction::Continue(sys_chown_at(arg0 as i64, arg1, arg4) as u64),
         SYS_SCHED_GETAFFINITY => {
             SyscallAction::Continue(sys_sched_getaffinity(arg0 as i64, arg1 as usize, arg2) as u64)
         }

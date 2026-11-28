@@ -1,18 +1,9 @@
 #![forbid(unsafe_code)]
 
-use kernel_objects::SchedulerRegistry;
-use ostd::arch::syscall::{
-    read_user_bytes, setup_sysv_abi_user_stack_full, write_user_bytes, ExecStackParams,
-    SyscallAction, TrapFrame,
-};
-use ostd::mm::{
-    active_vm_space_token, create_process_vm_space, destroy_process_vm_space_token,
-    reset_user_brk, switch_to_vm_space, VmSpaceToken,
-};
+use ostd::arch::syscall::{write_user_bytes, SyscallAction, TrapFrame};
+use ostd::mm::{active_vm_space_token, destroy_process_vm_space_token};
 
-use crate::elf::{Elf64Loader, DEFAULT_INTERP_BASE, DEFAULT_PIE_BASE};
 use crate::vfs::clone_process_fds;
-use super::{set_active_program_name, try_resolve_path, GLOBAL_VFS};
 
 /// Linux `sys_fork` (syscall 57): duplicates the calling process by creating a new PML4 with
 /// complete Lower-Half memory isolation, registering the child in the scheduler, and returning
@@ -78,6 +69,7 @@ pub fn sys_clone(
 ) -> SyscallAction {
     const CLONE_VM: u64 = 0x0000_0100;
     const CLONE_FILES: u64 = 0x0000_0400;
+    const CLONE_VFORK: u64 = 0x0000_4000;
     const CLONE_THREAD: u64 = 0x0001_0000;
     const CLONE_SETTLS: u64 = 0x0008_0000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -93,7 +85,9 @@ pub fn sys_clone(
     let parent_slot = ostd::scheduler::active_slot();
     let (parent_pid, _) = ostd::scheduler::active_pid_and_tid();
 
-    if (flags & (CLONE_VM | CLONE_DETACHED)) != 0 {
+    let use_async_clone = (flags & CLONE_THREAD) != 0
+        || ((flags & CLONE_DETACHED) != 0 && (flags & CLONE_VFORK) == 0);
+    if use_async_clone {
         let is_vm = (flags & CLONE_VM) != 0;
         let is_thread = is_vm && (flags & CLONE_THREAD) != 0;
         let share_files = is_vm && (flags & CLONE_FILES) != 0;
@@ -189,6 +183,10 @@ pub fn sys_clone(
     super::cap_sys::on_fork_slot(p_owner, child_slot);
     crate::vfs::page_cache::clone_shared_mappings_for_fork(parent_cr3, child_cr3);
     crate::container::on_process_fork(crate::vfs::get_process_container_id(child_slot));
+
+    if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
+        let _ = write_user_bytes(parent_tidptr, &(child_pid as i32).to_le_bytes());
+    }
 
     SyscallAction::ForkChild {
         child_pid,
@@ -295,264 +293,6 @@ pub fn sys_sched_getaffinity(_pid: i64, cpusetsize: usize, mask_ptr: u64) -> isi
         return -14; // -EFAULT
     }
     8
-}
-
-
-fn read_user_cstr_array(vec_vaddr: u64, max_items: usize) -> alloc::vec::Vec<alloc::string::String> {
-    let mut out = alloc::vec::Vec::new();
-    if vec_vaddr == 0 {
-        return out;
-    }
-    for i in 0..max_items {
-        let mut ptr_bytes = [0u8; 8];
-        if read_user_bytes(vec_vaddr + ((i * 8) as u64), &mut ptr_bytes).is_err() {
-            break;
-        }
-        let str_vaddr = u64::from_le_bytes(ptr_bytes);
-        if str_vaddr == 0 {
-            break;
-        }
-        let mut str_buf = [0u8; 256];
-        let mut str_len = 0usize;
-        while str_len < str_buf.len() {
-            let mut b = [0u8; 1];
-            if read_user_bytes(str_vaddr + (str_len as u64), &mut b).is_err() || b[0] == 0 {
-                break;
-            }
-            str_buf[str_len] = b[0];
-            str_len += 1;
-        }
-        if let Ok(s) = core::str::from_utf8(&str_buf[..str_len]) {
-            out.push(alloc::string::String::from(s));
-        }
-    }
-    out
-}
-
-/// Linux `sys_execve` (syscall 59): loads an ELF64 executable from the `TarFs` `Vmo` in `CapabilityVfs`,
-/// enforces strict `W^X` on its `PT_LOAD` segments, transitions the child `Process` & `Thread` in
-/// `SchedulerRegistry` to `Running`, and enters Ring 3 while stacking the parent process's `TrapFrame`.
-pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> SyscallAction {
-    if let Err(e) = super::sandbox::check_spawn_sandbox() {
-        return SyscallAction::Continue(e as u64);
-    }
-    let path_owned = match super::fs_dir::read_user_cstr_path(user_path_vaddr) {
-        Ok(p) => p,
-        Err(e) => return SyscallAction::Continue(e as u64),
-    };
-    let path_str = path_owned.as_str();
-    if path_str.is_empty() {
-        return SyscallAction::Continue((-2i64) as u64); // -ENOENT
-    }
-
-    let resolved = match try_resolve_path(path_str) {
-        Ok(p) => p,
-        Err(e) => return SyscallAction::Continue(e as u64),
-    };
-    let mut elf_bytes = GLOBAL_VFS.lock().read_all_by_path(&resolved);
-
-    // Fallback for extensionless absolute path (e.g. /bin/sample_tool -> /bin/sample_tool.elf)
-    if elf_bytes.is_err() && path_str.starts_with('/') && !resolved.ends_with(".elf") {
-        let with_elf = alloc::format!("{}.elf", resolved);
-        if let Ok(bytes) = GLOBAL_VFS.lock().read_all_by_path(&with_elf) {
-            elf_bytes = Ok(bytes);
-        }
-    }
-
-    // Sequential executable resolution in /bin and /disk/bin when relative
-    if elf_bytes.is_err() && !path_str.starts_with('/') {
-        let candidates = [
-            try_resolve_path(&alloc::format!("/bin/{}", path_str)).unwrap_or_default(),
-            try_resolve_path(&alloc::format!("/disk/bin/{}", path_str)).unwrap_or_default(),
-            try_resolve_path(&alloc::format!("/bin/{}.elf", path_str)).unwrap_or_default(),
-            try_resolve_path(&alloc::format!("/disk/bin/{}.elf", path_str)).unwrap_or_default(),
-        ];
-        let vfs = GLOBAL_VFS.lock();
-        for cand in &candidates {
-            if !cand.is_empty() {
-                if let Ok(bytes) = vfs.read_all_by_path(cand) {
-                    elf_bytes = Ok(bytes);
-                    break;
-                }
-            }
-        }
-    }
-
-    let elf_bytes = match elf_bytes {
-        Ok(bytes) => bytes,
-        Err(errno) => return SyscallAction::Continue(errno as u64),
-    };
-
-    // Extract command-line arguments and environment strings from parent user space
-    let mut args = read_user_cstr_array(argv_vaddr, 24);
-    let envs = read_user_cstr_array(envp_vaddr, 16);
-    if args.is_empty() {
-        args.push(resolved.clone());
-    }
-    let arg_refs: alloc::vec::Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let env_refs: alloc::vec::Vec<&str> = envs.iter().map(|s| s.as_str()).collect();
-
-    // 1. Validate ELF header BEFORE touching CR3, allocating memory, or altering active program name
-    if let Err(err) = Elf64Loader::validate_header(&elf_bytes) {
-        ostd::early_println!(
-            "[linux_abi::execve] Cabecera ELF64 invalida para \"{}\": {:?}",
-            resolved,
-            err
-        );
-        return SyscallAction::Continue((-8i64) as u64); // -ENOEXEC
-    }
-
-    // 2. Reclaim dead children and save the caller's active PML4 for atomic rollback on failure
-    super::fs::reclaim_dead_process_fds();
-    let parent_token = active_vm_space_token();
-    let parent_cr3 = parent_token.phys_addr();
-    let pre_exec_slot = ostd::scheduler::active_slot();
-    let is_inplace_smp = ostd::scheduler::is_slot_smp_task(pre_exec_slot);
-
-    let child_token: VmSpaceToken = if is_inplace_smp {
-        match create_process_vm_space() {
-            Ok(tok) => tok,
-            Err(_) => return SyscallAction::Continue((-12i64) as u64), // -ENOMEM
-        }
-    } else {
-        match SchedulerRegistry::prepare_child_vm_space(&resolved) {
-            Ok(tok) => tok,
-            Err(_) => return SyscallAction::Continue((-12i64) as u64), // -ENOMEM
-        }
-    };
-    let child_cr3 = child_token.phys_addr();
-    switch_to_vm_space(&child_token);
-    reset_user_brk();
-
-    let abort_exec = |p_tok: VmSpaceToken, c_tok: VmSpaceToken, name: &str| {
-        switch_to_vm_space(&p_tok);
-        if !is_inplace_smp {
-            SchedulerRegistry::abort_child_vm_space(name, c_tok);
-        }
-        let _ = destroy_process_vm_space_token(c_tok);
-    };
-
-    let main_elf = match Elf64Loader::load(&elf_bytes, DEFAULT_PIE_BASE) {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            abort_exec(parent_token, child_token, &resolved);
-            ostd::early_println!(
-                "[linux_abi::execve] Error al cargar ELF64 \"{}\": {:?}",
-                resolved,
-                err
-            );
-            return SyscallAction::Continue((-8i64) as u64); // -ENOEXEC
-        }
-    };
-
-    // 3. Load PT_INTERP dynamic linker (if specified) inside the process's chroot jail
-    let (exec_entry, interp_base, total_segs) = if let Some(ref raw_interp) = main_elf.interp_path {
-        let resolved_interp = match try_resolve_path(raw_interp) {
-            Ok(p) => p,
-            Err(e) => {
-                abort_exec(parent_token, child_token, &resolved);
-                return SyscallAction::Continue(e as u64);
-            }
-        };
-        let interp_bytes = match GLOBAL_VFS.lock().read_all_by_path(&resolved_interp) {
-            Ok(b) => b,
-            Err(errno) => {
-                abort_exec(parent_token, child_token, &resolved);
-                ostd::early_println!(
-                    "[linux_abi::elf] PT_INTERP \"{}\" (resuelto \"{}\") no encontrado (err={})",
-                    raw_interp,
-                    resolved_interp,
-                    errno
-                );
-                return SyscallAction::Continue(errno as u64);
-            }
-        };
-        let interp_elf = match Elf64Loader::load(&interp_bytes, DEFAULT_INTERP_BASE) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                abort_exec(parent_token, child_token, &resolved);
-                ostd::early_println!(
-                    "[linux_abi::elf] Error cargando PT_INTERP \"{}\": {:?}",
-                    resolved_interp,
-                    err
-                );
-                return SyscallAction::Continue((-8i64) as u64);
-            }
-        };
-        ostd::early_println!(
-            "[linux_abi::elf] PT_INTERP=\"{}\" Base={:#x} -> Entry={:#x} (MainEntry={:#x})",
-            raw_interp,
-            interp_elf.load_bias,
-            interp_elf.entry_point,
-            main_elf.entry_point
-        );
-        (
-            interp_elf.entry_point,
-            interp_elf.load_bias,
-            main_elf.segments_loaded + interp_elf.segments_loaded,
-        )
-    } else {
-        (main_elf.entry_point, 0, main_elf.segments_loaded)
-    };
-
-    let stack_params = ExecStackParams {
-        main_entry_rip: main_elf.entry_point,
-        phdr_vaddr: main_elf.phdr_vaddr,
-        phent: main_elf.phentsize,
-        phnum: main_elf.phnum,
-        interp_base,
-    };
-    let child_rsp = match setup_sysv_abi_user_stack_full(&arg_refs, &env_refs, stack_params) {
-        Ok(rsp) => rsp,
-        Err(_) => {
-            abort_exec(parent_token, child_token, &resolved);
-            return SyscallAction::Continue((-12i64) as u64); // -ENOMEM
-        }
-    };
-
-    if is_inplace_smp {
-        ostd::scheduler::set_slot_vm_space(pre_exec_slot, child_token);
-        ostd::scheduler::set_slot_name(pre_exec_slot, &resolved);
-        ostd::arch::syscall::set_user_fs_base(0);
-        let _ = ostd::scheduler::set_active_clear_tid(0);
-        crate::vfs::page_cache::cleanup_process_mappings(parent_token);
-        if parent_cr3 != ostd::mm::master_kernel_cr3() && !ostd::scheduler::is_vm_space_referenced(parent_token) {
-            let _ = destroy_process_vm_space_token(parent_token);
-        }
-        set_active_program_name(resolved.clone());
-        let _ = super::cap_sys::on_exec_slot(pre_exec_slot, pre_exec_slot);
-        crate::container::refresh_current_container_pages();
-        return SyscallAction::RestoreContext(alloc::boxed::Box::new(
-            ostd::arch::syscall::UserCpuContext::new_entry(exec_entry, child_rsp),
-        ));
-    }
-
-    // Inherit the caller's FD table, CWD, and capabilities into the exec'd slot.
-    let (child_pid, child_tid) =
-        SchedulerRegistry::begin_child_exec(&resolved, exec_entry, child_rsp);
-    let exec_slot = ostd::scheduler::active_slot();
-    if exec_slot != pre_exec_slot {
-        let pre_owner = ostd::scheduler::slot_fd_owner(pre_exec_slot);
-        clone_process_fds(pre_owner, exec_slot);
-        let _ = super::cap_sys::on_exec_slot(pre_owner, exec_slot);
-        crate::vfs::set_process_container_id(pre_exec_slot, 0);
-        ostd::scheduler::inherit_slot_capabilities(pre_exec_slot, exec_slot);
-    } else {
-        let _ = super::cap_sys::on_exec_slot(pre_exec_slot, exec_slot);
-    }
-    set_active_program_name(resolved.clone());
-    crate::container::refresh_current_container_pages();
-
-    ostd::early_println!(
-        "[linux_abi::execve] sys_execve(\"{}\", {} B) -> PID {}/{} | CR3: {:#x}->{:#x} | Entry={:#x} RSP={:#x} (Seg={})",
-        resolved, elf_bytes.len(), child_pid, child_tid, parent_cr3, child_cr3, exec_entry, child_rsp, total_segs
-    );
-
-    SyscallAction::SpawnChild {
-        entry_rip: exec_entry,
-        user_rsp: child_rsp,
-        parent: parent_token,
-    }
 }
 
 

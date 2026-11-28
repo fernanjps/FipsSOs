@@ -133,6 +133,10 @@ void log_exec_preview(const char* kind, const char* full_path) noexcept {
 
 void explorer_load_directory(const char* path) noexcept {
     set_cstr(g_ui.exp_dir, sizeof(g_ui.exp_dir), path);
+    size_t tp = 0;
+    tp = fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), tp, "Explorador VFS Real (");
+    tp = fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), tp, g_ui.exp_dir);
+    fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), tp, ")");
     g_ui.exp_active_tab = -1;
     for (int t = 0; t < 5; ++t) {
         if (str_eq(g_ui.exp_dir, kDirTabs[t])) {

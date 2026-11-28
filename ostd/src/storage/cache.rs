@@ -11,8 +11,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::block::{raw_read_device_sectors, raw_write_device_sectors, BlockDeviceId, BLOCK_SECTOR_SIZE};
 use crate::sync::SpinLock;
 
-pub const BLOCK_CACHE_SLOTS: usize = 1024; // 512 KiB max resident block cache
-const FLUSH_BATCH_LEN: usize = 16;
+pub const BLOCK_CACHE_SLOTS: usize = 4096; // 2 MiB max resident block cache
+const FLUSH_BATCH_LEN: usize = 32;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BlockCacheStats {
@@ -46,30 +46,40 @@ const fn dev_key(dev: BlockDeviceId) -> u8 {
 struct CacheSlot {
     valid: bool,
     dirty: bool,
+    referenced: bool,
+    flushing: bool,
+    gen: u64,
     dev: BlockDeviceId,
     lba: u64,
-    last_used: u64,
     data: [u8; BLOCK_SECTOR_SIZE],
 }
 
 impl CacheSlot {
-    fn new(dev: BlockDeviceId, lba: u64, last_used: u64, dirty: bool, data: &[u8; BLOCK_SECTOR_SIZE]) -> Self {
+    fn new(dev: BlockDeviceId, lba: u64, dirty: bool, gen: u64, data: &[u8; BLOCK_SECTOR_SIZE]) -> Self {
         Self {
             valid: true,
             dirty,
+            referenced: true,
+            flushing: false,
+            gen,
             dev,
             lba,
-            last_used,
             data: *data,
         }
     }
 }
 
+enum ClaimErr {
+    AlreadyPresent([u8; BLOCK_SECTOR_SIZE]),
+    NeedFlush(BlockDeviceId, u64, [u8; BLOCK_SECTOR_SIZE], u64),
+}
+
 struct BlockCache {
     slots: Vec<CacheSlot>,
     index: BTreeMap<(u8, u64), usize>,
-    clock: u64,
+    clock_hand: usize,
     dirty_count: usize,
+    write_gen: u64,
 }
 
 impl BlockCache {
@@ -77,15 +87,16 @@ impl BlockCache {
         Self {
             slots: Vec::new(),
             index: BTreeMap::new(),
-            clock: 0,
+            clock_hand: 0,
             dirty_count: 0,
+            write_gen: 0,
         }
     }
 
     #[inline]
-    fn next_tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
+    fn next_gen(&mut self) -> u64 {
+        self.write_gen = self.write_gen.wrapping_add(1);
+        self.write_gen
     }
 
     fn sync_counters(&self) {
@@ -93,53 +104,72 @@ impl BlockCache {
         CACHE_DIRTY_SLOTS.store(self.dirty_count as u64, Ordering::Relaxed);
     }
 
-    fn find_lru_victim(&self) -> Option<usize> {
-        let mut best_idx = None;
-        let mut best_tick = u64::MAX;
-        for (i, s) in self.slots.iter().enumerate() {
+    fn find_clock_victim(&mut self) -> Option<usize> {
+        let n = self.slots.len();
+        if n == 0 {
+            return None;
+        }
+        let mut first_dirty: Option<usize> = None;
+        for _ in 0..(n * 2) {
+            let idx = self.clock_hand % n;
+            self.clock_hand = (idx + 1) % n;
+            let s = &mut self.slots[idx];
             if !s.valid {
-                return Some(i);
+                return Some(idx);
             }
-            if s.last_used < best_tick {
-                best_tick = s.last_used;
-                best_idx = Some(i);
+            if s.flushing {
+                continue;
+            }
+            if s.referenced {
+                s.referenced = false;
+                continue;
+            }
+            if !s.dirty {
+                return Some(idx);
+            }
+            if first_dirty.is_none() {
+                first_dirty = Some(idx);
             }
         }
-        best_idx
+        first_dirty
     }
 
-    fn find_clean_slot_or_dirty_victim(&mut self) -> Result<usize, (usize, BlockDeviceId, u64, [u8; BLOCK_SECTOR_SIZE])> {
+    fn find_clean_slot_or_dirty_victim(&mut self) -> Result<usize, ClaimErr> {
         if self.slots.len() < BLOCK_CACHE_SLOTS {
             let idx = self.slots.len();
-            self.slots.push(CacheSlot::new(BlockDeviceId::Sata0, 0, 0, false, &[0u8; BLOCK_SECTOR_SIZE]));
+            self.slots.push(CacheSlot::new(BlockDeviceId::Sata0, 0, false, 0, &[0u8; BLOCK_SECTOR_SIZE]));
             self.slots[idx].valid = false;
             return Ok(idx);
         }
-        if let Some((i, s)) = self.slots.iter().enumerate().find(|(_, s)| !s.valid) {
-            let _ = s;
-            return Ok(i);
-        }
-        let victim_idx = self.find_lru_victim().unwrap_or(0);
-        if self.slots[victim_idx].dirty {
-            let (vdev, vlba, vdata) = {
-                let s = &mut self.slots[victim_idx];
-                s.dirty = false;
-                (s.dev, s.lba, s.data)
-            };
-            self.dirty_count = self.dirty_count.saturating_sub(1);
-            self.sync_counters();
-            return Err((victim_idx, vdev, vlba, vdata));
+        let victim_idx = self.find_clock_victim().unwrap_or(0);
+        if self.slots[victim_idx].valid && self.slots[victim_idx].dirty {
+            let s = &mut self.slots[victim_idx];
+            s.flushing = true;
+            return Err(ClaimErr::NeedFlush(s.dev, s.lba, s.data, s.gen));
         }
         Ok(victim_idx)
     }
 
-    fn claim_slot_clean(&mut self, dev: BlockDeviceId, lba: u64, data: &[u8; BLOCK_SECTOR_SIZE], dirty: bool) -> Result<(), (BlockDeviceId, u64, [u8; BLOCK_SECTOR_SIZE])> {
+    fn claim_slot_clean(
+        &mut self,
+        dev: BlockDeviceId,
+        lba: u64,
+        data: &[u8; BLOCK_SECTOR_SIZE],
+        dirty: bool,
+        overwrite: bool,
+    ) -> Result<(), ClaimErr> {
         let key = (dev_key(dev), lba);
         if let Some(&idx) = self.index.get(&key) {
-            let tick = self.next_tick();
+            if !overwrite {
+                let slot = &mut self.slots[idx];
+                slot.referenced = true;
+                return Err(ClaimErr::AlreadyPresent(slot.data));
+            }
+            let wg = self.next_gen();
             let slot = &mut self.slots[idx];
             slot.data.copy_from_slice(data);
-            slot.last_used = tick;
+            slot.referenced = true;
+            slot.gen = wg;
             if dirty && !slot.dirty {
                 slot.dirty = true;
                 self.dirty_count += 1;
@@ -158,8 +188,8 @@ impl BlockCache {
                     self.index.remove(&old_key);
                     CACHE_EVICTIONS.fetch_add(1, Ordering::Relaxed);
                 }
-                let tick = self.next_tick();
-                self.slots[idx] = CacheSlot::new(dev, lba, tick, dirty, data);
+                let wg = self.next_gen();
+                self.slots[idx] = CacheSlot::new(dev, lba, dirty, wg, data);
                 self.index.insert(key, idx);
                 if dirty {
                     self.dirty_count += 1;
@@ -167,39 +197,59 @@ impl BlockCache {
                 self.sync_counters();
                 Ok(())
             }
-            Err((_vidx, vdev, vlba, vdata)) => Err((vdev, vlba, vdata)),
+            Err(err) => Err(err),
         }
+    }
+
+    fn complete_flush_slot(&mut self, dev: BlockDeviceId, lba: u64, snap_gen: u64, success: bool) -> bool {
+        let mut cleared_dirty = false;
+        if let Some(&idx) = self.index.get(&(dev_key(dev), lba)) {
+            let slot = &mut self.slots[idx];
+            slot.flushing = false;
+            if success && slot.gen == snap_gen && slot.dirty {
+                slot.dirty = false;
+                self.dirty_count = self.dirty_count.saturating_sub(1);
+                cleared_dirty = true;
+            }
+            self.sync_counters();
+        }
+        cleared_dirty
     }
 }
 
 static BLOCK_CACHE: SpinLock<BlockCache> = SpinLock::new(BlockCache::new());
 
-fn restore_dirty_slot(dev: BlockDeviceId, lba: u64) {
-    let mut cache = BLOCK_CACHE.lock();
-    if let Some(&idx) = cache.index.get(&(dev_key(dev), lba)) {
-        if cache.slots[idx].valid && !cache.slots[idx].dirty {
-            cache.slots[idx].dirty = true;
-            cache.dirty_count += 1;
-            cache.sync_counters();
-        }
+fn ensure_slot_and_insert(
+    dev: BlockDeviceId,
+    lba: u64,
+    data: &[u8; BLOCK_SECTOR_SIZE],
+    dirty: bool,
+    overwrite: bool,
+) -> Result<Option<[u8; BLOCK_SECTOR_SIZE]>, &'static str> {
+    let need_pre_flush = {
+        let cache = BLOCK_CACHE.lock();
+        cache.slots.len() >= BLOCK_CACHE_SLOTS && cache.dirty_count >= (BLOCK_CACHE_SLOTS * 3) / 4
+    };
+    if need_pre_flush {
+        let _ = flush_filter(None, Some(128));
     }
-}
-
-fn ensure_slot_and_insert(dev: BlockDeviceId, lba: u64, data: &[u8; BLOCK_SECTOR_SIZE], dirty: bool) -> Result<(), &'static str> {
     for _ in 0..8 {
-        let pending_wb = {
+        let claim_res = {
             let mut cache = BLOCK_CACHE.lock();
-            match cache.claim_slot_clean(dev, lba, data, dirty) {
-                Ok(()) => return Ok(()),
-                Err(victim) => victim,
-            }
+            cache.claim_slot_clean(dev, lba, data, dirty, overwrite)
         };
-        let (vdev, vlba, vdata) = pending_wb;
-        if let Err(e) = raw_write_device_sectors(vdev, vlba, 1, &vdata) {
-            restore_dirty_slot(vdev, vlba);
-            return Err(e);
+        match claim_res {
+            Ok(()) => return Ok(None),
+            Err(ClaimErr::AlreadyPresent(existing)) => return Ok(Some(existing)),
+            Err(ClaimErr::NeedFlush(vdev, vlba, vdata, snap_gen)) => {
+                let wres = raw_write_device_sectors(vdev, vlba, 1, &vdata);
+                let ok_w = wres.is_ok();
+                if BLOCK_CACHE.lock().complete_flush_slot(vdev, vlba, snap_gen, ok_w) {
+                    CACHE_WRITEBACKS.fetch_add(1, Ordering::Relaxed);
+                }
+                wres?;
+            }
         }
-        CACHE_WRITEBACKS.fetch_add(1, Ordering::Relaxed);
     }
     Err("Contencion al desalojar cache de bloques LRU")
 }
@@ -213,8 +263,7 @@ pub fn read_cached_sector(
     {
         let mut cache = BLOCK_CACHE.lock();
         if let Some(&idx) = cache.index.get(&(dev_key(dev), lba)) {
-            let tick = cache.next_tick();
-            cache.slots[idx].last_used = tick;
+            cache.slots[idx].referenced = true;
             dst.copy_from_slice(&cache.slots[idx].data);
             CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(());
@@ -224,20 +273,8 @@ pub fn read_cached_sector(
     CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
     raw_read_device_sectors(dev, lba, 1, dst)?;
 
-    // Preserve any concurrent write that populated `(dev, lba)` while DMA ran unlocked.
-    let concurrent = {
-        let mut cache = BLOCK_CACHE.lock();
-        if let Some(&idx) = cache.index.get(&(dev_key(dev), lba)) {
-            let tick = cache.next_tick();
-            cache.slots[idx].last_used = tick;
-            dst.copy_from_slice(&cache.slots[idx].data);
-            true
-        } else {
-            false
-        }
-    };
-    if !concurrent {
-        ensure_slot_and_insert(dev, lba, dst, false)?;
+    if let Some(newer) = ensure_slot_and_insert(dev, lba, dst, false, false)? {
+        dst.copy_from_slice(&newer);
     }
     Ok(())
 }
@@ -251,24 +288,31 @@ pub fn write_cached_sector(
 ) -> Result<(), &'static str> {
     if write_through {
         raw_write_device_sectors(dev, lba, 1, src)?;
-        ensure_slot_and_insert(dev, lba, src, false)
+        let _ = ensure_slot_and_insert(dev, lba, src, false, true)?;
+        Ok(())
     } else {
-        ensure_slot_and_insert(dev, lba, src, true)?;
+        let _ = ensure_slot_and_insert(dev, lba, src, true, true)?;
         CACHE_DIRTY_WRITES.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
 
-fn flush_filter(target: Option<BlockDeviceId>) -> Result<usize, &'static str> {
+fn flush_filter(target: Option<BlockDeviceId>, max_sectors: Option<usize>) -> Result<usize, &'static str> {
     let mut flushed_total = 0usize;
-    let mut batch: Vec<(BlockDeviceId, u64, [u8; BLOCK_SECTOR_SIZE])> = Vec::new();
+    let mut batch: Vec<(BlockDeviceId, u64, [u8; BLOCK_SECTOR_SIZE], u64)> = Vec::new();
     loop {
+        if let Some(lim) = max_sectors {
+            if flushed_total >= lim {
+                return Ok(flushed_total);
+            }
+        }
         batch.clear();
         {
             let mut cache = BLOCK_CACHE.lock();
-            for s in cache.slots.iter() {
-                if s.valid && s.dirty && target.map_or(true, |t| t == s.dev) {
-                    batch.push((s.dev, s.lba, s.data));
+            for s in cache.slots.iter_mut() {
+                if s.valid && s.dirty && !s.flushing && target.map_or(true, |t| t == s.dev) {
+                    s.flushing = true;
+                    batch.push((s.dev, s.lba, s.data, s.gen));
                     if batch.len() >= FLUSH_BATCH_LEN {
                         break;
                     }
@@ -277,21 +321,13 @@ fn flush_filter(target: Option<BlockDeviceId>) -> Result<usize, &'static str> {
             if batch.is_empty() {
                 return Ok(flushed_total);
             }
-            batch.sort_by_key(|&(d, lba, _)| (dev_key(d), lba));
-            for &(d, lba, _) in &batch {
-                if let Some(&idx) = cache.index.get(&(dev_key(d), lba)) {
-                    if cache.slots[idx].dirty {
-                        cache.slots[idx].dirty = false;
-                        cache.dirty_count = cache.dirty_count.saturating_sub(1);
-                    }
-                }
-            }
-            cache.sync_counters();
         }
+
+        batch.sort_by_key(|&(d, lba, _, _)| (dev_key(d), lba));
 
         let mut idx = 0usize;
         while idx < batch.len() {
-            let (d, start_lba, _) = batch[idx];
+            let (d, start_lba, _, _) = batch[idx];
             let mut run = 1usize;
             while idx + run < batch.len()
                 && run < 8
@@ -310,13 +346,24 @@ fn flush_filter(target: Option<BlockDeviceId>) -> Result<usize, &'static str> {
                 }
                 raw_write_device_sectors(d, start_lba, run, &contig[..run * BLOCK_SECTOR_SIZE])
             };
-            if let Err(e) = res {
-                for &(rd, rlba, _) in &batch[idx..] {
-                    restore_dirty_slot(rd, rlba);
+            let ok_w = res.is_ok();
+            {
+                let mut cache = BLOCK_CACHE.lock();
+                if ok_w {
+                    for &(fd, flba, _, fgen) in &batch[idx..idx + run] {
+                        if cache.complete_flush_slot(fd, flba, fgen, true) {
+                            CACHE_WRITEBACKS.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    for &(fd, flba, _, fgen) in &batch[idx..] {
+                        let _ = cache.complete_flush_slot(fd, flba, fgen, false);
+                    }
                 }
+            }
+            if let Err(e) = res {
                 return Err(e);
             }
-            CACHE_WRITEBACKS.fetch_add(run as u64, Ordering::Relaxed);
             flushed_total += run;
             idx += run;
         }
@@ -325,12 +372,12 @@ fn flush_filter(target: Option<BlockDeviceId>) -> Result<usize, &'static str> {
 
 /// Flushes all dirty writeback sectors belonging to `dev` to hardware storage.
 pub fn flush_device(dev: BlockDeviceId) -> Result<usize, &'static str> {
-    flush_filter(Some(dev))
+    flush_filter(Some(dev), None)
 }
 
 /// Flushes all dirty writeback sectors across every block device to hardware storage.
 pub fn flush_all() -> Result<usize, &'static str> {
-    flush_filter(None)
+    flush_filter(None, None)
 }
 
 /// Flushes dirty sectors for `dev` and invalidates its resident cache entries.

@@ -20,13 +20,13 @@ pub use vm_space::{
     create_process_vm_space, destroy_process_vm_space_token,
     ensure_user_exec_trampoline, expand_user_brk, map_anonymous_user_memory,
     map_anonymous_user_memory_at, map_shared_frames_to_user, map_user_segment,
-    map_vmo_to_user_at, master_kernel_cr3, master_kernel_vm_token,
+    map_user_segment_preserve, map_vmo_to_user_at, master_kernel_cr3, master_kernel_vm_token,
     protect_user_segment, read_user_bytes, reset_user_brk, resolve_user_phys_addr,
     switch_to_vm_space, tlb_quarantine_stats, tlb_shootdown_count, try_handle_user_page_fault,
     unmap_user_pages, unmap_user_pages_checked, validate_user_buffer, vm_fault_stats,
     write_user_bytes, VmFaultStats, VmSpaceToken,
     USER_HEAP_BASE_VADDR, USER_HEAP_MAX_VADDR, USER_MMAP_BASE_VADDR, USER_SPACE_LOW_BASE,
-    USER_STACK_DEFAULT_BASE,
+    USER_STACK_DEFAULT_BASE, USER_STACK_MIN_VADDR, USER_STACK_TOP_VADDR,
 };
 
 /// Standard hardware page/frame size (4 KiB).

@@ -38,6 +38,10 @@ pub fn read_user_resolved_follow(user_path_addr: u64, follow_final: bool) -> Res
     resolve_at_user(AT_FDCWD, user_path_addr, follow_final)
 }
 
+pub(super) fn resolve_at_dirfd_user(dirfd: i64, user_path_addr: u64, follow_final: bool) -> Result<String, i64> {
+    resolve_at_user(dirfd, user_path_addr, follow_final)
+}
+
 pub fn sys_lstat(path_addr: u64, statbuf_addr: u64) -> i64 {
     super::compat::sys_newfstatat(AT_FDCWD, path_addr, statbuf_addr, 0x100 /* AT_SYMLINK_NOFOLLOW */)
 }

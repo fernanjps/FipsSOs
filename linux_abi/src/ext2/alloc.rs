@@ -3,11 +3,20 @@
 //! Asignador y Liberador Atómico de Bloques e Inodos sobre Bitmaps `ext2` (`linux_abi::ext2::alloc`).
 
 use alloc::vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::superblock::{read_block, write_block, Ext2Fs};
 
+static NEXT_BLK_HINT: AtomicU32 = AtomicU32::new(0);
+static NEXT_INO_HINT: AtomicU32 = AtomicU32::new(0);
+
 /// Reserves one free data/indirect block in disk bitmaps, zeroes its 4 KiB contents, and syncs metadata.
 pub fn alloc_block(fs: &mut Ext2Fs) -> Result<u32, i64> {
+    alloc_block_raw(fs, true)
+}
+
+/// Reserves one free data block with optional zero-fill (`false` when full block will be overwritten).
+pub fn alloc_block_raw(fs: &mut Ext2Fs, zero_fill: bool) -> Result<u32, i64> {
     if fs.sb.s_free_blocks_count == 0 {
         return Err(-28); // -ENOSPC
     }
@@ -23,21 +32,29 @@ pub fn alloc_block(fs: &mut Ext2Fs) -> Result<u32, i64> {
         read_block(&fs.span, gd.bg_block_bitmap, bs, &mut bmap).map_err(|_| -5i64)?;
         let group_start = first_data.saturating_add((g_idx as u32).saturating_mul(bpg));
         let group_limit = bpg.min(fs.sb.s_blocks_count.saturating_sub(group_start));
+        if group_limit == 0 {
+            continue;
+        }
+        let start_bit = NEXT_BLK_HINT.load(Ordering::Relaxed) % group_limit;
 
-        for bit in 0..group_limit {
+        for offset in 0..group_limit {
+            let bit = (start_bit + offset) % group_limit;
             let byte_idx = (bit / 8) as usize;
             let mask = 1u8 << (bit % 8);
             if byte_idx >= bs {
-                break;
+                continue;
             }
             if (bmap[byte_idx] & mask) == 0 {
                 let phys_blk = group_start + bit;
                 bmap[byte_idx] |= mask;
                 write_block(&fs.span, gd.bg_block_bitmap, bs, &bmap).map_err(|_| -5i64)?;
 
-                let zero = vec![0u8; bs];
-                write_block(&fs.span, phys_blk, bs, &zero).map_err(|_| -5i64)?;
+                if zero_fill {
+                    let zero = vec![0u8; bs];
+                    write_block(&fs.span, phys_blk, bs, &zero).map_err(|_| -5i64)?;
+                }
 
+                NEXT_BLK_HINT.store(bit.saturating_add(1), Ordering::Relaxed);
                 gd.bg_free_blocks_count = gd.bg_free_blocks_count.saturating_sub(1);
                 fs.sb.s_free_blocks_count = fs.sb.s_free_blocks_count.saturating_sub(1);
                 fs.sync_meta().map_err(|_| -5i64)?;
@@ -71,6 +88,9 @@ pub fn free_block(fs: &mut Ext2Fs, phys_blk: u32) -> Result<(), i64> {
     if byte_idx < bs && (bmap[byte_idx] & mask) != 0 {
         bmap[byte_idx] &= !mask;
         write_block(&fs.span, bmap_blk, bs, &bmap).map_err(|_| -5i64)?;
+        if bit < NEXT_BLK_HINT.load(Ordering::Relaxed) {
+            NEXT_BLK_HINT.store(bit, Ordering::Relaxed);
+        }
         fs.groups[g_idx].bg_free_blocks_count =
             fs.groups[g_idx].bg_free_blocks_count.saturating_add(1);
         fs.sb.s_free_blocks_count = fs.sb.s_free_blocks_count.saturating_add(1);
@@ -99,8 +119,13 @@ pub fn alloc_inode(fs: &mut Ext2Fs, is_dir: bool) -> Result<u32, i64> {
                 .s_inodes_count
                 .saturating_sub((g_idx as u32).saturating_mul(ipg)),
         );
+        if group_inos == 0 {
+            continue;
+        }
+        let start_bit = NEXT_INO_HINT.load(Ordering::Relaxed) % group_inos;
 
-        for bit in 0..group_inos {
+        for offset in 0..group_inos {
+            let bit = (start_bit + offset) % group_inos;
             let ino = (g_idx as u32) * ipg + bit + 1;
             if ino < min_ino {
                 continue;
@@ -108,11 +133,12 @@ pub fn alloc_inode(fs: &mut Ext2Fs, is_dir: bool) -> Result<u32, i64> {
             let byte_idx = (bit / 8) as usize;
             let mask = 1u8 << (bit % 8);
             if byte_idx >= bs {
-                break;
+                continue;
             }
             if (imap[byte_idx] & mask) == 0 {
                 imap[byte_idx] |= mask;
                 write_block(&fs.span, gd.bg_inode_bitmap, bs, &imap).map_err(|_| -5i64)?;
+                NEXT_INO_HINT.store(bit.saturating_add(1), Ordering::Relaxed);
                 gd.bg_free_inodes_count = gd.bg_free_inodes_count.saturating_sub(1);
                 if is_dir {
                     gd.bg_used_dirs_count = gd.bg_used_dirs_count.saturating_add(1);

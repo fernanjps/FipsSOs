@@ -26,19 +26,29 @@ void copy_field(char *dst, size_t cap, const char *src) {
     memcpy(dst, src, n >= cap ? cap - 1 : n);
 }
 
+static int use_ext2_store(void) {
+    struct stat st;
+    return (stat("/mnt/ext2", &st) == 0 && S_ISDIR(st.st_mode));
+}
+
 static void make_root_from_tag(const char *tag, char *out, size_t cap) {
-    char clean[40];
+    char clean[31];
     size_t j = 0;
     for (size_t i = 0; tag[i] && j + 1 < sizeof(clean); i++) {
         char c = tag[i];
         clean[j++] = (c == '/' || c == ':') ? '_' : c;
     }
     clean[j] = '\0';
-    snprintf(out, cap, "/containers/%s-rootfs", clean);
+    if (use_ext2_store()) {
+        mkdir("/mnt/ext2/containers", 0755);
+        snprintf(out, cap, "/mnt/ext2/containers/%s-rootfs", clean);
+    } else {
+        snprintf(out, cap, "/containers/%s-rootfs", clean);
+    }
 }
 
 static void mkdir_p(const char *path) {
-    char buf[128];
+    char buf[320];
     copy_field(buf, sizeof(buf), path);
     size_t len = strlen(buf);
     for (size_t i = 1; i <= len; i++) {
@@ -51,13 +61,20 @@ static void mkdir_p(const char *path) {
     }
 }
 
+static char g_last_parent[320] = {0};
+
 static void ensure_parent_dirs(const char *file_path) {
-    char buf[160];
+    char buf[320];
     copy_field(buf, sizeof(buf), file_path);
     char *slash = strrchr(buf, '/');
     if (slash && slash != buf) {
         *slash = '\0';
-        mkdir_p(buf);
+        if (strcmp(buf, g_last_parent) == 0) return;
+        struct stat pst;
+        if (stat(buf, &pst) != 0) {
+            mkdir_p(buf);
+        }
+        copy_field(g_last_parent, sizeof(g_last_parent), buf);
     }
 }
 
@@ -128,6 +145,98 @@ static uint64_t parse_octal(const uint8_t *p, size_t n) {
     return v;
 }
 
+static const char *sanitize_tar_rel(const char *p) {
+    while (*p == '.' && *(p + 1) == '/') p += 2;
+    if (*p == '.' && *(p + 1) == '\0') return "";
+    while (*p == '/') p++;
+    if (strstr(p, "..")) return "";
+    return p;
+}
+
+static int read_exact(int fd, uint8_t *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, buf + got, n - got);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static int write_exact(int fd, const uint8_t *buf, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = write(fd, buf + done, n - done);
+        if (w <= 0) return -1;
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static void skip_tar_blocks(int tfd, uint64_t fsz) {
+    uint8_t trash[512];
+    uint64_t skip_blocks = (fsz + 511ULL) / 512ULL;
+    for (uint64_t b = 0; b < skip_blocks; b++) {
+        if (read_exact(tfd, trash, 512) != 0) break;
+    }
+}
+
+static int read_tar_text_payload(int tfd, uint64_t fsz, char *out, size_t cap) {
+    size_t keep = (fsz < cap - 1) ? (size_t)fsz : (cap - 1);
+    size_t got = 0;
+    uint64_t padded = ((fsz + 511ULL) / 512ULL) * 512ULL;
+    uint8_t sec[512];
+    uint64_t rem = padded;
+    while (rem > 0) {
+        size_t step = rem > 512ULL ? 512U : (size_t)rem;
+        if (read_exact(tfd, sec, step) != 0) return -1;
+        if (got < keep) {
+            size_t cp = keep - got;
+            if (cp > step) cp = step;
+            memcpy(out + got, sec, cp);
+            got += cp;
+        }
+        rem -= step;
+    }
+    while (got > 0 && (out[got - 1] == '\0' || out[got - 1] == '\n')) got--;
+    out[got] = '\0';
+    return 0;
+}
+
+static void parse_pax_payload(const char *buf, char *pax_path, size_t pcap,
+                              char *pax_link, size_t lcap, uint64_t *pax_size, int *has_size) {
+    const char *p = buf;
+    while (*p) {
+        char *sp = strchr((char *)p, ' ');
+        if (!sp) break;
+        unsigned long rlen = strtoul(p, NULL, 10);
+        if (rlen == 0) break;
+        const char *kv = sp + 1;
+        size_t kv_max = strlen(kv);
+        size_t rec_kv = (rlen > (unsigned long)(kv - p) && rlen - (unsigned long)(kv - p) <= kv_max)
+                            ? (size_t)(rlen - (unsigned long)(kv - p))
+                            : kv_max;
+        if (!strncmp(kv, "path=", 5)) {
+            size_t vl = rec_kv > 5 ? rec_kv - 5 : 0;
+            while (vl > 0 && kv[5 + vl - 1] == '\n') vl--;
+            size_t cp = vl < pcap - 1 ? vl : pcap - 1;
+            memcpy(pax_path, kv + 5, cp);
+            pax_path[cp] = '\0';
+        } else if (!strncmp(kv, "linkpath=", 9)) {
+            size_t vl = rec_kv > 9 ? rec_kv - 9 : 0;
+            while (vl > 0 && kv[9 + vl - 1] == '\n') vl--;
+            size_t cp = vl < lcap - 1 ? vl : lcap - 1;
+            memcpy(pax_link, kv + 9, cp);
+            pax_link[cp] = '\0';
+        } else if (!strncmp(kv, "size=", 5)) {
+            *pax_size = (uint64_t)strtoull(kv + 5, NULL, 10);
+            *has_size = 1;
+        }
+        if (strlen(p) < rlen) break;
+        p += rlen;
+    }
+}
+
 int cmd_import(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "Uso: docker import <archivo.tar> <repo:tag>\n");
@@ -138,6 +247,7 @@ int cmd_import(int argc, char **argv) {
     int tfd = open(tar_path, O_RDONLY);
     if (tfd < 0) { fprintf(stderr, "docker import: no se puede abrir '%s'\n", tar_path); return 1; }
 
+    int on_ext2 = use_ext2_store();
     char root_path[64];
     make_root_from_tag(repo_tag, root_path, sizeof(root_path));
     mkdir_p(root_path);
@@ -146,59 +256,121 @@ int cmd_import(int argc, char **argv) {
     snprintf(sub, sizeof(sub), "%s/lib", root_path); mkdir_p(sub);
     snprintf(sub, sizeof(sub), "%s/etc", root_path); mkdir_p(sub);
     snprintf(sub, sizeof(sub), "%s/dev", root_path); mkdir_p(sub);
+    snprintf(sub, sizeof(sub), "%s/tmp", root_path); mkdir_p(sub);
+    snprintf(sub, sizeof(sub), "%s/proc", root_path); mkdir_p(sub);
 
     uint8_t blk[512];
-    int extracted = 0;
-    while (read(tfd, blk, 512) == 512) {
+    int extracted = 0, links_cnt = 0;
+    char ov_path[256] = {0}, ov_link[256] = {0};
+    uint64_t ov_size = 0;
+    int has_ov_size = 0;
+
+    while (read_exact(tfd, blk, 512) == 0) {
         int all_zero = 1;
         for (int i = 0; i < 512; i++) if (blk[i] != 0) { all_zero = 0; break; }
         if (all_zero) break;
 
-        char rel[256];
-        char name100[101], pfx155[100];
-        memcpy(name100, blk, 100); name100[100] = '\0';
-        memcpy(pfx155, blk + 345, 99); pfx155[99] = '\0';
-        if (pfx155[0]) snprintf(rel, sizeof(rel), "%.99s/%.100s", pfx155, name100);
-        else copy_field(rel, sizeof(rel), name100);
-
-        const char *clean = rel;
-        while (*clean == '.' && *(clean + 1) == '/') clean += 2;
-        while (*clean == '/') clean++;
-
-        uint64_t fsz = parse_octal(blk + 124, 12);
+        uint64_t fsz = has_ov_size ? ov_size : parse_octal(blk + 124, 12);
+        uint32_t fmode = (uint32_t)(parse_octal(blk + 100, 8) & 0777ULL);
         char typeflag = (char)blk[156];
-        if (*clean && !strstr(clean, "..")) {
+
+        if (typeflag == 'L') {
+            if (read_tar_text_payload(tfd, fsz, ov_path, sizeof(ov_path)) != 0) break;
+            continue;
+        }
+        if (typeflag == 'K') {
+            if (read_tar_text_payload(tfd, fsz, ov_link, sizeof(ov_link)) != 0) break;
+            continue;
+        }
+        if (typeflag == 'x' || typeflag == 'g') {
+            char pax_buf[1024];
+            if (read_tar_text_payload(tfd, fsz, pax_buf, sizeof(pax_buf)) != 0) break;
+            if (typeflag == 'x') {
+                parse_pax_payload(pax_buf, ov_path, sizeof(ov_path), ov_link, sizeof(ov_link),
+                                  &ov_size, &has_ov_size);
+            }
+            continue;
+        }
+
+        char rel[256], linkname[256];
+        if (ov_path[0]) {
+            copy_field(rel, sizeof(rel), ov_path);
+        } else {
+            char name100[101], pfx155[100];
+            memcpy(name100, blk, 100); name100[100] = '\0';
+            memcpy(pfx155, blk + 345, 99); pfx155[99] = '\0';
+            if (pfx155[0]) snprintf(rel, sizeof(rel), "%.99s/%.100s", pfx155, name100);
+            else copy_field(rel, sizeof(rel), name100);
+        }
+        if (ov_link[0]) {
+            copy_field(linkname, sizeof(linkname), ov_link);
+        } else {
+            memcpy(linkname, blk + 157, 100);
+            linkname[100] = '\0';
+        }
+        ov_path[0] = '\0';
+        ov_link[0] = '\0';
+        ov_size = 0;
+        has_ov_size = 0;
+
+        const char *clean = sanitize_tar_rel(rel);
+        if (*clean) {
             char dst[320];
             snprintf(dst, sizeof(dst), "%.63s/%.250s", root_path, clean);
             if (typeflag == '5') {
                 mkdir_p(dst);
+                chmod(dst, fmode ? fmode : 0755);
+            } else if (typeflag == '2') {
+                ensure_parent_dirs(dst);
+                if (symlink(linkname, dst) == 0) {
+                    links_cnt++;
+                } else if (unlink(dst) == 0 && symlink(linkname, dst) == 0) {
+                    links_cnt++;
+                }
+            } else if (typeflag == '1') {
+                const char *lclean = sanitize_tar_rel(linkname);
+                if (*lclean) {
+                    char target_full[320];
+                    snprintf(target_full, sizeof(target_full), "%.63s/%.250s", root_path, lclean);
+                    ensure_parent_dirs(dst);
+                    if (link(target_full, dst) == 0) {
+                        links_cnt++;
+                    } else if (unlink(dst) == 0 && link(target_full, dst) == 0) {
+                        links_cnt++;
+                    }
+                }
             } else if (typeflag == '0' || typeflag == '\0') {
                 ensure_parent_dirs(dst);
-                int wfd = open(dst, O_CREAT | O_TRUNC | O_RDWR, 0755);
+                mode_t cmode = fmode ? (mode_t)fmode : 0644;
+                int wfd = open(dst, O_CREAT | O_TRUNC | O_RDWR, cmode);
                 uint64_t rem = fsz;
-                uint8_t sec[512];
+                uint64_t pad = (512ULL - (fsz & 511ULL)) & 511ULL;
+                uint8_t buf[4096];
                 while (rem > 0) {
-                    if (read(tfd, sec, 512) != 512) { if (wfd >= 0) close(wfd); close(tfd); return 1; }
-                    size_t chunk = rem > 512ULL ? 512U : (size_t)rem;
-                    if (wfd >= 0 && write(wfd, sec, chunk) < 0) { close(wfd); close(tfd); return 1; }
+                    size_t chunk = rem > sizeof(buf) ? sizeof(buf) : (size_t)rem;
+                    if (read_exact(tfd, buf, chunk) != 0) { if (wfd >= 0) close(wfd); close(tfd); return 1; }
+                    if (wfd >= 0 && write_exact(wfd, buf, chunk) != 0) { close(wfd); close(tfd); return 1; }
                     rem -= chunk;
                 }
-                if (wfd >= 0) { close(wfd); extracted++; }
+                if (pad > 0 && read_exact(tfd, buf, (size_t)pad) != 0) {
+                    if (wfd >= 0) close(wfd);
+                    close(tfd);
+                    return 1;
+                }
+                if (wfd >= 0) { close(wfd); chmod(dst, cmode); extracted++; }
                 continue;
             }
         }
-        uint64_t skip_blocks = (fsz + 511ULL) / 512ULL;
-        for (uint64_t b = 0; b < skip_blocks; b++) {
-            if (read(tfd, blk, 512) != 512) break;
-        }
+        skip_tar_blocks(tfd, fsz);
     }
     close(tfd);
+    sync();
 
     struct container_image_info img;
     memset(&img, 0, sizeof(img));
     copy_field(img.repo_tag, sizeof(img.repo_tag), repo_tag);
     copy_field(img.root_path, sizeof(img.root_path), root_path);
-    copy_field(img.mode, sizeof(img.mode), "TarRootFS");
+    copy_field(img.mode, sizeof(img.mode), on_ext2 ? "Ext2RootFS" : "TarRootFS");
     struct container_ctl_req req;
     memset(&req, 0, sizeof(req));
     req.data_ptr = (uint64_t)(uintptr_t)&img;
@@ -206,7 +378,8 @@ int cmd_import(int argc, char **argv) {
         fprintf(stderr, "docker import: fallo al registrar imagen '%s'\n", repo_tag);
         return 1;
     }
-    printf("Importado '%s' desde '%s' -> %s (%d archivos)\n", repo_tag, tar_path, root_path, extracted);
+    printf("Importado '%s' desde '%s' -> %s (%d archivos, %d links)\n",
+           repo_tag, tar_path, root_path, extracted, links_cnt);
     return 0;
 }
 

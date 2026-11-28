@@ -55,19 +55,16 @@ fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
 
 impl CapabilityVfs {
     pub fn open(&mut self, raw_path: &str, flags: u64) -> Result<u64, i64> {
+        self.open_with_mode(raw_path, flags, 0o644)
+    }
+
+    pub fn open_with_mode(&mut self, raw_path: &str, flags: u64, mode: u64) -> Result<u64, i64> {
         let path = normalize_path(raw_path);
         const O_CREAT: u64 = 0x40;
         const O_TRUNC: u64 = 0x200;
         const O_APPEND: u64 = 0x400;
 
-        if self.is_directory(&path) {
-            let fd = self.alloc_fd();
-            let node = VfsDeviceNode::new_dir(fd, path);
-            self.devices.insert(fd, node);
-            return Ok(fd);
-        }
-
-        if path == PATH_DEV_NULL || (path.starts_with("/containers/") && path.ends_with("/dev/null")) {
+        if super::ext2_io::is_any_virtual_char_dev(&path) {
             let fd = self.alloc_fd();
             let mut node = VfsDeviceNode::new_vmo(fd, path, kernel_objects::HandleId::null(), 0, true);
             node.flags = flags;
@@ -76,7 +73,14 @@ impl CapabilityVfs {
         }
 
         if crate::ext2::split_ext2_path(&path).is_some() && path != "/mnt/ext2" {
-            return self.open_backing_fs(&path, flags, true);
+            return super::ext2_io::open_ext2_direct(self, &path, flags, mode);
+        }
+
+        if self.is_directory(&path) {
+            let fd = self.alloc_fd();
+            let node = VfsDeviceNode::new_dir(fd, path);
+            self.devices.insert(fd, node);
+            return Ok(fd);
         }
         if crate::fat32::is_fat32_path(&path) && path != "/mnt/fat0" && path != "/mnt/nvme0" {
             return self.open_backing_fs(&path, flags, false);
@@ -225,8 +229,11 @@ impl CapabilityVfs {
         if node.is_dir {
             return Err(-21i64); // -EISDIR
         }
-        if node.path == PATH_DEV_NULL || (node.path.starts_with("/containers/") && node.path.ends_with("/dev/null")) {
-            return Ok(0);
+        if let Some(res) = super::ext2_io::try_read_virtual_char_dev(&node.path, dst) {
+            return res;
+        }
+        if crate::ext2::split_ext2_path(&node.path).is_some() {
+            return super::ext2_io::read_ext2_node(node, dst);
         }
         if node.path == PATH_AUDIO {
             return ostd::arch::x86_64::audio::read_audio(dst);
@@ -280,8 +287,11 @@ impl CapabilityVfs {
         if node.is_dir {
             return Err(-21i64); // -EISDIR
         }
-        if node.path == PATH_DEV_NULL || (node.path.starts_with("/containers/") && node.path.ends_with("/dev/null")) {
+        if super::ext2_io::is_any_virtual_char_dev(&node.path) {
             return Ok(src.len());
+        }
+        if crate::ext2::split_ext2_path(&node.path).is_some() {
+            return super::ext2_io::write_ext2_node(node, src);
         }
         if node.path == PATH_AUDIO {
             return ostd::arch::x86_64::audio::write_audio(src);
@@ -363,7 +373,13 @@ impl CapabilityVfs {
         const SEEK_END: u64 = 2;
         let end_size = target_opt
             .map(|t| t.size_bytes() as i64)
-            .unwrap_or(node.file_size as i64);
+            .unwrap_or_else(|| {
+                if crate::ext2::split_ext2_path(&node.path).is_some() {
+                    crate::ext2::stat_path(&node.path).map(|s| s.size as i64).unwrap_or(node.file_size as i64)
+                } else {
+                    node.file_size as i64
+                }
+            });
 
         let new_offset = match whence {
             SEEK_SET => offset,
@@ -490,7 +506,7 @@ impl CapabilityVfs {
     /// Returns the file size of the mounted file with the given `path`.
     pub fn get_file_size_by_path(&self, path: &str) -> Option<usize> {
         let norm = normalize_path(path);
-        if norm == PATH_DEV_NULL || (norm.starts_with("/containers/") && norm.ends_with("/dev/null")) {
+        if super::ext2_io::is_any_virtual_char_dev(&norm) {
             return Some(0);
         }
         if crate::ext2::split_ext2_path(&norm).is_some() {

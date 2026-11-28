@@ -11,6 +11,7 @@ pub mod cap_sys;
 pub mod compat;
 pub mod dispatch_ext;
 pub mod epoll;
+pub mod exec_sys;
 pub mod fd_ops;
 pub mod fs;
 pub mod fs_dir;
@@ -18,6 +19,7 @@ pub mod futex_sig;
 pub mod httpd_bg;
 pub mod link_sys;
 pub mod mem;
+pub mod musl_compat;
 pub mod net_sys;
 pub mod perf_sys;
 pub mod process;
@@ -28,6 +30,7 @@ pub mod sysinfo;
 pub use cap_sys::*;
 pub use compat::*;
 pub use epoll::*;
+pub use exec_sys::*;
 pub use fd_ops::*;
 pub use fs::*;
 pub use futex_sig::*;
@@ -245,10 +248,14 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
         SYS_READV => SyscallAction::Continue(sys_readv(arg0, arg1, arg2) as u64),
         SYS_WRITEV => SyscallAction::Continue(sys_writev(arg0, arg1, arg2) as u64),
         SYS_ACCESS => SyscallAction::Continue(sys_access(arg0, arg1) as u64),
-        SYS_FACCESSAT => SyscallAction::Continue(sys_access(arg1, arg2) as u64),
-        SYS_PIPE | SYS_PIPE2 => SyscallAction::Continue(sys_pipe2(arg0, arg1) as u64),
+        SYS_FACCESSAT => {
+            SyscallAction::Continue(musl_compat::sys_faccessat(arg0 as i64, arg1, arg2, 0) as u64)
+        }
+        SYS_PIPE => SyscallAction::Continue(sys_pipe2(arg0, 0) as u64),
+        SYS_PIPE2 => SyscallAction::Continue(sys_pipe2(arg0, arg1) as u64),
         SYS_DUP => SyscallAction::Continue(sys_dup(arg0) as u64),
-        SYS_DUP2 | SYS_DUP3 => SyscallAction::Continue(sys_dup2(arg0, arg1) as u64),
+        SYS_DUP2 => SyscallAction::Continue(sys_dup2(arg0, arg1) as u64),
+        SYS_DUP3 => SyscallAction::Continue(sys_dup3(arg0, arg1, arg2) as u64),
         SYS_FSYNC | SYS_FDATASYNC => {
             let ret = fs_dir::sys_fsync(arg0);
             SyscallAction::Continue(ret as u64)
@@ -262,15 +269,15 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
             SyscallAction::Continue(ret as u64)
         }
         SYS_CHMOD => {
-            let ret = fs_dir::sys_chmod(arg0);
+            let ret = fs_dir::sys_chmod(arg0, arg1);
             SyscallAction::Continue(ret as u64)
         }
         SYS_FCHMOD => {
-            let ret = fs_dir::sys_fchmod(arg0);
+            let ret = fs_dir::sys_fchmod(arg0, arg1);
             SyscallAction::Continue(ret as u64)
         }
         SYS_FCHMODAT => {
-            let ret = fs_dir::sys_fchmodat(arg0 as i64, arg1);
+            let ret = fs_dir::sys_fchmodat(arg0 as i64, arg1, arg2);
             SyscallAction::Continue(ret as u64)
         }
         SYS_UNLINKAT => {
@@ -294,7 +301,7 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
             SyscallAction::Continue(ret as u64)
         }
         SYS_MKDIRAT => {
-            let ret = sys_mkdir(arg1, arg2);
+            let ret = musl_compat::sys_mkdirat(arg0 as i64, arg1, arg2);
             SyscallAction::Continue(ret as u64)
         }
         SYS_RMDIR => {
@@ -381,11 +388,7 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
             {
                 return action;
             }
-            ostd::early_println!(
-                "[linux_abi::syscall] Syscall no soportada: num={} @ RIP={:#x}",
-                unknown,
-                frame.user_rip
-            );
+            musl_compat::trace_enosys(unknown, frame.user_rip);
             SyscallAction::Continue((-38i64) as u64) // -ENOSYS
         }
     }

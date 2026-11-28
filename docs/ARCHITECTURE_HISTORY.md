@@ -1,6 +1,6 @@
-# FipSOs Architecture & Phase History (v0.1 – v7.2)
+# FipSOs Architecture & Phase History (v0.1 – v7.3)
 
-## 1. Framekernel Architecture (Layers 0 – 3)
+## 1. Framekernel Architecture (Layers 0 – 4)
 
 FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primary, `aarch64` base) booted via the **Limine** protocol (`0xFFFFFFFF80000000` higher-half) with a capability-based kernel object model and a POSIX / Linux ABI personality layer.
 
@@ -24,18 +24,18 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 - **`ostd/src/arch/x86_64/`**: `mod.rs`, `gdt.rs`, `idt.rs`, `irq.rs`, `ioapic.rs`, `smp.rs`, `acpi_tables.rs`, `power_battery.rs`, `keyboard.rs`, `mouse.rs`, `sensors.rs`, `rtc_power.rs`, `syscall.rs`, `exec_stack.rs`, `msr.rs`, `perf.rs`, `sigframe.rs`, `topology.rs`, `audio.rs`, `fpu.rs`, `entropy.rs`, `serial.rs`, `trap.s`, `switch.s`.
 - **`ostd/src/mm/`**: `mod.rs`, `frame.rs`, `heap.rs`, `dma.rs`, `vm_space/` (`mod.rs`, `cloning.rs`, `cow_fault.rs`, `mapping.rs`, `mmio.rs`, `shared_map.rs`, `tlb.rs`).
-- **`ostd/src/scheduler/`**: `mod.rs`, `slots.rs`, `preempt.rs`, `daemon.rs`, `futex.rs`, `smp_idle.rs`, `telemetry.rs`.
-- **`ostd/src/bus/`**: `pcie.rs`, `ecam.rs`, `msi.rs`, `intel_hda.rs`, `firmware_loader.rs`, `usb/xhci.rs`, `usb/xhci_hid.rs`.
+- **`ostd/src/scheduler/`**: `mod.rs`, `slots.rs`, `preempt.rs`, `daemon.rs`, `futex.rs`, `signals.rs`, `smp_idle.rs`, `telemetry.rs`.
+- **`ostd/src/bus/`**: `mod.rs`, `pcie.rs`, `ecam.rs`, `msi.rs`, `intel_hda.rs`, `firmware_loader.rs`, `usb/` (`mod.rs`, `xhci.rs`, `xhci_hid.rs`, `ehci.rs`, `ohci.rs`).
 - **`ostd/src/storage/`**: `mod.rs`, `ahci.rs`, `block.rs`, `cache.rs`, `gpt.rs`, `nvme.rs`, `nvme_queue.rs`.
 - **`ostd/src/net/`**: `mod.rs`, `e1000.rs`, `arp_ipv4.rs`, `dhcp.rs`, `tcp_client.rs`, `tcp_server.rs`, `rx_dispatch.rs`, `loopback.rs`, `udp.rs`, `dns.rs`, `remote_shell.rs`.
 - **`ostd/src/fb_console/`**: `mod.rs`, `ansi.rs`, `render.rs`, `dma.rs`, `scrollback.rs`.
-- **`linux_abi/src/`**: `lib.rs`, `elf.rs`, `tarfs.rs`, `net_80211.rs`, `container.rs`, `container_ctl.rs`, `container_img.rs`, `diskfs/` (`mod.rs`, `ops.rs`, `inode.rs`), `fat32/` (`mod.rs`, `format.rs`, `partition.rs`), `ext2/` (`mod.rs`, `superblock.rs`, `alloc.rs`, `inode.rs`, `dir.rs`, `ops_dir.rs`), `vfs/` (`mod.rs`, `mount.rs`, `ops.rs`, `file_nodes.rs`, `links.rs`, `page_cache.rs`, `block_dev.rs`, `procfs_extra.rs`, `telemetry.rs`, `ioctl.rs`, `fd_table.rs`, `devfs_sysfs.rs`, `dir.rs`, `pipe.rs`, `unix_sock.rs`).
-- **`linux_abi/src/syscall/`**: `mod.rs`, `cap_sys.rs`, `sock_ipc.rs`, `fs.rs`, `fs_dir.rs`, `fd_ops.rs`, `link_sys.rs`, `perf_sys.rs`, `epoll.rs`, `futex_sig.rs`, `process.rs`, `mem.rs`, `compat.rs`, `dispatch_ext.rs`, `httpd_bg.rs`, `net_sys.rs`, `sandbox.rs`, `sysinfo.rs`.
-- **`userland/`, `c_std_userland/`, `cpp_userland/`**: Rust `#![no_std]` NPU crate + C11 POSIX binaries (`fipsos_sh`, `perf_cli.c`, `docker_fips.c`, `dyn/*`, `ext2_pc_perf_probe.c`, `avx_smp_probe.c`, `v71_soundness_probe.c`, `lua/`, `tcc`) + C++20 compositor (`desktop_ui.cpp`, `ui_renderer.cpp`, `ui_wallpaper.cpp`, `ui_fps_logo.hpp`, `ui_split_dock.cpp`, `ui_start_menu.cpp`, `ui_*.cpp`, `avatar_cpp.cpp`).
+- **`linux_abi/src/`**: `lib.rs`, `elf.rs`, `tarfs.rs`, `net_80211.rs`, `container.rs`, `container_ctl.rs`, `container_img.rs`, `diskfs/` (`mod.rs`, `ops.rs`, `inode.rs`), `fat32/` (`mod.rs`, `format.rs`, `partition.rs`, `dir_ops.rs`, `fat_table.rs`, `lfn.rs`), `ext2/` (`mod.rs`, `superblock.rs`, `alloc.rs`, `inode.rs`, `dir.rs`, `ops_dir.rs`), `vfs/` (`mod.rs`, `mount.rs`, `ops.rs`, `file_nodes.rs`, `links.rs`, `page_cache.rs`, `ext2_io.rs`, `block_dev.rs`, `procfs_extra.rs`, `telemetry.rs`, `ioctl.rs`, `fd_table.rs`, `devfs_sysfs.rs`, `dir.rs`, `pipe.rs`, `unix_sock.rs`).
+- **`linux_abi/src/syscall/`**: `mod.rs`, `cap_sys.rs`, `sock_ipc.rs`, `fs.rs`, `fs_dir.rs`, `fd_ops.rs`, `link_sys.rs`, `perf_sys.rs`, `epoll.rs`, `futex_sig.rs`, `process.rs`, `exec_sys.rs`, `mem.rs`, `compat.rs`, `musl_compat.rs`, `dispatch_ext.rs`, `httpd_bg.rs`, `net_sys.rs`, `sandbox.rs`, `sysinfo.rs`.
+- **`userland/`, `c_std_userland/`, `cpp_userland/`**: Rust `#![no_std]` NPU crate + C11 POSIX binaries (`fipsos_sh`, `sh/sh_readline.c`, `sh/sh_builtins.c`, `perf_cli.c`, `docker_fips.c`, `docker_build.c`, `docker_build.h`, `dyn/*`, `ext2_pc_perf_probe.c`, `avx_smp_probe.c`, `v71_soundness_probe.c`, `lua/`, `tcc`) + C++20 compositor (`desktop_ui.cpp`, `ui_renderer.hpp`, `ui_renderer.cpp`, `ui_wallpaper.cpp`, `ui_fps_logo.hpp`, `ui_split_dock.cpp`, `ui_start_menu.cpp`, `ui_*.cpp`, `avatar_cpp.cpp`).
 
 ---
 
-## 3. Phase History Summary (up to v7.2)
+## 3. Phase History Summary (up to v7.3)
 
 - **v1.x – v3.x (Foundation & POSIX):** Limine higher-half boot, Framekernel split, VMO/Channel capabilities, ELF64 W^X loader, TarFS/FAT32/DiskFS, SMP, e1000e + DHCP + TCP/HTTP, PS/2 mouse/keyboard, C11 shell & editor (`fipsos_sh`, `kilo`).
 - **v4.x (Userland Ecosystem & 3D Desktop):** `busybox`, `tcc` + C sysroot, `lua`, `goose_userland` (`goose_mon`, `goose_audit`, `fips_ai`), C++20 `desktop_ui.elf` compositor with Phong 3D Z-buffer, multi-window WM, clipboard, and AI Security Center.
@@ -90,7 +90,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 - **v7.1 (Soundness Hardening, Full XSAVE64 AVX2, `VmSpaceToken`, Capability Authority, DiskFS Anti-Wipe, Real `AF_UNIX` & Hardware ChaCha20 RNG):**
   - Enforced strict 3-phase `munmap` / page replacement (PTE unmap -> local TLB + remote SMP IPI `0x45` shootdown ACK wait -> conditional `deallocate_frame` OR quarantine on timeout in `ostd/src/mm/vm_space/{mapping.rs,tlb.rs}`, `shared_map.rs`, `page_cache.rs`), exposing `TlbTimeouts` and `QuarantinedFr` in `/proc/meminfo`.
   - Upgraded Ring 3 FPU/SIMD context switching across interrupts (`irq.rs`, `smp.rs`), syscalls/switches (`trap.s`, `syscall.rs`, `preempt.rs`), signals (`sigframe.rs`), and `FfiJail` from 512B `FXSAVE64` to 64-byte-aligned 832B `XSAVE64`/`XRSTOR64` (`CPUID.0Dh`/`XCR0`) preserving `YMM0..YMM15` upper lanes across preemption and `rt_sigreturn`, verified by `/bin/avx_smp_probe`.
-  - Closed Layer 0 soundness boundary: restricted `switch_cr3`/`create_process_pml4` to `pub(crate)` inside `ostd` while exposing opaque verified `VmSpaceToken` across Layers 1–3, and replaced lifetime-erased `FfiJail` raw addresses with borrow-scoped `ScopedFfiGrant<'a>` (`execute_scoped`) enforcing lifetime bounds, alignment, range checks, and non-overlap.
+  - Closed Layer 0 soundness boundary: restricted `switch_cr3`/`create_process_pml4` to `pub(crate)` inside `ostd` while exposing opaque verified `VmSpaceToken` across Layers 1–3, and confined C FFI tensor execution via `TensorMacBuffer` / `FfiJail::run_tensor_mac` (`ostd/src/ffi_jail.rs`) saving/restoring full XSAVE64 FPU/SIMD state.
   - Wired `kernel_objects::Executor` into `kernel_main::boot_checks` running real cooperative `Channel::read_msg_async().await` + `yield_now().await` tasks, added `Rights::DUPLICATE`, `TransferredHandle`, `Channel::send_transferred`/`recv_transferred`, and `HandleTable` inheritance policies (`clone_for_fork`, `retain_for_exec`, `close_all`), exposed via `SYS_FIPS_CAP = 501` (`cap_sys.rs`).
   - Eliminated DiskFS superblock read-error auto-formatting (`diskfs/{ops.rs,mod.rs}`) replacing silent format fallbacks with `-EIO` and protected mode unless LBA 0 + LBA 1 are verified all-zero; added real `AF_UNIX` stream/datagram `socketpair`/`shutdown`/`recvmsg`/`sendmsg` (`vfs/unix_sock.rs`, `syscall/sock_ipc.rs`) and CPUID `RDSEED`/`RDRAND` + RFC 8439 ChaCha20 `sys_getrandom` (`ostd/src/arch/x86_64/entropy.rs`), verified by `/bin/v71_soundness_probe`.
 - **v7.2 (C++20 Split Dock Desktop Redesign, Vector `FPS` Sigil, Start Menu w/ Search & Real Recents, Physical `Super` Key):**
@@ -98,13 +98,18 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
   - Replaced gradient wallpaper with a 22-triangle barycentric polygonal background mesh (deep plum/violet + burnt amber/orange) precomputed into an `mmap`'d offscreen RAM buffer (`ui_wallpaper.cpp`, unmapped on exit for 0 leaked frames).
   - Created pure-vector geometric `FPS` monogram renderer (`ui_fps_logo.hpp`, straight serifless stem + angular `P`/`O` + connected chamfered `S` with amber-to-orange gradient & warm radial halo) centered between two floating translucent Split Dock capsules (`ui_split_dock.cpp`: left live CMOS date/time + `BAT0` + `ETH0` + `ES` + RAM/containers + workspaces `1..4`; right 7 native FipSOs icons).
   - Added floating Start Menu (`ui_start_menu.cpp`) centered directly above the `FPS` sigil with live keyboard filtering, 8 native apps, real `Recientes` populated from `/mnt/ext2`, `/mnt/fat0`, and `/disk` (+ Explorer/Editor history), session buttons (`Volver TTY`, `Reiniciar`, `Apagar`), right-click `Win+X` technical menu, and global `Super`/`Super+E`/`Super+T`/`Super+M`/`Super+D` shortcuts.
+- **v7.3 (Real Unmodified Linux `x86_64` ABI & Alpine Linux `musl` Container Execution on `/mnt/ext2`):**
+  - Hardened Layer 0 SysV ABI stack construction (`ostd/src/arch/x86_64/exec_stack.rs` w/ `AT_CLKTCK`, `AT_EXECFN`, `AT_RANDOM` via entropy module) and added jitter/HPET/RTC-whitened ChaCha20 fallback seeding (`ostd/src/arch/x86_64/entropy.rs`) when CPU `RDSEED`/`RDRAND` is absent.
+  - Added direct streaming `ext2` file/dev I/O (`linux_abi/src/vfs/ext2_io.rs`) bypassing RAM VMO limits, extended `ext2` to double-indirect blocks (`i_block[13]`) + `ext2::chmod` + 4096 inodes/group, added `/dev/{zero,urandom,random,tty}` (host & confined), and expanded `KernelPipe` to 16 KiB.
+  - Enhanced dynamic ELF64 loading (`linux_abi/src/elf.rs`, `syscall/exec_sys.rs`) with `PT_GNU_RELRO` tracking, strict `(p_vaddr & 0xFFF) == (p_offset & 0xFFF)` validation, PIE/`PT_INTERP` collision avoidance, original `argv[0]` / `AT_EXECFN` preservation for multi-call BusyBox, POSIX in-place `execve` replacing child process slot cleanly, `FD_CLOEXEC` handling (`pipe2`, `dup3`, `fcntl`), and extended `musl` syscall coverage (`statx`, `fchdir`, `umask`, `setpgid`/`getpgid`/`setsid`, `faccessat`/`faccessat2`, `mkdirat`, `madvise`, `prctl`, `utimensat`, `chmod`/`fchmodat`, `TIOCGPGRP`/`TIOCSPGRP`, rate-limited `-ENOSYS` tracer).
+  - Upgraded `/bin/docker` (`docker_build.c`, `docker_fips.c`, `container_img.rs`) to extract PAX/GNU tarballs with symlinks, hardlinks, and modes onto `/mnt/ext2/containers/`, setting full POSIX `PATH`/`HOME`/`TERM` and `chdir("/")`, verified by importing and executing unmodified Alpine Linux 3.24.4 `minirootfs` (`/lib/ld-musl-x86_64.so.1` + `/bin/busybox`).
 
 ---
 
-## 4. Documented Hardware & ABI Limitations (Layers 0–3)
+## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 
-1. **No IOMMU / VT-d DMA Isolation:** `ScopedFfiGrant<'a>` (`ostd/src/ffi_jail.rs`) validates Rust slice borrows, alignment, bounds, overlap, and XSAVE64 state before invoking C FFI drivers, but invoked C code and PCIe bus-mastering DMA devices remain inside the Layer 0 Trusted Computing Base (TCB).
+1. **No IOMMU / VT-d DMA Isolation:** `TensorMacBuffer` + `FfiJail::run_tensor_mac` (`ostd/src/ffi_jail.rs`) provides exclusive Rust-borrowed staging buffers and XSAVE64 state save/restore for C FFI calls, but invoked C code and PCIe bus-mastering DMA devices remain inside the Layer 0 Trusted Computing Base (TCB).
 2. **Non-Preemptible SpinLocks in Ring 0:** Kernel subsystems synchronize with IRQ-safe spinlocks (`SpinLockIrqSave`) rather than adaptive sleep mutexes or epoch RCU; lock acquisition never crosses blocking I/O or scheduler yield boundaries.
 3. **No Disk Swap or OOM Eviction Beyond Quarantine Telemetry:** Pages whose SMP TLB shootdown ACK times out are permanently quarantined (`QuarantinedFr` in `/proc/meminfo`) to prevent Use-After-Free at the cost of unreclaimed frames; disk swap-out is not implemented.
 4. **`SCM_RIGHTS` Over POSIX `sendmsg`:** `sys_sendmsg` validates `msghdr`/`iovec` scatter-gather buffers honestly and returns `-EOPNOTSUPP` (`-95`) when non-zero ancillary `msg_controllen` is passed; capability object transfer across tasks uses `SYS_FIPS_CAP = 501` (`Channel::send_transferred`/`recv_transferred`).
-5. **`aarch64` Multi-Arch Parity:** `ostd/src/arch/aarch64` provides structural compilation parity stubs (`trap`, `perf`, `entropy`, `topology`), while active hardware execution (`MM`, `SMP`, `XSAVE64`, `PCIe/MSI`) targets `x86_64`.
+5. **`aarch64` Multi-Arch Parity:** `ostd/src/arch/aarch64` provides structural compilation parity stubs (`serial`, `syscall`, `topology`, `perf`, `entropy`), while active hardware execution (`MM`, `SMP`, `XSAVE64`, `PCIe/MSI`) targets `x86_64`.

@@ -152,7 +152,7 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
 }
 
 /// Linux `sys_openat` (syscall 257): opens a file relative to `dirfd` (`AT_FDCWD = -100`).
-pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, _mode: u64) -> i64 {
+pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, mode: u64) -> i64 {
     let raw_path = match read_user_path(pathname_addr) {
         Ok(p) => p,
         Err(e) => return e,
@@ -166,7 +166,7 @@ pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, _mode: u64) -> i64
             Ok(p) => p,
             Err(e) => return e,
         };
-        return super::fs::open_resolved_path(&resolved, flags);
+        return super::fs::open_resolved_path_mode(&resolved, flags, mode);
     }
 
     let resolved = match resolve_at_dirfd(dirfd, &raw_path, true) {
@@ -179,10 +179,10 @@ pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, _mode: u64) -> i64
 
     let slot = ostd::scheduler::active_slot();
     let mut vfs = GLOBAL_VFS.lock();
-    let mut opened = vfs.open(&resolved, flags);
+    let mut opened = vfs.open_with_mode(&resolved, flags, mode);
     if opened.is_err() && (flags & O_CREAT) != 0 && resolved.starts_with("/disk/") {
         if vfs.create_or_update_disk_file(&resolved, &[]).is_ok() {
-            opened = vfs.open(&resolved, flags);
+            opened = vfs.open_with_mode(&resolved, flags, mode);
         }
     }
     match opened {
@@ -201,127 +201,99 @@ pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, _mode: u64) -> i64
     }
 }
 
+fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, fd: u64) -> (u32, i64, u64, u64, u64) {
+    if node.pipe.is_some() {
+        return (0o010600, 0, fd + 1000, 0, 1); // S_IFIFO | 0600
+    }
+    if node.is_device {
+        let rdev = if node.fd <= 2 { 0x8801 } else { 0x0109 };
+        return (0o020666, 0, fd + 1, rdev, 1);
+    }
+    if crate::ext2::split_ext2_path(&node.path).is_some() {
+        if let Ok(st) = crate::ext2::stat_path(&node.path) {
+            return (st.mode as u32, st.size as i64, st.ino as u64, 0, st.nlink as u64);
+        }
+    }
+    let mode = if node.is_dir { 0o040755u32 } else { 0o100755u32 };
+    let size = if node.is_dir { 4096 } else { node.file_size as i64 };
+    let ino = crate::vfs::links::ram_inode_id(&node.path).unwrap_or(fd + 10);
+    let nlink = crate::vfs::links::ram_nlink(&node.path);
+    (mode, size, ino, 0, nlink)
+}
+
 /// Linux `sys_fstat` (syscall 5): retrieves `struct stat` metadata for open descriptor `fd`.
 pub fn sys_fstat(fd: u64, statbuf_addr: u64) -> i64 {
     if statbuf_addr == 0 {
         return -14; // -EFAULT
     }
 
+    let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
+    let proc_entry = crate::vfs::fd_table::PROCESS_FD_MAP
+        .lock()
+        .get(&owner)
+        .and_then(|t| t.descriptors.get(&fd).cloned());
+    if let Some(node) = proc_entry {
+        let (m, sz, ino, rdev, nlink) = node_stat_fields(&node, fd);
+        return write_linux_stat(statbuf_addr, m, sz, ino, rdev, nlink);
+    }
+
     if fd <= 2 {
         return write_linux_stat(statbuf_addr, 0o020620, 0, fd + 1, 0x8801, 1);
     }
 
-    let slot = ostd::scheduler::active_slot();
-    if let Some(node) = get_process_node(slot, fd) {
-        let mode = if node.is_dir {
-            0o040755u32
-        } else if node.is_device {
-            0o020666u32
-        } else {
-            0o100755u32
-        };
-        let size = if node.is_dir { 4096 } else { node.file_size as i64 };
-        if crate::ext2::split_ext2_path(&node.path).is_some() {
-            if let Ok(st) = crate::ext2::stat_path(&node.path) {
-                return write_linux_stat(
-                    statbuf_addr,
-                    st.mode as u32,
-                    st.size as i64,
-                    st.ino as u64,
-                    0,
-                    st.nlink as u64,
-                );
-            }
-        }
-        return write_linux_stat(
-            statbuf_addr,
-            mode,
-            size,
-            crate::vfs::links::ram_inode_id(&node.path).unwrap_or(fd + 10),
-            0,
-            crate::vfs::links::ram_nlink(&node.path),
-        );
-    }
-
-    let vfs = GLOBAL_VFS.lock();
-    if let Some(node) = vfs.get_node(fd) {
-        let mode = if node.is_dir {
-            0o040755u32
-        } else if node.is_device {
-            0o020666u32
-        } else {
-            0o100755u32
-        };
-        let size = if node.is_dir { 4096 } else { node.file_size as i64 };
-        let path = node.path.clone();
-        drop(vfs);
-        if crate::ext2::split_ext2_path(&path).is_some() {
-            if let Ok(st) = crate::ext2::stat_path(&path) {
-                return write_linux_stat(
-                    statbuf_addr,
-                    st.mode as u32,
-                    st.size as i64,
-                    st.ino as u64,
-                    0,
-                    st.nlink as u64,
-                );
-            }
-        }
-        return write_linux_stat(
-            statbuf_addr,
-            mode,
-            size,
-            crate::vfs::links::ram_inode_id(&path).unwrap_or(fd + 10),
-            0,
-            crate::vfs::links::ram_nlink(&path),
-        );
+    let vfs_node = GLOBAL_VFS.lock().get_node(fd).cloned();
+    if let Some(node) = vfs_node {
+        let (m, sz, ino, rdev, nlink) = node_stat_fields(&node, fd);
+        return write_linux_stat(statbuf_addr, m, sz, ino, rdev, nlink);
     }
 
     -9 // -EBADF
 }
 
-/// Linux `sys_newfstatat` (syscall 262): queries file metadata relative to `dirfd` (`AT_FDCWD`).
-pub fn sys_newfstatat(dirfd: i64, path_addr: u64, statbuf_addr: u64, flags: u64) -> i64 {
+/// Queries `(st_mode, st_size, st_ino, st_rdev, st_nlink)` for `dirfd + path_addr` (`stat`/`lstat`/`statx`).
+pub(super) fn query_stat_fields(
+    dirfd: i64,
+    path_addr: u64,
+    flags: u64,
+) -> Result<(u32, i64, u64, u64, u64), i64> {
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-    if statbuf_addr == 0 {
-        return -14; // -EFAULT
-    }
-
-    let raw_path = match read_user_path(path_addr) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
+    let raw_path = read_user_path(path_addr)?;
 
     if raw_path.is_empty() && ((flags & AT_EMPTY_PATH) != 0 || dirfd >= 0) {
-        return sys_fstat(dirfd as u64, statbuf_addr);
+        let fd = dirfd as u64;
+        let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
+        if let Some(node) = crate::vfs::fd_table::PROCESS_FD_MAP
+            .lock()
+            .get(&owner)
+            .and_then(|t| t.descriptors.get(&fd).cloned())
+        {
+            return Ok(node_stat_fields(&node, fd));
+        }
+        if fd <= 2 {
+            return Ok((0o020620, 0, fd + 1, 0x8801, 1));
+        }
+        if let Some(node) = GLOBAL_VFS.lock().get_node(fd).cloned() {
+            return Ok(node_stat_fields(&node, fd));
+        }
+        return Err(-9);
     }
 
     let follow_final = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-    let resolved = match resolve_at_dirfd(dirfd, &raw_path, follow_final) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    if let Err(e) = super::sandbox::check_open_sandbox(&resolved, flags) {
-        return e;
+    let resolved = resolve_at_dirfd(dirfd, &raw_path, follow_final)?;
+    super::sandbox::check_open_sandbox(&resolved, flags)?;
+
+    if crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {
+        return Ok((0o020666, 0, 12, 0x0109, 1));
     }
 
     if crate::ext2::split_ext2_path(&resolved).is_some() {
-        return match crate::ext2::stat_path(&resolved) {
-            Ok(st) => write_linux_stat(
-                statbuf_addr,
-                st.mode as u32,
-                st.size as i64,
-                st.ino as u64,
-                0,
-                st.nlink as u64,
-            ),
-            Err(e) => e,
-        };
+        let st = crate::ext2::stat_path(&resolved)?;
+        return Ok((st.mode as u32, st.size as i64, st.ino as u64, 0, st.nlink as u64));
     }
 
     if !follow_final {
         if let Some(slen) = crate::vfs::links::symlink_len(&resolved) {
-            return write_linux_stat(statbuf_addr, 0o120777, slen as i64, 150, 0, 1);
+            return Ok((0o120777, slen as i64, 150, 0, 1));
         }
     }
 
@@ -332,48 +304,54 @@ pub fn sys_newfstatat(dirfd: i64, path_addr: u64, statbuf_addr: u64, flags: u64)
             "/" | "/dev" | "/proc" | "/bin" | "/disk" | "/etc" | "/models"
         )
     {
-        return write_linux_stat(statbuf_addr, 0o040755, 4096, 2, 0, 2);
+        return Ok((0o040755, 4096, 2, 0, 2));
     }
 
     if let Some(size) = vfs.get_file_size_by_path(&resolved) {
-        let mode = if resolved.starts_with("/dev/") {
-            0o020666u32
-        } else {
-            0o100755u32
-        };
+        let mode = if resolved.starts_with("/dev/") { 0o020666 } else { 0o100755 };
         let ino = crate::vfs::links::ram_inode_id(&resolved).unwrap_or(100);
         let nlink = crate::vfs::links::ram_nlink(&resolved);
-        return write_linux_stat(statbuf_addr, mode, size as i64, ino, 0, nlink);
+        return Ok((mode, size as i64, ino, 0, nlink));
     }
     drop(vfs);
 
     if crate::fat32::is_fat32_path(&resolved) {
         if let Some((is_dir, size)) = crate::fat32::stat_path(&resolved) {
-            let mode = if is_dir { 0o040755u32 } else { 0o100644u32 };
-            return write_linux_stat(statbuf_addr, mode, size as i64, 300, 0, 1);
+            let mode = if is_dir { 0o040755 } else { 0o100644 };
+            return Ok((mode, size as i64, 300, 0, 1));
         }
-        return -2; // -ENOENT
+        return Err(-2);
     }
 
     if resolved.starts_with("/disk/") {
         for inode in crate::diskfs::list_files() {
             if inode.used && inode.path == resolved {
                 let mode = if inode.file_type == crate::diskfs::FileType::Directory {
-                    0o040755u32
+                    0o040755
                 } else {
-                    0o100644u32
+                    0o100644
                 };
-                return write_linux_stat(statbuf_addr, mode, inode.size_bytes as i64, 200, 0, 1);
+                return Ok((mode, inode.size_bytes as i64, 200, 0, 1));
             }
         }
     }
 
-    // Also allow stat() on current working directory '.' if passed explicitly
     if raw_path == "." && get_cwd() == "/" {
-        return write_linux_stat(statbuf_addr, 0o040755, 4096, 2, 0, 2);
+        return Ok((0o040755, 4096, 2, 0, 2));
     }
 
-    -2 // -ENOENT
+    Err(-2)
+}
+
+/// Linux `sys_newfstatat` (syscall 262): queries file metadata relative to `dirfd` (`AT_FDCWD`).
+pub fn sys_newfstatat(dirfd: i64, path_addr: u64, statbuf_addr: u64, flags: u64) -> i64 {
+    if statbuf_addr == 0 {
+        return -14; // -EFAULT
+    }
+    match query_stat_fields(dirfd, path_addr, flags) {
+        Ok((mode, size, ino, rdev, nlink)) => write_linux_stat(statbuf_addr, mode, size, ino, rdev, nlink),
+        Err(e) => e,
+    }
 }
 
 /// Linux `sys_arch_prctl` (syscall 158): sets or retrieves Thread-Local Storage `IA32_FS_BASE`.

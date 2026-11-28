@@ -27,8 +27,10 @@ pub const AT_UID: u64 = 11;
 pub const AT_EUID: u64 = 12;
 pub const AT_GID: u64 = 13;
 pub const AT_EGID: u64 = 14;
+pub const AT_CLKTCK: u64 = 17;
 pub const AT_SECURE: u64 = 23;
 pub const AT_RANDOM: u64 = 25;
+pub const AT_EXECFN: u64 = 31;
 
 /// Metadata for constructing a standard Linux x86_64 `execve` initial user stack.
 #[derive(Debug, Clone, Copy)]
@@ -79,32 +81,42 @@ fn push_user_cstrs(
     Ok(vaddrs)
 }
 
-/// Builds complete System V AMD64 ABI initial stack (`argc`, `argv`, `envp`, `auxv`).
-pub fn setup_sysv_abi_user_stack_full(
+/// Builds complete System V AMD64 ABI initial stack (`argc`, `argv`, `envp`, `auxv`) with `AT_EXECFN`.
+pub fn setup_sysv_abi_user_stack_exec(
     args: &[&str],
     envs: &[&str],
+    execfn: &str,
     params: ExecStackParams,
 ) -> Result<u64, &'static str> {
     let stack_base = USER_CHILD_STACK_BASE_VADDR;
     let stack_size = USER_CHILD_STACK_PAGES * PAGE_SIZE;
     map_user_segment(stack_base, stack_size, true, false)?;
 
-    // Place 16 pseudo-random bytes (TSC-seeded) at 0x0080_3FE0 for AT_RANDOM.
+    // Place 16 random bytes (ChaCha20 CSPRNG, TSC fallback) at top of stack for AT_RANDOM.
     let random_vaddr = stack_base + (stack_size as u64) - 32;
-    let t = crate::time::read_tsc() ^ 0xF195_6400_CAFE_BABE;
-    let t2 = t.rotate_left(19) ^ 0x9E37_79B9_7F4A_7C15;
     let mut random_bytes = [0u8; 16];
-    random_bytes[0..8].copy_from_slice(&t.to_le_bytes());
-    random_bytes[8..16].copy_from_slice(&t2.to_le_bytes());
+    if super::entropy::fill_bytes(&mut random_bytes).is_err() {
+        let t = crate::time::read_tsc() ^ 0xF195_6400_CAFE_BABE;
+        let t2 = t.rotate_left(19) ^ 0x9E37_79B9_7F4A_7C15;
+        random_bytes[0..8].copy_from_slice(&t.to_le_bytes());
+        random_bytes[8..16].copy_from_slice(&t2.to_le_bytes());
+    }
     write_user_bytes(random_vaddr, &random_bytes)?;
 
     let mut str_cursor = random_vaddr;
+    let exec_str = if execfn.is_empty() {
+        args.first().copied().unwrap_or("/bin/sh")
+    } else {
+        execfn
+    };
+    let exec_vaddrs = push_user_cstrs(&[exec_str], &mut str_cursor)?;
+    let execfn_vaddr = exec_vaddrs[0];
     let env_vaddrs = push_user_cstrs(envs, &mut str_cursor)?;
     let arg_vaddrs = push_user_cstrs(args, &mut str_cursor)?;
 
     let argc = arg_vaddrs.len();
     let envc = env_vaddrs.len();
-    let auxv: [(u64, u64); 14] = [
+    let auxv: [(u64, u64); 16] = [
         (AT_PHDR, params.phdr_vaddr),
         (AT_PHENT, params.phent as u64),
         (AT_PHNUM, params.phnum as u64),
@@ -116,8 +128,10 @@ pub fn setup_sysv_abi_user_stack_full(
         (AT_EUID, 0),
         (AT_GID, 0),
         (AT_EGID, 0),
+        (AT_CLKTCK, 100),
         (AT_SECURE, 0),
         (AT_RANDOM, random_vaddr),
+        (AT_EXECFN, execfn_vaddr),
         (AT_NULL, 0),
     ];
 
@@ -151,6 +165,16 @@ pub fn setup_sysv_abi_user_stack_full(
     }
     write_user_bytes(rsp_vaddr, &table_raw)?;
     Ok(rsp_vaddr)
+}
+
+/// Builds complete System V AMD64 ABI initial stack (`argc`, `argv`, `envp`, `auxv`).
+pub fn setup_sysv_abi_user_stack_full(
+    args: &[&str],
+    envs: &[&str],
+    params: ExecStackParams,
+) -> Result<u64, &'static str> {
+    let execfn = args.first().copied().unwrap_or("");
+    setup_sysv_abi_user_stack_exec(args, envs, execfn, params)
 }
 
 /// Compatibility wrapper preserving single-binary SysV ABI initial stack creation.

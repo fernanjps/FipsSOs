@@ -409,7 +409,7 @@ pub fn save_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
 pub fn save_persistent_note(ticks: u64) -> Result<(), &'static str> {
     let ahci = ostd::storage::ahci_snapshot();
     let note_text = alloc::format!(
-        "[DiskFS v2] Nota persistente de usuario FipSOs v7.2 Framekernel\n\
+        "[DiskFS v2] Nota persistente de usuario FipSOs v7.3 Framekernel\n\
          Timestamp IRQ0: {} ticks\n\
          Dispositivo: Intel ICH9 SATA AHCI 00:1f.2 (Port {})\n\
          LBA Lecturas: {} sectores | LBA Escrituras: {} sectores\n\

@@ -299,10 +299,22 @@ pub fn write_file(
     create: bool,
     truncate: bool,
 ) -> Result<usize, i64> {
+    write_file_with_mode(vfs_path, offset, data, create, truncate, 0o644)
+}
+
+pub fn write_file_with_mode(
+    vfs_path: &str,
+    offset: usize,
+    data: &[u8],
+    create: bool,
+    truncate: bool,
+    mode: u16,
+) -> Result<usize, i64> {
     let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
 
+    let perm = if mode == 0 { 0o644 } else { mode & 0o777 };
     let (ino, mut node) = match walk_ino(fs, rel) {
         Ok(existing_ino) => {
             let mut n = read_inode(fs, existing_ino)?;
@@ -318,7 +330,7 @@ pub fn write_file(
             let (parent_ino, name) = split_parent_leaf(fs, rel)?;
             let new_ino = alloc_inode(fs, false)?;
             let mut fresh = Ext2Inode {
-                i_mode: EXT2_S_IFREG | 0o644,
+                i_mode: EXT2_S_IFREG | perm,
                 i_links_count: 1,
                 ..Default::default()
             };

@@ -249,6 +249,17 @@ pub fn rename(old_vfs_path: &str, new_vfs_path: &str) -> Result<(), i64> {
     Ok(())
 }
 
+pub fn chmod(vfs_path: &str, mode: u16) -> Result<(), i64> {
+    let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
+    let mut guard = EXT2_FS.lock();
+    let fs = guard.as_mut().ok_or(-19i64)?;
+    let ino = walk_ino(fs, rel)?;
+    let mut node = read_inode(fs, ino)?;
+    let ftype = node.i_mode & super::superblock::EXT2_S_IFMT;
+    node.i_mode = ftype | (mode & 0o7777);
+    write_inode(fs, ino, &node)
+}
+
 pub fn flush() {
     if let Some(fs) = EXT2_FS.lock().as_ref() {
         let _ = flush_device_cache(fs.span.dev);

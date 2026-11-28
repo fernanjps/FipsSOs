@@ -157,14 +157,17 @@ static int cmd_run(int argc, char **argv) {
         if (ctl_call(&sub, CTR_OP_ATTACH_SELF, (uint32_t)cid) < 0) _exit(125);
         if (syscall(SYS_SETHOSTNAME_NR, host_buf, strlen(host_buf)) < 0) _exit(125);
         if (syscall(SYS_CHROOT_NR, img_info.root_path) < 0) _exit(125);
+        if (chdir("/") < 0) _exit(125);
 
         char env_buf[80];
         copy_field(env_buf, sizeof(env_buf), img_info.default_env);
-        char *envp[16];
+        char *envp[20];
         int ec = 0;
-        envp[ec++] = "PATH=/bin:/usr/bin";
+        envp[ec++] = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        envp[ec++] = "HOME=/root";
+        envp[ec++] = "TERM=xterm";
         char *ep = env_buf;
-        while (*ep && ec < 15) {
+        while (*ep && ec < 19) {
             char *semi = strchr(ep, ';');
             if (semi) *semi = '\0';
             if (*ep) envp[ec++] = ep;
@@ -194,7 +197,7 @@ static int cmd_run(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("FipSOs v6.4 Container Engine (/bin/docker)\n"
+        printf("FipSOs v7.3 Container Engine (/bin/docker)\n"
                "Uso: docker <images | import TAR IMG | build -t IMG PATH | run [OPTS] IMG [CMD] | ps | inspect ID | rm ID>\n");
         return 1;
     }

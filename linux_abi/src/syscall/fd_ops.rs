@@ -74,14 +74,20 @@ pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: usize) -> i
 }
 
 /// Linux `sys_pipe2` (syscall 293 / 22): creates an anonymous pipe pair `[read_fd, write_fd]`.
-pub fn sys_pipe2(pipefd_addr: u64, _flags: u64) -> i64 {
+pub fn sys_pipe2(pipefd_addr: u64, flags: u64) -> i64 {
+    if (flags & !(0x80000 | 0x800)) != 0 {
+        return -22; // -EINVAL
+    }
     let slot = ostd::scheduler::active_slot();
     let pipe = alloc::sync::Arc::new(SpinLock::new(KernelPipe::new()));
     let r_fd = alloc_unified_fd();
     let w_fd = alloc_unified_fd();
 
-    let r_node = VfsDeviceNode::new_pipe(r_fd, alloc::sync::Arc::clone(&pipe), false);
-    let w_node = VfsDeviceNode::new_pipe(w_fd, pipe, true);
+    let fd_flags = flags & (0x80000 | 0x800);
+    let mut r_node = VfsDeviceNode::new_pipe(r_fd, alloc::sync::Arc::clone(&pipe), false);
+    r_node.flags |= fd_flags;
+    let mut w_node = VfsDeviceNode::new_pipe(w_fd, pipe, true);
+    w_node.flags |= fd_flags;
 
     {
         let mut map = PROCESS_FD_MAP.lock();
@@ -104,34 +110,22 @@ pub fn sys_pipe2(pipefd_addr: u64, _flags: u64) -> i64 {
     0
 }
 
-/// Linux `sys_dup` (syscall 32): duplicates an open file descriptor.
-pub fn sys_dup(oldfd: u64) -> i64 {
-    let newfd = alloc_unified_fd();
-    sys_dup2(oldfd, newfd)
+fn lookup_fd_node(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
+    get_process_node(slot, fd).or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned())
 }
 
-/// Linux `sys_dup2` (syscall 33 / 292): duplicates an open file descriptor to `newfd`.
-pub fn sys_dup2(oldfd: u64, newfd: u64) -> i64 {
+fn dup_fd_impl(oldfd: u64, newfd: u64, cloexec: bool) -> i64 {
     let slot = ostd::scheduler::active_slot();
-    if oldfd == newfd {
-        if get_process_node(slot, oldfd).is_some() || GLOBAL_VFS.lock().get_node(oldfd).is_some() {
-            return newfd as i64;
-        } else {
-            return -9; // -EBADF
-        }
-    }
-    let node = match get_process_node(slot, oldfd) {
+    let mut cloned = match lookup_fd_node(slot, oldfd) {
         Some(n) => n,
-        None => {
-            if let Some(n) = GLOBAL_VFS.lock().get_node(oldfd).cloned() {
-                n
-            } else {
-                return -9;
-            }
-        }
+        None => return -9, // -EBADF
     };
-    let mut cloned = node;
     cloned.fd = newfd;
+    if cloexec {
+        cloned.flags |= 0x80000;
+    } else {
+        cloned.flags &= !0x80000;
+    }
     if let Some(ref p) = cloned.pipe {
         let mut pipe = p.lock();
         if cloned.is_pipe_write {
@@ -146,30 +140,53 @@ pub fn sys_dup2(oldfd: u64, newfd: u64) -> i64 {
     newfd as i64
 }
 
+/// Linux `sys_dup` (syscall 32): duplicates an open file descriptor.
+pub fn sys_dup(oldfd: u64) -> i64 {
+    let newfd = alloc_unified_fd();
+    sys_dup2(oldfd, newfd)
+}
+
+/// Linux `sys_dup2` (syscall 33): duplicates an open file descriptor to `newfd`.
+pub fn sys_dup2(oldfd: u64, newfd: u64) -> i64 {
+    let slot = ostd::scheduler::active_slot();
+    if oldfd == newfd {
+        return if lookup_fd_node(slot, oldfd).is_some() { newfd as i64 } else { -9 };
+    }
+    dup_fd_impl(oldfd, newfd, false)
+}
+
+/// Linux `sys_dup3` (syscall 292): duplicates an open file descriptor with optional `O_CLOEXEC`.
+pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> i64 {
+    if oldfd == newfd || (flags & !0x80000) != 0 {
+        return -22; // -EINVAL
+    }
+    dup_fd_impl(oldfd, newfd, (flags & 0x80000) != 0)
+}
+
 /// Linux `sys_fcntl` (syscall 72): file descriptor duplication and flag control.
 pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
 
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
-            let source = match get_process_node(slot, fd) {
+            let source = match lookup_fd_node(slot, fd) {
                 Some(n) => n,
                 None => return -9, // -EBADF
             };
-            let mut candidate = arg.max(3);
-            {
-                let map = PROCESS_FD_MAP.lock();
-                if let Some(table) = map.get(&slot) {
-                    while table.descriptors.contains_key(&candidate) {
-                        candidate += 1;
-                    }
-                }
+            let mut candidate = arg;
+            while lookup_fd_node(slot, candidate).is_some() {
+                candidate += 1;
             }
             if candidate >= 10 {
                 reserve_unified_fd(candidate);
             }
             let mut cloned = source;
             cloned.fd = candidate;
+            if cmd == F_DUPFD_CLOEXEC {
+                cloned.flags |= 0x80000;
+            } else {
+                cloned.flags &= !0x80000;
+            }
             if let Some(ref p) = cloned.pipe {
                 let mut pipe = p.lock();
                 if cloned.is_pipe_write {
@@ -182,7 +199,7 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             candidate as i64
         }
         F_GETFD => {
-            let node = match get_process_node(slot, fd) {
+            let node = match lookup_fd_node(slot, fd) {
                 Some(n) => n,
                 None => return -9, // -EBADF
             };
@@ -193,34 +210,30 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             }
         }
         F_SETFD => {
-            let mut map = PROCESS_FD_MAP.lock();
-            if let Some(table) = map.get_mut(&slot) {
-                if let Some(node) = table.descriptors.get_mut(&fd) {
-                    if (arg & FD_CLOEXEC) != 0 {
-                        node.flags |= 0x80000;
-                    } else {
-                        node.flags &= !0x80000;
-                    }
-                    return 0;
+            if let Some(mut node) = lookup_fd_node(slot, fd) {
+                if (arg & FD_CLOEXEC) != 0 {
+                    node.flags |= 0x80000;
+                } else {
+                    node.flags &= !0x80000;
                 }
+                insert_process_fd(slot, fd, node);
+                return 0;
             }
             if fd <= 2 { 0 } else { -9 }
         }
-        F_GETFL => match get_process_node(slot, fd) {
+        F_GETFL => match lookup_fd_node(slot, fd) {
             Some(node) => (node.flags & !0x80000) as i64,
             None => -9,
         },
         F_SETFL => {
-            let mut map = PROCESS_FD_MAP.lock();
-            if let Some(table) = map.get_mut(&slot) {
-                if let Some(node) = table.descriptors.get_mut(&fd) {
-                    let cloexec = node.flags & 0x80000;
-                    node.flags = (arg & !0x80000) | cloexec;
-                    return 0;
-                }
+            if let Some(mut node) = lookup_fd_node(slot, fd) {
+                let keep = node.flags & (0x3 | 0x80000);
+                node.flags = (arg & !(0x3 | 0x80000)) | keep;
+                insert_process_fd(slot, fd, node);
+                return 0;
             }
             if fd <= 2 { 0 } else { -9 }
         }
-        _ => 0,
+        _ => -22, // -EINVAL
     }
 }

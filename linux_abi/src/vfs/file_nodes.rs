@@ -341,8 +341,11 @@ impl CapabilityVfs {
         Err(-2i64)
     }
 
-    /// Writes `src` into a regular VMO node (used for process-dup'd FDs absent from `devices`).
+    /// Writes `src` into a regular VMO or direct `ext2` node (used for process-dup'd FDs).
     pub fn write_node_vmo(&mut self, node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i64> {
+        if super::ext2_io::is_any_virtual_char_dev(&node.path) || crate::ext2::split_ext2_path(&node.path).is_some() {
+            return super::ext2_io::write_ext2_node(node, src);
+        }
         if node.path == super::devfs_sysfs::PATH_BAT0_PROFILE {
             let text = core::str::from_utf8(src).map_err(|_| -22i64)?;
             if !text.trim().is_empty() {
@@ -393,8 +396,11 @@ impl CapabilityVfs {
         Ok(to_write)
     }
 
-    /// Reads into `dst` from a regular VMO node (used for process-dup'd FDs absent from `devices`).
+    /// Reads into `dst` from a regular VMO or direct `ext2` node (used for process-dup'd FDs).
     pub fn read_node_vmo(&self, node: &mut VfsDeviceNode, dst: &mut [u8]) -> Result<usize, i64> {
+        if super::ext2_io::is_any_virtual_char_dev(&node.path) || crate::ext2::split_ext2_path(&node.path).is_some() {
+            return super::ext2_io::read_ext2_node(node, dst);
+        }
         if let Some(pid) = node.perf_id {
             return crate::syscall::perf_sys::read_perf_counter(pid, dst);
         }
@@ -430,6 +436,9 @@ impl CapabilityVfs {
             return Ok(());
         }
         if node.is_device || node.is_dir || node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() {
+            return Ok(());
+        }
+        if node.handle == kernel_objects::HandleId::null() {
             return Ok(());
         }
         let any_open = self.devices.values().any(|n| n.handle == node.handle)

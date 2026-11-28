@@ -243,7 +243,8 @@ void init_compositor_windows() noexcept {
     g_ui.current_ws = 0;
     g_ui.wins[0] = FloatingWindow{0, margin_x, margin_y, 656, 444, false, false, 0x00F5D4, "Monitor Kernel en Vivo (SMP | ext2 | PageCache | perf)", 0};
     g_ui.wins[1] = FloatingWindow{1, margin_x + half_w + 16, margin_y, half_w, half_h, false, false, 0x818CF8, "Visor 3D Phong — FP32 SSE2", 0};
-    g_ui.wins[2] = FloatingWindow{2, margin_x, margin_y + half_h + 16, half_w, half_h, false, false, 0x38BDF8, "Explorador VFS Real (/mnt/fat0)", 0};
+    set_cstr(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), "Explorador VFS Real (/mnt/fat0)");
+    g_ui.wins[2] = FloatingWindow{2, margin_x, margin_y + half_h + 16, half_w, half_h, false, false, 0x38BDF8, g_ui.exp_win_title, 0};
     g_ui.wins[3] = FloatingWindow{3, margin_x + half_w + 16, margin_y + half_h + 16, half_w, half_h, false, false, 0xFBBF24, "Centro de Aplicaciones & Red TCP", 0};
     g_ui.wins[4] = FloatingWindow{4, 180, 96, 684, 410, false, false, 0x22C55E, "Terminal FipSOs (TTY Integrada)", 1};
     g_ui.wins[5] = FloatingWindow{5, 160, 82, 610, 386, false, false, 0x2DD4BF, "Editor de Codigo FipSOs (.c / .lua / .txt)", 1};
@@ -271,7 +272,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v7.2 (Super=Inicio | 1-7 | Q TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v7.3 (Super=Inicio | 1-7 | Q TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;
@@ -387,7 +388,7 @@ extern "C" void desktop_main() noexcept {
     using namespace fipsos;
     using namespace fipsos::ui;
 
-    print_literal("[desktop_ui.elf] FipSOs v7.2 Split Dock Desktop Compositor (Super | FPS | XSAVE64) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v7.3 Split Dock Desktop Compositor (Super | FPS | XSAVE64) activo!\n");
 
     g_ui.pid                = sys_getpid();
     g_ui.fb_fd              = sys_open("/dev/fb0", O_RDWR);
@@ -495,7 +496,7 @@ extern "C" void desktop_main() noexcept {
     if (g_ui.mouse_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.mouse_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v7.2:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v7.3:/$\n");
     sys_exit(0);
 }
 

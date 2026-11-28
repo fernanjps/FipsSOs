@@ -5,24 +5,17 @@ use ostd::mm::validate_user_buffer;
 
 use crate::vfs::{
     get_process_node, insert_process_fd, remove_process_fd, update_process_node, VfsDeviceNode,
-    FD_FB0, FD_STDERR, FD_STDIN, FD_STDOUT, PATH_DEV_NULL,
+    FD_FB0, FD_STDERR, FD_STDIN, FD_STDOUT,
 };
-use super::{GLOBAL_VFS, TCGETS, TIOCGWINSZ};
+use super::GLOBAL_VFS;
 
 pub use super::fs_dir::*;
 
-fn is_dev_null(proc_node: &Option<VfsDeviceNode>, fd: u64) -> bool {
-    let is_null_p = |p: &str| {
-        p == PATH_DEV_NULL || (p.starts_with("/containers/") && p.ends_with("/dev/null"))
-    };
+fn lookup_fd_path(proc_node: &Option<VfsDeviceNode>, fd: u64) -> Option<alloc::string::String> {
     if let Some(ref node) = proc_node {
-        return is_null_p(&node.path);
+        return Some(node.path.clone());
     }
-    GLOBAL_VFS
-        .lock()
-        .get_node(fd)
-        .map(|n| is_null_p(&n.path))
-        .unwrap_or(false)
+    GLOBAL_VFS.lock().get_node(fd).map(|n| n.path.clone())
 }
 
 /// Linux `sys_read` (syscall 0):
@@ -68,12 +61,13 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         }
     }
 
-    if is_dev_null(&proc_node, fd) {
-        if validate_user_buffer(user_buf_vaddr, len, true).is_err() {
-            return -14; // -EFAULT
+    let vdev_path = lookup_fd_path(&proc_node, fd);
+    if let Some(ref p) = vdev_path {
+        if crate::vfs::ext2_io::is_virtual_byte_dev(p) {
+            return super::musl_compat::read_virtual_byte_dev_user(p, user_buf_vaddr, len);
         }
-        return 0;
     }
+    let is_tty_dev = vdev_path.as_deref().map_or(false, crate::vfs::ext2_io::is_virtual_tty);
 
     if let Some(rc) = crate::vfs::try_unlocked_sock_or_block_rw(slot, fd, user_buf_vaddr, len, false) {
         return rc;
@@ -90,7 +84,7 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         }
     };
 
-    if is_pipe_or_vmo || fd >= 3 {
+    if (is_pipe_or_vmo || fd >= 3) && !is_tty_dev {
         let max_len = len.min(4096);
         if validate_user_buffer(user_buf_vaddr, max_len, true).is_err() {
             return -14; // -EFAULT
@@ -118,7 +112,7 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         return bytes_read as isize;
     }
 
-    if fd != FD_STDIN {
+    if fd != FD_STDIN && !is_tty_dev {
         return -9; // -EBADF
     }
 
@@ -188,15 +182,14 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
 }
 
 
-/// Opens an already-resolved path in `GLOBAL_VFS` and registers it in `PROCESS_FD_MAP`
-/// after releasing `GLOBAL_VFS` (strict lock ordering).
-pub(super) fn open_resolved_path(resolved: &str, flags: u64) -> i64 {
+/// Opens an already-resolved path with POSIX creation `mode` and registers it in `PROCESS_FD_MAP`.
+pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> i64 {
     if let Err(e) = super::sandbox::check_open_sandbox(resolved, flags) {
         return e;
     }
     let slot = ostd::scheduler::active_slot();
     let mut vfs = GLOBAL_VFS.lock();
-    let res = vfs.open(resolved, flags);
+    let res = vfs.open_with_mode(resolved, flags, mode);
     match res {
         Ok(fd) => {
             let maybe_node = vfs.get_node(fd).cloned();
@@ -215,12 +208,12 @@ pub(super) fn open_resolved_path(resolved: &str, flags: u64) -> i64 {
 
 /// Linux `sys_open` (syscall 2): resolves a null-terminated virtual device or file path from Ring 3
 /// and returns its capability file descriptor.
-pub fn sys_open(user_path_vaddr: u64, flags: u64, _mode: u64) -> i64 {
+pub fn sys_open(user_path_vaddr: u64, flags: u64, mode: u64) -> i64 {
     let resolved = match super::link_sys::read_user_resolved_follow(user_path_vaddr, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    open_resolved_path(&resolved, flags)
+    open_resolved_path_mode(&resolved, flags, mode)
 }
 
 
@@ -326,7 +319,11 @@ fn process_only_regular_node(slot: u64, fd: u64, proc_node: &Option<VfsDeviceNod
     if node.is_device || node.is_dir || node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() {
         return None;
     }
-    let mirrored = GLOBAL_VFS.lock().get_node(fd).map(|g| g.handle == node.handle).unwrap_or(false);
+    let mirrored = GLOBAL_VFS
+        .lock()
+        .get_node(fd)
+        .map(|g| g.handle == node.handle && g.path == node.path)
+        .unwrap_or(false);
     if mirrored {
         return None;
     }
@@ -375,12 +372,14 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         }
     }
 
-    if is_dev_null(&proc_node, fd) {
+    let w_vdev = lookup_fd_path(&proc_node, fd);
+    if w_vdev.as_deref().map_or(false, crate::vfs::ext2_io::is_virtual_byte_dev) {
         if validate_user_buffer(user_buf_vaddr, len, false).is_err() {
             return -14; // -EFAULT
         }
         return len as isize;
     }
+    let is_tty_out = w_vdev.as_deref().map_or(false, crate::vfs::ext2_io::is_virtual_tty);
 
     if let Some(rc) = crate::vfs::try_unlocked_sock_or_block_rw(slot, fd, user_buf_vaddr, len, true) {
         return rc;
@@ -402,7 +401,7 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
             return e as isize;
         }
         let mut written = 0usize;
-        let mut kernel_buf = [0u8; 2048];
+        let mut kernel_buf = [0u8; 4096];
         while written < len {
             let chunk = core::cmp::min(len - written, kernel_buf.len());
             if read_user_bytes(user_buf_vaddr + (written as u64), &mut kernel_buf[..chunk]).is_err() {
@@ -422,14 +421,14 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         return if written > 0 { written as isize } else { -14 };
     }
 
-    if is_pipe_or_file || (fd != FD_STDOUT && fd != FD_STDERR && fd != FD_FB0) {
+    if (is_pipe_or_file || (fd != FD_STDOUT && fd != FD_STDERR && fd != FD_FB0)) && !is_tty_out {
         if let Some(ref node) = proc_node {
             if let Err(e) = super::sandbox::check_write_fd_sandbox(&node.path, node.is_device, node.pipe.is_some()) {
                 return e as isize;
             }
         }
         let mut written = 0usize;
-        let mut kernel_buf = [0u8; 2048];
+        let mut kernel_buf = [0u8; 4096];
         while written < len {
             let chunk = core::cmp::min(len - written, kernel_buf.len());
             if read_user_bytes(user_buf_vaddr + (written as u64), &mut kernel_buf[..chunk]).is_err() {
@@ -479,43 +478,8 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
 /// Linux `sys_ioctl` (syscall 16): dispatches device control operations, including POSIX terminal
 /// inquiries (`TCGETS` 0x5401 and `TIOCGWINSZ` 0x5413) and capability devices.
 pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
-    if request == TCGETS || request == TIOCGWINSZ {
-        // Return 0 only for actual interactive console/terminal streams, not pipes or regular files
-        let slot = ostd::scheduler::active_slot();
-        let check_tty = |n: &VfsDeviceNode| {
-            n.is_device && n.pipe.is_none() && n.path != PATH_DEV_NULL && fd <= FD_STDERR
-        };
-        let is_tty = get_process_node(slot, fd)
-            .map(|n| check_tty(&n))
-            .unwrap_or_else(|| GLOBAL_VFS.lock().get_node(fd).map_or(false, check_tty));
-
-        if !is_tty {
-            return -25; // -ENOTTY (Inappropriate ioctl for device)
-        }
-
-        if request == TCGETS {
-            let termios = [0u8; 60];
-            if arg != 0 && write_user_bytes(arg, &termios).is_err() {
-                return -14; // -EFAULT
-            }
-            return 0;
-        }
-
-        if request == TIOCGWINSZ {
-            let mut winsz = [0u8; 8];
-            winsz[0..2].copy_from_slice(&25u16.to_le_bytes());   // ws_row = 25
-            winsz[2..4].copy_from_slice(&80u16.to_le_bytes());   // ws_col = 80
-            winsz[4..6].copy_from_slice(&1280u16.to_le_bytes()); // ws_xpixel = 1280
-            winsz[6..8].copy_from_slice(&800u16.to_le_bytes());  // ws_ypixel = 800
-            if arg != 0 && write_user_bytes(arg, &winsz).is_err() {
-                return -14; // -EFAULT
-            }
-            return 0;
-        }
-    }
-    if fd <= FD_STDERR && (request == 0x5402 || request == 0x5403 || request == 0x5404) {
-        // TCSETS, TCSETSW, TCSETSF on standard descriptors
-        return 0;
+    if let Some(rc) = super::musl_compat::try_tty_ioctl(fd, request, arg) {
+        return rc;
     }
     if fd == FD_FB0 {
         if let Err(e) = super::sandbox::check_raw_fb_sandbox() {

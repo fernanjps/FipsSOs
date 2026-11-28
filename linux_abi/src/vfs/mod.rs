@@ -11,6 +11,7 @@ use ostd::mm::{
 pub mod block_dev;
 pub mod devfs_sysfs;
 pub mod dir;
+pub mod ext2_io;
 pub mod fd_table;
 pub mod file_nodes;
 pub mod ioctl;
@@ -82,6 +83,10 @@ impl CapabilityVfs {
         self.devices.remove(&fd)
     }
 
+    pub fn devices_insert(&mut self, fd: u64, node: VfsDeviceNode) {
+        self.devices.insert(fd, node);
+    }
+
     pub fn register_file(&mut self, path: String, handle: HandleId, file_size: usize, is_device: bool) {
         let norm = normalize_path(&path);
         self.record_parent_dirs(&norm);
@@ -145,16 +150,43 @@ impl CapabilityVfs {
         }
 
         let is_shared = (flags & MAP_SHARED) != 0;
-        let (node, object) = {
+        let (node, maybe_obj) = {
+            let slot = ostd::scheduler::active_slot();
+            let pnode = fd_table::get_process_node(slot, fd);
             let vfs = crate::syscall::GLOBAL_VFS.lock();
-            let node = vfs.devices.get(&fd).ok_or(-9i64)?.clone();
-            let mut rights = Rights::READ | Rights::MAP;
-            if writable && (is_shared || node.is_device) {
-                rights |= Rights::WRITE;
+            let node = match pnode {
+                Some(n) => n,
+                None => vfs.devices.get(&fd).ok_or(-9i64)?.clone(),
+            };
+            if node.handle == HandleId::null() {
+                (node, None)
+            } else {
+                let mut rights = Rights::READ | Rights::MAP;
+                if writable && (is_shared || node.is_device) {
+                    rights |= Rights::WRITE;
+                }
+                let entry = vfs.handle_table.get(node.handle, rights).map_err(|_| -13i64)?;
+                (node, Some(alloc::sync::Arc::clone(entry.object())))
             }
-            let entry = vfs.handle_table.get(node.handle, rights).map_err(|_| -13i64)?;
-            (node, alloc::sync::Arc::clone(entry.object()))
         };
+        if maybe_obj.is_none() {
+            if !is_shared && !node.is_device && crate::ext2::split_ext2_path(&node.path).is_some() {
+                let live_size = crate::ext2::stat_path(&node.path)
+                    .map(|s| s.size as usize)
+                    .unwrap_or(node.file_size);
+                return ext2_io::mmap_ext2_private(
+                    &node.path,
+                    target_vaddr,
+                    len,
+                    offset,
+                    live_size,
+                    writable,
+                    executable,
+                );
+            }
+            return Err(-19i64);
+        }
+        let object = maybe_obj.unwrap();
         let vmo = object.as_vmo().ok_or(-19i64)?;
 
         if !is_shared && !node.is_device {
@@ -163,15 +195,20 @@ impl CapabilityVfs {
             let avail = node.file_size.saturating_sub(offset).min(len);
             if avail > 0 {
                 let mut tmp = alloc::vec![0u8; avail];
-                vmo.read(offset, &mut tmp).map_err(|_| -22i64)?;
+                if vmo.read(offset, &mut tmp).is_err() {
+                    let _ = unmap_user_pages(mapped_vaddr, len);
+                    return Err(-22i64);
+                }
                 if write_user_bytes(mapped_vaddr, &tmp).is_err() {
                     let _ = unmap_user_pages(mapped_vaddr, len);
                     return Err(-14i64);
                 }
             }
             if !writable || executable {
-                protect_user_segment(mapped_vaddr, len, writable, executable)
-                    .map_err(|_| -12i64)?;
+                if protect_user_segment(mapped_vaddr, len, writable, executable).is_err() {
+                    let _ = unmap_user_pages(mapped_vaddr, len);
+                    return Err(-12i64);
+                }
             }
             return Ok(mapped_vaddr);
         }

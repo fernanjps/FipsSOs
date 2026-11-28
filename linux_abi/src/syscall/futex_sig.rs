@@ -93,8 +93,17 @@ pub fn sys_futex(
 
 /// Linux `sys_rt_sigaction` (syscall 13): configures or inspects full 32-byte `kernel_sigaction`.
 pub fn sys_rt_sigaction(signum: u64, act_ptr: u64, oldact_ptr: u64, _sigsetsize: u64) -> i64 {
-    if signum == 0 || signum >= 32 || signum == 9 || signum == 19 {
+    if signum == 0 || signum > 64 || signum == 9 || signum == 19 {
         return -22; // -EINVAL
+    }
+    if signum >= 32 {
+        if oldact_ptr != 0 {
+            let zero = [0u8; 32];
+            if write_user_bytes(oldact_ptr, &zero).is_err() {
+                return -14;
+            }
+        }
+        return 0;
     }
     let (active_pid, _) = ostd::scheduler::active_pid_and_tid();
     if oldact_ptr != 0 {

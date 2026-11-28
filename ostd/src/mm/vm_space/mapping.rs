@@ -101,6 +101,16 @@ pub(crate) fn map_user_pages_raw(
     writable: bool,
     executable: bool,
 ) -> Result<(VirtAddr, usize), &'static str> {
+    map_user_pages_with_preserve(vaddr, size_bytes, writable, executable, false)
+}
+
+fn map_user_pages_with_preserve(
+    vaddr: VirtAddr,
+    size_bytes: usize,
+    writable: bool,
+    executable: bool,
+    preserve_existing: bool,
+) -> Result<(VirtAddr, usize), &'static str> {
     if size_bytes == 0 {
         return Err("Segmento de usuario de tamano cero");
     }
@@ -123,12 +133,14 @@ pub(crate) fn map_user_pages_raw(
     let mut replaced_frames = alloc::vec::Vec::new();
     for i in 0..num_pages {
         let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
-        // Reuse existing anonymous frame ONLY when refcount == 1 (never overwrite CoW/shared frames).
+        // Reuse existing anonymous frame ONLY when refcount == 1 (preserve prior PT_LOAD tail when requested).
         let frame_paddr = match unsafe { lookup_existing_user_4k_frame(page_vaddr) } {
             Some(existing_paddr) => {
                 if frame_refcount(existing_paddr) == 1 {
-                    unsafe {
-                        core::ptr::write_bytes(phys_to_virt(existing_paddr) as *mut u8, 0, PAGE_SIZE);
+                    if !preserve_existing {
+                        unsafe {
+                            core::ptr::write_bytes(phys_to_virt(existing_paddr) as *mut u8, 0, PAGE_SIZE);
+                        }
                     }
                     existing_paddr
                 } else {
@@ -177,6 +189,20 @@ pub fn map_user_segment(
 ) -> Result<VirtAddr, &'static str> {
     let (page_aligned_start, total_aligned_bytes) =
         map_user_pages_raw(vaddr, size_bytes, writable, executable)?;
+    register_user_region(page_aligned_start, total_aligned_bytes, writable, executable);
+    Ok(page_aligned_start)
+}
+
+/// Variant of `map_user_segment` that preserves bytes already populated in an exclusive
+/// existing 4 KiB page (for adjacent ELF `PT_LOAD` segments sharing a boundary page).
+pub fn map_user_segment_preserve(
+    vaddr: VirtAddr,
+    size_bytes: usize,
+    writable: bool,
+    executable: bool,
+) -> Result<VirtAddr, &'static str> {
+    let (page_aligned_start, total_aligned_bytes) =
+        map_user_pages_with_preserve(vaddr, size_bytes, writable, executable, true)?;
     register_user_region(page_aligned_start, total_aligned_bytes, writable, executable);
     Ok(page_aligned_start)
 }

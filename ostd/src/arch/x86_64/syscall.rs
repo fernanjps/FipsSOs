@@ -14,8 +14,9 @@ use crate::sync::SpinLock;
 
 pub use crate::mm::vm_space::protect_user_segment;
 pub use super::exec_stack::{
-    setup_sysv_abi_user_stack, setup_sysv_abi_user_stack_args, setup_sysv_abi_user_stack_full,
-    ExecStackParams, USER_CHILD_STACK_BASE_VADDR, USER_CHILD_STACK_PAGES,
+    setup_sysv_abi_user_stack, setup_sysv_abi_user_stack_args, setup_sysv_abi_user_stack_exec,
+    setup_sysv_abi_user_stack_full, ExecStackParams, USER_CHILD_STACK_BASE_VADDR,
+    USER_CHILD_STACK_PAGES,
 };
 pub use super::sigframe::{IrqTrapFrame, UserCpuContext};
 
