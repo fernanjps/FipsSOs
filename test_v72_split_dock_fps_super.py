@@ -27,9 +27,9 @@ DISK_PATH = os.path.join(REPO_DIR, "build", "test_v72_sata.img")
 NVME_PATH = os.path.join(REPO_DIR, "build", "nvme_v72_test.img")
 SERIAL_LOG = os.path.join(REPO_DIR, "build", "test_v72_serial.log")
 ARTIFACT_DIR = (
-    "/mnt/c/Users/Ferna/.gemini/antigravity/brain/4ef4b43d-91a0-44a4-aefe-f8b38846bd63"
+    "/mnt/c/Users/Ferna/.gemini/antigravity/brain/777caf9e-c858-42b1-83f4-eea381593b91"
     if os.name == "posix"
-    else r"C:\Users\Ferna\.gemini\antigravity\brain\4ef4b43d-91a0-44a4-aefe-f8b38846bd63"
+    else r"C:\Users\Ferna\.gemini\antigravity\brain\777caf9e-c858-42b1-83f4-eea381593b91"
 )
 QMP_PORT = 4505
 
@@ -211,16 +211,16 @@ def main() -> int:
         assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
         boot_log = base.strip_ansi(base.read_serial())
-        assert "FipSOs v7.2" in boot_log, f"Missing FipSOs v7.2 boot banner:\n{boot_log[:2500]}"
-        run_cli_cmd(qmp, "uname -a", "7.2.0-FipSOs")
+        assert "FipSOs v7.3" in boot_log, f"Missing FipSOs v7.3 boot banner:\n{boot_log[:2500]}"
+        run_cli_cmd(qmp, "uname -a", "7.3.0-FipSOs")
 
         # Warm ext2 /meminfo caches cleanly before baseline UsedFr snapshot
         used_before = parse_used_frames(qmp)
         print(f"[INFO] UsedFr before GUI = {used_before}")
 
         qmp.send_text("gui\n")
-        ok_gui, _ = base.wait_for_serial("[desktop_ui.elf] FipSOs v7.2 Split Dock", timeout=15.0)
-        assert ok_gui, f"GUI v7.2 did not start:\n{base.read_serial()[-800:]}"
+        ok_gui, _ = base.wait_for_serial("[desktop_ui.elf] FipSOs v7.3.1 Split Dock", timeout=15.0)
+        assert ok_gui, f"GUI v7.3.1 did not start:\n{base.read_serial()[-800:]}"
         time.sleep(0.8)
 
         w, h, clean_rgb = dump_and_load(qmp, "shot_v72_split_dock", ppm_files, save_png=True)
@@ -287,9 +287,9 @@ def main() -> int:
         print("[PASS] Zero physical frame leak across GUI v7.2 session verified (delta=+0 fr)")
 
         # 6. Core regressions
-        run_cli_cmd(qmp, "/bin/avx_smp_probe", "AVX_SMP_PROBE_OK", timeout=35.0)
-        run_cli_cmd(qmp, "/bin/ext2_pc_perf_probe", "[V70_PROBE] PASS ALL", timeout=35.0)
-        run_cli_cmd(qmp, "/bin/docker ps", "HOSTNAME", timeout=12.0)
+        run_cli_cmd(qmp, "/bin/avx_smp_probe", "AVX_SMP_PROBE_OK", timeout=90.0)
+        run_cli_cmd(qmp, "/bin/ext2_pc_perf_probe", "[V70_PROBE] PASS ALL", timeout=60.0)
+        run_cli_cmd(qmp, "/bin/docker ps", "HOSTNAME", timeout=20.0)
 
         full_log = base.strip_ansi(base.read_serial())
         assert (

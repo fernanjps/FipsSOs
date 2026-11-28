@@ -371,15 +371,15 @@ void draw_win_explorer(const FloatingWindow& w, bool focused) noexcept {
         const int tx = cx + t * (tab_w + 6);
         const bool active = (g_ui.exp_active_tab == t);
         draw_button(tx, cy, tab_w, 22, kDirTabs[t],
-                    active ? 0x173A5E : 0x0B1526,
-                    active ? 0x00F5D4 : 0x26466D,
-                    active ? 0x00F5D4 : 0xCBD5E1);
+                    active ? 0x362417 : 0x1D1628,
+                    active ? 0xF59E0B : 0x3E2F52,
+                    active ? 0xFEF3C7 : 0xCBD5E1);
     }
 
     const int bar_y = cy + 26;
-    fill_round_rect(cx, bar_y, cw, 22, 4, 0x081120);
-    stroke_round_rect(cx, bar_y, cw, 22, 4, 0x28476E);
-    draw_text(g_ui.exp_status, cx + 8, bar_y + 7, 0x38BDF8, cx + cw - 8);
+    fill_round_rect(cx, bar_y, cw, 22, 5, 0x1D1628);
+    stroke_round_rect(cx, bar_y, cw, 22, 5, 0x3A2C4D);
+    draw_text(g_ui.exp_status, cx + 8, bar_y + 7, 0xFCD34D, cx + cw - 8);
 
     const int py = cy + 52;
     const int ph = 200;
@@ -387,8 +387,8 @@ void draw_win_explorer(const FloatingWindow& w, bool focused) noexcept {
     const int prev_x = cx + list_w + 8;
     const int prev_w = cw - list_w - 8;
 
-    fill_round_rect(cx, py, list_w, ph, 5, 0x07111D);
-    stroke_round_rect(cx, py, list_w, ph, 5, 0x1E3A5F);
+    fill_round_rect(cx, py, list_w, ph, 6, 0x130E1C);
+    stroke_round_rect(cx, py, list_w, ph, 6, 0x3A2C4D);
     char lhdr[36];
     size_t hp = fmt_str_cap(lhdr, sizeof(lhdr), 0, "Entradas VFS ");
     if (g_ui.exp_count > 0) {
@@ -409,41 +409,41 @@ void draw_win_explorer(const FloatingWindow& w, bool focused) noexcept {
         const int ry = py + 24 + row * 19;
         const bool sel = (idx == g_ui.exp_selected);
         if (sel) {
-            fill_round_rect(cx + 4, ry - 2, list_w - 8, 17, 3, 0x172554);
-            stroke_round_rect(cx + 4, ry - 2, list_w - 8, 17, 3, 0x38BDF8);
+            fill_round_rect(cx + 4, ry - 2, list_w - 8, 17, 4, 0x332238);
+            stroke_round_rect(cx + 4, ry - 2, list_w - 8, 17, 4, 0xF59E0B);
         }
         const VfsEntry& e = g_ui.exp_entries[idx];
         const char* tag = (e.type == fipsos::DT_DIR) ? "[D] " :
                           (e.type == fipsos::DT_LNK) ? "[L] " :
                           (e.type == fipsos::DT_CHR) ? "[C] " : "[F] ";
         const uint32_t col = (e.type == fipsos::DT_DIR) ? 0xFBBF24 :
-                             (e.type == fipsos::DT_LNK) ? 0x38BDF8 :
-                             (e.type == fipsos::DT_CHR) ? 0xC084FC :
-                             sel ? 0x00F5D4 : 0xE2E8F0;
-        draw_text(tag, cx + 8, ry + 2, col, cx + list_w - 8);
+                             (e.type == fipsos::DT_LNK) ? 0xC084FC :
+                             (e.type == fipsos::DT_CHR) ? 0xF472B6 :
+                             sel ? 0xFEF3C7 : 0xE2E8F0;
+        draw_mono_text(tag, cx + 8, ry + 2, col, cx + list_w - 8);
         draw_text(e.name, cx + 38, ry + 2, col, cx + list_w - 8);
     }
 
-    fill_round_rect(prev_x, py, prev_w, ph, 5, 0x07111D);
-    stroke_round_rect(prev_x, py, prev_w, ph, 5, 0x1E3A5F);
-    draw_text("Vista Previa:", prev_x + 8, py + 7, 0x00F5D4, prev_x + prev_w - 8);
-    draw_text(g_ui.exp_preview_title, prev_x + 116, py + 7, 0xFBBF24, prev_x + prev_w - 8);
+    fill_round_rect(prev_x, py, prev_w, ph, 6, 0x130E1C);
+    stroke_round_rect(prev_x, py, prev_w, ph, 6, 0x3A2C4D);
+    draw_text("Vista Previa:", prev_x + 8, py + 7, 0xE9D5FF, prev_x + prev_w - 8);
+    draw_text(g_ui.exp_preview_title, prev_x + 98, py + 7, 0xFBBF24, prev_x + prev_w - 8);
 
     if (g_img_prev.active) {
         draw_image_preview(prev_x + 8, py + 26, prev_w - 16, ph - 32);
     } else {
         for (int i = 0; i < g_ui.exp_preview_line_count && i < 9; ++i) {
-            draw_text(g_ui.exp_preview_lines[i], prev_x + 8, py + 26 + i * 19, 0x7AE582, prev_x + prev_w - 8);
+            draw_mono_text(g_ui.exp_preview_lines[i], prev_x + 8, py + 26 + i * 19, 0xE2E8F0, prev_x + prev_w - 8);
         }
     }
 
     const int by = w.y + w.h - 36;
-    draw_button(w.x + 14,  by, 82,  26, "Refrescar",      0x064E3B, 0x34D399, 0xF8FAFC);
-    draw_button(w.x + 100, by, 86,  26, "Sig. Arch.",     0x1E3A8A, 0x60A5FA, 0xF8FAFC);
-    draw_button(w.x + 190, by, 86,  26, "Pag. Abajo",     0x4C1D95, 0xC084FC, 0xF8FAFC);
-    draw_button(w.x + 280, by, 110, 26, "Ejecutar [ENT]", 0x7C2D12, 0xFB923C, 0xF8FAFC);
-    draw_button(w.x + 394, by, 96,  26, "Editar [E]",     0x0F766E, 0x2DD4BF, 0xF8FAFC);
-    draw_button(w.x + 494, by, 74,  26, "Nuevo [N]",      0x1E40AF, 0x38BDF8, 0xF8FAFC);
+    draw_button(w.x + 14,  by, 82,  26, "Refrescar",      0x192B25, 0x34D399, 0xECFDF5);
+    draw_button(w.x + 100, by, 86,  26, "Sig. Arch.",     0x251C36, 0x6E5690, 0xF8FAFC);
+    draw_button(w.x + 190, by, 86,  26, "P\xC3\xA1" "g. Abajo", 0x2A1D3D, 0xA855F7, 0xF5F3FF);
+    draw_button(w.x + 280, by, 110, 26, "Ejecutar [ENT]", 0x362315, 0xF59E0B, 0xFEF3C7);
+    draw_button(w.x + 394, by, 96,  26, "Editar [E]",     0x251C36, 0xD97706, 0xFDE68A);
+    draw_button(w.x + 494, by, 74,  26, "Nuevo [N]",      0x251C36, 0x8B5CF6, 0xF8FAFC);
 }
 
 bool explorer_handle_window_click(const FloatingWindow& w, int mx, int my) noexcept {

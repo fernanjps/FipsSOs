@@ -185,8 +185,8 @@ void draw_win_security(const FloatingWindow& w, bool focused) noexcept {
     const uint32_t vcol = is_intr ? 0xEF4444 : is_susp ? 0xFBBF24 : 0x10B981;
     const uint32_t vbg  = is_intr ? 0x3B0D16 : is_susp ? 0x3B2809 : 0x063729;
 
-    fill_round_rect(cx, cy, cw, 62, 6, 0x091220);
-    stroke_round_rect(cx, cy, cw, 62, 6, 0x1E3A5F);
+    fill_round_rect(cx, cy, cw, 62, 7, 0x1D1628);
+    stroke_round_rect(cx, cy, cw, 62, 7, 0x3A2C4D);
 
     fill_round_rect(cx + 10, cy + 10, 126, 42, 6, vbg);
     stroke_round_rect(cx + 10, cy + 10, 126, 42, 6, vcol);
@@ -195,9 +195,9 @@ void draw_win_security(const FloatingWindow& w, bool focused) noexcept {
     size_t p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), 0, "Backend SIMD: ");
     p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), p, s_sec.backend);
     p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), p, (s_sec.backend[0] == 'A') ? " (256-bit)" : " (128-bit)");
-    draw_text(g_ui.fmt, cx + 148, cy + 12, 0x38BDF8, clip_r);
+    draw_text(g_ui.fmt, cx + 148, cy + 12, 0xFCD34D, clip_r);
 
-    p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), 0, "Bloqueos Autonomos: ");
+    p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), 0, "Bloqueos Aut\xC3\xB3" "nomos: ");
     p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), p, s_sec.blocks);
     p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), p, " | PID: ");
     fmt_u32(g_ui.fmt, p, static_cast<uint32_t>(g_ui.pid), sizeof(g_ui.fmt));
@@ -205,24 +205,24 @@ void draw_win_security(const FloatingWindow& w, bool focused) noexcept {
 
     const int ly = cy + 70;
     const int lh = w.h - 190;
-    fill_round_rect(cx, ly, cw, lh, 6, 0x07111D);
-    stroke_round_rect(cx, ly, cw, lh, 6, 0x1E3A5F);
+    fill_round_rect(cx, ly, cw, lh, 7, 0x130E1C);
+    stroke_round_rect(cx, ly, cw, lh, 7, 0x3A2C4D);
     draw_text("Registros /mnt/fat0/security_ai.log:", cx + 10, ly + 8, 0xFBBF24, clip_r);
     for (int i = 0; i < s_sec.log_count && i < 6; ++i) {
-        const uint32_t lc = (s_sec.log_lines[i][0] == '[') ? 0xFCA5A5 : 0x94A3B8;
-        draw_text(s_sec.log_lines[i], cx + 10, ly + 28 + i * 20, lc, clip_r);
+        const uint32_t lc = (s_sec.log_lines[i][0] == '[') ? 0xFDA4AF : 0xB4A9C8;
+        draw_mono_text(s_sec.log_lines[i], cx + 10, ly + 28 + i * 20, lc, clip_r);
     }
 
     const int sy = ly + lh + 6;
-    fill_round_rect(cx, sy, cw, 24, 4, 0x081120);
-    stroke_round_rect(cx, sy, cw, 24, 4, 0x26466D);
-    draw_text(s_sec.status, cx + 10, sy + 8, 0x00F5D4, clip_r);
+    fill_round_rect(cx, sy, cw, 24, 5, 0x1D1628);
+    stroke_round_rect(cx, sy, cw, 24, 5, 0x3A2C4D);
+    draw_text(s_sec.status, cx + 10, sy + 8, 0xE9D5FF, clip_r);
 
     const int by = w.y + w.h - 36;
-    draw_button(w.x + 14,  by, 138, 26, "Auditar Disco",   0x064E3B, 0x34D399, 0xF8FAFC);
-    draw_button(w.x + 160, by, 152, 26, "Probar Guard IA", 0x4A1520, 0xEF4444, 0xF8FAFC);
-    draw_button(w.x + 320, by, 128, 26, "Tono Audio",      0x1E3A8A, 0x60A5FA, 0xF8FAFC);
-    draw_button(w.x + 456, by, 148, 26, "Limpiar Alertas", 0x311042, 0xC084FC, 0xF8FAFC);
+    draw_button(w.x + 14,  by, 138, 26, "Auditar Disco",   0x192B25, 0x34D399, 0xECFDF5);
+    draw_button(w.x + 160, by, 152, 26, "Probar Guard IA", 0x3D1522, 0xF43F5E, 0xFFE4E6);
+    draw_button(w.x + 320, by, 128, 26, "Tono Audio",      0x332416, 0xF59E0B, 0xFEF3C7);
+    draw_button(w.x + 456, by, 148, 26, "Limpiar Alertas", 0x2A1D3D, 0xA855F7, 0xF5F3FF);
 }
 
 bool security_handle_window_click(const FloatingWindow& w, int mx, int my) noexcept {

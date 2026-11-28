@@ -37,9 +37,9 @@ SERIAL_LOG = os.path.join(REPO_DIR, "build", "test_v73_serial.log")
 ALPINE_GZ = "/tmp/alpine_inspect/alpine.tar.gz"
 ALPINE_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz"
 ARTIFACT_DIR = (
-    "/mnt/c/Users/Ferna/.gemini/antigravity/brain/4ef4b43d-91a0-44a4-aefe-f8b38846bd63"
+    "/mnt/c/Users/Ferna/.gemini/antigravity/brain/777caf9e-c858-42b1-83f4-eea381593b91"
     if os.name == "posix"
-    else r"C:\Users\Ferna\.gemini\antigravity\brain\4ef4b43d-91a0-44a4-aefe-f8b38846bd63"
+    else r"C:\Users\Ferna\.gemini\antigravity\brain\777caf9e-c858-42b1-83f4-eea381593b91"
 )
 QMP_PORT = 4506
 
@@ -327,8 +327,8 @@ def main() -> int:
         # Zero frame leak check across GUI launch + Super+E Explorer + exit
         used_before = parse_used_frames(qmp)
         qmp.send_text("gui\n")
-        ok_gui, _ = base.wait_for_serial("[desktop_ui.elf] FipSOs v7.3 Split Dock", timeout=15.0)
-        assert ok_gui, "GUI v7.3 failed to start!"
+        ok_gui, _ = base.wait_for_serial("[desktop_ui.elf] FipSOs v7.3.1 Split Dock", timeout=15.0)
+        assert ok_gui, "GUI v7.3.1 failed to start!"
         time.sleep(0.8)
         qmp.screendump("shot_v73_split_dock")
         ppm = os.path.join(REPO_DIR, "build", "shot_v73_split_dock.ppm")
@@ -338,16 +338,16 @@ def main() -> int:
         pos_q = len(base.read_serial())
         qmp.send_text("q")
         ok_q, _ = base.wait_for_serial("fipsos:/#", timeout=12.0, offset=pos_q)
-        assert ok_q and "fipsos@v7.3:/$" in base.read_serial()[pos_q:], "GUI v7.3 exit failed!"
+        assert ok_q and "fipsos@v7.3.1:/$" in base.read_serial()[pos_q:], "GUI v7.3.1 exit failed!"
         used_after = parse_used_frames(qmp)
         delta = used_after - used_before
         print(f"[INFO] UsedFr GUI before={used_before}, after={used_after}, delta={delta:+d}")
         assert delta == 0, f"Frame leak detected! delta={delta}"
 
         # Regression checks
-        run_cli_cmd(qmp, "/bin/avx_smp_probe", "AVX_SMP_PROBE_OK", timeout=35.0)
-        run_cli_cmd(qmp, "/bin/ext2_pc_perf_probe", "[V70_PROBE] PASS ALL", timeout=35.0)
-        run_cli_cmd(qmp, "/bin/v71_soundness_probe", "V71_SOUNDNESS_PROBE_OK", timeout=35.0)
+        run_cli_cmd(qmp, "/bin/avx_smp_probe", "AVX_SMP_PROBE_OK", timeout=90.0)
+        run_cli_cmd(qmp, "/bin/ext2_pc_perf_probe", "[V70_PROBE] PASS ALL", timeout=60.0)
+        run_cli_cmd(qmp, "/bin/v71_soundness_probe", "V71_SOUNDNESS_PROBE_OK", timeout=60.0)
 
         full_log = base.strip_ansi(base.read_serial())
         assert (

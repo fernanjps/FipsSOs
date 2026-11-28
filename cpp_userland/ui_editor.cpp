@@ -383,52 +383,52 @@ void draw_win_editor(const FloatingWindow& w, bool focused) noexcept {
     const int cy = w.y + 40;
     const int cw = w.w - 28;
 
-    fill_round_rect(cx, cy, cw, 22, 4, 0x081120);
-    stroke_round_rect(cx, cy, cw, 22, 4, 0x28476E);
+    fill_round_rect(cx, cy, cw, 22, 5, 0x1D1628);
+    stroke_round_rect(cx, cy, cw, 22, 5, 0x3A2C4D);
     char hdr[96];
     size_t hp = fmt_str_cap(hdr, sizeof(hdr), 0, s_ed.path);
     if (s_ed.dirty) hp = fmt_str_cap(hdr, sizeof(hdr), hp, " [*]");
     hp = fmt_str_cap(hdr, sizeof(hdr), hp, " | ");
     fmt_str_cap(hdr, sizeof(hdr), hp, s_ed.status);
-    draw_text(hdr, cx + 8, cy + 7, s_ed.dirty ? 0xFBBF24 : 0x38BDF8, cx + cw - 8);
+    draw_text(hdr, cx + 8, cy + 7, s_ed.dirty ? 0xFBBF24 : 0xE9D5FF, cx + cw - 8);
 
     const int vp_y = cy + 28;
     const int vp_h = 224;
-    fill_round_rect(cx, vp_y, cw, vp_h, 5, 0x060D1A);
-    stroke_round_rect(cx, vp_y, cw, vp_h, 5, 0x1E3A5F);
+    fill_round_rect(cx, vp_y, cw, vp_h, 6, 0x110C19);
+    stroke_round_rect(cx, vp_y, cw, vp_h, 6, 0x3A2C4D);
 
     for (int row = 0; row < kEdVisibleRow; ++row) {
         const int idx = s_ed.scroll_row + row;
         if (idx >= s_ed.line_count) break;
         const int ry = vp_y + 8 + row * 18;
         if (idx == s_ed.cur_row) {
-            fill_rect(cx + 4, ry - 2, cw - 8, 16, 0x12223C);
+            fill_rect(cx + 4, ry - 2, cw - 8, 16, 0x231934);
         }
         char lnum[8];
         fmt_u32_pad2(lnum, 0, static_cast<uint32_t>(idx + 1), sizeof(lnum));
-        draw_text(lnum, cx + 8, ry + 2, 0x64748B, cx + 32);
-        draw_text(s_ed.lines[idx], cx + 36, ry + 2, 0xE2E8F0, cx + cw - 8);
+        draw_mono_text(lnum, cx + 8, ry + 2, 0x8E83A6, cx + 32);
+        draw_mono_text(s_ed.lines[idx], cx + 36, ry + 2, 0xF1F5F9, cx + cw - 8);
         if (idx == s_ed.cur_row) {
             const int cur_x = cx + 36 + s_ed.cur_col * 8;
             if (cur_x + 7 < cx + cw - 6) {
-                fill_rect(cur_x, ry + 11, 7, 2, 0x00F5D4);
+                fill_rect(cur_x, ry + 12, 7, 2, 0xFBBF24);
             }
         }
     }
 
     const int out_y = vp_y + vp_h + 6;
-    fill_round_rect(cx, out_y, cw, 24, 4, 0x071422);
-    stroke_round_rect(cx, out_y, cw, 24, 4, 0x1E3A5F);
-    draw_text("Salida:", cx + 8, out_y + 8, 0x00F5D4, cx + 70);
-    draw_text(s_ed.output[0] ? s_ed.output : "(sin ejecucion reciente)", cx + 72, out_y + 8, 0x7AE582, cx + cw - 8);
+    fill_round_rect(cx, out_y, cw, 24, 5, 0x1D1628);
+    stroke_round_rect(cx, out_y, cw, 24, 5, 0x3A2C4D);
+    draw_text("Salida:", cx + 8, out_y + 8, 0xFBBF24, cx + 70);
+    draw_mono_text(s_ed.output[0] ? s_ed.output : "(sin ejecucion reciente)", cx + 66, out_y + 8, 0x34D399, cx + cw - 8);
 
     const int by = w.y + w.h - 36;
-    draw_button(w.x + 14,  by, 64,  26, "Nuevo",              0x0F766E, 0x2DD4BF, 0xF8FAFC);
-    draw_button(w.x + 84,  by, 86,  26, "Guardar",            0x064E3B, 0x34D399, 0xF8FAFC);
-    draw_button(w.x + 176, by, 164, 26, "Guardar y Ejecutar", 0x7C2D12, 0xFB923C, 0xF8FAFC);
-    draw_button(w.x + 346, by, 66,  26, "Subir",              0x1E3A8A, 0x60A5FA, 0xF8FAFC);
-    draw_button(w.x + 418, by, 66,  26, "Bajar",              0x1E3A8A, 0x60A5FA, 0xF8FAFC);
-    draw_button(w.x + 490, by, 96,  26, "Explorador",         0x311042, 0xC084FC, 0xF8FAFC);
+    draw_button(w.x + 14,  by, 64,  26, "Nuevo",              0x251C36, 0x6E5690, 0xF8FAFC);
+    draw_button(w.x + 84,  by, 86,  26, "Guardar",            0x192B25, 0x34D399, 0xECFDF5);
+    draw_button(w.x + 176, by, 164, 26, "Guardar y Ejecutar", 0x362315, 0xF59E0B, 0xFEF3C7);
+    draw_button(w.x + 346, by, 66,  26, "Subir",              0x251C36, 0x5B4575, 0xF8FAFC);
+    draw_button(w.x + 418, by, 66,  26, "Bajar",              0x251C36, 0x5B4575, 0xF8FAFC);
+    draw_button(w.x + 490, by, 96,  26, "Explorador",         0x2A1D3D, 0xA855F7, 0xF5F3FF);
 }
 
 bool editor_handle_window_click(const FloatingWindow& w, int mx, int my) noexcept {

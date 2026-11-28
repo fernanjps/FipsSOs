@@ -122,6 +122,8 @@ struct CompositorState {
     static constexpr int kMaxH = 1600;
     uint32_t* wallpaper_buf;
     size_t    wallpaper_bytes;
+    uint32_t* wallpaper_blur_buf;
+    size_t    wallpaper_blur_bytes;
 
     uint32_t sphere_tile[kSphereSize * kSphereSize];
     float    yaw_rad;
@@ -253,10 +255,15 @@ void blend_rect(int x, int y, int w, int h, uint32_t rgb, uint32_t alpha_256) no
 void fill_round_rect(int x, int y, int w, int h, int r, uint32_t rgb) noexcept;
 void blend_round_rect(int x, int y, int w, int h, int r, uint32_t rgb, uint32_t alpha_256) noexcept;
 void stroke_round_rect(int x, int y, int w, int h, int r, uint32_t rgb) noexcept;
+void draw_soft_shadow(int x, int y, int w, int h, int r) noexcept;
 void draw_shadow(int x, int y, int w, int h) noexcept;
+void draw_glass_panel(int x, int y, int w, int h, int r, uint32_t tint_rgb, uint32_t tint_alpha, uint32_t border_rgb) noexcept;
+int  text_width(const char* s) noexcept;
 void draw_char(char ch, int x, int y, uint32_t fg, int max_x = 0x7FFFFFFF) noexcept;
 void draw_text(const char* s, int x, int y, uint32_t fg, int max_x = 0x7FFFFFFF) noexcept;
 void draw_text_centered(const char* s, int rx, int ry, int rw, int rh, uint32_t fg) noexcept;
+void draw_mono_char(char ch, int x, int y, uint32_t fg, int max_x = 0x7FFFFFFF) noexcept;
+void draw_mono_text(const char* s, int x, int y, uint32_t fg, int max_x = 0x7FFFFFFF) noexcept;
 void draw_button(int x, int y, int w, int h, const char* label, uint32_t bg, uint32_t border, uint32_t fg) noexcept;
 
 // Icons, Wallpaper, 3D Sphere & DMA Buffer Flips

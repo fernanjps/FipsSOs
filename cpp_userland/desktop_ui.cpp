@@ -241,13 +241,13 @@ void init_compositor_windows() noexcept {
     const int half_h = (g_ui.taskbar_y - (margin_y * 2 + 16)) / 2;
 
     g_ui.current_ws = 0;
-    g_ui.wins[0] = FloatingWindow{0, margin_x, margin_y, 656, 444, false, false, 0x00F5D4, "Monitor Kernel en Vivo (SMP | ext2 | PageCache | perf)", 0};
-    g_ui.wins[1] = FloatingWindow{1, margin_x + half_w + 16, margin_y, half_w, half_h, false, false, 0x818CF8, "Visor 3D Phong — FP32 SSE2", 0};
+    g_ui.wins[0] = FloatingWindow{0, margin_x, margin_y, 684, 448, false, false, 0xF59E0B, "Monitor Kernel en Vivo (SMP | ext2 | PageCache | perf)", 0};
+    g_ui.wins[1] = FloatingWindow{1, margin_x + half_w + 16, margin_y, half_w, half_h, false, false, 0xA855F7, "Visor 3D Phong — FP32 SSE2", 0};
     set_cstr(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), "Explorador VFS Real (/mnt/fat0)");
-    g_ui.wins[2] = FloatingWindow{2, margin_x, margin_y + half_h + 16, half_w, half_h, false, false, 0x38BDF8, g_ui.exp_win_title, 0};
-    g_ui.wins[3] = FloatingWindow{3, margin_x + half_w + 16, margin_y + half_h + 16, half_w, half_h, false, false, 0xFBBF24, "Centro de Aplicaciones & Red TCP", 0};
-    g_ui.wins[4] = FloatingWindow{4, 180, 96, 684, 410, false, false, 0x22C55E, "Terminal FipSOs (TTY Integrada)", 1};
-    g_ui.wins[5] = FloatingWindow{5, 160, 82, 610, 386, false, false, 0x2DD4BF, "Editor de Codigo FipSOs (.c / .lua / .txt)", 1};
+    g_ui.wins[2] = FloatingWindow{2, margin_x, margin_y + half_h + 16, half_w, half_h, false, false, 0xFBBF24, g_ui.exp_win_title, 0};
+    g_ui.wins[3] = FloatingWindow{3, margin_x + half_w + 16, margin_y + half_h + 16, half_w, half_h, false, false, 0xFB923C, "Centro de Aplicaciones & Red TCP", 0};
+    g_ui.wins[4] = FloatingWindow{4, 180, 96, 684, 410, false, false, 0xF59E0B, "Terminal FipSOs (TTY Integrada)", 1};
+    g_ui.wins[5] = FloatingWindow{5, 160, 82, 610, 386, false, false, 0xFBBF24, "Editor de C\xC3\xB3" "digo FipSOs (.c / .lua / .txt)", 1};
     g_ui.wins[6] = FloatingWindow{6, 170, 88, 636, 404, false, false, 0xF43F5E, "Centro de Seguridad IA & Procesos", 1};
     g_ui.z_order[0] = 6;
     g_ui.z_order[1] = 5;
@@ -272,7 +272,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v7.3 (Super=Inicio | 1-7 | Q TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v7.3.1 (Super=Inicio | 1-7 | Q TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;
@@ -388,8 +388,6 @@ extern "C" void desktop_main() noexcept {
     using namespace fipsos;
     using namespace fipsos::ui;
 
-    print_literal("[desktop_ui.elf] FipSOs v7.3 Split Dock Desktop Compositor (Super | FPS | XSAVE64) activo!\n");
-
     g_ui.pid                = sys_getpid();
     g_ui.fb_fd              = sys_open("/dev/fb0", O_RDWR);
     g_ui.mouse_fd           = sys_open("/dev/input/mouse0", O_RDWR);
@@ -450,6 +448,7 @@ extern "C" void desktop_main() noexcept {
     sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 1ULL);
     compose_all_to_backbuf();
     flip_full();
+    print_literal("[desktop_ui.elf] FipSOs v7.3.1 Split Dock Desktop Compositor (Super | FPS | XSAVE64) activo!\n");
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -483,7 +482,7 @@ extern "C" void desktop_main() noexcept {
                 read_bat0_telemetry(false);
                 refresh_live_containers();
                 push_spark_sample(static_cast<uint8_t>(10U + ((g_ui.sys_tel.daemon_switches * 5U) % 24U)));
-                repaint_and_flip(Rect{14, g_ui.taskbar_y + 2, (g_ui.screen_w / 2) - 52, g_ui.taskbar_h - 4});
+                repaint_and_flip(Rect{12, g_ui.taskbar_y, (g_ui.screen_w / 2) - 38, g_ui.taskbar_h});
             }
         }
     }
@@ -496,7 +495,7 @@ extern "C" void desktop_main() noexcept {
     if (g_ui.mouse_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.mouse_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v7.3:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v7.3.1:/$\n");
     sys_exit(0);
 }
 

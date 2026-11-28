@@ -355,56 +355,56 @@ void draw_win_appcenter(const FloatingWindow& w, bool focused) noexcept {
     const int box_w  = w.w - 28;
     const int clip_r = cx + box_w - 8;
 
-    fill_round_rect(cx, cy, box_w, 24, 4, 0x0F1E36);
-    stroke_round_rect(cx, cy, box_w, 24, 4, 0x2563EB);
-    draw_text("Repositorio FipSOs Host: http://10.0.2.2:8080/ [TCP Sockets]", cx + 8, cy + 8, 0x60A5FA, clip_r);
+    fill_round_rect(cx, cy, box_w, 24, 5, 0x1D1628);
+    stroke_round_rect(cx, cy, box_w, 24, 5, 0x4E3B68);
+    draw_text("Repositorio FipSOs Host: http://10.0.2.2:8080/ [TCP Sockets]", cx + 8, cy + 8, 0xFCD34D, clip_r);
 
     for (int i = 0; i < 3; ++i) {
         const int card_y = cy + 28 + i * 42;
         const bool is_sel = (i == g_ui.appcenter_selected);
-        fill_round_rect(cx, card_y, box_w, 38, 5, is_sel ? 0x172554 : 0x0B1324);
-        stroke_round_rect(cx, card_y, box_w, 38, 5, is_sel ? 0xFBBF24 : 0x1E3A5F);
+        fill_round_rect(cx, card_y, box_w, 38, 6, is_sel ? 0x2C1F3E : 0x15101F);
+        stroke_round_rect(cx, card_y, box_w, 38, 6, is_sel ? 0xFBBF24 : 0x3A2C4D);
         if (is_sel) fill_round_rect(cx + 6, card_y + 11, 5, 16, 2, 0xFBBF24);
 
         const int badge_x = cx + box_w - 110;
         const int text_r  = badge_x - 8;
-        draw_text(kAppCenterItems[i].name, cx + 16, card_y + 6, is_sel ? 0xFBBF24 : 0x38BDF8, text_r);
-        draw_text(kAppCenterItems[i].desc, cx + 16, card_y + 22, 0x94A3B8, text_r);
+        draw_text(kAppCenterItems[i].name, cx + 16, card_y + 6, is_sel ? 0xFBBF24 : 0xF8FAFC, text_r);
+        draw_text(kAppCenterItems[i].desc, cx + 16, card_y + 22, 0xB4A9C8, text_r);
 
         const bool inst = g_ui.appcenter_installed[i];
-        fill_round_rect(badge_x, card_y + 8, 100, 22, 4, inst ? 0x064E3B : 0x451A03);
-        stroke_round_rect(badge_x, card_y + 8, 100, 22, 4, inst ? 0x34D399 : 0xF59E0B);
+        fill_round_rect(badge_x, card_y + 8, 100, 22, 5, inst ? 0x143328 : 0x362314);
+        stroke_round_rect(badge_x, card_y + 8, 100, 22, 5, inst ? 0x34D399 : 0xF59E0B);
         draw_text_centered(inst ? "INSTALADO" : "DISPONIBLE", badge_x, card_y + 8, 100, 22, inst ? 0x34D399 : 0xFBBF24);
     }
 
     const int inf_y = cy + 158;
-    fill_round_rect(cx, inf_y, w.w - 28, 38, 5, 0x091220);
-    stroke_round_rect(cx, inf_y, w.w - 28, 38, 5, 0x1E3A5F);
+    fill_round_rect(cx, inf_y, w.w - 28, 38, 6, 0x1D1628);
+    stroke_round_rect(cx, inf_y, w.w - 28, 38, 6, 0x3A2C4D);
     size_t p = 0;
     p = fmt_str(g_ui.fmt, p, "SATA /disk/bin/ (");
     p = fmt_u32(g_ui.fmt, p, static_cast<uint32_t>(g_ui.sys_tel.disk_files_count));
-    p = fmt_str(g_ui.fmt, p, " arch) | Ultima: ");
+    p = fmt_str(g_ui.fmt, p, " arch) | \xC3\x9A" "ltima: ");
     p = fmt_str(g_ui.fmt, p, g_ui.appcenter_last_exec);
-    draw_text(g_ui.fmt, cx + 8, inf_y + 6, 0xE2E8F0, clip_r);
+    draw_text(g_ui.fmt, cx + 8, inf_y + 6, 0xF1F5F9, clip_r);
 
     p = 0;
     p = fmt_str(g_ui.fmt, p, "CR3: ");
     p = fmt_hex_u64(g_ui.fmt, p, g_ui.sys_tel.active_cr3);
     p = fmt_str(g_ui.fmt, p, " | Contenedores: ");
     p = fmt_u32(g_ui.fmt, p, g_ui.live_ctr_count);
-    draw_text(g_ui.fmt, cx + 8, inf_y + 22, 0x38BDF8, clip_r);
+    draw_text(g_ui.fmt, cx + 8, inf_y + 22, 0xE9D5FF, clip_r);
 
     const int con_y = inf_y + 42;
-    fill_round_rect(cx, con_y, w.w - 28, 34, 5, 0x080E1A);
-    stroke_round_rect(cx, con_y, w.w - 28, 34, 5, 0x334155);
-    draw_text("Consola:", cx + 8, con_y + 12, 0x38BDF8, clip_r);
-    draw_text(g_ui.appcenter_console, cx + 76, con_y + 12, 0xF8FAFC, clip_r);
+    fill_round_rect(cx, con_y, w.w - 28, 34, 6, 0x130E1C);
+    stroke_round_rect(cx, con_y, w.w - 28, 34, 6, 0x3A2C4D);
+    draw_text("Consola:", cx + 8, con_y + 12, 0xFBBF24, clip_r);
+    draw_mono_text(g_ui.appcenter_console, cx + 70, con_y + 12, 0xF8FAFC, clip_r);
 
     const int by = w.y + w.h - 36;
-    draw_button(w.x + 14,  by, 160, 26, "Instalar via TCP", 0x1E3A8A, 0x38BDF8, 0xF8FAFC);
-    draw_button(w.x + 184, by, 140, 26, "Lanzar App",       0x064E3B, 0x34D399, 0xF8FAFC);
-    draw_button(w.x + 334, by, 130, 26, "Ciclar App",       0x4C1D95, 0xC084FC, 0xF8FAFC);
-    draw_button(w.x + 474, by, 112, 26, "Guardar Dsk",      0x1B2A4A, 0xFBBF24, 0xF8FAFC);
+    draw_button(w.x + 14,  by, 160, 26, "Instalar via TCP", 0x251C36, 0x8B5CF6, 0xF8FAFC);
+    draw_button(w.x + 184, by, 140, 26, "Lanzar App",       0x192B25, 0x34D399, 0xECFDF5);
+    draw_button(w.x + 334, by, 130, 26, "Ciclar App",       0x2A1D3D, 0xA855F7, 0xF5F3FF);
+    draw_button(w.x + 474, by, 112, 26, "Guardar Dsk",      0x332416, 0xF59E0B, 0xFEF3C7);
 }
 
 bool apps_handle_window_click(int wid, const FloatingWindow& w, int mx, int my) noexcept {

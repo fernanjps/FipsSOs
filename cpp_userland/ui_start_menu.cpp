@@ -1,4 +1,5 @@
 #include "ui_start_menu.hpp"
+#include "ui_icons.hpp"
 #include "ui_split_dock.hpp"
 #include "ui_apps.hpp"
 #include "ui_editor.hpp"
@@ -20,14 +21,14 @@ struct StartAppEntry {
 
 constexpr int kStartAppCount = 8;
 constexpr StartAppEntry kStartApps[kStartAppCount] = {
-    {"Terminal",  "terminal tty consola shell sh",    4, 0},
+    {"Terminal",  "terminal tty consola shell sh",     4, 0},
     {"Archivos",  "archivos explorador ext2 fat0 vfs", 2, 1},
-    {"Monitor",   "monitor kernel hw cpu perf ram",   0, 2},
-    {"Docker",    "docker contenedores network red",  3, 3},
-    {"Editor",    "editor codigo c lua txt",          5, 4},
-    {"Esfera 3D", "esfera 3d phong sse2 visor",       1, 5},
-    {"Seguridad", "seguridad ia firewall guard",      6, 6},
-    {"Ajustes",   "ajustes tema config prefs",        6, 7},
+    {"Monitor",   "monitor kernel hw cpu perf ram",    0, 2},
+    {"Docker",    "docker contenedores network red",   3, 3},
+    {"Editor",    "editor codigo c lua txt",           5, 4},
+    {"Esfera 3D", "esfera 3d phong sse2 visor",        1, 5},
+    {"Seguridad", "seguridad ia firewall guard",       6, 6},
+    {"Ajustes",   "ajustes tema config prefs",         6, 7},
 };
 
 char to_low(char c) noexcept {
@@ -71,27 +72,36 @@ bool app_matches_query(int idx) noexcept {
            contains_ci(kStartApps[idx].keywords, g_ui.start_query);
 }
 
-void draw_start_app_icon(int kind, int x, int y) noexcept {
-    if (kind == 0)      draw_icon_tty(x, y);
-    else if (kind == 1) draw_icon_folder(x, y);
-    else if (kind == 2) draw_icon_pulse(x, y);
-    else if (kind == 3) draw_icon_docker(x, y);
-    else if (kind == 4) draw_icon_editor(x, y);
-    else if (kind == 5) draw_icon_orb3d(x, y);
-    else if (kind == 6) draw_icon_shield(x, y);
-    else                draw_icon_settings(x, y);
+void draw_start_app_icon(int kind, int x, int y, int sz) noexcept {
+    if (kind == 0)      draw_icon_tty_sized(x, y, sz);
+    else if (kind == 1) draw_icon_folder_sized(x, y, sz);
+    else if (kind == 2) draw_icon_pulse_sized(x, y, sz);
+    else if (kind == 3) draw_icon_docker_sized(x, y, sz);
+    else if (kind == 4) draw_icon_editor_sized(x, y, sz);
+    else if (kind == 5) draw_icon_orb3d_sized(x, y, sz);
+    else if (kind == 6) draw_icon_shield_sized(x, y, sz);
+    else                draw_icon_settings_sized(x, y, sz);
+}
+
+void draw_mini_doc_glyph(int x, int y, const char* name) noexcept {
+    const uint32_t body = has_recent_suffix(name, ".lua") ? 0x60A5FAU :
+                          has_recent_suffix(name, ".c")   ? 0x34D399U : 0xFBBF24U;
+    fill_round_rect(x, y, 12, 14, 2, body);
+    fill_rect(x + 8, y, 4, 4, 0xFEF3C7U);
+    fill_rect(x + 2, y + 6, 7, 1, 0x1E162BU);
+    fill_rect(x + 2, y + 9, 8, 1, 0x1E162BU);
 }
 
 void start_menu_rect(int& sx, int& sy, int& sw, int& sh) noexcept {
-    sw = 440;
-    sh = 420;
+    sw = 448;
+    sh = 428;
     sx = (g_ui.screen_w - sw) / 2;
     sy = (g_ui.taskbar_y + 6) - sh - 12;
 }
 
 void quick_menu_rect(int& qx, int& qy, int& qw, int& qh) noexcept {
-    qw = 248;
-    qh = 204;
+    qw = 264;
+    qh = 210;
     qx = (g_ui.screen_w - qw) / 2;
     qy = (g_ui.taskbar_y + 6) - qh - 12;
 }
@@ -169,6 +179,15 @@ void scan_dir_for_recents(const char* dir) noexcept {
     fipsos::sys_close(static_cast<uint64_t>(dfd));
 }
 
+bool any_ws_win_visible() noexcept {
+    for (int i = 0; i < CompositorState::kWinCount; ++i) {
+        if (g_ui.wins[i].open && !g_ui.wins[i].minimized && g_ui.wins[i].workspace == g_ui.current_ws) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void record_recent_file(const char* path, const char* name) noexcept {
@@ -199,6 +218,7 @@ void start_menu_refresh_recents() noexcept {
 }
 
 void start_menu_toggle() noexcept {
+    const bool had_quick = g_ui.quick_menu_open;
     g_ui.quick_menu_open = false;
     g_ui.start_open = !g_ui.start_open;
     g_ui.start_query[0] = '\0';
@@ -207,16 +227,31 @@ void start_menu_toggle() noexcept {
     if (g_ui.start_open && !g_ui.recents_loaded) {
         start_menu_refresh_recents();
     }
-    compose_all_to_backbuf();
-    flip_full();
+    if (had_quick || any_ws_win_visible()) {
+        compose_all_to_backbuf();
+        flip_full();
+    } else {
+        int sx = 0, sy = 0, sw = 0, sh = 0;
+        start_menu_rect(sx, sy, sw, sh);
+        repaint_and_flip(Rect{sx - 8, sy - 8, sw + 18, sh + 20});
+        repaint_and_flip(Rect{g_ui.screen_w / 2 - 44, g_ui.taskbar_y - 4, 88, g_ui.taskbar_h + 4});
+    }
 }
 
 void quick_menu_toggle() noexcept {
+    const bool had_start = g_ui.start_open;
     g_ui.start_open = false;
     g_ui.quick_menu_open = !g_ui.quick_menu_open;
     g_ui.hover_quick_item = -1;
-    compose_all_to_backbuf();
-    flip_full();
+    if (had_start || any_ws_win_visible()) {
+        compose_all_to_backbuf();
+        flip_full();
+    } else {
+        int qx = 0, qy = 0, qw = 0, qh = 0;
+        quick_menu_rect(qx, qy, qw, qh);
+        repaint_and_flip(Rect{qx - 8, qy - 8, qw + 18, qh + 20});
+        repaint_and_flip(Rect{g_ui.screen_w / 2 - 44, g_ui.taskbar_y - 4, 88, g_ui.taskbar_h + 4});
+    }
 }
 
 void draw_start_menu() noexcept {
@@ -224,86 +259,82 @@ void draw_start_menu() noexcept {
     int sx = 0, sy = 0, sw = 0, sh = 0;
     start_menu_rect(sx, sy, sw, sh);
 
-    draw_shadow(sx, sy, sw, sh);
-    blend_round_rect(sx, sy, sw, sh, 14, 0x1A1024U, 236);
-    stroke_round_rect(sx, sy, sw, sh, 14, 0x62426EU);
+    draw_glass_panel(sx, sy, sw, sh, 16, 0x160F20U, 158U, 0x624676U);
 
     // Search bar
-    fill_round_rect(sx + 18, sy + 14, sw - 36, 30, 8, 0x100816U);
-    stroke_round_rect(sx + 18, sy + 14, sw - 36, 30, 8, (g_ui.start_query_len > 0) ? 0xF59E0BU : 0x4A3656U);
+    blend_round_rect(sx + 18, sy + 14, sw - 36, 32, 9, 0x0D0714U, 196U);
+    stroke_round_rect(sx + 18, sy + 14, sw - 36, 32, 9, (g_ui.start_query_len > 0) ? 0xF59E0BU : 0x4D385EU);
     if (g_ui.start_query_len > 0) {
         size_t qp = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), 0, "> ");
         qp = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), qp, g_ui.start_query);
         fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), qp, "_");
-        draw_text(g_ui.fmt, sx + 28, sy + 25, 0xFDE68AU, sx + sw - 26);
+        draw_text(g_ui.fmt, sx + 28, sy + 26, 0xFDE68AU, sx + sw - 26);
     } else {
-        draw_text("> Buscar apps o archivos reales...", sx + 28, sy + 25, 0x94A3B8U, sx + sw - 26);
+        draw_text("> Buscar apps o archivos reales...", sx + 28, sy + 26, 0xB0A4C4U, sx + sw - 26);
     }
 
-    draw_text("Aplicaciones de Inicio", sx + 20, sy + 54, 0xF8FAFCU);
+    draw_text("Aplicaciones de Inicio", sx + 20, sy + 56, 0xF8FAFCU);
     int grid_pos = 0;
     for (int i = 0; i < kStartAppCount; ++i) {
         if (!app_matches_query(i)) continue;
-        const int tx = sx + 18 + (grid_pos % 4) * 102;
-        const int ty = sy + 72 + (grid_pos / 4) * 74;
-        const bool hov = (g_ui.hover_start_tile == grid_pos) || pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, tx, ty, 94, 66);
-        fill_round_rect(tx, ty, 94, 66, 9, hov ? 0x3C2342U : 0x24162DU);
-        stroke_round_rect(tx, ty, 94, 66, 9, hov ? 0xF59E0BU : 0x463152U);
-        draw_start_app_icon(kStartApps[i].kind, tx + 37, ty + 11);
-        draw_text_centered(kStartApps[i].title, tx, ty + 40, 94, 18, 0xF8FAFCU);
+        const int tx = sx + 18 + (grid_pos % 4) * 105;
+        const int ty = sy + 76 + (grid_pos / 4) * 74;
+        const bool hov = (g_ui.hover_start_tile == grid_pos) || pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, tx, ty, 97, 66);
+        blend_round_rect(tx, ty, 97, 66, 10, hov ? 0x432950U : 0x24172FU, hov ? 214U : 172U);
+        stroke_round_rect(tx, ty, 97, 66, 10, hov ? 0xF59E0BU : 0x4C365EU);
+        draw_start_app_icon(kStartApps[i].kind, tx + (97 - 28) / 2, ty + 8, 28);
+        draw_text_centered(kStartApps[i].title, tx, ty + 41, 97, 18, 0xF8FAFCU);
         ++grid_pos;
     }
 
-    fill_rect(sx + 18, sy + 224, sw - 36, 1, 0x3D2948U);
-    draw_text("Recientes", sx + 20, sy + 232, 0xF8FAFCU);
+    blend_rect(sx + 18, sy + 228, sw - 36, 1, 0xFFFFFFU, 34U);
+    draw_text("Recientes", sx + 20, sy + 236, 0xF8FAFCU);
 
     int row_pos = 0;
     for (int i = 0; i < g_ui.recent_count && row_pos < CompositorState::kMaxRecents; ++i) {
         if (!recent_matches_query(i)) continue;
-        const int ry = sy + 250 + row_pos * 23;
+        const int ry = sy + 255 + row_pos * 23;
         const bool hov = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx + 16, ry, sw - 32, 21);
         if (hov) {
-            fill_round_rect(sx + 16, ry, sw - 32, 21, 6, 0x3B2340U);
+            blend_round_rect(sx + 16, ry, sw - 32, 21, 6, 0x42284EU, 200U);
             stroke_round_rect(sx + 16, ry, sw - 32, 21, 6, 0xF59E0BU);
         }
-        fill_round_rect(sx + 24, ry + 5, 11, 11, 2, 0xF59E0BU);
-        draw_text(g_ui.recents[i].name, sx + 42, ry + 7, 0xF8FAFCU, sx + 230);
-        draw_text(g_ui.recents[i].path, sx + 236, ry + 7, 0x94A3B8U, sx + sw - 22);
+        draw_mini_doc_glyph(sx + 24, ry + 3, g_ui.recents[i].name);
+        draw_text(g_ui.recents[i].name, sx + 44, ry + 7, 0xF8FAFCU, sx + 228);
+        draw_text(g_ui.recents[i].path, sx + 234, ry + 7, 0xB4A9C8U, sx + sw - 22);
         ++row_pos;
     }
     if (row_pos == 0) {
-        draw_text("(Sin archivos coincidentes en /mnt/ext2 /fat0 /disk)", sx + 24, sy + 258, 0x94A3B8U);
+        draw_text("(Sin archivos coincidentes en /mnt/ext2 /fat0 /disk)", sx + 24, sy + 262, 0xB4A9C8U);
     }
 
-    fill_rect(sx + 18, sy + sh - 48, sw - 36, 1, 0x3D2948U);
-    draw_text("FipSOs v7.3", sx + 18, sy + sh - 30, 0xFCD34DU);
-    draw_button(sx + 114, sy + sh - 39, 102, 27, "Volver TTY", 0x2B193DU, 0xA855F7U, 0xF8FAFCU);
-    draw_button(sx + 222, sy + sh - 39, 94,  27, "Reiniciar",  0x3D2414U, 0xF59E0BU, 0xFEF3C7U);
-    draw_button(sx + 322, sy + sh - 39, 100, 27, "Apagar",     0x45121EU, 0xF43F5EU, 0xFFE4E6U);
+    blend_rect(sx + 18, sy + sh - 48, sw - 36, 1, 0xFFFFFFU, 34U);
+    draw_text("FipSOs v7.3.1", sx + 18, sy + sh - 30, 0xFCD34DU);
+    draw_button(sx + 124, sy + sh - 39, 102, 27, "Volver TTY", 0x291A3BU, 0xA855F7U, 0xF8FAFCU);
+    draw_button(sx + 232, sy + sh - 39, 96,  27, "Reiniciar",  0x382315U, 0xF59E0BU, 0xFEF3C7U);
+    draw_button(sx + 334, sy + sh - 39, 96,  27, "Apagar",     0x401420U, 0xF43F5EU, 0xFFE4E6U);
 }
 
 void draw_quick_menu() noexcept {
     if (!g_ui.quick_menu_open) return;
     int qx = 0, qy = 0, qw = 0, qh = 0;
     quick_menu_rect(qx, qy, qw, qh);
-    draw_shadow(qx, qy, qw, qh);
-    blend_round_rect(qx, qy, qw, qh, 12, 0x1A1024U, 240);
-    stroke_round_rect(qx, qy, qw, qh, 12, 0xD97706U);
-    draw_text("Menu Tecnico (FPS)", qx + 14, qy + 11, 0xFCD34DU);
-    fill_rect(qx + 10, qy + 26, qw - 20, 1, 0x4A3656U);
+    draw_glass_panel(qx, qy, qw, qh, 14, 0x181124U, 186U, 0xD97706U);
+    draw_text("Men\xC3\xBA T\xC3\xA9" "cnico (FPS)", qx + 14, qy + 12, 0xFCD34DU);
+    blend_rect(qx + 12, qy + 28, qw - 24, 1, 0xFFFFFFU, 36U);
 
     constexpr const char* kItems[6] = {
         "Terminal TTY", "Monitor Kernel en Vivo", "Contenedores (docker ps)",
         "Explorador VFS (/mnt/ext2)", "Volver a TTY", "Apagar (ACPI S5)"
     };
     for (int i = 0; i < 6; ++i) {
-        const int iy = qy + 32 + i * 27;
-        const bool hov = (g_ui.hover_quick_item == i) || pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, qx + 8, iy, qw - 16, 24);
+        const int iy = qy + 34 + i * 28;
+        const bool hov = (g_ui.hover_quick_item == i) || pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, qx + 8, iy, qw - 16, 25);
         if (hov) {
-            fill_round_rect(qx + 8, iy, qw - 16, 24, 6, 0x3C2342U);
-            stroke_round_rect(qx + 8, iy, qw - 16, 24, 6, 0xF59E0BU);
+            blend_round_rect(qx + 8, iy, qw - 16, 25, 6, 0x42284EU, 206U);
+            stroke_round_rect(qx + 8, iy, qw - 16, 25, 6, 0xF59E0BU);
         }
-        draw_text(kItems[i], qx + 16, iy + 8, (i == 5) ? 0xFDA4AFU : 0xF8FAFCU, qx + qw - 14);
+        draw_text(kItems[i], qx + 16, iy + 9, (i == 5) ? 0xFDA4AFU : 0xF8FAFCU, qx + qw - 14);
     }
 }
 
@@ -333,7 +364,7 @@ bool start_menu_handle_key(uint8_t key) noexcept {
     }
     int sx = 0, sy = 0, sw = 0, sh = 0;
     start_menu_rect(sx, sy, sw, sh);
-    repaint_and_flip(Rect{sx - 4, sy - 4, sw + 8, sh + 8});
+    repaint_and_flip(Rect{sx - 6, sy - 6, sw + 14, sh + 16});
     return true;
 }
 
@@ -347,27 +378,27 @@ bool start_menu_handle_left_click(int mx, int my) noexcept {
         flip_full();
         return false;
     }
-    if (pt_in_rect(mx, my, sx + 114, sy + sh - 39, 102, 27)) { g_ui.should_exit = true; return true; }
-    if (pt_in_rect(mx, my, sx + 222, sy + sh - 39, 94, 27)) {
+    if (pt_in_rect(mx, my, sx + 124, sy + sh - 39, 102, 27)) { g_ui.should_exit = true; return true; }
+    if (pt_in_rect(mx, my, sx + 232, sy + sh - 39, 96, 27)) {
         fipsos::sys_reboot(fipsos::LINUX_REBOOT_MAGIC1, fipsos::LINUX_REBOOT_MAGIC2, fipsos::LINUX_REBOOT_CMD_RESTART);
         return true;
     }
-    if (pt_in_rect(mx, my, sx + 322, sy + sh - 39, 100, 27)) {
+    if (pt_in_rect(mx, my, sx + 334, sy + sh - 39, 96, 27)) {
         fipsos::sys_reboot(fipsos::LINUX_REBOOT_MAGIC1, fipsos::LINUX_REBOOT_MAGIC2, fipsos::LINUX_REBOOT_CMD_POWER_OFF);
         return true;
     }
     int grid_pos = 0;
     for (int i = 0; i < kStartAppCount; ++i) {
         if (!app_matches_query(i)) continue;
-        const int tx = sx + 18 + (grid_pos % 4) * 102;
-        const int ty = sy + 72 + (grid_pos / 4) * 74;
-        if (pt_in_rect(mx, my, tx, ty, 94, 66)) { launch_start_app(i); return true; }
+        const int tx = sx + 18 + (grid_pos % 4) * 105;
+        const int ty = sy + 76 + (grid_pos / 4) * 74;
+        if (pt_in_rect(mx, my, tx, ty, 97, 66)) { launch_start_app(i); return true; }
         ++grid_pos;
     }
     int row_pos = 0;
     for (int i = 0; i < g_ui.recent_count && row_pos < CompositorState::kMaxRecents; ++i) {
         if (!recent_matches_query(i)) continue;
-        const int ry = sy + 250 + row_pos * 23;
+        const int ry = sy + 255 + row_pos * 23;
         if (pt_in_rect(mx, my, sx + 16, ry, sw - 32, 21)) { open_recent_entry(i); return true; }
         ++row_pos;
     }
@@ -385,8 +416,8 @@ bool quick_menu_handle_left_click(int mx, int my) noexcept {
         return false;
     }
     for (int i = 0; i < 6; ++i) {
-        const int iy = qy + 32 + i * 27;
-        if (pt_in_rect(mx, my, qx + 8, iy, qw - 16, 24)) {
+        const int iy = qy + 34 + i * 28;
+        if (pt_in_rect(mx, my, qx + 8, iy, qw - 16, 25)) {
             g_ui.quick_menu_open = false;
             if (i == 0)      open_window_instant(4);
             else if (i == 1) open_window_instant(0);
@@ -411,14 +442,14 @@ void start_menu_update_hover(int mx, int my) noexcept {
         int grid_pos = 0;
         for (int i = 0; i < kStartAppCount; ++i) {
             if (!app_matches_query(i)) continue;
-            const int tx = sx + 18 + (grid_pos % 4) * 102;
-            const int ty = sy + 72 + (grid_pos / 4) * 74;
-            if (pt_in_rect(mx, my, tx, ty, 94, 66)) { nt = grid_pos; break; }
+            const int tx = sx + 18 + (grid_pos % 4) * 105;
+            const int ty = sy + 76 + (grid_pos / 4) * 74;
+            if (pt_in_rect(mx, my, tx, ty, 97, 66)) { nt = grid_pos; break; }
             ++grid_pos;
         }
         if (nt != g_ui.hover_start_tile) {
             g_ui.hover_start_tile = nt;
-            repaint_and_flip(Rect{sx - 4, sy - 4, sw + 8, sh + 8});
+            repaint_and_flip(Rect{sx - 6, sy - 6, sw + 14, sh + 16});
         }
     }
     if (g_ui.quick_menu_open) {
@@ -426,11 +457,11 @@ void start_menu_update_hover(int mx, int my) noexcept {
         quick_menu_rect(qx, qy, qw, qh);
         int nq = -1;
         for (int i = 0; i < 6; ++i) {
-            if (pt_in_rect(mx, my, qx + 8, qy + 32 + i * 27, qw - 16, 24)) { nq = i; break; }
+            if (pt_in_rect(mx, my, qx + 8, qy + 34 + i * 28, qw - 16, 25)) { nq = i; break; }
         }
         if (nq != g_ui.hover_quick_item) {
             g_ui.hover_quick_item = nq;
-            repaint_and_flip(Rect{qx - 4, qy - 4, qw + 8, qh + 8});
+            repaint_and_flip(Rect{qx - 6, qy - 6, qw + 14, qh + 16});
         }
     }
 }

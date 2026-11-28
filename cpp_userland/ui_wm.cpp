@@ -11,7 +11,7 @@
 namespace fipsos::ui {
 
 Rect win_shadow_rect(const FloatingWindow& w) noexcept {
-    return Rect{w.x - 2, w.y - 2, w.w + 8, w.h + 9};
+    return Rect{w.x - 6, w.y - 4, w.w + 14, w.h + 16};
 }
 
 void focus_window(int wid) noexcept {
@@ -53,29 +53,32 @@ void wm_toggle_show_desktop() noexcept {
 }
 
 void draw_window_chrome(const FloatingWindow& w, bool focused) noexcept {
-    draw_shadow(w.x, w.y, w.w, w.h);
-    blend_round_rect(w.x, w.y, w.w, w.h, 8, 0x0D1829, 238);
+    draw_soft_shadow(w.x, w.y, w.w, w.h, 10);
+    blend_round_rect(w.x, w.y, w.w, w.h, 10, 0x16111F, 246);
 
-    const uint32_t title_bg = focused ? 0x152742 : 0x101E33;
-    fill_round_rect(w.x + 1, w.y + 1, w.w - 2, 32, 7, title_bg);
-    fill_rect(w.x + 1, w.y + 25, w.w - 2, 8, title_bg);
-    fill_rect(w.x + 1, w.y + 33, w.w - 2, 1, focused ? 0x264B73 : 0x1B314C);
+    const uint32_t title_bg = focused ? 0x221930 : 0x1B1426;
+    fill_round_rect(w.x + 1, w.y + 1, w.w - 2, 32, 9, title_bg);
+    fill_rect(w.x + 1, w.y + 24, w.w - 2, 9, title_bg);
+    blend_rect(w.x + 10, w.y + 1, w.w - 20, 1, 0xFFFFFF, focused ? 36U : 18U);
+    fill_rect(w.x + 1, w.y + 33, w.w - 2, 1, focused ? 0x3F2F56 : 0x2D213D);
 
-    stroke_round_rect(w.x, w.y, w.w, w.h, 8, focused ? w.accent_rgb : 0x2B4263);
+    stroke_round_rect(w.x, w.y, w.w, w.h, 10, focused ? 0x5B4575 : 0x392B4B);
 
-    fill_round_rect(w.x + 12, w.y + 11, 10, 10, 3, w.accent_rgb);
-    draw_text(w.title, w.x + 28, w.y + 13, focused ? 0xF8FAFC : 0x94A3B8, w.x + w.w - 68);
+    fill_round_rect(w.x + 12, w.y + 11, 10, 10, 3, focused ? w.accent_rgb : 0x6E5888);
+    draw_text(w.title, w.x + 28, w.y + 13, focused ? 0xF8FAFC : 0xA89FBD, w.x + w.w - 68);
 
     const int min_x = w.x + w.w - 58;
     const int btn_y = w.y + 6;
     const bool hov_min = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, min_x, btn_y, 24, 20);
-    fill_round_rect(min_x, btn_y, 24, 20, 4, hov_min ? 0x284366 : 0x1A2E49);
+    fill_round_rect(min_x, btn_y, 24, 20, 5, hov_min ? 0x3D2D52 : 0x281D37);
+    stroke_round_rect(min_x, btn_y, 24, 20, 5, hov_min ? 0xFBBF24 : 0x4A3762);
     fill_rect(min_x + 7, btn_y + 10, 10, 2, 0xE2E8F0);
 
     const int cls_x = w.x + w.w - 30;
     const bool hov_cls = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, cls_x, btn_y, 24, 20);
-    fill_round_rect(cls_x, btn_y, 24, 20, 4, hov_cls ? 0xDC2626 : 0x2A1E2E);
-    draw_char('X', cls_x + 8, btn_y + 6, 0xF8FAFC);
+    fill_round_rect(cls_x, btn_y, 24, 20, 5, hov_cls ? 0xE11D48 : 0x361C29);
+    stroke_round_rect(cls_x, btn_y, 24, 20, 5, hov_cls ? 0xFB7185 : 0x592D42);
+    draw_text_centered("\xC3\x97", cls_x, btn_y, 24, 20, 0xF8FAFC);
 }
 
 void draw_win_sphere(const FloatingWindow& w, bool focused) noexcept {
@@ -84,7 +87,7 @@ void draw_win_sphere(const FloatingWindow& w, bool focused) noexcept {
     const int sy = w.y + 46;
     const int clip_r = w.x + w.w - 14;
 
-    stroke_round_rect(sx - 2, sy - 2, kSphereSize + 4, kSphereSize + 4, 4, 0x818CF8);
+    stroke_round_rect(sx - 2, sy - 2, kSphereSize + 4, kSphereSize + 4, 5, 0x6D548C);
     for (int py = 0; py < kSphereSize; ++py) {
         for (int px = 0; px < kSphereSize; ++px) {
             put_px(sx + px, sy + py, g_ui.sphere_tile[py * kSphereSize + px]);
@@ -93,24 +96,24 @@ void draw_win_sphere(const FloatingWindow& w, bool focused) noexcept {
 
     const int dx = sx + kSphereSize + 14;
     const int dy = sy;
-    draw_text("3D Z-Buffer Mesh", dx, dy + 4, 0x818CF8, clip_r);
-    draw_text("FP32 SSE2 Mat4x4", dx, dy + 20, 0x00F5D4, clip_r);
-    draw_text("12 Tris | Depth Z", dx, dy + 36, 0x38BDF8, clip_r);
+    draw_text("3D Z-Buffer Mesh", dx, dy + 4, 0xFBBF24, clip_r);
+    draw_text("FP32 SSE2 Mat4x4", dx, dy + 22, 0xE9D5FF, clip_r);
+    draw_text("12 Tris | Depth Z", dx, dy + 40, 0xCBD5E1, clip_r);
 
     size_t p = 0;
     p = fmt_str(g_ui.fmt, p, "Yaw: ");
     p = fmt_u32(g_ui.fmt, p, static_cast<uint32_t>((g_ui.yaw_rad + kPi) * 57.29f));
     p = fmt_str(g_ui.fmt, p, " deg");
-    draw_text(g_ui.fmt, dx, dy + 56, 0xE2E8F0, clip_r);
+    draw_text(g_ui.fmt, dx, dy + 58, 0xE2E8F0, clip_r);
 
     p = 0;
     p = fmt_str(g_ui.fmt, p, "Pitch: ");
     p = fmt_u32(g_ui.fmt, p, static_cast<uint32_t>((g_ui.pitch_rad + kPi) * 57.29f));
     p = fmt_str(g_ui.fmt, p, " deg");
-    draw_text(g_ui.fmt, dx, dy + 72, 0xE2E8F0, clip_r);
+    draw_text(g_ui.fmt, dx, dy + 75, 0xE2E8F0, clip_r);
 
-    draw_text("Blinn Spec: ^16", dx, dy + 92, 0xFBBF24, clip_r);
-    draw_text("Luz: [Drag Raton]", dx, dy + 108, 0x94A3B8, clip_r);
+    draw_text("Blinn Spec: ^16", dx, dy + 93, 0xFCD34D, clip_r);
+    draw_text("Luz: [Drag Rat\xC3\xB3" "n]", dx, dy + 110, 0xB4A9C8, clip_r);
 
     const char* pal_name = "Aurora Cyan";
     if ((g_ui.palette_mode & 3U) == 1U)      pal_name = "Emerald Neon";
@@ -119,11 +122,11 @@ void draw_win_sphere(const FloatingWindow& w, bool focused) noexcept {
     p = 0;
     p = fmt_str(g_ui.fmt, p, "Modo: ");
     p = fmt_str(g_ui.fmt, p, pal_name);
-    draw_text(g_ui.fmt, dx, dy + 126, 0xC084FC, clip_r);
+    draw_text(g_ui.fmt, dx, dy + 127, 0xC084FC, clip_r);
 
     const int by = w.y + w.h - 36;
-    draw_button(w.x + 14,  by, 160, 26, "Rotar 3D (T)",  0x1E1B4B, 0x818CF8, 0xF8FAFC);
-    draw_button(w.x + 185, by, 165, 26, "Cambiar Color", 0x311042, 0xC084FC, 0xF8FAFC);
+    draw_button(w.x + 14,  by, 160, 26, "Rotar 3D (T)",  0x261C38, 0x8B5CF6, 0xF8FAFC);
+    draw_button(w.x + 185, by, 165, 26, "Cambiar Color", 0x332218, 0xF59E0B, 0xFEF3C7);
 }
 
 void draw_floating_window(int wid, bool focused) noexcept {
@@ -155,7 +158,7 @@ void compose_region_to_backbuf(int rx, int ry, int rw, int rh) noexcept {
             const int wid = g_ui.z_order[z];
             const FloatingWindow& w = g_ui.wins[wid];
             if (w.open && !w.minimized && w.workspace == g_ui.current_ws) {
-                const Rect wbounds{w.x - 2, w.y - 2, w.w + 8, w.h + 9};
+                const Rect wbounds = win_shadow_rect(w);
                 if (rects_intersect(g_ui.clip, wbounds)) {
                     draw_floating_window(wid, wid == top_id && !g_ui.start_open && !g_ui.quick_menu_open);
                 }

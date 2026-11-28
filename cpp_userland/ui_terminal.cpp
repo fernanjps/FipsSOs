@@ -143,7 +143,7 @@ void terminal_init() noexcept {
     g_ui.term_input_len  = 0;
     g_ui.term_line_count = 0;
     g_ui.term_scroll     = 0;
-    terminal_append_line("FipSOs v7.3 Terminal Integrada (C++20 | /mnt/fat0 | /mnt/ext2)");
+    terminal_append_line("FipSOs v7.3.1 Terminal Integrada (C++20 | /mnt/fat0 | /mnt/ext2)");
     terminal_append_line("Escribe 'help' para comandos o 'lua'/'tcc'/'ls'/'theme'.");
 }
 
@@ -350,20 +350,20 @@ void draw_win_terminal(const FloatingWindow& w, bool focused) noexcept {
     const int bh     = w.h - 118;
     const int clip_r = w.x + w.w - 14;
 
-    fill_round_rect(bx, by, bw, bh, 6, 0x060D18);
-    stroke_round_rect(bx, by, bw, bh, 6, 0x1E3A5F);
+    fill_round_rect(bx, by, bw, bh, 7, 0x110C19);
+    stroke_round_rect(bx, by, bw, bh, 7, 0x3A2C4D);
 
     const int start = clamp_i(g_ui.term_scroll, 0, max_i(0, g_ui.term_line_count - kTermVisibleRows));
     for (int r = 0; r < kTermVisibleRows; ++r) {
         const int idx = start + r;
         if (idx >= g_ui.term_line_count) break;
-        const uint32_t col = (g_ui.term_lines[idx][0] == '$') ? 0x38BDF8 : 0xD1FAE5;
-        draw_text(g_ui.term_lines[idx], bx + 10, by + 10 + r * 17, col, clip_r - 8);
+        const uint32_t col = (g_ui.term_lines[idx][0] == '$') ? 0xFBBF24 : 0xE2E8F0;
+        draw_mono_text(g_ui.term_lines[idx], bx + 10, by + 10 + r * 17, col, clip_r - 8);
     }
 
     const int py = by + bh + 8;
-    fill_round_rect(bx, py, bw, 28, 5, 0x0A1525);
-    stroke_round_rect(bx, py, bw, 28, 5, focused ? 0x22C55E : 0x243B55);
+    fill_round_rect(bx, py, bw, 28, 6, 0x1D1628);
+    stroke_round_rect(bx, py, bw, 28, 6, focused ? 0xF59E0B : 0x3A2C4D);
 
     char prompt_buf[128];
     size_t p = 0;
@@ -371,15 +371,15 @@ void draw_win_terminal(const FloatingWindow& w, bool focused) noexcept {
     p = fmt_str_cap(prompt_buf, sizeof(prompt_buf), p, "> ");
     p = fmt_str_cap(prompt_buf, sizeof(prompt_buf), p, g_ui.term_input);
     fmt_str_cap(prompt_buf, sizeof(prompt_buf), p, "_");
-    draw_text(prompt_buf, bx + 8, py + 10, 0xF8FAFC, clip_r - 6);
+    draw_mono_text(prompt_buf, bx + 8, py + 10, 0xFEF3C7, clip_r - 6);
 
     const int btn_y = w.y + w.h - 34;
-    draw_button(w.x + 14,  btn_y, 92,  24, "Ejecutar",    0x123824, 0x22C55E, 0xECFDF5);
-    draw_button(w.x + 114, btn_y, 82,  24, "Limpiar",     0x17253B, 0x38BDF8, 0xF0F9FF);
-    draw_button(w.x + 204, btn_y, 76,  24, "Subir",       0x17253B, 0x64748B, 0xE2E8F0);
-    draw_button(w.x + 288, btn_y, 76,  24, "Bajar",       0x17253B, 0x64748B, 0xE2E8F0);
-    draw_button(w.x + 372, btn_y, 130, 24, "Tema Aurora/Slt", 0x251B3E, 0xA855F7, 0xF3E8FF);
-    draw_button(w.x + 510, btn_y, 156, 24, "Guardar fipsos.cfg", 0x1B2A4A, 0xFBBF24, 0xFEF3C7);
+    draw_button(w.x + 14,  btn_y, 92,  24, "Ejecutar",           0x192B25, 0x34D399, 0xECFDF5);
+    draw_button(w.x + 114, btn_y, 82,  24, "Limpiar",            0x251C36, 0x6E5690, 0xF8FAFC);
+    draw_button(w.x + 204, btn_y, 76,  24, "Subir",              0x251C36, 0x5B4575, 0xE2E8F0);
+    draw_button(w.x + 288, btn_y, 76,  24, "Bajar",              0x251C36, 0x5B4575, 0xE2E8F0);
+    draw_button(w.x + 372, btn_y, 130, 24, "Tema Aurora/Slt",    0x291C3B, 0xA855F7, 0xF5F3FF);
+    draw_button(w.x + 510, btn_y, 156, 24, "Guardar fipsos.cfg", 0x332416, 0xF59E0B, 0xFEF3C7);
 }
 
 bool terminal_handle_window_click(const FloatingWindow& w, int mx, int my) noexcept {

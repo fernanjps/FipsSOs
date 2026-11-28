@@ -1,107 +1,11 @@
 #include "ui_renderer.hpp"
+#include "ui_font_aa.hpp"
+#include "ui_icons.hpp"
 #include "simd_gfx3d.hpp"
 
 namespace fipsos::ui {
 
 namespace {
-
-constexpr uint8_t kFont8x8[95][8] = {
-    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, // ' '
-    {0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00}, // '!'
-    {0x6C, 0x6C, 0x48, 0x00, 0x00, 0x00, 0x00, 0x00}, // '"'
-    {0x6C, 0x6C, 0xFE, 0x6C, 0xFE, 0x6C, 0x6C, 0x00}, // '#'
-    {0x18, 0x3E, 0x60, 0x3C, 0x06, 0x7C, 0x18, 0x00}, // '$'
-    {0x00, 0xC6, 0xCC, 0x18, 0x30, 0x66, 0xC6, 0x00}, // '%'
-    {0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76, 0x00}, // '&'
-    {0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00}, // '\''
-    {0x0C, 0x18, 0x30, 0x30, 0x30, 0x18, 0x0C, 0x00}, // '('
-    {0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x18, 0x30, 0x00}, // ')'
-    {0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00}, // '*'
-    {0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x00}, // '+'
-    {0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30}, // ','
-    {0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00}, // '-'
-    {0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00}, // '.'
-    {0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0x80, 0x00}, // '/'
-    {0x7C, 0xC6, 0xCE, 0xDE, 0xF6, 0xE6, 0x7C, 0x00}, // '0'
-    {0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00}, // '1'
-    {0x7C, 0xC6, 0x06, 0x1C, 0x30, 0x66, 0xFE, 0x00}, // '2'
-    {0x7C, 0xC6, 0x06, 0x3C, 0x06, 0xC6, 0x7C, 0x00}, // '3'
-    {0x1C, 0x3C, 0x6C, 0xCC, 0xFE, 0x0C, 0x1E, 0x00}, // '4'
-    {0xFE, 0xC0, 0xFC, 0x06, 0x06, 0xC6, 0x7C, 0x00}, // '5'
-    {0x38, 0x60, 0xC0, 0xFC, 0xC6, 0xC6, 0x7C, 0x00}, // '6'
-    {0xFE, 0xC6, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x00}, // '7'
-    {0x7C, 0xC6, 0xC6, 0x7C, 0xC6, 0xC6, 0x7C, 0x00}, // '8'
-    {0x7C, 0xC6, 0xC6, 0x7E, 0x06, 0x0C, 0x78, 0x00}, // '9'
-    {0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x00}, // ':'
-    {0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x30}, // ';'
-    {0x0C, 0x18, 0x30, 0x60, 0x30, 0x18, 0x0C, 0x00}, // '<'
-    {0x00, 0x00, 0x7E, 0x00, 0x00, 0x7E, 0x00, 0x00}, // '='
-    {0x60, 0x30, 0x18, 0x0C, 0x18, 0x30, 0x60, 0x00}, // '>'
-    {0x7C, 0xC6, 0x0C, 0x18, 0x18, 0x00, 0x18, 0x00}, // '?'
-    {0x7C, 0xC6, 0xDE, 0xDE, 0xDE, 0xC0, 0x78, 0x00}, // '@'
-    {0x38, 0x6C, 0xC6, 0xFE, 0xC6, 0xC6, 0xC6, 0x00}, // 'A'
-    {0xFC, 0x66, 0x66, 0x7C, 0x66, 0x66, 0xFC, 0x00}, // 'B'
-    {0x3C, 0x66, 0xC0, 0xC0, 0xC0, 0x66, 0x3C, 0x00}, // 'C'
-    {0xF8, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0xF8, 0x00}, // 'D'
-    {0xFE, 0x62, 0x68, 0x78, 0x68, 0x62, 0xFE, 0x00}, // 'E'
-    {0xFE, 0x62, 0x68, 0x78, 0x68, 0x60, 0xF0, 0x00}, // 'F'
-    {0x3C, 0x66, 0xC0, 0xC0, 0xCE, 0x66, 0x3E, 0x00}, // 'G'
-    {0xC6, 0xC6, 0xC6, 0xFE, 0xC6, 0xC6, 0xC6, 0x00}, // 'H'
-    {0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00}, // 'I'
-    {0x1E, 0x0C, 0x0C, 0x0C, 0xCC, 0xCC, 0x78, 0x00}, // 'J'
-    {0xE6, 0x66, 0x6C, 0x78, 0x6C, 0x66, 0xE6, 0x00}, // 'K'
-    {0xF0, 0x60, 0x60, 0x60, 0x62, 0x66, 0xFE, 0x00}, // 'L'
-    {0xC6, 0xEE, 0xFE, 0xFE, 0xD6, 0xC6, 0xC6, 0x00}, // 'M'
-    {0xC6, 0xE6, 0xF6, 0xDE, 0xCE, 0xC6, 0xC6, 0x00}, // 'N'
-    {0x7C, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x7C, 0x00}, // 'O'
-    {0xFC, 0x66, 0x66, 0x7C, 0x60, 0x60, 0xF0, 0x00}, // 'P'
-    {0x7C, 0xC6, 0xC6, 0xC6, 0xD6, 0xDE, 0x7C, 0x0E}, // 'Q'
-    {0xFC, 0x66, 0x66, 0x7C, 0x6C, 0x66, 0xE6, 0x00}, // 'R'
-    {0x7C, 0xC6, 0x60, 0x38, 0x0C, 0xC6, 0x7C, 0x00}, // 'S'
-    {0x7E, 0x7E, 0x5A, 0x18, 0x18, 0x18, 0x3C, 0x00}, // 'T'
-    {0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x7C, 0x00}, // 'U'
-    {0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x6C, 0x38, 0x00}, // 'V'
-    {0xC6, 0xC6, 0xC6, 0xD6, 0xFE, 0xEE, 0xC6, 0x00}, // 'W'
-    {0xC6, 0xC6, 0x6C, 0x38, 0x6C, 0xC6, 0xC6, 0x00}, // 'X'
-    {0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x3C, 0x00}, // 'Y'
-    {0xFE, 0xC6, 0x8C, 0x18, 0x32, 0x66, 0xFE, 0x00}, // 'Z'
-    {0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00}, // '['
-    {0xC0, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x02, 0x00}, // '\\'
-    {0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00}, // ']'
-    {0x10, 0x38, 0x6C, 0xC6, 0x00, 0x00, 0x00, 0x00}, // '^'
-    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF}, // '_'
-    {0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00}, // '`'
-    {0x00, 0x00, 0x78, 0x0C, 0x7C, 0xCC, 0x76, 0x00}, // 'a'
-    {0xE0, 0x60, 0x7C, 0x66, 0x66, 0x66, 0xDC, 0x00}, // 'b'
-    {0x00, 0x00, 0x7C, 0xC6, 0xC0, 0xC6, 0x7C, 0x00}, // 'c'
-    {0x1C, 0x0C, 0x7C, 0xCC, 0xCC, 0xCC, 0x76, 0x00}, // 'd'
-    {0x00, 0x00, 0x7C, 0xC6, 0xFE, 0xC0, 0x7C, 0x00}, // 'e'
-    {0x3C, 0x66, 0x60, 0xF8, 0x60, 0x60, 0xF0, 0x00}, // 'f'
-    {0x00, 0x00, 0x76, 0xCC, 0xCC, 0x7C, 0x0C, 0xF8}, // 'g'
-    {0xE0, 0x60, 0x6C, 0x76, 0x66, 0x66, 0xE6, 0x00}, // 'h'
-    {0x18, 0x00, 0x38, 0x18, 0x18, 0x18, 0x3C, 0x00}, // 'i'
-    {0x06, 0x00, 0x06, 0x06, 0x06, 0x66, 0x66, 0x3C}, // 'j'
-    {0xE0, 0x60, 0x66, 0x6C, 0x78, 0x6C, 0xE6, 0x00}, // 'k'
-    {0x38, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00}, // 'l'
-    {0x00, 0x00, 0xEC, 0xFE, 0xD6, 0xC6, 0xC6, 0x00}, // 'm'
-    {0x00, 0x00, 0xDC, 0x66, 0x66, 0x66, 0x66, 0x00}, // 'n'
-    {0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xC6, 0x7C, 0x00}, // 'o'
-    {0x00, 0x00, 0xDC, 0x66, 0x66, 0x7C, 0x60, 0xF0}, // 'p'
-    {0x00, 0x00, 0x76, 0xCC, 0xCC, 0x7C, 0x0C, 0x1E}, // 'q'
-    {0x00, 0x00, 0xDC, 0x76, 0x66, 0x60, 0xF0, 0x00}, // 'r'
-    {0x00, 0x00, 0x7E, 0xC0, 0x7C, 0x06, 0xFC, 0x00}, // 's'
-    {0x10, 0x30, 0x7C, 0x30, 0x30, 0x34, 0x18, 0x00}, // 't'
-    {0x00, 0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0x76, 0x00}, // 'u'
-    {0x00, 0x00, 0xC6, 0xC6, 0xC6, 0x6C, 0x38, 0x00}, // 'v'
-    {0x00, 0x00, 0xC6, 0xD6, 0xFE, 0xFE, 0x6C, 0x00}, // 'w'
-    {0x00, 0x00, 0xC6, 0x6C, 0x38, 0x6C, 0xC6, 0x00}, // 'x'
-    {0x00, 0x00, 0xC6, 0xC6, 0xCE, 0x76, 0x06, 0x7C}, // 'y'
-    {0x00, 0x00, 0xFE, 0x98, 0x30, 0x62, 0xFE, 0x00}, // 'z'
-    {0x0E, 0x18, 0x18, 0x70, 0x18, 0x18, 0x0E, 0x00}, // '{'
-    {0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x18, 0x00}, // '|'
-    {0x70, 0x18, 0x18, 0x0E, 0x18, 0x18, 0x70, 0x00}, // '}'
-    {0x76, 0xDC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}  // '~'
-};
 
 inline int corner_inset(int dy_from_edge, int r) noexcept {
     if (r <= 0 || dy_from_edge >= r) {
@@ -113,6 +17,39 @@ inline int corner_inset(int dy_from_edge, int r) noexcept {
         inset += 1;
     }
     return inset;
+}
+
+inline void blend_px_aa(int x, int y, uint32_t fg, uint32_t cov4) noexcept {
+    if (cov4 == 0U ||
+        x < 0 || x >= g_ui.screen_w || y < 0 || y >= g_ui.screen_h ||
+        x < g_ui.clip.x || x >= (g_ui.clip.x + g_ui.clip.w) ||
+        y < g_ui.clip.y || y >= (g_ui.clip.y + g_ui.clip.h)) {
+        return;
+    }
+    uint32_t& dst = g_ui.backbuf[y * (g_ui.fb_pitch / 4) + x];
+    if (cov4 >= 15U) {
+        dst = fg;
+    } else {
+        dst = blend_rgb(dst, fg, cov4 * 17U);
+    }
+}
+
+void draw_sans_glyph(const font_aa::SansGlyph& g, int x, int y_cell, uint32_t fg) noexcept {
+    if (g.w == 0U ||
+        x + static_cast<int>(g.w) <= g_ui.clip.x || x >= g_ui.clip.x + g_ui.clip.w ||
+        y_cell + 16 <= g_ui.clip.y || y_cell >= g_ui.clip.y + g_ui.clip.h) {
+        return;
+    }
+    for (int gy = 0; gy < 16; ++gy) {
+        const uint64_t row = g.rows[gy];
+        if (row == 0ULL) continue;
+        for (int gx = 0; gx < static_cast<int>(g.w); ++gx) {
+            const uint32_t nib = static_cast<uint32_t>((row >> (gx * 4)) & 0xFULL);
+            if (nib != 0U) {
+                blend_px_aa(x + gx, y_cell + gy, fg, nib);
+            }
+        }
+    }
 }
 
 } // namespace
@@ -177,9 +114,7 @@ size_t fmt_u32(char* buf, size_t pos, uint32_t val, size_t cap) noexcept {
 }
 
 size_t fmt_u32_pad2(char* buf, size_t pos, uint32_t val, size_t cap) noexcept {
-    if (cap < 2) {
-        return pos;
-    }
+    if (cap < 2) return pos;
     if (val < 10U && pos + 1 < cap) {
         buf[pos++] = '0';
     }
@@ -201,9 +136,7 @@ size_t fmt_hex_u64(char* buf, size_t pos, uint64_t val, size_t cap) noexcept {
     constexpr char kHex[] = "0123456789abcdef";
     pos = fmt_str_cap(buf, cap, pos, "0x");
     if (val == 0ULL) {
-        if (pos + 1 < cap) {
-            buf[pos++] = '0';
-        }
+        if (pos + 1 < cap) buf[pos++] = '0';
         if (pos < cap) buf[pos] = '\0';
         return pos;
     }
@@ -233,8 +166,7 @@ void put_px(int x, int y, uint32_t rgb) noexcept {
         y >= 0 && y < g_ui.screen_h &&
         x >= g_ui.clip.x && x < (g_ui.clip.x + g_ui.clip.w) &&
         y >= g_ui.clip.y && y < (g_ui.clip.y + g_ui.clip.h)) {
-        const int pitch_pixels = g_ui.fb_pitch / 4;
-        g_ui.backbuf[y * pitch_pixels + x] = rgb;
+        g_ui.backbuf[y * (g_ui.fb_pitch / 4) + x] = rgb;
     }
 }
 
@@ -325,111 +257,141 @@ void stroke_round_rect(int x, int y, int w, int h, int r, uint32_t rgb) noexcept
     }
 }
 
+void draw_soft_shadow(int x, int y, int w, int h, int r) noexcept {
+    blend_round_rect(x - 3, y + 6, w + 6, h + 4, r + 4, 0x05020A, 28);
+    blend_round_rect(x - 1, y + 4, w + 3, h + 3, r + 2, 0x06020C, 46);
+    blend_round_rect(x + 1, y + 2, w + 1, h + 2, r + 1, 0x080310, 68);
+}
+
 void draw_shadow(int x, int y, int w, int h) noexcept {
-    blend_round_rect(x + 4, y + 5, w, h, 8, 0x000308, 120);
-    blend_round_rect(x + 2, y + 3, w, h, 8, 0x00050C, 80);
+    draw_soft_shadow(x, y, w, h, 10);
+}
+
+int text_width(const char* s) noexcept {
+    if (s == nullptr) return 0;
+    int w = 0;
+    const char* p = s;
+    while (*p != '\0') {
+        const uint32_t cp = font_aa::decode_utf8(p);
+        w += static_cast<int>(font_aa::kSansGlyphs[font_aa::sans_glyph_index(cp)].adv);
+    }
+    return w;
 }
 
 void draw_char(char ch, int x, int y, uint32_t fg, int max_x) noexcept {
+    const uint32_t cp = static_cast<uint8_t>(ch);
+    const font_aa::SansGlyph& g = font_aa::kSansGlyphs[font_aa::sans_glyph_index(cp)];
+    const int gx = x + static_cast<int>(g.xoff);
+    if (gx + static_cast<int>(g.w) <= min_i(max_x, g_ui.screen_w)) {
+        draw_sans_glyph(g, gx, y - 2, fg);
+    }
+}
+
+void draw_text(const char* s, int x, int y, uint32_t fg, int max_x) noexcept {
+    if (s == nullptr) return;
+    const int limit_x = min_i(max_x, g_ui.screen_w);
+    int cx = x;
+    const char* p = s;
+    while (*p != '\0') {
+        const uint32_t cp = font_aa::decode_utf8(p);
+        const font_aa::SansGlyph& g = font_aa::kSansGlyphs[font_aa::sans_glyph_index(cp)];
+        const int gx = cx + static_cast<int>(g.xoff);
+        if (gx + static_cast<int>(g.w) > limit_x) break;
+        draw_sans_glyph(g, gx, y - 2, fg);
+        cx += static_cast<int>(g.adv);
+    }
+}
+
+void draw_text_centered(const char* s, int rx, int ry, int rw, int rh, uint32_t fg) noexcept {
+    const int tw = text_width(s);
+    const int tx = max_i(rx + 4, rx + (rw - tw) / 2);
+    const int ty = ry + (rh - 9) / 2;
+    draw_text(s, tx, ty, fg, rx + rw - 3);
+}
+
+void draw_mono_char(char ch, int x, int y, uint32_t fg, int max_x) noexcept {
     const int limit_x = min_i(max_x, g_ui.screen_w - 8);
     if (x < 0 || x > limit_x ||
         x + 8 <= g_ui.clip.x || x >= g_ui.clip.x + g_ui.clip.w ||
-        y < 0 || y + 8 > g_ui.screen_h ||
-        y + 8 <= g_ui.clip.y || y >= g_ui.clip.y + g_ui.clip.h) {
+        y - 2 + 12 <= g_ui.clip.y || y - 2 >= g_ui.clip.y + g_ui.clip.h) {
         return;
     }
-    const uint8_t uc  = static_cast<uint8_t>(ch);
-    const size_t  idx = (uc >= 0x20U && uc <= 0x7EU) ? static_cast<size_t>(uc - 0x20U) : 0U;
-    const uint8_t* g  = kFont8x8[idx];
-    for (int gy = 0; gy < 8; ++gy) {
-        const uint8_t bits = g[gy];
-        if (bits == 0) continue;
+    const uint8_t uc = static_cast<uint8_t>(ch);
+    const size_t idx = (uc >= 32U && uc <= 126U) ? static_cast<size_t>(uc - 32U) : 0U;
+    const uint32_t* rows = font_aa::kMonoGlyphs[idx];
+    for (int gy = 0; gy < 12; ++gy) {
+        const uint32_t rbits = rows[gy];
+        if (rbits == 0U) continue;
         for (int gx = 0; gx < 8; ++gx) {
-            if ((bits & (0x80U >> gx)) != 0U) {
-                put_px(x + gx, y + gy, fg);
+            const uint32_t nib = (rbits >> (gx * 4)) & 0xFU;
+            if (nib != 0U) {
+                blend_px_aa(x + gx, y - 2 + gy, fg, nib);
             }
         }
     }
 }
 
-void draw_text(const char* s, int x, int y, uint32_t fg, int max_x) noexcept {
+void draw_mono_text(const char* s, int x, int y, uint32_t fg, int max_x) noexcept {
+    if (s == nullptr) return;
     const int limit_x = min_i(max_x, g_ui.screen_w - 8);
     int cx = x;
     while (*s != '\0') {
         if (cx > limit_x) break;
-        draw_char(*s, cx, y, fg, limit_x);
+        draw_mono_char(*s, cx, y, fg, limit_x);
         cx += 8;
         ++s;
     }
 }
 
-void draw_text_centered(const char* s, int rx, int ry, int rw, int rh, uint32_t fg) noexcept {
-    const int tw = static_cast<int>(str_len(s)) * 8;
-    const int tx = max_i(rx + 4, rx + (rw - tw) / 2);
-    const int ty = ry + (rh - 8) / 2;
-    draw_text(s, tx, ty, fg, rx + rw - 4);
-}
-
 void draw_button(int x, int y, int w, int h, const char* label, uint32_t bg, uint32_t border, uint32_t fg) noexcept {
     const bool hovered  = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, x, y, w, h);
-    const uint32_t fill = hovered ? blend_rgb(bg, 0xFFFFFF, 38) : bg;
-    const uint32_t brd  = hovered ? 0x00F5D4 : border;
-    fill_round_rect(x, y, w, h, 5, fill);
-    stroke_round_rect(x, y, w, h, 5, brd);
+    const uint32_t fill = hovered ? blend_rgb(bg, 0xFFE8C2, 34) : bg;
+    const uint32_t brd  = hovered ? 0xFBBF24 : border;
+    fill_round_rect(x, y, w, h, 6, fill);
+    if (w > 12) {
+        blend_rect(x + 6, y + 1, w - 12, 1, 0xFFFFFF, hovered ? 42U : 22U);
+    }
+    stroke_round_rect(x, y, w, h, 6, brd);
     draw_text_centered(label, x, y, w, h, fg);
 }
 
-void draw_icon_pulse(int x, int y) noexcept {
-    fill_round_rect(x, y, 20, 20, 4, 0x0A2E3D);
-    stroke_round_rect(x, y, 20, 20, 4, 0x00F5D4);
-    fill_rect(x + 3,  y + 13, 3, 4,  0x00E5FF);
-    fill_rect(x + 7,  y + 8,  3, 9,  0x00F5D4);
-    fill_rect(x + 11, y + 5,  3, 12, 0x38BDF8);
-    fill_rect(x + 15, y + 10, 3, 7,  0x7AE582);
-}
-
-void draw_icon_orb3d(int x, int y) noexcept {
-    fill_round_rect(x, y, 20, 20, 10, 0x1A1B4B);
-    fill_round_rect(x + 2, y + 2, 16, 16, 8, 0x3B82F6);
-    fill_round_rect(x + 4, y + 4, 10, 10, 5, 0x67E8F9);
-    fill_rect(x + 6, y + 6, 3, 3, 0xFFFFFF);
-}
-
-void draw_icon_folder(int x, int y) noexcept {
-    fill_round_rect(x + 1, y + 3, 8, 4, 2, 0xF59E0B);
-    fill_round_rect(x + 1, y + 5, 18, 12, 3, 0xFBBF24);
-    fill_rect(x + 2, y + 7, 16, 2, 0xFDE68A);
-}
+void draw_icon_pulse(int x, int y) noexcept    { draw_icon_pulse_sized(x, y, 26); }
+void draw_icon_orb3d(int x, int y) noexcept    { draw_icon_orb3d_sized(x, y, 26); }
+void draw_icon_folder(int x, int y) noexcept   { draw_icon_folder_sized(x, y, 26); }
+void draw_icon_tty(int x, int y) noexcept      { draw_icon_tty_sized(x, y, 26); }
+void draw_icon_trash(int x, int y) noexcept    { draw_icon_trash_sized(x, y, 26); }
+void draw_icon_globe(int x, int y) noexcept    { draw_icon_globe_sized(x, y, 26); }
+void draw_icon_docker(int x, int y) noexcept   { draw_icon_docker_sized(x, y, 26); }
+void draw_icon_editor(int x, int y) noexcept   { draw_icon_editor_sized(x, y, 26); }
+void draw_icon_settings(int x, int y) noexcept { draw_icon_settings_sized(x, y, 26); }
+void draw_icon_shield(int x, int y) noexcept   { draw_icon_shield_sized(x, y, 26); }
 
 void draw_icon_rust_elf(int x, int y) noexcept {
-    fill_round_rect(x, y, 20, 20, 4, 0x3B1A10);
-    stroke_round_rect(x, y, 20, 20, 4, 0xFB923C);
-    draw_text("RS", x + 2, y + 6, 0xFDBA74);
-}
-
-void draw_icon_tty(int x, int y) noexcept {
-    fill_round_rect(x, y, 20, 20, 4, 0x111827);
-    stroke_round_rect(x, y, 20, 20, 4, 0x94A3B8);
-    draw_text(">_", x + 2, y + 6, 0x38BDF8);
+    icon_detail::draw_squircle_badge(x, y, 26, 0x3D1C12, 0x24100A, 0xFB923C);
+    draw_text_centered("RS", x, y, 26, 26, 0xFED7AA);
 }
 
 void draw_mouse_cursor_sprite(int mx, int my, uint8_t btns) noexcept {
-    constexpr uint8_t kArrow[10][7] = {
-        {1,0,0,0,0,0,0},
-        {1,1,0,0,0,0,0},
-        {1,2,1,0,0,0,0},
-        {1,2,2,1,0,0,0},
-        {1,2,2,2,1,0,0},
-        {1,2,2,2,2,1,0},
-        {1,2,2,1,1,1,1},
-        {1,2,1,0,0,0,0},
-        {1,1,0,0,0,0,0},
-        {1,0,0,0,0,0,0}
+    constexpr uint8_t kArrow[14][10] = {
+        {1,0,0,0,0,0,0,0,0,0},
+        {1,1,0,0,0,0,0,0,0,0},
+        {1,2,1,0,0,0,0,0,0,0},
+        {1,2,2,1,0,0,0,0,0,0},
+        {1,2,2,2,1,0,0,0,0,0},
+        {1,2,2,2,2,1,0,0,0,0},
+        {1,2,2,2,2,2,1,0,0,0},
+        {1,2,2,2,2,2,2,1,0,0},
+        {1,2,2,2,2,2,2,2,1,0},
+        {1,2,2,2,2,1,1,1,1,1},
+        {1,2,2,1,2,1,0,0,0,0},
+        {1,2,1,0,1,2,1,0,0,0},
+        {1,1,0,0,0,1,2,1,0,0},
+        {1,0,0,0,0,0,1,1,0,0}
     };
-    const uint32_t core = ((btns & fipsos::MOUSE_BTN_LEFT) != 0U) ? 0xFFD166 : 0x00F5D4;
-    for (int dy = 0; dy < 10; ++dy) {
-        for (int dx = 0; dx < 7; ++dx) {
-            if (kArrow[dy][dx] == 1U) put_px(mx + dx, my + dy, 0x0D1526);
+    const uint32_t core = ((btns & fipsos::MOUSE_BTN_LEFT) != 0U) ? 0xFBBF24 : 0xF8FAFC;
+    for (int dy = 0; dy < 14; ++dy) {
+        for (int dx = 0; dx < 10; ++dx) {
+            if (kArrow[dy][dx] == 1U)      put_px(mx + dx, my + dy, 0x120A18);
             else if (kArrow[dy][dx] == 2U) put_px(mx + dx, my + dy, core);
         }
     }
