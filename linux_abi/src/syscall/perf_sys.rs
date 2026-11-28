@@ -90,7 +90,7 @@ pub fn build_proc_perf_text() -> String {
     let cpus = ostd::arch::perf::per_cpu_counts();
     let (pmu_v, pmu_gp, pmu_fix) = ostd::arch::perf::pmu_caps();
     let mut out = format!(
-        "FipSOs v7.1 Kernel Performance Counters\n\
+        "FipSOs v7.2 Kernel Performance Counters\n\
          syscalls:          {}\n\
          context_switches:  {}\n\
          page_faults:       {}\n\

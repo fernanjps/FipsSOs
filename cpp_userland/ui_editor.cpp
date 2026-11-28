@@ -1,5 +1,6 @@
 #include "ui_editor.hpp"
 #include "ui_wm.hpp"
+#include "ui_start_menu.hpp"
 #include "ui_apps.hpp"
 #include "ui_clipboard.hpp"
 
@@ -86,6 +87,7 @@ void editor_open_file(const char* path, const char* display_name) noexcept {
     ed_ensure_init();
     set_cstr(s_ed.path, sizeof(s_ed.path), path);
     set_cstr(s_ed.title, sizeof(s_ed.title), (display_name && display_name[0]) ? display_name : path);
+    record_recent_file(s_ed.path, s_ed.title);
     s_ed.output[0] = '\0';
     s_ed.cur_row = 0;
     s_ed.cur_col = 0;

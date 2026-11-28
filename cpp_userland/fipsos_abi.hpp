@@ -9,6 +9,7 @@ constexpr uint64_t SYS_WRITE       = 1;
 constexpr uint64_t SYS_OPEN        = 2;
 constexpr uint64_t SYS_CLOSE       = 3;
 constexpr uint64_t SYS_MMAP        = 9;
+constexpr uint64_t SYS_MUNMAP      = 11;
 constexpr uint64_t SYS_BRK         = 12;
 constexpr uint64_t SYS_IOCTL       = 16;
 constexpr uint64_t SYS_SCHED_YIELD = 24;
@@ -19,6 +20,7 @@ constexpr uint64_t SYS_NANOSLEEP   = 35;
 constexpr uint64_t SYS_EXECVE      = 59;
 constexpr uint64_t SYS_EXIT        = 60;
 constexpr uint64_t SYS_KILL        = 62;
+constexpr uint64_t SYS_MKDIR       = 83;
 constexpr uint64_t SYS_UNLINK      = 87;
 constexpr uint64_t SYS_REBOOT      = 169;
 constexpr uint64_t SYS_GETDENTS64  = 217;
@@ -58,6 +60,11 @@ constexpr uint64_t O_APPEND        = 0x400;
 constexpr uint64_t PROT_READ       = 0x1;
 constexpr uint64_t PROT_WRITE      = 0x2;
 constexpr uint64_t MAP_SHARED      = 0x1;
+constexpr uint64_t MAP_PRIVATE     = 0x2;
+constexpr uint64_t MAP_ANONYMOUS   = 0x20;
+
+constexpr uint32_t GUI_EV_SUPER_TAP        = 0x1001U;
+constexpr uint32_t GUI_EV_SUPER_COMBO_BASE = 0x1100U;
 
 constexpr uint64_t FB_IOCTL_GET_INFO           = 0x4600ULL;
 constexpr uint64_t FBIOGET_VSCREENINFO         = 0x4600ULL;
@@ -401,6 +408,14 @@ inline int64_t sys_mmap(
         fd,
         static_cast<uint64_t>(offset)
     );
+}
+
+inline int64_t sys_munmap(void* addr, size_t len) noexcept {
+    return syscall3(SYS_MUNMAP, reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(len), 0);
+}
+
+inline int64_t sys_mkdir(const char* path_cstr, uint64_t mode = 0755) noexcept {
+    return syscall3(SYS_MKDIR, reinterpret_cast<uint64_t>(path_cstr), mode, 0);
 }
 
 inline int64_t sys_sched_yield() noexcept {

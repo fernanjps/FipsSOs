@@ -101,7 +101,7 @@ tcc_user:
 cpp_user:
 	mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/avatar_cpp.cpp -o $(AVATAR_CPP_ELF)
-	$(CXX) $(CXXFLAGS) -T cpp_userland/linker_desktop_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/desktop_ui.cpp cpp_userland/ui_renderer.cpp cpp_userland/ui_wm.cpp cpp_userland/ui_explorer.cpp cpp_userland/ui_apps.cpp cpp_userland/ui_live_monitor.cpp cpp_userland/ui_terminal.cpp cpp_userland/ui_editor.cpp cpp_userland/ui_security.cpp -o $(DESKTOP_UI_ELF)
+	$(CXX) $(CXXFLAGS) -T cpp_userland/linker_desktop_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/desktop_ui.cpp cpp_userland/ui_renderer.cpp cpp_userland/ui_wallpaper.cpp cpp_userland/ui_split_dock.cpp cpp_userland/ui_start_menu.cpp cpp_userland/ui_wm.cpp cpp_userland/ui_explorer.cpp cpp_userland/ui_apps.cpp cpp_userland/ui_live_monitor.cpp cpp_userland/ui_terminal.cpp cpp_userland/ui_editor.cpp cpp_userland/ui_security.cpp -o $(DESKTOP_UI_ELF)
 
 goose_userland/%.gen.c: goose_userland/%.goose
 	@if command -v goose >/dev/null 2>&1; then \
@@ -119,7 +119,7 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/etc $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
-	printf "[MOTD] Bienvenido a FipSOs v7.1 Framekernel (x86_64 SMP | XSAVE64 | VmSpaceToken | CAP)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "[MOTD] Bienvenido a FipSOs v7.2 Framekernel (x86_64 SMP | Split Dock | Super | XSAVE64)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf
 	cp -v $(AVATAR_CPP_ELF) $(INITRAMFS_ROOT)/bin/avatar_cpp.elf

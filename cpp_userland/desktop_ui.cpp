@@ -1,5 +1,7 @@
 #include "ui_renderer.hpp"
 #include "ui_wm.hpp"
+#include "ui_split_dock.hpp"
+#include "ui_start_menu.hpp"
 #include "ui_explorer.hpp"
 #include "ui_apps.hpp"
 #include "ui_live_monitor.hpp"
@@ -16,7 +18,23 @@ namespace {
 int s_esc_state = 0;
 uint32_t s_esc_idle = 0;
 
-void handle_key(uint8_t key) noexcept {
+void handle_key_event(uint32_t ev) noexcept {
+    if (ev == fipsos::GUI_EV_SUPER_TAP) {
+        s_esc_state = 0;
+        start_menu_toggle();
+        return;
+    }
+    if ((ev & 0xFF00U) == fipsos::GUI_EV_SUPER_COMBO_BASE) {
+        s_esc_state = 0;
+        const uint8_t ch = static_cast<uint8_t>(ev & 0xFFU);
+        if (ch == 'e' || ch == 'E')      open_explorer_at("/mnt/ext2");
+        else if (ch == 't' || ch == 'T') open_window_instant(4);
+        else if (ch == 'm' || ch == 'M') open_window_instant(0);
+        else if (ch == 'd' || ch == 'D') wm_toggle_show_desktop();
+        else if (ch == 'x' || ch == 'X') quick_menu_toggle();
+        return;
+    }
+    const uint8_t key = static_cast<uint8_t>(ev & 0xFFU);
     if (s_esc_state == 0) {
         if (key == 0x1BU) {
             s_esc_state = 1;
@@ -29,7 +47,14 @@ void handle_key(uint8_t key) noexcept {
             return;
         }
         s_esc_state = 0;
-        g_ui.should_exit = true;
+        if (g_ui.start_open || g_ui.quick_menu_open) {
+            g_ui.start_open = false;
+            g_ui.quick_menu_open = false;
+            compose_all_to_backbuf();
+            flip_full();
+        } else {
+            g_ui.should_exit = true;
+        }
         return;
     } else if (s_esc_state == 2) {
         s_esc_state = 0;
@@ -60,6 +85,9 @@ void handle_key(uint8_t key) noexcept {
         return;
     }
 
+    if (g_ui.start_open && start_menu_handle_key(key)) {
+        return;
+    }
     if (key >= 0x81U && key <= 0x84U) {
         switch_workspace(static_cast<int>(key - 0x81U));
         return;
@@ -110,10 +138,7 @@ void handle_key(uint8_t key) noexcept {
         compose_all_to_backbuf();
         flip_full();
     } else if (key == ' ' || key == 0x11U) {
-        g_ui.start_open = !g_ui.start_open;
-        const int sx = (g_ui.screen_w - 440) / 2;
-        const int sy = g_ui.taskbar_y - 350 - 8;
-        repaint_and_flip(Rect{sx - 6, sy - 6, 452, 362});
+        start_menu_toggle();
     } else if (key >= '1' && key <= '7') {
         const int wid = static_cast<int>(key - '1');
         open_window_instant(wid);
@@ -168,7 +193,14 @@ void check_standalone_esc() noexcept {
         s_esc_idle += 1U;
         if (s_esc_idle >= 3U) {
             s_esc_state = 0;
-            g_ui.should_exit = true;
+            if (g_ui.start_open || g_ui.quick_menu_open) {
+                g_ui.start_open = false;
+                g_ui.quick_menu_open = false;
+                compose_all_to_backbuf();
+                flip_full();
+            } else {
+                g_ui.should_exit = true;
+            }
         }
     }
 }
@@ -239,7 +271,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio limpio FipSOs v7.1 (1-7 apps | ESC/Q TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v7.2 (Super=Inicio | 1-7 | Q TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;
@@ -259,14 +291,17 @@ void process_mouse_events() noexcept {
     const MousePacketState ms = unpack_mouse_state(static_cast<uint64_t>(mraw));
     if (ms.event_seq == g_ui.mouse_seq && ms.buttons == g_ui.mouse_btns) return;
 
-    const bool left_down = (ms.buttons & MOUSE_BTN_LEFT) != 0U;
-    const bool was_down  = (g_ui.prev_btns & MOUSE_BTN_LEFT) != 0U;
+    const bool left_down  = (ms.buttons & MOUSE_BTN_LEFT) != 0U;
+    const bool was_down   = (g_ui.prev_btns & MOUSE_BTN_LEFT) != 0U;
+    const bool right_down = (ms.buttons & MOUSE_BTN_RIGHT) != 0U;
+    const bool was_rdown  = (g_ui.prev_btns & MOUSE_BTN_RIGHT) != 0U;
     g_ui.mouse_x    = ms.x;
     g_ui.mouse_y    = ms.y;
     g_ui.mouse_btns = ms.buttons;
     g_ui.mouse_seq  = ms.event_seq;
 
-    if (left_down && !was_down)       wm_handle_left_press(ms.x, ms.y);
+    if (right_down && !was_rdown)     wm_handle_right_press(ms.x, ms.y);
+    else if (left_down && !was_down)  wm_handle_left_press(ms.x, ms.y);
     else if (!left_down && was_down)  g_ui.dragging_win = -1;
     else                              wm_handle_pointer_motion(ms.x, ms.y, ms.buttons);
     g_ui.prev_btns = ms.buttons;
@@ -278,6 +313,7 @@ void open_window_instant(int wid) noexcept {
     if (wid < 0 || wid >= CompositorState::kWinCount) return;
     const bool need_load = (!g_ui.wins[wid].open) || (wid == 2 && g_ui.exp_count == 0);
     g_ui.start_open = false;
+    g_ui.quick_menu_open = false;
     g_ui.wins[wid].workspace = g_ui.current_ws;
     focus_window(wid);
     compose_all_to_backbuf();
@@ -301,6 +337,7 @@ void open_window_instant(int wid) noexcept {
 int64_t exec_child_capturing(const char* prog, const char* const* argv, const char* log_path, bool append, bool detach_stdin) noexcept {
     using namespace fipsos;
     g_ui.start_open = false;
+    g_ui.quick_menu_open = false;
     const int64_t saved_in  = detach_stdin ? sys_dup(FD_STDIN) : -1;
     const int64_t saved_out = (log_path != nullptr) ? sys_dup(FD_STDOUT) : -1;
     const int64_t saved_err = (log_path != nullptr) ? sys_dup(FD_STDERR) : -1;
@@ -350,24 +387,32 @@ extern "C" void desktop_main() noexcept {
     using namespace fipsos;
     using namespace fipsos::ui;
 
-    print_literal("[desktop_ui.elf] FipSOs v7.1 Modular Desktop Compositor (XSAVE64 | CAP | ext2) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v7.2 Split Dock Desktop Compositor (Super | FPS | XSAVE64) activo!\n");
 
-    g_ui.pid              = sys_getpid();
-    g_ui.fb_fd            = sys_open("/dev/fb0", O_RDWR);
-    g_ui.mouse_fd         = sys_open("/dev/input/mouse0", O_RDWR);
-    g_ui.net_fd           = sys_open("/dev/net/eth0", O_RDWR);
-    g_ui.accel_fd         = sys_open("/dev/accel/accel0", O_RDWR);
-    g_ui.model_fd         = sys_open("/models/avatar_v1.bin", O_RDONLY);
-    g_ui.dragging_win     = -1;
-    g_ui.hover_dock       = -1;
-    g_ui.hover_start_tile = -1;
-    g_ui.start_open       = false;
-    g_ui.should_exit      = false;
+    g_ui.pid                = sys_getpid();
+    g_ui.fb_fd              = sys_open("/dev/fb0", O_RDWR);
+    g_ui.mouse_fd           = sys_open("/dev/input/mouse0", O_RDWR);
+    g_ui.net_fd             = sys_open("/dev/net/eth0", O_RDWR);
+    g_ui.accel_fd           = sys_open("/dev/accel/accel0", O_RDWR);
+    g_ui.model_fd           = sys_open("/models/avatar_v1.bin", O_RDONLY);
+    g_ui.dragging_win       = -1;
+    g_ui.hover_dock         = -1;
+    g_ui.hover_start_tile   = -1;
+    g_ui.hover_quick_item   = -1;
+    g_ui.hover_desktop_icon = -1;
+    g_ui.hover_fps_sigil    = false;
+    g_ui.start_open         = false;
+    g_ui.quick_menu_open    = false;
+    g_ui.should_exit        = false;
+    g_ui.start_query[0]     = '\0';
+    g_ui.start_query_len    = 0;
+    g_ui.recent_count       = 0;
+    g_ui.recents_loaded     = false;
 
     if (g_ui.fb_fd < 0) sys_exit(1);
 
     query_framebuffer_geometry();
-    g_ui.taskbar_h = 48;
+    g_ui.taskbar_h = 64;
     g_ui.taskbar_y = g_ui.screen_h - g_ui.taskbar_h;
 
     const size_t kBackbufBytes = static_cast<size_t>(g_ui.screen_h) * static_cast<size_t>(g_ui.fb_pitch);
@@ -386,6 +431,7 @@ extern "C" void desktop_main() noexcept {
     // Populate real RAM/RTC/SMP live telemetry and cursor coordinates BEFORE rendering the very first frame
     refresh_kernel_telemetry();
     refresh_live_kernel_telemetry();
+    refresh_live_containers();
     read_bat0_telemetry(true);
     refresh_ai_guard_cache();
     if (g_ui.mouse_fd >= 0) {
@@ -416,7 +462,7 @@ extern "C" void desktop_main() noexcept {
         const int64_t key = sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_POLL_KEY, 0ULL);
         if (key > 0) {
             had_event = true;
-            handle_key(static_cast<uint8_t>(key & 0xFF));
+            handle_key_event(static_cast<uint32_t>(key));
         } else {
             check_standalone_esc();
         }
@@ -434,21 +480,22 @@ extern "C" void desktop_main() noexcept {
             if (g_ui.sys_tel.irq0_ticks >= last_tel_tick + 50ULL) {
                 last_tel_tick = g_ui.sys_tel.irq0_ticks;
                 read_bat0_telemetry(false);
+                refresh_live_containers();
                 push_spark_sample(static_cast<uint8_t>(10U + ((g_ui.sys_tel.daemon_switches * 5U) % 24U)));
-                repaint_and_flip(Rect{g_ui.screen_w - 360, g_ui.taskbar_y + 6, 348, 36});
-                repaint_and_flip(Rect{g_ui.screen_w - 392, 10, 380, 34});
+                repaint_and_flip(Rect{14, g_ui.taskbar_y + 2, (g_ui.screen_w / 2) - 52, g_ui.taskbar_h - 4});
             }
         }
     }
 
     sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 0ULL);
+    destroy_wallpaper_buf();
     if (g_ui.model_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.model_fd));
     if (g_ui.accel_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.accel_fd));
     if (g_ui.net_fd >= 0)   sys_close(static_cast<uint64_t>(g_ui.net_fd));
     if (g_ui.mouse_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.mouse_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v7.0:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v7.2:/$\n");
     sys_exit(0);
 }
 

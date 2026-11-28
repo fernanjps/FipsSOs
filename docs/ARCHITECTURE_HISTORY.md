@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v7.1)
+# FipSOs Architecture & Phase History (v0.1 – v7.2)
 
 ## 1. Framekernel Architecture (Layers 0 – 3)
 
@@ -31,11 +31,11 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 - **`ostd/src/fb_console/`**: `mod.rs`, `ansi.rs`, `render.rs`, `dma.rs`, `scrollback.rs`.
 - **`linux_abi/src/`**: `lib.rs`, `elf.rs`, `tarfs.rs`, `net_80211.rs`, `container.rs`, `container_ctl.rs`, `container_img.rs`, `diskfs/` (`mod.rs`, `ops.rs`, `inode.rs`), `fat32/` (`mod.rs`, `format.rs`, `partition.rs`), `ext2/` (`mod.rs`, `superblock.rs`, `alloc.rs`, `inode.rs`, `dir.rs`, `ops_dir.rs`), `vfs/` (`mod.rs`, `mount.rs`, `ops.rs`, `file_nodes.rs`, `links.rs`, `page_cache.rs`, `block_dev.rs`, `procfs_extra.rs`, `telemetry.rs`, `ioctl.rs`, `fd_table.rs`, `devfs_sysfs.rs`, `dir.rs`, `pipe.rs`, `unix_sock.rs`).
 - **`linux_abi/src/syscall/`**: `mod.rs`, `cap_sys.rs`, `sock_ipc.rs`, `fs.rs`, `fs_dir.rs`, `fd_ops.rs`, `link_sys.rs`, `perf_sys.rs`, `epoll.rs`, `futex_sig.rs`, `process.rs`, `mem.rs`, `compat.rs`, `dispatch_ext.rs`, `httpd_bg.rs`, `net_sys.rs`, `sandbox.rs`, `sysinfo.rs`.
-- **`userland/`, `c_std_userland/`, `cpp_userland/`**: Rust `#![no_std]` NPU crate + C11 POSIX binaries (`fipsos_sh`, `perf_cli.c`, `docker_fips.c`, `dyn/*`, `ext2_pc_perf_probe.c`, `avx_smp_probe.c`, `v71_soundness_probe.c`, `lua/`, `tcc`) + C++20 compositor (`desktop_ui.cpp`, `ui_*.cpp`, `avatar_cpp.cpp`).
+- **`userland/`, `c_std_userland/`, `cpp_userland/`**: Rust `#![no_std]` NPU crate + C11 POSIX binaries (`fipsos_sh`, `perf_cli.c`, `docker_fips.c`, `dyn/*`, `ext2_pc_perf_probe.c`, `avx_smp_probe.c`, `v71_soundness_probe.c`, `lua/`, `tcc`) + C++20 compositor (`desktop_ui.cpp`, `ui_renderer.cpp`, `ui_wallpaper.cpp`, `ui_fps_logo.hpp`, `ui_split_dock.cpp`, `ui_start_menu.cpp`, `ui_*.cpp`, `avatar_cpp.cpp`).
 
 ---
 
-## 3. Phase History Summary (up to v7.1)
+## 3. Phase History Summary (up to v7.2)
 
 - **v1.x – v3.x (Foundation & POSIX):** Limine higher-half boot, Framekernel split, VMO/Channel capabilities, ELF64 W^X loader, TarFS/FAT32/DiskFS, SMP, e1000e + DHCP + TCP/HTTP, PS/2 mouse/keyboard, C11 shell & editor (`fipsos_sh`, `kilo`).
 - **v4.x (Userland Ecosystem & 3D Desktop):** `busybox`, `tcc` + C sysroot, `lua`, `goose_userland` (`goose_mon`, `goose_audit`, `fips_ai`), C++20 `desktop_ui.elf` compositor with Phong 3D Z-buffer, multi-window WM, clipboard, and AI Security Center.
@@ -93,6 +93,11 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
   - Closed Layer 0 soundness boundary: restricted `switch_cr3`/`create_process_pml4` to `pub(crate)` inside `ostd` while exposing opaque verified `VmSpaceToken` across Layers 1–3, and replaced lifetime-erased `FfiJail` raw addresses with borrow-scoped `ScopedFfiGrant<'a>` (`execute_scoped`) enforcing lifetime bounds, alignment, range checks, and non-overlap.
   - Wired `kernel_objects::Executor` into `kernel_main::boot_checks` running real cooperative `Channel::read_msg_async().await` + `yield_now().await` tasks, added `Rights::DUPLICATE`, `TransferredHandle`, `Channel::send_transferred`/`recv_transferred`, and `HandleTable` inheritance policies (`clone_for_fork`, `retain_for_exec`, `close_all`), exposed via `SYS_FIPS_CAP = 501` (`cap_sys.rs`).
   - Eliminated DiskFS superblock read-error auto-formatting (`diskfs/{ops.rs,mod.rs}`) replacing silent format fallbacks with `-EIO` and protected mode unless LBA 0 + LBA 1 are verified all-zero; added real `AF_UNIX` stream/datagram `socketpair`/`shutdown`/`recvmsg`/`sendmsg` (`vfs/unix_sock.rs`, `syscall/sock_ipc.rs`) and CPUID `RDSEED`/`RDRAND` + RFC 8439 ChaCha20 `sys_getrandom` (`ostd/src/arch/x86_64/entropy.rs`), verified by `/bin/v71_soundness_probe`.
+- **v7.2 (C++20 Split Dock Desktop Redesign, Vector `FPS` Sigil, Start Menu w/ Search & Real Recents, Physical `Super` Key):**
+  - Added extended PS/2 (`0xE0 0x5B`/`0x5C` & break `0xDB`/`0xDC`) and USB xHCI HID (`0xE3`/`0xE7` + GUI modifier mask `0x88`) `Super`/`Meta` tap + `Super + Key` combo decoding (`GUI_EV_SUPER_TAP = 0x1001`, `GUI_EV_SUPER_COMBO_BASE = 0x1100`) in `ostd/src/arch/x86_64/keyboard.rs`, `ostd/src/bus/usb/xhci_hid.rs`, `xhci.rs`, and `FB_IOCTL_POLL_KEY` without polluting TTY input.
+  - Replaced gradient wallpaper with a 22-triangle barycentric polygonal background mesh (deep plum/violet + burnt amber/orange) precomputed into an `mmap`'d offscreen RAM buffer (`ui_wallpaper.cpp`, unmapped on exit for 0 leaked frames).
+  - Created pure-vector geometric `FPS` monogram renderer (`ui_fps_logo.hpp`, straight serifless stem + angular `P`/`O` + connected chamfered `S` with amber-to-orange gradient & warm radial halo) centered between two floating translucent Split Dock capsules (`ui_split_dock.cpp`: left live CMOS date/time + `BAT0` + `ETH0` + `ES` + RAM/containers + workspaces `1..4`; right 7 native FipSOs icons).
+  - Added floating Start Menu (`ui_start_menu.cpp`) centered directly above the `FPS` sigil with live keyboard filtering, 8 native apps, real `Recientes` populated from `/mnt/ext2`, `/mnt/fat0`, and `/disk` (+ Explorer/Editor history), session buttons (`Volver TTY`, `Reiniciar`, `Apagar`), right-click `Win+X` technical menu, and global `Super`/`Super+E`/`Super+T`/`Super+M`/`Super+D` shortcuts.
 
 ---
 

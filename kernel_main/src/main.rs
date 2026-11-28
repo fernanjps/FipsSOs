@@ -36,7 +36,7 @@ fn fipsos_main() {
     linux_abi::init();
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v7.1 activo (Soundness | XSAVE64 | VmSpaceToken | CAP)."
+        "[FipSOs] Framekernel FipSOs v7.2 activo (Split Dock | Vector FPS | Super Key | XSAVE64)."
     );
 
     boot_checks::run_boot_diagnostics();

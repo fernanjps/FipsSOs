@@ -6,9 +6,15 @@ use crate::sync::SpinLock;
 pub const PS2_DATA_PORT: u16 = 0x60;
 pub const PS2_STATUS_PORT: u16 = 0x64;
 
-const KEY_RING_CAPACITY: usize = 256;
+/// Dedicated GUI key events returned by `try_pop_gui_key_event` (`FB_IOCTL_POLL_KEY`)
+/// without injecting control bytes into normal TTY streams.
+pub const GUI_EV_SUPER_TAP: u16 = 0x1001;
+pub const GUI_EV_SUPER_COMBO_BASE: u16 = 0x1100;
 
-/// Scancode Set 1 unshifted lookup table for make codes `0x00..0x5D` (`0x5B`/`0x5C` = Windows Super Key -> `0x11`).
+const KEY_RING_CAPACITY: usize = 256;
+const GUI_EV_CAPACITY: usize = 64;
+
+/// Scancode Set 1 unshifted lookup table for make codes `0x00..0x5D` (`0x5B`/`0x5C` handled as extended Super).
 static SCANCODE_SET1_NORMAL: [u8; 93] = [
     0,    0x1B, b'1', b'2', b'3', b'4', b'5', b'6', // 0x00..0x07
     b'7', b'8', b'9', b'0', b'-', b'=', 0x08, b' ', // 0x08..0x0F (0x0E = Backspace, 0x0F = Tab->Space)
@@ -21,7 +27,7 @@ static SCANCODE_SET1_NORMAL: [u8; 93] = [
     0,    0,    0,    0,    0,    0,    0,    b'7', // 0x40..0x47
     b'8', b'9', b'-', b'4', b'5', b'6', b'+', b'1', // 0x48..0x4F
     b'2', b'3', b'0', b'.', 0,    0,    0,    0,    // 0x50..0x57
-    0,    0,    0,    0x11, 0x11,                   // 0x58..0x5C (0x5B = LWin, 0x5C = RWin)
+    0,    0,    0,    0,    0,                      // 0x58..0x5C
 ];
 
 /// Scancode Set 1 shifted lookup table for make codes `0x00..0x5D`.
@@ -37,7 +43,7 @@ static SCANCODE_SET1_SHIFTED: [u8; 93] = [
     0,    0,    0,    0,    0,    0,    0,    b'7', // 0x40..0x47
     b'8', b'9', b'-', b'4', b'5', b'6', b'+', b'1', // 0x48..0x4F
     b'2', b'3', b'0', b'.', 0,    0,    0,    0,    // 0x50..0x57
-    0,    0,    0,    0x11, 0x11,                   // 0x58..0x5C
+    0,    0,    0,    0,    0,                      // 0x58..0x5C
 ];
 
 struct KeyboardState {
@@ -45,12 +51,19 @@ struct KeyboardState {
     head: usize,
     tail: usize,
     len: usize,
+    gui_ev_buf: [u16; GUI_EV_CAPACITY],
+    gui_ev_head: usize,
+    gui_ev_tail: usize,
+    gui_ev_len: usize,
     left_shift: bool,
     right_shift: bool,
     left_alt: bool,
     right_alt: bool,
     left_ctrl: bool,
     right_ctrl: bool,
+    left_super: bool,
+    right_super: bool,
+    super_combo_used: bool,
     caps_lock: bool,
     extended: bool,
     waker: Option<Waker>,
@@ -63,16 +76,41 @@ impl KeyboardState {
             head: 0,
             tail: 0,
             len: 0,
+            gui_ev_buf: [0; GUI_EV_CAPACITY],
+            gui_ev_head: 0,
+            gui_ev_tail: 0,
+            gui_ev_len: 0,
             left_shift: false,
             right_shift: false,
             left_alt: false,
             right_alt: false,
             left_ctrl: false,
             right_ctrl: false,
+            left_super: false,
+            right_super: false,
+            super_combo_used: false,
             caps_lock: false,
             extended: false,
             waker: None,
         }
+    }
+
+    fn push_gui_ev(&mut self, ev: u16) {
+        if self.gui_ev_len < GUI_EV_CAPACITY {
+            self.gui_ev_buf[self.gui_ev_tail] = ev;
+            self.gui_ev_tail = (self.gui_ev_tail + 1) % GUI_EV_CAPACITY;
+            self.gui_ev_len += 1;
+        }
+    }
+
+    fn pop_gui_ev(&mut self) -> Option<u16> {
+        if self.gui_ev_len == 0 {
+            return None;
+        }
+        let ev = self.gui_ev_buf[self.gui_ev_head];
+        self.gui_ev_head = (self.gui_ev_head + 1) % GUI_EV_CAPACITY;
+        self.gui_ev_len -= 1;
+        Some(ev)
     }
 
     fn push_byte(&mut self, byte: u8) -> Option<Waker> {
@@ -109,6 +147,22 @@ impl KeyboardState {
                     self.right_alt = false;
                 } else if make == 0x1D {
                     self.right_ctrl = false;
+                } else if make == 0x5B {
+                    self.left_super = false;
+                    if !self.right_super {
+                        if !self.super_combo_used {
+                            self.push_gui_ev(GUI_EV_SUPER_TAP);
+                        }
+                        self.super_combo_used = false;
+                    }
+                } else if make == 0x5C {
+                    self.right_super = false;
+                    if !self.left_super {
+                        if !self.super_combo_used {
+                            self.push_gui_ev(GUI_EV_SUPER_TAP);
+                        }
+                        self.super_combo_used = false;
+                    }
                 }
                 return None;
             }
@@ -118,6 +172,20 @@ impl KeyboardState {
             }
             if scancode == 0x1D {
                 self.right_ctrl = true;
+                return None;
+            }
+            if scancode == 0x5B {
+                if !self.left_super && !self.right_super {
+                    self.super_combo_used = false;
+                }
+                self.left_super = true;
+                return None;
+            }
+            if scancode == 0x5C {
+                if !self.left_super && !self.right_super {
+                    self.super_combo_used = false;
+                }
+                self.right_super = true;
                 return None;
             }
             return match scancode {
@@ -194,8 +262,6 @@ impl KeyboardState {
                     crate::fb_console::reset_scroll();
                     self.push_byte(0x7F)
                 }
-                // Left Win (0x5B) / Right Win (0x5C) -> 0x11 (DC1 / Win Super key)
-                0x5B | 0x5C => self.push_byte(0x11),
                 // Keypad Enter (0x1C with E0)
                 0x1C => {
                     crate::fb_console::reset_scroll();
@@ -270,6 +336,14 @@ impl KeyboardState {
 
                 let idx = code as usize;
                 if idx >= SCANCODE_SET1_NORMAL.len() {
+                    return None;
+                }
+                if self.left_super || self.right_super {
+                    let base_ch = SCANCODE_SET1_NORMAL[idx];
+                    if base_ch.is_ascii_lowercase() || base_ch.is_ascii_digit() {
+                        self.super_combo_used = true;
+                        self.push_gui_ev(GUI_EV_SUPER_COMBO_BASE | (base_ch as u16));
+                    }
                     return None;
                 }
                 let shift = self.left_shift || self.right_shift;
@@ -419,6 +493,30 @@ pub fn try_pop_key_nonblocking() -> Option<u8> {
     }
 
     super::serial::try_read_byte()
+}
+
+/// Enqueues a GUI-only key event (`GUI_EV_SUPER_TAP` or `GUI_EV_SUPER_COMBO_BASE | ch`)
+/// from an external input driver such as USB xHCI HID.
+pub fn push_gui_event(ev: u16) {
+    if let Some(mut guard) = KEYBOARD.try_lock() {
+        guard.push_gui_ev(ev);
+    } else {
+        KEYBOARD.lock().push_gui_ev(ev);
+    }
+}
+
+/// Pops the next GUI key event (`Super` tap/combo first, otherwise standard decoded byte)
+/// for `FB_IOCTL_POLL_KEY`.
+pub fn try_pop_gui_key_event() -> Option<u32> {
+    crate::bus::xhci::poll_xhci_events();
+    if let Some(ev) = KEYBOARD.lock().pop_gui_ev() {
+        return Some(ev as u32);
+    }
+    let ch = try_pop_key_nonblocking();
+    if let Some(ev) = KEYBOARD.lock().pop_gui_ev() {
+        return Some(ev as u32);
+    }
+    ch.map(|b| b as u32)
 }
 
 /// Non-blocking check returning `true` if a decoded key byte is queued in the PS/2 ring buffer.

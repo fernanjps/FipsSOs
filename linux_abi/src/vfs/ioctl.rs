@@ -50,7 +50,7 @@ impl CapabilityVfs {
             let _ = ostd::storage::flush_all_caches();
             let ahci = ostd::storage::ahci_snapshot();
             let note_text = alloc::format!(
-                "[DiskFS] Nota persistente de usuario FipSOs v6.4\n\
+                "[DiskFS] Nota persistente de usuario FipSOs v7.2\n\
                  Timestamp IRQ0: {} ticks\n\
                  Dispositivo: Intel ICH9 SATA AHCI 00:1f.2 (Port {})\n\
                  LBA Lecturas: {} sectores | LBA Escrituras: {} sectores\n\
@@ -96,8 +96,8 @@ impl CapabilityVfs {
             return Ok(0);
         }
         if request == FB_IOCTL_POLL_KEY {
-            let key_byte = ostd::arch::keyboard::try_pop_key_nonblocking().unwrap_or(0);
-            return Ok(key_byte as u64);
+            let key_ev = ostd::arch::keyboard::try_pop_gui_key_event().unwrap_or(0);
+            return Ok(key_ev as u64);
         }
         if request == FB_IOCTL_SET_DESKTOP_MODE {
             let enabled = arg != 0;

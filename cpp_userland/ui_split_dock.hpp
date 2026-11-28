@@ -1,0 +1,16 @@
+#pragma once
+#include "ui_renderer.hpp"
+
+namespace fipsos::ui {
+
+void draw_desktop_shortcuts() noexcept;
+void draw_taskbar() noexcept;
+void open_explorer_at(const char* preferred_dir) noexcept;
+
+void split_dock_sigil_bounds(int& cx, int& cy, int& half_w, int& half_h) noexcept;
+bool split_dock_handle_left_click(int mx, int my) noexcept;
+bool split_dock_handle_right_click(int mx, int my) noexcept;
+bool split_dock_handle_desktop_click(int mx, int my) noexcept;
+void split_dock_update_hover(int mx, int my) noexcept;
+
+} // namespace fipsos::ui

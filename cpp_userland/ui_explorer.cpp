@@ -1,5 +1,6 @@
 #include "ui_explorer.hpp"
 #include "ui_wm.hpp"
+#include "ui_start_menu.hpp"
 #include "ui_apps.hpp"
 #include "ui_editor.hpp"
 #include "ui_img_preview.hpp"
@@ -47,6 +48,7 @@ void sanitize_copy_line(char* dst, size_t cap, const char* src, size_t len) noex
 }
 
 void preview_vfs_file(const char* full_path, const char* display_name) noexcept {
+    record_recent_file(full_path, display_name);
     set_cstr(g_ui.exp_preview_title, sizeof(g_ui.exp_preview_title), display_name);
     g_ui.exp_preview_line_count = 0;
     clear_image_preview();

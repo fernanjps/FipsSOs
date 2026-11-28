@@ -71,6 +71,8 @@ pub struct XhciHidSlot {
     pub int_enqueue: usize,
     pub int_cycle: u32,
     pub prev_kbd_keys: [u8; 6],
+    pub prev_kbd_mod: u8,
+    pub super_combo_used: bool,
 }
 
 impl XhciHidSlot {
@@ -416,6 +418,8 @@ pub unsafe fn enumerate_port(ctx: &mut XhciRingCtx, port_idx: u8) -> Result<Xhci
         int_enqueue: 0,
         int_cycle: 1,
         prev_kbd_keys: [0; 6],
+        prev_kbd_mod: 0,
+        super_combo_used: false,
     };
 
     // GET_DESCRIPTOR (Configuration, index 0, len=64)
@@ -522,12 +526,49 @@ pub fn decode_hid_boot_keycode(modifier: u8, keycode: u8) {
         0x50 => super::push_hid_bytes(b"\x1b[D"),  // Left
         0x51 => super::push_hid_bytes(b"\x1b[B"),  // Down
         0x52 => super::push_hid_bytes(b"\x1b[A"),  // Up
-        _ => {
-            if let Some(b) = hid_keycode_to_ascii(modifier, keycode) {
-                super::push_hid_bytes(&[b]);
+        0xE3 | 0xE7 => crate::arch::x86_64::keyboard::push_gui_event(crate::arch::x86_64::keyboard::GUI_EV_SUPER_TAP),
+        _ => if let Some(b) = hid_keycode_to_ascii(modifier, keycode) {
+            super::push_hid_bytes(&[b]);
+        },
+    }
+}
+
+/// Decodes a boot USB HID keyboard report, separating `Super` taps/combos from TTY keys.
+pub fn handle_hid_kbd_report(
+    slot: &mut XhciHidSlot,
+    rep: &[u8; 8],
+    kbd_keys: &mut [(u8, u8); 16],
+    kbd_count: &mut usize,
+    gui_events: &mut [u16; 16],
+    gui_ev_count: &mut usize,
+) {
+    use crate::arch::x86_64::keyboard::{GUI_EV_SUPER_COMBO_BASE, GUI_EV_SUPER_TAP};
+    let modifier = rep[0];
+    let has_gui_key = |m: u8, ks: &[u8]| (m & 0x88) != 0 || ks.iter().any(|&x| x == 0xE3 || x == 0xE7);
+    let prev_gui = has_gui_key(slot.prev_kbd_mod, &slot.prev_kbd_keys);
+    let now_gui = has_gui_key(modifier, &rep[2..8]);
+    if !prev_gui && now_gui {
+        slot.super_combo_used = false;
+    }
+    for &k in &rep[2..8] {
+        if k == 0 || k == 0xE3 || k == 0xE7 || slot.prev_kbd_keys.contains(&k) { continue; }
+        if now_gui {
+            let ch = match k { 0x04..=0x1D => Some(b'a' + (k - 0x04)), 0x1E..=0x26 => Some(b'1' + (k - 0x1E)), 0x27 => Some(b'0'), _ => None };
+            if let Some(c) = ch {
+                slot.super_combo_used = true;
+                if *gui_ev_count < gui_events.len() { gui_events[*gui_ev_count] = GUI_EV_SUPER_COMBO_BASE | (c as u16); *gui_ev_count += 1; }
             }
+        } else if *kbd_count < kbd_keys.len() {
+            kbd_keys[*kbd_count] = (modifier, k);
+            *kbd_count += 1;
         }
     }
+    if prev_gui && !now_gui {
+        if !slot.super_combo_used && *gui_ev_count < gui_events.len() { gui_events[*gui_ev_count] = GUI_EV_SUPER_TAP; *gui_ev_count += 1; }
+        slot.super_combo_used = false;
+    }
+    slot.prev_kbd_mod = modifier;
+    slot.prev_kbd_keys.copy_from_slice(&rep[2..8]);
 }
 
 pub fn process_hid_boot_report(report: &[u8]) {

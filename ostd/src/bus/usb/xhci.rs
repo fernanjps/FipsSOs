@@ -9,7 +9,7 @@ use super::xhci_hid::{
     COMP_SHORT_PACKET, COMP_STALL, COMP_SUCCESS, COMP_USB_TX_ERR, EVENT_RING_ENTRIES,
     TRB_TYPE_TRANSFER_EVENT,
 };
-pub use super::xhci_hid::{decode_hid_boot_keycode, process_hid_boot_report};
+pub use super::xhci_hid::{decode_hid_boot_keycode, handle_hid_kbd_report, process_hid_boot_report};
 use super::{UsbControllerKind, UsbControllerTelemetry, USB_CONTROLLERS, USB_CTRL_TIMEOUT_MS, USB_INITIALIZED};
 
 pub const XHCI_MMIO_SIZE: usize = 0x10000;
@@ -355,6 +355,8 @@ pub fn poll_xhci_events() {
     let mut mouse_count = 0usize;
     let mut kbd_keys = [(0u8, 0u8); 16];
     let mut kbd_count = 0usize;
+    let mut gui_events = [0u16; 16];
+    let mut gui_ev_count = 0usize;
 
     {
         let mut guard = match XHCI_DRIVER.try_lock() {
@@ -404,14 +406,14 @@ pub fn poll_xhci_events() {
                     }
                     match slot.kind {
                         HidDeviceKind::Keyboard => {
-                            let modifier = rep[0];
-                            for &k in &rep[2..8] {
-                                if k != 0 && !slot.prev_kbd_keys.contains(&k) && kbd_count < kbd_keys.len() {
-                                    kbd_keys[kbd_count] = (modifier, k);
-                                    kbd_count += 1;
-                                }
-                            }
-                            slot.prev_kbd_keys.copy_from_slice(&rep[2..8]);
+                            handle_hid_kbd_report(
+                                slot,
+                                &rep,
+                                &mut kbd_keys,
+                                &mut kbd_count,
+                                &mut gui_events,
+                                &mut gui_ev_count,
+                            );
                         }
                         HidDeviceKind::Mouse => {
                             if mouse_count < mouse_events.len() {
@@ -444,6 +446,9 @@ pub fn poll_xhci_events() {
 
     for &(modifier, keycode) in &kbd_keys[..kbd_count] {
         decode_hid_boot_keycode(modifier, keycode);
+    }
+    for &ev in &gui_events[..gui_ev_count] {
+        crate::arch::x86_64::keyboard::push_gui_event(ev);
     }
     for &(buttons, dx, dy, wheel) in &mouse_events[..mouse_count] {
         crate::arch::mouse::inject_usb_hid_report(buttons, dx, dy, wheel);

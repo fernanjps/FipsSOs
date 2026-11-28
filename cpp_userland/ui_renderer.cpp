@@ -379,14 +379,6 @@ void draw_button(int x, int y, int w, int h, const char* label, uint32_t bg, uin
     draw_text_centered(label, x, y, w, h, fg);
 }
 
-void draw_win11_logo(int cx, int cy, int half_sz, uint32_t c_tl, uint32_t c_tr, uint32_t c_bl, uint32_t c_br) noexcept {
-    const int q = half_sz - 1;
-    fill_rect(cx - half_sz, cy - half_sz, q, q, c_tl);
-    fill_rect(cx + 1,       cy - half_sz, q, q, c_tr);
-    fill_rect(cx - half_sz, cy + 1,       q, q, c_bl);
-    fill_rect(cx + 1,       cy + 1,       q, q, c_br);
-}
-
 void draw_icon_pulse(int x, int y) noexcept {
     fill_round_rect(x, y, 20, 20, 4, 0x0A2E3D);
     stroke_round_rect(x, y, 20, 20, 4, 0x00F5D4);
@@ -439,65 +431,6 @@ void draw_mouse_cursor_sprite(int mx, int my, uint8_t btns) noexcept {
         for (int dx = 0; dx < 7; ++dx) {
             if (kArrow[dy][dx] == 1U) put_px(mx + dx, my + dy, 0x0D1526);
             else if (kArrow[dy][dx] == 2U) put_px(mx + dx, my + dy, core);
-        }
-    }
-}
-
-void init_wallpaper_luts() noexcept {
-    const int w = (g_ui.screen_w > 0 && g_ui.screen_w <= CompositorState::kMaxW) ? g_ui.screen_w : 1024;
-    const int h = (g_ui.screen_h > 0 && g_ui.screen_h <= CompositorState::kMaxH) ? g_ui.screen_h : 768;
-    const bool slate = (g_ui.theme_id == 1U);
-    for (int x = 0; x < w; ++x) {
-        const float fx    = static_cast<float>(x) * (1.0f / static_cast<float>(w));
-        const float bloom = sinf_fast((fx - 0.15f) * kPi);
-        const float bpos  = (bloom > 0.0f) ? bloom : 0.0f;
-        if (slate) {
-            g_ui.bg_xr[x] = static_cast<uint8_t>(12.0f + bpos * 18.0f);
-            g_ui.bg_xg[x] = static_cast<uint8_t>(14.0f + bpos * 22.0f);
-            g_ui.bg_xb[x] = static_cast<uint8_t>(18.0f + bpos * 28.0f);
-        } else {
-            g_ui.bg_xr[x] = static_cast<uint8_t>(6.0f + bpos * 18.0f);
-            g_ui.bg_xg[x] = static_cast<uint8_t>(14.0f + bpos * 44.0f);
-            g_ui.bg_xb[x] = static_cast<uint8_t>(30.0f + bpos * 72.0f);
-        }
-    }
-    for (int y = 0; y < h; ++y) {
-        const float fy   = static_cast<float>(y) * (1.0f / static_cast<float>(h));
-        const float wave = sinf_fast((1.0f - fy) * 2.2f);
-        const float wpos = (wave > 0.0f) ? wave : 0.0f;
-        if (slate) {
-            g_ui.bg_yr[y] = static_cast<uint8_t>(10.0f + fy * 10.0f + wpos * 10.0f);
-            g_ui.bg_yg[y] = static_cast<uint8_t>(12.0f + (1.0f - fy) * 14.0f + wpos * 12.0f);
-            g_ui.bg_yb[y] = static_cast<uint8_t>(16.0f + (1.0f - fy) * 18.0f + wpos * 16.0f);
-        } else {
-            g_ui.bg_yr[y] = static_cast<uint8_t>(4.0f + fy * 10.0f + wpos * 8.0f);
-            g_ui.bg_yg[y] = static_cast<uint8_t>(10.0f + (1.0f - fy) * 28.0f + wpos * 22.0f);
-            g_ui.bg_yb[y] = static_cast<uint8_t>(22.0f + (1.0f - fy) * 48.0f + wpos * 34.0f);
-        }
-    }
-}
-
-void render_wallpaper_clipped() noexcept {
-    const int x0 = max_i(0, g_ui.clip.x);
-    const int y0 = max_i(0, g_ui.clip.y);
-    const int x1 = min_i(g_ui.screen_w, g_ui.clip.x + g_ui.clip.w);
-    const int y1 = min_i(g_ui.screen_h, g_ui.clip.y + g_ui.clip.h);
-    if (x0 >= x1 || y0 >= y1) return;
-
-    const int pitch_pixels = g_ui.fb_pitch / 4;
-    for (int y = y0; y < y1; ++y) {
-        uint32_t*      row = g_ui.backbuf + y * pitch_pixels;
-        const uint32_t yr  = g_ui.bg_yr[y];
-        const uint32_t yg  = g_ui.bg_yg[y];
-        const uint32_t yb  = g_ui.bg_yb[y];
-        for (int x = x0; x < x1; ++x) {
-            const int fold = ((x * 3 + y * 5) & 511);
-            const uint32_t rib = (fold < 256) ? static_cast<uint32_t>(fold >> 4)
-                                              : static_cast<uint32_t>((511 - fold) >> 4);
-            const uint32_t r = min_i(255, static_cast<int>(yr + g_ui.bg_xr[x] + (rib >> 1)));
-            const uint32_t g = min_i(255, static_cast<int>(yg + g_ui.bg_xg[x] + rib));
-            const uint32_t b = min_i(255, static_cast<int>(yb + g_ui.bg_xb[x] + rib + (rib >> 1)));
-            row[x] = (r << 16) | (g << 8) | b;
         }
     }
 }

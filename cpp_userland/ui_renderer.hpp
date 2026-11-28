@@ -120,12 +120,8 @@ struct CompositorState {
 
     static constexpr int kMaxW = 2560;
     static constexpr int kMaxH = 1600;
-    uint8_t bg_xr[kMaxW];
-    uint8_t bg_xg[kMaxW];
-    uint8_t bg_xb[kMaxW];
-    uint8_t bg_yr[kMaxH];
-    uint8_t bg_yg[kMaxH];
-    uint8_t bg_yb[kMaxH];
+    uint32_t* wallpaper_buf;
+    size_t    wallpaper_bytes;
 
     uint32_t sphere_tile[kSphereSize * kSphereSize];
     float    yaw_rad;
@@ -145,9 +141,25 @@ struct CompositorState {
     int            current_ws;
 
     bool start_open;
+    bool quick_menu_open;
     bool should_exit;
+    bool hover_fps_sigil;
     int  hover_dock;
     int  hover_start_tile;
+    int  hover_quick_item;
+    int  hover_desktop_icon;
+
+    char start_query[32];
+    int  start_query_len;
+    static constexpr int kMaxRecents = 5;
+    struct RecentFile {
+        char name[36];
+        char path[72];
+        bool is_dir;
+    };
+    RecentFile recents[kMaxRecents];
+    int        recent_count;
+    bool       recents_loaded;
 
     uint16_t mouse_x;
     uint16_t mouse_y;
@@ -247,15 +259,21 @@ void draw_text_centered(const char* s, int rx, int ry, int rw, int rh, uint32_t 
 void draw_button(int x, int y, int w, int h, const char* label, uint32_t bg, uint32_t border, uint32_t fg) noexcept;
 
 // Icons, Wallpaper, 3D Sphere & DMA Buffer Flips
-void draw_win11_logo(int cx, int cy, int half_sz, uint32_t c_tl, uint32_t c_tr, uint32_t c_bl, uint32_t c_br) noexcept;
 void draw_icon_pulse(int x, int y) noexcept;
 void draw_icon_orb3d(int x, int y) noexcept;
 void draw_icon_folder(int x, int y) noexcept;
 void draw_icon_rust_elf(int x, int y) noexcept;
 void draw_icon_tty(int x, int y) noexcept;
+void draw_icon_trash(int x, int y) noexcept;
+void draw_icon_globe(int x, int y) noexcept;
+void draw_icon_docker(int x, int y) noexcept;
+void draw_icon_editor(int x, int y) noexcept;
+void draw_icon_settings(int x, int y) noexcept;
+void draw_icon_shield(int x, int y) noexcept;
 void draw_mouse_cursor_sprite(int mx, int my, uint8_t btns) noexcept;
 void init_wallpaper_luts() noexcept;
 void render_wallpaper_clipped() noexcept;
+void destroy_wallpaper_buf() noexcept;
 void recompute_sphere_tile() noexcept;
 void flip_full() noexcept;
 void flip_dirty_rect(const Rect& r) noexcept;

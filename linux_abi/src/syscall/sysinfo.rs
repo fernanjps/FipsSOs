@@ -11,7 +11,7 @@ pub fn sys_uname(buf_addr: u64) -> i64 {
     let mut uts = [0u8; 390];
     let sysname = b"FipSOs\0";
     let host_str = crate::vfs::get_process_hostname(ostd::scheduler::active_slot());
-    let release = b"7.1.0-FipSOs\0";
+    let release = b"7.2.0-FipSOs\0";
     let version = b"#1 SMP Framekernel\0";
     let machine = b"x86_64\0";
     let domain = b"(none)\0";

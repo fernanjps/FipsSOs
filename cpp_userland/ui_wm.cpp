@@ -1,4 +1,6 @@
 #include "ui_wm.hpp"
+#include "ui_split_dock.hpp"
+#include "ui_start_menu.hpp"
 #include "ui_explorer.hpp"
 #include "ui_apps.hpp"
 #include "ui_live_monitor.hpp"
@@ -30,49 +32,24 @@ void focus_window(int wid) noexcept {
     g_ui.z_order[CompositorState::kWinCount - 1] = wid;
 }
 
-void draw_desktop_shortcuts() noexcept {
-    const int pill_w = 372;
-    const int pill_x = g_ui.screen_w - pill_w - 16;
-    blend_round_rect(pill_x, 12, pill_w, 30, 6, 0x0B1628, 204);
-    stroke_round_rect(pill_x, 12, pill_w, 30, 6, 0x26466D);
-
-    const uint32_t used_mib  = g_ui.sys_tel.ram_used_kib / 1024U;
-    const uint32_t total_mib = (g_ui.sys_tel.ram_total_kib > 0U) ? (g_ui.sys_tel.ram_total_kib / 1024U) : 504U;
-    size_t p = 0;
-    p = fmt_str(g_ui.fmt, p, "FipSOs v7.1 | CR3 ");
-    p = fmt_hex_u64(g_ui.fmt, p, g_ui.sys_tel.active_cr3);
-    p = fmt_str(g_ui.fmt, p, " | ");
-    p = fmt_u32(g_ui.fmt, p, used_mib);
-    p = fmt_str(g_ui.fmt, p, "/");
-    p = fmt_u32(g_ui.fmt, p, total_mib);
-    p = fmt_str(g_ui.fmt, p, "M");
-    draw_text(g_ui.fmt, pill_x + 14, 23, 0x7AE582);
-
-    struct Shortcut {
-        int         y;
-        const char* label;
-        int         kind;
-    };
-    constexpr Shortcut kShortcuts[4] = {
-        {20,  "Explorador", 2},
-        {108, "Monitor HW", 0},
-        {196, "Esfera 3D",  1},
-        {284, "App Center", 3},
-    };
-
-    for (int i = 0; i < 4; ++i) {
-        const int sx = 20;
-        const int sy = kShortcuts[i].y;
-        if (pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx, sy, 84, 76)) {
-            blend_round_rect(sx, sy, 84, 76, 6, 0x38BDF8, 52);
-            stroke_round_rect(sx, sy, 84, 76, 6, 0x38BDF8);
+void wm_toggle_show_desktop() noexcept {
+    g_ui.start_open = false;
+    g_ui.quick_menu_open = false;
+    bool any_visible = false;
+    for (int i = 0; i < CompositorState::kWinCount; ++i) {
+        if (g_ui.wins[i].open && !g_ui.wins[i].minimized && g_ui.wins[i].workspace == g_ui.current_ws) {
+            any_visible = true;
+            break;
         }
-        if (kShortcuts[i].kind == 2)      draw_icon_folder(sx + 32, sy + 14);
-        else if (kShortcuts[i].kind == 0) draw_icon_pulse(sx + 32, sy + 14);
-        else if (kShortcuts[i].kind == 1) draw_icon_orb3d(sx + 32, sy + 14);
-        else                              draw_icon_rust_elf(sx + 32, sy + 14);
-        draw_text_centered(kShortcuts[i].label, sx, sy + 46, 84, 16, 0xE2E8F0);
     }
+    for (int i = 0; i < CompositorState::kWinCount; ++i) {
+        if (g_ui.wins[i].open && g_ui.wins[i].workspace == g_ui.current_ws) {
+            g_ui.wins[i].minimized = any_visible;
+        }
+    }
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), any_visible ? "Super+D: Escritorio limpio" : "Super+D: Ventanas restauradas");
+    compose_all_to_backbuf();
+    flip_full();
 }
 
 void draw_window_chrome(const FloatingWindow& w, bool focused) noexcept {
@@ -161,149 +138,6 @@ void draw_floating_window(int wid, bool focused) noexcept {
     else               draw_win_security(w, focused);
 }
 
-void draw_start_menu() noexcept {
-    if (!g_ui.start_open) return;
-    const int sw = 440;
-    const int sh = 350;
-    const int sx = (g_ui.screen_w - sw) / 2;
-    const int sy = g_ui.taskbar_y - sh - 8;
-
-    draw_shadow(sx, sy, sw, sh);
-    blend_round_rect(sx, sy, sw, sh, 10, 0x0E1B30, 244);
-    stroke_round_rect(sx, sy, sw, sh, 10, 0x38BDF8);
-
-    fill_round_rect(sx + 20, sy + 16, sw - 40, 30, 6, 0x081120);
-    stroke_round_rect(sx + 20, sy + 16, sw - 40, 30, 6, 0x28476E);
-    draw_text("> Buscar /mnt/fat0, ELF64, hwmon o SIMD...", sx + 32, sy + 27, 0x94A3B8);
-    draw_text("Anclado - Lanzador de Aplicaciones FipSOs v7.1", sx + 22, sy + 58, 0xE2E8F0);
-
-    struct AppTile {
-        const char* title;
-        const char* sub;
-        int         icon_kind;
-    };
-    constexpr AppTile kTiles[8] = {
-        {"Monitor HW",   "SMP /sys/hwmon",  0},
-        {"Visor 3D",     "Shader FP32",     1},
-        {"Explorador",   "/mnt/fat0 VFS",   2},
-        {"App Center",   "TCP Software",    3},
-        {"Terminal TTY", "Consola Shell",   0},
-        {"Editor",       ".c / .lua",       2},
-        {"Seguridad IA", "Guard AVX2/Log",  3},
-        {"avatar_cpp",   "C++20 ELF64",     1},
-    };
-
-    for (int i = 0; i < 8; ++i) {
-        const int tx = sx + 14 + (i % 4) * 104;
-        const int ty = sy + 78 + (i / 4) * 96;
-        const bool hov = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, tx, ty, 98, 84);
-        fill_round_rect(tx, ty, 98, 84, 7, hov ? 0x1D3557 : 0x13233B);
-        stroke_round_rect(tx, ty, 98, 84, 7, hov ? 0x00F5D4 : (i == 6 ? 0xF43F5E : 0x243E60));
-
-        if (kTiles[i].icon_kind == 0)      draw_icon_pulse(tx + 39, ty + 12);
-        else if (kTiles[i].icon_kind == 1) draw_icon_orb3d(tx + 39, ty + 12);
-        else if (kTiles[i].icon_kind == 2) draw_icon_folder(tx + 39, ty + 12);
-        else                               draw_icon_rust_elf(tx + 39, ty + 12);
-
-        draw_text_centered(kTiles[i].title, tx, ty + 42, 98, 14, 0xF8FAFC);
-        draw_text_centered(kTiles[i].sub,   tx, ty + 60, 98, 12, 0x94A3B8);
-    }
-
-    fill_rect(sx + 1, sy + sh - 52, sw - 2, 1, 0x223B5B);
-    fill_round_rect(sx + 14, sy + sh - 40, 26, 26, 13, 0x0284C7);
-    draw_text("FP", sx + 19, sy + sh - 31, 0xFFFFFF);
-    draw_text("v7.0", sx + 45, sy + sh - 31, 0x94A3B8);
-
-    draw_button(sx + 82,       sy + sh - 40, 110, 28, "Probar Fault", 0x4A1520, 0xEF4444, 0xFEE2E2);
-    draw_button(sx + 82 + 116, sy + sh - 40, 110, 28, "Salir a TTY",  0x2D1B4E, 0xA855F7, 0xF3E8FF);
-    draw_button(sx + 82 + 232, sy + sh - 40, 110, 28, "Apagar ACPI",  0x3F1D2B, 0xF43F5E, 0xFFE4E6);
-}
-
-void draw_taskbar() noexcept {
-    blend_rect(0, g_ui.taskbar_y, g_ui.screen_w, g_ui.taskbar_h, 0x08101E, 224);
-    fill_rect(0, g_ui.taskbar_y, g_ui.screen_w, 1, 0x2E4F7A);
-
-    fill_round_rect(14, g_ui.taskbar_y + 8, 136, 32, 6, 0x101E34);
-    stroke_round_rect(14, g_ui.taskbar_y + 8, 136, 32, 6, 0x223B5C);
-    fill_round_rect(24, g_ui.taskbar_y + 19, 8, 8, 4, 0x10B981);
-    draw_text("FipSOs v7.1", 38, g_ui.taskbar_y + 20, 0xE2E8F0);
-
-    for (int wi = 0; wi < 4; ++wi) {
-        const int wx = 158 + wi * 26;
-        const int wy = g_ui.taskbar_y + 10;
-        const bool cur = (wi == g_ui.current_ws);
-        fill_round_rect(wx, wy, 22, 28, 5, cur ? 0x164E63 : 0x101E34);
-        stroke_round_rect(wx, wy, 22, 28, 5, cur ? 0x00F5D4 : 0x334155);
-        char lbl[2] = {static_cast<char>('1' + wi), '\0'};
-        draw_text_centered(lbl, wx, wy, 22, 28, cur ? 0x00F5D4 : 0x94A3B8);
-    }
-
-    constexpr int dock_stride = 48;
-    const int dock_x0 = (g_ui.screen_w - (8 * dock_stride)) / 2;
-    const int top_win = g_ui.z_order[CompositorState::kWinCount - 1];
-
-    for (int i = 0; i < 8; ++i) {
-        const int bx = dock_x0 + i * dock_stride;
-        const int by = g_ui.taskbar_y + 6;
-        const bool hov = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, bx, by, 40, 36);
-        const bool act = (i == 0 && g_ui.start_open) ||
-                         (i >= 1 && i <= 7 && g_ui.wins[i - 1].open && g_ui.wins[i - 1].workspace == g_ui.current_ws && !g_ui.wins[i - 1].minimized && top_win == (i - 1));
-        if (hov || act) {
-            fill_round_rect(bx, by, 40, 36, 6, hov ? 0x20385C : 0x162946);
-            stroke_round_rect(bx, by, 40, 36, 6, act ? 0x38BDF8 : 0x2E4F7A);
-        }
-
-        if (i == 0)      draw_win11_logo(bx + 20, by + 17, 8, 0x38BDF8, 0x0EA5E9, 0x0284C7, 0x00F5D4);
-        else if (i == 1) draw_icon_pulse(bx + 10, by + 7);
-        else if (i == 2) draw_icon_orb3d(bx + 10, by + 7);
-        else if (i == 3) draw_icon_folder(bx + 10, by + 7);
-        else if (i == 4) draw_icon_rust_elf(bx + 10, by + 7);
-        else if (i == 5) draw_icon_tty(bx + 10, by + 7);
-        else if (i == 6) draw_icon_folder(bx + 10, by + 7);
-        else             draw_icon_rust_elf(bx + 10, by + 7);
-
-        if (i >= 1 && i <= 7 && g_ui.wins[i - 1].open && g_ui.wins[i - 1].workspace == g_ui.current_ws) {
-            const bool is_focused = (!g_ui.wins[i - 1].minimized && top_win == (i - 1));
-            const int pw = is_focused ? 16 : 6;
-            fill_rect(bx + (40 - pw) / 2, by + 32, pw, 3, is_focused ? 0x00F5D4 : 0x94A3B8);
-        }
-    }
-
-    constexpr int tray_w = 344;
-    const int tray_x = g_ui.screen_w - tray_w - 14;
-    fill_round_rect(tray_x, g_ui.taskbar_y + 8, tray_w, 32, 6, 0x101E34);
-    stroke_round_rect(tray_x, g_ui.taskbar_y + 8, tray_w, 32, 6, 0x223B5C);
-    fill_round_rect(tray_x + 10, g_ui.taskbar_y + 20, 7, 7, 3, (g_ui.sys_tel.net_link_up != 0U) ? 0x4ADE80 : 0xF87171);
-
-    size_t p = 0;
-    p = fmt_str(g_ui.fmt, p, "ETH0 | ");
-    p = fmt_u32(g_ui.fmt, p, g_ui.sys_tel.ram_used_kib / 1024U);
-    p = fmt_str(g_ui.fmt, p, "M | ");
-    draw_text(g_ui.fmt, tray_x + 22, g_ui.taskbar_y + 20, 0xE2E8F0);
-
-    const int bat_x = tray_x + 22 + static_cast<int>(p) * 8;
-    size_t bp = 0;
-    if (!g_ui.bat_present) {
-        bp = fmt_str(g_ui.fmt, bp, "AC (No Bat)");
-    } else {
-        bp = fmt_str(g_ui.fmt, bp, "BAT ");
-        bp = fmt_u32(g_ui.fmt, bp, g_ui.bat_capacity_pct);
-        bp = fmt_str(g_ui.fmt, bp, g_ui.bat_ac_online ? "% AC" : "% DC");
-    }
-    const uint32_t bat_col = g_ui.bat_low ? 0xF87171 : (g_ui.bat_ac_online ? 0x4ADE80 : 0xFBBF24);
-    draw_text(g_ui.fmt, bat_x, g_ui.taskbar_y + 20, bat_col);
-
-    const int rtc_x = bat_x + static_cast<int>(bp) * 8;
-    p = 0;
-    p = fmt_str(g_ui.fmt, p, " | ");
-    p = fmt_u32_pad2(g_ui.fmt, p, static_cast<uint32_t>(g_ui.sys_tel.rtc_hour));
-    p = fmt_str(g_ui.fmt, p, ":");
-    p = fmt_u32_pad2(g_ui.fmt, p, static_cast<uint32_t>(g_ui.sys_tel.rtc_min));
-    p = fmt_str(g_ui.fmt, p, ":");
-    p = fmt_u32_pad2(g_ui.fmt, p, static_cast<uint32_t>(g_ui.sys_tel.rtc_sec));
-    draw_text(g_ui.fmt, rtc_x, g_ui.taskbar_y + 20, 0xE2E8F0);
-}
-
 void compose_region_to_backbuf(int rx, int ry, int rw, int rh) noexcept {
     const int x0 = clamp_i(rx, 0, g_ui.screen_w);
     const int y0 = clamp_i(ry, 0, g_ui.screen_h);
@@ -323,17 +157,12 @@ void compose_region_to_backbuf(int rx, int ry, int rw, int rh) noexcept {
             if (w.open && !w.minimized && w.workspace == g_ui.current_ws) {
                 const Rect wbounds{w.x - 2, w.y - 2, w.w + 8, w.h + 9};
                 if (rects_intersect(g_ui.clip, wbounds)) {
-                    draw_floating_window(wid, wid == top_id && !g_ui.start_open);
+                    draw_floating_window(wid, wid == top_id && !g_ui.start_open && !g_ui.quick_menu_open);
                 }
             }
         }
-        if (g_ui.start_open) {
-            const int sx = (g_ui.screen_w - 440) / 2;
-            const int sy = g_ui.taskbar_y - 350 - 8;
-            if (rects_intersect(g_ui.clip, Rect{sx - 4, sy - 4, 450, 360})) {
-                draw_start_menu();
-            }
-        }
+        if (g_ui.start_open)      draw_start_menu();
+        if (g_ui.quick_menu_open) draw_quick_menu();
     }
 
     if (y1 > g_ui.taskbar_y) {
@@ -355,6 +184,7 @@ void switch_workspace(int ws) noexcept {
     if (ws < 0 || ws > 3 || ws == g_ui.current_ws) return;
     g_ui.current_ws = ws;
     g_ui.start_open = false;
+    g_ui.quick_menu_open = false;
     g_ui.dragging_win = -1;
     for (int z = CompositorState::kWinCount - 1; z >= 0; --z) {
         const int wid = g_ui.z_order[z];
@@ -370,73 +200,20 @@ void switch_workspace(int ws) noexcept {
     flip_full();
 }
 
-void wm_handle_left_press(int mx, int my) noexcept {
-    const int dock_x0 = (g_ui.screen_w - 384) / 2;
-    if (my >= g_ui.taskbar_y) {
-        for (int wi = 0; wi < 4; ++wi) {
-            if (pt_in_rect(mx, my, 158 + wi * 26, g_ui.taskbar_y + 10, 22, 28)) {
-                switch_workspace(wi);
-                return;
-            }
-        }
-        for (int i = 0; i < 8; ++i) {
-            if (pt_in_rect(mx, my, dock_x0 + i * 48, g_ui.taskbar_y + 6, 40, 36)) {
-                if (i == 0) {
-                    g_ui.start_open = !g_ui.start_open;
-                    const int sx = (g_ui.screen_w - 440) / 2;
-                    const int sy = g_ui.taskbar_y - 350 - 8;
-                    repaint_and_flip(Rect{sx - 6, sy - 6, 452, 362});
-                } else if (i >= 1 && i <= 7) {
-                    const int wid = i - 1;
-                    g_ui.start_open = false;
-                    if (g_ui.wins[wid].open && g_ui.wins[wid].workspace == g_ui.current_ws &&
-                        !g_ui.wins[wid].minimized && g_ui.z_order[CompositorState::kWinCount - 1] == wid) {
-                        g_ui.wins[wid].minimized = true;
-                        compose_all_to_backbuf();
-                        flip_full();
-                    } else {
-                        open_window_instant(wid);
-                    }
-                }
-                return;
-            }
-        }
-        return;
-    }
-
-    if (g_ui.start_open) {
-        const int sx = (g_ui.screen_w - 440) / 2;
-        const int sy = g_ui.taskbar_y - 350 - 8;
-        if (pt_in_rect(mx, my, sx, sy, 440, 350)) {
-            if (pt_in_rect(mx, my, sx + 82, sy + 310, 110, 28)) {
-                action_launch_elf("/bin/fault_test.elf", "fault_test.elf");
-                return;
-            }
-            if (pt_in_rect(mx, my, sx + 198, sy + 310, 110, 28)) {
-                g_ui.should_exit = true;
-                return;
-            }
-            if (pt_in_rect(mx, my, sx + 314, sy + 310, 110, 28)) {
-                fipsos::sys_reboot(0, 0, 0, 0);
-                return;
-            }
-            for (int i = 0; i < 8; ++i) {
-                const int tx = sx + 14 + (i % 4) * 104;
-                const int ty = sy + 78 + (i / 4) * 96;
-                if (pt_in_rect(mx, my, tx, ty, 98, 84)) {
-                    if (i <= 6) {
-                        open_window_instant(i);
-                    } else {
-                        action_launch_elf("/bin/avatar_cpp.elf", "avatar_cpp.elf");
-                    }
-                    return;
-                }
-            }
-            return;
-        }
+void wm_handle_right_press(int mx, int my) noexcept {
+    if (split_dock_handle_right_click(mx, my)) return;
+    if (g_ui.start_open || g_ui.quick_menu_open) {
         g_ui.start_open = false;
-        repaint_and_flip(Rect{sx - 6, sy - 6, 452, 362});
+        g_ui.quick_menu_open = false;
+        compose_all_to_backbuf();
+        flip_full();
     }
+}
+
+void wm_handle_left_press(int mx, int my) noexcept {
+    if (split_dock_handle_left_click(mx, my)) return;
+    if (quick_menu_handle_left_click(mx, my)) return;
+    if (start_menu_handle_left_click(mx, my)) return;
 
     for (int z = CompositorState::kWinCount - 1; z >= 0; --z) {
         const int wid = g_ui.z_order[z];
@@ -502,12 +279,7 @@ void wm_handle_left_press(int mx, int my) noexcept {
         return;
     }
 
-    if (mx >= 20 && mx < 104 && my >= 20 && my < 360) {
-        if (pt_in_rect(mx, my, 20, 20, 84, 76))       open_window_instant(2);
-        else if (pt_in_rect(mx, my, 20, 108, 84, 76)) open_window_instant(0);
-        else if (pt_in_rect(mx, my, 20, 196, 84, 76)) open_window_instant(1);
-        else if (pt_in_rect(mx, my, 20, 284, 84, 76)) open_window_instant(3);
-    }
+    split_dock_handle_desktop_click(mx, my);
 }
 
 void wm_handle_pointer_motion(int mx, int my, uint8_t btns) noexcept {
@@ -541,38 +313,8 @@ void wm_handle_pointer_motion(int mx, int my, uint8_t btns) noexcept {
         }
     }
 
-    const int dock_x0 = (g_ui.screen_w - 384) / 2;
-    int new_dock = -1;
-    if (my >= g_ui.taskbar_y) {
-        for (int i = 0; i < 8; ++i) {
-            if (pt_in_rect(mx, my, dock_x0 + i * 48, g_ui.taskbar_y + 6, 40, 36)) {
-                new_dock = i;
-                break;
-            }
-        }
-    }
-    if (new_dock != g_ui.hover_dock) {
-        g_ui.hover_dock = new_dock;
-        repaint_and_flip(Rect{dock_x0 - 4, g_ui.taskbar_y, 388, g_ui.taskbar_h});
-    }
-
-    if (g_ui.start_open) {
-        const int sx = (g_ui.screen_w - 440) / 2;
-        const int sy = g_ui.taskbar_y - 350 - 8;
-        int new_tile = -1;
-        for (int i = 0; i < 8; ++i) {
-            const int tx = sx + 14 + (i % 4) * 104;
-            const int ty = sy + 78 + (i / 4) * 96;
-            if (pt_in_rect(mx, my, tx, ty, 98, 84)) {
-                new_tile = i;
-                break;
-            }
-        }
-        if (new_tile != g_ui.hover_start_tile) {
-            g_ui.hover_start_tile = new_tile;
-            repaint_and_flip(Rect{sx, sy, 440, 350});
-        }
-    }
+    split_dock_update_hover(mx, my);
+    start_menu_update_hover(mx, my);
 }
 
 } // namespace fipsos::ui
