@@ -1,4 +1,5 @@
 #include "ui_apps.hpp"
+#include "ui_settings.hpp"
 #include "ui_live_monitor.hpp"
 #include "ui_wm.hpp"
 
@@ -426,101 +427,21 @@ bool apps_handle_window_click(int wid, const FloatingWindow& w, int mx, int my) 
     return false;
 }
 
-namespace {
-
-bool cfg_starts_with(const char* s, const char* pfx) noexcept {
-    while (*pfx) {
-        if (*s++ != *pfx++) return false;
-    }
-    return true;
-}
-
-void cfg_print_cstr(const char* s) noexcept {
-    fipsos::sys_write(fipsos::FD_STDOUT, s, str_len(s));
-}
-
-} // namespace
-
 void load_desktop_config() noexcept {
-    g_ui.theme_id = 0U;
-    set_cstr(g_ui.cfg_status, sizeof(g_ui.cfg_status), "Tema: Aurora (defecto)");
-    const int64_t fd = fipsos::sys_openat(fipsos::AT_FDCWD, "/mnt/fat0/fipsos.cfg", fipsos::O_RDONLY, 0);
-    if (fd < 0) return;
-
-    char buf[256];
-    const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), buf, sizeof(buf) - 1);
-    fipsos::sys_close(static_cast<uint64_t>(fd));
-    if (n <= 0) return;
-    buf[n] = '\0';
-
-    size_t pos = 0;
-    while (pos < static_cast<size_t>(n)) {
-        char line[96];
-        size_t lp = 0;
-        while (pos < static_cast<size_t>(n) && buf[pos] != '\n' && buf[pos] != '\r') {
-            if (lp + 1 < sizeof(line)) line[lp++] = buf[pos];
-            ++pos;
-        }
-        line[lp] = '\0';
-        while (pos < static_cast<size_t>(n) && (buf[pos] == '\n' || buf[pos] == '\r')) ++pos;
-
-        if (str_eq(line, "theme=slate")) {
-            g_ui.theme_id = 1U;
-            set_cstr(g_ui.cfg_status, sizeof(g_ui.cfg_status), "Tema: Dark Slate (cfg)");
-        } else if (str_eq(line, "theme=aurora")) {
-            g_ui.theme_id = 0U;
-            set_cstr(g_ui.cfg_status, sizeof(g_ui.cfg_status), "Tema: Aurora (cfg)");
-        } else if (cfg_starts_with(line, "exp_dir=") && line[8] == '/') {
-            set_cstr(g_ui.exp_dir, sizeof(g_ui.exp_dir), line + 8);
-        }
-    }
-    fipsos::print_literal("[desktop_ui] cfg_loaded theme=");
-    cfg_print_cstr(g_ui.theme_id == 1U ? "slate" : "aurora");
-    fipsos::print_literal(" exp_dir=");
-    cfg_print_cstr(g_ui.exp_dir);
-    fipsos::print_literal("\n");
+    load_ui_preferences();
 }
 
 void save_desktop_config() noexcept {
-    const int64_t fd = fipsos::sys_openat(
-        fipsos::AT_FDCWD,
-        "/mnt/fat0/fipsos.cfg",
-        fipsos::O_CREAT | fipsos::O_TRUNC | fipsos::O_RDWR,
-        0644
-    );
-    if (fd < 0) {
-        set_cstr(g_ui.cfg_status, sizeof(g_ui.cfg_status), "Error guardando fipsos.cfg");
-        return;
-    }
-    char buf[160];
-    size_t p = 0;
-    p = fmt_str_cap(buf, sizeof(buf), p, "theme=");
-    p = fmt_str_cap(buf, sizeof(buf), p, (g_ui.theme_id == 1U) ? "slate\n" : "aurora\n");
-    p = fmt_str_cap(buf, sizeof(buf), p, "exp_dir=");
-    p = fmt_str_cap(buf, sizeof(buf), p, g_ui.exp_dir);
-    p = fmt_str_cap(buf, sizeof(buf), p, "\n");
-    fipsos::sys_write(static_cast<uint64_t>(fd), buf, p);
-    fipsos::sys_close(static_cast<uint64_t>(fd));
-
-    set_cstr(g_ui.cfg_status, sizeof(g_ui.cfg_status), "Cfg guardada /mnt/fat0");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Preferencias guardadas en fipsos.cfg");
-    fipsos::print_literal("[desktop_ui] cfg_saved theme=");
-    cfg_print_cstr(g_ui.theme_id == 1U ? "slate" : "aurora");
-    fipsos::print_literal(" exp_dir=");
-    cfg_print_cstr(g_ui.exp_dir);
-    fipsos::print_literal("\n");
+    save_ui_preferences();
 }
 
 void toggle_desktop_theme() noexcept {
-    g_ui.theme_id ^= 1U;
+    g_ui.theme_id = (g_ui.theme_id + 1U) % 3U;
     init_wallpaper_luts();
-    set_cstr(g_ui.cfg_status, sizeof(g_ui.cfg_status),
-             (g_ui.theme_id == 1U) ? "Tema: Dark Slate" : "Tema: Aurora");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action),
-             (g_ui.theme_id == 1U) ? "Tema cambiado a Dark Slate" : "Tema cambiado a Aurora");
-    fipsos::print_literal("[desktop_ui] theme=");
-    cfg_print_cstr(g_ui.theme_id == 1U ? "slate" : "aurora");
-    fipsos::print_literal("\n");
+    save_ui_preferences();
+    const char* tname = (g_ui.theme_id == 1U) ? "Tema: Grafito"
+                      : (g_ui.theme_id == 2U) ? "Tema: Claro" : "Tema: Atardecer";
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), tname);
 }
 
 } // namespace fipsos::ui

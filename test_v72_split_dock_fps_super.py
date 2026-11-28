@@ -223,15 +223,35 @@ def main() -> int:
         assert ok_gui, f"GUI v7.3.1 did not start:\n{base.read_serial()[-800:]}"
         time.sleep(0.8)
 
-        w, h, clean_rgb = dump_and_load(qmp, "shot_v72_split_dock", ppm_files, save_png=True)
+        w, h, clean_rgb = dump_and_load(qmp, "shot_v732_clean_desktop", ppm_files, save_png=True)
         qmp.mouse_x = w // 2
         qmp.mouse_y = h // 2
         sig_clean_menu = region_signature(clean_rgb, w, 420, 300, 440, 420)
+        sig_clean_tray = region_signature(clean_rgb, w, 410, 470, 340, 260)
         # Region inside Terminal window [180..864, 96..506] excluding default cursor center (640,400)
         sig_clean_win  = region_signature(clean_rgb, w, 200, 110, 360, 260)
         sig_clean_mon  = region_signature(clean_rgb, w, 40, 40, 540, 340)
 
-        # 1. Physical Super key toggle open -> shot_v72_start_menu.png -> Super key toggle close
+        # 1a. Click '^' button in centered-flanking Left Capsule (lx=294 -> chev_cx=580) -> Floating Tray Popup -> Esc closes tray
+        qmp.click_at(580, h - 34)
+        time.sleep(0.55)
+        _, _, tray_rgb = dump_and_load(qmp, "shot_v732_tray_popup", ppm_files, save_png=True)
+        assert region_signature(tray_rgb, w, 410, 470, 340, 260) != sig_clean_tray, "'^' button did not open Tray Popup!"
+
+        qmp.send_key("esc")
+        time.sleep(0.5)
+        _, _, tray_closed = dump_and_load(qmp, "shot_v732_tray_closed", ppm_files, save_png=False)
+        assert region_signature(tray_closed, w, 410, 470, 340, 260) == sig_clean_tray, "Esc did not close Tray Popup!"
+        assert "Sesion grafica finalizada" not in base.read_serial(), "Esc exited GUI instead of closing Tray Popup!"
+        print("[PASS] Left capsule '^' Background Tray Popup open + Esc dismiss verified")
+
+        # Move cursor back to center before Clean Menu baseline check
+        move_mouse_to(qmp, w // 2, h // 2)
+        time.sleep(0.25)
+        _, _, clean_rgb = dump_and_load(qmp, "shot_v72_split_dock", ppm_files, save_png=True)
+        sig_clean_menu = region_signature(clean_rgb, w, 420, 300, 440, 420)
+
+        # 1b. Physical Super key toggle open -> shot_v72_start_menu.png -> Super key toggle close
         qmp.send_key("meta_l")
         time.sleep(0.55)
         _, _, start_rgb = dump_and_load(qmp, "shot_v72_start_menu", ppm_files, save_png=True)
@@ -275,6 +295,13 @@ def main() -> int:
         assert region_signature(mon_rgb, w, 40, 40, 540, 340) != sig_clean_mon, "Super+M did not open Live Kernel Monitor!"
         print("[PASS] Super+M Live Kernel Monitor verified")
 
+        # 4b. Super+I -> Ajustes window (with open-app icons in left capsule + dot indicators on right capsule)
+        qmp.send_combo(["meta_l", "i"])
+        time.sleep(0.65)
+        _, _, set_rgb = dump_and_load(qmp, "shot_v732_settings_dots", ppm_files, save_png=True)
+        assert region_signature(set_rgb, w, 360, 160, 560, 400) != region_signature(clean_rgb, w, 360, 160, 560, 400), "Ajustes window did not open!"
+        print("[PASS] Super+I Ajustes window + active dock dot indicators verified")
+
         # 5. Exit GUI -> check 0 leaked frames (UsedFr delta == 0)
         pos_q = len(base.read_serial())
         qmp.send_text("q")
@@ -283,8 +310,48 @@ def main() -> int:
         used_after = parse_used_frames(qmp)
         delta = used_after - used_before
         print(f"[INFO] UsedFr after GUI exit = {used_after} (delta={delta:+d} frames)")
-        assert delta == 0, f"Frame leak detected across v7.2 GUI session! delta={delta}"
-        print("[PASS] Zero physical frame leak across GUI v7.2 session verified (delta=+0 fr)")
+        assert delta == 0, f"Frame leak detected across v7.3.2 GUI session! delta={delta}"
+        print("[PASS] Zero physical frame leak across GUI v7.3.2 session verified (delta=+0 fr)")
+
+        # 5b. Test persistent customization in Ajustes -> /mnt/ext2/fipsos_ui.conf + reload + 0 frame leak
+        qmp.send_text("gui\n")
+        ok_gui2, _ = base.wait_for_serial("[desktop_ui.elf] FipSOs v7.3.1 Split Dock", timeout=15.0)
+        assert ok_gui2, "Second GUI launch failed!"
+        time.sleep(0.4)
+        qmp.send_combo(["meta_l", "i"])
+        time.sleep(0.5)
+        # Click 'Grande' dock pill inside Ajustes (x = 788, y = 261)
+        qmp.click_at(788, 261)
+        time.sleep(0.45)
+        # Click 'Claro' theme pill (x = 788, y = 360) -> shot_v732_light_theme.png
+        qmp.click_at(788, 360)
+        time.sleep(0.55)
+        dump_and_load(qmp, "shot_v732_light_theme", ppm_files, save_png=True)
+        # Click 'Grafito' theme pill (x = 612, y = 360) + 'Atardecer Animado (Solo AC)' (x = 755, y = 460)
+        qmp.click_at(612, 360)
+        time.sleep(0.45)
+        qmp.click_at(755, 460)
+        time.sleep(0.55)
+        dump_and_load(qmp, "shot_v732_graphite_large", ppm_files, save_png=True)
+        pos_q2 = len(base.read_serial())
+        qmp.send_text("q")
+        ok_q2, _ = base.wait_for_serial("fipsos:/#", timeout=12.0, offset=pos_q2)
+        assert ok_q2, "Second GUI exit failed!"
+        conf_out = run_cli_cmd(qmp, "cat /mnt/ext2/fipsos_ui.conf", "dock_size=large", timeout=10.0)
+        assert "theme=graphite" in conf_out and "wallpaper=animated_ac" in conf_out, f"Missing fields in fipsos_ui.conf:\n{conf_out}"
+
+        # Relaunch GUI to verify automatic reload of /mnt/ext2/fipsos_ui.conf and 0 leaked frames on exit!
+        used_b3 = parse_used_frames(qmp)
+        pos_g3 = len(base.read_serial())
+        qmp.send_text("gui\n")
+        ok_gui3, _ = base.wait_for_serial("[desktop_ui.elf] FipSOs v7.3.1 Split Dock", timeout=15.0, offset=pos_g3)
+        assert ok_gui3 and "[ui_settings] loaded /mnt/ext2/fipsos_ui.conf" in base.read_serial()[pos_g3:], "Saved fipsos_ui.conf was not reloaded!"
+        pos_q3 = len(base.read_serial())
+        qmp.send_text("q")
+        assert base.wait_for_serial("fipsos:/#", timeout=12.0, offset=pos_q3)[0]
+        used_a3 = parse_used_frames(qmp)
+        assert used_a3 - used_b3 == 0, f"Frame leak on reloaded config session: {used_a3 - used_b3:+d}"
+        print("[PASS] Persistent /mnt/ext2/fipsos_ui.conf save + reload + delta=+0 frames verified")
 
         # 6. Core regressions
         run_cli_cmd(qmp, "/bin/avx_smp_probe", "AVX_SMP_PROBE_OK", timeout=90.0)

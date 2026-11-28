@@ -1,5 +1,7 @@
 #include "ui_wm.hpp"
 #include "ui_split_dock.hpp"
+#include "ui_tray_popup.hpp"
+#include "ui_settings.hpp"
 #include "ui_start_menu.hpp"
 #include "ui_explorer.hpp"
 #include "ui_apps.hpp"
@@ -35,6 +37,7 @@ void focus_window(int wid) noexcept {
 void wm_toggle_show_desktop() noexcept {
     g_ui.start_open = false;
     g_ui.quick_menu_open = false;
+    g_ui.tray_open = false;
     bool any_visible = false;
     for (int i = 0; i < CompositorState::kWinCount; ++i) {
         if (g_ui.wins[i].open && !g_ui.wins[i].minimized && g_ui.wins[i].workspace == g_ui.current_ws) {
@@ -53,41 +56,43 @@ void wm_toggle_show_desktop() noexcept {
 }
 
 void draw_window_chrome(const FloatingWindow& w, bool focused) noexcept {
+    const UiThemePalette& pal = current_theme();
     draw_soft_shadow(w.x, w.y, w.w, w.h, 10);
-    blend_round_rect(w.x, w.y, w.w, w.h, 10, 0x16111F, 246);
+    blend_round_rect(w.x, w.y, w.w, w.h, 10, pal.win_bg, 246);
 
-    const uint32_t title_bg = focused ? 0x221930 : 0x1B1426;
+    const uint32_t title_bg = focused ? pal.title_focused : pal.title_unfocused;
     fill_round_rect(w.x + 1, w.y + 1, w.w - 2, 32, 9, title_bg);
     fill_rect(w.x + 1, w.y + 24, w.w - 2, 9, title_bg);
-    blend_rect(w.x + 10, w.y + 1, w.w - 20, 1, 0xFFFFFF, focused ? 36U : 18U);
-    fill_rect(w.x + 1, w.y + 33, w.w - 2, 1, focused ? 0x3F2F56 : 0x2D213D);
+    blend_rect(w.x + 10, w.y + 1, w.w - 20, 1, 0xFFFFFF, focused ? 38U : 20U);
+    fill_rect(w.x + 1, w.y + 33, w.w - 2, 1, focused ? pal.title_sep_focused : pal.title_sep_unfocused);
 
-    stroke_round_rect(w.x, w.y, w.w, w.h, 10, focused ? 0x5B4575 : 0x392B4B);
+    stroke_round_rect(w.x, w.y, w.w, w.h, 10, focused ? pal.win_border_focused : pal.win_border_unfocused);
 
-    fill_round_rect(w.x + 12, w.y + 11, 10, 10, 3, focused ? w.accent_rgb : 0x6E5888);
-    draw_text(w.title, w.x + 28, w.y + 13, focused ? 0xF8FAFC : 0xA89FBD, w.x + w.w - 68);
+    fill_round_rect(w.x + 12, w.y + 11, 10, 10, 3, focused ? w.accent_rgb : pal.text_secondary);
+    draw_text(w.title, w.x + 28, w.y + 13, focused ? pal.text_primary : pal.text_secondary, w.x + w.w - 68);
 
     const int min_x = w.x + w.w - 58;
     const int btn_y = w.y + 6;
     const bool hov_min = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, min_x, btn_y, 24, 20);
-    fill_round_rect(min_x, btn_y, 24, 20, 5, hov_min ? 0x3D2D52 : 0x281D37);
-    stroke_round_rect(min_x, btn_y, 24, 20, 5, hov_min ? 0xFBBF24 : 0x4A3762);
-    fill_rect(min_x + 7, btn_y + 10, 10, 2, 0xE2E8F0);
+    fill_round_rect(min_x, btn_y, 24, 20, 5, hov_min ? pal.hover_fill : pal.card_bg);
+    stroke_round_rect(min_x, btn_y, 24, 20, 5, hov_min ? pal.accent_bright : pal.card_border);
+    fill_rect(min_x + 7, btn_y + 10, 10, 2, pal.text_primary);
 
     const int cls_x = w.x + w.w - 30;
     const bool hov_cls = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, cls_x, btn_y, 24, 20);
-    fill_round_rect(cls_x, btn_y, 24, 20, 5, hov_cls ? 0xE11D48 : 0x361C29);
-    stroke_round_rect(cls_x, btn_y, 24, 20, 5, hov_cls ? 0xFB7185 : 0x592D42);
-    draw_text_centered("\xC3\x97", cls_x, btn_y, 24, 20, 0xF8FAFC);
+    fill_round_rect(cls_x, btn_y, 24, 20, 5, hov_cls ? 0xE11D48 : (pal.is_light ? 0xFCE7F3 : 0x361C29));
+    stroke_round_rect(cls_x, btn_y, 24, 20, 5, hov_cls ? 0xFB7185 : (pal.is_light ? 0xF472B6 : 0x592D42));
+    draw_text_centered("\xC3\x97", cls_x, btn_y, 24, 20, hov_cls ? 0xFFFFFF : pal.text_primary);
 }
 
 void draw_win_sphere(const FloatingWindow& w, bool focused) noexcept {
     draw_window_chrome(w, focused);
+    const UiThemePalette& pal = current_theme();
     const int sx = w.x + 16;
     const int sy = w.y + 46;
     const int clip_r = w.x + w.w - 14;
 
-    stroke_round_rect(sx - 2, sy - 2, kSphereSize + 4, kSphereSize + 4, 5, 0x6D548C);
+    stroke_round_rect(sx - 2, sy - 2, kSphereSize + 4, kSphereSize + 4, 5, pal.card_border);
     for (int py = 0; py < kSphereSize; ++py) {
         for (int px = 0; px < kSphereSize; ++px) {
             put_px(sx + px, sy + py, g_ui.sphere_tile[py * kSphereSize + px]);
@@ -96,24 +101,24 @@ void draw_win_sphere(const FloatingWindow& w, bool focused) noexcept {
 
     const int dx = sx + kSphereSize + 14;
     const int dy = sy;
-    draw_text("3D Z-Buffer Mesh", dx, dy + 4, 0xFBBF24, clip_r);
-    draw_text("FP32 SSE2 Mat4x4", dx, dy + 22, 0xE9D5FF, clip_r);
-    draw_text("12 Tris | Depth Z", dx, dy + 40, 0xCBD5E1, clip_r);
+    draw_text("3D Z-Buffer Mesh", dx, dy + 4, pal.accent_bright, clip_r);
+    draw_text("FP32 SSE2 Mat4x4", dx, dy + 22, pal.text_primary, clip_r);
+    draw_text("12 Tris | Depth Z", dx, dy + 40, pal.text_secondary, clip_r);
 
     size_t p = 0;
     p = fmt_str(g_ui.fmt, p, "Yaw: ");
     p = fmt_u32(g_ui.fmt, p, static_cast<uint32_t>((g_ui.yaw_rad + kPi) * 57.29f));
     p = fmt_str(g_ui.fmt, p, " deg");
-    draw_text(g_ui.fmt, dx, dy + 58, 0xE2E8F0, clip_r);
+    draw_text(g_ui.fmt, dx, dy + 58, pal.text_primary, clip_r);
 
     p = 0;
     p = fmt_str(g_ui.fmt, p, "Pitch: ");
     p = fmt_u32(g_ui.fmt, p, static_cast<uint32_t>((g_ui.pitch_rad + kPi) * 57.29f));
     p = fmt_str(g_ui.fmt, p, " deg");
-    draw_text(g_ui.fmt, dx, dy + 75, 0xE2E8F0, clip_r);
+    draw_text(g_ui.fmt, dx, dy + 75, pal.text_primary, clip_r);
 
-    draw_text("Blinn Spec: ^16", dx, dy + 93, 0xFCD34D, clip_r);
-    draw_text("Luz: [Drag Rat\xC3\xB3" "n]", dx, dy + 110, 0xB4A9C8, clip_r);
+    draw_text("Blinn Spec: ^16", dx, dy + 93, pal.accent, clip_r);
+    draw_text("Luz: [Drag Rat\xC3\xB3" "n]", dx, dy + 110, pal.text_secondary, clip_r);
 
     const char* pal_name = "Aurora Cyan";
     if ((g_ui.palette_mode & 3U) == 1U)      pal_name = "Emerald Neon";
@@ -122,7 +127,7 @@ void draw_win_sphere(const FloatingWindow& w, bool focused) noexcept {
     p = 0;
     p = fmt_str(g_ui.fmt, p, "Modo: ");
     p = fmt_str(g_ui.fmt, p, pal_name);
-    draw_text(g_ui.fmt, dx, dy + 127, 0xC084FC, clip_r);
+    draw_text(g_ui.fmt, dx, dy + 127, pal.is_light ? 0x7C3AEDU : 0xC084FCU, clip_r);
 
     const int by = w.y + w.h - 36;
     draw_button(w.x + 14,  by, 160, 26, "Rotar 3D (T)",  0x261C38, 0x8B5CF6, 0xF8FAFC);
@@ -138,7 +143,8 @@ void draw_floating_window(int wid, bool focused) noexcept {
     else if (wid == 3) draw_win_appcenter(w, focused);
     else if (wid == 4) draw_win_terminal(w, focused);
     else if (wid == 5) draw_win_editor(w, focused);
-    else               draw_win_security(w, focused);
+    else if (wid == 6) draw_win_security(w, focused);
+    else               draw_win_settings(w, focused);
 }
 
 void compose_region_to_backbuf(int rx, int ry, int rw, int rh) noexcept {
@@ -160,12 +166,13 @@ void compose_region_to_backbuf(int rx, int ry, int rw, int rh) noexcept {
             if (w.open && !w.minimized && w.workspace == g_ui.current_ws) {
                 const Rect wbounds = win_shadow_rect(w);
                 if (rects_intersect(g_ui.clip, wbounds)) {
-                    draw_floating_window(wid, wid == top_id && !g_ui.start_open && !g_ui.quick_menu_open);
+                    draw_floating_window(wid, wid == top_id && !g_ui.start_open && !g_ui.quick_menu_open && !g_ui.tray_open);
                 }
             }
         }
         if (g_ui.start_open)      draw_start_menu();
         if (g_ui.quick_menu_open) draw_quick_menu();
+        if (g_ui.tray_open)       draw_tray_popup();
     }
 
     if (y1 > g_ui.taskbar_y) {
@@ -205,9 +212,10 @@ void switch_workspace(int ws) noexcept {
 
 void wm_handle_right_press(int mx, int my) noexcept {
     if (split_dock_handle_right_click(mx, my)) return;
-    if (g_ui.start_open || g_ui.quick_menu_open) {
+    if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open) {
         g_ui.start_open = false;
         g_ui.quick_menu_open = false;
+        g_ui.tray_open = false;
         compose_all_to_backbuf();
         flip_full();
     }
@@ -215,6 +223,7 @@ void wm_handle_right_press(int mx, int my) noexcept {
 
 void wm_handle_left_press(int mx, int my) noexcept {
     if (split_dock_handle_left_click(mx, my)) return;
+    if (tray_popup_handle_left_click(mx, my)) return;
     if (quick_menu_handle_left_click(mx, my)) return;
     if (start_menu_handle_left_click(mx, my)) return;
 
@@ -272,6 +281,8 @@ void wm_handle_left_press(int mx, int my) noexcept {
             editor_handle_window_click(w, mx, my);
         } else if (wid == 6) {
             security_handle_window_click(w, mx, my);
+        } else if (wid == 7) {
+            settings_handle_window_click(w, mx, my);
         } else if (wid == 0) {
             live_monitor_handle_click(w, mx, my);
         } else {
@@ -318,6 +329,7 @@ void wm_handle_pointer_motion(int mx, int my, uint8_t btns) noexcept {
 
     split_dock_update_hover(mx, my);
     start_menu_update_hover(mx, my);
+    tray_popup_update_hover(mx, my);
 }
 
 } // namespace fipsos::ui

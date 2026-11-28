@@ -1,6 +1,7 @@
 #include "ui_split_dock.hpp"
 #include "ui_fps_logo.hpp"
 #include "ui_icons.hpp"
+#include "ui_tray_popup.hpp"
 #include "ui_start_menu.hpp"
 #include "ui_explorer.hpp"
 #include "ui_apps.hpp"
@@ -12,10 +13,32 @@ namespace fipsos::ui {
 namespace {
 
 constexpr int kDockCount = 7;
-constexpr int kDockWinMap[kDockCount] = {2, 4, 0, 3, 5, 1, 6};
+constexpr int kDockWinMap[kDockCount] = {2, 4, 0, 3, 5, 1, 7};
 constexpr const char* kDockLabels[kDockCount] = {
     "Archivos", "Terminal", "Monitor HW", "Docker", "Editor", "Esfera 3D", "Ajustes"
 };
+
+struct DockMetrics {
+    int dock_y;
+    int dock_h;
+    int icon_sz;
+    int slot_w;
+    int slot_h;
+    int stride;
+    int sigil_sz;
+    int sigil_gap;
+    int radius;
+};
+
+DockMetrics current_dock_metrics() noexcept {
+    if (g_ui.dock_size == 0U) {
+        return DockMetrics{g_ui.screen_h - 48, 40, 22, 34, 32, 42, 28, 28, 12};
+    }
+    if (g_ui.dock_size == 2U) {
+        return DockMetrics{g_ui.screen_h - 66, 56, 31, 46, 44, 54, 40, 36, 16};
+    }
+    return DockMetrics{g_ui.screen_h - 58, 48, 27, 42, 38, 50, 34, 32, 14};
+}
 
 int sakamoto_weekday(uint16_t y, uint8_t m, uint8_t d) noexcept {
     static constexpr int t[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
@@ -26,47 +49,123 @@ int sakamoto_weekday(uint16_t y, uint8_t m, uint8_t d) noexcept {
     return (yi + yi / 4 - yi / 100 + yi / 400 + t[mi - 1] + di) % 7;
 }
 
-void draw_battery_glyph(int x, int y, uint32_t pct, bool ac, bool low) noexcept {
+void draw_battery_glyph(int x, int y, uint32_t pct, bool ac, bool low, uint32_t stroke_col) noexcept {
     const uint32_t col = low ? 0xF87171U : (ac ? 0x34D399U : 0xFBBF24U);
-    stroke_round_rect(x, y, 17, 10, 2, 0xCBD5E1U);
-    fill_rect(x + 17, y + 3, 2, 4, 0xCBD5E1U);
+    stroke_round_rect(x, y, 17, 10, 2, stroke_col);
+    fill_rect(x + 17, y + 3, 2, 4, stroke_col);
     const int fill_w = clamp_i(static_cast<int>((pct * 13U) / 100U), 2, 13);
     fill_rect(x + 2, y + 2, ac ? 13 : fill_w, 6, col);
 }
 
-void draw_net_glyph(int x, int y, bool up) noexcept {
+void draw_net_glyph(int x, int y, bool up, uint32_t muted_col) noexcept {
     const uint32_t col = up ? 0x34D399U : 0xF87171U;
     fill_rect(x + 1, y + 7, 3, 3, col);
     fill_rect(x + 5, y + 4, 3, 6, col);
-    fill_rect(x + 9, y + 1, 3, 9, up ? col : 0x475569U);
+    fill_rect(x + 9, y + 1, 3, 9, up ? col : muted_col);
 }
 
-void draw_dock_app_icon(int idx, int x, int y, int sz) noexcept {
-    if (idx == 0)      draw_icon_folder_sized(x, y, sz);
-    else if (idx == 1) draw_icon_tty_sized(x, y, sz);
-    else if (idx == 2) draw_icon_pulse_sized(x, y, sz);
-    else if (idx == 3) draw_icon_docker_sized(x, y, sz);
-    else if (idx == 4) draw_icon_editor_sized(x, y, sz);
-    else if (idx == 5) draw_icon_orb3d_sized(x, y, sz);
+void draw_chevron_up_glyph(int bx, int by, int bw, int bh, uint32_t rgb) noexcept {
+    const float cx = static_cast<float>(bx) + static_cast<float>(bw) * 0.5f;
+    const float cy = static_cast<float>(by) + static_cast<float>(bh) * 0.5f;
+    icon_detail::draw_aa_segment(cx - 4.4f, cy + 1.8f, cx, cy - 2.4f, 1.15f, rgb);
+    icon_detail::draw_aa_segment(cx, cy - 2.4f, cx + 4.4f, cy + 1.8f, 1.15f, rgb);
+}
+
+void draw_win_icon_by_wid(int wid, int x, int y, int sz) noexcept {
+    if (wid == 2)      draw_icon_folder_sized(x, y, sz);
+    else if (wid == 4) draw_icon_tty_sized(x, y, sz);
+    else if (wid == 0) draw_icon_pulse_sized(x, y, sz);
+    else if (wid == 3) draw_icon_docker_sized(x, y, sz);
+    else if (wid == 5) draw_icon_editor_sized(x, y, sz);
+    else if (wid == 1) draw_icon_orb3d_sized(x, y, sz);
+    else if (wid == 6) draw_icon_shield_sized(x, y, sz);
     else               draw_icon_settings_sized(x, y, sz);
 }
 
-void left_capsule_geom(int& lx, int& lw) noexcept {
-    const int cx = g_ui.screen_w / 2;
-    lx = 18;
-    lw = max_i(320, cx - 32 - lx);
+void draw_dock_app_icon(int idx, int x, int y, int sz) noexcept {
+    draw_win_icon_by_wid(kDockWinMap[idx], x, y, sz);
 }
 
-void right_capsule_geom(int& rx, int& rw, int& icon_x0, int& stride) noexcept {
+int collect_open_windows(int* out_wids, int max_out) noexcept {
+    int cnt = 0;
+    for (int i = 0; i < CompositorState::kWinCount && cnt < max_out; ++i) {
+        if (g_ui.wins[i].open && g_ui.wins[i].workspace == g_ui.current_ws) {
+            out_wids[cnt++] = i;
+        }
+    }
+    return cnt;
+}
+
+struct LeftCapsuleLayout {
+    int lx;
+    int lw;
+    int chev_x;
+    int chev_y;
+    int chev_sz;
+    int sep_x;
+    int app_x0;
+    int app_sz;
+    int app_stride;
+    int open_wids[8];
+    int open_cnt;
+};
+
+LeftCapsuleLayout compute_left_layout(const DockMetrics& dm) noexcept {
+    LeftCapsuleLayout L{};
+    // Fixed clean status span: [Date/Time 118] + [Bat/AC 54] + [ETH0 58] + [ES 26]
+    L.chev_sz = clamp_i(dm.dock_h - 20, 22, 28);
+    const int status_rel_chev = 16 + 118 + 54 + 58 + 26;
+    const int base_after_chev = status_rel_chev + L.chev_sz;
+
+    const int right_anchor = (g_ui.screen_w / 2) - dm.sigil_gap;
+    const int max_total_w  = max_i(260, right_anchor - 18);
+    L.app_sz     = max_i(20, dm.icon_sz - 4);
+    L.app_stride = L.app_sz + 10;
+
+    int cand[8]{};
+    const int raw_open = collect_open_windows(cand, 8);
+    const int rel_sep  = base_after_chev + 10;
+    const int rel_app0 = rel_sep + 9;
+
+    int fit = 0;
+    while (fit < raw_open) {
+        const int needed_w = rel_app0 + (fit + 1) * L.app_stride + 6;
+        if (needed_w > max_total_w) break;
+        L.open_wids[fit] = cand[fit];
+        ++fit;
+    }
+    L.open_cnt = fit;
+    L.lw     = (L.open_cnt > 0) ? (rel_app0 + L.open_cnt * L.app_stride + 6) : (base_after_chev + 14);
+    L.lx     = max_i(18, right_anchor - L.lw);
+    L.chev_x = L.lx + status_rel_chev;
+    L.chev_y = dm.dock_y + (dm.dock_h - L.chev_sz) / 2;
+    L.sep_x  = L.lx + rel_sep;
+    L.app_x0 = L.lx + rel_app0;
+    return L;
+}
+
+void right_capsule_geom(const DockMetrics& dm, int& rx, int& rw, int& icon_x0) noexcept {
     const int cx = g_ui.screen_w / 2;
-    stride = 50;
-    const int pad = 14;
-    rx = cx + 32;
-    rw = min_i(g_ui.screen_w - rx - 18, pad * 2 + kDockCount * stride - 8);
-    icon_x0 = rx + (rw - (kDockCount * stride - 8)) / 2;
+    const int pad = 16;
+    rx = cx + dm.sigil_gap;
+    const int content_w = (kDockCount - 1) * dm.stride + dm.slot_w;
+    rw = min_i(g_ui.screen_w - rx - 18, pad * 2 + content_w);
+    icon_x0 = rx + (rw - content_w) / 2;
 }
 
 } // namespace
+
+void apply_dock_size_metrics() noexcept {
+    if (g_ui.dock_size == 0U)      g_ui.taskbar_h = 54;
+    else if (g_ui.dock_size == 2U) g_ui.taskbar_h = 74;
+    else                           g_ui.taskbar_h = 64;
+    g_ui.taskbar_y = g_ui.screen_h - g_ui.taskbar_h;
+    for (int i = 0; i < CompositorState::kWinCount; ++i) {
+        if (g_ui.wins[i].h > 0 && g_ui.wins[i].y + g_ui.wins[i].h > g_ui.taskbar_y - 6) {
+            g_ui.wins[i].y = max_i(8, g_ui.taskbar_y - g_ui.wins[i].h - 6);
+        }
+    }
+}
 
 void open_explorer_at(const char* preferred_dir) noexcept {
     const int64_t dfd = fipsos::sys_openat(fipsos::AT_FDCWD, preferred_dir, fipsos::O_RDONLY, 0);
@@ -81,13 +180,24 @@ void open_explorer_at(const char* preferred_dir) noexcept {
 }
 
 void split_dock_sigil_bounds(int& cx, int& cy, int& half_w, int& half_h) noexcept {
+    const DockMetrics dm = current_dock_metrics();
     cx = g_ui.screen_w / 2;
-    cy = g_ui.taskbar_y + 30;
-    half_w = 26;
-    half_h = 24;
+    cy = dm.dock_y + dm.dock_h / 2;
+    half_w = dm.sigil_sz / 2 + 8;
+    half_h = dm.dock_h / 2 + 2;
+}
+
+void split_dock_chevron_bounds(int& bx, int& by, int& bw, int& bh) noexcept {
+    const DockMetrics dm = current_dock_metrics();
+    const LeftCapsuleLayout L = compute_left_layout(dm);
+    bx = L.chev_x;
+    by = L.chev_y;
+    bw = L.chev_sz;
+    bh = L.chev_sz;
 }
 
 void draw_desktop_shortcuts() noexcept {
+    const UiThemePalette& pal = current_theme();
     struct Shortcut { int y; const char* label; int kind; };
     constexpr Shortcut kShortcuts[4] = {
         {24,  "Archivos",   0},
@@ -101,8 +211,8 @@ void draw_desktop_shortcuts() noexcept {
         const bool hov = (g_ui.hover_desktop_icon == i) ||
                          pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx, sy, 88, 78);
         if (hov) {
-            blend_round_rect(sx, sy, 88, 78, 12, 0xF59E0BU, 46);
-            stroke_round_rect(sx, sy, 88, 78, 12, 0xF59E0BU);
+            blend_round_rect(sx, sy, 88, 78, 12, pal.accent, 48U);
+            stroke_round_rect(sx, sy, 88, 78, 12, pal.accent);
         }
         const int ix = sx + (88 - 28) / 2;
         const int iy = sy + 10;
@@ -110,19 +220,21 @@ void draw_desktop_shortcuts() noexcept {
         else if (kShortcuts[i].kind == 1) draw_icon_trash_sized(ix, iy, 28);
         else if (kShortcuts[i].kind == 2) draw_icon_globe_sized(ix, iy, 28);
         else                              draw_icon_pulse_sized(ix, iy, 28);
-        draw_text_centered(kShortcuts[i].label, sx + 1, sy + 46, 88, 20, 0x0A0410U);
-        draw_text_centered(kShortcuts[i].label, sx,     sy + 45, 88, 20, 0xF8FAFCU);
+        if (!pal.is_light) {
+            draw_text_centered(kShortcuts[i].label, sx + 1, sy + 46, 88, 20, 0x0A0410U);
+        }
+        draw_text_centered(kShortcuts[i].label, sx, sy + 45, 88, 20, pal.is_light ? 0x1A1128U : 0xF8FAFCU);
     }
 }
 
 void draw_taskbar() noexcept {
-    const int dock_y = g_ui.taskbar_y + 6;
-    const int dock_h = 48;
+    const UiThemePalette& pal = current_theme();
+    const DockMetrics dm = current_dock_metrics();
+    const LeftCapsuleLayout L = compute_left_layout(dm);
+    const int text_y = dm.dock_y + (dm.dock_h - 8) / 2;
 
-    // 1. Floating Left Glass Telemetry Capsule (CMOS Date/Time + BAT0 + ETH0 + ES + RAM/C + WS)
-    int lx = 0, lw = 0;
-    left_capsule_geom(lx, lw);
-    draw_glass_panel(lx, dock_y, lw, dock_h, 14, 0x160F20U, 162U, 0x563E68U);
+    // 1. Dynamic Left Capsule: [Fecha/Hora CMOS] [Bat/AC] [ETH0] [ES] [^] (| [Open Apps])
+    draw_glass_panel(L.lx, dm.dock_y, L.lw, dm.dock_h, dm.radius, pal.glass_tint, pal.glass_alpha, pal.glass_border);
 
     static constexpr const char* kWdays[7] = {"Dom", "Lun", "Mar", "Mi\xC3\xA9", "Jue", "Vie", "S\xC3\xA1" "b"};
     static constexpr const char* kMons[12] = {"Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"};
@@ -139,83 +251,108 @@ void draw_taskbar() noexcept {
     p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), p, ":");
     fmt_u32_pad2(g_ui.fmt, p, g_ui.sys_tel.rtc_min, sizeof(g_ui.fmt));
 
-    int cur_x = lx + 16;
-    draw_text(g_ui.fmt, cur_x, dock_y + 20, 0xF8FAFCU, lx + lw - 96);
-    cur_x += text_width(g_ui.fmt) + 14;
+    const int x_date = L.lx + 16;
+    draw_text(g_ui.fmt, x_date, text_y, pal.text_primary, x_date + 116);
 
-    draw_battery_glyph(cur_x, dock_y + 19, g_ui.bat_capacity_pct, g_ui.bat_ac_online && !g_ui.bat_present, g_ui.bat_low);
-    cur_x += 23;
+    const int x_bat = x_date + 118;
+    draw_battery_glyph(x_bat, dm.dock_y + (dm.dock_h - 10) / 2, g_ui.bat_capacity_pct,
+                       g_ui.bat_ac_online && !g_ui.bat_present, g_ui.bat_low, pal.text_secondary);
     if (!g_ui.bat_present) {
         fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), 0, "AC");
     } else {
         size_t bp = fmt_u32(g_ui.fmt, 0, g_ui.bat_capacity_pct, sizeof(g_ui.fmt));
         fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), bp, "%");
     }
-    draw_text(g_ui.fmt, cur_x, dock_y + 20, g_ui.bat_low ? 0xF87171U : 0xE2E8F0U, lx + lw - 96);
-    cur_x += text_width(g_ui.fmt) + 14;
+    draw_text(g_ui.fmt, x_bat + 22, text_y, g_ui.bat_low ? 0xEF4444U : pal.text_primary, x_bat + 52);
 
+    const int x_net = x_bat + 54;
     const bool net_up = (g_ui.sys_tel.net_link_up != 0U);
-    draw_net_glyph(cur_x, dock_y + 19, net_up);
-    cur_x += 16;
-    draw_text("ETH0", cur_x, dock_y + 20, net_up ? 0x86EFACU : 0xFCA5A5U, lx + lw - 96);
-    cur_x += text_width("ETH0") + 10;
+    draw_net_glyph(x_net, dm.dock_y + (dm.dock_h - 10) / 2, net_up, pal.text_secondary);
+    const uint32_t net_fg = net_up ? (pal.is_light ? 0x059669U : 0x6EE7B7U) : 0xF87171U;
+    draw_text("ETH0", x_net + 15, text_y, net_fg, x_net + 56);
 
-    draw_text("ES", cur_x, dock_y + 20, 0xCBD5E1U, lx + lw - 96);
-    cur_x += text_width("ES") + 12;
+    const int x_es = x_net + 58;
+    draw_text("ES", x_es, text_y, pal.text_secondary, x_es + 24);
 
-    const uint32_t used_m = g_ui.sys_tel.ram_used_kib / 1024U;
-    p = 0;
-    p = fmt_u32(g_ui.fmt, p, used_m, sizeof(g_ui.fmt));
-    p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), p, "M C:");
-    fmt_u32(g_ui.fmt, p, g_ui.live_ctr_count, sizeof(g_ui.fmt));
-    draw_text(g_ui.fmt, cur_x, dock_y + 20, 0xFCD34DU, lx + lw - 96);
+    // Tray '^' toggle button
+    const bool chev_hov = g_ui.hover_tray_btn ||
+                          pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, L.chev_x, L.chev_y, L.chev_sz, L.chev_sz);
+    if (chev_hov || g_ui.tray_open) {
+        blend_round_rect(L.chev_x, L.chev_y, L.chev_sz, L.chev_sz, 7,
+                         g_ui.tray_open ? pal.accent_soft_bg : pal.hover_fill, 196U);
+        stroke_round_rect(L.chev_x, L.chev_y, L.chev_sz, L.chev_sz, 7, pal.accent);
+    }
+    draw_chevron_up_glyph(L.chev_x, L.chev_y, L.chev_sz, L.chev_sz,
+                          (chev_hov || g_ui.tray_open) ? pal.accent_bright : pal.text_primary);
 
-    for (int wi = 0; wi < 4; ++wi) {
-        const int wx = lx + lw - 90 + wi * 20;
-        const int wy = dock_y + 12;
-        const bool cur = (wi == g_ui.current_ws);
-        fill_round_rect(wx, wy, 18, 24, 5, cur ? 0x9A3412U : 0x241731U);
-        stroke_round_rect(wx, wy, 18, 24, 5, cur ? 0xF59E0BU : 0x4E385EU);
-        char lbl[2] = {static_cast<char>('1' + wi), '\0'};
-        draw_text_centered(lbl, wx, wy, 18, 24, cur ? 0xFEF3C7U : 0xA89FBCU);
+    // Optional active/open apps right of subtle vertical separator
+    const int top_win = g_ui.z_order[CompositorState::kWinCount - 1];
+    if (L.open_cnt > 0) {
+        blend_rect(L.sep_x, dm.dock_y + 10, 1, dm.dock_h - 20, pal.is_light ? 0x6E5D88U : 0xFFFFFFU, 58U);
+        for (int i = 0; i < L.open_cnt; ++i) {
+            const int wid = L.open_wids[i];
+            const int ax = L.app_x0 + i * L.app_stride;
+            const int ay = dm.dock_y + (dm.dock_h - L.app_sz) / 2 - 3;
+            const bool ahov = (g_ui.hover_left_app == i) ||
+                              pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, ax - 3, ay - 2, L.app_sz + 6, L.app_sz + 10);
+            if (ahov) {
+                blend_round_rect(ax - 3, ay - 2, L.app_sz + 6, L.app_sz + 6, 7, pal.hover_fill, 150U);
+            }
+            draw_win_icon_by_wid(wid, ax, ay, L.app_sz);
+            const bool foc = !g_ui.wins[wid].minimized && top_win == wid;
+            const float dcx = static_cast<float>(ax) + static_cast<float>(L.app_sz) * 0.5f;
+            const float dcy = static_cast<float>(ay + L.app_sz + 5);
+            icon_detail::draw_aa_disc(dcx, dcy, foc ? 2.0f : 1.5f, foc ? pal.dot_focused : pal.dot_open, 248U);
+        }
     }
 
-    // 2. Centered Compact Square 1:1 FPS Monogram (~34x34 px)
+    // 2. Centered Compact Square 1:1 FPS Monogram
     int scx = 0, scy = 0, shw = 0, shh = 0;
     split_dock_sigil_bounds(scx, scy, shw, shh);
     const bool sig_hov = g_ui.hover_fps_sigil || pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, scx - shw, scy - shh, shw * 2, shh * 2);
-    draw_fps_sigil(scx, scy, 34, sig_hov, g_ui.start_open || g_ui.quick_menu_open);
+    draw_fps_sigil(scx, scy, dm.sigil_sz, sig_hov, g_ui.start_open || g_ui.quick_menu_open);
 
-    // 3. Floating Right Glass Application Capsule (7 Native FipSOs Apps)
-    int rx = 0, rw = 0, ix0 = 0, stride = 0;
-    right_capsule_geom(rx, rw, ix0, stride);
-    draw_glass_panel(rx, dock_y, rw, dock_h, 14, 0x160F20U, 162U, 0x563E68U);
+    // 3. Right Pinned Apps Capsule (Clean borderless pinned icons + compact dot indicators below open apps)
+    int rx = 0, rw = 0, ix0 = 0;
+    right_capsule_geom(dm, rx, rw, ix0);
+    draw_glass_panel(rx, dm.dock_y, rw, dm.dock_h, dm.radius, pal.glass_tint, pal.glass_alpha, pal.glass_border);
 
-    const int top_win = g_ui.z_order[CompositorState::kWinCount - 1];
     for (int i = 0; i < kDockCount; ++i) {
-        const int bx_app = ix0 + i * stride;
-        const int by_app = dock_y + 5;
+        const int bx_app = ix0 + i * dm.stride;
+        const int by_app = dm.dock_y + (dm.dock_h - dm.slot_h) / 2;
         const int wid = kDockWinMap[i];
-        const bool open_ws = g_ui.wins[wid].open && g_ui.wins[wid].workspace == g_ui.current_ws;
-        const bool focused = open_ws && !g_ui.wins[wid].minimized && top_win == wid;
-        const bool hov = (g_ui.hover_dock == i) || pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, bx_app, by_app, 42, 38);
-        if (hov || focused) {
-            blend_round_rect(bx_app, by_app, 42, 38, 9, hov ? 0x42294BU : 0x2F1C38U, 200U);
-            stroke_round_rect(bx_app, by_app, 42, 38, 9, focused ? 0xF59E0BU : 0x6D4D7DU);
+        const bool is_open = g_ui.wins[wid].open && g_ui.wins[wid].workspace == g_ui.current_ws;
+        const bool focused = is_open && !g_ui.wins[wid].minimized && top_win == wid;
+        const bool hov = (g_ui.hover_dock == i) ||
+                         pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, bx_app, by_app, dm.slot_w, dm.slot_h);
+        if (hov) {
+            // Subtle borderless hover highlight only (never a heavy active box)
+            blend_round_rect(bx_app, by_app, dm.slot_w, dm.slot_h, 10, pal.hover_fill, 132U);
         }
-        draw_dock_app_icon(i, bx_app + 8, by_app + 5, 26);
-        if (open_ws) {
-            const int ind_w = focused ? 18 : 8;
-            fill_round_rect(bx_app + (42 - ind_w) / 2, by_app + 34, ind_w, 3, 1, focused ? 0xF59E0BU : 0xA89FBCU);
+        const int ic_x = bx_app + (dm.slot_w - dm.icon_sz) / 2;
+        const int ic_y = dm.dock_y + (dm.dock_h - dm.icon_sz) / 2 - 3;
+        draw_dock_app_icon(i, ic_x, ic_y, dm.icon_sz);
+
+        if (is_open) {
+            const float dot_x = static_cast<float>(bx_app) + static_cast<float>(dm.slot_w) * 0.5f;
+            const float dot_y = static_cast<float>(ic_y + dm.icon_sz + 5);
+            if (focused) {
+                icon_detail::draw_aa_disc(dot_x, dot_y, 3.6f, pal.dot_focused, 74U);
+                icon_detail::draw_aa_disc(dot_x, dot_y, 2.1f, pal.dot_focused, 256U);
+            } else {
+                icon_detail::draw_aa_disc(dot_x, dot_y, 1.7f, pal.dot_open, 232U);
+            }
         }
     }
-    if (g_ui.hover_dock >= 0 && g_ui.hover_dock < kDockCount && !g_ui.start_open && !g_ui.quick_menu_open) {
+
+    if (g_ui.hover_dock >= 0 && g_ui.hover_dock < kDockCount &&
+        !g_ui.start_open && !g_ui.quick_menu_open && !g_ui.tray_open) {
         const char* tip = kDockLabels[g_ui.hover_dock];
         const int tw = text_width(tip) + 20;
-        const int tx = clamp_i(ix0 + g_ui.hover_dock * stride + 21 - tw / 2, 8, g_ui.screen_w - tw - 8);
-        const int ty = dock_y - 26;
-        draw_glass_panel(tx, ty, tw, 22, 7, 0x191124U, 204U, 0xF59E0BU);
-        draw_text_centered(tip, tx, ty, tw, 22, 0xFEF3C7U);
+        const int tx = clamp_i(ix0 + g_ui.hover_dock * dm.stride + dm.slot_w / 2 - tw / 2, 8, g_ui.screen_w - tw - 8);
+        const int ty = dm.dock_y - 26;
+        draw_glass_panel(tx, ty, tw, 22, 7, pal.glass_tint, 210U, pal.accent);
+        draw_text_centered(tip, tx, ty, tw, 22, pal.text_primary);
     }
 }
 
@@ -227,21 +364,41 @@ bool split_dock_handle_left_click(int mx, int my) noexcept {
         start_menu_toggle();
         return true;
     }
-    int lx = 0, lw = 0;
-    left_capsule_geom(lx, lw);
-    const int dock_y = g_ui.taskbar_y + 6;
-    for (int wi = 0; wi < 4; ++wi) {
-        if (pt_in_rect(mx, my, lx + lw - 90 + wi * 20, dock_y + 12, 18, 24)) {
-            switch_workspace(wi);
+
+    const DockMetrics dm = current_dock_metrics();
+    const LeftCapsuleLayout L = compute_left_layout(dm);
+    if (pt_in_rect(mx, my, L.chev_x, L.chev_y, L.chev_sz, L.chev_sz)) {
+        tray_popup_toggle();
+        return true;
+    }
+
+    for (int i = 0; i < L.open_cnt; ++i) {
+        const int ax = L.app_x0 + i * L.app_stride;
+        const int ay = dm.dock_y + (dm.dock_h - L.app_sz) / 2 - 2;
+        if (pt_in_rect(mx, my, ax - 3, ay - 2, L.app_sz + 6, L.app_sz + 10)) {
+            g_ui.start_open = false;
+            g_ui.quick_menu_open = false;
+            g_ui.tray_open = false;
+            const int wid = L.open_wids[i];
+            if (!g_ui.wins[wid].minimized && g_ui.z_order[CompositorState::kWinCount - 1] == wid) {
+                g_ui.wins[wid].minimized = true;
+                compose_all_to_backbuf();
+                flip_full();
+            } else {
+                open_window_instant(wid);
+            }
             return true;
         }
     }
-    int rx = 0, rw = 0, ix0 = 0, stride = 0;
-    right_capsule_geom(rx, rw, ix0, stride);
+
+    int rx = 0, rw = 0, ix0 = 0;
+    right_capsule_geom(dm, rx, rw, ix0);
+    const int by_app = dm.dock_y + (dm.dock_h - dm.slot_h) / 2;
     for (int i = 0; i < kDockCount; ++i) {
-        if (pt_in_rect(mx, my, ix0 + i * stride, dock_y + 5, 42, 38)) {
+        if (pt_in_rect(mx, my, ix0 + i * dm.stride, by_app, dm.slot_w, dm.slot_h)) {
             g_ui.start_open = false;
             g_ui.quick_menu_open = false;
+            g_ui.tray_open = false;
             const int wid = kDockWinMap[i];
             if (wid == 3) refresh_live_containers();
             if (g_ui.wins[wid].open && g_ui.wins[wid].workspace == g_ui.current_ws &&
@@ -272,10 +429,7 @@ bool split_dock_handle_right_click(int mx, int my) noexcept {
 
 bool split_dock_handle_desktop_click(int mx, int my) noexcept {
     if (mx < 20 || mx >= 108 || my < 24 || my >= 370) return false;
-    if (pt_in_rect(mx, my, 20, 24, 88, 78)) {
-        open_explorer_at("/mnt/ext2");
-        return true;
-    }
+    if (pt_in_rect(mx, my, 20, 24, 88, 78))  { open_explorer_at("/mnt/ext2"); return true; }
     if (pt_in_rect(mx, my, 20, 112, 88, 78)) {
         fipsos::sys_mkdir("/tmp/.trash", 0755);
         set_cstr(g_ui.exp_dir, sizeof(g_ui.exp_dir), "/tmp/.trash");
@@ -283,26 +437,33 @@ bool split_dock_handle_desktop_click(int mx, int my) noexcept {
         open_window_instant(2);
         return true;
     }
-    if (pt_in_rect(mx, my, 20, 200, 88, 78)) {
-        action_refresh_net();
-        open_window_instant(3);
-        return true;
-    }
-    if (pt_in_rect(mx, my, 20, 288, 88, 78)) {
-        open_window_instant(0);
-        return true;
-    }
+    if (pt_in_rect(mx, my, 20, 200, 88, 78)) { action_refresh_net(); open_window_instant(3); return true; }
+    if (pt_in_rect(mx, my, 20, 288, 88, 78)) { open_window_instant(0); return true; }
     return false;
 }
 
 void split_dock_update_hover(int mx, int my) noexcept {
-    int rx = 0, rw = 0, ix0 = 0, stride = 0;
-    right_capsule_geom(rx, rw, ix0, stride);
-    const int dock_y = g_ui.taskbar_y + 6;
+    const DockMetrics dm = current_dock_metrics();
+    const LeftCapsuleLayout L = compute_left_layout(dm);
+    int rx = 0, rw = 0, ix0 = 0;
+    right_capsule_geom(dm, rx, rw, ix0);
+
     int new_dock = -1;
+    int new_lapp = -1;
+    bool new_tray_btn = false;
     if (my >= g_ui.taskbar_y) {
+        new_tray_btn = pt_in_rect(mx, my, L.chev_x, L.chev_y, L.chev_sz, L.chev_sz);
+        for (int i = 0; i < L.open_cnt; ++i) {
+            const int ax = L.app_x0 + i * L.app_stride;
+            const int ay = dm.dock_y + (dm.dock_h - L.app_sz) / 2 - 2;
+            if (pt_in_rect(mx, my, ax - 3, ay - 2, L.app_sz + 6, L.app_sz + 10)) {
+                new_lapp = i;
+                break;
+            }
+        }
+        const int by_app = dm.dock_y + (dm.dock_h - dm.slot_h) / 2;
         for (int i = 0; i < kDockCount; ++i) {
-            if (pt_in_rect(mx, my, ix0 + i * stride, dock_y + 5, 42, 38)) {
+            if (pt_in_rect(mx, my, ix0 + i * dm.stride, by_app, dm.slot_w, dm.slot_h)) {
                 new_dock = i;
                 break;
             }
@@ -317,9 +478,12 @@ void split_dock_update_hover(int mx, int my) noexcept {
     for (int i = 0; i < 4; ++i) {
         if (pt_in_rect(mx, my, 20, kYs[i], 88, 78)) { new_dsk = i; break; }
     }
-    if (new_dock != g_ui.hover_dock || new_sig != g_ui.hover_fps_sigil) {
+    if (new_dock != g_ui.hover_dock || new_sig != g_ui.hover_fps_sigil ||
+        new_tray_btn != g_ui.hover_tray_btn || new_lapp != g_ui.hover_left_app) {
         g_ui.hover_dock = new_dock;
         g_ui.hover_fps_sigil = new_sig;
+        g_ui.hover_tray_btn = new_tray_btn;
+        g_ui.hover_left_app = new_lapp;
         repaint_and_flip(Rect{0, g_ui.taskbar_y - 30, g_ui.screen_w, g_ui.taskbar_h + 30});
     }
     if (new_dsk != g_ui.hover_desktop_icon) {

@@ -1,6 +1,7 @@
 #include "ui_renderer.hpp"
 #include "ui_wm.hpp"
 #include "ui_split_dock.hpp"
+#include "ui_tray_popup.hpp"
 #include "ui_start_menu.hpp"
 #include "ui_explorer.hpp"
 #include "ui_apps.hpp"
@@ -30,6 +31,8 @@ void handle_key_event(uint32_t ev) noexcept {
         if (ch == 'e' || ch == 'E')      open_explorer_at("/mnt/ext2");
         else if (ch == 't' || ch == 'T') open_window_instant(4);
         else if (ch == 'm' || ch == 'M') open_window_instant(0);
+        else if (ch == 'i' || ch == 'I') open_window_instant(7);
+        else if (ch == 'b' || ch == 'B') tray_popup_toggle();
         else if (ch == 'd' || ch == 'D') wm_toggle_show_desktop();
         else if (ch == 'x' || ch == 'X') quick_menu_toggle();
         return;
@@ -47,9 +50,10 @@ void handle_key_event(uint32_t ev) noexcept {
             return;
         }
         s_esc_state = 0;
-        if (g_ui.start_open || g_ui.quick_menu_open) {
+        if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open) {
             g_ui.start_open = false;
             g_ui.quick_menu_open = false;
+            g_ui.tray_open = false;
             compose_all_to_backbuf();
             flip_full();
         } else {
@@ -139,7 +143,7 @@ void handle_key_event(uint32_t ev) noexcept {
         flip_full();
     } else if (key == ' ' || key == 0x11U) {
         start_menu_toggle();
-    } else if (key >= '1' && key <= '7') {
+    } else if (key >= '1' && key <= '8') {
         const int wid = static_cast<int>(key - '1');
         open_window_instant(wid);
     } else if (key == 'f' || key == 'F') {
@@ -193,9 +197,10 @@ void check_standalone_esc() noexcept {
         s_esc_idle += 1U;
         if (s_esc_idle >= 3U) {
             s_esc_state = 0;
-            if (g_ui.start_open || g_ui.quick_menu_open) {
+            if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open) {
                 g_ui.start_open = false;
                 g_ui.quick_menu_open = false;
+                g_ui.tray_open = false;
                 compose_all_to_backbuf();
                 flip_full();
             } else {
@@ -246,16 +251,18 @@ void init_compositor_windows() noexcept {
     set_cstr(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), "Explorador VFS Real (/mnt/fat0)");
     g_ui.wins[2] = FloatingWindow{2, margin_x, margin_y + half_h + 16, half_w, half_h, false, false, 0xFBBF24, g_ui.exp_win_title, 0};
     g_ui.wins[3] = FloatingWindow{3, margin_x + half_w + 16, margin_y + half_h + 16, half_w, half_h, false, false, 0xFB923C, "Centro de Aplicaciones & Red TCP", 0};
-    g_ui.wins[4] = FloatingWindow{4, 180, 96, 684, 410, false, false, 0xF59E0B, "Terminal FipSOs (TTY Integrada)", 1};
-    g_ui.wins[5] = FloatingWindow{5, 160, 82, 610, 386, false, false, 0xFBBF24, "Editor de C\xC3\xB3" "digo FipSOs (.c / .lua / .txt)", 1};
-    g_ui.wins[6] = FloatingWindow{6, 170, 88, 636, 404, false, false, 0xF43F5E, "Centro de Seguridad IA & Procesos", 1};
-    g_ui.z_order[0] = 6;
-    g_ui.z_order[1] = 5;
-    g_ui.z_order[2] = 4;
-    g_ui.z_order[3] = 0;
-    g_ui.z_order[4] = 1;
-    g_ui.z_order[5] = 3;
-    g_ui.z_order[6] = 2;
+    g_ui.wins[4] = FloatingWindow{4, 180, 96, 684, 410, false, false, 0xF59E0B, "Terminal FipSOs (TTY Integrada)", 0};
+    g_ui.wins[5] = FloatingWindow{5, 160, 82, 610, 386, false, false, 0xFBBF24, "Editor de C\xC3\xB3" "digo FipSOs (.c / .lua / .txt)", 0};
+    g_ui.wins[6] = FloatingWindow{6, 170, 88, 636, 404, false, false, 0xF43F5E, "Centro de Seguridad IA & Procesos", 0};
+    g_ui.wins[7] = FloatingWindow{7, max_i(32, (g_ui.screen_w - 576) / 2), max_i(28, (g_ui.taskbar_y - 420) / 2), 576, 420, false, false, 0xF59E0B, "Ajustes del Sistema & Personalizaci\xC3\xB3" "n", 0};
+    g_ui.z_order[0] = 7;
+    g_ui.z_order[1] = 6;
+    g_ui.z_order[2] = 5;
+    g_ui.z_order[3] = 4;
+    g_ui.z_order[4] = 0;
+    g_ui.z_order[5] = 1;
+    g_ui.z_order[6] = 3;
+    g_ui.z_order[7] = 2;
 
     g_ui.yaw_rad      = 0.42f;
     g_ui.pitch_rad    = -0.24f;
@@ -272,7 +279,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v7.3.1 (Super=Inicio | 1-7 | Q TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v7.3.2 (Super=Inicio | 1-8 | Q TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;
@@ -315,6 +322,7 @@ void open_window_instant(int wid) noexcept {
     const bool need_load = (!g_ui.wins[wid].open) || (wid == 2 && g_ui.exp_count == 0);
     g_ui.start_open = false;
     g_ui.quick_menu_open = false;
+    g_ui.tray_open = false;
     g_ui.wins[wid].workspace = g_ui.current_ws;
     focus_window(wid);
     compose_all_to_backbuf();
@@ -396,13 +404,22 @@ extern "C" void desktop_main() noexcept {
     g_ui.model_fd           = sys_open("/models/avatar_v1.bin", O_RDONLY);
     g_ui.dragging_win       = -1;
     g_ui.hover_dock         = -1;
+    g_ui.hover_left_app     = -1;
+    g_ui.hover_tray_item    = -1;
     g_ui.hover_start_tile   = -1;
     g_ui.hover_quick_item   = -1;
     g_ui.hover_desktop_icon = -1;
     g_ui.hover_fps_sigil    = false;
+    g_ui.hover_tray_btn     = false;
     g_ui.start_open         = false;
     g_ui.quick_menu_open    = false;
+    g_ui.tray_open          = false;
+    g_ui.audio_present      = false;
     g_ui.should_exit        = false;
+    g_ui.dock_size          = 1U;
+    g_ui.theme_id           = 0U;
+    g_ui.wp_anim_mode       = 0U;
+    g_ui.wp_anim_phase      = 0.0f;
     g_ui.start_query[0]     = '\0';
     g_ui.start_query_len    = 0;
     g_ui.recent_count       = 0;
@@ -452,6 +469,7 @@ extern "C" void desktop_main() noexcept {
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
+    uint32_t anim_sub_ticks = 0U;
 
     while (!g_ui.should_exit) {
         const uint32_t seq_before = g_ui.mouse_seq;
@@ -471,6 +489,15 @@ extern "C" void desktop_main() noexcept {
             const Timespec idle_ts{0, 10000000};
             sys_nanosleep(&idle_ts, nullptr);
             refresh_kernel_telemetry();
+            if (g_ui.wp_anim_mode == 1U && g_ui.bat_ac_online && g_ui.dragging_win < 0) {
+                anim_sub_ticks += 1U;
+                if (anim_sub_ticks >= 7U) { // ~15 FPS smooth low-CPU AC facet modulation
+                    anim_sub_ticks = 0U;
+                    g_ui.wp_anim_phase = wrap_pi(g_ui.wp_anim_phase + 0.14f);
+                    compose_all_to_backbuf();
+                    flip_full();
+                }
+            }
             if (g_ui.wins[0].open && !g_ui.wins[0].minimized && g_ui.wins[0].workspace == g_ui.current_ws &&
                 g_ui.dragging_win < 0 && g_ui.sys_tel.irq0_ticks >= last_live_tick + 20ULL) {
                 last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -482,7 +509,7 @@ extern "C" void desktop_main() noexcept {
                 read_bat0_telemetry(false);
                 refresh_live_containers();
                 push_spark_sample(static_cast<uint8_t>(10U + ((g_ui.sys_tel.daemon_switches * 5U) % 24U)));
-                repaint_and_flip(Rect{12, g_ui.taskbar_y, (g_ui.screen_w / 2) - 38, g_ui.taskbar_h});
+                repaint_and_flip(Rect{12, g_ui.taskbar_y, (g_ui.screen_w / 2) - 24, g_ui.taskbar_h});
             }
         }
     }

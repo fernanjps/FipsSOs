@@ -189,6 +189,9 @@ void live_monitor_launch_process() noexcept {
 
 void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
     draw_window_chrome(w, focused);
+    const UiThemePalette& pal = current_theme();
+    const uint32_t track_bg = pal.is_light ? 0xDDD4EAU : 0x2B213BU;
+    const uint32_t ok_col   = pal.is_light ? 0x059669U : 0x34D399U;
     const int cx = w.x + 14;
     const int cy = w.y + 42;
     const int box_w = w.w - 28;
@@ -196,8 +199,8 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
     const fipsos::FipsosLiveTelemetry& lt = g_ui.live_tel;
 
     // 1. Nucleos SMP en Vivo
-    fill_round_rect(cx, cy, box_w, 94, 7, 0x1D1628);
-    stroke_round_rect(cx, cy, box_w, 94, 7, 0x3A2C4D);
+    fill_round_rect(cx, cy, box_w, 94, 7, pal.card_bg);
+    stroke_round_rect(cx, cy, box_w, 94, 7, pal.card_border);
     {
         size_t p = 0;
         p = fmt_str(g_ui.fmt, p, "N\xC3\xBA" "cleos SMP en Vivo (Online=");
@@ -205,7 +208,7 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
         p = fmt_str(g_ui.fmt, p, " | IRQ0=");
         p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, lt.irq0_ticks);
         p = fmt_str(g_ui.fmt, p, "t)");
-        draw_text(g_ui.fmt, cx + 10, cy + 7, 0xFBBF24, clip_r);
+        draw_text(g_ui.fmt, cx + 10, cy + 7, pal.accent_bright, clip_r);
     }
 
     const int shown_cores = min_i(4, max_i(2, static_cast<int>(lt.online_cores)));
@@ -222,12 +225,12 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
         p = fmt_u32(g_ui.fmt, p, static_cast<uint32_t>(ci));
         p = fmt_str(g_ui.fmt, p, (c.online != 0U) ? " [ON] APIC:" : " [--] APIC:");
         p = fmt_u32(g_ui.fmt, p, c.apic_id);
-        draw_mono_text(g_ui.fmt, cx + 10, ry + 2, (c.online != 0U) ? 0x34D399 : 0x8E83A6, cx + 168);
+        draw_mono_text(g_ui.fmt, cx + 10, ry + 2, (c.online != 0U) ? ok_col : pal.text_secondary, cx + 168);
 
         const int bx = cx + 172;
         const int bw = 144;
         const uint32_t bar_col = (util >= 85U) ? 0xF43F5E : (util >= 60U) ? 0xF59E0B : 0x10B981;
-        fill_round_rect(bx, ry + 1, bw, 10, 3, 0x2B213B);
+        fill_round_rect(bx, ry + 1, bw, 10, 3, track_bg);
         const int fw = (c.online != 0U) ? max_i(4, static_cast<int>((static_cast<uint32_t>(bw) * util) / 100U)) : 0;
         if (fw > 0) fill_round_rect(bx, ry + 1, min_i(bw, fw), 10, 3, bar_col);
 
@@ -239,14 +242,14 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
         p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, c.idle_ticks);
         p = fmt_str(g_ui.fmt, p, " Irq:");
         p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, c.irq_count);
-        draw_mono_text(g_ui.fmt, cx + 326, ry + 2, 0xE2E8F0, clip_r);
+        draw_mono_text(g_ui.fmt, cx + 326, ry + 2, pal.text_primary, clip_r);
     }
 
     // 2. Memoria RAM Fisica HHDM & Kernel Heap
     const int m_y = cy + 98;
-    fill_round_rect(cx, m_y, box_w, 92, 7, 0x1D1628);
-    stroke_round_rect(cx, m_y, box_w, 92, 7, 0x3A2C4D);
-    draw_text("RAM F\xC3\xAD" "sica HHDM & Heap del Kernel (Cero Cache):", cx + 10, m_y + 7, 0xFBBF24, clip_r);
+    fill_round_rect(cx, m_y, box_w, 92, 7, pal.card_bg);
+    stroke_round_rect(cx, m_y, box_w, 92, 7, pal.card_border);
+    draw_text("RAM F\xC3\xAD" "sica HHDM & Heap del Kernel (Cero Cache):", cx + 10, m_y + 7, pal.accent_bright, clip_r);
 
     const uint64_t total_fr = (lt.total_frames > 0ULL) ? lt.total_frames : 1ULL;
     const uint64_t used_mib = (lt.used_frames * 4ULL) / 1024ULL;
@@ -263,11 +266,11 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
         p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, lt.total_frames);
         p = fmt_str(g_ui.fmt, p, " fr) Libres:");
         p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, lt.free_frames);
-        draw_mono_text(g_ui.fmt, cx + 10, m_y + 24, 0xF1F5F9, clip_r);
+        draw_mono_text(g_ui.fmt, cx + 10, m_y + 24, pal.text_primary, clip_r);
     }
     const int rbar_w = box_w - 20;
     const int rfill_w = max_i(6, static_cast<int>((static_cast<uint64_t>(rbar_w) * lt.used_frames) / total_fr));
-    fill_round_rect(cx + 10, m_y + 41, rbar_w, 10, 3, 0x2B213B);
+    fill_round_rect(cx + 10, m_y + 41, rbar_w, 10, 3, track_bg);
     fill_round_rect(cx + 10, m_y + 41, min_i(rbar_w, rfill_w), 10, 3, 0xF59E0B);
 
     {
@@ -283,7 +286,7 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
         p = fmt_u32(g_ui.fmt, p, heap_pct);
         p = fmt_str(g_ui.fmt, p, "%) | Perfil: ");
         p = fmt_str(g_ui.fmt, p, g_ui.bat_profile);
-        draw_text(g_ui.fmt, cx + 10, m_y + 57, 0xE9D5FF, clip_r);
+        draw_text(g_ui.fmt, cx + 10, m_y + 57, pal.text_primary, clip_r);
     }
     {
         size_t p = 0;
@@ -293,16 +296,16 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
             p = fmt_str(g_ui.fmt, p, " pags 4K @ ");
             p = fmt_u32(g_ui.fmt, p, lt.last_ram_rw_mbps);
             p = fmt_str(g_ui.fmt, p, " MiB/s (dealloc_frame verificado)");
-            draw_text(g_ui.fmt, cx + 10, m_y + 74, 0x34D399, clip_r);
+            draw_text(g_ui.fmt, cx + 10, m_y + 74, ok_col, clip_r);
         } else {
-            draw_text("Prueba RAM R/W: Pulsa 'Probar RAM R/W' para verificar R/W HHDM real", cx + 10, m_y + 74, 0xB4A9C8, clip_r);
+            draw_text("Prueba RAM R/W: Pulsa 'Probar RAM R/W' para verificar R/W HHDM real", cx + 10, m_y + 74, pal.text_secondary, clip_r);
         }
     }
 
     // 3. Procesos Activos, CR3 y Paginas
     const int p_y = cy + 194;
-    fill_round_rect(cx, p_y, box_w, 138, 7, 0x1D1628);
-    stroke_round_rect(cx, p_y, box_w, 138, 7, 0x3A2C4D);
+    fill_round_rect(cx, p_y, box_w, 138, 7, pal.card_bg);
+    stroke_round_rect(cx, p_y, box_w, 138, 7, pal.card_border);
     {
         size_t p = 0;
         p = fmt_str(g_ui.fmt, p, "Procesos & CR3 en Vivo (Activos=");
@@ -312,9 +315,9 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
         p = fmt_str(g_ui.fmt, p, " | Lanz=");
         p = fmt_u32(g_ui.fmt, p, g_ui.app_launches);
         p = fmt_str(g_ui.fmt, p, ")");
-        draw_text(g_ui.fmt, cx + 10, p_y + 7, 0xFBBF24, clip_r);
+        draw_text(g_ui.fmt, cx + 10, p_y + 7, pal.accent_bright, clip_r);
     }
-    draw_mono_text("PID  TID  Nombre         CR3 Phys       Pag4K   Ticks   Est Slot", cx + 10, p_y + 24, 0xA89FBD, clip_r);
+    draw_mono_text("PID  TID  Nombre         CR3 Phys       Pag4K   Ticks   Est Slot", cx + 10, p_y + 24, pal.text_secondary, clip_r);
 
     int drawn_rows = 0;
     for (int i = 0; i < 8 && drawn_rows < 5; ++i) {
@@ -324,50 +327,50 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
 
         size_t p = 0;
         p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, pr.pid);
-        draw_mono_text(g_ui.fmt, cx + 10, ry, 0xF8FAFC, cx + 48);
+        draw_mono_text(g_ui.fmt, cx + 10, ry, pal.text_primary, cx + 48);
 
         p = 0;
         p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, pr.tid);
-        draw_mono_text(g_ui.fmt, cx + 50, ry, 0xB4A9C8, cx + 88);
+        draw_mono_text(g_ui.fmt, cx + 50, ry, pal.text_secondary, cx + 88);
 
-        draw_fixed_proc_name(pr.name, cx + 90, ry, 0xF1F5F9, cx + 206);
+        draw_fixed_proc_name(pr.name, cx + 90, ry, pal.text_primary, cx + 206);
 
         p = 0;
         p = fmt_hex_u64(g_ui.fmt, p, pr.cr3_phys);
-        draw_mono_text(g_ui.fmt, cx + 210, ry, 0xFCD34D, cx + 324);
+        draw_mono_text(g_ui.fmt, cx + 210, ry, pal.accent_bright, cx + 324);
 
         p = 0;
         p = fmt_u32(g_ui.fmt, p, pr.user_pages);
-        draw_mono_text(g_ui.fmt, cx + 330, ry, 0xE9D5FF, cx + 388);
+        draw_mono_text(g_ui.fmt, cx + 330, ry, pal.text_primary, cx + 388);
 
         p = 0;
         p = fmt_u32(g_ui.fmt, p, pr.ticks);
-        draw_mono_text(g_ui.fmt, cx + 394, ry, 0xE2E8F0, cx + 452);
+        draw_mono_text(g_ui.fmt, cx + 394, ry, pal.text_primary, cx + 452);
 
         draw_mono_text(proc_state_label(pr.state), cx + 458, ry, proc_state_color(pr.state), cx + 492);
 
         p = 0;
         p = fmt_str(g_ui.fmt, p, "#");
         p = fmt_u32(g_ui.fmt, p, pr.slot_id);
-        draw_mono_text(g_ui.fmt, cx + 498, ry, 0x8E83A6, clip_r);
+        draw_mono_text(g_ui.fmt, cx + 498, ry, pal.text_secondary, clip_r);
 
         ++drawn_rows;
     }
 
     if (g_ui.live_ctr_status[0] != '\0') {
-        draw_text(g_ui.live_ctr_status, cx + 10, p_y + 121, 0x34D399, clip_r);
+        draw_text(g_ui.live_ctr_status, cx + 10, p_y + 121, ok_col, clip_r);
     } else {
         size_t p = 0;
         p = fmt_str(g_ui.fmt, p, "Contenedores: ");
         p = fmt_u32(g_ui.fmt, p, g_ui.live_ctr_count);
         p = fmt_str(g_ui.fmt, p, " | Pulsa 'Lanzar Contenedor' (/bin/dyn_hello.elf ELF64)");
-        draw_text(g_ui.fmt, cx + 10, p_y + 121, 0xB4A9C8, clip_r);
+        draw_text(g_ui.fmt, cx + 10, p_y + 121, pal.text_secondary, clip_r);
     }
 
     // 3b. Resumen perf en vivo
     const int pf_y = p_y + 142;
-    fill_round_rect(cx, pf_y, box_w, 22, 5, 0x1D1628);
-    stroke_round_rect(cx, pf_y, box_w, 22, 5, 0x3A2C4D);
+    fill_round_rect(cx, pf_y, box_w, 22, 5, pal.card_bg);
+    stroke_round_rect(cx, pf_y, box_w, 22, 5, pal.card_border);
     {
         size_t p = 0;
         p = fmt_str(g_ui.fmt, p, "Perf: Sys=");
@@ -382,7 +385,7 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
         p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, g_ui.perf_snap.page_cache_hits);
         p = fmt_str(g_ui.fmt, p, "/");
         p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, g_ui.perf_snap.page_cache_misses);
-        draw_mono_text(g_ui.fmt, cx + 10, pf_y + 7, 0xFCD34D, clip_r);
+        draw_mono_text(g_ui.fmt, cx + 10, pf_y + 7, pal.accent_bright, clip_r);
     }
 
     // 4. Botonera inferior con holgura generosa (5 botones sobre ancho interior 656 px)

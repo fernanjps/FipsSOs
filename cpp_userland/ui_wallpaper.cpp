@@ -62,21 +62,30 @@ inline int glass_corner_inset(int dy_from_edge, int r) noexcept {
     return inset;
 }
 
-uint32_t theme_shift_rgb(uint32_t rgb, bool slate) noexcept {
-    if (!slate) return rgb;
-    const uint32_t r = (rgb >> 16) & 0xFFU;
-    const uint32_t g = (rgb >> 8) & 0xFFU;
-    const uint32_t b = rgb & 0xFFU;
-    const uint32_t sr = static_cast<uint32_t>(clamp_i(static_cast<int>((r * 2 + b) / 4), 10, 180));
-    const uint32_t sg = static_cast<uint32_t>(clamp_i(static_cast<int>((g * 3 + b) / 3), 14, 175));
-    const uint32_t sb = static_cast<uint32_t>(clamp_i(static_cast<int>((b * 3 + r) / 3 + 12), 20, 190));
-    return (sr << 16) | (sg << 8) | sb;
+uint32_t theme_shift_rgb(uint32_t rgb, uint32_t theme_id) noexcept {
+    if (theme_id == 0U) return rgb;
+    const int r = static_cast<int>((rgb >> 16) & 0xFFU);
+    const int g = static_cast<int>((rgb >> 8) & 0xFFU);
+    const int b = static_cast<int>(rgb & 0xFFU);
+    if (theme_id == 1U) {
+        // Grafito: neutral dark slate/charcoal + cool silver highlights
+        const int lum = (r * 30 + g * 45 + b * 25) / 100;
+        const uint32_t gr = static_cast<uint32_t>(clamp_i(14 + (lum * 56) / 100, 10, 140));
+        const uint32_t gg = static_cast<uint32_t>(clamp_i(16 + (lum * 60) / 100, 12, 148));
+        const uint32_t gb = static_cast<uint32_t>(clamp_i(22 + (lum * 70) / 100, 16, 168));
+        return (gr << 16) | (gg << 8) | gb;
+    }
+    // Claro: warm pearl-lavender left + soft apricot-gold right
+    const uint32_t lr = static_cast<uint32_t>(clamp_i(168 + (r * 82) / 255, 160, 252));
+    const uint32_t lg = static_cast<uint32_t>(clamp_i(152 + (g * 88) / 255 + (r * 16) / 255, 148, 236));
+    const uint32_t lb = static_cast<uint32_t>(clamp_i(188 + (b * 52) / 255 - (r * 22) / 255, 142, 240));
+    return (lr << 16) | (lg << 8) | lb;
 }
 
 void raster_poly_tri(
     uint32_t* buf, int w, int h,
     const PolyVertex& va, const PolyVertex& vb, const PolyVertex& vc,
-    int facet_idx, bool slate
+    int facet_idx, uint32_t theme_id
 ) noexcept {
     const int ax = (static_cast<int>(va.nx) * (w - 1)) / 1000;
     const int ay = (static_cast<int>(va.ny) * (h - 1)) / 1000;
@@ -93,9 +102,9 @@ void raster_poly_tri(
     const int y0 = clamp_i(min_i(ay, min_i(by, cy)), 0, h - 1);
     const int y1 = clamp_i(max_i(ay, max_i(by, cy)), 0, h - 1);
 
-    const uint32_t ca = theme_shift_rgb(va.rgb, slate);
-    const uint32_t cb = theme_shift_rgb(vb.rgb, slate);
-    const uint32_t cc = theme_shift_rgb(vc.rgb, slate);
+    const uint32_t ca = theme_shift_rgb(va.rgb, theme_id);
+    const uint32_t cb = theme_shift_rgb(vb.rgb, theme_id);
+    const uint32_t cc = theme_shift_rgb(vc.rgb, theme_id);
 
     const int64_t ar = (ca >> 16) & 0xFF, ag = (ca >> 8) & 0xFF, ab = ca & 0xFF;
     const int64_t br = (cb >> 16) & 0xFF, bg = (cb >> 8) & 0xFF, bb = cb & 0xFF;
@@ -106,6 +115,7 @@ void raster_poly_tri(
     const int64_t shade = ((facet_idx * 17) % 25) - 12;
     const bool pos = (area > 0);
     const int64_t abs_area = pos ? area : -area;
+    const uint32_t tag = static_cast<uint32_t>((facet_idx + 1) & 0x1F) << 24;
 
     for (int py = y0; py <= y1; ++py) {
         uint32_t* row = buf + py * w;
@@ -121,7 +131,7 @@ void raster_poly_tri(
                 const uint32_t rr  = static_cast<uint32_t>(clamp_i(static_cast<int>((flat_r * 55 + gr * 45) / 100 + shade), 4, 255));
                 const uint32_t ggc = static_cast<uint32_t>(clamp_i(static_cast<int>((flat_g * 55 + gg * 45) / 100 + shade / 2), 2, 255));
                 const uint32_t bl  = static_cast<uint32_t>(clamp_i(static_cast<int>((flat_b * 55 + gb * 45) / 100 + shade / 3), 4, 255));
-                row[px] = (rr << 16) | (ggc << 8) | bl;
+                row[px] = tag | (rr << 16) | (ggc << 8) | bl;
             }
         }
     }
@@ -131,7 +141,6 @@ void precompute_separable_box_blur(uint32_t* full_glass_dst, const uint32_t* src
     const int bw = max_i(1, (w + 3) / 4);
     const int bh = max_i(1, (h + 3) / 4);
 
-    // 1. 4x4 box-average downsample from full wallpaper -> quarter-res scratch
     for (int by = 0; by < bh; ++by) {
         const int sy0 = by * 4;
         for (int bx = 0; bx < bw; ++bx) {
@@ -140,7 +149,7 @@ void precompute_separable_box_blur(uint32_t* full_glass_dst, const uint32_t* src
             for (int dy = 0; dy < 4; ++dy) {
                 const uint32_t* srow = src + min_i(sy0 + dy, h - 1) * w;
                 for (int dx = 0; dx < 4; ++dx) {
-                    const uint32_t c = srow[min_i(sx0 + dx, w - 1)];
+                    const uint32_t c = srow[min_i(sx0 + dx, w - 1)] & 0x00FFFFFFU;
                     sr += (c >> 16) & 0xFFU;
                     sg += (c >> 8) & 0xFFU;
                     sb += c & 0xFFU;
@@ -150,7 +159,6 @@ void precompute_separable_box_blur(uint32_t* full_glass_dst, const uint32_t* src
         }
     }
 
-    // 2. 3-pass separable box blur at radius 5 (~20px effective Gaussian blur)
     constexpr int kRadius = 5;
     constexpr uint32_t kWin = static_cast<uint32_t>(kRadius * 2 + 1);
     for (int pass = 0; pass < 3; ++pass) {
@@ -193,7 +201,6 @@ void precompute_separable_box_blur(uint32_t* full_glass_dst, const uint32_t* src
         }
     }
 
-    // 3. Bilinearly upsample back to full-res mmap buffer once so runtime glass blits are O(1)
     for (int py = 0; py < h; ++py) {
         const int by0 = min_i(py >> 2, bh - 1);
         const int by1 = min_i(by0 + 1, bh - 1);
@@ -245,17 +252,17 @@ void init_wallpaper_luts() noexcept {
     }
 
     const size_t total_px = static_cast<size_t>(w) * static_cast<size_t>(h);
-    const uint32_t base_col = (g_ui.theme_id == 1U) ? 0x101828U : 0x150618U;
+    const uint32_t base_col = (g_ui.theme_id == 2U) ? 0xDCCFE8U
+                            : (g_ui.theme_id == 1U) ? 0x11151CU : 0x150618U;
     for (size_t i = 0; i < total_px; ++i) {
         g_ui.wallpaper_buf[i] = base_col;
     }
 
-    const bool slate = (g_ui.theme_id == 1U);
     for (size_t i = 0; i < 22; ++i) {
         raster_poly_tri(
             g_ui.wallpaper_buf, w, h,
             kPolyVerts[kPolyTris[i].a], kPolyVerts[kPolyTris[i].b], kPolyVerts[kPolyTris[i].c],
-            static_cast<int>(i), slate
+            static_cast<int>(i), g_ui.theme_id
         );
     }
 
@@ -271,6 +278,7 @@ void draw_glass_panel(
     if (w <= 2 || h <= 2) return;
     draw_soft_shadow(x, y, w, h, r);
 
+    const UiThemePalette& th = current_theme();
     const int y0 = max_i(max_i(y, g_ui.clip.y), 0);
     const int y1 = min_i(min_i(y + h, g_ui.clip.y + g_ui.clip.h), g_ui.screen_h);
     const int pitch_px = g_ui.fb_pitch / 4;
@@ -294,11 +302,10 @@ void draw_glass_panel(
         }
     }
 
-    // 1 px subtle inner glass specular rim along the top edge
     const int top_in = glass_corner_inset(1, r) + 2;
     if (w > top_in * 2) {
-        blend_rect(x + top_in, y + 1, w - top_in * 2, 1, 0xFFFFFF, 50U);
-        blend_rect(x + top_in, y + h - 2, w - top_in * 2, 1, 0x09040E, 64U);
+        blend_rect(x + top_in, y + 1, w - top_in * 2, 1, 0xFFFFFF, th.glass_rim_alpha);
+        blend_rect(x + top_in, y + h - 2, w - top_in * 2, 1, th.is_light ? 0x9C8CB4U : 0x09040EU, 54U);
     }
     stroke_round_rect(x, y, w, h, r, border_rgb);
 }
@@ -315,11 +322,36 @@ void render_wallpaper_clipped() noexcept {
         fill_rect(x0, y0, x1 - x0, y1 - y0, 0x18071B);
         return;
     }
+
+    const bool anim_on = (g_ui.wp_anim_mode == 1U) && g_ui.bat_ac_online;
+    if (!anim_on) {
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* dst = g_ui.backbuf + y * pitch_pixels;
+            const uint32_t* src = g_ui.wallpaper_buf + y * g_ui.screen_w;
+            for (int x = x0; x < x1; ++x) {
+                dst[x] = src[x] & 0x00FFFFFFU;
+            }
+        }
+        return;
+    }
+
+    int16_t dr[32]{}, dg[32]{}, db[32]{};
+    for (int f = 1; f <= 22; ++f) {
+        const float wave = sinf_fast(g_ui.wp_anim_phase + static_cast<float>(f) * 0.44f);
+        dr[f] = static_cast<int16_t>(wave * 18.0f);
+        dg[f] = static_cast<int16_t>(wave * 10.0f);
+        db[f] = static_cast<int16_t>(wave * 5.0f);
+    }
     for (int y = y0; y < y1; ++y) {
         uint32_t* dst = g_ui.backbuf + y * pitch_pixels;
         const uint32_t* src = g_ui.wallpaper_buf + y * g_ui.screen_w;
         for (int x = x0; x < x1; ++x) {
-            dst[x] = src[x];
+            const uint32_t raw = src[x];
+            const uint32_t f = (raw >> 24) & 0x1FU;
+            const int r = clamp_i(static_cast<int>((raw >> 16) & 0xFFU) + dr[f], 0, 255);
+            const int g = clamp_i(static_cast<int>((raw >> 8) & 0xFFU)  + dg[f], 0, 255);
+            const int b = clamp_i(static_cast<int>(raw & 0xFFU)         + db[f], 0, 255);
+            dst[x] = (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
         }
     }
 }

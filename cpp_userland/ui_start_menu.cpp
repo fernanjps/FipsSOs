@@ -28,7 +28,7 @@ constexpr StartAppEntry kStartApps[kStartAppCount] = {
     {"Editor",    "editor codigo c lua txt",           5, 4},
     {"Esfera 3D", "esfera 3d phong sse2 visor",        1, 5},
     {"Seguridad", "seguridad ia firewall guard",       6, 6},
-    {"Ajustes",   "ajustes tema config prefs",         6, 7},
+    {"Ajustes",   "ajustes tema config prefs dock",    7, 7},
 };
 
 char to_low(char c) noexcept {
@@ -116,8 +116,7 @@ void launch_start_app(int app_idx) noexcept {
         refresh_live_containers();
         open_window_instant(3);
     } else if (app_idx == 7) {
-        toggle_desktop_theme();
-        open_window_instant(6);
+        open_window_instant(7);
     } else {
         open_window_instant(kStartApps[app_idx].wid);
     }
@@ -218,8 +217,9 @@ void start_menu_refresh_recents() noexcept {
 }
 
 void start_menu_toggle() noexcept {
-    const bool had_quick = g_ui.quick_menu_open;
+    const bool had_other = g_ui.quick_menu_open || g_ui.tray_open;
     g_ui.quick_menu_open = false;
+    g_ui.tray_open = false;
     g_ui.start_open = !g_ui.start_open;
     g_ui.start_query[0] = '\0';
     g_ui.start_query_len = 0;
@@ -227,7 +227,7 @@ void start_menu_toggle() noexcept {
     if (g_ui.start_open && !g_ui.recents_loaded) {
         start_menu_refresh_recents();
     }
-    if (had_quick || any_ws_win_visible()) {
+    if (had_other || any_ws_win_visible()) {
         compose_all_to_backbuf();
         flip_full();
     } else {
@@ -239,11 +239,12 @@ void start_menu_toggle() noexcept {
 }
 
 void quick_menu_toggle() noexcept {
-    const bool had_start = g_ui.start_open;
+    const bool had_other = g_ui.start_open || g_ui.tray_open;
     g_ui.start_open = false;
+    g_ui.tray_open = false;
     g_ui.quick_menu_open = !g_ui.quick_menu_open;
     g_ui.hover_quick_item = -1;
-    if (had_start || any_ws_win_visible()) {
+    if (had_other || any_ws_win_visible()) {
         compose_all_to_backbuf();
         flip_full();
     } else {
@@ -256,39 +257,40 @@ void quick_menu_toggle() noexcept {
 
 void draw_start_menu() noexcept {
     if (!g_ui.start_open) return;
+    const UiThemePalette& pal = current_theme();
     int sx = 0, sy = 0, sw = 0, sh = 0;
     start_menu_rect(sx, sy, sw, sh);
 
-    draw_glass_panel(sx, sy, sw, sh, 16, 0x160F20U, 158U, 0x624676U);
+    draw_glass_panel(sx, sy, sw, sh, 16, pal.glass_tint, pal.glass_alpha, pal.glass_border);
 
     // Search bar
-    blend_round_rect(sx + 18, sy + 14, sw - 36, 32, 9, 0x0D0714U, 196U);
-    stroke_round_rect(sx + 18, sy + 14, sw - 36, 32, 9, (g_ui.start_query_len > 0) ? 0xF59E0BU : 0x4D385EU);
+    blend_round_rect(sx + 18, sy + 14, sw - 36, 32, 9, pal.card_alt_bg, 206U);
+    stroke_round_rect(sx + 18, sy + 14, sw - 36, 32, 9, (g_ui.start_query_len > 0) ? pal.accent : pal.card_border);
     if (g_ui.start_query_len > 0) {
         size_t qp = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), 0, "> ");
         qp = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), qp, g_ui.start_query);
         fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), qp, "_");
-        draw_text(g_ui.fmt, sx + 28, sy + 26, 0xFDE68AU, sx + sw - 26);
+        draw_text(g_ui.fmt, sx + 28, sy + 26, pal.accent_bright, sx + sw - 26);
     } else {
-        draw_text("> Buscar apps o archivos reales...", sx + 28, sy + 26, 0xB0A4C4U, sx + sw - 26);
+        draw_text("> Buscar apps o archivos reales...", sx + 28, sy + 26, pal.text_secondary, sx + sw - 26);
     }
 
-    draw_text("Aplicaciones de Inicio", sx + 20, sy + 56, 0xF8FAFCU);
+    draw_text("Aplicaciones de Inicio", sx + 20, sy + 56, pal.text_primary);
     int grid_pos = 0;
     for (int i = 0; i < kStartAppCount; ++i) {
         if (!app_matches_query(i)) continue;
         const int tx = sx + 18 + (grid_pos % 4) * 105;
         const int ty = sy + 76 + (grid_pos / 4) * 74;
         const bool hov = (g_ui.hover_start_tile == grid_pos) || pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, tx, ty, 97, 66);
-        blend_round_rect(tx, ty, 97, 66, 10, hov ? 0x432950U : 0x24172FU, hov ? 214U : 172U);
-        stroke_round_rect(tx, ty, 97, 66, 10, hov ? 0xF59E0BU : 0x4C365EU);
+        blend_round_rect(tx, ty, 97, 66, 10, hov ? pal.hover_fill : pal.card_bg, hov ? 216U : 178U);
+        stroke_round_rect(tx, ty, 97, 66, 10, hov ? pal.accent : pal.card_border);
         draw_start_app_icon(kStartApps[i].kind, tx + (97 - 28) / 2, ty + 8, 28);
-        draw_text_centered(kStartApps[i].title, tx, ty + 41, 97, 18, 0xF8FAFCU);
+        draw_text_centered(kStartApps[i].title, tx, ty + 41, 97, 18, pal.text_primary);
         ++grid_pos;
     }
 
-    blend_rect(sx + 18, sy + 228, sw - 36, 1, 0xFFFFFFU, 34U);
-    draw_text("Recientes", sx + 20, sy + 236, 0xF8FAFCU);
+    blend_rect(sx + 18, sy + 228, sw - 36, 1, pal.is_light ? 0x6E5D88U : 0xFFFFFFU, 34U);
+    draw_text("Recientes", sx + 20, sy + 236, pal.text_primary);
 
     int row_pos = 0;
     for (int i = 0; i < g_ui.recent_count && row_pos < CompositorState::kMaxRecents; ++i) {
@@ -296,20 +298,20 @@ void draw_start_menu() noexcept {
         const int ry = sy + 255 + row_pos * 23;
         const bool hov = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx + 16, ry, sw - 32, 21);
         if (hov) {
-            blend_round_rect(sx + 16, ry, sw - 32, 21, 6, 0x42284EU, 200U);
-            stroke_round_rect(sx + 16, ry, sw - 32, 21, 6, 0xF59E0BU);
+            blend_round_rect(sx + 16, ry, sw - 32, 21, 6, pal.hover_fill, 200U);
+            stroke_round_rect(sx + 16, ry, sw - 32, 21, 6, pal.accent);
         }
         draw_mini_doc_glyph(sx + 24, ry + 3, g_ui.recents[i].name);
-        draw_text(g_ui.recents[i].name, sx + 44, ry + 7, 0xF8FAFCU, sx + 228);
-        draw_text(g_ui.recents[i].path, sx + 234, ry + 7, 0xB4A9C8U, sx + sw - 22);
+        draw_text(g_ui.recents[i].name, sx + 44, ry + 7, pal.text_primary, sx + 228);
+        draw_text(g_ui.recents[i].path, sx + 234, ry + 7, pal.text_secondary, sx + sw - 22);
         ++row_pos;
     }
     if (row_pos == 0) {
-        draw_text("(Sin archivos coincidentes en /mnt/ext2 /fat0 /disk)", sx + 24, sy + 262, 0xB4A9C8U);
+        draw_text("(Sin archivos coincidentes en /mnt/ext2 /fat0 /disk)", sx + 24, sy + 262, pal.text_secondary);
     }
 
-    blend_rect(sx + 18, sy + sh - 48, sw - 36, 1, 0xFFFFFFU, 34U);
-    draw_text("FipSOs v7.3.1", sx + 18, sy + sh - 30, 0xFCD34DU);
+    blend_rect(sx + 18, sy + sh - 48, sw - 36, 1, pal.is_light ? 0x6E5D88U : 0xFFFFFFU, 34U);
+    draw_text("FipSOs v7.3.2", sx + 18, sy + sh - 30, pal.accent_bright);
     draw_button(sx + 124, sy + sh - 39, 102, 27, "Volver TTY", 0x291A3BU, 0xA855F7U, 0xF8FAFCU);
     draw_button(sx + 232, sy + sh - 39, 96,  27, "Reiniciar",  0x382315U, 0xF59E0BU, 0xFEF3C7U);
     draw_button(sx + 334, sy + sh - 39, 96,  27, "Apagar",     0x401420U, 0xF43F5EU, 0xFFE4E6U);
@@ -317,11 +319,12 @@ void draw_start_menu() noexcept {
 
 void draw_quick_menu() noexcept {
     if (!g_ui.quick_menu_open) return;
+    const UiThemePalette& pal = current_theme();
     int qx = 0, qy = 0, qw = 0, qh = 0;
     quick_menu_rect(qx, qy, qw, qh);
-    draw_glass_panel(qx, qy, qw, qh, 14, 0x181124U, 186U, 0xD97706U);
-    draw_text("Men\xC3\xBA T\xC3\xA9" "cnico (FPS)", qx + 14, qy + 12, 0xFCD34DU);
-    blend_rect(qx + 12, qy + 28, qw - 24, 1, 0xFFFFFFU, 36U);
+    draw_glass_panel(qx, qy, qw, qh, 14, pal.glass_tint, pal.glass_alpha, pal.accent);
+    draw_text("Men\xC3\xBA T\xC3\xA9" "cnico (FPS)", qx + 14, qy + 12, pal.accent_bright);
+    blend_rect(qx + 12, qy + 28, qw - 24, 1, pal.is_light ? 0x6E5D88U : 0xFFFFFFU, 36U);
 
     constexpr const char* kItems[6] = {
         "Terminal TTY", "Monitor Kernel en Vivo", "Contenedores (docker ps)",
@@ -331,10 +334,10 @@ void draw_quick_menu() noexcept {
         const int iy = qy + 34 + i * 28;
         const bool hov = (g_ui.hover_quick_item == i) || pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, qx + 8, iy, qw - 16, 25);
         if (hov) {
-            blend_round_rect(qx + 8, iy, qw - 16, 25, 6, 0x42284EU, 206U);
-            stroke_round_rect(qx + 8, iy, qw - 16, 25, 6, 0xF59E0BU);
+            blend_round_rect(qx + 8, iy, qw - 16, 25, 6, pal.hover_fill, 206U);
+            stroke_round_rect(qx + 8, iy, qw - 16, 25, 6, pal.accent);
         }
-        draw_text(kItems[i], qx + 16, iy + 9, (i == 5) ? 0xFDA4AFU : 0xF8FAFCU, qx + qw - 14);
+        draw_text(kItems[i], qx + 16, iy + 9, (i == 5) ? 0xEF4444U : pal.text_primary, qx + qw - 14);
     }
 }
 

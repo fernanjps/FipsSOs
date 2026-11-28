@@ -153,6 +153,40 @@ size_t fmt_hex_u64(char* buf, size_t pos, uint64_t val, size_t cap) noexcept {
     return pos;
 }
 
+const UiThemePalette& current_theme() noexcept {
+    static constexpr UiThemePalette kThemes[3] = {
+        // 0: Atardecer (defecto: cristal oscuro purpura-carbon + acento ambar)
+        {
+            0x160F20U, 160U, 0x583F6BU, 50U,
+            0x16111FU, 0x221930U, 0x1B1426U, 0x5B4575U, 0x392B4BU, 0x3F2F56U, 0x2D213DU,
+            0x1D1628U, 0x130E1CU, 0x3A2C4DU,
+            0xF8FAFCU, 0xB4A9C8U,
+            0xF59E0BU, 0xFBBF24U, 0x362417U,
+            0xFBBF24U, 0xE2D9F3U, 0x462D54U, false
+        },
+        // 1: Grafito (cristal neutro oscuro + acento blanco/plata)
+        {
+            0x13151AU, 172U, 0x4B5262U, 54U,
+            0x15181EU, 0x20242DU, 0x181B22U, 0x5A6275U, 0x343946U, 0x383E4CU, 0x262A34U,
+            0x1C2028U, 0x12151BU, 0x353B48U,
+            0xF8FAFCU, 0xA1A9B8U,
+            0xE2E8F0U, 0xFFFFFFU, 0x2B303CU,
+            0xFFFFFFU, 0x94A3B8U, 0x323846U, false
+        },
+        // 2: Claro (cristal claro translucido con texto oscuro)
+        {
+            0xF4EFFAU, 194U, 0xB9ABCBU, 150U,
+            0xF5F2FAU, 0xE8E1F2U, 0xEFEAF7U, 0x9E8DB5U, 0xC6B9D8U, 0xCFC3E0U, 0xDDD4EAU,
+            0xFFFFFFU, 0xEDE7F6U, 0xCFC4DFU,
+            0x1D152BU, 0x584A6EU,
+            0xD97706U, 0xB45309U, 0xFDE68AU,
+            0xD97706U, 0x6D5B87U, 0xDDD2ECU, true
+        }
+    };
+    const uint32_t idx = (g_ui.theme_id <= 2U) ? g_ui.theme_id : 0U;
+    return kThemes[idx];
+}
+
 uint32_t blend_rgb(uint32_t dst, uint32_t src, uint32_t alpha) noexcept {
     const uint32_t inv = 256U - alpha;
     const uint32_t r   = (((src >> 16) & 0xFFU) * alpha + ((dst >> 16) & 0xFFU) * inv) >> 8;
@@ -344,15 +378,22 @@ void draw_mono_text(const char* s, int x, int y, uint32_t fg, int max_x) noexcep
 }
 
 void draw_button(int x, int y, int w, int h, const char* label, uint32_t bg, uint32_t border, uint32_t fg) noexcept {
+    const UiThemePalette& th = current_theme();
     const bool hovered  = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, x, y, w, h);
-    const uint32_t fill = hovered ? blend_rgb(bg, 0xFFE8C2, 34) : bg;
-    const uint32_t brd  = hovered ? 0xFBBF24 : border;
+    uint32_t base_bg = bg;
+    uint32_t base_fg = fg;
+    if (th.is_light && bg < 0x505050U && fg > 0xC0C0C0U) {
+        base_bg = blend_rgb(0xEAE4F4U, border, 46U);
+        base_fg = 0x1D152BU;
+    }
+    const uint32_t fill = hovered ? blend_rgb(base_bg, th.is_light ? 0xFFFFFFU : 0xFFE8C2U, 40U) : base_bg;
+    const uint32_t brd  = hovered ? th.accent_bright : border;
     fill_round_rect(x, y, w, h, 6, fill);
     if (w > 12) {
-        blend_rect(x + 6, y + 1, w - 12, 1, 0xFFFFFF, hovered ? 42U : 22U);
+        blend_rect(x + 6, y + 1, w - 12, 1, 0xFFFFFF, hovered ? 52U : 26U);
     }
     stroke_round_rect(x, y, w, h, 6, brd);
-    draw_text_centered(label, x, y, w, h, fg);
+    draw_text_centered(label, x, y, w, h, base_fg);
 }
 
 void draw_icon_pulse(int x, int y) noexcept    { draw_icon_pulse_sized(x, y, 26); }

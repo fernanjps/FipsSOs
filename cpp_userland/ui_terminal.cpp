@@ -233,18 +233,18 @@ void terminal_exec_command(const char* cmdline) noexcept {
         return;
     }
     if (str_eq(cmd, "theme")) {
-        if (argc >= 2 && str_eq(argv[1], "slate")) g_ui.theme_id = 1U;
-        else if (argc >= 2 && str_eq(argv[1], "aurora")) g_ui.theme_id = 0U;
-        else g_ui.theme_id ^= 1U;
+        if (argc >= 2 && (str_eq(argv[1], "graphite") || str_eq(argv[1], "slate"))) g_ui.theme_id = 1U;
+        else if (argc >= 2 && str_eq(argv[1], "light")) g_ui.theme_id = 2U;
+        else if (argc >= 2 && (str_eq(argv[1], "sunset") || str_eq(argv[1], "aurora"))) g_ui.theme_id = 0U;
+        else g_ui.theme_id = (g_ui.theme_id + 1U) % 3U;
         init_wallpaper_luts();
-        set_cstr(g_ui.cfg_status, sizeof(g_ui.cfg_status),
-                 (g_ui.theme_id == 1U) ? "Tema: Dark Slate" : "Tema: Aurora");
+        save_desktop_config();
         terminal_append_line(g_ui.cfg_status);
         return;
     }
     if (str_eq(cmd, "savecfg")) {
         save_desktop_config();
-        terminal_append_line("Guardado en /mnt/fat0/fipsos.cfg");
+        terminal_append_line(g_ui.cfg_status);
         return;
     }
 

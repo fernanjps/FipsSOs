@@ -133,20 +133,28 @@ struct CompositorState {
     float    simd_trace;
     fipsos::BgHttpdInfo bg_httpd;
 
-    static constexpr int kWinCount = 7;
+    static constexpr int kWinCount = 8;
     FloatingWindow wins[kWinCount];
     int            z_order[kWinCount];
     int            dragging_win;
     int            drag_off_x;
     int            drag_off_y;
-    uint32_t       theme_id;
+    uint32_t       theme_id;      // 0=Atardecer, 1=Grafito, 2=Claro
+    uint32_t       dock_size;     // 0=Compacto, 1=Normal, 2=Grande
+    uint32_t       wp_anim_mode;  // 0=Estatico, 1=Atardecer Animado (Solo AC)
+    float          wp_anim_phase;
     int            current_ws;
 
     bool start_open;
     bool quick_menu_open;
+    bool tray_open;
     bool should_exit;
     bool hover_fps_sigil;
+    bool hover_tray_btn;
+    bool audio_present;
     int  hover_dock;
+    int  hover_left_app;
+    int  hover_tray_item;
     int  hover_start_tile;
     int  hover_quick_item;
     int  hover_desktop_icon;
@@ -246,6 +254,34 @@ size_t fmt_u32(char* buf, size_t pos, uint32_t val, size_t cap = 128) noexcept;
 size_t fmt_u32_pad2(char* buf, size_t pos, uint32_t val, size_t cap = 128) noexcept;
 size_t fmt_hex_byte(char* buf, size_t pos, uint8_t b, size_t cap = 128) noexcept;
 size_t fmt_hex_u64(char* buf, size_t pos, uint64_t val, size_t cap = 128) noexcept;
+
+struct UiThemePalette {
+    uint32_t glass_tint;
+    uint32_t glass_alpha;
+    uint32_t glass_border;
+    uint32_t glass_rim_alpha;
+    uint32_t win_bg;
+    uint32_t title_focused;
+    uint32_t title_unfocused;
+    uint32_t win_border_focused;
+    uint32_t win_border_unfocused;
+    uint32_t title_sep_focused;
+    uint32_t title_sep_unfocused;
+    uint32_t card_bg;
+    uint32_t card_alt_bg;
+    uint32_t card_border;
+    uint32_t text_primary;
+    uint32_t text_secondary;
+    uint32_t accent;
+    uint32_t accent_bright;
+    uint32_t accent_soft_bg;
+    uint32_t dot_focused;
+    uint32_t dot_open;
+    uint32_t hover_fill;
+    bool     is_light;
+};
+
+const UiThemePalette& current_theme() noexcept;
 
 // 2D clipped rendering primitives over /dev/fb0 double buffer
 uint32_t blend_rgb(uint32_t dst, uint32_t src, uint32_t alpha) noexcept;
