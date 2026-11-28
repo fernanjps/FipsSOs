@@ -7,7 +7,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::arch::idt::{timer_ticks, InterruptStackFrame};
+use crate::arch::sigframe::IrqTrapFrame;
 
 core::arch::global_asm!(include_str!("../arch/x86_64/switch.s"));
 
@@ -16,12 +16,16 @@ extern "C" {
 }
 
 pub mod daemon;
+pub mod futex;
+pub mod preempt;
 pub mod signals;
 pub mod slots;
 pub mod smp_idle;
 pub mod telemetry;
 
 pub use daemon::*;
+pub use futex::*;
+pub use preempt::*;
 pub use signals::*;
 pub use slots::*;
 pub use smp_idle::*;
@@ -148,7 +152,14 @@ pub struct SchedulerSnapshot {
 }
 
 /// Records the dedicated physical `PML4` (`CR3`) address owned by the given scheduler slot.
-pub fn set_slot_cr3(slot: u64, cr3_phys: u64) {
+pub fn set_slot_vm_space(slot: u64, vm: crate::mm::VmSpaceToken) {
+    let cr3_phys = if vm == crate::mm::VmSpaceToken::null() {
+        0
+    } else if let Some(root) = vm.registered_phys() {
+        root
+    } else {
+        return;
+    };
     match slot {
         SLOT_SHELL => SHELL_CR3.store(cr3_phys, Ordering::Release),
         SLOT_DAEMON => DAEMON_CR3.store(cr3_phys, Ordering::Release),
@@ -164,8 +175,39 @@ pub fn set_slot_cr3(slot: u64, cr3_phys: u64) {
     }
 }
 
-/// Invoked on every hardware `IRQ0` Timer Interrupt (`Vector 0x20`).
-pub fn on_timer_irq(frame: &InterruptStackFrame, total_ticks: u64) {
+fn update_legacy_slot_stats(
+    slot: u64,
+    rip: Option<u64>,
+    rsp: Option<u64>,
+    tick: bool,
+    switch: bool,
+) -> (u64, u64) {
+    let (tid_a, ticks_a, sw_a, rip_a, rsp_a) = match slot {
+        SLOT_DESKTOP_UI => (&DESKTOP_UI_TID, &DESKTOP_UI_TICKS, &DESKTOP_UI_SWITCHES, &DESKTOP_UI_RIP, &DESKTOP_UI_RSP),
+        SLOT_CHILD_CPP => (&CHILD_CPP_TID, &CHILD_CPP_TICKS, &CHILD_CPP_SWITCHES, &CHILD_CPP_RIP, &CHILD_CPP_RSP),
+        SLOT_CHILD_RUST => (&CHILD_RUST_TID, &CHILD_RUST_TICKS, &CHILD_RUST_SWITCHES, &CHILD_RUST_RIP, &CHILD_RUST_RSP),
+        SLOT_SHELL => (&SHELL_TID, &SHELL_TICKS, &SHELL_SWITCHES, &SHELL_RIP, &SHELL_RSP),
+        _ => return (0, 0),
+    };
+    if let Some(r) = rip {
+        rip_a.store(r, Ordering::Relaxed);
+    }
+    if let Some(s) = rsp {
+        rsp_a.store(s, Ordering::Relaxed);
+    }
+    if tick {
+        ticks_a.fetch_add(1, Ordering::Relaxed);
+    }
+    let sw = if switch {
+        sw_a.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        sw_a.load(Ordering::Relaxed)
+    };
+    (tid_a.load(Ordering::Relaxed), sw)
+}
+
+/// Invoked on every hardware BSP `IRQ0` Timer Interrupt (`Vector 0x20`).
+pub fn on_bsp_timer_tick(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8, total_ticks: u64) {
     CPU_CONTROLS[0].irq_ticks.fetch_add(1, Ordering::Relaxed);
     if BSP_IDLE_HLT.load(Ordering::Relaxed) {
         CPU_CONTROLS[0].idle_ticks.fetch_add(1, Ordering::Relaxed);
@@ -174,136 +216,100 @@ pub fn on_timer_irq(frame: &InterruptStackFrame, total_ticks: u64) {
     }
     CPU_CONTROLS[0].total_switches.store(TOTAL_PREEMPTIONS.load(Ordering::Relaxed), Ordering::Relaxed);
 
-    let is_ring3 = (frame.code_segment & 0b11) == 3;
-    let current_slot = ACTIVE_SLOT.load(Ordering::Relaxed);
+    let is_ring3 = (tf.cs & 0b11) == 3;
+    let current_slot = active_slot_on(0);
     telemetry::bump_slot_tick(current_slot);
 
     if is_ring3 {
         RING3_TICKS.fetch_add(1, Ordering::Relaxed);
-        match current_slot {
-            SLOT_DESKTOP_UI => {
-                DESKTOP_UI_TICKS.fetch_add(1, Ordering::Relaxed);
-                DESKTOP_UI_RIP.store(frame.instruction_pointer, Ordering::Relaxed);
-                DESKTOP_UI_RSP.store(frame.stack_pointer, Ordering::Relaxed);
-            }
-            SLOT_CHILD_CPP => {
-                CHILD_CPP_TICKS.fetch_add(1, Ordering::Relaxed);
-                CHILD_CPP_RIP.store(frame.instruction_pointer, Ordering::Relaxed);
-                CHILD_CPP_RSP.store(frame.stack_pointer, Ordering::Relaxed);
-            }
-            SLOT_CHILD_RUST => {
-                CHILD_RUST_TICKS.fetch_add(1, Ordering::Relaxed);
-                CHILD_RUST_RIP.store(frame.instruction_pointer, Ordering::Relaxed);
-                CHILD_RUST_RSP.store(frame.stack_pointer, Ordering::Relaxed);
-            }
-            SLOT_SHELL => {
-                SHELL_TICKS.fetch_add(1, Ordering::Relaxed);
-                SHELL_RIP.store(frame.instruction_pointer, Ordering::Relaxed);
-                SHELL_RSP.store(frame.stack_pointer, Ordering::Relaxed);
-            }
-            _ => {}
-        }
+        update_legacy_slot_stats(current_slot, Some(tf.rip), Some(tf.rsp), true, false);
     } else if (total_ticks & 1) == 0 {
-        match current_slot {
-            SLOT_DESKTOP_UI => {
-                DESKTOP_UI_TICKS.fetch_add(1, Ordering::Relaxed);
-            }
-            SLOT_CHILD_CPP => {
-                CHILD_CPP_TICKS.fetch_add(1, Ordering::Relaxed);
-            }
-            SLOT_CHILD_RUST => {
-                CHILD_RUST_TICKS.fetch_add(1, Ordering::Relaxed);
-            }
-            SLOT_SHELL => {
-                SHELL_TICKS.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
+        update_legacy_slot_stats(current_slot, None, None, true, false);
     }
 
-    // Preemptive Round-Robin quantum rotation every QUANTUM_TICKS (10 ticks = 100 ms):
     if BG_DOWNLOADER_ACTIVE.load(Ordering::Relaxed) {
         BG_DOWNLOADER_TICKS.fetch_add(1, Ordering::Relaxed);
     }
 
-    // Executes a real assembly context switch (`__fipsos_context_switch`) into `npu-telemetryd`!
     if total_ticks > 0 && (total_ticks % QUANTUM_TICKS) == 0 {
         TOTAL_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
-        match current_slot {
-            SLOT_DESKTOP_UI => {
-                DESKTOP_UI_SWITCHES.fetch_add(1, Ordering::Relaxed);
-            }
-            SLOT_CHILD_CPP => {
-                CHILD_CPP_SWITCHES.fetch_add(1, Ordering::Relaxed);
-            }
-            SLOT_CHILD_RUST => {
-                CHILD_RUST_SWITCHES.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {
-                SHELL_SWITCHES.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        let stat_slot = match current_slot {
+            SLOT_DESKTOP_UI | SLOT_CHILD_CPP | SLOT_CHILD_RUST => current_slot,
+            _ => SLOT_SHELL,
+        };
+        update_legacy_slot_stats(stat_slot, None, None, false, true);
+    }
+
+    futex::wake_expired_waiters(total_ticks);
+
+    if is_ring3 {
+        preempt::on_timer_preempt_ring3(0, tf, fpu_bytes);
+        crate::arch::x86_64::sigframe::deliver_signal_on_irq_frame(tf, fpu_bytes);
     }
 }
 
-/// Switches the active foreground slot to `/bin/desktop_ui.elf` (`SLOT_DESKTOP_UI`),
-/// `/bin/npu_infer.elf` (`SLOT_CHILD_RUST`), or `/bin/avatar_cpp.elf` (`SLOT_CHILD_CPP`) upon `sys_execve`,
-/// pushing the caller's slot onto `PARENT_SLOT_STACK`.
+/// Dispatches hardware AP LAPIC timer interrupt (`Vector 0x40`) into the SMP preemptive scheduler.
+pub fn on_ap_timer_tick(lapic_id: u32, tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
+    smp_idle::on_ap_timer_irq(lapic_id, tf, fpu_bytes);
+}
+
+/// Switches foreground slot upon `sys_execve`, pushing the caller's slot onto `PARENT_SLOT_STACK`.
 pub fn on_enter_child(slot: u64, child_pid: u64, child_tid: u64, entry_rip: u64, user_rsp: u64) {
-    let parent_slot = ACTIVE_SLOT.load(Ordering::Acquire);
+    let parent_slot = active_slot();
     let depth = PARENT_SLOT_DEPTH.fetch_add(1, Ordering::AcqRel) as usize;
     if depth < PARENT_SLOT_STACK.len() {
         PARENT_SLOT_STACK[depth].store(parent_slot, Ordering::Release);
     }
 
-    match slot {
-        SLOT_DESKTOP_UI => {
-            DESKTOP_UI_PID.store(child_pid, Ordering::Release);
-            DESKTOP_UI_TID.store(child_tid, Ordering::Release);
-            DESKTOP_UI_RIP.store(entry_rip, Ordering::Release);
-            DESKTOP_UI_RSP.store(user_rsp, Ordering::Release);
-            DESKTOP_UI_TICKS.fetch_add(1, Ordering::Relaxed);
-            DESKTOP_UI_SWITCHES.fetch_add(1, Ordering::Relaxed);
-        }
-        SLOT_CHILD_CPP => {
-            CHILD_CPP_PID.store(child_pid, Ordering::Release);
-            CHILD_CPP_TID.store(child_tid, Ordering::Release);
-            CHILD_CPP_RIP.store(entry_rip, Ordering::Release);
-            CHILD_CPP_RSP.store(user_rsp, Ordering::Release);
-            CHILD_CPP_TICKS.fetch_add(1, Ordering::Relaxed);
-            CHILD_CPP_SWITCHES.fetch_add(1, Ordering::Relaxed);
-        }
-        _ => {
-            CHILD_RUST_PID.store(child_pid, Ordering::Release);
-            CHILD_RUST_TID.store(child_tid, Ordering::Release);
-            CHILD_RUST_RIP.store(entry_rip, Ordering::Release);
-            CHILD_RUST_RSP.store(user_rsp, Ordering::Release);
-            CHILD_RUST_TICKS.fetch_add(1, Ordering::Relaxed);
-            CHILD_RUST_SWITCHES.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    if parent_slot == SLOT_DESKTOP_UI {
-        DESKTOP_UI_SWITCHES.fetch_add(1, Ordering::Relaxed);
-    } else {
-        SHELL_SWITCHES.fetch_add(1, Ordering::Relaxed);
-    }
+    let (pid_a, tid_a) = match slot {
+        SLOT_DESKTOP_UI => (&DESKTOP_UI_PID, &DESKTOP_UI_TID),
+        SLOT_CHILD_CPP => (&CHILD_CPP_PID, &CHILD_CPP_TID),
+        _ => (&CHILD_RUST_PID, &CHILD_RUST_TID),
+    };
+    pid_a.store(child_pid, Ordering::Release);
+    tid_a.store(child_tid, Ordering::Release);
+    update_legacy_slot_stats(
+        match slot { SLOT_DESKTOP_UI | SLOT_CHILD_CPP => slot, _ => SLOT_CHILD_RUST },
+        Some(entry_rip),
+        Some(user_rsp),
+        true,
+        true,
+    );
+    update_legacy_slot_stats(
+        if parent_slot == SLOT_DESKTOP_UI { SLOT_DESKTOP_UI } else { SLOT_SHELL },
+        None,
+        None,
+        false,
+        true,
+    );
     TOTAL_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
-    ACTIVE_SLOT.store(slot, Ordering::Release);
-    CPU_CONTROLS[0].active_proc_slot.store(slot, Ordering::Release);
+    set_active_slot(slot);
+
     let mut table = SCHEDULER_LOCK.lock();
+    if parent_slot != slot {
+        if let Some(parent) = table.iter_mut().find(|e| e.slot == parent_slot) {
+            if parent.state == TaskSlotState::Running {
+                parent.state = TaskSlotState::Blocked;
+                parent.is_running = false;
+            }
+        }
+    }
     if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
         entry.is_running = true;
         entry.state = TaskSlotState::Running;
         entry.pid = child_pid;
+        entry.tid = child_tid;
+        entry.leader_slot = slot;
+        entry.is_thread = false;
+        entry.is_smp_task = false;
+        entry.pinned_cpu = 0;
         entry.assigned_cpu = 0;
         entry.pending_signals = 0;
-        entry.sig_handlers = [0; 32];
+        entry.sig_actions = [SigActionSpec::default(); 32];
     }
 }
 
-/// Restores the active foreground slot to the stacked parent (`SLOT_DESKTOP_UI` or `SLOT_SHELL`)
-/// when a child calls `sys_exit`, returning `(exited_slot, resumed_parent_slot)`.
+/// Restores the active foreground slot to the stacked parent when a child calls `sys_exit`.
 pub fn on_exit_child(exit_rip: u64) -> (u64, u64) {
     let cur_depth = PARENT_SLOT_DEPTH.load(Ordering::Acquire);
     let resumed_parent = if cur_depth > 0 {
@@ -315,41 +321,20 @@ pub fn on_exit_child(exit_rip: u64) -> (u64, u64) {
         SLOT_SHELL
     };
 
-    let prev_slot = ACTIVE_SLOT.swap(resumed_parent, Ordering::AcqRel);
-    match prev_slot {
-        SLOT_DESKTOP_UI => {
-            if exit_rip != 0 {
-                DESKTOP_UI_RIP.store(exit_rip, Ordering::Release);
-            }
-            DESKTOP_UI_TICKS.fetch_add(1, Ordering::Relaxed);
-            DESKTOP_UI_SWITCHES.fetch_add(1, Ordering::Relaxed);
-        }
-        SLOT_CHILD_CPP => {
-            if exit_rip != 0 {
-                CHILD_CPP_RIP.store(exit_rip, Ordering::Release);
-            }
-            CHILD_CPP_TICKS.fetch_add(1, Ordering::Relaxed);
-            CHILD_CPP_SWITCHES.fetch_add(1, Ordering::Relaxed);
-        }
-        _ => {
-            if exit_rip != 0 {
-                CHILD_RUST_RIP.store(exit_rip, Ordering::Release);
-            }
-            CHILD_RUST_TICKS.fetch_add(1, Ordering::Relaxed);
-            CHILD_RUST_SWITCHES.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    let prev_slot = active_slot();
+    set_active_slot(resumed_parent);
+    let legacy_exit = match prev_slot { SLOT_DESKTOP_UI | SLOT_CHILD_CPP => prev_slot, _ => SLOT_CHILD_RUST };
+    update_legacy_slot_stats(legacy_exit, (exit_rip != 0).then_some(exit_rip), None, true, true);
+    update_legacy_slot_stats(
+        if resumed_parent == SLOT_DESKTOP_UI { SLOT_DESKTOP_UI } else { SLOT_SHELL },
+        None,
+        None,
+        false,
+        true,
+    );
 
-    if resumed_parent == SLOT_DESKTOP_UI {
-        DESKTOP_UI_SWITCHES.fetch_add(1, Ordering::Relaxed);
-    } else {
-        SHELL_SWITCHES.fetch_add(1, Ordering::Relaxed);
-    }
-    CPU_CONTROLS[0].active_proc_slot.store(resumed_parent, Ordering::Release);
     let mut table = SCHEDULER_LOCK.lock();
     if prev_slot != resumed_parent {
-        mark_slot_reclaimed_external(prev_slot);
-        reset_slot_ticks(prev_slot);
         match prev_slot {
             SLOT_DESKTOP_UI => DESKTOP_UI_CR3.store(0, Ordering::Release),
             SLOT_CHILD_CPP => CHILD_CPP_CR3.store(0, Ordering::Release),
@@ -357,13 +342,7 @@ pub fn on_exit_child(exit_rip: u64) -> (u64, u64) {
             _ => {}
         }
         if let Some(entry) = table.iter_mut().find(|e| e.slot == prev_slot) {
-            entry.is_running = false;
-            entry.state = TaskSlotState::Free;
-            entry.pid = 0;
-            entry.ppid = 0;
-            entry.name = [0; 32];
-            entry.name_len = 0;
-            entry.cr3_phys = 0;
+            reset_slot_to_free(entry);
         }
     }
     if let Some(entry) = table.iter_mut().find(|e| e.slot == resumed_parent) {
@@ -384,84 +363,30 @@ pub fn stacked_parent_slot() -> u64 {
     }
 }
 
-/// Handles a cooperative `sys_sched_yield` (`24`) from Ring 3 by executing a real assembly
-/// context switch (`__fipsos_context_switch`) to `npu-telemetryd` on its 16 KiB stack.
+/// Handles a cooperative kernel/Ring 3 yield via `switch_to_daemon_once`.
 pub fn on_sys_sched_yield(user_rip: u64, user_rsp: u64) -> (u64, u64) {
     TOTAL_VOLUNTARY_YIELDS.fetch_add(1, Ordering::Relaxed);
-
-    // Real assembly context switch (`switch.s`) into `npu-telemetryd` and back!
     switch_to_daemon_once();
-
-    let current_slot = ACTIVE_SLOT.load(Ordering::Acquire);
-    match current_slot {
-        SLOT_DESKTOP_UI => {
-            DESKTOP_UI_TICKS.fetch_add(1, Ordering::Relaxed);
-            DESKTOP_UI_RIP.store(user_rip, Ordering::Relaxed);
-            DESKTOP_UI_RSP.store(user_rsp, Ordering::Relaxed);
-            let sw = DESKTOP_UI_SWITCHES.fetch_add(1, Ordering::Relaxed) + 1;
-            (DESKTOP_UI_TID.load(Ordering::Relaxed), sw)
-        }
-        SLOT_CHILD_CPP => {
-            CHILD_CPP_TICKS.fetch_add(1, Ordering::Relaxed);
-            CHILD_CPP_RIP.store(user_rip, Ordering::Relaxed);
-            CHILD_CPP_RSP.store(user_rsp, Ordering::Relaxed);
-            let sw = CHILD_CPP_SWITCHES.fetch_add(1, Ordering::Relaxed) + 1;
-            (CHILD_CPP_TID.load(Ordering::Relaxed), sw)
-        }
-        SLOT_CHILD_RUST => {
-            CHILD_RUST_TICKS.fetch_add(1, Ordering::Relaxed);
-            CHILD_RUST_RIP.store(user_rip, Ordering::Relaxed);
-            CHILD_RUST_RSP.store(user_rsp, Ordering::Relaxed);
-            let sw = CHILD_RUST_SWITCHES.fetch_add(1, Ordering::Relaxed) + 1;
-            (CHILD_RUST_TID.load(Ordering::Relaxed), sw)
-        }
-        _ => {
-            SHELL_TICKS.fetch_add(1, Ordering::Relaxed);
-            SHELL_RIP.store(user_rip, Ordering::Relaxed);
-            SHELL_RSP.store(user_rsp, Ordering::Relaxed);
-            let sw = SHELL_SWITCHES.fetch_add(1, Ordering::Relaxed) + 1;
-            (SHELL_TID.load(Ordering::Relaxed), sw)
-        }
-    }
+    let current_slot = active_slot();
+    let stat_slot = match current_slot {
+        SLOT_DESKTOP_UI | SLOT_CHILD_CPP | SLOT_CHILD_RUST => current_slot,
+        _ => SLOT_SHELL,
+    };
+    update_legacy_slot_stats(stat_slot, Some(user_rip), Some(user_rsp), true, true)
 }
 
 /// Records the most recent user `RIP` and `RSP` of the calling thread on any syscall entry.
 pub fn record_syscall_frame(user_rip: u64, user_rsp: u64) {
-    let current_slot = ACTIVE_SLOT.load(Ordering::Relaxed);
-    match current_slot {
-        SLOT_DESKTOP_UI => {
-            DESKTOP_UI_RIP.store(user_rip, Ordering::Relaxed);
-            DESKTOP_UI_RSP.store(user_rsp, Ordering::Relaxed);
-        }
-        SLOT_CHILD_CPP => {
-            CHILD_CPP_RIP.store(user_rip, Ordering::Relaxed);
-            CHILD_CPP_RSP.store(user_rsp, Ordering::Relaxed);
-        }
-        SLOT_CHILD_RUST => {
-            CHILD_RUST_RIP.store(user_rip, Ordering::Relaxed);
-            CHILD_RUST_RSP.store(user_rsp, Ordering::Relaxed);
-        }
-        _ => {
-            SHELL_RIP.store(user_rip, Ordering::Relaxed);
-            SHELL_RSP.store(user_rsp, Ordering::Relaxed);
-        }
-    }
+    update_legacy_slot_stats(active_slot(), Some(user_rip), Some(user_rsp), false, false);
 }
 
-/// Returns `(active_pid_koid, active_tid_koid)` for `sys_getpid` (`39`).
+/// Returns `(active_pid_koid, active_tid_koid)` for `sys_getpid` (`39`) and `sys_gettid` (`186`).
 pub fn active_pid_and_tid() -> (u64, u64) {
-    match ACTIVE_SLOT.load(Ordering::Acquire) {
-        SLOT_DESKTOP_UI => (
-            DESKTOP_UI_PID.load(Ordering::Relaxed),
-            DESKTOP_UI_TID.load(Ordering::Relaxed),
-        ),
-        SLOT_CHILD_CPP => (
-            CHILD_CPP_PID.load(Ordering::Relaxed),
-            CHILD_CPP_TID.load(Ordering::Relaxed),
-        ),
-        SLOT_CHILD_RUST => (
-            CHILD_RUST_PID.load(Ordering::Relaxed),
-            CHILD_RUST_TID.load(Ordering::Relaxed),
+    let slot = active_slot();
+    match slot {
+        SLOT_SHELL => (
+            SHELL_PID.load(Ordering::Relaxed),
+            SHELL_TID.load(Ordering::Relaxed),
         ),
         SLOT_DAEMON => (
             DAEMON_PID.load(Ordering::Relaxed),
@@ -471,35 +396,63 @@ pub fn active_pid_and_tid() -> (u64, u64) {
             BG_DOWNLOADER_PID.load(Ordering::Relaxed),
             BG_DOWNLOADER_TID.load(Ordering::Relaxed),
         ),
-        SLOT_SHELL => (
-            SHELL_PID.load(Ordering::Relaxed),
-            SHELL_TID.load(Ordering::Relaxed),
-        ),
-        dyn_slot => {
-            if let Some(table) = SCHEDULER_LOCK.try_lock() {
-                if let Some(entry) = table.iter().find(|e| e.slot == dyn_slot && e.pid != 0) {
-                    return (entry.pid, entry.pid + 1);
-                }
+        other => {
+            let table = SCHEDULER_LOCK.lock();
+            if let Some(entry) = table.iter().find(|e| e.slot == other && e.pid != 0) {
+                let tid = if entry.tid != 0 { entry.tid } else { entry.pid };
+                return (entry.pid, tid);
             }
-            (SHELL_PID.load(Ordering::Relaxed), SHELL_TID.load(Ordering::Relaxed))
+            drop(table);
+            match other {
+                SLOT_DESKTOP_UI => (
+                    DESKTOP_UI_PID.load(Ordering::Relaxed),
+                    DESKTOP_UI_TID.load(Ordering::Relaxed),
+                ),
+                SLOT_CHILD_CPP => (
+                    CHILD_CPP_PID.load(Ordering::Relaxed),
+                    CHILD_CPP_TID.load(Ordering::Relaxed),
+                ),
+                SLOT_CHILD_RUST => (
+                    CHILD_RUST_PID.load(Ordering::Relaxed),
+                    CHILD_RUST_TID.load(Ordering::Relaxed),
+                ),
+                _ => (SHELL_PID.load(Ordering::Relaxed), SHELL_TID.load(Ordering::Relaxed)),
+            }
         }
     }
 }
 
-/// Returns the currently active scheduler slot index.
+/// Returns the active scheduler slot assigned to logical CPU `cpu_id`.
+#[inline]
+pub fn active_slot_on(cpu_id: usize) -> u64 {
+    CPU_CONTROLS[cpu_id.min(MAX_CPUS - 1)]
+        .active_proc_slot
+        .load(Ordering::Acquire)
+}
+
+/// Assigns the active scheduler slot for logical CPU `cpu_id`.
+#[inline]
+pub fn set_active_slot_on(cpu_id: usize, slot: u64) {
+    let idx = cpu_id.min(MAX_CPUS - 1);
+    CPU_CONTROLS[idx].active_proc_slot.store(slot, Ordering::Release);
+    if idx == 0 {
+        ACTIVE_SLOT.store(slot, Ordering::Release);
+    }
+}
+
+/// Returns the scheduler slot currently active on the calling CPU core.
 #[inline]
 pub fn active_slot() -> u64 {
-    ACTIVE_SLOT.load(Ordering::Acquire)
+    active_slot_on(crate::arch::current_cpu_index())
 }
 
-/// Sets the currently active scheduler slot index.
+/// Updates the scheduler slot currently active on the calling CPU core.
 #[inline]
 pub fn set_active_slot(slot: u64) {
-    ACTIVE_SLOT.store(slot, Ordering::Release);
-    CPU_CONTROLS[0].active_proc_slot.store(slot, Ordering::Release);
+    set_active_slot_on(crate::arch::current_cpu_index(), slot);
 }
 
-/// Returns the PID of the current process running in `ACTIVE_SLOT`.
+/// Returns the PID of the current process running on the calling CPU.
 #[inline]
 pub fn active_pid() -> u64 {
     let (pid, _) = active_pid_and_tid();
@@ -508,28 +461,26 @@ pub fn active_pid() -> u64 {
 
 /// Returns the parent PID (`PPID`) of the active process.
 pub fn get_active_ppid() -> u64 {
-    let slot = ACTIVE_SLOT.load(Ordering::Acquire);
+    let slot = active_slot();
     if slot == SLOT_SHELL {
         return 1;
     }
-    if let Some(table) = SCHEDULER_LOCK.try_lock() {
-        if let Some(entry) = table.iter().find(|e| e.slot == slot) {
-            return entry.ppid.max(1);
-        }
+    let table = SCHEDULER_LOCK.lock();
+    if let Some(entry) = table.iter().find(|e| e.slot == slot) {
+        return entry.ppid.max(1);
     }
     1
 }
-
 
 /// Captures a consistent snapshot of all Round-Robin scheduler metrics and hardware `CR3` roots.
 pub fn snapshot() -> SchedulerSnapshot {
     let (active_pid, active_tid) = active_pid_and_tid();
     SchedulerSnapshot {
-        total_irq0_ticks: timer_ticks(),
+        total_irq0_ticks: crate::arch::idt::timer_ticks(),
         ring3_ticks: RING3_TICKS.load(Ordering::Relaxed),
         total_preemptions: TOTAL_PREEMPTIONS.load(Ordering::Relaxed),
         total_voluntary_yields: TOTAL_VOLUNTARY_YIELDS.load(Ordering::Relaxed),
-        active_slot: ACTIVE_SLOT.load(Ordering::Relaxed),
+        active_slot: active_slot(),
         active_pid,
         active_tid,
         active_cr3: crate::mm::active_cr3(),

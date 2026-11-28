@@ -3,18 +3,27 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use kernel_objects::{HandleId, HandleTable, KernelObject, Rights};
-use ostd::mm::map_vmo_to_user;
+use ostd::mm::{
+    map_anonymous_user_memory_at, map_vmo_to_user_at, protect_user_segment, unmap_user_pages,
+    write_user_bytes, USER_SPACE_LOW_BASE,
+};
 
+pub mod block_dev;
 pub mod devfs_sysfs;
 pub mod dir;
 pub mod fd_table;
 pub mod file_nodes;
 pub mod ioctl;
+pub mod links;
 pub mod mount;
 pub mod ops;
+pub mod page_cache;
 pub mod pipe;
+pub mod procfs_extra;
 pub mod telemetry;
+pub mod unix_sock;
 
+pub use block_dev::*;
 pub use devfs_sysfs::*;
 pub use dir::*;
 pub use fd_table::*;
@@ -36,7 +45,7 @@ pub struct CapabilityVfs {
     devices: BTreeMap<u64, VfsDeviceNode>,
     pub registered_files: BTreeMap<String, VfsFileMeta>,
     pub(crate) shared_vmo_state: BTreeMap<u32, (usize, bool)>,
-    directories: BTreeSet<String>,
+    pub(crate) directories: BTreeSet<String>,
     pub next_fd: u64,
 }
 
@@ -101,51 +110,79 @@ impl CapabilityVfs {
     }
 
     pub fn mmap(
-        &self,
-        _addr: u64,
+        addr: u64,
         len: usize,
         prot: u64,
         flags: u64,
         fd: u64,
         offset: usize,
     ) -> Result<u64, i64> {
-        if len == 0 {
+        if len == 0 || (offset & 0xFFF) != 0 {
             return Err(-22i64); // -EINVAL
         }
 
         let writable = (prot & PROT_WRITE) != 0;
+        let executable = (prot & PROT_EXEC) != 0;
+        if writable && executable {
+            return Err(-13i64); // -EACCES (W^X)
+        }
+        let is_fixed = (flags & MAP_FIXED) != 0;
+        if is_fixed && (addr == 0 || (addr & 0xFFF) != 0 || addr < USER_SPACE_LOW_BASE) {
+            return Err(-22i64); // -EINVAL
+        }
+        let target_vaddr = if is_fixed { addr } else { 0 };
+        let _ = PROT_READ;
 
-        // Support standard Linux MAP_ANONYMOUS (flags & 0x20 != 0 or fd == !0) for malloc/mmap
+        // Support Linux MAP_ANONYMOUS (+ optional MAP_FIXED)
         if (flags & MAP_ANONYMOUS) != 0 || fd == u64::MAX || (fd as i64) == -1 {
-            let mapped_addr = ostd::mm::map_anonymous_user_memory(len, writable).map_err(|_| -12i64)?;
+            let mapped_addr = map_anonymous_user_memory_at(target_vaddr, len, writable, executable)
+                .map_err(|_| -12i64)?;
             ostd::early_println!(
-                "[linux_abi::vfs] sys_mmap(MAP_ANONYMOUS, len={}, prot={:#x}) -> UserVirt={:#x}",
-                len,
-                prot,
-                mapped_addr
+                "[linux_abi::vfs] sys_mmap(MAP_ANONYMOUS, addr={:#x}, len={}, prot={:#x}, flags={:#x}) -> UserVirt={:#x}",
+                addr, len, prot, flags, mapped_addr
             );
             return Ok(mapped_addr);
         }
 
-        let required_rights = if writable {
-            Rights::READ | Rights::WRITE | Rights::MAP
-        } else {
-            Rights::READ | Rights::MAP
+        let is_shared = (flags & MAP_SHARED) != 0;
+        let (node, object) = {
+            let vfs = crate::syscall::GLOBAL_VFS.lock();
+            let node = vfs.devices.get(&fd).ok_or(-9i64)?.clone();
+            let mut rights = Rights::READ | Rights::MAP;
+            if writable && (is_shared || node.is_device) {
+                rights |= Rights::WRITE;
+            }
+            let entry = vfs.handle_table.get(node.handle, rights).map_err(|_| -13i64)?;
+            (node, alloc::sync::Arc::clone(entry.object()))
         };
+        let vmo = object.as_vmo().ok_or(-19i64)?;
 
-        let node = self.devices.get(&fd).ok_or(-9i64)?; // -EBADF
-        let entry = self
-            .handle_table
-            .get(node.handle, required_rights)
-            .map_err(|_| -13i64)?; // -EACCES
-        let vmo = entry.as_vmo().map_err(|_| -19i64)?; // -ENODEV
-
-        if offset.saturating_add(len) > vmo.size_bytes() {
-            return Err(-22i64); // -EINVAL
+        if !is_shared && !node.is_device {
+            let mapped_vaddr =
+                map_anonymous_user_memory_at(target_vaddr, len, true, false).map_err(|_| -12i64)?;
+            let avail = node.file_size.saturating_sub(offset).min(len);
+            if avail > 0 {
+                let mut tmp = alloc::vec![0u8; avail];
+                vmo.read(offset, &mut tmp).map_err(|_| -22i64)?;
+                if write_user_bytes(mapped_vaddr, &tmp).is_err() {
+                    let _ = unmap_user_pages(mapped_vaddr, len);
+                    return Err(-14i64);
+                }
+            }
+            if !writable || executable {
+                protect_user_segment(mapped_vaddr, len, writable, executable)
+                    .map_err(|_| -12i64)?;
+            }
+            return Ok(mapped_vaddr);
         }
 
-        let target_phys = vmo.phys_addr() + (offset as u64);
-        let user_vaddr = map_vmo_to_user(target_phys, len, writable).map_err(|_| -12i64)?; // -ENOMEM
+        let buffer = vmo.try_dma_buffer().ok_or(-19i64)?;
+        if offset.saturating_add(len) > vmo.size_bytes() {
+            return Err(-22i64);
+        }
+        let target_phys = buffer.paddr() + offset as u64;
+        let user_vaddr = map_vmo_to_user_at(target_vaddr, buffer, offset, len, writable, executable)
+            .map_err(|_| -12i64)?;
 
         ostd::early_println!(
             "[linux_abi::vfs] sys_mmap(fd={} \"{}\", len={} B, prot={:#x}, flags={:#x}) -> Zero-Copy VMO {} mapeado en Anillo 3 UserVirt={:#x} (Phys={:#x})",

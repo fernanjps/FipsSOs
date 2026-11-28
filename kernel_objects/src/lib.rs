@@ -21,11 +21,11 @@ pub use capability::{
 };
 
 pub use channel::{
-    Channel, ChannelError, ChannelReadFuture, MessagePacket, MAX_CHANNEL_MSG_BYTES,
-    MAX_CHANNEL_MSG_HANDLES,
+    Channel, ChannelError, ChannelReadFuture, ChannelTransferError, MessagePacket,
+    MAX_CHANNEL_MSG_BYTES, MAX_CHANNEL_MSG_HANDLES,
 };
 pub use executor::{yield_now, Executor, Task, TaskId, YieldNow};
-pub use handle::{HandleEntry, HandleError, HandleId, HandleTable, Rights};
+pub use handle::{HandleEntry, HandleError, HandleId, HandleTable, Rights, TransferredHandle};
 pub use object::{KernelObject, Koid, ObjectType};
 pub use process::{Process, ProcessState, ProcessThreadRecord, SchedulerRegistry};
 pub use thread::{Thread, ThreadState};

@@ -5,6 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
+use ostd::mm::{create_process_vm_space, destroy_process_vm_space_token, master_kernel_vm_token, VmSpaceToken};
 use ostd::sync::SpinLock;
 
 use crate::capability::{CapabilityFlags, CAP_ALL};
@@ -37,27 +38,27 @@ impl fmt::Display for ProcessState {
 }
 
 /// Zircon-style capability-isolated Process container owning a private `HandleTable`
-/// and a dedicated hardware 4-level page-table root (`cr3_phys` / `PML4`).
+/// and a verified opaque `VmSpaceToken` (`PML4` root).
 pub struct Process {
     koid: Koid,
     name: String,
     entry_point: u64,
-    cr3_phys: AtomicU64,
+    vm_token: SpinLock<VmSpaceToken>,
     capabilities: AtomicU64,
     state: SpinLock<ProcessState>,
     handle_table: SpinLock<HandleTable>,
 }
 
 impl Process {
-    /// Creates a new isolated Ring 3 `Process` kernel object owning a dedicated physical `PML4` (`CR3`).
+    /// Creates a new isolated Ring 3 `Process` kernel object owning a verified `VmSpaceToken`.
     pub fn new(name: &str, entry_point: u64) -> Arc<Self> {
-        let pml4_phys = ostd::mm::create_process_pml4()
+        let vm_token = create_process_vm_space()
             .expect("Fallo al crear directorio raiz PML4 aislado para Process");
         Arc::new(Self {
             koid: Koid::allocate(),
             name: String::from(name),
             entry_point,
-            cr3_phys: AtomicU64::new(pml4_phys),
+            vm_token: SpinLock::new(vm_token),
             capabilities: AtomicU64::new(CAP_ALL),
             state: SpinLock::new(ProcessState::Created),
             handle_table: SpinLock::new(HandleTable::new()),
@@ -70,7 +71,7 @@ impl Process {
             koid: Koid::allocate(),
             name: String::from(name),
             entry_point,
-            cr3_phys: AtomicU64::new(ostd::mm::master_kernel_cr3()),
+            vm_token: SpinLock::new(master_kernel_vm_token()),
             capabilities: AtomicU64::new(CAP_ALL),
             state: SpinLock::new(ProcessState::Created),
             handle_table: SpinLock::new(HandleTable::new()),
@@ -89,16 +90,22 @@ impl Process {
         self.entry_point
     }
 
-    /// Returns the physical `PML4` root address (`CR3`) dedicated to this process.
+    /// Returns the verified opaque `VmSpaceToken` dedicated to this process.
     #[inline]
-    pub fn cr3_phys(&self) -> u64 {
-        self.cr3_phys.load(Ordering::Acquire)
+    pub fn vm_token(&self) -> VmSpaceToken {
+        *self.vm_token.lock()
     }
 
-    /// Updates the physical `PML4` root address (`CR3`) owned by this process.
+    /// Updates the verified `VmSpaceToken` owned by this process.
     #[inline]
-    pub fn set_cr3_phys(&self, pml4_phys: u64) {
-        self.cr3_phys.store(pml4_phys, Ordering::Release);
+    pub fn set_vm_token(&self, token: VmSpaceToken) {
+        *self.vm_token.lock() = token;
+    }
+
+    /// Returns a read-only diagnostic view of the process's `PML4` physical address (`CR3`).
+    #[inline]
+    pub fn cr3_phys(&self) -> u64 {
+        self.vm_token.lock().phys_addr()
     }
 
     /// Returns the current `ProcessState`.
@@ -203,7 +210,7 @@ impl SchedulerRegistry {
             shell_thread.koid().raw(),
             0, 0, 0, 0, 0, 0, 0, 0,
         );
-        ostd::scheduler::set_slot_cr3(ostd::scheduler::SLOT_SHELL, shell_proc.cr3_phys());
+        ostd::scheduler::set_slot_vm_space(ostd::scheduler::SLOT_SHELL, shell_proc.vm_token());
         ostd::scheduler::set_slot_name(ostd::scheduler::SLOT_SHELL, shell_proc.name());
 
         let mut guard = SCHEDULER_REGISTRY.lock();
@@ -230,39 +237,39 @@ impl SchedulerRegistry {
         }
     }
 
-    /// Returns (or creates) the dedicated physical `PML4` (`CR3`) assigned to the target child
-    /// `Process` before `sys_execve` loads its ELF64 `PT_LOAD` segments and Ring 3 stack.
-    pub fn prepare_child_cr3(path: &str) -> Result<u64, &'static str> {
+    /// Returns (or creates) the verified `VmSpaceToken` assigned to the target child `Process`.
+    pub fn prepare_child_vm_space(path: &str) -> Result<VmSpaceToken, &'static str> {
         let preferred_slot = Self::resolve_child_slot(path);
-        let cr3 = ostd::mm::create_process_pml4()?;
-        let Some(assigned_slot) = ostd::scheduler::acquire_exec_slot(preferred_slot, cr3) else {
-            let _ = ostd::mm::destroy_process_vm_space(cr3);
+        let token = create_process_vm_space()?;
+        let Some(assigned_slot) = ostd::scheduler::acquire_exec_slot(preferred_slot, token) else {
+            let _ = destroy_process_vm_space_token(token);
             return Err("No hay slots de ejecucion libres en SchedulerRegistry");
         };
 
         let guard = SCHEDULER_REGISTRY.lock();
         for rec in &guard.entries {
             if rec.slot == assigned_slot && matches!(rec.process.state(), ProcessState::Created) {
-                rec.process.set_cr3_phys(cr3);
+                rec.process.set_vm_token(token);
             }
         }
-        ostd::scheduler::set_slot_cr3(assigned_slot, cr3);
-        Ok(cr3)
+        ostd::scheduler::set_slot_vm_space(assigned_slot, token);
+        Ok(token)
     }
 
-    /// Clears a cached child `CR3` if `sys_execve` fails after `prepare_child_cr3` frees it.
-    pub fn abort_child_cr3(path: &str, freed_cr3: u64) {
+    /// Clears a cached child `VmSpaceToken` if `sys_execve` fails after allocation.
+    pub fn abort_child_vm_space(path: &str, freed_token: VmSpaceToken) {
+        let freed_cr3 = freed_token.phys_addr();
         let preferred_slot = Self::resolve_child_slot(path);
-        let slot = ostd::scheduler::slot_for_cr3(freed_cr3).unwrap_or(preferred_slot);
+        let slot = ostd::scheduler::slot_for_vm_space(freed_token).unwrap_or(preferred_slot);
         let guard = SCHEDULER_REGISTRY.lock();
         for rec in &guard.entries {
             if rec.slot == slot && rec.process.cr3_phys() == freed_cr3 {
-                rec.process.set_cr3_phys(0);
+                rec.process.set_vm_token(VmSpaceToken::null());
             }
         }
         drop(guard);
-        ostd::scheduler::abort_exec_slot(freed_cr3);
-        ostd::scheduler::set_slot_cr3(slot, 0);
+        ostd::scheduler::abort_exec_slot(freed_token);
+        ostd::scheduler::set_slot_vm_space(slot, VmSpaceToken::null());
     }
 
     /// Transitions the target child `Process` and `Thread` (`/bin/desktop_ui.elf`,
@@ -273,7 +280,7 @@ impl SchedulerRegistry {
         let parent_slot = pre_snap.active_slot;
         let preferred_slot = Self::resolve_child_slot(path);
         let target_slot =
-            ostd::scheduler::slot_for_cr3(ostd::mm::active_cr3()).unwrap_or(preferred_slot);
+            ostd::scheduler::slot_for_vm_space(ostd::mm::active_vm_space_token()).unwrap_or(preferred_slot);
 
         let guard = SCHEDULER_REGISTRY.lock();
         let mut child_pid = Koid::allocate();
@@ -326,8 +333,8 @@ impl SchedulerRegistry {
                 rec.process.set_state(ProcessState::Exited(exit_code));
                 rec.thread.set_state(ThreadState::Exited(exit_code));
                 rec.thread.set_last_rip(exit_rip);
-                rec.process.set_cr3_phys(0);
-                ostd::scheduler::set_slot_cr3(exited_slot, 0);
+                rec.process.set_vm_token(VmSpaceToken::null());
+                ostd::scheduler::set_slot_vm_space(exited_slot, VmSpaceToken::null());
                 match exited_slot {
                     ostd::scheduler::SLOT_DESKTOP_UI => {
                         rec.thread.set_cpu_ticks(snap.desktop_ui_ticks);
@@ -522,7 +529,7 @@ impl SchedulerRegistry {
                 koid: Koid::from_raw(pid),
                 name: String::from(name),
                 entry_point: 0x0040_0000,
-                cr3_phys: AtomicU64::new(ostd::mm::master_kernel_cr3()),
+                vm_token: SpinLock::new(master_kernel_vm_token()),
                 capabilities: AtomicU64::new(CAP_ALL),
                 state: SpinLock::new(ProcessState::RunningRing3),
                 handle_table: SpinLock::new(HandleTable::new()),

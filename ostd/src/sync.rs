@@ -1,6 +1,16 @@
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+static SPINLOCK_DEPTH: [AtomicU32; crate::scheduler::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; crate::scheduler::MAX_CPUS];
+
+/// Returns the number of IRQ-disabling `SpinLockGuard`s currently held on this CPU.
+#[inline]
+pub fn current_cpu_spinlock_depth() -> u32 {
+    let idx = crate::arch::current_cpu_index().min(crate::scheduler::MAX_CPUS - 1);
+    SPINLOCK_DEPTH[idx].load(Ordering::Relaxed)
+}
 
 /// Safe mutual exclusion spinlock primitive provided by `ostd` for `#![forbid(unsafe_code)]` crates.
 pub struct SpinLock<T> {
@@ -65,9 +75,12 @@ impl<T> SpinLock<T> {
         {
             core::hint::spin_loop();
         }
+        let holder_cpu = crate::arch::current_cpu_index().min(crate::scheduler::MAX_CPUS - 1) as u8;
+        SPINLOCK_DEPTH[holder_cpu as usize].fetch_add(1, Ordering::Relaxed);
         SpinLockGuard {
             lock: self,
             irq_was_enabled,
+            holder_cpu,
         }
     }
 
@@ -79,9 +92,12 @@ impl<T> SpinLock<T> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            let holder_cpu = crate::arch::current_cpu_index().min(crate::scheduler::MAX_CPUS - 1) as u8;
+            SPINLOCK_DEPTH[holder_cpu as usize].fetch_add(1, Ordering::Relaxed);
             Some(SpinLockGuard {
                 lock: self,
                 irq_was_enabled,
+                holder_cpu,
             })
         } else {
             restore_irq(irq_was_enabled);
@@ -102,6 +118,7 @@ impl<T> SpinLock<T> {
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
     irq_was_enabled: bool,
+    holder_cpu: u8,
 }
 
 impl<T> Deref for SpinLockGuard<'_, T> {
@@ -123,6 +140,7 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        SPINLOCK_DEPTH[self.holder_cpu as usize].fetch_sub(1, Ordering::Relaxed);
         restore_irq(self.irq_was_enabled);
     }
 }

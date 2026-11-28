@@ -1,9 +1,16 @@
 //! Intel 82540EM / 82574L (`e1000` / `e1000e`, `0x8086:0x100e` / `0x10d3`) PCIe Gigabit Ethernet
 //! Hardware Driver with Contiguous Physical `RxDesc` / `TxDesc` DMA Rings (`ostd::net::e1000`).
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::bus::pcie::{probe_e1000_nic, PciDevice};
 use crate::mm::frame::allocate_frame;
 use crate::mm::{map_kernel_mmio, phys_to_virt, PhysAddr, VirtAddr};
+
+static E1000_MMIO_VIRT: AtomicU64 = AtomicU64::new(0);
+static E1000_MSI_IRQS: AtomicU64 = AtomicU64::new(0);
+static E1000_IRQ_EPOCH: AtomicU64 = AtomicU64::new(0);
+static E1000_RX_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Size of the Intel `e1000`/`e1000e` `BAR0` MMIO register aperture (128 KiB).
 pub const E1000_MMIO_SIZE: usize = 128 * 1024;
@@ -20,6 +27,7 @@ const REG_CTRL: usize = 0x0000;
 const REG_STATUS: usize = 0x0008;
 const REG_EERD: usize = 0x0014;
 const REG_ICR: usize = 0x00C0;
+const REG_IMS: usize = 0x00D0;
 const REG_IMC: usize = 0x00D8;
 const REG_RCTL: usize = 0x0100;
 const REG_TCTL: usize = 0x0400;
@@ -279,6 +287,16 @@ impl E1000Controller {
         let status = self.read_reg(REG_STATUS);
         self.link_up = (status & STATUS_LU) != 0;
         self.present = true;
+        E1000_MMIO_VIRT.store(mmio_virt, Ordering::Release);
+
+        #[cfg(target_arch = "x86_64")]
+        let dest_apic = crate::arch::x86_64::ioapic::bsp_apic_id();
+        #[cfg(not(target_arch = "x86_64"))]
+        let dest_apic = 0u8;
+        if crate::bus::msi::enable_msi_or_msix(dev, 0x41, dest_apic, false, "e1000e-nic").is_some() {
+            let _ = self.read_reg(REG_ICR);
+            self.write_reg(REG_IMS, (1 << 0) | (1 << 2) | (1 << 7)); // TXDW | LSC | RXT0
+        }
 
         crate::early_println!(
             "[ostd::net::e1000] NIC PCIe {:02x}:{:02x}.{} ({:#06x}:{:#06x}, CMD={:#06x}) BAR0={:#x} -> MMIO={:#x} | MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} | Link={} | DMA RX={:#x} TX={:#x}",
@@ -524,4 +542,40 @@ fn is_valid_unicast_mac(mac: &[u8; 6]) -> bool {
     let all_zero = mac.iter().all(|&b| b == 0x00);
     let all_ff = mac.iter().all(|&b| b == 0xFF);
     !all_zero && !all_ff && (mac[0] & 0x01) == 0
+}
+
+/// Lock-free hardware MSI interrupt handler invoked on IDT vector `0x41`.
+pub fn on_msi_irq() {
+    let mmio = E1000_MMIO_VIRT.load(Ordering::Acquire);
+    if mmio != 0 {
+        // SAFETY: Reading `REG_ICR` clears asserted e1000e interrupt causes in MMIO.
+        let icr = unsafe { core::ptr::read_volatile((mmio + REG_ICR as u64) as *const u32) };
+        if (icr & ((1 << 7) | (1 << 6) | (1 << 4) | (1 << 0))) != 0 {
+            E1000_RX_PENDING.store(true, Ordering::Release);
+        }
+    } else {
+        E1000_RX_PENDING.store(true, Ordering::Release);
+    }
+    E1000_IRQ_EPOCH.fetch_add(1, Ordering::Release);
+    E1000_MSI_IRQS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn msi_irq_count() -> u64 {
+    E1000_MSI_IRQS.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn irq_epoch() -> u64 {
+    E1000_IRQ_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn irq_epoch_ref() -> &'static AtomicU64 {
+    &E1000_IRQ_EPOCH
+}
+
+#[inline]
+pub fn take_rx_pending() -> bool {
+    E1000_RX_PENDING.swap(false, Ordering::AcqRel)
 }

@@ -8,8 +8,9 @@ namespace fipsos::ui {
 
 namespace {
 
-constexpr const char* kDirTabs[4] = {
+constexpr const char* kDirTabs[5] = {
     "/mnt/fat0",
+    "/mnt/ext2",
     "/disk",
     "/bin",
     "/usr/include",
@@ -131,7 +132,7 @@ void log_exec_preview(const char* kind, const char* full_path) noexcept {
 void explorer_load_directory(const char* path) noexcept {
     set_cstr(g_ui.exp_dir, sizeof(g_ui.exp_dir), path);
     g_ui.exp_active_tab = -1;
-    for (int t = 0; t < 4; ++t) {
+    for (int t = 0; t < 5; ++t) {
         if (str_eq(g_ui.exp_dir, kDirTabs[t])) {
             g_ui.exp_active_tab = t;
             break;
@@ -205,7 +206,7 @@ void explorer_load_directory(const char* path) noexcept {
 }
 
 void explorer_switch_dir_tab(int tab_idx) noexcept {
-    if (tab_idx < 0 || tab_idx >= 4) return;
+    if (tab_idx < 0 || tab_idx >= 5) return;
     explorer_load_directory(kDirTabs[tab_idx]);
 }
 
@@ -359,8 +360,8 @@ void draw_win_explorer(const FloatingWindow& w, bool focused) noexcept {
     const int cy = w.y + 40;
     const int cw = w.w - 28;
 
-    const int tab_w = (cw - 18) / 4;
-    for (int t = 0; t < 4; ++t) {
+    const int tab_w = (cw - 24) / 5;
+    for (int t = 0; t < 5; ++t) {
         const int tx = cx + t * (tab_w + 6);
         const bool active = (g_ui.exp_active_tab == t);
         draw_button(tx, cy, tab_w, 22, kDirTabs[t],
@@ -407,8 +408,10 @@ void draw_win_explorer(const FloatingWindow& w, bool focused) noexcept {
         }
         const VfsEntry& e = g_ui.exp_entries[idx];
         const char* tag = (e.type == fipsos::DT_DIR) ? "[D] " :
+                          (e.type == fipsos::DT_LNK) ? "[L] " :
                           (e.type == fipsos::DT_CHR) ? "[C] " : "[F] ";
         const uint32_t col = (e.type == fipsos::DT_DIR) ? 0xFBBF24 :
+                             (e.type == fipsos::DT_LNK) ? 0x38BDF8 :
                              (e.type == fipsos::DT_CHR) ? 0xC084FC :
                              sel ? 0x00F5D4 : 0xE2E8F0;
         draw_text(tag, cx + 8, ry + 2, col, cx + list_w - 8);
@@ -442,8 +445,8 @@ bool explorer_handle_window_click(const FloatingWindow& w, int mx, int my) noexc
     const int cx = w.x + 14;
     const int cy = w.y + 40;
     const int cw = w.w - 28;
-    const int tab_w = (cw - 18) / 4;
-    for (int t = 0; t < 4; ++t) {
+    const int tab_w = (cw - 24) / 5;
+    for (int t = 0; t < 5; ++t) {
         if (pt_in_rect(mx, my, cx + t * (tab_w + 6), cy, tab_w, 22)) {
             explorer_switch_dir_tab(t);
             return true;

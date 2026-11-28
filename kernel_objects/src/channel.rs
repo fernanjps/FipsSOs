@@ -9,7 +9,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use ostd::sync::SpinLock;
 
-use crate::handle::HandleId;
+use crate::handle::{HandleError, HandleId, HandleTable, Rights, TransferredHandle};
 use crate::object::{KernelObject, Koid, ObjectType};
 
 /// Maximum number of byte payload allowed in a single Zircon-style `MessagePacket` (64 KiB).
@@ -29,17 +29,67 @@ pub enum ChannelError {
     TooManyHandles(usize),
 }
 
-/// Zircon-style IPC message packet carrying raw byte payload and capability `HandleId` descriptors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Errors returned when transferring capability handles across endpoints and `HandleTable`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelTransferError {
+    Channel(ChannelError),
+    Handle(HandleError),
+}
+
+/// Zircon-style IPC message packet carrying raw byte payload, descriptor IDs, and transferred capabilities.
 pub struct MessagePacket {
     pub data: Vec<u8>,
     pub handles: Vec<HandleId>,
+    pub transferred: Vec<TransferredHandle>,
 }
+
+impl Clone for MessagePacket {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            handles: self.handles.clone(),
+            transferred: self.transferred.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for MessagePacket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessagePacket")
+            .field("data_len", &self.data.len())
+            .field("handles", &self.handles)
+            .field("transferred_len", &self.transferred.len())
+            .finish()
+    }
+}
+
+impl PartialEq for MessagePacket {
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+            && self.handles == other.handles
+            && self.transferred.len() == other.transferred.len()
+    }
+}
+
+impl Eq for MessagePacket {}
 
 impl MessagePacket {
     /// Creates a new `MessagePacket` containing `data` and transferred `handles`.
     pub fn new(data: Vec<u8>, handles: Vec<HandleId>) -> Self {
-        Self { data, handles }
+        Self {
+            data,
+            handles,
+            transferred: Vec::new(),
+        }
+    }
+
+    /// Creates a `MessagePacket` carrying byte data and ownership-transferred capability objects.
+    pub fn with_transferred(data: Vec<u8>, transferred: Vec<TransferredHandle>) -> Self {
+        Self {
+            data,
+            handles: Vec::new(),
+            transferred,
+        }
     }
 }
 
@@ -134,8 +184,9 @@ impl Channel {
         if packet.data.len() > MAX_CHANNEL_MSG_BYTES {
             return Err(ChannelError::PayloadTooLarge(packet.data.len()));
         }
-        if packet.handles.len() > MAX_CHANNEL_MSG_HANDLES {
-            return Err(ChannelError::TooManyHandles(packet.handles.len()));
+        let total_handles = packet.handles.len().saturating_add(packet.transferred.len());
+        if total_handles > MAX_CHANNEL_MSG_HANDLES {
+            return Err(ChannelError::TooManyHandles(total_handles));
         }
 
         let waker_to_notify = {
@@ -170,6 +221,73 @@ impl Channel {
     /// without blocking the CPU.
     pub fn read_msg_async(&self) -> ChannelReadFuture<'_> {
         ChannelReadFuture { channel: self }
+    }
+
+    /// Atomically extracts capability handles from `sender_table` (enforcing `Rights::TRANSFER` and
+    /// optional rights attenuation) and enqueues them onto the channel peer. Rolls back on failure.
+    pub fn send_transferred(
+        &self,
+        sender_table: &mut HandleTable,
+        data: Vec<u8>,
+        handles: &[(HandleId, Option<Rights>)],
+    ) -> Result<(), ChannelTransferError> {
+        if data.len() > MAX_CHANNEL_MSG_BYTES {
+            return Err(ChannelTransferError::Channel(ChannelError::PayloadTooLarge(
+                data.len(),
+            )));
+        }
+        if handles.len() > MAX_CHANNEL_MSG_HANDLES {
+            return Err(ChannelTransferError::Channel(ChannelError::TooManyHandles(
+                handles.len(),
+            )));
+        }
+        for &(hid, atten) in handles {
+            let req = match atten {
+                Some(r) => Rights::TRANSFER | r,
+                None => Rights::TRANSFER,
+            };
+            sender_table
+                .get(hid, req)
+                .map_err(ChannelTransferError::Handle)?;
+        }
+        let mut extracted = Vec::with_capacity(handles.len());
+        for &(hid, atten) in handles {
+            match sender_table.extract_for_transfer(hid, atten) {
+                Ok(th) => extracted.push((hid, th)),
+                Err(e) => {
+                    for (prev_id, prev_th) in extracted {
+                        sender_table.restore_transferred(prev_id, prev_th);
+                    }
+                    return Err(ChannelTransferError::Handle(e));
+                }
+            }
+        }
+        let pkt_items: Vec<TransferredHandle> = extracted.iter().map(|(_, th)| th.clone()).collect();
+        match self.write_msg(MessagePacket::with_transferred(data, pkt_items)) {
+            Ok(()) => Ok(()),
+            Err(ce) => {
+                for (prev_id, prev_th) in extracted {
+                    sender_table.restore_transferred(prev_id, prev_th);
+                }
+                Err(ChannelTransferError::Channel(ce))
+            }
+        }
+    }
+
+    /// Reads the next message packet from the inbound queue and installs any transferred
+    /// capability handles into `receiver_table`, returning `(data, legacy_ids, installed_ids)`.
+    pub fn recv_transferred(
+        &self,
+        receiver_table: &mut HandleTable,
+    ) -> Result<Option<(Vec<u8>, Vec<HandleId>, Vec<HandleId>)>, ChannelError> {
+        let Some(pkt) = self.try_read_msg()? else {
+            return Ok(None);
+        };
+        let mut installed = Vec::with_capacity(pkt.transferred.len());
+        for th in pkt.transferred {
+            installed.push(receiver_table.install_transferred(th));
+        }
+        Ok(Some((pkt.data, pkt.handles, installed)))
     }
 }
 

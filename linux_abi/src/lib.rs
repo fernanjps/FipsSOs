@@ -8,8 +8,10 @@ extern crate alloc;
 
 pub mod container;
 pub mod container_ctl;
+pub mod container_img;
 pub mod diskfs;
 pub mod elf;
+pub mod ext2;
 pub mod fat32;
 pub mod net_80211;
 pub mod syscall;

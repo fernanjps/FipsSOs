@@ -11,10 +11,6 @@ pub fn is_npu_present() -> bool {
     NPU_PRESENT_CACHED.load(Ordering::Acquire)
 }
 
-/// PCI Configuration Space I/O Ports (Mechanism #1).
-const PCI_CONFIG_ADDRESS: u16 = 0x0CF8;
-const PCI_CONFIG_DATA: u16 = 0x0CFC;
-
 /// Canonical PCI Base Class Codes of primary interest to FipSOs.
 pub const PCI_CLASS_MASS_STORAGE: u8 = 0x01;
 pub const PCI_CLASS_NETWORK_CONTROLLER: u8 = 0x02;
@@ -448,87 +444,20 @@ const fn class_code_name(class_code: u8) -> &'static str {
 
 #[inline]
 pub(crate) fn pci_read_u32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
-    let address: u32 = (1u32 << 31)
-        | ((bus as u32) << 16)
-        | ((device as u32) << 11)
-        | ((function as u32) << 8)
-        | ((offset as u32) & 0xFC);
-
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: Accessing standard x86_64 PCI Configuration Mechanism #1 ports (0xCF8/0xCFC) in Ring 0.
-    unsafe {
-        outl(PCI_CONFIG_ADDRESS, address);
-        inl(PCI_CONFIG_DATA)
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (PCI_CONFIG_ADDRESS, PCI_CONFIG_DATA, address);
-        0xFFFF_FFFF
-    }
+    super::ecam::cfg_read_u32(bus, device, function, offset as u16)
 }
 
 #[inline]
 pub(crate) fn pci_write_u32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
-    let address: u32 = (1u32 << 31)
-        | ((bus as u32) << 16)
-        | ((device as u32) << 11)
-        | ((function as u32) << 8)
-        | ((offset as u32) & 0xFC);
-
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: Writing standard x86_64 PCI Configuration Mechanism #1 ports (0xCF8/0xCFC) in Ring 0.
-    unsafe {
-        outl(PCI_CONFIG_ADDRESS, address);
-        outl(PCI_CONFIG_DATA, value);
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (PCI_CONFIG_ADDRESS, PCI_CONFIG_DATA, address, value);
-    }
+    super::ecam::cfg_write_u32(bus, device, function, offset as u16, value);
 }
 
 #[inline]
 pub(crate) fn pci_read_u16(bus: u8, device: u8, function: u8, offset: u8) -> u16 {
-    let dword = pci_read_u32(bus, device, function, offset);
-    let shift = ((offset & 2) * 8) as u32;
-    ((dword >> shift) & 0xFFFF) as u16
+    super::ecam::cfg_read_u16(bus, device, function, offset as u16)
 }
 
 #[inline]
 pub(crate) fn pci_read_u8(bus: u8, device: u8, function: u8, offset: u8) -> u8 {
-    let dword = pci_read_u32(bus, device, function, offset);
-    let shift = ((offset & 3) * 8) as u32;
-    ((dword >> shift) & 0xFF) as u8
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn outl(port: u16, value: u32) {
-    // SAFETY: Caller guarantees valid 32-bit I/O port.
-    unsafe {
-        core::arch::asm!(
-            "out dx, eax",
-            in("dx") port,
-            in("eax") value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn inl(port: u16) -> u32 {
-    let value: u32;
-    // SAFETY: Caller guarantees valid 32-bit I/O port.
-    unsafe {
-        core::arch::asm!(
-            "in eax, dx",
-            out("eax") value,
-            in("dx") port,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    value
+    super::ecam::cfg_read_u8(bus, device, function, offset as u16)
 }

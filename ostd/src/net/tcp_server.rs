@@ -49,6 +49,32 @@ pub fn listen(socket_id: u64) -> Result<(), i64> {
     Ok(())
 }
 
+/// Returns `true` if any active socket is listening on local TCP `port`.
+pub fn is_listening_port(port: u16) -> bool {
+    LISTENERS.lock().values().any(|l| l.listening && l.port == port)
+}
+
+/// Returns `true` if `socket_id` is a bound/passive listener socket.
+pub fn is_listener_socket(socket_id: u64) -> bool {
+    LISTENERS.try_lock().map_or(false, |l| l.contains_key(&socket_id))
+}
+
+/// Non-blocking check returning `true` when listener `socket_id` has a pending client to `accept`.
+pub fn is_listener_readable(socket_id: u64) -> bool {
+    let Some(st) = LISTENERS.try_lock().and_then(|l| l.get(&socket_id).copied()) else {
+        return false;
+    };
+    if !st.listening {
+        return false;
+    }
+    if super::loopback::tcp_has_pending_accept(st.port) {
+        return true;
+    }
+    let _ = super::rx_dispatch::drain_nic_frames(4);
+    RX_BACKLOG.try_lock().map_or(false, |q| !q.is_empty())
+        || PENDING_SYNS.try_lock().map_or(false, |s| !s.is_empty())
+}
+
 /// Extracts `(src_mac, src_ip, src_port, dst_port, parsed_hdr, payload)` for any TCP packet
 /// addressed to `LOCAL_IPV4` and `expected_local_port`.
 fn match_inbound_tcp<'a>(
@@ -85,8 +111,8 @@ fn match_inbound_tcp<'a>(
     Some((src_mac, src_ip, src_port, parsed, payload))
 }
 
-/// Blocks until an inbound TCP client completes the 3-way handshake on `listener_sock_id`,
-/// returning the newly accepted `client_sock_id`.
+/// Blocks until an inbound TCP client completes the 3-way handshake on `listener_sock_id`
+/// (or arrives over `127.0.0.1` loopback), returning the newly accepted `client_sock_id`.
 pub fn accept(listener_sock_id: u64) -> Result<u64, i64> {
     let port = {
         let listeners = LISTENERS.lock();
@@ -97,13 +123,22 @@ pub fn accept(listener_sock_id: u64) -> Result<u64, i64> {
         st.port
     };
 
+    if let Some(loop_sid) = super::loopback::tcp_try_accept(port) {
+        return Ok(loop_sid);
+    }
+
     let local_mac = NET_STACK.lock().nic.mac_address();
     let mut rx_buf = [0u8; PKT_BUF_SIZE];
 
-    // Phase 1: Wait for SYN on bound port
+    // Phase 1: Wait for loopback connect or SYN on bound port (yielding & waking on MSI 0x41)
+    let accept_dl = crate::time::tsc_deadline_ms(3_000);
     let (client_mac, client_ip, client_port, client_isn) = {
         let mut found = None;
-        for _iter in 0..20_000_000u64 {
+        while !crate::time::tsc_expired(accept_dl) {
+            if let Some(loop_sid) = super::loopback::tcp_try_accept(port) {
+                return Ok(loop_sid);
+            }
+            let nic_ep = super::e1000::irq_epoch();
             let maybe_frame = {
                 let mut guard = NET_STACK.lock();
                 guard.nic.receive_frame(&mut rx_buf)
@@ -121,7 +156,11 @@ pub fn accept(listener_sock_id: u64) -> Result<u64, i64> {
                     }
                 }
             } else {
-                core::hint::spin_loop();
+                crate::scheduler::on_sys_sched_yield(0, 0);
+                if let Some(loop_sid) = super::loopback::tcp_try_accept(port) {
+                    return Ok(loop_sid);
+                }
+                let _ = super::rx_dispatch::wait_net_irq_brief(nic_ep, accept_dl);
             }
         }
         found.ok_or(-11i64)? // -EAGAIN
@@ -232,6 +271,9 @@ pub fn try_accept_nonblocking(listener_sock_id: u64) -> Option<u64> {
         }
         st.port
     };
+    if let Some(loop_sid) = super::loopback::tcp_try_accept(port) {
+        return Some(loop_sid);
+    }
 
     let mut rx_buf = [0u8; PKT_BUF_SIZE];
     for _ in 0..8 {

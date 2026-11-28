@@ -1,0 +1,372 @@
+#![forbid(unsafe_code)]
+
+//! Sistema de Archivos `ext2` Lectura/Escritura sobre Particiones UEFI GPT (`linux_abi::ext2`).
+
+use ::alloc::format;
+use ::alloc::string::String;
+use ::alloc::vec;
+use ::alloc::vec::Vec;
+use ostd::storage::{read_device_sectors_cached, BlockDeviceId, BLOCK_SECTOR_SIZE};
+use ostd::sync::SpinLock;
+
+pub mod alloc;
+pub mod dir;
+pub mod inode;
+pub mod ops_dir;
+pub mod superblock;
+
+pub use self::ops_dir::*;
+
+use self::alloc::{alloc_inode, free_inode};
+use self::dir::{dir_add_entry, dir_list, dir_lookup};
+use self::inode::{read_inode, read_inode_data, truncate_inode_blocks, write_inode, write_inode_data, Ext2Inode};
+use self::superblock::{
+    mkfs_ext2, read_block, Ext2Fs, Ext2GroupDesc, Ext2PartSpan, Ext2Superblock, EXT2_FT_REG_FILE,
+    EXT2_MAGIC, EXT2_ROOT_INO, EXT2_S_IFDIR, EXT2_S_IFREG,
+};
+
+pub const EXT2_MOUNT_POINT: &str = "/mnt/ext2";
+
+pub(super) static EXT2_FS: SpinLock<Option<Ext2Fs>> = SpinLock::new(None);
+
+#[derive(Debug, Clone, Copy)]
+pub struct Ext2Stat {
+    pub ino: u32,
+    pub mode: u16,
+    pub nlink: u16,
+    pub uid: u16,
+    pub gid: u16,
+    pub size: u32,
+    pub blocks: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Ext2LsEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u32,
+    pub ino: u32,
+    pub nlink: u16,
+}
+
+fn try_mount_span(span: Ext2PartSpan) -> Result<Ext2Fs, &'static str> {
+    let mut sb_buf = [0u8; 1024];
+    read_device_sectors_cached(span.dev, span.start_lba + 2, 1, &mut sb_buf[..512])?;
+    read_device_sectors_cached(span.dev, span.start_lba + 3, 1, &mut sb_buf[512..1024])?;
+    let sb = Ext2Superblock::from_bytes(&sb_buf)?;
+    let bs = sb.block_size();
+    let groups_count = sb.s_blocks_count.div_ceil(sb.s_blocks_per_group).max(1) as usize;
+    let gdt_blk = if bs == 1024 { 2 } else { 1 };
+    let mut gdt_buf = vec![0u8; bs];
+    read_block(&span, gdt_blk, bs, &mut gdt_buf)?;
+
+    let mut groups = Vec::with_capacity(groups_count);
+    for i in 0..groups_count {
+        if (i + 1) * 32 > bs {
+            break;
+        }
+        groups.push(Ext2GroupDesc::from_bytes(&gdt_buf[i * 32..(i + 1) * 32]));
+    }
+    if groups.is_empty() {
+        return Err("Tabla de descriptores de grupo ext2 vacia");
+    }
+    Ok(Ext2Fs { span, sb, groups })
+}
+
+fn is_blank_sector_pair(span: &Ext2PartSpan) -> bool {
+    let mut s = [0u8; BLOCK_SECTOR_SIZE];
+    for rel in [0u64, 2u64, 3u64] {
+        if read_device_sectors_cached(span.dev, span.start_lba + rel, 1, &mut s).is_err() {
+            return false;
+        }
+        if !s.iter().all(|&b| b == 0) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Initializes/mounts the GPT Linux Filesystem partition (`/dev/nvme0n1p2`) at `/mnt/ext2`.
+pub fn init_ext2_mount() -> bool {
+    if !ostd::storage::is_device_ready(BlockDeviceId::Nvme0n1) {
+        return false;
+    }
+    let part = match ostd::storage::gpt::list_partitions()
+        .into_iter()
+        .find(|p| {
+            p.dev == BlockDeviceId::Nvme0n1 && p.type_guid == ostd::storage::gpt::GUID_LINUX_FS
+        }) {
+        Some(p) => p,
+        None => match ostd::storage::gpt::ensure_linux_fs_partition(BlockDeviceId::Nvme0n1) {
+            Ok(Some(p)) => p,
+            _ => return false,
+        },
+    };
+
+    let span = Ext2PartSpan {
+        dev: part.dev,
+        part_index: part.index,
+        start_lba: part.start_lba,
+        total_sectors: part.total_sectors,
+    };
+
+    let fs = match try_mount_span(span) {
+        Ok(existing) => {
+            ostd::early_println!(
+                "[ext2] Superbloque existente 0x{:04X} detectado en /dev/nvme0n1p{}",
+                existing.sb.s_magic,
+                part.index
+            );
+            existing
+        }
+        Err(_) => {
+            if !is_blank_sector_pair(&span) {
+                ostd::early_println!(
+                    "[ext2] Particion /dev/nvme0n1p{} contiene datos no-ext2: formateo omitido",
+                    part.index
+                );
+                return false;
+            }
+            if let Err(e) = mkfs_ext2(&span) {
+                ostd::early_println!("[ext2] mkfs_ext2 error: {}", e);
+                return false;
+            }
+            match try_mount_span(span) {
+                Ok(created) => created,
+                Err(e) => {
+                    ostd::early_println!("[ext2] Fallo al montar tras mkfs_ext2: {}", e);
+                    return false;
+                }
+            }
+        }
+    };
+
+    let blocks_mb = ((fs.sb.s_blocks_count as u64) * (fs.block_size() as u64)) / (1024 * 1024);
+    ostd::early_println!(
+        "[ext2] Montado /dev/nvme0n1p{} en {} ({} MiB, bs={} B, inodes={}, magic=0x{:04X})",
+        part.index,
+        EXT2_MOUNT_POINT,
+        blocks_mb,
+        fs.block_size(),
+        fs.sb.s_inodes_count,
+        EXT2_MAGIC
+    );
+    ostd::fb_println!(
+        "[ext2] /dev/nvme0n1p{} montado en {} ({} MiB R/W)",
+        part.index,
+        EXT2_MOUNT_POINT,
+        blocks_mb
+    );
+    *EXT2_FS.lock() = Some(fs);
+    true
+}
+
+#[inline]
+pub fn is_mounted() -> bool {
+    EXT2_FS.lock().is_some()
+}
+
+pub fn mount_dev_name() -> String {
+    if let Some(fs) = EXT2_FS.lock().as_ref() {
+        format!("/dev/nvme0n1p{}", fs.span.part_index)
+    } else {
+        String::from("/dev/nvme0n1p2")
+    }
+}
+
+/// Strips `/mnt/ext2` prefix if this path targets ext2; returns `None` otherwise.
+pub fn split_ext2_path(vfs_path: &str) -> Option<&str> {
+    if vfs_path == EXT2_MOUNT_POINT {
+        Some("")
+    } else if let Some(rest) = vfs_path.strip_prefix("/mnt/ext2/") {
+        Some(rest.trim_matches('/'))
+    } else {
+        None
+    }
+}
+
+pub(super) fn walk_ino(fs: &Ext2Fs, rel: &str) -> Result<u32, i64> {
+    let mut cur = EXT2_ROOT_INO;
+    for comp in rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        let (next, _) = dir_lookup(fs, cur, comp)?.ok_or(-2i64)?;
+        cur = next;
+    }
+    Ok(cur)
+}
+
+pub(super) fn split_parent_leaf(fs: &Ext2Fs, rel: &str) -> Result<(u32, String), i64> {
+    let trimmed = rel.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err(-22);
+    }
+    if let Some(pos) = trimmed.rfind('/') {
+        let parent_rel = &trimmed[..pos];
+        let name = &trimmed[pos + 1..];
+        if name.is_empty() {
+            return Err(-22);
+        }
+        let parent_ino = walk_ino(fs, parent_rel)?;
+        Ok((parent_ino, String::from(name)))
+    } else {
+        Ok((EXT2_ROOT_INO, String::from(trimmed)))
+    }
+}
+
+fn inode_stat(ino: u32, n: &Ext2Inode) -> Ext2Stat {
+    Ext2Stat {
+        ino,
+        mode: n.i_mode,
+        nlink: n.i_links_count,
+        uid: n.i_uid,
+        gid: n.i_gid,
+        size: n.i_size,
+        blocks: n.i_blocks,
+    }
+}
+
+pub fn stat_path(vfs_path: &str) -> Result<Ext2Stat, i64> {
+    let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
+    let guard = EXT2_FS.lock();
+    let fs = guard.as_ref().ok_or(-19i64)?;
+    let ino = walk_ino(fs, rel)?;
+    let node = read_inode(fs, ino)?;
+    Ok(inode_stat(ino, &node))
+}
+
+pub fn is_dir(vfs_path: &str) -> bool {
+    stat_path(vfs_path)
+        .map(|st| (st.mode & superblock::EXT2_S_IFMT) == EXT2_S_IFDIR)
+        .unwrap_or(false)
+}
+
+pub fn list_dir(vfs_path: &str) -> Result<Vec<Ext2LsEntry>, i64> {
+    let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
+    let guard = EXT2_FS.lock();
+    let fs = guard.as_ref().ok_or(-19i64)?;
+    let ino = walk_ino(fs, rel)?;
+    let entries = dir_list(fs, ino)?;
+    let mut out = Vec::new();
+    for e in entries {
+        if e.name == "." || e.name == ".." {
+            continue;
+        }
+        if let Ok(st) = read_inode(fs, e.ino) {
+            out.push(Ext2LsEntry {
+                name: e.name,
+                is_dir: st.is_dir(),
+                is_symlink: st.is_symlink(),
+                size: st.i_size,
+                ino: e.ino,
+                nlink: st.i_links_count,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn read_file(vfs_path: &str, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
+    let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
+    let guard = EXT2_FS.lock();
+    let fs = guard.as_ref().ok_or(-19i64)?;
+    let ino = walk_ino(fs, rel)?;
+    let node = read_inode(fs, ino)?;
+    if node.is_dir() {
+        return Err(-21); // -EISDIR
+    }
+    read_inode_data(fs, &node, offset, dst)
+}
+
+pub fn read_file_all(vfs_path: &str) -> Result<Vec<u8>, i64> {
+    let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
+    let guard = EXT2_FS.lock();
+    let fs = guard.as_ref().ok_or(-19i64)?;
+    let ino = walk_ino(fs, rel)?;
+    let node = read_inode(fs, ino)?;
+    if node.is_dir() {
+        return Err(-21);
+    }
+    let mut out = vec![0u8; node.i_size as usize];
+    let n = read_inode_data(fs, &node, 0, &mut out)?;
+    out.truncate(n);
+    Ok(out)
+}
+
+pub fn write_file(
+    vfs_path: &str,
+    offset: usize,
+    data: &[u8],
+    create: bool,
+    truncate: bool,
+) -> Result<usize, i64> {
+    let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
+    let mut guard = EXT2_FS.lock();
+    let fs = guard.as_mut().ok_or(-19i64)?;
+
+    let (ino, mut node) = match walk_ino(fs, rel) {
+        Ok(existing_ino) => {
+            let mut n = read_inode(fs, existing_ino)?;
+            if n.is_dir() {
+                return Err(-21);
+            }
+            if truncate {
+                truncate_inode_blocks(fs, existing_ino, &mut n)?;
+            }
+            (existing_ino, n)
+        }
+        Err(_) if create => {
+            let (parent_ino, name) = split_parent_leaf(fs, rel)?;
+            let new_ino = alloc_inode(fs, false)?;
+            let mut fresh = Ext2Inode {
+                i_mode: EXT2_S_IFREG | 0o644,
+                i_links_count: 1,
+                ..Default::default()
+            };
+            write_inode(fs, new_ino, &fresh)?;
+            if let Err(e) = dir_add_entry(fs, parent_ino, new_ino, &name, EXT2_FT_REG_FILE) {
+                let _ = truncate_inode_blocks(fs, new_ino, &mut fresh);
+                let _ = free_inode(fs, new_ino, false);
+                return Err(e);
+            }
+            (new_ino, fresh)
+        }
+        Err(e) => return Err(e),
+    };
+
+    if data.is_empty() {
+        return Ok(0);
+    }
+    write_inode_data(fs, ino, &mut node, offset, data)
+}
+
+/// Writes directly to an existing `ext2` inode ID without resolving directory paths.
+pub fn write_inode_data_by_ino(ino: u32, offset: usize, data: &[u8]) -> Result<usize, i64> {
+    if ino == 0 {
+        return Err(-2);
+    }
+    let mut guard = EXT2_FS.lock();
+    let fs = guard.as_mut().ok_or(-19i64)?;
+    let mut node = read_inode(fs, ino)?;
+    if node.is_dir() {
+        return Err(-21);
+    }
+    if node.i_links_count == 0 && node.i_mode == 0 {
+        return Err(-2);
+    }
+    if data.is_empty() {
+        return Ok(0);
+    }
+    write_inode_data(fs, ino, &mut node, offset, data)
+}
+
+/// Returns `(total_blocks, free_blocks, total_inodes, free_inodes)` from live `ext2` superblock.
+pub fn statfs_info() -> Option<(u64, u64, u64, u64)> {
+    let guard = EXT2_FS.lock();
+    let fs = guard.as_ref()?;
+    Some((
+        fs.sb.s_blocks_count as u64,
+        fs.sb.s_free_blocks_count as u64,
+        fs.sb.s_inodes_count as u64,
+        fs.sb.s_free_inodes_count as u64,
+    ))
+}

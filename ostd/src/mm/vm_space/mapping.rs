@@ -1,60 +1,87 @@
 //! Lower-Half User Virtual Memory Mapping and Protection (`ostd::mm::vm_space::mapping`).
 
 use super::super::{
-    frame::{allocate_frame, deallocate_frame},
-    phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE,
+    frame::{allocate_frame, deallocate_frame, frame_refcount, inc_frame_ref},
+    phys_to_virt, DmaBuffer, PhysAddr, VirtAddr, PAGE_SIZE,
 };
 use super::{
-    register_user_region, with_active_vm_space, MappedVmoCacheEntry,
-    USER_SPACE_LOW_BASE, USER_SPACE_MAX_VADDR,
+    active_cr3, register_user_region, tlb, with_active_vm_space, MappedVmoCacheEntry,
+    PTE_COW, PTE_SHARED, USER_SPACE_LOW_BASE, USER_SPACE_MAX_VADDR,
 };
 
-/// Maps a contiguous physical range (`phys_addr`, `size_bytes`) from a `Vmo`/`DmaBuffer`
-/// directly into the active `CR3` Lower-Half User Space starting at `0x1000_0000+` (Zero-Copy).
-pub fn map_vmo_to_user(
-    phys_addr: PhysAddr,
+/// Maps frames owned by a DMA buffer into the current space. Every installed
+/// PTE retains its own frame reference, independent of the buffer's lifetime.
+pub fn map_vmo_to_user_at(
+    target_vaddr: VirtAddr,
+    buffer: &DmaBuffer,
+    offset: usize,
     size_bytes: usize,
     writable: bool,
+    executable: bool,
 ) -> Result<VirtAddr, &'static str> {
     if size_bytes == 0 {
         return Err("El tamano del mapeo VMO no puede ser cero");
     }
-    if (phys_addr as usize) % PAGE_SIZE != 0 {
-        return Err("La direccion fisica del VMO no esta alineada a 4 KiB");
+    if writable && executable {
+        return Err("Violacion W^X en map_vmo_to_user_at");
     }
+    if offset % PAGE_SIZE != 0 || offset.saturating_add(size_bytes) > buffer.size_bytes() {
+        return Err("Rango invalido en el buffer DMA");
+    }
+    let phys_addr = buffer.paddr() + offset as u64;
 
     let num_pages = size_bytes.div_ceil(PAGE_SIZE);
     let aligned_size = num_pages * PAGE_SIZE;
 
-    let (cached_hit, user_base) = with_active_vm_space(|space| {
-        for item in &space.vmo_cache {
-            if item.phys_addr == phys_addr
-                && item.aligned_size == aligned_size
-                && item.writable == writable
-            {
-                return (Some(item.user_vaddr), 0);
-            }
+    let user_base = if target_vaddr != 0 {
+        if (target_vaddr as usize) % PAGE_SIZE != 0
+            || target_vaddr < USER_SPACE_LOW_BASE
+            || target_vaddr.saturating_add(aligned_size as u64) > USER_SPACE_MAX_VADDR
+        {
+            return Err("Direccion MAP_FIXED fuera de rango o no alineada a 4 KiB");
         }
-        let base = space.next_mmap_vaddr;
-        space.next_mmap_vaddr = space.next_mmap_vaddr.saturating_add(aligned_size as u64);
-        (None, base)
-    });
+        if !unmap_user_pages_checked(target_vaddr, aligned_size)? {
+            return Err("Sin ACK SMP al reemplazar mapeo VMO");
+        }
+        target_vaddr
+    } else {
+        let (cached_hit, base) = with_active_vm_space(|space| {
+            if !executable {
+                for item in &space.vmo_cache {
+                    if item.phys_addr == phys_addr
+                        && item.aligned_size == aligned_size
+                        && item.writable == writable
+                    {
+                        return (Some(item.user_vaddr), 0);
+                    }
+                }
+            }
+            let base = space.next_mmap_vaddr;
+            space.next_mmap_vaddr = space.next_mmap_vaddr.saturating_add(aligned_size as u64);
+            (None, base)
+        });
+        if let Some(existing_vaddr) = cached_hit {
+            return Ok(existing_vaddr);
+        }
+        base
+    };
 
-    if let Some(existing_vaddr) = cached_hit {
-        return Ok(existing_vaddr);
+    if user_base.saturating_add(aligned_size as u64) > USER_SPACE_MAX_VADDR {
+        return Err("Rango VMO fuera del espacio de usuario");
     }
-
-    for i in 0..num_pages {
-        let page_vaddr = user_base + ((i * PAGE_SIZE) as u64);
-        let page_paddr = phys_addr + ((i * PAGE_SIZE) as u64);
-        // SAFETY: Mapping valid physical frames of a VMO into active CR3 Lower-Half User Space.
-        unsafe {
-            map_user_4k_page(page_vaddr, page_paddr, writable, false);
+    {
+        let _pages = super::COW_PAGE_LOCK.lock();
+        for i in 0..num_pages {
+            let page_vaddr = user_base + ((i * PAGE_SIZE) as u64);
+            let page_paddr = phys_addr + ((i * PAGE_SIZE) as u64);
+            inc_frame_ref(page_paddr);
+            // SAFETY: The borrow pins the input frames until their PTE references are installed.
+            unsafe { map_user_4k_page_with_flags(page_vaddr, page_paddr, writable, executable, PTE_SHARED); }
         }
     }
 
     with_active_vm_space(|space| {
-        space.upsert_region(user_base, aligned_size, writable, false);
+        space.upsert_region(user_base, aligned_size, writable, executable);
         space.vmo_cache.push(MappedVmoCacheEntry {
             phys_addr,
             aligned_size,
@@ -62,19 +89,18 @@ pub fn map_vmo_to_user(
             user_vaddr: user_base,
         });
     });
+    tlb::shootdown_tlb(active_cr3(), user_base, num_pages);
     Ok(user_base)
 }
 
-
-
-/// Allocates and maps anonymous 4 KiB frames in Lower-Half User Space for an ELF `PT_LOAD`
-/// segment or User Stack at `[vaddr, vaddr + size_bytes)`, enforcing strict `W^X` (`Write XOR Execute`).
-pub fn map_user_segment(
+/// Allocates and maps anonymous 4 KiB frames in `[vaddr, vaddr + size_bytes)` without altering
+/// `ProcessVmSpace.regions` (shared helper for `map_user_segment` and demand stack growth).
+pub(crate) fn map_user_pages_raw(
     vaddr: VirtAddr,
     size_bytes: usize,
     writable: bool,
     executable: bool,
-) -> Result<VirtAddr, &'static str> {
+) -> Result<(VirtAddr, usize), &'static str> {
     if size_bytes == 0 {
         return Err("Segmento de usuario de tamano cero");
     }
@@ -88,22 +114,31 @@ pub fn map_user_segment(
     let page_aligned_start = vaddr & !((PAGE_SIZE as u64) - 1);
     let end = vaddr
         .checked_add(size_bytes as u64)
-        .ok_or("Overflow en tamano de segmento ELF")?;
+        .filter(|&end| end <= USER_SPACE_MAX_VADDR)
+        .ok_or("Rango de segmento fuera del espacio de usuario")?;
     let page_aligned_end = (end + (PAGE_SIZE as u64) - 1) & !((PAGE_SIZE as u64) - 1);
     let total_aligned_bytes = (page_aligned_end - page_aligned_start) as usize;
     let num_pages = total_aligned_bytes / PAGE_SIZE;
 
+    let mut replaced_frames = alloc::vec::Vec::new();
     for i in 0..num_pages {
         let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
-        // Reuse any existing anonymous 4 KiB user frame at `page_vaddr` (zeroed cleanly)
-        // so repeated `sys_execve` app launches never leak physical RAM frames.
-        // SAFETY: Inspecting active CR3 user PTEs and zeroing owned anonymous user frame via HHDM.
+        // Reuse existing anonymous frame ONLY when refcount == 1 (never overwrite CoW/shared frames).
         let frame_paddr = match unsafe { lookup_existing_user_4k_frame(page_vaddr) } {
             Some(existing_paddr) => {
-                unsafe {
-                    core::ptr::write_bytes(phys_to_virt(existing_paddr) as *mut u8, 0, PAGE_SIZE);
+                if frame_refcount(existing_paddr) == 1 {
+                    unsafe {
+                        core::ptr::write_bytes(phys_to_virt(existing_paddr) as *mut u8, 0, PAGE_SIZE);
+                    }
+                    existing_paddr
+                } else {
+                    replaced_frames.push(existing_paddr);
+                    let p = allocate_frame().ok_or("Sin marcos fisicos para mapear segmento de usuario")?;
+                    unsafe {
+                        core::ptr::write_bytes(phys_to_virt(p) as *mut u8, 0, PAGE_SIZE);
+                    }
+                    p
                 }
-                existing_paddr
             }
             None => {
                 let p = allocate_frame().ok_or("Sin marcos fisicos para mapear segmento de usuario")?;
@@ -113,42 +148,88 @@ pub fn map_user_segment(
                 p
             }
         };
-        // SAFETY: Mapping zeroed physical frame into Lower-Half User Space.
+        // SAFETY: Writing updated leaf PTE before TLB shootdown.
         unsafe {
             map_user_4k_page(page_vaddr, frame_paddr, writable, executable);
         }
     }
+    if !replaced_frames.is_empty() {
+        let acked = tlb::shootdown_tlb(active_cr3(), page_aligned_start, num_pages);
+        for old_frame in replaced_frames {
+            if acked {
+                deallocate_frame(old_frame);
+            } else {
+                tlb::quarantine_frame(old_frame);
+            }
+        }
+    }
 
+    Ok((page_aligned_start, total_aligned_bytes))
+}
+
+/// Allocates and maps anonymous 4 KiB frames in Lower-Half User Space for an ELF `PT_LOAD`
+/// segment or User Stack at `[vaddr, vaddr + size_bytes)`, enforcing strict `W^X` (`Write XOR Execute`).
+pub fn map_user_segment(
+    vaddr: VirtAddr,
+    size_bytes: usize,
+    writable: bool,
+    executable: bool,
+) -> Result<VirtAddr, &'static str> {
+    let (page_aligned_start, total_aligned_bytes) =
+        map_user_pages_raw(vaddr, size_bytes, writable, executable)?;
     register_user_region(page_aligned_start, total_aligned_bytes, writable, executable);
     Ok(page_aligned_start)
 }
 
-/// Dynamically maps an anonymous zeroed memory buffer in Lower-Half User Space starting at
-/// `0x1000_0000+` (`USER_MMAP_BASE_VADDR`) with strict `W^X` permissions for `sys_mmap(MAP_ANONYMOUS)`.
-pub fn map_anonymous_user_memory(len: usize, writable: bool) -> Result<VirtAddr, &'static str> {
+/// Dynamically maps anonymous zeroed memory at `target_vaddr` (`MAP_FIXED` if non-zero) or at
+/// `next_mmap_vaddr` with strict `W^X` permissions.
+pub fn map_anonymous_user_memory_at(
+    target_vaddr: VirtAddr,
+    len: usize,
+    writable: bool,
+    executable: bool,
+) -> Result<VirtAddr, &'static str> {
     if len == 0 {
         return Err("Tamano anonimo de longitud cero");
     }
-    let num_pages = len.div_ceil(PAGE_SIZE);
-    let aligned_size = num_pages * PAGE_SIZE;
+    if writable && executable {
+        return Err("Violacion W^X en map_anonymous_user_memory_at");
+    }
+    let aligned_size = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
 
-    let base_vaddr = with_active_vm_space(|space| {
-        let base = space.next_mmap_vaddr;
-        space.next_mmap_vaddr = space.next_mmap_vaddr.saturating_add(aligned_size as u64);
-        base
-    });
+    let base_vaddr = if target_vaddr != 0 {
+        if (target_vaddr as usize) % PAGE_SIZE != 0
+            || target_vaddr < USER_SPACE_LOW_BASE
+            || target_vaddr.saturating_add(aligned_size as u64) > USER_SPACE_MAX_VADDR
+        {
+            return Err("Direccion MAP_FIXED anonima invalida o no alineada");
+        }
+        if !unmap_user_pages_checked(target_vaddr, aligned_size)? {
+            return Err("Sin ACK SMP al reemplazar mapeo anonimo");
+        }
+        target_vaddr
+    } else {
+        with_active_vm_space(|space| {
+            let base = space.next_mmap_vaddr;
+            space.next_mmap_vaddr = space.next_mmap_vaddr.saturating_add(aligned_size as u64);
+            base
+        })
+    };
 
-    map_user_segment(base_vaddr, aligned_size, writable, false)?;
+    map_user_segment(base_vaddr, aligned_size, writable, executable)?;
     Ok(base_vaddr)
 }
 
-/// Unmaps a range of Lower-Half user pages `[vaddr, vaddr + len)` from the active `CR3` page table,
-/// invalidates the TLB (`invlpg`), and deallocates any anonymous physical frames backing them.
-///
-/// Hardware VMO frames (e.g. `/dev/fb0` or MMIO) are not freed.
-pub fn unmap_user_pages(vaddr: VirtAddr, len: usize) -> Result<(), &'static str> {
+/// Dynamically maps anonymous zeroed memory at `next_mmap_vaddr` (`sys_mmap(MAP_ANONYMOUS)`).
+pub fn map_anonymous_user_memory(len: usize, writable: bool) -> Result<VirtAddr, &'static str> {
+    map_anonymous_user_memory_at(0, len, writable, false)
+}
+
+/// Strictly ordered `munmap`: (1) clear PTEs, (2) invalidate local TLB + wait for SMP
+/// shootdown ACK, (3) deallocate non-VMO frames on ACK (or quarantine on timeout).
+pub fn unmap_user_pages_checked(vaddr: VirtAddr, len: usize) -> Result<bool, &'static str> {
     if len == 0 {
-        return Ok(());
+        return Ok(true);
     }
     if vaddr < USER_SPACE_LOW_BASE || vaddr >= USER_SPACE_MAX_VADDR {
         return Err("Direccion virtual de desmapeo fuera de Lower-Half User Space");
@@ -157,7 +238,8 @@ pub fn unmap_user_pages(vaddr: VirtAddr, len: usize) -> Result<(), &'static str>
     let page_aligned_start = vaddr & !((PAGE_SIZE as u64) - 1);
     let end = vaddr
         .checked_add(len as u64)
-        .ok_or("Overflow en tamano de munmap")?;
+        .filter(|&end| end <= USER_SPACE_MAX_VADDR)
+        .ok_or("Rango de munmap fuera del espacio de usuario")?;
     let page_aligned_end = (end + (PAGE_SIZE as u64) - 1) & !((PAGE_SIZE as u64) - 1);
     let total_aligned_bytes = (page_aligned_end - page_aligned_start) as usize;
     let num_pages = total_aligned_bytes / PAGE_SIZE;
@@ -166,79 +248,68 @@ pub fn unmap_user_pages(vaddr: VirtAddr, len: usize) -> Result<(), &'static str>
     const PTE_HUGE: u64 = 1 << 7;
     const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
-    let is_vmo = |frame: PhysAddr| -> bool {
-        with_active_vm_space(|space| {
-            for vmo in &space.vmo_cache {
-                let start = vmo.phys_addr;
-                let end = start + (vmo.aligned_size as u64);
-                if frame >= start && frame < end {
-                    return true;
-                }
-            }
-            false
-        })
-    };
-
-    let cr3: u64;
-    // SAFETY: Reading CR3 in Ring 0.
-    unsafe {
-        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-    }
+    let cr3 = active_cr3();
     let pml4_ptr = phys_to_virt(cr3 & PTE_ADDR_MASK) as *mut u64;
-
-    for i in 0..num_pages {
-        let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
-        let pml4_idx = ((page_vaddr >> 39) & 0x1FF) as usize;
-
-        // Lower-Half only (0..256)
-        if pml4_idx >= 256 {
-            continue;
-        }
-
-        // SAFETY: Reading PML4 entry in HHDM.
-        let pml4_entry = unsafe { core::ptr::read_volatile(pml4_ptr.add(pml4_idx)) };
-        if (pml4_entry & PTE_PRESENT) == 0 {
-            continue;
-        }
-
-        let pdpt_ptr = phys_to_virt(pml4_entry & PTE_ADDR_MASK) as *mut u64;
-        let pdpt_idx = ((page_vaddr >> 30) & 0x1FF) as usize;
-
-        let pdpt_entry = unsafe { core::ptr::read_volatile(pdpt_ptr.add(pdpt_idx)) };
-        if (pdpt_entry & PTE_PRESENT) == 0 || (pdpt_entry & PTE_HUGE) != 0 {
-            continue;
-        }
-
-        let pd_ptr = phys_to_virt(pdpt_entry & PTE_ADDR_MASK) as *mut u64;
-        let pd_idx = ((page_vaddr >> 21) & 0x1FF) as usize;
-
-        let pd_entry = unsafe { core::ptr::read_volatile(pd_ptr.add(pd_idx)) };
-        if (pd_entry & PTE_PRESENT) == 0 || (pd_entry & PTE_HUGE) != 0 {
-            continue;
-        }
-
-        let pt_ptr = phys_to_virt(pd_entry & PTE_ADDR_MASK) as *mut u64;
-        let pt_idx = ((page_vaddr >> 12) & 0x1FF) as usize;
-
-        let pt_entry = unsafe { core::ptr::read_volatile(pt_ptr.add(pt_idx)) };
-        if (pt_entry & PTE_PRESENT) != 0 {
-            let leaf_frame = pt_entry & PTE_ADDR_MASK;
-            if leaf_frame != 0 && !is_vmo(leaf_frame) {
-                deallocate_frame(leaf_frame);
-            }
-            // SAFETY: Clearing leaf PTE and flushing TLB for this virtual address.
-            unsafe {
-                core::ptr::write_volatile(pt_ptr.add(pt_idx), 0u64);
-                core::arch::asm!("invlpg [{}]", in(reg) page_vaddr, options(nostack, preserves_flags));
-            }
-        }
-    }
+    let mut frames_to_free = alloc::vec::Vec::new();
 
     with_active_vm_space(|space| {
+        let _pages = super::COW_PAGE_LOCK.lock();
+        for i in 0..num_pages {
+            let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
+            let pml4_idx = ((page_vaddr >> 39) & 0x1FF) as usize;
+            if pml4_idx >= 256 {
+                continue;
+            }
+            let pml4_entry = unsafe { core::ptr::read_volatile(pml4_ptr.add(pml4_idx)) };
+            if (pml4_entry & PTE_PRESENT) == 0 {
+                continue;
+            }
+            let pdpt_ptr = phys_to_virt(pml4_entry & PTE_ADDR_MASK) as *mut u64;
+            let pdpt_entry = unsafe { core::ptr::read_volatile(pdpt_ptr.add(((page_vaddr >> 30) & 0x1FF) as usize)) };
+            if (pdpt_entry & PTE_PRESENT) == 0 || (pdpt_entry & PTE_HUGE) != 0 {
+                continue;
+            }
+            let pd_ptr = phys_to_virt(pdpt_entry & PTE_ADDR_MASK) as *mut u64;
+            let pd_entry = unsafe { core::ptr::read_volatile(pd_ptr.add(((page_vaddr >> 21) & 0x1FF) as usize)) };
+            if (pd_entry & PTE_PRESENT) == 0 || (pd_entry & PTE_HUGE) != 0 {
+                continue;
+            }
+            let pt_ptr = phys_to_virt(pd_entry & PTE_ADDR_MASK) as *mut u64;
+            let pt_idx = ((page_vaddr >> 12) & 0x1FF) as usize;
+            let pt_entry = unsafe { core::ptr::read_volatile(pt_ptr.add(pt_idx)) };
+            if (pt_entry & PTE_PRESENT) != 0 {
+                let leaf_frame = pt_entry & PTE_ADDR_MASK;
+                // SAFETY: Phase 1 - Clear PTE before TLB shootdown and frame deallocation.
+                unsafe {
+                    core::ptr::write_volatile(pt_ptr.add(pt_idx), 0u64);
+                    core::arch::asm!("invlpg [{}]", in(reg) page_vaddr, options(nostack, preserves_flags));
+                }
+                if leaf_frame != 0 {
+                    frames_to_free.push(leaf_frame);
+                }
+            }
+        }
         space.unmap_regions(page_aligned_start, total_aligned_bytes);
     });
 
-    Ok(())
+    // Phase 2: Local + SMP TLB shootdown waiting for remote ACK before frame reuse.
+    let acked = tlb::shootdown_tlb(cr3 & PTE_ADDR_MASK, page_aligned_start, num_pages);
+
+    // Phase 3: Recycle frames only after shootdown ACK; otherwise quarantine against UAF.
+    for frame in frames_to_free {
+        if acked {
+            deallocate_frame(frame);
+        } else {
+            tlb::quarantine_frame(frame);
+        }
+    }
+
+    Ok(acked)
+}
+
+/// Unmaps `[vaddr, vaddr + len)` safely with shootdown barrier and frame deallocation/quarantine.
+pub fn unmap_user_pages(vaddr: VirtAddr, len: usize) -> Result<(), &'static str> {
+    unmap_user_pages_checked(vaddr, len).map(|_| ())
 }
 
 /// Returns the physical frame backing `user_vaddr` if an anonymous 4 KiB `PTE_USER` leaf entry
@@ -305,10 +376,15 @@ pub fn protect_user_segment(
     let page_aligned_start = vaddr & !((PAGE_SIZE as u64) - 1);
     let end = vaddr
         .checked_add(size_bytes as u64)
-        .ok_or("Overflow en tamano de segmento ELF")?;
+        .filter(|&end| end <= USER_SPACE_MAX_VADDR)
+        .ok_or("Rango de segmento fuera del espacio de usuario")?;
     let page_aligned_end = (end + (PAGE_SIZE as u64) - 1) & !((PAGE_SIZE as u64) - 1);
     let total_aligned_bytes = (page_aligned_end - page_aligned_start) as usize;
     let num_pages = total_aligned_bytes / PAGE_SIZE;
+
+    if writable {
+        super::cow_fault::ensure_writable_user_range(page_aligned_start, total_aligned_bytes)?;
+    }
 
     for i in 0..num_pages {
         let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
@@ -318,6 +394,9 @@ pub fn protect_user_segment(
         }
     }
 
+    if !tlb::shootdown_tlb(active_cr3(), page_aligned_start, num_pages) {
+        return Err("Sin ACK SMP al proteger el rango");
+    }
     register_user_region(page_aligned_start, total_aligned_bytes, writable, executable);
     Ok(())
 }
@@ -329,6 +408,16 @@ pub(crate) unsafe fn map_user_4k_page(
     frame_paddr: PhysAddr,
     writable: bool,
     executable: bool,
+) {
+    unsafe { map_user_4k_page_with_flags(user_vaddr, frame_paddr, writable, executable, 0); }
+}
+
+pub(crate) unsafe fn map_user_4k_page_with_flags(
+    user_vaddr: VirtAddr,
+    frame_paddr: PhysAddr,
+    writable: bool,
+    executable: bool,
+    extra_flags: u64,
 ) {
     const PTE_PRESENT: u64 = 1 << 0;
     const PTE_WRITABLE: u64 = 1 << 1;
@@ -377,7 +466,7 @@ pub(crate) unsafe fn map_user_4k_page(
     }
 
     let pt_idx = ((user_vaddr >> 12) & 0x1FF) as usize;
-    let mut leaf_flags = PTE_PRESENT | PTE_USER;
+    let mut leaf_flags = PTE_PRESENT | PTE_USER | extra_flags;
     if writable {
         leaf_flags |= PTE_WRITABLE;
     }
@@ -439,7 +528,7 @@ pub(crate) unsafe fn protect_user_4k_page(
         return Err("PTE hoja no presente al aplicar protect_user_segment");
     }
 
-    let mut updated_entry = (leaf_entry & !(PTE_WRITABLE | PTE_NX_BIT)) | PTE_PRESENT | PTE_USER;
+    let mut updated_entry = (leaf_entry & !(PTE_WRITABLE | PTE_NX_BIT | PTE_COW)) | PTE_PRESENT | PTE_USER;
     if writable {
         updated_entry |= PTE_WRITABLE;
     }

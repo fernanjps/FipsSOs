@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
-use alloc::vec;
 use kernel_objects::{KernelObject, Rights, SchedulerRegistry};
-use ostd::ffi_jail::{c_npu_driver_entry, FfiJail};
+use ostd::ffi_jail::{FfiJail, TensorMacBuffer};
 
 use super::devfs_sysfs::*;
 use super::CapabilityVfs;
@@ -47,10 +46,11 @@ impl CapabilityVfs {
         }
         if request == DISK_IOCTL_SAVE_NOTE {
             let ticks = ostd::arch::idt::timer_ticks();
-            let _ = crate::diskfs::save_persistent_note(ticks);
+            crate::diskfs::save_persistent_note(ticks).map_err(|_| -5i64)?;
+            let _ = ostd::storage::flush_all_caches();
             let ahci = ostd::storage::ahci_snapshot();
             let note_text = alloc::format!(
-                "[DiskFS] Nota persistente de usuario FipSOs v6.3\n\
+                "[DiskFS] Nota persistente de usuario FipSOs v6.4\n\
                  Timestamp IRQ0: {} ticks\n\
                  Dispositivo: Intel ICH9 SATA AHCI 00:1f.2 (Port {})\n\
                  LBA Lecturas: {} sectores | LBA Escrituras: {} sectores\n\
@@ -495,31 +495,13 @@ impl CapabilityVfs {
             let model_vmo = model_entry.as_vmo().map_err(|_| -19i64)?;
 
             let sample_len = model_node.file_size.min(64);
-            let mut model_header = vec![0u8; sample_len];
-            model_vmo.read(0, &mut model_header).map_err(|_| -22i64)?;
-
-            // 1. Zero-Copy bind input tensor shard into /dev/accel/accel0 VMO at offset 64
-            let _ = vmo.write(64, &model_header);
-
-            // 2. Execute real C11 hardware NPU driver (`c_npu_tensor_mac_kernel` in `ostd/c_src/npu_hw_driver.c`)
-            //    strictly confined inside `ostd::ffi_jail::FfiJail::execute_c_function`!
-            let ffi_jail = FfiJail::new();
-            let dma_region_id = ffi_jail.register_dma_region(
-                vmo.dma_buffer(),
-                true,
-                "NPU_C11_MAC_DMA_TENSOR_RW",
-            );
+            let mut tensor = TensorMacBuffer([0; 256]);
+            vmo.read(0, &mut tensor.0).map_err(|_| -5i64)?;
+            model_vmo.read(0, &mut tensor.0[64..64 + sample_len]).map_err(|_| -22i64)?;
             let ticks = ostd::arch::idt::timer_ticks();
-            let mac_score = ffi_jail
-                .execute_c_function(
-                    dma_region_id,
-                    0,
-                    256,
-                    true,
-                    0x2026_F195u64 ^ ticks,
-                    c_npu_driver_entry,
-                )
-                .map_err(|_| -5i64)? as u32;
+            let mac_score = FfiJail::run_tensor_mac(&mut tensor, 0x2026_F195u64 ^ ticks)
+                .map_err(|_| -5i64)?;
+            vmo.write(64, &tensor.0[64..220]).map_err(|_| -5i64)?;
 
             let mut fp32_bits_buf = [0u8; 4];
             let _ = vmo.read(128, &mut fp32_bits_buf);
@@ -534,8 +516,9 @@ impl CapabilityVfs {
             let c_sig = core::str::from_utf8(&sig_bytes).unwrap_or("C11_NPU_FP32_SSE2_OK");
 
             ostd::early_println!(
-                "[linux_abi::npu] Driver C11 ({}) en {}: \"{}\" -> \"{}\" | Sig=\"{}\" | FP32[0]={}.{:03} ({:#010x}) | Energy={}.{:03}",
-                dma_region_id,
+                "[linux_abi::npu] Driver C11 ({}, {} B) en {}: \"{}\" -> \"{}\" | Sig=\"{}\" | FP32[0]={}.{:03} ({:#010x}) | Energy={}.{:03}",
+                "NPU_C11_MAC_SCOPED",
+                tensor.0.len(),
                 vmo.koid(),
                 model_node.path,
                 node.path,
@@ -547,8 +530,7 @@ impl CapabilityVfs {
                 mac_score % 1000
             );
             ostd::fb_println!(
-                "[linux_abi::npu] Driver C11 ({}) Sig=\"{}\" | FP32[0]={}.{:03} ({:#010x}) | Energy={}.{:03}",
-                dma_region_id,
+                "[linux_abi::npu] Driver C11 (ffi_scoped) Sig=\"{}\" | FP32[0]={}.{:03} ({:#010x}) | Energy={}.{:03}",
                 c_sig,
                 milli_t0 / 1000,
                 milli_t0 % 1000,

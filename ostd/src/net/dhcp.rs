@@ -35,6 +35,7 @@ pub struct DhcpStatus {
     pub subnet: [u8; 4],
     pub gateway: [u8; 4],
     pub server: [u8; 4],
+    pub dns: [u8; 4],
     pub lease_time: u32,
 }
 
@@ -46,6 +47,7 @@ impl DhcpStatus {
             subnet: [255, 255, 255, 0],
             gateway: [10, 0, 2, 2],
             server: [10, 0, 2, 2],
+            dns: [10, 0, 2, 3],
             lease_time: 86400,
         }
     }
@@ -130,7 +132,7 @@ fn parse_dhcp_reply(
     frame: &[u8],
     expected_xid: u32,
     expected_msg_type: u8,
-) -> Option<([u8; 4], [u8; 4], [u8; 4], [u8; 4], u32)> {
+) -> Option<([u8; 4], [u8; 4], [u8; 4], [u8; 4], [u8; 4], u32)> {
     if frame.len() < 14 + 20 + 8 + 240 {
         return None;
     }
@@ -188,6 +190,7 @@ fn parse_dhcp_reply(
     let mut subnet_mask: [u8; 4] = [255, 255, 255, 0];
     let mut router: [u8; 4] = [10, 0, 2, 2];
     let mut server_id: [u8; 4] = [10, 0, 2, 2];
+    let mut dns_server: [u8; 4] = [10, 0, 2, 3];
     let mut lease_time: u32 = 86400;
 
     let mut idx = 240usize;
@@ -221,6 +224,9 @@ fn parse_dhcp_reply(
             DHCP_OPT_ROUTER if len >= 4 => {
                 router = [val[0], val[1], val[2], val[3]];
             }
+            DHCP_OPT_DNS if len >= 4 => {
+                dns_server = [val[0], val[1], val[2], val[3]];
+            }
             DHCP_OPT_SERVER_ID if len >= 4 => {
                 server_id = [val[0], val[1], val[2], val[3]];
             }
@@ -234,7 +240,7 @@ fn parse_dhcp_reply(
     }
 
     if msg_type == Some(expected_msg_type) {
-        Some((yiaddr, subnet_mask, router, server_id, lease_time))
+        Some((yiaddr, subnet_mask, router, server_id, dns_server, lease_time))
     } else {
         None
     }
@@ -251,6 +257,7 @@ pub fn discover_and_configure() {
     if !link_up {
         crate::early_println!("[ostd::net::dhcp] Enlace de red no disponible. Usando fallback 10.0.2.15");
         super::set_assigned_ip([10, 0, 2, 15], [10, 0, 2, 2]);
+        super::set_assigned_dns([10, 0, 2, 3]);
         return;
     }
 
@@ -283,7 +290,7 @@ pub fn discover_and_configure() {
 
     // 2. Await DHCPOFFER
     let mut rx_buf = vec![0u8; PKT_BUF_SIZE];
-    let mut offer: Option<([u8; 4], [u8; 4], [u8; 4], [u8; 4], u32)> = None;
+    let mut offer: Option<([u8; 4], [u8; 4], [u8; 4], [u8; 4], [u8; 4], u32)> = None;
 
     let offer_dl = crate::time::tsc_deadline_ms(250);
     while !crate::time::tsc_expired(offer_dl) {
@@ -300,11 +307,12 @@ pub fn discover_and_configure() {
         core::hint::spin_loop();
     }
 
-    let Some((offered_ip, offered_subnet, offered_gw, offered_server, offered_lease)) = offer else {
+    let Some((offered_ip, offered_subnet, offered_gw, offered_server, offered_dns, offered_lease)) = offer else {
         crate::early_println!(
             "[ostd::net::dhcp] DHCPOFFER timeout. Red estatica/aislada detectada -> IP asignada: 10.0.2.15 (GW: 10.0.2.2)"
         );
         super::set_assigned_ip([10, 0, 2, 15], [10, 0, 2, 2]);
+        super::set_assigned_dns([10, 0, 2, 3]);
         return;
     };
 
@@ -340,7 +348,7 @@ pub fn discover_and_configure() {
     }
 
     // 4. Await DHCPACK
-    let mut ack: Option<([u8; 4], [u8; 4], [u8; 4], [u8; 4], u32)> = None;
+    let mut ack: Option<([u8; 4], [u8; 4], [u8; 4], [u8; 4], [u8; 4], u32)> = None;
     let ack_dl = crate::time::tsc_deadline_ms(250);
     while !crate::time::tsc_expired(ack_dl) {
         let r = {
@@ -356,19 +364,20 @@ pub fn discover_and_configure() {
         core::hint::spin_loop();
     }
 
-    let (ack_ip, ack_subnet, ack_gw, ack_server, ack_lease) = ack.unwrap_or((
+    let (ack_ip, ack_subnet, ack_gw, ack_server, ack_dns, ack_lease) = ack.unwrap_or((
         offered_ip,
         offered_subnet,
         offered_gw,
         offered_server,
+        offered_dns,
         offered_lease,
     ));
 
     crate::early_println!(
-        "[ostd::net::dhcp] DHCPACK confirmado: IP={}.{}.{}.{} | Subnet={}.{}.{}.{} | Gateway={}.{}.{}.{} | Lease={}s",
+        "[ostd::net::dhcp] DHCPACK confirmado: IP={}.{}.{}.{} | GW={}.{}.{}.{} | DNS={}.{}.{}.{} | Lease={}s",
         ack_ip[0], ack_ip[1], ack_ip[2], ack_ip[3],
-        ack_subnet[0], ack_subnet[1], ack_subnet[2], ack_subnet[3],
         ack_gw[0], ack_gw[1], ack_gw[2], ack_gw[3],
+        ack_dns[0], ack_dns[1], ack_dns[2], ack_dns[3],
         ack_lease
     );
 
@@ -379,9 +388,11 @@ pub fn discover_and_configure() {
         st.subnet = ack_subnet;
         st.gateway = ack_gw;
         st.server = ack_server;
+        st.dns = ack_dns;
         st.lease_time = ack_lease;
     }
     DHCP_INITIALIZED.store(true, Ordering::Release);
 
     super::set_assigned_ip(ack_ip, ack_gw);
+    super::set_assigned_dns(ack_dns);
 }

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use ostd::mm::{map_user_segment, protect_user_segment, write_user_bytes, VirtAddr};
 
@@ -11,6 +12,11 @@ pub const ET_EXEC: u16 = 2;
 pub const ET_DYN: u16 = 3;
 pub const EM_X86_64: u16 = 0x3E;
 pub const PT_LOAD: u32 = 1;
+pub const PT_INTERP: u32 = 3;
+
+/// Default base addresses when loading `ET_DYN` main PIE binaries and `PT_INTERP` linkers.
+pub const DEFAULT_PIE_BASE: VirtAddr = 0x0000_0000_0040_0000;
+pub const DEFAULT_INTERP_BASE: VirtAddr = 0x0000_0000_7000_0000;
 
 pub const PF_X: u32 = 1 << 0;
 pub const PF_W: u32 = 1 << 1;
@@ -34,15 +40,17 @@ pub enum ElfError {
 }
 
 /// Metadata describing an ELF64 binary loaded into Lower-Half User Space.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedElf64 {
     pub entry_point: VirtAddr,
+    pub load_bias: VirtAddr,
     pub elf_type: u16,
     pub segments_loaded: usize,
     pub total_mapped_bytes: usize,
     pub phdr_vaddr: VirtAddr,
     pub phentsize: u16,
     pub phnum: u16,
+    pub interp_path: Option<String>,
 }
 
 /// Safe ELF64 (`ET_EXEC` / `ET_DYN` `x86_64`) parser and loader for `linux_abi`.
@@ -126,16 +134,35 @@ impl Elf64Loader {
             return Err(ElfError::InvalidProgramHeaderTable);
         }
 
-        let load_bias = if e_type == ET_DYN { pie_base_offset } else { 0 };
+        let raw_pie = if pie_base_offset != 0 { pie_base_offset } else { DEFAULT_PIE_BASE };
+        let load_bias = if e_type == ET_DYN { raw_pie } else { 0 };
         let entry_point = raw_entry + load_bias;
 
         let mut segments_loaded = 0usize;
         let mut total_mapped_bytes = 0usize;
         let mut phdr_vaddr = 0u64;
+        let mut interp_path: Option<String> = None;
 
         for i in 0..e_phnum {
             let ph_base = e_phoff + i * e_phentsize;
             let p_type = read_u32_le(elf_bytes, ph_base)?;
+            if p_type == PT_INTERP {
+                let p_offset = read_u64_le(elf_bytes, ph_base + 8)? as usize;
+                let p_filesz = read_u64_le(elf_bytes, ph_base + 32)? as usize;
+                let end = p_offset.checked_add(p_filesz).ok_or(ElfError::SegmentOutOfBounds)?;
+                if end > elf_bytes.len() || p_filesz == 0 || p_filesz > 256 {
+                    return Err(ElfError::SegmentOutOfBounds);
+                }
+                let raw = &elf_bytes[p_offset..end];
+                let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                if let Ok(s) = core::str::from_utf8(&raw[..nul]) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        interp_path = Some(String::from(trimmed));
+                    }
+                }
+                continue;
+            }
             if p_type != PT_LOAD {
                 continue;
             }
@@ -222,12 +249,14 @@ impl Elf64Loader {
 
         Ok(LoadedElf64 {
             entry_point,
+            load_bias,
             elf_type: e_type,
             segments_loaded,
             total_mapped_bytes,
             phdr_vaddr,
             phentsize: e_phentsize as u16,
             phnum: e_phnum as u16,
+            interp_path,
         })
     }
 

@@ -1,7 +1,7 @@
-//! Hardware x87 FPU and SIMD SSE/SSE2 initialization plus 512-byte `FXSAVE64`/`FXRSTOR64`
-//! context preservation (`ostd::arch::x86_64::fpu`).
+//! Hardware x87 FPU, SIMD SSE/SSE2, and AVX/AVX2 `XSAVE64`/`XRSTOR64` context preservation
+//! Requires architectural XSAVE support on every online CPU.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// CR0 bit flags for x87 FPU / SSE hardware enablement.
 const CR0_MP: u64 = 1 << 1; // Monitor Coprocessor (1)
@@ -9,7 +9,7 @@ const CR0_EM: u64 = 1 << 2; // Emulation (must be 0 for hardware FPU/SSE)
 const CR0_TS: u64 = 1 << 3; // Task Switched (clear to 0)
 const CR0_NE: u64 = 1 << 5; // Numeric Error native mode (1)
 
-/// CR4 bit flags for FXSAVE64/FXRSTOR64, SSE/SSE2 XMM registers, and XSAVE/AVX.
+/// CR4 bit flags for SSE/SSE2 XMM registers, and XSAVE/AVX.
 const CR4_OSFXSR: u64 = 1 << 9; // OS support for FXSAVE/FXRSTOR and SSE XMM registers
 const CR4_OSXMMEXCPT: u64 = 1 << 10; // OS support for unmasked SIMD floating-point exceptions
 const CR4_OSXSAVE: u64 = 1 << 18; // OS support for XSAVE and Extended Control Register (XCR0)
@@ -22,26 +22,32 @@ pub const DEFAULT_MXCSR: u32 = 0x1F80;
 /// Default x87 FPU Control Word (`0x037F`): double-extended precision, all exceptions masked.
 pub const DEFAULT_FCW: u16 = 0x037F;
 
-static FPU_INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// Standard 832-byte `XSAVE64` container size covering legacy x87/SSE (512 B) + header (64 B) + `YMM0_H..YMM15_H` (256 B).
+pub const XSAVE_AREA_SIZE: usize = 832;
 
-/// Architectural 512-byte `FXSAVE64` / `FXRSTOR64` state container aligned to 16 bytes.
-///
-/// Preserves x87 FPU registers, `FCW`/`FSW`, `MXCSR`, and all 16 128-bit `XMM0..XMM15`
-/// registers across preemptive/cooperative context switches and Ring 0 C11 `FfiJail` calls.
-#[repr(C, align(16))]
+static FPU_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static MXCSR_MASK: AtomicU32 = AtomicU32::new(0x0000_ffbf);
+
+#[no_mangle]
+pub static __FIPSOS_XCR0_LO: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub fn xsave_active() -> bool {
+    FPU_INITIALIZED.load(Ordering::Acquire)
+}
+
+/// Architectural 832-byte 64-byte-aligned FPU/SSE/AVX state container (`XSAVE64`/`XRSTOR64`).
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
-pub struct FpuState([u8; 512]);
+pub struct FpuState([u8; XSAVE_AREA_SIZE]);
 
 impl FpuState {
-    /// Creates a valid zeroed 512-byte `FXSAVE64` image pre-populated with architectural
-    /// `FCW = 0x037F` (bytes `0..2`) and `MXCSR = 0x1F80` (bytes `24..28`) so `restore()`
-    /// is always safe even prior to a hardware `save()`.
+    /// Creates a valid zeroed 832-byte `XSAVE64` image pre-populated with
+    /// `FCW = 0x037F` and `MXCSR = 0x1F80`.
     pub const fn new() -> Self {
-        let mut buf = [0u8; 512];
-        // Bytes 0..2: x87 FPU Control Word (FCW = 0x037F)
+        let mut buf = [0u8; XSAVE_AREA_SIZE];
         buf[0] = (DEFAULT_FCW & 0xFF) as u8;
         buf[1] = (DEFAULT_FCW >> 8) as u8;
-        // Bytes 24..28: MXCSR = 0x0000_1F80 (avoids #GP on FXRSTOR64)
         buf[24] = (DEFAULT_MXCSR & 0xFF) as u8;
         buf[25] = ((DEFAULT_MXCSR >> 8) & 0xFF) as u8;
         buf[26] = ((DEFAULT_MXCSR >> 16) & 0xFF) as u8;
@@ -49,45 +55,47 @@ impl FpuState {
         Self(buf)
     }
 
-    /// Saves the current CPU's x87 FPU, `MXCSR`, and `XMM0..XMM15` state into `self`
-    /// using the 64-bit `fxsave64` instruction.
+    /// Saves the active CPU's x87 FPU, `XMM0..XMM15`, and `YMM0_H..YMM15_H` (if `XSAVE64` active).
     #[inline]
     pub fn save(&mut self) {
         if !FPU_INITIALIZED.load(Ordering::Acquire) {
             return;
         }
-        let ptr = self.0.as_mut_ptr();
-        // SAFETY: `self` is 16-byte aligned (`#[repr(C, align(16))]`), 512 bytes wide,
-        // and `CR4.OSFXSR` was enabled by `fpu::init_core()`.
+        self.0[512..576].fill(0);
+        let mask = __FIPSOS_XCR0_LO.load(Ordering::Relaxed);
+        // SAFETY: the area is 64-byte aligned and sized for the configured XCR0.
         unsafe {
             core::arch::asm!(
-                "fxsave64 [{}]",
-                in(reg) ptr,
-                options(nostack, preserves_flags)
+                "xsave64 [{}]", in(reg) self.0.as_mut_ptr(),
+                in("eax") mask, in("edx") 0u32, options(nostack, preserves_flags)
             );
         }
     }
 
-    /// Restores the CPU's x87 FPU, `MXCSR`, and `XMM0..XMM15` state from `self`
-    /// using the 64-bit `fxrstor64` instruction.
     #[inline]
     pub fn restore(&self) {
         if !FPU_INITIALIZED.load(Ordering::Acquire) {
             return;
         }
-        let ptr = self.0.as_ptr();
-        // SAFETY: `self` is 16-byte aligned (`#[repr(C, align(16))]`), 512 bytes wide,
-        // contains valid non-reserved `MXCSR` bits, and `CR4.OSFXSR` is active.
+        let mask = __FIPSOS_XCR0_LO.load(Ordering::Relaxed);
+        // SAFETY: kernel-saved areas are trusted; the sigreturn path validates user images.
         unsafe {
             core::arch::asm!(
-                "fxrstor64 [{}]",
-                in(reg) ptr,
-                options(nostack, preserves_flags)
+                "xrstor64 [{}]", in(reg) self.0.as_ptr(),
+                in("eax") mask, in("edx") 0u32, options(nostack, preserves_flags)
             );
         }
     }
 
-    /// Reads the saved 32-bit `MXCSR` field from bytes `24..28` of the `FXSAVE64` area.
+    pub(crate) fn valid_user_image(&self) -> bool {
+        let states = u64::from_le_bytes(self.0[512..520].try_into().unwrap());
+        let mask = u64::from(__FIPSOS_XCR0_LO.load(Ordering::Acquire));
+        states & !mask == 0
+            && self.0[520..576].iter().all(|&byte| byte == 0)
+            && self.mxcsr() & !MXCSR_MASK.load(Ordering::Acquire) == 0
+    }
+
+    /// Reads the saved 32-bit `MXCSR` field from bytes `24..28` of the FPU save area.
     #[inline]
     pub fn mxcsr(&self) -> u32 {
         u32::from_le_bytes([self.0[24], self.0[25], self.0[26], self.0[27]])
@@ -100,91 +108,62 @@ impl Default for FpuState {
     }
 }
 
-/// Initializes hardware FPU, SSE/SSE2, and XSAVE/AVX (if supported) on the calling CPU core.
-/// MUST be called on both the Bootstrap Processor (BSP) and every Application Processor (AP).
-pub fn init_core() {
+/// Establish the same standard-format XCR0 on the BSP and on all online APs.
+pub(super) fn init_core(bsp: bool) -> bool {
+    let leaf0 = core::arch::x86_64::__cpuid(0);
+    let leaf1 = core::arch::x86_64::__cpuid(1);
+    if leaf0.eax < 0x0d || leaf1.ecx & (1 << 26) == 0 {
+        return false;
+    }
+    let supported = core::arch::x86_64::__cpuid_count(0x0d, 0).eax;
+    let avx = core::arch::x86_64::__cpuid_count(0x0d, 2);
+    let available = 0x3 | if leaf1.ecx & (1 << 28) != 0 && supported & 4 != 0
+        && avx.eax == 256 && avx.ebx == 576 { 4 } else { 0 };
+    let mask = if bsp { available } else { __FIPSOS_XCR0_LO.load(Ordering::Acquire) };
+    if mask & available != mask || mask & supported != mask || mask & 3 != 3 {
+        return false;
+    }
+
     let mut cr0: u64;
     let mut cr4: u64;
-    let mxcsr_default: u32 = DEFAULT_MXCSR;
-
-    // SAFETY: Configuring architectural CR0/CR4 FPU/SSE/XSAVE control bits, initializing x87 via
-    // `fninit`, and masking default SIMD exceptions via `ldmxcsr` in Ring 0.
+    // SAFETY: The CPU supports XSAVE and every requested, size-checked XCR0 component.
     unsafe {
         core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        cr0 &= !(CR0_EM | CR0_TS);
-        cr0 |= CR0_MP | CR0_NE;
+        cr0 = (cr0 & !(CR0_EM | CR0_TS)) | CR0_MP | CR0_NE;
         core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack, preserves_flags));
-
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
-
-        // Query CPUID Leaf 1 for XSAVE and AVX support
-        let leaf1 = core::arch::x86_64::__cpuid(1);
-        let has_xsave = (leaf1.ecx & (1 << 26)) != 0;
-        let has_avx = (leaf1.ecx & (1 << 28)) != 0;
-
-        if has_xsave {
-            cr4 |= CR4_OSXSAVE;
-        }
+        cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE;
         core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
-
-        if has_xsave {
-            let xcr0_val: u64 = if has_avx { 0x7 } else { 0x3 };
-            let eax = (xcr0_val & 0xFFFF_FFFF) as u32;
-            let edx = (xcr0_val >> 32) as u32;
-            core::arch::asm!(
-                "xsetbv",
-                in("ecx") 0u32,
-                in("eax") eax,
-                in("edx") edx,
-                options(nomem, nostack, preserves_flags)
-            );
-        }
-
-        let mxcsr_ptr = &raw const mxcsr_default;
         core::arch::asm!(
-            "fninit",
-            "ldmxcsr [{}]",
-            in(reg) mxcsr_ptr,
-            options(nostack, preserves_flags)
+            "xsetbv", in("ecx") 0u32, in("eax") mask, in("edx") 0u32,
+            options(nomem, nostack, preserves_flags)
         );
+        let mxcsr = DEFAULT_MXCSR;
+        core::arch::asm!("fninit", "ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, preserves_flags));
     }
+    let size = core::arch::x86_64::__cpuid_count(0x0d, 0).ebx as usize;
+    if !(576..=XSAVE_AREA_SIZE).contains(&size) {
+        return false;
+    }
+    if bsp {
+        __FIPSOS_XCR0_LO.store(mask, Ordering::Release);
+    }
+    true
 }
 
-/// Enables hardware x87 FPU and SIMD SSE/SSE2 instructions (`XMM0..XMM15`, `FXSAVE64`/`FXRSTOR64`)
-/// and XSAVE/AVX on the Bootstrap Processor (BSP).
 pub fn init() {
-    if FPU_INITIALIZED.swap(true, Ordering::AcqRel) {
+    if xsave_active() {
         return;
     }
-
-    init_core();
-
-    let mut cr0: u64;
-    let mut cr4: u64;
-    unsafe {
-        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    assert!(init_core(true), "FipSOs requiere soporte XSAVE con estado x87/SSE");
+    FPU_INITIALIZED.store(true, Ordering::Release);
+    let mut state = FpuState::new();
+    state.save();
+    let mxcsr_mask = u32::from_le_bytes(state.0[28..32].try_into().unwrap());
+    if mxcsr_mask != 0 {
+        MXCSR_MASK.store(mxcsr_mask, Ordering::Release);
     }
-
-    let leaf1 = core::arch::x86_64::__cpuid(1);
-    let has_xsave = (leaf1.ecx & (1 << 26)) != 0;
-    let has_avx = (leaf1.ecx & (1 << 28)) != 0;
-
-    crate::early_println!(
-        "[ostd::arch::fpu] FPU x87 + SSE/SSE2 activos (CR0={:#x}, CR4={:#x}, MXCSR={:#x}, XSAVE={}, AVX={})",
-        cr0,
-        cr4,
-        DEFAULT_MXCSR,
-        has_xsave,
-        has_avx
-    );
-    crate::fb_println!(
-        "[ostd::arch::fpu] FPU x87 + SSE/SSE2 activos (CR0={:#x}, CR4={:#x}, MXCSR={:#x}, XSAVE={}, AVX={})",
-        cr0,
-        cr4,
-        DEFAULT_MXCSR,
-        has_xsave,
-        has_avx
-    );
+    let mask = __FIPSOS_XCR0_LO.load(Ordering::Acquire);
+    crate::early_println!("[ostd::arch::fpu] XSAVE64_MODE=true XCR0={:#x} Area={}B", mask, XSAVE_AREA_SIZE);
+    crate::fb_println!("[ostd::arch::fpu] FPU active (XSAVE64=true, XCR0={:#x}, {}B)", mask, XSAVE_AREA_SIZE);
 }

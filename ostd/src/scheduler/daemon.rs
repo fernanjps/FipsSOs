@@ -20,6 +20,11 @@ pub(crate) static mut ACTIVE_FPU_STATE: FpuState = FpuState::new();
 pub(crate) static mut DAEMON_FPU_STATE: FpuState = FpuState::new();
 pub(crate) static DAEMON_CONTEXT_READY: AtomicBool = AtomicBool::new(false);
 pub(crate) static DAEMON_IN_SWITCH: AtomicBool = AtomicBool::new(false);
+static EXECUTOR_POLL: crate::sync::SpinLock<Option<fn()>> = crate::sync::SpinLock::new(None);
+
+pub fn register_executor_poll(poll: fn()) {
+    *EXECUTOR_POLL.lock() = Some(poll);
+}
 
 
 /// Real entry point of the `npu-telemetryd` worker thread executing on its dedicated 16 KiB `DAEMON_STACK`.
@@ -47,9 +52,13 @@ extern "C" fn npu_telemetry_daemon_entry() -> ! {
         let ticks = DAEMON_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
         let sw = DAEMON_SWITCHES.fetch_add(1, Ordering::Relaxed) + 1;
 
+        let poll = *EXECUTOR_POLL.lock();
+        if let Some(poll) = poll {
+            poll();
+        }
         crate::fb_console::draw_scheduler_telemetry_pulse(timer_ticks(), sw + ticks);
 
-        // SAFETY: Preserving the daemon's SIMD/FPU context (`FXSAVE64`) and switching hardware `RSP`
+        // SAFETY: Preserving the daemon's SIMD/FPU context (`XSAVE64`) and switching hardware `RSP`
         // from `DAEMON_STACK` back to the caller's stack using `__fipsos_context_switch` in `switch.s`.
         unsafe {
             let daemon_fpu_ptr = &raw mut DAEMON_FPU_STATE;
@@ -102,7 +111,7 @@ pub fn init_slots(
     super::slots::sync_slot_identity(SLOT_DAEMON, daemon_pid, "npu-telemetryd");
 
     // SAFETY: Preparing initial context-switch frame at the top of `DAEMON_STACK` and seeding
-    // the 512-byte `FXSAVE64` state buffers (`ACTIVE_FPU_STATE` and `DAEMON_FPU_STATE`).
+    // the 832-byte `XSAVE64` state buffers (`ACTIVE_FPU_STATE` and `DAEMON_FPU_STATE`).
     unsafe {
         let active_fpu_ptr = &raw mut ACTIVE_FPU_STATE;
         let daemon_fpu_ptr = &raw mut DAEMON_FPU_STATE;
@@ -138,13 +147,13 @@ pub fn init_slots(
 
     DAEMON_CONTEXT_READY.store(true, Ordering::Release);
 
-    // Execute one initial hardware ASM context switch into `npu-telemetryd` to verify `switch.s` + `FXSAVE64` at boot!
+    // Execute one initial hardware ASM context switch into `npu-telemetryd` to verify `switch.s` + `XSAVE64` at boot!
     switch_to_daemon_once();
 }
 
 /// Performs a real assembly context switch (`__fipsos_context_switch` in `switch.s`) from the
 /// current stack into `npu-telemetryd`'s 16 KiB `DAEMON_STACK` and back, preserving and restoring
-/// 512-byte `FXSAVE64` / `FXRSTOR64` x87 + `XMM0..XMM15` states on both sides.
+/// 832-byte `XSAVE64` / `XRSTOR64` x87 + `XMM0..XMM15` states on both sides.
 #[inline]
 pub fn switch_to_daemon_once() {
     if !DAEMON_CONTEXT_READY.load(Ordering::Acquire) || !DAEMON_ACTIVE.load(Ordering::Acquire) {
@@ -161,8 +170,8 @@ pub fn switch_to_daemon_once() {
         return;
     }
 
-    // SAFETY: Saving the active thread's `FpuState` (`FXSAVE64`), restoring `DAEMON_FPU_STATE`,
-    // switching stacks via `switch.s`, and restoring the active thread's `FpuState` (`FXRSTOR64`)
+    // SAFETY: Saving the active thread's `FpuState` (`XSAVE64`), restoring `DAEMON_FPU_STATE`,
+    // switching stacks via `switch.s`, and restoring the active thread's `FpuState` (`XRSTOR64`)
     // upon return so Ring 3 C++20 `XMM0..XMM15` registers are never clobbered.
     unsafe {
         let active_fpu_ptr = &raw mut ACTIVE_FPU_STATE;

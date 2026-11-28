@@ -3,10 +3,14 @@
 
 pub mod arp_ipv4;
 pub mod dhcp;
+pub mod dns;
 pub mod e1000;
+pub mod loopback;
 pub mod remote_shell;
+pub mod rx_dispatch;
 pub mod tcp_client;
 pub mod tcp_server;
+pub mod udp;
 
 pub use arp_ipv4::*;
 pub use remote_shell::*;
@@ -33,6 +37,7 @@ pub const FALLBACK_SLIRP_GW_MAC: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
 
 static CURRENT_IPV4: SpinLock<[u8; 4]> = SpinLock::new(LOCAL_IPV4);
 static CURRENT_GATEWAY_IPV4: SpinLock<[u8; 4]> = SpinLock::new(GATEWAY_IPV4);
+static CURRENT_DNS_IPV4: SpinLock<[u8; 4]> = SpinLock::new([10, 0, 2, 3]);
 
 /// Returns the currently assigned IPv4 address (from DHCP lease or fallback).
 pub fn current_ipv4() -> [u8; 4] {
@@ -44,10 +49,20 @@ pub fn current_gateway_ipv4() -> [u8; 4] {
     *CURRENT_GATEWAY_IPV4.lock()
 }
 
+/// Returns the active DNS resolver IPv4 address (DHCP Option 6 or `10.0.2.3`).
+pub fn current_dns_ipv4() -> [u8; 4] {
+    *CURRENT_DNS_IPV4.lock()
+}
+
 /// Updates the active network interface IP and Gateway configuration.
 pub fn set_assigned_ip(ip: [u8; 4], gw: [u8; 4]) {
     *CURRENT_IPV4.lock() = ip;
     *CURRENT_GATEWAY_IPV4.lock() = gw;
+}
+
+/// Updates the active DNS resolver IPv4 address.
+pub fn set_assigned_dns(dns: [u8; 4]) {
+    *CURRENT_DNS_IPV4.lock() = dns;
 }
 
 static BG_NET_POLL_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
@@ -59,6 +74,9 @@ pub fn register_bg_net_poll_hook(cb: fn()) {
 
 /// Lightweight non-blocking network polling helper invoked from the AP worker loop (outside IRQ).
 pub fn poll_network_and_remote_console() {
+    if e1000::take_rx_pending() {
+        let _ = rx_dispatch::drain_nic_frames(4);
+    }
     remote_shell::poll_remote_console_tcp();
     let hook = BG_NET_POLL_HOOK.try_lock().and_then(|g| *g);
     if let Some(cb) = hook {
@@ -165,55 +183,24 @@ pub fn snapshot() -> NicHardwareSnapshot {
 }
 
 /// Executes a real hardware `ARP Request -> ARP Reply` resolution and `ICMP Echo Request -> Echo Reply`
-/// round-trip against the QEMU Virtual Gateway (`10.0.2.2`).
+/// round-trip against the QEMU Virtual Gateway (`10.0.2.2`) with MSI `0x41` wakeups.
 pub fn ping_gateway() -> NetPingResult {
-    let mut guard = NET_STACK.lock();
-    if !guard.nic.is_present() {
+    let (present, src_mac, cached_gw) = {
+        let guard = NET_STACK.lock();
+        (guard.nic.is_present(), guard.nic.mac_address(), guard.gateway_mac)
+    };
+    if !present {
         return NetPingResult::empty();
     }
 
-    let src_mac = guard.nic.mac_address();
     let src_ip = current_ipv4();
     let gw_ip = current_gateway_ipv4();
-
-    // 1. Resolve Gateway MAC via ARP Request if not yet cached
-    let (arp_ok, gw_mac) = match guard.gateway_mac {
-        Some(mac) => (true, mac),
-        None => {
-            let arp_frame = build_arp_frame(
-                src_mac,
-                src_ip,
-                [0xFF; 6],
-                [0x00; 6],
-                gw_ip,
-                1,
-            );
-            let _ = guard.nic.transmit_frame(&arp_frame);
-
-            let mut rx_buf = [0u8; PKT_BUF_SIZE];
-            let mut resolved = None;
-            let arp_dl = crate::time::tsc_deadline_ms(150);
-            while !crate::time::tsc_expired(arp_dl) {
-                if let Some(len) = guard.nic.receive_frame(&mut rx_buf) {
-                    guard.live_wire_rx = true;
-                    if let Some(mac) =
-                        inspect_and_answer_arp(&mut guard.nic, &rx_buf[..len], src_mac)
-                    {
-                        resolved = Some(mac);
-                        break;
-                    }
-                }
-                core::hint::spin_loop();
-            }
-
-            (resolved.is_some(), resolved.unwrap_or(FALLBACK_SLIRP_GW_MAC))
-        }
+    let (arp_ok, _, gw_mac) = if cached_gw.is_some() {
+        (true, src_mac, cached_gw.unwrap())
+    } else {
+        rx_dispatch::resolve_gateway_mac()
     };
-    if arp_ok {
-        guard.gateway_mac = Some(gw_mac);
-    }
 
-    // 2. Transmit ICMP Echo Request
     let seq = ICMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let icmp_payload = b"FipSOs_E1000E_PING_OK_2026";
     let mut tx_buf = [0u8; 128];
@@ -228,35 +215,54 @@ pub fn ping_gateway() -> NetPingResult {
     );
 
     let start_tsc = read_tsc();
-    let _ = guard.nic.transmit_frame(&tx_buf[..tx_len]);
+    {
+        let mut guard = NET_STACK.lock();
+        let _ = guard.nic.transmit_frame(&tx_buf[..tx_len]);
+    }
 
-    // 3. Receive wire frames until ICMP Echo Reply arrives
     let mut rx_buf = [0u8; PKT_BUF_SIZE];
     let mut success = false;
     let icmp_dl = crate::time::tsc_deadline_ms(250);
     while !crate::time::tsc_expired(icmp_dl) {
-        if let Some(len) = guard.nic.receive_frame(&mut rx_buf) {
-            guard.live_wire_rx = true;
-            if let Some(updated_gw) =
-                inspect_and_answer_arp(&mut guard.nic, &rx_buf[..len], src_mac)
-            {
-                guard.gateway_mac = Some(updated_gw);
+        let nic_ep = e1000::irq_epoch();
+        let popped = {
+            let mut guard = NET_STACK.lock();
+            if let Some(len) = guard.nic.receive_frame(&mut rx_buf) {
+                guard.live_wire_rx = true;
+                Some(len)
+            } else {
+                None
             }
-            if is_icmp_echo_reply(&rx_buf[..len], seq) {
+        };
+        if let Some(len) = popped {
+            let ethertype = u16::from_be_bytes([rx_buf[12], rx_buf[13]]);
+            if ethertype == ETHERTYPE_ARP {
+                let mut guard = NET_STACK.lock();
+                if let Some(updated_gw) =
+                    inspect_and_answer_arp(&mut guard.nic, &rx_buf[..len], src_mac)
+                {
+                    guard.gateway_mac = Some(updated_gw);
+                }
+            } else if is_icmp_echo_reply(&rx_buf[..len], seq) {
                 success = true;
                 break;
+            } else if len >= 34 && ethertype == ETHERTYPE_IPV4 && rx_buf[23] == IPPROTO_UDP {
+                let _ = rx_dispatch::parse_and_deliver_udp_frame(&rx_buf[..len]);
             }
+        } else {
+            let _ = rx_dispatch::wait_net_irq_brief(nic_ep, icmp_dl);
         }
-        core::hint::spin_loop();
     }
 
     let end_tsc = read_tsc();
     let elapsed_tsc = end_tsc.saturating_sub(start_tsc);
     let cycles_per_us = (crate::time::tsc_hz() / 1_000_000).max(1);
     let rtt_us = (elapsed_tsc / cycles_per_us).min(65535) as u16;
-    guard.last_rtt_us = rtt_us;
-
-    let snap = guard.nic.snapshot();
+    let (snap, live_rx) = {
+        let mut guard = NET_STACK.lock();
+        guard.last_rtt_us = rtt_us;
+        (guard.nic.snapshot(), guard.live_wire_rx)
+    };
     NetPingResult {
         hw: snap,
         local_ip: src_ip,
@@ -264,7 +270,7 @@ pub fn ping_gateway() -> NetPingResult {
         gateway_mac: gw_mac,
         arp_resolved: arp_ok,
         icmp_reply_ok: success,
-        live_wire_rx: guard.live_wire_rx,
+        live_wire_rx: live_rx,
         seq,
         rtt_us,
     }
@@ -290,7 +296,8 @@ pub fn http_fetch_package(resource_path: &str) -> (NetPingResult, Vec<u8>) {
     http_fetch_url(&url)
 }
 
-/// Performs an HTTP/1.0 GET request over a real RFC 793 TCP 3-way handshake connection.
+/// Performs an HTTP/1.0 GET request over a real RFC 793 TCP 3-way handshake connection,
+/// resolving hostnames via in-kernel RFC 1035 DNS when needed.
 pub fn http_fetch_url(uri: &str) -> (NetPingResult, Vec<u8>) {
     let ping_info = ping_gateway();
     if !ping_info.icmp_reply_ok {
@@ -316,7 +323,13 @@ pub fn http_fetch_url(uri: &str) -> (NetPingResult, Vec<u8>) {
         (authority, 80u16)
     };
 
-    let dst_ip = parse_ipv4_literal(host_str).unwrap_or(gw_ip);
+    let dst_ip = if let Some(ip) = parse_ipv4_literal(host_str) {
+        ip
+    } else if !host_str.is_empty() {
+        dns::resolve_a(host_str).unwrap_or(gw_ip)
+    } else {
+        gw_ip
+    };
     let host_header = if host_str.is_empty() {
         format!("{}.{}.{}.{}", dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3])
     } else {
@@ -332,7 +345,7 @@ pub fn http_fetch_url(uri: &str) -> (NetPingResult, Vec<u8>) {
     }
 
     let req = format!(
-        "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: FipSOs/6.1\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: FipSOs/7.0\r\nConnection: close\r\n\r\n",
         path, host_header
     );
     if tcp_client::send(sock_id, req.as_bytes()).is_err() {
@@ -356,6 +369,116 @@ pub fn http_fetch_url(uri: &str) -> (NetPingResult, Vec<u8>) {
     } else {
         (ping_info, raw_resp)
     }
+}
+
+/// Combined network telemetry across `e1000e` IRQs, loopback `lo`, UDP, and DNS.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NetExtStats {
+    pub e1000_msi_irqs: u64,
+    pub net_irq_wakeups: u64,
+    pub loopback_tx: u64,
+    pub loopback_rx: u64,
+    pub loopback_bytes: u64,
+    pub udp_tx: u64,
+    pub udp_rx: u64,
+    pub dns_queries: u64,
+    pub dns_hits: u64,
+}
+
+pub fn net_ext_stats() -> NetExtStats {
+    let (ltx, lrx, lb) = loopback::stats();
+    let (utx, urx) = udp::stats();
+    let (dq, dh) = dns::stats();
+    NetExtStats {
+        e1000_msi_irqs: e1000::msi_irq_count(),
+        net_irq_wakeups: rx_dispatch::net_irq_wakeup_count(),
+        loopback_tx: ltx,
+        loopback_rx: lrx,
+        loopback_bytes: lb,
+        udp_tx: utx,
+        udp_rx: urx,
+        dns_queries: dq,
+        dns_hits: dh,
+    }
+}
+
+pub fn shutdown_any_socket(sid: u64, read: bool, write: bool) -> Result<(), i64> {
+    if udp::is_udp_socket(sid) {
+        udp::shutdown(sid, read, write)
+    } else {
+        tcp_client::shutdown(sid, read, write)
+    }
+}
+
+pub fn close_any_socket(sid: u64) -> Result<(), i64> {
+    if udp::is_udp_socket(sid) { udp::close(sid) } else { tcp_client::close(sid) }
+}
+
+pub fn socket_read(sid: u64, dst: &mut [u8]) -> Result<usize, i64> {
+    socket_recv(sid, dst, false)
+}
+
+pub fn socket_recv(sid: u64, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+    if udp::is_udp_socket(sid) {
+        udp::recvfrom(sid, dst, nonblock).map(|(n, _, _)| n)
+    } else {
+        tcp_client::recv_with_mode(sid, dst, nonblock)
+    }
+}
+
+pub fn socket_write(sid: u64, src: &[u8]) -> Result<usize, i64> {
+    if udp::is_udp_socket(sid) {
+        udp::sendto(sid, src, None)
+    } else {
+        tcp_client::send(sid, src)
+    }
+}
+
+pub fn socket_local_addr(sid: u64) -> ([u8; 4], u16) {
+    if udp::is_udp_socket(sid) {
+        return udp::local_addr(sid).unwrap_or((current_ipv4(), 0));
+    }
+    tcp_client::socket_addrs(sid)
+        .map(|(l, _)| l)
+        .unwrap_or((current_ipv4(), 49152))
+}
+
+pub fn socket_peer_addr(sid: u64) -> ([u8; 4], u16) {
+    if udp::is_udp_socket(sid) {
+        return udp::peer_addr(sid).unwrap_or((current_gateway_ipv4(), 0));
+    }
+    tcp_client::socket_addrs(sid)
+        .map(|(_, p)| p)
+        .unwrap_or((current_gateway_ipv4(), 8080))
+}
+
+/// Returns unified Linux `POLLIN`/`POLLOUT`/`POLLHUP` readiness bitmask for socket `sid`.
+pub fn socket_poll_events(sid: u64) -> u32 {
+    const POLLIN: u32 = 0x0001;
+    const POLLOUT: u32 = 0x0004;
+    let _ = rx_dispatch::drain_nic_frames(4);
+    if udp::is_udp_socket(sid) {
+        let mut ev = POLLOUT;
+        if udp::has_readable(sid) {
+            ev |= POLLIN;
+        }
+        return ev;
+    }
+    if loopback::is_loopback_socket(sid) {
+        return loopback::tcp_poll_events(sid);
+    }
+    if tcp_server::is_listener_socket(sid) {
+        return if tcp_server::is_listener_readable(sid) { POLLIN } else { 0 };
+    }
+    let mut ev = POLLOUT;
+    if tcp_client::has_readable(sid) {
+        ev |= POLLIN;
+    }
+    ev
+}
+
+pub fn socket_poll_readable(sid: u64) -> bool {
+    (socket_poll_events(sid) & 0x0001) != 0
 }
 
 #[inline]

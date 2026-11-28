@@ -59,7 +59,16 @@ pub struct IoApicInfo {
     pub gsi_base: u32,
 }
 
-/// Parsed hardware facts from ACPI RSDP -> XSDT/RSDT -> MADT & FADT.
+/// Discovered MADT Interrupt Source Override (Type 2) mapping legacy ISA IRQ to GSI.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IsoEntry {
+    pub bus: u8,
+    pub irq_source: u8,
+    pub gsi: u32,
+    pub flags: u16,
+}
+
+/// Parsed hardware facts from ACPI RSDP -> XSDT/RSDT -> MADT, FADT, MCFG, and HPET.
 #[derive(Clone, Copy, Debug)]
 pub struct AcpiInfo {
     pub valid: bool,
@@ -67,12 +76,20 @@ pub struct AcpiInfo {
     pub rsdp_phys: u64,
     pub madt_phys: u64,
     pub fadt_phys: u64,
+    pub mcfg_phys: u64,
+    pub hpet_phys: u64,
     pub local_apic_addr: u64,
     pub cpu_count: u8,
     pub local_apic_ids: [u8; 16],
     pub ioapic_count: u8,
     pub ioapics: [IoApicInfo; 4],
     pub iso_count: u8,
+    pub isos: [IsoEntry; 16],
+    pub mcfg_ecam_base: u64,
+    pub mcfg_segment: u16,
+    pub mcfg_start_bus: u8,
+    pub mcfg_end_bus: u8,
+    pub hpet_mmio_base: u64,
     pub pm1a_cnt_blk: u32,
     pub pm1b_cnt_blk: u32,
     pub reset_reg_space: u8,
@@ -82,18 +99,28 @@ pub struct AcpiInfo {
 
 impl AcpiInfo {
     const fn empty() -> Self {
+        const EMPTY_IOAPIC: IoApicInfo = IoApicInfo { id: 0, mmio_addr: 0, gsi_base: 0 };
+        const EMPTY_ISO: IsoEntry = IsoEntry { bus: 0, irq_source: 0, gsi: 0, flags: 0 };
         Self {
             valid: false,
             revision: 0,
             rsdp_phys: 0,
             madt_phys: 0,
             fadt_phys: 0,
+            mcfg_phys: 0,
+            hpet_phys: 0,
             local_apic_addr: 0,
             cpu_count: 0,
             local_apic_ids: [0; 16],
             ioapic_count: 0,
-            ioapics: [IoApicInfo { id: 0, mmio_addr: 0, gsi_base: 0 }; 4],
+            ioapics: [EMPTY_IOAPIC; 4],
             iso_count: 0,
+            isos: [EMPTY_ISO; 16],
+            mcfg_ecam_base: 0,
+            mcfg_segment: 0,
+            mcfg_start_bus: 0,
+            mcfg_end_bus: 0,
+            hpet_mmio_base: 0,
             pm1a_cnt_blk: 0,
             pm1b_cnt_blk: 0,
             reset_reg_space: 0,
@@ -170,6 +197,14 @@ unsafe fn parse_madt(phys: u64, info: &mut AcpiInfo) {
                 }
             }
             2 if rec_len >= 10 => {
+                let bus = *base.add(off + 2);
+                let irq_source = *base.add(off + 3);
+                let gsi = read_unaligned(base.add(off + 4) as *const u32);
+                let flags = read_unaligned(base.add(off + 8) as *const u16);
+                let idx = info.iso_count as usize;
+                if idx < info.isos.len() {
+                    info.isos[idx] = IsoEntry { bus, irq_source, gsi, flags };
+                }
                 info.iso_count = info.iso_count.saturating_add(1);
             }
             5 if rec_len >= 12 => {
@@ -209,7 +244,49 @@ unsafe fn parse_fadt(phys: u64, info: &mut AcpiInfo) {
     }
 }
 
-/// Discovers and parses ACPI RSDP, XSDT/RSDT, MADT, and FADT tables from Limine.
+unsafe fn parse_mcfg(phys: u64, info: &mut AcpiInfo) {
+    let hdr_ptr = map_acpi(phys, core::mem::size_of::<SdtHeader>());
+    let hdr = read_unaligned(hdr_ptr as *const SdtHeader);
+    let len = hdr.length as usize;
+    if len < 60 || len > 65536 {
+        return;
+    }
+    let base = map_acpi(phys, len);
+    if !checksum_ok(base, len) {
+        return;
+    }
+    info.mcfg_phys = phys;
+    let base_addr = read_unaligned(base.add(44) as *const u64);
+    let segment = read_unaligned(base.add(52) as *const u16);
+    let start_bus = *base.add(54);
+    let end_bus = *base.add(55);
+    if base_addr != 0 && end_bus >= start_bus {
+        info.mcfg_ecam_base = base_addr;
+        info.mcfg_segment = segment;
+        info.mcfg_start_bus = start_bus;
+        info.mcfg_end_bus = end_bus;
+    }
+}
+
+unsafe fn parse_hpet(phys: u64, info: &mut AcpiInfo) {
+    let hdr_ptr = map_acpi(phys, core::mem::size_of::<SdtHeader>());
+    let hdr = read_unaligned(hdr_ptr as *const SdtHeader);
+    let len = hdr.length as usize;
+    if len < 56 || len > 65536 {
+        return;
+    }
+    let base = map_acpi(phys, len);
+    if !checksum_ok(base, len) {
+        return;
+    }
+    info.hpet_phys = phys;
+    let ga = read_unaligned(base.add(40) as *const GenericAddress);
+    if ga.address_space == 0 && ga.address != 0 {
+        info.hpet_mmio_base = ga.address;
+    }
+}
+
+/// Discovers and parses ACPI RSDP, XSDT/RSDT, MADT, FADT, MCFG, and HPET tables from Limine.
 pub fn init() {
     let Some(raw_addr) = crate::boot::rsdp_addr() else {
         crate::early_println!("[ostd::acpi] Limine RsdpRequest sin respuesta (ACPI no disponible)");
@@ -269,6 +346,10 @@ pub fn init() {
                 parse_madt(tbl_phys, &mut info);
             } else if &sig == b"FACP" {
                 parse_fadt(tbl_phys, &mut info);
+            } else if &sig == b"MCFG" {
+                parse_mcfg(tbl_phys, &mut info);
+            } else if &sig == b"HPET" {
+                parse_hpet(tbl_phys, &mut info);
             }
         }
         info.valid = true;
@@ -281,9 +362,10 @@ pub fn init() {
         info.cpu_count, info.ioapic_count, info.iso_count
     );
     crate::early_println!(
-        "[ostd::acpi] FADT@{:#x} PM1a_CNT={:#x} PM1b_CNT={:#x} RESET_REG=(space={}, addr={:#x}, val={:#x})",
-        info.fadt_phys, info.pm1a_cnt_blk, info.pm1b_cnt_blk,
-        info.reset_reg_space, info.reset_reg_addr, info.reset_value
+        "[ostd::acpi] FADT@{:#x} PM1a_CNT={:#x} | MCFG@{:#x} ECAM={:#x} (seg={}, buses={}..={}) | HPET@{:#x} MMIO={:#x}",
+        info.fadt_phys, info.pm1a_cnt_blk, info.mcfg_phys, info.mcfg_ecam_base,
+        info.mcfg_segment, info.mcfg_start_bus, info.mcfg_end_bus,
+        info.hpet_phys, info.hpet_mmio_base
     );
 }
 

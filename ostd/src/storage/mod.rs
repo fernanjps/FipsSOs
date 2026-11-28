@@ -1,13 +1,27 @@
 pub mod ahci;
+pub mod block;
+pub mod cache;
+pub mod gpt;
 pub mod nvme;
+pub(crate) mod nvme_queue;
 
 pub use ahci::{ahci_snapshot, is_ahci_ready, AhciHardwareSnapshot};
+pub use block::{
+    block_cache_stats, block_irq_stats, device_size_bytes, device_total_sectors,
+    flush_all_caches, flush_device_cache, is_device_ready, list_block_devices, read_device_bytes,
+    read_device_sectors, read_device_sectors_cached, wait_brief_event, write_device_bytes,
+    write_device_sectors, write_device_sectors_writeback, BlockDeviceId, BlockDeviceInfo,
+    BlockIrqStats, BLOCK_SECTOR_SIZE,
+};
+pub use cache::BlockCacheStats;
+pub use gpt::BlockPartition;
 pub use nvme::{is_nvme_ready, nvme_snapshot, NvmeTelemetry};
 
-/// Initializes mass storage controllers (SATA AHCI and PCIe NVMe).
+/// Initializes mass storage controllers (SATA AHCI and PCIe NVMe) and scans GPT partitions.
 pub fn init() {
     ahci::init();
     nvme::init();
+    gpt::scan_all_partitions();
 }
 
 /// Returns `true` if at least one block storage backend (SATA AHCI or PCIe NVMe) is ready.

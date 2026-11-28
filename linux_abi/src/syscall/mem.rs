@@ -64,8 +64,48 @@ pub fn sys_mmap(
         if let Err(e) = crate::container::check_and_reserve_cgroup_pages(add_pages) {
             return e;
         }
+    } else if (flags & crate::vfs::MAP_SHARED) != 0 {
+        let writable = (prot & crate::vfs::PROT_WRITE) != 0;
+        let executable = (prot & crate::vfs::PROT_EXEC) != 0;
+        if writable && executable {
+            return -13;
+        }
+        let is_fixed = (flags & crate::vfs::MAP_FIXED) != 0;
+        let target_vaddr = if is_fixed {
+            if addr == 0 || (addr & 0xFFF) != 0 || addr < ostd::mm::USER_SPACE_LOW_BASE {
+                return -22;
+            }
+            addr
+        } else {
+            0
+        };
+        let slot = ostd::scheduler::active_slot();
+        let node_info = crate::vfs::get_process_node(slot, fd)
+            .map(|n| (n.path, n.is_device, n.flags))
+            .or_else(|| GLOBAL_VFS.lock().get_node(fd).map(|n| (n.path.clone(), n.is_device, n.flags)));
+        if let Some((path, is_device, node_flags)) = node_info {
+            if writable && (node_flags & 3) == 0 {
+                return -13; // -EACCES: read-only FD cannot be mapped PROT_WRITE|MAP_SHARED
+            }
+            if !is_device && crate::vfs::page_cache::resolve_cache_identity(&path).is_some() {
+                match crate::vfs::page_cache::map_file_shared(
+                    target_vaddr,
+                    len,
+                    writable,
+                    executable,
+                    &path,
+                    offset,
+                ) {
+                    Ok(vaddr) => {
+                        crate::container::refresh_current_container_pages();
+                        return vaddr as i64;
+                    }
+                    Err(e) => return e,
+                }
+            }
+        }
     }
-    match GLOBAL_VFS.lock().mmap(addr, len, prot, flags, fd, offset) {
+    match crate::vfs::CapabilityVfs::mmap(addr, len, prot, flags, fd, offset) {
         Ok(mapped_addr) => {
             crate::container::refresh_current_container_pages();
             mapped_addr as i64
@@ -77,6 +117,16 @@ pub fn sys_mmap(
 
 /// Linux `sys_munmap` (syscall 11): unmaps Lower-Half user pages, flushes TLB, and frees physical frames.
 pub fn sys_munmap(addr: u64, len: usize) -> i64 {
+    if len == 0 || addr & 0xfff != 0 || addr < ostd::mm::USER_SPACE_LOW_BASE
+        || addr.saturating_add(len as u64) > 0x0000_7fff_ffff_f000
+    {
+        return -22;
+    }
+    let cr3 = ostd::mm::active_vm_space_token();
+    if crate::vfs::page_cache::unmap_shared_range(cr3, addr, len) {
+        crate::container::refresh_current_container_pages();
+        return 0;
+    }
     match ostd::mm::unmap_user_pages(addr, len) {
         Ok(()) => {
             crate::container::refresh_current_container_pages();

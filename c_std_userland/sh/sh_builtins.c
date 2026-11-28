@@ -67,7 +67,7 @@ struct VmoRingHeader {
 void print_banner(void) {
     static const char banner_msg[] =
         "\n\033[1;36m======================================================================\033[0m\n"
-        "\033[1;32m  FipSOs v6.3 Framekernel (x86_64 SMP | Containers | FAT32 LBA 2048)\033[0m\n"
+        "\033[1;32m  FipSOs v7.1 Framekernel (x86_64 SMP | XSAVE64 | VmSpaceToken | CAP)\033[0m\n"
         "\033[1;33m  Polyglot Kernel: ASM + C11 + Rust + C++20 | System V ABI | Modular Shell\033[0m\n"
         "\033[1;35m  Boot: UEFI/BIOS Hybrid Bare-Metal Ready\033[0m\n"
         "\033[1;36m======================================================================\033[0m\n"
@@ -89,6 +89,7 @@ static void cmd_help(void) {
         "  \033[1;37mrmdir <dir>\033[0m        - Elimina un subdirectorio vacio de /disk/ o VFS\n"
         "  \033[1;37mrm <file>\033[0m          - Elimina un archivo del VFS y de SATA AHCI\n"
         "  \033[1;37muname [-a]\033[0m         - Informacion del sistema operativo y arquitectura\n"
+        "  \033[1;37mlsblk\033[0m              - Lista discos AHCI SATA y PCIe NVMe (/proc/partitions)\n"
         "  \033[1;37mnproc\033[0m              - Muestra el numero de procesadores/nucleos activos (SMP)\n"
         "  \033[1;37mps\033[0m                 - Lista procesos y tareas del planificador\n"
         "  \033[1;37mfree / mem / sensors\033[0m - Telemetria de memoria, temperatura, NVMe y hardware\n"
@@ -392,13 +393,14 @@ static void cmd_curl(const char* url) {
 }
 
 static void cmd_sync(void) {
+    syscall(SYS_sync);
     int fb_fd = open("/dev/fb0", O_RDWR);
     if (fb_fd >= 0) {
         ioctl(fb_fd, DISK_IOCTL_SAVE_NOTE, 1);
         close(fb_fd);
-        printf("sync: Nota persistente escrita en sectores LBA de disco SATA AHCI.\n");
+        printf("sync: Cache de bloques LRU volcada y nota persistente guardada en disco.\n");
     } else {
-        printf("sync: no se puede abrir /dev/fb0\n");
+        printf("sync: cache de bloques volcada a hardware.\n");
     }
 }
 
@@ -566,6 +568,7 @@ int handle_builtin(int argc, char** argv) {
     if (strcmp(cmd, "curl") == 0) { cmd_curl(argc > 1 ? argv[1] : NULL); return 1; }
     if (strcmp(cmd, "sync") == 0 || strcmp(cmd, "disk") == 0) { cmd_sync(); return 1; }
     if (strcmp(cmd, "pkg") == 0) { cmd_pkg(argc, argv); return 1; }
+    if (strcmp(cmd, "lsblk") == 0) { cmd_cat("/proc/partitions"); return 1; }
     if (strcmp(cmd, "ringtest") == 0) { cmd_ringtest(); return 1; }
     if (strcmp(cmd, "clear") == 0) { printf("\033[2J\033[H"); return 1; }
     if (strcmp(cmd, "poweroff") == 0) { printf("Apagando ACPI S5...\n"); syscall(SYS_reboot, 0, 0, 0, 0); return 1; }

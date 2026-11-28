@@ -8,7 +8,69 @@ use super::fd_table::VfsDeviceNode;
 use super::CapabilityVfs;
 
 impl CapabilityVfs {
-    fn release_handle_if_unused(&mut self, handle: kernel_objects::HandleId) {
+    pub(super) fn open_backing_fs(&mut self, path: &str, flags: u64, is_ext2: bool) -> Result<u64, i64> {
+        const O_CREAT: u64 = 0x40;
+        const O_TRUNC: u64 = 0x200;
+        const O_APPEND: u64 = 0x400;
+
+        if (!is_ext2 && !crate::fat32::is_mounted()) || (is_ext2 && !crate::ext2::is_mounted()) {
+            return Err(-2i64);
+        }
+
+        let read_res = if is_ext2 {
+            crate::ext2::read_file_all(path)
+        } else {
+            crate::fat32::read_file(path).map_err(|_| -2i64)
+        };
+        let mut data = match read_res {
+            Ok(bytes) => {
+                if (flags & O_TRUNC) != 0 {
+                    if is_ext2 {
+                        crate::ext2::write_file(path, 0, &[], true, true)?;
+                    } else {
+                        crate::fat32::write_file(path, &[]).map_err(|_| -5i64)?;
+                    }
+                    alloc::vec::Vec::new()
+                } else {
+                    bytes
+                }
+            }
+            Err(_) => {
+                if (flags & O_CREAT) != 0 {
+                    if is_ext2 {
+                        crate::ext2::write_file(path, 0, &[], true, false)?;
+                    } else {
+                        crate::fat32::write_file(path, &[]).map_err(|_| -2i64)?;
+                    }
+                    alloc::vec::Vec::new()
+                } else {
+                    return Err(-2i64);
+                }
+            }
+        };
+
+        if !data.is_empty() {
+            super::page_cache::overlay_read(path, 0, &mut data);
+        }
+        let file_size = data.len();
+        let alloc_len = (file_size + 65536).max(65536).div_ceil(4096) * 4096;
+        let file_vmo = Vmo::new(alloc_len, VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
+        if !data.is_empty() {
+            file_vmo.write(0, &data).map_err(|_| -22i64)?;
+        }
+        let file_handle = self.handle_table.insert(
+            Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
+            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+        );
+        let fd = self.alloc_fd();
+        let mut node = VfsDeviceNode::new_vmo(fd, alloc::string::String::from(path), file_handle, file_size, false);
+        node.flags = flags;
+        node.offset = if (flags & O_APPEND) != 0 { file_size } else { 0 };
+        self.devices.insert(fd, node);
+        Ok(fd)
+    }
+
+    pub(super) fn release_handle_if_unused(&mut self, handle: kernel_objects::HandleId) {
         if handle == kernel_objects::HandleId::null() {
             return;
         }
@@ -110,7 +172,10 @@ impl CapabilityVfs {
     }
 
     pub(super) fn flush_backing_node(&self, node: &VfsDeviceNode) -> Result<(), i64> {
-        if node.is_device || (!node.path.starts_with("/disk/") && !node.path.starts_with("/mnt/fat0/")) {
+        let is_disk = node.path.starts_with("/disk/");
+        let is_fat = crate::fat32::is_fat32_path(&node.path);
+        let is_ext2 = crate::ext2::split_ext2_path(&node.path).is_some();
+        if node.is_device || (!is_disk && !is_fat && !is_ext2) {
             return Ok(());
         }
         let entry = self.handle_table.get(node.handle, Rights::READ).map_err(|_| -13i64)?;
@@ -119,34 +184,55 @@ impl CapabilityVfs {
         if node.file_size > 0 {
             vmo.read(0, &mut buf).map_err(|_| -22i64)?;
         }
-        if node.path.starts_with("/disk/") {
+        super::page_cache::overlay_read(&node.path, 0, &mut buf);
+        if is_disk {
             crate::diskfs::save_file(&node.path, &buf).map_err(|_| -5i64)?;
-        } else if node.path.starts_with("/mnt/fat0/") {
+        } else if is_fat {
             crate::fat32::write_file(&node.path, &buf).map_err(|_| -5i64)?;
+        } else if is_ext2 {
+            crate::ext2::write_file(&node.path, 0, &buf, true, true)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes dirty persistent backing state for an arbitrary VFS regular-file node.
+    pub fn fsync_node_vmo(&mut self, node: &mut VfsDeviceNode) -> Result<(), i64> {
+        if node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() || node.is_device {
+            return Err(-22i64); // -EINVAL
+        }
+        let (shared_sz, shared_dirty) = self
+            .shared_vmo_state
+            .get(&node.handle.raw())
+            .copied()
+            .unwrap_or((node.file_size, node.dirty));
+        if node.dirty || shared_dirty {
+            let mut eff = node.clone();
+            eff.file_size = shared_sz.max(node.file_size);
+            self.flush_backing_node(&eff)?;
+            self.shared_vmo_state.insert(node.handle.raw(), (eff.file_size, false));
+            node.file_size = eff.file_size;
+            node.dirty = false;
+            for n in self.devices.values_mut() {
+                if n.handle.raw() == node.handle.raw() {
+                    n.file_size = eff.file_size;
+                    n.dirty = false;
+                }
+            }
         }
         Ok(())
     }
 
     /// Flushes dirty persistent backing state for an open descriptor (`fsync` / `fdatasync`).
     pub fn fsync_fd(&mut self, fd: u64) -> Result<(), i64> {
-        let node = self.devices.get(&fd).ok_or(-9i64)?.clone();
-        if node.pipe.is_some() || node.socket_id.is_some() || node.is_device {
-            return Err(-22i64); // -EINVAL
-        }
-        if node.dirty {
-            self.flush_backing_node(&node)?;
-            if let Some(n) = self.devices.get_mut(&fd) {
-                n.dirty = false;
-            }
-        }
-        Ok(())
+        let mut node = self.devices.get(&fd).ok_or(-9i64)?.clone();
+        self.fsync_node_vmo(&mut node)
     }
 
     /// Truncates or zero-extends an open file descriptor (`ftruncate`).
     pub fn truncate_fd(&mut self, fd: u64, new_len: usize) -> Result<(), i64> {
         let (handle_raw, old_len, node_path) = {
             let node = self.devices.get(&fd).ok_or(-9i64)?;
-            if node.is_dir || node.is_device || node.pipe.is_some() || node.socket_id.is_some() {
+            if node.is_dir || node.is_device || node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() {
                 return Err(-22i64);
             }
             (node.handle, node.file_size, node.path.clone())
@@ -176,10 +262,14 @@ impl CapabilityVfs {
         Ok(())
     }
 
-    /// Checks whether `path` refers to an existing node on FAT32 or VFS (for `chmod`/`truncate`).
+    /// Checks whether `path` refers to an existing node on FAT32, ext2, symlinks or VFS (for `chmod`/`truncate`).
     pub fn path_exists(&self, raw_path: &str) -> bool {
         let norm = normalize_path(raw_path);
-        if norm == "/" || (norm.starts_with("/mnt/fat0") && crate::fat32::stat_path(&norm).is_some()) {
+        if norm == "/"
+            || super::links::is_symlink(&norm)
+            || (crate::fat32::is_fat32_path(&norm) && crate::fat32::stat_path(&norm).is_some())
+            || (crate::ext2::split_ext2_path(&norm).is_some() && crate::ext2::stat_path(&norm).is_ok())
+        {
             return true;
         }
         self.registered_files.contains_key(&norm) || self.is_directory(&norm)
@@ -188,10 +278,20 @@ impl CapabilityVfs {
     /// Truncates an arbitrary path (`truncate`).
     pub fn truncate_path(&mut self, raw_path: &str, new_len: usize) -> Result<(), i64> {
         let norm = normalize_path(raw_path);
-        if norm.starts_with("/mnt/fat0/") {
-            let mut data = crate::fat32::read_file(&norm).map_err(|_| -2i64)?;
+        let is_fat = crate::fat32::is_fat32_path(&norm) && norm != "/mnt/fat0" && norm != "/mnt/nvme0";
+        let is_ext2 = crate::ext2::split_ext2_path(&norm).is_some() && norm != "/mnt/ext2";
+        if is_fat || is_ext2 {
+            let mut data = if is_ext2 {
+                crate::ext2::read_file_all(&norm)?
+            } else {
+                crate::fat32::read_file(&norm).map_err(|_| -2i64)?
+            };
             data.resize(new_len, 0);
-            crate::fat32::write_file(&norm, &data).map_err(|_| -5i64)?;
+            if is_ext2 {
+                crate::ext2::write_file(&norm, 0, &data, true, true)?;
+            } else {
+                crate::fat32::write_file(&norm, &data).map_err(|_| -5i64)?;
+            }
             for node in self.devices.values_mut() {
                 if node.path == norm {
                     if let Ok(entry) = self.handle_table.get(node.handle, Rights::WRITE) {
@@ -213,7 +313,8 @@ impl CapabilityVfs {
             return self.fsync_fd(fd);
         }
         if let Some(meta) = self.registered_files.get_mut(&norm) {
-            let entry = self.handle_table.get(meta.handle, Rights::WRITE).map_err(|_| -13i64)?;
+            let meta_handle = meta.handle;
+            let entry = self.handle_table.get(meta_handle, Rights::WRITE).map_err(|_| -13i64)?;
             let vmo = entry.as_vmo().map_err(|_| -19i64)?;
             if new_len > vmo.size_bytes() {
                 return Err(-27i64);
@@ -233,6 +334,8 @@ impl CapabilityVfs {
                 }
                 crate::diskfs::save_file(&norm, &buf).map_err(|_| -5i64)?;
             }
+            self.shared_vmo_state.insert(meta_handle.raw(), (new_len, true));
+            super::links::sync_shared_handle_size(self, meta_handle, new_len);
             return Ok(());
         }
         Err(-2i64)
@@ -276,10 +379,13 @@ impl CapabilityVfs {
                 vmo.write(base_size, &zeros).map_err(|_| -22i64)?;
             }
         }
-        vmo.write(node.offset, &src[..to_write]).map_err(|_| -22i64)?;
+        let write_start = node.offset;
+        vmo.write(write_start, &src[..to_write]).map_err(|_| -22i64)?;
+        super::page_cache::overlay_write(&node.path, write_start, &src[..to_write]);
         node.offset += to_write;
         node.file_size = base_size.max(node.offset);
         node.dirty = true;
+        super::links::sync_shared_handle_size(self, node.handle, node.file_size);
         if let Some(meta) = self.registered_files.get_mut(&node.path) {
             meta.file_size = node.file_size;
         }
@@ -289,6 +395,9 @@ impl CapabilityVfs {
 
     /// Reads into `dst` from a regular VMO node (used for process-dup'd FDs absent from `devices`).
     pub fn read_node_vmo(&self, node: &mut VfsDeviceNode, dst: &mut [u8]) -> Result<usize, i64> {
+        if let Some(pid) = node.perf_id {
+            return crate::syscall::perf_sys::read_perf_counter(pid, dst);
+        }
         let entry = self.handle_table.get(node.handle, Rights::READ).map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
         let total_sz = self
@@ -300,9 +409,11 @@ impl CapabilityVfs {
         if node.offset >= total_sz {
             return Ok(0);
         }
-        let to_read = dst.len().min(total_sz - node.offset);
+        let start_off = node.offset;
+        let to_read = dst.len().min(total_sz - start_off);
         if to_read > 0 {
-            vmo.read(node.offset, &mut dst[..to_read]).map_err(|_| -22i64)?;
+            vmo.read(start_off, &mut dst[..to_read]).map_err(|_| -22i64)?;
+            super::page_cache::overlay_read(&node.path, start_off, &mut dst[..to_read]);
             node.offset += to_read;
         }
         Ok(to_read)
@@ -310,7 +421,15 @@ impl CapabilityVfs {
 
     /// Flushes and releases a closed file node only when no device or process FD still holds its handle.
     pub fn finish_closed_fd_node(&mut self, node: &VfsDeviceNode) -> Result<(), i64> {
-        if node.is_device || node.is_dir || node.pipe.is_some() || node.socket_id.is_some() {
+        if let Some(pid) = node.perf_id {
+            let any_open = self.devices.values().any(|n| n.perf_id == Some(pid))
+                || super::fd_table::any_process_holds_perf_id(pid);
+            if !any_open {
+                crate::syscall::perf_sys::close_perf_event(pid);
+            }
+            return Ok(());
+        }
+        if node.is_device || node.is_dir || node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() {
             return Ok(());
         }
         let any_open = self.devices.values().any(|n| n.handle == node.handle)

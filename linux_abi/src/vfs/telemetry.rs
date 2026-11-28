@@ -122,7 +122,9 @@ impl CapabilityVfs {
         request: u64,
         arg: u64,
     ) -> Option<Result<u64, i64>> {
-        if request != FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY
+        let is_perf = request == crate::syscall::perf_sys::FIPSOS_IOCTL_PERF_SNAPSHOT;
+        if !is_perf
+            && request != FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY
             && request != FIPSOS_IOCTL_RAM_RW_PROBE
             && request != FIPSOS_IOCTL_MSR_GP_TEST
         {
@@ -130,6 +132,9 @@ impl CapabilityVfs {
         }
         if !self.is_valid_telemetry_fd(fd) {
             return Some(Err(-9i64)); // -EBADF
+        }
+        if is_perf {
+            return Some(crate::syscall::perf_sys::handle_perf_ioctl(arg));
         }
 
         if request == FIPSOS_IOCTL_MSR_GP_TEST {

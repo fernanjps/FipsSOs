@@ -15,17 +15,42 @@ use super::{
 use crate::sync::SpinLock;
 
 pub mod cloning;
+pub mod cow_fault;
 pub mod mapping;
 pub mod mmio;
+pub mod shared_map;
+pub mod tlb;
 
 pub use cloning::*;
+pub use cow_fault::*;
 pub use mapping::*;
-pub use mmio::*;
+pub(crate) use mmio::map_kernel_mmio;
+pub use shared_map::*;
+pub use tlb::*;
 
 pub const USER_SPACE_LOW_BASE: VirtAddr = 0x0000_0000_0040_0000;
 
+/// Lowest virtual address allowed for demand-growth user stack (`2 MiB` stack arena below `0x0080_4000`).
+pub const USER_STACK_MIN_VADDR: VirtAddr = 0x0000_0000_0060_0000;
+
 /// Canonical Lower-Half User Space default stack base (`0x0080_0000`).
 pub const USER_STACK_DEFAULT_BASE: VirtAddr = 0x0000_0000_0080_0000;
+
+/// Top of initial Ring 3 user stack (`0x0080_4000`).
+pub const USER_STACK_TOP_VADDR: VirtAddr = USER_STACK_DEFAULT_BASE + 4 * (PAGE_SIZE as u64);
+
+/// Hardware Dirty bit (`1 << 6`) set by x86_64 CPU upon writes to leaf PTEs.
+pub(crate) const PTE_DIRTY: u64 = 1 << 6;
+
+/// Hardware Present bit (`1 << 0`).
+pub(crate) const PTE_PRESENT: u64 = 1 << 0;
+
+/// Copy-on-Write software PTE flag stored in x86_64 available bit 9.
+pub(crate) const PTE_COW: u64 = 1 << 9;
+
+/// Shared Page Cache `MAP_SHARED` software PTE flag stored in x86_64 available bit 10.
+/// Preserved writable across `fork()` without downgrading to `PTE_COW`.
+pub(crate) const PTE_SHARED: u64 = 1 << 10;
 
 /// Canonical Lower-Half User Space dynamic Heap base for `sys_brk` (`0x0200_0000`).
 pub const USER_HEAP_BASE_VADDR: VirtAddr = 0x0000_0000_0200_0000;
@@ -65,8 +90,9 @@ pub(crate) struct MappedVmoCacheEntry {
 ///
 /// Isolates Lower-Half (`0..256`) `UserVmRegion` bounds, `sys_brk` heap cursors (`0x0200_0000+`),
 /// and `sys_mmap` VMO cursors (`0x1000_0000+`) so every process owns an independent address space.
-pub struct ProcessVmSpace {
-    pub pml4_phys: PhysAddr,
+pub(crate) struct ProcessVmSpace {
+    pub(crate) pml4_phys: PhysAddr,
+    generation: u64,
     pub regions: Vec<UserVmRegion>,
     pub(crate) vmo_cache: Vec<MappedVmoCacheEntry>,
     pub current_brk: VirtAddr,
@@ -78,6 +104,7 @@ impl ProcessVmSpace {
     pub(crate) fn new(pml4_phys: PhysAddr) -> Self {
         Self {
             pml4_phys,
+            generation: NEXT_VM_GENERATION.fetch_add(1, Ordering::Relaxed),
             regions: Vec::new(),
             vmo_cache: Vec::new(),
             current_brk: USER_HEAP_BASE_VADDR,
@@ -121,7 +148,9 @@ impl ProcessVmSpace {
     }
 }
 
+static NEXT_VM_GENERATION: AtomicU64 = AtomicU64::new(1);
 pub(crate) static PROCESS_VM_SPACES: SpinLock<Vec<ProcessVmSpace>> = SpinLock::new(Vec::new());
+pub(crate) static COW_PAGE_LOCK: SpinLock<()> = SpinLock::new(());
 
 /// Captures the bootloader's active Ring 0 `CR3` as the canonical `MASTER_KERNEL_PML4`.
 pub(crate) fn init_kernel_vm_space() {
@@ -130,6 +159,41 @@ pub(crate) fn init_kernel_vm_space() {
     let mut spaces = PROCESS_VM_SPACES.lock();
     if !spaces.iter().any(|s| s.pml4_phys == boot_cr3) {
         spaces.push(ProcessVmSpace::new(boot_cr3));
+    }
+}
+
+/// Opaque verified handle to an allocated hardware `PML4` page-table root (`ProcessVmSpace`).
+/// Cannot be forged from arbitrary physical integers outside `ostd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmSpaceToken {
+    pml4_phys: PhysAddr,
+    generation: u64,
+}
+
+impl VmSpaceToken {
+    #[inline]
+    pub(crate) fn for_registered_cr3(pml4_phys: PhysAddr) -> Self {
+        PROCESS_VM_SPACES.lock().iter().find(|space| space.pml4_phys == pml4_phys)
+            .map_or(Self::null(), |space| Self { pml4_phys, generation: space.generation })
+    }
+
+    pub(crate) fn registered_phys(self) -> Option<PhysAddr> {
+        PROCESS_VM_SPACES.lock().iter().find(|space| self.matches(space))
+            .map(|space| space.pml4_phys)
+    }
+
+    fn matches(self, space: &ProcessVmSpace) -> bool {
+        self.pml4_phys == space.pml4_phys && self.generation == space.generation
+    }
+
+    #[inline]
+    pub const fn null() -> Self {
+        Self { pml4_phys: 0, generation: 0 }
+    }
+
+    #[inline]
+    pub const fn phys_addr(&self) -> PhysAddr {
+        self.pml4_phys
     }
 }
 
@@ -144,6 +208,18 @@ pub fn master_kernel_cr3() -> PhysAddr {
     }
 }
 
+/// Returns a verified `VmSpaceToken` bound to `MASTER_KERNEL_PML4`.
+#[inline]
+pub fn master_kernel_vm_token() -> VmSpaceToken {
+    VmSpaceToken::for_registered_cr3(master_kernel_cr3())
+}
+
+/// Returns a verified `VmSpaceToken` representing the currently loaded `CR3`.
+#[inline]
+pub fn active_vm_space_token() -> VmSpaceToken {
+    VmSpaceToken::for_registered_cr3(active_cr3())
+}
+
 /// Reads the physical `PML4` root address (`4 KiB` aligned) currently loaded in hardware `CR3`.
 #[inline]
 pub fn active_cr3() -> PhysAddr {
@@ -155,25 +231,56 @@ pub fn active_cr3() -> PhysAddr {
     cr3 & PTE_ADDR_MASK
 }
 
-/// Switches the CPU's active 4-level page-table root (`CR3`) to `new_pml4_phys`,
-/// automatically flushing all non-global Lower-Half TLB entries on the current core.
-#[inline]
-pub fn switch_cr3(new_pml4_phys: PhysAddr) {
-    let target = new_pml4_phys & PTE_ADDR_MASK;
-    assert!(target != 0, "switch_cr3: direccion fisica PML4 nula");
-    // SAFETY: `target` is a valid 4 KiB-aligned `PML4` physical frame containing the shared
-    // Higher-Half kernel mappings (`256..512`), keeping Ring 0 code, stack, HHDM, and MMIO mapped.
-    unsafe {
-        core::arch::asm!("mov cr3, {}", in(reg) target, options(nostack, preserves_flags));
-    }
+static CPU_VM_ROOTS: [AtomicU64; crate::scheduler::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::scheduler::MAX_CPUS];
+
+fn load_cr3(target: PhysAddr) {
+    // SAFETY: The caller supplies the registered root or the bootloader's kernel root.
+    unsafe { core::arch::asm!("mov cr3, {}", in(reg) target, options(nostack, preserves_flags)); }
 }
 
-/// Allocates and initializes a dedicated 4 KiB `PML4` root frame for an isolated user `Process`:
-/// - Zeroes Lower-Half entries `0..256` (`0x0000_0000_0000_0000..0x0000_7FFF_FFFF_FFFF`).
-/// - Copies Higher-Half kernel entries `256..512` (`0xFFFF_8000_0000_0000..0xFFFF_FFFF_FFFF_FFFF`)
-///   from `MASTER_KERNEL_PML4` so HHDM, kernel text/stacks, Framebuffer, and `e1000e` MMIO stay mapped.
-/// - Registers a dedicated `ProcessVmSpace` entry in `PROCESS_VM_SPACES`.
-pub fn create_process_pml4() -> Result<PhysAddr, &'static str> {
+pub(crate) fn reload_active_cr3() {
+    load_cr3(active_cr3());
+}
+
+pub(crate) fn init_ap_cr3() {
+    // AP boot has not initialized kernel GS yet.
+    load_cr3(master_kernel_cr3());
+}
+
+fn install_cpu_root(target: PhysAddr) {
+    load_cr3(target);
+    CPU_VM_ROOTS[crate::arch::current_cpu_index()].store(target, Ordering::Release);
+}
+
+pub(crate) fn switch_cr3(target: PhysAddr) {
+    if target == master_kernel_cr3() {
+        install_cpu_root(target);
+        return;
+    }
+    let spaces = PROCESS_VM_SPACES.lock();
+    assert!(spaces.iter().any(|space| space.pml4_phys == target), "CR3 no registrado");
+    install_cpu_root(target);
+}
+
+/// Switches to a live address-space generation issued by OSTD.
+pub fn switch_to_vm_space(token: &VmSpaceToken) {
+    let spaces = PROCESS_VM_SPACES.lock();
+    assert!(spaces.iter().any(|space| token.matches(space)), "switch_to_vm_space: token VM vencido");
+    install_cpu_root(token.pml4_phys);
+}
+
+fn is_loaded_on_cpu(root: PhysAddr) -> bool {
+    CPU_VM_ROOTS.iter().any(|active| active.load(Ordering::Acquire) == root)
+}
+
+/// Allocates an isolated Ring 3 `PML4` and wraps it in an opaque verified `VmSpaceToken`.
+pub fn create_process_vm_space() -> Result<VmSpaceToken, &'static str> {
+    create_process_pml4().map(VmSpaceToken::for_registered_cr3)
+}
+
+/// Internal `PML4` allocator for `ostd` primitives.
+pub(crate) fn create_process_pml4() -> Result<PhysAddr, &'static str> {
     let new_pml4_phys =
         allocate_frame().ok_or("Sin marcos fisicos para crear directorio raiz PML4 de proceso")?;
     let master_pml4_phys = master_kernel_cr3();
@@ -271,6 +378,7 @@ pub fn read_user_bytes(user_vaddr: VirtAddr, dst: &mut [u8]) -> Result<(), &'sta
 /// Safely writes bytes from `src` into a writable Lower-Half User Space buffer.
 pub fn write_user_bytes(user_vaddr: VirtAddr, src: &[u8]) -> Result<(), &'static str> {
     validate_user_buffer(user_vaddr, src.len(), true)?;
+    cow_fault::ensure_writable_user_range(user_vaddr, src.len())?;
 
     let dst_ptr = user_vaddr as *mut u8;
     for (i, &byte) in src.iter().enumerate() {
@@ -345,3 +453,54 @@ pub fn brk_additional_pages(new_addr: VirtAddr) -> usize {
 }
 
 
+/// Walks the active 4-level `CR3` page tables to resolve the physical address backing `user_vaddr`.
+pub fn resolve_user_phys_addr(user_vaddr: VirtAddr, require_writable: bool) -> Option<PhysAddr> {
+    const PTE_PRESENT: u64 = 1 << 0;
+    const PTE_WRITABLE: u64 = 1 << 1;
+    const PTE_USER: u64 = 1 << 2;
+    const PTE_HUGE: u64 = 1 << 7;
+
+    if user_vaddr < USER_SPACE_LOW_BASE || user_vaddr > USER_SPACE_MAX_VADDR {
+        return None;
+    }
+    if require_writable && cow_fault::ensure_writable_user_range(user_vaddr, 4).is_err() {
+        return None;
+    }
+
+    let cr3 = active_cr3();
+    let mut table_ptr = phys_to_virt(cr3) as *const u64;
+    let indices = [
+        ((user_vaddr >> 39) & 0x1FF) as usize,
+        ((user_vaddr >> 30) & 0x1FF) as usize,
+        ((user_vaddr >> 21) & 0x1FF) as usize,
+    ];
+    for &idx in &indices {
+        // SAFETY: Traversing valid HHDM-mapped 4 KiB page tables in `active_cr3`.
+        let entry = unsafe { core::ptr::read_volatile(table_ptr.add(idx)) };
+        if (entry & PTE_PRESENT) == 0 || (entry & PTE_HUGE) != 0 {
+            return None;
+        }
+        table_ptr = phys_to_virt(entry & PTE_ADDR_MASK) as *const u64;
+    }
+
+    let pt_idx = ((user_vaddr >> 12) & 0x1FF) as usize;
+    // SAFETY: Reading leaf PTE from `PT` via HHDM.
+    let leaf = unsafe { core::ptr::read_volatile(table_ptr.add(pt_idx)) };
+    if (leaf & PTE_PRESENT) == 0 || (leaf & PTE_USER) == 0 {
+        return None;
+    }
+    if require_writable && (leaf & PTE_WRITABLE) == 0 {
+        return None;
+    }
+    Some((leaf & PTE_ADDR_MASK) + (user_vaddr & 0xFFF))
+}
+
+/// Lazily maps an immutable W^X (`R+X`, non-writable) user-space trampoline page at `tramp_vaddr`.
+pub fn ensure_user_exec_trampoline(tramp_vaddr: VirtAddr, code: &[u8]) -> Result<(), &'static str> {
+    if resolve_user_phys_addr(tramp_vaddr, false).is_some() {
+        return Ok(());
+    }
+    map_user_segment(tramp_vaddr, PAGE_SIZE, true, false)?;
+    write_user_bytes(tramp_vaddr, code)?;
+    protect_user_segment(tramp_vaddr, PAGE_SIZE, false, true)
+}

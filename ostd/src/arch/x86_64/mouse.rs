@@ -183,7 +183,9 @@ pub fn init() {
     unsafe {
         drain_output_buffer();
 
-        // 1. Enable PS/2 Auxiliary Device port (0xA8)
+        // 1. Enable PS/2 Keyboard (0xAE) & Auxiliary Device (0xA8) ports
+        wait_ps2_write();
+        outb(PS2_STATUS_CMD_PORT, 0xAE);
         wait_ps2_write();
         outb(PS2_STATUS_CMD_PORT, 0xA8);
 
@@ -193,10 +195,10 @@ pub fn init() {
         let mut config = if wait_ps2_read() {
             inb(PS2_DATA_PORT)
         } else {
-            0x45
+            0x47
         };
-        config |= 1 << 1; // Bit 1 = Enable IRQ12
-        config &= !(1 << 5); // Bit 5 = 0 (Enable Auxiliary Mouse Clock)
+        config |= (1 << 0) | (1 << 1); // Enable IRQ1 (Keyboard) and IRQ12 (Aux Mouse)
+        config &= !((1 << 4) | (1 << 5)); // Enable Keyboard & Auxiliary Clocks
         compaq_after = config;
 
         wait_ps2_write();

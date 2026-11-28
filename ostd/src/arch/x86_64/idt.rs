@@ -1,18 +1,17 @@
 use core::fmt::Write;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CODE_SELECTOR};
+pub use super::irq::{
+    sleep_ticks, timer_ticks, KEYBOARD_INTERRUPT_VECTOR, MOUSE_INTERRUPT_VECTOR,
+    MSI_AHCI_VECTOR, MSI_E1000_VECTOR, MSI_NVME_VECTOR, MSI_XHCI_VECTOR,
+    RESCHED_IPI_VECTOR, SPURIOUS_APIC_VECTOR, TIMER_INTERRUPT_VECTOR, TLB_SHOOTDOWN_VECTOR,
+};
 
-/// Interrupt vectors handled by FipSOs.
+/// Exception vectors handled by FipSOs.
 pub const DOUBLE_FAULT_VECTOR: usize = 8;
 pub const GENERAL_PROTECTION_FAULT_VECTOR: usize = 13;
 pub const PAGE_FAULT_VECTOR: usize = 14;
-pub const TIMER_INTERRUPT_VECTOR: usize = 32; // IRQ0 remapped to 0x20
-pub const KEYBOARD_INTERRUPT_VECTOR: usize = 33; // IRQ1 remapped to 0x21
-pub const MOUSE_INTERRUPT_VECTOR: usize = 44; // IRQ12 remapped to 0x2C (Slave PIC line 4)
-
-static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// Hardware exception stack frame pushed by the x86_64 CPU on interrupt/exception entry.
 #[repr(C)]
@@ -165,152 +164,6 @@ core::arch::global_asm!(
     "    pop r15",
     "    add rsp, 16",          /* vector + error_code */
     "    iretq",
-
-    ".global __isr_timer_irq",
-    "__isr_timer_irq:",
-    "    push rax",
-    "    push rcx",
-    "    push rdx",
-    "    push rsi",
-    "    push rdi",
-    "    push r8",
-    "    push r9",
-    "    push r10",
-    "    push r11",
-    "    push rbp",
-    "    mov rbp, rsp",
-
-    "    test byte ptr [rbp + 88], 3", /* CS is at [rbp + 88] */
-    "    jz .Ltimer_kentry",
-    "    swapgs",
-    "    mov ax, 0x10",
-    "    mov ds, ax",
-    "    mov es, ax",
-    ".Ltimer_kentry:",
-    "    sub rsp, 512",
-    "    and rsp, -16",
-    "    fxsave64 [rsp]",
-    "    lea rdi, [rbp + 80]",
-    "    call __rust_timer_irq_handler",
-    "    fxrstor64 [rsp]",
-    "    mov rsp, rbp",
-
-    "    test byte ptr [rbp + 88], 3",
-    "    jz .Ltimer_kexit",
-    "    mov ax, 0x1b",
-    "    mov ds, ax",
-    "    mov es, ax",
-    "    swapgs",
-    ".Ltimer_kexit:",
-    "    pop rbp",
-    "    pop r11",
-    "    pop r10",
-    "    pop r9",
-    "    pop r8",
-    "    pop rdi",
-    "    pop rsi",
-    "    pop rdx",
-    "    pop rcx",
-    "    pop rax",
-    "    iretq",
-
-    ".global __isr_keyboard_irq",
-    "__isr_keyboard_irq:",
-    "    push rax",
-    "    push rcx",
-    "    push rdx",
-    "    push rsi",
-    "    push rdi",
-    "    push r8",
-    "    push r9",
-    "    push r10",
-    "    push r11",
-    "    push rbp",
-    "    mov rbp, rsp",
-
-    "    test byte ptr [rbp + 88], 3",
-    "    jz .Lkb_kentry",
-    "    swapgs",
-    "    mov ax, 0x10",
-    "    mov ds, ax",
-    "    mov es, ax",
-    ".Lkb_kentry:",
-    "    sub rsp, 512",
-    "    and rsp, -16",
-    "    fxsave64 [rsp]",
-    "    call __rust_keyboard_irq_handler",
-    "    fxrstor64 [rsp]",
-    "    mov rsp, rbp",
-
-    "    test byte ptr [rbp + 88], 3",
-    "    jz .Lkb_kexit",
-    "    mov ax, 0x1b",
-    "    mov ds, ax",
-    "    mov es, ax",
-    "    swapgs",
-    ".Lkb_kexit:",
-    "    pop rbp",
-    "    pop r11",
-    "    pop r10",
-    "    pop r9",
-    "    pop r8",
-    "    pop rdi",
-    "    pop rsi",
-    "    pop rdx",
-    "    pop rcx",
-    "    pop rax",
-    "    iretq",
-
-    ".global __isr_mouse_irq",
-    "__isr_mouse_irq:",
-    "    push rax",
-    "    push rcx",
-    "    push rdx",
-    "    push rsi",
-    "    push rdi",
-    "    push r8",
-    "    push r9",
-    "    push r10",
-    "    push r11",
-    "    push rbp",
-    "    mov rbp, rsp",
-
-    "    test byte ptr [rbp + 88], 3",
-    "    jz .Lmouse_kentry",
-    "    swapgs",
-    "    mov ax, 0x10",
-    "    mov ds, ax",
-    "    mov es, ax",
-    ".Lmouse_kentry:",
-    "    sub rsp, 512",
-    "    and rsp, -16",
-    "    fxsave64 [rsp]",
-    "    call __rust_mouse_irq_handler",
-    "    fxrstor64 [rsp]",
-    "    mov rsp, rbp",
-
-    "    test byte ptr [rbp + 88], 3",
-    "    jz .Lmouse_kexit",
-    "    mov ax, 0x1b",
-    "    mov ds, ax",
-    "    mov es, ax",
-    "    swapgs",
-    ".Lmouse_kexit:",
-    "    pop rbp",
-    "    pop r11",
-    "    pop r10",
-    "    pop r9",
-    "    pop r8",
-    "    pop rdi",
-    "    pop rsi",
-    "    pop rdx",
-    "    pop rcx",
-    "    pop rax",
-    "    iretq",
-
-    ".global __isr_spurious_irq",
-    "__isr_spurious_irq:",
-    "    iretq",
 );
 
 extern "C" {
@@ -323,10 +176,6 @@ extern "C" {
     fn __isr_vec_24(); fn __isr_vec_25(); fn __isr_vec_26(); fn __isr_vec_27();
     fn __isr_vec_28(); fn __isr_vec_29(); fn __isr_vec_30(); fn __isr_vec_31();
 
-    fn __isr_timer_irq();
-    fn __isr_keyboard_irq();
-    fn __isr_mouse_irq();
-    fn __isr_spurious_irq();
     fn __isr_ap_timer_irq();
 
     fn c_lookup_exception_mnemonic(vector: u64) -> *const core::ffi::c_char;
@@ -355,6 +204,13 @@ extern "C" fn __rust_exception_dispatcher(
 ) {
     if super::msr::try_recover_msr_gp(vector, frame.code_segment, &mut frame.instruction_pointer, gprs) {
         return;
+    }
+
+    if vector == PAGE_FAULT_VECTOR as u64 {
+        super::perf::inc_page_fault();
+        if crate::mm::try_handle_user_page_fault(fault_addr, error_code, frame.stack_pointer) {
+            return;
+        }
     }
 
     let is_user_fault = (frame.code_segment & 0b11) == 3 || (vector == 14 && (error_code & 4) != 0);
@@ -398,92 +254,11 @@ extern "C" fn __rust_exception_dispatcher(
     crate::halt_loop()
 }
 
-#[no_mangle]
-extern "C" fn __rust_timer_irq_handler(frame: &InterruptStackFrame) {
-    let ticks = TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-    crate::scheduler::on_timer_irq(frame, ticks);
-    // Send End-Of-Interrupt (EOI = 0x20) to Master 8259 PIC (port 0x20)
-    // SAFETY: Standard 8259 PIC EOI command on port 0x20.
-    unsafe {
-        core::arch::asm!(
-            "out 0x20, al",
-            in("al") 0x20u8,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-}
-
-#[no_mangle]
-extern "C" fn __rust_keyboard_irq_handler() {
-    super::keyboard::on_irq1();
-    // Send End-Of-Interrupt (EOI = 0x20) to Master 8259 PIC (port 0x20)
-    // SAFETY: Standard 8259 PIC EOI command on port 0x20.
-    unsafe {
-        core::arch::asm!(
-            "out 0x20, al",
-            in("al") 0x20u8,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-}
-
-#[no_mangle]
-extern "C" fn __rust_mouse_irq_handler() {
-    super::mouse::on_irq12();
-    // Send End-Of-Interrupt (EOI = 0x20) to BOTH Slave 8259 PIC (0xA0) and Master 8259 PIC (0x20)
-    // SAFETY: Standard cascaded 8259 PIC EOI sequence for IRQ8..IRQ15 in Ring 0.
-    unsafe {
-        outb(0xA0, 0x20);
-        outb(0x20, 0x20);
-    }
-}
-
-/// Remaps the legacy 8259 PIC to vectors `0x20..0x2F`, unmasks `IRQ0` (Timer), `IRQ1` (Keyboard),
-/// `IRQ2` (Slave Cascade), and `IRQ12` (PS/2 Mouse), and configures PIT Channel 0 (~100 Hz).
-unsafe fn init_pic_and_pit() {
-    // SAFETY: Standard x86 8259 PIC & 8254 PIT I/O port initialization in Ring 0.
-    unsafe {
-        // ICW1: start initialization in cascade mode
-        outb(0x20, 0x11);
-        outb(0xA0, 0x11);
-        // ICW2: Master PIC vector offset 0x20 (32), Slave PIC vector offset 0x28 (40)
-        outb(0x21, 0x20);
-        outb(0xA1, 0x28);
-        // ICW3: tell Master PIC about Slave PIC at IRQ2 (0x04), tell Slave its cascade identity (0x02)
-        outb(0x21, 0x04);
-        outb(0xA1, 0x02);
-        // ICW4: 8086/88 mode
-        outb(0x21, 0x01);
-        outb(0xA1, 0x01);
-
-        // Master PIC (0x21) mask = 0xF8: allow IRQ0 (Timer), IRQ1 (Keyboard), IRQ2 (Cascade)
-        // Slave PIC  (0xA1) mask = 0xEF: allow IRQ12 (line 4 on Slave PIC = PS/2 Mouse)
-        outb(0x21, 0xF8);
-        outb(0xA1, 0xEF);
-
-        // Configure 8254 PIT Channel 0: rate generator (mode 2), ~100 Hz (divisor = 11931 = 0x2E9B)
-        outb(0x43, 0x34);
-        outb(0x40, 0x9B);
-        outb(0x40, 0x2E);
-    }
-}
-
-#[inline]
-unsafe fn outb(port: u16, value: u8) {
-    // SAFETY: Caller guarantees valid I/O port.
-    unsafe {
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") port,
-            in("al") value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-}
-
 /// Initializes the x86_64 IDT with all 32 hardware exception vectors (`0..31`),
-/// hardware IRQs (Timer 0x20, Keyboard 0x21, Mouse 0x2C), and spurious defaults.
+/// IOAPIC/ISA IRQs (`0x20`, `0x21`, `0x2C`), SMP AP timer (`0x40`),
+/// PCIe MSI/MSI-X vectors (`0x41..=0x44`), and spurious APIC vector (`0xFF`).
 pub fn init() {
+    use super::irq::*;
     // SAFETY: Populating static IDT and loading IDTR on the BSP during single-threaded boot.
     unsafe {
         for i in 32..256 {
@@ -515,13 +290,17 @@ pub fn init() {
             }
         }
 
-        IDT.entries[TIMER_INTERRUPT_VECTOR]
-            .set_handler(__isr_timer_irq as *const () as usize, 0);
-        IDT.entries[KEYBOARD_INTERRUPT_VECTOR]
-            .set_handler(__isr_keyboard_irq as *const () as usize, 0);
-        IDT.entries[MOUSE_INTERRUPT_VECTOR]
-            .set_handler(__isr_mouse_irq as *const () as usize, 0);
+        IDT.entries[TIMER_INTERRUPT_VECTOR].set_handler(__isr_timer_irq as *const () as usize, 0);
+        IDT.entries[KEYBOARD_INTERRUPT_VECTOR].set_handler(__isr_keyboard_irq as *const () as usize, 0);
+        IDT.entries[MOUSE_INTERRUPT_VECTOR].set_handler(__isr_mouse_irq as *const () as usize, 0);
         IDT.entries[0x40].set_handler(__isr_ap_timer_irq as *const () as usize, 0);
+        IDT.entries[MSI_E1000_VECTOR].set_handler(__isr_e1000_msi as *const () as usize, 0);
+        IDT.entries[MSI_AHCI_VECTOR].set_handler(__isr_ahci_msi as *const () as usize, 0);
+        IDT.entries[MSI_NVME_VECTOR].set_handler(__isr_nvme_msi as *const () as usize, 0);
+        IDT.entries[MSI_XHCI_VECTOR].set_handler(__isr_xhci_msi as *const () as usize, 0);
+        IDT.entries[TLB_SHOOTDOWN_VECTOR].set_handler(__isr_tlb_shootdown_ipi as *const () as usize, 0);
+        IDT.entries[RESCHED_IPI_VECTOR].set_handler(__isr_resched_ipi as *const () as usize, 0);
+        IDT.entries[SPURIOUS_APIC_VECTOR].set_handler(__isr_spurious_irq as *const () as usize, 0);
 
         let idtr = DescriptorTablePointer {
             limit: (size_of::<IdtTable>() - 1) as u16,
@@ -532,17 +311,21 @@ pub fn init() {
 
         super::keyboard::init();
         super::mouse::init();
-        init_pic_and_pit();
+        super::ioapic::init_interrupt_controllers();
     }
 
     crate::early_println!(
-        "[ostd::arch::idt] IDT cargada: 32 vectores de excepcion blindados (0..31) | IRQ0={:#x}, IRQ1={:#x}, IRQ12={:#x}",
+        "[ostd::arch::idt] IDT cargada: excepciones 0..31 | ISA={:#x},{:#x},{:#x} | MSI={:#x}..{:#x}",
         TIMER_INTERRUPT_VECTOR,
         KEYBOARD_INTERRUPT_VECTOR,
-        MOUSE_INTERRUPT_VECTOR
+        MOUSE_INTERRUPT_VECTOR,
+        MSI_E1000_VECTOR,
+        MSI_XHCI_VECTOR
     );
     crate::fb_println!(
-        "[ostd::arch::idt] IDT blindada: 32 vectores (0..31) activos | C11 panic_decoder vinculado"
+        "[ostd::arch::idt] IDT blindada: 32 excepciones + I/O APIC + MSI/MSI-X ({:#x}..{:#x}) activos",
+        MSI_E1000_VECTOR,
+        MSI_XHCI_VECTOR
     );
 }
 
@@ -562,26 +345,6 @@ pub fn exception_name(vector: u64) -> &'static str {
         return "Unknown Exception";
     }
     unsafe { core::ffi::CStr::from_ptr(ptr) }.to_str().unwrap_or("Unknown Exception")
-}
-
-/// Returns the number of timer interrupt ticks recorded since boot.
-#[inline]
-pub fn timer_ticks() -> u64 {
-    TIMER_TICKS.load(Ordering::Relaxed)
-}
-
-/// Suspends execution across `ticks_to_sleep` PIT timer ticks using `sti; hlt; cli` so
-/// Ring 0 syscalls (where `SFMASK` clears `IF`) still receive `IRQ0` timer interrupts.
-pub fn sleep_ticks(ticks_to_sleep: u64) {
-    if ticks_to_sleep == 0 {
-        crate::scheduler::on_sys_sched_yield(0, 0);
-        return;
-    }
-    let start = timer_ticks();
-    while timer_ticks().saturating_sub(start) < ticks_to_sleep {
-        crate::scheduler::on_sys_sched_yield(0, 0);
-        crate::scheduler::bsp_idle_hlt();
-    }
 }
 
 /// Reloads the IDTR register on an Application Processor (`AP`).

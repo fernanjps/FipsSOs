@@ -76,7 +76,8 @@ pub fn slot_live_ticks(slot: u64) -> u64 {
 
 /// Acquires `preferred_slot` for `sys_execve` when idle, or an unused dynamic slot (`6..32`)
 /// if `preferred_slot` is currently occupied, recording `child_cr3` cleanly.
-pub fn acquire_exec_slot(preferred_slot: u64, child_cr3: u64) -> Option<u64> {
+pub fn acquire_exec_slot(preferred_slot: u64, child: crate::mm::VmSpaceToken) -> Option<u64> {
+    let child_cr3 = child.registered_phys()?;
     let mut freed_cr3s = Vec::new();
     let chosen_slot = {
         let mut table = SCHEDULER_LOCK.lock();
@@ -119,7 +120,8 @@ pub fn acquire_exec_slot(preferred_slot: u64, child_cr3: u64) -> Option<u64> {
 }
 
 /// Releases an exec slot reserved by `acquire_exec_slot` when ELF load fails.
-pub fn abort_exec_slot(freed_cr3: u64) {
+pub fn abort_exec_slot(freed: crate::mm::VmSpaceToken) {
+    let freed_cr3 = freed.phys_addr();
     if freed_cr3 == 0 {
         return;
     }
@@ -134,7 +136,8 @@ pub fn abort_exec_slot(freed_cr3: u64) {
 }
 
 /// Looks up the scheduler slot bound to physical page-table root `cr3_phys`.
-pub fn slot_for_cr3(cr3_phys: u64) -> Option<u64> {
+pub fn slot_for_vm_space(vm: crate::mm::VmSpaceToken) -> Option<u64> {
+    let cr3_phys = vm.registered_phys()?;
     if cr3_phys == 0 {
         return None;
     }
@@ -198,7 +201,7 @@ fn state_code(state: TaskSlotState) -> u32 {
         TaskSlotState::Free => 0,
         TaskSlotState::Ready => 1,
         TaskSlotState::Running => 2,
-        TaskSlotState::Blocked => 3,
+        TaskSlotState::Blocked | TaskSlotState::Starting => 3,
         TaskSlotState::Zombie => 4,
         TaskSlotState::Exited => 5,
     }
@@ -284,7 +287,13 @@ pub fn collect_live_telemetry(
                 SLOT_CHILD_CPP => CHILD_CPP_TID.load(Ordering::Relaxed),
                 SLOT_DESKTOP_UI => DESKTOP_UI_TID.load(Ordering::Relaxed),
                 SLOT_BG_DOWNLOADER => super::BG_DOWNLOADER_TID.load(Ordering::Relaxed),
-                _ => entry.pid.saturating_add(1),
+                _ => {
+                    if entry.tid != 0 {
+                        entry.tid
+                    } else {
+                        entry.pid.saturating_add(1)
+                    }
+                }
             };
 
             let st = if entry.slot == SLOT_DAEMON {
@@ -299,7 +308,7 @@ pub fn collect_live_telemetry(
                 state_code(entry.state)
             };
 
-            let user_pages = crate::mm::count_user_pages(cr3) as u32;
+            let user_pages = crate::mm::count_user_pages(crate::mm::VmSpaceToken::for_registered_cr3(cr3)) as u32;
             let live_ticks = slot_live_ticks(entry.slot).max(entry.ticks) as u32;
             let mut name_buf = [0u8; 16];
             copy_name_16(&mut name_buf, entry.name_str().as_bytes());
@@ -338,7 +347,7 @@ pub fn collect_live_telemetry(
 }
 
 /// Returns a snapshot of live `cr3_phys` per scheduler slot (`0` when Free or Exited).
-pub fn snapshot_slot_cr3s() -> [u64; MAX_PROCESSES] {
+fn snapshot_slot_cr3s() -> [u64; MAX_PROCESSES] {
     let mut out = [0u64; MAX_PROCESSES];
     let table = SCHEDULER_LOCK.lock();
     let active_slot = super::active_slot();
@@ -357,4 +366,30 @@ pub fn snapshot_slot_cr3s() -> [u64; MAX_PROCESSES] {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SmpSchedStats {
+    pub smp_switches: u64,
+    pub ap_ring3_runs: u64,
+    pub futex_waits: u64,
+    pub futex_wakes: u64,
+    pub futex_woken_threads: u64,
+    pub resched_ipis: u64,
+}
+
+/// Captures live SMP Ring 3 scheduling and futex counters.
+pub fn smp_sched_stats() -> SmpSchedStats {
+    SmpSchedStats {
+        smp_switches: super::preempt::SMP_RING3_SWITCHES.load(Ordering::Relaxed),
+        ap_ring3_runs: super::preempt::AP_RING3_TASKS_RUN.load(Ordering::Relaxed),
+        futex_waits: super::futex::FUTEX_WAIT_CALLS.load(Ordering::Relaxed),
+        futex_wakes: super::futex::FUTEX_WAKE_CALLS.load(Ordering::Relaxed),
+        futex_woken_threads: super::futex::FUTEX_WOKEN_THREADS.load(Ordering::Relaxed),
+        resched_ipis: crate::arch::x86_64::irq::irq_counts().resched_ipi,
+    }
+}
+
+pub fn snapshot_slot_vm_spaces() -> [crate::mm::VmSpaceToken; MAX_PROCESSES] {
+    snapshot_slot_cr3s().map(crate::mm::VmSpaceToken::for_registered_cr3)
 }

@@ -60,6 +60,10 @@ fn protected_ram_entries() -> Vec<DiskFsFile> {
 /// Initializes `DiskFS v2`: mounts existing `"FIPSOS_DISKFS_V2"` disks, protects any
 /// external GPT/MBR or non-empty disks in RAM-only mode, and only formats completely zeroed disks.
 pub fn init_or_mount() -> Vec<DiskFsFile> {
+    assert!(
+        ops::verify_anti_wipe_on_read_error(),
+        "DiskFS anti-wipe guard invariant failed"
+    );
     if !ostd::storage::is_storage_ready() {
         ostd::early_println!("[DiskFS] Controlador SATA AHCI/NVMe no disponible, omitiendo montaje de disco.");
         ostd::fb_println!("[DiskFS] Controlador AHCI/NVMe no disponible.");
@@ -171,7 +175,13 @@ pub fn init_or_mount() -> Vec<DiskFsFile> {
         entries
     } else {
         let mut lba1_buf = [0u8; 512];
-        let _ = ostd::storage::read_sectors(1, 1, &mut lba1_buf);
+        let lba1_ok = ostd::storage::read_sectors(1, 1, &mut lba1_buf).is_ok();
+        if !lba1_ok {
+            PROTECTED_MODE.store(true, Ordering::Release);
+            ostd::early_println!("[DiskFS] Error E/S leyendo LBA 1 - Modo Protegido (Sin formateo)");
+            ostd::fb_println!("[DiskFS] Error E/S LBA 1 - Modo Protegido (Sin formateo)");
+            return protected_ram_entries();
+        }
 
         if is_external_gpt_or_mbr(&sb_buf, &lba1_buf) {
             PROTECTED_MODE.store(true, Ordering::Release);
@@ -184,10 +194,10 @@ pub fn init_or_mount() -> Vec<DiskFsFile> {
             return protected_ram_entries();
         }
 
-        if sb_buf.iter().any(|&b| b != 0) {
+        if !ops::should_auto_format_initial(true, &sb_buf, lba1_ok, &lba1_buf) {
             PROTECTED_MODE.store(true, Ordering::Release);
             ostd::early_println!(
-                "[DiskFS] Datos externos en LBA 0 (no ceros) - Modo Protegido (Sin formateo)"
+                "[DiskFS] Datos externos en LBA 0/1 (no ceros) - Modo Protegido (Sin formateo)"
             );
             ostd::fb_println!(
                 "[DiskFS] Datos externos detectados - Modo Protegido (Sin formateo)"

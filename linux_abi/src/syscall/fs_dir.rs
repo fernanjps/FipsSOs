@@ -3,31 +3,7 @@
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use ostd::mm::validate_user_buffer;
 
-use super::{get_active_program_name, get_cwd, resolve_path, set_cwd, GLOBAL_VFS};
-
-/// Linux `sys_readlink` (syscall 89): reads the target of a symbolic link (e.g. `/proc/self/exe`).
-pub fn sys_readlink(path_addr: u64, buf_addr: u64, bufsiz: usize) -> i64 {
-    let path_str = match read_user_cstr_path(path_addr) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    if path_str == "/proc/self/exe" || path_str.starts_with("/proc/") {
-        let prog = get_active_program_name();
-        let target = if prog.is_empty() {
-            b"/bin/busybox".as_slice()
-        } else {
-            prog.as_bytes()
-        };
-        let copy_len = target.len().min(bufsiz);
-        if write_user_bytes(buf_addr, &target[..copy_len]).is_err() {
-            -14
-        } else {
-            copy_len as i64
-        }
-    } else {
-        -2 // -ENOENT
-    }
-}
+use super::{get_cwd, GLOBAL_VFS};
 
 
 /// Linux `sys_getcwd` (syscall 79): copies current working directory into user buffer.
@@ -48,7 +24,7 @@ pub fn sys_getcwd(buf_addr: u64, size: usize) -> i64 {
 
 /// Linux `sys_chdir` (syscall 80): changes the process current working directory.
 pub fn sys_chdir(path_addr: u64) -> i64 {
-    let resolved = match read_user_resolved_path(path_addr) {
+    let resolved = match read_user_resolved_follow(path_addr, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -57,21 +33,27 @@ pub fn sys_chdir(path_addr: u64) -> i64 {
         return -2; // -ENOENT
     }
     drop(vfs);
-    set_cwd(resolved);
+    super::set_cwd(resolved);
     0
 }
 
 
 /// Linux `sys_mkdir` (syscall 83): creates a new directory.
 pub fn sys_mkdir(path_addr: u64, _mode: u64) -> i64 {
-    let resolved = match read_user_resolved_path(path_addr) {
+    let resolved = match read_user_resolved_follow(path_addr, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
     if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) {
         return e;
     }
-    if resolved.starts_with("/mnt/fat0/") {
+    if crate::ext2::split_ext2_path(&resolved).is_some() && resolved != "/mnt/ext2" {
+        return match crate::ext2::mkdir(&resolved, _mode as u16) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
+    if crate::fat32::is_fat32_path(&resolved) && resolved != "/mnt/fat0" && resolved != "/mnt/nvme0" {
         if let Err(e) = crate::fat32::mkdir(&resolved) {
             ostd::early_println!("[linux_abi::syscall] sys_mkdir error on fat32: {}", e);
             if e.contains("ya existe") {
@@ -149,6 +131,8 @@ pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
         let d_off: i64 = (offset + idx + 1) as i64;
         let d_type: u8 = if entry.is_dir {
             4 // DT_DIR
+        } else if entry.is_lnk {
+            10 // DT_LNK
         } else if entry.is_chr {
             2 // DT_CHR
         } else {
@@ -184,12 +168,12 @@ pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
 
 /// Linux `sys_access` (syscall 21): checks user's permissions for a file or directory.
 pub fn sys_access(path_user_addr: u64, _mode: u64) -> i64 {
-    let resolved = match read_user_resolved_path(path_user_addr) {
+    let resolved = match read_user_resolved_follow(path_user_addr, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
     let vfs = GLOBAL_VFS.lock();
-    if vfs.is_directory(&resolved) || vfs.get_file_size_by_path(&resolved).is_some() {
+    if vfs.path_exists(&resolved) {
         0
     } else {
         -2 // -ENOENT
@@ -197,9 +181,9 @@ pub fn sys_access(path_user_addr: u64, _mode: u64) -> i64 {
 }
 
 
-/// Linux `sys_unlink` (87) implementation for deleting a file from SATA DiskFS and VFS.
+/// Linux `sys_unlink` (87) implementation for deleting a file from SATA DiskFS, ext2, FAT32, and VFS.
 pub fn sys_unlink(path_user_addr: u64) -> i64 {
-    let resolved = match read_user_resolved_path(path_user_addr) {
+    let resolved = match read_user_resolved_follow(path_user_addr, false) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -210,8 +194,15 @@ pub fn sys_unlink(path_user_addr: u64) -> i64 {
     ostd::early_println!("[linux_abi::syscall] sys_unlink(\"{}\")", resolved);
     ostd::fb_println!("[linux_abi::syscall] sys_unlink(\"{}\")", resolved);
 
-    // If file is on /mnt/fat0/ or /disk/, delete from backing storage
-    if resolved.starts_with("/mnt/fat0/") {
+    if crate::ext2::split_ext2_path(&resolved).is_some() && resolved != "/mnt/ext2" {
+        return match crate::ext2::unlink(&resolved) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
+
+    // If file is on /mnt/fat0/, /mnt/nvme0/, or /disk/, delete from backing storage
+    if crate::fat32::is_fat32_path(&resolved) && resolved != "/mnt/fat0" && resolved != "/mnt/nvme0" {
         if let Err(e) = crate::fat32::unlink(&resolved) {
             if e.contains("Es un directorio") {
                 return -21i64; // -EISDIR
@@ -230,16 +221,17 @@ pub fn sys_unlink(path_user_addr: u64) -> i64 {
         }
     }
 
-    // Also remove from VFS in-memory cache if present
-    GLOBAL_VFS.lock().remove_node(&resolved);
-
+    let removed = crate::vfs::links::on_ram_unlink(&mut GLOBAL_VFS.lock(), &resolved).unwrap_or(false);
+    if !resolved.starts_with("/disk/") && !removed {
+        return -2;
+    }
     0
 }
 
 
 /// Linux `sys_rmdir` (syscall 84): removes a persistent or in-memory directory.
 pub fn sys_rmdir(path_user_addr: u64) -> i64 {
-    let resolved = match read_user_resolved_path(path_user_addr) {
+    let resolved = match read_user_resolved_follow(path_user_addr, false) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -250,11 +242,18 @@ pub fn sys_rmdir(path_user_addr: u64) -> i64 {
     ostd::early_println!("[linux_abi::syscall] sys_rmdir(\"{}\")", resolved);
     ostd::fb_println!("[linux_abi::syscall] sys_rmdir(\"{}\")", resolved);
 
-    if resolved == "/disk" || resolved == "/mnt/fat0" || resolved == "/" {
+    if resolved == "/disk" || resolved == "/mnt/fat0" || resolved == "/mnt/nvme0" || resolved == "/mnt/ext2" || resolved == "/" {
         return -16i64; // -EBUSY
     }
 
-    if resolved.starts_with("/mnt/fat0/") {
+    if crate::ext2::split_ext2_path(&resolved).is_some() {
+        return match crate::ext2::rmdir(&resolved) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
+
+    if crate::fat32::is_fat32_path(&resolved) {
         if let Err(e) = crate::fat32::rmdir(&resolved) {
             if e.contains("no vacio") {
                 return -39i64; // -ENOTEMPTY
@@ -293,8 +292,18 @@ pub fn sys_rmdir(path_user_addr: u64) -> i64 {
 /// Helper function to populate a 120-byte standard Linux `struct statfs`.
 pub fn fill_statfs(path: &str, buf_addr: u64) -> i64 {
     let mut buf = [0u8; 120];
-    let (f_type, bsize, blocks, bfree, bavail) = if path.starts_with("/mnt/fat0") {
-        (0x4d44i64, 4096i64, 8192i64, 7000i64, 7000i64)
+    let mut ext2_files = 10000i64;
+    let mut ext2_ffree = 9900i64;
+    let (f_type, bsize, blocks, bfree, bavail) = if crate::ext2::split_ext2_path(path).is_some() {
+        if let Some((tb, fb, ti, fi)) = crate::ext2::statfs_info() {
+            ext2_files = ti as i64;
+            ext2_ffree = fi as i64;
+            (0xef53i64, 4096i64, tb as i64, fb as i64, fb as i64)
+        } else {
+            (0xef53i64, 4096i64, 16384i64, 14000i64, 14000i64)
+        }
+    } else if crate::fat32::is_fat32_path(path) {
+        (0x4d44i64, 4096i64, 32768i64, 28000i64, 28000i64)
     } else if path.starts_with("/disk") {
         // SATA AHCI DiskFS: ~32MB volume (8192 blocks of 4096 bytes)
         (0xef53i64, 4096i64, 8192i64, 8000i64, 8000i64)
@@ -307,8 +316,8 @@ pub fn fill_statfs(path: &str, buf_addr: u64) -> i64 {
         (0x01021994i64, bsize, blocks, bfree, bfree)
     };
 
-    let files = 10000i64;
-    let ffree = 9900i64;
+    let files = ext2_files;
+    let ffree = ext2_ffree;
     let namelen = 255i64;
     let frsize = bsize;
     let flags = 0i64;
@@ -334,7 +343,7 @@ pub fn fill_statfs(path: &str, buf_addr: u64) -> i64 {
 
 /// Linux `sys_statfs` (syscall 137): gets filesystem statistics for a given path.
 pub fn sys_statfs(path_user_addr: u64, buf_addr: u64) -> i64 {
-    let resolved = match read_user_resolved_path(path_user_addr) {
+    let resolved = match read_user_resolved_follow(path_user_addr, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -383,9 +392,8 @@ fn read_user_raw_path(path_user_addr: u64) -> Result<alloc::string::String, i64>
     Ok(s)
 }
 
-pub(super) fn read_user_resolved_path(path_user_addr: u64) -> Result<alloc::string::String, i64> {
-    let raw = read_user_raw_path(path_user_addr)?;
-    Ok(resolve_path(&raw))
+fn read_user_resolved_follow(path_user_addr: u64, follow_final: bool) -> Result<alloc::string::String, i64> {
+    super::link_sys::read_user_resolved_follow(path_user_addr, follow_final)
 }
 
 fn validate_dirfd_or_abs(dirfd: i64, path_user_addr: u64) -> Result<(), i64> {
@@ -396,18 +404,64 @@ fn validate_dirfd_or_abs(dirfd: i64, path_user_addr: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Linux `sys_fsync` / `sys_fdatasync` (74 / 75): flushes open dirty file backing state to disk.
+/// Linux `sys_fsync` / `sys_fdatasync` (74 / 75): flushes open dirty file or block cache to disk.
 pub fn sys_fsync(fd: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
-    if let Some(pnode) = crate::vfs::get_process_node(slot, fd) {
-        if pnode.pipe.is_some() || pnode.is_device {
+    let pnode = crate::vfs::get_process_node(slot, fd);
+    let node_path = if let Some(ref pn) = pnode {
+        if pn.pipe.is_some() || (pn.is_device && crate::vfs::resolve_block_device(&pn.path).is_none()) {
             return -22; // -EINVAL
         }
+        Some(pn.path.clone())
+    } else {
+        GLOBAL_VFS.lock().get_node(fd).map(|n| n.path.clone())
+    };
+    if let Some(ref p) = node_path {
+        if let Some(bdev) = crate::vfs::resolve_block_device(p) {
+            return if ostd::storage::flush_device_cache(bdev).is_ok() { 0 } else { -5 };
+        }
     }
-    match GLOBAL_VFS.lock().fsync_fd(fd) {
-        Ok(()) => 0,
-        Err(e) => e,
+    let res = {
+        let mut vfs = GLOBAL_VFS.lock();
+        match vfs.fsync_fd(fd) {
+            Err(-9) => {
+                if let Some(mut pn) = pnode {
+                    vfs.fsync_node_vmo(&mut pn)
+                } else {
+                    Err(-9)
+                }
+            }
+            other => other,
+        }
+    };
+    if let Err(e) = res {
+        return e;
     }
+    if let Some(ref p) = node_path {
+        let _ = crate::vfs::page_cache::sync_range(ostd::mm::active_vm_space_token(), 0, 0, false);
+        if crate::ext2::split_ext2_path(p).is_some() {
+            if ostd::storage::flush_device_cache(ostd::storage::BlockDeviceId::Nvme0n1).is_err() {
+                return -5;
+            }
+        } else if let Some(bdev) = crate::fat32::device_for_path(p) {
+            if ostd::storage::flush_device_cache(bdev).is_err() {
+                return -5;
+            }
+        } else if p.starts_with("/disk/")
+            && ostd::storage::flush_device_cache(ostd::storage::BlockDeviceId::Sata0).is_err()
+        {
+            return -5;
+        }
+    }
+    0
+}
+
+/// Linux `sys_sync` (162): flushes all dirty Page Cache pages and block cache buffers across every physical disk.
+pub fn sys_sync() -> i64 {
+    if crate::vfs::page_cache::sync_all_dirty().is_err() {
+        return -5;
+    }
+    if ostd::storage::flush_all_caches().is_ok() { 0 } else { -5 }
 }
 
 /// Linux `sys_ftruncate` (77): truncates or zero-extends an open writable file descriptor.
@@ -445,7 +499,7 @@ pub fn sys_truncate(path_user_addr: u64, length: i64) -> i64 {
     if length < 0 || length > 16 * 1024 * 1024 {
         return -22;
     }
-    let resolved = match read_user_resolved_path(path_user_addr) {
+    let resolved = match read_user_resolved_follow(path_user_addr, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -460,7 +514,7 @@ pub fn sys_truncate(path_user_addr: u64, length: i64) -> i64 {
 
 /// Linux `sys_chmod` (90): validates target path exists and updates POSIX mode (capabilities preserved).
 pub fn sys_chmod(path_user_addr: u64) -> i64 {
-    let resolved = match read_user_resolved_path(path_user_addr) {
+    let resolved = match read_user_resolved_follow(path_user_addr, true) {
         Ok(p) => p,
         Err(e) => return e,
     };

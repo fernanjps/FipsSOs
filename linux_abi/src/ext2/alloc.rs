@@ -1,0 +1,162 @@
+#![forbid(unsafe_code)]
+
+//! Asignador y Liberador Atómico de Bloques e Inodos sobre Bitmaps `ext2` (`linux_abi::ext2::alloc`).
+
+use alloc::vec;
+
+use super::superblock::{read_block, write_block, Ext2Fs};
+
+/// Reserves one free data/indirect block in disk bitmaps, zeroes its 4 KiB contents, and syncs metadata.
+pub fn alloc_block(fs: &mut Ext2Fs) -> Result<u32, i64> {
+    if fs.sb.s_free_blocks_count == 0 {
+        return Err(-28); // -ENOSPC
+    }
+    let bs = fs.block_size();
+    let mut bmap = vec![0u8; bs];
+    let first_data = fs.sb.s_first_data_block;
+    let bpg = fs.sb.s_blocks_per_group;
+
+    for (g_idx, gd) in fs.groups.iter_mut().enumerate() {
+        if gd.bg_free_blocks_count == 0 {
+            continue;
+        }
+        read_block(&fs.span, gd.bg_block_bitmap, bs, &mut bmap).map_err(|_| -5i64)?;
+        let group_start = first_data.saturating_add((g_idx as u32).saturating_mul(bpg));
+        let group_limit = bpg.min(fs.sb.s_blocks_count.saturating_sub(group_start));
+
+        for bit in 0..group_limit {
+            let byte_idx = (bit / 8) as usize;
+            let mask = 1u8 << (bit % 8);
+            if byte_idx >= bs {
+                break;
+            }
+            if (bmap[byte_idx] & mask) == 0 {
+                let phys_blk = group_start + bit;
+                bmap[byte_idx] |= mask;
+                write_block(&fs.span, gd.bg_block_bitmap, bs, &bmap).map_err(|_| -5i64)?;
+
+                let zero = vec![0u8; bs];
+                write_block(&fs.span, phys_blk, bs, &zero).map_err(|_| -5i64)?;
+
+                gd.bg_free_blocks_count = gd.bg_free_blocks_count.saturating_sub(1);
+                fs.sb.s_free_blocks_count = fs.sb.s_free_blocks_count.saturating_sub(1);
+                fs.sync_meta().map_err(|_| -5i64)?;
+                return Ok(phys_blk);
+            }
+        }
+    }
+
+    Err(-28)
+}
+
+/// Frees physical block `phys_blk` in its group's block bitmap and updates free counters.
+pub fn free_block(fs: &mut Ext2Fs, phys_blk: u32) -> Result<(), i64> {
+    if phys_blk < fs.sb.s_first_data_block || phys_blk >= fs.sb.s_blocks_count {
+        return Ok(());
+    }
+    let rel = phys_blk - fs.sb.s_first_data_block;
+    let g_idx = (rel / fs.sb.s_blocks_per_group) as usize;
+    let bit = rel % fs.sb.s_blocks_per_group;
+    if g_idx >= fs.groups.len() {
+        return Ok(());
+    }
+
+    let bs = fs.block_size();
+    let mut bmap = vec![0u8; bs];
+    let bmap_blk = fs.groups[g_idx].bg_block_bitmap;
+    read_block(&fs.span, bmap_blk, bs, &mut bmap).map_err(|_| -5i64)?;
+
+    let byte_idx = (bit / 8) as usize;
+    let mask = 1u8 << (bit % 8);
+    if byte_idx < bs && (bmap[byte_idx] & mask) != 0 {
+        bmap[byte_idx] &= !mask;
+        write_block(&fs.span, bmap_blk, bs, &bmap).map_err(|_| -5i64)?;
+        fs.groups[g_idx].bg_free_blocks_count =
+            fs.groups[g_idx].bg_free_blocks_count.saturating_add(1);
+        fs.sb.s_free_blocks_count = fs.sb.s_free_blocks_count.saturating_add(1);
+        fs.sync_meta().map_err(|_| -5i64)?;
+    }
+    Ok(())
+}
+
+/// Reserves a free inode (`>= EXT2_FIRST_INO` / `s_first_ino`) and updates group counters.
+pub fn alloc_inode(fs: &mut Ext2Fs, is_dir: bool) -> Result<u32, i64> {
+    if fs.sb.s_free_inodes_count == 0 {
+        return Err(-28); // -ENOSPC
+    }
+    let bs = fs.block_size();
+    let mut imap = vec![0u8; bs];
+    let ipg = fs.sb.s_inodes_per_group;
+    let min_ino = fs.sb.s_first_ino.max(11);
+
+    for (g_idx, gd) in fs.groups.iter_mut().enumerate() {
+        if gd.bg_free_inodes_count == 0 {
+            continue;
+        }
+        read_block(&fs.span, gd.bg_inode_bitmap, bs, &mut imap).map_err(|_| -5i64)?;
+        let group_inos = ipg.min(
+            fs.sb
+                .s_inodes_count
+                .saturating_sub((g_idx as u32).saturating_mul(ipg)),
+        );
+
+        for bit in 0..group_inos {
+            let ino = (g_idx as u32) * ipg + bit + 1;
+            if ino < min_ino {
+                continue;
+            }
+            let byte_idx = (bit / 8) as usize;
+            let mask = 1u8 << (bit % 8);
+            if byte_idx >= bs {
+                break;
+            }
+            if (imap[byte_idx] & mask) == 0 {
+                imap[byte_idx] |= mask;
+                write_block(&fs.span, gd.bg_inode_bitmap, bs, &imap).map_err(|_| -5i64)?;
+                gd.bg_free_inodes_count = gd.bg_free_inodes_count.saturating_sub(1);
+                if is_dir {
+                    gd.bg_used_dirs_count = gd.bg_used_dirs_count.saturating_add(1);
+                }
+                fs.sb.s_free_inodes_count = fs.sb.s_free_inodes_count.saturating_sub(1);
+                fs.sync_meta().map_err(|_| -5i64)?;
+                return Ok(ino);
+            }
+        }
+    }
+
+    Err(-28)
+}
+
+/// Releases inode `ino` back into its group's inode bitmap when `i_links_count == 0`.
+pub fn free_inode(fs: &mut Ext2Fs, ino: u32, is_dir: bool) -> Result<(), i64> {
+    if ino == 0 || ino > fs.sb.s_inodes_count {
+        return Ok(());
+    }
+    let ipg = fs.sb.s_inodes_per_group;
+    let g_idx = ((ino - 1) / ipg) as usize;
+    let bit = (ino - 1) % ipg;
+    if g_idx >= fs.groups.len() {
+        return Ok(());
+    }
+
+    let bs = fs.block_size();
+    let mut imap = vec![0u8; bs];
+    let imap_blk = fs.groups[g_idx].bg_inode_bitmap;
+    read_block(&fs.span, imap_blk, bs, &mut imap).map_err(|_| -5i64)?;
+
+    let byte_idx = (bit / 8) as usize;
+    let mask = 1u8 << (bit % 8);
+    if byte_idx < bs && (imap[byte_idx] & mask) != 0 {
+        imap[byte_idx] &= !mask;
+        write_block(&fs.span, imap_blk, bs, &imap).map_err(|_| -5i64)?;
+        fs.groups[g_idx].bg_free_inodes_count =
+            fs.groups[g_idx].bg_free_inodes_count.saturating_add(1);
+        if is_dir {
+            fs.groups[g_idx].bg_used_dirs_count =
+                fs.groups[g_idx].bg_used_dirs_count.saturating_sub(1);
+        }
+        fs.sb.s_free_inodes_count = fs.sb.s_free_inodes_count.saturating_add(1);
+        fs.sync_meta().map_err(|_| -5i64)?;
+    }
+    Ok(())
+}

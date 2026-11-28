@@ -2,7 +2,7 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use kernel_objects::{HandleId, KernelObject, Rights, Vmo, VmoUsage};
+use kernel_objects::{KernelObject, Rights, Vmo, VmoUsage};
 
 use crate::tarfs::TarFs;
 use super::devfs_sysfs::*;
@@ -40,48 +40,9 @@ impl CapabilityVfs {
         self.directories.insert(String::from("/tmp"));
 
         // Standard streams /dev/stdin (0), /dev/stdout (1), /dev/stderr (2)
-        self.devices.insert(FD_STDIN, VfsDeviceNode {
-            fd: FD_STDIN,
-            path: String::from("/dev/stdin"),
-            handle: HandleId::null(),
-            file_size: 0,
-            is_device: true,
-            offset: 0,
-            flags: 0,
-            is_dir: false,
-            dirty: false,
-            pipe: None,
-            is_pipe_write: false,
-            socket_id: None,
-        });
-        self.devices.insert(FD_STDOUT, VfsDeviceNode {
-            fd: FD_STDOUT,
-            path: String::from("/dev/stdout"),
-            handle: HandleId::null(),
-            file_size: 0,
-            is_device: true,
-            offset: 0,
-            flags: 0,
-            is_dir: false,
-            dirty: false,
-            pipe: None,
-            is_pipe_write: false,
-            socket_id: None,
-        });
-        self.devices.insert(FD_STDERR, VfsDeviceNode {
-            fd: FD_STDERR,
-            path: String::from("/dev/stderr"),
-            handle: HandleId::null(),
-            file_size: 0,
-            is_device: true,
-            offset: 0,
-            flags: 0,
-            is_dir: false,
-            dirty: false,
-            pipe: None,
-            is_pipe_write: false,
-            socket_id: None,
-        });
+        self.devices.insert(FD_STDIN, VfsDeviceNode::new_console(FD_STDIN, "/dev/stdin"));
+        self.devices.insert(FD_STDOUT, VfsDeviceNode::new_console(FD_STDOUT, "/dev/stdout"));
+        self.devices.insert(FD_STDERR, VfsDeviceNode::new_console(FD_STDERR, "/dev/stderr"));
 
         const DEVICE_VMO_SIZE: usize = 1024 * 1024; // 1 MiB Zero-Copy buffer per accelerator node
 
@@ -388,13 +349,22 @@ impl CapabilityVfs {
             self.directories.insert(String::from("/mnt/fat0"));
             crate::fat32::format::seed_default_files();
         }
+        if crate::fat32::mount_or_init_nvme_gpt().is_some() {
+            self.directories.insert(String::from("/mnt"));
+            self.directories.insert(String::from("/mnt/nvme0"));
+            crate::fat32::format::seed_nvme_default_files();
+        }
+        if crate::ext2::init_ext2_mount() {
+            self.directories.insert(String::from("/mnt"));
+            self.directories.insert(String::from("/mnt/ext2"));
+        }
 
         // 1. Mount /proc and /sys nodes lazily (content generated on open/read via dynamic_sysfs_text)
         ostd::early_println!("[VFS] Montando /proc y /sys...");
         ostd::fb_println!("[VFS] Montando /proc y /sys...");
         ostd::fb_console::flush_console();
 
-        let lazy_nodes: [(&str, bool, bool); 14] = [
+        let lazy_nodes: &[(&str, bool, bool)] = &[
             (PATH_SYS_HWMON, true, true),
             (PATH_BAT0_CAPACITY, false, true),
             (PATH_BAT0_STATUS, false, true),
@@ -407,10 +377,14 @@ impl CapabilityVfs {
             (PATH_ETC_MTAB, true, false),
             (PATH_PROC_UPTIME, true, false),
             (PATH_PROC_VERSION, false, false),
+            (PATH_PROC_INTERRUPTS, false, false),
             (PATH_PROC_CPUINFO, true, false),
             (PATH_PROC_STAT, true, false),
+            (PATH_PROC_PARTITIONS, false, false),
+            (PATH_PROC_NET_DEV, false, false),
+            (PATH_PROC_PERF, false, false),
         ];
-        for (path, writable, register_dev) in lazy_nodes {
+        for &(path, writable, register_dev) in lazy_nodes {
             let vmo = Vmo::new(4096, VmoUsage::InitramfsFile).expect("VMO lazy sysfs/procfs fail");
             let rights = if writable {
                 Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER
@@ -430,8 +404,30 @@ impl CapabilityVfs {
             }
         }
 
+        for &(bdev, bpath) in &[
+            (ostd::storage::BlockDeviceId::Sata0, PATH_DEV_SDA),
+            (ostd::storage::BlockDeviceId::Sata0, PATH_DEV_SATA0),
+            (ostd::storage::BlockDeviceId::Nvme0n1, PATH_DEV_NVME0N1),
+        ] {
+            if ostd::storage::is_device_ready(bdev) {
+                let bsz = ostd::storage::device_size_bytes(bdev) as usize;
+                self.record_parent_dirs(bpath);
+                self.register_file(String::from(bpath), kernel_objects::HandleId::null(), bsz, true);
+            }
+        }
+        for part in ostd::storage::gpt::list_partitions() {
+            let ppath = match part.dev {
+                ostd::storage::BlockDeviceId::Nvme0n1 => alloc::format!("/dev/nvme0n1p{}", part.index),
+                ostd::storage::BlockDeviceId::Sata0 => alloc::format!("/dev/sda{}", part.index),
+            };
+            let psz = part.total_sectors.saturating_mul(512) as usize;
+            self.record_parent_dirs(&ppath);
+            self.register_file(ppath, kernel_objects::HandleId::null(), psz, true);
+        }
+
         // /etc/resolv.conf and /etc/hosts for libc network resolution
-        let resolv_text = "nameserver 10.0.2.3\n";
+        let dns_ip = ostd::net::current_dns_ipv4();
+        let resolv_text = alloc::format!("nameserver {}.{}.{}.{}\n", dns_ip[0], dns_ip[1], dns_ip[2], dns_ip[3]);
         let resolv_vmo = Vmo::new(4096, VmoUsage::InitramfsFile).expect("VMO /etc/resolv.conf fail");
         let _ = resolv_vmo.write(0, resolv_text.as_bytes());
         let resolv_handle = self.handle_table.insert(

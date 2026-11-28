@@ -20,16 +20,29 @@ pub fn bsp_idle_hlt() {
     BSP_IDLE_HLT.store(false, Ordering::Release);
 }
 
-/// Records a hardware LAPIC periodic timer IRQ on the Application Processor (`AP`).
-pub fn on_ap_timer_irq(lapic_id: u32) {
-    for c in CPU_CONTROLS.iter().skip(1) {
+/// Records a hardware LAPIC periodic timer IRQ on an Application Processor (`AP`),
+/// driving preemptive SMP Ring 3 scheduling and Ring 3 signal delivery when `CS & 3 == 3`.
+pub fn on_ap_timer_irq(
+    lapic_id: u32,
+    tf: &mut crate::arch::sigframe::IrqTrapFrame,
+    fpu_bytes: *mut u8,
+) {
+    let mut cpu_idx: usize = 1;
+    for (idx, c) in CPU_CONTROLS.iter().enumerate().skip(1) {
         if c.online.load(Ordering::Acquire) && c.lapic_id.load(Ordering::Acquire) as u32 == lapic_id {
-            c.irq_ticks.fetch_add(1, Ordering::Relaxed);
-            return;
+            cpu_idx = idx;
+            break;
         }
     }
-    if MAX_CPUS > 1 && CPU_CONTROLS[1].online.load(Ordering::Acquire) {
-        CPU_CONTROLS[1].irq_ticks.fetch_add(1, Ordering::Relaxed);
+    let blk = &CPU_CONTROLS[cpu_idx.min(MAX_CPUS - 1)];
+    blk.irq_ticks.fetch_add(1, Ordering::Relaxed);
+
+    if (tf.cs & 0b11) == 3 {
+        blk.compute_ticks.fetch_add(1, Ordering::Relaxed);
+        super::RING3_TICKS.fetch_add(1, Ordering::Relaxed);
+        super::telemetry::bump_slot_tick(blk.active_proc_slot.load(Ordering::Relaxed));
+        super::preempt::on_timer_preempt_ring3(cpu_idx, tf, fpu_bytes);
+        crate::arch::x86_64::sigframe::deliver_signal_on_irq_frame(tf, fpu_bytes);
     }
 }
 
@@ -155,6 +168,11 @@ pub fn ap_worker_loop(cpu_id: u32) -> ! {
 
     loop {
         let mut did_work = false;
+
+        // 0. Run any Ready SMP Ring 3 thread or background process on this AP core
+        if super::preempt::run_ready_task_on_ap(idx) {
+            did_work = true;
+        }
 
         // 1. Poll non-blocking network/remote console & drain Zero-Syscall IPC rings on AP (outside IRQ)
         if idx == 1 {

@@ -10,13 +10,19 @@ pub const TSS_SELECTOR: u16 = 0x28;
 /// Interrupt Stack Table index (1-based) used for Double Faults (`#DF`).
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 1;
 
-const STACK_SIZE: usize = 16 * 1024; // 16 KiB per stack
+const STACK_SIZE: usize = 32 * 1024; // 32 KiB per stack
+const DF_STACK_SIZE: usize = 8 * 1024; // 8 KiB IST1 stack per AP
 
 #[repr(C, align(16))]
 struct AlignedStack([u8; STACK_SIZE]);
 
+#[repr(C, align(16))]
+struct DfStack([u8; DF_STACK_SIZE]);
+
 static mut RING0_STACK: AlignedStack = AlignedStack([0; STACK_SIZE]);
 static mut DOUBLE_FAULT_STACK: AlignedStack = AlignedStack([0; STACK_SIZE]);
+static mut AP_IRQ_STACKS: [AlignedStack; 16] = [const { AlignedStack([0; STACK_SIZE]) }; 16];
+static mut AP_DF_STACKS: [DfStack; 16] = [const { DfStack([0; DF_STACK_SIZE]) }; 16];
 
 /// Architectural 64-bit Task State Segment (TSS).
 #[repr(C, packed)]
@@ -139,11 +145,13 @@ pub fn init() {
 
 /// Initializes a dedicated GDT and TSS for an Application Processor (`AP`),
 /// loading `GDTR`, resetting segment registers (`CS=0x08`, `DS/ES/SS=0x10`), and loading `TR=0x28`.
-pub unsafe fn init_ap_gdt(cpu_id: usize, stack_top: u64) {
+pub unsafe fn init_ap_gdt(cpu_id: usize, _stack_top: u64) {
     let idx = cpu_id.min(15);
+    let irq_top = (&raw const AP_IRQ_STACKS[idx]).cast::<u8>().add(STACK_SIZE) as u64;
+    let df_top = (&raw const AP_DF_STACKS[idx]).cast::<u8>().add(DF_STACK_SIZE) as u64;
     let tss = &raw mut AP_TSS[idx];
-    (*tss).privilege_stack_table[0] = stack_top;
-    (*tss).interrupt_stack_table[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = stack_top;
+    (*tss).privilege_stack_table[0] = irq_top;
+    (*tss).interrupt_stack_table[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = df_top;
     (*tss).iomap_base = size_of::<TaskStateSegment>() as u16;
 
     let tss_base = tss as u64;

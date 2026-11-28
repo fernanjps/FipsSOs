@@ -8,6 +8,7 @@ pub struct DirEntryInfo {
     pub name: String,
     pub is_dir: bool,
     pub is_chr: bool,
+    pub is_lnk: bool,
     pub size: usize,
 }
 
@@ -64,7 +65,10 @@ fn path_basename(path: &str) -> &str {
 impl CapabilityVfs {
     pub fn is_directory(&self, path: &str) -> bool {
         let norm = normalize_path(path);
-        if norm == "/mnt/fat0" || norm.starts_with("/mnt/fat0/") {
+        if crate::ext2::split_ext2_path(&norm).is_some() {
+            return crate::ext2::is_dir(&norm);
+        }
+        if crate::fat32::is_fat32_path(&norm) {
             return crate::fat32::is_dir(&norm);
         }
         self.directories.contains(&norm)
@@ -83,7 +87,37 @@ impl CapabilityVfs {
         let mut entries = alloc::vec::Vec::new();
         let mut seen = alloc::collections::BTreeSet::new();
 
-        if norm_dir == "/mnt/fat0" || norm_dir.starts_with("/mnt/fat0/") {
+        if crate::ext2::split_ext2_path(&norm_dir).is_some() {
+            for (name, is_dir, size) in [
+                (String::from("."), true, 4096),
+                (String::from(".."), true, 4096),
+            ] {
+                seen.insert(name.clone());
+                entries.push(DirEntryInfo {
+                    name,
+                    is_dir,
+                    is_chr: false,
+                    is_lnk: false,
+                    size,
+                });
+            }
+            if let Ok(ext_entries) = crate::ext2::list_dir(&norm_dir) {
+                for ee in ext_entries {
+                    if seen.insert(ee.name.clone()) {
+                        entries.push(DirEntryInfo {
+                            name: ee.name,
+                            is_dir: ee.is_dir,
+                            is_chr: false,
+                            is_lnk: ee.is_symlink,
+                            size: ee.size as usize,
+                        });
+                    }
+                }
+            }
+            return entries;
+        }
+
+        if crate::fat32::is_fat32_path(&norm_dir) {
             let fat_entries = crate::fat32::list_dir(&norm_dir);
             for (name, is_dir, size) in [
                 (String::from("."), true, 4096),
@@ -94,6 +128,7 @@ impl CapabilityVfs {
                     name,
                     is_dir,
                     is_chr: false,
+                    is_lnk: false,
                     size,
                 });
             }
@@ -103,6 +138,7 @@ impl CapabilityVfs {
                         name: fe.name,
                         is_dir: fe.is_dir,
                         is_chr: false,
+                        is_lnk: false,
                         size: fe.size as usize,
                     });
                 }
@@ -114,12 +150,14 @@ impl CapabilityVfs {
             name: String::from("."),
             is_dir: true,
             is_chr: false,
+            is_lnk: false,
             size: 4096,
         });
         entries.push(DirEntryInfo {
             name: String::from(".."),
             is_dir: true,
             is_chr: false,
+            is_lnk: false,
             size: 4096,
         });
         seen.insert(String::from("."));
@@ -138,6 +176,7 @@ impl CapabilityVfs {
                         name,
                         is_dir: true,
                         is_chr: false,
+                        is_lnk: false,
                         size: 4096,
                     });
                 }
@@ -155,9 +194,22 @@ impl CapabilityVfs {
                         name,
                         is_dir: false,
                         is_chr: meta.is_device,
+                        is_lnk: false,
                         size: meta.file_size,
                     });
                 }
+            }
+        }
+
+        for sym_name in super::links::list_ram_symlinks_in(&norm_dir) {
+            if seen.insert(sym_name.clone()) {
+                entries.push(DirEntryInfo {
+                    name: sym_name,
+                    is_dir: false,
+                    is_chr: false,
+                    is_lnk: true,
+                    size: 0,
+                });
             }
         }
 

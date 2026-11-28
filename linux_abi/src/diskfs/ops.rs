@@ -12,7 +12,7 @@ pub(crate) fn format_and_create_initial() -> Vec<DiskFsFile> {
     if super::is_protected_mode() {
         return Vec::new();
     }
-    const INITIAL_CONTENT: &[u8] = b"[DiskFS v2] FipSOs v6.3 Framekernel Sistema de Archivos Persistente activo!\nRegistro inicial guardado en LBA 64.\n";
+    const INITIAL_CONTENT: &[u8] = b"[DiskFS v2] FipSOs v6.4 Framekernel Sistema de Archivos Persistente activo!\nRegistro inicial guardado en LBA 64.\n";
 
     // 1. Superblock (LBA 0)
     let mut sb_buf = [0u8; 512];
@@ -100,6 +100,48 @@ pub(crate) fn format_and_create_initial() -> Vec<DiskFsFile> {
 }
 
 /// Creates a persistent directory in DiskFS.
+/// Validates that LBA 0 holds a valid `DISKFS_MAGIC` superblock. Never formats on I/O errors.
+fn validate_superblock_or_eio() -> Result<[u8; 512], &'static str> {
+    let mut sb_buf = [0u8; 512];
+    ostd::storage::read_sectors(0, 1, &mut sb_buf)
+        .map_err(|_| "EIO: fallo al leer superbloque DiskFS")?;
+    if &sb_buf[0..16] != DISKFS_MAGIC {
+        return Err("EIO: superbloque DiskFS invalido o corrupto (sin auto-formateo)");
+    }
+    Ok(sb_buf)
+}
+
+/// Pure anti-wipe policy predicate: initial DiskFS auto-format is permitted ONLY when both
+/// LBA 0 and LBA 1 were read cleanly (`Ok`) and verified completely zero-filled.
+pub(crate) fn should_auto_format_initial(
+    lba0_read_ok: bool,
+    lba0: &[u8; 512],
+    lba1_read_ok: bool,
+    lba1: &[u8; 512],
+) -> bool {
+    lba0_read_ok
+        && lba1_read_ok
+        && lba0.iter().all(|&b| b == 0)
+        && lba1.iter().all(|&b| b == 0)
+}
+
+/// Verifies at boot that transient read errors or non-zero foreign disk headers never trigger
+/// automatic DiskFS formatting.
+pub fn verify_anti_wipe_on_read_error() -> bool {
+    let zeros = [0u8; 512];
+    let mut nonzero = [0u8; 512];
+    nonzero[0] = 0xAA;
+    let ok = !should_auto_format_initial(false, &zeros, true, &zeros)
+        && !should_auto_format_initial(true, &zeros, false, &zeros)
+        && !should_auto_format_initial(true, &nonzero, true, &zeros)
+        && !should_auto_format_initial(true, &zeros, true, &nonzero)
+        && should_auto_format_initial(true, &zeros, true, &zeros);
+    if ok {
+        ostd::early_println!("[DiskFS::guard] Anti-wipe guard verified (EIO/non-zero never auto-formats)");
+    }
+    ok
+}
+
 pub fn create_directory(path: &str) -> Result<(), &'static str> {
     if super::is_protected_mode() {
         return Ok(());
@@ -113,11 +155,7 @@ pub fn create_directory(path: &str) -> Result<(), &'static str> {
         return Ok(());
     }
 
-    let mut sb_buf = [0u8; 512];
-    if ostd::storage::read_sectors(0, 1, &mut sb_buf).is_err() || &sb_buf[0..16] != DISKFS_MAGIC {
-        let _ = format_and_create_initial();
-        let _ = ostd::storage::read_sectors(0, 1, &mut sb_buf);
-    }
+    let mut sb_buf = validate_superblock_or_eio()?;
 
     let mut inode_buf = read_inode_table()?;
     let mut free_slot = None;
@@ -254,11 +292,7 @@ pub fn save_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
 
     let norm_path = normalize_disk_path(path);
 
-    let mut sb_buf = [0u8; 512];
-    if ostd::storage::read_sectors(0, 1, &mut sb_buf).is_err() || &sb_buf[0..16] != DISKFS_MAGIC {
-        let _ = format_and_create_initial();
-        let _ = ostd::storage::read_sectors(0, 1, &mut sb_buf);
-    }
+    let mut sb_buf = validate_superblock_or_eio()?;
 
     let mut inode_buf = read_inode_table()?;
     let mut bitmap = read_bitmap()?;
@@ -375,7 +409,7 @@ pub fn save_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
 pub fn save_persistent_note(ticks: u64) -> Result<(), &'static str> {
     let ahci = ostd::storage::ahci_snapshot();
     let note_text = alloc::format!(
-        "[DiskFS v2] Nota persistente de usuario FipSOs v6.3 Framekernel\n\
+        "[DiskFS v2] Nota persistente de usuario FipSOs v7.1 Framekernel\n\
          Timestamp IRQ0: {} ticks\n\
          Dispositivo: Intel ICH9 SATA AHCI 00:1f.2 (Port {})\n\
          LBA Lecturas: {} sectores | LBA Escrituras: {} sectores\n\

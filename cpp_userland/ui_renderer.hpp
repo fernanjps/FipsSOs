@@ -212,7 +212,11 @@ struct CompositorState {
     char     ai_guard_raw[48];
     int      ai_guard_len;
     fipsos::FipsosLiveTelemetry live_tel;
+    fipsos::PerfSnapshotPacket  perf_snap;
     uint64_t live_probe_tsc;
+    uint32_t live_ctr_count;
+    uint32_t live_ctr_seq;
+    char     live_ctr_status[128];
 };
 
 extern CompositorState g_ui;

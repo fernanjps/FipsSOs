@@ -23,6 +23,14 @@ fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
         Ok(Some(build_uptime_text()))
     } else if path == PATH_PROC_VERSION {
         Ok(Some(build_version_text()))
+    } else if path == PATH_PROC_INTERRUPTS {
+        Ok(Some(build_interrupts_text()))
+    } else if path == PATH_PROC_PARTITIONS {
+        Ok(Some(super::block_dev::build_partitions_text()))
+    } else if path == PATH_PROC_NET_DEV {
+        Ok(Some(super::block_dev::build_net_dev_text()))
+    } else if path == PATH_PROC_PERF {
+        Ok(Some(crate::syscall::perf_sys::build_proc_perf_text()))
     } else if path == PATH_PROC_CPUINFO {
         Ok(Some(build_cpuinfo_text()))
     } else if path == PATH_PROC_STAT {
@@ -46,52 +54,6 @@ fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
 }
 
 impl CapabilityVfs {
-    fn open_fat32(&mut self, path: &str, flags: u64) -> Result<u64, i64> {
-        const O_CREAT: u64 = 0x40;
-        const O_TRUNC: u64 = 0x200;
-        const O_APPEND: u64 = 0x400;
-
-        if !crate::fat32::is_mounted() {
-            return Err(-2i64); // -ENOENT
-        }
-
-        let data = match crate::fat32::read_file(path) {
-            Ok(bytes) => {
-                if (flags & O_TRUNC) != 0 {
-                    crate::fat32::write_file(path, &[]).map_err(|_| -5i64)?;
-                    alloc::vec::Vec::new()
-                } else {
-                    bytes
-                }
-            }
-            Err(_) => {
-                if (flags & O_CREAT) != 0 {
-                    crate::fat32::write_file(path, &[]).map_err(|_| -2i64)?;
-                    alloc::vec::Vec::new()
-                } else {
-                    return Err(-2i64); // -ENOENT
-                }
-            }
-        };
-
-        let file_size = data.len();
-        let alloc_len = file_size.max(512 * 1024);
-        let file_vmo = Vmo::new(alloc_len, VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
-        if !data.is_empty() {
-            file_vmo.write(0, &data).map_err(|_| -22i64)?;
-        }
-        let file_handle = self.handle_table.insert(
-            Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-        );
-        let fd = self.alloc_fd();
-        let mut node = VfsDeviceNode::new_vmo(fd, String::from(path), file_handle, file_size, false);
-        node.flags = flags;
-        node.offset = if (flags & O_APPEND) != 0 { file_size } else { 0 };
-        self.devices.insert(fd, node);
-        Ok(fd)
-    }
-
     pub fn open(&mut self, raw_path: &str, flags: u64) -> Result<u64, i64> {
         let path = normalize_path(raw_path);
         const O_CREAT: u64 = 0x40;
@@ -113,8 +75,11 @@ impl CapabilityVfs {
             return Ok(fd);
         }
 
-        if path.starts_with("/mnt/fat0/") {
-            return self.open_fat32(&path, flags);
+        if crate::ext2::split_ext2_path(&path).is_some() && path != "/mnt/ext2" {
+            return self.open_backing_fs(&path, flags, true);
+        }
+        if crate::fat32::is_fat32_path(&path) && path != "/mnt/fat0" && path != "/mnt/nvme0" {
+            return self.open_backing_fs(&path, flags, false);
         }
 
         // Check if file exists in registered_files
@@ -124,14 +89,15 @@ impl CapabilityVfs {
             let fd = self.alloc_fd();
 
             if (flags & O_TRUNC) != 0 && !meta.is_device {
+                if path.starts_with("/disk/") {
+                    crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
+                }
                 meta.file_size = 0;
                 if let Some(entry) = self.registered_files.get_mut(&path) {
                     entry.file_size = 0;
                 }
-                self.shared_vmo_state.remove(&meta.handle.raw());
-                if path.starts_with("/disk/") {
-                    let _ = crate::diskfs::save_file(&path, &[]);
-                }
+                self.shared_vmo_state.insert(meta.handle.raw(), (0, true));
+                super::links::sync_shared_handle_size(self, meta.handle, 0);
             }
 
             let mut node = VfsDeviceNode::new_vmo(fd, path.clone(), meta.handle, meta.file_size, meta.is_device);
@@ -157,8 +123,15 @@ impl CapabilityVfs {
 
         // If file does not exist, check O_CREAT
         if (flags & O_CREAT) != 0 {
-            let alloc_len = 512 * 1024;
+            let alloc_len = if path.starts_with("/containers/") {
+                1536 * 1024
+            } else {
+                512 * 1024
+            };
             let file_vmo = Vmo::new(alloc_len, VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
+            if path.starts_with("/disk/") {
+                crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
+            }
             let file_handle = self.handle_table.insert(
                 Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
                 Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
@@ -169,11 +142,6 @@ impl CapabilityVfs {
             let fd = self.alloc_fd();
             let mut node = VfsDeviceNode::new_vmo(fd, path.clone(), file_handle, 0, false);
             node.flags = flags;
-
-            if path.starts_with("/disk/") {
-                let _ = crate::diskfs::save_file(&path, &[]);
-            }
-
             self.devices.insert(fd, node);
             ostd::early_println!("[linux_abi::vfs] Archivo creado: \"{}\" -> fd={}", path, fd);
             return Ok(fd);
@@ -204,8 +172,16 @@ impl CapabilityVfs {
             return Ok(0);
         }
         if let Some(node) = self.devices.remove(&fd) {
+            if let Some(eid) = node.epoll_id {
+                crate::syscall::epoll::destroy_epoll_instance(eid);
+                return Ok(0);
+            }
             if let Some(sock_id) = node.socket_id {
-                let _ = ostd::net::tcp::close(sock_id);
+                let _ = ostd::net::close_any_socket(sock_id);
+                return Ok(0);
+            }
+            if let Some(uid) = node.unix_sock_id {
+                super::unix_sock::close(uid);
                 return Ok(0);
             }
             if let Some(ref p) = node.pipe {
@@ -225,11 +201,17 @@ impl CapabilityVfs {
         Err(-9i64) // -EBADF
     }
 
-    /// Reads up to `dst.len()` bytes from the `Vmo`, socket, or pipe backing `fd`.
+    /// Reads up to `dst.len()` bytes from the `Vmo`, socket, block device, or pipe backing `fd`.
     pub fn read_file(&mut self, fd: u64, dst: &mut [u8]) -> Result<usize, i64> {
         let node = self.devices.get_mut(&fd).ok_or(-9i64)?;
+        if let Some(pid) = node.perf_id {
+            return crate::syscall::perf_sys::read_perf_counter(pid, dst);
+        }
         if let Some(sock_id) = node.socket_id {
-            return ostd::net::tcp::recv(sock_id, dst);
+            return ostd::net::socket_read(sock_id, dst);
+        }
+        if let Some(uid) = node.unix_sock_id {
+            return super::unix_sock::read(uid, dst, false);
         }
         if let Some(ref pipe) = node.pipe {
             if node.is_pipe_write {
@@ -249,6 +231,11 @@ impl CapabilityVfs {
         if node.path == PATH_AUDIO {
             return ostd::arch::x86_64::audio::read_audio(dst);
         }
+        if let Some(target) = super::block_dev::resolve_block_target(&node.path) {
+            let n = super::block_dev::read_block_target_bytes(target, node.offset as u64, dst).map_err(|_| -5i64)?;
+            node.offset += n;
+            return Ok(n);
+        }
 
         let entry = self
             .handle_table
@@ -260,19 +247,27 @@ impl CapabilityVfs {
             return Ok(0); // EOF
         }
         let available = node.file_size - node.offset;
+        let start_off = node.offset;
         let to_read = dst.len().min(available);
         if to_read > 0 {
-            vmo.read(node.offset, &mut dst[..to_read]).map_err(|_| -22i64)?;
+            vmo.read(start_off, &mut dst[..to_read]).map_err(|_| -22i64)?;
+            super::page_cache::overlay_read(&node.path, start_off, &mut dst[..to_read]);
             node.offset += to_read;
         }
         Ok(to_read)
     }
 
-    /// Writes up to `src.len()` bytes to the `Vmo`, socket, or pipe backing `fd`.
+    /// Writes up to `src.len()` bytes to the `Vmo`, socket, block device, or pipe backing `fd`.
     pub fn write_file(&mut self, fd: u64, src: &[u8]) -> Result<usize, i64> {
         let node = self.devices.get_mut(&fd).ok_or(-9i64)?;
+        if node.perf_id.is_some() {
+            return Err(-9i64);
+        }
         if let Some(sock_id) = node.socket_id {
-            return ostd::net::tcp::send(sock_id, src);
+            return ostd::net::socket_write(sock_id, src);
+        }
+        if let Some(uid) = node.unix_sock_id {
+            return super::unix_sock::write(uid, src, false);
         }
         if let Some(ref pipe) = node.pipe {
             if !node.is_pipe_write {
@@ -290,6 +285,11 @@ impl CapabilityVfs {
         }
         if node.path == PATH_AUDIO {
             return ostd::arch::x86_64::audio::write_audio(src);
+        }
+        if let Some(target) = super::block_dev::resolve_block_target(&node.path) {
+            let n = super::block_dev::write_block_target_bytes(target, node.offset as u64, src).map_err(|_| -5i64)?;
+            node.offset += n;
+            return Ok(n);
         }
         if node.path == PATH_BAT0_PROFILE {
             let text = core::str::from_utf8(src).map_err(|_| -22i64)?;
@@ -333,32 +333,42 @@ impl CapabilityVfs {
                 vmo.write(cur_size, &zeros).map_err(|_| -22i64)?;
             }
         }
-        vmo.write(node.offset, &src[..to_write]).map_err(|_| -22i64)?;
+        let write_start = node.offset;
+        vmo.write(write_start, &src[..to_write]).map_err(|_| -22i64)?;
+        super::page_cache::overlay_write(&node.path, write_start, &src[..to_write]);
         node.offset += to_write;
         node.file_size = cur_size.max(node.offset);
-        if let Some(meta) = self.registered_files.get_mut(&node.path) {
-            meta.file_size = node.file_size;
-        }
         node.dirty = true;
-        self.shared_vmo_state.insert(node.handle.raw(), (node.file_size, true));
+        let shared_handle = node.handle;
+        let updated_size = node.file_size;
+        let node_path = node.path.clone();
+        if let Some(meta) = self.registered_files.get_mut(&node_path) {
+            meta.file_size = updated_size;
+        }
+        self.shared_vmo_state.insert(shared_handle.raw(), (updated_size, true));
+        super::links::sync_shared_handle_size(self, shared_handle, updated_size);
 
         Ok(to_write)
     }
 
-    /// Seeks the file offset of `fd`.
+    /// Seeks the file offset of `fd` (supporting regular files and physical block devices).
     pub fn lseek(&mut self, fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
         let node = self.devices.get_mut(&fd).ok_or(-9i64)?;
-        if node.is_device || node.pipe.is_some() {
+        let target_opt = super::block_dev::resolve_block_target(&node.path);
+        if (node.is_device && target_opt.is_none()) || node.pipe.is_some() {
             return Err(-29i64); // -ESPIPE
         }
         const SEEK_SET: u64 = 0;
         const SEEK_CUR: u64 = 1;
         const SEEK_END: u64 = 2;
+        let end_size = target_opt
+            .map(|t| t.size_bytes() as i64)
+            .unwrap_or(node.file_size as i64);
 
         let new_offset = match whence {
             SEEK_SET => offset,
             SEEK_CUR => (node.offset as i64).saturating_add(offset),
-            SEEK_END => (node.file_size as i64).saturating_add(offset),
+            SEEK_END => end_size.saturating_add(offset),
             _ => return Err(-22i64),
         };
         if new_offset < 0 {
@@ -434,6 +444,29 @@ impl CapabilityVfs {
         Ok(fd)
     }
 
+    /// Binds an epoll instance ID to a new VFS file descriptor.
+    pub fn register_epoll_id(&mut self, epoll_id: u64) -> Result<u64, i64> {
+        let fd = self.alloc_fd();
+        let node = VfsDeviceNode::new_epoll(fd, epoll_id);
+        self.devices.insert(fd, node);
+        Ok(fd)
+    }
+
+    pub fn register_perf_id(&mut self, perf_id: u64) -> Result<u64, i64> {
+        let fd = self.alloc_fd();
+        let node = VfsDeviceNode::new_perf(fd, perf_id);
+        self.devices.insert(fd, node);
+        Ok(fd)
+    }
+
+    /// Binds an `AF_UNIX` socket endpoint ID to a new VFS file descriptor.
+    pub fn register_unix_socket_id(&mut self, unix_id: u64, flags: u64) -> Result<u64, i64> {
+        let fd = self.alloc_fd();
+        let node = VfsDeviceNode::new_unix_socket(fd, unix_id, flags);
+        self.devices.insert(fd, node);
+        Ok(fd)
+    }
+
     /// Returns the underlying TCP socket ID for `fd`, if it is a socket descriptor.
     pub fn get_socket_id(&self, fd: u64) -> Option<u64> {
         self.devices.get(&fd).and_then(|node| node.socket_id)
@@ -460,7 +493,10 @@ impl CapabilityVfs {
         if norm == PATH_DEV_NULL || (norm.starts_with("/containers/") && norm.ends_with("/dev/null")) {
             return Some(0);
         }
-        if norm == "/mnt/fat0" || norm.starts_with("/mnt/fat0/") {
+        if crate::ext2::split_ext2_path(&norm).is_some() {
+            return crate::ext2::stat_path(&norm).ok().map(|st| st.size as usize);
+        }
+        if crate::fat32::is_fat32_path(&norm) {
             return crate::fat32::stat_path(&norm).map(|(_, sz)| sz);
         }
         if let Ok(Some(text)) = dynamic_sysfs_text(&norm) {
@@ -475,8 +511,15 @@ impl CapabilityVfs {
     /// Reads the entire contents of a mounted `TarFs` file by path (used by `sys_execve` to load ELF64 binaries).
     pub fn read_all_by_path(&self, path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
         let norm = normalize_path(path);
-        if norm.starts_with("/mnt/fat0/") {
-            return crate::fat32::read_file(&norm).map_err(|_| -2i64);
+        if crate::ext2::split_ext2_path(&norm).is_some() && norm != "/mnt/ext2" {
+            let mut data = crate::ext2::read_file_all(&norm)?;
+            super::page_cache::overlay_read(&norm, 0, &mut data);
+            return Ok(data);
+        }
+        if crate::fat32::is_fat32_path(&norm) && norm != "/mnt/fat0" && norm != "/mnt/nvme0" {
+            let mut data = crate::fat32::read_file(&norm).map_err(|_| -2i64)?;
+            super::page_cache::overlay_read(&norm, 0, &mut data);
+            return Ok(data);
         }
         if let Some(text) = dynamic_sysfs_text(&norm)? {
             return Ok(text.into_bytes());

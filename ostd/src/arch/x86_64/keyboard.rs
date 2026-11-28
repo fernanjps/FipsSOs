@@ -421,6 +421,11 @@ pub fn try_pop_key_nonblocking() -> Option<u8> {
     super::serial::try_read_byte()
 }
 
+/// Non-blocking check returning `true` if a decoded key byte is queued in the PS/2 ring buffer.
+pub fn has_pending_key() -> bool {
+    KEYBOARD.try_lock().map_or(false, |k| k.len > 0)
+}
+
 /// Cooperatively waits for the next console/keyboard input event without 100% CPU busy-waiting,
 /// polling PS/2, USB xHCI HID, TCP remote console, and UART COM1 between `sti; hlt; cli` cycles.
 pub fn wait_for_input_event() -> u8 {

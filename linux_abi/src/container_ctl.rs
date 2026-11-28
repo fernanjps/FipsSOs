@@ -92,7 +92,7 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
                 used_pages: 0,
                 peak_pages: 0,
                 name: if name.is_empty() { format!("ctr-{}", cid) } else { name },
-                image: if image.is_empty() { String::from("fipsos/base:6.3") } else { image },
+                image: if image.is_empty() { String::from("fipsos/base:6.4") } else { image },
                 root_path,
                 hostname: if hostname.is_empty() { format!("ctr-{}", cid) } else { hostname },
             };
@@ -170,6 +170,7 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
             *c = ContainerSlot::empty();
             0
         }
+        7..=9 => crate::container_img::dispatch_image_op(op, data_ptr, &image, &root_path),
         _ => -22,
     }
 }
@@ -180,19 +181,19 @@ fn share_vfs_file(vfs: &mut CapabilityVfs, src: &str, dst: &str) {
     }
 }
 
-/// Seeds `/containers/base-rootfs` (`fipsos/base:6.3`) and `/containers/ai-rootfs` (`fipsos/ai-runtime:6.3`)
-/// using Zero-Copy VMO capability sharing for existing system binaries.
+/// Seeds `/containers/base-rootfs` (`fipsos/base:6.4`) and `/containers/ai-rootfs` (`fipsos/ai-runtime:6.4`)
+/// using Zero-Copy VMO capability sharing for existing system binaries and dynamic libraries.
 pub fn seed_container_images(vfs: &mut CapabilityVfs) {
     let _ = FIPSOS_IOCTL_CONTAINER_CTL;
     vfs.add_directory("/containers");
     for &(root, is_ai) in &[("/containers/base-rootfs", false), ("/containers/ai-rootfs", true)] {
-        for sub in ["", "/bin", "/etc", "/dev"] {
+        for sub in ["", "/bin", "/lib", "/etc", "/dev"] {
             vfs.add_directory(&format!("{}{}", root, sub));
         }
         let release_text = if is_ai {
-            "NAME=\"FipSOs AI Container Runtime\"\nVERSION=\"6.3\"\nIMAGE=\"fipsos/ai-runtime:6.3\"\n"
+            "NAME=\"FipSOs AI Container Runtime\"\nVERSION=\"6.4\"\nIMAGE=\"fipsos/ai-runtime:6.4\"\n"
         } else {
-            "NAME=\"FipSOs Base Container\"\nVERSION=\"6.3\"\nIMAGE=\"fipsos/base:6.3\"\n"
+            "NAME=\"FipSOs Base Container\"\nVERSION=\"6.4\"\nIMAGE=\"fipsos/base:6.4\"\n"
         };
         if let Ok(vmo) = Vmo::new(4096, VmoUsage::InitramfsFile) {
             let _ = vmo.write(0, release_text.as_bytes());
@@ -206,7 +207,19 @@ pub fn seed_container_images(vfs: &mut CapabilityVfs) {
         for applet in ["busybox", "uname", "ls", "cat", "echo", "pwd", "sh"] {
             share_vfs_file(vfs, "/bin/busybox", &format!("{}/bin/{}", root, applet));
         }
-        for bin in ["/bin/fipsos_sh.elf", "/bin/lua", "/bin/fips_ai", "/bin/c_std_app.elf", "/bin/sample_tool.elf"] {
+        for lib in ["/lib/ld-fipsos.so", "/lib/libfips_dyn.so"] {
+            if let Some(fname) = lib.rsplit('/').next() {
+                share_vfs_file(vfs, lib, &format!("{}/lib/{}", root, fname));
+            }
+        }
+        for bin in [
+            "/bin/fipsos_sh.elf",
+            "/bin/lua",
+            "/bin/fips_ai",
+            "/bin/c_std_app.elf",
+            "/bin/sample_tool.elf",
+            "/bin/dyn_hello.elf",
+        ] {
             if let Some(fname) = bin.rsplit('/').next() {
                 share_vfs_file(vfs, bin, &format!("{}/bin/{}", root, fname));
             }
@@ -218,4 +231,5 @@ pub fn seed_container_images(vfs: &mut CapabilityVfs) {
             share_vfs_file(vfs, "/models/avatar_v1.bin", &format!("{}/models/avatar_v1.bin", root));
         }
     }
+    crate::container_img::seed_default_images();
 }

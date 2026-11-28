@@ -1,0 +1,274 @@
+#![forbid(unsafe_code)]
+
+//! Process capability handle syscalls (`SYS_FIPS_CAP = 501`) and lifecycle inheritance (`fork`/`exec`/`exit`).
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec;
+use kernel_objects::{
+    Channel, ChannelError, ChannelTransferError, HandleError, HandleId, HandleTable, KernelObject,
+    Rights, Vmo, VmoUsage,
+};
+use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
+use ostd::sync::SpinLock;
+
+pub const SYS_FIPS_CAP: u64 = 501;
+
+pub const FIPS_CAP_CREATE_VMO: u64 = 1;
+pub const FIPS_CAP_READ_VMO: u64 = 2;
+pub const FIPS_CAP_WRITE_VMO: u64 = 3;
+pub const FIPS_CAP_DUPLICATE: u64 = 4;
+pub const FIPS_CAP_CHAN_CREATE: u64 = 5;
+pub const FIPS_CAP_CHAN_SEND: u64 = 6;
+pub const FIPS_CAP_CHAN_RECV: u64 = 7;
+pub const FIPS_CAP_CLOSE: u64 = 8;
+pub const FIPS_CAP_COUNT: u64 = 9;
+
+static PROCESS_CAP_TABLES: SpinLock<BTreeMap<u64, HandleTable>> = SpinLock::new(BTreeMap::new());
+
+#[inline]
+fn active_cap_owner() -> u64 {
+    ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot())
+}
+
+fn map_handle_err(err: HandleError) -> i64 {
+    match err {
+        HandleError::NotFound(_) => -9,          // -EBADF
+        HandleError::AccessDenied { .. } => -13, // -EACCES
+        HandleError::WrongObjectType { .. } => -22, // -EINVAL
+    }
+}
+
+fn map_channel_err(err: ChannelError) -> i64 {
+    match err {
+        ChannelError::PeerClosed => -32,        // -EPIPE
+        ChannelError::PayloadTooLarge(_) => -90, // -EMSGSIZE
+        ChannelError::TooManyHandles(_) => -22, // -EINVAL
+    }
+}
+
+/// Clones parent capability `HandleTable` into `child_slot` on `fork`/`clone`.
+pub fn on_fork_slot(parent_owner: u64, child_slot: u64) {
+    let mut map = PROCESS_CAP_TABLES.lock();
+    let cloned = map
+        .get(&parent_owner)
+        .map(HandleTable::clone_for_fork)
+        .unwrap_or_else(HandleTable::new);
+    map.insert(child_slot, cloned);
+}
+
+/// Enforces `execve` capability confinement: clones from `src_owner` (if spawning a new child slot)
+/// and drops handles lacking `Rights::TRANSFER`.
+pub fn on_exec_slot(src_owner: u64, dst_slot: u64) -> usize {
+    let mut map = PROCESS_CAP_TABLES.lock();
+    if src_owner != dst_slot {
+        let inherited = map
+            .get(&src_owner)
+            .map(HandleTable::clone_for_fork)
+            .unwrap_or_else(HandleTable::new);
+        map.insert(dst_slot, inherited);
+    }
+    map.get_mut(&dst_slot)
+        .map(HandleTable::retain_for_exec)
+        .unwrap_or(0)
+}
+
+/// Closes all capability handles belonging to exiting/reaped `owner_slot`.
+pub fn on_exit_slot(owner_slot: u64) -> usize {
+    let mut map = PROCESS_CAP_TABLES.lock();
+    if let Some(mut tbl) = map.remove(&owner_slot) {
+        tbl.close_all()
+    } else {
+        0
+    }
+}
+
+fn cap_create_vmo(tbl: &mut HandleTable, size_bytes: usize, rights_raw: u64, tag_ptr: u64) -> i64 {
+    if size_bytes == 0 || size_bytes > 4 * 1024 * 1024 {
+        return -22; // -EINVAL
+    }
+    let aligned = size_bytes.div_ceil(4096) * 4096;
+    let vmo = match Vmo::new(aligned, VmoUsage::ProcessMemory) {
+        Ok(v) => v,
+        Err(_) => return -12, // -ENOMEM
+    };
+    if tag_ptr != 0 {
+        let copy_len = size_bytes.min(256);
+        let mut buf = vec![0u8; copy_len];
+        if read_user_bytes(tag_ptr, &mut buf).is_err() {
+            return -14; // -EFAULT
+        }
+        if vmo.write(0, &buf).is_err() {
+            return -22;
+        }
+    }
+    let rights = Rights::from_bits_truncate(rights_raw as u32);
+    let hid = tbl.insert(vmo as Arc<dyn KernelObject>, rights);
+    hid.raw() as i64
+}
+
+fn cap_read_vmo(tbl: &HandleTable, raw_id: u64, user_dst: u64, len: usize) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    if len > 65536 {
+        return -22;
+    }
+    let hid = HandleId::from_raw(raw_id as u32);
+    let entry = match tbl.get(hid, Rights::READ) {
+        Ok(e) => e,
+        Err(e) => return map_handle_err(e),
+    };
+    let vmo = match entry.as_vmo() {
+        Ok(v) => v,
+        Err(e) => return map_handle_err(e),
+    };
+    let max_len = len.min(vmo.size_bytes());
+    let mut kbuf = vec![0u8; max_len];
+    if vmo.read(0, &mut kbuf).is_err() {
+        return -22;
+    }
+    if write_user_bytes(user_dst, &kbuf).is_err() {
+        return -14; // -EFAULT
+    }
+    max_len as i64
+}
+
+fn cap_write_vmo(tbl: &HandleTable, raw_id: u64, user_src: u64, len: usize) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    if len > 65536 {
+        return -22;
+    }
+    let hid = HandleId::from_raw(raw_id as u32);
+    let entry = match tbl.get(hid, Rights::WRITE) {
+        Ok(e) => e,
+        Err(e) => return map_handle_err(e),
+    };
+    let vmo = match entry.as_vmo() {
+        Ok(v) => v,
+        Err(e) => return map_handle_err(e),
+    };
+    if len > vmo.size_bytes() {
+        return -28; // -ENOSPC
+    }
+    let mut kbuf = vec![0u8; len];
+    if read_user_bytes(user_src, &mut kbuf).is_err() {
+        return -14; // -EFAULT
+    }
+    if vmo.write(0, &kbuf).is_err() {
+        return -22;
+    }
+    len as i64
+}
+
+fn cap_chan_create(tbl: &mut HandleTable, out_pair_ptr: u64) -> i64 {
+    let (ch_a, ch_b) = Channel::create_pair();
+    let base_rights = Rights::READ | Rights::WRITE | Rights::TRANSFER | Rights::DUPLICATE;
+    let ha = tbl.insert(ch_a as Arc<dyn KernelObject>, base_rights).raw();
+    let hb = tbl.insert(ch_b as Arc<dyn KernelObject>, base_rights).raw();
+    let mut pair_bytes = [0u8; 8];
+    pair_bytes[0..4].copy_from_slice(&ha.to_le_bytes());
+    pair_bytes[4..8].copy_from_slice(&hb.to_le_bytes());
+    if write_user_bytes(out_pair_ptr, &pair_bytes).is_err() {
+        let _ = tbl.remove(HandleId::from_raw(ha));
+        let _ = tbl.remove(HandleId::from_raw(hb));
+        return -14;
+    }
+    0
+}
+
+fn cap_chan_send(tbl: &mut HandleTable, ch_raw: u64, xfer_raw: u64, atten_raw: u64) -> i64 {
+    let ch_id = HandleId::from_raw(ch_raw as u32);
+    let xfer_id = HandleId::from_raw(xfer_raw as u32);
+    let ch_obj = {
+        let entry = match tbl.get(ch_id, Rights::WRITE) {
+            Ok(e) => e,
+            Err(e) => return map_handle_err(e),
+        };
+        if entry.as_channel().is_err() {
+            return -22;
+        }
+        Arc::clone(entry.object())
+    };
+    let Some(ch) = ch_obj.as_channel() else {
+        return -22;
+    };
+    let attenuated = if atten_raw == u64::MAX {
+        None
+    } else {
+        Some(Rights::from_bits_truncate(atten_raw as u32))
+    };
+    match ch.send_transferred(tbl, vec![], &[(xfer_id, attenuated)]) {
+        Ok(()) => 0,
+        Err(ChannelTransferError::Handle(e)) => map_handle_err(e),
+        Err(ChannelTransferError::Channel(e)) => map_channel_err(e),
+    }
+}
+
+fn cap_chan_recv(tbl: &mut HandleTable, ch_raw: u64, out_handle_ptr: u64) -> i64 {
+    if ostd::mm::validate_user_buffer(out_handle_ptr, 4, true).is_err() {
+        return -14;
+    }
+    let ch_id = HandleId::from_raw(ch_raw as u32);
+    let ch_obj = {
+        let entry = match tbl.get(ch_id, Rights::READ) {
+            Ok(e) => e,
+            Err(e) => return map_handle_err(e),
+        };
+        if entry.as_channel().is_err() {
+            return -22;
+        }
+        Arc::clone(entry.object())
+    };
+    let Some(ch) = ch_obj.as_channel() else {
+        return -22;
+    };
+    match ch.recv_transferred(tbl) {
+        Ok(Some((_, _, installed))) => {
+            let new_raw = installed.first().map(|h| h.raw()).unwrap_or(0);
+            if write_user_bytes(out_handle_ptr, &new_raw.to_le_bytes()).is_err() {
+                for handle in installed {
+                    let _ = tbl.remove(handle);
+                }
+                return -14;
+            }
+            new_raw as i64
+        }
+        Ok(None) => -11, // -EAGAIN
+        Err(e) => map_channel_err(e),
+    }
+}
+
+/// FipSOs capability authority syscall (`SYS_FIPS_CAP = 501`).
+pub fn sys_fips_cap(cmd: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
+    let owner = active_cap_owner();
+    let mut map = PROCESS_CAP_TABLES.lock();
+    let tbl = map.entry(owner).or_insert_with(HandleTable::new);
+    match cmd {
+        FIPS_CAP_CREATE_VMO => cap_create_vmo(tbl, arg1 as usize, arg2, arg3),
+        FIPS_CAP_READ_VMO => cap_read_vmo(tbl, arg1, arg2, arg3 as usize),
+        FIPS_CAP_WRITE_VMO => cap_write_vmo(tbl, arg1, arg2, arg3 as usize),
+        FIPS_CAP_DUPLICATE => {
+            let hid = HandleId::from_raw(arg1 as u32);
+            let new_rights = Rights::from_bits_truncate(arg2 as u32);
+            match tbl.duplicate(hid, new_rights) {
+                Ok(new_id) => new_id.raw() as i64,
+                Err(e) => map_handle_err(e),
+            }
+        }
+        FIPS_CAP_CHAN_CREATE => cap_chan_create(tbl, arg1),
+        FIPS_CAP_CHAN_SEND => cap_chan_send(tbl, arg1, arg2, arg3),
+        FIPS_CAP_CHAN_RECV => cap_chan_recv(tbl, arg1, arg2),
+        FIPS_CAP_CLOSE => {
+            let hid = HandleId::from_raw(arg1 as u32);
+            match tbl.remove(hid) {
+                Ok(_) => 0,
+                Err(e) => map_handle_err(e),
+            }
+        }
+        FIPS_CAP_COUNT => tbl.len() as i64,
+        _ => -22, // -EINVAL
+    }
+}

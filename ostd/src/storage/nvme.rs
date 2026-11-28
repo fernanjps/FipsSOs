@@ -8,7 +8,11 @@ use crate::bus::pcie::{probe_nvme_controller, PciDevice};
 use crate::mm::dma::VmFrame;
 use crate::mm::{map_kernel_mmio, VirtAddr};
 use crate::sync::SpinLock;
-use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use super::nvme_queue::{
+    mmio_read32, mmio_write32, mmio_write64, submit_cmd, submit_cmd_raw, NvmeQueue,
+    NVME_CMD_TIMEOUT_MS,
+};
 
 /// MMIO aperture size for NVMe BAR0 (16 KiB).
 pub const NVME_MMIO_SIZE: usize = 0x4000;
@@ -35,8 +39,6 @@ const ADMIN_OPC_IDENTIFY: u8 = 0x06;
 const NVM_OPC_WRITE: u8 = 0x01;
 const NVM_OPC_READ: u8 = 0x02;
 
-const NVME_CMD_TIMEOUT_MS: u64 = 1_500;
-
 /// Architectural telemetry snapshot for the NVMe controller.
 #[derive(Debug, Clone, Copy)]
 pub struct NvmeTelemetry {
@@ -60,37 +62,6 @@ pub struct NvmeTelemetry {
     pub sectors_written: u64,
 }
 
-struct NvmeQueue {
-    qid: u16,
-    depth: u16,
-    sq_frame: VmFrame,
-    cq_frame: VmFrame,
-    sq_tail: u16,
-    cq_head: u16,
-    cq_phase: u8,
-}
-
-impl NvmeQueue {
-    fn new(qid: u16, depth: u16) -> Option<Self> {
-        let sq_frame = VmFrame::allocate().ok()?;
-        let cq_frame = VmFrame::allocate().ok()?;
-        // SAFETY: Frames are valid 4 KiB DMA regions owned exclusively by NvmeQueue.
-        unsafe {
-            core::ptr::write_bytes(sq_frame.vaddr() as *mut u8, 0, 4096);
-            core::ptr::write_bytes(cq_frame.vaddr() as *mut u8, 0, 4096);
-        }
-        Some(Self {
-            qid,
-            depth,
-            sq_frame,
-            cq_frame,
-            sq_tail: 0,
-            cq_head: 0,
-            cq_phase: 1,
-        })
-    }
-}
-
 struct NvmeState {
     _pci_dev: PciDevice,
     mmio_base: VirtAddr,
@@ -106,120 +77,16 @@ static NVME_READY: AtomicBool = AtomicBool::new(false);
 static TOTAL_SECTORS: AtomicU64 = AtomicU64::new(0);
 static SECTORS_READ: AtomicU64 = AtomicU64::new(0);
 static SECTORS_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static NVME_MSI_IRQS: AtomicU64 = AtomicU64::new(0);
+static NVME_IO_BUSY: AtomicBool = AtomicBool::new(false);
 
 static NVME_STATE: SpinLock<Option<NvmeState>> = SpinLock::new(None);
 
 const EMPTY_TELEMETRY: NvmeTelemetry = NvmeTelemetry {
-    present: false,
-    vendor_id: 0,
-    device_id: 0,
-    bus: 0,
-    device: 0,
-    function: 0,
-    bar0_phys: 0,
-    version_major: 0,
-    version_minor: 0,
-    version_tertiary: 0,
-    mqes: 0,
-    admin_q_depth: 0,
-    rdy: false,
-    cfs: false,
-    io_queues_ready: false,
-    total_sectors: 0,
-    sectors_read: 0,
-    sectors_written: 0,
+    present: false, vendor_id: 0, device_id: 0, bus: 0, device: 0, function: 0, bar0_phys: 0,
+    version_major: 0, version_minor: 0, version_tertiary: 0, mqes: 0, admin_q_depth: 0,
+    rdy: false, cfs: false, io_queues_ready: false, total_sectors: 0, sectors_read: 0, sectors_written: 0,
 };
-
-#[inline]
-unsafe fn mmio_read32(base: VirtAddr, offset: usize) -> u32 {
-    core::ptr::read_volatile((base + offset as u64) as *const u32)
-}
-
-#[inline]
-unsafe fn mmio_write32(base: VirtAddr, offset: usize, val: u32) {
-    core::ptr::write_volatile((base + offset as u64) as *mut u32, val);
-}
-
-#[inline]
-unsafe fn mmio_write64(base: VirtAddr, offset: usize, val: u64) {
-    core::ptr::write_volatile((base + offset as u64) as *mut u32, val as u32);
-    core::ptr::write_volatile((base + offset as u64 + 4) as *mut u32, (val >> 32) as u32);
-}
-
-#[inline]
-unsafe fn write_doorbell(base: VirtAddr, dstrd: u8, qid: u16, is_cq: bool, val: u16) {
-    let idx = (2usize * (qid as usize)) + if is_cq { 1 } else { 0 };
-    let offset = 0x1000usize + idx * (4usize << dstrd);
-    mmio_write32(base, offset, val as u32);
-}
-
-/// Submits a 64-byte NVMe Submission Queue Entry onto `queue` and polls for its CQE.
-unsafe fn submit_cmd(
-    mmio_base: VirtAddr,
-    dstrd: u8,
-    queue: &mut NvmeQueue,
-    cid: u16,
-    opcode: u8,
-    nsid: u32,
-    prp1: u64,
-    cdw10: u32,
-    cdw11: u32,
-    cdw12: u32,
-) -> Result<u32, &'static str> {
-    let mut sqe = [0u32; 16];
-    sqe[0] = (opcode as u32) | ((cid as u32) << 16);
-    sqe[1] = nsid;
-    sqe[6] = prp1 as u32;
-    sqe[7] = (prp1 >> 32) as u32;
-    sqe[10] = cdw10;
-    sqe[11] = cdw11;
-    sqe[12] = cdw12;
-
-    let sq_entry_ptr = (queue.sq_frame.vaddr() + (queue.sq_tail as u64) * 64) as *mut u32;
-    for (idx, word) in sqe.iter().enumerate() {
-        core::ptr::write_volatile(sq_entry_ptr.add(idx), *word);
-    }
-
-    fence(Ordering::SeqCst);
-    queue.sq_tail = (queue.sq_tail + 1) % queue.depth;
-    write_doorbell(mmio_base, dstrd, queue.qid, false, queue.sq_tail);
-
-    let cq_entry_ptr = (queue.cq_frame.vaddr() + (queue.cq_head as u64) * 16) as *const u32;
-    let mut timed_out = true;
-    let mut dw0 = 0u32;
-    let mut dw3 = 0u32;
-
-    let deadline = crate::time::tsc_deadline_ms(NVME_CMD_TIMEOUT_MS);
-    while !crate::time::tsc_expired(deadline) {
-        fence(Ordering::Acquire);
-        dw3 = core::ptr::read_volatile(cq_entry_ptr.add(3));
-        let phase = ((dw3 >> 16) & 1) as u8;
-        if phase == queue.cq_phase {
-            dw0 = core::ptr::read_volatile(cq_entry_ptr);
-            timed_out = false;
-            break;
-        }
-        core::hint::spin_loop();
-    }
-
-    if timed_out {
-        return Err("Timeout esperando CQE de NVMe");
-    }
-
-    queue.cq_head += 1;
-    if queue.cq_head >= queue.depth {
-        queue.cq_head = 0;
-        queue.cq_phase ^= 1;
-    }
-    write_doorbell(mmio_base, dstrd, queue.qid, true, queue.cq_head);
-
-    let status_code = (dw3 >> 17) & 0x7FFF;
-    if status_code != 0 {
-        return Err("Error de estado en CQE de NVMe");
-    }
-
-    Ok(dw0)
-}
 
 /// Discovers, initializes, and brings up Admin + I/O Queue Pairs on the PCIe NVMe controller.
 pub fn init() {
@@ -328,8 +195,13 @@ pub fn init() {
     let mut io_queues_ready = false;
     let mut total_sectors = 0u64;
     if rdy && !cfs {
+        #[cfg(target_arch = "x86_64")]
+        let dest_apic = crate::arch::x86_64::ioapic::bsp_apic_id();
+        #[cfg(not(target_arch = "x86_64"))]
+        let dest_apic = 0u8;
+        let irq_on = crate::bus::msi::enable_msi_or_msix(pci_dev, 0x43, dest_apic, true, "nvme-io").is_some();
         let cq_cdw10 = (((IO_QUEUE_DEPTH - 1) as u32) << 16) | 1u32;
-        let cq_cdw11 = 0x0000_0001u32; // Physically Contiguous (PC=1)
+        let cq_cdw11 = if irq_on { 0x0000_0003u32 } else { 0x0000_0001u32 }; // PC=1 | IEN=1, IV=0
         let sq_cdw10 = (((IO_QUEUE_DEPTH - 1) as u32) << 16) | 1u32;
         let sq_cdw11 = (1u32 << 16) | 0x0000_0001u32; // CQID=1, PC=1
 
@@ -372,38 +244,23 @@ pub fn init() {
 
     TOTAL_SECTORS.store(total_sectors, Ordering::Release);
     let telem = NvmeTelemetry {
-        present: true,
-        vendor_id: pci_dev.vendor_id,
-        device_id: pci_dev.device_id,
-        bus: pci_dev.bus,
-        device: pci_dev.device,
-        function: pci_dev.function,
-        bar0_phys,
-        version_major: ver_major,
-        version_minor: ver_minor,
-        version_tertiary: ver_tert,
-        mqes,
-        admin_q_depth: ADMIN_QUEUE_DEPTH,
-        rdy,
-        cfs,
-        io_queues_ready,
-        total_sectors,
-        sectors_read: 0,
-        sectors_written: 0,
+        present: true, vendor_id: pci_dev.vendor_id, device_id: pci_dev.device_id,
+        bus: pci_dev.bus, device: pci_dev.device, function: pci_dev.function, bar0_phys,
+        version_major: ver_major, version_minor: ver_minor, version_tertiary: ver_tert,
+        mqes, admin_q_depth: ADMIN_QUEUE_DEPTH, rdy, cfs, io_queues_ready, total_sectors,
+        sectors_read: 0, sectors_written: 0,
     };
 
     *NVME_STATE.lock() = Some(NvmeState {
-        _pci_dev: pci_dev,
-        mmio_base,
-        dstrd,
-        _admin_q: admin_q,
-        io_q,
-        bounce_frame,
-        next_cid: cid.max(1),
-        telemetry: telem,
+        _pci_dev: pci_dev, mmio_base, dstrd, _admin_q: admin_q, io_q,
+        bounce_frame, next_cid: cid.max(1), telemetry: telem,
     });
-
     NVME_READY.store(io_queues_ready, Ordering::Release);
+
+    if io_queues_ready && total_sectors > 0 {
+        let mut boot_sec = [0u8; 512];
+        let _ = read_sectors(0, 1, &mut boot_sec);
+    }
 
     let cap_mib = (total_sectors * 512) / (1024 * 1024);
     crate::early_println!(
@@ -414,6 +271,22 @@ pub fn init() {
         "[NVMe] Controladora v{}.{}.{} RDY={} | {} MiB | DMA I/O Queues={}",
         ver_major, ver_minor, ver_tert, rdy as u8, cap_mib, if io_queues_ready { "OK(QID=1)" } else { "OFF" }
     );
+}
+
+/// Lock-free hardware MSI/MSI-X interrupt handler invoked on IDT vector `0x43`.
+pub fn on_msi_irq() {
+    super::nvme_queue::bump_irq_epoch();
+    NVME_MSI_IRQS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn msi_irq_count() -> u64 {
+    NVME_MSI_IRQS.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn irq_wakeup_count() -> u64 {
+    super::nvme_queue::irq_wakeup_count()
 }
 
 /// Returns total addressable 512-byte sectors reported by NVMe Namespace 1 (`0` if unavailable).
@@ -452,66 +325,93 @@ fn transfer_sectors_internal(
         }
     }
 
-    let mut guard = NVME_STATE.lock();
-    let state = guard.as_mut().ok_or("Controladora NVMe no inicializada")?;
-    if !state.telemetry.io_queues_ready {
-        return Err("Colas NVMe I/O (IOSQ/IOCQ) no activas");
-    }
-    if state.telemetry.total_sectors > 0
-        && lba.saturating_add(sector_count as u64) > state.telemetry.total_sectors
-    {
-        return Err("LBA NVMe fuera de rango");
-    }
+    let _io = super::block::BlockIoGuard::lock(&NVME_IO_BUSY);
+    let (mmio_base, dstrd, bounce_vaddr, bounce_paddr, mut cur, mut next_cid) = {
+        let mut guard = NVME_STATE.lock();
+        let state = guard.as_mut().ok_or("Controladora NVMe no inicializada")?;
+        if !state.telemetry.io_queues_ready {
+            return Err("Colas NVMe I/O (IOSQ/IOCQ) no activas");
+        }
+        if state.telemetry.total_sectors > 0
+            && lba.saturating_add(sector_count as u64) > state.telemetry.total_sectors
+        {
+            return Err("LBA NVMe fuera de rango");
+        }
+        (
+            state.mmio_base,
+            state.dstrd,
+            state.bounce_frame.vaddr(),
+            state.bounce_frame.paddr(),
+            state.io_q.as_cursors(),
+            state.next_cid,
+        )
+    };
 
     let mut cur_lba = lba;
     let mut offset = 0usize;
     let mut remaining = sector_count;
+    let mut transfer_res: Result<(), &'static str> = Ok(());
 
     while remaining > 0 {
         let chunk_sectors = remaining.min(NVME_MAX_CHUNK_SECTORS);
         let chunk_bytes = chunk_sectors * NVME_SECTOR_SIZE;
 
         if let Some(src) = write_src {
-            state
-                .bounce_frame
-                .write_bytes(0, &src[offset..offset + chunk_bytes])
-                .map_err(|_| "Fallo al copiar datos hacia buffer DMA NVMe")?;
+            // SAFETY: `_io` serializes exclusive ownership of 4 KiB `bounce_vaddr` (IF=1 enabled).
+            unsafe {
+                core::ptr::copy_nonoverlapping(src[offset..].as_ptr(), bounce_vaddr as *mut u8, chunk_bytes);
+            }
         }
 
-        let cid = state.next_cid;
-        state.next_cid = state.next_cid.wrapping_add(1).max(1);
+        let cid = next_cid;
+        next_cid = next_cid.wrapping_add(1).max(1);
         let opc = if is_write { NVM_OPC_WRITE } else { NVM_OPC_READ };
         let cdw10 = cur_lba as u32;
         let cdw11 = (cur_lba >> 32) as u32;
         let cdw12 = (chunk_sectors as u32) - 1;
 
-        // SAFETY: io_q and bounce_frame are valid 4 KiB DMA frames mapped in controller BAR0.
-        unsafe {
-            submit_cmd(
-                state.mmio_base,
-                state.dstrd,
-                &mut state.io_q,
+        // SAFETY: `cur` points to valid DMA rings mapped in controller BAR0 and interrupts are unmasked.
+        let step_res = unsafe {
+            submit_cmd_raw(
+                mmio_base,
+                dstrd,
+                &mut cur,
                 cid,
                 opc,
                 1, // NSID 1
-                state.bounce_frame.paddr(),
+                bounce_paddr,
                 cdw10,
                 cdw11,
                 cdw12,
-            )?;
+            )
+        };
+        if let Err(e) = step_res {
+            transfer_res = Err(e);
+            break;
         }
 
         if let Some(dst) = read_dst.as_deref_mut() {
-            state
-                .bounce_frame
-                .read_bytes(0, &mut dst[offset..offset + chunk_bytes])
-                .map_err(|_| "Fallo al copiar datos desde buffer DMA NVMe")?;
+            // SAFETY: `_io` serializes exclusive ownership of 4 KiB `bounce_vaddr` (IF=1 enabled).
+            unsafe {
+                core::ptr::copy_nonoverlapping(bounce_vaddr as *const u8, dst[offset..].as_mut_ptr(), chunk_bytes);
+            }
         }
 
         cur_lba += chunk_sectors as u64;
         offset += chunk_bytes;
         remaining -= chunk_sectors;
     }
+
+    {
+        let mut guard = NVME_STATE.lock();
+        if let Some(state) = guard.as_mut() {
+            state.io_q.sq_tail = cur.sq_tail;
+            state.io_q.cq_head = cur.cq_head;
+            state.io_q.cq_phase = cur.cq_phase;
+            state.next_cid = next_cid;
+        }
+    }
+    transfer_res?;
 
     if is_write {
         SECTORS_WRITTEN.fetch_add(sector_count as u64, Ordering::Relaxed);
@@ -562,21 +462,14 @@ pub fn nvme_snapshot() -> NvmeTelemetry {
 
 /// Formats a compact status string for `/proc/hwmon` and diagnostics.
 pub fn summary_text() -> alloc::string::String {
-    let telem = nvme_snapshot();
-    if !telem.present {
+    let t = nvme_snapshot();
+    if !t.present {
         return alloc::string::String::from("NO LINK (No detectado)");
     }
     alloc::format!(
         "LINK UP (PCIe {:02x}:{:02x}.{}, NVMe v{}.{}.{}, {}, I/O={}, R={} W={})",
-        telem.bus,
-        telem.device,
-        telem.function,
-        telem.version_major,
-        telem.version_minor,
-        telem.version_tertiary,
-        if telem.rdy { "RDY=1" } else { "NOT READY" },
-        if telem.io_queues_ready { "ON" } else { "OFF" },
-        telem.sectors_read,
-        telem.sectors_written
+        t.bus, t.device, t.function, t.version_major, t.version_minor, t.version_tertiary,
+        if t.rdy { "RDY=1" } else { "NOT READY" }, if t.io_queues_ready { "ON" } else { "OFF" },
+        t.sectors_read, t.sectors_written
     )
 }

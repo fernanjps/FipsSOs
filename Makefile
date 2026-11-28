@@ -19,7 +19,18 @@ IWCTL_ELF      := $(BUILD_DIR)/iwctl_fips.elf
 SANDBOX_PROBE  := $(BUILD_DIR)/sandbox_probe.elf
 SAMPLE_ELF     := $(BUILD_DIR)/sample_tool.elf
 BENCHMARK_ELF  := $(BUILD_DIR)/benchmark_simd.elf
+VM_COW_PROBE   := $(BUILD_DIR)/vm_cow_probe.elf
+SMP_TH_PROBE   := $(BUILD_DIR)/smp_thread_probe.elf
+IO_NET_PROBE   := $(BUILD_DIR)/io_net_probe.elf
+CACHE_GPT_PRB  := $(BUILD_DIR)/cache_gpt_epoll_probe.elf
+V70_PROBE_ELF  := $(BUILD_DIR)/ext2_pc_perf_probe.elf
+AVX_SMP_PROBE  := $(BUILD_DIR)/avx_smp_probe.elf
+V71_PROBE_ELF  := $(BUILD_DIR)/v71_soundness_probe.elf
+PERF_ELF       := $(BUILD_DIR)/perf
 DOCKER_ELF     := $(BUILD_DIR)/docker
+LD_FIPSOS_SO   := $(BUILD_DIR)/ld-fipsos.so
+DYN_LIB_SO     := $(BUILD_DIR)/libfips_dyn.so
+DYN_HELLO_ELF  := $(BUILD_DIR)/dyn_hello.elf
 GOOSE_MON      := $(BUILD_DIR)/goose_mon
 GOOSE_AUDIT    := $(BUILD_DIR)/goose_audit
 FIPS_AI        := $(BUILD_DIR)/fips_ai
@@ -65,7 +76,18 @@ c_user:
 	$(CC) $(CFLAGS) c_std_userland/beep.c -o $(BEEP_ELF)
 	$(CC) $(CFLAGS) c_std_userland/iwctl_fips.c -o $(IWCTL_ELF)
 	$(CC) $(CFLAGS) c_std_userland/sandbox_probe.c -o $(SANDBOX_PROBE)
-	$(CC) $(CFLAGS) c_std_userland/docker_fips.c -o $(DOCKER_ELF)
+	$(CC) $(CFLAGS) c_std_userland/docker_fips.c c_std_userland/docker_build.c -o $(DOCKER_ELF)
+	$(CC) $(CFLAGS) -Werror c_std_userland/vm_cow_probe.c -o $(VM_COW_PROBE)
+	$(CC) $(CFLAGS) -Werror c_std_userland/smp_thread_probe.c -o $(SMP_TH_PROBE)
+	$(CC) $(CFLAGS) -Werror c_std_userland/io_net_probe.c -o $(IO_NET_PROBE)
+	$(CC) $(CFLAGS) -Werror c_std_userland/cache_gpt_epoll_probe.c -o $(CACHE_GPT_PRB)
+	$(CC) $(CFLAGS) -Werror c_std_userland/perf_cli.c -o $(PERF_ELF)
+	$(CC) $(CFLAGS) -Werror c_std_userland/ext2_pc_perf_probe.c -o $(V70_PROBE_ELF)
+	$(CC) $(CFLAGS) -mavx2 -Werror c_std_userland/avx_smp_probe.c -o $(AVX_SMP_PROBE)
+	$(CC) $(CFLAGS) -Werror c_std_userland/v71_soundness_probe.c -o $(V71_PROBE_ELF)
+	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libfips_dyn.so c_std_userland/dyn/libfips_dyn.c -o $(DYN_LIB_SO)
+	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_dl_start -Wl,-Bsymbolic -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/ld_fipsos.c -o $(LD_FIPSOS_SO)
+	$(CC) -fPIE -pie -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,--dynamic-linker=/lib/ld-fipsos.so -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/dyn_hello.c $(DYN_LIB_SO) -o $(DYN_HELLO_ELF)
 	$(CC) -static -O2 -fno-builtin -no-pie -nostdlib c_std_userland/sample_tool.c -o $(SAMPLE_ELF)
 	$(CC) -static -O2 -fno-builtin -msse2 -no-pie -nostdlib c_std_userland/benchmark_simd.c -o $(BENCHMARK_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/lua/*.c -o $(LUA_ELF) -lm
@@ -96,8 +118,8 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
-	mkdir -p $(INITRAMFS_ROOT)/etc $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
-	printf "[MOTD] Bienvenido a FipSOs v6.3 Framekernel (x86_64 SMP | Containers | FAT32 Auto-Init)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	mkdir -p $(INITRAMFS_ROOT)/etc $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
+	printf "[MOTD] Bienvenido a FipSOs v7.1 Framekernel (x86_64 SMP | XSAVE64 | VmSpaceToken | CAP)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf
 	cp -v $(AVATAR_CPP_ELF) $(INITRAMFS_ROOT)/bin/avatar_cpp.elf
@@ -113,6 +135,17 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	cp -v $(SAMPLE_ELF) $(INITRAMFS_ROOT)/bin/sample_tool.elf
 	cp -v $(BENCHMARK_ELF) $(INITRAMFS_ROOT)/bin/benchmark_simd.elf
 	cp -v $(DOCKER_ELF) $(INITRAMFS_ROOT)/bin/docker
+	cp -v $(DYN_HELLO_ELF) $(INITRAMFS_ROOT)/bin/dyn_hello.elf
+	cp -v $(LD_FIPSOS_SO) $(INITRAMFS_ROOT)/lib/ld-fipsos.so
+	cp -v $(DYN_LIB_SO) $(INITRAMFS_ROOT)/lib/libfips_dyn.so
+	cp -v $(VM_COW_PROBE) $(INITRAMFS_ROOT)/bin/vm_cow_probe
+	cp -v $(SMP_TH_PROBE) $(INITRAMFS_ROOT)/bin/smp_thread_probe
+	cp -v $(IO_NET_PROBE) $(INITRAMFS_ROOT)/bin/io_net_probe
+	cp -v $(CACHE_GPT_PRB) $(INITRAMFS_ROOT)/bin/cache_gpt_epoll_probe
+	cp -v $(PERF_ELF) $(INITRAMFS_ROOT)/bin/perf
+	cp -v $(V70_PROBE_ELF) $(INITRAMFS_ROOT)/bin/ext2_pc_perf_probe
+	cp -v $(AVX_SMP_PROBE) $(INITRAMFS_ROOT)/bin/avx_smp_probe
+	cp -v $(V71_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v71_soundness_probe
 	cp -v $(GOOSE_MON) $(INITRAMFS_ROOT)/bin/goose_mon
 	cp -v $(GOOSE_AUDIT) $(INITRAMFS_ROOT)/bin/goose_audit
 	cp -v $(FIPS_AI) $(INITRAMFS_ROOT)/bin/fips_ai
@@ -122,7 +155,7 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	cp -v c_std_userland/tcc_sysroot/include/sys/*.h $(INITRAMFS_ROOT)/usr/include/sys/
 	cp -v build/tcc_sysroot/lib/crt1.o build/tcc_sysroot/lib/crti.o build/tcc_sysroot/lib/crtn.o build/tcc_sysroot/lib/libc.a build/tcc_sysroot/lib/libtcc1.a $(INITRAMFS_ROOT)/usr/lib/
 	cp -v build/busybox_bin/busybox $(INITRAMFS_ROOT)/bin/busybox
-	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) etc/motd.txt models/avatar_v1.bin bin/npu_infer.elf bin/avatar_cpp.elf bin/desktop_ui.elf bin/c_std_app.elf bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/sandbox_probe bin/docker bin/sample_tool.elf bin/benchmark_simd.elf bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
+	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) etc/motd.txt models/avatar_v1.bin lib/ld-fipsos.so lib/libfips_dyn.so bin/npu_infer.elf bin/avatar_cpp.elf bin/desktop_ui.elf bin/c_std_app.elf bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/sandbox_probe bin/docker bin/dyn_hello.elf bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe bin/perf bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe bin/sample_tool.elf bin/benchmark_simd.elf bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
 
 build/busybox_bin/busybox:
 	mkdir -p $(BUILD_DIR)/busybox_bin

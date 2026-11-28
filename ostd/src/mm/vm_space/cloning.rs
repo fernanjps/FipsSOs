@@ -2,13 +2,13 @@
 
 use alloc::vec::Vec;
 use super::super::{
-    frame::{allocate_frame, deallocate_frame},
+    frame::{allocate_frame, deallocate_frame, inc_frame_ref},
     phys_to_virt, PhysAddr, PAGE_SIZE,
 };
 use super::{
-    active_cr3, master_kernel_cr3, switch_cr3,
-    ProcessVmSpace, PROCESS_VM_SPACES,
-    PTE_ADDR_MASK, USER_HEAP_BASE_VADDR, USER_MMAP_BASE_VADDR,
+    active_cr3, master_kernel_cr3, switch_cr3, tlb,
+    ProcessVmSpace, COW_PAGE_LOCK, PROCESS_VM_SPACES,
+    PTE_ADDR_MASK, PTE_COW, PTE_SHARED, USER_HEAP_BASE_VADDR, USER_MMAP_BASE_VADDR,
 };
 
 /// Deallocates all Lower-Half User Space page tables (PT, PD, PDPT) and user memory frames
@@ -19,8 +19,20 @@ use super::{
 /// - Refuses to destroy `MASTER_KERNEL_PML4` or null physical address.
 /// - If `pml4_phys` is the currently active `CR3`, automatically switches hardware `CR3` back to
 ///   `MASTER_KERNEL_PML4` before modifying or freeing page tables.
-/// - Does NOT deallocate physical frames that belong to mapped hardware VMOs (such as `/dev/fb0` or MMIO).
-pub fn destroy_process_vm_space(pml4_phys: PhysAddr) -> Result<(), &'static str> {
+/// - Releases one reference for each leaf mapping.
+/// Safe token-based wrapper destroying an isolated user address space.
+pub fn destroy_process_vm_space_token(token: super::VmSpaceToken) -> Result<(), &'static str> {
+    if crate::scheduler::is_vm_space_referenced(token) {
+        return Err("El espacio VM sigue referenciado por el scheduler");
+    }
+    destroy_registered_space(token.phys_addr(), Some(token), false)
+}
+
+pub(crate) fn destroy_process_vm_space(pml4_phys: PhysAddr) -> Result<(), &'static str> {
+    destroy_registered_space(pml4_phys, None, false)
+}
+
+fn destroy_registered_space(pml4_phys: PhysAddr, token: Option<super::VmSpaceToken>, partial_clone: bool) -> Result<(), &'static str> {
     const PTE_PRESENT: u64 = 1 << 0;
     const PTE_HUGE: u64 = 1 << 7;
 
@@ -29,32 +41,25 @@ pub fn destroy_process_vm_space(pml4_phys: PhysAddr) -> Result<(), &'static str>
         return Err("No se puede destruir el PML4 maestro del kernel o direccion nula");
     }
 
-    // 1. Ensure CPU is not running with `pml4_phys` active
-    if active_cr3() == pml4_phys {
-        switch_cr3(master);
-    }
-
-    // 2. Remove from PROCESS_VM_SPACES and extract its mapped VMO cache
-    let vmo_cache = {
+    {
         let mut spaces = PROCESS_VM_SPACES.lock();
-        if let Some(pos) = spaces.iter().position(|s| s.pml4_phys == pml4_phys) {
-            let removed = spaces.remove(pos);
-            removed.vmo_cache
-        } else {
-            Vec::new()
+        let position = spaces.iter().position(|space| {
+            space.pml4_phys == pml4_phys && token.is_none_or(|t| t.matches(space))
+        });
+        if position.is_none() && !partial_clone {
+            return Err("Token VM vencido");
         }
-    };
-
-    let is_vmo_frame = |frame: PhysAddr| -> bool {
-        for vmo in &vmo_cache {
-            let start = vmo.phys_addr;
-            let end = start + (vmo.aligned_size as u64);
-            if frame >= start && frame < end {
-                return true;
-            }
+        if active_cr3() == pml4_phys {
+            switch_cr3(master);
         }
-        false
-    };
+        if super::is_loaded_on_cpu(pml4_phys) {
+            // Quarantine the root and all its frames while another CPU uses it.
+            return Err("El espacio VM permanece activo en otro nucleo");
+        }
+        if let Some(position) = position {
+            spaces.remove(position);
+        }
+    }
 
     // 3. Walk Lower-Half entries (0..256) and reclaim all leaf frames and intermediate page tables
     let pml4_ptr = phys_to_virt(pml4_phys) as *mut u64;
@@ -76,9 +81,7 @@ pub fn destroy_process_vm_space(pml4_phys: PhysAddr) -> Result<(), &'static str>
             }
             if (pdpt_entry & PTE_HUGE) != 0 {
                 let frame = pdpt_entry & PTE_ADDR_MASK;
-                if !is_vmo_frame(frame) {
-                    deallocate_frame(frame);
-                }
+                deallocate_frame(frame);
                 continue;
             }
 
@@ -92,9 +95,7 @@ pub fn destroy_process_vm_space(pml4_phys: PhysAddr) -> Result<(), &'static str>
                 }
                 if (pd_entry & PTE_HUGE) != 0 {
                     let frame = pd_entry & PTE_ADDR_MASK;
-                    if !is_vmo_frame(frame) {
-                        deallocate_frame(frame);
-                    }
+                    deallocate_frame(frame);
                     continue;
                 }
 
@@ -107,7 +108,7 @@ pub fn destroy_process_vm_space(pml4_phys: PhysAddr) -> Result<(), &'static str>
                         continue;
                     }
                     let leaf_frame = pt_entry & PTE_ADDR_MASK;
-                    if leaf_frame != 0 && !is_vmo_frame(leaf_frame) {
+                    if leaf_frame != 0 {
                         deallocate_frame(leaf_frame);
                     }
                 }
@@ -136,21 +137,21 @@ pub fn destroy_process_vm_space(pml4_phys: PhysAddr) -> Result<(), &'static str>
 }
 
 /// Duplicates the user virtual address space (Lower-Half 0..256) of a parent process into a fresh
-/// PML4 root for POSIX `sys_fork` / `sys_clone`.
-///
-/// - Allocates a new physical PML4 frame and copies kernel Higher-Half entries (256..512) directly
-///   from `MASTER_KERNEL_PML4`.
-/// - For every mapped user page in Lower-Half (0..256), allocates a new physical 4 KiB frame and copies
-///   the exact memory contents from parent to child, enforcing identical `W^X` permissions
-///   (`PTE_PRESENT | PTE_USER | PTE_WRITABLE / PTE_NX_BIT`).
-/// - Shared VMO frames (e.g. Framebuffer `/dev/fb0` or MMIO) are mapped to the same physical frame.
-/// - Registers the cloned `ProcessVmSpace` metadata (regions, heap break, mmap cursor) for the child PML4.
-pub fn clone_user_vm_space(parent_cr3: PhysAddr) -> Result<PhysAddr, &'static str> {
+/// PML4 root for POSIX `sys_fork` / `sys_clone` using **Copy-on-Write (CoW)** sharing:
+/// - Allocates a new child PML4/PDPT/PD/PT hierarchy with kernel Higher-Half (256..512) shared.
+/// - Increments atomic frame refcounts and marks writable parent/child leaf PTEs read-only + `PTE_COW`
+///   without copying 4 KiB user data frames upfront.
+/// - Performs an SMP TLB shootdown on `parent_cr3` so stale writable TLB entries are invalidated.
+pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpaceToken, &'static str> {
+    let parent_cr3 = parent.phys_addr();
+    if active_cr3() != parent_cr3 || super::active_vm_space_token() != parent {
+        return Err("Token VM padre inactivo o vencido");
+    }
     const PTE_PRESENT: u64 = 1 << 0;
     const PTE_WRITABLE: u64 = 1 << 1;
     const PTE_USER: u64 = 1 << 2;
     const PTE_HUGE: u64 = 1 << 7;
-    const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    let _ = PAGE_SIZE;
 
     let master = master_kernel_cr3();
     if parent_cr3 == 0 {
@@ -195,149 +196,133 @@ pub fn clone_user_vm_space(parent_cr3: PhysAddr) -> Result<PhysAddr, &'static st
         }
     };
 
-    let is_vmo_frame = |frame: PhysAddr| -> bool {
-        for vmo in &vmo_cache {
-            let start = vmo.phys_addr;
-            let end = start + (vmo.aligned_size as u64);
-            if frame >= start && frame < end {
-                return true;
-            }
-        }
-        false
-    };
 
-    // 3. Walk parent Lower-Half page tables and duplicate physical frames
-    let parent_pml4_ptr = phys_to_virt(parent_cr3) as *const u64;
 
-    for pml4_idx in 0..256 {
-        let parent_pml4_e = unsafe { core::ptr::read_volatile(parent_pml4_ptr.add(pml4_idx)) };
-        if (parent_pml4_e & PTE_PRESENT) == 0 {
-            continue;
-        }
+    // 3. Walk parent Lower-Half page tables, mark writable leaves CoW, and share frames via refcount
+    let walk_res: Result<(), &'static str> = (|| {
+        let _cow_guard = COW_PAGE_LOCK.lock();
+        let parent_pml4_ptr = phys_to_virt(parent_cr3) as *const u64;
 
-        let child_pdpt = match allocate_frame() {
-            Some(f) => f,
-            None => {
-                let _ = destroy_process_vm_space(child_pml4);
-                return Err("Sin marcos libres para PDPT hijo");
-            }
-        };
-        let child_pdpt_ptr = phys_to_virt(child_pdpt) as *mut u64;
-        for j in 0..512 {
-            unsafe { core::ptr::write_volatile(child_pdpt_ptr.add(j), 0); }
-        }
-        let intermediate_flags = parent_pml4_e & (PTE_PRESENT | PTE_WRITABLE | PTE_USER);
-        unsafe {
-            core::ptr::write_volatile(child_pml4_ptr.add(pml4_idx), child_pdpt | intermediate_flags);
-        }
-
-        let parent_pdpt_paddr = parent_pml4_e & PTE_ADDR_MASK;
-        let parent_pdpt_ptr = phys_to_virt(parent_pdpt_paddr) as *const u64;
-
-        for pdpt_idx in 0..512 {
-            let parent_pdpt_e = unsafe { core::ptr::read_volatile(parent_pdpt_ptr.add(pdpt_idx)) };
-            if (parent_pdpt_e & PTE_PRESENT) == 0 {
-                continue;
-            }
-            if (parent_pdpt_e & PTE_HUGE) != 0 {
-                // 1 GiB page: map directly (VMO/MMIO)
-                unsafe { core::ptr::write_volatile(child_pdpt_ptr.add(pdpt_idx), parent_pdpt_e); }
+        for pml4_idx in 0..256 {
+            let parent_pml4_e = unsafe { core::ptr::read_volatile(parent_pml4_ptr.add(pml4_idx)) };
+            if (parent_pml4_e & PTE_PRESENT) == 0 {
                 continue;
             }
 
-            let child_pd = match allocate_frame() {
-                Some(f) => f,
-                None => {
-                    let _ = destroy_process_vm_space(child_pml4);
-                    return Err("Sin marcos libres para PD hijo");
-                }
-            };
-            let child_pd_ptr = phys_to_virt(child_pd) as *mut u64;
+            let child_pdpt = allocate_frame().ok_or("Sin marcos libres para PDPT hijo")?;
+            let child_pdpt_ptr = phys_to_virt(child_pdpt) as *mut u64;
             for j in 0..512 {
-                unsafe { core::ptr::write_volatile(child_pd_ptr.add(j), 0); }
+                unsafe { core::ptr::write_volatile(child_pdpt_ptr.add(j), 0); }
             }
-            let pd_flags = parent_pdpt_e & (PTE_PRESENT | PTE_WRITABLE | PTE_USER);
+            let intermediate_flags = parent_pml4_e & (PTE_PRESENT | PTE_WRITABLE | PTE_USER);
             unsafe {
-                core::ptr::write_volatile(child_pdpt_ptr.add(pdpt_idx), child_pd | pd_flags);
+                core::ptr::write_volatile(child_pml4_ptr.add(pml4_idx), child_pdpt | intermediate_flags);
             }
 
-            let parent_pd_paddr = parent_pdpt_e & PTE_ADDR_MASK;
-            let parent_pd_ptr = phys_to_virt(parent_pd_paddr) as *const u64;
+            let parent_pdpt_paddr = parent_pml4_e & PTE_ADDR_MASK;
+            let parent_pdpt_ptr = phys_to_virt(parent_pdpt_paddr) as *const u64;
 
-            for pd_idx in 0..512 {
-                let parent_pd_e = unsafe { core::ptr::read_volatile(parent_pd_ptr.add(pd_idx)) };
-                if (parent_pd_e & PTE_PRESENT) == 0 {
+            for pdpt_idx in 0..512 {
+                let parent_pdpt_e = unsafe { core::ptr::read_volatile(parent_pdpt_ptr.add(pdpt_idx)) };
+                if (parent_pdpt_e & PTE_PRESENT) == 0 {
                     continue;
                 }
-                if (parent_pd_e & PTE_HUGE) != 0 {
-                    // 2 MiB page: map directly
-                    unsafe { core::ptr::write_volatile(child_pd_ptr.add(pd_idx), parent_pd_e); }
+                if (parent_pdpt_e & PTE_HUGE) != 0 {
+                    unsafe { core::ptr::write_volatile(child_pdpt_ptr.add(pdpt_idx), parent_pdpt_e); }
                     continue;
                 }
 
-                let child_pt = match allocate_frame() {
-                    Some(f) => f,
-                    None => {
-                        let _ = destroy_process_vm_space(child_pml4);
-                        return Err("Sin marcos libres para PT hijo");
-                    }
-                };
-                let child_pt_ptr = phys_to_virt(child_pt) as *mut u64;
+                let child_pd = allocate_frame().ok_or("Sin marcos libres para PD hijo")?;
+                let child_pd_ptr = phys_to_virt(child_pd) as *mut u64;
                 for j in 0..512 {
-                    unsafe { core::ptr::write_volatile(child_pt_ptr.add(j), 0); }
+                    unsafe { core::ptr::write_volatile(child_pd_ptr.add(j), 0); }
                 }
-                let pt_flags = parent_pd_e & (PTE_PRESENT | PTE_WRITABLE | PTE_USER);
+                let pd_flags = parent_pdpt_e & (PTE_PRESENT | PTE_WRITABLE | PTE_USER);
                 unsafe {
-                    core::ptr::write_volatile(child_pd_ptr.add(pd_idx), child_pt | pt_flags);
+                    core::ptr::write_volatile(child_pdpt_ptr.add(pdpt_idx), child_pd | pd_flags);
                 }
 
-                let parent_pt_paddr = parent_pd_e & PTE_ADDR_MASK;
-                let parent_pt_ptr = phys_to_virt(parent_pt_paddr) as *const u64;
+                let parent_pd_paddr = parent_pdpt_e & PTE_ADDR_MASK;
+                let parent_pd_ptr = phys_to_virt(parent_pd_paddr) as *const u64;
 
-                for pt_idx in 0..512 {
-                    let parent_pt_e = unsafe { core::ptr::read_volatile(parent_pt_ptr.add(pt_idx)) };
-                    if (parent_pt_e & PTE_PRESENT) == 0 {
+                for pd_idx in 0..512 {
+                    let parent_pd_e = unsafe { core::ptr::read_volatile(parent_pd_ptr.add(pd_idx)) };
+                    if (parent_pd_e & PTE_PRESENT) == 0 {
                         continue;
                     }
-                    let parent_leaf_frame = parent_pt_e & PTE_ADDR_MASK;
-                    let leaf_flags = parent_pt_e & !PTE_ADDR_MASK;
+                    if (parent_pd_e & PTE_HUGE) != 0 {
+                        unsafe { core::ptr::write_volatile(child_pd_ptr.add(pd_idx), parent_pd_e); }
+                        continue;
+                    }
 
-                    if parent_leaf_frame != 0 && is_vmo_frame(parent_leaf_frame) {
-                        // Shared VMO frame: map identical physical address
-                        unsafe {
-                            core::ptr::write_volatile(
-                                child_pt_ptr.add(pt_idx),
-                                parent_leaf_frame | leaf_flags,
-                            );
+                    let child_pt = allocate_frame().ok_or("Sin marcos libres para PT hijo")?;
+                    let child_pt_ptr = phys_to_virt(child_pt) as *mut u64;
+                    for j in 0..512 {
+                        unsafe { core::ptr::write_volatile(child_pt_ptr.add(j), 0); }
+                    }
+                    let pt_flags = parent_pd_e & (PTE_PRESENT | PTE_WRITABLE | PTE_USER);
+                    unsafe {
+                        core::ptr::write_volatile(child_pd_ptr.add(pd_idx), child_pt | pt_flags);
+                    }
+
+                    let parent_pt_paddr = parent_pd_e & PTE_ADDR_MASK;
+                    let parent_pt_ptr = phys_to_virt(parent_pt_paddr) as *mut u64;
+
+                    for pt_idx in 0..512 {
+                        let parent_pt_e = unsafe { core::ptr::read_volatile(parent_pt_ptr.add(pt_idx)) };
+                        if (parent_pt_e & PTE_PRESENT) == 0 {
+                            continue;
                         }
-                    } else if parent_leaf_frame != 0 {
-                        // Regular user memory frame: allocate dedicated frame and copy content
-                        let child_frame = match allocate_frame() {
-                            Some(f) => f,
-                            None => {
-                                let _ = destroy_process_vm_space(child_pml4);
-                                return Err("Sin marcos para duplicar pagina de usuario");
+                        let parent_leaf_frame = parent_pt_e & PTE_ADDR_MASK;
+                        let leaf_flags = parent_pt_e & !PTE_ADDR_MASK;
+
+                        if parent_leaf_frame != 0 && (leaf_flags & PTE_SHARED) != 0 {
+                            let _ = inc_frame_ref(parent_leaf_frame);
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    child_pt_ptr.add(pt_idx),
+                                    parent_leaf_frame | leaf_flags,
+                                );
                             }
-                        };
-                        let src_ptr = phys_to_virt(parent_leaf_frame) as *const u8;
-                        let dst_ptr = phys_to_virt(child_frame) as *mut u8;
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, PAGE_SIZE);
-                            core::ptr::write_volatile(
-                                child_pt_ptr.add(pt_idx),
-                                child_frame | leaf_flags,
-                            );
+                        } else if parent_leaf_frame != 0 {
+                            let _ = inc_frame_ref(parent_leaf_frame);
+                            let entry_val = if (leaf_flags & (PTE_WRITABLE | PTE_COW)) != 0 {
+                                let cow_flags = (leaf_flags & !PTE_WRITABLE) | PTE_COW;
+                                let cow_e = parent_leaf_frame | cow_flags;
+                                unsafe {
+                                    core::ptr::write_volatile(parent_pt_ptr.add(pt_idx), cow_e);
+                                }
+                                cow_e
+                            } else {
+                                parent_leaf_frame | leaf_flags
+                            };
+                            unsafe {
+                                core::ptr::write_volatile(child_pt_ptr.add(pt_idx), entry_val);
+                            }
                         }
                     }
                 }
             }
         }
+        Ok(())
+    })();
+
+    if let Err(err) = walk_res {
+        let _ = destroy_registered_space(child_pml4, None, true);
+        return Err(err);
+    }
+
+    // Flush parent TLB entries across BSP + SMP APs so writable->CoW downgrade takes effect everywhere.
+    if !tlb::shootdown_tlb(parent_cr3, 0, 1024) {
+        let _ = destroy_registered_space(child_pml4, None, true);
+        return Err("Sin ACK SMP al proteger el espacio padre para CoW");
     }
 
     // 4. Register child space in PROCESS_VM_SPACES
     {
         let mut spaces = PROCESS_VM_SPACES.lock();
         spaces.push(ProcessVmSpace {
+            generation: super::NEXT_VM_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             pml4_phys: child_pml4,
             regions,
             vmo_cache,
@@ -348,16 +333,22 @@ pub fn clone_user_vm_space(parent_cr3: PhysAddr) -> Result<PhysAddr, &'static st
     }
 
     crate::early_println!(
-        "[ostd::mm::vm_space] clone_user_vm_space({:#x}) -> Nuevo PML4 hijo {:#x} creado con aislamiento W^X",
+        "[ostd::mm::vm_space] clone_user_vm_space({:#x}) -> Nuevo PML4 hijo {:#x} creado con CoW Zero-Copy",
         parent_cr3,
         child_pml4
     );
 
-    Ok(child_pml4)
+    Ok(super::VmSpaceToken::for_registered_cr3(child_pml4))
 }
 
 /// Counts live present 4 KiB pages mapped in the Lower-Half (user space) of `pml4_phys`.
-pub fn count_user_pages(pml4_phys: PhysAddr) -> usize {
+pub fn count_user_pages(token: super::VmSpaceToken) -> usize {
+    let spaces = PROCESS_VM_SPACES.lock();
+    if !spaces.iter().any(|space| token.matches(space)) {
+        return 0;
+    }
+    let _pages = COW_PAGE_LOCK.lock();
+    let pml4_phys = token.phys_addr();
     if pml4_phys == 0 || pml4_phys == master_kernel_cr3() {
         return 0;
     }

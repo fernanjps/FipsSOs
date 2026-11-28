@@ -4,6 +4,19 @@
 
 extern crate alloc;
 
+use kernel_objects::Executor;
+use ostd::sync::SpinLock;
+
+static KERNEL_EXECUTOR: SpinLock<Option<Executor>> = SpinLock::new(None);
+
+fn poll_kernel_executor() {
+    let Some(mut executor) = KERNEL_EXECUTOR.lock().take() else {
+        return;
+    };
+    executor.poll_ready();
+    *KERNEL_EXECUTOR.lock() = Some(executor);
+}
+
 /// Prints to both the hardware serial port (`0x3F8`) and the visual Framebuffer console (`1280x800`).
 #[macro_export]
 macro_rules! dual_println {
@@ -23,9 +36,13 @@ fn fipsos_main() {
     linux_abi::init();
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v6.3 activo (SMP | Containers | FAT32 LBA 2048 | Clean GUI)."
+        "[FipSOs] Framekernel FipSOs v7.1 activo (Soundness | XSAVE64 | VmSpaceToken | CAP)."
     );
 
     boot_checks::run_boot_diagnostics();
+    let mut executor = Executor::new();
+    boot_checks::run_kernel_objects_executor_check(&mut executor);
+    *KERNEL_EXECUTOR.lock() = Some(executor);
+    ostd::scheduler::register_executor_poll(poll_kernel_executor);
     process_launch::launch_system_processes();
 }

@@ -23,13 +23,16 @@ bitflags! {
         const MAP       = 1 << 3;
         /// Permission to transfer the handle over an IPC channel to another process/driver.
         const TRANSFER  = 1 << 4;
+        /// Permission to duplicate or derive attenuated handles from this capability.
+        const DUPLICATE = 1 << 5;
 
         /// Default full rights for newly created objects.
         const ALL       = Self::READ.bits()
                         | Self::WRITE.bits()
                         | Self::EXECUTE.bits()
                         | Self::MAP.bits()
-                        | Self::TRANSFER.bits();
+                        | Self::TRANSFER.bits()
+                        | Self::DUPLICATE.bits();
     }
 }
 
@@ -153,6 +156,13 @@ impl fmt::Debug for HandleEntry {
     }
 }
 
+/// Self-contained transferred capability payload carried across IPC channels with explicit `Rights`.
+#[derive(Clone)]
+pub struct TransferredHandle {
+    pub object: Arc<dyn KernelObject>,
+    pub rights: Rights,
+}
+
 /// Capability table mapping local `HandleId` descriptors to kernel objects and `Rights`.
 pub struct HandleTable {
     entries: BTreeMap<HandleId, HandleEntry>,
@@ -204,15 +214,89 @@ impl HandleTable {
         Ok(entry)
     }
 
-    /// Duplicates an existing handle with equal or reduced rights (`new_rights` must be a subset).
+    /// Duplicates an existing handle with equal or reduced rights (`new_rights` must be a subset
+    /// and the source handle must hold `Rights::DUPLICATE`).
     pub fn duplicate(
         &mut self,
         handle: HandleId,
         new_rights: Rights,
     ) -> Result<HandleId, HandleError> {
-        let existing = self.get(handle, new_rights)?;
+        let existing = self.get(handle, Rights::DUPLICATE | new_rights)?;
         let obj = Arc::clone(&existing.object);
         Ok(self.insert(obj, new_rights))
+    }
+
+    /// Removes and extracts a handle for IPC transfer after verifying `Rights::TRANSFER`
+    /// (and optional rights attenuation).
+    pub fn extract_for_transfer(
+        &mut self,
+        handle: HandleId,
+        attenuated_rights: Option<Rights>,
+    ) -> Result<TransferredHandle, HandleError> {
+        let required = match attenuated_rights {
+            Some(r) => Rights::TRANSFER | r,
+            None => Rights::TRANSFER,
+        };
+        let target_rights = {
+            let entry = self.get(handle, required)?;
+            attenuated_rights.unwrap_or(entry.rights)
+        };
+        let removed = self.remove(handle)?;
+        Ok(TransferredHandle {
+            object: removed.object,
+            rights: target_rights,
+        })
+    }
+
+    /// Installs a previously extracted transferred capability into this table, returning a new `HandleId`.
+    pub fn install_transferred(&mut self, transferred: TransferredHandle) -> HandleId {
+        self.insert(transferred.object, transferred.rights)
+    }
+
+    /// Re-inserts a previously extracted handle entry under its original `HandleId` (used on rollback).
+    pub(crate) fn restore_transferred(&mut self, id: HandleId, transferred: TransferredHandle) {
+        self.entries.insert(
+            id,
+            HandleEntry {
+                handle_id: id,
+                object: transferred.object,
+                rights: transferred.rights,
+            },
+        );
+    }
+
+    /// Clones this capability table for a child created by `fork`/`clone`.
+    pub fn clone_for_fork(&self) -> Self {
+        let mut entries = BTreeMap::new();
+        for (&id, entry) in &self.entries {
+            entries.insert(
+                id,
+                HandleEntry {
+                    handle_id: entry.handle_id,
+                    object: Arc::clone(&entry.object),
+                    rights: entry.rights,
+                },
+            );
+        }
+        Self {
+            entries,
+            next_id: self.next_id,
+        }
+    }
+
+    /// Enforces `execve` capability confinement: retains only handles holding `Rights::TRANSFER`.
+    pub fn retain_for_exec(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, entry| entry.rights.contains(Rights::TRANSFER));
+        before.saturating_sub(self.entries.len())
+    }
+
+    /// Closes all active capabilities in this table (used on process termination).
+    pub fn close_all(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        count
     }
 
     /// Removes and returns a `HandleEntry` from the table, closing the capability.

@@ -131,9 +131,11 @@ static int execute_command(int argc, char** argv) {
         snprintf(binary_path, sizeof(binary_path), "/bin/%s", cmd);
     }
 
-    /* 3. Execute external binary via fork() + execve() + wait4()/waitpid() */
+    /* 3. Execute external binary via concurrent CLONE_DETACHED ('&') or foreground fork() */
     char* envp[] = { NULL };
-    pid_t pid = fork();
+    pid_t pid = is_bg
+        ? (pid_t)syscall(56 /* SYS_clone */, 0x00400011UL /* CLONE_DETACHED | SIGCHLD */, 0UL, 0UL, 0UL, 0UL)
+        : fork();
     if (pid < 0) {
         /* Fork failed: try direct execution fallback */
         int ret = execve(binary_path, argv, envp);

@@ -38,9 +38,13 @@ __fipsos_syscall_entry:
     mov rdi, rsp
     call __ostd_syscall_dispatch
 
-    /* If dispatcher returns non-zero in RAX, exit Ring 3 back to kernel caller */
-    test rax, rax
-    jnz __fipsos_usermode_exit
+    /* 1 = exit to kernel caller (__fipsos_usermode_exit),
+       2 = iretq context switch to CpuLocal.next_ctx_ptr (gs:[0x28]),
+       0 = fast sysretq return to Ring 3 */
+    cmp rax, 1
+    je __fipsos_usermode_exit
+    cmp rax, 2
+    je __fipsos_iretq_cpu_context
 
     /* Restore TrapFrame and return to Ring 3 via swapgs + sysretq */
     mov ax, 0x1b
@@ -68,9 +72,70 @@ __fipsos_syscall_entry:
     swapgs
     sysretq
 
+.global __fipsos_iretq_cpu_context
+__fipsos_iretq_cpu_context:
+    cli
+    mov rsp, gs:[0x00]
+    mov rdi, gs:[0x28]
+    jmp __fipsos_restore_user_ctx_common
+
+.global __fipsos_enter_ap_ring3
+__fipsos_enter_ap_ring3:
+    /* rdi = *const UserCpuContext */
+    cli
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov gs:[0x10], rsp
+    mov rsp, gs:[0x00]
+    jmp __fipsos_restore_user_ctx_common
+
+__fipsos_restore_user_ctx_common:
+    /* rdi = *const UserCpuContext (64-byte aligned, XSAVE64 at +0, IrqTrapFrame at +832) */
+    mov eax, dword ptr [rip + __FIPSOS_XCR0_LO]
+    xor edx, edx
+    xrstor64 [rdi]
+
+    mov ax, 0x1b
+    mov ds, ax
+    mov es, ax
+
+    /* Build iretq frame from UserCpuContext.tf (offset 832) */
+    push 0x1b                   /* SS = 0x18 | RPL 3 */
+    push qword ptr [rdi + 976]  /* tf.rsp */
+    mov rax, [rdi + 968]        /* tf.rflags */
+    or rax, 0x202               /* Ensure IF=1 and reserved bit 1 */
+    push rax
+    push 0x23                   /* CS = 0x20 | RPL 3 */
+    push qword ptr [rdi + 952]  /* tf.rip */
+
+    mov rax, [rdi + 832]
+    mov rcx, [rdi + 840]
+    mov rdx, [rdi + 848]
+    mov rsi, [rdi + 856]
+    mov r8,  [rdi + 872]
+    mov r9,  [rdi + 880]
+    mov r10, [rdi + 888]
+    mov r11, [rdi + 896]
+    mov rbx, [rdi + 904]
+    mov rbp, [rdi + 912]
+    mov r12, [rdi + 920]
+    mov r13, [rdi + 928]
+    mov r14, [rdi + 936]
+    mov r15, [rdi + 944]
+    mov rdi, [rdi + 864]        /* Restore RDI last */
+
+    swapgs
+    iretq
+
 .global __fipsos_enter_ring3
 __fipsos_enter_ring3:
     /* rdi = user_rip, rsi = user_rsp */
+    cli
     push rbp
     push rbx
     push r12
@@ -115,6 +180,7 @@ __fipsos_enter_ring3:
 .global __fipsos_usermode_exit
 __fipsos_usermode_exit:
     /* Note: swapgs was already executed at __fipsos_syscall_entry, so GS points to CpuLocal */
+    cli
     mov ax, 0x10
     mov ds, ax
     mov es, ax
@@ -133,7 +199,7 @@ __fipsos_usermode_exit:
 .global __fipsos_resume_from_fault
 __fipsos_resume_from_fault:
     /* RDI = const TrapFrame* */
-    /* Set up user data segment selectors for Ring 3 */
+    cli
     mov ax, 0x1b
     mov ds, ax
     mov es, ax
@@ -163,4 +229,3 @@ __fipsos_resume_from_fault:
     /* Swap kernel GS out so user GS is active */
     swapgs
     iretq
-

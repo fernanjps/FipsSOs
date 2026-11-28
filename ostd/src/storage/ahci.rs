@@ -77,6 +77,13 @@ static AHCI_READY: AtomicBool = AtomicBool::new(false);
 static SECTORS_READ: AtomicU64 = AtomicU64::new(0);
 static SECTORS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static BYTES_TRANSFERRED: AtomicU64 = AtomicU64::new(0);
+static AHCI_ABAR_VIRT: AtomicU64 = AtomicU64::new(0);
+static AHCI_PORT_VIRT: AtomicU64 = AtomicU64::new(0);
+static AHCI_PORT_IDX: AtomicU64 = AtomicU64::new(0);
+static AHCI_MSI_IRQS: AtomicU64 = AtomicU64::new(0);
+static AHCI_IRQ_EPOCH: AtomicU64 = AtomicU64::new(0);
+static AHCI_IRQ_WAKEUPS: AtomicU64 = AtomicU64::new(0);
+static AHCI_IO_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Hardware snapshot of the PCIe SATA AHCI controller and its DMA counters.
 #[derive(Debug, Clone, Copy)]
@@ -171,7 +178,12 @@ pub fn init() {
             core::ptr::write_volatile((port_mmio + PORT_REG_IS as u64) as *mut u32, 0xFFFF_FFFF);
             start_port(port_mmio);
 
-            match identify_ata_device(port_mmio, &dma_structs_frame, &bounce_buffer) {
+            match identify_ata_device(
+                port_mmio,
+                dma_structs_frame.vaddr(),
+                dma_structs_frame.paddr(),
+                &bounce_buffer,
+            ) {
                 Ok(sectors) => {
                     active_info = Some((p, port_mmio, ssts, sig, sectors));
                     break;
@@ -203,6 +215,22 @@ pub fn init() {
             active_port, mib, total_sectors, bounce_buffer.paddr()
         );
 
+        AHCI_ABAR_VIRT.store(abar_mmio, Ordering::Release);
+        AHCI_PORT_VIRT.store(port_mmio, Ordering::Release);
+        AHCI_PORT_IDX.store(active_port as u64, Ordering::Release);
+
+        #[cfg(target_arch = "x86_64")]
+        let dest_apic = crate::arch::x86_64::ioapic::bsp_apic_id();
+        #[cfg(not(target_arch = "x86_64"))]
+        let dest_apic = 0u8;
+        if crate::bus::msi::enable_msi_or_msix(dev, 0x42, dest_apic, false, "ahci-sata").is_some() {
+            core::ptr::write_volatile((port_mmio + PORT_REG_IS as u64) as *mut u32, 0xFFFF_FFFF);
+            core::ptr::write_volatile((abar_mmio + REG_IS as u64) as *mut u32, 1u32 << active_port);
+            core::ptr::write_volatile((port_mmio + PORT_REG_IE as u64) as *mut u32, 0x0000_002F);
+            let cur_ghc = core::ptr::read_volatile((abar_mmio + REG_GHC as u64) as *const u32);
+            core::ptr::write_volatile((abar_mmio + REG_GHC as u64) as *mut u32, cur_ghc | GHC_AE | GHC_IE);
+        }
+
         *AHCI_STATE.lock() = Some(AhciDriverState {
             pci_dev: dev,
             pci_cmd,
@@ -217,6 +245,33 @@ pub fn init() {
 
         AHCI_READY.store(true, Ordering::Release);
     }
+}
+
+/// Lock-free hardware MSI interrupt handler invoked on IDT vector `0x42`.
+pub fn on_msi_irq() {
+    let abar = AHCI_ABAR_VIRT.load(Ordering::Acquire);
+    let port_mmio = AHCI_PORT_VIRT.load(Ordering::Acquire);
+    let port_idx = AHCI_PORT_IDX.load(Ordering::Acquire);
+    if abar != 0 && port_mmio != 0 {
+        // SAFETY: Clearing W1C interrupt status bits without touching TFES or AHCI_STATE lock.
+        unsafe {
+            let px_is = core::ptr::read_volatile((port_mmio + PORT_REG_IS as u64) as *const u32);
+            core::ptr::write_volatile((port_mmio + PORT_REG_IS as u64) as *mut u32, px_is & !PORT_IS_TFES);
+            core::ptr::write_volatile((abar + REG_IS as u64) as *mut u32, 1u32 << (port_idx as u32));
+        }
+    }
+    AHCI_IRQ_EPOCH.fetch_add(1, Ordering::Release);
+    AHCI_MSI_IRQS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn msi_irq_count() -> u64 {
+    AHCI_MSI_IRQS.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn irq_wakeup_count() -> u64 {
+    AHCI_IRQ_WAKEUPS.load(Ordering::Relaxed)
 }
 
 /// Returns `true` if the SATA AHCI controller is discovered, initialized, and ready for I/O.
@@ -234,52 +289,71 @@ pub fn ahci_snapshot() -> AhciHardwareSnapshot {
     let guard = AHCI_STATE.lock();
     if let Some(ref st) = *guard {
         AhciHardwareSnapshot {
-            present: true,
-            pci_bus: st.pci_dev.bus,
-            pci_dev: st.pci_dev.device,
-            pci_fn: st.pci_dev.function,
-            vendor_id: st.pci_dev.vendor_id,
-            device_id: st.pci_dev.device_id,
-            pci_cmd: st.pci_cmd,
-            port_idx: st.active_port,
-            sectors_read: SECTORS_READ.load(Ordering::Relaxed),
-            sectors_written: SECTORS_WRITTEN.load(Ordering::Relaxed),
-            bytes_transferred: BYTES_TRANSFERRED.load(Ordering::Relaxed),
+            present: true, pci_bus: st.pci_dev.bus, pci_dev: st.pci_dev.device, pci_fn: st.pci_dev.function,
+            vendor_id: st.pci_dev.vendor_id, device_id: st.pci_dev.device_id, pci_cmd: st.pci_cmd,
+            port_idx: st.active_port, sectors_read: SECTORS_READ.load(Ordering::Relaxed),
+            sectors_written: SECTORS_WRITTEN.load(Ordering::Relaxed), bytes_transferred: BYTES_TRANSFERRED.load(Ordering::Relaxed),
         }
     } else {
         AhciHardwareSnapshot {
-            present: false,
-            pci_bus: 0,
-            pci_dev: 0,
-            pci_fn: 0,
-            vendor_id: 0,
-            device_id: 0,
-            pci_cmd: 0,
-            port_idx: 0,
-            sectors_read: 0,
-            sectors_written: 0,
-            bytes_transferred: 0,
+            present: false, pci_bus: 0, pci_dev: 0, pci_fn: 0, vendor_id: 0, device_id: 0,
+            pci_cmd: 0, port_idx: 0, sectors_read: 0, sectors_written: 0, bytes_transferred: 0,
         }
     }
 }
 
-/// Reads `sector_count` 512-byte sectors starting at `lba` from the SATA disk into `dst`.
-pub fn read_sectors(lba: u64, sector_count: usize, dst: &mut [u8]) -> Result<(), &'static str> {
+#[derive(Clone, Copy)]
+struct AhciIoHandles {
+    port_mmio: VirtAddr,
+    total_sectors: u64,
+    structs_vaddr: VirtAddr,
+    structs_paddr: u64,
+    bounce_vaddr: VirtAddr,
+    bounce_paddr: u64,
+}
+
+fn acquire_io_handles() -> Result<AhciIoHandles, &'static str> {
+    let guard = AHCI_STATE.lock();
+    let s = guard.as_ref().ok_or("Controlador SATA AHCI no disponible")?;
+    Ok(AhciIoHandles {
+        port_mmio: s.port_mmio,
+        total_sectors: s.total_sectors,
+        structs_vaddr: s.dma_structs_frame.vaddr(),
+        structs_paddr: s.dma_structs_frame.paddr(),
+        bounce_vaddr: s.bounce_buffer.vaddr(),
+        bounce_paddr: s.bounce_buffer.paddr(),
+    })
+}
+
+fn transfer_sectors_dma(
+    lba: u64,
+    sector_count: usize,
+    mut read_dst: Option<&mut [u8]>,
+    write_src: Option<&[u8]>,
+) -> Result<(), &'static str> {
     if sector_count == 0 {
         return Ok(());
     }
     let required_bytes = sector_count
         .checked_mul(512)
-        .ok_or("Overflow en tamano de lectura de sectores")?;
-    if dst.len() < required_bytes {
-        return Err("Buffer destino insuficiente para sectores solicitados");
+        .ok_or("Overflow en tamano de transferencia SATA")?;
+    let is_write = write_src.is_some();
+    if let Some(src) = write_src {
+        if src.len() < required_bytes {
+            return Err("Buffer origen insuficiente para sectores a escribir");
+        }
+    }
+    if let Some(dst) = read_dst.as_ref() {
+        if dst.len() < required_bytes {
+            return Err("Buffer destino insuficiente para sectores solicitados");
+        }
     }
 
-    let mut guard = AHCI_STATE.lock();
-    let state = guard.as_mut().ok_or("Controlador SATA AHCI no disponible")?;
-    if state.total_sectors == 0
-        || lba >= state.total_sectors
-        || lba.checked_add(sector_count as u64).map_or(true, |end| end > state.total_sectors)
+    let _io = super::block::BlockIoGuard::lock(&AHCI_IO_BUSY);
+    let h = acquire_io_handles()?;
+    if h.total_sectors == 0
+        || lba >= h.total_sectors
+        || lba.checked_add(sector_count as u64).map_or(true, |end| end > h.total_sectors)
     {
         return Err("SATA AHCI: LBA fuera de rango (>= total_sectors)");
     }
@@ -287,98 +361,58 @@ pub fn read_sectors(lba: u64, sector_count: usize, dst: &mut [u8]) -> Result<(),
     let mut current_lba = lba;
     let mut offset = 0usize;
     let mut remaining = sector_count;
-
     while remaining > 0 {
         let chunk_sectors = remaining.min(AHCI_MAX_CHUNK_SECTORS);
         let chunk_bytes = chunk_sectors * 512;
-
-        // SAFETY: Executing ATA_CMD_READ_DMA_EXT via configured AHCI DMA rings.
+        if let Some(src) = write_src {
+            // SAFETY: `_io` serializes exclusive ownership of `h.bounce_vaddr` (`AHCI_DMA_BUF_SIZE` bytes).
+            unsafe {
+                core::ptr::copy_nonoverlapping(src[offset..].as_ptr(), h.bounce_vaddr as *mut u8, chunk_bytes);
+            }
+        }
+        // SAFETY: Executing ATA DMA_EXT with interrupts enabled via `BlockIoGuard`.
         unsafe {
             execute_slot0_command(
-                state.port_mmio,
-                &state.dma_structs_frame,
-                &state.bounce_buffer,
-                ATA_CMD_READ_DMA_EXT,
+                h.port_mmio,
+                h.structs_vaddr,
+                h.structs_paddr,
+                h.bounce_paddr,
+                if is_write { ATA_CMD_WRITE_DMA_EXT } else { ATA_CMD_READ_DMA_EXT },
                 current_lba,
                 chunk_sectors as u16,
                 chunk_bytes as u32,
-                false,
+                is_write,
                 1 << 6,
             )?;
         }
-
-        state
-            .bounce_buffer
-            .read_bytes(0, &mut dst[offset..offset + chunk_bytes])
-            .map_err(|_| "Fallo al leer del buffer DMA AHCI")?;
-
+        if let Some(dst) = read_dst.as_deref_mut() {
+            // SAFETY: `_io` serializes exclusive ownership of `h.bounce_vaddr` (`AHCI_DMA_BUF_SIZE` bytes).
+            unsafe {
+                core::ptr::copy_nonoverlapping(h.bounce_vaddr as *const u8, dst[offset..].as_mut_ptr(), chunk_bytes);
+            }
+        }
         current_lba += chunk_sectors as u64;
         offset += chunk_bytes;
         remaining -= chunk_sectors;
     }
 
-    SECTORS_READ.fetch_add(sector_count as u64, Ordering::Relaxed);
+    if is_write {
+        SECTORS_WRITTEN.fetch_add(sector_count as u64, Ordering::Relaxed);
+    } else {
+        SECTORS_READ.fetch_add(sector_count as u64, Ordering::Relaxed);
+    }
     BYTES_TRANSFERRED.fetch_add(required_bytes as u64, Ordering::Relaxed);
     Ok(())
 }
 
+/// Reads `sector_count` 512-byte sectors starting at `lba` from the SATA disk into `dst`.
+pub fn read_sectors(lba: u64, sector_count: usize, dst: &mut [u8]) -> Result<(), &'static str> {
+    transfer_sectors_dma(lba, sector_count, Some(dst), None)
+}
+
 /// Writes `sector_count` 512-byte sectors from `src` to the SATA disk starting at `lba`.
 pub fn write_sectors(lba: u64, sector_count: usize, src: &[u8]) -> Result<(), &'static str> {
-    if sector_count == 0 {
-        return Ok(());
-    }
-    let required_bytes = sector_count
-        .checked_mul(512)
-        .ok_or("Overflow en tamano de escritura de sectores")?;
-    if src.len() < required_bytes {
-        return Err("Buffer origen insuficiente para sectores a escribir");
-    }
-
-    let mut guard = AHCI_STATE.lock();
-    let state = guard.as_mut().ok_or("Controlador SATA AHCI no disponible")?;
-    if state.total_sectors == 0
-        || lba >= state.total_sectors
-        || lba.checked_add(sector_count as u64).map_or(true, |end| end > state.total_sectors)
-    {
-        return Err("SATA AHCI: LBA de escritura fuera de rango (>= total_sectors)");
-    }
-
-    let mut current_lba = lba;
-    let mut offset = 0usize;
-    let mut remaining = sector_count;
-
-    while remaining > 0 {
-        let chunk_sectors = remaining.min(AHCI_MAX_CHUNK_SECTORS);
-        let chunk_bytes = chunk_sectors * 512;
-
-        state
-            .bounce_buffer
-            .write_bytes(0, &src[offset..offset + chunk_bytes])
-            .map_err(|_| "Fallo al escribir en buffer DMA AHCI")?;
-
-        // SAFETY: Executing ATA_CMD_WRITE_DMA_EXT via configured AHCI DMA rings.
-        unsafe {
-            execute_slot0_command(
-                state.port_mmio,
-                &state.dma_structs_frame,
-                &state.bounce_buffer,
-                ATA_CMD_WRITE_DMA_EXT,
-                current_lba,
-                chunk_sectors as u16,
-                chunk_bytes as u32,
-                true,
-                1 << 6,
-            )?;
-        }
-
-        current_lba += chunk_sectors as u64;
-        offset += chunk_bytes;
-        remaining -= chunk_sectors;
-    }
-
-    SECTORS_WRITTEN.fetch_add(sector_count as u64, Ordering::Relaxed);
-    BYTES_TRANSFERRED.fetch_add(required_bytes as u64, Ordering::Relaxed);
-    Ok(())
+    transfer_sectors_dma(lba, sector_count, None, Some(src))
 }
 
 unsafe fn stop_port(port_mmio: VirtAddr) {
@@ -416,15 +450,17 @@ unsafe fn start_port(port_mmio: VirtAddr) {
 
 unsafe fn identify_ata_device(
     port_mmio: VirtAddr,
-    dma_structs_frame: &VmFrame,
+    structs_vaddr: VirtAddr,
+    structs_paddr: u64,
     bounce_buffer: &DmaBuffer,
 ) -> Result<u64, &'static str> {
     let mut id_buf = [0u8; 512];
     let _ = bounce_buffer.write_bytes(0, &id_buf);
     execute_slot0_command(
         port_mmio,
-        dma_structs_frame,
-        bounce_buffer,
+        structs_vaddr,
+        structs_paddr,
+        bounce_buffer.paddr(),
         ATA_CMD_IDENTIFY_DEVICE,
         0,
         0,
@@ -454,12 +490,13 @@ unsafe fn identify_ata_device(
 }
 
 /// Executes an ATA command (`IDENTIFY DEVICE` `0xEC`, `READ_DMA_EXT` `0x25`, `WRITE_DMA_EXT` `0x35`)
-/// on slot 0 of the active AHCI port with real 1500 ms TSC timeouts.
+/// on slot 0 of the active AHCI port with MSI IRQ wakeups and real 1500 ms TSC timeouts.
 #[allow(clippy::too_many_arguments)]
 unsafe fn execute_slot0_command(
     port_mmio: VirtAddr,
-    dma_structs_frame: &VmFrame,
-    bounce_buffer: &DmaBuffer,
+    structs_vaddr: VirtAddr,
+    structs_paddr: u64,
+    dma_buf_paddr: u64,
     cmd_code: u8,
     lba: u64,
     count: u16,
@@ -480,9 +517,6 @@ unsafe fn execute_slot0_command(
         }
         core::hint::spin_loop();
     }
-
-    let structs_vaddr = dma_structs_frame.vaddr();
-    let structs_paddr = dma_structs_frame.paddr();
 
     let cmd_header_ptr = structs_vaddr as *mut u32;
     let write_bit = if is_write { 1u32 << 6 } else { 0u32 };
@@ -515,7 +549,6 @@ unsafe fn execute_slot0_command(
     core::ptr::write_volatile(cfis_ptr.add(13), ((count >> 8) & 0xFF) as u8);
 
     let prdt_ptr = (ct_vaddr + 0x80) as *mut u32;
-    let dma_buf_paddr = bounce_buffer.paddr();
     core::ptr::write_volatile(prdt_ptr.add(0), dma_buf_paddr as u32);
     core::ptr::write_volatile(prdt_ptr.add(1), (dma_buf_paddr >> 32) as u32);
     core::ptr::write_volatile(prdt_ptr.add(2), 0);
@@ -525,24 +558,30 @@ unsafe fn execute_slot0_command(
     core::ptr::write_volatile(serr_ptr, 0xFFFF_FFFF);
     let is_ptr = (port_mmio + PORT_REG_IS as u64) as *mut u32;
     core::ptr::write_volatile(is_ptr, 0xFFFF_FFFF);
+    let abar = AHCI_ABAR_VIRT.load(Ordering::Acquire);
+    if abar != 0 {
+        let port_bit = 1u32 << (AHCI_PORT_IDX.load(Ordering::Relaxed) as u32);
+        core::ptr::write_volatile((abar + REG_IS as u64) as *mut u32, port_bit);
+    }
 
+    let prev_epoch = AHCI_IRQ_EPOCH.load(Ordering::Acquire);
     let ci_ptr = (port_mmio + PORT_REG_CI as u64) as *mut u32;
     core::ptr::write_volatile(ci_ptr, 1u32 << 0);
 
     let cmd_deadline = crate::time::tsc_deadline_ms(AHCI_CMD_TIMEOUT_MS);
-    while (core::ptr::read_volatile(ci_ptr) & 1) != 0 {
-        let is = core::ptr::read_volatile(is_ptr);
-        if (is & PORT_IS_TFES) != 0 {
-            return Err("SATA AHCI: Error en descriptor de tarea (PxIS.TFES)");
-        }
-        if crate::time::tsc_expired(cmd_deadline) {
-            return Err("SATA AHCI: Timeout real (1500 ms) en operacion SATA");
-        }
-        core::hint::spin_loop();
+    let (done, woke_by_irq) = super::block::wait_irq_epoch(&AHCI_IRQ_EPOCH, prev_epoch, cmd_deadline, || {
+        (core::ptr::read_volatile(ci_ptr) & 1) == 0
+            || (core::ptr::read_volatile(is_ptr) & PORT_IS_TFES) != 0
+    });
+    if woke_by_irq {
+        AHCI_IRQ_WAKEUPS.fetch_add(1, Ordering::Relaxed);
     }
 
     if (core::ptr::read_volatile(is_ptr) & PORT_IS_TFES) != 0 {
-        return Err("SATA AHCI: Error reportado en PxIS.TFES tras comando SATA");
+        return Err("SATA AHCI: Error en descriptor de tarea (PxIS.TFES)");
+    }
+    if !done {
+        return Err("SATA AHCI: Timeout real (1500 ms) en operacion SATA");
     }
     let tfd = core::ptr::read_volatile(tfd_ptr);
     if (tfd & (ATA_DEV_ERR | ATA_DEV_DF)) != 0 {

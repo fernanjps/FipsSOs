@@ -3,15 +3,15 @@
 //! Conforms to the Limine MP / SMP Boot Protocol:
 //! - Enumerates all Application Processors (APs) reported by ACPI / Firmware.
 //! - Awakes each AP via `goto_address`.
-//! - Configures per-core page tables (`MASTER_KERNEL_PML4`), dedicated 16 KiB AP stack,
+//! - Configures per-core page tables (`MASTER_KERNEL_PML4`), dedicated 32 KiB AP stack,
 //!   per-core GDT/TSS, IDT, FPU/SSE2, and Local APIC (xAPIC).
 //! - Enters the concurrent task execution loop in `ostd::scheduler`.
 
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Dedicated 16 KiB stack per Application Processor (AP).
-pub const AP_STACK_SIZE: usize = 16 * 1024;
+/// Dedicated 32 KiB stack per Application Processor (AP).
+pub const AP_STACK_SIZE: usize = 32 * 1024;
 
 static LAPIC_VIRT: AtomicU64 = AtomicU64::new(0);
 
@@ -78,8 +78,14 @@ pub unsafe fn init_local_apic() {
 
     let msr_phys = apic_base_msr & 0x000F_FFFF_FFFF_F000;
     let lapic_phys = if msr_phys != 0 { msr_phys } else { madt_lapic_phys() };
-    let lapic_virt = crate::mm::map_kernel_mmio(lapic_phys, 4096);
-    LAPIC_VIRT.store(lapic_virt, Ordering::Release);
+    let existing = LAPIC_VIRT.load(Ordering::Acquire);
+    let lapic_virt = if existing != 0 {
+        existing
+    } else {
+        let virt = crate::mm::map_kernel_mmio(lapic_phys, 4096);
+        LAPIC_VIRT.store(virt, Ordering::Release);
+        virt
+    };
 
     // SVR (Spurious Interrupt Vector Register, offset 0x0F0):
     // Bit 8 = 1 (APIC Software Enable), Vector = 0xFF (255) -> 0x1FF
@@ -93,6 +99,14 @@ pub unsafe fn init_local_apic() {
     // EOI (End of Interrupt, offset 0x0B0): clear pending
     let eoi_ptr = (lapic_virt + 0x0B0) as *mut u32;
     core::ptr::write_volatile(eoi_ptr, 0);
+}
+
+/// Ensures the BSP Local APIC (xAPIC) is enabled via MSR + MMIO and returns its LAPIC ID.
+pub unsafe fn ensure_bsp_lapic_ready() -> u8 {
+    if LAPIC_VIRT.load(Ordering::Acquire) == 0 {
+        init_local_apic();
+    }
+    current_lapic_id() as u8
 }
 
 /// Probes the MADT-discovered I/O APIC MMIO registers (`IOAPICID` and `IOAPICVER`).
@@ -122,7 +136,7 @@ pub unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
         .cast::<u8>()
         .add(AP_STACK_SIZE) as u64;
 
-    // Switch stack to our dedicated 16 KiB AP stack and jump to ap_startup_continue
+    // Switch stack to our dedicated 32 KiB AP stack and jump to ap_startup_continue
     core::arch::asm!(
         "mov rsp, {stack}",
         "push 0",
@@ -138,8 +152,7 @@ pub unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
 /// Second stage AP initialization executing on the dedicated 16 KiB `AP_STACK`.
 unsafe extern "C" fn ap_startup_continue(cpu_id: usize, lapic_id: u64) -> ! {
     // 1. Carga la tabla de paginas del kernel (MASTER_KERNEL_PML4)
-    let master_cr3 = crate::mm::master_kernel_cr3();
-    crate::mm::switch_cr3(master_cr3);
+    crate::mm::vm_space::init_ap_cr3();
 
     // 2. Inicializa la GDT y TSS dedicados para este nucleo
     let stack_top = (&raw const AP_STACKS[cpu_id.min(15)])
@@ -151,7 +164,10 @@ unsafe extern "C" fn ap_startup_continue(cpu_id: usize, lapic_id: u64) -> ! {
     super::idt::load_idtr();
 
     // 4. Activa las caracteristicas de hardware de punto flotante y SIMD (FPU, SSE/SSE2, XSAVE/AVX)
-    super::fpu::init_core();
+    if !super::fpu::init_core(false) {
+        crate::early_println!("[ostd::smp] AP {} sin soporte XCR0 compatible", cpu_id);
+        super::halt_loop();
+    }
 
     // 5. Configura PerCpu GS.base y MSRs de syscall (STAR/LSTAR/FMASK/EFER) en este AP
     super::syscall::init_core(cpu_id);
@@ -275,11 +291,36 @@ pub fn current_lapic_id() -> u32 {
 /// Signals End-Of-Interrupt (EOI) to the calling core's Local APIC.
 #[inline]
 pub fn acknowledge_lapic_eoi() {
+    super::perf::inc_irq();
     let base = LAPIC_VIRT.load(Ordering::Acquire);
     if base != 0 {
         // SAFETY: Writing 0 to mapped xAPIC EOI register (offset 0x0B0) in Ring 0.
         unsafe { core::ptr::write_volatile((base + 0x0B0) as *mut u32, 0) };
     }
+}
+
+/// Sends a Fixed hardware IPI to all online remote cores (excluding self).
+pub fn send_ipi_all_excluding_self(vector: u8) -> bool {
+    let base = LAPIC_VIRT.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: Accessing mapped xAPIC ICR registers (0x300/0x310) in Ring 0.
+    unsafe {
+        let icr_lo = (base + 0x300) as *mut u32;
+        let icr_hi = (base + 0x310) as *mut u32;
+        let dl = crate::time::tsc_deadline_ms(1);
+        while (core::ptr::read_volatile(icr_lo) & (1 << 12)) != 0 {
+            if crate::time::tsc_expired(dl) {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        core::ptr::write_volatile(icr_hi, 0);
+        let cmd = (0b11u32 << 18) | (1u32 << 14) | (vector as u32);
+        core::ptr::write_volatile(icr_lo, cmd);
+    }
+    true
 }
 
 /// Enables the AP Local APIC Timer in periodic mode on IDT vector `0x40`.
@@ -299,46 +340,81 @@ unsafe fn init_ap_lapic_timer() {
 core::arch::global_asm!(
     ".global __isr_ap_timer_irq",
     "__isr_ap_timer_irq:",
-    "    push rax",
-    "    push rcx",
-    "    push rdx",
-    "    push rsi",
-    "    push rdi",
-    "    push r8",
-    "    push r9",
-    "    push r10",
-    "    push r11",
+    "    push r15",
+    "    push r14",
+    "    push r13",
+    "    push r12",
     "    push rbp",
-    "    mov rbp, rsp",
-    "    test byte ptr [rbp + 88], 3",
+    "    push rbx",
+    "    push r11",
+    "    push r10",
+    "    push r9",
+    "    push r8",
+    "    push rdi",
+    "    push rsi",
+    "    push rdx",
+    "    push rcx",
+    "    push rax",
+    "    mov r12, rsp",
+    "    test byte ptr [r12 + 128], 3",
     "    jz .Lap_timer_kentry",
     "    swapgs",
+    "    mov ax, 0x10",
+    "    mov ds, ax",
+    "    mov es, ax",
     ".Lap_timer_kentry:",
-    "    sub rsp, 512",
-    "    and rsp, -16",
-    "    fxsave64 [rsp]",
+    "    sub rsp, 832",
+    "    and rsp, -64",
+    "    xor eax, eax",
+    "    mov [rsp + 512], rax",
+    "    mov [rsp + 520], rax",
+    "    mov [rsp + 528], rax",
+    "    mov [rsp + 536], rax",
+    "    mov [rsp + 544], rax",
+    "    mov [rsp + 552], rax",
+    "    mov [rsp + 560], rax",
+    "    mov [rsp + 568], rax",
+    "    mov eax, dword ptr [rip + __FIPSOS_XCR0_LO]",
+    "    xor edx, edx",
+    "    xsave64 [rsp]",
+    "    mov rdi, r12",
+    "    mov rsi, rsp",
     "    call __rust_ap_timer_irq_handler",
-    "    fxrstor64 [rsp]",
-    "    mov rsp, rbp",
-    "    test byte ptr [rbp + 88], 3",
+    "    mov eax, dword ptr [rip + __FIPSOS_XCR0_LO]",
+    "    xor edx, edx",
+    "    xrstor64 [rsp]",
+    "    mov rsp, r12",
+    "    test byte ptr [r12 + 128], 3",
     "    jz .Lap_timer_kexit",
+    "    mov ax, 0x1b",
+    "    mov ds, ax",
+    "    mov es, ax",
     "    swapgs",
     ".Lap_timer_kexit:",
-    "    pop rbp",
-    "    pop r11",
-    "    pop r10",
-    "    pop r9",
-    "    pop r8",
-    "    pop rdi",
-    "    pop rsi",
-    "    pop rdx",
-    "    pop rcx",
     "    pop rax",
+    "    pop rcx",
+    "    pop rdx",
+    "    pop rsi",
+    "    pop rdi",
+    "    pop r8",
+    "    pop r9",
+    "    pop r10",
+    "    pop r11",
+    "    pop rbx",
+    "    pop rbp",
+    "    pop r12",
+    "    pop r13",
+    "    pop r14",
+    "    pop r15",
     "    iretq",
 );
 
 #[no_mangle]
-extern "C" fn __rust_ap_timer_irq_handler() {
-    crate::scheduler::on_ap_timer_irq(current_lapic_id());
+extern "C" fn __rust_ap_timer_irq_handler(
+    tf: &mut super::sigframe::IrqTrapFrame,
+    fpu_bytes: *mut u8,
+) {
+    let lapic = current_lapic_id();
     acknowledge_lapic_eoi();
+    crate::scheduler::on_ap_timer_tick(lapic, tf, fpu_bytes);
 }

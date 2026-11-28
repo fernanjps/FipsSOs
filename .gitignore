@@ -14,8 +14,9 @@ build/
 *.swp
 *~
 
-# Scripts de pruebas automatizadas y caches de Python
+# Scripts legacy locales y caches de Python (los tests versionados test_v*.py si se rastrean)
 test_*.py
+!test_v*.py
 test_capa0_blindaje.py
 *.pyc
 *.pyo

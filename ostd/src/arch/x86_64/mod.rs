@@ -1,15 +1,21 @@
 pub mod acpi_tables;
 pub mod audio;
+pub mod entropy;
+pub mod exec_stack;
 pub mod fpu;
 pub mod gdt;
 pub mod idt;
+pub mod ioapic;
+pub mod irq;
 pub mod keyboard;
 pub mod mouse;
 pub mod msr;
+pub mod perf;
 pub mod power_battery;
 pub mod rtc_power;
 pub mod sensors;
 pub mod serial;
+pub mod sigframe;
 pub mod smp;
 pub mod syscall;
 pub mod topology;
@@ -18,9 +24,11 @@ pub mod topology;
 pub fn init() {
     crate::time::calibrate_tsc_pit();
     acpi_tables::init();
+    entropy::init();
     fpu::init();
     gdt::init();
     idt::init();
+    perf::init();
     syscall::init();
     smp::init();
     audio::init();
@@ -83,4 +91,23 @@ pub fn current_cpu_id() -> usize {
         );
     }
     ((ebx >> 24) & 0xFF) as usize
+}
+
+/// Returns the logical per-CPU index (`0..MAX_CPUS`) stored in `CpuLocal.cpu_id` (`gs:[0x20]`).
+/// Falls back to `0` during early boot before `syscall::init_core` sets `IA32_GS_BASE`.
+#[inline]
+pub fn current_cpu_index() -> usize {
+    if !syscall::is_percpu_gs_ready() {
+        return 0;
+    }
+    let id: u64;
+    // SAFETY: After `syscall::init_core`, `GS.base` points to `CpuLocal` in Ring 0.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, gs:[0x20]",
+            out(reg) id,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    (id as usize).min(crate::scheduler::MAX_CPUS - 1)
 }

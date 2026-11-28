@@ -1,4 +1,5 @@
 #include "ui_apps.hpp"
+#include "ui_live_monitor.hpp"
 #include "ui_wm.hpp"
 
 namespace fipsos::ui {
@@ -96,6 +97,7 @@ void refresh_kernel_telemetry() noexcept {
             fipsos::FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY,
             reinterpret_cast<uint64_t>(&g_ui.live_tel)
         );
+        refresh_live_containers();
     }
 }
 
@@ -388,7 +390,8 @@ void draw_win_appcenter(const FloatingWindow& w, bool focused) noexcept {
     p = 0;
     p = fmt_str(g_ui.fmt, p, "CR3: ");
     p = fmt_hex_u64(g_ui.fmt, p, g_ui.sys_tel.active_cr3);
-    p = fmt_str(g_ui.fmt, p, " | SMP APIC: 2 Cores | ACPI HLT: ACTIVO");
+    p = fmt_str(g_ui.fmt, p, " | Contenedores: ");
+    p = fmt_u32(g_ui.fmt, p, g_ui.live_ctr_count);
     draw_text(g_ui.fmt, cx + 8, inf_y + 22, 0x38BDF8, clip_r);
 
     const int con_y = inf_y + 42;

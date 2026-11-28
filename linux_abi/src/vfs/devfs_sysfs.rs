@@ -45,13 +45,23 @@ pub const PATH_PROC_STAT: &str = "/proc/stat";
 pub const PATH_PROC_MOUNTS: &str = "/proc/mounts";
 pub const PATH_PROC_UPTIME: &str = "/proc/uptime";
 pub const PATH_PROC_VERSION: &str = "/proc/version";
+pub const PATH_PROC_INTERRUPTS: &str = "/proc/interrupts";
+pub const PATH_PROC_PARTITIONS: &str = "/proc/partitions";
+pub const PATH_PROC_NET_DEV: &str = "/proc/net/dev";
+pub const PATH_PROC_PERF: &str = "/proc/perf";
 pub const PATH_PROC_SELF_MOUNTS: &str = "/proc/self/mounts";
+pub const PATH_DEV_SDA: &str = "/dev/sda";
+pub const PATH_DEV_SATA0: &str = "/dev/sata0";
+pub const PATH_DEV_NVME0N1: &str = "/dev/nvme0n1";
 pub const PATH_SYS_CPU_ONLINE: &str = "/sys/devices/system/cpu/online";
 pub const PATH_SYS_CPU_POSSIBLE: &str = "/sys/devices/system/cpu/possible";
 pub const PATH_SYS_CPU_PRESENT: &str = "/sys/devices/system/cpu/present";
 pub const PATH_ETC_MTAB: &str = "/etc/mtab";
 pub const PATH_FAULT_TEST: &str = "/bin/fault_test.elf";
 
+pub const MAP_SHARED: u64 = 0x01;
+pub const MAP_PRIVATE: u64 = 0x02;
+pub const MAP_FIXED: u64 = 0x10;
 pub const MAP_ANONYMOUS: u64 = 0x20;
 
 /// FipSOs ioctl command codes for `/dev/dri/card0` (DRM/Vulkan), `/dev/accel/accel0` (NPU/IA),
@@ -93,8 +103,10 @@ pub const FB_WIDGET_DEFAULT_Y: usize = 68;
 pub const FB_WIDGET_DEFAULT_W: usize = 160;
 pub const FB_WIDGET_DEFAULT_H: usize = 80;
 
-/// Linux `mmap` protection bit for writable mappings (`PROT_WRITE`).
+/// Linux `mmap` protection bits (`PROT_READ`, `PROT_WRITE`, `PROT_EXEC`).
+pub const PROT_READ: u64 = 0x1;
 pub const PROT_WRITE: u64 = 0x2;
+pub const PROT_EXEC: u64 = 0x4;
 
 /// Directory entry information returned by `list_directory` for `sys_getdents64`.
 
@@ -140,19 +152,44 @@ pub fn build_hwmon_text() -> String {
     let msr_gp = ostd::arch::x86_64::msr::msr_gp_recovered_count();
     #[cfg(not(target_arch = "x86_64"))]
     let msr_gp = 0u64;
+    #[cfg(target_arch = "x86_64")]
+    let (ioa_str, pic_mask_str, hpet_hz) = {
+        let ioa = ostd::arch::x86_64::ioapic::snapshot();
+        let hpet = ostd::arch::x86_64::ioapic::hpet_snapshot();
+        (
+            if ioa.active { "ACTIVO" } else { "XT-PIC" },
+            if ioa.pic8259_masked { "ON" } else { "OFF" },
+            if hpet.active { hpet.freq_hz } else { 0 },
+        )
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (ioa_str, pic_mask_str, hpet_hz) = ("N/A", "N/A", 0u64);
+    let ecam = ostd::bus::ecam::snapshot();
+    let msi_cnt = ostd::bus::msi::active_bindings().len();
+    let vmf = ostd::mm::vm_fault_stats();
+    let tlb_cnt = ostd::mm::tlb_shootdown_count();
+    let smp_s = ostd::scheduler::smp_sched_stats();
+    let birq = ostd::storage::block_irq_stats();
+    let bcache = ostd::storage::block_cache_stats();
+    let gpt_cnt = ostd::storage::gpt::list_partitions().len();
+    let nexts = ostd::net::net_ext_stats();
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v6.3 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v7.1 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
+         Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
+         Memoria Virtual MMU: CoW Faults={} (Copies={}, Promo={}) | Stack Demand={} KiB | TLB Shootdown IPIs={}\n\
+         Planificador SMP & Hilos: Switches={} | AP Ring3={} | Futex Wakes={} | Resched IPIs={}\n\
+         Cache de Bloques LRU: Slots={}/{} (Dirty={}) | Hits={} | Misses={} | Writebacks={} | GPT Part={}\n\
          Gobernador de Energia ACPI/HLT: ACTIVO | Core 0: {}% uso (idle: {} ticks) | Core 1: {}% uso (idle: {} ticks)\n\
          Temperatura: {}\n\
          Memoria Fisica: {} KiB Total | {} KiB Usados ({} frames) | {} KiB Libres ({} frames)\n\
          Reloj Real CMOS RTC: {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC\n\
          Drivers Hardware:\n\
-           - [NIC]  PCIe 00:02.0 Intel e1000e   : {} (IP={}.{}.{}.{}, GW={}.{}.{}.{})\n\
-           - [SATA] PCIe 00:1f.2 ICH9 AHCI DMA  : {}\n\
-           - [NVMe] PCIe Storage Controller     : {}\n\
+           - [NIC]  PCIe 00:02.0 Intel e1000e   : {} (IP={}.{}.{}.{}, GW={}.{}.{}.{}, MSI={}, UDP_TX={}, UDP_RX={}, LO={})\n\
+           - [SATA] PCIe 00:1f.2 ICH9 AHCI DMA  : {} (MSI={}, Wake={})\n\
+           - [NVMe] PCIe Storage Controller     : {} (MSI={}, Wake={})\n\
            - [GPU]  Limine Framebuffer          : {}\n\
            - [USB]  Host Controllers (PCIe)    : {}\n\
            - [SIMD] Motor SSE2/AVX Engine C11   : {}\n\
@@ -167,6 +204,28 @@ pub fn build_hwmon_text() -> String {
         sensors.cpu_mhz,
         sensors.physical_cores,
         sensors.logical_threads,
+        ioa_str,
+        pic_mask_str,
+        hpet_hz,
+        if ecam.active { "ON" } else { "OFF" },
+        ecam.phys_base,
+        msi_cnt,
+        vmf.cow_faults,
+        vmf.cow_copies,
+        vmf.cow_promotions,
+        vmf.demand_stack_pages * 4,
+        tlb_cnt,
+        smp_s.smp_switches,
+        smp_s.ap_ring3_runs,
+        smp_s.futex_woken_threads,
+        smp_s.resched_ipis,
+        bcache.used_slots,
+        bcache.capacity_slots,
+        bcache.dirty_slots,
+        bcache.hits,
+        bcache.misses,
+        bcache.writebacks,
+        gpt_cnt,
         c0_usage,
         c0_idle,
         c1_usage,
@@ -192,8 +251,16 @@ pub fn build_hwmon_text() -> String {
         gw_ip[1],
         gw_ip[2],
         gw_ip[3],
-        if sensors.ahci_ok { "LINK UP (Puerto 0 DMA EXT)" } else { "NO LINK" },
+        nexts.e1000_msi_irqs,
+        nexts.udp_tx,
+        nexts.udp_rx,
+        nexts.loopback_rx,
+        if sensors.ahci_ok { "LINK UP (/dev/sda DMA)" } else { "NO LINK" },
+        birq.ahci_msi_irqs,
+        birq.ahci_irq_wakeups,
         nvme_str,
+        birq.nvme_msi_irqs,
+        birq.nvme_irq_wakeups,
         if sensors.fb0_ok { "ACTIVO (Doble Buffer DMA)" } else { "INACTIVO" },
         usb_str,
         if sensors.npu_ok { "ACTIVO (FP32 SSE2 FfiJail)" } else { "INACTIVO" },
@@ -220,8 +287,71 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 6.3.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #6 SMP\n",
+        "FipSOs version 7.1.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #12 SMP\n",
     )
+}
+
+/// Builds live `/proc/interrupts` table reflecting I/O APIC ISOs, MSI/MSI-X vectors, and HPET.
+pub fn build_interrupts_text() -> String {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::fmt::Write;
+        let ioa = ostd::arch::x86_64::ioapic::snapshot();
+        let hpet = ostd::arch::x86_64::ioapic::hpet_snapshot();
+        let ecam = ostd::bus::ecam::snapshot();
+        let cnt = ostd::arch::x86_64::irq::irq_counts();
+        let bindings = ostd::bus::msi::active_bindings();
+
+        let mut out = String::new();
+        let chip = if ioa.active { "IO-APIC" } else { "XT-PIC" };
+        let _ = writeln!(
+            out,
+            "FipSOs Interrupts | Controller={} (8259_MASKED={} ID={} Ver={:#x} BSP_LAPIC={}) | ECAM={} ({:#x} bus {}..={}) | HPET={} ({} Hz, cnt={})",
+            chip,
+            ioa.pic8259_masked,
+            ioa.ioapic_id,
+            ioa.ioapic_ver,
+            ioa.bsp_lapic_id,
+            if ecam.active { "ON" } else { "OFF" },
+            ecam.phys_base,
+            ecam.start_bus,
+            ecam.end_bus,
+            if hpet.active { "ON" } else { "OFF" },
+            hpet.freq_hz,
+            hpet.counter
+        );
+        let _ = writeln!(out, "VEC   COUNT       TYPE          SOURCE    DEVICE");
+        let _ = writeln!(out, "0x20: {:<10}  {}-edge  GSI={:<3}   pit-timer (8254)", cnt.timer, chip, ioa.timer_gsi);
+        let _ = writeln!(out, "0x21: {:<10}  {}-edge  GSI={:<3}   i8042-kbd (PS/2)", cnt.keyboard, chip, ioa.kb_gsi);
+        let _ = writeln!(out, "0x2c: {:<10}  {}-edge  GSI={:<3}   i8042-aux (PS/2)", cnt.mouse, chip, ioa.mouse_gsi);
+        for b in bindings.iter() {
+            let mode_str = match b.mode {
+                ostd::bus::msi::MsiMode::Msi => "PCI-MSI",
+                ostd::bus::msi::MsiMode::MsiX => "PCI-MSI-X",
+            };
+            let vec_cnt = ostd::arch::x86_64::irq::count_for_vector(b.vector);
+            let _ = writeln!(
+                out,
+                "{:#04x}: {:<10}  {:<12}  {:02x}:{:02x}.{}  {}",
+                b.vector, vec_cnt, mode_str, b.bus, b.device, b.function, b.label
+            );
+        }
+        let ap_ticks = ostd::scheduler::cpu_control_block(1)
+            .map(|c| {
+                c.compute_ticks.load(core::sync::atomic::Ordering::Relaxed)
+                    + c.idle_ticks.load(core::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0);
+        let _ = writeln!(out, "0x40: {:<10}  LAPIC-Timer   AP1       smp-ap-preempt", ap_ticks);
+        let _ = writeln!(out, "0x45: {:<10}  LAPIC-IPI     SMP       tlb-shootdown", cnt.tlb_shootdown);
+        let _ = writeln!(out, "0x46: {:<10}  LAPIC-IPI     SMP       smp-resched", cnt.resched_ipi);
+        let _ = writeln!(out, "0xff: {:<10}  LAPIC-Spur    SVR       spurious-irq", cnt.spurious);
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        String::from("No x86_64 interrupt telemetry\n")
+    }
 }
 
 /// Builds `/sys/class/power_supply/BAT0/boost` content.
@@ -251,128 +381,14 @@ pub fn build_bat0_profile_text() -> String {
     alloc::format!("{}\n", ostd::arch::x86_64::power_battery::snapshot().profile.as_str())
 }
 
-/// Builds the real-time memory information text for `/proc/meminfo`.
-pub fn build_meminfo_text() -> String {
-    let stats = ostd::mm::memory_stats();
-    let total_kb = stats.total_bytes() / 1024;
-    let free_kb = stats.free_bytes() / 1024;
-    alloc::format!(
-        "MemTotal:       {:8} kB\n\
-         MemFree:        {:8} kB\n\
-         MemAvailable:   {:8} kB\n\
-         Buffers:               0 kB\n\
-         Cached:                0 kB\n\
-         SwapTotal:             0 kB\n\
-         SwapFree:              0 kB\n",
-        total_kb,
-        free_kb,
-        free_kb
-    )
-}
+pub use super::procfs_extra::*;
 
-/// Builds the mount table text for `/proc/mounts`, `/proc/self/mounts`, and `/etc/mtab`.
-pub fn build_mounts_text() -> String {
-    let fat_line = if crate::fat32::is_mounted() {
-        "/dev/block0 /mnt/fat0 vfat rw 0 0\n"
-    } else {
-        ""
-    };
-    alloc::format!(
-        "rootfs / rootfs rw 0 0\n\
-         /dev/sata0 /disk diskfs rw 0 0\n\
-         {}\
-         proc /proc proc rw 0 0\n\
-         devtmpfs /dev devtmpfs rw 0 0\n",
-        fat_line
-    )
-}
-
-/// Builds the system uptime text for `/proc/uptime`.
+/// Builds `/proc/uptime` text.
 pub fn build_uptime_text() -> String {
     let ticks = ostd::arch::idt::timer_ticks();
     let sec = ticks / 100;
     let frac = ticks % 100;
     alloc::format!("{}.{:02} {}.{:02}\n", sec, frac, sec * 2, frac)
-}
-
-/// Builds the real-time `/proc/cpuinfo` multicore specifications text.
-pub fn build_cpuinfo_text() -> String {
-    let topo = ostd::arch::topology::detect();
-    let num_cpus = ostd::scheduler::online_cpu_count().max(1);
-    let mhz = ostd::arch::x86_64::sensors::cpu_mhz();
-    let bogomips = mhz.saturating_mul(2);
-    let mut out = String::new();
-
-    for i in 0..num_cpus {
-        use core::fmt::Write;
-        let _ = writeln!(out, "processor\t: {}", i);
-        let _ = writeln!(out, "vendor_id\t: {}", topo.vendor());
-        let _ = writeln!(out, "cpu family\t: {}", topo.family);
-        let _ = writeln!(out, "model\t\t: {}", topo.model);
-        let _ = writeln!(out, "model name\t: {}", topo.brand());
-        let _ = writeln!(out, "stepping\t: {}", topo.stepping);
-        let _ = writeln!(out, "cpu MHz\t\t: {}.000", mhz);
-        let _ = writeln!(out, "cache size\t: 512 KB");
-        let _ = writeln!(out, "physical id\t: 0");
-        let _ = writeln!(out, "siblings\t: {}", num_cpus);
-        let _ = writeln!(out, "core id\t\t: {}", i);
-        let _ = writeln!(out, "cpu cores\t: {}", num_cpus);
-        let _ = writeln!(out, "apicid\t\t: {}", i);
-        let _ = writeln!(out, "initial apicid\t: {}", i);
-        let _ = writeln!(out, "fpu\t\t: yes");
-        let _ = writeln!(out, "fpu_exception\t: yes");
-        let _ = writeln!(out, "cpuid level\t: 13");
-        let _ = writeln!(out, "wp\t\t: yes");
-        let _ = writeln!(out, "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm constant_tsc rep_good nopl cpuid pni pclmulqdq ssse3 cx16 pcid sse4_1 sse4_2 x2apic popcnt aes xsave avx hypervisor");
-        let _ = writeln!(out, "bugs\t\t:");
-        let _ = writeln!(out, "bogomips\t: {}.00", bogomips);
-        let _ = writeln!(out, "clflush size\t: 64");
-        let _ = writeln!(out, "cache_alignment\t: 64");
-        let _ = writeln!(out, "address sizes\t: 40 bits physical, 48 bits virtual");
-        let _ = writeln!(out, "power management:\n");
-    }
-
-    out
-}
-
-/// Builds the real-time `/proc/stat` multicore statistics breakdown text.
-pub fn build_stat_text() -> String {
-    let num_cpus = ostd::scheduler::online_cpu_count().max(1);
-    let mut total_user = 0u64;
-    let mut total_sys = 0u64;
-    let mut total_idle = 0u64;
-
-    let mut cpu_lines = String::new();
-    for i in 0..num_cpus {
-        use core::fmt::Write;
-        let (compute, idle, _switches) = if let Some(blk) = ostd::scheduler::cpu_control_block(i) {
-            (
-                blk.compute_ticks.load(core::sync::atomic::Ordering::Relaxed),
-                blk.idle_ticks.load(core::sync::atomic::Ordering::Relaxed).max(1),
-                blk.total_switches.load(core::sync::atomic::Ordering::Relaxed),
-            )
-        } else {
-            (0, 100, 0)
-        };
-        let user = compute / 2;
-        let sys = compute.saturating_sub(user);
-        total_user += user;
-        total_sys += sys;
-        total_idle += idle;
-        let _ = writeln!(cpu_lines, "cpu{} {} 0 {} {} 0 0 0 0 0 0", i, user, sys, idle);
-    }
-
-    alloc::format!(
-        "cpu  {} 0 {} {} 0 0 0 0 0 0\n{}intr {}\nctxt {}\nbtime 1700000000\nprocesses {}\nprocs_running {}\nprocs_blocked 0\nsoftirq 0\n",
-        total_user,
-        total_sys,
-        total_idle,
-        cpu_lines,
-        total_user + total_sys,
-        total_sys + 10,
-        10,
-        num_cpus
-    )
 }
 
 /// Builds a minimal 137-byte ELF64 test binary that dereferences an invalid user pointer to trigger `#PF`.

@@ -24,6 +24,9 @@ pub struct VfsDeviceNode {
     pub pipe: Option<Arc<SpinLock<KernelPipe>>>,
     pub is_pipe_write: bool,
     pub socket_id: Option<u64>,
+    pub epoll_id: Option<u64>,
+    pub perf_id: Option<u64>,
+    pub unix_sock_id: Option<u64>,
 }
 
 impl core::fmt::Debug for VfsDeviceNode {
@@ -39,6 +42,9 @@ impl core::fmt::Debug for VfsDeviceNode {
             .field("is_dir", &self.is_dir)
             .field("is_pipe_write", &self.is_pipe_write)
             .field("socket_id", &self.socket_id)
+            .field("epoll_id", &self.epoll_id)
+            .field("perf_id", &self.perf_id)
+            .field("unix_sock_id", &self.unix_sock_id)
             .finish()
     }
 }
@@ -64,6 +70,9 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: None,
         }
     }
 
@@ -81,6 +90,9 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: None,
         }
     }
 
@@ -98,6 +110,69 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: false,
             socket_id: Some(socket_id),
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: None,
+        }
+    }
+
+    pub fn new_epoll(fd: u64, epoll_id: u64) -> Self {
+        Self {
+            fd,
+            path: alloc::format!("anon_inode:[eventpoll:{}]", epoll_id),
+            handle: HandleId::null(),
+            file_size: 0,
+            is_device: false,
+            offset: 0,
+            flags: 0,
+            is_dir: false,
+            dirty: false,
+            pipe: None,
+            is_pipe_write: false,
+            socket_id: None,
+            epoll_id: Some(epoll_id),
+            perf_id: None,
+            unix_sock_id: None,
+        }
+    }
+
+    pub fn new_perf(fd: u64, perf_id: u64) -> Self {
+        Self {
+            fd,
+            path: alloc::format!("anon_inode:[perf_event:{}]", perf_id),
+            handle: HandleId::null(),
+            file_size: 0,
+            is_device: false,
+            offset: 0,
+            flags: 0,
+            is_dir: false,
+            dirty: false,
+            pipe: None,
+            is_pipe_write: false,
+            socket_id: None,
+            epoll_id: None,
+            perf_id: Some(perf_id),
+            unix_sock_id: None,
+        }
+    }
+
+    pub fn new_unix_socket(fd: u64, unix_sock_id: u64, flags: u64) -> Self {
+        Self {
+            fd,
+            path: alloc::format!("unix:[{}]", unix_sock_id),
+            handle: HandleId::null(),
+            file_size: 0,
+            is_device: false,
+            offset: 0,
+            flags,
+            is_dir: false,
+            dirty: false,
+            pipe: None,
+            is_pipe_write: false,
+            socket_id: None,
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: Some(unix_sock_id),
         }
     }
 
@@ -115,6 +190,9 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: fd != FD_STDIN,
             socket_id: None,
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: None,
         }
     }
 
@@ -132,6 +210,9 @@ impl VfsDeviceNode {
             pipe: Some(pipe),
             is_pipe_write,
             socket_id: None,
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: None,
         }
     }
 }
@@ -166,8 +247,14 @@ impl ProcessFdTable {
     }
 }
 
+#[inline]
+fn owner(slot: u64) -> u64 {
+    ostd::scheduler::slot_fd_owner(slot)
+}
+
 /// Returns the Mount namespace root directory for process `slot` (defaults to `"/"`).
 pub fn get_process_root(slot: u64) -> String {
+    let slot = owner(slot);
     PROCESS_FD_MAP
         .lock()
         .get(&slot)
@@ -177,6 +264,7 @@ pub fn get_process_root(slot: u64) -> String {
 
 /// Updates the Mount namespace root directory for process `slot`.
 pub fn set_process_root(slot: u64, new_root: String) {
+    let slot = owner(slot);
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
     table.root_dir = new_root;
@@ -184,6 +272,7 @@ pub fn set_process_root(slot: u64, new_root: String) {
 
 /// Returns the UTS namespace hostname for process `slot` (defaults to `"fipsos-pc"`).
 pub fn get_process_hostname(slot: u64) -> String {
+    let slot = owner(slot);
     PROCESS_FD_MAP
         .lock()
         .get(&slot)
@@ -193,6 +282,7 @@ pub fn get_process_hostname(slot: u64) -> String {
 
 /// Updates the UTS namespace hostname for process `slot`.
 pub fn set_process_hostname(slot: u64, new_host: String) {
+    let slot = owner(slot);
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
     table.hostname = new_host;
@@ -200,11 +290,13 @@ pub fn set_process_hostname(slot: u64, new_host: String) {
 
 /// Returns the container cgroup ID bound to process `slot` (`0` = host).
 pub fn get_process_container_id(slot: u64) -> u32 {
+    let slot = owner(slot);
     PROCESS_FD_MAP.lock().get(&slot).map(|t| t.container_id).unwrap_or(0)
 }
 
 /// Updates the container cgroup ID bound to process `slot`.
 pub fn set_process_container_id(slot: u64, cid: u32) {
+    let slot = owner(slot);
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
     table.container_id = cid;
@@ -225,6 +317,7 @@ pub fn collect_container_slots(cid: u32) -> alloc::vec::Vec<u64> {
 
 /// Returns the isolated working directory for process `slot` (defaults to `"/"`).
 pub fn get_process_cwd(slot: u64) -> String {
+    let slot = owner(slot);
     PROCESS_FD_MAP
         .lock()
         .get(&slot)
@@ -234,6 +327,7 @@ pub fn get_process_cwd(slot: u64) -> String {
 
 /// Updates the isolated working directory for process `slot`.
 pub fn set_process_cwd(slot: u64, new_cwd: String) {
+    let slot = owner(slot);
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
     table.cwd = new_cwd;
@@ -241,6 +335,7 @@ pub fn set_process_cwd(slot: u64, new_cwd: String) {
 
 /// Returns the isolated active program name for process `slot`.
 pub fn get_process_program_name(slot: u64) -> String {
+    let slot = owner(slot);
     PROCESS_FD_MAP
         .lock()
         .get(&slot)
@@ -250,6 +345,7 @@ pub fn get_process_program_name(slot: u64) -> String {
 
 /// Updates the isolated active program name for process `slot`.
 pub fn set_process_program_name(slot: u64, name: String) {
+    let slot = owner(slot);
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
     table.program_name = name;
@@ -288,6 +384,7 @@ pub fn reserve_unified_fd(fd: u64) {
 
 /// Synchronizes `file_size` and `dirty` on any descriptors in `slot`'s table matching `handle_raw`.
 pub fn sync_process_fd_size(slot: u64, handle_raw: u32, new_len: usize) {
+    let slot = owner(slot);
     if let Some(table) = PROCESS_FD_MAP.lock().get_mut(&slot) {
         for node in table.descriptors.values_mut() {
             if node.handle.raw() == handle_raw {
@@ -300,6 +397,7 @@ pub fn sync_process_fd_size(slot: u64, handle_raw: u32, new_len: usize) {
 
 /// Retrieves a cloned `VfsDeviceNode` for descriptor `fd` belonging to process `slot`.
 pub fn get_process_node(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
+    let slot = owner(slot);
     if let Some(table) = PROCESS_FD_MAP.lock().get(&slot) {
         if let Some(node) = table.descriptors.get(&fd) {
             return Some(node.clone());
@@ -318,6 +416,7 @@ pub fn get_process_node(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
 
 /// Inserts or replaces a file descriptor in process `slot`'s table, returning any displaced node.
 pub fn insert_process_fd(slot: u64, fd: u64, node: VfsDeviceNode) -> Option<VfsDeviceNode> {
+    let slot = owner(slot);
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
     let displaced = table.descriptors.insert(fd, node);
@@ -342,6 +441,7 @@ pub fn insert_process_fd(slot: u64, fd: u64, node: VfsDeviceNode) -> Option<VfsD
 
 /// Updates an existing descriptor node in `slot`'s table.
 pub fn update_process_node(slot: u64, fd: u64, node: VfsDeviceNode) {
+    let slot = owner(slot);
     if let Some(table) = PROCESS_FD_MAP.lock().get_mut(&slot) {
         table.descriptors.insert(fd, node);
     }
@@ -366,6 +466,30 @@ pub fn any_process_holds_socket(socket_id: u64) -> bool {
         .any(|t| t.descriptors.values().any(|n| n.socket_id == Some(socket_id)))
 }
 
+/// Returns `true` if any active process holds an open FD backed by `epoll_id`.
+pub fn any_process_holds_epoll(epoll_id: u64) -> bool {
+    PROCESS_FD_MAP
+        .lock()
+        .values()
+        .any(|t| t.descriptors.values().any(|n| n.epoll_id == Some(epoll_id)))
+}
+
+/// Returns `true` if any active process holds an open FD backed by `perf_id`.
+pub fn any_process_holds_perf_id(perf_id: u64) -> bool {
+    PROCESS_FD_MAP
+        .lock()
+        .values()
+        .any(|t| t.descriptors.values().any(|n| n.perf_id == Some(perf_id)))
+}
+
+/// Returns `true` if any active process holds an open FD backed by `AF_UNIX` endpoint `unix_id`.
+pub fn any_process_holds_unix_socket(unix_id: u64) -> bool {
+    PROCESS_FD_MAP
+        .lock()
+        .values()
+        .any(|t| t.descriptors.values().any(|n| n.unix_sock_id == Some(unix_id)))
+}
+
 /// Returns `true` if any active process still references descriptor number `fd`.
 pub fn any_process_holds_fd(fd: u64) -> bool {
     PROCESS_FD_MAP
@@ -376,6 +500,7 @@ pub fn any_process_holds_fd(fd: u64) -> bool {
 
 /// Removes and returns a file descriptor from process `slot`'s table.
 pub fn remove_process_fd(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
+    let slot = owner(slot);
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.get_mut(&slot)?;
     let node = table.descriptors.remove(&fd)?;
@@ -422,6 +547,8 @@ pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
                     pipe.readers_count = pipe.readers_count.saturating_sub(1);
                 }
             } else if node.socket_id.is_some()
+                || node.unix_sock_id.is_some()
+                || node.epoll_id.is_some()
                 || node.fd >= FIRST_DYNAMIC_FD
                 || (!node.is_device && !node.is_dir)
             {

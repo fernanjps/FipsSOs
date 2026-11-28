@@ -1,0 +1,187 @@
+#![forbid(unsafe_code)]
+
+use alloc::string::String;
+
+/// Builds the real-time memory and block-cache statistics text for `/proc/meminfo`.
+pub fn build_meminfo_text() -> String {
+    let stats = ostd::mm::memory_stats();
+    let vmf = ostd::mm::vm_fault_stats();
+    let tlb_cnt = ostd::mm::tlb_shootdown_count();
+    let (quarantined_fr, tlb_timeouts) = ostd::mm::tlb_quarantine_stats();
+    let smp_s = ostd::scheduler::smp_sched_stats();
+    let bcs = ostd::storage::block_cache_stats();
+    let pcs = super::page_cache::stats();
+    let total_kb = stats.total_bytes() / 1024;
+    let free_kb = stats.free_bytes() / 1024;
+    let cache_kb = ((bcs.used_slots * 512) / 1024).saturating_add((pcs.pages as u64) * 4);
+    alloc::format!(
+        "MemTotal:       {:8} kB\n\
+         MemFree:        {:8} kB\n\
+         MemAvailable:   {:8} kB\n\
+         Buffers:        {:8} kB\n\
+         Cached:         {:8} kB\n\
+         SwapTotal:             0 kB\n\
+         SwapFree:              0 kB\n\
+         CoWFaults:      {:8}\n\
+         CoWPromotions:  {:8}\n\
+         CoWCopies:      {:8}\n\
+         DemandStackKb:  {:8} kB\n\
+         TlbShootdowns:  {:8}\n\
+         TlbTimeouts:    {:8}\n\
+         QuarantinedFr:  {:8}\n\
+         SmpSwitches:    {:8}\n\
+         FutexWakes:     {:8}\n\
+         BlockCacheCap:  {:8}\n\
+         BlockCacheUsed: {:8}\n\
+         BlockCacheDirty:{:8}\n\
+         BlockCacheHits: {:8}\n\
+         BlockCacheMiss: {:8}\n\
+         BlockCacheWb:   {:8}\n\
+         BlockCacheEvic: {:8}\n\
+         PageCachePages: {:8}\n\
+         PageCacheHits:  {:8}\n\
+         PageCacheMisses:{:8}\n\
+         PageCacheDirty: {:8}\n\
+         PageCacheWritebacks: {:8}\n",
+        total_kb,
+        free_kb,
+        free_kb.saturating_add(cache_kb as usize),
+        cache_kb,
+        cache_kb,
+        vmf.cow_faults,
+        vmf.cow_promotions,
+        vmf.cow_copies,
+        vmf.demand_stack_pages * 4,
+        tlb_cnt,
+        tlb_timeouts,
+        quarantined_fr,
+        smp_s.smp_switches,
+        smp_s.futex_woken_threads,
+        bcs.capacity_slots,
+        bcs.used_slots,
+        bcs.dirty_slots,
+        bcs.hits,
+        bcs.misses,
+        bcs.writebacks,
+        bcs.evictions,
+        pcs.pages,
+        pcs.hits,
+        pcs.misses,
+        pcs.dirty,
+        pcs.writebacks
+    )
+}
+
+/// Builds the mount table text for `/proc/mounts`, `/proc/self/mounts`, and `/etc/mtab`.
+pub fn build_mounts_text() -> String {
+    let fat_line = if crate::fat32::is_mounted() {
+        "/dev/sda /mnt/fat0 vfat rw 0 0\n"
+    } else {
+        ""
+    };
+    let nvme_line = if crate::fat32::is_nvme_mounted() {
+        "/dev/nvme0n1p1 /mnt/nvme0 vfat rw 0 0\n"
+    } else {
+        ""
+    };
+    let ext2_line = if crate::ext2::is_mounted() {
+        alloc::format!("{} /mnt/ext2 ext2 rw,relatime 0 0\n", crate::ext2::mount_dev_name())
+    } else {
+        String::new()
+    };
+    alloc::format!(
+        "rootfs / rootfs rw 0 0\n\
+         /dev/sata0 /disk diskfs rw 0 0\n\
+         {}\
+         {}\
+         {}\
+         proc /proc proc rw 0 0\n\
+         devtmpfs /dev devtmpfs rw 0 0\n",
+        fat_line,
+        nvme_line,
+        ext2_line
+    )
+}
+
+/// Builds the real-time `/proc/cpuinfo` multicore specifications text.
+pub fn build_cpuinfo_text() -> String {
+    let topo = ostd::arch::topology::detect();
+    let num_cpus = ostd::scheduler::online_cpu_count().max(1);
+    let mhz = ostd::arch::x86_64::sensors::cpu_mhz();
+    let bogomips = mhz.saturating_mul(2);
+    let mut out = String::new();
+
+    for i in 0..num_cpus {
+        use core::fmt::Write;
+        let _ = writeln!(out, "processor\t: {}", i);
+        let _ = writeln!(out, "vendor_id\t: {}", topo.vendor());
+        let _ = writeln!(out, "cpu family\t: {}", topo.family);
+        let _ = writeln!(out, "model\t\t: {}", topo.model);
+        let _ = writeln!(out, "model name\t: {}", topo.brand());
+        let _ = writeln!(out, "stepping\t: {}", topo.stepping);
+        let _ = writeln!(out, "cpu MHz\t\t: {}.000", mhz);
+        let _ = writeln!(out, "cache size\t: 512 KB");
+        let _ = writeln!(out, "physical id\t: 0");
+        let _ = writeln!(out, "siblings\t: {}", num_cpus);
+        let _ = writeln!(out, "core id\t\t: {}", i);
+        let _ = writeln!(out, "cpu cores\t: {}", num_cpus);
+        let _ = writeln!(out, "apicid\t\t: {}", i);
+        let _ = writeln!(out, "initial apicid\t: {}", i);
+        let _ = writeln!(out, "fpu\t\t: yes");
+        let _ = writeln!(out, "fpu_exception\t: yes");
+        let _ = writeln!(out, "cpuid level\t: 13");
+        let _ = writeln!(out, "wp\t\t: yes");
+        let _ = writeln!(
+            out,
+            "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm constant_tsc rep_good nopl cpuid pni pclmulqdq ssse3 cx16 pcid sse4_1 sse4_2 x2apic popcnt aes xsave avx hypervisor"
+        );
+        let _ = writeln!(out, "bugs\t\t:");
+        let _ = writeln!(out, "bogomips\t: {}.00", bogomips);
+        let _ = writeln!(out, "clflush size\t: 64");
+        let _ = writeln!(out, "cache_alignment\t: 64");
+        let _ = writeln!(out, "address sizes\t: 40 bits physical, 48 bits virtual");
+        let _ = writeln!(out, "power management:\n");
+    }
+
+    out
+}
+
+/// Builds the real-time `/proc/stat` multicore statistics breakdown text.
+pub fn build_stat_text() -> String {
+    let num_cpus = ostd::scheduler::online_cpu_count().max(1);
+    let mut total_user = 0u64;
+    let mut total_sys = 0u64;
+    let mut total_idle = 0u64;
+
+    let mut cpu_lines = String::new();
+    for i in 0..num_cpus {
+        use core::fmt::Write;
+        let (compute, idle, _switches) = if let Some(blk) = ostd::scheduler::cpu_control_block(i) {
+            (
+                blk.compute_ticks.load(core::sync::atomic::Ordering::Relaxed),
+                blk.idle_ticks.load(core::sync::atomic::Ordering::Relaxed).max(1),
+                blk.total_switches.load(core::sync::atomic::Ordering::Relaxed),
+            )
+        } else {
+            (0, 100, 0)
+        };
+        let user = compute / 2;
+        let sys = compute.saturating_sub(user);
+        total_user += user;
+        total_sys += sys;
+        total_idle += idle;
+        let _ = writeln!(cpu_lines, "cpu{} {} 0 {} {} 0 0 0 0 0 0", i, user, sys, idle);
+    }
+
+    alloc::format!(
+        "cpu  {} 0 {} {} 0 0 0 0 0 0\n{}intr {}\nctxt {}\nbtime 1700000000\nprocesses {}\nprocs_running {}\nprocs_blocked 0\nsoftirq 0\n",
+        total_user,
+        total_sys,
+        total_idle,
+        cpu_lines,
+        total_user + total_sys,
+        total_sys + 10,
+        10,
+        num_cpus
+    )
+}

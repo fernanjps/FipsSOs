@@ -4,18 +4,24 @@ use ostd::arch::syscall::SyscallAction;
 
 use super::{
     sys_accept, sys_arch_prctl, sys_bind, sys_clock_gettime, sys_clock_nanosleep, sys_connect,
-    sys_fips_sandbox, sys_fstatfs, sys_getpeername, sys_getrandom, sys_getsockname, sys_getsockopt,
-    sys_listen, sys_nanosleep, sys_poll, sys_prlimit64, sys_reboot, sys_recvfrom, sys_rt_sigaction,
-    sys_rt_sigprocmask, sys_sched_getaffinity, sys_select, sys_sendfile, sys_sendto,
-    sys_set_robust_list, sys_set_tid_address, sys_setsockopt, sys_socket, sys_statfs, sys_sysinfo,
-    sys_uname, sys_writev, SYS_ACCEPT, SYS_ARCH_PRCTL, SYS_BIND, SYS_CLOCK_GETTIME,
-    SYS_CLOCK_NANOSLEEP, SYS_CONNECT, SYS_FIPS_SANDBOX, SYS_FSTATFS, SYS_GETEGID, SYS_GETEUID,
-    SYS_GETGID, SYS_GETPEERNAME, SYS_GETPGRP, SYS_GETPPID, SYS_GETRANDOM, SYS_GETSOCKNAME,
-    SYS_GETSOCKOPT, SYS_GETUID, SYS_LISTEN, SYS_NANOSLEEP, SYS_POLL, SYS_PPOLL, SYS_PRLIMIT64,
-    SYS_PSELECT6, SYS_REBOOT, SYS_RECVFROM, SYS_RECVMSG, SYS_RSEQ, SYS_RT_SIGACTION,
-    SYS_RT_SIGPROCMASK, SYS_SCHED_GETAFFINITY, SYS_SELECT, SYS_SENDFILE, SYS_SENDMSG, SYS_SENDTO,
-    SYS_SETITIMER, SYS_SETSOCKOPT, SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN,
-    SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATFS, SYS_SYSINFO, SYS_UNAME,
+    sys_epoll_create, sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_fips_sandbox,
+    sys_fstatfs, sys_getcpu, sys_getpeername, sys_getrandom, sys_getsockname, sys_getsockopt,
+    sys_gettid, sys_link, sys_linkat, sys_listen, sys_msync, sys_nanosleep, sys_perf_event_open,
+    sys_poll, sys_ppoll, sys_prlimit64, sys_pselect6, sys_reboot, sys_recvfrom, sys_rename,
+    sys_renameat, sys_rt_sigaction, sys_rt_sigprocmask, sys_sched_getaffinity, sys_select,
+    sys_sendfile, sys_sendto, sys_set_robust_list, sys_set_tid_address, sys_setsockopt,
+    sys_socket, sys_statfs, sys_symlink, sys_symlinkat, sys_sync, sys_sysinfo, sys_tgkill,
+    sys_tkill, sys_uname, SYS_ACCEPT, SYS_ARCH_PRCTL, SYS_BIND, SYS_CLOCK_GETTIME,
+    SYS_CLOCK_NANOSLEEP, SYS_CONNECT, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL,
+    SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT, SYS_FIPS_SANDBOX, SYS_FSTATFS, SYS_GETCPU, SYS_GETEGID,
+    SYS_GETEUID, SYS_GETGID, SYS_GETPEERNAME, SYS_GETPGRP, SYS_GETPPID, SYS_GETRANDOM,
+    SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID, SYS_GETUID, SYS_LINK, SYS_LINKAT, SYS_LISTEN,
+    SYS_MSYNC, SYS_NANOSLEEP, SYS_PERF_EVENT_OPEN, SYS_POLL, SYS_PPOLL, SYS_PRLIMIT64,
+    SYS_PSELECT6, SYS_REBOOT, SYS_RECVFROM, SYS_RECVMSG, SYS_RENAME, SYS_RENAMEAT, SYS_RSEQ,
+    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SCHED_GETAFFINITY, SYS_SELECT, SYS_SENDFILE,
+    SYS_SENDMSG, SYS_SENDTO, SYS_SETITIMER, SYS_SETSOCKOPT, SYS_SET_ROBUST_LIST,
+    SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATFS, SYS_SYMLINK,
+    SYS_SYMLINKAT, SYS_SYNC, SYS_SYSINFO, SYS_TGKILL, SYS_TKILL, SYS_UNAME,
 };
 
 /// Dispatches auxiliary POSIX, networking, signal, time, and sandbox syscalls.
@@ -37,10 +43,17 @@ pub fn dispatch_ext_syscall(
         }
         SYS_NANOSLEEP => SyscallAction::Continue(sys_nanosleep(arg0, arg1) as u64),
         SYS_SETITIMER => SyscallAction::Continue(0),
-        SYS_POLL | SYS_PPOLL => SyscallAction::Continue(sys_poll(arg0, arg1, arg2 as i64) as u64),
-        SYS_SELECT | SYS_PSELECT6 => {
-            SyscallAction::Continue(sys_select(arg0, arg1, arg2, arg3) as u64)
+        SYS_POLL => SyscallAction::Continue(sys_poll(arg0, arg1, arg2 as i64) as u64),
+        SYS_PPOLL => SyscallAction::Continue(sys_ppoll(arg0, arg1, arg2) as u64),
+        SYS_SELECT => SyscallAction::Continue(sys_select(arg0, arg1, arg2, arg3, arg4) as u64),
+        SYS_PSELECT6 => SyscallAction::Continue(sys_pselect6(arg0, arg1, arg2, arg3, arg4) as u64),
+        SYS_EPOLL_CREATE => SyscallAction::Continue(sys_epoll_create(arg0 as i64) as u64),
+        SYS_EPOLL_CREATE1 => SyscallAction::Continue(sys_epoll_create1(arg0) as u64),
+        SYS_EPOLL_CTL => SyscallAction::Continue(sys_epoll_ctl(arg0, arg1, arg2 as i32, arg3) as u64),
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
+            SyscallAction::Continue(sys_epoll_wait(arg0, arg1, arg2 as i32, arg3 as i32) as u64)
         }
+        SYS_SYNC => SyscallAction::Continue(sys_sync() as u64),
         SYS_SENDFILE => {
             SyscallAction::Continue(sys_sendfile(arg0, arg1, arg2, arg3 as usize) as u64)
         }
@@ -53,8 +66,12 @@ pub fn dispatch_ext_syscall(
         SYS_RECVFROM => {
             SyscallAction::Continue(sys_recvfrom(arg0, arg1, arg2 as usize, arg3, arg4, arg5) as u64)
         }
-        SYS_SENDMSG => SyscallAction::Continue(sys_writev(arg0, arg1, 1) as u64),
-        SYS_RECVMSG | SYS_SHUTDOWN | SYS_SOCKETPAIR => SyscallAction::Continue(0),
+        SYS_SENDMSG => SyscallAction::Continue(super::sock_ipc::sys_sendmsg(arg0, arg1, arg2) as u64),
+        SYS_RECVMSG => SyscallAction::Continue(super::sock_ipc::sys_recvmsg(arg0, arg1, arg2) as u64),
+        SYS_SHUTDOWN => SyscallAction::Continue(super::sock_ipc::sys_shutdown(arg0, arg1) as u64),
+        SYS_SOCKETPAIR => {
+            SyscallAction::Continue(super::sock_ipc::sys_socketpair(arg0, arg1, arg2, arg3) as u64)
+        }
         SYS_BIND => SyscallAction::Continue(sys_bind(arg0, arg1, arg2) as u64),
         SYS_LISTEN => SyscallAction::Continue(sys_listen(arg0, arg1) as u64),
         SYS_GETSOCKNAME => SyscallAction::Continue(sys_getsockname(arg0, arg1, arg2) as u64),
@@ -75,6 +92,22 @@ pub fn dispatch_ext_syscall(
         SYS_SYSINFO => SyscallAction::Continue(sys_sysinfo(arg0) as u64),
         SYS_STATFS => SyscallAction::Continue(sys_statfs(arg0, arg1) as u64),
         SYS_FSTATFS => SyscallAction::Continue(sys_fstatfs(arg0, arg1) as u64),
+        SYS_MSYNC => SyscallAction::Continue(sys_msync(arg0, arg1 as usize, arg2) as u64),
+        SYS_RENAME => SyscallAction::Continue(sys_rename(arg0, arg1) as u64),
+        SYS_RENAMEAT => {
+            SyscallAction::Continue(sys_renameat(arg0 as i64, arg1, arg2 as i64, arg3) as u64)
+        }
+        SYS_LINK => SyscallAction::Continue(sys_link(arg0, arg1) as u64),
+        SYS_LINKAT => SyscallAction::Continue(
+            sys_linkat(arg0 as i64, arg1, arg2 as i64, arg3, arg4) as u64,
+        ),
+        SYS_SYMLINK => SyscallAction::Continue(sys_symlink(arg0, arg1) as u64),
+        SYS_SYMLINKAT => {
+            SyscallAction::Continue(sys_symlinkat(arg0, arg1 as i64, arg2) as u64)
+        }
+        SYS_PERF_EVENT_OPEN => SyscallAction::Continue(
+            sys_perf_event_open(arg0, arg1 as i64, arg2 as i64, arg3 as i64, arg4) as u64,
+        ),
         SYS_ARCH_PRCTL => SyscallAction::Continue(sys_arch_prctl(arg0, arg1) as u64),
         crate::container::SYS_CHROOT => {
             SyscallAction::Continue(crate::container::sys_chroot(arg0) as u64)
@@ -95,6 +128,13 @@ pub fn dispatch_ext_syscall(
             SyscallAction::Continue(sys_prlimit64(arg0 as i64, arg1, arg2, arg3) as u64)
         }
         SYS_GETRANDOM => SyscallAction::Continue(sys_getrandom(arg0, arg1 as usize, arg2) as u64),
+        super::cap_sys::SYS_FIPS_CAP => SyscallAction::Continue(
+            super::cap_sys::sys_fips_cap(arg0, arg1, arg2, arg3) as u64,
+        ),
+        SYS_GETTID => SyscallAction::Continue(sys_gettid() as u64),
+        SYS_TKILL => SyscallAction::Continue(sys_tkill(arg0 as i64, arg1) as u64),
+        SYS_TGKILL => SyscallAction::Continue(sys_tgkill(arg0 as i64, arg1 as i64, arg2) as u64),
+        SYS_GETCPU => SyscallAction::Continue(sys_getcpu(arg0, arg1) as u64),
         SYS_RSEQ => SyscallAction::Continue((-38i64) as u64),
         SYS_FIPS_SANDBOX => SyscallAction::Continue(sys_fips_sandbox(arg0, arg1) as u64),
         _ => return None,

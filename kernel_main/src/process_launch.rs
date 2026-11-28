@@ -102,7 +102,7 @@ pub fn launch_system_processes() {
         if is_compiled_elf { target_bin } else { "fipsos-shell.elf" },
         ostd::arch::syscall::USER_CODE_BASE_VADDR,
     );
-    ostd::mm::switch_cr3(shell_process.cr3_phys());
+    ostd::mm::switch_to_vm_space(&shell_process.vm_token());
     let loaded_elf = Elf64Loader::load(&elf_image, 0)
         .expect("Fallo al cargar el binario ELF64 inicial en el CR3 aislado");
 
@@ -156,7 +156,7 @@ pub fn launch_system_processes() {
         dual_println!("[FipSOs::session] Salida de DesktopUI detectada. Conmutando a Shell TTY /bin/fipsos_sh.elf...");
         if let Ok(sh_bytes) = linux_abi::read_all_by_path("/bin/fipsos_sh.elf") {
             let sh_proc = Process::new("/bin/fipsos_sh.elf", ostd::arch::syscall::USER_CODE_BASE_VADDR);
-            ostd::mm::switch_cr3(sh_proc.cr3_phys());
+            ostd::mm::switch_to_vm_space(&sh_proc.vm_token());
             if let Ok(sh_loaded) = Elf64Loader::load(&sh_bytes, 0) {
                 if let Ok(sh_rsp) = ostd::arch::syscall::setup_sysv_abi_user_stack(
                     "/bin/fipsos_sh.elf",

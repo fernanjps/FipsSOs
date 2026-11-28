@@ -75,12 +75,16 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         return 0;
     }
 
+    if let Some(rc) = crate::vfs::try_unlocked_sock_or_block_rw(slot, fd, user_buf_vaddr, len, false) {
+        return rc;
+    }
+
     let is_pipe_or_vmo = if let Some(ref node) = proc_node {
-        !node.is_device || node.socket_id.is_some()
+        !node.is_device || node.socket_id.is_some() || node.unix_sock_id.is_some()
     } else {
         let vfs = GLOBAL_VFS.lock();
         if let Some(node) = vfs.get_node(fd) {
-            node.pipe.is_some() || node.socket_id.is_some() || !node.is_device
+            node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() || !node.is_device
         } else {
             false
         }
@@ -212,7 +216,7 @@ pub(super) fn open_resolved_path(resolved: &str, flags: u64) -> i64 {
 /// Linux `sys_open` (syscall 2): resolves a null-terminated virtual device or file path from Ring 3
 /// and returns its capability file descriptor.
 pub fn sys_open(user_path_vaddr: u64, flags: u64, _mode: u64) -> i64 {
-    let resolved = match read_user_resolved_path(user_path_vaddr) {
+    let resolved = match super::link_sys::read_user_resolved_follow(user_path_vaddr, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -235,13 +239,21 @@ fn close_socket_node(fd: u64, sid: u64) {
         }
     }
     if close_hw_sock {
-        let _ = ostd::net::tcp::close(sid);
+        let _ = ostd::net::close_any_socket(sid);
     }
 }
 
 fn release_closed_fd_node(node: VfsDeviceNode) -> Result<(), i64> {
     if let Some(sid) = node.socket_id {
         close_socket_node(node.fd, sid);
+        return Ok(());
+    }
+    if let Some(eid) = node.epoll_id {
+        super::epoll::close_epoll_node(node.fd, eid);
+        return Ok(());
+    }
+    if let Some(uid) = node.unix_sock_id {
+        super::sock_ipc::close_unix_socket_node(node.fd, uid);
         return Ok(());
     }
     let mut vfs = GLOBAL_VFS.lock();
@@ -301,15 +313,17 @@ pub fn reclaim_dead_process_fds() {
         if (mask & (1u32 << slot)) != 0 {
             let cid = crate::vfs::get_process_container_id(slot);
             finish_orphan_nodes(crate::vfs::cleanup_process_fds(slot));
+            let _ = super::cap_sys::on_exit_slot(slot);
             crate::container::on_process_exit(cid, 0);
         }
     }
+    crate::vfs::page_cache::reclaim_orphans();
 }
 
 /// Returns a process-local regular-file node when it is NOT mirrored in `GLOBAL_VFS` (dup'd FDs).
 fn process_only_regular_node(slot: u64, fd: u64, proc_node: &Option<VfsDeviceNode>) -> Option<VfsDeviceNode> {
     let node = proc_node.as_ref()?;
-    if node.is_device || node.is_dir || node.pipe.is_some() || node.socket_id.is_some() {
+    if node.is_device || node.is_dir || node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() {
         return None;
     }
     let mirrored = GLOBAL_VFS.lock().get_node(fd).map(|g| g.handle == node.handle).unwrap_or(false);
@@ -368,6 +382,10 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         return len as isize;
     }
 
+    if let Some(rc) = crate::vfs::try_unlocked_sock_or_block_rw(slot, fd, user_buf_vaddr, len, true) {
+        return rc;
+    }
+
     let is_pipe_or_file = if let Some(ref node) = proc_node {
         !node.is_device || node.socket_id.is_some()
     } else {
@@ -397,12 +415,7 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
                         break;
                     }
                 }
-                Err(e) => {
-                    if written == 0 {
-                        return e as isize;
-                    }
-                    break;
-                }
+                Err(e) => return if written == 0 { e as isize } else { written as isize },
             }
         }
         update_process_node(slot, fd, pnode);
@@ -469,24 +482,12 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if request == TCGETS || request == TIOCGWINSZ {
         // Return 0 only for actual interactive console/terminal streams, not pipes or regular files
         let slot = ostd::scheduler::active_slot();
-        let is_tty = {
-            if let Some(node) = get_process_node(slot, fd) {
-                node.is_device
-                    && node.pipe.is_none()
-                    && node.path != PATH_DEV_NULL
-                    && (fd == FD_STDIN || fd == FD_STDOUT || fd == FD_STDERR)
-            } else {
-                let vfs = GLOBAL_VFS.lock();
-                if let Some(node) = vfs.get_node(fd) {
-                    node.is_device
-                        && node.pipe.is_none()
-                        && node.path != PATH_DEV_NULL
-                        && (fd == FD_STDIN || fd == FD_STDOUT || fd == FD_STDERR)
-                } else {
-                    false
-                }
-            }
+        let check_tty = |n: &VfsDeviceNode| {
+            n.is_device && n.pipe.is_none() && n.path != PATH_DEV_NULL && fd <= FD_STDERR
         };
+        let is_tty = get_process_node(slot, fd)
+            .map(|n| check_tty(&n))
+            .unwrap_or_else(|| GLOBAL_VFS.lock().get_node(fd).map_or(false, check_tty));
 
         if !is_tty {
             return -25; // -ENOTTY (Inappropriate ioctl for device)
@@ -527,6 +528,20 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     }
     if request == crate::vfs::FIPSOS_IOCTL_CONTAINER_CTL {
         return crate::container::dispatch_container_ioctl(arg);
+    }
+    if request == crate::vfs::BLKGETSIZE64
+        || request == crate::vfs::BLKSSZGET
+        || request == crate::vfs::BLKFLSBUF
+    {
+        let slot = ostd::scheduler::active_slot();
+        let path_opt = get_process_node(slot, fd)
+            .map(|n| n.path)
+            .or_else(|| GLOBAL_VFS.lock().get_node(fd).map(|n| n.path.clone()));
+        if let Some(p) = path_opt {
+            if let Some(res) = crate::vfs::try_block_ioctl(&p, request, arg) {
+                return res.map_or_else(|e| e, |v| v as i64);
+            }
+        }
     }
 
     match GLOBAL_VFS.lock().ioctl(fd, request, arg) {

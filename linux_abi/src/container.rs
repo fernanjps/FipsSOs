@@ -123,11 +123,11 @@ pub fn resolve_dirfd_confined(base_phys: &str, raw_path: &str) -> String {
 
 pub(crate) fn live_container_usage(cid: u32) -> (u64, u32) {
     let slots = collect_container_slots(cid);
-    let cr3s = ostd::scheduler::snapshot_slot_cr3s();
+    let cr3s = ostd::scheduler::snapshot_slot_vm_spaces();
     let (mut pages, mut pids) = (0u64, 0u32);
     for s in slots {
         let idx = s as usize;
-        if idx < cr3s.len() && cr3s[idx] != 0 {
+        if idx < cr3s.len() && cr3s[idx].phys_addr() != 0 {
             pages += ostd::mm::count_user_pages(cr3s[idx]) as u64;
             pids += 1;
         }
@@ -226,7 +226,8 @@ pub fn sys_chroot(path_addr: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
     let root = get_process_root(slot);
     let cwd = crate::vfs::get_process_cwd(slot);
-    let target = resolve_for_process(&root, &cwd, &raw);
+    let target = crate::vfs::links::resolve_path_follow(&root, &cwd, &raw, true)
+        .unwrap_or_else(|_| resolve_for_process(&root, &cwd, &raw));
     if !GLOBAL_VFS.lock().is_directory(&target) {
         return -2; // -ENOENT
     }

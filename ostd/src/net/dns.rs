@@ -1,0 +1,189 @@
+//! Minimal RFC 1035 In-Kernel DNS Resolver Client (`ostd::net::dns`) over UDP.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+
+use crate::sync::SpinLock;
+use super::{current_dns_ipv4, read_tsc, udp};
+
+struct DnsCacheEntry {
+    ip: [u8; 4],
+    expire_tick: u64,
+}
+
+static DNS_CACHE: SpinLock<BTreeMap<String, DnsCacheEntry>> = SpinLock::new(BTreeMap::new());
+static NEXT_TXID: AtomicU16 = AtomicU16::new(0x5F01);
+static DNS_QUERIES: AtomicU64 = AtomicU64::new(0);
+static DNS_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn stats() -> (u64, u64) {
+    (
+        DNS_QUERIES.load(Ordering::Relaxed),
+        DNS_CACHE_HITS.load(Ordering::Relaxed),
+    )
+}
+
+fn parse_ipv4_literal(s: &str) -> Option<[u8; 4]> {
+    let mut octs = [0u8; 4];
+    let mut n = 0usize;
+    for part in s.split('.') {
+        if n >= 4 {
+            return None;
+        }
+        octs[n] = part.parse::<u8>().ok()?;
+        n += 1;
+    }
+    (n == 4).then_some(octs)
+}
+
+fn encode_dns_query(hostname: &str, txid: u16) -> Result<Vec<u8>, &'static str> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1 standard query
+    pkt.extend_from_slice(&1u16.to_be_bytes());      // QDCOUNT = 1
+    pkt.extend_from_slice(&0u16.to_be_bytes());      // ANCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes());      // NSCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes());      // ARCOUNT = 0
+
+    let trimmed = hostname.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err("Nombre DNS invalido");
+    }
+    for label in trimmed.split('.') {
+        let len = label.len();
+        if len == 0 || len > 63 {
+            return Err("Etiqueta DNS invalida");
+        }
+        pkt.push(len as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0); // root label
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A (1)
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN (1)
+    Ok(pkt)
+}
+
+/// Skips a RFC 1035 domain name starting at `off`, supporting `0xC0` compression pointers.
+fn skip_dns_name(pkt: &[u8], mut off: usize) -> Option<usize> {
+    let mut hops = 0usize;
+    while off < pkt.len() {
+        let len = pkt[off];
+        if (len & 0xC0) == 0xC0 {
+            if off + 2 > pkt.len() {
+                return None;
+            }
+            return Some(off + 2);
+        }
+        if len == 0 {
+            return Some(off + 1);
+        }
+        if len > 63 || off + 1 + (len as usize) > pkt.len() || hops > 64 {
+            return None;
+        }
+        off += 1 + (len as usize);
+        hops += 1;
+    }
+    None
+}
+
+fn parse_dns_a_reply(pkt: &[u8], expected_txid: u16) -> Option<([u8; 4], u32)> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    let txid = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    if txid != expected_txid || (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return None;
+    }
+    let qd_count = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let an_count = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    let mut off = 12usize;
+
+    for _ in 0..qd_count {
+        off = skip_dns_name(pkt, off)?;
+        if off + 4 > pkt.len() {
+            return None;
+        }
+        off += 4; // QTYPE + QCLASS
+    }
+
+    for _ in 0..an_count {
+        off = skip_dns_name(pkt, off)?;
+        if off + 10 > pkt.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+        let rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+        let ttl = u32::from_be_bytes([pkt[off + 4], pkt[off + 5], pkt[off + 6], pkt[off + 7]]);
+        let rdlen = u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]) as usize;
+        off += 10;
+        if off + rdlen > pkt.len() {
+            return None;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            return Some(([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]], ttl));
+        }
+        off += rdlen;
+    }
+    None
+}
+
+/// Resolves an IPv4 address for `hostname` using the DHCP-assigned/configured DNS server (`UDP :53`).
+pub fn resolve_a(hostname: &str) -> Result<[u8; 4], &'static str> {
+    resolve_a_via(hostname, current_dns_ipv4(), 53)
+}
+
+/// Resolves an IPv4 address for `hostname` by sending an RFC 1035 UDP query to `dns_ip:dns_port`.
+pub fn resolve_a_via(hostname: &str, dns_ip: [u8; 4], dns_port: u16) -> Result<[u8; 4], &'static str> {
+    let name = hostname.trim();
+    if let Some(ip) = parse_ipv4_literal(name) {
+        return Ok(ip);
+    }
+    if name.eq_ignore_ascii_case("localhost") {
+        return Ok([127, 0, 0, 1]);
+    }
+
+    let now_tick = crate::arch::idt::timer_ticks();
+    {
+        let cache = DNS_CACHE.lock();
+        if let Some(hit) = cache.get(name) {
+            if now_tick < hit.expire_tick {
+                DNS_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(hit.ip);
+            }
+        }
+    }
+
+    let sid = udp::create_socket().map_err(|_| "Sin socket UDP para consulta DNS")?;
+    let txid = NEXT_TXID.fetch_add(1, Ordering::Relaxed) ^ ((read_tsc() & 0xFF) as u16);
+    let query = encode_dns_query(name, txid)?;
+    DNS_QUERIES.fetch_add(1, Ordering::Relaxed);
+
+    let mut rx_buf = [0u8; 512];
+    let mut resolved = None;
+    for _attempt in 0..2 {
+        if udp::sendto(sid, &query, Some((dns_ip, dns_port))).is_err() {
+            break;
+        }
+        if let Ok((n, _, _)) = udp::recvfrom(sid, &mut rx_buf, false) {
+            if let Some((ip, ttl_sec)) = parse_dns_a_reply(&rx_buf[..n], txid) {
+                let ttl_ticks = (ttl_sec as u64).clamp(5, 300) * 100;
+                DNS_CACHE.lock().insert(
+                    String::from(name),
+                    DnsCacheEntry {
+                        ip,
+                        expire_tick: now_tick.saturating_add(ttl_ticks),
+                    },
+                );
+                resolved = Some(ip);
+                break;
+            }
+        }
+    }
+
+    let _ = udp::close(sid);
+    resolved.ok_or("Timeout o fallo resolviendo registro A en DNS")
+}

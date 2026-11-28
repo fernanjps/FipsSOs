@@ -39,7 +39,7 @@ void draw_desktop_shortcuts() noexcept {
     const uint32_t used_mib  = g_ui.sys_tel.ram_used_kib / 1024U;
     const uint32_t total_mib = (g_ui.sys_tel.ram_total_kib > 0U) ? (g_ui.sys_tel.ram_total_kib / 1024U) : 504U;
     size_t p = 0;
-    p = fmt_str(g_ui.fmt, p, "FipSOs v6.3 | CR3 ");
+    p = fmt_str(g_ui.fmt, p, "FipSOs v7.1 | CR3 ");
     p = fmt_hex_u64(g_ui.fmt, p, g_ui.sys_tel.active_cr3);
     p = fmt_str(g_ui.fmt, p, " | ");
     p = fmt_u32(g_ui.fmt, p, used_mib);
@@ -175,7 +175,7 @@ void draw_start_menu() noexcept {
     fill_round_rect(sx + 20, sy + 16, sw - 40, 30, 6, 0x081120);
     stroke_round_rect(sx + 20, sy + 16, sw - 40, 30, 6, 0x28476E);
     draw_text("> Buscar /mnt/fat0, ELF64, hwmon o SIMD...", sx + 32, sy + 27, 0x94A3B8);
-    draw_text("Anclado - Lanzador de Aplicaciones FipSOs v6.3", sx + 22, sy + 58, 0xE2E8F0);
+    draw_text("Anclado - Lanzador de Aplicaciones FipSOs v7.1", sx + 22, sy + 58, 0xE2E8F0);
 
     struct AppTile {
         const char* title;
@@ -212,7 +212,7 @@ void draw_start_menu() noexcept {
     fill_rect(sx + 1, sy + sh - 52, sw - 2, 1, 0x223B5B);
     fill_round_rect(sx + 14, sy + sh - 40, 26, 26, 13, 0x0284C7);
     draw_text("FP", sx + 19, sy + sh - 31, 0xFFFFFF);
-    draw_text("v6.3", sx + 45, sy + sh - 31, 0x94A3B8);
+    draw_text("v7.0", sx + 45, sy + sh - 31, 0x94A3B8);
 
     draw_button(sx + 82,       sy + sh - 40, 110, 28, "Probar Fault", 0x4A1520, 0xEF4444, 0xFEE2E2);
     draw_button(sx + 82 + 116, sy + sh - 40, 110, 28, "Salir a TTY",  0x2D1B4E, 0xA855F7, 0xF3E8FF);
@@ -226,7 +226,7 @@ void draw_taskbar() noexcept {
     fill_round_rect(14, g_ui.taskbar_y + 8, 136, 32, 6, 0x101E34);
     stroke_round_rect(14, g_ui.taskbar_y + 8, 136, 32, 6, 0x223B5C);
     fill_round_rect(24, g_ui.taskbar_y + 19, 8, 8, 4, 0x10B981);
-    draw_text("FipSOs v6.3", 38, g_ui.taskbar_y + 20, 0xE2E8F0);
+    draw_text("FipSOs v7.1", 38, g_ui.taskbar_y + 20, 0xE2E8F0);
 
     for (int wi = 0; wi < 4; ++wi) {
         const int wx = 158 + wi * 26;

@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use limine::memory_map::{Entry, EntryType};
 
 use super::{phys_to_virt, PhysAddr, PAGE_SIZE};
@@ -51,8 +51,9 @@ impl MemoryStats {
 /// Bitmap-based physical 4 KiB frame allocator.
 ///
 /// A bit value of `0` indicates a FREE frame; `1` indicates an ALLOCATED/RESERVED frame.
-pub struct FrameAllocator {
+struct FrameAllocator {
     bitmap: &'static mut [u64],
+    refcounts: &'static [AtomicU16],
     max_frames: usize,
     total_usable_frames: usize,
     free_frames: usize,
@@ -63,6 +64,7 @@ impl FrameAllocator {
     const fn empty() -> Self {
         Self {
             bitmap: &mut [],
+            refcounts: &[],
             max_frames: 0,
             total_usable_frames: 0,
             free_frames: 0,
@@ -125,33 +127,43 @@ impl FrameAllocator {
         let bitmap_words = max_frames.div_ceil(64);
         let bitmap_bytes = bitmap_words * core::mem::size_of::<u64>();
         let bitmap_frames = bitmap_bytes.div_ceil(PAGE_SIZE);
-        let bitmap_size_aligned = (bitmap_frames * PAGE_SIZE) as u64;
+        let refcount_bytes = max_frames * core::mem::size_of::<AtomicU16>();
+        let refcount_frames = refcount_bytes.div_ceil(PAGE_SIZE);
+        let total_meta_frames = bitmap_frames + refcount_frames;
+        let meta_size_aligned = (total_meta_frames * PAGE_SIZE) as u64;
 
-        // Locate a USABLE region (>= 1 MiB preferred to protect BIOS/trampoline) large enough for the bitmap
-        let mut bitmap_phys_base: Option<u64> = None;
+        // Locate a USABLE region (>= 1 MiB preferred to protect BIOS/trampoline) large enough for bitmap + refcounts
+        let mut meta_phys_base: Option<u64> = None;
         for min_base in [(1024 * 1024) as u64, PAGE_SIZE as u64] {
             for entry in memory_map {
                 if entry.entry_type == EntryType::USABLE && entry.base < max_phys_addr {
                     let start = entry.base.max(min_base);
                     let end = entry.base.saturating_add(entry.length).min(max_phys_addr);
-                    if end > start && (end - start) >= bitmap_size_aligned {
-                        bitmap_phys_base = Some(start);
+                    if end > start && (end - start) >= meta_size_aligned {
+                        meta_phys_base = Some(start);
                         break;
                     }
                 }
             }
-            if bitmap_phys_base.is_some() {
+            if meta_phys_base.is_some() {
                 break;
             }
         }
 
-        let bitmap_phys = bitmap_phys_base
-            .expect("No se encontro una region USABLE para alojar el bitmap del FrameAllocator.");
+        let bitmap_phys = meta_phys_base
+            .expect("No se encontro una region USABLE para alojar bitmap+refcounts del FrameAllocator.");
         let bitmap_virt = phys_to_virt(bitmap_phys) as *mut u64;
+        let refcount_phys = bitmap_phys + (bitmap_frames * PAGE_SIZE) as u64;
+        let refcount_virt = phys_to_virt(refcount_phys) as *mut AtomicU16;
 
-        // SAFETY: `bitmap_virt` points to a valid, page-aligned USABLE physical memory region
-        // mapped via HHDM with space for `bitmap_words` u64 elements.
-        let bitmap_slice = unsafe { core::slice::from_raw_parts_mut(bitmap_virt, bitmap_words) };
+        // SAFETY: `bitmap_virt` and `refcount_virt` point to contiguous page-aligned USABLE memory in HHDM.
+        let (bitmap_slice, refcount_slice) = unsafe {
+            core::ptr::write_bytes(refcount_virt as *mut u8, 0, refcount_frames * PAGE_SIZE);
+            (
+                core::slice::from_raw_parts_mut(bitmap_virt, bitmap_words),
+                core::slice::from_raw_parts(refcount_virt as *const AtomicU16, max_frames),
+            )
+        };
 
         // Mark all frames as allocated/reserved (all bits = 1) initially
         for word in bitmap_slice.iter_mut() {
@@ -159,6 +171,7 @@ impl FrameAllocator {
         }
 
         self.bitmap = bitmap_slice;
+        self.refcounts = refcount_slice;
         self.max_frames = max_frames;
         self.total_usable_frames = 0;
         self.free_frames = 0;
@@ -180,9 +193,9 @@ impl FrameAllocator {
             }
         }
 
-        // Reserve the frames occupied by the bitmap itself
-        let bitmap_start_frame = (bitmap_phys as usize) / PAGE_SIZE;
-        for frame_idx in bitmap_start_frame..(bitmap_start_frame + bitmap_frames) {
+        // Reserve the frames occupied by the bitmap and refcount table
+        let meta_start_frame = (bitmap_phys as usize) / PAGE_SIZE;
+        for frame_idx in meta_start_frame..(meta_start_frame + total_meta_frames) {
             if frame_idx < self.max_frames && !self.is_frame_allocated(frame_idx) {
                 self.set_frame_allocated(frame_idx);
                 self.free_frames -= 1;
@@ -199,6 +212,7 @@ impl FrameAllocator {
         let start_frame = self.find_contiguous_free_frames(count)?;
         for idx in start_frame..(start_frame + count) {
             self.set_frame_allocated(idx);
+            self.refcounts[idx].store(1, Ordering::Release);
         }
         self.free_frames -= count;
         self.search_hint_word = (start_frame + count) / 64;
@@ -264,18 +278,47 @@ impl FrameAllocator {
         None
     }
 
-    /// Frees `count` physically contiguous 4 KiB frames starting at `base_paddr`.
+    /// Decrements reference count for `count` frames starting at `base_paddr`, freeing frames whose refcount reaches 0.
     pub fn deallocate_contiguous(&mut self, base_paddr: PhysAddr, count: usize) {
         let start_frame = (base_paddr as usize) / PAGE_SIZE;
+        let mut freed_any = false;
         for idx in start_frame..(start_frame + count) {
             if idx >= MIN_ALLOCATABLE_FRAME && idx < self.max_frames && self.is_frame_allocated(idx) {
-                self.set_frame_free(idx);
-                self.free_frames += 1;
+                let cur = self.refcounts[idx].load(Ordering::Acquire);
+                if cur > 1 {
+                    self.refcounts[idx].store(cur - 1, Ordering::Release);
+                } else {
+                    self.refcounts[idx].store(0, Ordering::Release);
+                    self.set_frame_free(idx);
+                    self.free_frames += 1;
+                    freed_any = true;
+                }
             }
         }
-        let word = start_frame / 64;
-        if word < self.search_hint_word {
-            self.search_hint_word = word;
+        if freed_any {
+            let word = start_frame / 64;
+            if word < self.search_hint_word {
+                self.search_hint_word = word;
+            }
+        }
+    }
+
+    pub fn inc_ref(&self, paddr: PhysAddr) -> u16 {
+        let idx = (paddr as usize) / PAGE_SIZE;
+        if idx >= MIN_ALLOCATABLE_FRAME && idx < self.max_frames && self.is_frame_allocated(idx) {
+            let prev = self.refcounts[idx].fetch_add(1, Ordering::AcqRel);
+            prev.saturating_add(1)
+        } else {
+            0
+        }
+    }
+
+    pub fn get_ref(&self, paddr: PhysAddr) -> u16 {
+        let idx = (paddr as usize) / PAGE_SIZE;
+        if idx >= MIN_ALLOCATABLE_FRAME && idx < self.max_frames && self.is_frame_allocated(idx) {
+            self.refcounts[idx].load(Ordering::Acquire)
+        } else {
+            0
         }
     }
 
@@ -313,30 +356,42 @@ pub(crate) fn init(memory_map: &[&Entry]) {
 }
 
 /// Allocates a single zeroed 4 KiB physical frame.
-pub fn allocate_frame() -> Option<PhysAddr> {
+pub(crate) fn allocate_frame() -> Option<PhysAddr> {
     allocate_contiguous_frames(1)
 }
 
 /// Allocates `count` physically contiguous zeroed 4 KiB frames.
-pub fn allocate_contiguous_frames(count: usize) -> Option<PhysAddr> {
+pub(crate) fn allocate_contiguous_frames(count: usize) -> Option<PhysAddr> {
     with_allocator(|alloc| alloc.allocate_contiguous(count))
 }
 
 /// Deallocates `count` physically contiguous 4 KiB frames starting at `base_paddr`.
-pub fn deallocate_contiguous_frames(base_paddr: PhysAddr, count: usize) {
+pub(crate) fn deallocate_contiguous_frames(base_paddr: PhysAddr, count: usize) {
     with_allocator(|alloc| alloc.deallocate_contiguous(base_paddr, count));
 }
 
 /// Deallocates a single 4 KiB physical frame starting at `paddr`.
 #[inline]
-pub fn deallocate_frame(paddr: PhysAddr) {
+pub(crate) fn deallocate_frame(paddr: PhysAddr) {
     deallocate_contiguous_frames(paddr, 1);
 }
 
 /// Alias explícito para liberar un marco físico de 4 KiB hacia el bitmap global.
 #[inline]
-pub fn dealloc_frame(paddr: PhysAddr) {
+fn dealloc_frame(paddr: PhysAddr) {
     deallocate_frame(paddr);
+}
+
+/// Increments the atomic share refcount of a 4 KiB physical frame (`CoW`).
+#[inline]
+pub(crate) fn inc_frame_ref(paddr: PhysAddr) -> u16 {
+    with_allocator(|alloc| alloc.inc_ref(paddr))
+}
+
+/// Returns the current atomic refcount of a 4 KiB physical frame.
+#[inline]
+pub fn frame_refcount(paddr: PhysAddr) -> u16 {
+    with_allocator(|alloc| alloc.get_ref(paddr))
 }
 
 /// Returns current physical memory allocation statistics.

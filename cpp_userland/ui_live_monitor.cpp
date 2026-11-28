@@ -66,6 +66,22 @@ void draw_fixed_proc_name(const char* raw, int x, int y, uint32_t fg, int max_x)
 
 } // namespace
 
+void refresh_live_containers() noexcept {
+    if (g_ui.fb_fd < 0) return;
+    fipsos::ContainerInfo list[8]{};
+    fipsos::ContainerCtlReq req{};
+    req.op = 4U; // CTR_OP_LIST
+    req.data_ptr = reinterpret_cast<uint64_t>(list);
+    const int64_t cnt = fipsos::sys_ioctl(
+        static_cast<uint64_t>(g_ui.fb_fd),
+        fipsos::FIPSOS_IOCTL_CONTAINER_CTL,
+        reinterpret_cast<uint64_t>(&req)
+    );
+    if (cnt >= 0) {
+        g_ui.live_ctr_count = static_cast<uint32_t>(cnt);
+    }
+}
+
 void refresh_live_kernel_telemetry() noexcept {
     if (g_ui.fb_fd < 0) return;
     fipsos::sys_ioctl(
@@ -73,6 +89,12 @@ void refresh_live_kernel_telemetry() noexcept {
         fipsos::FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY,
         reinterpret_cast<uint64_t>(&g_ui.live_tel)
     );
+    fipsos::sys_ioctl(
+        static_cast<uint64_t>(g_ui.fb_fd),
+        fipsos::FIPSOS_IOCTL_PERF_SNAPSHOT,
+        reinterpret_cast<uint64_t>(&g_ui.perf_snap)
+    );
+    refresh_live_containers();
 }
 
 void live_monitor_run_ram_probe(uint64_t num_pages) noexcept {
@@ -100,6 +122,48 @@ void live_monitor_run_ram_probe(uint64_t num_pages) noexcept {
     } else {
         set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Error ejecutando prueba RAM R/W");
     }
+}
+
+void live_monitor_launch_container() noexcept {
+    const uint32_t seq = ++g_ui.live_ctr_seq;
+    char cname[24];
+    size_t np = fmt_str_cap(cname, sizeof(cname), 0, "gui-box-");
+    fmt_u32(cname, np, seq, sizeof(cname));
+
+    const char* argv[10] = {
+        "/bin/docker", "run", "--name", cname, "--mem", "16",
+        "--hostname", "gui-ctr", "fipsos/base:6.4", "/bin/dyn_hello.elf"
+    };
+    const char* run_argv[11] = {
+        argv[0], argv[1], argv[2], argv[3], argv[4], argv[5],
+        argv[6], argv[7], argv[8], argv[9], nullptr
+    };
+    const int64_t rc = exec_child_capturing("/bin/docker", run_argv, "/tmp/gui_ctr.log", false, true);
+    g_ui.app_launches += 1U;
+    push_spark_sample(42U);
+    refresh_kernel_telemetry();
+    refresh_live_kernel_telemetry();
+
+    char raw[128]{};
+    read_sys_str("/tmp/gui_ctr.log", raw, sizeof(raw));
+    for (size_t i = 0; raw[i] != '\0'; ++i) {
+        if (raw[i] == '\n' || raw[i] == '\r') raw[i] = ' ';
+    }
+
+    size_t p = 0;
+    p = fmt_str_cap(g_ui.live_ctr_status, sizeof(g_ui.live_ctr_status), p, cname);
+    p = fmt_str_cap(g_ui.live_ctr_status, sizeof(g_ui.live_ctr_status), p, " rc=");
+    p = fmt_u32(g_ui.live_ctr_status, p, (rc >= 0) ? static_cast<uint32_t>(rc) : 99U, sizeof(g_ui.live_ctr_status));
+    if (raw[0] != '\0') {
+        p = fmt_str_cap(g_ui.live_ctr_status, sizeof(g_ui.live_ctr_status), p, " ");
+        fmt_str_cap(g_ui.live_ctr_status, sizeof(g_ui.live_ctr_status), p, raw);
+    }
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), g_ui.live_ctr_status);
+    set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), g_ui.live_ctr_status);
+
+    fipsos::print_literal("[ui_live_monitor] ctr=");
+    fipsos::sys_write(fipsos::FD_STDOUT, g_ui.live_ctr_status, str_len(g_ui.live_ctr_status));
+    fipsos::print_literal("\n");
 }
 
 void live_monitor_launch_process() noexcept {
@@ -241,9 +305,11 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
     stroke_round_rect(cx, p_y, box_w, 138, 6, 0x1E3A5F);
     {
         size_t p = 0;
-        p = fmt_str(g_ui.fmt, p, "Tabla de Procesos & CR3 en Vivo (Activos=");
+        p = fmt_str(g_ui.fmt, p, "Procesos & CR3 en Vivo (Activos=");
         p = fmt_u32(g_ui.fmt, p, lt.active_procs);
-        p = fmt_str(g_ui.fmt, p, " | Lanzamientos=");
+        p = fmt_str(g_ui.fmt, p, " | Contenedores=");
+        p = fmt_u32(g_ui.fmt, p, g_ui.live_ctr_count);
+        p = fmt_str(g_ui.fmt, p, " | Lanz=");
         p = fmt_u32(g_ui.fmt, p, g_ui.app_launches);
         p = fmt_str(g_ui.fmt, p, ")");
         draw_text(g_ui.fmt, cx + 10, p_y + 7, 0x38BDF8, clip_r);
@@ -251,7 +317,7 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
     draw_text("PID  TID  Nombre         CR3 Phys       Pag4K   Ticks   Est Slot", cx + 10, p_y + 23, 0x64748B, clip_r);
 
     int drawn_rows = 0;
-    for (int i = 0; i < 8 && drawn_rows < 6; ++i) {
+    for (int i = 0; i < 8 && drawn_rows < 5; ++i) {
         const fipsos::LiveProcTelemetry& pr = lt.procs[i];
         if (pr.state == 0U && pr.pid == 0ULL) continue;
         const int ry = p_y + 39 + drawn_rows * 16;
@@ -288,29 +354,60 @@ void draw_win_live_monitor(const FloatingWindow& w, bool focused) noexcept {
         ++drawn_rows;
     }
 
-    // 4. Botonera inferior
+    if (g_ui.live_ctr_status[0] != '\0') {
+        draw_text(g_ui.live_ctr_status, cx + 10, p_y + 121, 0x34D399, clip_r);
+    } else {
+        size_t p = 0;
+        p = fmt_str(g_ui.fmt, p, "Contenedores: ");
+        p = fmt_u32(g_ui.fmt, p, g_ui.live_ctr_count);
+        p = fmt_str(g_ui.fmt, p, " | Pulsa 'Lanzar Contenedor' (/bin/dyn_hello.elf ELF64)");
+        draw_text(g_ui.fmt, cx + 10, p_y + 121, 0x94A3B8, clip_r);
+    }
+
+    // 3b. Resumen perf en vivo
+    const int pf_y = p_y + 141;
+    fill_round_rect(cx, pf_y, box_w, 20, 4, 0x091220);
+    stroke_round_rect(cx, pf_y, box_w, 20, 4, 0x1E3A5F);
+    {
+        size_t p = 0;
+        p = fmt_str(g_ui.fmt, p, "Perf: Sys=");
+        p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, g_ui.perf_snap.syscalls);
+        p = fmt_str(g_ui.fmt, p, " PF=");
+        p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, g_ui.perf_snap.page_faults);
+        p = fmt_str(g_ui.fmt, p, " CoW=");
+        p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, g_ui.perf_snap.cow_faults);
+        p = fmt_str(g_ui.fmt, p, " Irq=");
+        p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, g_ui.perf_snap.irq_total);
+        p = fmt_str(g_ui.fmt, p, " PC=");
+        p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, g_ui.perf_snap.page_cache_hits);
+        p = fmt_str(g_ui.fmt, p, "/");
+        p = fmt_u64_cap(g_ui.fmt, sizeof(g_ui.fmt), p, g_ui.perf_snap.page_cache_misses);
+        draw_text(g_ui.fmt, cx + 10, pf_y + 6, 0x38BDF8, clip_r);
+    }
+
+    // 4. Botonera inferior (5 botones sobre ancho 628 px)
     const int by = w.y + w.h - 36;
-    const int bw = (w.w - 40) / 4;
-    const char* prof_lbl = (g_ui.bat_profile[0] == 'p' && g_ui.bat_profile[1] == 'o') ? "Perf: powersave"
+    const char* prof_lbl = (g_ui.bat_profile[0] == 'p' && g_ui.bat_profile[1] == 'o') ? "Perf:powersave"
                          : (g_ui.bat_profile[0] == 'p' && g_ui.bat_profile[1] == 'e') ? "Perf: perf"
                          : "Perf: balanced";
-    draw_button(w.x + 14,              by, bw, 26, "Probar RAM R/W", 0x123254, 0x38BDF8, 0xF8FAFC);
-    draw_button(w.x + 14 + (bw + 4),   by, bw, 26, "Lanzar Proceso", 0x064E3B, 0x34D399, 0xF8FAFC);
-    draw_button(w.x + 14 + (bw + 4)*2, by, bw, 26, prof_lbl,         0x1E293B, 0xFBBF24, 0xF8FAFC);
-    draw_button(w.x + 14 + (bw + 4)*3, by, bw, 26, "Refrescar Vivo", 0x123B34, 0x00F5D4, 0xF8FAFC);
+    draw_button(w.x + 14,  by, 122, 26, "Probar RAM R/W",    0x123254, 0x38BDF8, 0xF8FAFC);
+    draw_button(w.x + 140, by, 120, 26, "Lanzar Proceso",    0x064E3B, 0x34D399, 0xF8FAFC);
+    draw_button(w.x + 264, by, 152, 26, "Lanzar Contenedor", 0x311042, 0xC084FC, 0xF8FAFC);
+    draw_button(w.x + 420, by, 114, 26, prof_lbl,            0x1E293B, 0xFBBF24, 0xF8FAFC);
+    draw_button(w.x + 538, by, 104, 26, "Refrescar",         0x123B34, 0x00F5D4, 0xF8FAFC);
 }
 
 bool live_monitor_handle_click(const FloatingWindow& w, int mx, int my) noexcept {
     const int by = w.y + w.h - 36;
-    const int bw = (w.w - 40) / 4;
-    if (pt_in_rect(mx, my, w.x + 14,              by, bw, 26)) { live_monitor_run_ram_probe(256ULL); return true; }
-    if (pt_in_rect(mx, my, w.x + 14 + (bw + 4),   by, bw, 26)) { live_monitor_launch_process();      return true; }
-    if (pt_in_rect(mx, my, w.x + 14 + (bw + 4)*2, by, bw, 26)) {
+    if (pt_in_rect(mx, my, w.x + 14,  by, 122, 26)) { live_monitor_run_ram_probe(256ULL); return true; }
+    if (pt_in_rect(mx, my, w.x + 140, by, 120, 26)) { live_monitor_launch_process();      return true; }
+    if (pt_in_rect(mx, my, w.x + 264, by, 152, 26)) { live_monitor_launch_container();    return true; }
+    if (pt_in_rect(mx, my, w.x + 420, by, 114, 26)) {
         cycle_power_profile();
         refresh_live_kernel_telemetry();
         return true;
     }
-    if (pt_in_rect(mx, my, w.x + 14 + (bw + 4)*3, by, bw, 26)) {
+    if (pt_in_rect(mx, my, w.x + 538, by, 104, 26)) {
         refresh_live_kernel_telemetry();
         refresh_kernel_telemetry();
         read_bat0_telemetry(false);

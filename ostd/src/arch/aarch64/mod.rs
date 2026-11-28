@@ -1,7 +1,42 @@
 pub mod serial {
     use core::fmt;
 
-    pub fn init() {}
+    pub mod perf {
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct PerfSnapshot {
+        pub syscalls: u64,
+        pub context_switches: u64,
+        pub page_faults: u64,
+        pub cow_faults: u64,
+        pub tlb_shootdowns: u64,
+        pub irq_total: u64,
+        pub block_cache_hits: u64,
+        pub block_cache_misses: u64,
+        pub page_cache_hits: u64,
+        pub page_cache_misses: u64,
+        pub tsc_cycles: u64,
+        pub hpet_ns: u64,
+        pub pmu_version: u32,
+        pub pmu_fixed_ctrs: u32,
+        pub pmu_inst_retired: u64,
+        pub pmu_cpu_cycles: u64,
+    }
+
+    pub fn snapshot(_page_cache_hits: u64, _page_cache_misses: u64) -> PerfSnapshot {
+        PerfSnapshot::default()
+    }
+
+    pub fn per_cpu_counts() -> [(u64, u64, u64, u64); 16] {
+        [(0, 0, 0, 0); 16]
+    }
+
+    pub fn pmu_caps() -> (u32, u32, u32) {
+        (0, 0, 0)
+    }
+}
+
+pub fn init() {}
 
     #[doc(hidden)]
     pub fn _print(_args: fmt::Arguments<'_>) {}
@@ -73,7 +108,55 @@ pub mod topology {
     }
 }
 
+pub mod perf {
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct PerfSnapshot {
+        pub syscalls: u64,
+        pub context_switches: u64,
+        pub page_faults: u64,
+        pub cow_faults: u64,
+        pub tlb_shootdowns: u64,
+        pub irq_total: u64,
+        pub block_cache_hits: u64,
+        pub block_cache_misses: u64,
+        pub page_cache_hits: u64,
+        pub page_cache_misses: u64,
+        pub tsc_cycles: u64,
+        pub hpet_ns: u64,
+        pub pmu_version: u32,
+        pub pmu_fixed_ctrs: u32,
+        pub pmu_inst_retired: u64,
+        pub pmu_cpu_cycles: u64,
+    }
+
+    pub fn snapshot(_page_cache_hits: u64, _page_cache_misses: u64) -> PerfSnapshot {
+        PerfSnapshot::default()
+    }
+
+    pub fn per_cpu_counts() -> [(u64, u64, u64, u64); 16] {
+        [(0, 0, 0, 0); 16]
+    }
+
+    pub fn pmu_caps() -> (u32, u32, u32) {
+        (0, 0, 0)
+    }
+}
+
 pub fn init() {}
+
+pub mod entropy {
+    pub fn init() {}
+    pub fn fill_bytes(_dst: &mut [u8]) -> Result<(), ()> {
+        Err(())
+    }
+    pub fn entropy_source_name() -> &'static str {
+        "AARCH64_STUB"
+    }
+    pub fn hw_rng_available() -> bool {
+        false
+    }
+}
 
 /// Disables interrupts and halts the aarch64 processor in an infinite loop.
 pub fn halt_loop() -> ! {

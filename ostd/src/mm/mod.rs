@@ -8,17 +8,25 @@ use limine::memory_map::Entry;
 
 pub use dma::{DmaBuffer, DmaError, VmFrame};
 pub use frame::{
-    dealloc_frame, deallocate_frame, last_ram_probe_stats, live_ram_rw_probe,
-    stats as memory_stats, FrameAllocator, MemoryStats, RamProbeStats,
+    frame_refcount, last_ram_probe_stats, live_ram_rw_probe, stats as memory_stats, MemoryStats,
+    RamProbeStats,
 };
 pub use heap::stats as heap_stats;
+pub(crate) use vm_space::map_kernel_mmio;
+pub(crate) use vm_space::destroy_process_vm_space;
 pub use vm_space::{
-    active_cr3, brk_additional_pages, clone_user_vm_space, count_user_pages, create_process_pml4,
-    destroy_process_vm_space, expand_user_brk, map_anonymous_user_memory, map_kernel_mmio,
-    map_user_segment, map_vmo_to_user, master_kernel_cr3, protect_user_segment, read_user_bytes,
-    reset_user_brk, switch_cr3, unmap_user_pages, validate_user_buffer, write_user_bytes,
-    ProcessVmSpace, USER_HEAP_BASE_VADDR, USER_HEAP_MAX_VADDR, USER_MMAP_BASE_VADDR,
-    USER_SPACE_LOW_BASE, USER_STACK_DEFAULT_BASE,
+    active_cr3, active_vm_space_token, brk_additional_pages, check_and_clear_pte_dirty,
+    check_and_clear_pte_dirty_in_cr3, clone_user_vm_space, count_user_pages,
+    create_process_vm_space, destroy_process_vm_space_token,
+    ensure_user_exec_trampoline, expand_user_brk, map_anonymous_user_memory,
+    map_anonymous_user_memory_at, map_shared_frames_to_user, map_user_segment,
+    map_vmo_to_user_at, master_kernel_cr3, master_kernel_vm_token,
+    protect_user_segment, read_user_bytes, reset_user_brk, resolve_user_phys_addr,
+    switch_to_vm_space, tlb_quarantine_stats, tlb_shootdown_count, try_handle_user_page_fault,
+    unmap_user_pages, unmap_user_pages_checked, validate_user_buffer, vm_fault_stats,
+    write_user_bytes, VmFaultStats, VmSpaceToken,
+    USER_HEAP_BASE_VADDR, USER_HEAP_MAX_VADDR, USER_MMAP_BASE_VADDR, USER_SPACE_LOW_BASE,
+    USER_STACK_DEFAULT_BASE,
 };
 
 /// Standard hardware page/frame size (4 KiB).

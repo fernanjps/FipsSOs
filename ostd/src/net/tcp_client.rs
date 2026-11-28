@@ -6,11 +6,9 @@ use alloc::collections::{BTreeMap, VecDeque};
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
-use super::arp_ipv4::{
-    build_arp_frame, build_tcp_frame, inspect_and_answer_arp, parse_tcp_frame,
-};
+use super::arp_ipv4::{build_tcp_frame, inspect_and_answer_arp, parse_tcp_frame};
 use super::e1000::PKT_BUF_SIZE;
-use super::{read_tsc, FALLBACK_SLIRP_GW_MAC, NET_STACK};
+use super::{read_tsc, NET_STACK};
 
 pub const TCP_FLAG_FIN: u8 = 0x01;
 pub const TCP_FLAG_SYN: u8 = 0x02;
@@ -40,6 +38,8 @@ pub struct TcpConnection {
     pub rcv_nxt: u32,
     pub rx_buffer: VecDeque<u8>,
     pub is_eof: bool,
+    read_shutdown: bool,
+    write_shutdown: bool,
 }
 
 static TCP_REGISTRY: SpinLock<BTreeMap<u64, TcpConnection>> = SpinLock::new(BTreeMap::new());
@@ -47,8 +47,13 @@ static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_EPHEMERAL_PORT: AtomicU16 = AtomicU16::new(49152);
 
 
+#[inline]
+pub fn alloc_socket_id() -> u64 {
+    NEXT_SOCKET_ID.fetch_add(1, Ordering::SeqCst)
+}
+
 pub fn create_socket() -> Result<u64, i64> {
-    let sock_id = NEXT_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
+    let sock_id = alloc_socket_id();
     let mut local_port = NEXT_EPHEMERAL_PORT.fetch_add(1, Ordering::SeqCst);
     if local_port >= 65000 {
         NEXT_EPHEMERAL_PORT.store(49152, Ordering::SeqCst);
@@ -69,6 +74,8 @@ pub fn create_socket() -> Result<u64, i64> {
         rcv_nxt: 0,
         rx_buffer: VecDeque::with_capacity(8192),
         is_eof: false,
+        read_shutdown: false,
+        write_shutdown: false,
     };
 
     TCP_REGISTRY.lock().insert(sock_id, conn);
@@ -87,7 +94,7 @@ pub fn insert_accepted_connection(
     rcv_nxt: u32,
     initial_rx: &[u8],
 ) -> u64 {
-    let sock_id = NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed);
+    let sock_id = alloc_socket_id();
     let mut rx_buffer = VecDeque::with_capacity(8192);
     rx_buffer.extend(initial_rx.iter().copied());
     let conn = TcpConnection {
@@ -103,48 +110,30 @@ pub fn insert_accepted_connection(
         rcv_nxt,
         rx_buffer,
         is_eof: false,
+        read_shutdown: false,
+        write_shutdown: false,
     };
     TCP_REGISTRY.lock().insert(sock_id, conn);
     sock_id
 }
 
-/// Executes the RFC 793 Three-Way Handshake (SYN -> SYN-ACK -> ACK) over `e1000e` DMA.
+/// Executes the RFC 793 Three-Way Handshake (SYN -> SYN-ACK -> ACK) or fast in-kernel loopback.
 pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(), i64> {
+    if super::loopback::is_loopback_ip(remote_ip)
+        || (remote_ip == super::current_ipv4() && super::tcp_server::is_listening_port(remote_port))
+    {
+        let local_port = TCP_REGISTRY
+            .lock()
+            .get(&socket_id)
+            .map(|c| c.local_port)
+            .ok_or(-9i64)?;
+        super::loopback::tcp_connect(socket_id, local_port, remote_port)?;
+        TCP_REGISTRY.lock().remove(&socket_id);
+        return Ok(());
+    }
+
     let local_ip = super::current_ipv4();
-    let gw_ip = super::current_gateway_ipv4();
-    let (src_mac, dst_mac) = {
-        let mut guard = NET_STACK.lock();
-        let src = guard.nic.mac_address();
-        let dst = match guard.gateway_mac {
-            Some(mac) => mac,
-            None => {
-                let arp_req = build_arp_frame(
-                    src,
-                    local_ip,
-                    [0xFF; 6],
-                    [0x00; 6],
-                    gw_ip,
-                    1,
-                );
-                let _ = guard.nic.transmit_frame(&arp_req);
-                let mut rx_buf = [0u8; PKT_BUF_SIZE];
-                let mut resolved = None;
-                let arp_dl = crate::time::tsc_deadline_ms(150);
-                while !crate::time::tsc_expired(arp_dl) {
-                    if let Some(len) = guard.nic.receive_frame(&mut rx_buf) {
-                        if let Some(gw_mac) = inspect_and_answer_arp(&mut guard.nic, &rx_buf[..len], src) {
-                            guard.gateway_mac = Some(gw_mac);
-                            resolved = Some(gw_mac);
-                            break;
-                        }
-                    }
-                    core::hint::spin_loop();
-                }
-                resolved.unwrap_or(FALLBACK_SLIRP_GW_MAC)
-            }
-        };
-        (src, dst)
-    };
+    let (_, src_mac, dst_mac) = super::rx_dispatch::resolve_gateway_mac();
 
     let (local_port, isn) = {
         let mut registry = TCP_REGISTRY.lock();
@@ -206,6 +195,7 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
 
     let syn_dl = crate::time::tsc_deadline_ms(300);
     while !crate::time::tsc_expired(syn_dl) {
+        let nic_ep = super::e1000::irq_epoch();
         let maybe_frame = {
             let mut guard = NET_STACK.lock();
             guard.nic.receive_frame(&mut rx_buf)
@@ -240,8 +230,9 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
                     break;
                 }
             }
+        } else {
+            let _ = super::rx_dispatch::wait_net_irq_brief(nic_ep, syn_dl);
         }
-        core::hint::spin_loop();
     }
 
     if !synack_received {
@@ -292,14 +283,20 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
     Ok(())
 }
 
-/// Transmits payload data over an established TCP connection with `PSH+ACK` flags.
+/// Transmits payload data over an established TCP connection (loopback or `e1000e` wire DMA).
 pub fn send(socket_id: u64, data: &[u8]) -> Result<usize, i64> {
     if data.is_empty() {
         return Ok(0);
     }
+    if super::loopback::is_loopback_socket(socket_id) {
+        return super::loopback::tcp_send(socket_id, data);
+    }
     let mut registry = TCP_REGISTRY.lock();
     let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
-    if conn.state != TcpState::Established {
+    if conn.write_shutdown {
+        return Err(-32); // -EPIPE
+    }
+    if !matches!(conn.state, TcpState::Established | TcpState::CloseWait) {
         return Err(-107); // -ENOTCONN
     }
 
@@ -351,155 +348,120 @@ pub fn send(socket_id: u64, data: &[u8]) -> Result<usize, i64> {
     Ok(total_sent)
 }
 
-/// Reads received stream data from the TCP buffer, polling `e1000e` DMA RX ring when necessary.
+/// Reads received stream data from the TCP buffer (loopback or `e1000e` wire IRQ-driven RX).
 pub fn recv(socket_id: u64, out: &mut [u8]) -> Result<usize, i64> {
+    recv_with_mode(socket_id, out, false)
+}
+
+pub(super) fn recv_with_mode(socket_id: u64, out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
     if out.is_empty() {
         return Ok(0);
     }
-
-    let mut registry = TCP_REGISTRY.lock();
-    let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
-
-    // If data is already buffered, drain it immediately
-    if !conn.rx_buffer.is_empty() {
-        let to_copy = core::cmp::min(out.len(), conn.rx_buffer.len());
-        for slot in out.iter_mut().take(to_copy) {
-            *slot = conn.rx_buffer.pop_front().unwrap();
-        }
-        return Ok(to_copy);
+    if super::loopback::is_loopback_socket(socket_id) {
+        return super::loopback::tcp_recv(socket_id, out, nonblock);
     }
-
-    if conn.is_eof {
-        return Ok(0);
-    }
-
-    let local_mac = conn.local_mac;
-    let remote_mac = conn.remote_mac;
-    let local_ip = if conn.local_ip == [0; 4] { super::current_ipv4() } else { conn.local_ip };
-    let remote_ip = conn.remote_ip;
-    let local_port = conn.local_port;
-    let remote_port = conn.remote_port;
-
-    let mut rx_buf = [0u8; PKT_BUF_SIZE];
 
     let rx_dl = crate::time::tsc_deadline_ms(300);
-    while !crate::time::tsc_expired(rx_dl) {
-        let maybe_frame = {
-            let mut guard = NET_STACK.lock();
-            guard.nic.receive_frame(&mut rx_buf)
-        };
-
-        if let Some(pkt_len) = maybe_frame {
-            let frame = &rx_buf[..pkt_len];
-            {
-                let mut guard = NET_STACK.lock();
-                let _ = inspect_and_answer_arp(&mut guard.nic, frame, local_mac);
+    loop {
+        {
+            let mut registry = TCP_REGISTRY.lock();
+            let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
+            if !conn.rx_buffer.is_empty() {
+                let to_copy = core::cmp::min(out.len(), conn.rx_buffer.len());
+                for slot in out.iter_mut().take(to_copy) {
+                    *slot = conn.rx_buffer.pop_front().unwrap();
+                }
+                return Ok(to_copy);
             }
-
-            if let Some((tcp_hdr, payload)) = parse_tcp_frame(
-                frame,
-                local_ip,
-                remote_ip,
-                local_port,
-                remote_port,
-            ) {
-                let mut need_ack = false;
-
-                if !payload.is_empty() {
-                    if tcp_hdr.seq_num == conn.rcv_nxt {
-                        conn.rcv_nxt = conn.rcv_nxt.wrapping_add(payload.len() as u32);
-                        conn.rx_buffer.extend(payload.iter().copied());
-                        need_ack = true;
-                    } else if tcp_hdr.seq_num < conn.rcv_nxt {
-                        need_ack = true;
-                    }
-                }
-
-                if (tcp_hdr.flags & TCP_FLAG_FIN) != 0 {
-                    if !conn.is_eof {
-                        conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-                        conn.is_eof = true;
-                        conn.state = TcpState::CloseWait;
-                        need_ack = true;
-                    }
-                }
-
-                if need_ack {
-                    let mut ack_frame = [0u8; 64];
-                    let ack_len = build_tcp_frame(
-                        local_mac,
-                        remote_mac,
-                        local_ip,
-                        remote_ip,
-                        local_port,
-                        remote_port,
-                        conn.snd_nxt,
-                        conn.rcv_nxt,
-                        TCP_FLAG_ACK,
-                        16384,
-                        &[],
-                        &mut ack_frame,
-                    );
-                    let mut guard = NET_STACK.lock();
-                    let _ = guard.nic.transmit_frame(&ack_frame[..ack_len]);
-                }
-
-                if !conn.rx_buffer.is_empty() || conn.is_eof {
-                    break;
-                }
+            if conn.is_eof || conn.read_shutdown {
+                return Ok(0);
             }
         }
-        core::hint::spin_loop();
-    }
-
-    if !conn.rx_buffer.is_empty() {
-        let to_copy = core::cmp::min(out.len(), conn.rx_buffer.len());
-        for slot in out.iter_mut().take(to_copy) {
-            *slot = conn.rx_buffer.pop_front().unwrap();
+        if nonblock { return Err(-11); }
+        if crate::time::tsc_expired(rx_dl) {
+            return Ok(0);
         }
-        crate::early_println!("[ostd::net::tcp] Recibidos {} bytes del flujo TCP", to_copy);
-        Ok(to_copy)
-    } else if conn.is_eof {
-        crate::early_println!("[ostd::net::tcp] Fin de flujo TCP (EOF detectado)");
-        Ok(0)
-    } else {
-        Ok(0)
+        let nic_ep = super::e1000::irq_epoch();
+        if super::rx_dispatch::drain_nic_frames(8) == 0 {
+            let _ = super::rx_dispatch::wait_net_irq_brief(nic_ep, rx_dl);
+        }
     }
 }
 
-/// Closes the TCP socket connection with an orderly `FIN+ACK` exchange.
+fn send_fin(conn: &mut TcpConnection) -> Result<(), i64> {
+    let mut frame = [0u8; 64];
+    let len = build_tcp_frame(
+        conn.local_mac, conn.remote_mac, conn.local_ip, conn.remote_ip,
+        conn.local_port, conn.remote_port, conn.snd_nxt, conn.rcv_nxt,
+        TCP_FLAG_FIN | TCP_FLAG_ACK, 16384, &[], &mut frame,
+    );
+    if !NET_STACK.lock().nic.transmit_frame(&frame[..len]) {
+        return Err(-5);
+    }
+    conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
+    conn.write_shutdown = true;
+    Ok(())
+}
+
+pub(super) fn shutdown(socket_id: u64, read: bool, write: bool) -> Result<(), i64> {
+    if super::loopback::is_loopback_socket(socket_id) {
+        return super::loopback::tcp_shutdown(socket_id, read, write);
+    }
+    let mut registry = TCP_REGISTRY.lock();
+    let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
+    if !matches!(conn.state, TcpState::Established | TcpState::CloseWait) {
+        return Err(-107);
+    }
+    if write && !conn.write_shutdown {
+        send_fin(conn)?;
+    }
+    if read {
+        conn.read_shutdown = true;
+        conn.rx_buffer.clear();
+    }
+    Ok(())
+}
+
+/// Closes the descriptor's transport, sending a FIN if the write side is still open.
 pub fn close(socket_id: u64) -> Result<(), i64> {
     super::tcp_server::unbind(socket_id);
+    if super::loopback::is_loopback_socket(socket_id) {
+        super::loopback::tcp_close(socket_id);
+        return Ok(());
+    }
     let mut registry = TCP_REGISTRY.lock();
     if let Some(mut conn) = registry.remove(&socket_id) {
-        if conn.state == TcpState::Established || conn.state == TcpState::CloseWait {
-            let local_ip = if conn.local_ip == [0; 4] { super::current_ipv4() } else { conn.local_ip };
-            let mut fin_frame = [0u8; 64];
-            let fin_len = build_tcp_frame(
-                conn.local_mac,
-                conn.remote_mac,
-                local_ip,
-                conn.remote_ip,
-                conn.local_port,
-                conn.remote_port,
-                conn.snd_nxt,
-                conn.rcv_nxt,
-                TCP_FLAG_FIN | TCP_FLAG_ACK,
-                16384,
-                &[],
-                &mut fin_frame,
-            );
-            let mut guard = NET_STACK.lock();
-            let _ = guard.nic.transmit_frame(&fin_frame[..fin_len]);
-            conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
-            conn.state = TcpState::Closed;
-            crate::early_println!("[ostd::net::tcp] Socket ID={} cerrado con FIN+ACK", socket_id);
+        if !conn.write_shutdown && matches!(conn.state, TcpState::Established | TcpState::CloseWait) {
+            let _ = send_fin(&mut conn);
         }
     }
     Ok(())
 }
 
-/// Dispatches an incoming TCP packet to any waiting client socket matching `(local_port, remote_ip)`.
+pub fn socket_addrs(socket_id: u64) -> Option<(([u8; 4], u16), ([u8; 4], u16))> {
+    if let Some(addrs) = super::loopback::tcp_addrs(socket_id) {
+        return Some(addrs);
+    }
+    let registry = TCP_REGISTRY.lock();
+    let conn = registry.get(&socket_id)?;
+    Some(((conn.local_ip, conn.local_port), (conn.remote_ip, conn.remote_port)))
+}
+
+/// Returns `true` if the TCP socket has buffered bytes or EOF ready to read.
+pub fn has_readable(socket_id: u64) -> bool {
+    if super::loopback::is_loopback_socket(socket_id) {
+        return super::loopback::tcp_has_readable(socket_id);
+    }
+    let _ = super::rx_dispatch::drain_nic_frames(4);
+    TCP_REGISTRY
+        .lock()
+        .get(&socket_id)
+        .map(|c| !c.rx_buffer.is_empty() || c.is_eof)
+        .unwrap_or(false)
+}
+
+/// Dispatches an incoming TCP packet to any waiting client socket matching `(local_port, remote_ip)`
+/// and transmits a TCP `ACK` if new payload bytes or `FIN` arrived.
 pub fn feed_client_socket(frame: &[u8]) {
     if frame.len() < 54 {
         return;
@@ -519,26 +481,47 @@ pub fn feed_client_socket(frame: &[u8]) {
     let data_offset = ((tcp_hdr[12] >> 4) as usize) * 4;
     let payload_len = ip_total_len.saturating_sub(ihl + data_offset);
 
-    let mut registry = TCP_REGISTRY.lock();
-    for conn in registry.values_mut() {
-        if conn.local_port == dst_port
-            && (conn.remote_port == src_port || conn.remote_port == 0)
-            && (conn.remote_ip == src_ip || conn.remote_ip == [0; 4])
-        {
-            if payload_len > 0 && ihl + data_offset + payload_len <= ip_hdr.len() {
-                let payload = &ip_hdr[ihl + data_offset..ihl + data_offset + payload_len];
-                for &b in payload {
-                    conn.rx_buffer.push_back(b);
+    let mut ack_info = None;
+    {
+        let mut registry = TCP_REGISTRY.lock();
+        for conn in registry.values_mut() {
+            if conn.local_port == dst_port
+                && (conn.remote_port == src_port || conn.remote_port == 0)
+                && (conn.remote_ip == src_ip || conn.remote_ip == [0; 4])
+            {
+                let mut need_ack = false;
+                if payload_len > 0 && ihl + data_offset + payload_len <= ip_hdr.len() {
+                    if seq_num == conn.rcv_nxt {
+                        let payload = &ip_hdr[ihl + data_offset..ihl + data_offset + payload_len];
+                        if !conn.read_shutdown { conn.rx_buffer.extend(payload.iter().copied()); }
+                        conn.rcv_nxt = conn.rcv_nxt.wrapping_add(payload_len as u32);
+                        need_ack = true;
+                    } else if seq_num < conn.rcv_nxt {
+                        need_ack = true;
+                    }
                 }
-                conn.rcv_nxt = seq_num.wrapping_add(payload_len as u32);
+                if (flags & TCP_FLAG_FIN) != 0 && !conn.is_eof {
+                    conn.is_eof = true;
+                    conn.state = TcpState::CloseWait;
+                    conn.rcv_nxt = seq_num.wrapping_add(payload_len as u32).wrapping_add(1);
+                    need_ack = true;
+                }
+                if need_ack && conn.remote_ip != [0; 4] {
+                    let lip = if conn.local_ip == [0; 4] { super::current_ipv4() } else { conn.local_ip };
+                    ack_info = Some((
+                        conn.local_mac, conn.remote_mac, lip, conn.remote_ip,
+                        conn.local_port, conn.remote_port, conn.snd_nxt, conn.rcv_nxt,
+                    ));
+                }
+                break;
             }
-            if (flags & TCP_FLAG_FIN) != 0 {
-                conn.is_eof = true;
-                conn.state = TcpState::CloseWait;
-                conn.rcv_nxt = seq_num.wrapping_add(1);
-            }
-            break;
         }
+    }
+    if let Some((lm, rm, lip, rip, lp, rp, seq, ack)) = ack_info {
+        let mut ack_frame = [0u8; 64];
+        let ack_len = build_tcp_frame(lm, rm, lip, rip, lp, rp, seq, ack, TCP_FLAG_ACK, 16384, &[], &mut ack_frame);
+        let mut guard = NET_STACK.lock();
+        let _ = guard.nic.transmit_frame(&ack_frame[..ack_len]);
     }
 }
 

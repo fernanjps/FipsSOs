@@ -33,6 +33,7 @@ constexpr int64_t AT_FDCWD          = -100;
 constexpr uint8_t DT_CHR            = 2;
 constexpr uint8_t DT_DIR            = 4;
 constexpr uint8_t DT_REG            = 8;
+constexpr uint8_t DT_LNK            = 10;
 
 constexpr int32_t AF_INET           = 2;
 constexpr int32_t SOCK_STREAM       = 1;
@@ -88,6 +89,45 @@ constexpr uint64_t VFS_IOCTL_SYS_TELEMETRY         = 0xC0105301ULL;
 constexpr uint64_t VFS_IOCTL_BG_HTTPD_INFO         = 0xC0105303ULL;
 constexpr uint64_t FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY = 0xC0105304ULL;
 constexpr uint64_t FIPSOS_IOCTL_RAM_RW_PROBE       = 0xC0105305ULL;
+constexpr uint64_t FIPSOS_IOCTL_CONTAINER_CTL      = 0xC0105307ULL;
+constexpr uint64_t FIPSOS_IOCTL_PERF_SNAPSHOT      = 0xC0105308ULL;
+
+struct PerfSnapshotPacket {
+    uint64_t syscalls;
+    uint64_t context_switches;
+    uint64_t page_faults;
+    uint64_t cow_faults;
+    uint64_t tlb_shootdowns;
+    uint64_t irq_total;
+    uint64_t block_cache_hits;
+    uint64_t block_cache_misses;
+    uint64_t page_cache_hits;
+    uint64_t page_cache_misses;
+    uint64_t tsc_cycles;
+    uint64_t hpet_ns;
+    uint32_t pmu_version;
+    uint32_t pmu_fixed_ctrs;
+    uint64_t pmu_inst_retired;
+    uint64_t pmu_cpu_cycles;
+};
+static_assert(sizeof(PerfSnapshotPacket) == 120, "PerfSnapshotPacket ABI mismatch");
+
+struct ContainerCtlReq {
+    uint32_t op, id, mem_mb;
+    int32_t  exit_code;
+    uint64_t data_ptr;
+    char     name[32], image[32], root_path[64], hostname[32];
+};
+
+struct ContainerInfo {
+    uint32_t id, status, pid_count;
+    int32_t  last_exit_code;
+    uint64_t init_pid, mem_limit_pages, used_pages, peak_pages;
+    char     name[32], image[32], root_path[64], hostname[32];
+};
+
+static_assert(sizeof(ContainerCtlReq) == 184, "ContainerCtlReq ABI mismatch");
+static_assert(sizeof(ContainerInfo) == 208, "ContainerInfo ABI mismatch");
 
 struct LiveCoreTelemetry {
     uint64_t active_ticks;

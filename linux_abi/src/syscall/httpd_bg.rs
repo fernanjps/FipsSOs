@@ -92,7 +92,7 @@ fn handle_bg_http_client(cli: u64) {
         let clean_uri = uri.split('?').next().unwrap_or(uri);
         if clean_uri == "/" || clean_uri == "/index.html" {
             let html = format!(
-                "<html><body><h1>FipSOs v6.3 HTTP File Server</h1>\
+                "<html><body><h1>FipSOs v6.4 HTTP File Server</h1>\
                  <p>Daemon activo en segundo plano sobre <code>/mnt/fat0/</code>.</p>\
                  <p>GET /&lt;archivo&gt; | POST /upload?file=&lt;nombre&gt;</p></body></html>\n"
             );

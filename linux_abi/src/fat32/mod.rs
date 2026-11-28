@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Driver Nativo FAT32 de Lectura/Escritura para FipSOs (`/mnt/fat0`).
+//! Driver Nativo FAT32 Multi-Volumen para FipSOs (`/mnt/fat0` SATA + `/mnt/nvme0` NVMe GPT).
 //!
-//! Monta automáticamente particiones FAT32 en GPT, MBR o Superfloppy manteniendo
-//! estricto `#![forbid(unsafe_code)]` y respeto total al escudo anti-borrado.
+//! Libera el SpinLock de tabla antes de invocar E/S en caché o DMA hardware para que las
+//! interrupciones MSI (`0x42`/`0x43`) puedan despertar esperas de disco sin bloqueo.
 
 use alloc::vec::Vec;
+use ostd::storage::BlockDeviceId;
 use ostd::sync::SpinLock;
 
 pub mod dir_ops;
@@ -18,6 +19,7 @@ pub use dir_ops::Fat32Entry;
 pub use partition::{Fat32Partition, PartitionScheme};
 
 pub const FAT32_MOUNT_POINT: &str = "/mnt/fat0";
+pub const NVME_MOUNT_POINT: &str = "/mnt/nvme0";
 
 /// Parámetros BPB calculados para un volumen FAT32 montado.
 #[derive(Debug, Clone, Copy)]
@@ -35,7 +37,7 @@ pub struct Fat32Volume {
     pub total_clusters: u32,
 }
 
-static FAT32_VOLUME: SpinLock<Option<Fat32Volume>> = SpinLock::new(None);
+static FAT32_VOLUMES: SpinLock<[Option<Fat32Volume>; 2]> = SpinLock::new([None, None]);
 
 fn parse_bpb(partition: Fat32Partition) -> Result<Fat32Volume, &'static str> {
     let mut bpb = [0u8; 512];
@@ -56,7 +58,7 @@ fn parse_bpb(partition: Fat32Partition) -> Result<Fat32Volume, &'static str> {
     let cluster_begin_lba =
         fat_begin_lba + (num_fats as u64) * (fat_size_sectors as u64);
     if cluster_begin_lba >= partition.total_sectors {
-        return Err("Geometria FAT32 inconsistente con tamaño de particion");
+        return Err("Geometria FAT32 inconsistente con tamano de particion");
     }
     let data_sectors = partition.total_sectors - cluster_begin_lba;
     let total_clusters_u64 = data_sectors / (sectors_per_cluster as u64);
@@ -65,7 +67,7 @@ fn parse_bpb(partition: Fat32Partition) -> Result<Fat32Volume, &'static str> {
     }
     let min_fat_sectors = ((total_clusters_u64 + 2) * 4).div_ceil(512);
     if (fat_size_sectors as u64) < min_fat_sectors {
-        return Err("Tabla FAT32 mas pequeña que los clusters de datos");
+        return Err("Tabla FAT32 mas pequena que los clusters de datos");
     }
     let total_clusters = total_clusters_u64 as u32;
     if root_cluster < 2 || (root_cluster - 2) >= total_clusters {
@@ -87,15 +89,44 @@ fn parse_bpb(partition: Fat32Partition) -> Result<Fat32Volume, &'static str> {
     })
 }
 
-fn strip_mount_prefix(vfs_path: &str) -> Option<&str> {
+#[inline]
+fn split_mount_path(vfs_path: &str) -> Option<(usize, &str)> {
     if vfs_path == FAT32_MOUNT_POINT {
-        Some("")
+        Some((0, ""))
+    } else if let Some(rel) = vfs_path.strip_prefix("/mnt/fat0/") {
+        Some((0, rel))
+    } else if vfs_path == NVME_MOUNT_POINT {
+        Some((1, ""))
+    } else if let Some(rel) = vfs_path.strip_prefix("/mnt/nvme0/") {
+        Some((1, rel))
     } else {
-        vfs_path.strip_prefix("/mnt/fat0/")
+        None
     }
 }
 
-/// Detecta y monta automáticamente una partición FAT32 válida en `/mnt/fat0`.
+#[inline]
+pub fn is_fat32_path(vfs_path: &str) -> bool {
+    split_mount_path(vfs_path).is_some()
+}
+
+/// Returns the backing physical `BlockDeviceId` for a mounted `/mnt/fat0` or `/mnt/nvme0` path.
+pub fn device_for_path(vfs_path: &str) -> Option<BlockDeviceId> {
+    let (idx, _) = split_mount_path(vfs_path)?;
+    FAT32_VOLUMES.lock()[idx].map(|v| v.partition.dev)
+}
+
+#[inline]
+fn volume_at(idx: usize) -> Option<Fat32Volume> {
+    FAT32_VOLUMES.lock()[idx]
+}
+
+#[inline]
+fn try_volume_at(idx: usize) -> Result<Fat32Volume, &'static str> {
+    let guard = FAT32_VOLUMES.try_lock().ok_or("Volumen FAT32 ocupado")?;
+    guard[idx].ok_or("Volumen FAT32 no montado")
+}
+
+/// Detecta y monta automáticamente la partición FAT32 primaria en `/mnt/fat0`.
 pub fn mount_fat32() -> Option<Fat32Volume> {
     partition::invalidate_sector_cache();
     if !ostd::storage::is_storage_ready() {
@@ -127,7 +158,7 @@ pub fn mount_fat32() -> Option<Fat32Volume> {
                 mib,
                 cluster_bytes
             );
-            *FAT32_VOLUME.lock() = Some(vol);
+            FAT32_VOLUMES.lock()[0] = Some(vol);
             Some(vol)
         }
         Err(e) => {
@@ -137,7 +168,7 @@ pub fn mount_fat32() -> Option<Fat32Volume> {
     }
 }
 
-/// Monta una partición FAT32 existente en `/mnt/fat0` o auto-formatea LBA 2048 en discos compatibles.
+/// Monta `/mnt/fat0` o auto-formatea LBA 2048 en discos compatibles.
 pub fn mount_or_init() -> Option<Fat32Volume> {
     if let Some(vol) = mount_fat32() {
         return Some(vol);
@@ -154,31 +185,83 @@ pub fn mount_or_init() -> Option<Fat32Volume> {
     }
 }
 
+/// Inicializa/monta la partición GPT #1 del SSD PCIe NVMe en `/mnt/nvme0` de forma segura.
+pub fn mount_or_init_nvme_gpt() -> Option<Fat32Volume> {
+    if !ostd::storage::is_device_ready(BlockDeviceId::Nvme0n1) {
+        return None;
+    }
+    let part = match ostd::storage::gpt::find_partition(BlockDeviceId::Nvme0n1, 1) {
+        Some(existing) => existing,
+        None => match ostd::storage::gpt::init_gpt_single_partition_if_blank(BlockDeviceId::Nvme0n1) {
+            Ok(Some(created)) => created,
+            Ok(None) => {
+                ostd::early_println!("[FAT32] NVMe GPT omitido: disco no esta en blanco o sin particion 1");
+                return None;
+            }
+            Err(e) => {
+                ostd::early_println!("[FAT32] NVMe init GPT fallo: {}", e);
+                return None;
+            }
+        },
+    };
+    if let Err(e) = format::auto_format_nvme_gpt_fat32(&part) {
+        ostd::early_println!("[FAT32] NVMe GPT #{} omitido: {}", part.index, e);
+        return None;
+    }
+    let Some(fat_part) = partition::validate_fat32_candidate(
+        BlockDeviceId::Nvme0n1,
+        PartitionScheme::Gpt,
+        part.index,
+        part.start_lba,
+        part.total_sectors,
+    ) else {
+        ostd::early_println!("[FAT32] NVMe GPT #{}: VBR FAT32 no valido tras formateo", part.index);
+        return None;
+    };
+    let vol = match parse_bpb(fat_part) {
+        Ok(v) => v,
+        Err(e) => {
+            ostd::early_println!("[FAT32] NVMe GPT #{} BPB error: {}", part.index, e);
+            return None;
+        }
+    };
+    let mib = (vol.partition.total_sectors.saturating_mul(512)) / (1024 * 1024);
+    ostd::early_println!(
+        "[FAT32] Particion GPT NVMe #{} (LBA={}, {} MiB) montada en {}",
+        part.index,
+        vol.partition.start_lba,
+        mib,
+        NVME_MOUNT_POINT
+    );
+    ostd::fb_println!("[FAT32] GPT NVMe #{} montada en {} ({} MiB)", part.index, NVME_MOUNT_POINT, mib);
+    FAT32_VOLUMES.lock()[1] = Some(vol);
+    Some(vol)
+}
+
 pub fn is_mounted() -> bool {
-    FAT32_VOLUME.lock().is_some()
+    volume_at(0).is_some()
+}
+
+pub fn is_nvme_mounted() -> bool {
+    volume_at(1).is_some()
 }
 
 pub fn is_dir(vfs_path: &str) -> bool {
-    let Some(rel) = strip_mount_prefix(vfs_path) else {
+    let Some((idx, rel)) = split_mount_path(vfs_path) else {
         return false;
     };
-    let guard = FAT32_VOLUME.lock();
-    let Some(vol) = *guard else {
+    let Some(vol) = volume_at(idx) else {
         return false;
     };
     if rel.is_empty() {
         return true;
     }
-    matches!(
-        dir_ops::resolve_parent_and_entry(&vol, rel),
-        Ok((_, _, Some(e))) if e.is_dir
-    )
+    matches!(dir_ops::resolve_parent_and_entry(&vol, rel), Ok((_, _, Some(e))) if e.is_dir)
 }
 
 pub fn stat_path(vfs_path: &str) -> Option<(bool, usize)> {
-    let rel = strip_mount_prefix(vfs_path)?;
-    let guard = FAT32_VOLUME.lock();
-    let vol = (*guard)?;
+    let (idx, rel) = split_mount_path(vfs_path)?;
+    let vol = volume_at(idx)?;
     if rel.is_empty() {
         return Some((true, 4096));
     }
@@ -189,11 +272,10 @@ pub fn stat_path(vfs_path: &str) -> Option<(bool, usize)> {
 }
 
 pub fn list_dir(vfs_path: &str) -> Vec<Fat32Entry> {
-    let Some(rel) = strip_mount_prefix(vfs_path) else {
+    let Some((idx, rel)) = split_mount_path(vfs_path) else {
         return Vec::new();
     };
-    let guard = FAT32_VOLUME.lock();
-    let Some(vol) = *guard else {
+    let Some(vol) = volume_at(idx) else {
         return Vec::new();
     };
     let target_clus = if rel.is_empty() {
@@ -216,54 +298,43 @@ pub fn list_dir(vfs_path: &str) -> Vec<Fat32Entry> {
 }
 
 pub fn read_file(vfs_path: &str) -> Result<Vec<u8>, &'static str> {
-    let rel = strip_mount_prefix(vfs_path).ok_or("Ruta fuera de /mnt/fat0")?;
-    let guard = FAT32_VOLUME.lock();
-    let vol = (*guard).ok_or("Volumen FAT32 no montado")?;
+    let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
+    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
     dir_ops::read_file_bytes(&vol, rel)
 }
 
 pub fn try_read_file(vfs_path: &str) -> Result<Vec<u8>, &'static str> {
-    let rel = strip_mount_prefix(vfs_path).ok_or("Ruta fuera de /mnt/fat0")?;
-    let Some(guard) = FAT32_VOLUME.try_lock() else {
-        return Err("Volumen FAT32 ocupado");
-    };
-    let vol = (*guard).ok_or("Volumen FAT32 no montado")?;
+    let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
+    let vol = try_volume_at(idx)?;
     dir_ops::read_file_bytes(&vol, rel)
 }
 
 pub fn write_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
-    let rel = strip_mount_prefix(vfs_path).ok_or("Ruta fuera de /mnt/fat0")?;
-    let guard = FAT32_VOLUME.lock();
-    let vol = (*guard).ok_or("Volumen FAT32 no montado")?;
+    let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
+    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
     dir_ops::write_file_bytes(&vol, rel, data)
 }
 
 pub fn try_write_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
-    let rel = strip_mount_prefix(vfs_path).ok_or("Ruta fuera de /mnt/fat0")?;
-    let Some(guard) = FAT32_VOLUME.try_lock() else {
-        return Err("Volumen FAT32 ocupado");
-    };
-    let vol = (*guard).ok_or("Volumen FAT32 no montado")?;
+    let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
+    let vol = try_volume_at(idx)?;
     dir_ops::write_file_bytes(&vol, rel, data)
 }
 
 pub fn mkdir(vfs_path: &str) -> Result<(), &'static str> {
-    let rel = strip_mount_prefix(vfs_path).ok_or("Ruta fuera de /mnt/fat0")?;
-    let guard = FAT32_VOLUME.lock();
-    let vol = (*guard).ok_or("Volumen FAT32 no montado")?;
+    let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
+    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
     dir_ops::create_directory(&vol, rel)
 }
 
 pub fn unlink(vfs_path: &str) -> Result<(), &'static str> {
-    let rel = strip_mount_prefix(vfs_path).ok_or("Ruta fuera de /mnt/fat0")?;
-    let guard = FAT32_VOLUME.lock();
-    let vol = (*guard).ok_or("Volumen FAT32 no montado")?;
+    let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
+    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
     dir_ops::remove_entry(&vol, rel, false)
 }
 
 pub fn rmdir(vfs_path: &str) -> Result<(), &'static str> {
-    let rel = strip_mount_prefix(vfs_path).ok_or("Ruta fuera de /mnt/fat0")?;
-    let guard = FAT32_VOLUME.lock();
-    let vol = (*guard).ok_or("Volumen FAT32 no montado")?;
+    let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
+    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
     dir_ops::remove_entry(&vol, rel, true)
 }

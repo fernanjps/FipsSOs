@@ -11,7 +11,7 @@ use alloc::string::String;
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 
 use crate::vfs::fd_table::{get_process_node, insert_process_fd};
-use super::{get_cwd, resolve_path, sys_read, sys_write, GLOBAL_VFS};
+use super::{get_cwd, sys_read, sys_write, GLOBAL_VFS};
 
 pub const AT_FDCWD: i64 = -100;
 pub const AT_EMPTY_PATH: u64 = 0x1000;
@@ -29,14 +29,20 @@ fn read_user_path(addr: u64) -> Result<String, i64> {
 }
 
 /// Resolves a path relative to `dirfd` (`AT_FDCWD` or an open directory fd).
-fn resolve_at_dirfd(dirfd: i64, raw_path: &str) -> Result<String, i64> {
+fn resolve_at_dirfd(dirfd: i64, raw_path: &str, follow_final: bool) -> Result<String, i64> {
+    let slot = ostd::scheduler::active_slot();
+    let root_dir = crate::vfs::get_process_root(slot);
     if raw_path.starts_with('/') || (dirfd as i32) == -100 {
-        return Ok(resolve_path(raw_path));
+        return crate::vfs::links::resolve_path_follow(&root_dir, &get_cwd(), raw_path, follow_final);
     }
 
-    let slot = ostd::scheduler::active_slot();
-    let base_node = get_process_node(slot, dirfd as u64).ok_or(-9i64)?; // -EBADF
-    Ok(crate::container::resolve_dirfd_confined(&base_node.path, raw_path))
+    let base_node = get_process_node(slot, dirfd as u64)
+        .or_else(|| GLOBAL_VFS.lock().get_node(dirfd as u64).cloned())
+        .ok_or(-9i64)?; // -EBADF
+    if !base_node.is_dir {
+        return Err(-20); // -ENOTDIR
+    }
+    crate::vfs::links::resolve_path_follow(&root_dir, &base_node.path, raw_path, follow_final)
 }
 
 /// Populates and copies a Linux x86_64 `struct stat` (144 bytes) to user space.
@@ -46,6 +52,7 @@ fn write_linux_stat(
     st_size: i64,
     st_ino: u64,
     st_rdev: u64,
+    st_nlink: u64,
 ) -> i64 {
     if statbuf_addr == 0 {
         return -14; // -EFAULT
@@ -53,7 +60,7 @@ fn write_linux_stat(
     let mut stat = [0u8; 144];
     stat[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
     stat[8..16].copy_from_slice(&st_ino.max(1).to_le_bytes()); // st_ino
-    stat[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
+    stat[16..24].copy_from_slice(&st_nlink.max(1).to_le_bytes()); // st_nlink
     stat[24..28].copy_from_slice(&st_mode.to_le_bytes()); // st_mode
     stat[28..32].copy_from_slice(&0u32.to_le_bytes()); // st_uid
     stat[32..36].copy_from_slice(&0u32.to_le_bytes()); // st_gid
@@ -155,11 +162,14 @@ pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, _mode: u64) -> i64
     }
 
     if (dirfd as i32) == -100 || raw_path.starts_with('/') {
-        let resolved = resolve_path(&raw_path);
+        let resolved = match resolve_at_dirfd(dirfd, &raw_path, true) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         return super::fs::open_resolved_path(&resolved, flags);
     }
 
-    let resolved = match resolve_at_dirfd(dirfd, &raw_path) {
+    let resolved = match resolve_at_dirfd(dirfd, &raw_path, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -198,7 +208,7 @@ pub fn sys_fstat(fd: u64, statbuf_addr: u64) -> i64 {
     }
 
     if fd <= 2 {
-        return write_linux_stat(statbuf_addr, 0o020620, 0, fd + 1, 0x8801);
+        return write_linux_stat(statbuf_addr, 0o020620, 0, fd + 1, 0x8801, 1);
     }
 
     let slot = ostd::scheduler::active_slot();
@@ -211,7 +221,26 @@ pub fn sys_fstat(fd: u64, statbuf_addr: u64) -> i64 {
             0o100755u32
         };
         let size = if node.is_dir { 4096 } else { node.file_size as i64 };
-        return write_linux_stat(statbuf_addr, mode, size, fd + 10, 0);
+        if crate::ext2::split_ext2_path(&node.path).is_some() {
+            if let Ok(st) = crate::ext2::stat_path(&node.path) {
+                return write_linux_stat(
+                    statbuf_addr,
+                    st.mode as u32,
+                    st.size as i64,
+                    st.ino as u64,
+                    0,
+                    st.nlink as u64,
+                );
+            }
+        }
+        return write_linux_stat(
+            statbuf_addr,
+            mode,
+            size,
+            crate::vfs::links::ram_inode_id(&node.path).unwrap_or(fd + 10),
+            0,
+            crate::vfs::links::ram_nlink(&node.path),
+        );
     }
 
     let vfs = GLOBAL_VFS.lock();
@@ -224,7 +253,28 @@ pub fn sys_fstat(fd: u64, statbuf_addr: u64) -> i64 {
             0o100755u32
         };
         let size = if node.is_dir { 4096 } else { node.file_size as i64 };
-        return write_linux_stat(statbuf_addr, mode, size, fd + 10, 0);
+        let path = node.path.clone();
+        drop(vfs);
+        if crate::ext2::split_ext2_path(&path).is_some() {
+            if let Ok(st) = crate::ext2::stat_path(&path) {
+                return write_linux_stat(
+                    statbuf_addr,
+                    st.mode as u32,
+                    st.size as i64,
+                    st.ino as u64,
+                    0,
+                    st.nlink as u64,
+                );
+            }
+        }
+        return write_linux_stat(
+            statbuf_addr,
+            mode,
+            size,
+            crate::vfs::links::ram_inode_id(&path).unwrap_or(fd + 10),
+            0,
+            crate::vfs::links::ram_nlink(&path),
+        );
     }
 
     -9 // -EBADF
@@ -232,6 +282,7 @@ pub fn sys_fstat(fd: u64, statbuf_addr: u64) -> i64 {
 
 /// Linux `sys_newfstatat` (syscall 262): queries file metadata relative to `dirfd` (`AT_FDCWD`).
 pub fn sys_newfstatat(dirfd: i64, path_addr: u64, statbuf_addr: u64, flags: u64) -> i64 {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     if statbuf_addr == 0 {
         return -14; // -EFAULT
     }
@@ -245,12 +296,33 @@ pub fn sys_newfstatat(dirfd: i64, path_addr: u64, statbuf_addr: u64, flags: u64)
         return sys_fstat(dirfd as u64, statbuf_addr);
     }
 
-    let resolved = match resolve_at_dirfd(dirfd, &raw_path) {
+    let follow_final = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+    let resolved = match resolve_at_dirfd(dirfd, &raw_path, follow_final) {
         Ok(p) => p,
         Err(e) => return e,
     };
     if let Err(e) = super::sandbox::check_open_sandbox(&resolved, flags) {
         return e;
+    }
+
+    if crate::ext2::split_ext2_path(&resolved).is_some() {
+        return match crate::ext2::stat_path(&resolved) {
+            Ok(st) => write_linux_stat(
+                statbuf_addr,
+                st.mode as u32,
+                st.size as i64,
+                st.ino as u64,
+                0,
+                st.nlink as u64,
+            ),
+            Err(e) => e,
+        };
+    }
+
+    if !follow_final {
+        if let Some(slen) = crate::vfs::links::symlink_len(&resolved) {
+            return write_linux_stat(statbuf_addr, 0o120777, slen as i64, 150, 0, 1);
+        }
     }
 
     let vfs = GLOBAL_VFS.lock();
@@ -260,7 +332,7 @@ pub fn sys_newfstatat(dirfd: i64, path_addr: u64, statbuf_addr: u64, flags: u64)
             "/" | "/dev" | "/proc" | "/bin" | "/disk" | "/etc" | "/models"
         )
     {
-        return write_linux_stat(statbuf_addr, 0o040755, 4096, 2, 0);
+        return write_linux_stat(statbuf_addr, 0o040755, 4096, 2, 0, 2);
     }
 
     if let Some(size) = vfs.get_file_size_by_path(&resolved) {
@@ -269,14 +341,16 @@ pub fn sys_newfstatat(dirfd: i64, path_addr: u64, statbuf_addr: u64, flags: u64)
         } else {
             0o100755u32
         };
-        return write_linux_stat(statbuf_addr, mode, size as i64, 100, 0);
+        let ino = crate::vfs::links::ram_inode_id(&resolved).unwrap_or(100);
+        let nlink = crate::vfs::links::ram_nlink(&resolved);
+        return write_linux_stat(statbuf_addr, mode, size as i64, ino, 0, nlink);
     }
     drop(vfs);
 
-    if resolved == "/mnt/fat0" || resolved.starts_with("/mnt/fat0/") {
+    if crate::fat32::is_fat32_path(&resolved) {
         if let Some((is_dir, size)) = crate::fat32::stat_path(&resolved) {
             let mode = if is_dir { 0o040755u32 } else { 0o100644u32 };
-            return write_linux_stat(statbuf_addr, mode, size as i64, 300, 0);
+            return write_linux_stat(statbuf_addr, mode, size as i64, 300, 0, 1);
         }
         return -2; // -ENOENT
     }
@@ -289,14 +363,14 @@ pub fn sys_newfstatat(dirfd: i64, path_addr: u64, statbuf_addr: u64, flags: u64)
                 } else {
                     0o100644u32
                 };
-                return write_linux_stat(statbuf_addr, mode, inode.size_bytes as i64, 200, 0);
+                return write_linux_stat(statbuf_addr, mode, inode.size_bytes as i64, 200, 0, 1);
             }
         }
     }
 
     // Also allow stat() on current working directory '.' if passed explicitly
     if raw_path == "." && get_cwd() == "/" {
-        return write_linux_stat(statbuf_addr, 0o040755, 4096, 2, 0);
+        return write_linux_stat(statbuf_addr, 0o040755, 4096, 2, 0, 2);
     }
 
     -2 // -ENOENT
@@ -306,10 +380,15 @@ pub fn sys_newfstatat(dirfd: i64, path_addr: u64, statbuf_addr: u64, flags: u64)
 pub fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
     match code {
         ARCH_SET_FS => {
-            ostd::arch::syscall::set_user_fs_base(addr);
+            if !ostd::arch::syscall::set_user_fs_base_checked(addr) {
+                return -22; // -EINVAL (non-canonical or kernel address)
+            }
             0
         }
         ARCH_GET_FS => {
+            if addr == 0 {
+                return -14; // -EFAULT
+            }
             let base = ostd::arch::syscall::get_user_fs_base();
             if write_user_bytes(addr, &base.to_le_bytes()).is_err() {
                 return -14; // -EFAULT
@@ -321,9 +400,8 @@ pub fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
 }
 
 /// Linux `sys_set_tid_address` (syscall 218): registers clear_child_tid pointer and returns caller TID.
-pub fn sys_set_tid_address(_tidptr: u64) -> i64 {
-    let (_pid, tid) = ostd::scheduler::active_pid_and_tid();
-    tid as i64
+pub fn sys_set_tid_address(tidptr: u64) -> i64 {
+    ostd::scheduler::set_active_clear_tid(tidptr) as i64
 }
 
 /// Linux `sys_set_robust_list` (syscall 273): registers robust futex list head for glibc/musl `_start`.
@@ -361,8 +439,14 @@ pub fn sys_prlimit64(pid: i64, resource: u64, new_rlim_addr: u64, old_rlim_addr:
     0
 }
 
-/// Linux `sys_getrandom` (syscall 318): fills `buflen` bytes in user space with entropy-seeded PRNG.
-pub fn sys_getrandom(buf_addr: u64, buflen: usize, _flags: u64) -> i64 {
+/// Linux `sys_getrandom` (syscall 318): fills `buflen` bytes via HW-seeded ChaCha20 CSPRNG.
+pub fn sys_getrandom(buf_addr: u64, buflen: usize, flags: u64) -> i64 {
+    const GRND_NONBLOCK: u64 = 0x1;
+    const GRND_RANDOM: u64 = 0x2;
+    const GRND_INSECURE: u64 = 0x4;
+    if (flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE)) != 0 {
+        return -22; // -EINVAL
+    }
     if buflen == 0 {
         return 0;
     }
@@ -370,19 +454,12 @@ pub fn sys_getrandom(buf_addr: u64, buflen: usize, _flags: u64) -> i64 {
         return -14; // -EFAULT
     }
 
-    let mut seed = ostd::arch::idt::timer_ticks()
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(0x9E37_79B9_7F4A_7C15);
-
     let mut written = 0usize;
     let mut chunk = [0u8; 256];
     while written < buflen {
         let n = (buflen - written).min(chunk.len());
-        for byte in chunk[..n].iter_mut() {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            *byte = (seed >> 32) as u8;
+        if ostd::arch::entropy::fill_bytes(&mut chunk[..n]).is_err() {
+            return if written > 0 { written as i64 } else { -11 }; // -EAGAIN: unseeded
         }
         if write_user_bytes(buf_addr + written as u64, &chunk[..n]).is_err() {
             return if written > 0 { written as i64 } else { -14 };
