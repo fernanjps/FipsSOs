@@ -142,15 +142,27 @@ fn deliver_to_table_index(
     let state = table[i].state;
     if state == TaskSlotState::Starting { return Err(-3); }
     let assigned_cpu = table[i].assigned_cpu as usize;
+    let was_thread = table[i].is_thread;
+    let was_running_remote = state == TaskSlotState::Running && assigned_cpu != crate::arch::current_cpu_index();
 
     let fatal = sig == 9 || (handler == 0 && (sig == 2 || sig == 3 || sig == 15));
     if fatal {
         let (_vslot, victim_cr3) = finish_fatal_signal_on_slot(i, sig, &mut table);
-        let need_peer_kill = !table[i].is_thread && target_slot >= 2;
+        let need_peer_kill = !was_thread && target_slot >= 2;
         drop(table);
         super::futex::remove_waiters_for_slot(target_slot);
         if need_peer_kill {
             super::preempt::terminate_thread_group_peers(target_pid, target_slot);
+        }
+        if was_running_remote && assigned_cpu < MAX_CPUS && CPU_CONTROLS[assigned_cpu].online.load(Ordering::Acquire) {
+            let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+            let dl = crate::time::tsc_deadline_ms(50);
+            while !crate::time::tsc_expired(dl) {
+                if CPU_CONTROLS[assigned_cpu].active_proc_slot.load(Ordering::Acquire) != target_slot {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
         }
         if victim_cr3 != 0
             && victim_cr3 != crate::mm::active_cr3()

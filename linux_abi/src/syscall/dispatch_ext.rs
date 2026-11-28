@@ -161,7 +161,10 @@ pub fn dispatch_ext_syscall(
         }
         SYS_GETRANDOM => SyscallAction::Continue(sys_getrandom(arg0, arg1 as usize, arg2) as u64),
         super::cap_sys::SYS_FIPS_CAP => SyscallAction::Continue(
-            super::cap_sys::sys_fips_cap(arg0, arg1, arg2, arg3) as u64,
+            super::cap_sys::sys_fips_cap(arg0, arg1, arg2, arg3, arg4, arg5) as u64,
+        ),
+        super::spawn_sys::SYS_FIPS_SPAWN => SyscallAction::Continue(
+            super::spawn_sys::sys_fips_spawn(arg0, arg1, arg2, arg3) as u64,
         ),
         SYS_GETTID => SyscallAction::Continue(sys_gettid() as u64),
         SYS_TKILL => SyscallAction::Continue(sys_tkill(arg0 as i64, arg1) as u64),

@@ -214,6 +214,10 @@ pub fn ap_worker_loop(cpu_id: u32) -> ! {
             for _ in 0..32 {
                 core::arch::x86_64::_mm_pause();
             }
+            // SAFETY: Brief interrupt window when AP is busy so IPIs (TLB shootdown / resched) are serviced promptly.
+            unsafe {
+                core::arch::asm!("sti", "pause", "cli", options(nomem, nostack));
+            }
         }
     }
 }

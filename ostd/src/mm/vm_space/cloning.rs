@@ -57,7 +57,9 @@ fn destroy_registered_space(pml4_phys: PhysAddr, token: Option<super::VmSpaceTok
             return Err("El espacio VM permanece activo en otro nucleo");
         }
         if let Some(position) = position {
-            spaces.remove(position);
+            let mut removed = spaces.remove(position);
+            removed.vmo_cache.clear();
+            removed.regions.clear();
         }
     }
 

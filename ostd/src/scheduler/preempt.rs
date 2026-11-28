@@ -52,6 +52,17 @@ pub struct CloneTaskParams {
     pub parent_fpu: FpuState,
 }
 
+/// Parameters required to enqueue a newly loaded asynchronous ELF64 task on the SMP runqueue.
+pub struct SpawnExecParams<'a> {
+    pub parent_slot: u64,
+    pub parent_pid: u64,
+    pub vm_space: crate::mm::VmSpaceToken,
+    pub entry_rip: u64,
+    pub user_rsp: u64,
+    pub auto_reap: bool,
+    pub name: &'a str,
+}
+
 #[inline]
 fn slot_runnable_on_cpu(e: &super::slots::ProcessSlotDescriptor, cpu_id: usize) -> bool {
     if e.state != TaskSlotState::Ready || e.pid == 0 || e.cr3_phys == 0 {
@@ -197,6 +208,80 @@ pub fn spawn_smp_clone_task(
     }
     let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
     Some((slot, tid))
+}
+
+/// Spawns a newly loaded isolated ELF64 process onto the SMP runqueue without blocking the parent.
+pub fn spawn_smp_exec_task(
+    p: SpawnExecParams<'_>,
+    prepare_child: impl FnOnce(u64, u64),
+) -> Option<(u64, u64)> {
+    let root = p.vm_space.registered_phys()?;
+    let mut freed_cr3s = Vec::new();
+    let res = {
+        let mut table = SCHEDULER_LOCK.lock();
+        reap_orphan_and_bg_zombies(&mut table, &mut freed_cr3s);
+        let free_idx = table
+            .iter()
+            .position(|e| e.slot >= 6 && e.state == TaskSlotState::Free && !is_slot_reclaim_pending(e.slot))
+            .or_else(|| table.iter().position(|e| e.slot >= 6 && e.state == TaskSlotState::Free))
+            .or_else(|| table.iter().position(|e| e.slot >= 2 && e.state == TaskSlotState::Free))?;
+
+        let new_pid = NEXT_DYNAMIC_PID.fetch_add(1, Ordering::Relaxed);
+        let slot = table[free_idx].slot;
+        let (p_actions, p_blocked, p_caps, p_sb) = table
+            .iter()
+            .find(|e| e.slot == p.parent_slot)
+            .map(|parent| (parent.sig_actions, parent.blocked_signals, parent.cap_mask, parent.sandbox_flags))
+            .unwrap_or(([Default::default(); 32], 0, 0x1F, 0));
+
+        FD_OWNER_SLOTS[slot as usize].store(slot, Ordering::Release);
+        SMP_TASK_FLAGS[slot as usize].store(true, Ordering::Release);
+        IS_THREAD_FLAGS[slot as usize].store(false, Ordering::Release);
+        SLOT_CLEAR_TID[slot as usize].store(0, Ordering::Release);
+        crate::arch::x86_64::exec_stack::record_slot_fs_base(slot, 0);
+
+        let dst = &mut table[free_idx];
+        dst.pid = new_pid;
+        dst.ppid = p.parent_pid;
+        dst.tid = new_pid;
+        dst.leader_slot = slot;
+        dst.assigned_cpu = 0;
+        dst.pinned_cpu = 0xFF;
+        dst.is_thread = false;
+        dst.is_smp_task = true;
+        dst.state = TaskSlotState::Starting;
+        dst.is_running = false;
+        dst.exit_code = 0;
+        dst.cr3_phys = root;
+        dst.rip = p.entry_rip;
+        dst.rsp = p.user_rsp;
+        dst.ticks = 0;
+        dst.switches = 0;
+        dst.pending_signals = 0;
+        dst.blocked_signals = p_blocked;
+        dst.sig_actions = p_actions;
+        dst.clear_child_tid = 0;
+        dst.cap_mask = p_caps;
+        dst.sandbox_flags = p_sb;
+        dst.auto_reap = p.auto_reap;
+        dst.set_name(p.name);
+
+        let mut ctxs = SLOT_CONTEXTS.lock();
+        ctxs[free_idx] = UserCpuContext::new_entry(p.entry_rip, p.user_rsp);
+        Some((slot, new_pid))
+    };
+    free_reaped_cr3s(freed_cr3s);
+
+    let (slot, pid) = res?;
+    prepare_child(slot, pid);
+    {
+        let mut table = SCHEDULER_LOCK.lock();
+        let child = table.iter_mut()
+            .find(|entry| entry.slot == slot && entry.pid == pid && entry.state == TaskSlotState::Starting)?;
+        child.state = TaskSlotState::Ready;
+    }
+    let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+    Some((slot, pid))
 }
 
 /// Performs non-blocking preemptive Ring 3 context switching inside hardware timer ISRs (`0x20`/`0x40`).

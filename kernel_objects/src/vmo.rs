@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use ostd::mm::{virt_to_phys, DmaBuffer, DmaError, PhysAddr, VirtAddr, PAGE_SIZE};
+use ostd::mm::{virt_to_phys, DmaBuffer, DmaError, PhysAddr, VirtAddr, VmFrame, PAGE_SIZE};
 use ostd::sync::SpinLock;
 
 use crate::object::{KernelObject, Koid, ObjectType};
@@ -152,12 +152,16 @@ impl From<DmaError> for VmoError {
     }
 }
 
+/// Maximum byte size allowed for a non-contiguous paged-frame VMO (8 MiB = 2048 frames).
+pub const MAX_PAGED_VMO_BYTES: usize = 8 * 1024 * 1024;
+
 /// Virtual Memory Object (`Vmo`) wrapping physical frames from `ostd::mm` via `Arc`.
 ///
 /// Supports Zero-Copy sharing across user processes, GPU DRM buffers (Vulkan textures),
 /// and NPU accelerator tensors (`/dev/accel`).
 enum VmoBacking {
     Contiguous(Arc<DmaBuffer>),
+    PagedFrames(Arc<Vec<Arc<VmFrame>>>),
     StaticSlice(&'static [u8]),
     Paged(Arc<SpinLock<Vec<u8>>>),
 }
@@ -214,11 +218,34 @@ impl Vmo {
         })
     }
 
+    /// Allocates a non-contiguous Zero-Copy `Vmo` backed by individual reference-counted 4 KiB
+    /// `VmFrame`s, avoiding physical memory fragmentation for multi-window surfaces.
+    pub fn new_paged_frames(requested_size: usize, usage: VmoUsage) -> Result<Arc<Self>, VmoError> {
+        if requested_size == 0 {
+            return Err(VmoError::AllocationFailed(DmaError::ZeroSize));
+        }
+        if requested_size > MAX_PAGED_VMO_BYTES {
+            return Err(VmoError::AllocationFailed(DmaError::OutOfContiguousMemory));
+        }
+        let frame_count = requested_size.div_ceil(PAGE_SIZE);
+        let mut frames = Vec::with_capacity(frame_count);
+        for _ in 0..frame_count {
+            frames.push(Arc::new(VmFrame::allocate()?));
+        }
+        Ok(Arc::new(Self {
+            koid: Koid::allocate(),
+            requested_size,
+            usage,
+            backing: VmoBacking::PagedFrames(Arc::new(frames)),
+        }))
+    }
+
     /// Creates a child/shared `Vmo` that shares the exact same underlying backing
     /// (Zero-Copy) with a new `Koid`.
     pub fn clone_shared(&self) -> Arc<Self> {
         let backing = match &self.backing {
             VmoBacking::Contiguous(buf) => VmoBacking::Contiguous(Arc::clone(buf)),
+            VmoBacking::PagedFrames(frames) => VmoBacking::PagedFrames(Arc::clone(frames)),
             VmoBacking::StaticSlice(s) => VmoBacking::StaticSlice(*s),
             VmoBacking::Paged(v) => VmoBacking::Paged(Arc::clone(v)),
         };
@@ -241,6 +268,7 @@ impl Vmo {
     pub fn size_bytes(&self) -> usize {
         match &self.backing {
             VmoBacking::Contiguous(buf) => buf.size_bytes(),
+            VmoBacking::PagedFrames(frames) => frames.len() * PAGE_SIZE,
             VmoBacking::StaticSlice(s) => s.len(),
             VmoBacking::Paged(v) => v.lock().len(),
         }
@@ -251,6 +279,7 @@ impl Vmo {
     pub fn frame_count(&self) -> usize {
         match &self.backing {
             VmoBacking::Contiguous(buf) => buf.frame_count(),
+            VmoBacking::PagedFrames(frames) => frames.len(),
             VmoBacking::StaticSlice(s) => s.len().div_ceil(PAGE_SIZE),
             VmoBacking::Paged(v) => v.lock().len().div_ceil(PAGE_SIZE),
         }
@@ -261,6 +290,7 @@ impl Vmo {
     pub fn phys_addr(&self) -> PhysAddr {
         match &self.backing {
             VmoBacking::Contiguous(buf) => buf.paddr(),
+            VmoBacking::PagedFrames(frames) => frames.first().map_or(0, |f| f.paddr()),
             VmoBacking::StaticSlice(s) => virt_to_phys(s.as_ptr() as VirtAddr).unwrap_or(0),
             VmoBacking::Paged(v) => {
                 let g = v.lock();
@@ -274,6 +304,7 @@ impl Vmo {
     pub fn virt_addr(&self) -> VirtAddr {
         match &self.backing {
             VmoBacking::Contiguous(buf) => buf.vaddr(),
+            VmoBacking::PagedFrames(frames) => frames.first().map_or(0, |f| f.vaddr()),
             VmoBacking::StaticSlice(s) => s.as_ptr() as VirtAddr,
             VmoBacking::Paged(v) => v.lock().as_ptr() as VirtAddr,
         }
@@ -290,8 +321,18 @@ impl Vmo {
     pub fn shared_ref_count(&self) -> usize {
         match &self.backing {
             VmoBacking::Contiguous(buf) => Arc::strong_count(buf),
+            VmoBacking::PagedFrames(frames) => Arc::strong_count(frames),
             VmoBacking::StaticSlice(_) => 1,
             VmoBacking::Paged(v) => Arc::strong_count(v),
+        }
+    }
+
+    /// Returns the backing `VmFrame` slice if this `Vmo` uses non-contiguous `PagedFrames`.
+    #[inline]
+    pub fn paged_frames(&self) -> Option<&[Arc<VmFrame>]> {
+        match &self.backing {
+            VmoBacking::PagedFrames(frames) => Some(frames.as_slice()),
+            _ => None,
         }
     }
 
@@ -321,6 +362,23 @@ impl Vmo {
     pub fn read(&self, offset: usize, dst: &mut [u8]) -> Result<(), VmoError> {
         match &self.backing {
             VmoBacking::Contiguous(buf) => buf.read_bytes(offset, dst).map_err(VmoError::from),
+            VmoBacking::PagedFrames(frames) => {
+                let cap = frames.len() * PAGE_SIZE;
+                let end = offset.checked_add(dst.len()).ok_or(VmoError::OutOfBounds { offset, len: dst.len(), size: cap })?;
+                if end > cap {
+                    return Err(VmoError::OutOfBounds { offset, len: dst.len(), size: cap });
+                }
+                let mut done = 0usize;
+                while done < dst.len() {
+                    let cur = offset + done;
+                    let pg = cur / PAGE_SIZE;
+                    let pg_off = cur % PAGE_SIZE;
+                    let chunk = (PAGE_SIZE - pg_off).min(dst.len() - done);
+                    frames[pg].read_bytes(pg_off, &mut dst[done..done + chunk])?;
+                    done += chunk;
+                }
+                Ok(())
+            }
             VmoBacking::StaticSlice(s) => {
                 let end = offset.checked_add(dst.len()).ok_or(VmoError::OutOfBounds {
                     offset,
@@ -361,6 +419,23 @@ impl Vmo {
     pub fn write(&self, offset: usize, src: &[u8]) -> Result<(), VmoError> {
         match &self.backing {
             VmoBacking::Contiguous(buf) => buf.write_bytes(offset, src).map_err(VmoError::from),
+            VmoBacking::PagedFrames(frames) => {
+                let cap = frames.len() * PAGE_SIZE;
+                let end = offset.checked_add(src.len()).ok_or(VmoError::OutOfBounds { offset, len: src.len(), size: cap })?;
+                if end > cap {
+                    return Err(VmoError::OutOfBounds { offset, len: src.len(), size: cap });
+                }
+                let mut done = 0usize;
+                while done < src.len() {
+                    let cur = offset + done;
+                    let pg = cur / PAGE_SIZE;
+                    let pg_off = cur % PAGE_SIZE;
+                    let chunk = (PAGE_SIZE - pg_off).min(src.len() - done);
+                    frames[pg].write_bytes(pg_off, &src[done..done + chunk])?;
+                    done += chunk;
+                }
+                Ok(())
+            }
             VmoBacking::StaticSlice(_) => Err(VmoError::ReadOnly),
             VmoBacking::Paged(v) => {
                 let mut g = v.lock();

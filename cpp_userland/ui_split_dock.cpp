@@ -7,6 +7,7 @@
 #include "ui_apps.hpp"
 #include "ui_live_monitor.hpp"
 #include "ui_wm.hpp"
+#include "ui_ipc_server.hpp"
 
 namespace fipsos::ui {
 
@@ -72,6 +73,11 @@ void draw_chevron_up_glyph(int bx, int by, int bw, int bh, uint32_t rgb) noexcep
 }
 
 void draw_win_icon_by_wid(int wid, int x, int y, int sz) noexcept {
+    if (wid >= CompositorState::kNativeWinCount) {
+        if (ipc_server_is_calc(wid)) draw_icon_calc_sized(x, y, sz);
+        else                         draw_icon_ext_app_sized(x, y, sz);
+        return;
+    }
     if (wid == 2)      draw_icon_folder_sized(x, y, sz);
     else if (wid == 4) draw_icon_tty_sized(x, y, sz);
     else if (wid == 0) draw_icon_pulse_sized(x, y, sz);
@@ -106,7 +112,7 @@ struct LeftCapsuleLayout {
     int app_x0;
     int app_sz;
     int app_stride;
-    int open_wids[8];
+    int open_wids[16];
     int open_cnt;
 };
 
@@ -122,8 +128,8 @@ LeftCapsuleLayout compute_left_layout(const DockMetrics& dm) noexcept {
     L.app_sz     = max_i(20, dm.icon_sz - 4);
     L.app_stride = L.app_sz + 10;
 
-    int cand[8]{};
-    const int raw_open = collect_open_windows(cand, 8);
+    int cand[16]{};
+    const int raw_open = collect_open_windows(cand, 16);
     const int rel_sep  = base_after_chev + 10;
     const int rel_app0 = rel_sep + 9;
 

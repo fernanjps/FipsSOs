@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::channel::Channel;
 use crate::process::Process;
+use crate::service::ServiceListener;
 use crate::thread::Thread;
 use crate::vmo::Vmo;
 
@@ -55,6 +56,8 @@ pub enum ObjectType {
     DrmDevice,
     /// Neural Processing Unit (`/dev/accel`) device object.
     AccelDevice,
+    /// Named IPC service listener endpoint.
+    ServiceListener,
 }
 
 impl fmt::Display for ObjectType {
@@ -66,6 +69,7 @@ impl fmt::Display for ObjectType {
             Self::Channel => "Channel",
             Self::DrmDevice => "DrmDevice",
             Self::AccelDevice => "AccelDevice",
+            Self::ServiceListener => "ServiceListener",
         };
         f.write_str(name)
     }
@@ -96,6 +100,11 @@ pub trait KernelObject: Any + Send + Sync + fmt::Debug {
 
     /// Safe downcast helper to `Thread` if this object is an execution Thread.
     fn as_thread(&self) -> Option<&Thread> {
+        None
+    }
+
+    /// Safe downcast helper to `ServiceListener` if this object is a named IPC service listener.
+    fn as_service_listener(&self) -> Option<&ServiceListener> {
         None
     }
 }

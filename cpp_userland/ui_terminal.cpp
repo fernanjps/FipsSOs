@@ -143,7 +143,7 @@ void terminal_init() noexcept {
     g_ui.term_input_len  = 0;
     g_ui.term_line_count = 0;
     g_ui.term_scroll     = 0;
-    terminal_append_line("FipSOs v7.3.1 Terminal Integrada (C++20 | /mnt/fat0 | /mnt/ext2)");
+    terminal_append_line("FipSOs v7.4 Terminal Integrada (C++20 | /mnt/fat0 | /mnt/ext2)");
     terminal_append_line("Escribe 'help' para comandos o 'lua'/'tcc'/'ls'/'theme'.");
 }
 
@@ -181,6 +181,9 @@ void terminal_exec_command(const char* cmdline) noexcept {
         if (work[i] != '\0') work[i++] = '\0';
     }
     if (argc == 0) return;
+
+    bool bg = (argc >= 2 && str_eq(argv[argc - 1], "&"));
+    if (bg) --argc;
 
     const char* cmd = argv[0];
     log_term_serial(cmdline);
@@ -278,6 +281,13 @@ void terminal_exec_command(const char* cmdline) noexcept {
         run_argv[0] = prog;
         for (int a = 0; a < argc; ++a) run_argv[a + 1] = argv[a];
         run_argv[argc + 1] = nullptr;
+    }
+
+    if (bg) {
+        const int64_t pid = fipsos::sys_fips_spawn(prog, run_argv, nullptr, fipsos::SPAWN_AUTO_REAP);
+        terminal_append_line((pid > 0) ? "Proceso lanzado en segundo plano" : "Error al lanzar en segundo plano");
+        refresh_kernel_telemetry();
+        return;
     }
 
     const int64_t rc = exec_child_capturing(prog, run_argv, kTermLog, false);

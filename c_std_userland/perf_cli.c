@@ -52,7 +52,7 @@ static int run_perf_top(void) {
         fprintf(stderr, "perf top: FIPSOS_IOCTL_PERF_SNAPSHOT failed (errno=%d)\n", errno);
         return 1;
     }
-    printf("FipSOs v7.3 perf top (PMU v%u, fixed=%u)\n", s.pmu_version, s.pmu_fixed_ctrs);
+    printf("FipSOs v7.4 perf top (PMU v%u, fixed=%u)\n", s.pmu_version, s.pmu_fixed_ctrs);
     printf("  syscalls:          %llu\n", (unsigned long long)s.syscalls);
     printf("  context_switches:  %llu\n", (unsigned long long)s.context_switches);
     printf("  page_faults:       %llu\n", (unsigned long long)s.page_faults);

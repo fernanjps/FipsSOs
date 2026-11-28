@@ -18,6 +18,9 @@ pub const MAX_CHANNEL_MSG_BYTES: usize = 64 * 1024;
 /// Maximum number of capability handles transferable in a single `MessagePacket` (64 handles).
 pub const MAX_CHANNEL_MSG_HANDLES: usize = 64;
 
+/// Maximum number of queued unread packets per direction on a `Channel`.
+pub const MAX_CHANNEL_QUEUE_DEPTH: usize = 64;
+
 /// Errors returned by Zircon-style `Channel` IPC operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelError {
@@ -27,6 +30,8 @@ pub enum ChannelError {
     PayloadTooLarge(usize),
     /// The number of attached capability handles exceeds `MAX_CHANNEL_MSG_HANDLES`.
     TooManyHandles(usize),
+    /// The destination direction queue reached `MAX_CHANNEL_QUEUE_DEPTH`.
+    QueueFull,
 }
 
 /// Errors returned when transferring capability handles across endpoints and `HandleTable`s.
@@ -193,6 +198,9 @@ impl Channel {
             let mut guard = self.outbound_queue().lock();
             if guard.peer_closed {
                 return Err(ChannelError::PeerClosed);
+            }
+            if guard.messages.len() >= MAX_CHANNEL_QUEUE_DEPTH {
+                return Err(ChannelError::QueueFull);
             }
             guard.messages.push_back(packet);
             guard.reader_waker.take()

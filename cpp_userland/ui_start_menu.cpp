@@ -19,16 +19,18 @@ struct StartAppEntry {
     int         kind;
 };
 
-constexpr int kStartAppCount = 8;
+constexpr int kStartAppCount = 10;
 constexpr StartAppEntry kStartApps[kStartAppCount] = {
-    {"Terminal",  "terminal tty consola shell sh",     4, 0},
-    {"Archivos",  "archivos explorador ext2 fat0 vfs", 2, 1},
-    {"Monitor",   "monitor kernel hw cpu perf ram",    0, 2},
-    {"Docker",    "docker contenedores network red",   3, 3},
-    {"Editor",    "editor codigo c lua txt",           5, 4},
-    {"Esfera 3D", "esfera 3d phong sse2 visor",        1, 5},
-    {"Seguridad", "seguridad ia firewall guard",       6, 6},
-    {"Ajustes",   "ajustes tema config prefs dock",    7, 7},
+    {"Terminal",    "terminal tty consola shell sh",       4, 0},
+    {"Archivos",    "archivos explorador ext2 fat0 vfs",   2, 1},
+    {"Monitor",     "monitor kernel hw cpu perf ram",      0, 2},
+    {"Docker",      "docker contenedores network red",     3, 3},
+    {"Calculadora", "calc calculadora fips_calc ipc",     -1, 8},
+    {"Editor",      "editor codigo c lua txt",             5, 4},
+    {"Esfera 3D",   "esfera 3d phong sse2 visor",          1, 5},
+    {"Seguridad",   "seguridad ia firewall guard",         6, 6},
+    {"Ajustes",     "ajustes tema config prefs dock",      7, 7},
+    {"Hola IPC",    "hola demo hello ventana externa ipc",-2, 9},
 };
 
 char to_low(char c) noexcept {
@@ -80,7 +82,9 @@ void draw_start_app_icon(int kind, int x, int y, int sz) noexcept {
     else if (kind == 4) draw_icon_editor_sized(x, y, sz);
     else if (kind == 5) draw_icon_orb3d_sized(x, y, sz);
     else if (kind == 6) draw_icon_shield_sized(x, y, sz);
-    else                draw_icon_settings_sized(x, y, sz);
+    else if (kind == 7) draw_icon_settings_sized(x, y, sz);
+    else if (kind == 8) draw_icon_calc_sized(x, y, sz);
+    else                draw_icon_ext_app_sized(x, y, sz);
 }
 
 void draw_mini_doc_glyph(int x, int y, const char* name) noexcept {
@@ -93,7 +97,7 @@ void draw_mini_doc_glyph(int x, int y, const char* name) noexcept {
 }
 
 void start_menu_rect(int& sx, int& sy, int& sw, int& sh) noexcept {
-    sw = 448;
+    sw = 554;
     sh = 428;
     sx = (g_ui.screen_w - sw) / 2;
     sy = (g_ui.taskbar_y + 6) - sh - 12;
@@ -110,12 +114,24 @@ void launch_start_app(int app_idx) noexcept {
     g_ui.start_open = false;
     g_ui.start_query[0] = '\0';
     g_ui.start_query_len = 0;
+    if (kStartApps[app_idx].wid < 0) {
+        const char* prog = (kStartApps[app_idx].wid == -1) ? "/bin/fips_calc.elf" : "/bin/fips_hello_win.elf";
+        const int64_t cpid = fipsos::sys_fips_spawn(prog, nullptr, nullptr, fipsos::SPAWN_AUTO_REAP);
+        if (cpid > 0) {
+            g_ui.app_launches += 1U;
+            size_t p = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), 0, "IPC Spawn: ");
+            fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), p, kStartApps[app_idx].title);
+        }
+        compose_all_to_backbuf();
+        flip_full();
+        return;
+    }
     if (app_idx == 1) {
         open_explorer_at("/mnt/ext2");
     } else if (app_idx == 3) {
         refresh_live_containers();
         open_window_instant(3);
-    } else if (app_idx == 7) {
+    } else if (app_idx == 8) {
         open_window_instant(7);
     } else {
         open_window_instant(kStartApps[app_idx].wid);
@@ -279,8 +295,8 @@ void draw_start_menu() noexcept {
     int grid_pos = 0;
     for (int i = 0; i < kStartAppCount; ++i) {
         if (!app_matches_query(i)) continue;
-        const int tx = sx + 18 + (grid_pos % 4) * 105;
-        const int ty = sy + 76 + (grid_pos / 4) * 74;
+        const int tx = sx + 18 + (grid_pos % 5) * 105;
+        const int ty = sy + 76 + (grid_pos / 5) * 74;
         const bool hov = (g_ui.hover_start_tile == grid_pos) || pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, tx, ty, 97, 66);
         blend_round_rect(tx, ty, 97, 66, 10, hov ? pal.hover_fill : pal.card_bg, hov ? 216U : 178U);
         stroke_round_rect(tx, ty, 97, 66, 10, hov ? pal.accent : pal.card_border);
@@ -311,10 +327,10 @@ void draw_start_menu() noexcept {
     }
 
     blend_rect(sx + 18, sy + sh - 48, sw - 36, 1, pal.is_light ? 0x6E5D88U : 0xFFFFFFU, 34U);
-    draw_text("FipSOs v7.3.2", sx + 18, sy + sh - 30, pal.accent_bright);
-    draw_button(sx + 124, sy + sh - 39, 102, 27, "Volver TTY", 0x291A3BU, 0xA855F7U, 0xF8FAFCU);
-    draw_button(sx + 232, sy + sh - 39, 96,  27, "Reiniciar",  0x382315U, 0xF59E0BU, 0xFEF3C7U);
-    draw_button(sx + 334, sy + sh - 39, 96,  27, "Apagar",     0x401420U, 0xF43F5EU, 0xFFE4E6U);
+    draw_text("FipSOs v7.4", sx + 18, sy + sh - 30, pal.accent_bright);
+    draw_button(sx + 230, sy + sh - 39, 102, 27, "Volver TTY", 0x291A3BU, 0xA855F7U, 0xF8FAFCU);
+    draw_button(sx + 338, sy + sh - 39, 96,  27, "Reiniciar",  0x382315U, 0xF59E0BU, 0xFEF3C7U);
+    draw_button(sx + 440, sy + sh - 39, 96,  27, "Apagar",     0x401420U, 0xF43F5EU, 0xFFE4E6U);
 }
 
 void draw_quick_menu() noexcept {
@@ -381,20 +397,20 @@ bool start_menu_handle_left_click(int mx, int my) noexcept {
         flip_full();
         return false;
     }
-    if (pt_in_rect(mx, my, sx + 124, sy + sh - 39, 102, 27)) { g_ui.should_exit = true; return true; }
-    if (pt_in_rect(mx, my, sx + 232, sy + sh - 39, 96, 27)) {
+    if (pt_in_rect(mx, my, sx + 230, sy + sh - 39, 102, 27)) { g_ui.should_exit = true; return true; }
+    if (pt_in_rect(mx, my, sx + 338, sy + sh - 39, 96, 27)) {
         fipsos::sys_reboot(fipsos::LINUX_REBOOT_MAGIC1, fipsos::LINUX_REBOOT_MAGIC2, fipsos::LINUX_REBOOT_CMD_RESTART);
         return true;
     }
-    if (pt_in_rect(mx, my, sx + 334, sy + sh - 39, 96, 27)) {
+    if (pt_in_rect(mx, my, sx + 440, sy + sh - 39, 96, 27)) {
         fipsos::sys_reboot(fipsos::LINUX_REBOOT_MAGIC1, fipsos::LINUX_REBOOT_MAGIC2, fipsos::LINUX_REBOOT_CMD_POWER_OFF);
         return true;
     }
     int grid_pos = 0;
     for (int i = 0; i < kStartAppCount; ++i) {
         if (!app_matches_query(i)) continue;
-        const int tx = sx + 18 + (grid_pos % 4) * 105;
-        const int ty = sy + 76 + (grid_pos / 4) * 74;
+        const int tx = sx + 18 + (grid_pos % 5) * 105;
+        const int ty = sy + 76 + (grid_pos / 5) * 74;
         if (pt_in_rect(mx, my, tx, ty, 97, 66)) { launch_start_app(i); return true; }
         ++grid_pos;
     }
@@ -445,8 +461,8 @@ void start_menu_update_hover(int mx, int my) noexcept {
         int grid_pos = 0;
         for (int i = 0; i < kStartAppCount; ++i) {
             if (!app_matches_query(i)) continue;
-            const int tx = sx + 18 + (grid_pos % 4) * 105;
-            const int ty = sy + 76 + (grid_pos / 4) * 74;
+            const int tx = sx + 18 + (grid_pos % 5) * 105;
+            const int ty = sy + 76 + (grid_pos / 5) * 74;
             if (pt_in_rect(mx, my, tx, ty, 97, 66)) { nt = grid_pos; break; }
             ++grid_pos;
         }

@@ -197,7 +197,7 @@ static int cmd_run(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("FipSOs v7.3 Container Engine (/bin/docker)\n"
+        printf("FipSOs v7.4 Container Engine (/bin/docker)\n"
                "Uso: docker <images | import TAR IMG | build -t IMG PATH | run [OPTS] IMG [CMD] | ps | inspect ID | rm ID>\n");
         return 1;
     }

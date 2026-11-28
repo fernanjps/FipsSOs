@@ -30,6 +30,9 @@ constexpr uint64_t SYS_SOCKET       = 41;
 constexpr uint64_t SYS_CONNECT      = 42;
 constexpr uint64_t SYS_SENDTO       = 44;
 constexpr uint64_t SYS_RECVFROM     = 45;
+constexpr uint64_t SYS_FIPS_CAP     = 501;
+constexpr uint64_t SYS_FIPS_SPAWN   = 502;
+constexpr uint64_t SPAWN_AUTO_REAP  = 1;
 
 constexpr int64_t AT_FDCWD          = -100;
 constexpr uint8_t DT_CHR            = 2;
@@ -459,6 +462,20 @@ inline int64_t sys_nanosleep(const Timespec* req, Timespec* rem = nullptr) noexc
     return syscall3(SYS_NANOSLEEP, reinterpret_cast<uint64_t>(req), reinterpret_cast<uint64_t>(rem), 0);
 }
 
+// Cooperative sleep: `sys_nanosleep` waits inside Ring 0 without ceding the CPU to other Ring 3
+// tasks on the same core, so multi-process GUI code yields until a CLOCK_MONOTONIC deadline instead.
+inline void yield_sleep_ms(uint32_t ms) noexcept {
+    Timespec t0{0, 0};
+    sys_clock_gettime(1, &t0);
+    const int64_t deadline = t0.tv_sec * 1000LL + t0.tv_nsec / 1000000LL + static_cast<int64_t>(ms);
+    for (;;) {
+        sys_sched_yield();
+        Timespec now{0, 0};
+        sys_clock_gettime(1, &now);
+        if (now.tv_sec * 1000LL + now.tv_nsec / 1000000LL >= deadline) break;
+    }
+}
+
 struct InAddr {
     uint32_t s_addr;
 };
@@ -484,6 +501,27 @@ inline int64_t sys_sendto(int64_t sockfd, const void* buf, size_t len, int32_t f
 
 inline int64_t sys_recvfrom(int64_t sockfd, void* buf, size_t len, int32_t flags) noexcept {
     return syscall6(SYS_RECVFROM, static_cast<uint64_t>(sockfd), reinterpret_cast<uint64_t>(buf), static_cast<uint64_t>(len), static_cast<uint64_t>(flags), 0, 0);
+}
+
+inline int64_t sys_fips_cap(uint64_t cmd, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0, uint64_t a4 = 0) noexcept {
+    return syscall6(SYS_FIPS_CAP, cmd, a1, a2, a3, a4, 0);
+}
+
+inline int64_t sys_fips_spawn(
+    const char* path_cstr,
+    const char* const* argv = nullptr,
+    const char* const* envp = nullptr,
+    uint64_t flags = SPAWN_AUTO_REAP
+) noexcept {
+    return syscall6(
+        SYS_FIPS_SPAWN,
+        reinterpret_cast<uint64_t>(path_cstr),
+        reinterpret_cast<uint64_t>(argv),
+        reinterpret_cast<uint64_t>(envp),
+        flags,
+        0,
+        0
+    );
 }
 
 template <size_t N>

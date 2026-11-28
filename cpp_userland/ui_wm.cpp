@@ -9,6 +9,7 @@
 #include "ui_terminal.hpp"
 #include "ui_editor.hpp"
 #include "ui_security.hpp"
+#include "ui_ipc_server.hpp"
 
 namespace fipsos::ui {
 
@@ -18,6 +19,7 @@ Rect win_shadow_rect(const FloatingWindow& w) noexcept {
 
 void focus_window(int wid) noexcept {
     if (wid < 0 || wid >= CompositorState::kWinCount) return;
+    const int prev_top = g_ui.z_order[CompositorState::kWinCount - 1];
     g_ui.wins[wid].open      = true;
     g_ui.wins[wid].minimized = false;
     g_ui.wins[wid].workspace = g_ui.current_ws;
@@ -32,6 +34,10 @@ void focus_window(int wid) noexcept {
         g_ui.z_order[i] = g_ui.z_order[i + 1];
     }
     g_ui.z_order[CompositorState::kWinCount - 1] = wid;
+    if (prev_top != wid) {
+        if (prev_top >= CompositorState::kNativeWinCount) ipc_server_send_focus(prev_top, false);
+        if (wid >= CompositorState::kNativeWinCount) ipc_server_send_focus(wid, true);
+    }
 }
 
 void wm_toggle_show_desktop() noexcept {
@@ -137,6 +143,10 @@ void draw_win_sphere(const FloatingWindow& w, bool focused) noexcept {
 void draw_floating_window(int wid, bool focused) noexcept {
     const FloatingWindow& w = g_ui.wins[wid];
     if (!w.open || w.minimized) return;
+    if (wid >= CompositorState::kNativeWinCount) {
+        ipc_server_draw_window(wid, focused);
+        return;
+    }
     if (wid == 0)      draw_win_live_monitor(w, focused);
     else if (wid == 1) draw_win_sphere(w, focused);
     else if (wid == 2) draw_win_explorer(w, focused);
@@ -243,9 +253,13 @@ void wm_handle_left_press(int mx, int my) noexcept {
             return;
         }
         if (pt_in_rect(mx, my, w.x + w.w - 30, w.y + 6, 24, 20)) {
-            w.open = false;
-            compose_all_to_backbuf();
-            flip_full();
+            if (wid >= CompositorState::kNativeWinCount) {
+                ipc_server_request_close(wid);
+            } else {
+                w.open = false;
+                compose_all_to_backbuf();
+                flip_full();
+            }
             return;
         }
         if (my < w.y + 33) {
@@ -256,6 +270,14 @@ void wm_handle_left_press(int mx, int my) noexcept {
                 compose_all_to_backbuf();
                 flip_full();
             }
+            return;
+        }
+        if (wid >= CompositorState::kNativeWinCount) {
+            if (z_changed) {
+                compose_all_to_backbuf();
+                flip_full();
+            }
+            ipc_server_send_mouse(wid, 2U /* MOUSE_DOWN */, mx, my, g_ui.mouse_btns);
             return;
         }
 
@@ -330,6 +352,12 @@ void wm_handle_pointer_motion(int mx, int my, uint8_t btns) noexcept {
     split_dock_update_hover(mx, my);
     start_menu_update_hover(mx, my);
     tray_popup_update_hover(mx, my);
+    const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
+    if (top_w >= CompositorState::kNativeWinCount && g_ui.wins[top_w].open &&
+        !g_ui.wins[top_w].minimized && g_ui.wins[top_w].workspace == g_ui.current_ws &&
+        !g_ui.start_open && !g_ui.quick_menu_open && !g_ui.tray_open) {
+        ipc_server_send_mouse(top_w, 1U /* MOUSE_MOVE */, mx, my, btns);
+    }
 }
 
 } // namespace fipsos::ui

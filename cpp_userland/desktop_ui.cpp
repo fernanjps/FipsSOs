@@ -9,6 +9,7 @@
 #include "ui_terminal.hpp"
 #include "ui_editor.hpp"
 #include "ui_security.hpp"
+#include "ui_ipc_server.hpp"
 
 namespace fipsos::ui {
 
@@ -35,6 +36,8 @@ void handle_key_event(uint32_t ev) noexcept {
         else if (ch == 'b' || ch == 'B') tray_popup_toggle();
         else if (ch == 'd' || ch == 'D') wm_toggle_show_desktop();
         else if (ch == 'x' || ch == 'X') quick_menu_toggle();
+        else if (ch == 'k' || ch == 'K') ipc_server_kill_top_external();
+        else if (ch == 'q' || ch == 'Q') g_ui.should_exit = true;
         return;
     }
     const uint8_t key = static_cast<uint8_t>(ev & 0xFFU);
@@ -97,6 +100,11 @@ void handle_key_event(uint32_t ev) noexcept {
         return;
     }
     const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
+    if (top_w >= CompositorState::kNativeWinCount && g_ui.wins[top_w].open &&
+        !g_ui.wins[top_w].minimized && g_ui.wins[top_w].workspace == g_ui.current_ws && !g_ui.start_open) {
+        ipc_server_send_key(top_w, key);
+        return;
+    }
     if (top_w == 5 && g_ui.wins[5].open && !g_ui.wins[5].minimized && g_ui.wins[5].workspace == g_ui.current_ws && !g_ui.start_open) {
         if (key == 0x13U) {
             editor_save_file();
@@ -255,14 +263,18 @@ void init_compositor_windows() noexcept {
     g_ui.wins[5] = FloatingWindow{5, 160, 82, 610, 386, false, false, 0xFBBF24, "Editor de C\xC3\xB3" "digo FipSOs (.c / .lua / .txt)", 0};
     g_ui.wins[6] = FloatingWindow{6, 170, 88, 636, 404, false, false, 0xF43F5E, "Centro de Seguridad IA & Procesos", 0};
     g_ui.wins[7] = FloatingWindow{7, max_i(32, (g_ui.screen_w - 576) / 2), max_i(28, (g_ui.taskbar_y - 420) / 2), 576, 420, false, false, 0xF59E0B, "Ajustes del Sistema & Personalizaci\xC3\xB3" "n", 0};
-    g_ui.z_order[0] = 7;
-    g_ui.z_order[1] = 6;
-    g_ui.z_order[2] = 5;
-    g_ui.z_order[3] = 4;
-    g_ui.z_order[4] = 0;
-    g_ui.z_order[5] = 1;
-    g_ui.z_order[6] = 3;
-    g_ui.z_order[7] = 2;
+    for (int i = CompositorState::kNativeWinCount; i < CompositorState::kWinCount; ++i) {
+        g_ui.wins[i] = FloatingWindow{i, 180, 90, 280, 220, false, false, 0xF59E0B, "", 0};
+        g_ui.z_order[i - CompositorState::kNativeWinCount] = i;
+    }
+    g_ui.z_order[8]  = 7;
+    g_ui.z_order[9]  = 6;
+    g_ui.z_order[10] = 5;
+    g_ui.z_order[11] = 4;
+    g_ui.z_order[12] = 0;
+    g_ui.z_order[13] = 1;
+    g_ui.z_order[14] = 3;
+    g_ui.z_order[15] = 2;
 
     g_ui.yaw_rad      = 0.42f;
     g_ui.pitch_rad    = -0.24f;
@@ -279,7 +291,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v7.3.2 (Super=Inicio | 1-8 | Q TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v7.4 (Super=Inicio | 1-8 | Q TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;
@@ -310,8 +322,15 @@ void process_mouse_events() noexcept {
 
     if (right_down && !was_rdown)     wm_handle_right_press(ms.x, ms.y);
     else if (left_down && !was_down)  wm_handle_left_press(ms.x, ms.y);
-    else if (!left_down && was_down)  g_ui.dragging_win = -1;
-    else                              wm_handle_pointer_motion(ms.x, ms.y, ms.buttons);
+    else if (!left_down && was_down) {
+        const int was_drag = g_ui.dragging_win;
+        g_ui.dragging_win = -1;
+        const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
+        if (was_drag < 0 && top_w >= CompositorState::kNativeWinCount && g_ui.wins[top_w].open &&
+            !g_ui.wins[top_w].minimized && !g_ui.start_open && !g_ui.quick_menu_open && !g_ui.tray_open) {
+            ipc_server_send_mouse(top_w, 3U /* MOUSE_UP */, ms.x, ms.y, ms.buttons);
+        }
+    } else                            wm_handle_pointer_motion(ms.x, ms.y, ms.buttons);
     g_ui.prev_btns = ms.buttons;
 }
 
@@ -463,9 +482,10 @@ extern "C" void desktop_main() noexcept {
     }
 
     sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 1ULL);
+    ipc_server_init();
     compose_all_to_backbuf();
     flip_full();
-    print_literal("[desktop_ui.elf] FipSOs v7.3.1 Split Dock Desktop Compositor (Super | FPS | XSAVE64) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v7.4 Split Dock Window Server Compositor (Super | FPS | IPC VMO | XSAVE64) activo!\n");
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -484,10 +504,12 @@ extern "C" void desktop_main() noexcept {
         } else {
             check_standalone_esc();
         }
+        if (!g_ui.should_exit && ipc_server_poll()) {
+            had_event = true;
+        }
 
         if (!had_event && !g_ui.should_exit) {
-            const Timespec idle_ts{0, 10000000};
-            sys_nanosleep(&idle_ts, nullptr);
+            yield_sleep_ms(10);
             refresh_kernel_telemetry();
             if (g_ui.wp_anim_mode == 1U && g_ui.bat_ac_online && g_ui.dragging_win < 0) {
                 anim_sub_ticks += 1U;
@@ -514,6 +536,7 @@ extern "C" void desktop_main() noexcept {
         }
     }
 
+    ipc_server_shutdown();
     sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 0ULL);
     destroy_wallpaper_buf();
     if (g_ui.model_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.model_fd));
@@ -522,7 +545,7 @@ extern "C" void desktop_main() noexcept {
     if (g_ui.mouse_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.mouse_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v7.3.1:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v7.4:/$\n");
     sys_exit(0);
 }
 

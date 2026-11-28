@@ -133,7 +133,9 @@ struct CompositorState {
     float    simd_trace;
     fipsos::BgHttpdInfo bg_httpd;
 
-    static constexpr int kWinCount = 8;
+    static constexpr int kNativeWinCount = 8;
+    static constexpr int kMaxExtWins     = 8;
+    static constexpr int kWinCount       = kNativeWinCount + kMaxExtWins;
     FloatingWindow wins[kWinCount];
     int            z_order[kWinCount];
     int            dragging_win;

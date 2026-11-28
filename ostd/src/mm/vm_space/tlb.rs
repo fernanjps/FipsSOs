@@ -76,7 +76,7 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
 
     // The request reservation does not disable IRQs. A caller already in an
     // IRQ/syscall can also service the published request while contending.
-    let deadline = crate::time::tsc_deadline_ms(10);
+    let deadline = crate::time::tsc_deadline_ms(80);
     while REQUEST_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         on_tlb_shootdown_ipi();
         if crate::time::tsc_expired(deadline) {
@@ -98,7 +98,7 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
         return shootdown_failed();
     }
     TOTAL_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
-    let deadline = crate::time::tsc_deadline_ms(10);
+    let deadline = crate::time::tsc_deadline_ms(80);
     for (cpu, ack) in ACKS.iter().enumerate() {
         if targets & (1 << cpu) == 0 {
             continue;

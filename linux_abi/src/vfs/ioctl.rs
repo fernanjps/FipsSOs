@@ -50,7 +50,7 @@ impl CapabilityVfs {
             let _ = ostd::storage::flush_all_caches();
             let ahci = ostd::storage::ahci_snapshot();
             let note_text = alloc::format!(
-                "[DiskFS] Nota persistente de usuario FipSOs v7.3\n\
+                "[DiskFS] Nota persistente de usuario FipSOs v7.4\n\
                  Timestamp IRQ0: {} ticks\n\
                  Dispositivo: Intel ICH9 SATA AHCI 00:1f.2 (Port {})\n\
                  LBA Lecturas: {} sectores | LBA Escrituras: {} sectores\n\

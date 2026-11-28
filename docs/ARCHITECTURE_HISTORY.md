@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v7.3)
+# FipSOs Architecture & Phase History (v0.1 – v7.4)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -7,10 +7,10 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 | Layer | Crate / Directory | Privilege & Safety | Responsibility |
 | :--- | :--- | :--- | :--- |
 | **Layer 0 (HAL)** | `ostd/` | Ring 0 (`unsafe`, ASM, FFI isolated) | Boot, GDT/IDT/SMP, MM (Frame/Heap/VM/DMA), PCIe, ACPI MADT/FADT/EC, Storage (AHCI/NVMe), Net (e1000e/TCP/UDP/DHCP/802.11), USB xHCI, Intel HDA, Framebuffer (`fb_console`) |
-| **Layer 1 (Objects)** | `kernel_objects/` | Ring 0 (`#![forbid(unsafe_code)]`) | Capability handles, `Process`, `Thread`, `Vmo`, `Channel`, `Executor` |
-| **Layer 2 (ABI/VFS)** | `linux_abi/` | Ring 0 (`#![forbid(unsafe_code)]`) | Linux x86_64 syscall dispatcher, Capability VFS, TarFS, FAT32, DiskFS, `ext2` R/W, Page Cache (`MAP_SHARED`/`msync`), VFS links, `perf`, ELF64 W^X/`PT_INTERP`, containers |
+| **Layer 1 (Objects)** | `kernel_objects/` | Ring 0 (`#![forbid(unsafe_code)]`) | Capability handles, `Process`, `Thread`, `Vmo` (`PagedFrames`), `Channel`, `ServiceListener`, `Executor` |
+| **Layer 2 (ABI/VFS)** | `linux_abi/` | Ring 0 (`#![forbid(unsafe_code)]`) | Linux x86_64 syscall dispatcher, `SYS_FIPS_CAP` (501), `SYS_FIPS_SPAWN` (502), Capability VFS, TarFS, FAT32, DiskFS, `ext2` R/W, Page Cache (`MAP_SHARED`/`msync`), VFS links, `perf`, ELF64 W^X/`PT_INTERP`, containers |
 | **Layer 3 (Entry)** | `kernel_main/` | Ring 0 (`#![forbid(unsafe_code)]`) | Kernel entry point (`fipsos_main`), boot diagnostics, initial Ring 3 launch |
-| **Layer 4 (Userland)** | `userland/`, `c_std_userland/`, `cpp_userland/`, `goose_userland/` | Ring 3 (`#![forbid(unsafe_code)]` in Rust) | `fipsos_sh`, `kilo`, `pkg`, `httpd`, `perf`, `docker`, `ld-fipsos.so`, `lua`, `tcc`, `busybox`, `fips_ai` (AVX2/SSE2), `desktop_ui.elf` (C++20 compositor), `avatar_cpp.elf` |
+| **Layer 4 (Userland)** | `userland/`, `c_std_userland/`, `cpp_userland/`, `libs/libfipsos/` | Ring 3 (`#![forbid(unsafe_code)]` in Rust) | `fipsos_sh`, `kilo`, `pkg`, `httpd`, `perf`, `docker`, `ld-fipsos.so`, `lua`, `tcc`, `busybox`, `libfipsos`, `desktop_ui.elf` (IPC compositor), `fips_calc.elf`, `fips_hello_win.elf`, `avatar_cpp.elf` |
 
 ### Non-Negotiable Invariants
 - Strict `#![no_std]` across all kernel crates (`core` and `alloc` only).
@@ -20,34 +20,21 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 2. Module Map
+## 2. Module Map (Key Subsystems)
 
-- **`ostd/src/arch/x86_64/`**: `mod.rs`, `gdt.rs`, `idt.rs`, `irq.rs`, `ioapic.rs`, `smp.rs`, `acpi_tables.rs`, `power_battery.rs`, `keyboard.rs`, `mouse.rs`, `sensors.rs`, `rtc_power.rs`, `syscall.rs`, `exec_stack.rs`, `msr.rs`, `perf.rs`, `sigframe.rs`, `topology.rs`, `audio.rs`, `fpu.rs`, `entropy.rs`, `serial.rs`, `trap.s`, `switch.s`.
+- **`ostd/src/arch/x86_64/`**: `mod.rs`, `gdt.rs`, `idt.rs`, `irq.rs`, `ioapic.rs`, `smp.rs`, `acpi_tables.rs`, `keyboard.rs`, `mouse.rs`, `syscall.rs`, `exec_stack.rs`, `msr.rs`, `perf.rs`, `sigframe.rs`, `fpu.rs`, `entropy.rs`, `trap.s`, `switch.s`.
 - **`ostd/src/mm/`**: `mod.rs`, `frame.rs`, `heap.rs`, `dma.rs`, `vm_space/` (`mod.rs`, `cloning.rs`, `cow_fault.rs`, `mapping.rs`, `mmio.rs`, `shared_map.rs`, `tlb.rs`).
-- **`ostd/src/scheduler/`**: `mod.rs`, `slots.rs`, `preempt.rs`, `daemon.rs`, `futex.rs`, `signals.rs`, `smp_idle.rs`, `telemetry.rs`.
-- **`ostd/src/bus/`**: `mod.rs`, `pcie.rs`, `ecam.rs`, `msi.rs`, `intel_hda.rs`, `firmware_loader.rs`, `usb/` (`mod.rs`, `xhci.rs`, `xhci_hid.rs`, `ehci.rs`, `ohci.rs`).
-- **`ostd/src/storage/`**: `mod.rs`, `ahci.rs`, `block.rs`, `cache.rs`, `gpt.rs`, `nvme.rs`, `nvme_queue.rs`.
-- **`ostd/src/net/`**: `mod.rs`, `e1000.rs`, `arp_ipv4.rs`, `dhcp.rs`, `tcp_client.rs`, `tcp_server.rs`, `rx_dispatch.rs`, `loopback.rs`, `udp.rs`, `dns.rs`, `remote_shell.rs`.
-- **`ostd/src/fb_console/`**: `mod.rs`, `ansi.rs`, `render.rs`, `dma.rs`, `scrollback.rs`.
-- **`linux_abi/src/`**: `lib.rs`, `elf.rs`, `tarfs.rs`, `net_80211.rs`, `container.rs`, `container_ctl.rs`, `container_img.rs`, `diskfs/` (`mod.rs`, `ops.rs`, `inode.rs`), `fat32/` (`mod.rs`, `format.rs`, `partition.rs`, `dir_ops.rs`, `fat_table.rs`, `lfn.rs`), `ext2/` (`mod.rs`, `superblock.rs`, `alloc.rs`, `inode.rs`, `dir.rs`, `ops_dir.rs`), `vfs/` (`mod.rs`, `mount.rs`, `ops.rs`, `file_nodes.rs`, `links.rs`, `page_cache.rs`, `ext2_io.rs`, `block_dev.rs`, `procfs_extra.rs`, `telemetry.rs`, `ioctl.rs`, `fd_table.rs`, `devfs_sysfs.rs`, `dir.rs`, `pipe.rs`, `unix_sock.rs`).
-- **`linux_abi/src/syscall/`**: `mod.rs`, `cap_sys.rs`, `sock_ipc.rs`, `fs.rs`, `fs_dir.rs`, `fd_ops.rs`, `link_sys.rs`, `perf_sys.rs`, `epoll.rs`, `futex_sig.rs`, `process.rs`, `exec_sys.rs`, `mem.rs`, `compat.rs`, `musl_compat.rs`, `dispatch_ext.rs`, `httpd_bg.rs`, `net_sys.rs`, `sandbox.rs`, `sysinfo.rs`.
-- **`userland/`, `c_std_userland/`, `cpp_userland/`**: Rust `#![no_std]` NPU crate + C11 POSIX binaries (`fipsos_sh`, `sh/sh_readline.c`, `sh/sh_builtins.c`, `perf_cli.c`, `docker_fips.c`, `docker_build.c`, `docker_build.h`, `dyn/*`, `ext2_pc_perf_probe.c`, `avx_smp_probe.c`, `v71_soundness_probe.c`, `lua/`, `tcc`) + C++20 compositor (`desktop_ui.cpp`, `ui_renderer.hpp`, `ui_renderer.cpp`, `ui_wallpaper.cpp`, `ui_fps_logo.hpp`, `ui_split_dock.cpp`, `ui_start_menu.cpp`, `ui_*.cpp`, `avatar_cpp.cpp`).
+- **`ostd/src/scheduler/`**: `mod.rs`, `slots.rs`, `preempt.rs` (`spawn_smp_exec_task`), `daemon.rs`, `futex.rs`, `signals.rs` (50 ms `RESCHED_IPI` exit barrier), `smp_idle.rs`, `telemetry.rs`.
+- **`ostd/src/bus/` & `storage/` & `net/`**: `ecam.rs`, `msi.rs`, `usb/xhci*.rs`, `ahci.rs`, `nvme.rs`, `cache.rs`, `gpt.rs`, `e1000.rs`, `rx_dispatch.rs`, `loopback.rs`, `udp.rs`, `dns.rs`, `remote_shell.rs`.
+- **`kernel_objects/src/`**: `lib.rs`, `object.rs`, `handle.rs`, `vmo.rs` (`VmoBacking::PagedFrames`, up to 8 MiB), `channel.rs`, `service.rs` (`ServiceListener` named registry), `executor.rs`, `process.rs`, `thread.rs`.
+- **`linux_abi/src/syscall/`**: `mod.rs`, `cap_sys.rs`, `cap_ipc.rs` (`SYS_FIPS_CAP` cmds 10..18 + `VMO_MAPPINGS` tracking), `spawn_sys.rs` (`SYS_FIPS_SPAWN` 502), `sock_ipc.rs`, `fs.rs`, `epoll.rs`, `futex_sig.rs`, `process.rs`, `exec_sys.rs`, `mem.rs`, `musl_compat.rs`, `dispatch_ext.rs`, `sysinfo.rs`.
+- **`libs/libfipsos/` & `cpp_userland/`**: `fipsos_wm.hpp`, `fipsos_wm.cpp` (`FIPS_WM_PROTO_V1` client SDK), `desktop_ui.cpp`, `ui_ipc_server.cpp/.hpp`, `ui_wm.cpp`, `ui_split_dock.cpp`, `ui_start_menu.cpp`, `fips_calc.cpp`, `fips_hello_win.cpp`, `avatar_cpp.cpp`.
 
 ---
 
-## 3. Phase History Summary (up to v7.3)
+## 3. Phase History (v6.0 – v7.4; see Archive for v1 – v5)
 
-- **v1.x – v3.x (Foundation & POSIX):** Limine higher-half boot, Framekernel split, VMO/Channel capabilities, ELF64 W^X loader, TarFS/FAT32/DiskFS, SMP, e1000e + DHCP + TCP/HTTP, PS/2 mouse/keyboard, C11 shell & editor (`fipsos_sh`, `kilo`).
-- **v4.x (Userland Ecosystem & 3D Desktop):** `busybox`, `tcc` + C sysroot, `lua`, `goose_userland` (`goose_mon`, `goose_audit`, `fips_ai`), C++20 `desktop_ui.elf` compositor with Phong 3D Z-buffer, multi-window WM, clipboard, and AI Security Center.
-- **v5.0 – v5.2 (Zero-Copy Hardware & Power):** Unified `ProcessFdTable`, BMP viewer, ACPI/EC battery (`BAT0`) and power governor (`performance`, `balanced`, `powersave`).
-- **v5.3 – v5.5 (Real Hardware, Zero Simulation):** Real ACPI `MADT`/`FADT` parser, AMD CPB / Intel Turbo MSR control, Intel HDA CORB/RIRB DMA (`/dev/audio`), MADT-driven SMP `INIT-SIPI-SIPI`, `AVX2` `fips_ai --stream-audit`, PCIe Wi-Fi + DMA firmware loader + IEEE 802.11 / WPA2-PSK AES-CCMP.
-- **v5.6 – v5.7 (VirtualBox Hardening & Real Drivers Completion):** Panic/IRQ lock hardening (`SpinLockIrqSave`), TSC-calibrated timeouts in `time.rs`/`ahci.rs`/`xhci.rs`, NVMe `ADMIN_OPC_IDENTIFY` + I/O queues, full e1000e DHCP/ARP/ICMP/TCP, dynamic `/sys/devices/system/cpu/*` topology.
-- **v5.8 (VirtualBox `/proc`+`/sys` Unblock & Process Isolation):** 100% lazy `/proc` and `/sys` mounting, hypervisor `CPUID.1:ECX[31]` MSR guard & EC `0x00`/`0xFF` fast-reject, cached PCIe bus `0..=3` scan, `flush_console()` on Ring 0 panic, per-slot `cwd`/`program_name`/`FdTable` isolation, and cooperative `wait_for_input_event()`.
-- **v5.8.1 (Framebuffer Immediate Present, Quiet Console, Repo Hygiene):** Immediate first-frame `FB_IOCTL_FLIP_BUFFER` presentation in `desktop_ui.cpp` before network/NPU probes, Lua REPL `exit`/`quit` support, Ring 3 syscall trace silencing on framebuffer after boot, `build/` cleanup + `fipsos-baremetal-usb.img` refresh, and `docs/ARCHITECTURE_HISTORY.md`.
-- **v5.9 (Clean Desktop, Non-Blocking Mouse, Real UEFI/E820 Scalable Memory):**
-  - Clean desktop launch in `desktop_ui.cpp` (all windows `open = false` by default), immediate pre-frame `refresh_kernel_telemetry()` + mouse sync so frame 1 displays live RTC clock and real RAM, removal of blocking startup network/NPU/VFS probes, lazy per-window loading inside `focus_window()`, and clean return to desktop on closing the last window.
-  - Real UEFI/E820 physical memory map parsing and logging (`ostd/src/mm/frame.rs`, 32 GiB bitmap support, `< 1 MiB` trampoline/BIOS protection, IRQ-safe `with_allocator`), dynamically scaled initial Kernel Heap + OOM `add_region()` expansion (`ostd/src/mm/heap.rs`, `ostd/src/mm/mod.rs`), raised `USER_HEAP_MAX_VADDR` (`0x4000_0000`, ~992 MiB dynamic `brk`) and `USER_MMAP_BASE_VADDR` (`0x4000_0000`), and full `sys_sysinfo` physical/heap reporting.
-  - Hardened non-blocking PS/2 (`IRQ12`/`0x64`+`0x60` under `without_interrupts`, TSC-bounded 10 ms waits, 24-byte burst drain) and USB xHCI HID mouse polling.
+Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
   - Instant `< 0.1 ms` window opening via pure in-memory `focus_window()` + `open_window_instant()` (compositor repaints immediately before deferred data loading for `hwmon`, FAT32 directory listing, and Security Center).
   - Eliminated blocking VFS/FAT32/sysfs syscalls from pure render loops (`draw_taskbar`, `draw_win_monitor`, `draw_win_security`) using RAM-cached fields in `CompositorState`.
@@ -103,6 +90,11 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
   - Added direct streaming `ext2` file/dev I/O (`linux_abi/src/vfs/ext2_io.rs`) bypassing RAM VMO limits, extended `ext2` to double-indirect blocks (`i_block[13]`) + `ext2::chmod` + 4096 inodes/group, added `/dev/{zero,urandom,random,tty}` (host & confined), and expanded `KernelPipe` to 16 KiB.
   - Enhanced dynamic ELF64 loading (`linux_abi/src/elf.rs`, `syscall/exec_sys.rs`) with `PT_GNU_RELRO` tracking, strict `(p_vaddr & 0xFFF) == (p_offset & 0xFFF)` validation, PIE/`PT_INTERP` collision avoidance, original `argv[0]` / `AT_EXECFN` preservation for multi-call BusyBox, POSIX in-place `execve` replacing child process slot cleanly, `FD_CLOEXEC` handling (`pipe2`, `dup3`, `fcntl`), and extended `musl` syscall coverage (`statx`, `fchdir`, `umask`, `setpgid`/`getpgid`/`setsid`, `faccessat`/`faccessat2`, `mkdirat`, `madvise`, `prctl`, `utimensat`, `chmod`/`fchmodat`, `TIOCGPGRP`/`TIOCSPGRP`, rate-limited `-ENOSYS` tracer).
   - Upgraded `/bin/docker` (`docker_build.c`, `docker_fips.c`, `container_img.rs`) to extract PAX/GNU tarballs with symlinks, hardlinks, and modes onto `/mnt/ext2/containers/`, setting full POSIX `PATH`/`HOME`/`TERM` and `chdir("/")`, verified by importing and executing unmodified Alpine Linux 3.24.4 `minirootfs` (`/lib/ld-musl-x86_64.so.1` + `/bin/busybox`).
+- **v7.4 (IPC Window Server Compositor, Shared Paged `Vmo` Surfaces, `libfipsos` & External GUI Clients):**
+  - **Ring 0 Paged Shared VMO & Named IPC (`kernel_objects` + `linux_abi` + `ostd`):** Added non-contiguous `VmoBacking::PagedFrames` (up to 8 MiB per surface) with atomic physical frame refcounting, named `ServiceListener` registry (`"fipsos.wm.v1"`), bounded non-blocking `Channel` queues (`MAX_CHANNEL_QUEUE_DEPTH = 64`), and `SYS_FIPS_CAP = 501` commands `10..=18` (`CREATE_PAGED_VMO`, `MAP_VMO`, `UNMAP_VMO`, `CHAN_MSG_SEND`, `CHAN_MSG_RECV`, `SVC_REGISTER`, `SVC_ACCEPT`, `SVC_CONNECT`, `VMO_INFO`) tracking per-slot mappings (`VMO_MAPPINGS`) with automatic dead-client purge in `cap_sys::on_exit_slot`.
+  - **Scheduler & Spawn Hardening:** Added `SYS_FIPS_SPAWN = 502` (`spawn_sys.rs` + `spawn_smp_exec_task`) for non-blocking ELF64 external GUI launch from `desktop_ui.elf`, cleared `vmo_cache`/`regions` in `destroy_registered_space`, and added a 50 ms `RESCHED_IPI_VECTOR` remote-core exit barrier in `ostd/src/scheduler/signals.rs` before address-space teardown.
+  - **Compositor Window Server (`cpp_userland/ui_ipc_server.*`, `desktop_ui.cpp`, `ui_wm.cpp`, `ui_split_dock.cpp`, `ui_start_menu.cpp`):** Turned `desktop_ui.elf` into a 16-slot (`0..7` native, `8..15` external) non-blocking compositor speaking binary protocol `FIPS_WM_PROTO_V1` (`HELLO/CREATE_WINDOW`, `COMMIT_FRAME` with damage rects, `EVENT` mouse/key/focus/close, `DESTROY_WINDOW`), integrating external windows into the active Split Dock theme (`Atardecer` / `Grafito` / `Claro`), `Super+K` kill, EOF/EPIPE cleanup, and deterministic `ipc_server_shutdown()`.
+  - **Native SDK & External Apps (`libs/libfipsos/`, `cpp_userland/`):** Built self-contained freestanding C++20 client SDK `fipsos_wm.{hpp,cpp}` (`fips_win_create`, `fips_win_framebuffer`, `fips_win_commit`, `fips_win_poll_event`, `fips_win_destroy`) and packaged independent external Ring 3 ELF clients `/bin/fips_calc.elf` and `/bin/fips_hello_win.elf` (including `--bad-proto` bounds/safety test).
 
 ---
 

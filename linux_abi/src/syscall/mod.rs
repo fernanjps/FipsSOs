@@ -7,6 +7,7 @@ use ostd::sync::IoMutex;
 
 use crate::vfs::{cleanup_process_fds, CapabilityVfs};
 
+pub mod cap_ipc;
 pub mod cap_sys;
 pub mod compat;
 pub mod dispatch_ext;
@@ -25,8 +26,10 @@ pub mod perf_sys;
 pub mod process;
 pub mod sandbox;
 pub mod sock_ipc;
+pub mod spawn_sys;
 pub mod sysinfo;
 
+pub use cap_ipc::*;
 pub use cap_sys::*;
 pub use compat::*;
 pub use epoll::*;
@@ -41,6 +44,7 @@ pub use perf_sys::*;
 pub use process::*;
 pub use sandbox::*;
 pub use sock_ipc::*;
+pub use spawn_sys::*;
 pub use sysinfo::*;
 
 /// Linux `x86_64` canonical syscall numbers.

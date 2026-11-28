@@ -24,14 +24,15 @@ pub const FIPS_CAP_CHAN_RECV: u64 = 7;
 pub const FIPS_CAP_CLOSE: u64 = 8;
 pub const FIPS_CAP_COUNT: u64 = 9;
 
-static PROCESS_CAP_TABLES: SpinLock<BTreeMap<u64, HandleTable>> = SpinLock::new(BTreeMap::new());
+pub(super) static PROCESS_CAP_TABLES: SpinLock<BTreeMap<u64, HandleTable>> =
+    SpinLock::new(BTreeMap::new());
 
 #[inline]
 fn active_cap_owner() -> u64 {
     ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot())
 }
 
-fn map_handle_err(err: HandleError) -> i64 {
+pub(super) fn map_handle_err(err: HandleError) -> i64 {
     match err {
         HandleError::NotFound(_) => -9,          // -EBADF
         HandleError::AccessDenied { .. } => -13, // -EACCES
@@ -39,11 +40,12 @@ fn map_handle_err(err: HandleError) -> i64 {
     }
 }
 
-fn map_channel_err(err: ChannelError) -> i64 {
+pub(super) fn map_channel_err(err: ChannelError) -> i64 {
     match err {
         ChannelError::PeerClosed => -32,        // -EPIPE
         ChannelError::PayloadTooLarge(_) => -90, // -EMSGSIZE
         ChannelError::TooManyHandles(_) => -22, // -EINVAL
+        ChannelError::QueueFull => super::cap_ipc::channel_err_extra(err),
     }
 }
 
@@ -73,8 +75,9 @@ pub fn on_exec_slot(src_owner: u64, dst_slot: u64) -> usize {
         .unwrap_or(0)
 }
 
-/// Closes all capability handles belonging to exiting/reaped `owner_slot`.
+/// Closes all capability handles belonging to exiting/reaped `owner_slot` and purges VMO map entries.
 pub fn on_exit_slot(owner_slot: u64) -> usize {
+    super::cap_ipc::purge_owner_vmo_mappings(owner_slot);
     let mut map = PROCESS_CAP_TABLES.lock();
     if let Some(mut tbl) = map.remove(&owner_slot) {
         tbl.close_all()
@@ -242,8 +245,14 @@ fn cap_chan_recv(tbl: &mut HandleTable, ch_raw: u64, out_handle_ptr: u64) -> i64
 }
 
 /// FipSOs capability authority syscall (`SYS_FIPS_CAP = 501`).
-pub fn sys_fips_cap(cmd: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
+pub fn sys_fips_cap(cmd: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, _arg5: u64) -> i64 {
+    if matches!(cmd, FIPS_CAP_CHAN_SEND | FIPS_CAP_CHAN_RECV | 13..=17) {
+        super::fs::reclaim_dead_process_fds();
+    }
     let owner = active_cap_owner();
+    if cmd >= 10 {
+        return super::cap_ipc::dispatch_cap_ipc(owner, cmd, arg1, arg2, arg3, arg4);
+    }
     let mut map = PROCESS_CAP_TABLES.lock();
     let tbl = map.entry(owner).or_insert_with(HandleTable::new);
     match cmd {

@@ -266,6 +266,10 @@ pub fn flip_dma_double_buffer(dma_buf: &DmaBuffer, x: usize, y: usize, w: usize,
 
     // 2. High-bandwidth scanline burst transfer from Zero-Copy Backbuffer VMO to Hardware Frontbuffer
     for row in 0..copy_h {
+        if (row & 63) == 0 {
+            #[cfg(target_arch = "x86_64")]
+            crate::mm::vm_space::tlb::on_tlb_shootdown_ipi();
+        }
         let ry = y + row;
         let src_off = ry * width + x;
         let dst_off = ry * pitch_pixels + x;

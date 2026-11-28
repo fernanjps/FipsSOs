@@ -224,4 +224,27 @@ inline void draw_icon_globe_sized(int x, int y, int sz) noexcept {
     blend_rect(x + sz / 2, y + 4, 1, sz - 8, 0xBAE6FD, 150);
 }
 
+inline void draw_icon_calc_sized(int x, int y, int sz) noexcept {
+    icon_detail::draw_squircle_badge(x, y, sz, 0x332014, 0x1D110A, 0xF59E0B);
+    const int px = x + 5;
+    const int pw = sz - 10;
+    fill_round_rect(px, y + 5, pw, max_i(4, sz / 5), 2, 0xFEF3C7);
+    const int cell = max_i(3, (pw - 2) / 3);
+    const int gy = y + 7 + max_i(4, sz / 5);
+    for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            const uint32_t col = (c == 2) ? 0xF59E0B : 0xCBD5E1;
+            fill_round_rect(px + c * (cell + 1), gy + r * (cell + 1), cell, cell, 1, col);
+        }
+    }
+}
+
+inline void draw_icon_ext_app_sized(int x, int y, int sz) noexcept {
+    icon_detail::draw_squircle_badge(x, y, sz, 0x1C283E, 0x101829, 0x38BDF8);
+    const float cx = static_cast<float>(x) + static_cast<float>(sz) * 0.5f;
+    const float cy = static_cast<float>(y) + static_cast<float>(sz) * 0.5f;
+    icon_detail::draw_aa_disc(cx, cy, static_cast<float>(sz) * 0.25f, 0x38BDF8, 196U);
+    icon_detail::draw_aa_disc(cx - 1.5f, cy - 1.5f, static_cast<float>(sz) * 0.14f, 0xE0F2FE, 240U);
+}
+
 } // namespace fipsos::ui

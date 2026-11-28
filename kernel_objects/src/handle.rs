@@ -7,6 +7,7 @@ use core::fmt;
 
 use crate::channel::Channel;
 use crate::object::{KernelObject, Koid, ObjectType};
+use crate::service::ServiceListener;
 use crate::vmo::Vmo;
 
 bitflags! {
@@ -140,6 +141,17 @@ impl HandleEntry {
             .ok_or(HandleError::WrongObjectType {
                 handle: self.handle_id,
                 expected: ObjectType::Channel,
+                actual: self.object.object_type(),
+            })
+    }
+
+    /// Returns a reference to the underlying `ServiceListener` if this handle points to one.
+    pub fn as_service_listener(&self) -> Result<&ServiceListener, HandleError> {
+        self.object
+            .as_service_listener()
+            .ok_or(HandleError::WrongObjectType {
+                handle: self.handle_id,
+                expected: ObjectType::ServiceListener,
                 actual: self.object.object_type(),
             })
     }
