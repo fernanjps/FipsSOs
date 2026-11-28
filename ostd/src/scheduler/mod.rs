@@ -151,7 +151,14 @@ pub struct SchedulerSnapshot {
     pub bg_downloader_pid: u64,
 }
 
-/// Records the dedicated physical `PML4` (`CR3`) address owned by the given scheduler slot.
+/// Checks for peers before committing an exclusive exec.
+pub fn exec_resources_shared(slot: u64, vm: crate::mm::VmSpaceToken) -> bool {
+    let owner = slot_fd_owner(slot);
+    owner != slot || SCHEDULER_LOCK.lock().iter().any(|entry|
+        entry.slot != slot && !matches!(entry.state, TaskSlotState::Free | TaskSlotState::Exited)
+            && (entry.cr3_phys == vm.phys_addr() || slot_fd_owner(entry.slot) == owner))
+}
+
 pub fn set_slot_vm_space(slot: u64, vm: crate::mm::VmSpaceToken) {
     let cr3_phys = if vm == crate::mm::VmSpaceToken::null() {
         0
@@ -168,10 +175,8 @@ pub fn set_slot_vm_space(slot: u64, vm: crate::mm::VmSpaceToken) {
         SLOT_DESKTOP_UI => DESKTOP_UI_CR3.store(cr3_phys, Ordering::Release),
         _ => {}
     }
-    if let Some(mut table) = SCHEDULER_LOCK.try_lock() {
-        if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
-            entry.cr3_phys = cr3_phys;
-        }
+    if let Some(entry) = SCHEDULER_LOCK.lock().iter_mut().find(|e| e.slot == slot) {
+        entry.cr3_phys = cr3_phys;
     }
 }
 

@@ -131,41 +131,49 @@ fn map_user_pages_with_preserve(
     let num_pages = total_aligned_bytes / PAGE_SIZE;
 
     let mut replaced_frames = alloc::vec::Vec::new();
-    for i in 0..num_pages {
-        let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
-        // Reuse existing anonymous frame ONLY when refcount == 1 (preserve prior PT_LOAD tail when requested).
-        let frame_paddr = match unsafe { lookup_existing_user_4k_frame(page_vaddr) } {
-            Some(existing_paddr) => {
-                if frame_refcount(existing_paddr) == 1 {
-                    if !preserve_existing {
-                        unsafe {
-                            core::ptr::write_bytes(phys_to_virt(existing_paddr) as *mut u8, 0, PAGE_SIZE);
+    let mut changed_existing = false;
+    let map_result = (|| {
+        for i in 0..num_pages {
+            let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
+            let _pages = super::COW_PAGE_LOCK.lock();
+            // Reuse existing anonymous frame ONLY when refcount == 1 (preserve prior PT_LOAD tail when requested).
+            let frame_paddr = match unsafe { lookup_existing_user_4k_frame(page_vaddr) } {
+                Some(existing_paddr) => {
+                    changed_existing = true;
+                    if frame_refcount(existing_paddr) == 1 {
+                        if !preserve_existing {
+                            unsafe {
+                                core::ptr::write_bytes(phys_to_virt(existing_paddr) as *mut u8, 0, PAGE_SIZE);
+                            }
                         }
+                        existing_paddr
+                    } else {
+                        let p = allocate_frame().ok_or("Sin marcos fisicos para mapear segmento de usuario")?;
+                        replaced_frames.push(existing_paddr);
+                        if preserve_existing {
+                            unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(existing_paddr) as *const u8, phys_to_virt(p) as *mut u8, PAGE_SIZE); }
+                        } else {
+                            unsafe { core::ptr::write_bytes(phys_to_virt(p) as *mut u8, 0, PAGE_SIZE); }
+                        }
+                        p
                     }
-                    existing_paddr
-                } else {
-                    replaced_frames.push(existing_paddr);
+                }
+                None => {
                     let p = allocate_frame().ok_or("Sin marcos fisicos para mapear segmento de usuario")?;
                     unsafe {
                         core::ptr::write_bytes(phys_to_virt(p) as *mut u8, 0, PAGE_SIZE);
                     }
                     p
                 }
+            };
+            // SAFETY: Writing updated leaf PTE before TLB shootdown.
+            unsafe {
+                map_user_4k_page(page_vaddr, frame_paddr, writable, executable);
             }
-            None => {
-                let p = allocate_frame().ok_or("Sin marcos fisicos para mapear segmento de usuario")?;
-                unsafe {
-                    core::ptr::write_bytes(phys_to_virt(p) as *mut u8, 0, PAGE_SIZE);
-                }
-                p
-            }
-        };
-        // SAFETY: Writing updated leaf PTE before TLB shootdown.
-        unsafe {
-            map_user_4k_page(page_vaddr, frame_paddr, writable, executable);
         }
-    }
-    if !replaced_frames.is_empty() {
+        Ok::<(), &'static str>(())
+    })();
+    if changed_existing {
         let acked = tlb::shootdown_tlb(active_cr3(), page_aligned_start, num_pages);
         for old_frame in replaced_frames {
             if acked {
@@ -174,7 +182,9 @@ fn map_user_pages_with_preserve(
                 tlb::quarantine_frame(old_frame);
             }
         }
+        if !acked { return Err("Sin ACK SMP al remapear segmento"); }
     }
+    map_result?;
 
     Ok((page_aligned_start, total_aligned_bytes))
 }
@@ -414,6 +424,7 @@ pub fn protect_user_segment(
 
     for i in 0..num_pages {
         let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
+        let _pages = super::COW_PAGE_LOCK.lock();
         // SAFETY: Updating PTE flags and flushing TLB for a mapped Lower-Half user page.
         unsafe {
             protect_user_4k_page(page_vaddr, writable, executable)?;

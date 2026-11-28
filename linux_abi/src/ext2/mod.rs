@@ -7,7 +7,7 @@ use ::alloc::string::String;
 use ::alloc::vec;
 use ::alloc::vec::Vec;
 use ostd::storage::{read_device_sectors_cached, BlockDeviceId, BLOCK_SECTOR_SIZE};
-use ostd::sync::SpinLock;
+use ostd::sync::IoMutex;
 
 pub mod alloc;
 pub mod dir;
@@ -27,7 +27,7 @@ use self::superblock::{
 
 pub const EXT2_MOUNT_POINT: &str = "/mnt/ext2";
 
-pub(super) static EXT2_FS: SpinLock<Option<Ext2Fs>> = SpinLock::new(None);
+pub(super) static EXT2_FS: IoMutex<Option<Ext2Fs>> = IoMutex::new(None);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Ext2Stat {

@@ -136,9 +136,14 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
     let parent_token = active_vm_space_token();
     let parent_cr3 = parent_token.phys_addr();
     let pre_exec_slot = ostd::scheduler::active_slot();
+    // Replacing a shared VM/descriptor table needs a thread-group exec barrier.
+    // Fail before constructing the new image while another live task owns either.
     let is_inplace_smp = ostd::scheduler::is_slot_smp_task(pre_exec_slot);
     let is_inplace_fork = ostd::arch::syscall::is_parent_fork();
     let is_inplace_exec = is_inplace_smp || is_inplace_fork;
+    if is_inplace_exec && ostd::scheduler::exec_resources_shared(pre_exec_slot, parent_token) {
+        return SyscallAction::Continue((-11i64) as u64);
+    }
 
     let child_token: VmSpaceToken = if is_inplace_exec {
         match create_process_vm_space() {
@@ -290,6 +295,7 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
     if exec_slot != pre_exec_slot {
         let pre_owner = ostd::scheduler::slot_fd_owner(pre_exec_slot);
         clone_process_fds(pre_owner, exec_slot);
+        super::fs::finish_orphan_nodes(close_cloexec_fds(exec_slot));
         let _ = super::cap_sys::on_exec_slot(pre_owner, exec_slot);
         ostd::scheduler::inherit_slot_capabilities(pre_exec_slot, exec_slot);
     } else {

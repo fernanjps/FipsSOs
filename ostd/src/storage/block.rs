@@ -108,6 +108,7 @@ pub fn wait_irq_epoch(
                         core::arch::asm!("sti", "nop", "cli", options(nomem, nostack, preserves_flags));
                     }
                 }
+                if can_irq_wait && !orig_if { unsafe { core::arch::asm!("cli", options(nomem, nostack)); } }
                 return (true, epoch.load(Ordering::Acquire) != prev_epoch);
             }
             if can_irq_wait {
@@ -143,6 +144,7 @@ pub fn wait_irq_epoch(
     {
         while !crate::time::tsc_expired(deadline_tsc) {
             if is_done() {
+                if can_irq_wait && !orig_if { unsafe { core::arch::asm!("cli", options(nomem, nostack)); } }
                 return (true, epoch.load(Ordering::Acquire) != prev_epoch);
             }
             core::hint::spin_loop();

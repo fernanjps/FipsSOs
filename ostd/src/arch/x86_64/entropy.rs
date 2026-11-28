@@ -5,7 +5,7 @@ use crate::sync::SpinLock;
 
 static HAS_RDRAND: AtomicBool = AtomicBool::new(false);
 static HAS_RDSEED: AtomicBool = AtomicBool::new(false);
-static ACTIVE_SOURCE: AtomicU8 = AtomicU8::new(0); // 0=FALLBACK, 1=RDSEED, 2=RDRAND
+static ACTIVE_SOURCE: AtomicU8 = AtomicU8::new(3); // 0=FALLBACK, 1=RDSEED, 2=RDRAND
 static CSPRNG: SpinLock<ChaCha20State> = SpinLock::new(ChaCha20State::unseeded());
 
 fn hw_rdseed_u64() -> Option<u64> {
@@ -140,15 +140,28 @@ impl ChaCha20State {
             ((rtc_packed ^ hpet0) >> 32) as u32,
             (ticks ^ cpu ^ 0x9E37_79B9_7F4A_7C15) as u32,
         ];
-        for i in 0..12usize {
-            let t0 = crate::time::read_tsc();
-            for _ in 0..((i & 7) + 3) {
-                core::hint::spin_loop();
-            }
-            let sample = crate::time::read_tsc() ^ t0.rotate_left(13) ^ super::ioapic::hpet_counter();
-            mix[i % 11] ^= (sample as u32).wrapping_add((sample >> 32) as u32);
-            mix[(i + 5) % 11] = mix[(i + 5) % 11].rotate_left(7) ^ (sample >> 16) as u32;
+        // Measure successive execution intervals. Wall time alone is predictable,
+        // so reject a stuck timer and bound both initialization and reseeding.
+        let mut accepted = 0;
+        let mut last = crate::time::read_tsc();
+        let mut previous_delta = 0;
+        let mut previous_diff = 0;
+        for _ in 0..8192 {
+            core::hint::spin_loop();
+            let hpet = super::ioapic::hpet_counter();
+            let now = crate::time::read_tsc();
+            let delta = now.wrapping_sub(last);
+            let diff = delta.wrapping_sub(previous_delta);
+            let stuck = delta == 0 || diff == 0 || diff == previous_diff;
+            (last, previous_delta, previous_diff) = (now, delta, diff);
+            if stuck { continue; }
+            let i = accepted % mix.len();
+            let sample = delta ^ hpet.rotate_left(17);
+            mix[i] = mix[i].rotate_left(7) ^ sample as u32 ^ (sample >> 32) as u32;
+            accepted += 1;
+            if accepted == 512 { break; }
         }
+        if accepted < 512 { return false; }
         for i in 0..8 {
             self.key[i] ^= mix[i];
         }
@@ -221,7 +234,7 @@ impl ChaCha20State {
             self.rekey_if_needed();
             let block = chacha20_block(&self.key, self.counter, &self.nonce);
             self.counter = self.counter.wrapping_add(1);
-            let n = (dst.len() - off).min(64);
+            let n = (dst.len() - off).min(64).min(65536 - self.bytes_since_reseed);
             dst[off..off + n].copy_from_slice(&block[..n]);
             off += n;
             self.bytes_since_reseed = self.bytes_since_reseed.saturating_add(n);
@@ -256,7 +269,7 @@ pub fn init() {
     );
 }
 
-/// Fills `dst` with ChaCha20 cryptographically strong pseudo-random bytes reseeded by HW RNG.
+/// Fills the buffer from ChaCha20. Clock-only guests have no guaranteed hardware entropy.
 pub fn fill_bytes(dst: &mut [u8]) -> Result<(), ()> {
     CSPRNG.lock().fill(dst)
 }
@@ -266,11 +279,12 @@ pub fn entropy_source_name() -> &'static str {
     match ACTIVE_SOURCE.load(Ordering::Relaxed) {
         1 => "RDSEED",
         2 => "RDRAND",
-        _ => "FALLBACK_TSC_HPET_RTC",
+        0 => "FALLBACK_TSC_HPET_RTC",
+        _ => "UNSEEDED",
     }
 }
 
 /// Returns `true` when hardware entropy instructions (`RDSEED` or `RDRAND`) are supported.
 pub fn hw_rng_available() -> bool {
-    ACTIVE_SOURCE.load(Ordering::Relaxed) != 0
+    matches!(ACTIVE_SOURCE.load(Ordering::Relaxed), 1 | 2)
 }

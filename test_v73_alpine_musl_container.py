@@ -15,6 +15,7 @@ FipSOs v7.3 End-to-End Verification Suite (Unmodified Alpine Linux x86_64 / musl
 """
 
 import gzip
+import hashlib
 import os
 import re
 import shutil
@@ -43,11 +44,14 @@ ARTIFACT_DIR = (
 QMP_PORT = 4506
 
 
-def inspect_and_unpack_alpine(tar_out: str) -> None:
+def inspect_and_unpack_alpine(tar_out: str) -> tuple[str, str]:
     os.makedirs(os.path.dirname(ALPINE_GZ), exist_ok=True)
     if not os.path.exists(ALPINE_GZ) or os.path.getsize(ALPINE_GZ) < 1_000_000:
         print(f"[INFO] Downloading official Alpine minirootfs from {ALPINE_URL}...")
         urllib.request.urlretrieve(ALPINE_URL, ALPINE_GZ)
+    with open(ALPINE_GZ, "rb") as archive:
+        digest = hashlib.sha256(archive.read()).hexdigest()
+    assert digest == "cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012", digest
     with gzip.open(ALPINE_GZ, "rb") as gz, open(tar_out, "wb") as out:
         shutil.copyfileobj(gz, out)
 
@@ -76,6 +80,7 @@ def inspect_and_unpack_alpine(tar_out: str) -> None:
             break
     assert interp == "/lib/ld-musl-x86_64.so.1", f"Unexpected PT_INTERP: {interp!r}"
     print(f"[PASS] Official Alpine {rel} minirootfs verified (busybox ET_DYN PT_INTERP={interp})")
+    return hashlib.sha256(bb).hexdigest(), hashlib.sha256(ld).hexdigest()
 
 
 def build_nvme_with_alpine_ext2(nvme_path: str, alpine_tar: str) -> None:
@@ -105,6 +110,9 @@ def build_nvme_with_alpine_ext2(nvme_path: str, alpine_tar: str) -> None:
         stage_dir = os.path.join(tmpdir, "stage")
         os.makedirs(stage_dir, exist_ok=True)
         shutil.copy2(alpine_tar, os.path.join(stage_dir, "alpine.tar"))
+        subprocess.run(["gcc", "-static", "-no-pie", "-O2", "-Wall", "-Wextra", "-Werror",
+                        os.path.join(REPO_DIR, "c_std_userland", "v73_abi_probe.c"),
+                        "-o", os.path.join(stage_dir, "v73_abi_probe")], check=True)
         p2_img = os.path.join(tmpdir, "p2.ext2")
         with open(p2_img, "wb") as pf:
             pf.truncate(p2_sectors * 512)
@@ -206,7 +214,7 @@ def parse_used_frames(qmp: base.QmpClient) -> int:
     return int(m.group(1))
 
 
-def launch_qemu():
+def launch_qemu(cpu="EPYC,+hypervisor,+avx2"):
     if os.path.exists(SERIAL_LOG):
         os.remove(SERIAL_LOG)
     base.DISK_PATH = DISK_PATH
@@ -215,7 +223,7 @@ def launch_qemu():
     qemu_cmd = [
         "qemu-system-x86_64",
         "-M", "q35",
-        "-cpu", "EPYC,+hypervisor,+avx2",
+        "-cpu", cpu,
         "-smp", "2",
         "-m", "2048M",
         "-no-reboot",
@@ -259,7 +267,7 @@ def main() -> int:
     print("=== FipSOs v7.3 Real Unmodified Alpine Linux x86_64 / musl E2E Suite ===")
     assert os.path.exists(ISO_PATH), f"Missing {ISO_PATH}"
     alpine_tar = os.path.join(REPO_DIR, "build", "alpine-minirootfs.tar")
-    inspect_and_unpack_alpine(alpine_tar)
+    bb_hash, ld_hash = inspect_and_unpack_alpine(alpine_tar)
     create_raw_disk(DISK_PATH, 2048)
     build_nvme_with_alpine_ext2(NVME_PATH, alpine_tar)
 
@@ -275,6 +283,8 @@ def main() -> int:
         assert "FipSOs v7.3" in boot_log, f"Missing FipSOs v7.3 banner:\n{boot_log[:2500]}"
         run_cli_cmd(qmp, "uname -a", "7.3.0-FipSOs")
         run_cli_cmd(qmp, "ls /mnt/ext2", "alpine.tar")
+
+        run_cli_cmd(qmp, "/mnt/ext2/v73_abi_probe", "V73_ABI_OK")
 
         # Import real Alpine tarball onto /mnt/ext2/containers/alpine_mini-rootfs
         imp_out = run_cli_cmd(qmp, "docker import /mnt/ext2/alpine.tar alpine:mini", "Importado 'alpine:mini'", timeout=120.0)
@@ -292,6 +302,11 @@ def main() -> int:
             f"Unexpected Alpine output:\n{out_basic}"
         )
 
+        hashes = run_cli_cmd(qmp, "docker run --name hash alpine:mini /bin/busybox sha256sum /bin/busybox /lib/ld-musl-x86_64.so.1", bb_hash)
+        assert ld_hash in hashes and 'PT_INTERP="/lib/ld-musl-x86_64.so.1"' in hashes, hashes
+        run_cli_cmd(qmp, "docker rm hash", "eliminado")
+        before_exec = parse_used_frames(qmp)
+
         # Pipeline, awk applet, directory creation, redirection & cleanup inside unmodified Alpine busybox
         out_pipe = run_cli_cmd(
             qmp,
@@ -299,11 +314,15 @@ def main() -> int:
             "alpha=42",
             timeout=45.0,
         )
-        assert "ok_ext2" in out_pipe, f"Missing ok_ext2 in Alpine pipe test:\n{out_pipe}"
+        assert re.search(r"(?m)^ok_ext2\s*$", out_pipe), f"Missing ok_ext2 in Alpine pipe test:\n{out_pipe}"
 
         run_cli_cmd(qmp, "docker ps", "alp1", timeout=10.0)
         run_cli_cmd(qmp, "docker rm alp1", "eliminado", timeout=10.0)
         run_cli_cmd(qmp, "docker rm alp2", "eliminado", timeout=10.0)
+
+        after_exec = parse_used_frames(qmp)
+        print(f"[INFO] UsedFr across Alpine fork/exec and cleanup: {after_exec - before_exec:+d}")
+        assert after_exec == before_exec, (before_exec, after_exec)
 
         # Zero frame leak check across GUI launch + Super+E Explorer + exit
         used_before = parse_used_frames(qmp)
@@ -336,6 +355,14 @@ def main() -> int:
             and "[FipSOs PANIC]" not in full_log
             and "Triple" not in full_log
         ), "Kernel exception detected during v7.3 E2E run!"
+        stop_qemu(proc, qmp)
+        qmp = None
+        proc = launch_qemu("qemu64")
+        qmp = base.QmpClient(QMP_PORT)
+        assert base.wait_for_serial("fipsos:/#", timeout=55)[0], base.read_serial()[-1800:]
+        assert "FALLBACK_TSC_HPET_RTC" in base.read_serial()
+        run_cli_cmd(qmp, "/mnt/ext2/v73_abi_probe", "V73_ABI_OK")
+        print("[PASS] qemu64 without CPU RNG: devices, AT_RANDOM and getrandom across 64 KiB")
     except Exception:
         try:
             print("[SERIAL_TAIL_ON_FAIL]\n" + base.strip_ansi(base.read_serial())[-3000:])

@@ -281,6 +281,13 @@ pub fn dimensions() -> (usize, usize) {
     }
 }
 
+/// Console character grid and pixel dimensions for TIOCGWINSZ.
+pub fn terminal_size() -> (u16, u16, u16, u16) {
+    let (w, h) = dimensions();
+    ((w.saturating_sub(2 * TEXT_LEFT_X) / CHAR_WIDTH) as u16,
+     (h.saturating_sub(TEXT_TOP_Y + 8) / LINE_HEIGHT) as u16, w as u16, h as u16)
+}
+
 /// Returns the active linear framebuffer layout `(width, height, pitch_bytes, bpp)`.
 pub fn framebuffer_info() -> (usize, usize, usize, usize) {
     let w = LOCKFREE_FB_WIDTH.load(Ordering::Acquire);

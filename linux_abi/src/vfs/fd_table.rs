@@ -2,220 +2,11 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::Arc;
-use kernel_objects::HandleId;
 use ostd::sync::SpinLock;
 
 use super::devfs_sysfs::{FD_STDERR, FD_STDIN, FD_STDOUT};
-use super::pipe::KernelPipe;
 
-/// Metadata for a virtual device node, file, directory, or pipe backed by a Vmo or kernel circular pipe.
-#[derive(Clone)]
-pub struct VfsDeviceNode {
-    pub fd: u64,
-    pub path: String,
-    pub handle: HandleId,
-    pub file_size: usize,
-    pub is_device: bool,
-    pub offset: usize,
-    pub flags: u64,
-    pub is_dir: bool,
-    pub dirty: bool,
-    pub pipe: Option<Arc<SpinLock<KernelPipe>>>,
-    pub is_pipe_write: bool,
-    pub socket_id: Option<u64>,
-    pub epoll_id: Option<u64>,
-    pub perf_id: Option<u64>,
-    pub unix_sock_id: Option<u64>,
-}
-
-impl core::fmt::Debug for VfsDeviceNode {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("VfsDeviceNode")
-            .field("fd", &self.fd)
-            .field("path", &self.path)
-            .field("handle", &self.handle)
-            .field("file_size", &self.file_size)
-            .field("is_device", &self.is_device)
-            .field("offset", &self.offset)
-            .field("flags", &self.flags)
-            .field("is_dir", &self.is_dir)
-            .field("is_pipe_write", &self.is_pipe_write)
-            .field("socket_id", &self.socket_id)
-            .field("epoll_id", &self.epoll_id)
-            .field("perf_id", &self.perf_id)
-            .field("unix_sock_id", &self.unix_sock_id)
-            .finish()
-    }
-}
-
-impl VfsDeviceNode {
-    pub fn new_vmo(
-        fd: u64,
-        path: String,
-        handle: HandleId,
-        file_size: usize,
-        is_device: bool,
-    ) -> Self {
-        Self {
-            fd,
-            path,
-            handle,
-            file_size,
-            is_device,
-            offset: 0,
-            flags: 0,
-            is_dir: false,
-            dirty: false,
-            pipe: None,
-            is_pipe_write: false,
-            socket_id: None,
-            epoll_id: None,
-            perf_id: None,
-            unix_sock_id: None,
-        }
-    }
-
-    pub fn new_dir(fd: u64, path: String) -> Self {
-        Self {
-            fd,
-            path,
-            handle: HandleId::null(),
-            file_size: 0,
-            is_device: false,
-            offset: 0,
-            flags: 0,
-            is_dir: true,
-            dirty: false,
-            pipe: None,
-            is_pipe_write: false,
-            socket_id: None,
-            epoll_id: None,
-            perf_id: None,
-            unix_sock_id: None,
-        }
-    }
-
-    pub fn new_socket(fd: u64, socket_id: u64) -> Self {
-        Self {
-            fd,
-            path: alloc::format!("socket:[{}]", socket_id),
-            handle: HandleId::null(),
-            file_size: 0,
-            is_device: false,
-            offset: 0,
-            flags: 0,
-            is_dir: false,
-            dirty: false,
-            pipe: None,
-            is_pipe_write: false,
-            socket_id: Some(socket_id),
-            epoll_id: None,
-            perf_id: None,
-            unix_sock_id: None,
-        }
-    }
-
-    pub fn new_epoll(fd: u64, epoll_id: u64) -> Self {
-        Self {
-            fd,
-            path: alloc::format!("anon_inode:[eventpoll:{}]", epoll_id),
-            handle: HandleId::null(),
-            file_size: 0,
-            is_device: false,
-            offset: 0,
-            flags: 0,
-            is_dir: false,
-            dirty: false,
-            pipe: None,
-            is_pipe_write: false,
-            socket_id: None,
-            epoll_id: Some(epoll_id),
-            perf_id: None,
-            unix_sock_id: None,
-        }
-    }
-
-    pub fn new_perf(fd: u64, perf_id: u64) -> Self {
-        Self {
-            fd,
-            path: alloc::format!("anon_inode:[perf_event:{}]", perf_id),
-            handle: HandleId::null(),
-            file_size: 0,
-            is_device: false,
-            offset: 0,
-            flags: 0,
-            is_dir: false,
-            dirty: false,
-            pipe: None,
-            is_pipe_write: false,
-            socket_id: None,
-            epoll_id: None,
-            perf_id: Some(perf_id),
-            unix_sock_id: None,
-        }
-    }
-
-    pub fn new_unix_socket(fd: u64, unix_sock_id: u64, flags: u64) -> Self {
-        Self {
-            fd,
-            path: alloc::format!("unix:[{}]", unix_sock_id),
-            handle: HandleId::null(),
-            file_size: 0,
-            is_device: false,
-            offset: 0,
-            flags,
-            is_dir: false,
-            dirty: false,
-            pipe: None,
-            is_pipe_write: false,
-            socket_id: None,
-            epoll_id: None,
-            perf_id: None,
-            unix_sock_id: Some(unix_sock_id),
-        }
-    }
-
-    pub fn new_console(fd: u64, name: &str) -> Self {
-        Self {
-            fd,
-            path: String::from(name),
-            handle: HandleId::null(),
-            file_size: 0,
-            is_device: true,
-            offset: 0,
-            flags: 0,
-            is_dir: false,
-            dirty: false,
-            pipe: None,
-            is_pipe_write: fd != FD_STDIN,
-            socket_id: None,
-            epoll_id: None,
-            perf_id: None,
-            unix_sock_id: None,
-        }
-    }
-
-    pub fn new_pipe(fd: u64, pipe: Arc<SpinLock<KernelPipe>>, is_pipe_write: bool) -> Self {
-        Self {
-            fd,
-            path: alloc::format!("pipe:[{}]", fd),
-            handle: HandleId::null(),
-            file_size: 0,
-            is_device: false,
-            offset: 0,
-            flags: 0,
-            is_dir: false,
-            dirty: false,
-            pipe: Some(pipe),
-            is_pipe_write,
-            socket_id: None,
-            epoll_id: None,
-            perf_id: None,
-            unix_sock_id: None,
-        }
-    }
-}
+pub use super::node::VfsDeviceNode;
 
 /// Process-level file descriptor table tracking open file descriptions and redirections per process.
 #[derive(Clone)]
@@ -399,9 +190,7 @@ pub fn sync_process_fd_size(slot: u64, handle_raw: u32, new_len: usize) {
 pub fn get_process_node(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
     let slot = owner(slot);
     if let Some(table) = PROCESS_FD_MAP.lock().get(&slot) {
-        if let Some(node) = table.descriptors.get(&fd) {
-            return Some(node.clone());
-        }
+        return table.descriptors.get(&fd).cloned();
     }
     if fd == FD_STDIN {
         Some(VfsDeviceNode::new_console(FD_STDIN, "stdin"))
@@ -419,6 +208,10 @@ pub fn insert_process_fd(slot: u64, fd: u64, node: VfsDeviceNode) -> Option<VfsD
     let slot = owner(slot);
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
+    replace_table_fd(table, fd, node)
+}
+
+pub(crate) fn replace_table_fd(table: &mut ProcessFdTable, fd: u64, node: VfsDeviceNode) -> Option<VfsDeviceNode> {
     let displaced = table.descriptors.insert(fd, node);
     if let Some(ref prev) = displaced {
         if let Some(ref p) = prev.pipe {
@@ -442,8 +235,11 @@ pub fn insert_process_fd(slot: u64, fd: u64, node: VfsDeviceNode) -> Option<VfsD
 /// Updates an existing descriptor node in `slot`'s table.
 pub fn update_process_node(slot: u64, fd: u64, node: VfsDeviceNode) {
     let slot = owner(slot);
-    if let Some(table) = PROCESS_FD_MAP.lock().get_mut(&slot) {
-        table.descriptors.insert(fd, node);
+    if let Some(current) = PROCESS_FD_MAP.lock().get_mut(&slot).and_then(|t| t.descriptors.get_mut(&fd)) {
+        if current.same_description(&node) {
+            current.dirty |= node.dirty;
+            current.file_size = node.file_size;
+        }
     }
 }
 

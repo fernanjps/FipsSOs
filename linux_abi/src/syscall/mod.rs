@@ -3,7 +3,7 @@
 use kernel_objects::SchedulerRegistry;
 use ostd::arch::syscall::{has_parent_context, peek_parent_cr3, SyscallAction, TrapFrame};
 use ostd::mm::{active_cr3, master_kernel_cr3};
-use ostd::sync::SpinLock;
+use ostd::sync::IoMutex;
 
 use crate::vfs::{cleanup_process_fds, CapabilityVfs};
 
@@ -166,7 +166,7 @@ pub const TCGETS: u64 = 0x5401;
 pub const TIOCGWINSZ: u64 = 0x5413;
 
 
-pub(crate) static GLOBAL_VFS: SpinLock<CapabilityVfs> = SpinLock::new(CapabilityVfs::new());
+pub(crate) static GLOBAL_VFS: IoMutex<CapabilityVfs> = IoMutex::new(CapabilityVfs::new());
 
 pub(crate) fn get_cwd() -> alloc::string::String {
     crate::vfs::get_process_cwd(ostd::scheduler::active_slot())
@@ -223,6 +223,18 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
 
     ostd::scheduler::record_syscall_frame(frame.user_rip, frame.user_rsp);
 
+    let needs_fd = matches!(syscall_num, SYS_READ | SYS_WRITE | SYS_CLOSE | SYS_FSTAT | SYS_LSEEK
+        | SYS_IOCTL | SYS_PREAD64 | SYS_PWRITE64 | SYS_READV | SYS_WRITEV | SYS_FSYNC
+        | SYS_FDATASYNC | SYS_FTRUNCATE | SYS_FCHMOD | SYS_GETDENTS64 | SYS_SENDFILE
+        | SYS_SENDTO | SYS_RECVFROM | SYS_BIND | SYS_CONNECT | SYS_ACCEPT | SYS_LISTEN
+        | SYS_SHUTDOWN | SYS_SENDMSG | SYS_RECVMSG | SYS_GETSOCKOPT | SYS_SETSOCKOPT
+        | SYS_GETSOCKNAME | SYS_GETPEERNAME | SYS_FSTATFS);
+    let owns = |fd| crate::vfs::get_process_node(ostd::scheduler::active_slot(), fd).is_some();
+    if (needs_fd && !owns(arg0)) || (syscall_num == SYS_SENDFILE && !owns(arg1))
+        || (syscall_num == SYS_MMAP && arg3 & 0x20 == 0 && arg4 != u64::MAX && !owns(arg4))
+    {
+        return SyscallAction::Continue((-9i64) as u64);
+    }
     match syscall_num {
         SYS_READ => SyscallAction::Continue(sys_read(arg0, arg1, arg2 as usize) as u64),
         SYS_WRITE => SyscallAction::Continue(sys_write(arg0, arg1, arg2 as usize) as u64),

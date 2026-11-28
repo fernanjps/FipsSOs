@@ -37,7 +37,6 @@ fn resolve_at_dirfd(dirfd: i64, raw_path: &str, follow_final: bool) -> Result<St
     }
 
     let base_node = get_process_node(slot, dirfd as u64)
-        .or_else(|| GLOBAL_VFS.lock().get_node(dirfd as u64).cloned())
         .ok_or(-9i64)?; // -EBADF
     if !base_node.is_dir {
         return Err(-20); // -ENOTDIR
@@ -259,25 +258,15 @@ pub(super) fn query_stat_fields(
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     let raw_path = read_user_path(path_addr)?;
 
-    if raw_path.is_empty() && ((flags & AT_EMPTY_PATH) != 0 || dirfd >= 0) {
-        let fd = dirfd as u64;
-        let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
-        if let Some(node) = crate::vfs::fd_table::PROCESS_FD_MAP
-            .lock()
-            .get(&owner)
-            .and_then(|t| t.descriptors.get(&fd).cloned())
-        {
+    if raw_path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 { return Err(-2); }
+        if dirfd as i32 != -100 {
+            let fd = dirfd as u64;
+            let node = get_process_node(ostd::scheduler::active_slot(), fd).ok_or(-9i64)?;
             return Ok(node_stat_fields(&node, fd));
         }
-        if fd <= 2 {
-            return Ok((0o020620, 0, fd + 1, 0x8801, 1));
-        }
-        if let Some(node) = GLOBAL_VFS.lock().get_node(fd).cloned() {
-            return Ok(node_stat_fields(&node, fd));
-        }
-        return Err(-9);
     }
-
+    let raw_path = if raw_path.is_empty() { String::from(".") } else { raw_path };
     let follow_final = (flags & AT_SYMLINK_NOFOLLOW) == 0;
     let resolved = resolve_at_dirfd(dirfd, &raw_path, follow_final)?;
     super::sandbox::check_open_sandbox(&resolved, flags)?;

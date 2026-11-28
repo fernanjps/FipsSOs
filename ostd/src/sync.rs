@@ -13,14 +13,19 @@ pub fn current_cpu_spinlock_depth() -> u32 {
 }
 
 /// Safe mutual exclusion spinlock primitive provided by `ostd` for `#![forbid(unsafe_code)]` crates.
-pub struct SpinLock<T> {
+pub type SpinLock<T> = KernelMutex<T, true>;
+
+/// Exclusive task-context access with interrupt service available during DMA.
+pub type IoMutex<T> = KernelMutex<T, false>;
+
+pub struct KernelMutex<T, const IRQ_SAVE: bool = true> {
     locked: AtomicBool,
     data: UnsafeCell<T>,
 }
 
 // SAFETY: `SpinLock<T>` serializes all mutable access to `T` across threads/cores.
-unsafe impl<T: Send> Sync for SpinLock<T> {}
-unsafe impl<T: Send> Send for SpinLock<T> {}
+unsafe impl<T: Send, const IRQ: bool> Sync for KernelMutex<T, IRQ> {}
+unsafe impl<T: Send, const IRQ: bool> Send for KernelMutex<T, IRQ> {}
 
 #[inline]
 fn save_flags_and_disable_irq() -> bool {
@@ -56,7 +61,7 @@ fn restore_irq(was_enabled: bool) {
     }
 }
 
-impl<T> SpinLock<T> {
+impl<T, const IRQ: bool> KernelMutex<T, IRQ> {
     /// Creates a new unlocked `SpinLock<T>`.
     pub const fn new(value: T) -> Self {
         Self {
@@ -66,8 +71,8 @@ impl<T> SpinLock<T> {
     }
 
     /// Acquires the lock with IRQ-save semantics (`cli` while held), returning an RAII `SpinLockGuard`.
-    pub fn lock(&self) -> SpinLockGuard<'_, T> {
-        let irq_was_enabled = save_flags_and_disable_irq();
+    pub fn lock(&self) -> SpinLockGuard<'_, T, IRQ> {
+        let irq_was_enabled = IRQ && save_flags_and_disable_irq();
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -76,28 +81,30 @@ impl<T> SpinLock<T> {
             core::hint::spin_loop();
         }
         let holder_cpu = crate::arch::current_cpu_index().min(crate::scheduler::MAX_CPUS - 1) as u8;
-        SPINLOCK_DEPTH[holder_cpu as usize].fetch_add(1, Ordering::Relaxed);
+        if IRQ { SPINLOCK_DEPTH[holder_cpu as usize].fetch_add(1, Ordering::Relaxed); }
         SpinLockGuard {
             lock: self,
             irq_was_enabled,
             holder_cpu,
+            _local: core::marker::PhantomData,
         }
     }
 
     /// Attempts to acquire the lock without spinning (IRQ-safe).
-    pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
-        let irq_was_enabled = save_flags_and_disable_irq();
+    pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T, IRQ>> {
+        let irq_was_enabled = IRQ && save_flags_and_disable_irq();
         if self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
             let holder_cpu = crate::arch::current_cpu_index().min(crate::scheduler::MAX_CPUS - 1) as u8;
-            SPINLOCK_DEPTH[holder_cpu as usize].fetch_add(1, Ordering::Relaxed);
+            if IRQ { SPINLOCK_DEPTH[holder_cpu as usize].fetch_add(1, Ordering::Relaxed); }
             Some(SpinLockGuard {
                 lock: self,
                 irq_was_enabled,
                 holder_cpu,
+                _local: core::marker::PhantomData,
             })
         } else {
             restore_irq(irq_was_enabled);
@@ -115,13 +122,14 @@ impl<T> SpinLock<T> {
 }
 
 /// RAII guard that releases the `SpinLock` and restores previous `IF` state when dropped.
-pub struct SpinLockGuard<'a, T> {
-    lock: &'a SpinLock<T>,
+pub struct SpinLockGuard<'a, T, const IRQ: bool = true> {
+    _local: core::marker::PhantomData<*mut T>,
+    lock: &'a KernelMutex<T, IRQ>,
     irq_was_enabled: bool,
     holder_cpu: u8,
 }
 
-impl<T> Deref for SpinLockGuard<'_, T> {
+impl<T, const IRQ: bool> Deref for SpinLockGuard<'_, T, IRQ> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
@@ -130,17 +138,17 @@ impl<T> Deref for SpinLockGuard<'_, T> {
     }
 }
 
-impl<T> DerefMut for SpinLockGuard<'_, T> {
+impl<T, const IRQ: bool> DerefMut for SpinLockGuard<'_, T, IRQ> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: Lock is exclusively held by this guard.
         unsafe { &mut *self.lock.data.get() }
     }
 }
 
-impl<T> Drop for SpinLockGuard<'_, T> {
+impl<T, const IRQ: bool> Drop for SpinLockGuard<'_, T, IRQ> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
-        SPINLOCK_DEPTH[self.holder_cpu as usize].fetch_sub(1, Ordering::Relaxed);
+        if IRQ { SPINLOCK_DEPTH[self.holder_cpu as usize].fetch_sub(1, Ordering::Relaxed); }
         restore_irq(self.irq_was_enabled);
     }
 }

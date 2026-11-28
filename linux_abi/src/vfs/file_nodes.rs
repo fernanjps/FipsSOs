@@ -65,7 +65,7 @@ impl CapabilityVfs {
         let fd = self.alloc_fd();
         let mut node = VfsDeviceNode::new_vmo(fd, alloc::string::String::from(path), file_handle, file_size, false);
         node.flags = flags;
-        node.offset = if (flags & O_APPEND) != 0 { file_size } else { 0 };
+        node.seek_to(if (flags & O_APPEND) != 0 { file_size } else { 0 });
         self.devices.insert(fd, node);
         Ok(fd)
     }
@@ -362,12 +362,12 @@ impl CapabilityVfs {
             .map(|(sz, _)| *sz)
             .unwrap_or(node.file_size)
             .max(node.file_size);
-        if (node.flags & 0x400) != 0 {
-            node.offset = base_size;
+        if (node.status_flags() & 0x400) != 0 {
+            node.seek_to(base_size);
         }
-        let write_end = node.offset.saturating_add(src.len());
+        let write_end = node.position().saturating_add(src.len());
         let to_write = if write_end > vmo.size_bytes() {
-            let avail = vmo.size_bytes().saturating_sub(node.offset);
+            let avail = vmo.size_bytes().saturating_sub(node.position());
             if avail == 0 {
                 return Err(-28i64);
             }
@@ -375,18 +375,18 @@ impl CapabilityVfs {
         } else {
             src.len()
         };
-        if node.offset > base_size {
-            let gap = (node.offset - base_size).min(vmo.size_bytes().saturating_sub(base_size));
+        if node.position() > base_size {
+            let gap = (node.position() - base_size).min(vmo.size_bytes().saturating_sub(base_size));
             if gap > 0 {
                 let zeros = alloc::vec![0u8; gap];
                 vmo.write(base_size, &zeros).map_err(|_| -22i64)?;
             }
         }
-        let write_start = node.offset;
+        let write_start = node.position();
         vmo.write(write_start, &src[..to_write]).map_err(|_| -22i64)?;
         super::page_cache::overlay_write(&node.path, write_start, &src[..to_write]);
-        node.offset += to_write;
-        node.file_size = base_size.max(node.offset);
+        node.advance(to_write);
+        node.file_size = base_size.max(node.position());
         node.dirty = true;
         super::links::sync_shared_handle_size(self, node.handle, node.file_size);
         if let Some(meta) = self.registered_files.get_mut(&node.path) {
@@ -412,15 +412,15 @@ impl CapabilityVfs {
             .map(|(sz, _)| *sz)
             .unwrap_or(node.file_size)
             .max(node.file_size);
-        if node.offset >= total_sz {
+        if node.position() >= total_sz {
             return Ok(0);
         }
-        let start_off = node.offset;
+        let start_off = node.position();
         let to_read = dst.len().min(total_sz - start_off);
         if to_read > 0 {
             vmo.read(start_off, &mut dst[..to_read]).map_err(|_| -22i64)?;
             super::page_cache::overlay_read(&node.path, start_off, &mut dst[..to_read]);
-            node.offset += to_read;
+            node.advance(to_read);
         }
         Ok(to_read)
     }

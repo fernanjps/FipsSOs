@@ -24,10 +24,10 @@ pub mod topology;
 pub fn init() {
     crate::time::calibrate_tsc_pit();
     acpi_tables::init();
-    entropy::init();
     fpu::init();
     gdt::init();
     idt::init();
+    entropy::init();
     perf::init();
     syscall::init();
     smp::init();

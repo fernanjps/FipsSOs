@@ -60,6 +60,7 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
     if arg == 0 || read_user_bytes(arg, &mut req).is_err() {
         return -14; // -EFAULT
     }
+    if crate::vfs::get_process_root(ostd::scheduler::active_slot()) != "/" { return -1; }
     let op = u32::from_le_bytes(req[0..4].try_into().unwrap());
     let id = u32::from_le_bytes(req[4..8].try_into().unwrap());
     let mem_mb = u32::from_le_bytes(req[8..12].try_into().unwrap());

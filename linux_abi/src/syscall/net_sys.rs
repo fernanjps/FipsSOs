@@ -36,7 +36,7 @@ fn read_ipv4_sockaddr(addr_user_vaddr: u64, addr_len: u64) -> Result<([u8; 4], u
 fn node_is_nonblock(fd: u64) -> bool {
     let slot = ostd::scheduler::active_slot();
     crate::vfs::get_process_node(slot, fd)
-        .map(|n| (n.flags & 0x800) != 0)
+        .map(|n| (n.status_flags() & 0x800) != 0)
         .unwrap_or(false)
 }
 

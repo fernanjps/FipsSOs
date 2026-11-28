@@ -120,13 +120,7 @@ impl ProcessVmSpace {
         writable: bool,
         executable: bool,
     ) {
-        for reg in self.regions.iter_mut() {
-            if reg.start_vaddr == start_vaddr && reg.size_bytes == size_bytes {
-                reg.writable = writable;
-                reg.executable = executable;
-                return;
-            }
-        }
+        self.unmap_regions(start_vaddr, size_bytes);
         self.regions.push(UserVmRegion {
             start_vaddr,
             size_bytes,
@@ -137,10 +131,18 @@ impl ProcessVmSpace {
 
     pub(crate) fn unmap_regions(&mut self, start_vaddr: VirtAddr, size_bytes: usize) {
         let end_vaddr = start_vaddr.saturating_add(size_bytes as u64);
-        self.regions.retain(|r| {
-            let r_end = r.start_vaddr.saturating_add(r.size_bytes as u64);
-            r_end <= start_vaddr || r.start_vaddr >= end_vaddr
+        let mut right = None;
+        self.regions.retain_mut(|region| {
+            let end = region.start_vaddr + region.size_bytes as u64;
+            if end <= start_vaddr || region.start_vaddr >= end_vaddr { return true; }
+            if end > end_vaddr {
+                right = Some(UserVmRegion { start_vaddr: end_vaddr, size_bytes: (end - end_vaddr) as usize, ..*region });
+            }
+            if region.start_vaddr >= start_vaddr { return false; }
+            region.size_bytes = (start_vaddr - region.start_vaddr) as usize;
+            true
         });
+        self.regions.extend(right);
         self.vmo_cache.retain(|v| {
             let v_end = v.user_vaddr.saturating_add(v.aligned_size as u64);
             v_end <= start_vaddr || v.user_vaddr >= end_vaddr
@@ -350,16 +352,14 @@ pub fn validate_user_buffer(
     }
 
     with_active_vm_space(|space| {
-        for reg in &space.regions {
-            let reg_end = reg.start_vaddr + (reg.size_bytes as u64);
-            if user_vaddr >= reg.start_vaddr && end <= reg_end {
-                if require_write && !reg.writable {
-                    return Err("La region de usuario no tiene permisos de escritura");
-                }
-                return Ok(());
-            }
+        let mut cursor = user_vaddr;
+        while cursor < end {
+            let reg = space.regions.iter().find(|r| cursor >= r.start_vaddr
+                && cursor < r.start_vaddr + r.size_bytes as u64).ok_or("Pagina sin region")?;
+            if require_write && !reg.writable { return Err("Pagina sin permiso de escritura"); }
+            cursor = reg.start_vaddr + reg.size_bytes as u64;
         }
-        Err("El buffer de usuario no pertenece a ninguna region mapeada en el CR3 activo")
+        Ok(())
     })
 }
 
@@ -367,12 +367,11 @@ pub fn validate_user_buffer(
 pub fn read_user_bytes(user_vaddr: VirtAddr, dst: &mut [u8]) -> Result<(), &'static str> {
     validate_user_buffer(user_vaddr, dst.len(), false)?;
 
-    let src_ptr = user_vaddr as *const u8;
-    for (i, slot) in dst.iter_mut().enumerate() {
-        // SAFETY: Validated within a mapped Lower-Half User Space region.
-        *slot = unsafe { core::ptr::read_volatile(src_ptr.add(i)) };
-    }
-    Ok(())
+    copy_user_pages(user_vaddr, dst.len(), false, |ptr, off, size| {
+        for (i, byte) in dst[off..off + size].iter_mut().enumerate() {
+            *byte = unsafe { core::ptr::read_volatile(ptr.add(i)) };
+        }
+    })
 }
 
 /// Safely writes bytes from `src` into a writable Lower-Half User Space buffer.
@@ -380,17 +379,36 @@ pub fn write_user_bytes(user_vaddr: VirtAddr, src: &[u8]) -> Result<(), &'static
     validate_user_buffer(user_vaddr, src.len(), true)?;
     cow_fault::ensure_writable_user_range(user_vaddr, src.len())?;
 
-    let dst_ptr = user_vaddr as *mut u8;
-    for (i, &byte) in src.iter().enumerate() {
-        // SAFETY: Validated within a writable Lower-Half User Space region.
-        unsafe {
-            core::ptr::write_volatile(dst_ptr.add(i), byte);
+    copy_user_pages(user_vaddr, src.len(), true, |ptr, off, size| {
+        for (i, &byte) in src[off..off + size].iter().enumerate() {
+            unsafe { core::ptr::write_volatile(ptr.add(i), byte); }
         }
-    }
-    Ok(())
+    })
 }
 
 
+
+// Recheck the live PTE while holding the same lock as unmap/CoW. The frame
+// cannot be retired or gain a different owner during this page-sized copy.
+fn copy_user_pages(base: u64, len: usize, write: bool, mut copy: impl FnMut(*mut u8, usize, usize)) -> Result<(), &'static str> {
+    let cr3 = active_cr3();
+    let mut done = 0;
+    while done < len {
+        let addr = base + done as u64;
+        let offset = addr as usize % PAGE_SIZE;
+        let count = (PAGE_SIZE - offset).min(len - done);
+        let _guard = COW_PAGE_LOCK.lock();
+        let leaf = unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, addr) }.ok_or("Pagina ausente")?;
+        let entry = unsafe { core::sync::atomic::AtomicU64::from_ptr(leaf) };
+        let pte = entry.load(Ordering::Acquire);
+        let required = if write { 7 } else { 5 }; // present, user, optionally writable
+        if pte & required != required { return Err("Permisos de pagina de usuario insuficientes"); }
+        entry.fetch_or(if write { 0x60 } else { 0x20 }, Ordering::Relaxed);
+        copy((phys_to_virt(pte & PTE_ADDR_MASK) + offset as u64) as *mut u8, done, count);
+        done += count;
+    }
+    Ok(())
+}
 
 /// Resets the logical `sys_brk` program break of the active `CR3` `ProcessVmSpace` back to
 /// `USER_HEAP_BASE_VADDR` (`0x0200_0000`) when launching a fresh child process, while retaining

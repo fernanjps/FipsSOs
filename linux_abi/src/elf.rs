@@ -198,6 +198,9 @@ impl Elf64Loader {
             .checked_add(load_bias)
             .ok_or(ElfError::SegmentOutOfBounds)?;
 
+        let mut protections: Vec<(u64, u64, u32)> = Vec::new();
+        let mut previous_end = 0;
+        let mut executable_entry = false;
         let mut segments_loaded = 0usize;
         let mut total_mapped_bytes = 0usize;
         let mut phdr_vaddr = 0u64;
@@ -224,14 +227,12 @@ impl Elf64Loader {
                 if end > elf_bytes.len() || p_filesz == 0 || p_filesz > 256 {
                     return Err(ElfError::SegmentOutOfBounds);
                 }
-                let raw = &elf_bytes[p_offset..end];
-                let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                if let Ok(s) = core::str::from_utf8(&raw[..nul]) {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        interp_path = Some(String::from(trimmed));
-                    }
+                let path = elf_bytes[p_offset..end].strip_suffix(&[0]).ok_or(ElfError::SegmentOutOfBounds)?;
+                if interp_path.is_some() || !path.starts_with(b"/") || path.contains(&0) {
+                    return Err(ElfError::InvalidProgramHeaderTable);
                 }
+                let path = core::str::from_utf8(path).map_err(|_| ElfError::SegmentOutOfBounds)?;
+                interp_path = Some(String::from(path));
                 continue;
             }
             if p_type != PT_LOAD {
@@ -278,6 +279,27 @@ impl Elf64Loader {
                 ));
             }
 
+            let end = p_vaddr.checked_add(p_memsz as u64).ok_or(ElfError::SegmentOutOfBounds)?;
+            if p_vaddr < previous_end { return Err(ElfError::SegmentOutOfBounds); }
+            previous_end = end;
+            executable_entry |= executable && (p_vaddr..end).contains(&entry_point);
+            let seg_start_pg = p_vaddr & !0xfff;
+            let seg_end_pg = end.checked_add(0xfff).ok_or(ElfError::SegmentOutOfBounds)? & !0xfff;
+            let mut start = seg_start_pg;
+            if let Some(&(lo, hi, flags)) = protections.last() {
+                if start < hi {
+                    let merged = flags | p_flags;
+                    if merged & (PF_W | PF_X) == (PF_W | PF_X) {
+                        return Err(ElfError::MappingFailed("W^X: permisos incompatibles en pagina compartida"));
+                    }
+                    protections.pop();
+                    if lo < start { protections.push((lo, start, flags)); }
+                    protections.push((start, hi, merged));
+                    start = hi;
+                }
+            }
+            if start < seg_end_pg { protections.push((start, seg_end_pg, p_flags)); }
+
             // Map temporarily as RW+NX while copying ELF segment bytes into user memory (preserving shared tail)
             elf_map_seg(p_vaddr, p_memsz, true, false)?;
 
@@ -300,22 +322,21 @@ impl Elf64Loader {
                 }
             }
 
-            // Apply final strict W^X permissions (clears PTE_WRITABLE if !writable, sets PTE_NX_BIT if !executable)
-            protect_user_segment(p_vaddr, p_memsz, writable, executable)
-                .map_err(ElfError::MappingFailed)?;
-
-            let seg_start_pg = p_vaddr & !0xFFF;
-            let seg_end_pg = (p_vaddr.saturating_add(p_memsz as u64) + 0xFFF) & !0xFFF;
             min_vaddr = min_vaddr.min(seg_start_pg);
             max_vaddr = max_vaddr.max(seg_end_pg);
             segments_loaded += 1;
-            total_mapped_bytes += p_memsz;
+            total_mapped_bytes = total_mapped_bytes.checked_add(p_memsz).ok_or(ElfError::SegmentOutOfBounds)?;
         }
 
         if segments_loaded == 0 {
             return Err(ElfError::NoLoadableSegments);
         }
 
+        if !executable_entry { return Err(ElfError::SegmentOutOfBounds); }
+        for (lo, hi, flags) in protections {
+            protect_user_segment(lo, (hi - lo) as usize, flags & PF_W != 0, flags & PF_X != 0)
+                .map_err(ElfError::MappingFailed)?;
+        }
         if phdr_vaddr == 0 {
             phdr_vaddr = load_bias + (e_phoff as u64);
         }

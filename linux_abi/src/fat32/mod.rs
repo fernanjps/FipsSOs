@@ -128,7 +128,7 @@ fn try_volume_at(idx: usize) -> Result<Fat32Volume, &'static str> {
 
 /// Detecta y monta automáticamente la partición FAT32 primaria en `/mnt/fat0`.
 pub fn mount_fat32() -> Option<Fat32Volume> {
-    partition::invalidate_sector_cache();
+    partition::invalidate_sector_cache().ok()?;
     if !ostd::storage::is_storage_ready() {
         ostd::early_println!("[FAT32] Sin disco SATA/NVMe grabable presente, omitiendo montaje /mnt/fat0.");
         return None;

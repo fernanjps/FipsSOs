@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 long ctl_call(struct container_ctl_req *req, uint32_t op, uint32_t id) {
@@ -173,18 +174,19 @@ static int write_exact(int fd, const uint8_t *buf, size_t n) {
     return 0;
 }
 
-static void skip_tar_blocks(int tfd, uint64_t fsz) {
+static int skip_tar_blocks(int tfd, uint64_t fsz) {
     uint8_t trash[512];
-    uint64_t skip_blocks = (fsz + 511ULL) / 512ULL;
+    uint64_t skip_blocks = fsz / 512ULL + ((fsz % 512ULL) != 0);
     for (uint64_t b = 0; b < skip_blocks; b++) {
-        if (read_exact(tfd, trash, 512) != 0) break;
+        if (read_exact(tfd, trash, 512) != 0) return -1;
     }
+    return 0;
 }
 
 static int read_tar_text_payload(int tfd, uint64_t fsz, char *out, size_t cap) {
     size_t keep = (fsz < cap - 1) ? (size_t)fsz : (cap - 1);
     size_t got = 0;
-    uint64_t padded = ((fsz + 511ULL) / 512ULL) * 512ULL;
+    uint64_t padded = (fsz / 512ULL + ((fsz % 512ULL) != 0)) * 512ULL;
     uint8_t sec[512];
     uint64_t rem = padded;
     while (rem > 0) {
@@ -237,35 +239,17 @@ static void parse_pax_payload(const char *buf, char *pax_path, size_t pcap,
     }
 }
 
-int cmd_import(int argc, char **argv) {
-    if (argc < 4) {
-        fprintf(stderr, "Uso: docker import <archivo.tar> <repo:tag>\n");
-        return 1;
-    }
-    const char *tar_path = argv[2];
-    const char *repo_tag = argv[3];
-    int tfd = open(tar_path, O_RDONLY);
-    if (tfd < 0) { fprintf(stderr, "docker import: no se puede abrir '%s'\n", tar_path); return 1; }
-
-    int on_ext2 = use_ext2_store();
-    char root_path[64];
-    make_root_from_tag(repo_tag, root_path, sizeof(root_path));
-    mkdir_p(root_path);
-    char sub[80];
-    snprintf(sub, sizeof(sub), "%s/bin", root_path); mkdir_p(sub);
-    snprintf(sub, sizeof(sub), "%s/lib", root_path); mkdir_p(sub);
-    snprintf(sub, sizeof(sub), "%s/etc", root_path); mkdir_p(sub);
-    snprintf(sub, sizeof(sub), "%s/dev", root_path); mkdir_p(sub);
-    snprintf(sub, sizeof(sub), "%s/tmp", root_path); mkdir_p(sub);
-    snprintf(sub, sizeof(sub), "%s/proc", root_path); mkdir_p(sub);
-
+static int unpack_tar(int tfd, int counts[2]) {
+    const char *dirs[] = {"/bin", "/lib", "/etc", "/dev", "/tmp", "/proc"};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) mkdir_p(dirs[i]);
     uint8_t blk[512];
     int extracted = 0, links_cnt = 0;
     char ov_path[256] = {0}, ov_link[256] = {0};
     uint64_t ov_size = 0;
     int has_ov_size = 0;
 
-    while (read_exact(tfd, blk, 512) == 0) {
+    for (;;) {
+        if (read_exact(tfd, blk, 512) != 0) return 1;
         int all_zero = 1;
         for (int i = 0; i < 512; i++) if (blk[i] != 0) { all_zero = 0; break; }
         if (all_zero) break;
@@ -275,16 +259,16 @@ int cmd_import(int argc, char **argv) {
         char typeflag = (char)blk[156];
 
         if (typeflag == 'L') {
-            if (read_tar_text_payload(tfd, fsz, ov_path, sizeof(ov_path)) != 0) break;
+            if (read_tar_text_payload(tfd, fsz, ov_path, sizeof(ov_path)) != 0) return 1;
             continue;
         }
         if (typeflag == 'K') {
-            if (read_tar_text_payload(tfd, fsz, ov_link, sizeof(ov_link)) != 0) break;
+            if (read_tar_text_payload(tfd, fsz, ov_link, sizeof(ov_link)) != 0) return 1;
             continue;
         }
         if (typeflag == 'x' || typeflag == 'g') {
             char pax_buf[1024];
-            if (read_tar_text_payload(tfd, fsz, pax_buf, sizeof(pax_buf)) != 0) break;
+            if (read_tar_text_payload(tfd, fsz, pax_buf, sizeof(pax_buf)) != 0) return 1;
             if (typeflag == 'x') {
                 parse_pax_payload(pax_buf, ov_path, sizeof(ov_path), ov_link, sizeof(ov_link),
                                   &ov_size, &has_ov_size);
@@ -316,7 +300,7 @@ int cmd_import(int argc, char **argv) {
         const char *clean = sanitize_tar_rel(rel);
         if (*clean) {
             char dst[320];
-            snprintf(dst, sizeof(dst), "%.63s/%.250s", root_path, clean);
+            snprintf(dst, sizeof(dst), "/%s", clean);
             if (typeflag == '5') {
                 mkdir_p(dst);
                 chmod(dst, fmode ? fmode : 0755);
@@ -331,7 +315,7 @@ int cmd_import(int argc, char **argv) {
                 const char *lclean = sanitize_tar_rel(linkname);
                 if (*lclean) {
                     char target_full[320];
-                    snprintf(target_full, sizeof(target_full), "%.63s/%.250s", root_path, lclean);
+                    snprintf(target_full, sizeof(target_full), "/%s", lclean);
                     ensure_parent_dirs(dst);
                     if (link(target_full, dst) == 0) {
                         links_cnt++;
@@ -343,6 +327,7 @@ int cmd_import(int argc, char **argv) {
                 ensure_parent_dirs(dst);
                 mode_t cmode = fmode ? (mode_t)fmode : 0644;
                 int wfd = open(dst, O_CREAT | O_TRUNC | O_RDWR, cmode);
+                if (wfd < 0) return 1;
                 uint64_t rem = fsz;
                 uint64_t pad = (512ULL - (fsz & 511ULL)) & 511ULL;
                 uint8_t buf[4096];
@@ -361,10 +346,47 @@ int cmd_import(int argc, char **argv) {
                 continue;
             }
         }
-        skip_tar_blocks(tfd, fsz);
+        if (skip_tar_blocks(tfd, fsz) != 0) return 1;
     }
     close(tfd);
     sync();
+    counts[0] = extracted;
+    counts[1] = links_cnt;
+    return 0;
+}
+
+
+int cmd_import(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "Uso: docker import <archivo.tar> <repo:tag>\n");
+        return 1;
+    }
+    const char *tar_path = argv[2];
+    const char *repo_tag = argv[3];
+    int tfd = open(tar_path, O_RDONLY);
+    if (tfd < 0) { fprintf(stderr, "docker import: no se puede abrir '%s'\n", tar_path); return 1; }
+
+    int on_ext2 = use_ext2_store();
+    char root_path[64];
+    make_root_from_tag(repo_tag, root_path, sizeof(root_path));
+    mkdir_p(root_path);
+    int counts[2], report[2];
+    if (pipe(report) < 0) { close(tfd); return 1; }
+    pid_t worker = fork();
+    if (worker == 0) {
+        close(report[0]);
+        if (syscall(SYS_CHROOT_NR, root_path) < 0 || chdir("/") < 0) _exit(1);
+        if (unpack_tar(tfd, counts) != 0 ||
+            write_exact(report[1], (const uint8_t *)counts, sizeof(counts)) != 0) _exit(1);
+        _exit(0);
+    }
+    close(report[1]);
+    close(tfd);
+    int status = 0;
+    int ok = worker > 0 && waitpid(worker, &status, 0) == worker && WIFEXITED(status)
+        && WEXITSTATUS(status) == 0 && read_exact(report[0], (uint8_t *)counts, sizeof(counts)) == 0;
+    close(report[0]);
+    if (!ok) { fprintf(stderr, "docker import: extraccion incompleta\n"); return 1; }
 
     struct container_image_info img;
     memset(&img, 0, sizeof(img));
@@ -379,7 +401,7 @@ int cmd_import(int argc, char **argv) {
         return 1;
     }
     printf("Importado '%s' desde '%s' -> %s (%d archivos, %d links)\n",
-           repo_tag, tar_path, root_path, extracted, links_cnt);
+           repo_tag, tar_path, root_path, counts[0], counts[1]);
     return 0;
 }
 

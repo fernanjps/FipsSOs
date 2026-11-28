@@ -83,6 +83,7 @@ pub fn resolve_path_follow(
             queue.push_back(String::from(seg));
         }
     } else {
+        if !crate::container::inside_root(root_dir, cwd_phys) { return Err(-13); }
         let vcwd = crate::container::virtual_cwd(root_dir, cwd_phys);
         for seg in vcwd.split('/').filter(|s| !s.is_empty()) {
             parts.push(String::from(seg));

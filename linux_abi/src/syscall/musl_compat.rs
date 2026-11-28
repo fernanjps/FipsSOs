@@ -37,6 +37,42 @@ const MAX_ENOSYS_LOGS: u64 = 64;
 static ENOSYS_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 static SEEN_ENOSYS: SpinLock<[u64; 32]> = SpinLock::new([u64::MAX; 32]);
 static SLOT_UMASKS: SpinLock<[u16; 32]> = SpinLock::new([0o022u16; 32]);
+// Linux x86_64 kernel termios has 19 control characters (36 bytes total).
+const fn raw_termios() -> [u8; 36] {
+    let mut term = [0; 36];
+    term[8] = 0x30; // CS8
+    term[23] = 1; // VMIN
+    term
+}
+
+static TTY_TERMIOS: SpinLock<[u8; 36]> = SpinLock::new(raw_termios());
+
+pub(super) fn read_tty(addr: u64, len: usize) -> isize {
+    let settings = *TTY_TERMIOS.lock();
+    let mut bytes = [0u8; 128];
+    let limit = len.min(bytes.len());
+    if limit == 0 { return 0; }
+    let mut n = 0;
+    if settings[23] != 0 {
+        bytes[0] = ostd::arch::keyboard::wait_for_input_event();
+        n = 1;
+    }
+    while n < limit {
+        let Some(ch) = ostd::arch::keyboard::try_pop_key_nonblocking() else { break; };
+        bytes[n] = ch;
+        n += 1;
+    }
+    if write_user_bytes(addr, &bytes[..n]).is_err() { return -14; }
+    if settings[12] & 8 != 0 {
+        for &ch in &bytes[..n] {
+            ostd::early_print!("{}", ch as char);
+            ostd::fb_print!("{}", ch as char);
+        }
+    }
+    n as isize
+}
+
+static TTY_PGRP: AtomicU64 = AtomicU64::new(0);
 static SLOT_PGIDS: SpinLock<[u64; 32]> = SpinLock::new([0u64; 32]);
 
 /// Rate-limited, deduplicated serial tracer for unimplemented Linux syscalls returning `-ENOSYS`.
@@ -122,28 +158,17 @@ pub fn sys_setsid() -> i64 {
 
 pub fn sys_fchdir(fd: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
-    let path_opt = get_process_node(slot, fd)
-        .filter(|n| n.is_dir)
-        .map(|n| n.path)
-        .or_else(|| GLOBAL_VFS.lock().get_node(fd).filter(|n| n.is_dir).map(|n| n.path.clone()));
-    match path_opt {
-        Some(dir_path) => {
-            set_cwd(dir_path);
-            0
-        }
-        None => {
-            if get_process_node(slot, fd).is_some() || GLOBAL_VFS.lock().get_node(fd).is_some() {
-                -20 // -ENOTDIR
-            } else {
-                -9 // -EBADF
-            }
-        }
-    }
+    let Some(node) = get_process_node(slot, fd) else { return -9; };
+    if !node.is_dir { return -20; }
+    let root = crate::vfs::get_process_root(slot);
+    if !crate::container::inside_root(&root, &node.path) { return -13; }
+    set_cwd(node.path);
+    0
 }
 
 pub fn sys_getresuid(ruid_ptr: u64, euid_ptr: u64, suid_ptr: u64) -> i64 {
     for ptr in [ruid_ptr, euid_ptr, suid_ptr] {
-        if ptr != 0 && write_user_bytes(ptr, &0u32.to_le_bytes()).is_err() {
+        if ptr == 0 || write_user_bytes(ptr, &0u32.to_le_bytes()).is_err() {
             return -14; // -EFAULT
         }
     }
@@ -172,7 +197,8 @@ pub fn sys_mkdirat(dirfd: i64, path_addr: u64, mode: u64) -> i64 {
     super::fs_dir::create_dir_resolved(&resolved, mode)
 }
 
-pub fn sys_statx(dirfd: i64, path_addr: u64, flags: u64, _mask: u64, statx_ptr: u64) -> i64 {
+pub fn sys_statx(dirfd: i64, path_addr: u64, flags: u64, mask: u64, statx_ptr: u64) -> i64 {
+    if flags & !0x7900 != 0 || flags & 0x6000 == 0x6000 || mask & 0x80000000 != 0 { return -22; }
     if statx_ptr == 0 || validate_user_buffer(statx_ptr, 256, true).is_err() {
         return -14; // -EFAULT
     }
@@ -184,7 +210,7 @@ pub fn sys_statx(dirfd: i64, path_addr: u64, flags: u64, _mask: u64, statx_ptr: 
 
     let mut out = [0u8; 256];
     let blocks = (st_size.max(0) as u64).div_ceil(512);
-    out[0..4].copy_from_slice(&0x07FFu32.to_le_bytes()); // stx_mask (BASIC_STATS)
+    out[0..4].copy_from_slice(&0x071Fu32.to_le_bytes()); // type, mode, links, uid/gid, inode, size and blocks
     out[4..8].copy_from_slice(&4096u32.to_le_bytes()); // stx_blksize
     out[16..20].copy_from_slice(&(st_nlink.max(1) as u32).to_le_bytes()); // stx_nlink
     out[20..24].copy_from_slice(&0u32.to_le_bytes()); // stx_uid
@@ -219,7 +245,7 @@ pub fn sys_prctl(option: u64, arg2: u64) -> i64 {
     const PR_SET_NO_NEW_PRIVS: u64 = 38;
     match option {
         PR_GET_DUMPABLE => 1,
-        PR_SET_NO_NEW_PRIVS => 0,
+        PR_SET_NO_NEW_PRIVS => -95,
         PR_SET_NAME => {
             if let Ok(name) = super::fs_dir::read_user_cstr_path(arg2) {
                 ostd::scheduler::set_slot_name(ostd::scheduler::active_slot(), &name);
@@ -255,7 +281,7 @@ pub fn sys_utimensat(dirfd: i64, path_addr: u64, times_ptr: u64, flags: u64) -> 
         if get_process_node(slot, dirfd as u64).is_some()
             || GLOBAL_VFS.lock().get_node(dirfd as u64).is_some()
         {
-            return 0;
+            return -95;
         }
         return -9;
     }
@@ -265,7 +291,7 @@ pub fn sys_utimensat(dirfd: i64, path_addr: u64, times_ptr: u64, flags: u64) -> 
         Err(e) => return e,
     };
     if GLOBAL_VFS.lock().path_exists(&resolved) || crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {
-        0
+        -95
     } else {
         -2
     }
@@ -280,13 +306,13 @@ pub fn sys_chown_at(dirfd: i64, path_addr: u64, flags: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if GLOBAL_VFS.lock().path_exists(&resolved) { 0 } else { -2 }
+    if GLOBAL_VFS.lock().path_exists(&resolved) { -95 } else { -2 }
 }
 
 pub fn sys_fchown(fd: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
-    if get_process_node(slot, fd).is_some() || GLOBAL_VFS.lock().get_node(fd).is_some() {
-        0
+    if get_process_node(slot, fd).is_some() {
+        -95
     } else {
         -9
     }
@@ -351,25 +377,26 @@ pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
             if arg == 0 {
                 return Some(-14); // -EFAULT
             }
-            let termios = [0u8; 60];
+            let termios = *TTY_TERMIOS.lock();
             Some(if write_user_bytes(arg, &termios).is_err() { -14 } else { 0 })
         }
         TIOCGWINSZ => {
             if arg == 0 {
                 return Some(-14); // -EFAULT
             }
+            let (cols, rows, width, height) = ostd::fb_console::terminal_size();
             let mut winsz = [0u8; 8];
-            winsz[0..2].copy_from_slice(&25u16.to_le_bytes());
-            winsz[2..4].copy_from_slice(&80u16.to_le_bytes());
-            winsz[4..6].copy_from_slice(&1280u16.to_le_bytes());
-            winsz[6..8].copy_from_slice(&800u16.to_le_bytes());
+            winsz[0..2].copy_from_slice(&rows.to_le_bytes());
+            winsz[2..4].copy_from_slice(&cols.to_le_bytes());
+            winsz[4..6].copy_from_slice(&width.to_le_bytes());
+            winsz[6..8].copy_from_slice(&height.to_le_bytes());
             Some(if write_user_bytes(arg, &winsz).is_err() { -14 } else { 0 })
         }
         TIOCGPGRP => {
             if arg == 0 {
                 return Some(-14); // -EFAULT
             }
-            let pgid = (active_pgid() as i32).to_le_bytes();
+            let pgid = (TTY_PGRP.load(Ordering::Acquire) as i32).to_le_bytes();
             Some(if write_user_bytes(arg, &pgid).is_err() { -14 } else { 0 })
         }
         TIOCSPGRP => {
@@ -377,8 +404,23 @@ pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
             if arg == 0 || read_user_bytes(arg, &mut buf).is_err() {
                 return Some(-14);
             }
-            Some(sys_setpgid(0, i32::from_le_bytes(buf) as i64))
+            let pgid = i32::from_le_bytes(buf);
+            if pgid <= 0 { return Some(-22); }
+            TTY_PGRP.store(pgid as u64, Ordering::Release);
+            Some(0)
         }
-        _ => Some(0), // TCSETS / TCSETSW / TCSETSF
+        _ => {
+            let mut requested = [0u8; 36];
+            if read_user_bytes(arg, &mut requested).is_err() { return Some(-14); }
+            let mut supported = raw_termios();
+            supported[12] = requested[12] & 8; // ECHO
+            supported[23] = requested[23].min(1); // VMIN 0 or 1
+            if requested != supported { return Some(-95); }
+            if request == 0x5404 {
+                while ostd::arch::keyboard::try_pop_key_nonblocking().is_some() {}
+            }
+            *TTY_TERMIOS.lock() = requested;
+            Some(0)
+        }
     }
 }

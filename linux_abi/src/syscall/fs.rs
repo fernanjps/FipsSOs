@@ -56,6 +56,7 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
                     return 0;
                 }
                 drop(p);
+                if node.status_flags() & 0x800 != 0 { return -11; }
                 ostd::scheduler::on_sys_sched_yield(0, 0);
             }
         }
@@ -120,65 +121,8 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         return -14; // -EFAULT
     }
 
-    // Interactive character-at-a-time read (used by interactive shell / ANSI escape navigation)
-    if len == 1 {
-        let ch = ostd::arch::keyboard::wait_for_input_event();
-        if write_user_bytes(user_buf_vaddr, &[ch]).is_err() {
-            return -14;
-        }
-        return 1;
-    }
+    super::musl_compat::read_tty(user_buf_vaddr, len)
 
-    let max_len = len.min(128);
-    let mut line_buf = [0u8; 128];
-    let mut pos = 0usize;
-
-    loop {
-        let ch = ostd::arch::keyboard::wait_for_input_event();
-        match ch {
-            b'\n' | b'\r' => {
-                ostd::early_print!("\n");
-                ostd::fb_print!("\n");
-                if pos < max_len {
-                    line_buf[pos] = b'\n';
-                    pos += 1;
-                }
-                break;
-            }
-            0x08 | 0x7F => {
-                if pos > 0 {
-                    pos -= 1;
-                    line_buf[pos] = 0;
-                    ostd::early_print!("\x08 \x08");
-                    ostd::fb_print!("\x08");
-                }
-            }
-            0x1B => {
-                if pos + 1 < max_len {
-                    line_buf[pos] = 0x1B;
-                    pos += 1;
-                }
-            }
-            byte if (0x20..=0x7E).contains(&byte) => {
-                if pos + 1 < max_len {
-                    line_buf[pos] = byte;
-                    pos += 1;
-                    let echo = [byte];
-                    if let Ok(s) = core::str::from_utf8(&echo) {
-                        ostd::early_print!("{}", s);
-                        ostd::fb_print!("{}", s);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if write_user_bytes(user_buf_vaddr, &line_buf[..pos]).is_err() {
-        return -14; // -EFAULT
-    }
-
-    pos as isize
 }
 
 
@@ -357,6 +301,8 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
                 }
                 let res = pipe.lock().write(&kernel_buf[..chunk]);
                 match res {
+                    Ok(0) if node.status_flags() & 0x800 != 0 => return if written == 0 { -11 } else { written as isize },
+                    Ok(0) => { ostd::scheduler::on_sys_sched_yield(0, 0); }
                     Ok(n) => {
                         written += n;
                         if n < chunk {
@@ -405,7 +351,7 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         while written < len {
             let chunk = core::cmp::min(len - written, kernel_buf.len());
             if read_user_bytes(user_buf_vaddr + (written as u64), &mut kernel_buf[..chunk]).is_err() {
-                break;
+                return if written == 0 { -14 } else { written as isize };
             }
             match GLOBAL_VFS.lock().write_node_vmo(&mut pnode, &kernel_buf[..chunk]) {
                 Ok(n) => {
@@ -522,33 +468,25 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     }
     let slot = ostd::scheduler::active_slot();
     let proc_node = get_process_node(slot, fd);
-    if let Some(mut pnode) = process_only_regular_node(slot, fd, &proc_node) {
+    if let Some(pnode) = process_only_regular_node(slot, fd, &proc_node) {
+        let _vfs = GLOBAL_VFS.lock();
         const SEEK_SET: u64 = 0;
         const SEEK_CUR: u64 = 1;
         const SEEK_END: u64 = 2;
         let new_offset = match whence {
             SEEK_SET => offset,
-            SEEK_CUR => (pnode.offset as i64).saturating_add(offset),
+            SEEK_CUR => (pnode.position() as i64).saturating_add(offset),
             SEEK_END => (pnode.file_size as i64).saturating_add(offset),
             _ => return -22,
         };
         if new_offset < 0 {
             return -22;
         }
-        pnode.offset = new_offset as usize;
+        pnode.seek_to(new_offset as usize);
         update_process_node(slot, fd, pnode);
         return new_offset;
     }
-    match GLOBAL_VFS.lock().lseek(fd, offset, whence) {
-        Ok(pos) => {
-            if let Some(mut pnode) = proc_node {
-                pnode.offset = pos as usize;
-                update_process_node(slot, fd, pnode);
-            }
-            pos as i64
-        }
-        Err(e) => e,
-    }
+    GLOBAL_VFS.lock().lseek(fd, offset, whence).map_or_else(|e| e, |pos| pos as i64)
 }
 
 

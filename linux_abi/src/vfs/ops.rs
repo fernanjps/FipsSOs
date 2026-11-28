@@ -78,7 +78,8 @@ impl CapabilityVfs {
 
         if self.is_directory(&path) {
             let fd = self.alloc_fd();
-            let node = VfsDeviceNode::new_dir(fd, path);
+            let mut node = VfsDeviceNode::new_dir(fd, path);
+            node.flags = flags;
             self.devices.insert(fd, node);
             return Ok(fd);
         }
@@ -106,7 +107,7 @@ impl CapabilityVfs {
 
             let mut node = VfsDeviceNode::new_vmo(fd, path.clone(), meta.handle, meta.file_size, meta.is_device);
             node.flags = flags;
-            node.offset = if (flags & O_APPEND) != 0 { meta.file_size } else { 0 };
+            node.seek_to(if (flags & O_APPEND) != 0 { meta.file_size } else { 0 });
 
             if let Some(text) = dynamic_sysfs_text(&path)? {
                 if let Ok(entry) = self.handle_table.get(node.handle, Rights::READ) {
@@ -239,8 +240,8 @@ impl CapabilityVfs {
             return ostd::arch::x86_64::audio::read_audio(dst);
         }
         if let Some(target) = super::block_dev::resolve_block_target(&node.path) {
-            let n = super::block_dev::read_block_target_bytes(target, node.offset as u64, dst).map_err(|_| -5i64)?;
-            node.offset += n;
+            let n = super::block_dev::read_block_target_bytes(target, node.position() as u64, dst).map_err(|_| -5i64)?;
+            node.advance(n);
             return Ok(n);
         }
 
@@ -250,16 +251,16 @@ impl CapabilityVfs {
             .map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
 
-        if node.offset >= node.file_size {
+        if node.position() >= node.file_size {
             return Ok(0); // EOF
         }
-        let available = node.file_size - node.offset;
-        let start_off = node.offset;
+        let available = node.file_size - node.position();
+        let start_off = node.position();
         let to_read = dst.len().min(available);
         if to_read > 0 {
             vmo.read(start_off, &mut dst[..to_read]).map_err(|_| -22i64)?;
             super::page_cache::overlay_read(&node.path, start_off, &mut dst[..to_read]);
-            node.offset += to_read;
+            node.advance(to_read);
         }
         Ok(to_read)
     }
@@ -297,8 +298,8 @@ impl CapabilityVfs {
             return ostd::arch::x86_64::audio::write_audio(src);
         }
         if let Some(target) = super::block_dev::resolve_block_target(&node.path) {
-            let n = super::block_dev::write_block_target_bytes(target, node.offset as u64, src).map_err(|_| -5i64)?;
-            node.offset += n;
+            let n = super::block_dev::write_block_target_bytes(target, node.position() as u64, src).map_err(|_| -5i64)?;
+            node.advance(n);
             return Ok(n);
         }
         if node.path == PATH_BAT0_PROFILE {
@@ -321,13 +322,13 @@ impl CapabilityVfs {
             .map(|(sz, _)| *sz)
             .unwrap_or(node.file_size)
             .max(node.file_size);
-        if (node.flags & 0x400) != 0 {
-            node.offset = cur_size;
+        if (node.status_flags() & 0x400) != 0 {
+            node.seek_to(cur_size);
         }
 
-        let write_end = node.offset.saturating_add(src.len());
+        let write_end = node.position().saturating_add(src.len());
         let to_write = if write_end > vmo.size_bytes() {
-            let avail = vmo.size_bytes().saturating_sub(node.offset);
+            let avail = vmo.size_bytes().saturating_sub(node.position());
             if avail == 0 {
                 return Err(-28i64); // -ENOSPC
             }
@@ -336,18 +337,18 @@ impl CapabilityVfs {
             src.len()
         };
 
-        if node.offset > cur_size {
-            let gap = node.offset - cur_size;
+        if node.position() > cur_size {
+            let gap = node.position() - cur_size;
             let zeros = alloc::vec![0u8; gap.min(vmo.size_bytes().saturating_sub(cur_size))];
             if !zeros.is_empty() {
                 vmo.write(cur_size, &zeros).map_err(|_| -22i64)?;
             }
         }
-        let write_start = node.offset;
+        let write_start = node.position();
         vmo.write(write_start, &src[..to_write]).map_err(|_| -22i64)?;
         super::page_cache::overlay_write(&node.path, write_start, &src[..to_write]);
-        node.offset += to_write;
-        node.file_size = cur_size.max(node.offset);
+        node.advance(to_write);
+        node.file_size = cur_size.max(node.position());
         node.dirty = true;
         let shared_handle = node.handle;
         let updated_size = node.file_size;
@@ -383,15 +384,15 @@ impl CapabilityVfs {
 
         let new_offset = match whence {
             SEEK_SET => offset,
-            SEEK_CUR => (node.offset as i64).saturating_add(offset),
+            SEEK_CUR => (node.position() as i64).saturating_add(offset),
             SEEK_END => end_size.saturating_add(offset),
             _ => return Err(-22i64),
         };
         if new_offset < 0 {
             return Err(-22i64);
         }
-        node.offset = new_offset as usize;
-        Ok(node.offset as u64)
+        node.seek_to(new_offset as usize);
+        Ok(node.position() as u64)
     }
 
     /// Creates an anonymous unidirectional pipe.

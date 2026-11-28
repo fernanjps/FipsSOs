@@ -152,11 +152,11 @@ pub fn try_unlocked_sock_or_block_rw(
 ) -> Option<isize> {
     let pnode = super::get_process_node(slot, fd);
     let (sock_opt, unix_opt, block_opt) = if let Some(ref n) = pnode {
-        (n.socket_id, n.unix_sock_id, resolve_block_target(&n.path).map(|t| (t, n.offset)))
+        (n.socket_id, n.unix_sock_id, resolve_block_target(&n.path).map(|t| (t, n.position())))
     } else {
         let vfs = crate::syscall::GLOBAL_VFS.lock();
         if let Some(n) = vfs.get_node(fd) {
-            (n.socket_id, n.unix_sock_id, resolve_block_target(&n.path).map(|t| (t, n.offset)))
+            (n.socket_id, n.unix_sock_id, resolve_block_target(&n.path).map(|t| (t, n.position())))
         } else {
             (None, None, None)
         }
@@ -261,12 +261,12 @@ pub fn try_unlocked_sock_or_block_rw(
             }
         }
     }
-    if let Some(mut updated) = pnode {
-        updated.offset = off;
+    if let Some(updated) = pnode {
+        updated.seek_to(off);
         super::update_process_node(slot, fd, updated);
     }
     if let Some(gnode) = crate::syscall::GLOBAL_VFS.lock().get_node_mut(fd) {
-        gnode.offset = off;
+        gnode.seek_to(off);
     }
     Some(done as isize)
 }

@@ -261,7 +261,8 @@ pub fn chmod(vfs_path: &str, mode: u16) -> Result<(), i64> {
 }
 
 pub fn flush() {
-    if let Some(fs) = EXT2_FS.lock().as_ref() {
-        let _ = flush_device_cache(fs.span.dev);
+    let device = EXT2_FS.lock().as_ref().map(|fs| fs.span.dev);
+    if let Some(dev) = device {
+        let _ = flush_device_cache(dev);
     }
 }

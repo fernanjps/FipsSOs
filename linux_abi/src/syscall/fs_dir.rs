@@ -88,7 +88,7 @@ pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
         if !pnode.is_dir {
             return -20; // -ENOTDIR
         }
-        (pnode.path.clone(), pnode.offset)
+        (pnode.path.clone(), pnode.position())
     } else {
         let node = match vfs.get_node(fd) {
             Some(n) => n,
@@ -97,7 +97,7 @@ pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
         if !node.is_dir {
             return -20; // -ENOTDIR
         }
-        (node.path.clone(), node.offset)
+        (node.path.clone(), node.position())
     };
 
     let entries = vfs.list_directory(&dir_path);
@@ -149,10 +149,10 @@ pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
     }
 
     if let Some(ref mut pnode) = proc_node {
-        pnode.offset = next_offset;
+        pnode.seek_to(next_offset);
         crate::vfs::update_process_node(slot, fd, pnode.clone());
     } else if let Some(node) = vfs.get_node_mut(fd) {
-        node.offset = next_offset;
+        node.seek_to(next_offset);
     }
 
     written as i64

@@ -38,13 +38,13 @@ pub struct Fat32Partition {
 }
 
 /// Invalida las entradas cacheadas del controlador primario al montar/remontar volúmenes.
-pub fn invalidate_sector_cache() {
-    ostd::storage::cache::invalidate_device(BlockDeviceId::Sata0);
+pub fn invalidate_sector_cache() -> Result<(), &'static str> {
+    ostd::storage::cache::invalidate_device(BlockDeviceId::Sata0)
 }
 
 /// Invalida las entradas cacheadas de un dispositivo de bloques específico.
-pub fn invalidate_device_sector_cache(dev: BlockDeviceId) {
-    ostd::storage::cache::invalidate_device(dev);
+pub fn invalidate_device_sector_cache(dev: BlockDeviceId) -> Result<(), &'static str> {
+    ostd::storage::cache::invalidate_device(dev)
 }
 
 /// Lee un sector de 512 bytes relativo al inicio de la partición FAT32 usando la caché LRU del kernel.

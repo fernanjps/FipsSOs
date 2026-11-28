@@ -94,11 +94,34 @@ __fipsos_enter_ap_ring3:
     mov rsp, gs:[0x00]
     jmp __fipsos_restore_user_ctx_common
 
-__fipsos_restore_user_ctx_common:
-    /* rdi = *const UserCpuContext (64-byte aligned, XSAVE64 at +0, IrqTrapFrame at +832) */
+/* rdi points to the aligned context. Only the no-XSAVE CPU profile takes the legacy path. */
+.global __fipsos_save_fpu
+__fipsos_save_fpu:
     mov eax, dword ptr [rip + __FIPSOS_XCR0_LO]
+    test eax, eax
+    jz .Lsave_legacy
+    xor edx, edx
+    xsave64 [rdi]
+    ret
+.Lsave_legacy:
+    fxsave64 [rdi]
+    ret
+
+.global __fipsos_restore_fpu
+__fipsos_restore_fpu:
+    mov eax, dword ptr [rip + __FIPSOS_XCR0_LO]
+    test eax, eax
+    jz .Lrestore_legacy
     xor edx, edx
     xrstor64 [rdi]
+    ret
+.Lrestore_legacy:
+    fxrstor64 [rdi]
+    ret
+
+__fipsos_restore_user_ctx_common:
+    /* rdi = *const UserCpuContext (64-byte aligned, XSAVE64 at +0, IrqTrapFrame at +832) */
+    call __fipsos_restore_fpu
 
     mov ax, 0x1b
     mov ds, ax

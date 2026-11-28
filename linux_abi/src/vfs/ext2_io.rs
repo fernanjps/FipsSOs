@@ -128,6 +128,7 @@ pub fn open_ext2_direct(
                 st.size as usize
             }
         }
+        Err(e) if e != -2 => return Err(e),
         Err(_) => {
             if (flags & O_CREAT) != 0 && (flags & O_DIRECTORY) == 0 {
                 let perm = if mode == 0 { 0o644 } else { (mode & 0o777) as u16 };
@@ -142,26 +143,26 @@ pub fn open_ext2_direct(
     let fd = vfs.alloc_fd();
     let mut node = VfsDeviceNode::new_vmo(fd, String::from(path), HandleId::null(), file_size, false);
     node.flags = flags;
-    node.offset = if (flags & O_APPEND) != 0 { file_size } else { 0 };
+    node.seek_to(if (flags & O_APPEND) != 0 { file_size } else { 0 });
     vfs.devices_insert(fd, node);
     Ok(fd)
 }
 
-/// Streams a read directly from `ext2` + Page Cache coherency overlay, advancing `node.offset`.
+/// Streams a read directly from `ext2` + Page Cache coherency overlay, advancing `node.position()`.
 pub fn read_ext2_node(node: &mut VfsDeviceNode, dst: &mut [u8]) -> Result<usize, i64> {
     if let Some(res) = try_read_virtual_char_dev(&node.path, dst) {
         return res;
     }
-    let off = node.offset;
+    let off = node.position();
     let n = crate::ext2::read_file(&node.path, off, dst)?;
     if n > 0 {
         super::page_cache::overlay_read(&node.path, off, &mut dst[..n]);
-        node.offset = off.saturating_add(n);
+        node.seek_to(off.saturating_add(n));
     }
     Ok(n)
 }
 
-/// Streams a write directly to `ext2` + Page Cache coherency overlay, advancing `node.offset`.
+/// Streams a write directly to `ext2` + Page Cache coherency overlay, advancing `node.position()`.
 pub fn write_ext2_node(node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i64> {
     if is_virtual_byte_dev(&node.path) {
         return Ok(src.len());
@@ -174,17 +175,17 @@ pub fn write_ext2_node(node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i6
         return Ok(src.len());
     }
     const O_APPEND: u64 = 0x400;
-    if (node.flags & O_APPEND) != 0 {
+    if (node.status_flags() & O_APPEND) != 0 {
         if let Ok(st) = crate::ext2::stat_path(&node.path) {
-            node.offset = st.size as usize;
+            node.seek_to(st.size as usize);
         }
     }
-    let off = node.offset;
+    let off = node.position();
     let w = crate::ext2::write_file(&node.path, off, src, true, false)?;
     if w > 0 {
         super::page_cache::overlay_write(&node.path, off, &src[..w]);
-        node.offset = off.saturating_add(w);
-        node.file_size = node.file_size.max(node.offset);
+        node.seek_to(off.saturating_add(w));
+        node.file_size = node.file_size.max(node.position());
     }
     Ok(w)
 }

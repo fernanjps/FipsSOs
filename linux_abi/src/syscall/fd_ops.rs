@@ -6,13 +6,14 @@ use ostd::arch::syscall::write_user_bytes;
 use ostd::sync::SpinLock;
 
 use crate::vfs::fd_table::{
-    alloc_unified_fd, get_process_node, insert_process_fd, remove_process_fd,
-    reserve_unified_fd, PROCESS_FD_MAP,
+    alloc_unified_fd, get_process_node, remove_process_fd,
+    replace_table_fd, PROCESS_FD_MAP,
 };
 use crate::vfs::{KernelPipe, ProcessFdTable, VfsDeviceNode, FD_STDERR, FD_STDOUT};
 
 use super::fs::finish_orphan_nodes;
 use super::GLOBAL_VFS;
+
 
 pub const F_DUPFD: u64 = 0;
 pub const F_GETFD: u64 = 1;
@@ -87,11 +88,12 @@ pub fn sys_pipe2(pipefd_addr: u64, flags: u64) -> i64 {
     let mut r_node = VfsDeviceNode::new_pipe(r_fd, alloc::sync::Arc::clone(&pipe), false);
     r_node.flags |= fd_flags;
     let mut w_node = VfsDeviceNode::new_pipe(w_fd, pipe, true);
-    w_node.flags |= fd_flags;
+    w_node.flags |= fd_flags | 1;
 
+    let owner = ostd::scheduler::slot_fd_owner(slot);
     {
         let mut map = PROCESS_FD_MAP.lock();
-        let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
+        let table = map.entry(owner).or_insert_with(ProcessFdTable::new);
         table.descriptors.insert(r_fd, r_node);
         table.descriptors.insert(w_fd, w_node);
         if w_fd >= table.next_fd {
@@ -110,16 +112,15 @@ pub fn sys_pipe2(pipefd_addr: u64, flags: u64) -> i64 {
     0
 }
 
-fn lookup_fd_node(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
-    get_process_node(slot, fd).or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned())
-}
-
-fn dup_fd_impl(oldfd: u64, newfd: u64, cloexec: bool) -> i64 {
-    let slot = ostd::scheduler::active_slot();
-    let mut cloned = match lookup_fd_node(slot, oldfd) {
-        Some(n) => n,
-        None => return -9, // -EBADF
-    };
+fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 {
+    if target > i32::MAX as u64 { return if find_free { -22 } else { -9 }; }
+    let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
+    let mut map = PROCESS_FD_MAP.lock();
+    let table = map.entry(owner).or_insert_with(ProcessFdTable::new);
+    let Some(mut cloned) = table.descriptors.get(&oldfd).cloned() else { return -9; };
+    let mut newfd = target;
+    while find_free && table.descriptors.contains_key(&newfd) { newfd += 1; }
+    if newfd > i32::MAX as u64 { return -24; }
     cloned.fd = newfd;
     if cloexec {
         cloned.flags |= 0x80000;
@@ -134,9 +135,9 @@ fn dup_fd_impl(oldfd: u64, newfd: u64, cloexec: bool) -> i64 {
             pipe.readers_count += 1;
         }
     }
-    insert_process_fd(slot, newfd, cloned)
-        .into_iter()
-        .for_each(|prev| finish_orphan_nodes(alloc::vec![prev]));
+    let displaced = replace_table_fd(table, newfd, cloned);
+    drop(map);
+    if let Some(prev) = displaced { finish_orphan_nodes(alloc::vec![prev]); }
     newfd as i64
 }
 
@@ -150,9 +151,9 @@ pub fn sys_dup(oldfd: u64) -> i64 {
 pub fn sys_dup2(oldfd: u64, newfd: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
     if oldfd == newfd {
-        return if lookup_fd_node(slot, oldfd).is_some() { newfd as i64 } else { -9 };
+        return if get_process_node(slot, oldfd).is_some() { newfd as i64 } else { -9 };
     }
-    dup_fd_impl(oldfd, newfd, false)
+    duplicate_fd(oldfd, newfd, false, false)
 }
 
 /// Linux `sys_dup3` (syscall 292): duplicates an open file descriptor with optional `O_CLOEXEC`.
@@ -160,80 +161,26 @@ pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> i64 {
     if oldfd == newfd || (flags & !0x80000) != 0 {
         return -22; // -EINVAL
     }
-    dup_fd_impl(oldfd, newfd, (flags & 0x80000) != 0)
+    duplicate_fd(oldfd, newfd, false, (flags & 0x80000) != 0)
 }
 
 /// Linux `sys_fcntl` (syscall 72): file descriptor duplication and flag control.
 pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
-    let slot = ostd::scheduler::active_slot();
-
+    if cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC {
+        return duplicate_fd(fd, arg, true, cmd == F_DUPFD_CLOEXEC);
+    }
+    let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
+    let mut map = PROCESS_FD_MAP.lock();
+    let table = map.entry(owner).or_insert_with(ProcessFdTable::new);
+    let Some(node) = table.descriptors.get_mut(&fd) else { return -9; };
     match cmd {
-        F_DUPFD | F_DUPFD_CLOEXEC => {
-            let source = match lookup_fd_node(slot, fd) {
-                Some(n) => n,
-                None => return -9, // -EBADF
-            };
-            let mut candidate = arg;
-            while lookup_fd_node(slot, candidate).is_some() {
-                candidate += 1;
-            }
-            if candidate >= 10 {
-                reserve_unified_fd(candidate);
-            }
-            let mut cloned = source;
-            cloned.fd = candidate;
-            if cmd == F_DUPFD_CLOEXEC {
-                cloned.flags |= 0x80000;
-            } else {
-                cloned.flags &= !0x80000;
-            }
-            if let Some(ref p) = cloned.pipe {
-                let mut pipe = p.lock();
-                if cloned.is_pipe_write {
-                    pipe.writers_count += 1;
-                } else {
-                    pipe.readers_count += 1;
-                }
-            }
-            insert_process_fd(slot, candidate, cloned);
-            candidate as i64
-        }
-        F_GETFD => {
-            let node = match lookup_fd_node(slot, fd) {
-                Some(n) => n,
-                None => return -9, // -EBADF
-            };
-            if (node.flags & 0x80000) != 0 {
-                FD_CLOEXEC as i64
-            } else {
-                0
-            }
-        }
+        F_GETFD => i64::from(node.flags & 0x80000 != 0),
         F_SETFD => {
-            if let Some(mut node) = lookup_fd_node(slot, fd) {
-                if (arg & FD_CLOEXEC) != 0 {
-                    node.flags |= 0x80000;
-                } else {
-                    node.flags &= !0x80000;
-                }
-                insert_process_fd(slot, fd, node);
-                return 0;
-            }
-            if fd <= 2 { 0 } else { -9 }
+            node.flags = (node.flags & !0x80000) | ((arg & FD_CLOEXEC) << 19);
+            0
         }
-        F_GETFL => match lookup_fd_node(slot, fd) {
-            Some(node) => (node.flags & !0x80000) as i64,
-            None => -9,
-        },
-        F_SETFL => {
-            if let Some(mut node) = lookup_fd_node(slot, fd) {
-                let keep = node.flags & (0x3 | 0x80000);
-                node.flags = (arg & !(0x3 | 0x80000)) | keep;
-                insert_process_fd(slot, fd, node);
-                return 0;
-            }
-            if fd <= 2 { 0 } else { -9 }
-        }
-        _ => -22, // -EINVAL
+        F_GETFL => node.status_flags() as i64,
+        F_SETFL => { node.set_status_flags(arg); 0 }
+        _ => -22,
     }
 }

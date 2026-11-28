@@ -1,0 +1,250 @@
+#![forbid(unsafe_code)]
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
+use kernel_objects::HandleId;
+use ostd::sync::SpinLock;
+use super::{KernelPipe, FD_STDIN};
+
+/// Metadata for a virtual device node, file, directory, or pipe backed by a Vmo or kernel circular pipe.
+#[derive(Clone)]
+pub struct VfsDeviceNode {
+    pub fd: u64,
+    pub path: String,
+    pub handle: HandleId,
+    pub file_size: usize,
+    pub is_device: bool,
+    cursor: Arc<core::sync::atomic::AtomicUsize>,
+    status: Arc<core::sync::atomic::AtomicU64>,
+    pub flags: u64,
+    pub is_dir: bool,
+    pub dirty: bool,
+    pub pipe: Option<Arc<SpinLock<KernelPipe>>>,
+    pub is_pipe_write: bool,
+    pub socket_id: Option<u64>,
+    pub epoll_id: Option<u64>,
+    pub perf_id: Option<u64>,
+    pub unix_sock_id: Option<u64>,
+}
+
+impl core::fmt::Debug for VfsDeviceNode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VfsDeviceNode")
+            .field("fd", &self.fd)
+            .field("path", &self.path)
+            .field("handle", &self.handle)
+            .field("file_size", &self.file_size)
+            .field("is_device", &self.is_device)
+            .field("offset", &self.position())
+            .field("flags", &self.flags)
+            .field("is_dir", &self.is_dir)
+            .field("is_pipe_write", &self.is_pipe_write)
+            .field("socket_id", &self.socket_id)
+            .field("epoll_id", &self.epoll_id)
+            .field("perf_id", &self.perf_id)
+            .field("unix_sock_id", &self.unix_sock_id)
+            .finish()
+    }
+}
+
+impl VfsDeviceNode {
+    pub fn position(&self) -> usize { self.cursor.load(Ordering::Relaxed) }
+    pub fn seek_to(&self, offset: usize) { self.cursor.store(offset, Ordering::Relaxed); }
+    pub fn advance(&self, bytes: usize) { self.cursor.fetch_add(bytes, Ordering::Relaxed); }
+
+    // pread/pwrite operate on a private cursor and never modify the shared file description.
+    pub fn positional_io(&mut self, offset: usize) {
+        self.cursor = Arc::new(core::sync::atomic::AtomicUsize::new(offset));
+        self.flags = self.status_flags() & !0x400;
+        self.status = Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX));
+    }
+
+    pub fn status_flags(&self) -> u64 {
+        let flags = self.flags & !(0x80000 | 0x40 | 0x80 | 0x200);
+        let mutable = self.status.load(Ordering::Relaxed);
+        if mutable == u64::MAX { flags } else { (flags & !0xc00) | mutable }
+    }
+
+    pub fn set_status_flags(&self, flags: u64) {
+        self.status.store(flags & 0xc00, Ordering::Relaxed);
+    }
+
+    pub fn same_description(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cursor, &other.cursor)
+    }
+
+    pub fn new_vmo(
+        fd: u64,
+        path: String,
+        handle: HandleId,
+        file_size: usize,
+        is_device: bool,
+    ) -> Self {
+        Self {
+            fd,
+            path,
+            handle,
+            file_size,
+            is_device,
+            cursor: Arc::default(),
+            status: Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
+            flags: 0,
+            is_dir: false,
+            dirty: false,
+            pipe: None,
+            is_pipe_write: false,
+            socket_id: None,
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: None,
+        }
+    }
+
+    pub fn new_dir(fd: u64, path: String) -> Self {
+        Self {
+            fd,
+            path,
+            handle: HandleId::null(),
+            file_size: 0,
+            is_device: false,
+            cursor: Arc::default(),
+            status: Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
+            flags: 0,
+            is_dir: true,
+            dirty: false,
+            pipe: None,
+            is_pipe_write: false,
+            socket_id: None,
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: None,
+        }
+    }
+
+    pub fn new_socket(fd: u64, socket_id: u64) -> Self {
+        Self {
+            fd,
+            path: alloc::format!("socket:[{}]", socket_id),
+            handle: HandleId::null(),
+            file_size: 0,
+            is_device: false,
+            cursor: Arc::default(),
+            status: Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
+            flags: 0,
+            is_dir: false,
+            dirty: false,
+            pipe: None,
+            is_pipe_write: false,
+            socket_id: Some(socket_id),
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: None,
+        }
+    }
+
+    pub fn new_epoll(fd: u64, epoll_id: u64) -> Self {
+        Self {
+            fd,
+            path: alloc::format!("anon_inode:[eventpoll:{}]", epoll_id),
+            handle: HandleId::null(),
+            file_size: 0,
+            is_device: false,
+            cursor: Arc::default(),
+            status: Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
+            flags: 0,
+            is_dir: false,
+            dirty: false,
+            pipe: None,
+            is_pipe_write: false,
+            socket_id: None,
+            epoll_id: Some(epoll_id),
+            perf_id: None,
+            unix_sock_id: None,
+        }
+    }
+
+    pub fn new_perf(fd: u64, perf_id: u64) -> Self {
+        Self {
+            fd,
+            path: alloc::format!("anon_inode:[perf_event:{}]", perf_id),
+            handle: HandleId::null(),
+            file_size: 0,
+            is_device: false,
+            cursor: Arc::default(),
+            status: Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
+            flags: 0,
+            is_dir: false,
+            dirty: false,
+            pipe: None,
+            is_pipe_write: false,
+            socket_id: None,
+            epoll_id: None,
+            perf_id: Some(perf_id),
+            unix_sock_id: None,
+        }
+    }
+
+    pub fn new_unix_socket(fd: u64, unix_sock_id: u64, flags: u64) -> Self {
+        Self {
+            fd,
+            path: alloc::format!("unix:[{}]", unix_sock_id),
+            handle: HandleId::null(),
+            file_size: 0,
+            is_device: false,
+            cursor: Arc::default(),
+            status: Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
+            flags,
+            is_dir: false,
+            dirty: false,
+            pipe: None,
+            is_pipe_write: false,
+            socket_id: None,
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: Some(unix_sock_id),
+        }
+    }
+
+    pub fn new_console(fd: u64, name: &str) -> Self {
+        Self {
+            fd,
+            path: String::from(name),
+            handle: HandleId::null(),
+            file_size: 0,
+            is_device: true,
+            cursor: Arc::default(),
+            status: Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
+            flags: 0,
+            is_dir: false,
+            dirty: false,
+            pipe: None,
+            is_pipe_write: fd != FD_STDIN,
+            socket_id: None,
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: None,
+        }
+    }
+
+    pub fn new_pipe(fd: u64, pipe: Arc<SpinLock<KernelPipe>>, is_pipe_write: bool) -> Self {
+        Self {
+            fd,
+            path: alloc::format!("pipe:[{}]", fd),
+            handle: HandleId::null(),
+            file_size: 0,
+            is_device: false,
+            cursor: Arc::default(),
+            status: Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
+            flags: 0,
+            is_dir: false,
+            dirty: false,
+            pipe: Some(pipe),
+            is_pipe_write,
+            socket_id: None,
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: None,
+        }
+    }
+}

@@ -42,7 +42,7 @@ pub fn sys_fork(_frame: &TrapFrame) -> SyscallAction {
     );
 
     let parent_slot = ostd::scheduler::active_slot();
-    clone_process_fds(parent_slot, child_slot);
+    clone_process_fds(ostd::scheduler::slot_fd_owner(parent_slot), child_slot);
     super::cap_sys::on_fork_slot(ostd::scheduler::slot_fd_owner(parent_slot), child_slot);
     crate::vfs::page_cache::clone_shared_mappings_for_fork(parent_cr3, child_cr3);
     crate::container::on_process_fork(crate::vfs::get_process_container_id(child_slot));

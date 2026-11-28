@@ -95,12 +95,7 @@ pub fn setup_sysv_abi_user_stack_exec(
     // Place 16 random bytes (ChaCha20 CSPRNG, TSC fallback) at top of stack for AT_RANDOM.
     let random_vaddr = stack_base + (stack_size as u64) - 32;
     let mut random_bytes = [0u8; 16];
-    if super::entropy::fill_bytes(&mut random_bytes).is_err() {
-        let t = crate::time::read_tsc() ^ 0xF195_6400_CAFE_BABE;
-        let t2 = t.rotate_left(19) ^ 0x9E37_79B9_7F4A_7C15;
-        random_bytes[0..8].copy_from_slice(&t.to_le_bytes());
-        random_bytes[8..16].copy_from_slice(&t2.to_le_bytes());
-    }
+    super::entropy::fill_bytes(&mut random_bytes).map_err(|_| "AT_RANDOM sin semilla")?;
     write_user_bytes(random_vaddr, &random_bytes)?;
 
     let mut str_cursor = random_vaddr;

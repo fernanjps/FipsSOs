@@ -25,7 +25,6 @@ fn resolve_at_user(dirfd: i64, user_path_addr: u64, follow_final: bool) -> Resul
         crate::vfs::links::resolve_path_follow(&root, &cwd, &raw, follow_final)
     } else {
         let base_node = get_process_node(slot, dirfd as u64)
-            .or_else(|| GLOBAL_VFS.lock().get_node(dirfd as u64).cloned())
             .ok_or(-9i64)?;
         if !base_node.is_dir {
             return Err(-20); // -ENOTDIR
@@ -233,7 +232,7 @@ pub fn sys_pread64(fd: u64, buf_addr: u64, count: usize, offset: usize) -> i64 {
     if tmp.is_dir {
         return -21;
     }
-    tmp.offset = offset;
+    tmp.positional_io(offset);
     let take = count.min(4 * 1024 * 1024);
     let mut kbuf = vec![0u8; take];
     let n = match GLOBAL_VFS.lock().read_node_vmo(&mut tmp, &mut kbuf) {
@@ -267,8 +266,7 @@ pub fn sys_pwrite64(fd: u64, buf_addr: u64, count: usize, offset: usize) -> i64 
     if read_user_bytes(buf_addr, &mut kbuf).is_err() {
         return -14;
     }
-    tmp.offset = offset;
-    tmp.flags &= !0x400; // ignore O_APPEND for pwrite64
+    tmp.positional_io(offset);
     match GLOBAL_VFS.lock().write_node_vmo(&mut tmp, &kbuf) {
         Ok(w) => w as i64,
         Err(e) => e,

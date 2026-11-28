@@ -70,6 +70,7 @@ impl CacheSlot {
 }
 
 enum ClaimErr {
+    Busy,
     AlreadyPresent([u8; BLOCK_SECTOR_SIZE]),
     NeedFlush(BlockDeviceId, u64, [u8; BLOCK_SECTOR_SIZE], u64),
 }
@@ -141,7 +142,7 @@ impl BlockCache {
             self.slots[idx].valid = false;
             return Ok(idx);
         }
-        let victim_idx = self.find_clock_victim().unwrap_or(0);
+        let victim_idx = self.find_clock_victim().ok_or(ClaimErr::Busy)?;
         if self.slots[victim_idx].valid && self.slots[victim_idx].dirty {
             let s = &mut self.slots[victim_idx];
             s.flushing = true;
@@ -219,6 +220,9 @@ impl BlockCache {
 
 static BLOCK_CACHE: SpinLock<BlockCache> = SpinLock::new(BlockCache::new());
 
+// All hardware refills, evictions, write-throughs and drains share this task-context gate.
+static CACHE_IO: crate::sync::IoMutex<()> = crate::sync::IoMutex::new(());
+
 fn ensure_slot_and_insert(
     dev: BlockDeviceId,
     lba: u64,
@@ -239,6 +243,7 @@ fn ensure_slot_and_insert(
             cache.claim_slot_clean(dev, lba, data, dirty, overwrite)
         };
         match claim_res {
+            Err(ClaimErr::Busy) => continue,
             Ok(()) => return Ok(None),
             Err(ClaimErr::AlreadyPresent(existing)) => return Ok(Some(existing)),
             Err(ClaimErr::NeedFlush(vdev, vlba, vdata, snap_gen)) => {
@@ -270,6 +275,14 @@ pub fn read_cached_sector(
         }
     }
 
+    let _io = CACHE_IO.lock();
+    if let Some(data) = {
+        let cache = BLOCK_CACHE.lock();
+        cache.index.get(&(dev_key(dev), lba)).map(|&idx| cache.slots[idx].data)
+    } {
+        *dst = data;
+        return Ok(());
+    }
     CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
     raw_read_device_sectors(dev, lba, 1, dst)?;
 
@@ -286,9 +299,38 @@ pub fn write_cached_sector(
     src: &[u8; BLOCK_SECTOR_SIZE],
     write_through: bool,
 ) -> Result<(), &'static str> {
+    if !write_through {
+        let mut cache = BLOCK_CACHE.lock();
+        if let Some(&idx) = cache.index.get(&(dev_key(dev), lba)) {
+            if cache.slots[idx].dirty || cache.dirty_count < BLOCK_CACHE_SLOTS * 3 / 4 {
+                // Only mutate a resident slot. The in-flight DMA owns its own byte snapshot.
+                let gen = cache.next_gen();
+                let slot = &mut cache.slots[idx];
+                slot.data = *src;
+                slot.gen = gen;
+                slot.referenced = true;
+                if !slot.dirty {
+                    slot.dirty = true;
+                    cache.dirty_count += 1;
+                }
+                cache.sync_counters();
+                CACHE_DIRTY_WRITES.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+    }
+    let _io = CACHE_IO.lock();
     if write_through {
-        raw_write_device_sectors(dev, lba, 1, src)?;
-        let _ = ensure_slot_and_insert(dev, lba, src, false, true)?;
+        ensure_slot_and_insert(dev, lba, src, true, true)?;
+        let (gen, snapshot) = {
+            let mut cache = BLOCK_CACHE.lock();
+            let idx = cache.index[&(dev_key(dev), lba)];
+            cache.slots[idx].flushing = true;
+            (cache.slots[idx].gen, cache.slots[idx].data)
+        };
+        let result = raw_write_device_sectors(dev, lba, 1, &snapshot);
+        BLOCK_CACHE.lock().complete_flush_slot(dev, lba, gen, result.is_ok());
+        result?;
         Ok(())
     } else {
         let _ = ensure_slot_and_insert(dev, lba, src, true, true)?;
@@ -372,32 +414,30 @@ fn flush_filter(target: Option<BlockDeviceId>, max_sectors: Option<usize>) -> Re
 
 /// Flushes all dirty writeback sectors belonging to `dev` to hardware storage.
 pub fn flush_device(dev: BlockDeviceId) -> Result<usize, &'static str> {
+    let _io = CACHE_IO.lock();
     flush_filter(Some(dev), None)
 }
 
 /// Flushes all dirty writeback sectors across every block device to hardware storage.
 pub fn flush_all() -> Result<usize, &'static str> {
+    let _io = CACHE_IO.lock();
     flush_filter(None, None)
 }
 
 /// Flushes dirty sectors for `dev` and invalidates its resident cache entries.
-pub fn invalidate_device(dev: BlockDeviceId) {
-    let _ = flush_device(dev);
-    let mut cache = BLOCK_CACHE.lock();
-    let dkey = dev_key(dev);
-    let mut cleared_dirty = 0usize;
-    for s in cache.slots.iter_mut() {
-        if s.valid && s.dev == dev {
-            if s.dirty {
-                s.dirty = false;
-                cleared_dirty += 1;
-            }
-            s.valid = false;
+pub fn invalidate_device(dev: BlockDeviceId) -> Result<(), &'static str> {
+    let _io = CACHE_IO.lock();
+    loop {
+        flush_filter(Some(dev), None)?;
+        let mut cache = BLOCK_CACHE.lock();
+        if cache.slots.iter().any(|s| s.valid && s.dev == dev && s.dirty) { continue; }
+        for slot in cache.slots.iter_mut().filter(|s| s.dev == dev) {
+            slot.valid = false;
         }
+        cache.index.retain(|&(key, _), _| key != dev_key(dev));
+        cache.sync_counters();
+        return Ok(());
     }
-    cache.dirty_count = cache.dirty_count.saturating_sub(cleared_dirty);
-    cache.index.retain(|&(k, _), _| k != dkey);
-    cache.sync_counters();
 }
 
 /// Returns a lock-free snapshot of global block cache statistics.

@@ -77,12 +77,16 @@ impl ContainerRegistry {
 
 pub(crate) static CONTAINERS: SpinLock<ContainerRegistry> = SpinLock::new(ContainerRegistry::new());
 
+pub(crate) fn inside_root(root: &str, path: &str) -> bool {
+    root == "/" || path == root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/'))
+}
+
 /// Converts a physical kernel VFS `cwd` into a virtual path relative to `root_dir`.
 pub fn virtual_cwd(root_dir: &str, cwd_phys: &str) -> String {
     if root_dir.is_empty() || root_dir == "/" {
         return normalize_path(cwd_phys);
     }
-    if let Some(rest) = cwd_phys.strip_prefix(root_dir) {
+    if let Some(rest) = cwd_phys.strip_prefix(root_dir).filter(|_| inside_root(root_dir, cwd_phys)) {
         if rest.is_empty() { String::from("/") } else { normalize_path(rest) }
     } else {
         String::from("/")
@@ -226,8 +230,9 @@ pub fn sys_chroot(path_addr: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
     let root = get_process_root(slot);
     let cwd = crate::vfs::get_process_cwd(slot);
-    let target = crate::vfs::links::resolve_path_follow(&root, &cwd, &raw, true)
-        .unwrap_or_else(|_| resolve_for_process(&root, &cwd, &raw));
+    let target = match crate::vfs::links::resolve_path_follow(&root, &cwd, &raw, true) {
+        Ok(path) => path, Err(errno) => return errno,
+    };
     if !GLOBAL_VFS.lock().is_directory(&target) {
         return -2; // -ENOENT
     }
