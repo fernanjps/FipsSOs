@@ -207,11 +207,7 @@ pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, _rusage: u64) 
     loop {
         super::fs::reclaim_dead_process_fds();
         match ostd::scheduler::collect_zombie_child(parent_pid, target_pid) {
-            Ok((collected_pid, exit_status, collected_slot, _residual_cr3)) => {
-                if collected_slot >= 2 {
-                    super::fs::finish_orphan_nodes(crate::vfs::cleanup_process_fds(collected_slot));
-                    let _ = super::cap_sys::on_exit_slot(collected_slot);
-                }
+            Ok((collected_pid, exit_status, _collected_slot, _residual_cr3)) => {
                 super::fs::reclaim_dead_process_fds();
                 if status_addr != 0 {
                     let _ = write_user_bytes(status_addr, &exit_status.to_le_bytes());

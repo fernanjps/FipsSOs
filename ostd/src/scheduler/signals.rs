@@ -1,11 +1,11 @@
 //! POSIX Signal Dispatch, Thread-Group Propagation & Mask Management (`ostd::scheduler::signals`).
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU8, Ordering};
 use crate::arch::idt::RESCHED_IPI_VECTOR;
 use crate::arch::sigframe::SA_NODEFER;
 use crate::arch::smp::send_ipi_all_excluding_self;
 use super::slots::{
-    is_cr3_referenced, reset_slot_to_free, SigActionSpec, TaskSlotState, SCHEDULER_LOCK,
+    SigActionSpec, TaskSlotState, SCHEDULER_LOCK,
     SLOT_BG_DOWNLOADER, SLOT_DAEMON, SLOT_SHELL,
 };
 use super::smp_idle::{CPU_CONTROLS, MAX_CPUS};
@@ -103,28 +103,24 @@ pub fn restore_sigprocmask_for_slot(slot: u64, mask: u64) {
     }
 }
 
-fn finish_fatal_signal_on_slot(i: usize, sig: usize, table: &mut [super::slots::ProcessSlotDescriptor; 32]) -> (u64, u64) {
-    let victim_slot = table[i].slot;
-    let ppid = table[i].ppid;
-    let mut victim_cr3 = 0u64;
-    if victim_slot >= 2 {
-        victim_cr3 = table[i].cr3_phys;
-        table[i].cr3_phys = 0;
-        super::telemetry::mark_slot_reclaimed_external(victim_slot);
+// A fatal request belongs to the task until its CPU exits Ring 3. The sender never
+// recycles its slot or address space while a syscall on another CPU is still using them.
+static FATAL_SIGNALS: [AtomicU8; super::MAX_PROCESSES] =
+    [const { AtomicU8::new(0) }; super::MAX_PROCESSES];
+
+pub(super) fn set_fatal_signal(slot: u64, sig: u8) {
+    FATAL_SIGNALS[slot as usize].store(sig, Ordering::Release);
+}
+
+pub(crate) fn fatal_signal(slot: u64) -> u8 {
+    FATAL_SIGNALS[slot as usize].load(Ordering::Acquire)
+}
+
+pub(crate) fn exit_if_fatal(rip: u64) {
+    let sig = fatal_signal(super::active_slot());
+    if sig != 0 {
+        crate::arch::syscall::terminate_current_user(rip, 128 + sig as i32);
     }
-    if table[i].is_thread || table[i].auto_reap {
-        reset_slot_to_free(&mut table[i]);
-    } else {
-        table[i].state = TaskSlotState::Zombie;
-        table[i].is_running = false;
-        table[i].exit_code = (128 + sig as i32) << 8;
-        if ppid > 0 {
-            if let Some(parent) = table.iter_mut().find(|e| e.pid == ppid && !e.is_thread) {
-                parent.pending_signals |= 1 << 17;
-            }
-        }
-    }
-    (victim_slot, victim_cr3)
 }
 
 fn deliver_to_table_index(
@@ -137,40 +133,18 @@ fn deliver_to_table_index(
     }
     let handler = table[i].sig_actions[sig].handler;
     let target_slot = table[i].slot;
-    let target_pid = table[i].pid;
+    let tid = table[i].tid;
     let blocked = table[i].blocked_signals;
     let state = table[i].state;
     if state == TaskSlotState::Starting { return Err(-3); }
     let assigned_cpu = table[i].assigned_cpu as usize;
-    let was_thread = table[i].is_thread;
-    let was_running_remote = state == TaskSlotState::Running && assigned_cpu != crate::arch::current_cpu_index();
-
-    let fatal = sig == 9 || (handler == 0 && (sig == 2 || sig == 3 || sig == 15));
+    let fatal = sig == 9 || (handler == 0 && matches!(sig, 2 | 3 | 15));
     if fatal {
-        let (_vslot, victim_cr3) = finish_fatal_signal_on_slot(i, sig, &mut table);
-        let need_peer_kill = !was_thread && target_slot >= 2;
+        set_fatal_signal(target_slot, sig as u8);
+        table[i].pending_signals |= 1 << sig;
         drop(table);
-        super::futex::remove_waiters_for_slot(target_slot);
-        if need_peer_kill {
-            super::preempt::terminate_thread_group_peers(target_pid, target_slot);
-        }
-        if was_running_remote && assigned_cpu < MAX_CPUS && CPU_CONTROLS[assigned_cpu].online.load(Ordering::Acquire) {
-            let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
-            let dl = crate::time::tsc_deadline_ms(50);
-            while !crate::time::tsc_expired(dl) {
-                if CPU_CONTROLS[assigned_cpu].active_proc_slot.load(Ordering::Acquire) != target_slot {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-        }
-        if victim_cr3 != 0
-            && victim_cr3 != crate::mm::active_cr3()
-            && victim_cr3 != crate::mm::master_kernel_cr3()
-            && !is_cr3_referenced(victim_cr3)
-        {
-            let _ = crate::mm::destroy_process_vm_space(victim_cr3);
-        }
+        super::futex::cancel_waiters_for_signal(target_slot, tid);
+        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
         return Ok(());
     }
 
@@ -184,7 +158,7 @@ fn deliver_to_table_index(
     drop(table);
 
     if unblocked && state == TaskSlotState::Blocked {
-        super::futex::cancel_waiters_for_signal(target_slot);
+        super::futex::cancel_waiters_for_signal(target_slot, tid);
     } else if need_ipi {
         let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
     }
@@ -230,19 +204,15 @@ pub fn send_signal_tid(tgid: Option<u64>, tid: u64, sig: usize) -> Result<(), i6
     deliver_to_table_index(table, i, sig)
 }
 
+pub(super) fn caught_signal(entry: &super::ProcessSlotDescriptor) -> Option<usize> {
+    let pending = entry.pending_signals & !entry.blocked_signals;
+    if pending == 0 { return None; }
+    (1..32).find(|&sig| pending & (1 << sig) != 0 && entry.sig_actions[sig].handler > 1)
+}
+
 fn pop_sig_from_entry(entry: &mut super::slots::ProcessSlotDescriptor) -> Option<(usize, SigActionSpec, u64)> {
-    let deliverable = entry.pending_signals & !entry.blocked_signals;
-    if deliverable == 0 {
-        return None;
-    }
-    let sig = deliverable.trailing_zeros() as usize;
-    if sig >= 32 {
-        return None;
-    }
+    let sig = caught_signal(entry)?;
     let spec = entry.sig_actions[sig];
-    if spec.handler <= 1 {
-        return None;
-    }
     entry.pending_signals &= !(1 << sig);
     let old_mask = entry.blocked_signals;
     let nodefer = (spec.flags & SA_NODEFER) != 0;
@@ -296,7 +266,9 @@ pub fn kill_task(target: u64, sig: u64) -> Result<u64, i64> {
         table[SLOT_BG_DOWNLOADER as usize].exit_code = 9;
         drop(table);
         if MAX_CPUS > 1 {
-            CPU_CONTROLS[1].active_proc_slot.store(SLOT_DAEMON, Ordering::Release);
+            let _ = CPU_CONTROLS[1].active_proc_slot.compare_exchange(
+                SLOT_BG_DOWNLOADER, SLOT_DAEMON, Ordering::AcqRel, Ordering::Acquire,
+            );
         }
         return Ok(bg_pid);
     }

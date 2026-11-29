@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::SpinLock;
-use super::telemetry::{is_slot_reclaim_pending, mark_slot_reclaimed_external, reset_slot_ticks};
+use super::telemetry::{free_child_index, mark_slot_reclaimed_external, reset_slot_ticks};
 
 pub const SLOT_SHELL: u64 = 0;
 pub const SLOT_DAEMON: u64 = 1;
@@ -56,6 +56,7 @@ pub struct ProcessSlotDescriptor {
     pub rsp: u64,
     pub ticks: u64,
     pub switches: u64,
+    pub(crate) sleep: Option<super::Sleep>,
     pub pending_signals: u64,
     pub blocked_signals: u64,
     pub sig_actions: [SigActionSpec; 32],
@@ -119,6 +120,7 @@ const fn make_default_slot(slot: u64) -> ProcessSlotDescriptor {
         rsp: 0,
         ticks: 0,
         switches: 0,
+        sleep: None,
         pending_signals: 0,
         blocked_signals: 0,
         sig_actions: [EMPTY_SIG_ACTION; 32],
@@ -242,6 +244,8 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     entry.cr3_phys = 0;
     entry.ticks = 0;
     entry.switches = 0;
+    entry.sleep = None;
+    super::signals::set_fatal_signal(slot, 0);
     entry.pending_signals = 0;
     entry.blocked_signals = 0;
     entry.sig_actions = [EMPTY_SIG_ACTION; 32];
@@ -370,12 +374,11 @@ pub fn allocate_child_slot(parent_pid: u64, child: crate::mm::VmSpaceToken) -> O
     let res = {
         let mut table = SCHEDULER_LOCK.lock();
         reap_orphan_and_bg_zombies(&mut table, &mut freed_cr3s);
-        let free_idx = table
-            .iter()
-            .position(|e| e.slot >= 6 && e.state == TaskSlotState::Free && !is_slot_reclaim_pending(e.slot))
-            .or_else(|| table.iter().position(|e| e.slot >= 2 && e.state == TaskSlotState::Free && !is_slot_reclaim_pending(e.slot)))
-            .or_else(|| table.iter().position(|e| e.slot >= 6 && e.state == TaskSlotState::Free))
-            .or_else(|| table.iter().position(|e| e.slot >= 2 && e.state == TaskSlotState::Free))?;
+        let Some(free_idx) = free_child_index(&table) else {
+            drop(table);
+            free_reaped_cr3s(freed_cr3s);
+            return None;
+        };
 
         let child_pid = NEXT_DYNAMIC_PID.fetch_add(1, Ordering::Relaxed);
         let slot = table[free_idx].slot;
@@ -445,6 +448,7 @@ pub fn mark_slot_exit(target_slot: u64, pid: u64, raw_status: i32) -> Option<(u6
         }
         let auto_reap = table[idx].auto_reap || table[idx].is_thread || ppid <= 1;
         table[idx].cr3_phys = 0;
+        mark_slot_reclaimed_external(slot);
 
         if auto_reap {
             reset_slot_to_free(&mut table[idx]);

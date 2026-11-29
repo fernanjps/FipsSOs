@@ -23,6 +23,7 @@ pub fn sys_mprotect(addr: u64, len: usize, prot: u64) -> i64 {
     }
     match protect_user_segment(addr, len, writable, executable) {
         Ok(()) => 0,
+        Err(ostd::mm::vm_space::CAP_PROTECTION_DENIED) => -13,
         Err(_) => -12, // -ENOMEM
     }
 }

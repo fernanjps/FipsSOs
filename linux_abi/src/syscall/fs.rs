@@ -254,6 +254,7 @@ pub fn reclaim_dead_process_fds() {
             crate::container::on_process_exit(cid, 0);
         }
     }
+    ostd::scheduler::finish_reclaimed_slots(mask);
     crate::vfs::page_cache::reclaim_orphans();
 }
 

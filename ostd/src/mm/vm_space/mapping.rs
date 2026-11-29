@@ -1,12 +1,12 @@
 //! Lower-Half User Virtual Memory Mapping and Protection (`ostd::mm::vm_space::mapping`).
 
 use super::super::{
-    frame::{allocate_frame, deallocate_frame, frame_refcount, inc_frame_ref},
+    frame::{allocate_frame, deallocate_frame, frame_refcount},
     phys_to_virt, DmaBuffer, PhysAddr, VirtAddr, PAGE_SIZE,
 };
 use super::{
     active_cr3, register_user_region, tlb, with_active_vm_space, MappedVmoCacheEntry,
-    PTE_COW, PTE_SHARED, USER_SPACE_LOW_BASE, USER_SPACE_MAX_VADDR,
+    PTE_COW, USER_SPACE_LOW_BASE, USER_SPACE_MAX_VADDR,
 };
 
 /// Maps frames owned by a DMA buffer into the current space. Every installed
@@ -69,25 +69,23 @@ pub fn map_vmo_to_user_at(
     if user_base.saturating_add(aligned_size as u64) > USER_SPACE_MAX_VADDR {
         return Err("Rango VMO fuera del espacio de usuario");
     }
-    {
-        let _pages = super::COW_PAGE_LOCK.lock();
-        for i in 0..num_pages {
-            let page_vaddr = user_base + ((i * PAGE_SIZE) as u64);
-            let page_paddr = phys_addr + ((i * PAGE_SIZE) as u64);
-            inc_frame_ref(page_paddr);
-            // SAFETY: The borrow pins the input frames until their PTE references are installed.
-            unsafe { map_user_4k_page_with_flags(page_vaddr, page_paddr, writable, executable, PTE_SHARED); }
-        }
+    let frames = (0..num_pages).map(|i| phys_addr + (i * PAGE_SIZE) as u64);
+    let installed = super::shared_map::install_shared_pages(user_base, frames, writable, executable, 0);
+    if installed != aligned_size {
+        unmap_user_pages_checked(user_base, installed)?;
+        return Err("Sin memoria para tablas de paginas DMA");
     }
 
     with_active_vm_space(|space| {
         space.upsert_region(user_base, aligned_size, writable, executable);
-        space.vmo_cache.push(MappedVmoCacheEntry {
-            phys_addr,
-            aligned_size,
-            writable,
-            user_vaddr: user_base,
-        });
+        if !executable {
+            space.vmo_cache.push(MappedVmoCacheEntry {
+                phys_addr,
+                aligned_size,
+                writable,
+                user_vaddr: user_base,
+            });
+        }
     });
     tlb::shootdown_tlb(active_cr3(), user_base, num_pages);
     Ok(user_base)
@@ -167,8 +165,10 @@ fn map_user_pages_with_preserve(
                 }
             };
             // SAFETY: Writing updated leaf PTE before TLB shootdown.
-            unsafe {
-                map_user_4k_page(page_vaddr, frame_paddr, writable, executable);
+            if let Err(err) = unsafe { map_user_4k_page_with_flags(page_vaddr, frame_paddr, writable, executable, 0) } {
+                // New intermediate tables can be needed only for an absent leaf.
+                deallocate_frame(frame_paddr);
+                return Err(err);
             }
         }
         Ok::<(), &'static str>(())
@@ -440,22 +440,13 @@ pub fn protect_user_segment(
 
 /// Maps a single 4 KiB physical frame at `user_vaddr` in the active `CR3` 4-level page table
 /// with `PRESENT | USER` and strict `W^X` (`WRITABLE` vs `PTE_NX_BIT`) flags.
-pub(crate) unsafe fn map_user_4k_page(
-    user_vaddr: VirtAddr,
-    frame_paddr: PhysAddr,
-    writable: bool,
-    executable: bool,
-) {
-    unsafe { map_user_4k_page_with_flags(user_vaddr, frame_paddr, writable, executable, 0); }
-}
-
 pub(crate) unsafe fn map_user_4k_page_with_flags(
     user_vaddr: VirtAddr,
     frame_paddr: PhysAddr,
     writable: bool,
     executable: bool,
     extra_flags: u64,
-) {
+) -> Result<(), &'static str> {
     const PTE_PRESENT: u64 = 1 << 0;
     const PTE_WRITABLE: u64 = 1 << 1;
     const PTE_USER: u64 = 1 << 2;
@@ -485,7 +476,7 @@ pub(crate) unsafe fn map_user_4k_page_with_flags(
         let entry = unsafe { core::ptr::read_volatile(table_ptr.add(idx)) };
         let next_table_paddr = if (entry & PTE_PRESENT) == 0 || (entry & PTE_HUGE) != 0 {
             let new_table = allocate_frame()
-                .expect("Fallo al reservar marco fisico para tabla de paginas de Anillo 3");
+                .ok_or("Sin marco fisico para tabla de paginas")?;
             // SAFETY: Writing intermediate PTE.
             unsafe {
                 core::ptr::write_volatile(table_ptr.add(idx), new_table | INTERMEDIATE_FLAGS);
@@ -519,6 +510,7 @@ pub(crate) unsafe fn map_user_4k_page_with_flags(
         );
         core::arch::asm!("invlpg [{}]", in(reg) user_vaddr, options(nostack, preserves_flags));
     }
+    Ok(())
 }
 
 /// Updates the `PTE_WRITABLE` and `PTE_NX_BIT` flags on an already-mapped 4 KiB leaf PTE.
@@ -565,6 +557,10 @@ pub(crate) unsafe fn protect_user_4k_page(
         return Err("PTE hoja no presente al aplicar protect_user_segment");
     }
 
+    if (executable && leaf_entry & super::shared_map::PTE_CAP_NX != 0)
+        || (writable && leaf_entry & super::shared_map::PTE_CAP_RO != 0) {
+        return Err(super::CAP_PROTECTION_DENIED);
+    }
     let mut updated_entry = (leaf_entry & !(PTE_WRITABLE | PTE_NX_BIT | PTE_COW)) | PTE_PRESENT | PTE_USER;
     if writable {
         updated_entry |= PTE_WRITABLE;

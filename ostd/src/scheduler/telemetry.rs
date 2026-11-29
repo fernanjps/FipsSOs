@@ -16,6 +16,7 @@ use super::{
 };
 
 static RECLAIMED_SLOTS_MASK: AtomicU32 = AtomicU32::new(0);
+static CLEANING_SLOTS: AtomicU32 = AtomicU32::new(0);
 static SLOT_TICKS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
 #[inline]
@@ -27,13 +28,26 @@ pub(crate) fn mark_slot_reclaimed_external(slot: u64) {
 
 #[inline]
 pub(crate) fn is_slot_reclaim_pending(slot: u64) -> bool {
-    slot < 32 && (RECLAIMED_SLOTS_MASK.load(Ordering::Acquire) & (1u32 << slot)) != 0
+    slot < 32 && ((RECLAIMED_SLOTS_MASK.load(Ordering::Acquire) | CLEANING_SLOTS.load(Ordering::Acquire)) & (1u32 << slot)) != 0
 }
 
 /// Returns and clears the bitmask of scheduler slots freed since the last check (for FD cleanup).
 #[inline]
 pub fn take_reclaimed_slots_mask() -> u32 {
-    RECLAIMED_SLOTS_MASK.swap(0, Ordering::AcqRel)
+    let pending = RECLAIMED_SLOTS_MASK.load(Ordering::Acquire);
+    if pending == 0 { return 0; }
+    let table = SCHEDULER_LOCK.lock();
+    let mut claim = RECLAIMED_SLOTS_MASK.load(Ordering::Acquire) & !CLEANING_SLOTS.load(Ordering::Acquire);
+    for e in table.iter().filter(|e| !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)) {
+        claim &= !(1u32 << e.leader_slot);
+    }
+    CLEANING_SLOTS.fetch_or(claim, Ordering::Release);
+    RECLAIMED_SLOTS_MASK.fetch_and(!claim, Ordering::AcqRel);
+    claim
+}
+
+pub fn finish_reclaimed_slots(mask: u32) {
+    CLEANING_SLOTS.fetch_and(!mask, Ordering::Release);
 }
 
 /// Synchronously reaps orphan and auto-reap zombies before draining the reclaimed slot mask.
@@ -74,6 +88,12 @@ pub fn slot_live_ticks(slot: u64) -> u64 {
     }
 }
 
+pub(super) fn free_child_index(table: &[ProcessSlotDescriptor; MAX_PROCESSES]) -> Option<usize> {
+    (6..MAX_PROCESSES).chain(2..6).find(|&i| {
+        table[i].state == TaskSlotState::Free && !is_slot_reclaim_pending(i as u64)
+    })
+}
+
 /// Acquires `preferred_slot` for `sys_execve` when idle, or an unused dynamic slot (`6..32`)
 /// if `preferred_slot` is currently occupied, recording `child_cr3` cleanly.
 pub fn acquire_exec_slot(preferred_slot: u64, child: crate::mm::VmSpaceToken) -> Option<u64> {
@@ -95,14 +115,7 @@ pub fn acquire_exec_slot(preferred_slot: u64, child: crate::mm::VmSpaceToken) ->
                         && e.state == TaskSlotState::Free
                         && !is_slot_reclaim_pending(e.slot)
                 })
-            })
-            .or_else(|| {
-                table.iter().position(|e| {
-                    e.slot == preferred_slot
-                        && (e.state == TaskSlotState::Free || e.state == TaskSlotState::Exited)
-                })
-            })
-            .or_else(|| table.iter().position(|e| e.slot >= 6 && e.state == TaskSlotState::Free));
+            });
         let Some(idx) = idx else {
             drop(table);
             free_reaped_cr3s(freed_cr3s);

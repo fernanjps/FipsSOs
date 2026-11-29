@@ -196,6 +196,17 @@ fn setup_sigframe(
     Some(next)
 }
 
+pub(crate) fn deliver_signal_to_context(ctx: &mut UserCpuContext) {
+    let slot = crate::scheduler::active_slot();
+    if let Some((sig, spec, mask)) = crate::scheduler::pop_pending_sigaction_for_slot(slot) {
+        if let Some(next) = setup_sigframe(spec, sig, mask, ctx) {
+            *ctx = next;
+        } else {
+            crate::scheduler::restore_sigprocmask_for_slot(slot, mask);
+        }
+    }
+}
+
 /// Builds a `FipsosRtSigFrame` when returning from a syscall with a pending unblocked signal.
 pub fn deliver_signal_on_syscall(frame: &TrapFrame) -> Option<UserCpuContext> {
     let slot = crate::scheduler::active_slot();

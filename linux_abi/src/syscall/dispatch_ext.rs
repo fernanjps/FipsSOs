@@ -48,7 +48,7 @@ pub fn dispatch_ext_syscall(
         SYS_RT_SIGPROCMASK => {
             SyscallAction::Continue(sys_rt_sigprocmask(arg0 as i32, arg1, arg2, arg3) as u64)
         }
-        SYS_NANOSLEEP => SyscallAction::Continue(sys_nanosleep(arg0, arg1) as u64),
+        SYS_NANOSLEEP => sys_nanosleep(arg0, arg1),
         SYS_SETITIMER => SyscallAction::Continue(0),
         SYS_POLL => SyscallAction::Continue(sys_poll(arg0, arg1, arg2 as i64) as u64),
         SYS_PPOLL => SyscallAction::Continue(sys_ppoll(arg0, arg1, arg2) as u64),
@@ -151,7 +151,7 @@ pub fn dispatch_ext_syscall(
         SYS_SET_TID_ADDRESS => SyscallAction::Continue(sys_set_tid_address(arg0) as u64),
         SYS_CLOCK_GETTIME => SyscallAction::Continue(sys_clock_gettime(arg0, arg1) as u64),
         SYS_CLOCK_NANOSLEEP => {
-            SyscallAction::Continue(sys_clock_nanosleep(arg0, arg1, arg2, arg3) as u64)
+            sys_clock_nanosleep(arg0, arg1, arg2, arg3)
         }
         SYS_SET_ROBUST_LIST => {
             SyscallAction::Continue(sys_set_robust_list(arg0, arg1 as usize) as u64)

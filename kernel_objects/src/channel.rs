@@ -249,37 +249,24 @@ impl Channel {
                 handles.len(),
             )));
         }
-        for &(hid, atten) in handles {
-            let req = match atten {
-                Some(r) => Rights::TRANSFER | r,
-                None => Rights::TRANSFER,
-            };
-            sender_table
-                .get(hid, req)
-                .map_err(ChannelTransferError::Handle)?;
-        }
-        let mut extracted = Vec::with_capacity(handles.len());
-        for &(hid, atten) in handles {
-            match sender_table.extract_for_transfer(hid, atten) {
-                Ok(th) => extracted.push((hid, th)),
-                Err(e) => {
-                    for (prev_id, prev_th) in extracted {
-                        sender_table.restore_transferred(prev_id, prev_th);
-                    }
-                    return Err(ChannelTransferError::Handle(e));
-                }
+        let mut transferred = Vec::with_capacity(handles.len());
+        for (i, &(hid, attenuation)) in handles.iter().enumerate() {
+            if handles[..i].iter().any(|(prev, _)| *prev == hid) {
+                return Err(ChannelTransferError::Handle(HandleError::NotFound(hid)));
             }
+            let required = Rights::TRANSFER | attenuation.unwrap_or(Rights::empty());
+            let entry = sender_table.get(hid, required).map_err(ChannelTransferError::Handle)?;
+            transferred.push(TransferredHandle {
+                object: Arc::clone(entry.object()),
+                rights: attenuation.unwrap_or(entry.rights()),
+            });
         }
-        let pkt_items: Vec<TransferredHandle> = extracted.iter().map(|(_, th)| th.clone()).collect();
-        match self.write_msg(MessagePacket::with_transferred(data, pkt_items)) {
-            Ok(()) => Ok(()),
-            Err(ce) => {
-                for (prev_id, prev_th) in extracted {
-                    sender_table.restore_transferred(prev_id, prev_th);
-                }
-                Err(ChannelTransferError::Channel(ce))
-            }
+        self.write_msg(MessagePacket::with_transferred(data, transferred))
+            .map_err(ChannelTransferError::Channel)?;
+        for &(hid, _) in handles {
+            let _ = sender_table.remove(hid);
         }
+        Ok(())
     }
 
     /// Reads the next message packet from the inbound queue and installs any transferred
@@ -306,7 +293,13 @@ impl Drop for Channel {
             outbound.peer_closed = true;
             outbound.reader_waker.take()
         };
-        self.inbound_queue().lock().peer_closed = true;
+        // Nobody can read our inbox now. Drop queued capabilities outside both locks.
+        let discarded = {
+            let mut inbound = self.inbound_queue().lock();
+            inbound.peer_closed = true;
+            core::mem::take(&mut inbound.messages)
+        };
+        drop(discarded);
 
         if let Some(waker) = waker_to_notify {
             waker.wake();

@@ -78,12 +78,8 @@ pub fn on_exec_slot(src_owner: u64, dst_slot: u64) -> usize {
 /// Closes all capability handles belonging to exiting/reaped `owner_slot` and purges VMO map entries.
 pub fn on_exit_slot(owner_slot: u64) -> usize {
     super::cap_ipc::purge_owner_vmo_mappings(owner_slot);
-    let mut map = PROCESS_CAP_TABLES.lock();
-    if let Some(mut tbl) = map.remove(&owner_slot) {
-        tbl.close_all()
-    } else {
-        0
-    }
+    let table = PROCESS_CAP_TABLES.lock().remove(&owner_slot);
+    table.map_or(0, |tbl| tbl.len())
 }
 
 fn cap_create_vmo(tbl: &mut HandleTable, size_bytes: usize, rights_raw: u64, tag_ptr: u64) -> i64 {

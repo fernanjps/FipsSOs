@@ -159,13 +159,13 @@ void handle_create_window(int idx, const uint8_t* payload, uint32_t psz, const u
     }
 
     const uint64_t req_bytes = static_cast<uint64_t>(req.w) * static_cast<uint64_t>(req.h) * 4ULL;
+    const uint64_t map_bytes = (req_bytes + 4095ULL) & ~4095ULL;
     uint64_t vmo_real_bytes = 0ULL;
     if (fipsos::sys_fips_cap(fipsos::wm::CAP_VMO_INFO, handles[0], reinterpret_cast<uint64_t>(&vmo_real_bytes)) != 0 ||
-        req_bytes > vmo_real_bytes) {
+        map_bytes > vmo_real_bytes) {
         reject(-22);
         return;
     }
-    const uint64_t map_bytes = (req_bytes + 4095ULL) & ~4095ULL;
     const int64_t mapped = fipsos::sys_fips_cap(
         fipsos::wm::CAP_MAP_VMO, handles[0], fipsos::wm::PROT_READ, 0ULL, map_bytes
     );
@@ -202,7 +202,10 @@ void handle_create_window(int idx, const uint8_t* payload, uint32_t psz, const u
     const fipsos::wm::FipsWmCreatedPayload ack{
         static_cast<uint32_t>(wid), req.w, req.h, static_cast<uint32_t>(req.w) * 4U, 0, 0U
     };
-    (void)send_client_pkt(s.chan_h, FIPS_WM_OP_WINDOW_CREATED, static_cast<uint32_t>(wid), &ack, sizeof(ack));
+    if (!send_client_pkt(s.chan_h, FIPS_WM_OP_WINDOW_CREATED, static_cast<uint32_t>(wid), &ack, sizeof(ack))) {
+        teardown_slot(idx, "fallo al confirmar ventana");
+        return;
+    }
     focus_window(wid);
 
     size_t p = 0;
@@ -216,6 +219,11 @@ void handle_create_window(int idx, const uint8_t* payload, uint32_t psz, const u
     p = fmt_u32(g_ui.fmt, p, req.h, sizeof(g_ui.fmt));
     fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), p, ")");
     log_ipc_tag(g_ui.fmt);
+}
+
+int clipped_end(int32_t origin, int32_t extent, int limit) noexcept {
+    const int64_t end = static_cast<int64_t>(origin) + extent;
+    return end <= 0 ? 0 : (end >= limit ? limit : static_cast<int>(end));
 }
 
 bool process_slot_messages(int idx, bool& need_full_compose) noexcept {
@@ -249,30 +257,38 @@ bool process_slot_messages(int idx, bool& need_full_compose) noexcept {
         }
         fipsos::wm::FipsWmHeader hdr{};
         copy_bytes(&hdr, buf, sizeof(hdr));
+        const auto wid = static_cast<uint32_t>(CompositorState::kNativeWinCount + idx);
+        const bool hello = hdr.type == FIPS_WM_OP_HELLO && !s.hello_ok && hdr.win_id == 0 &&
+            hdr.payload_sz == sizeof(fipsos::wm::FipsWmHelloPayload) && msg.handle_count == 0;
+        const bool create = hdr.type == FIPS_WM_OP_CREATE_WINDOW && s.hello_ok && !s.has_window &&
+            hdr.win_id == 0 && hdr.payload_sz == sizeof(fipsos::wm::FipsWmCreatePayload) && msg.handle_count == 1;
+        const bool window_op = s.has_window && hdr.win_id == wid && msg.handle_count == 0 &&
+            ((hdr.type == FIPS_WM_OP_COMMIT_FRAME && hdr.payload_sz == sizeof(fipsos::wm::FipsWmCommitPayload)) ||
+             (hdr.type == FIPS_WM_OP_DESTROY_WINDOW && hdr.payload_sz == 0));
         if (hdr.magic != FIPS_WM_PROTO_MAGIC || hdr.version != FIPS_WM_PROTO_VERSION ||
-            sizeof(hdr) + hdr.payload_sz > msg.data_len) {
+            hdr.payload_sz != msg.data_len - sizeof(hdr) || !(hello || create || window_op)) {
             close_extras(0U);
             send_error_pkt(s.chan_h, hdr.win_id, -22, hdr.type);
-            teardown_slot(idx, "magic/version invalido");
+            teardown_slot(idx, "cabecera o secuencia invalida");
             need_full_compose = true;
             return true;
         }
         const uint8_t* pay = buf + sizeof(hdr);
         if (hdr.type == FIPS_WM_OP_HELLO) {
-            close_extras(0U);
+            fipsos::wm::FipsWmHelloPayload hp{};
+            copy_bytes(&hp, pay, sizeof(hp));
+            if (hp.flags != 0 || hp.client_pid != s.peer_pid) {
+                send_error_pkt(s.chan_h, 0, -22, hdr.type);
+                teardown_slot(idx, "HELLO invalido");
+                need_full_compose = true;
+                return true;
+            }
             s.hello_ok = true;
         } else if (hdr.type == FIPS_WM_OP_CREATE_WINDOW) {
             handle_create_window(idx, pay, hdr.payload_sz, msg.handles, msg.handle_count);
             need_full_compose = true;
             any_dirty = true;
         } else if (hdr.type == FIPS_WM_OP_COMMIT_FRAME) {
-            close_extras(0U);
-            if (!s.has_window || hdr.payload_sz != sizeof(fipsos::wm::FipsWmCommitPayload)) {
-                send_error_pkt(s.chan_h, hdr.win_id, -22, hdr.type);
-                teardown_slot(idx, "COMMIT_FRAME invalido");
-                need_full_compose = true;
-                return true;
-            }
             fipsos::wm::FipsWmCommitPayload cp{};
             copy_bytes(&cp, pay, sizeof(cp));
             const int sw = static_cast<int>(s.surf_w);
@@ -282,8 +298,8 @@ bool process_slot_messages(int idx, bool& need_full_compose) noexcept {
             } else {
                 const int x0 = clamp_i(cp.dx, 0, sw);
                 const int y0 = clamp_i(cp.dy, 0, sh);
-                const int x1 = clamp_i(cp.dx + cp.dw, 0, sw);
-                const int y1 = clamp_i(cp.dy + cp.dh, 0, sh);
+                const int x1 = clipped_end(cp.dx, cp.dw, sw);
+                const int y1 = clipped_end(cp.dy, cp.dh, sh);
                 s.dirty_rect = (x0 < x1 && y0 < y1) ? Rect{x0, y0, x1 - x0, y1 - y0} : Rect{0, 0, sw, sh};
             }
             s.dirty = true;

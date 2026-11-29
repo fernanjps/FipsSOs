@@ -8,7 +8,7 @@
 //! `nanosleep` y `clock_nanosleep`.
 
 use alloc::string::String;
-use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
+use ostd::arch::syscall::{read_user_bytes, write_user_bytes, SyscallAction};
 
 use crate::vfs::fd_table::{get_process_node, insert_process_fd};
 use super::{get_cwd, sys_read, sys_write, GLOBAL_VFS};
@@ -436,75 +436,46 @@ pub fn sys_getrandom(buf_addr: u64, buflen: usize, flags: u64) -> i64 {
     written as i64
 }
 
-/// Sleeps for `ticks` 100Hz timer ticks cooperatively while allowing IRQ0 timer delivery.
-fn sleep_ticks(ticks_to_sleep: u64) {
-    ostd::arch::idt::sleep_ticks(ticks_to_sleep);
+/// Linux relative sleep, using the monotonic tick clock.
+pub fn sys_nanosleep(req_addr: u64, rem_addr: u64) -> SyscallAction {
+    sys_clock_nanosleep(1, 0, req_addr, rem_addr)
 }
 
-/// Linux `sys_nanosleep` (syscall 35): suspends the calling thread for `req` seconds/nanoseconds.
-pub fn sys_nanosleep(req_addr: u64, rem_addr: u64) -> i64 {
-    let mut ts = [0u8; 16];
+/// Converts the requested clock deadline once, before handing off the syscall context.
+pub fn sys_clock_nanosleep(clock_id: u64, flags: u64, req_addr: u64, rem_addr: u64) -> SyscallAction {
+    if !matches!(clock_id, 0 | 1 | 7) || flags & !TIMER_ABSTIME != 0 {
+        return SyscallAction::Continue((-22i64) as u64);
+    }
+    let mut ts = [0; 16];
     if read_user_bytes(req_addr, &mut ts).is_err() {
-        return -14; // -EFAULT
+        return SyscallAction::Continue((-14i64) as u64);
     }
-    let sec = i64::from_le_bytes([ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7]]);
-    let nsec = i64::from_le_bytes([
-        ts[8], ts[9], ts[10], ts[11], ts[12], ts[13], ts[14], ts[15],
-    ]);
-    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
-        return -22; // -EINVAL
+    let sec = i64::from_le_bytes(ts[..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(ts[8..].try_into().unwrap());
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return SyscallAction::Continue((-22i64) as u64);
     }
-
-    let ticks = if sec == 0 && nsec == 0 {
-        0
+    let ticks = (sec as u64).saturating_mul(100).saturating_add((nsec as u64).div_ceil(10_000_000));
+    let now = ostd::arch::idt::timer_ticks();
+    let deadline = if flags == 0 {
+        // The current tick may already be almost over. Count full ticks for a relative delay.
+        now.saturating_add(ticks).saturating_add(u64::from(ticks != 0))
+    } else if clock_id == 0 {
+        let rtc = ostd::arch::x86_64::rtc_power::read_rtc();
+        let wall_sec = ostd::arch::x86_64::rtc_power::rtc_to_unix_timestamp(&rtc);
+        let wall_ticks = (wall_sec as u64).saturating_mul(100).saturating_add(now % 100);
+        now.saturating_add(ticks.saturating_sub(wall_ticks))
     } else {
-        ((sec as u64).saturating_mul(100))
-            .saturating_add((nsec as u64).div_ceil(10_000_000))
-            .max(1)
+        ticks
     };
-    sleep_ticks(ticks);
-
-    if rem_addr != 0 {
-        let zero = [0u8; 16];
-        let _ = write_user_bytes(rem_addr, &zero);
+    if deadline <= now {
+        return SyscallAction::Continue(0);
     }
-    0
-}
-
-/// Linux `sys_clock_nanosleep` (syscall 230): high-resolution sleep supporting relative and `TIMER_ABSTIME`.
-pub fn sys_clock_nanosleep(clock_id: u64, flags: u64, req_addr: u64, rem_addr: u64) -> i64 {
-    if (flags & TIMER_ABSTIME) == 0 {
-        return sys_nanosleep(req_addr, rem_addr);
-    }
-
-    let mut ts = [0u8; 16];
-    if read_user_bytes(req_addr, &mut ts).is_err() {
-        return -14; // -EFAULT
-    }
-    let sec = i64::from_le_bytes([ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7]]);
-    let nsec = i64::from_le_bytes([
-        ts[8], ts[9], ts[10], ts[11], ts[12], ts[13], ts[14], ts[15],
-    ]);
-    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
-        return -22; // -EINVAL
-    }
-
-    let target_ticks = if clock_id == 0 {
-        let dt = ostd::arch::x86_64::rtc_power::read_rtc();
-        let now_sec = ostd::arch::x86_64::rtc_power::rtc_to_unix_timestamp(&dt);
-        if sec <= now_sec {
-            0
-        } else {
-            ((sec - now_sec) as u64)
-                .saturating_mul(100)
-                .saturating_add((nsec as u64).div_ceil(10_000_000))
-        }
-    } else {
-        let abs_ticks = ((sec as u64).saturating_mul(100))
-            .saturating_add((nsec as u64).div_ceil(10_000_000));
-        abs_ticks.saturating_sub(ostd::arch::idt::timer_ticks())
-    };
-
-    sleep_ticks(target_ticks);
-    0
+    let fractional_ns = nsec as u32 % 10_000_000;
+    let padding_ns = 10_000_000 + (10_000_000 - fractional_ns) % 10_000_000;
+    SyscallAction::Sleep(ostd::scheduler::Sleep {
+        deadline,
+        remainder: if flags == 0 { rem_addr } else { 0 },
+        padding_ns,
+    })
 }

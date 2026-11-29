@@ -7,16 +7,16 @@ use crate::arch::idt::{timer_ticks, RESCHED_IPI_VECTOR};
 use crate::arch::sigframe::{IrqTrapFrame, UserCpuContext};
 use crate::arch::smp::send_ipi_all_excluding_self;
 use crate::arch::syscall::{
-    exit_ap_usermode, read_fs_base_raw, write_fs_base_raw, TrapFrame,
+    read_fs_base_raw, write_fs_base_raw, TrapFrame,
 };
 use crate::sync::SpinLock;
 use super::slots::{
-    free_reaped_cr3s, mark_slot_exit, reap_orphan_and_bg_zombies, reset_slot_to_free,
+    free_reaped_cr3s, mark_slot_exit, reap_orphan_and_bg_zombies,
     FD_OWNER_SLOTS, IS_THREAD_FLAGS, MAX_PROCESSES, NEXT_DYNAMIC_PID, SCHEDULER_LOCK,
     SLOT_BG_DOWNLOADER, SLOT_CLEAR_TID, SLOT_DAEMON, SMP_TASK_FLAGS, TaskSlotState,
 };
 use super::smp_idle::{CPU_CONTROLS, MAX_CPUS};
-use super::telemetry::is_slot_reclaim_pending;
+use super::telemetry::free_child_index;
 
 /// Preemptive Ring 3 round-robin quantum in timer interrupts (~20 ms).
 pub const PREEMPT_QUANTUM_TICKS: u64 = 2;
@@ -68,7 +68,7 @@ fn slot_runnable_on_cpu(e: &super::slots::ProcessSlotDescriptor, cpu_id: usize) 
     if e.state != TaskSlotState::Ready || e.pid == 0 || e.cr3_phys == 0 {
         return false;
     }
-    if e.slot == SLOT_DAEMON || e.slot == SLOT_BG_DOWNLOADER {
+    if e.slot == SLOT_DAEMON || e.slot == SLOT_BG_DOWNLOADER || !super::sleep::due(e) {
         return false;
     }
     if cpu_id == 0 {
@@ -108,15 +108,11 @@ pub fn spawn_smp_clone_task(
         let mut table = SCHEDULER_LOCK.lock();
         reap_orphan_and_bg_zombies(&mut table, &mut freed_cr3s);
 
-        let free_idx = table
-            .iter()
-            .position(|e| {
-                e.slot >= 6
-                    && e.state == TaskSlotState::Free
-                    && (p.share_files || !is_slot_reclaim_pending(e.slot))
-            })
-            .or_else(|| table.iter().position(|e| e.slot >= 6 && e.state == TaskSlotState::Free))
-            .or_else(|| table.iter().position(|e| e.slot >= 2 && e.state == TaskSlotState::Free))?;
+        let Some(free_idx) = free_child_index(&table) else {
+            drop(table);
+            free_reaped_cr3s(freed_cr3s);
+            return None;
+        };
 
         let new_tid = NEXT_DYNAMIC_PID.fetch_add(1, Ordering::Relaxed);
         let slot = table[free_idx].slot;
@@ -220,19 +216,22 @@ pub fn spawn_smp_exec_task(
     let res = {
         let mut table = SCHEDULER_LOCK.lock();
         reap_orphan_and_bg_zombies(&mut table, &mut freed_cr3s);
-        let free_idx = table
-            .iter()
-            .position(|e| e.slot >= 6 && e.state == TaskSlotState::Free && !is_slot_reclaim_pending(e.slot))
-            .or_else(|| table.iter().position(|e| e.slot >= 6 && e.state == TaskSlotState::Free))
-            .or_else(|| table.iter().position(|e| e.slot >= 2 && e.state == TaskSlotState::Free))?;
+        let Some(free_idx) = free_child_index(&table) else {
+            drop(table);
+            free_reaped_cr3s(freed_cr3s);
+            return None;
+        };
 
         let new_pid = NEXT_DYNAMIC_PID.fetch_add(1, Ordering::Relaxed);
         let slot = table[free_idx].slot;
-        let (p_actions, p_blocked, p_caps, p_sb) = table
-            .iter()
-            .find(|e| e.slot == p.parent_slot)
-            .map(|parent| (parent.sig_actions, parent.blocked_signals, parent.cap_mask, parent.sandbox_flags))
-            .unwrap_or(([Default::default(); 32], 0, 0x1F, 0));
+        let Some(parent) = table.iter().find(|e| e.slot == p.parent_slot && e.pid == p.parent_pid) else {
+            drop(table);
+            free_reaped_cr3s(freed_cr3s);
+            return None;
+        };
+        let (p_blocked, p_caps, p_sb) = (parent.blocked_signals, parent.cap_mask, parent.sandbox_flags);
+        // A new ELF has no handler or restorer code from the parent's address space.
+        let p_actions = parent.sig_actions.map(|action| if action.handler == 1 { action } else { Default::default() });
 
         FD_OWNER_SLOTS[slot as usize].store(slot, Ordering::Release);
         SMP_TASK_FLAGS[slot as usize].store(true, Ordering::Release);
@@ -289,21 +288,7 @@ pub fn spawn_smp_exec_task(
 pub fn on_timer_preempt_ring3(cpu_id: usize, tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
     let cur_slot = super::active_slot_on(cpu_id);
 
-    if cpu_id > 0 {
-        if let Some(table) = SCHEDULER_LOCK.try_lock() {
-            if let Some(cur) = table.iter().find(|e| e.slot == cur_slot) {
-                if matches!(cur.state, TaskSlotState::Exited | TaskSlotState::Free | TaskSlotState::Zombie) {
-                    drop(table);
-                    let kcr3 = crate::mm::master_kernel_cr3();
-                    if crate::mm::active_cr3() != kcr3 {
-                        crate::mm::vm_space::switch_cr3(kcr3);
-                    }
-                    super::set_active_slot_on(cpu_id, SLOT_DAEMON);
-                    exit_ap_usermode();
-                }
-            }
-        }
-    }
+    super::signals::exit_if_fatal(tf.rip);
 
     let q = CPU_QUANTUM_COUNTER[cpu_id].fetch_add(1, Ordering::Relaxed) + 1;
     if q < PREEMPT_QUANTUM_TICKS {
@@ -342,13 +327,15 @@ pub fn on_timer_preempt_ring3(cpu_id: usize, tf: &mut IrqTrapFrame, fpu_bytes: *
     table[next_idx].assigned_cpu = cpu_id as u32;
     let next_slot = table[next_idx].slot;
     let next_cr3 = table[next_idx].cr3_phys;
-    let next_ctx = ctxs[next_idx];
+    let mut next_ctx = ctxs[next_idx];
+    let sleep = table[next_idx].sleep.take();
     drop(ctxs);
     if next_cr3 != 0 && next_cr3 != crate::mm::active_cr3() {
         crate::mm::vm_space::switch_cr3(next_cr3);
     }
     super::set_active_slot_on(cpu_id, next_slot);
     drop(table);
+    super::sleep::finish(sleep, &mut next_ctx);
     // SAFETY: Restoring incoming Ring 3 thread's MSR_IA32_FS_BASE in Ring 0.
     unsafe { write_fs_base_raw(next_ctx.fs_base) };
     next_ctx.write_to_irq(tf, fpu_bytes);
@@ -398,13 +385,15 @@ pub fn schedule_yield_or_block(
     table[ni].assigned_cpu = cpu_id as u32;
     let next_slot = table[ni].slot;
     let next_cr3 = table[ni].cr3_phys;
-    let next_ctx = ctxs[ni];
+    let mut next_ctx = ctxs[ni];
+    let sleep = table[ni].sleep.take();
     drop(ctxs);
     if next_cr3 != 0 && next_cr3 != crate::mm::active_cr3() {
         crate::mm::vm_space::switch_cr3(next_cr3);
     }
     super::set_active_slot_on(cpu_id, next_slot);
     drop(table);
+    super::sleep::finish(sleep, &mut next_ctx);
     SMP_RING3_SWITCHES.fetch_add(1, Ordering::Relaxed);
     crate::arch::perf::inc_context_switch();
     CPU_CONTROLS[cpu_id].total_switches.fetch_add(1, Ordering::Relaxed);
@@ -421,13 +410,15 @@ pub fn schedule_next_on_exit(cpu_id: usize) -> Option<(u64, UserCpuContext)> {
     table[ni].assigned_cpu = cpu_id as u32;
     let next_slot = table[ni].slot;
     let next_cr3 = table[ni].cr3_phys;
-    let next_ctx = ctxs[ni];
+    let mut next_ctx = ctxs[ni];
+    let sleep = table[ni].sleep.take();
     drop(ctxs);
     if next_cr3 != 0 && next_cr3 != crate::mm::active_cr3() {
         crate::mm::vm_space::switch_cr3(next_cr3);
     }
     super::set_active_slot_on(cpu_id, next_slot);
     drop(table);
+    super::sleep::finish(sleep, &mut next_ctx);
     SMP_RING3_SWITCHES.fetch_add(1, Ordering::Relaxed);
     crate::arch::perf::inc_context_switch();
     Some((next_cr3, next_ctx))
@@ -456,62 +447,22 @@ pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64) {
     if tgid == 0 {
         return;
     }
-    let caller_cpu = crate::arch::current_cpu_index();
-    let mut peer_slots = [0u64; MAX_PROCESSES];
-    let mut peer_count = 0usize;
-    let mut need_wait = false;
-
+    let mut peers = [(0, 0); MAX_PROCESSES];
+    let mut count = 0;
     {
         let mut table = SCHEDULER_LOCK.lock();
-        for entry in table.iter_mut() {
-            if entry.pid == tgid && entry.slot != except_slot && entry.state != TaskSlotState::Free {
-                if peer_count < peer_slots.len() {
-                    peer_slots[peer_count] = entry.slot;
-                    peer_count += 1;
-                }
-                if entry.state == TaskSlotState::Running && entry.assigned_cpu as usize != caller_cpu {
-                    entry.state = TaskSlotState::Exited;
-                    entry.is_running = false;
-                    entry.cr3_phys = 0;
-                    need_wait = true;
-                } else {
-                    reset_slot_to_free(entry);
-                }
-            }
+        for entry in table.iter_mut().filter(|e| e.pid == tgid && e.slot != except_slot
+            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)) {
+            super::signals::set_fatal_signal(entry.slot, 9);
+            entry.pending_signals |= 1 << 9;
+            peers[count] = (entry.slot, entry.tid);
+            count += 1;
         }
     }
-
-    for &ps in peer_slots.iter().take(peer_count) {
-        super::futex::remove_waiters_for_slot(ps);
+    for &(slot, tid) in &peers[..count] {
+        super::futex::cancel_waiters_for_signal(slot, tid);
     }
-
-    if need_wait {
-        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
-        let dl = crate::time::tsc_deadline_ms(5);
-        while !crate::time::tsc_expired(dl) {
-            let mut still_running = false;
-            for (c, blk) in CPU_CONTROLS.iter().enumerate() {
-                if c != caller_cpu && blk.online.load(Ordering::Acquire) {
-                    let s = blk.active_proc_slot.load(Ordering::Acquire);
-                    if peer_slots[..peer_count].contains(&s) {
-                        still_running = true;
-                        break;
-                    }
-                }
-            }
-            if !still_running {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-    }
-
-    let mut table = SCHEDULER_LOCK.lock();
-    for entry in table.iter_mut() {
-        if peer_slots[..peer_count].contains(&entry.slot) && entry.state != TaskSlotState::Free {
-            reset_slot_to_free(entry);
-        }
-    }
+    if count != 0 { let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8); }
 }
 
 /// Called from `ap_worker_loop` on Application Processors (`cpu_id > 0`) to pick up and execute
@@ -540,28 +491,6 @@ pub fn run_ready_task_on_ap(cpu_id: usize) -> bool {
     }
     super::set_active_slot_on(cpu_id, SLOT_DAEMON);
     true
-}
-
-/// Immediately ejects an AP from a terminated thread-group `CR3` inside `RESCHED_IPI`.
-pub fn exit_ap_if_slot_terminated() {
-    let cpu_id = crate::arch::current_cpu_index();
-    if cpu_id == 0 {
-        return;
-    }
-    let cur_slot = super::active_slot_on(cpu_id);
-    if let Some(table) = SCHEDULER_LOCK.try_lock() {
-        if let Some(cur) = table.iter().find(|e| e.slot == cur_slot) {
-            if matches!(cur.state, TaskSlotState::Exited | TaskSlotState::Free | TaskSlotState::Zombie) {
-                drop(table);
-                let kcr3 = crate::mm::master_kernel_cr3();
-                if crate::mm::active_cr3() != kcr3 {
-                    crate::mm::vm_space::switch_cr3(kcr3);
-                }
-                super::set_active_slot_on(cpu_id, SLOT_DAEMON);
-                exit_ap_usermode();
-            }
-        }
-    }
 }
 
 /// Suspends BSP (`cpu 0`) cleanly with interrupts enabled until another `Ready` task becomes runnable.

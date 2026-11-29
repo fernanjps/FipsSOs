@@ -265,18 +265,6 @@ impl HandleTable {
         self.insert(transferred.object, transferred.rights)
     }
 
-    /// Re-inserts a previously extracted handle entry under its original `HandleId` (used on rollback).
-    pub(crate) fn restore_transferred(&mut self, id: HandleId, transferred: TransferredHandle) {
-        self.entries.insert(
-            id,
-            HandleEntry {
-                handle_id: id,
-                object: transferred.object,
-                rights: transferred.rights,
-            },
-        );
-    }
-
     /// Clones this capability table for a child created by `fork`/`clone`.
     pub fn clone_for_fork(&self) -> Self {
         let mut entries = BTreeMap::new();

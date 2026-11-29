@@ -235,11 +235,12 @@ pub fn wake_expired_waiters(now_tick: u64) {
 }
 
 /// Interrupts a futex wait on `slot` with `-EINTR` when an unblocked signal is delivered.
-pub fn cancel_waiters_for_signal(slot: u64) {
+pub(super) fn cancel_waiters_for_signal(slot: u64, tid: u64) {
     let mut woken = false;
     {
         let mut waiters = FUTEX_WAITERS.lock();
         let mut table = SCHEDULER_LOCK.lock();
+        if table[slot as usize].tid != tid { return; }
         let mut ctxs = SLOT_CONTEXTS.lock();
         for w in waiters.iter_mut() {
             if w.used && w.slot == slot {

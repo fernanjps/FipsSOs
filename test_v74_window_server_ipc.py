@@ -27,11 +27,7 @@ DISK_PATH = os.path.join(REPO_DIR, "build", "test_v74_sata.img")
 NVME_PATH = os.path.join(REPO_DIR, "build", "nvme_v74_test.img")
 SERIAL_LOG = os.path.join(REPO_DIR, "build", "test_v74_serial.log")
 QMP_PORT = 4507
-ARTIFACT_DIR = (
-    "/mnt/c/Users/Ferna/.gemini/antigravity/brain/22287607-fae7-4e1f-b45c-3a2fd287aec0"
-    if os.name == "posix"
-    else r"C:\Users\Ferna\.gemini\antigravity\brain\22287607-fae7-4e1f-b45c-3a2fd287aec0"
-)
+ARTIFACT_DIR = os.path.join(REPO_DIR, "build")
 
 
 def left_click_at(qmp: base.QmpClient, x: int, y: int) -> None:
@@ -205,7 +201,7 @@ def main() -> int:
         v73.run_cli_cmd(qmp, "docker import /mnt/ext2/alpine.tar alpine:mini", "Importado 'alpine:mini'", timeout=120.0)
         alp_out = v73.run_cli_cmd(
             qmp,
-            'docker run --name alp74 alpine:mini /bin/sh -c "cat /etc/alpine-release && uname -a"',
+            'docker run --name alp74 alpine:mini /bin/sh -c "sleep 1 && cat /etc/alpine-release && uname -a"',
             "3.24.4",
             timeout=45.0,
         )

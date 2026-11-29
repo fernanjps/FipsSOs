@@ -162,6 +162,10 @@ fn prepare_iretq_context(cpu_idx: usize, cr3_phys: u64, ctx: UserCpuContext) -> 
     2
 }
 
+#[path = "syscall_resume.rs"]
+mod resume;
+use resume::resume_runnable_or_idle;
+
 /// Safely recovers from a Ring 3 user-space fault (`#PF` or `#GP`) without halting the kernel.
 pub fn recover_from_user_fault(fault_rip: u64, fault_addr: u64, signal_exit_code: i32) -> ! {
     let count = USER_FAULTS_RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -174,17 +178,23 @@ pub fn recover_from_user_fault(fault_rip: u64, fault_addr: u64, signal_exit_code
         signal_exit_code, fault_rip, fault_addr
     );
 
+    terminate_current_user(fault_rip, signal_exit_code)
+}
+
+pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> ! {
     let cpu = super::current_cpu_index();
     let cur_slot = crate::scheduler::active_slot_on(cpu);
-    let faulted_cr3 = crate::mm::active_cr3();
+    let vm = crate::mm::active_vm_space_token();
+    let faulted_cr3 = vm.phys_addr();
     handle_clear_child_tid(cur_slot);
 
     if crate::scheduler::is_slot_smp_task(cur_slot) {
-        crate::scheduler::preempt::finish_smp_task_exit(cur_slot, signal_exit_code);
-        crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
-        if faulted_cr3 != crate::mm::master_kernel_cr3() && !crate::scheduler::is_cr3_referenced(faulted_cr3) {
-            let _ = crate::mm::destroy_process_vm_space(faulted_cr3);
+        if !crate::scheduler::is_active_slot_thread() {
+            crate::scheduler::terminate_thread_group_peers(crate::scheduler::active_pid(), cur_slot);
         }
+        crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
+        crate::scheduler::preempt::finish_smp_task_exit(cur_slot, signal_exit_code);
+        let _ = crate::mm::destroy_process_vm_space_token(vm);
         if let Some((next_cr3, next_ctx)) = crate::scheduler::preempt::schedule_next_on_exit(cpu) {
             prepare_iretq_context(cpu, next_cr3, next_ctx);
             unsafe { __fipsos_iretq_cpu_context(); }
@@ -265,6 +275,7 @@ pub enum SyscallAction {
     SpawnChild { entry_rip: u64, user_rsp: u64, parent: crate::mm::VmSpaceToken },
     ForkChild { child_pid: u64, child: crate::mm::VmSpaceToken, parent: crate::mm::VmSpaceToken, child_slot: u64, child_rsp: u64 },
     YieldOrBlock { mark_blocked: bool },
+    Sleep(crate::scheduler::Sleep),
     RestoreContext(Box<UserCpuContext>),
     ExitUser(i32),
 }
@@ -328,8 +339,10 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
     // SAFETY: `ptr` was stored from a valid `SyscallDispatcherFn`.
     let dispatcher: SyscallDispatcherFn = unsafe { core::mem::transmute(ptr) };
     let cpu = super::current_cpu_index();
+    crate::scheduler::signals::exit_if_fatal(frame.user_rip);
     match dispatcher(frame) {
         SyscallAction::Continue(ret_val) => {
+            crate::scheduler::signals::exit_if_fatal(frame.user_rip);
             frame.rax = ret_val;
             if let Some(sig_ctx) = super::sigframe::deliver_signal_on_syscall(frame) {
                 return prepare_iretq_context(cpu, crate::mm::active_cr3(), sig_ctx);
@@ -348,14 +361,11 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             if !mark_blocked {
                 return 0;
             }
-            if cpu > 0 {
-                crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
-                crate::scheduler::set_active_slot_on(cpu, crate::scheduler::SLOT_DAEMON);
-                unsafe { (*current_cpu_local_ptr()).user_exit_code = 0; }
-                return 1;
-            }
-            let (next_cr3, next_ctx) = crate::scheduler::preempt::wait_for_bsp_runnable_context();
-            prepare_iretq_context(0, next_cr3, next_ctx)
+            resume_runnable_or_idle(cpu)
+        }
+        SyscallAction::Sleep(sleep) => {
+            crate::scheduler::park_sleep(cpu, frame, sleep);
+            resume_runnable_or_idle(cpu)
         }
         SyscallAction::RestoreContext(ctx) => prepare_iretq_context(cpu, crate::mm::active_cr3(), *ctx),
         SyscallAction::SpawnChild { entry_rip, user_rsp, parent } => {
@@ -410,26 +420,16 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             0
         }
         SyscallAction::ExitUser(exit_code) => {
-            let exiting_cr3 = crate::mm::active_cr3();
+            let vm = crate::mm::active_vm_space_token();
+            let exiting_cr3 = vm.phys_addr();
             let exiting_slot = crate::scheduler::active_slot_on(cpu);
             handle_clear_child_tid(exiting_slot);
 
             if crate::scheduler::is_slot_smp_task(exiting_slot) {
-                crate::scheduler::preempt::finish_smp_task_exit(exiting_slot, exit_code);
                 crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
-                if exiting_cr3 != crate::mm::master_kernel_cr3() && !crate::scheduler::is_cr3_referenced(exiting_cr3) {
-                    let _ = crate::mm::destroy_process_vm_space(exiting_cr3);
-                }
-                if let Some((next_cr3, next_ctx)) = crate::scheduler::preempt::schedule_next_on_exit(cpu) {
-                    return prepare_iretq_context(cpu, next_cr3, next_ctx);
-                }
-                if cpu > 0 {
-                    crate::scheduler::set_active_slot_on(cpu, crate::scheduler::SLOT_DAEMON);
-                    unsafe { (*current_cpu_local_ptr()).user_exit_code = 0; }
-                    return 1;
-                }
-                let (next_cr3, next_ctx) = crate::scheduler::preempt::wait_for_bsp_runnable_context();
-                return prepare_iretq_context(0, next_cr3, next_ctx);
+                crate::scheduler::preempt::finish_smp_task_exit(exiting_slot, exit_code);
+                let _ = crate::mm::destroy_process_vm_space_token(vm);
+                return resume_runnable_or_idle(cpu);
             }
 
             let (exited_pid, _) = crate::scheduler::active_pid_and_tid();

@@ -29,7 +29,7 @@ fn read_cstr_list(vec_vaddr: u64, max_items: usize) -> Result<Vec<String>, i64> 
     }
     for i in 0..=max_items {
         let mut ptr_bytes = [0u8; 8];
-        read_user_bytes(vec_vaddr + ((i * 8) as u64), &mut ptr_bytes).map_err(|_| -14i64)?;
+        read_user_bytes(vec_vaddr.checked_add((i * 8) as u64).ok_or(-14i64)?, &mut ptr_bytes).map_err(|_| -14i64)?;
         let str_vaddr = u64::from_le_bytes(ptr_bytes);
         if str_vaddr == 0 {
             return Ok(out);
@@ -42,7 +42,7 @@ fn read_cstr_list(vec_vaddr: u64, max_items: usize) -> Result<Vec<String>, i64> 
         let mut nul = false;
         while len < str_buf.len() {
             let mut b = [0u8; 1];
-            read_user_bytes(str_vaddr + (len as u64), &mut b).map_err(|_| -14i64)?;
+            read_user_bytes(str_vaddr.checked_add(len as u64).ok_or(-14i64)?, &mut b).map_err(|_| -14i64)?;
             if b[0] == 0 {
                 nul = true;
                 break;

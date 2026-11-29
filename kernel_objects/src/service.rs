@@ -77,16 +77,15 @@ impl ServiceListener {
         if !is_valid_service_name(name) {
             return Err(ServiceError::InvalidName);
         }
-        let queue = SERVICE_REGISTRY
-            .lock()
+        let registry = SERVICE_REGISTRY.lock();
+        let queue = registry
             .get(name)
-            .cloned()
             .ok_or(ServiceError::NotFound)?;
-        let (server_ch, client_ch) = Channel::create_pair();
         let mut q = queue.lock();
         if q.pending.len() >= MAX_SERVICE_BACKLOG {
             return Err(ServiceError::QueueFull);
         }
+        let (server_ch, client_ch) = Channel::create_pair();
         q.pending.push_back((server_ch, peer_pid));
         Ok(client_ch)
     }
@@ -110,7 +109,8 @@ impl Drop for ServiceListener {
             reg.remove(&self.name);
         }
         drop(reg);
-        self.queue.lock().pending.clear();
+        let pending = core::mem::take(&mut self.queue.lock().pending);
+        drop(pending);
     }
 }
 

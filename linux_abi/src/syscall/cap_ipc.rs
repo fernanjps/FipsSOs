@@ -12,7 +12,7 @@ use kernel_objects::{
 };
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use ostd::mm::{
-    map_shared_frames_to_user, map_vmo_to_user_at, unmap_user_pages_checked, VmSpaceToken,
+    vm_space::{map_cap_frames, map_cap_dma}, unmap_user_pages_checked, VmSpaceToken,
     PAGE_SIZE,
 };
 use ostd::sync::SpinLock;
@@ -47,7 +47,7 @@ static VMO_MAPPINGS: SpinLock<Vec<VmoMappingEntry>> = SpinLock::new(Vec::new());
 /// Purges any residual VMO mapping tracking entries for an exiting process slot.
 pub fn purge_owner_vmo_mappings(owner_slot: u64) {
     let mut maps = VMO_MAPPINGS.lock();
-    maps.retain(|m| m.owner_slot != owner_slot && ostd::scheduler::is_vm_space_referenced(m.cr3));
+    maps.retain(|m| m.owner_slot != owner_slot);
 }
 
 #[derive(Clone, Copy)]
@@ -144,7 +144,7 @@ fn cmd_map_vmo(owner: u64, vmo_raw: u64, prot: u64, offset: usize, len: usize) -
     }
     let writable = (prot & PROT_WRITE) != 0;
     let executable = (prot & PROT_EXEC) != 0;
-    if writable && executable {
+    if executable || prot & !3 != 0 {
         return -13; // -EACCES (strict W^X)
     }
     let req_rights = if writable {
@@ -167,7 +167,7 @@ fn cmd_map_vmo(owner: u64, vmo_raw: u64, prot: u64, offset: usize, len: usize) -
     let Some(vmo) = obj.as_vmo() else {
         return -22;
     };
-    let aligned_len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    let Some(aligned_len) = len.checked_next_multiple_of(PAGE_SIZE) else { return -22; };
     let Some(end) = offset.checked_add(aligned_len) else {
         return -22;
     };
@@ -178,9 +178,9 @@ fn cmd_map_vmo(owner: u64, vmo_raw: u64, prot: u64, offset: usize, len: usize) -
     let mapped_res = if let Some(frames) = vmo.paged_frames() {
         let start_pg = offset / PAGE_SIZE;
         let end_pg = start_pg + (aligned_len / PAGE_SIZE);
-        map_shared_frames_to_user(0, &frames[start_pg..end_pg], writable, false)
+        map_cap_frames(&frames[start_pg..end_pg], writable)
     } else if let Some(dma) = vmo.try_dma_buffer() {
-        map_vmo_to_user_at(0, dma, offset, aligned_len, writable, false)
+        map_cap_dma(dma, offset, aligned_len, writable)
     } else {
         return -19; // -ENODEV
     };
@@ -202,7 +202,7 @@ fn cmd_unmap_vmo(owner: u64, vaddr: u64, len: usize) -> i64 {
     if len == 0 || (vaddr & 0xFFF) != 0 {
         return -22; // -EINVAL
     }
-    let aligned_len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    let Some(aligned_len) = len.checked_next_multiple_of(PAGE_SIZE) else { return -22; };
     let cr3 = ostd::mm::active_vm_space_token();
     let found = {
         let mut maps = VMO_MAPPINGS.lock();
@@ -220,7 +220,8 @@ fn cmd_unmap_vmo(owner: u64, vaddr: u64, len: usize) -> i64 {
         return -22; // -EINVAL
     }
     match unmap_user_pages_checked(vaddr, aligned_len) {
-        Ok(_) => 0,
+        Ok(true) => 0,
+        Ok(false) => -5, // hardware invalidation timed out; frames were quarantined
         Err(_) => -22,
     }
 }
@@ -298,31 +299,26 @@ fn cmd_chan_msg_recv(owner: u64, ch_raw: u64, desc_ptr: u64) -> i64 {
     let Some(ch) = ch_obj.as_channel() else {
         return -22;
     };
-    match ch.recv_transferred(tbl) {
-        Ok(Some((data, _, installed))) => {
-            if data.len() > dcap || installed.len() > 4 {
-                for h in installed {
-                    let _ = tbl.remove(h);
-                }
-                return -90; // -EMSGSIZE
-            }
-            if !data.is_empty() && write_user_bytes(desc.data_ptr, &data).is_err() {
-                for h in installed {
-                    let _ = tbl.remove(h);
-                }
-                return -14; // -EFAULT
-            }
-            if write_chan_msg_reply(desc_ptr, data.len() as u32, &installed).is_err() {
-                for h in installed {
-                    let _ = tbl.remove(h);
-                }
-                return -14; // -EFAULT
-            }
-            0
+    let (data, _, installed) = match ch.recv_transferred(tbl) {
+        Ok(Some(packet)) => packet,
+        Ok(None) => return -11,
+        Err(e) => return map_channel_err(e),
+    };
+    drop(map);
+    let result = if data.len() > dcap || installed.len() > 4 {
+        Err(-90)
+    } else if !data.is_empty() && write_user_bytes(desc.data_ptr, &data).is_err() {
+        Err(-14)
+    } else {
+        write_chan_msg_reply(desc_ptr, data.len() as u32, &installed)
+    };
+    if let Err(err) = result {
+        if let Some(tbl) = PROCESS_CAP_TABLES.lock().get_mut(&owner) {
+            for h in installed { let _ = tbl.remove(h); }
         }
-        Ok(None) => -11, // -EAGAIN
-        Err(e) => map_channel_err(e),
+        return err;
     }
+    0
 }
 
 fn cmd_svc_register(owner: u64, name_ptr: u64, name_len: usize) -> i64 {

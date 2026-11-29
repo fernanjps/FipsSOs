@@ -343,31 +343,7 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
             let ret = sys_getpid(frame.user_rip);
             SyscallAction::Continue(ret as u64)
         }
-        SYS_KILL => {
-            let (active_pid, _) = ostd::scheduler::active_pid_and_tid();
-            let ret = sys_kill(arg0, arg1);
-            if arg0 == active_pid
-                && (arg1 == 9
-                    || (arg1 == 15 && ostd::scheduler::get_sigaction(active_pid, 15) == 0))
-            {
-                let slot = ostd::scheduler::active_slot();
-                let exit_code = 128 + arg1 as i32;
-                let exiting_cid = crate::vfs::get_process_container_id(slot);
-                fs::finish_orphan_nodes(cleanup_process_fds(slot));
-                let _ = cap_sys::on_exit_slot(ostd::scheduler::slot_fd_owner(slot));
-                crate::vfs::page_cache::cleanup_process_mappings(ostd::mm::active_vm_space_token());
-                crate::container::on_process_exit(exiting_cid, exit_code);
-                if has_parent_context() {
-                    ostd::scheduler::reset_slot_capabilities(slot);
-                    if !ostd::arch::syscall::is_parent_fork() {
-                        SchedulerRegistry::finish_child_exec(exit_code, frame.user_rip);
-                    }
-                }
-                SyscallAction::ExitUser(exit_code)
-            } else {
-                SyscallAction::Continue(ret as u64)
-            }
-        }
+        SYS_KILL => SyscallAction::Continue(sys_kill(arg0, arg1) as u64),
         SYS_FCNTL => {
             let ret = sys_fcntl(arg0, arg1, arg2);
             SyscallAction::Continue(ret as u64)

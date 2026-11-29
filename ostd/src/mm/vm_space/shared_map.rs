@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 
 use super::super::{
-    frame::inc_frame_ref, VmFrame, VirtAddr, PAGE_SIZE,
+    frame::inc_frame_ref, DmaBuffer, PhysAddr, VmFrame, VirtAddr, PAGE_SIZE,
 };
 use super::{
     active_cr3, cow_fault::lookup_user_leaf_pte_mut, mapping::map_user_4k_page_with_flags,
@@ -54,18 +54,79 @@ pub fn map_shared_frames_to_user(
         return Err("Rango compartido fuera del espacio de usuario");
     }
     let cr3 = active_cr3();
-    with_active_vm_space(|space| {
-        let _guard = COW_PAGE_LOCK.lock();
-        for (i, frame) in frames.iter().enumerate() {
-            let page_vaddr = user_base + ((i * PAGE_SIZE) as u64);
-            inc_frame_ref(frame.paddr());
-            // SAFETY: The borrowed frame stays live while its PTE reference is installed.
-            unsafe { map_user_4k_page_with_flags(page_vaddr, frame.paddr(), writable, executable, PTE_SHARED); }
-        }
-        space.upsert_region(user_base, aligned_size, writable, executable);
+    let installed = with_active_vm_space(|space| {
+        let installed = install_shared_pages(user_base, frames.iter().map(|f| f.paddr()), writable, executable, 0);
+        if installed > 0 { space.upsert_region(user_base, installed, writable, executable); }
+        installed
     });
+    if installed != aligned_size {
+        unmap_user_pages_checked(user_base, installed)?;
+        return Err("Sin memoria para tablas de paginas compartidas");
+    }
     tlb::shootdown_tlb(cr3, user_base, num_pages);
     Ok(user_base)
+}
+
+// Software bits on 4 KiB leaf entries, copied intact for PTE_SHARED on fork.
+pub(super) const PTE_CAP_NX: u64 = 1 << 11;
+pub(super) const PTE_CAP_RO: u64 = 1 << 52;
+pub const CAP_PROTECTION_DENIED: &str = "Permisos exceden el mapeo de capacidad";
+
+pub fn map_cap_frames(frames: &[Arc<VmFrame>], writable: bool) -> Result<VirtAddr, &'static str> {
+    map_cap_pages(frames.iter().map(|f| f.paddr()), writable)
+}
+
+pub fn map_cap_dma(dma: &DmaBuffer, offset: usize, len: usize, writable: bool) -> Result<VirtAddr, &'static str> {
+    if offset % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 ||
+        offset.checked_add(len).is_none_or(|end| end > dma.size_bytes()) {
+        return Err("Rango DMA invalido");
+    }
+    let start = dma.paddr() + offset as u64;
+    map_cap_pages((0..len / PAGE_SIZE).map(|i| start + (i * PAGE_SIZE) as u64), writable)
+}
+
+// Capability maps have independent lifetimes, including repeated maps of one DMA buffer.
+fn map_cap_pages(frames: impl ExactSizeIterator<Item = PhysAddr>, writable: bool) -> Result<VirtAddr, &'static str> {
+    let size = frames.len().checked_mul(PAGE_SIZE).filter(|n| *n != 0).ok_or("Rango VMO invalido")?;
+    let flags = PTE_CAP_NX | if writable { 0 } else { PTE_CAP_RO };
+    let (base, installed) = with_active_vm_space(|space| {
+        let mut base = space.next_mmap_vaddr;
+        loop {
+            let end = base.checked_add(size as u64).filter(|end| *end <= USER_SPACE_MAX_VADDR)
+                .ok_or("Sin espacio virtual para VMO")?;
+            if let Some(r) = space.regions.iter().find(|r| r.start_vaddr < end && base < r.start_vaddr + r.size_bytes as u64) {
+                base = r.start_vaddr + r.size_bytes as u64;
+                continue;
+            }
+            space.next_mmap_vaddr = end;
+            break;
+        }
+        let installed = install_shared_pages(base, frames, writable, false, flags);
+        if installed > 0 { space.upsert_region(base, installed, writable, false); }
+        Ok((base, installed))
+    })?;
+    if installed != size {
+        unmap_user_pages_checked(base, installed)?;
+        return Err("Sin memoria para tablas de paginas VMO");
+    }
+    Ok(base)
+}
+
+// The caller borrows the backing until each installed PTE has its own frame reference.
+pub(super) fn install_shared_pages(
+    base: VirtAddr, frames: impl Iterator<Item = PhysAddr>, writable: bool, executable: bool, flags: u64,
+) -> usize {
+    let _pages = COW_PAGE_LOCK.lock();
+    let mut installed = 0;
+    for frame in frames {
+        let va = base + installed as u64;
+        if unsafe { map_user_4k_page_with_flags(va, frame, writable, executable, PTE_SHARED | flags) }.is_err() {
+            break;
+        }
+        inc_frame_ref(frame);
+        installed += PAGE_SIZE;
+    }
+    installed
 }
 
 /// Inspects and clears hardware `PTE_DIRTY` (`1 << 6`) on the leaf PTE of `cr3` at `user_vaddr`.

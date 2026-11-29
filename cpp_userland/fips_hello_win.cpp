@@ -63,6 +63,17 @@ int run_bad_proto_probe() noexcept {
     const size_t slen = 12; // "fipsos.wm.v1"
     const int64_t ch = cap_raw(CAP_SVC_CONNECT, reinterpret_cast<uint64_t>(FIPS_WM_SERVICE_NAME), slen);
     if (ch <= 0) return 1;
+    struct { FipsWmHeader header; FipsWmHelloPayload payload; } hello{
+        {FIPS_WM_PROTO_MAGIC, FIPS_WM_PROTO_VERSION, FIPS_WM_OP_HELLO, 0, sizeof(FipsWmHelloPayload)},
+        {static_cast<uint32_t>(get_pid()), 0}
+    };
+    FipsChanMsg greeting{};
+    greeting.data_ptr = reinterpret_cast<uint64_t>(&hello);
+    greeting.data_len = sizeof(hello);
+    if (cap_raw(CAP_CHAN_MSG_SEND, ch, reinterpret_cast<uint64_t>(&greeting)) < 0) {
+        cap_raw(CAP_CLOSE, ch);
+        return 1;
+    }
     const int64_t vmo = cap_raw(CAP_CREATE_PAGED_VMO, 4096ULL, RIGHT_READ | RIGHT_MAP | RIGHT_TRANSFER);
     if (vmo <= 0) {
         cap_raw(CAP_CLOSE, static_cast<uint64_t>(ch));

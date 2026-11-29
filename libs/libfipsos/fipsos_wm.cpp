@@ -91,10 +91,10 @@ int recv_pkt(uint32_t ch, FipsWmHeader& out_hdr, uint8_t* out_payload, uint32_t 
     for (uint32_t i = 0; i < msg.handle_count && i < 4; ++i) {
         if (msg.handles[i] != 0U) cap_call(CAP_CLOSE, msg.handles[i]);
     }
-    if (msg.data_len < sizeof(FipsWmHeader)) return -22;
+    if (msg.handle_count != 0 || msg.data_len < sizeof(FipsWmHeader)) return -22;
     copy_mem(&out_hdr, buf, sizeof(FipsWmHeader));
     if (out_hdr.magic != FIPS_WM_PROTO_MAGIC || out_hdr.version != FIPS_WM_PROTO_VERSION) return -22;
-    if (sizeof(FipsWmHeader) + out_hdr.payload_sz > msg.data_len || out_hdr.payload_sz > cap) return -22;
+    if (out_hdr.payload_sz != msg.data_len - sizeof(FipsWmHeader) || out_hdr.payload_sz > cap) return -22;
     if (out_hdr.payload_sz > 0) {
         copy_mem(out_payload, buf + sizeof(FipsWmHeader), out_hdr.payload_sz);
     }
@@ -112,18 +112,9 @@ int64_t cap_raw(uint64_t cmd, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
 }
 
 void sleep_ms(uint32_t ms) noexcept {
-    // Cooperative sleep: yield to other Ring 3 tasks (e.g. the compositor) on this core until a
-    // CLOCK_MONOTONIC deadline; Ring 0 `nanosleep` would otherwise starve them.
     struct Timespec { int64_t sec; int64_t nsec; };
-    Timespec t0{0, 0};
-    sys3(SYS_CLOCK_GETTIME, 1ULL, reinterpret_cast<uint64_t>(&t0), 0);
-    const int64_t deadline = t0.sec * 1000LL + t0.nsec / 1000000LL + static_cast<int64_t>(ms);
-    for (;;) {
-        sys3(SYS_SCHED_YIELD, 0, 0, 0);
-        Timespec now{0, 0};
-        sys3(SYS_CLOCK_GETTIME, 1ULL, reinterpret_cast<uint64_t>(&now), 0);
-        if (now.sec * 1000LL + now.nsec / 1000000LL >= deadline) break;
-    }
+    Timespec ts{ms / 1000U, static_cast<int64_t>(ms % 1000U) * 1000000};
+    while (sys3(SYS_NANOSLEEP, reinterpret_cast<uint64_t>(&ts), reinterpret_cast<uint64_t>(&ts), 0) == -4) {}
 }
 
 void yield_cpu() noexcept {
@@ -262,7 +253,8 @@ FipsWindow* fips_win_create(
             if (rhdr.type == FIPS_WM_OP_WINDOW_CREATED && rhdr.payload_sz == sizeof(FipsWmCreatedPayload)) {
                 FipsWmCreatedPayload cp{};
                 copy_mem(&cp, rbuf, sizeof(cp));
-                if (cp.status == 0 && cp.win_id > 0U) {
+                if (cp.status == 0 && cp.win_id > 0U && cp.win_id == rhdr.win_id &&
+                    cp.w == width && cp.h == height && cp.stride_bytes == width * 4U && cp.pad == 0) {
                     created = true;
                     assigned_id = cp.win_id;
                 }
@@ -320,9 +312,10 @@ int fips_win_poll_event(FipsWindow* win, FipsEvent* out_ev) noexcept {
     const int rc = recv_pkt(win->chan_handle, hdr, buf, sizeof(buf));
     if (rc == -11) return 0;
     if (rc < 0) return -1;
-    if (hdr.type == FIPS_WM_OP_EVENT && hdr.payload_sz == sizeof(FipsWmEventPayload)) {
+    if (hdr.type == FIPS_WM_OP_EVENT && hdr.win_id == win->win_id && hdr.payload_sz == sizeof(FipsWmEventPayload)) {
         FipsWmEventPayload ep{};
         copy_mem(&ep, buf, sizeof(ep));
+        if (ep.kind < FIPS_EV_MOUSE_MOVE || ep.kind > FIPS_EV_CLOSE_REQ || ep.pad != 0) return -1;
         out_ev->kind    = ep.kind;
         out_ev->code    = ep.code;
         out_ev->x       = ep.x;
@@ -332,7 +325,7 @@ int fips_win_poll_event(FipsWindow* win, FipsEvent* out_ev) noexcept {
         out_ev->data    = ep.data;
         return 1;
     }
-    return 0;
+    return -1;
 }
 
 void fips_win_destroy(FipsWindow* win) noexcept {

@@ -274,7 +274,7 @@ extern "C" fn __rust_resched_ipi_handler(frame: &InterruptStackFrame) {
     RESCHED_IPI_IRQS.fetch_add(1, Ordering::Relaxed);
     super::smp::acknowledge_lapic_eoi();
     if (frame.code_segment & 0b11) == 3 {
-        crate::scheduler::exit_ap_if_slot_terminated();
+        crate::scheduler::signals::exit_if_fatal(frame.instruction_pointer);
     }
 }
 
