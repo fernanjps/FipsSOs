@@ -34,26 +34,29 @@ int ext_idx_from_wid(int wid) noexcept {
     return (idx >= 0 && idx < CompositorState::kMaxExtWins) ? idx : -1;
 }
 
+void release_surface(uint32_t vmo, const uint32_t* surface, uint64_t bytes) noexcept {
+    if (surface != nullptr &&
+        fipsos::sys_fips_cap(fipsos::wm::CAP_UNMAP_VMO, reinterpret_cast<uint64_t>(surface), bytes) != 0) {
+        log_ipc_tag("Error al liberar mapeo VMO");
+    }
+    if (vmo != 0U) fipsos::sys_fips_cap(fipsos::wm::CAP_CLOSE, vmo);
+}
+
 void teardown_slot(int idx, const char* reason) noexcept {
     if (idx < 0 || idx >= CompositorState::kMaxExtWins) return;
     ExtClientSlot& s = g_ext[idx];
     if (!s.active) return;
     const int wid = CompositorState::kNativeWinCount + idx;
     if (g_ui.dragging_win == wid) g_ui.dragging_win = -1;
-    if (g_ui.resizing_win == wid) g_ui.resizing_win = -1;
+    if (g_ui.resizing_win == wid) {
+        g_ui.resizing_win = -1;
+        g_ui.resize_preview_w = 0;
+        g_ui.resize_preview_h = 0;
+    }
     g_ui.wins[wid].open = false;
     g_ui.wins[wid].minimized = false;
 
-    if (s.surface != nullptr && s.surface_bytes > 0ULL) {
-        fipsos::sys_fips_cap(
-            fipsos::wm::CAP_UNMAP_VMO,
-            reinterpret_cast<uint64_t>(s.surface),
-            s.surface_bytes
-        );
-    }
-    if (s.vmo_h != 0U) {
-        fipsos::sys_fips_cap(fipsos::wm::CAP_CLOSE, s.vmo_h);
-    }
+    release_surface(s.vmo_h, s.surface, s.surface_bytes);
     if (s.chan_h != 0U) {
         fipsos::sys_fips_cap(fipsos::wm::CAP_CLOSE, s.chan_h);
     }
@@ -79,6 +82,14 @@ void teardown_slot(int idx, const char* reason) noexcept {
             }
         }
     }
+}
+
+void try_send_close(int idx) noexcept {
+    ExtClientSlot& s = g_ext[idx];
+    if (s.close_sent) return;
+    const auto wid = static_cast<uint32_t>(CompositorState::kNativeWinCount + idx);
+    const fipsos::wm::FipsWmEventPayload ev{FIPS_EV_CLOSE_REQ, 0U, 0, 0, 0U, 0U, 0U, 0U};
+    s.close_sent = send_client_pkt(s.chan_h, s.proto_ver, FIPS_WM_OP_EVENT, wid, &ev, sizeof(ev));
 }
 
 } // namespace ipc_detail
@@ -131,6 +142,7 @@ bool ipc_server_poll() noexcept {
     int dirty_cnt = 0;
     for (int i = 0; i < CompositorState::kMaxExtWins; ++i) {
         if (!g_ext[i].active) continue;
+        if (g_ext[i].close_pending) try_send_close(i);
         if (process_slot_messages(i, need_full)) {
             dirty_wid = CompositorState::kNativeWinCount + i;
             dirty_cnt += 1;
@@ -178,11 +190,8 @@ void ipc_server_shutdown() noexcept {
     for (int i = 0; i < CompositorState::kMaxExtWins; ++i) {
         if (g_ext[i].active) {
             if (g_ext[i].peer_pid != 0ULL) pids[pid_cnt++] = g_ext[i].peer_pid;
-            const fipsos::wm::FipsWmEventPayload ev{FIPS_EV_CLOSE_REQ, 0U, 0, 0, 0U, 0U, 0U, 0U};
-            (void)send_client_pkt(
-                g_ext[i].chan_h, g_ext[i].proto_ver, FIPS_WM_OP_EVENT,
-                static_cast<uint32_t>(CompositorState::kNativeWinCount + i), &ev, sizeof(ev)
-            );
+            g_ext[i].close_pending = true;
+            try_send_close(i);
         }
     }
     for (int step = 0; step < 20; ++step) {
@@ -192,6 +201,7 @@ void ipc_server_shutdown() noexcept {
                 any = true;
                 bool dummy = false;
                 process_slot_messages(i, dummy);
+                if (g_ext[i].active) try_send_close(i);
             }
         }
         if (!any) break;
@@ -243,6 +253,7 @@ void ipc_server_draw_window(int wid, bool focused) noexcept {
     }
     const UiThemePalette& pal = current_theme();
     stroke_round_rect(w.x, w.y, w.w, w.h, 10, focused ? pal.win_border_focused : pal.win_border_unfocused);
+    if (!ipc_server_can_resize(wid)) return;
 
     // Subtle bottom-right resize grip indicator
     const int gx = w.x + w.w - 11;
@@ -259,7 +270,7 @@ void ipc_server_draw_window(int wid, bool focused) noexcept {
 
 void ipc_server_send_mouse(int wid, uint16_t kind, int screen_mx, int screen_my, uint8_t btns) noexcept {
     const int idx = ext_idx_from_wid(wid);
-    if (idx < 0 || !g_ext[idx].active || !g_ext[idx].has_window) return;
+    if (idx < 0 || !g_ext[idx].has_window || g_ext[idx].close_pending) return;
     const FloatingWindow& w = g_ui.wins[wid];
     const int rx = screen_mx - (w.x + 1);
     const int ry = screen_my - (w.y + 34);
@@ -273,7 +284,7 @@ void ipc_server_send_mouse(int wid, uint16_t kind, int screen_mx, int screen_my,
 
 void ipc_server_send_key(int wid, uint8_t key) noexcept {
     const int idx = ext_idx_from_wid(wid);
-    if (idx < 0 || !g_ext[idx].active || !g_ext[idx].has_window) return;
+    if (idx < 0 || !g_ext[idx].has_window || g_ext[idx].close_pending) return;
     const fipsos::wm::FipsWmEventPayload ev{
         FIPS_EV_KEY_DOWN, static_cast<uint16_t>(key), 0, 0, 0U, 0U, 0U, static_cast<uint32_t>(key)
     };
@@ -283,7 +294,7 @@ void ipc_server_send_key(int wid, uint8_t key) noexcept {
 
 void ipc_server_send_focus(int wid, bool focused) noexcept {
     const int idx = ext_idx_from_wid(wid);
-    if (idx < 0 || !g_ext[idx].active || !g_ext[idx].has_window) return;
+    if (idx < 0 || !g_ext[idx].has_window || g_ext[idx].close_pending) return;
     const fipsos::wm::FipsWmEventPayload ev{
         focused ? FIPS_EV_FOCUS_IN : FIPS_EV_FOCUS_OUT, 0U, 0, 0, 0U, 0U, 0U, 0U
     };
@@ -291,9 +302,15 @@ void ipc_server_send_focus(int wid, bool focused) noexcept {
                           static_cast<uint32_t>(wid), &ev, sizeof(ev));
 }
 
-void ipc_server_send_configure(int wid, uint16_t new_w, uint16_t new_h) noexcept {
+bool ipc_server_can_resize(int wid) noexcept {
     const int idx = ext_idx_from_wid(wid);
-    if (idx < 0 || !g_ext[idx].active || !g_ext[idx].has_window) return;
+    return idx >= 0 && g_ext[idx].has_window && !g_ext[idx].close_pending &&
+        g_ext[idx].proto_ver == FIPS_WM_PROTO_VERSION;
+}
+
+void ipc_server_send_configure(int wid, uint16_t new_w, uint16_t new_h) noexcept {
+    if (!ipc_server_can_resize(wid)) return;
+    const int idx = ext_idx_from_wid(wid);
     const uint16_t cw = static_cast<uint16_t>(clamp_i(new_w, FIPS_WM_MIN_W, FIPS_WM_MAX_W));
     const uint16_t ch = static_cast<uint16_t>(clamp_i(new_h, FIPS_WM_MIN_H, FIPS_WM_MAX_H));
     g_ext[idx].config_seq += 1U;
@@ -315,13 +332,7 @@ void ipc_server_request_close(int wid) noexcept {
     }
     g_ext[idx].close_pending = true;
     g_ext[idx].close_ticks   = 0U;
-    const fipsos::wm::FipsWmEventPayload ev{FIPS_EV_CLOSE_REQ, 0U, 0, 0, 0U, 0U, 0U, 0U};
-    if (!send_client_pkt(g_ext[idx].chan_h, g_ext[idx].proto_ver, FIPS_WM_OP_EVENT,
-                         static_cast<uint32_t>(wid), &ev, sizeof(ev))) {
-        teardown_slot(idx, "EPIPE al cerrar");
-        compose_all_to_backbuf();
-        flip_full();
-    }
+    try_send_close(idx);
 }
 
 bool ipc_server_is_calc(int wid) noexcept {
@@ -354,7 +365,7 @@ void ipc_server_resize_top_external(int dw, int dh) noexcept {
     for (int z = CompositorState::kWinCount - 1; z >= 0; --z) {
         const int wid = g_ui.z_order[z];
         const int idx = ext_idx_from_wid(wid);
-        if (idx >= 0 && g_ext[idx].active && g_ext[idx].has_window) {
+        if (ipc_server_can_resize(wid)) {
             const int nw = clamp_i(static_cast<int>(g_ext[idx].surf_w) + dw, FIPS_WM_MIN_W, FIPS_WM_MAX_W);
             const int nh = clamp_i(static_cast<int>(g_ext[idx].surf_h) + dh, FIPS_WM_MIN_H, FIPS_WM_MAX_H);
             ipc_server_send_configure(wid, static_cast<uint16_t>(nw), static_cast<uint16_t>(nh));

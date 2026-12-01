@@ -275,7 +275,7 @@ void wm_handle_left_press(int mx, int my) noexcept {
         if (wid >= CompositorState::kNativeWinCount) {
             const bool on_grip = (mx >= w.x + w.w - 14 && my >= w.y + w.h - 14) ||
                                  (mx >= w.x + w.w - 5) || (my >= w.y + w.h - 5);
-            if (on_grip) {
+            if (on_grip && ipc_server_can_resize(wid)) {
                 g_ui.resizing_win     = wid;
                 g_ui.resize_orig_mx   = mx;
                 g_ui.resize_orig_my   = my;

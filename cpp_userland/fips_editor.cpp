@@ -24,8 +24,8 @@ struct EditorApp {
 };
 
 EditorApp g_ed{};
-char      g_io_buf[12288]{};
-char      g_clip_buf[4065]{};
+char      g_io_buf[kMaxLines * (kMaxCols + 1)]{};
+char      g_clip_buf[FIPS_WM_CLIP_MAX + 1U]{};
 
 size_t slen(const char* s) noexcept {
     if (s == nullptr) return 0;
@@ -80,51 +80,92 @@ void clamp_scroll() noexcept {
     if (g_ed.scroll_row < 0) g_ed.scroll_row = 0;
 }
 
-void ed_open_file(const char* path) noexcept {
-    set_str(g_ed.path, sizeof(g_ed.path), (path && path[0]) ? path : "/mnt/fat0/nota.txt");
+void ed_reset_document() noexcept {
+    g_ed.path[0] = '\0';
     g_ed.line_count = 1;
     g_ed.lines[0][0] = '\0';
     g_ed.cur_row = 0;
     g_ed.cur_col = 0;
     g_ed.scroll_row = 0;
     g_ed.dirty = false;
+}
 
-    const int64_t fd = fipsos::sys_open(g_ed.path, fipsos::O_RDONLY);
-    if (fd >= 0) {
-        const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), g_io_buf, sizeof(g_io_buf) - 1U);
-        fipsos::sys_close(static_cast<uint64_t>(fd));
-        if (n > 0) {
-            int r = 0, c = 0;
-            for (int64_t i = 0; i < n && r < kMaxLines; ++i) {
-                const char ch = g_io_buf[i];
-                if (ch == '\r') continue;
-                if (ch == '\n') {
-                    g_ed.lines[r][c] = '\0';
-                    if (r + 1 < kMaxLines) { r++; c = 0; g_ed.lines[r][0] = '\0'; }
-                    else break;
-                } else if (c + 1 < kMaxCols && static_cast<uint8_t>(ch) >= 0x20U) {
-                    g_ed.lines[r][c++] = ch;
-                }
-            }
-            g_ed.lines[r][c] = '\0';
-            g_ed.line_count = r + 1;
+bool ed_decode_file(size_t bytes) noexcept {
+    int r = 0, c = 0;
+    for (size_t i = 0; i < bytes; ++i) {
+        const char ch = g_io_buf[i];
+        if (ch == '\r' && i + 1 < bytes && g_io_buf[i + 1] == '\n') continue;
+        if (ch == '\n') {
+            if (r + 1 == kMaxLines) return false;
+            g_ed.lines[r++][c] = '\0';
+            c = 0;
+        } else {
+            if (c + 1 == kMaxCols || (static_cast<uint8_t>(ch) < 0x20U && ch != '\t')) return false;
+            g_ed.lines[r][c++] = ch;
         }
-        size_t p = cat_str(g_ed.status, sizeof(g_ed.status), 0, "Cargado: ");
-        cat_str(g_ed.status, sizeof(g_ed.status), p, g_ed.path);
-    } else {
-        size_t p = cat_str(g_ed.status, sizeof(g_ed.status), 0, "Nuevo: ");
-        cat_str(g_ed.status, sizeof(g_ed.status), p, g_ed.path);
     }
+    g_ed.lines[r][c] = '\0';
+    g_ed.line_count = r + 1;
+    return true;
+}
+
+// Returns true when the file is absent and a new document can be initialized.
+bool ed_open_file(const char* path) noexcept {
+    const size_t len = slen(path);
+    if (len == 0 || len >= sizeof(g_ed.path)) {
+        set_str(g_ed.status, sizeof(g_ed.status), "Ruta vacia o demasiado larga");
+        return false;
+    }
+    const int64_t fd = fipsos::sys_open(path, fipsos::O_RDONLY);
+    if (fd == -2) {
+        ed_reset_document();
+        set_str(g_ed.path, sizeof(g_ed.path), path);
+        set_str(g_ed.status, sizeof(g_ed.status), "Nuevo documento listo");
+        return true;
+    }
+    if (fd < 0) {
+        set_str(g_ed.status, sizeof(g_ed.status), "Error al abrir archivo");
+        return false;
+    }
+    size_t bytes = 0;
+    bool eof = false;
+    while (bytes < sizeof(g_io_buf)) {
+        const size_t remaining = sizeof(g_io_buf) - bytes;
+        const int64_t n = fipsos::sys_read(fd, g_io_buf + bytes, remaining);
+        if (n == -4) continue;
+        if (n <= 0 || static_cast<uint64_t>(n) > remaining) {
+            eof = n == 0;
+            break;
+        }
+        bytes += static_cast<size_t>(n);
+    }
+    const int64_t closed = fipsos::sys_close(fd);
+    if (!eof || closed < 0) {
+        set_str(g_ed.status, sizeof(g_ed.status), bytes == sizeof(g_io_buf) ? "Archivo demasiado grande" : "Error de lectura");
+        return false;
+    }
+    ed_reset_document();
+    if (!ed_decode_file(bytes)) {
+        g_ed.lines[0][0] = '\0';
+        set_str(g_ed.status, sizeof(g_ed.status), "Archivo excede los limites de texto del editor");
+        return false;
+    }
+    set_str(g_ed.path, sizeof(g_ed.path), path);
+    set_str(g_ed.status, sizeof(g_ed.status), "Cargado");
+    return false;
 }
 
 void ed_save_file() noexcept {
+    if (g_ed.path[0] == '\0') {
+        set_str(g_ed.status, sizeof(g_ed.status), "No hay una ruta para guardar");
+        return;
+    }
     size_t total = 0;
     for (int r = 0; r < g_ed.line_count; ++r) {
         const size_t len = slen(g_ed.lines[r]);
-        for (size_t c = 0; c < len && total + 2 < sizeof(g_io_buf); ++c) g_io_buf[total++] = g_ed.lines[r][c];
-        if (r + 1 < g_ed.line_count && total + 2 < sizeof(g_io_buf)) g_io_buf[total++] = '\n';
+        for (size_t c = 0; c < len; ++c) g_io_buf[total++] = g_ed.lines[r][c];
+        if (r + 1 < g_ed.line_count) g_io_buf[total++] = '\n';
     }
-    if (total > 0 && g_io_buf[total - 1] != '\n' && total + 1 < sizeof(g_io_buf)) g_io_buf[total++] = '\n';
 
     const int64_t fd = fipsos::sys_openat(fipsos::AT_FDCWD, g_ed.path,
                                           fipsos::O_WRONLY | fipsos::O_CREAT | fipsos::O_TRUNC, 0644);
@@ -132,35 +173,46 @@ void ed_save_file() noexcept {
         set_str(g_ed.status, sizeof(g_ed.status), "Error al guardar");
         return;
     }
-    const int64_t wr = (total > 0) ? fipsos::sys_write(static_cast<uint64_t>(fd), g_io_buf, total) : 0;
-    fipsos::sys_close(static_cast<uint64_t>(fd));
-    if (wr < 0) {
+    size_t written = 0;
+    while (written < total) {
+        const size_t remaining = total - written;
+        const int64_t n = fipsos::sys_write(fd, g_io_buf + written, remaining);
+        if (n == -4) continue;
+        if (n <= 0 || static_cast<uint64_t>(n) > remaining) break;
+        written += static_cast<size_t>(n);
+    }
+    const int64_t closed = fipsos::sys_close(fd);
+    if (written != total || closed < 0) {
         set_str(g_ed.status, sizeof(g_ed.status), "Error de escritura");
         return;
     }
     g_ed.dirty = false;
     size_t p = cat_str(g_ed.status, sizeof(g_ed.status), 0, "Guardado OK (");
-    p = cat_u32(g_ed.status, sizeof(g_ed.status), p, static_cast<uint32_t>(wr));
+    p = cat_u32(g_ed.status, sizeof(g_ed.status), p, static_cast<uint32_t>(written));
     cat_str(g_ed.status, sizeof(g_ed.status), p, " B)");
 
     fips_log_str("[fips_editor.elf] SAVE path=");
     fips_log_str(g_ed.path);
     fips_log_str(" bytes=");
-    fips_log_i64(wr);
+    fips_log_u64(written);
     fips_log_str("\n");
 }
 
 void ed_new_file(const char* dir) noexcept {
     const char* base = (dir && dir[0]) ? dir : "/mnt/fat0";
-    char cand[128]{};
+    char cand[sizeof(g_ed.path)]{};
     const size_t bl = slen(base);
+    constexpr char filename[] = "nota_v76.txt";
+    const bool needs_slash = base[bl - 1] != '/';
+    if (bl >= sizeof(cand) || bl + needs_slash + sizeof(filename) > sizeof(cand)) {
+        set_str(g_ed.status, sizeof(g_ed.status), "Ruta de directorio demasiado larga");
+        return;
+    }
     size_t p = cat_str(cand, sizeof(cand), 0, base);
-    if (bl > 0 && base[bl - 1] != '/') p = cat_str(cand, sizeof(cand), p, "/");
-    cat_str(cand, sizeof(cand), p, "nota_v76.txt");
-    set_str(g_ed.path, sizeof(g_ed.path), cand);
-    set_str(g_ed.lines[0], kMaxCols, "FipSOs v7.6 Editor Externo");
-    g_ed.line_count = 1;
-    g_ed.cur_row = 0;
+    if (needs_slash) p = cat_str(cand, sizeof(cand), p, "/");
+    cat_str(cand, sizeof(cand), p, filename);
+    if (!ed_open_file(cand)) return;
+    set_str(g_ed.lines[0], kMaxCols, "FipSOs v7.6.1 Editor Externo");
     g_ed.cur_col = static_cast<int>(slen(g_ed.lines[0]));
     g_ed.scroll_row = 0;
     g_ed.dirty = true;
@@ -184,8 +236,9 @@ void ed_paste_clip() noexcept {
     char* ln = g_ed.lines[g_ed.cur_row];
     const int cur_len = static_cast<int>(slen(ln));
     int ins = 0;
-    while (ins < n && g_clip_buf[ins] != '\n' && g_clip_buf[ins] != '\r' &&
-           cur_len + ins + 1 < kMaxCols) {
+    while (ins < n && cur_len + ins + 1 < kMaxCols) {
+        const auto ch = static_cast<uint8_t>(g_clip_buf[ins]);
+        if (ch < 0x20U && ch != '\t') break;
         ++ins;
     }
     if (ins > 0) {
@@ -204,8 +257,12 @@ void ed_handle_key(uint8_t key) noexcept {
     if (key == 0x03U) { ed_copy_line(); return; }
     if (key == 0x16U) { ed_paste_clip(); return; }
     if (key == 0x13U) { ed_save_file(); return; }
-    if (key == 0x80U && g_ed.cur_row > 0) { g_ed.cur_row--; clamp_scroll(); return; }
-    if (key == 0x81U && g_ed.cur_row + 1 < g_ed.line_count) { g_ed.cur_row++; clamp_scroll(); return; }
+    if (key == 0x80U || key == 0x81U) {
+        g_ed.cur_row = clamp_i(g_ed.cur_row + (key == 0x80U ? -1 : 1), 0, g_ed.line_count - 1);
+        g_ed.cur_col = min_i(g_ed.cur_col, static_cast<int>(slen(g_ed.lines[g_ed.cur_row])));
+        clamp_scroll();
+        return;
+    }
     if (key == 0x82U) {
         const int len = static_cast<int>(slen(g_ed.lines[g_ed.cur_row]));
         if (g_ed.cur_col < len) g_ed.cur_col++;
@@ -238,9 +295,8 @@ void ed_handle_key(uint8_t key) noexcept {
             char* curr = g_ed.lines[g_ed.cur_row];
             const int pl = static_cast<int>(slen(prev));
             const int cl = static_cast<int>(slen(curr));
-            const int cn = min_i(cl, (kMaxCols - 1) - pl);
-            for (int i = 0; i < cn; ++i) prev[pl + i] = curr[i];
-            prev[pl + cn] = '\0';
+            if (pl + cl >= kMaxCols) return;
+            for (int i = 0; i <= cl; ++i) prev[pl + i] = curr[i];
             for (int r = g_ed.cur_row; r + 1 < g_ed.line_count; ++r) set_str(g_ed.lines[r], kMaxCols, g_ed.lines[r + 1]);
             g_ed.line_count--;
             g_ed.cur_row--;
@@ -362,6 +418,7 @@ extern "C" int editor_main(int argc, char** argv) noexcept {
         return 1;
     }
 
+    ed_reset_document();
     if (argc > 2 && seq(argv[1], "--new")) {
         ed_new_file(argv[2]);
     } else if (argc > 1 && argv[1][0] != '\0') {

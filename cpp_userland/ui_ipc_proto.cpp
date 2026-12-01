@@ -6,8 +6,8 @@ namespace fipsos::ui::ipc_detail {
 
 namespace {
 
-uint8_t g_ipc_tx[kMaxIpcMsgBytes]{};
-uint8_t g_ipc_rx[kMaxIpcMsgBytes]{};
+uint8_t g_ipc_tx[FIPS_WM_MSG_MAX]{};
+uint8_t g_ipc_rx[FIPS_WM_MSG_MAX]{};
 uint8_t g_clip_tx[sizeof(fipsos::wm::FipsWmClipHeader) + FIPS_WM_CLIP_MAX]{};
 
 void sanitize_title(char* dst, size_t cap, const char* src) noexcept {
@@ -24,6 +24,26 @@ void sanitize_title(char* dst, size_t cap, const char* src) noexcept {
 int clipped_end(int32_t origin, int32_t extent, int limit) noexcept {
     const int64_t end = static_cast<int64_t>(origin) + extent;
     return end <= 0 ? 0 : (end >= limit ? limit : static_cast<int>(end));
+}
+
+int16_t map_surface(uint32_t vmo, uint16_t w, uint16_t h,
+                    const uint32_t*& surface, uint64_t& bytes) noexcept {
+    if (w < FIPS_WM_MIN_W || w > FIPS_WM_MAX_W || h < FIPS_WM_MIN_H || h > FIPS_WM_MAX_H) {
+        return -22;
+    }
+    // The bounded 16-bit dimensions and page rounding fit in uint64_t.
+    const uint64_t pixels = static_cast<uint64_t>(w) * h;
+    const uint64_t aligned = (pixels * sizeof(uint32_t) + 4095ULL) & ~4095ULL;
+    uint64_t vmo_bytes = 0;
+    if (fipsos::sys_fips_cap(fipsos::wm::CAP_VMO_INFO, vmo, reinterpret_cast<uint64_t>(&vmo_bytes)) != 0 ||
+        aligned > vmo_bytes) {
+        return -22;
+    }
+    const int64_t addr = fipsos::sys_fips_cap(fipsos::wm::CAP_MAP_VMO, vmo, fipsos::wm::PROT_READ, 0, aligned);
+    if (addr <= 0) return -12;
+    surface = reinterpret_cast<const uint32_t*>(addr);
+    bytes = aligned;
+    return 0;
 }
 
 void handle_create_window(int idx, const uint8_t* payload, uint32_t psz,
@@ -44,31 +64,17 @@ void handle_create_window(int idx, const uint8_t* payload, uint32_t psz,
     }
     fipsos::wm::FipsWmCreatePayload req{};
     copy_bytes(&req, payload, sizeof(req));
-    if (req.w < FIPS_WM_MIN_W || req.w > FIPS_WM_MAX_W ||
-        req.h < FIPS_WM_MIN_H || req.h > FIPS_WM_MAX_H) {
-        reject(-22);
-        return;
-    }
-
-    const uint64_t req_bytes = static_cast<uint64_t>(req.w) * static_cast<uint64_t>(req.h) * 4ULL;
-    const uint64_t map_bytes = (req_bytes + 4095ULL) & ~4095ULL;
-    uint64_t vmo_real_bytes = 0ULL;
-    if (fipsos::sys_fips_cap(fipsos::wm::CAP_VMO_INFO, handles[0], reinterpret_cast<uint64_t>(&vmo_real_bytes)) != 0 ||
-        map_bytes > vmo_real_bytes) {
-        reject(-22);
-        return;
-    }
-    const int64_t mapped = fipsos::sys_fips_cap(
-        fipsos::wm::CAP_MAP_VMO, handles[0], fipsos::wm::PROT_READ, 0ULL, map_bytes
-    );
-    if (mapped <= 0) {
-        reject(-12);
+    const uint32_t* surface = nullptr;
+    uint64_t map_bytes = 0;
+    const int16_t status = map_surface(handles[0], req.w, req.h, surface, map_bytes);
+    if (status != 0) {
+        reject(status);
         return;
     }
 
     s.has_window    = true;
     s.vmo_h         = handles[0];
-    s.surface       = reinterpret_cast<const uint32_t*>(mapped);
+    s.surface       = surface;
     s.surface_bytes = map_bytes;
     s.surf_w        = req.w;
     s.surf_h        = req.h;
@@ -114,56 +120,30 @@ void handle_create_window(int idx, const uint8_t* payload, uint32_t psz,
     log_ipc_tag(g_ui.fmt);
 }
 
-void handle_attach_buffer(int idx, const uint8_t* payload, uint32_t psz,
-                          const uint32_t* handles, uint32_t hcnt) noexcept {
+void handle_attach_buffer(int idx, const uint8_t* payload, uint32_t vmo) noexcept {
     ExtClientSlot& s = g_ext[idx];
     const uint32_t wid = static_cast<uint32_t>(CompositorState::kNativeWinCount + idx);
-    auto fail_resize = [&](int16_t status) {
-        for (uint32_t i = 0; i < hcnt; ++i) {
-            if (handles[i] != 0U) fipsos::sys_fips_cap(fipsos::wm::CAP_CLOSE, handles[i]);
-        }
-        const fipsos::wm::FipsWmAckResizePayload ack{wid, s.surf_w, s.surf_h, static_cast<uint32_t>(s.surf_w) * 4U, status, 0U};
-        (void)send_client_pkt(s.chan_h, s.proto_ver, FIPS_WM_OP_ACK_RESIZE, wid, &ack, sizeof(ack));
-    };
-
-    if (!s.has_window || psz != sizeof(fipsos::wm::FipsWmAttachPayload) || hcnt != 1U || handles[0] == 0U) {
-        fail_resize(-22);
-        return;
-    }
     fipsos::wm::FipsWmAttachPayload req{};
     copy_bytes(&req, payload, sizeof(req));
-    if (req.w < FIPS_WM_MIN_W || req.w > FIPS_WM_MAX_W ||
-        req.h < FIPS_WM_MIN_H || req.h > FIPS_WM_MAX_H) {
-        fail_resize(-22);
+    const uint32_t* surface = nullptr;
+    uint64_t map_bytes = 0;
+    const int16_t status = vmo != 0 ? map_surface(vmo, req.w, req.h, surface, map_bytes) : -22;
+    const uint16_t w = status == 0 ? req.w : s.surf_w;
+    const uint16_t h = status == 0 ? req.h : s.surf_h;
+    const fipsos::wm::FipsWmAckResizePayload ack{wid, w, h, static_cast<uint32_t>(w) * 4U, status, 0U};
+    if (!send_client_pkt(s.chan_h, s.proto_ver, FIPS_WM_OP_ACK_RESIZE, wid, &ack, sizeof(ack))) {
+        release_surface(vmo, surface, map_bytes);
+        teardown_slot(idx, "fallo al confirmar resize");
+        return;
+    }
+    if (status != 0) {
+        release_surface(vmo, surface, map_bytes);
         return;
     }
 
-    const uint64_t req_bytes = static_cast<uint64_t>(req.w) * static_cast<uint64_t>(req.h) * 4ULL;
-    const uint64_t map_bytes = (req_bytes + 4095ULL) & ~4095ULL;
-    uint64_t vmo_real_bytes = 0ULL;
-    if (fipsos::sys_fips_cap(fipsos::wm::CAP_VMO_INFO, handles[0], reinterpret_cast<uint64_t>(&vmo_real_bytes)) != 0 ||
-        map_bytes > vmo_real_bytes) {
-        fail_resize(-22);
-        return;
-    }
-    const int64_t mapped = fipsos::sys_fips_cap(
-        fipsos::wm::CAP_MAP_VMO, handles[0], fipsos::wm::PROT_READ, 0ULL, map_bytes
-    );
-    if (mapped <= 0) {
-        fail_resize(-12);
-        return;
-    }
-
-    // Deterministically unmap and close old VMO before installing the new one
-    if (s.surface != nullptr && s.surface_bytes > 0ULL) {
-        fipsos::sys_fips_cap(fipsos::wm::CAP_UNMAP_VMO, reinterpret_cast<uint64_t>(s.surface), s.surface_bytes);
-    }
-    if (s.vmo_h != 0U) {
-        fipsos::sys_fips_cap(fipsos::wm::CAP_CLOSE, s.vmo_h);
-    }
-
-    s.vmo_h         = handles[0];
-    s.surface       = reinterpret_cast<const uint32_t*>(mapped);
+    release_surface(s.vmo_h, s.surface, s.surface_bytes);
+    s.vmo_h         = vmo;
+    s.surface       = surface;
     s.surface_bytes = map_bytes;
     s.surf_w        = req.w;
     s.surf_h        = req.h;
@@ -175,14 +155,6 @@ void handle_attach_buffer(int idx, const uint8_t* payload, uint32_t psz,
     fw.h = static_cast<int>(req.h) + 35;
     fw.x = clamp_i(fw.x, 8, max_i(8, g_ui.screen_w - fw.w - 8));
     fw.y = clamp_i(fw.y, 8, max_i(8, g_ui.taskbar_y - fw.h - 6));
-
-    const fipsos::wm::FipsWmAckResizePayload ack{
-        wid, req.w, req.h, static_cast<uint32_t>(req.w) * 4U, 0, 0U
-    };
-    if (!send_client_pkt(s.chan_h, s.proto_ver, FIPS_WM_OP_ACK_RESIZE, wid, &ack, sizeof(ack))) {
-        teardown_slot(idx, "fallo al confirmar resize");
-        return;
-    }
 
     size_t p = 0;
     p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), p, "Resize wid=");
@@ -204,11 +176,12 @@ void handle_clipboard_set(int idx, const uint8_t* payload, uint32_t psz) noexcep
     }
     fipsos::wm::FipsWmClipHeader ch{};
     copy_bytes(&ch, payload, sizeof(ch));
-    if (ch.len > FIPS_WM_CLIP_MAX || ch.len != psz - sizeof(ch)) {
+    const char* text = reinterpret_cast<const char*>(payload + sizeof(ch));
+    if (ch.len > FIPS_WM_CLIP_MAX || ch.len != psz - sizeof(ch) || !fipsos::wm::valid_clip_text(text, ch.len)) {
         send_error_pkt(s.chan_h, s.proto_ver, wid, -22, FIPS_WM_OP_CLIPBOARD_SET);
         return;
     }
-    clipboard_set(reinterpret_cast<const char*>(payload + sizeof(ch)), ch.len);
+    clipboard_set(text, ch.len);
     size_t p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), 0, "Clipboard SET wid=");
     p = fmt_u32(g_ui.fmt, p, wid, sizeof(g_ui.fmt));
     p = fmt_str_cap(g_ui.fmt, sizeof(g_ui.fmt), p, " bytes=");
@@ -220,8 +193,7 @@ void handle_clipboard_get(int idx) noexcept {
     const ExtClientSlot& s = g_ext[idx];
     const uint32_t wid = static_cast<uint32_t>(CompositorState::kNativeWinCount + idx);
     const char* txt = clipboard_get();
-    uint32_t len = static_cast<uint32_t>(clipboard_len());
-    if (len > FIPS_WM_CLIP_MAX) len = FIPS_WM_CLIP_MAX;
+    const uint32_t len = static_cast<uint32_t>(clipboard_len());
     const fipsos::wm::FipsWmClipHeader ch{len, clipboard_seq()};
     copy_bytes(g_clip_tx, &ch, sizeof(ch));
     if (len > 0U) {
@@ -240,7 +212,7 @@ void handle_clipboard_get(int idx) noexcept {
 
 bool send_client_pkt(uint32_t ch, uint16_t ver, uint16_t type, uint32_t win_id,
                      const void* payload, uint32_t psz) noexcept {
-    if (ch == 0U || psz > kMaxIpcMsgBytes - sizeof(fipsos::wm::FipsWmHeader)) return false;
+    if (ch == 0U || psz > sizeof(g_ipc_tx) - sizeof(fipsos::wm::FipsWmHeader) || (psz != 0 && payload == nullptr)) return false;
     const uint16_t wire_ver = (ver == FIPS_WM_PROTO_VERSION_V1) ? FIPS_WM_PROTO_VERSION_V1 : FIPS_WM_PROTO_VERSION;
     const fipsos::wm::FipsWmHeader hdr{FIPS_WM_PROTO_MAGIC, wire_ver, type, win_id, psz};
     copy_bytes(g_ipc_tx, &hdr, sizeof(hdr));
@@ -280,7 +252,7 @@ bool process_slot_messages(int idx, bool& need_full_compose) noexcept {
                 if (msg.handles[k] != 0U) fipsos::sys_fips_cap(fipsos::wm::CAP_CLOSE, msg.handles[k]);
             }
         };
-        if (msg.data_len < sizeof(fipsos::wm::FipsWmHeader)) {
+        if (msg.data_len < sizeof(fipsos::wm::FipsWmHeader) || msg.data_len > sizeof(g_ipc_rx)) {
             close_extras(0U);
             send_error_pkt(s.chan_h, s.proto_ver, 0U, -22, 0U);
             teardown_slot(idx, "cabecera corta");
@@ -290,18 +262,20 @@ bool process_slot_messages(int idx, bool& need_full_compose) noexcept {
         fipsos::wm::FipsWmHeader hdr{};
         copy_bytes(&hdr, g_ipc_rx, sizeof(hdr));
         const auto wid = static_cast<uint32_t>(CompositorState::kNativeWinCount + idx);
-        const bool ver_ok = (hdr.version == FIPS_WM_PROTO_VERSION_V1 || hdr.version == FIPS_WM_PROTO_VERSION);
+        const bool ver_ok = s.hello_ok ? hdr.version == s.proto_ver :
+            (hdr.version == FIPS_WM_PROTO_VERSION_V1 || hdr.version == FIPS_WM_PROTO_VERSION);
+        const bool v2 = hdr.version == FIPS_WM_PROTO_VERSION;
         const bool hello = hdr.type == FIPS_WM_OP_HELLO && !s.hello_ok && hdr.win_id == 0 &&
             hdr.payload_sz == sizeof(fipsos::wm::FipsWmHelloPayload) && msg.handle_count == 0;
         const bool create = hdr.type == FIPS_WM_OP_CREATE_WINDOW && s.hello_ok && !s.has_window &&
             hdr.win_id == 0 && hdr.payload_sz == sizeof(fipsos::wm::FipsWmCreatePayload) && msg.handle_count == 1;
-        const bool attach = hdr.type == FIPS_WM_OP_ATTACH_BUFFER && s.has_window && hdr.win_id == wid &&
+        const bool attach = v2 && hdr.type == FIPS_WM_OP_ATTACH_BUFFER && s.has_window && hdr.win_id == wid &&
             hdr.payload_sz == sizeof(fipsos::wm::FipsWmAttachPayload) && msg.handle_count == 1;
         const bool window_op = s.has_window && hdr.win_id == wid && msg.handle_count == 0 &&
             ((hdr.type == FIPS_WM_OP_COMMIT_FRAME && hdr.payload_sz == sizeof(fipsos::wm::FipsWmCommitPayload)) ||
              (hdr.type == FIPS_WM_OP_DESTROY_WINDOW && hdr.payload_sz == 0) ||
-             (hdr.type == FIPS_WM_OP_CLIPBOARD_SET && hdr.payload_sz >= sizeof(fipsos::wm::FipsWmClipHeader)) ||
-             (hdr.type == FIPS_WM_OP_CLIPBOARD_GET && hdr.payload_sz == 0));
+             (v2 && hdr.type == FIPS_WM_OP_CLIPBOARD_SET && hdr.payload_sz >= sizeof(fipsos::wm::FipsWmClipHeader)) ||
+             (v2 && hdr.type == FIPS_WM_OP_CLIPBOARD_GET && hdr.payload_sz == 0));
         if (hdr.magic != FIPS_WM_PROTO_MAGIC || !ver_ok ||
             hdr.payload_sz != msg.data_len - sizeof(hdr) || !(hello || create || attach || window_op)) {
             close_extras(0U);
@@ -327,7 +301,7 @@ bool process_slot_messages(int idx, bool& need_full_compose) noexcept {
             need_full_compose = true;
             any_dirty = true;
         } else if (hdr.type == FIPS_WM_OP_ATTACH_BUFFER) {
-            handle_attach_buffer(idx, pay, hdr.payload_sz, msg.handles, msg.handle_count);
+            handle_attach_buffer(idx, pay, msg.handles[0]);
             need_full_compose = true;
             any_dirty = true;
         } else if (hdr.type == FIPS_WM_OP_COMMIT_FRAME) {

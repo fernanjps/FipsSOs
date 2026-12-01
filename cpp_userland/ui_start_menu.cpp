@@ -13,6 +13,8 @@ namespace fipsos::ui {
 
 namespace {
 
+constexpr int kVisibleStartApps = 10;
+
 char to_low(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
 }
@@ -92,6 +94,7 @@ void quick_menu_rect(int& qx, int& qy, int& qw, int& qh) noexcept {
 }
 
 void launch_start_app(int app_idx) noexcept {
+    if (app_idx < 0 || app_idx >= app_manifest_count()) return;
     g_ui.start_open = false;
     g_ui.start_query[0] = '\0';
     g_ui.start_query_len = 0;
@@ -274,7 +277,7 @@ void draw_start_menu() noexcept {
     draw_text("Aplicaciones de Inicio", sx + 20, sy + 56, pal.text_primary);
     const int app_cnt = app_manifest_count();
     int grid_pos = 0;
-    for (int i = 0; i < app_cnt && grid_pos < 10; ++i) {
+    for (int i = 0; i < app_cnt && grid_pos < kVisibleStartApps; ++i) {
         if (!app_matches_query(i)) continue;
         const StartAppEntry& e = app_manifest_get(i);
         const int tx = sx + 18 + (grid_pos % 5) * 105;
@@ -309,7 +312,7 @@ void draw_start_menu() noexcept {
     }
 
     blend_rect(sx + 18, sy + sh - 48, sw - 36, 1, pal.is_light ? 0x6E5D88U : 0xFFFFFFU, 34U);
-    draw_text("FipSOs v7.6", sx + 18, sy + sh - 30, pal.accent_bright);
+    draw_text("FipSOs v7.6.1", sx + 18, sy + sh - 30, pal.accent_bright);
     draw_button(sx + 230, sy + sh - 39, 102, 27, "Volver TTY", 0x291A3BU, 0xA855F7U, 0xF8FAFCU);
     draw_button(sx + 338, sy + sh - 39, 96,  27, "Reiniciar",  0x382315U, 0xF59E0BU, 0xFEF3C7U);
     draw_button(sx + 440, sy + sh - 39, 96,  27, "Apagar",     0x401420U, 0xF43F5EU, 0xFFE4E6U);
@@ -391,7 +394,7 @@ bool start_menu_handle_left_click(int mx, int my) noexcept {
     }
     const int app_cnt = app_manifest_count();
     int grid_pos = 0;
-    for (int i = 0; i < app_cnt && grid_pos < 10; ++i) {
+    for (int i = 0; i < app_cnt && grid_pos < kVisibleStartApps; ++i) {
         if (!app_matches_query(i)) continue;
         const int tx = sx + 18 + (grid_pos % 5) * 105;
         const int ty = sy + 76 + (grid_pos / 5) * 74;
@@ -444,7 +447,7 @@ void start_menu_update_hover(int mx, int my) noexcept {
         const int app_cnt = app_manifest_count();
         int nt = -1;
         int grid_pos = 0;
-        for (int i = 0; i < app_cnt && grid_pos < 10; ++i) {
+        for (int i = 0; i < app_cnt && grid_pos < kVisibleStartApps; ++i) {
             if (!app_matches_query(i)) continue;
             const int tx = sx + 18 + (grid_pos % 5) * 105;
             const int ty = sy + 76 + (grid_pos / 5) * 74;

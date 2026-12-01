@@ -7,6 +7,7 @@ namespace {
 StartAppEntry g_apps[kMaxStartApps]{};
 int           g_app_count  = 0;
 bool          g_app_loaded = false;
+constexpr size_t kMaxManifestBytes = 16U * 1024U;
 
 void add_native_app(const char* title, const char* kw, int wid, int kind) noexcept {
     if (g_app_count >= kMaxStartApps) return;
@@ -32,7 +33,6 @@ int parse_icon_kind(const char* icon) noexcept {
 }
 
 void add_external_app(const char* title, const char* exec_path, const char* icon, const char* kw) noexcept {
-    if (title[0] == '\0' || exec_path[0] != '/') return;
     for (int i = 0; i < g_app_count; ++i) {
         if (g_apps[i].wid < 0 && str_eq(g_apps[i].exec_path, exec_path)) {
             set_cstr(g_apps[i].title, sizeof(g_apps[i].title), title);
@@ -54,49 +54,66 @@ void parse_manifest_line(const char* line) noexcept {
     while (*line == ' ' || *line == '\t') ++line;
     if (*line == '\0' || *line == '#') return;
 
-    char fields[4][64]{};
-    int fidx = 0;
-    size_t pos = 0;
-    for (const char* p = line; *p != '\0' && *p != '\r' && *p != '\n'; ++p) {
-        if (*p == '|') {
-            if (fidx < 3) {
-                fields[fidx][pos] = '\0';
-                fidx++;
-                pos = 0;
-            }
-        } else if (pos + 1 < sizeof(fields[0])) {
-            fields[fidx][pos++] = *p;
+    char title[sizeof(StartAppEntry::title)]{};
+    char path[sizeof(StartAppEntry::exec_path)]{};
+    char icon[32]{};
+    char keywords[sizeof(StartAppEntry::keywords)]{};
+    char* const fields[] = {title, path, icon, keywords};
+    constexpr size_t caps[] = {sizeof(title), sizeof(path), sizeof(icon), sizeof(keywords)};
+    size_t count = 0;
+    for (;;) {
+        if (count == sizeof(fields) / sizeof(fields[0])) return;
+        while (*line == ' ' || *line == '\t') ++line;
+        const char* end = line;
+        while (*end != '\0' && *end != '|') ++end;
+        const char* tail = end;
+        while (tail > line && (tail[-1] == ' ' || tail[-1] == '\t')) --tail;
+        const size_t len = static_cast<size_t>(tail - line);
+        if (len >= caps[count]) return;
+        for (size_t i = 0; i < len; ++i) {
+            const auto ch = static_cast<unsigned char>(line[i]);
+            if (ch < 0x20U || ch == 0x7FU) return;
+            fields[count][i] = line[i];
         }
+        ++count;
+        if (*end == '\0') break;
+        line = end + 1;
     }
-    fields[fidx][pos] = '\0';
-    if (fidx >= 1) {
-        add_external_app(fields[0], fields[1], (fidx >= 2) ? fields[2] : "ext", (fidx >= 3) ? fields[3] : "");
-    }
+    if (count < 2 || title[0] == '\0' || path[0] != '/' || path[1] == '\0') return;
+    add_external_app(title, path, icon, keywords);
 }
 
-int parse_manifest_file(const char* path) noexcept {
+void parse_manifest_file(const char* path) noexcept {
     const int64_t fd = fipsos::sys_open(path, fipsos::O_RDONLY);
-    if (fd < 0) return 0;
-    char buf[2048]{};
-    const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), buf, sizeof(buf) - 1U);
-    fipsos::sys_close(static_cast<uint64_t>(fd));
-    if (n <= 0) return 0;
-    buf[n] = '\0';
-
-    const int before = g_app_count;
-    char line[192]{};
+    if (fd < 0) return;
+    char buf[512];
+    char line[256];
     size_t lp = 0;
-    for (int64_t i = 0; i <= n; ++i) {
-        const char c = buf[i];
-        if (c == '\n' || c == '\0') {
+    bool discard = false;
+    auto finish_line = [&]() {
+        if (!discard) {
+            if (lp > 0 && line[lp - 1] == '\r') --lp;
             line[lp] = '\0';
             parse_manifest_line(line);
-            lp = 0;
-        } else if (c != '\r' && lp + 1 < sizeof(line)) {
-            line[lp++] = c;
         }
+        lp = 0;
+        discard = false;
+    };
+    for (size_t bytes = 0; bytes <= kMaxManifestBytes;) {
+        const size_t limit = kMaxManifestBytes + 1U - bytes;
+        const size_t request = limit < sizeof(buf) ? limit : sizeof(buf);
+        const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), buf, request);
+        if (n == 0) finish_line();
+        if (n <= 0 || static_cast<uint64_t>(n) > request) break;
+        for (int64_t i = 0; i < n && bytes < kMaxManifestBytes; ++i, ++bytes) {
+            const char c = buf[i];
+            if (c == '\n') finish_line();
+            else if (c == '\0' || lp == sizeof(line) - 1) discard = true;
+            else if (!discard) line[lp++] = c;
+        }
+        if (static_cast<size_t>(n) == limit) break;
     }
-    return g_app_count - before;
+    fipsos::sys_close(static_cast<uint64_t>(fd));
 }
 
 } // namespace
@@ -116,9 +133,9 @@ void app_manifest_load() noexcept {
     add_native_app("Ajustes",   "ajustes tema config prefs dock",    7, 7);
 
     const int native_cnt = g_app_count;
-    (void)parse_manifest_file("/etc/fipsos/apps.conf");
-    (void)parse_manifest_file("/mnt/ext2/etc/fipsos/apps.conf");
-    (void)parse_manifest_file("/disk/apps.conf");
+    parse_manifest_file("/etc/fipsos/apps.conf");
+    parse_manifest_file("/mnt/ext2/etc/fipsos/apps.conf");
+    parse_manifest_file("/disk/apps.conf");
 
     const int ext_cnt = g_app_count - native_cnt;
     char log[112]{};

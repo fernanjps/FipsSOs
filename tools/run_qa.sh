@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.cargo/bin:$PATH"
+
+RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-unknown-none
+make -j4 usb > build/qa_usb.log 2>&1
+python3 -u test_v76_libfipsos_v2_decouple.py | tee build/qa_v76.log
+python3 -u test_v74_window_server_ipc.py     | tee build/qa_v74.log
+python3 -u test_v75_async_fork_net_apk.py    | tee build/qa_v75.log

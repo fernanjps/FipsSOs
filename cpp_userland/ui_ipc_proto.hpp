@@ -6,7 +6,6 @@ namespace fipsos::ui::ipc_detail {
 
 constexpr uint32_t kMaxClientsPerPoll = 4U;
 constexpr uint32_t kMaxMsgsPerClient  = 16U;
-constexpr uint32_t kMaxIpcMsgBytes    = 4096U;
 
 struct ExtClientSlot {
     bool      active;
@@ -14,6 +13,7 @@ struct ExtClientSlot {
     bool      has_window;
     bool      dirty;
     bool      close_pending;
+    bool      close_sent;
     uint16_t  proto_ver;
     uint32_t  close_ticks;
     uint32_t  config_seq;
@@ -40,6 +40,7 @@ int  ext_idx_from_wid(int wid) noexcept;
 bool send_client_pkt(uint32_t ch, uint16_t ver, uint16_t type, uint32_t win_id,
                      const void* payload, uint32_t psz) noexcept;
 void send_error_pkt(uint32_t ch, uint16_t ver, uint32_t wid, int32_t err, uint32_t bad_op) noexcept;
+void release_surface(uint32_t vmo, const uint32_t* surface, uint64_t bytes) noexcept;
 void teardown_slot(int idx, const char* reason) noexcept;
 bool process_slot_messages(int idx, bool& need_full_compose) noexcept;
 

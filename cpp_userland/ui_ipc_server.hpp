@@ -11,6 +11,7 @@ void ipc_server_draw_window(int wid, bool focused) noexcept;
 void ipc_server_send_mouse(int wid, uint16_t kind, int screen_mx, int screen_my, uint8_t btns) noexcept;
 void ipc_server_send_key(int wid, uint8_t key) noexcept;
 void ipc_server_send_focus(int wid, bool focused) noexcept;
+bool ipc_server_can_resize(int wid) noexcept;
 void ipc_server_send_configure(int wid, uint16_t new_w, uint16_t new_h) noexcept;
 void ipc_server_request_close(int wid) noexcept;
 bool ipc_server_is_calc(int wid) noexcept;

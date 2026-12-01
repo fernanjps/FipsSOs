@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v7.6)
+# FipSOs Architecture & Phase History (v0.1 – v7.6.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -108,8 +108,16 @@ The audit fixed syscall resume on caught signals, ordered CoW teardown before `w
 
 - **v7.6 (`libfipsos` v2 Dynamic VMO Resize & Multi-Process IPC Clipboard, Pure C11 API, Manifest Start Menu, & Decoupled `/bin/fips_editor.elf`):**
   - **`FIPS_WM_PROTO_V2` (`cpp_userland/ui_ipc_proto.{hpp,cpp}`, `ui_ipc_server.{hpp,cpp}`, `ui_wm.cpp`, `ui_clipboard.hpp`):** Extended the `fipsos.wm.v1` compositor protocol (backwards-compatible with v1 clients) with dynamic window resize (`FIPS_EV_CONFIGURE` via bottom-right grip/border drag or `Super+G`/`Super+H`, client `FIPS_WM_OP_ATTACH_BUFFER` with new RO+MAP VMO verified via `CAP_VMO_INFO`, RO+NX remapping, deterministic unmap/close of the previous VMO, and `FIPS_WM_OP_ACK_RESIZE`) and bounded multi-process UTF-8 IPC clipboard (`FIPS_WM_OP_CLIPBOARD_SET`, `FIPS_WM_OP_CLIPBOARD_GET`, `FIPS_WM_OP_CLIPBOARD_DATA`, up to 4064 bytes shared between compositor and external processes).
-  - **Pure C11 API (`libs/libfipsos/fipsos_wm.h`, `fipsos_wm.hpp`, `fipsos_wm.cpp`):** Exposed a clean POD `extern "C"` header (`fipsos_wm.h`) with `fips_win_resize()`, `fips_clipboard_set()`, `fips_clipboard_get()`, `FIPS_EV_CONFIGURE`, and an internal event ring buffer so synchronous resize/clipboard RPCs never drop interleaved input events; verified with pure C11 client `/bin/fips_c_demo.elf` (`gcc -std=c11 -Werror`).
+  - **Pure C11 API (`libs/libfipsos/fipsos_wm.h`, `fipsos_wm.hpp`, `fipsos_wm.cpp`):** Exposed a clean POD `extern "C"` header (`fipsos_wm.h`) with `fips_win_resize()`, `fips_clipboard_set()`, `fips_clipboard_get()`, `FIPS_EV_CONFIGURE`, and an internal event ring buffer for input received during synchronous resize and clipboard RPCs; verified with pure C11 client `/bin/fips_c_demo.elf` (`gcc -std=c11 -Werror`).
   - **Monolith Decoupling & Dynamic Manifest (`cpp_userland/fips_editor.{cpp,ui.hpp}`, `ui_app_manifest.{hpp,cpp}`, `etc/fipsos/apps.conf`):** Extracted the graphical editor out of `desktop_ui.elf` into independent Ring 3 process `/bin/fips_editor.elf` (with real `/mnt/fat0` & `/disk` file editing, dynamic resize, and `Ctrl+C`/`Ctrl+V` IPC clipboard); removed `ui_editor.cpp` from `desktop_ui.elf` and replaced hardcoded Start Menu external app entries with dynamic discovery from `/etc/fipsos/apps.conf` (extensible via `/mnt/ext2/etc/fipsos/apps.conf` and `/disk/apps.conf`). Verified end-to-end in `test_v76_libfipsos_v2_decouple.py` with `UsedFr delta = +0 frames` across multi-resize, `SIGKILL`-during-resize, and multi-process clipboard tests.
+
+### v7.6.1 Ring 0 audit
+
+The compositor maps replacement surfaces RO+NX, validates their page-rounded size against the VMO, and releases staged mappings and handles when the resize cannot be acknowledged. The C11 client bounds resize and clipboard RPCs to 3 s and 2 s, respectively. The event queue reserves space for close requests. Clipboard packets carry up to 4064 bytes, with a terminating NUL added locally.
+
+The editor rejects paths and documents that exceed its buffers and checks that writes complete. The Start Menu manifest reader discards malformed and oversized records, accepts a final line without a newline, and deduplicates by executable path within the 15-app limit. Later valid entries update an existing path.
+
+The warning-denied Rust check, strict C11 header check, and USB image build passed. `test_v76_libfipsos_v2_decouple.py` measured `UsedFr delta = +0 frames` (13,396 before and after the desktop session), including an abrupt client exit during resize.
 
 ---
 

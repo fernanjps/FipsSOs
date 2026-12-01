@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 FipSOs v7.6 End-to-End Verification Suite:
-  1. Verifies FipSOs v7.6 banner, 7.6.0-FipSOs uname, `/etc/fipsos/apps.conf`,
+  1. Verifies FipSOs v7.6 banner, 7.6.1-FipSOs uname, `/etc/fipsos/apps.conf`,
      and records baseline UsedFr.
   2. Launches `gui` compositor (`fipsos.wm.v1` proto v2), runs pure C11 client
      `/bin/fips_c_demo.elf --clip-set FIPSOS_V76_CLIP_MAGIC` (using `fipsos_wm.h`).
@@ -28,9 +28,9 @@ import test_v73_alpine_musl_container as v73
 
 REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
-DISK_PATH = os.path.join(REPO_DIR, "build", "test_v76_sata.img")
-NVME_PATH = os.path.join(REPO_DIR, "build", "nvme_v76_test.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v76_e2e_serial.log")
+DISK_PATH = os.path.join(REPO_DIR, "build", "v761_test_sata.img")
+NVME_PATH = os.path.join(REPO_DIR, "build", "v761_test_nvme.img")
+SERIAL_LOG = os.path.join(REPO_DIR, "build", "v761_serial.log")
 QMP_PORT = 4509
 ARTIFACT_DIR = os.path.join(REPO_DIR, "build")
 
@@ -66,7 +66,7 @@ def main() -> int:
     v73.SERIAL_LOG = SERIAL_LOG
     v73.QMP_PORT = QMP_PORT
 
-    alpine_tar = os.path.join(REPO_DIR, "build", "alpine-minirootfs.tar")
+    alpine_tar = os.path.join(REPO_DIR, "build", "v761_alpine-minirootfs.tar")
     v73.inspect_and_unpack_alpine(alpine_tar)
     v73.create_raw_disk(DISK_PATH, 2048)
     v73.build_nvme_with_alpine_ext2(NVME_PATH, alpine_tar)
@@ -81,7 +81,7 @@ def main() -> int:
 
         boot_log = base.strip_ansi(base.read_serial())
         assert "FipSOs v7.6" in boot_log, f"Missing FipSOs v7.6 banner:\n{boot_log[:2500]}"
-        v73.run_cli_cmd(qmp, "uname -a", "7.6.0-FipSOs")
+        v73.run_cli_cmd(qmp, "uname -a", "7.6.1-FipSOs")
         v73.run_cli_cmd(qmp, "cat /etc/fipsos/apps.conf", "/bin/fips_editor.elf")
 
         used_before = v73.parse_used_frames(qmp)
@@ -89,7 +89,7 @@ def main() -> int:
 
         off_gui = len(base.read_serial())
         v73.send_text_ext(qmp, "gui\n")
-        assert base.wait_for_serial("FipSOs v7.6 Split Dock Window Server Compositor", timeout=15.0, offset=off_gui)[0]
+        assert base.wait_for_serial("FipSOs v7.6.1 Split Dock Window Server Compositor", timeout=15.0, offset=off_gui)[0]
         assert base.wait_for_serial("proto v2: resize + clipboard", timeout=10.0, offset=off_gui)[0]
         time.sleep(0.5)
 
@@ -153,7 +153,7 @@ def main() -> int:
             f"Editor Ctrl+C IPC clipboard copy failed:\n{base.read_serial()[off_copy:]}"
         )
         time.sleep(0.2)
-        dump_rgb(qmp, "shot_v76_editor_resized", ppm_files, save_png=True)
+        dump_rgb(qmp, "v761_editor_resized", ppm_files, save_png=True)
 
         # 5. Reverse clipboard read + resize-stress + SIGKILL-during-resize from Pure C11 client
         qmp.send_combo(["meta_l", "t"])
@@ -193,7 +193,7 @@ def main() -> int:
         off_exit = len(base.read_serial())
         qmp.send_combo(["meta_l", "q"])
         ok_tty, _ = base.wait_for_serial("fipsos:/#", timeout=15.0, offset=off_exit)
-        assert ok_tty and "Retornando a TTY fipsos@v7.6" in base.read_serial()[off_exit:], (
+        assert ok_tty and "Retornando a TTY fipsos@v7.6.1" in base.read_serial()[off_exit:], (
             f"Compositor shutdown incomplete:\n{base.read_serial()[off_exit:]}"
         )
         used_after = v73.parse_used_frames(qmp)

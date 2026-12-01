@@ -1,10 +1,10 @@
 #pragma once
 
 #include <stddef.h>
-#include <stdint.h>
+#include "fipsos_wm.h"
 
 // Portapapeles compartido entre compositor (Terminal) y apps externas IPC (FIPS_WM_PROTO_V2)
-constexpr size_t UI_CLIPBOARD_MAX = 4065; // Hasta 4064 bytes UTF-8 + NUL
+constexpr size_t UI_CLIPBOARD_MAX = FIPS_WM_CLIP_MAX + 1U;
 
 struct UiClipboard {
     char     buf[UI_CLIPBOARD_MAX];
@@ -45,7 +45,7 @@ inline void clipboard_set_cstr(const char* text) noexcept {
         return;
     }
     size_t len = 0;
-    while (text[len] != '\0' && len < UI_CLIPBOARD_MAX - 1) {
+    while (len < FIPS_WM_CLIP_MAX && text[len] != '\0') {
         ++len;
     }
     clipboard_set(text, len);

@@ -56,6 +56,14 @@ static_assert(sizeof(FipsWmErrorPayload) == 8, "FipsWmErrorPayload ABI mismatch"
 static_assert(sizeof(FipsWmAttachPayload) == 8, "FipsWmAttachPayload ABI mismatch");
 static_assert(sizeof(FipsWmAckResizePayload) == 16, "FipsWmAckResizePayload ABI mismatch");
 static_assert(sizeof(FipsWmClipHeader) == 8, "FipsWmClipHeader ABI mismatch");
+static_assert(sizeof(FipsWmHeader) + sizeof(FipsWmClipHeader) + FIPS_WM_CLIP_MAX <= FIPS_WM_MSG_MAX);
+
+inline bool valid_clip_text(const char* text, uint32_t len) noexcept {
+    for (uint32_t i = 0; i < len; ++i) {
+        if (text[i] == '\0') return false;
+    }
+    return true;
+}
 
 int64_t get_pid() noexcept;
 int64_t cap_raw(uint64_t cmd, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0, uint64_t a4 = 0) noexcept;

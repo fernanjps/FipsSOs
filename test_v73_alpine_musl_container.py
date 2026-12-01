@@ -193,6 +193,66 @@ def send_text_ext(qmp: base.QmpClient, text: str) -> None:
         time.sleep(0.035)
 
 
+def _print_timeout_qmp_forensics(qmp: base.QmpClient) -> None:
+    print("[VCPU_REGISTERS_ON_FAIL]")
+    samples: list[str | None] = []
+    for sample_idx in range(3):
+        try:
+            response = qmp.cmd(
+                "human-monitor-command",
+                {"command-line": "info registers -a"},
+            )
+            registers = response.get("return")
+            if not isinstance(registers, str):
+                raise RuntimeError(f"Unexpected QMP response: {response}")
+            samples.append(registers)
+            print(f"[VCPU_SAMPLE_{sample_idx + 1}_OF_3]\n{registers}")
+        except Exception as exc:
+            samples.append(None)
+            print(f"[VCPU_SAMPLE_{sample_idx + 1}_OF_3] unavailable: {exc}")
+        if sample_idx < 2:
+            time.sleep(0.2)
+
+    cpu0_states: list[tuple[int, int]] = []
+    for sample_idx, registers in enumerate(samples, start=1):
+        if registers is None:
+            continue
+        cpu0 = re.search(r"CPU#0\b(.*?)(?=CPU#\d+\b|\Z)", registers, re.DOTALL)
+        if cpu0 is None:
+            print(f"[VCPU_SAMPLE_{sample_idx}_CPU0] registers not found")
+            continue
+        rip = re.search(r"\bRIP=([0-9a-fA-F]+)\b", cpu0.group(1))
+        rsp = re.search(r"\bRSP=([0-9a-fA-F]+)\b", cpu0.group(1))
+        if rip is None or rsp is None:
+            print(f"[VCPU_SAMPLE_{sample_idx}_CPU0] RIP or RSP not found")
+            continue
+        cpu0_states.append((int(rip.group(1), 16), int(rsp.group(1), 16)))
+
+    if cpu0_states:
+        rsp = cpu0_states[-1][1]
+        try:
+            response = qmp.cmd(
+                "human-monitor-command",
+                {"command-line": f"x /24gx 0x{rsp:x}"},
+            )
+            print("[KERNEL_STACK_CPU0]\n" + response.get("return", str(response)))
+        except Exception as exc:
+            print(f"[KERNEL_STACK_CPU0] unavailable: {exc}")
+
+        for sample_idx, (rip, _) in enumerate(cpu0_states, start=1):
+            try:
+                response = qmp.cmd(
+                    "human-monitor-command",
+                    {"command-line": f"x /8i 0x{rip:x}"},
+                )
+                print(
+                    f"[CPU0_INSTRUCTIONS_SAMPLE_{sample_idx} RIP=0x{rip:x}]\n"
+                    + response.get("return", str(response))
+                )
+            except Exception as exc:
+                print(f"[CPU0_INSTRUCTIONS_SAMPLE_{sample_idx}] unavailable: {exc}")
+
+
 def run_cli_cmd(qmp: base.QmpClient, cmd: str, expected: str | None = None, timeout: float = 35.0) -> str:
     pos = len(base.read_serial())
     t0 = time.monotonic()
@@ -200,7 +260,9 @@ def run_cli_cmd(qmp: base.QmpClient, cmd: str, expected: str | None = None, time
     ok_prompt, _ = base.wait_for_serial("fipsos:/#", timeout=timeout, offset=pos)
     elapsed = time.monotonic() - t0
     out = base.strip_ansi(base.read_serial()[pos:])
-    assert ok_prompt, f"Command {cmd!r} timed out after {elapsed:.2f}s:\n{out}"
+    if not ok_prompt:
+        _print_timeout_qmp_forensics(qmp)
+        raise AssertionError(f"Command {cmd!r} timed out after {elapsed:.2f}s:\n{out}")
     if expected is not None:
         assert expected in out, f"Command {cmd!r} missing {expected!r}:\n{out}"
     print(f"[PASS] {cmd} ({elapsed:.2f}s)")
