@@ -38,6 +38,7 @@ pub const PATH_BIN_C_STD_APP: &str = "/bin/c_std_app.elf";
 pub const PATH_BOOT_LOG: &str = crate::diskfs::PATH_BOOT_LOG;
 pub const PATH_PERSISTENT_NOTE: &str = crate::diskfs::PATH_PERSISTENT_NOTE;
 pub const PATH_SYS_HWMON: &str = "/sys/fipsos/hwmon";
+pub const PATH_SYS_CAPS: &str = "/sys/fipsos/caps";
 pub const PATH_BAT0_CAPACITY: &str = "/sys/class/power_supply/BAT0/capacity";
 pub const PATH_BAT0_STATUS: &str = "/sys/class/power_supply/BAT0/status";
 pub const PATH_BAT0_PROFILE: &str = "/sys/class/power_supply/BAT0/profile";
@@ -291,7 +292,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 7.6.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #16 SMP\n",
+        "FipSOs version 7.7.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #17 SMP\n",
     )
 }
 

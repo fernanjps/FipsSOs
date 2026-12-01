@@ -146,7 +146,7 @@ static int execute_command(int argc, char** argv) {
     } else if (pid == 0) {
         /* Child process */
         if (is_bg) {
-            syscall(SYS_FIPS_SANDBOX, 0x1FUL, 2UL); /* SANDBOX_AUTO_REAP */
+            syscall(SYS_FIPS_SANDBOX, 0x3FUL, 2UL); /* SANDBOX_AUTO_REAP */
         }
         if (is_sandbox) {
             /* CAP_FS_READ(1) | CAP_FS_WRITE(2) | CAP_SPAWN(8) = 0x0B, SANDBOX_RESTRICT_FAT0 = 1 */

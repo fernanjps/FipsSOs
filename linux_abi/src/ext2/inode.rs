@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 
 use super::alloc::{alloc_block, alloc_block_raw, free_block};
 use super::superblock::{
-    le16, le32, put_le16, put_le32, read_block, write_block, Ext2Fs, EXT2_S_IFDIR, EXT2_S_IFLNK,
-    EXT2_S_IFMT, EXT2_S_IFREG,
+    ext2_now_secs, le16, le32, put_le16, put_le32, read_block, write_block, Ext2Fs, EXT2_S_IFDIR,
+    EXT2_S_IFLNK, EXT2_S_IFMT, EXT2_S_IFREG,
 };
 
 pub const MAX_FAST_SYMLINK_LEN: usize = 60;
@@ -28,6 +28,8 @@ pub struct Ext2Inode {
     pub i_blocks: u32, // 512-byte sectors count
     pub i_flags: u32,
     pub i_block: [u32; 15],
+    pub i_uid_high: u16,
+    pub i_gid_high: u16,
 }
 
 impl Ext2Inode {
@@ -49,6 +51,8 @@ impl Ext2Inode {
             i_blocks: le32(b, 28),
             i_flags: le32(b, 32),
             i_block,
+            i_uid_high: le16(b, 120),
+            i_gid_high: le16(b, 122),
         }
     }
 
@@ -68,6 +72,30 @@ impl Ext2Inode {
         for (i, &w) in self.i_block.iter().enumerate() {
             put_le32(b, 40 + i * 4, w);
         }
+        put_le16(b, 120, self.i_uid_high);
+        put_le16(b, 122, self.i_gid_high);
+    }
+
+    #[inline]
+    pub fn full_uid(&self) -> u32 {
+        (u32::from(self.i_uid_high) << 16) | u32::from(self.i_uid)
+    }
+
+    #[inline]
+    pub fn full_gid(&self) -> u32 {
+        (u32::from(self.i_gid_high) << 16) | u32::from(self.i_gid)
+    }
+
+    #[inline]
+    pub fn set_uid(&mut self, uid: u32) {
+        self.i_uid = (uid & 0xFFFF) as u16;
+        self.i_uid_high = (uid >> 16) as u16;
+    }
+
+    #[inline]
+    pub fn set_gid(&mut self, gid: u32) {
+        self.i_gid = (gid & 0xFFFF) as u16;
+        self.i_gid_high = (gid >> 16) as u16;
     }
 
     #[inline]
@@ -104,7 +132,7 @@ impl Ext2Inode {
     }
 }
 
-fn inode_location(fs: &Ext2Fs, ino: u32) -> Result<(u32, usize), i64> {
+fn inode_location(fs: &Ext2Fs, ino: u32) -> Result<(u32, usize, usize), i64> {
     if ino == 0 || ino > fs.sb.s_inodes_count {
         return Err(-2); // -ENOENT
     }
@@ -116,26 +144,45 @@ fn inode_location(fs: &Ext2Fs, ino: u32) -> Result<(u32, usize), i64> {
     }
     let bs = fs.block_size();
     let isz = (fs.sb.s_inode_size as usize).max(128);
-    let byte_off = local_idx * isz;
-    let blk_no = fs.groups[g_idx].bg_inode_table + (byte_off / bs) as u32;
+    let byte_off = local_idx.checked_mul(isz).ok_or(-5i64)?;
+    let blk_no = fs.groups[g_idx]
+        .bg_inode_table
+        .checked_add((byte_off / bs) as u32)
+        .ok_or(-5i64)?;
     let in_blk_off = byte_off % bs;
-    Ok((blk_no, in_blk_off))
+    if blk_no >= fs.sb.s_blocks_count || in_blk_off + isz > bs {
+        return Err(-5); // -EIO
+    }
+    Ok((blk_no, in_blk_off, isz))
 }
 
 pub fn read_inode(fs: &Ext2Fs, ino: u32) -> Result<Ext2Inode, i64> {
-    let (blk_no, off) = inode_location(fs, ino)?;
+    let (blk_no, off, isz) = inode_location(fs, ino)?;
     let bs = fs.block_size();
     let mut blk = vec![0u8; bs];
     read_block(&fs.span, blk_no, bs, &mut blk).map_err(|_| -5i64)?;
-    Ok(Ext2Inode::from_bytes(&blk[off..off + 128]))
+    Ok(Ext2Inode::from_bytes(&blk[off..off + isz]))
 }
 
 pub fn write_inode(fs: &Ext2Fs, ino: u32, inode: &Ext2Inode) -> Result<(), i64> {
-    let (blk_no, off) = inode_location(fs, ino)?;
+    let (blk_no, off, isz) = inode_location(fs, ino)?;
     let bs = fs.block_size();
     let mut blk = vec![0u8; bs];
     read_block(&fs.span, blk_no, bs, &mut blk).map_err(|_| -5i64)?;
     inode.encode(&mut blk[off..off + 128]);
+    if isz >= 256 && le16(&blk, off + 128) == 0 {
+        put_le16(&mut blk, off + 128, 32); // i_extra_isize for modern 256B inodes
+    }
+    write_block(&fs.span, blk_no, bs, &blk).map_err(|_| -5i64)
+}
+
+/// Zeroes the full `s_inode_size` slot (128B or 256B+) for a freshly allocated inode.
+pub fn zero_inode_slot(fs: &Ext2Fs, ino: u32) -> Result<(), i64> {
+    let (blk_no, off, isz) = inode_location(fs, ino)?;
+    let bs = fs.block_size();
+    let mut blk = vec![0u8; bs];
+    read_block(&fs.span, blk_no, bs, &mut blk).map_err(|_| -5i64)?;
+    blk[off..off + isz].fill(0);
     write_block(&fs.span, blk_no, bs, &blk).map_err(|_| -5i64)
 }
 
@@ -329,6 +376,9 @@ pub fn write_inode_data(
     if end_size > inode.i_size {
         inode.i_size = end_size;
     }
+    let now = ext2_now_secs();
+    inode.i_mtime = now;
+    inode.i_ctime = now;
     write_inode(fs, ino, inode)?;
     Ok(done)
 }
@@ -390,6 +440,9 @@ pub fn truncate_inode_blocks(
     }
     inode.i_size = 0;
     inode.i_blocks = 0;
+    let now = ext2_now_secs();
+    inode.i_mtime = now;
+    inode.i_ctime = now;
     write_inode(fs, ino, inode)
 }
 

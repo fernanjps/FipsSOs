@@ -21,6 +21,8 @@ use super::{try_resolve_path, GLOBAL_VFS};
 
 pub const SYS_FIPS_SPAWN: u64 = 502;
 pub const SPAWN_AUTO_REAP: u64 = 1;
+pub const SPAWN_CAP_MASK_PRESENT: u64 = 1 << 1;
+pub const SPAWN_CAP_SHIFT: u32 = 8;
 
 fn read_cstr_list(vec_vaddr: u64, max_items: usize) -> Result<Vec<String>, i64> {
     let mut out = Vec::new();
@@ -203,6 +205,11 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
     switch_to_vm_space(&parent_token);
 
     let auto_reap = (flags & SPAWN_AUTO_REAP) != 0;
+    let requested_caps = if (flags & SPAWN_CAP_MASK_PRESENT) != 0 {
+        Some((flags >> SPAWN_CAP_SHIFT) & kernel_objects::CAP_ALL)
+    } else {
+        None
+    };
     let params = SpawnExecParams {
         parent_slot,
         parent_pid,
@@ -228,6 +235,9 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
         set_process_hostname(slot, parent_host);
         set_process_container_id(slot, parent_cid);
         set_process_program_name(slot, resolved.clone());
+        if let Some(cap_mask) = requested_caps {
+            ostd::scheduler::narrow_slot_capabilities(slot, cap_mask, 0);
+        }
         crate::container::on_process_fork(parent_cid);
     }) else {
         let _ = destroy_process_vm_space_token(child_token);
@@ -235,11 +245,13 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
     };
 
     crate::container::refresh_current_container_pages();
+    let (eff_caps, _) = ostd::scheduler::slot_capabilities(child_slot);
     ostd::early_println!(
-        "[linux_abi::spawn] sys_fips_spawn(\"{}\") -> PID={} (Slot={}) | CR3={:#x} (ParentCR3={:#x})",
+        "[linux_abi::spawn] sys_fips_spawn(\"{}\") -> PID={} (Slot={}) | caps={:#x} | CR3={:#x} (ParentCR3={:#x})",
         resolved,
         child_pid,
         child_slot,
+        eff_caps,
         child_token.phys_addr(),
         parent_token.phys_addr()
     );

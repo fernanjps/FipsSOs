@@ -130,7 +130,7 @@ pub fn spawn_smp_clone_task(
                     parent.name_len,
                 )
             } else {
-                (p.parent_slot, 1, [Default::default(); 32], 0, 0x1F, 0, [0; 32], 0)
+                (p.parent_slot, 1, [Default::default(); 32], 0, 0x3F, 0, [0; 32], 0)
             };
 
         let (pid, ppid, leader_slot) = if p.is_thread {

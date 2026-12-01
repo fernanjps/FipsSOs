@@ -372,6 +372,11 @@ fn cmd_svc_connect(owner: u64, name_ptr: u64, name_len: usize) -> i64 {
         Ok(s) => s,
         Err(e) => return e,
     };
+    if name == "fipsos.wm.v1" || name.starts_with("fipsos.wm.") {
+        if let Err(e) = super::sandbox::check_gui_sandbox() {
+            return e;
+        }
+    }
     let peer_pid = ostd::scheduler::active_pid();
     let cli_ch = match ServiceListener::connect(&name, peer_pid) {
         Ok(c) => c,

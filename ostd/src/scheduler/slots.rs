@@ -125,7 +125,7 @@ const fn make_default_slot(slot: u64) -> ProcessSlotDescriptor {
         blocked_signals: 0,
         sig_actions: [EMPTY_SIG_ACTION; 32],
         clear_child_tid: 0,
-        cap_mask: 0x1F,
+        cap_mask: 0x3F,
         sandbox_flags: 0,
         auto_reap: false,
         name: [0; 32],
@@ -250,7 +250,7 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     entry.blocked_signals = 0;
     entry.sig_actions = [EMPTY_SIG_ACTION; 32];
     entry.clear_child_tid = 0;
-    entry.cap_mask = 0x1F;
+    entry.cap_mask = 0x3F;
     entry.sandbox_flags = 0;
     entry.auto_reap = false;
     entry.name = [0; 32];
@@ -512,17 +512,17 @@ pub fn sync_slot_identity(slot: u64, pid: u64, raw_path: &str) {
 
 pub fn slot_capabilities(slot: u64) -> (u64, u64) {
     let table = SCHEDULER_LOCK.lock();
-    table.iter().find(|e| e.slot == slot).map(|e| (e.cap_mask, e.sandbox_flags)).unwrap_or((0x1F, 0))
+    table.iter().find(|e| e.slot == slot).map(|e| (e.cap_mask, e.sandbox_flags)).unwrap_or((0x3F, 0))
 }
 
 pub fn narrow_slot_capabilities(slot: u64, mask: u64, flags: u64) -> (u64, u64) {
     let mut table = SCHEDULER_LOCK.lock();
     if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
-        entry.cap_mask &= mask & 0x1F;
+        entry.cap_mask &= mask & 0x3F;
         entry.sandbox_flags |= flags;
         (entry.cap_mask, entry.sandbox_flags)
     } else {
-        (0x1F, 0)
+        (0x3F, 0)
     }
 }
 
@@ -542,7 +542,7 @@ pub fn inherit_slot_capabilities(from_slot: u64, to_slot: u64) {
         .iter()
         .find(|e| e.slot == from_slot)
         .map(|e| (e.cap_mask, e.sandbox_flags))
-        .unwrap_or((0x1F, 0));
+        .unwrap_or((0x3F, 0));
     if let Some(dst) = table.iter_mut().find(|e| e.slot == to_slot) {
         dst.cap_mask = caps;
         dst.sandbox_flags = flags;
@@ -552,7 +552,7 @@ pub fn inherit_slot_capabilities(from_slot: u64, to_slot: u64) {
 pub fn reset_slot_capabilities(slot: u64) {
     let mut table = SCHEDULER_LOCK.lock();
     if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
-        entry.cap_mask = 0x1F;
+        entry.cap_mask = 0x3F;
         entry.sandbox_flags = 0;
     }
 }

@@ -1,4 +1,5 @@
 #include "ui_ipc_server.hpp"
+#include "ui_app_manifest.hpp"
 #include "ui_ipc_proto.hpp"
 #include "ui_wm.hpp"
 
@@ -387,8 +388,9 @@ void ipc_server_spawn_editor(const char* file_path, bool create_new) noexcept {
     } else {
         argv_buf[1] = nullptr;
     }
+    const uint64_t sflags = app_manifest_spawn_flags_for_path("/bin/fips_editor.elf");
     const int64_t cpid = fipsos::sys_fips_spawn(
-        "/bin/fips_editor.elf", argv_buf, nullptr, fipsos::SPAWN_AUTO_REAP
+        "/bin/fips_editor.elf", argv_buf, nullptr, sflags
     );
     if (cpid > 0) {
         g_ui.app_launches += 1U;

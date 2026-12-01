@@ -27,30 +27,47 @@ fn read_user_path(addr: u64) -> Result<String, i64> {
     super::fs_dir::read_user_cstr_path(addr)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StatMeta {
+    pub mode: u32,
+    pub size: i64,
+    pub ino: u64,
+    pub rdev: u64,
+    pub nlink: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub atime: u32,
+    pub mtime: u32,
+    pub ctime: u32,
+}
+
+impl StatMeta {
+    #[inline]
+    const fn basic(mode: u32, size: i64, ino: u64, rdev: u64, nlink: u64) -> Self {
+        Self { mode, size, ino, rdev, nlink, uid: 0, gid: 0, atime: 0, mtime: 0, ctime: 0 }
+    }
+}
+
 /// Populates and copies a Linux x86_64 `struct stat` (144 bytes) to user space.
-fn write_linux_stat(
-    statbuf_addr: u64,
-    st_mode: u32,
-    st_size: i64,
-    st_ino: u64,
-    st_rdev: u64,
-    st_nlink: u64,
-) -> i64 {
+fn write_linux_stat(statbuf_addr: u64, m: StatMeta) -> i64 {
     if statbuf_addr == 0 {
         return -14; // -EFAULT
     }
     let mut stat = [0u8; 144];
     stat[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
-    stat[8..16].copy_from_slice(&st_ino.max(1).to_le_bytes()); // st_ino
-    stat[16..24].copy_from_slice(&st_nlink.max(1).to_le_bytes()); // st_nlink
-    stat[24..28].copy_from_slice(&st_mode.to_le_bytes()); // st_mode
-    stat[28..32].copy_from_slice(&0u32.to_le_bytes()); // st_uid
-    stat[32..36].copy_from_slice(&0u32.to_le_bytes()); // st_gid
-    stat[40..48].copy_from_slice(&st_rdev.to_le_bytes()); // st_rdev
-    stat[48..56].copy_from_slice(&st_size.to_le_bytes()); // st_size
+    stat[8..16].copy_from_slice(&m.ino.max(1).to_le_bytes()); // st_ino
+    stat[16..24].copy_from_slice(&m.nlink.max(1).to_le_bytes()); // st_nlink
+    stat[24..28].copy_from_slice(&m.mode.to_le_bytes()); // st_mode
+    stat[28..32].copy_from_slice(&m.uid.to_le_bytes()); // st_uid
+    stat[32..36].copy_from_slice(&m.gid.to_le_bytes()); // st_gid
+    stat[40..48].copy_from_slice(&m.rdev.to_le_bytes()); // st_rdev
+    stat[48..56].copy_from_slice(&m.size.to_le_bytes()); // st_size
     stat[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
-    let blocks = (st_size + 511) / 512;
+    let blocks = (m.size + 511) / 512;
     stat[64..72].copy_from_slice(&blocks.to_le_bytes()); // st_blocks
+    stat[72..80].copy_from_slice(&(m.atime as i64).to_le_bytes()); // st_atime
+    stat[88..96].copy_from_slice(&(m.mtime as i64).to_le_bytes()); // st_mtime
+    stat[104..112].copy_from_slice(&(m.ctime as i64).to_le_bytes()); // st_ctime
 
     if write_user_bytes(statbuf_addr, &stat).is_err() {
         return -14; // -EFAULT
@@ -138,24 +155,35 @@ pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, mode: u64) -> i64 
     super::fs::open_at(dirfd, pathname_addr, flags, mode)
 }
 
-fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, fd: u64) -> (u32, i64, u64, u64, u64) {
+fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, fd: u64) -> StatMeta {
     if node.pipe.is_some() {
-        return (0o010600, 0, fd + 1000, 0, 1); // S_IFIFO | 0600
+        return StatMeta::basic(0o010600, 0, fd + 1000, 0, 1); // S_IFIFO | 0600
     }
     if node.is_device {
         let rdev = if node.fd <= 2 { 0x8801 } else { 0x0109 };
-        return (0o020666, 0, fd + 1, rdev, 1);
+        return StatMeta::basic(0o020666, 0, fd + 1, rdev, 1);
     }
     if crate::ext2::split_ext2_path(&node.path).is_some() {
         if let Ok(st) = crate::ext2::stat_path(&node.path) {
-            return (st.mode as u32, st.size as i64, st.ino as u64, 0, st.nlink as u64);
+            return StatMeta {
+                mode: st.mode as u32,
+                size: st.size as i64,
+                ino: st.ino as u64,
+                rdev: 0,
+                nlink: st.nlink as u64,
+                uid: st.uid,
+                gid: st.gid,
+                atime: st.atime,
+                mtime: st.mtime,
+                ctime: st.ctime,
+            };
         }
     }
     let mode = if node.is_dir { 0o040755u32 } else { 0o100755u32 };
     let size = if node.is_dir { 4096 } else { node.file_size as i64 };
     let ino = crate::vfs::links::ram_inode_id(&node.path).unwrap_or(fd + 10);
     let nlink = crate::vfs::links::ram_nlink(&node.path);
-    (mode, size, ino, 0, nlink)
+    StatMeta::basic(mode, size, ino, 0, nlink)
 }
 
 /// Linux `sys_fstat` (syscall 5): retrieves `struct stat` metadata for open descriptor `fd`.
@@ -170,29 +198,27 @@ pub fn sys_fstat(fd: u64, statbuf_addr: u64) -> i64 {
         .get(&owner)
         .and_then(|t| t.descriptors.get(&fd).cloned());
     if let Some(node) = proc_entry {
-        let (m, sz, ino, rdev, nlink) = node_stat_fields(&node, fd);
-        return write_linux_stat(statbuf_addr, m, sz, ino, rdev, nlink);
+        return write_linux_stat(statbuf_addr, node_stat_fields(&node, fd));
     }
 
     if fd <= 2 {
-        return write_linux_stat(statbuf_addr, 0o020620, 0, fd + 1, 0x8801, 1);
+        return write_linux_stat(statbuf_addr, StatMeta::basic(0o020620, 0, fd + 1, 0x8801, 1));
     }
 
     let vfs_node = GLOBAL_VFS.lock().get_node(fd).cloned();
     if let Some(node) = vfs_node {
-        let (m, sz, ino, rdev, nlink) = node_stat_fields(&node, fd);
-        return write_linux_stat(statbuf_addr, m, sz, ino, rdev, nlink);
+        return write_linux_stat(statbuf_addr, node_stat_fields(&node, fd));
     }
 
     -9 // -EBADF
 }
 
-/// Queries `(st_mode, st_size, st_ino, st_rdev, st_nlink)` for `dirfd + path_addr` (`stat`/`lstat`/`statx`).
+/// Queries `StatMeta` for `dirfd + path_addr` (`stat`/`lstat`/`statx`).
 pub(super) fn query_stat_fields(
     dirfd: i64,
     path_addr: u64,
     flags: u64,
-) -> Result<(u32, i64, u64, u64, u64), i64> {
+) -> Result<StatMeta, i64> {
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
     let raw_path = read_user_path(path_addr)?;
 
@@ -210,17 +236,28 @@ pub(super) fn query_stat_fields(
     super::sandbox::check_open_sandbox(&resolved, flags)?;
 
     if crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {
-        return Ok((0o020666, 0, 12, 0x0109, 1));
+        return Ok(StatMeta::basic(0o020666, 0, 12, 0x0109, 1));
     }
 
     if crate::ext2::split_ext2_path(&resolved).is_some() {
         let st = crate::ext2::stat_path(&resolved)?;
-        return Ok((st.mode as u32, st.size as i64, st.ino as u64, 0, st.nlink as u64));
+        return Ok(StatMeta {
+            mode: st.mode as u32,
+            size: st.size as i64,
+            ino: st.ino as u64,
+            rdev: 0,
+            nlink: st.nlink as u64,
+            uid: st.uid,
+            gid: st.gid,
+            atime: st.atime,
+            mtime: st.mtime,
+            ctime: st.ctime,
+        });
     }
 
     if !follow_final {
         if let Some(slen) = crate::vfs::links::symlink_len(&resolved) {
-            return Ok((0o120777, slen as i64, 150, 0, 1));
+            return Ok(StatMeta::basic(0o120777, slen as i64, 150, 0, 1));
         }
     }
 
@@ -231,21 +268,21 @@ pub(super) fn query_stat_fields(
             "/" | "/dev" | "/proc" | "/bin" | "/disk" | "/etc" | "/models"
         )
     {
-        return Ok((0o040755, 4096, 2, 0, 2));
+        return Ok(StatMeta::basic(0o040755, 4096, 2, 0, 2));
     }
 
     if let Some(size) = vfs.get_file_size_by_path(&resolved) {
         let mode = if resolved.starts_with("/dev/") { 0o020666 } else { 0o100755 };
         let ino = crate::vfs::links::ram_inode_id(&resolved).unwrap_or(100);
         let nlink = crate::vfs::links::ram_nlink(&resolved);
-        return Ok((mode, size as i64, ino, 0, nlink));
+        return Ok(StatMeta::basic(mode, size as i64, ino, 0, nlink));
     }
     drop(vfs);
 
     if crate::fat32::is_fat32_path(&resolved) {
         if let Some((is_dir, size)) = crate::fat32::stat_path(&resolved) {
             let mode = if is_dir { 0o040755 } else { 0o100644 };
-            return Ok((mode, size as i64, 300, 0, 1));
+            return Ok(StatMeta::basic(mode, size as i64, 300, 0, 1));
         }
         return Err(-2);
     }
@@ -258,13 +295,13 @@ pub(super) fn query_stat_fields(
                 } else {
                     0o100644
                 };
-                return Ok((mode, inode.size_bytes as i64, 200, 0, 1));
+                return Ok(StatMeta::basic(mode, inode.size_bytes as i64, 200, 0, 1));
             }
         }
     }
 
     if raw_path == "." && get_cwd() == "/" {
-        return Ok((0o040755, 4096, 2, 0, 2));
+        return Ok(StatMeta::basic(0o040755, 4096, 2, 0, 2));
     }
 
     Err(-2)
@@ -276,7 +313,7 @@ pub fn sys_newfstatat(dirfd: i64, path_addr: u64, statbuf_addr: u64, flags: u64)
         return -14; // -EFAULT
     }
     match query_stat_fields(dirfd, path_addr, flags) {
-        Ok((mode, size, ino, rdev, nlink)) => write_linux_stat(statbuf_addr, mode, size, ino, rdev, nlink),
+        Ok(meta) => write_linux_stat(statbuf_addr, meta),
         Err(e) => e,
     }
 }

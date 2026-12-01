@@ -4,16 +4,23 @@
 
 /// Permission to open/read regular files outside standard runtime libraries.
 pub const CAP_FS_READ: u64 = 1 << 0;
+/// Alias for `CAP_FS_READ` (`apps.conf` profile naming).
+pub const CAP_FS_RO: u64 = CAP_FS_READ;
 /// Permission to create, write, truncate, or unlink files.
 pub const CAP_FS_WRITE: u64 = 1 << 1;
+/// Alias for `CAP_FS_WRITE` (`apps.conf` profile naming).
+pub const CAP_FS_RW: u64 = CAP_FS_WRITE;
 /// Permission to open network sockets, bind, listen, or connect.
 pub const CAP_NET: u64 = 1 << 2;
 /// Permission to spawn/fork/execve child processes.
 pub const CAP_SPAWN: u64 = 1 << 3;
 /// Permission to access raw `/dev/fb0` framebuffer device or ioctls.
 pub const CAP_RAW_FB: u64 = 1 << 4;
+/// Permission to connect to the graphical compositor IPC service (`fipsos.wm.v1`).
+pub const CAP_GUI: u64 = 1 << 5;
 /// Full capability mask granted to unsandboxed Ring-3 processes.
-pub const CAP_ALL: u64 = CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_SPAWN | CAP_RAW_FB;
+pub const CAP_ALL: u64 =
+    CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_SPAWN | CAP_RAW_FB | CAP_GUI;
 
 /// Restricts filesystem writes exclusively to `/mnt/fat0/sandbox/`.
 pub const SANDBOX_RESTRICT_FAT0: u64 = 1 << 0;

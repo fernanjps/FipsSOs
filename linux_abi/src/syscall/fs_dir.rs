@@ -447,6 +447,7 @@ pub fn sys_sync() -> i64 {
     if crate::vfs::page_cache::sync_all_dirty().is_err() {
         return -5;
     }
+    crate::ext2::flush();
     if ostd::storage::flush_all_caches().is_ok() { 0 } else { -5 }
 }
 

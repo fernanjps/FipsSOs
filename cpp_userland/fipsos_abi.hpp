@@ -498,6 +498,22 @@ inline int64_t sys_fips_cap(uint64_t cmd, uint64_t a1 = 0, uint64_t a2 = 0, uint
     return syscall6(SYS_FIPS_CAP, cmd, a1, a2, a3, a4, 0);
 }
 
+constexpr uint64_t CAP_FS_RO  = 1ULL << 0;
+constexpr uint64_t CAP_FS_RW  = 1ULL << 1;
+constexpr uint64_t CAP_NET    = 1ULL << 2;
+constexpr uint64_t CAP_SPAWN  = 1ULL << 3;
+constexpr uint64_t CAP_RAW_FB = 1ULL << 4;
+constexpr uint64_t CAP_GUI    = 1ULL << 5;
+constexpr uint64_t CAP_ALL    = CAP_FS_RO | CAP_FS_RW | CAP_NET | CAP_SPAWN | CAP_RAW_FB | CAP_GUI;
+constexpr uint64_t SPAWN_CAP_MASK_PRESENT = 1ULL << 1;
+constexpr uint32_t SPAWN_CAP_SHIFT        = 8U;
+
+constexpr uint64_t spawn_flags_with_caps(uint64_t cap_mask, bool auto_reap = true) noexcept {
+    return (auto_reap ? SPAWN_AUTO_REAP : 0ULL)
+         | SPAWN_CAP_MASK_PRESENT
+         | ((cap_mask & CAP_ALL) << SPAWN_CAP_SHIFT);
+}
+
 inline int64_t sys_fips_spawn(
     const char* path_cstr,
     const char* const* argv = nullptr,

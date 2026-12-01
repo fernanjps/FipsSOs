@@ -145,6 +145,7 @@ pub fn alloc_inode(fs: &mut Ext2Fs, is_dir: bool) -> Result<u32, i64> {
                 }
                 fs.sb.s_free_inodes_count = fs.sb.s_free_inodes_count.saturating_sub(1);
                 fs.sync_meta().map_err(|_| -5i64)?;
+                super::inode::zero_inode_slot(fs, ino)?;
                 return Ok(ino);
             }
         }

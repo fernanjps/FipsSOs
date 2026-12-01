@@ -17,8 +17,8 @@ pub mod thread;
 pub mod vmo;
 
 pub use capability::{
-    CapabilityFlags, CAP_ALL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_RAW_FB, CAP_SPAWN,
-    SANDBOX_AUTO_REAP, SANDBOX_RESTRICT_FAT0,
+    CapabilityFlags, CAP_ALL, CAP_FS_READ, CAP_FS_RO, CAP_FS_RW, CAP_FS_WRITE, CAP_GUI, CAP_NET,
+    CAP_RAW_FB, CAP_SPAWN, SANDBOX_AUTO_REAP, SANDBOX_RESTRICT_FAT0,
 };
 
 pub use channel::{

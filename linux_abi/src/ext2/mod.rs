@@ -21,8 +21,8 @@ use self::alloc::{alloc_inode, free_inode};
 use self::dir::{dir_add_entry, dir_list, dir_lookup};
 use self::inode::{read_inode, read_inode_data, truncate_inode_blocks, write_inode, write_inode_data, Ext2Inode};
 use self::superblock::{
-    mkfs_ext2, read_block, Ext2Fs, Ext2GroupDesc, Ext2PartSpan, Ext2Superblock, EXT2_FT_REG_FILE,
-    EXT2_MAGIC, EXT2_ROOT_INO, EXT2_S_IFDIR, EXT2_S_IFREG,
+    ext2_now_secs, mkfs_ext2, read_block, Ext2Fs, Ext2GroupDesc, Ext2PartSpan, Ext2Superblock,
+    EXT2_FT_REG_FILE, EXT2_MAGIC, EXT2_ROOT_INO, EXT2_S_IFDIR, EXT2_S_IFREG, EXT2_VALID_FS,
 };
 
 pub const EXT2_MOUNT_POINT: &str = "/mnt/ext2";
@@ -34,10 +34,13 @@ pub struct Ext2Stat {
     pub ino: u32,
     pub mode: u16,
     pub nlink: u16,
-    pub uid: u16,
-    pub gid: u16,
+    pub uid: u32,
+    pub gid: u32,
     pub size: u32,
     pub blocks: u32,
+    pub atime: u32,
+    pub mtime: u32,
+    pub ctime: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -66,8 +69,19 @@ fn try_mount_span(span: Ext2PartSpan) -> Result<Ext2Fs, &'static str> {
     let mut gdt_buf = vec![0u8; bs];
     read_block(&span, gdt_blk, bs, &mut gdt_buf)?;
 
-    let groups = gdt_buf.chunks_exact(32).take(groups_count)
-        .map(Ext2GroupDesc::from_bytes).collect();
+    let groups: Vec<Ext2GroupDesc> = gdt_buf
+        .chunks_exact(32)
+        .take(groups_count)
+        .map(Ext2GroupDesc::from_bytes)
+        .collect();
+    for gd in &groups {
+        if gd.bg_block_bitmap >= sb.s_blocks_count
+            || gd.bg_inode_bitmap >= sb.s_blocks_count
+            || gd.bg_inode_table >= sb.s_blocks_count
+        {
+            return Err("Descriptor de grupo ext2 fuera de rango");
+        }
+    }
     Ok(Ext2Fs { span, sb, groups })
 }
 
@@ -195,13 +209,26 @@ pub fn init_ext2_mount() -> bool {
 
     let dev_path = part_dev_path(fs.span.dev, fs.span.part_index);
     let blocks_mb = ((fs.sb.s_blocks_count as u64) * (fs.block_size() as u64)) / (1024 * 1024);
+    let state_str = if fs.sb.s_state == EXT2_VALID_FS {
+        "clean"
+    } else {
+        ostd::early_println!(
+            "[ext2] AVISO: superbloque sucio/dirty (s_state=0x{:04X}) en {} - montado sin corromper datos",
+            fs.sb.s_state,
+            dev_path
+        );
+        "dirty"
+    };
     ostd::early_println!(
-        "[ext2] Montado {} en {} ({} MiB, bs={} B, inodes={}, magic=0x{:04X})",
+        "[ext2] Montado {} en {} ({} MiB, bs={} B, inode_size={} B, inodes={}, bpg={}, state={}, magic=0x{:04X})",
         dev_path,
         EXT2_MOUNT_POINT,
         blocks_mb,
         fs.block_size(),
+        fs.sb.s_inode_size,
         fs.sb.s_inodes_count,
+        fs.sb.s_blocks_per_group,
+        state_str,
         EXT2_MAGIC
     );
     ostd::fb_println!(
@@ -274,10 +301,13 @@ fn inode_stat(ino: u32, n: &Ext2Inode) -> Ext2Stat {
         ino,
         mode: n.i_mode,
         nlink: n.i_links_count,
-        uid: n.i_uid,
-        gid: n.i_gid,
+        uid: n.full_uid(),
+        gid: n.full_gid(),
         size: n.i_size,
         blocks: n.i_blocks,
+        atime: n.i_atime,
+        mtime: n.i_mtime,
+        ctime: n.i_ctime,
     }
 }
 
@@ -385,8 +415,12 @@ pub fn write_file_with_mode(
         Err(_) if create => {
             let (parent_ino, name) = split_parent_leaf(fs, rel)?;
             let new_ino = alloc_inode(fs, false)?;
+            let now = ext2_now_secs();
             let mut fresh = Ext2Inode {
                 i_mode: EXT2_S_IFREG | perm,
+                i_atime: now,
+                i_ctime: now,
+                i_mtime: now,
                 i_links_count: 1,
                 ..Default::default()
             };

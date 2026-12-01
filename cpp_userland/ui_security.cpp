@@ -10,8 +10,10 @@ struct SecurityPanelState {
     char verdict[16];
     char backend[12];
     char blocks[12];
-    char log_lines[7][68];
+    char log_lines[4][68];
     int  log_count;
+    char cap_lines[5][68];
+    int  cap_count;
     char status[68];
     bool loaded;
 };
@@ -60,7 +62,7 @@ void load_security_log() noexcept {
     for (int i = 0; i <= n; ++i) {
         if (buf[i] == '\n' || buf[i] == '\r' || buf[i] == '\0') {
             if (i > start) {
-                const int slot = s_sec.log_count % 7;
+                const int slot = s_sec.log_count % 4;
                 int j = 0;
                 for (int k = start; k < i && j < 67; ++k) {
                     const uint8_t c = static_cast<uint8_t>(buf[k]);
@@ -72,18 +74,52 @@ void load_security_log() noexcept {
             start = i + 1;
         }
     }
-    if (s_sec.log_count > 7) {
-        char ordered[7][68]{};
-        const int base = s_sec.log_count - 7;
-        for (int r = 0; r < 7; ++r) {
-            set_cstr(ordered[r], 68, s_sec.log_lines[(base + r) % 7]);
+    if (s_sec.log_count > 4) {
+        char ordered[4][68]{};
+        const int base = s_sec.log_count - 4;
+        for (int r = 0; r < 4; ++r) {
+            set_cstr(ordered[r], 68, s_sec.log_lines[(base + r) % 4]);
         }
-        for (int r = 0; r < 7; ++r) set_cstr(s_sec.log_lines[r], 68, ordered[r]);
-        s_sec.log_count = 7;
+        for (int r = 0; r < 4; ++r) set_cstr(s_sec.log_lines[r], 68, ordered[r]);
+        s_sec.log_count = 4;
     }
     if (s_sec.log_count == 0) {
         set_cstr(s_sec.log_lines[0], 68, "(Sin registros de seguridad)");
         s_sec.log_count = 1;
+    }
+}
+
+void load_process_caps() noexcept {
+    s_sec.cap_count = 0;
+    const int64_t fd = fipsos::sys_open("/sys/fipsos/caps", fipsos::O_RDONLY);
+    if (fd < 0) {
+        set_cstr(s_sec.cap_lines[0], 68, "(Sin datos en /sys/fipsos/caps)");
+        s_sec.cap_count = 1;
+        return;
+    }
+    static char buf[1024];
+    const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), buf, sizeof(buf) - 1);
+    fipsos::sys_close(static_cast<uint64_t>(fd));
+    if (n <= 0) {
+        set_cstr(s_sec.cap_lines[0], 68, "PID | NAME | CAPS (vacio)");
+        s_sec.cap_count = 1;
+        return;
+    }
+    buf[n] = '\0';
+    int start = 0;
+    for (int i = 0; i <= n && s_sec.cap_count < 5; ++i) {
+        if (buf[i] == '\n' || buf[i] == '\r' || buf[i] == '\0') {
+            if (i > start) {
+                int j = 0;
+                for (int k = start; k < i && j < 67; ++k) {
+                    const uint8_t c = static_cast<uint8_t>(buf[k]);
+                    s_sec.cap_lines[s_sec.cap_count][j++] = (c >= 0x20U && c <= 0x7EU) ? static_cast<char>(c) : '.';
+                }
+                s_sec.cap_lines[s_sec.cap_count][j] = '\0';
+                ++s_sec.cap_count;
+            }
+            start = i + 1;
+        }
     }
 }
 
@@ -165,8 +201,9 @@ void action_clear_alerts() noexcept {
 void security_refresh_state() noexcept {
     parse_guard_file();
     load_security_log();
+    load_process_caps();
     if (!s_sec.loaded) {
-        set_cstr(s_sec.status, sizeof(s_sec.status), "Guardian Neuronal en linea (AVX2/SSE2 + /dev/audio)");
+        set_cstr(s_sec.status, sizeof(s_sec.status), "Guardian Neuronal en linea (AVX2/SSE2 + /sys/fipsos/caps)");
         s_sec.loaded = true;
     }
 }
@@ -204,16 +241,28 @@ void draw_win_security(const FloatingWindow& w, bool focused) noexcept {
     draw_text(g_ui.fmt, cx + 148, cy + 32, 0xE2E8F0, clip_r);
 
     const int ly = cy + 70;
-    const int lh = w.h - 190;
-    fill_round_rect(cx, ly, cw, lh, 7, 0x130E1C);
-    stroke_round_rect(cx, ly, cw, lh, 7, 0x3A2C4D);
-    draw_text("Registros /mnt/fat0/security_ai.log:", cx + 10, ly + 8, 0xFBBF24, clip_r);
-    for (int i = 0; i < s_sec.log_count && i < 6; ++i) {
-        const uint32_t lc = (s_sec.log_lines[i][0] == '[') ? 0xFDA4AF : 0xB4A9C8;
-        draw_mono_text(s_sec.log_lines[i], cx + 10, ly + 28 + i * 20, lc, clip_r);
+    const int total_lh = w.h - 190;
+    const int cap_h = (total_lh > 130) ? (total_lh / 2 - 4) : (total_lh / 2);
+    const int log_y = ly + cap_h + 6;
+    const int log_h = total_lh - cap_h - 6;
+
+    fill_round_rect(cx, ly, cw, cap_h, 7, 0x121824);
+    stroke_round_rect(cx, ly, cw, cap_h, 7, 0x2E4366);
+    draw_text("Capacidades Activas (/sys/fipsos/caps):", cx + 10, ly + 6, 0x38BDF8, clip_r);
+    for (int i = 0; i < s_sec.cap_count && (ly + 24 + i * 16) < (ly + cap_h - 6); ++i) {
+        const uint32_t cc = (i == 0) ? 0x94A3B8 : 0xA7F3D0;
+        draw_mono_text(s_sec.cap_lines[i], cx + 10, ly + 24 + i * 16, cc, clip_r);
     }
 
-    const int sy = ly + lh + 6;
+    fill_round_rect(cx, log_y, cw, log_h, 7, 0x130E1C);
+    stroke_round_rect(cx, log_y, cw, log_h, 7, 0x3A2C4D);
+    draw_text("Registros /mnt/fat0/security_ai.log:", cx + 10, log_y + 6, 0xFBBF24, clip_r);
+    for (int i = 0; i < s_sec.log_count && (log_y + 24 + i * 16) < (log_y + log_h - 6); ++i) {
+        const uint32_t lc = (s_sec.log_lines[i][0] == '[') ? 0xFDA4AF : 0xB4A9C8;
+        draw_mono_text(s_sec.log_lines[i], cx + 10, log_y + 24 + i * 16, lc, clip_r);
+    }
+
+    const int sy = ly + total_lh + 6;
     fill_round_rect(cx, sy, cw, 24, 5, 0x1D1628);
     stroke_round_rect(cx, sy, cw, 24, 5, 0x3A2C4D);
     draw_text(s_sec.status, cx + 10, sy + 8, 0xE9D5FF, clip_r);

@@ -10,6 +10,8 @@ use ostd::storage::{
 };
 
 pub const EXT2_MAGIC: u16 = 0xEF53;
+pub const EXT2_VALID_FS: u16 = 1;
+pub const EXT2_ERROR_FS: u16 = 2;
 pub const EXT2_ROOT_INO: u32 = 2;
 pub const EXT2_FIRST_INO: u32 = 11;
 pub const EXT2_GOOD_OLD_REV: u32 = 0;
@@ -27,8 +29,8 @@ pub const EXT2_FT_DIR: u8 = 2;
 pub const EXT2_FT_SYMLINK: u8 = 7;
 
 pub const DEFAULT_BLOCK_SIZE: usize = 4096;
-pub const DEFAULT_INODE_SIZE: u16 = 128;
-pub const DEFAULT_INODES_PER_GROUP: u32 = 4096;
+pub const DEFAULT_INODE_SIZE: u16 = 256;
+pub const DEFAULT_INODES_PER_GROUP: u32 = 2048;
 
 #[inline]
 pub(crate) fn le16(b: &[u8], off: usize) -> u16 {
@@ -103,10 +105,15 @@ impl Ext2Superblock {
         if log_bs > 3 {
             return Err("Tamano de bloque ext2 no soportado");
         }
+        let block_size = (1024usize).checked_shl(log_bs).ok_or("Tamano de bloque ext2 invalido")?;
         let rev_level = le32(buf, 76);
         let first_ino = if rev_level >= EXT2_DYNAMIC_REV { le32(buf, 84).max(11) } else { 11 };
         let inode_size = if rev_level >= EXT2_DYNAMIC_REV {
-            le16(buf, 88).max(128)
+            let raw = le16(buf, 88);
+            if raw < 128 || !raw.is_power_of_two() || (raw as usize) > block_size {
+                return Err("s_inode_size ext2 invalido");
+            }
+            raw
         } else {
             128
         };
@@ -114,12 +121,15 @@ impl Ext2Superblock {
         let s_inodes_count = le32(buf, 0);
         let s_blocks_per_group = le32(buf, 32);
         let s_inodes_per_group = le32(buf, 40);
+        let max_bits_per_group = (block_size * 8) as u32;
         if s_blocks_count == 0
-            || s_inodes_count == 0
+            || s_inodes_count < EXT2_ROOT_INO
             || s_blocks_per_group == 0
+            || s_blocks_per_group > max_bits_per_group
             || s_inodes_per_group == 0
+            || s_inodes_per_group > max_bits_per_group
         {
-            return Err("Superbloque ext2 con contadores en cero");
+            return Err("Superbloque ext2 con geometria invalida");
         }
         Ok(Self {
             s_inodes_count,
@@ -290,7 +300,14 @@ pub fn write_block(
     )
 }
 
-/// Formatea un volumen `ext2` real de 4 KiB por bloque sobre la partición `span`.
+/// Returns the current Unix epoch timestamp in seconds from CMOS RTC.
+#[inline]
+pub fn ext2_now_secs() -> u32 {
+    let dt = ostd::arch::x86_64::rtc_power::read_rtc();
+    ostd::arch::x86_64::rtc_power::rtc_to_unix_timestamp(&dt).max(0) as u32
+}
+
+/// Formatea un volumen `ext2` real de 4 KiB por bloque (inodos de 256 B) sobre la partición `span`.
 pub fn mkfs_ext2(span: &Ext2PartSpan) -> Result<(), &'static str> {
     let bs = DEFAULT_BLOCK_SIZE;
     let sectors_per_blk = (bs / BLOCK_SECTOR_SIZE) as u64;
@@ -300,12 +317,12 @@ pub fn mkfs_ext2(span: &Ext2PartSpan) -> Result<(), &'static str> {
     }
 
     let inodes_per_group = DEFAULT_INODES_PER_GROUP;
-    let inode_table_blocks = (inodes_per_group * DEFAULT_INODE_SIZE as u32) / (bs as u32); // 64
+    let inode_table_blocks = (inodes_per_group * DEFAULT_INODE_SIZE as u32) / (bs as u32); // 128
     let gdt_block = 1u32;
     let bmap_block = 2u32;
     let imap_block = 3u32;
     let itable_start = 4u32;
-    let root_data_block = itable_start + inode_table_blocks; // 68
+    let root_data_block = itable_start + inode_table_blocks; // 132
     let used_blocks = root_data_block + 1;
     let reserved_inos = EXT2_FIRST_INO - 1; // 1..=10
 
@@ -320,7 +337,7 @@ pub fn mkfs_ext2(span: &Ext2PartSpan) -> Result<(), &'static str> {
         s_blocks_per_group: 8 * bs as u32,
         s_inodes_per_group: inodes_per_group,
         s_magic: EXT2_MAGIC,
-        s_state: 1,
+        s_state: EXT2_VALID_FS,
         s_rev_level: EXT2_DYNAMIC_REV,
         s_first_ino: EXT2_FIRST_INO,
         s_inode_size: DEFAULT_INODE_SIZE,
@@ -365,15 +382,22 @@ pub fn mkfs_ext2(span: &Ext2PartSpan) -> Result<(), &'static str> {
         write_block(span, itable_start + t, bs, &blk)?;
     }
 
-    // Root inode 2 sits at slot 1 inside `itable_start` block (offset 128).
+    // Root inode 2 sits at slot 1 inside `itable_start` block (offset `DEFAULT_INODE_SIZE`).
     let mut it0 = vec![0u8; bs];
+    let now = ext2_now_secs();
     let root_off = (EXT2_ROOT_INO as usize - 1) * (DEFAULT_INODE_SIZE as usize);
-    let r = &mut it0[root_off..root_off + 128];
+    let r = &mut it0[root_off..root_off + (DEFAULT_INODE_SIZE as usize)];
     put_le16(r, 0, EXT2_S_IFDIR | 0o755);
     put_le32(r, 4, bs as u32);
+    put_le32(r, 8, now);
+    put_le32(r, 12, now);
+    put_le32(r, 16, now);
     put_le16(r, 26, 2); // i_links_count (. and ..)
     put_le32(r, 28, (bs / 512) as u32); // i_blocks (512B units)
     put_le32(r, 40, root_data_block);
+    if DEFAULT_INODE_SIZE >= 256 {
+        put_le16(r, 128, 32); // i_extra_isize
+    }
     write_block(span, itable_start, bs, &it0)?;
 
     // Root directory data block: "." and ".."

@@ -15,8 +15,10 @@ void add_native_app(const char* title, const char* kw, int wid, int kind) noexce
     set_cstr(e.title, sizeof(e.title), title);
     set_cstr(e.keywords, sizeof(e.keywords), kw);
     e.exec_path[0] = '\0';
-    e.wid  = wid;
-    e.kind = kind;
+    e.wid          = wid;
+    e.kind         = kind;
+    e.cap_mask     = fipsos::CAP_ALL;
+    e.has_cap_mask = false;
 }
 
 int parse_icon_kind(const char* icon) noexcept {
@@ -32,12 +34,49 @@ int parse_icon_kind(const char* icon) noexcept {
     return 9;
 }
 
-void add_external_app(const char* title, const char* exec_path, const char* icon, const char* kw) noexcept {
+bool parse_cap_list(const char* spec, uint64_t& out_mask) noexcept {
+    if (spec == nullptr || spec[0] == '\0') return false;
+    uint64_t mask = 0;
+    bool any = false;
+    const char* p = spec;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        if (*p == '\0') break;
+        const char* start = p;
+        while (*p != '\0' && *p != ',') ++p;
+        const char* end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
+        char tok[16]{};
+        const size_t len = static_cast<size_t>(end - start);
+        if (len == 0 || len >= sizeof(tok)) return false;
+        for (size_t i = 0; i < len; ++i) tok[i] = start[i];
+        any = true;
+        if (str_eq(tok, "gui"))        mask |= fipsos::CAP_GUI;
+        else if (str_eq(tok, "fs_ro")) mask |= fipsos::CAP_FS_RO;
+        else if (str_eq(tok, "fs_rw")) mask |= fipsos::CAP_FS_RW;
+        else if (str_eq(tok, "net"))   mask |= fipsos::CAP_NET;
+        else if (str_eq(tok, "spawn")) mask |= fipsos::CAP_SPAWN;
+        else if (str_eq(tok, "fb"))    mask |= fipsos::CAP_RAW_FB;
+        else if (str_eq(tok, "all"))   mask |= fipsos::CAP_ALL;
+        else if (str_eq(tok, "none"))  {}
+        else return false;
+    }
+    if (!any) return false;
+    out_mask = mask;
+    return true;
+}
+
+void add_external_app(
+    const char* title, const char* exec_path, const char* icon, const char* kw,
+    uint64_t cap_mask, bool has_cap_mask
+) noexcept {
     for (int i = 0; i < g_app_count; ++i) {
         if (g_apps[i].wid < 0 && str_eq(g_apps[i].exec_path, exec_path)) {
             set_cstr(g_apps[i].title, sizeof(g_apps[i].title), title);
             set_cstr(g_apps[i].keywords, sizeof(g_apps[i].keywords), kw[0] ? kw : title);
-            g_apps[i].kind = parse_icon_kind(icon);
+            g_apps[i].kind         = parse_icon_kind(icon);
+            g_apps[i].cap_mask     = cap_mask;
+            g_apps[i].has_cap_mask = has_cap_mask;
             return;
         }
     }
@@ -46,8 +85,10 @@ void add_external_app(const char* title, const char* exec_path, const char* icon
     set_cstr(e.title, sizeof(e.title), title);
     set_cstr(e.exec_path, sizeof(e.exec_path), exec_path);
     set_cstr(e.keywords, sizeof(e.keywords), kw[0] ? kw : title);
-    e.wid  = -1;
-    e.kind = parse_icon_kind(icon);
+    e.wid          = -1;
+    e.kind         = parse_icon_kind(icon);
+    e.cap_mask     = cap_mask;
+    e.has_cap_mask = has_cap_mask;
 }
 
 void parse_manifest_line(const char* line) noexcept {
@@ -58,8 +99,9 @@ void parse_manifest_line(const char* line) noexcept {
     char path[sizeof(StartAppEntry::exec_path)]{};
     char icon[32]{};
     char keywords[sizeof(StartAppEntry::keywords)]{};
-    char* const fields[] = {title, path, icon, keywords};
-    constexpr size_t caps[] = {sizeof(title), sizeof(path), sizeof(icon), sizeof(keywords)};
+    char caps_str[64]{};
+    char* const fields[] = {title, path, icon, keywords, caps_str};
+    constexpr size_t caps[] = {sizeof(title), sizeof(path), sizeof(icon), sizeof(keywords), sizeof(caps_str)};
     size_t count = 0;
     for (;;) {
         if (count == sizeof(fields) / sizeof(fields[0])) return;
@@ -80,7 +122,13 @@ void parse_manifest_line(const char* line) noexcept {
         line = end + 1;
     }
     if (count < 2 || title[0] == '\0' || path[0] != '/' || path[1] == '\0') return;
-    add_external_app(title, path, icon, keywords);
+    uint64_t cap_mask = fipsos::CAP_ALL;
+    bool has_cap_mask = false;
+    if (count >= 5 && caps_str[0] != '\0') {
+        if (!parse_cap_list(caps_str, cap_mask)) return;
+        has_cap_mask = true;
+    }
+    add_external_app(title, path, icon, keywords, cap_mask, has_cap_mask);
 }
 
 void parse_manifest_file(const char* path) noexcept {
@@ -155,6 +203,21 @@ int app_manifest_count() noexcept {
 const StartAppEntry& app_manifest_get(int idx) noexcept {
     if (!g_app_loaded) app_manifest_load();
     return g_apps[clamp_i(idx, 0, max_i(0, g_app_count - 1))];
+}
+
+uint64_t app_manifest_spawn_flags_for_path(const char* exec_path) noexcept {
+    if (!g_app_loaded) app_manifest_load();
+    if (exec_path != nullptr) {
+        for (int i = 0; i < g_app_count; ++i) {
+            if (g_apps[i].wid < 0 && str_eq(g_apps[i].exec_path, exec_path)) {
+                if (g_apps[i].has_cap_mask) {
+                    return fipsos::spawn_flags_with_caps(g_apps[i].cap_mask, true);
+                }
+                return fipsos::SPAWN_AUTO_REAP;
+            }
+        }
+    }
+    return fipsos::SPAWN_AUTO_REAP;
 }
 
 } // namespace fipsos::ui

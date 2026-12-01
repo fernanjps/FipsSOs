@@ -208,25 +208,27 @@ pub fn sys_statx(dirfd: i64, path_addr: u64, flags: u64, mask: u64, statx_ptr: u
     if statx_ptr == 0 || validate_user_buffer(statx_ptr, 256, true).is_err() {
         return -14; // -EFAULT
     }
-    let (st_mode, st_size, st_ino, st_rdev, st_nlink) =
-        match super::compat::query_stat_fields(dirfd, path_addr, flags) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
+    let meta = match super::compat::query_stat_fields(dirfd, path_addr, flags) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
 
     let mut out = [0u8; 256];
-    let blocks = (st_size.max(0) as u64).div_ceil(512);
-    out[0..4].copy_from_slice(&0x071Fu32.to_le_bytes()); // type, mode, links, uid/gid, inode, size and blocks
+    let blocks = (meta.size.max(0) as u64).div_ceil(512);
+    out[0..4].copy_from_slice(&0x07FFu32.to_le_bytes()); // type, mode, links, uid/gid, times, inode, size, blocks
     out[4..8].copy_from_slice(&4096u32.to_le_bytes()); // stx_blksize
-    out[16..20].copy_from_slice(&(st_nlink.max(1) as u32).to_le_bytes()); // stx_nlink
-    out[20..24].copy_from_slice(&0u32.to_le_bytes()); // stx_uid
-    out[24..28].copy_from_slice(&0u32.to_le_bytes()); // stx_gid
-    out[28..30].copy_from_slice(&(st_mode as u16).to_le_bytes()); // stx_mode
-    out[32..40].copy_from_slice(&st_ino.max(1).to_le_bytes()); // stx_ino
-    out[40..48].copy_from_slice(&(st_size.max(0) as u64).to_le_bytes()); // stx_size
+    out[16..20].copy_from_slice(&(meta.nlink.max(1) as u32).to_le_bytes()); // stx_nlink
+    out[20..24].copy_from_slice(&meta.uid.to_le_bytes()); // stx_uid
+    out[24..28].copy_from_slice(&meta.gid.to_le_bytes()); // stx_gid
+    out[28..30].copy_from_slice(&(meta.mode as u16).to_le_bytes()); // stx_mode
+    out[32..40].copy_from_slice(&meta.ino.max(1).to_le_bytes()); // stx_ino
+    out[40..48].copy_from_slice(&(meta.size.max(0) as u64).to_le_bytes()); // stx_size
     out[48..56].copy_from_slice(&blocks.to_le_bytes()); // stx_blocks
-    out[128..132].copy_from_slice(&((st_rdev >> 8) as u32).to_le_bytes()); // stx_rdev_major
-    out[132..136].copy_from_slice(&((st_rdev & 0xff) as u32).to_le_bytes()); // stx_rdev_minor
+    out[64..72].copy_from_slice(&(meta.atime as i64).to_le_bytes()); // stx_atime.tv_sec
+    out[96..104].copy_from_slice(&(meta.ctime as i64).to_le_bytes()); // stx_ctime.tv_sec
+    out[112..120].copy_from_slice(&(meta.mtime as i64).to_le_bytes()); // stx_mtime.tv_sec
+    out[128..132].copy_from_slice(&((meta.rdev >> 8) as u32).to_le_bytes()); // stx_rdev_major
+    out[132..136].copy_from_slice(&((meta.rdev & 0xff) as u32).to_le_bytes()); // stx_rdev_minor
     out[136..140].copy_from_slice(&0u32.to_le_bytes()); // stx_dev_major
     out[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor
 
@@ -275,27 +277,63 @@ pub fn sys_prctl(option: u64, arg2: u64) -> i64 {
     }
 }
 
+fn parse_utimens_pair(times_ptr: u64) -> Result<(Option<u32>, Option<u32>), i64> {
+    const UTIME_NOW: i64 = 0x3FFF_FFFF;
+    const UTIME_OMIT: i64 = 0x3FFF_FFFE;
+    let now = crate::ext2::superblock::ext2_now_secs();
+    if times_ptr == 0 {
+        return Ok((Some(now), Some(now)));
+    }
+    let mut ts = [0u8; 32];
+    if read_user_bytes(times_ptr, &mut ts).is_err() {
+        return Err(-14); // -EFAULT
+    }
+    let decode = |off: usize| -> Result<Option<u32>, i64> {
+        let sec = i64::from_le_bytes(ts[off..off + 8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(ts[off + 8..off + 16].try_into().unwrap());
+        if nsec == UTIME_OMIT {
+            Ok(None)
+        } else if nsec == UTIME_NOW {
+            Ok(Some(now))
+        } else if (0..1_000_000_000).contains(&nsec) {
+            Ok(Some(sec.clamp(0, u32::MAX as i64) as u32))
+        } else {
+            Err(-22) // -EINVAL
+        }
+    };
+    Ok((decode(0)?, decode(16)?))
+}
+
 pub fn sys_utimensat(dirfd: i64, path_addr: u64, times_ptr: u64, flags: u64) -> i64 {
-    if times_ptr != 0 {
-        let mut ts = [0u8; 32];
-        if read_user_bytes(times_ptr, &mut ts).is_err() {
-            return -14;
-        }
-    }
-    if path_addr == 0 {
-        let slot = ostd::scheduler::active_slot();
-        if get_process_node(slot, dirfd as u64).is_some()
-            || GLOBAL_VFS.lock().get_node(dirfd as u64).is_some()
-        {
-            return 0;
-        }
-        return -9;
-    }
-    let follow = (flags & 0x100) == 0;
-    let resolved = match super::link_sys::resolve_at_dirfd_user(dirfd, path_addr, follow) {
-        Ok(p) => p,
+    let (atime, mtime) = match parse_utimens_pair(times_ptr) {
+        Ok(v) => v,
         Err(e) => return e,
     };
+    let resolved = if path_addr == 0 {
+        let slot = ostd::scheduler::active_slot();
+        if let Some(node) = get_process_node(slot, dirfd as u64) {
+            node.path
+        } else if let Some(node) = GLOBAL_VFS.lock().get_node(dirfd as u64).cloned() {
+            node.path
+        } else {
+            return -9;
+        }
+    } else {
+        let follow = (flags & 0x100) == 0;
+        match super::link_sys::resolve_at_dirfd_user(dirfd, path_addr, follow) {
+            Ok(p) => p,
+            Err(e) => return e,
+        }
+    };
+    if crate::ext2::split_ext2_path(&resolved).is_some() {
+        if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) {
+            return e;
+        }
+        return match crate::ext2::utimens(&resolved, atime, mtime) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
     if GLOBAL_VFS.lock().path_exists(&resolved) || crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {
         0
     } else {
@@ -303,7 +341,7 @@ pub fn sys_utimensat(dirfd: i64, path_addr: u64, times_ptr: u64, flags: u64) -> 
     }
 }
 
-pub fn sys_chown_at(dirfd: i64, path_addr: u64, _uid: u32, _gid: u32, flags: u64) -> i64 {
+pub fn sys_chown_at(dirfd: i64, path_addr: u64, uid: u32, gid: u32, flags: u64) -> i64 {
     if path_addr == 0 {
         return -14;
     }
@@ -312,16 +350,37 @@ pub fn sys_chown_at(dirfd: i64, path_addr: u64, _uid: u32, _gid: u32, flags: u64
         Ok(p) => p,
         Err(e) => return e,
     };
+    if crate::ext2::split_ext2_path(&resolved).is_some() {
+        if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) {
+            return e;
+        }
+        return match crate::ext2::chown(&resolved, uid, gid) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
     if GLOBAL_VFS.lock().path_exists(&resolved) { 0 } else { -2 }
 }
 
-pub fn sys_fchown(fd: u64, _uid: u32, _gid: u32) -> i64 {
+pub fn sys_fchown(fd: u64, uid: u32, gid: u32) -> i64 {
     let slot = ostd::scheduler::active_slot();
-    if get_process_node(slot, fd).is_some() || GLOBAL_VFS.lock().get_node(fd).is_some() {
-        0
+    let path = if let Some(node) = get_process_node(slot, fd) {
+        node.path
+    } else if let Some(node) = GLOBAL_VFS.lock().get_node(fd).cloned() {
+        node.path
     } else {
-        -9
+        return -9;
+    };
+    if crate::ext2::split_ext2_path(&path).is_some() {
+        if let Err(e) = super::sandbox::check_write_path_sandbox(&path) {
+            return e;
+        }
+        return match crate::ext2::chown(&path, uid, gid) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
     }
+    0
 }
 
 /// Reads up to `len` bytes from a virtual byte character device (`/dev/null`, `/dev/zero`, `/dev/urandom`).

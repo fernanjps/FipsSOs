@@ -15,8 +15,8 @@ use super::inode::{
     Ext2Inode,
 };
 use super::superblock::{
-    Ext2Fs, EXT2_FT_DIR, EXT2_FT_REG_FILE, EXT2_FT_SYMLINK, EXT2_ROOT_INO, EXT2_S_IFDIR,
-    EXT2_S_IFLNK,
+    ext2_now_secs, Ext2Fs, EXT2_FT_DIR, EXT2_FT_REG_FILE, EXT2_FT_SYMLINK, EXT2_ROOT_INO,
+    EXT2_S_IFDIR, EXT2_S_IFLNK, EXT2_VALID_FS,
 };
 use super::{split_ext2_path, split_parent_leaf, walk_ino, EXT2_FS};
 
@@ -30,8 +30,12 @@ pub fn mkdir(vfs_path: &str, mode: u16) -> Result<(), i64> {
     let (parent_ino, name) = split_parent_leaf(fs, rel)?;
     let new_ino = alloc_inode(fs, true)?;
     let perm = if mode == 0 { 0o755 } else { mode & 0o777 };
+    let now = ext2_now_secs();
     let mut child = Ext2Inode {
         i_mode: EXT2_S_IFDIR | perm,
+        i_atime: now,
+        i_ctime: now,
+        i_mtime: now,
         i_links_count: 2,
         ..Default::default()
     };
@@ -124,8 +128,12 @@ pub fn symlink(target_str: &str, link_vfs_path: &str) -> Result<(), i64> {
     }
     let (parent_ino, name) = split_parent_leaf(fs, rel)?;
     let new_ino = alloc_inode(fs, false)?;
+    let now = ext2_now_secs();
     let mut node = Ext2Inode {
         i_mode: EXT2_S_IFLNK | 0o777,
+        i_atime: now,
+        i_ctime: now,
+        i_mtime: now,
         i_links_count: 1,
         ..Default::default()
     };
@@ -257,12 +265,47 @@ pub fn chmod(vfs_path: &str, mode: u16) -> Result<(), i64> {
     let mut node = read_inode(fs, ino)?;
     let ftype = node.i_mode & super::superblock::EXT2_S_IFMT;
     node.i_mode = ftype | (mode & 0o7777);
+    node.i_ctime = ext2_now_secs();
+    write_inode(fs, ino, &node)
+}
+
+pub fn chown(vfs_path: &str, uid: u32, gid: u32) -> Result<(), i64> {
+    let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
+    let mut guard = EXT2_FS.lock();
+    let fs = guard.as_mut().ok_or(-19i64)?;
+    let ino = walk_ino(fs, rel)?;
+    let mut node = read_inode(fs, ino)?;
+    if uid != u32::MAX {
+        node.set_uid(uid);
+    }
+    if gid != u32::MAX {
+        node.set_gid(gid);
+    }
+    node.i_ctime = ext2_now_secs();
+    write_inode(fs, ino, &node)
+}
+
+pub fn utimens(vfs_path: &str, atime: Option<u32>, mtime: Option<u32>) -> Result<(), i64> {
+    let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
+    let mut guard = EXT2_FS.lock();
+    let fs = guard.as_mut().ok_or(-19i64)?;
+    let ino = walk_ino(fs, rel)?;
+    let mut node = read_inode(fs, ino)?;
+    if let Some(at) = atime {
+        node.i_atime = at;
+    }
+    if let Some(mt) = mtime {
+        node.i_mtime = mt;
+    }
+    node.i_ctime = ext2_now_secs();
     write_inode(fs, ino, &node)
 }
 
 pub fn flush() {
-    let device = EXT2_FS.lock().as_ref().map(|fs| fs.span.dev);
-    if let Some(dev) = device {
-        let _ = flush_device_cache(dev);
+    let mut guard = EXT2_FS.lock();
+    if let Some(fs) = guard.as_mut() {
+        fs.sb.s_state = EXT2_VALID_FS;
+        let _ = fs.sync_meta();
+        let _ = flush_device_cache(fs.span.dev);
     }
 }

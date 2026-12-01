@@ -100,7 +100,10 @@ void launch_start_app(int app_idx) noexcept {
     g_ui.start_query_len = 0;
     const StartAppEntry& e = app_manifest_get(app_idx);
     if (e.wid < 0 && e.exec_path[0] != '\0') {
-        const int64_t cpid = fipsos::sys_fips_spawn(e.exec_path, nullptr, nullptr, fipsos::SPAWN_AUTO_REAP);
+        const uint64_t sflags = e.has_cap_mask
+            ? fipsos::spawn_flags_with_caps(e.cap_mask, true)
+            : fipsos::SPAWN_AUTO_REAP;
+        const int64_t cpid = fipsos::sys_fips_spawn(e.exec_path, nullptr, nullptr, sflags);
         if (cpid > 0) {
             g_ui.app_launches += 1U;
             size_t p = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), 0, "IPC Spawn: ");
@@ -312,7 +315,7 @@ void draw_start_menu() noexcept {
     }
 
     blend_rect(sx + 18, sy + sh - 48, sw - 36, 1, pal.is_light ? 0x6E5D88U : 0xFFFFFFU, 34U);
-    draw_text("FipSOs v7.6.1", sx + 18, sy + sh - 30, pal.accent_bright);
+    draw_text("FipSOs v7.7", sx + 18, sy + sh - 30, pal.accent_bright);
     draw_button(sx + 230, sy + sh - 39, 102, 27, "Volver TTY", 0x291A3BU, 0xA855F7U, 0xF8FAFCU);
     draw_button(sx + 338, sy + sh - 39, 96,  27, "Reiniciar",  0x382315U, 0xF59E0BU, 0xFEF3C7U);
     draw_button(sx + 440, sy + sh - 39, 96,  27, "Apagar",     0x401420U, 0xF43F5EU, 0xFFE4E6U);

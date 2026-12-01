@@ -15,6 +15,8 @@ use super::CapabilityVfs;
 fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
     if path == PATH_SYS_HWMON {
         Ok(Some(build_hwmon_text()))
+    } else if path == PATH_SYS_CAPS {
+        Ok(Some(crate::syscall::sandbox::build_sys_caps_text()))
     } else if path == PATH_PROC_MEMINFO {
         Ok(Some(build_meminfo_text()))
     } else if path == PATH_PROC_MOUNTS || path == PATH_PROC_SELF_MOUNTS || path == PATH_ETC_MTAB {

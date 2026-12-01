@@ -2,8 +2,10 @@
 
 //! Ring-3 Per-Process Capability Sandbox (`SYS_FIPS_SANDBOX = 450`).
 
+use alloc::string::String;
+use core::fmt::Write;
 use kernel_objects::{
-    CAP_ALL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_RAW_FB, CAP_SPAWN, SANDBOX_AUTO_REAP,
+    CAP_ALL, CAP_FS_READ, CAP_FS_WRITE, CAP_GUI, CAP_NET, CAP_RAW_FB, CAP_SPAWN, SANDBOX_AUTO_REAP,
     SANDBOX_RESTRICT_FAT0,
 };
 
@@ -33,14 +35,14 @@ pub fn sys_fips_sandbox(mask: u64, flags: u64) -> i64 {
     new_mask as i64
 }
 
-/// Verifies that the active slot holds all capability bits in `required`, else `-EPERM (-1)`.
+/// Verifies that the active slot holds all capability bits in `required`, else `-EACCES (-13)`.
 #[inline]
 pub fn check_cap(required: u64) -> Result<(), i64> {
     let (cap_mask, _) = ostd::scheduler::slot_capabilities(ostd::scheduler::active_slot());
     if (cap_mask & required) == required {
         Ok(())
     } else {
-        Err(-1) // -EPERM
+        Err(-13) // -EACCES
     }
 }
 
@@ -62,11 +64,17 @@ pub fn check_raw_fb_sandbox() -> Result<(), i64> {
     check_cap(CAP_RAW_FB)
 }
 
+/// Verifies graphical compositor IPC capability (`CAP_GUI`) for `fipsos.wm.v1`.
+#[inline]
+pub fn check_gui_sandbox() -> Result<(), i64> {
+    check_cap(CAP_GUI)
+}
+
 /// Enforces `CAP_FS_READ`, `CAP_FS_WRITE`, `CAP_RAW_FB`, and `SANDBOX_RESTRICT_FAT0` on `open`/`openat`.
 pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
     let (cap_mask, sb_flags) = ostd::scheduler::slot_capabilities(ostd::scheduler::active_slot());
     if resolved == "/dev/fb0" && (cap_mask & CAP_RAW_FB) == 0 {
-        return Err(-1); // -EPERM
+        return Err(-13); // -EACCES
     }
 
     let acc = flags & 3;
@@ -81,10 +89,10 @@ pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
             {
                 return Ok(());
             }
-            return Err(-1); // -EPERM
+            return Err(-13); // -EACCES
         }
         if (cap_mask & CAP_FS_WRITE) == 0 {
-            return Err(-1); // -EPERM
+            return Err(-13); // -EACCES
         }
         return Ok(());
     }
@@ -93,7 +101,7 @@ pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
         && !resolved.starts_with("/dev/")
         && !resolved.starts_with("/lib/")
     {
-        return Err(-1); // -EPERM
+        return Err(-13); // -EACCES
     }
     Ok(())
 }
@@ -110,10 +118,10 @@ pub fn check_write_fd_sandbox(path: &str, is_device: bool, is_pipe: bool) -> Res
         {
             return Ok(());
         }
-        return Err(-1); // -EPERM
+        return Err(-13); // -EACCES
     }
     if (cap_mask & CAP_FS_WRITE) == 0 {
-        return Err(-1); // -EPERM
+        return Err(-13); // -EACCES
     }
     Ok(())
 }
@@ -122,4 +130,42 @@ pub fn check_write_fd_sandbox(path: &str, is_device: bool, is_pipe: bool) -> Res
 #[inline]
 pub fn check_write_path_sandbox(resolved: &str) -> Result<(), i64> {
     check_write_fd_sandbox(resolved, false, false)
+}
+
+/// Formats a capability bitmask into a compact comma-separated label list.
+pub fn format_cap_mask(mask: u64) -> String {
+    let mut out = String::new();
+    let pairs = [
+        (CAP_GUI, "gui"),
+        (CAP_FS_READ, "fs_ro"),
+        (CAP_FS_WRITE, "fs_rw"),
+        (CAP_NET, "net"),
+        (CAP_SPAWN, "spawn"),
+        (CAP_RAW_FB, "fb"),
+    ];
+    for (bit, label) in pairs {
+        if (mask & bit) != 0 {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(label);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("none");
+    }
+    out
+}
+
+/// Builds `/sys/fipsos/caps` (`PID | NAME | CAPS`) from live scheduler slots.
+pub fn build_sys_caps_text() -> String {
+    let slots = ostd::scheduler::occupied_slots_snapshot();
+    let mut out = String::from("PID | NAME | CAPS\n");
+    for s in slots {
+        let name = s.name_str();
+        let display_name = if name.is_empty() { "?" } else { name };
+        let caps = format_cap_mask(s.cap_mask);
+        let _ = writeln!(out, "{} | {} | {}", s.pid, display_name, caps);
+    }
+    out
 }
