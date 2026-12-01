@@ -98,6 +98,12 @@ pub fn register_bg_httpd(pid: u64, port: u16) {
     BG_HTTPD_ACTIVE.store(true, Ordering::Release);
 }
 
+/// Clears the active background HTTP daemon registration cleanly.
+pub fn unregister_bg_httpd() {
+    BG_HTTPD_ACTIVE.store(false, Ordering::Release);
+    BG_HTTPD_PID.store(0, Ordering::Release);
+}
+
 /// Returns `(active, pid, port)` for the background HTTP daemon.
 pub fn bg_httpd_status() -> (bool, u64, u16) {
     (
@@ -290,9 +296,9 @@ pub fn on_enter_child(slot: u64, child_pid: u64, child_tid: u64, entry_rip: u64,
         true,
     );
     TOTAL_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
-    set_active_slot(slot);
-
     let mut table = SCHEDULER_LOCK.lock();
+    let (caps, restrictions) = table.iter().find(|e| e.slot == parent_slot && e.state != TaskSlotState::Free)
+        .map_or((0, 0), |e| (e.cap_mask, e.sandbox_flags));
     if parent_slot != slot {
         if let Some(parent) = table.iter_mut().find(|e| e.slot == parent_slot) {
             if parent.state == TaskSlotState::Running {
@@ -313,7 +319,10 @@ pub fn on_enter_child(slot: u64, child_pid: u64, child_tid: u64, entry_rip: u64,
         entry.assigned_cpu = 0;
         entry.pending_signals = 0;
         entry.sig_actions = [SigActionSpec::default(); 32];
+        entry.cap_mask = caps;
+        entry.sandbox_flags = restrictions;
     }
+    set_active_slot(slot);
 }
 
 /// Restores the active foreground slot to the stacked parent when a child calls `sys_exit`.

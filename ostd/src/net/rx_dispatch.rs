@@ -92,7 +92,9 @@ pub fn drain_nic_frames(max_frames: usize) -> usize {
             if proto == IPPROTO_UDP {
                 let _ = parse_and_deliver_udp_frame(frame);
             } else if proto == IPPROTO_TCP {
-                super::tcp_client::feed_client_socket(frame);
+                if !super::tcp_client::feed_client_socket(frame) {
+                    let _ = super::tcp_server::feed_listener_frame(frame, src_mac);
+                }
             }
         }
     }

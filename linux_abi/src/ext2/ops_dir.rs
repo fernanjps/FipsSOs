@@ -16,7 +16,7 @@ use super::inode::{
 };
 use super::superblock::{
     ext2_now_secs, Ext2Fs, EXT2_FT_DIR, EXT2_FT_REG_FILE, EXT2_FT_SYMLINK, EXT2_ROOT_INO,
-    EXT2_S_IFDIR, EXT2_S_IFLNK, EXT2_VALID_FS,
+    EXT2_S_IFDIR, EXT2_S_IFLNK,
 };
 use super::{split_ext2_path, split_parent_leaf, walk_ino, EXT2_FS};
 
@@ -274,6 +274,9 @@ pub fn chown(vfs_path: &str, uid: u32, gid: u32) -> Result<(), i64> {
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
     let ino = walk_ino(fs, rel)?;
+    if uid == u32::MAX && gid == u32::MAX {
+        return Ok(());
+    }
     let mut node = read_inode(fs, ino)?;
     if uid != u32::MAX {
         node.set_uid(uid);
@@ -290,6 +293,9 @@ pub fn utimens(vfs_path: &str, atime: Option<u32>, mtime: Option<u32>) -> Result
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
     let ino = walk_ino(fs, rel)?;
+    if atime.is_none() && mtime.is_none() {
+        return Ok(());
+    }
     let mut node = read_inode(fs, ino)?;
     if let Some(at) = atime {
         node.i_atime = at;
@@ -301,11 +307,11 @@ pub fn utimens(vfs_path: &str, atime: Option<u32>, mtime: Option<u32>) -> Result
     write_inode(fs, ino, &node)
 }
 
-pub fn flush() {
-    let mut guard = EXT2_FS.lock();
-    if let Some(fs) = guard.as_mut() {
-        fs.sb.s_state = EXT2_VALID_FS;
-        let _ = fs.sync_meta();
-        let _ = flush_device_cache(fs.span.dev);
+pub fn flush() -> Result<(), &'static str> {
+    let guard = EXT2_FS.lock();
+    if let Some(fs) = guard.as_ref() {
+        fs.sync_meta()?;
+        flush_device_cache(fs.span.dev)?;
     }
+    Ok(())
 }

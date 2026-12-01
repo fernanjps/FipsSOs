@@ -15,8 +15,6 @@ use super::CapabilityVfs;
 fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
     if path == PATH_SYS_HWMON {
         Ok(Some(build_hwmon_text()))
-    } else if path == PATH_SYS_CAPS {
-        Ok(Some(crate::syscall::sandbox::build_sys_caps_text()))
     } else if path == PATH_PROC_MEMINFO {
         Ok(Some(build_meminfo_text()))
     } else if path == PATH_PROC_MOUNTS || path == PATH_PROC_SELF_MOUNTS || path == PATH_ETC_MTAB {
@@ -57,10 +55,10 @@ fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
 
 impl CapabilityVfs {
     pub fn open(&mut self, raw_path: &str, flags: u64) -> Result<u64, i64> {
-        self.open_with_mode(raw_path, flags, 0o644)
+        self.open_with_mode(raw_path, flags, 0o644, None)
     }
 
-    pub fn open_with_mode(&mut self, raw_path: &str, flags: u64, mode: u64) -> Result<u64, i64> {
+    pub fn open_with_mode(&mut self, raw_path: &str, flags: u64, mode: u64, snapshot: Option<String>) -> Result<u64, i64> {
         let path = normalize_path(raw_path);
         const O_CREAT: u64 = 0x40;
         const O_TRUNC: u64 = 0x200;
@@ -111,10 +109,11 @@ impl CapabilityVfs {
             node.flags = flags;
             node.seek_to(if (flags & O_APPEND) != 0 { meta.file_size } else { 0 });
 
-            if let Some(text) = dynamic_sysfs_text(&path)? {
+            let text = if snapshot.is_some() { snapshot } else { dynamic_sysfs_text(&path)? };
+            if let Some(text) = text {
                 if let Ok(entry) = self.handle_table.get(node.handle, Rights::READ) {
                     if let Ok(vmo) = entry.as_vmo() {
-                        let _ = vmo.write(0, text.as_bytes());
+                        vmo.write(0, text.as_bytes()).map_err(|_| -5i64)?;
                         node.file_size = text.len();
                         self.shared_vmo_state.insert(node.handle.raw(), (text.len(), node.is_device));
                         if let Some(entry) = self.registered_files.get_mut(&path) {

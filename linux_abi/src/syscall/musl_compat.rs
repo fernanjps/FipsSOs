@@ -166,6 +166,7 @@ pub fn sys_fchdir(fd: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
     let Some(node) = get_process_node(slot, fd) else { return -9; };
     if !node.is_dir { return -20; }
+    if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) { return e; }
     let root = crate::vfs::get_process_root(slot);
     if !crate::container::inside_root(&root, &node.path) { return -13; }
     set_cwd(node.path);
@@ -188,6 +189,7 @@ pub fn sys_faccessat(dirfd: i64, path_addr: u64, _mode: u64, flags: u64) -> i64 
         Ok(p) => p,
         Err(e) => return e,
     };
+    if let Err(e) = super::sandbox::check_read_path_sandbox(&resolved) { return e; }
     if crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {
         return 0;
     }
@@ -304,35 +306,43 @@ fn parse_utimens_pair(times_ptr: u64) -> Result<(Option<u32>, Option<u32>), i64>
     Ok((decode(0)?, decode(16)?))
 }
 
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_EMPTY_PATH: u64 = 0x1000;
+
+fn metadata_fd_path(fd: u64) -> Result<alloc::string::String, i64> {
+    get_process_node(ostd::scheduler::active_slot(), fd).map(|node| node.path).ok_or(-9)
+}
+
+fn metadata_at_path(dirfd: i64, path_addr: u64, flags: u64) -> Result<alloc::string::String, i64> {
+    let raw = super::fs_dir::read_user_cstr_path(path_addr)?;
+    if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
+        if dirfd as i32 != -100 {
+            return metadata_fd_path(dirfd as u64);
+        }
+        return Ok(super::get_cwd());
+    }
+    super::link_sys::resolve_at_path(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)
+}
+
 pub fn sys_utimensat(dirfd: i64, path_addr: u64, times_ptr: u64, flags: u64) -> i64 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 || (path_addr == 0 && flags != 0) {
+        return -22;
+    }
     let (atime, mtime) = match parse_utimens_pair(times_ptr) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let resolved = if path_addr == 0 {
-        let slot = ostd::scheduler::active_slot();
-        if let Some(node) = get_process_node(slot, dirfd as u64) {
-            node.path
-        } else if let Some(node) = GLOBAL_VFS.lock().get_node(dirfd as u64).cloned() {
-            node.path
-        } else {
-            return -9;
-        }
+    let resolved = match if path_addr == 0 {
+        metadata_fd_path(dirfd as u64)
     } else {
-        let follow = (flags & 0x100) == 0;
-        match super::link_sys::resolve_at_dirfd_user(dirfd, path_addr, follow) {
-            Ok(p) => p,
-            Err(e) => return e,
-        }
+        metadata_at_path(dirfd, path_addr, flags)
+    } {
+        Ok(p) => p,
+        Err(e) => return e,
     };
+    if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) { return e; }
     if crate::ext2::split_ext2_path(&resolved).is_some() {
-        if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) {
-            return e;
-        }
-        return match crate::ext2::utimens(&resolved, atime, mtime) {
-            Ok(()) => 0,
-            Err(e) => e,
-        };
+        return crate::ext2::utimens(&resolved, atime, mtime).map_or_else(|e| e, |()| 0);
     }
     if GLOBAL_VFS.lock().path_exists(&resolved) || crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {
         0
@@ -342,43 +352,23 @@ pub fn sys_utimensat(dirfd: i64, path_addr: u64, times_ptr: u64, flags: u64) -> 
 }
 
 pub fn sys_chown_at(dirfd: i64, path_addr: u64, uid: u32, gid: u32, flags: u64) -> i64 {
-    if path_addr == 0 {
-        return -14;
-    }
-    let follow = (flags & 0x100) == 0;
-    let resolved = match super::link_sys::resolve_at_dirfd_user(dirfd, path_addr, follow) {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 { return -22; }
+    let resolved = match metadata_at_path(dirfd, path_addr, flags) {
         Ok(p) => p,
         Err(e) => return e,
     };
+    if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) { return e; }
     if crate::ext2::split_ext2_path(&resolved).is_some() {
-        if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) {
-            return e;
-        }
-        return match crate::ext2::chown(&resolved, uid, gid) {
-            Ok(()) => 0,
-            Err(e) => e,
-        };
+        return crate::ext2::chown(&resolved, uid, gid).map_or_else(|e| e, |()| 0);
     }
     if GLOBAL_VFS.lock().path_exists(&resolved) { 0 } else { -2 }
 }
 
 pub fn sys_fchown(fd: u64, uid: u32, gid: u32) -> i64 {
-    let slot = ostd::scheduler::active_slot();
-    let path = if let Some(node) = get_process_node(slot, fd) {
-        node.path
-    } else if let Some(node) = GLOBAL_VFS.lock().get_node(fd).cloned() {
-        node.path
-    } else {
-        return -9;
-    };
+    let path = match metadata_fd_path(fd) { Ok(path) => path, Err(e) => return e };
+    if let Err(e) = super::sandbox::check_write_path_sandbox(&path) { return e; }
     if crate::ext2::split_ext2_path(&path).is_some() {
-        if let Err(e) = super::sandbox::check_write_path_sandbox(&path) {
-            return e;
-        }
-        return match crate::ext2::chown(&path, uid, gid) {
-            Ok(()) => 0,
-            Err(e) => e,
-        };
+        return crate::ext2::chown(&path, uid, gid).map_or_else(|e| e, |()| 0);
     }
     0
 }

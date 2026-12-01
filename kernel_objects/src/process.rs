@@ -146,9 +146,8 @@ impl Process {
 
     /// Irreversibly narrows the process's `CapabilityFlags` bitmask.
     pub fn narrow_capabilities(&self, mask: u64) -> CapabilityFlags {
-        let updated = self.capabilities().narrow(mask);
-        self.capabilities.store(updated.bits(), Ordering::Release);
-        updated
+        let previous = self.capabilities.fetch_and(mask, Ordering::AcqRel);
+        CapabilityFlags::from_raw(previous).narrow(mask)
     }
 }
 

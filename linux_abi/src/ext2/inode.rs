@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use super::alloc::{alloc_block, alloc_block_raw, free_block};
 use super::superblock::{
     ext2_now_secs, le16, le32, put_le16, put_le32, read_block, write_block, Ext2Fs, EXT2_S_IFDIR,
-    EXT2_S_IFLNK, EXT2_S_IFMT, EXT2_S_IFREG,
+    BASE_INODE_SIZE, EXT2_S_IFLNK, EXT2_S_IFMT, EXT2_S_IFREG,
 };
 
 pub const MAX_FAST_SYMLINK_LEN: usize = 60;
@@ -143,46 +143,48 @@ fn inode_location(fs: &Ext2Fs, ino: u32) -> Result<(u32, usize, usize), i64> {
         return Err(-2);
     }
     let bs = fs.block_size();
-    let isz = (fs.sb.s_inode_size as usize).max(128);
+    let isz = usize::from(fs.sb.s_inode_size);
     let byte_off = local_idx.checked_mul(isz).ok_or(-5i64)?;
+    let block_offset = u32::try_from(byte_off / bs).map_err(|_| -5i64)?;
     let blk_no = fs.groups[g_idx]
         .bg_inode_table
-        .checked_add((byte_off / bs) as u32)
+        .checked_add(block_offset)
         .ok_or(-5i64)?;
     let in_blk_off = byte_off % bs;
-    if blk_no >= fs.sb.s_blocks_count || in_blk_off + isz > bs {
+    if isz < BASE_INODE_SIZE || blk_no >= fs.sb.s_blocks_count || in_blk_off + isz > bs {
         return Err(-5); // -EIO
     }
     Ok((blk_no, in_blk_off, isz))
 }
 
 pub fn read_inode(fs: &Ext2Fs, ino: u32) -> Result<Ext2Inode, i64> {
-    let (blk_no, off, isz) = inode_location(fs, ino)?;
+    let (blk_no, off, _) = inode_location(fs, ino)?;
     let bs = fs.block_size();
     let mut blk = vec![0u8; bs];
     read_block(&fs.span, blk_no, bs, &mut blk).map_err(|_| -5i64)?;
-    Ok(Ext2Inode::from_bytes(&blk[off..off + isz]))
+    Ok(Ext2Inode::from_bytes(&blk[off..off + BASE_INODE_SIZE]))
 }
 
 pub fn write_inode(fs: &Ext2Fs, ino: u32, inode: &Ext2Inode) -> Result<(), i64> {
-    let (blk_no, off, isz) = inode_location(fs, ino)?;
+    let (blk_no, off, _) = inode_location(fs, ino)?;
     let bs = fs.block_size();
     let mut blk = vec![0u8; bs];
     read_block(&fs.span, blk_no, bs, &mut blk).map_err(|_| -5i64)?;
-    inode.encode(&mut blk[off..off + 128]);
-    if isz >= 256 && le16(&blk, off + 128) == 0 {
-        put_le16(&mut blk, off + 128, 32); // i_extra_isize for modern 256B inodes
-    }
+    inode.encode(&mut blk[off..off + BASE_INODE_SIZE]);
     write_block(&fs.span, blk_no, bs, &blk).map_err(|_| -5i64)
 }
 
 /// Zeroes the full `s_inode_size` slot (128B or 256B+) for a freshly allocated inode.
-pub fn zero_inode_slot(fs: &Ext2Fs, ino: u32) -> Result<(), i64> {
+pub fn init_inode_slot(fs: &Ext2Fs, ino: u32) -> Result<(), i64> {
     let (blk_no, off, isz) = inode_location(fs, ino)?;
     let bs = fs.block_size();
     let mut blk = vec![0u8; bs];
     read_block(&fs.span, blk_no, bs, &mut blk).map_err(|_| -5i64)?;
-    blk[off..off + isz].fill(0);
+    let slot = &mut blk[off..off + isz];
+    slot.fill(0);
+    if isz >= 256 {
+        put_le16(slot, BASE_INODE_SIZE, 32); // i_extra_isize
+    }
     write_block(&fs.span, blk_no, bs, &blk).map_err(|_| -5i64)
 }
 

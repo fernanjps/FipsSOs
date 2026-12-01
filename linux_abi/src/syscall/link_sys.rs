@@ -70,6 +70,9 @@ pub fn sys_linkat(
         Ok(p) => p,
         Err(e) => return e,
     };
+    if let Err(e) = super::sandbox::check_write_path_sandbox(&old_phys) {
+        return e;
+    }
     if let Err(e) = super::sandbox::check_write_path_sandbox(&new_phys) {
         return e;
     }
@@ -143,6 +146,9 @@ pub fn sys_readlinkat(dirfd: i64, path_addr: u64, buf_addr: u64, bufsiz: usize) 
         Ok(p) => p,
         Err(e) => return e,
     };
+    if let Err(e) = super::sandbox::check_read_path_sandbox(&link_phys) {
+        return e;
+    }
     let read_res = if crate::ext2::split_ext2_path(&link_phys).is_some() {
         crate::ext2::readlink(&link_phys)
     } else {
@@ -237,6 +243,9 @@ pub fn sys_pread64(fd: u64, buf_addr: u64, count: usize, offset: usize) -> i64 {
     if tmp.is_dir {
         return -21;
     }
+    if let Err(e) = super::sandbox::check_read_fd_sandbox(&tmp) {
+        return e;
+    }
     tmp.positional_io(offset);
     let take = count.min(4 * 1024 * 1024);
     let mut kbuf = vec![0u8; take];
@@ -265,6 +274,9 @@ pub fn sys_pwrite64(fd: u64, buf_addr: u64, count: usize, offset: usize) -> i64 
     };
     if tmp.is_dir {
         return -21;
+    }
+    if let Err(e) = super::sandbox::check_write_fd_sandbox(&tmp) {
+        return e;
     }
     let put = count.min(4 * 1024 * 1024);
     let mut kbuf = vec![0u8; put];

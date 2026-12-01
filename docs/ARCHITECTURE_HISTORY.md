@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v7.6.1)
+# FipSOs Architecture & Phase History (v0.1 – v7.8)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v7.5.1)
+## 3. Phase History (v6.0 – v7.8)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -122,6 +122,19 @@ The warning-denied Rust check, strict C11 header check, and USB image build pass
 - **v7.7 (Modern `ext2` 256-Byte Inodes, Persistent Metadata & Integrity + Per-App Capability Profiles):**
   - **Modern `ext2` (`linux_abi/src/ext2/`, `linux_abi/src/syscall/musl_compat.rs`, `compat.rs`):** Dynamically reads, validates, and respects `s_inode_size` (power-of-two `128..=block_size`, full native support for modern **256-byte inodes** from `mke2fs -I 256` as well as classic 128-byte inodes; `mkfs_ext2` now defaults to 256-byte inodes with `i_extra_isize`). Persists 32-bit `uid`/`gid` (`i_uid`/`i_uid_high`, `i_gid`/`i_gid_high`) and `atime`/`mtime`/`ctime` across `chown`/`fchown`/`utimensat`, file creation, and writes, reflecting them accurately in `stat`/`fstat`/`newfstatat`/`statx`. Validates superblock and group descriptor geometry on mount (`s_magic`, `s_inode_size`, `s_blocks_per_group`, `s_inodes_per_group`, `s_state`), logging dirty-mount warnings safely without corruption or panic and restoring `s_state = EXT2_VALID_FS` (clean) on `sync`.
   - **Per-App Capability Profiles (`kernel_objects/src/capability.rs`, `ostd/src/scheduler/slots.rs`, `linux_abi/src/syscall/{sandbox,spawn_sys,cap_ipc}.rs`, `etc/fipsos/apps.conf`, `cpp_userland/ui_{app_manifest,start_menu,ipc_server,security}.cpp`):** Extended `/etc/fipsos/apps.conf` retrocompatibly with an optional 5th `caps` column (`gui`, `fs_ro`, `fs_rw`, `net`, `spawn`, `fb`, `all`) and added `CAP_GUI` (`1 << 5`) to the 6-bit Ring 0 capability mask (`CAP_ALL = 0x3F`). Propagated capability profiles through `SYS_FIPS_SPAWN` (`SPAWN_CAP_MASK_PRESENT` + `(cap_mask << 8)`) with non-escalating intersection against the parent slot before scheduling, enforcing `-EACCES` (`-13`) on unauthorized write `open`/`openat`, `unlink`, `mkdir`, `rename`, `socket`, and `fipsos.wm.v1` IPC connections. Exposed live per-process profiles via `/sys/fipsos/caps` (`PID | NAME | CAPS`) and rendered them inside the `desktop_ui.elf` Security window. Verified end-to-end in `test_v77_ext2_256_app_caps.py` with `UsedFr delta = +0 frames`.
+
+### v7.7.1 — ext2 and Ring 0 capability audit
+
+The ext2 driver validates complete inode table extents, uses the legacy directory format on revision 0 and preserves unused inode bytes. `sync` persists ownership and timestamps, reports I/O failures and preserves the original superblock state, including any recorded filesystem error.
+
+Process creation intersects the requested profile with the parent mask before the child runs. Sandbox reductions apply to every thread in the process. Filesystem operations recheck capabilities on existing descriptors, and the compositor IPC checks `CAP_GUI` before reserving resources or using GUI endpoints. The desktop blocks malformed manifest profiles and reads a bounded capability report generated outside the VFS lock.
+
+The warning-denied Rust check and USB build passed. `test_v77_ext2_256_app_caps.py` verified persistence directly on both disk images and measured `UsedFr delta = +0 frames` in both desktop sessions (13,396 frames before and after).
+
+- **v7.8 (Hybrid Node Mode — Hardened Multi-Connection Inbound TCP Server & OPNsense-Style Offline Web Admin Panel):**
+  - **Hardened Inbound TCP Stack (`ostd/src/net/{tcp_server,tcp_tx,tcp_rx,tcp_client,rx_dispatch,remote_shell,mod}.rs`):** Centralized NIC TCP frame dispatch in `rx_dispatch` / `tcp_server::feed_listener_frame` with parallel `PENDING_SYNS` (32 slots, SYN retransmit deduplication, RST cleanup, piggybacked-ACK payload ACKs) and per-port `ACCEPTED_QUEUE` (32 slots), plus `snd_una` / `peer_wnd` tracking in `tcp_rx.rs` and non-blocking windowed multi-segment transmission + 250 ms retransmission in `tcp_tx.rs`.
+  - **Non-Blocking Multi-Connection HTTP/1.1 Server & Authenticated REST API (`linux_abi/src/syscall/{httpd_bg,web_panel_api,web_panel_ui}.rs`):** Upgraded `httpd_bg.rs` to a 16-slot concurrent HTTP/1.1 state machine (4 KiB headers, exact `Content-Length`, `Connection: close`, clean `FIN`/`ACK` teardown and zero-leak stop). Enforced constant-time Bearer / `X-FipSOs-Token` authentication (`401 Unauthorized` without valid token from `/etc/fipsos/web_token`, `/disk/web_token`, or runtime rotation) across `GET /api/status`, `GET /api/caps`, `GET /api/apps`, and `POST /api/exec` (bounded safe diagnostic command execution), plus `GET /favicon.ico`.
+  - **100% Offline OPNsense-Style UI & `webpanel` CLI (`web_panel_ui.rs`, `c_std_userland/sh/sh_webpanel.c`, `FIPSOS_IOCTL_WEBPANEL_CTL = 0xC010_5308`):** Served a self-contained dark responsive admin panel in `GET /` (zero external CDNs, login modal using `sessionStorage`, 3 s live telemetry refresh, Security & Capabilities tables, and Remote Diagnostic Console) controllable via `webpanel start|stop|status|token` in `fipsos_sh`. Verified end-to-end from host over QEMU `hostfwd` in `test_v78_hybrid_web_panel.py` including 4-thread parallel bursts and `UsedFr delta = +0 frames`.
 
 ---
 

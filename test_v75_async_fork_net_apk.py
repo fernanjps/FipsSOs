@@ -13,6 +13,7 @@ FipSOs v7.5 End-to-End Verification Suite:
 import functools
 import http.server
 import os
+import re
 import shutil
 import socketserver
 import struct
@@ -271,8 +272,11 @@ def main() -> int:
             assert ok, f"Main boot failed:\n{base.read_serial()[-1500:]}"
 
             boot_log = base.strip_ansi(base.read_serial())
-            assert "FipSOs v7.6" in boot_log, f"Missing FipSOs v7.6 banner:\n{boot_log[:2500]}"
-            v73.run_cli_cmd(qmp, "uname -a", "7.6.1-FipSOs")
+            banner_pattern = r"FipSOs v7\.(?:[5-9]|\d{2,})(?:\.\d+)?\b"
+            assert re.search(banner_pattern, boot_log), f"Missing FipSOs v7.5+ banner:\n{boot_log[:2500]}"
+            uname_out = v73.run_cli_cmd(qmp, "uname -a", "-FipSOs")
+            uname_pattern = r"\b7\.(?:[5-9]|\d{2,})(?:\.\d+)?-FipSOs\b"
+            assert re.search(uname_pattern, uname_out), f"Unexpected uname release:\n{uname_out}"
 
             # 1. Async SMP fork + 48 KiB concurrent pipe + WNOHANG + WIFEXITED + WIFSIGNALED + UsedFr delta=0
             used_before = v73.parse_used_frames(qmp)

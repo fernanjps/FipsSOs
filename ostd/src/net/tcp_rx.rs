@@ -14,6 +14,7 @@ fn receive_segment(conn: &mut TcpConnection, hdr: TcpParsedHeader, payload: &[u8
     let fin = hdr.flags & TCP_FLAG_FIN != 0;
     let rst = hdr.flags & TCP_FLAG_RST != 0;
 
+    conn.last_activity_tsc = super::read_tsc();
     if conn.state == TcpState::SynSent {
         if !ack || hdr.ack_num != conn.snd_nxt {
             return false;
@@ -21,6 +22,8 @@ fn receive_segment(conn: &mut TcpConnection, hdr: TcpParsedHeader, payload: &[u8
         if rst {
             conn.reset(111); // ECONNREFUSED
         } else if syn && !fin {
+            conn.snd_una = hdr.ack_num;
+            conn.peer_wnd = hdr.window.max(1460);
             conn.rcv_nxt = hdr.seq_num.wrapping_add(1);
             conn.state = TcpState::Established;
             return true;
@@ -28,14 +31,21 @@ fn receive_segment(conn: &mut TcpConnection, hdr: TcpParsedHeader, payload: &[u8
         return false;
     }
     if rst {
-        if hdr.seq_num == conn.rcv_nxt {
+        if hdr.seq_num == conn.rcv_nxt
+            || hdr.seq_num.wrapping_sub(conn.rcv_nxt) < u32::from(advertised_window(conn.rx_buffer.len()))
+        {
             conn.reset(104); // ECONNRESET
-            return false;
         }
-        return hdr.seq_num.wrapping_sub(conn.rcv_nxt) < u32::from(advertised_window(conn.rx_buffer.len()));
+        return false;
     }
     if !ack || hdr.ack_num.wrapping_sub(conn.snd_nxt) as i32 > 0 {
         return false;
+    }
+    conn.peer_wnd = hdr.window;
+    let ack_delta = hdr.ack_num.wrapping_sub(conn.snd_una) as i32;
+    let max_delta = conn.snd_nxt.wrapping_sub(conn.snd_una) as i32;
+    if ack_delta > 0 && ack_delta <= max_delta {
+        conn.snd_una = hdr.ack_num;
     }
     if syn {
         // A retransmitted SYN-ACK may mean the peer missed our handshake ACK.
@@ -70,9 +80,10 @@ fn receive_segment(conn: &mut TcpConnection, hdr: TcpParsedHeader, payload: &[u8
 }
 
 /// Dispatches a validated segment to its local and remote IPv4/port tuple.
-pub fn feed_client_socket(frame: &[u8]) {
+/// Returns `true` if an active `TcpConnection` matched the 4-tuple.
+pub fn feed_client_socket(frame: &[u8]) -> bool {
     let Some((src_ip, dst_ip, src_port, dst_port, hdr, payload)) = parse_tcp_segment(frame) else {
-        return;
+        return false;
     };
     let ack_info = {
         let mut registry = TCP_REGISTRY.lock();
@@ -81,10 +92,10 @@ pub fn feed_client_socket(frame: &[u8]) {
                 && conn.local_port == dst_port && conn.local_ip == dst_ip
                 && conn.remote_port == src_port && conn.remote_ip == src_ip
         }) else {
-            return;
+            return false;
         };
         if !receive_segment(conn, hdr, payload) {
-            return;
+            return true;
         }
         let win = advertised_window(conn.rx_buffer.len());
         conn.window_closed = win == 0;
@@ -94,4 +105,5 @@ pub fn feed_client_socket(frame: &[u8]) {
     let mut ack_frame = [0u8; 64];
     let ack_len = build_tcp_frame(lm, rm, dst_ip, src_ip, dst_port, src_port, seq, ack, TCP_FLAG_ACK, win, &[], &mut ack_frame);
     let _ = NET_STACK.lock().nic.transmit_frame(&ack_frame[..ack_len]);
+    true
 }

@@ -97,18 +97,17 @@ void load_process_caps() noexcept {
         s_sec.cap_count = 1;
         return;
     }
-    static char buf[1024];
-    const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), buf, sizeof(buf) - 1);
+    static char buf[4096];
+    const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), buf, sizeof(buf));
     fipsos::sys_close(static_cast<uint64_t>(fd));
-    if (n <= 0) {
+    if (n <= 0 || static_cast<uint64_t>(n) > sizeof(buf)) {
         set_cstr(s_sec.cap_lines[0], 68, "PID | NAME | CAPS (vacio)");
         s_sec.cap_count = 1;
         return;
     }
-    buf[n] = '\0';
     int start = 0;
-    for (int i = 0; i <= n && s_sec.cap_count < 5; ++i) {
-        if (buf[i] == '\n' || buf[i] == '\r' || buf[i] == '\0') {
+    for (int i = 0; i < n && s_sec.cap_count < 5; ++i) {
+        if (buf[i] == '\n') {
             if (i > start) {
                 int j = 0;
                 for (int k = start; k < i && j < 67; ++k) {
@@ -241,7 +240,7 @@ void draw_win_security(const FloatingWindow& w, bool focused) noexcept {
     draw_text(g_ui.fmt, cx + 148, cy + 32, 0xE2E8F0, clip_r);
 
     const int ly = cy + 70;
-    const int total_lh = w.h - 190;
+    const int total_lh = max_i(w.h - 190, 0);
     const int cap_h = (total_lh > 130) ? (total_lh / 2 - 4) : (total_lh / 2);
     const int log_y = ly + cap_h + 6;
     const int log_h = total_lh - cap_h - 6;

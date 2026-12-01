@@ -58,14 +58,17 @@ fn try_mount_span(span: Ext2PartSpan) -> Result<Ext2Fs, &'static str> {
     read_device_sectors_cached(span.dev, span.sector_lba(2, 2)?, 2, &mut sb_buf)?;
     let sb = Ext2Superblock::from_bytes(&sb_buf)?;
     let bs = sb.block_size();
-    let groups_count = sb.s_blocks_count.saturating_sub(sb.s_first_data_block)
+    let groups_count = (sb.s_blocks_count - sb.s_first_data_block)
         .div_ceil(sb.s_blocks_per_group) as usize;
+    let inode_table_blocks = (u64::from(sb.s_inodes_per_group) * u64::from(sb.s_inode_size))
+        .div_ceil(bs as u64);
     if u64::from(sb.s_blocks_count) > span.total_sectors / (bs / BLOCK_SECTOR_SIZE) as u64
-        || groups_count == 0 || groups_count > bs / 32
+        || groups_count > bs / 32
+        || sb.s_inodes_count.div_ceil(sb.s_inodes_per_group) as usize != groups_count
     {
         return Err("Geometria ext2 fuera de los limites admitidos");
     }
-    let gdt_blk = if bs == 1024 { 2 } else { 1 };
+    let gdt_blk = sb.s_first_data_block + 1;
     let mut gdt_buf = vec![0u8; bs];
     read_block(&span, gdt_blk, bs, &mut gdt_buf)?;
 
@@ -74,10 +77,20 @@ fn try_mount_span(span: Ext2PartSpan) -> Result<Ext2Fs, &'static str> {
         .take(groups_count)
         .map(Ext2GroupDesc::from_bytes)
         .collect();
-    for gd in &groups {
-        if gd.bg_block_bitmap >= sb.s_blocks_count
-            || gd.bg_inode_bitmap >= sb.s_blocks_count
-            || gd.bg_inode_table >= sb.s_blocks_count
+    for (i, gd) in groups.iter().enumerate() {
+        let start = u64::from(sb.s_first_data_block) + i as u64 * u64::from(sb.s_blocks_per_group);
+        let end = (start + u64::from(sb.s_blocks_per_group)).min(u64::from(sb.s_blocks_count));
+        let first_metadata = if i == 0 { u64::from(gdt_blk) + 1 } else { start };
+        let blocks = first_metadata..end;
+        let inode_start = u64::from(gd.bg_inode_table);
+        let inode_end = inode_start + inode_table_blocks;
+        let inode_table = inode_start..inode_end;
+        let block_bitmap = u64::from(gd.bg_block_bitmap);
+        let inode_bitmap = u64::from(gd.bg_inode_bitmap);
+        if !blocks.contains(&inode_start) || inode_end > end
+            || !blocks.contains(&block_bitmap) || !blocks.contains(&inode_bitmap)
+            || block_bitmap == inode_bitmap
+            || inode_table.contains(&block_bitmap) || inode_table.contains(&inode_bitmap)
         {
             return Err("Descriptor de grupo ext2 fuera de rango");
         }
@@ -213,7 +226,7 @@ pub fn init_ext2_mount() -> bool {
         "clean"
     } else {
         ostd::early_println!(
-            "[ext2] AVISO: superbloque sucio/dirty (s_state=0x{:04X}) en {} - montado sin corromper datos",
+            "[ext2] AVISO: superbloque sucio/dirty (s_state=0x{:04X}) en {}",
             fs.sb.s_state,
             dev_path
         );

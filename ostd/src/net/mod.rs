@@ -11,6 +11,7 @@ pub mod rx_dispatch;
 pub mod tcp_client;
 pub mod tcp_rx;
 pub mod tcp_server;
+pub mod tcp_tx;
 pub mod udp;
 
 pub use arp_ipv4::*;
@@ -22,6 +23,7 @@ pub mod tcp {
     pub use super::remote_shell::*;
     pub use super::tcp_client::*;
     pub use super::tcp_server::*;
+    pub use super::tcp_tx::*;
 }
 
 use alloc::format;
@@ -76,7 +78,7 @@ pub fn register_bg_net_poll_hook(cb: fn()) {
 /// Lightweight non-blocking network polling helper invoked from the AP worker loop (outside IRQ).
 pub fn poll_network_and_remote_console() {
     if e1000::take_rx_pending() {
-        let _ = rx_dispatch::drain_nic_frames(4);
+        let _ = rx_dispatch::drain_nic_frames(16);
     }
     remote_shell::poll_remote_console_tcp();
     let hook = BG_NET_POLL_HOOK.try_lock().and_then(|g| *g);

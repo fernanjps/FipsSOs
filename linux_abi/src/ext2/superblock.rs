@@ -11,7 +11,6 @@ use ostd::storage::{
 
 pub const EXT2_MAGIC: u16 = 0xEF53;
 pub const EXT2_VALID_FS: u16 = 1;
-pub const EXT2_ERROR_FS: u16 = 2;
 pub const EXT2_ROOT_INO: u32 = 2;
 pub const EXT2_FIRST_INO: u32 = 11;
 pub const EXT2_GOOD_OLD_REV: u32 = 0;
@@ -31,6 +30,7 @@ pub const EXT2_FT_SYMLINK: u8 = 7;
 pub const DEFAULT_BLOCK_SIZE: usize = 4096;
 pub const DEFAULT_INODE_SIZE: u16 = 256;
 pub const DEFAULT_INODES_PER_GROUP: u32 = 2048;
+pub const BASE_INODE_SIZE: usize = 128;
 
 #[inline]
 pub(crate) fn le16(b: &[u8], off: usize) -> u16 {
@@ -107,6 +107,13 @@ impl Ext2Superblock {
         }
         let block_size = (1024usize).checked_shl(log_bs).ok_or("Tamano de bloque ext2 invalido")?;
         let rev_level = le32(buf, 76);
+        if rev_level > EXT2_DYNAMIC_REV {
+            return Err("Revision ext2 no soportada");
+        }
+        let incompat = if rev_level == EXT2_GOOD_OLD_REV { 0 } else { le32(buf, 96) };
+        if incompat & !EXT2_FEATURE_INCOMPAT_FILETYPE != 0 {
+            return Err("Caracteristicas incompatibles con ext2");
+        }
         let first_ino = if rev_level >= EXT2_DYNAMIC_REV { le32(buf, 84).max(11) } else { 11 };
         let inode_size = if rev_level >= EXT2_DYNAMIC_REV {
             let raw = le16(buf, 88);
@@ -118,11 +125,13 @@ impl Ext2Superblock {
             128
         };
         let s_blocks_count = le32(buf, 4);
+        let s_first_data_block = le32(buf, 20);
         let s_inodes_count = le32(buf, 0);
         let s_blocks_per_group = le32(buf, 32);
         let s_inodes_per_group = le32(buf, 40);
         let max_bits_per_group = (block_size * 8) as u32;
-        if s_blocks_count == 0
+        if s_first_data_block != u32::from(block_size == 1024)
+            || s_blocks_count <= s_first_data_block
             || s_inodes_count < EXT2_ROOT_INO
             || s_blocks_per_group == 0
             || s_blocks_per_group > max_bits_per_group
@@ -137,7 +146,7 @@ impl Ext2Superblock {
             s_r_blocks_count: le32(buf, 8),
             s_free_blocks_count: le32(buf, 12),
             s_free_inodes_count: le32(buf, 16),
-            s_first_data_block: le32(buf, 20),
+            s_first_data_block,
             s_log_block_size: log_bs,
             s_blocks_per_group,
             s_inodes_per_group,
@@ -146,7 +155,7 @@ impl Ext2Superblock {
             s_rev_level: rev_level,
             s_first_ino: first_ino,
             s_inode_size: inode_size,
-            s_feature_incompat: le32(buf, 96),
+            s_feature_incompat: incompat,
         })
     }
 
@@ -167,7 +176,6 @@ impl Ext2Superblock {
         put_le16(out, 56, EXT2_MAGIC);
         put_le16(out, 58, self.s_state);
         put_le16(out, 60, 1);
-        put_le32(out, 72, 3); // Linux
         put_le32(out, 76, self.s_rev_level);
         put_le32(out, 84, self.s_first_ino);
         put_le16(out, 88, self.s_inode_size);
@@ -203,6 +211,10 @@ impl Ext2GroupDesc {
         put_le32(b, 0, self.bg_block_bitmap);
         put_le32(b, 4, self.bg_inode_bitmap);
         put_le32(b, 8, self.bg_inode_table);
+        self.update_counters(b);
+    }
+
+    fn update_counters(&self, b: &mut [u8]) {
         put_le16(b, 12, self.bg_free_blocks_count);
         put_le16(b, 14, self.bg_free_inodes_count);
         put_le16(b, 16, self.bg_used_dirs_count);
@@ -223,42 +235,22 @@ impl Ext2Fs {
     pub fn sync_meta(&self) -> Result<(), &'static str> {
         let bs = self.block_size();
         let mut blk = vec![0u8; bs];
-        let patch_sb = |sb: &Ext2Superblock, buf: &mut [u8]| {
-            if le16(buf, 56) == EXT2_MAGIC {
-                put_le32(buf, 12, sb.s_free_blocks_count);
-                put_le32(buf, 16, sb.s_free_inodes_count);
-                put_le16(buf, 58, sb.s_state);
-            } else if buf.len() >= 1024 {
-                let mut raw = [0u8; 1024];
-                sb.encode(&mut raw);
-                buf[..1024].copy_from_slice(&raw);
-            }
-        };
-        if bs == 1024 {
-            let mut sb_raw = [0u8; 1024];
-            read_block(&self.span, 1, 1024, &mut sb_raw)?;
-            patch_sb(&self.sb, &mut sb_raw);
-            write_block(&self.span, 1, bs, &sb_raw)?;
-            blk.fill(0);
-            for (i, g) in self.groups.iter().enumerate() {
-                if (i + 1) * 32 <= bs {
-                    g.encode(&mut blk[i * 32..(i + 1) * 32]);
-                }
-            }
-            write_block(&self.span, 2, bs, &blk)?;
-        } else {
-            read_block(&self.span, 0, bs, &mut blk)?;
-            patch_sb(&self.sb, &mut blk[1024..2048]);
-            write_block(&self.span, 0, bs, &blk)?;
-            blk.fill(0);
-            for (i, g) in self.groups.iter().enumerate() {
-                if (i + 1) * 32 <= bs {
-                    g.encode(&mut blk[i * 32..(i + 1) * 32]);
-                }
-            }
-            write_block(&self.span, 1, bs, &blk)?;
+        let sb_block = self.sb.s_first_data_block;
+        let gdt_block = sb_block + 1;
+        read_block(&self.span, sb_block, bs, &mut blk)?;
+        let sb = &mut blk[1024 % bs..][..1024];
+        if le16(sb, 56) != EXT2_MAGIC {
+            return Err("Superbloque ext2 perdido durante sync");
         }
-        Ok(())
+        put_le32(sb, 12, self.sb.s_free_blocks_count);
+        put_le32(sb, 16, self.sb.s_free_inodes_count);
+        write_block(&self.span, sb_block, bs, &blk)?;
+
+        read_block(&self.span, gdt_block, bs, &mut blk)?;
+        for (g, raw) in self.groups.iter().zip(blk.chunks_exact_mut(32)) {
+            g.update_counters(raw);
+        }
+        write_block(&self.span, gdt_block, bs, &blk)
     }
 }
 
@@ -304,7 +296,7 @@ pub fn write_block(
 #[inline]
 pub fn ext2_now_secs() -> u32 {
     let dt = ostd::arch::x86_64::rtc_power::read_rtc();
-    ostd::arch::x86_64::rtc_power::rtc_to_unix_timestamp(&dt).max(0) as u32
+    ostd::arch::x86_64::rtc_power::rtc_to_unix_timestamp(&dt).clamp(0, i64::from(u32::MAX)) as u32
 }
 
 /// Formatea un volumen `ext2` real de 4 KiB por bloque (inodos de 256 B) sobre la partición `span`.
@@ -317,7 +309,8 @@ pub fn mkfs_ext2(span: &Ext2PartSpan) -> Result<(), &'static str> {
     }
 
     let inodes_per_group = DEFAULT_INODES_PER_GROUP;
-    let inode_table_blocks = (inodes_per_group * DEFAULT_INODE_SIZE as u32) / (bs as u32); // 128
+    let inode_table_blocks = (u64::from(inodes_per_group) * u64::from(DEFAULT_INODE_SIZE))
+        .div_ceil(bs as u64) as u32;
     let gdt_block = 1u32;
     let bmap_block = 2u32;
     let imap_block = 3u32;

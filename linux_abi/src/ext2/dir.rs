@@ -9,7 +9,14 @@ use alloc::vec::Vec;
 use super::inode::{
     get_or_alloc_data_block, map_data_block, read_inode, write_inode, Ext2Inode,
 };
-use super::superblock::{le16, le32, put_le16, put_le32, read_block, write_block, Ext2Fs, EXT2_FT_DIR};
+use super::superblock::{
+    le16, le32, put_le16, put_le32, read_block, write_block, Ext2Fs,
+    EXT2_FEATURE_INCOMPAT_FILETYPE, EXT2_FT_DIR,
+};
+
+fn disk_file_type(fs: &Ext2Fs, file_type: u8) -> u8 {
+    if fs.sb.s_feature_incompat & EXT2_FEATURE_INCOMPAT_FILETYPE != 0 { file_type } else { 0 }
+}
 
 #[derive(Debug, Clone)]
 pub struct Ext2DirEntry {
@@ -43,11 +50,11 @@ pub fn dir_list(fs: &Ext2Fs, dir_ino: u32) -> Result<Vec<Ext2DirEntry>, i64> {
             let ino = le32(&blk, off);
             let rec_len = le16(&blk, off + 4) as usize;
             let name_len = blk[off + 6] as usize;
-            let ftype = blk[off + 7];
+            let ftype = disk_file_type(fs, blk[off + 7]);
             if rec_len < 8 || off + rec_len > bs {
                 break;
             }
-            if ino != 0 && name_len > 0 && off + 8 + name_len <= bs {
+            if ino != 0 && name_len > 0 && 8 + name_len <= rec_len {
                 if let Ok(name) = core::str::from_utf8(&blk[off + 8..off + 8 + name_len]) {
                     entries.push(Ext2DirEntry {
                         ino,
@@ -89,6 +96,7 @@ pub fn dir_add_entry(
         return Err(-36); // -ENAMETOOLONG
     }
     let needed = align4(8 + name_bytes.len());
+    let file_type = disk_file_type(fs, file_type);
     let mut dir_inode = read_inode(fs, dir_ino)?;
     if !dir_inode.is_dir() {
         return Err(-20);
@@ -199,13 +207,13 @@ pub fn init_empty_dir_block(
     put_le32(&mut blk, 0, dir_ino);
     put_le16(&mut blk, 4, 12);
     blk[6] = 1;
-    blk[7] = EXT2_FT_DIR;
+    blk[7] = disk_file_type(fs, EXT2_FT_DIR);
     blk[8] = b'.';
 
     put_le32(&mut blk, 12, parent_ino);
     put_le16(&mut blk, 16, (bs - 12) as u16);
     blk[18] = 2;
-    blk[19] = EXT2_FT_DIR;
+    blk[19] = disk_file_type(fs, EXT2_FT_DIR);
     blk[20] = b'.';
     blk[21] = b'.';
 

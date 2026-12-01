@@ -346,7 +346,6 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
         clone_process_fds(pre_owner, exec_slot);
         super::fs::finish_orphan_nodes(close_cloexec_fds(exec_slot));
         let _ = super::cap_sys::on_exec_slot(pre_owner, exec_slot);
-        ostd::scheduler::inherit_slot_capabilities(pre_exec_slot, exec_slot);
     } else {
         let _ = super::cap_sys::on_exec_slot(pre_exec_slot, exec_slot);
     }

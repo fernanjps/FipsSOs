@@ -211,8 +211,7 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
     let parent_opt = PARENT_CONTEXT_STACKS[cpu].lock().pop();
     if let Some(parent_ctx) = parent_opt {
         crate::mm::vm_space::switch_cr3(parent_ctx.parent_cr3);
-        let (prev_slot, _) = crate::scheduler::on_exit_child(fault_rip);
-        crate::scheduler::reset_slot_capabilities(prev_slot);
+        crate::scheduler::on_exit_child(fault_rip);
         if faulted_cr3 != parent_ctx.parent_cr3
             && faulted_cr3 != crate::mm::master_kernel_cr3()
             && !crate::scheduler::is_cr3_referenced(faulted_cr3)

@@ -3,5 +3,6 @@
 
 int handle_builtin(int argc, char** argv);
 void print_banner(void);
+void cmd_webpanel(int argc, char** argv);
 
 #endif /* FIPSOS_SH_BUILTINS_H */

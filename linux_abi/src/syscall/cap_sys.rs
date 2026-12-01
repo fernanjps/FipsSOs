@@ -178,7 +178,7 @@ fn cap_chan_create(tbl: &mut HandleTable, out_pair_ptr: u64) -> i64 {
     0
 }
 
-fn cap_chan_send(tbl: &mut HandleTable, ch_raw: u64, xfer_raw: u64, atten_raw: u64) -> i64 {
+fn cap_chan_send(tbl: &mut HandleTable, ch_raw: u64, xfer_raw: u64, atten_raw: u64, has_gui: bool) -> i64 {
     let ch_id = HandleId::from_raw(ch_raw as u32);
     let xfer_id = HandleId::from_raw(xfer_raw as u32);
     let ch_obj = {
@@ -194,6 +194,7 @@ fn cap_chan_send(tbl: &mut HandleTable, ch_raw: u64, xfer_raw: u64, atten_raw: u
     let Some(ch) = ch_obj.as_channel() else {
         return -22;
     };
+    if ch.requires_gui() && !has_gui { return -13; }
     let attenuated = if atten_raw == u64::MAX {
         None
     } else {
@@ -206,7 +207,7 @@ fn cap_chan_send(tbl: &mut HandleTable, ch_raw: u64, xfer_raw: u64, atten_raw: u
     }
 }
 
-fn cap_chan_recv(tbl: &mut HandleTable, ch_raw: u64, out_handle_ptr: u64) -> i64 {
+fn cap_chan_recv(tbl: &mut HandleTable, ch_raw: u64, out_handle_ptr: u64, has_gui: bool) -> i64 {
     if ostd::mm::validate_user_buffer(out_handle_ptr, 4, true).is_err() {
         return -14;
     }
@@ -224,6 +225,7 @@ fn cap_chan_recv(tbl: &mut HandleTable, ch_raw: u64, out_handle_ptr: u64) -> i64
     let Some(ch) = ch_obj.as_channel() else {
         return -22;
     };
+    if ch.requires_gui() && !has_gui { return -13; }
     match ch.recv_transferred(tbl) {
         Ok(Some((_, _, installed))) => {
             let new_raw = installed.first().map(|h| h.raw()).unwrap_or(0);
@@ -232,6 +234,9 @@ fn cap_chan_recv(tbl: &mut HandleTable, ch_raw: u64, out_handle_ptr: u64) -> i64
                     let _ = tbl.remove(handle);
                 }
                 return -14;
+            }
+            for handle in installed.into_iter().skip(1) {
+                let _ = tbl.remove(handle);
             }
             new_raw as i64
         }
@@ -249,6 +254,8 @@ pub fn sys_fips_cap(cmd: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, _arg5:
     if cmd >= 10 {
         return super::cap_ipc::dispatch_cap_ipc(owner, cmd, arg1, arg2, arg3, arg4);
     }
+    let has_gui = matches!(cmd, FIPS_CAP_CHAN_SEND | FIPS_CAP_CHAN_RECV)
+        && super::sandbox::check_gui_sandbox().is_ok();
     let mut map = PROCESS_CAP_TABLES.lock();
     let tbl = map.entry(owner).or_insert_with(HandleTable::new);
     match cmd {
@@ -264,8 +271,8 @@ pub fn sys_fips_cap(cmd: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, _arg5:
             }
         }
         FIPS_CAP_CHAN_CREATE => cap_chan_create(tbl, arg1),
-        FIPS_CAP_CHAN_SEND => cap_chan_send(tbl, arg1, arg2, arg3),
-        FIPS_CAP_CHAN_RECV => cap_chan_recv(tbl, arg1, arg2),
+        FIPS_CAP_CHAN_SEND => cap_chan_send(tbl, arg1, arg2, arg3, has_gui),
+        FIPS_CAP_CHAN_RECV => cap_chan_recv(tbl, arg1, arg2, has_gui),
         FIPS_CAP_CLOSE => {
             let hid = HandleId::from_raw(arg1 as u32);
             match tbl.remove(hid) {

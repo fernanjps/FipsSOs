@@ -206,9 +206,9 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
 
     let auto_reap = (flags & SPAWN_AUTO_REAP) != 0;
     let requested_caps = if (flags & SPAWN_CAP_MASK_PRESENT) != 0 {
-        Some((flags >> SPAWN_CAP_SHIFT) & kernel_objects::CAP_ALL)
+        (flags >> SPAWN_CAP_SHIFT) & kernel_objects::CAP_ALL
     } else {
-        None
+        kernel_objects::CAP_ALL
     };
     let params = SpawnExecParams {
         parent_slot,
@@ -217,9 +217,10 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
         entry_rip: exec_entry,
         user_rsp: child_rsp,
         auto_reap,
+        requested_caps,
         name: path_str,
     };
-    let Some((child_slot, child_pid)) = spawn_smp_exec_task(params, |slot, _pid| {
+    let Some((child_slot, child_pid, eff_caps)) = spawn_smp_exec_task(params, |slot, _pid| {
         let null_in = VfsDeviceNode::new_vmo(
             FD_STDIN,
             String::from("/dev/null"),
@@ -235,9 +236,6 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
         set_process_hostname(slot, parent_host);
         set_process_container_id(slot, parent_cid);
         set_process_program_name(slot, resolved.clone());
-        if let Some(cap_mask) = requested_caps {
-            ostd::scheduler::narrow_slot_capabilities(slot, cap_mask, 0);
-        }
         crate::container::on_process_fork(parent_cid);
     }) else {
         let _ = destroy_process_vm_space_token(child_token);
@@ -245,7 +243,6 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
     };
 
     crate::container::refresh_current_container_pages();
-    let (eff_caps, _) = ostd::scheduler::slot_capabilities(child_slot);
     ostd::early_println!(
         "[linux_abi::spawn] sys_fips_spawn(\"{}\") -> PID={} (Slot={}) | caps={:#x} | CR3={:#x} (ParentCR3={:#x})",
         resolved,

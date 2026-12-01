@@ -2,8 +2,6 @@
 
 use ostd::mm::{expand_user_brk, protect_user_segment};
 
-use super::GLOBAL_VFS;
-
 const PROT_WRITE: u64 = 0x2;
 const PROT_EXEC: u64 = 0x4;
 
@@ -60,14 +58,30 @@ pub fn sys_mmap(
     fd: u64,
     offset: usize,
 ) -> i64 {
-    if (flags & crate::vfs::MAP_ANONYMOUS) != 0 || fd == u64::MAX || (fd as i64) == -1 {
+    let file_node = if (flags & crate::vfs::MAP_ANONYMOUS) != 0 || fd == u64::MAX {
         let add_pages = len.div_ceil(4096);
         if let Err(e) = crate::container::check_and_reserve_cgroup_pages(add_pages) {
             return e;
         }
-    } else if (flags & crate::vfs::MAP_SHARED) != 0 {
+        None
+    } else {
+        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
+            return e;
+        }
+        Some(node)
+    };
+    if let Some(node) = file_node.filter(|_| flags & crate::vfs::MAP_SHARED != 0) {
         let writable = (prot & crate::vfs::PROT_WRITE) != 0;
         let executable = (prot & crate::vfs::PROT_EXEC) != 0;
+        if writable {
+            if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) {
+                return e;
+            }
+            if node.flags & 3 == 0 {
+                return -13; // -EACCES: read-only FD cannot be mapped PROT_WRITE|MAP_SHARED
+            }
+        }
         if writable && executable {
             return -13;
         }
@@ -80,29 +94,15 @@ pub fn sys_mmap(
         } else {
             0
         };
-        let slot = ostd::scheduler::active_slot();
-        let node_info = crate::vfs::get_process_node(slot, fd)
-            .map(|n| (n.path, n.is_device, n.flags))
-            .or_else(|| GLOBAL_VFS.lock().get_node(fd).map(|n| (n.path.clone(), n.is_device, n.flags)));
-        if let Some((path, is_device, node_flags)) = node_info {
-            if writable && (node_flags & 3) == 0 {
-                return -13; // -EACCES: read-only FD cannot be mapped PROT_WRITE|MAP_SHARED
-            }
-            if !is_device && crate::vfs::page_cache::resolve_cache_identity(&path).is_some() {
-                match crate::vfs::page_cache::map_file_shared(
-                    target_vaddr,
-                    len,
-                    writable,
-                    executable,
-                    &path,
-                    offset,
-                ) {
-                    Ok(vaddr) => {
-                        crate::container::refresh_current_container_pages();
-                        return vaddr as i64;
-                    }
-                    Err(e) => return e,
+        if !node.is_device && crate::vfs::page_cache::resolve_cache_identity(&node.path).is_some() {
+            match crate::vfs::page_cache::map_file_shared(
+                target_vaddr, len, writable, executable, &node.path, offset,
+            ) {
+                Ok(vaddr) => {
+                    crate::container::refresh_current_container_pages();
+                    return vaddr as i64;
                 }
+                Err(e) => return e,
             }
         }
     }

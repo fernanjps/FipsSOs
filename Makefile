@@ -53,7 +53,7 @@ LIMINE_REPO    := https://github.com/limine-bootloader/limine.git
 LIMINE_TAG     := v8.x-binary
 
 CC             := gcc
-CFLAGS         := -static -O2 -fno-stack-protector -no-pie -Wall -Wextra -Werror
+CFLAGS         := -std=gnu11 -static -O2 -fno-stack-protector -no-pie -Wall -Wextra -Werror
 
 CXX            := g++
 CXXFLAGS       := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -mno-red-zone -msse2 -mfpmath=sse -fno-pic -fno-pie -no-pie -nostdlib -O2 -Wall -Wextra -Werror
@@ -76,7 +76,7 @@ c_user:
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) c_std_userland/posix_test.c -o $(C_STD_APP_ELF)
 	$(CC) $(CFLAGS) c_std_userland/pkg.c -o $(PKG_ELF)
-	$(CC) $(CFLAGS) c_std_userland/fipsos_sh.c c_std_userland/sh/sh_readline.c c_std_userland/sh/sh_builtins.c -o $(FIPSOS_SH_ELF)
+	$(CC) $(CFLAGS) c_std_userland/fipsos_sh.c c_std_userland/sh/sh_readline.c c_std_userland/sh/sh_builtins.c c_std_userland/sh/sh_webpanel.c -o $(FIPSOS_SH_ELF)
 	$(CC) $(CFLAGS) c_std_userland/kilo_editor.c -o $(KILO_ELF)
 	$(CC) $(CFLAGS) -msse2 -Ic_std_userland c_std_userland/fipsos_httpd.c -o $(HTTPD_ELF)
 	$(CC) $(CFLAGS) c_std_userland/beep.c -o $(BEEP_ELF)
@@ -131,7 +131,7 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
-	printf "[MOTD] Bienvenido a FipSOs v7.7 Framekernel (x86_64 SMP | ext2 256B+Meta | App Caps Profile | libfipsos v2)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "[MOTD] Bienvenido a FipSOs v7.7.1 Framekernel (x86_64 SMP | ext2 256B+Meta | App Caps Profile | libfipsos v2)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf

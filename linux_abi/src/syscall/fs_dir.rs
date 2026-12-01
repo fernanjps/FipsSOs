@@ -28,6 +28,9 @@ pub fn sys_chdir(path_addr: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
+    if let Err(e) = super::sandbox::check_read_path_sandbox(&resolved) {
+        return e;
+    }
     let vfs = GLOBAL_VFS.lock();
     if !vfs.is_directory(&resolved) {
         return -2; // -ENOENT
@@ -82,6 +85,12 @@ pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
     }
     let slot = ostd::scheduler::active_slot();
     let mut proc_node = crate::vfs::get_process_node(slot, fd);
+    let Some(node) = proc_node.clone().or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned()) else {
+        return -9;
+    };
+    if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
+        return e;
+    }
 
     let mut vfs = GLOBAL_VFS.lock();
     let (dir_path, offset) = if let Some(ref pnode) = proc_node {
@@ -165,6 +174,9 @@ pub fn sys_access(path_user_addr: u64, _mode: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
+    if let Err(e) = super::sandbox::check_read_path_sandbox(&resolved) {
+        return e;
+    }
     let vfs = GLOBAL_VFS.lock();
     if vfs.path_exists(&resolved) {
         0
@@ -348,17 +360,20 @@ pub fn sys_statfs(path_user_addr: u64, buf_addr: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
+    if let Err(e) = super::sandbox::check_read_path_sandbox(&resolved) {
+        return e;
+    }
     fill_statfs(&resolved, buf_addr)
 }
 
 
 /// Linux `sys_fstatfs` (syscall 138): gets filesystem statistics for an open descriptor.
 pub fn sys_fstatfs(fd: u64, buf_addr: u64) -> i64 {
-    let path = match GLOBAL_VFS.lock().get_node(fd) {
-        Some(node) => node.path.clone(),
-        None => alloc::string::String::from("/"),
-    };
-    fill_statfs(&path, buf_addr)
+    let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+    if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
+        return e;
+    }
+    fill_statfs(&node.path, buf_addr)
 }
 
 pub(crate) fn read_user_cstr_path(path_user_addr: u64) -> Result<alloc::string::String, i64> {
@@ -447,8 +462,9 @@ pub fn sys_sync() -> i64 {
     if crate::vfs::page_cache::sync_all_dirty().is_err() {
         return -5;
     }
-    crate::ext2::flush();
-    if ostd::storage::flush_all_caches().is_ok() { 0 } else { -5 }
+    let ext2 = crate::ext2::flush();
+    let caches = ostd::storage::flush_all_caches();
+    if ext2.is_ok() && caches.is_ok() { 0 } else { -5 }
 }
 
 /// Linux `sys_ftruncate` (77): truncates or zero-extends an open writable file descriptor.
@@ -457,24 +473,23 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
         return -22; // -EINVAL
     }
     let slot = ostd::scheduler::active_slot();
-    let mut handle_raw = None;
-    if let Some(pnode) = crate::vfs::get_process_node(slot, fd) {
-        if pnode.pipe.is_some() || pnode.is_device {
-            return -22; // -EINVAL
-        }
-        if let Err(e) = super::sandbox::check_write_fd_sandbox(&pnode.path, pnode.is_device, pnode.pipe.is_some()) {
-            return e;
-        }
-        handle_raw = Some(pnode.handle.raw());
-    } else if let Err(e) = super::sandbox::check_cap(kernel_objects::CAP_FS_WRITE) {
+    let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+    if node.pipe.is_some() || node.is_device {
+        return -22; // -EINVAL
+    }
+    if let Err(e) = super::sandbox::check_write_path_sandbox(&node.path) {
         return e;
+    }
+    if node.flags & 3 == 0 {
+        return -22; // -EINVAL: ftruncate needs a writable descriptor
+    }
+    if crate::ext2::split_ext2_path(&node.path).is_some() {
+        return GLOBAL_VFS.lock().truncate_path(&node.path, length as usize).map_or_else(|e| e, |()| 0);
     }
     let res = GLOBAL_VFS.lock().truncate_fd(fd, length as usize);
     match res {
         Ok(()) => {
-            if let Some(h) = handle_raw {
-                crate::vfs::sync_process_fd_size(slot, h, length as usize);
-            }
+            crate::vfs::sync_process_fd_size(slot, node.handle.raw(), length as usize);
             0
         }
         Err(e) => e,
@@ -500,6 +515,9 @@ pub fn sys_truncate(path_user_addr: u64, length: i64) -> i64 {
 }
 
 fn chmod_resolved(resolved: &str, mode: u64) -> i64 {
+    if let Err(e) = super::sandbox::check_write_path_sandbox(resolved) {
+        return e;
+    }
     if crate::ext2::split_ext2_path(resolved).is_some() && resolved != "/mnt/ext2" {
         return crate::ext2::chmod(resolved, mode as u16).map_or_else(|e| e, |()| 0);
     }

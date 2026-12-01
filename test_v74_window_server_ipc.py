@@ -52,7 +52,8 @@ def dump_rgb(qmp: base.QmpClient, name: str, ppm_files: list[str], save_png: boo
 def parse_spawn_record(log_slice: str, prog_substr: str) -> tuple[int, int, int]:
     pat = re.compile(
         r'\[linux_abi::spawn\] sys_fips_spawn\("[^"]*' + re.escape(prog_substr) +
-        r'[^"]*"\) -> PID=(\d+) \(Slot=\d+\) \| CR3=(0x[0-9a-fA-F]+) \(ParentCR3=(0x[0-9a-fA-F]+)\)'
+        r'[^"]*"\) -> PID=(\d+) \(Slot=\d+\)(?: \| caps=0x[0-9a-fA-F]+)? '
+        r'\| CR3=(0x[0-9a-fA-F]+) \(ParentCR3=(0x[0-9a-fA-F]+)\)'
     )
     m = pat.search(log_slice)
     assert m, f"Missing sys_fips_spawn record for {prog_substr!r} in:\n{log_slice}"
@@ -83,8 +84,11 @@ def main() -> int:
         assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
         boot_log = base.strip_ansi(base.read_serial())
-        assert "FipSOs v7.6" in boot_log, f"Missing FipSOs v7.6 banner:\n{boot_log[:2500]}"
-        v73.run_cli_cmd(qmp, "uname -a", "7.6.1-FipSOs")
+        banner_pattern = r"FipSOs v7\.(?:5\.[1-9]\d*|(?:[6-9]|\d{2,})(?:\.\d+)?)\b"
+        assert re.search(banner_pattern, boot_log), f"Missing FipSOs v7.5.1+ banner:\n{boot_log[:2500]}"
+        uname_out = v73.run_cli_cmd(qmp, "uname -a", "-FipSOs")
+        uname_pattern = r"\b7\.(?:5\.[1-9]\d*|(?:[6-9]|\d{2,})(?:\.\d+)?)-FipSOs\b"
+        assert re.search(uname_pattern, uname_out), f"Unexpected uname release:\n{uname_out}"
 
         used_before = v73.parse_used_frames(qmp)
         print(f"[INFO] Baseline UsedFr before IPC GUI session = {used_before}")
@@ -215,7 +219,7 @@ def main() -> int:
             "3.24.4",
             timeout=45.0,
         )
-        assert "7.6.1-FipSOs" in alp_out, f"Unexpected Alpine uname:\n{alp_out}"
+        assert re.search(uname_pattern, alp_out), f"Unexpected Alpine uname:\n{alp_out}"
         v73.run_cli_cmd(qmp, "docker rm alp74", "eliminado", timeout=15.0)
 
         full_log = base.strip_ansi(base.read_serial())

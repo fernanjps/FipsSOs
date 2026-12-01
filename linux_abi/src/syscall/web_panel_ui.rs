@@ -1,0 +1,303 @@
+#![forbid(unsafe_code)]
+
+//! Self-contained OPNsense-style dark administrative web panel (`FipSOs v7.8 Hybrid Node`).
+//! 100% offline: zero external CDNs, fonts, or scripts.
+
+pub const FAVICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#1b1726"/><path d="M9 7h14v4H13v4h8v4h-8v6H9z" fill="#f59e0b"/></svg>"##;
+
+pub const PANEL_HTML: &str = r##"<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FipSOs v7.8 Hybrid Node</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.ico">
+<style>
+:root{--bg:#0e1017;--panel:#171a24;--panel2:#1f2433;--border:#2b3145;--accent:#f59e0b;--accent2:#fb923c;--ok:#22c55e;--err:#ef4444;--txt:#e5e7eb;--muted:#9ca3af;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--txt);font-family:var(--sans);font-size:14px;line-height:1.5;min-height:100vh}
+header{display:flex;align-items:center;justify-content:space-between;padding:12px 20px;background:var(--panel);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:10;gap:12px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:16px;letter-spacing:.3px}
+.logo{width:28px;height:28px;border-radius:6px;background:linear-gradient(135deg,#f59e0b,#ea580c);color:#111;display:grid;place-items:center;font-weight:900;font-family:var(--mono)}
+.hdr-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);font-size:12px;color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.dot.ok{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.dot.err{background:var(--err)}
+button{background:var(--panel2);color:var(--txt);border:1px solid var(--border);padding:6px 12px;border-radius:6px;cursor:pointer;font-size:13px;transition:.15s}
+button:hover{border-color:var(--accent);color:#fff}
+button.primary{background:var(--accent);color:#111;border-color:var(--accent);font-weight:600}
+button.primary:hover{background:var(--accent2)}
+nav{display:flex;gap:6px;padding:12px 20px 0;border-bottom:1px solid var(--border);background:var(--panel)}
+.tab{padding:8px 14px;border:none;border-bottom:2px solid transparent;border-radius:6px 6px 0 0;background:transparent;color:var(--muted);font-weight:600}
+.tab.active{color:var(--accent);border-bottom-color:var(--accent);background:var(--bg)}
+main{max-width:1200px;margin:0 auto;padding:20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;margin-bottom:18px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:16px}
+.card h3{font-size:12px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);margin-bottom:8px}
+.metric{font-size:22px;font-weight:700;font-family:var(--mono)}
+.sub{font-size:12px;color:var(--muted);margin-top:4px;font-family:var(--mono)}
+.bar{height:8px;background:var(--panel2);border-radius:4px;overflow:hidden;margin-top:10px}
+.bar-fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));width:0;transition:width .3s}
+.section{display:none}
+.section.active{display:block}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--border)}
+th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.5px;background:var(--panel2)}
+.badge{display:inline-block;padding:2px 7px;border-radius:4px;font-size:11px;font-family:var(--mono);background:var(--panel2);border:1px solid var(--border);margin:1px 3px 1px 0}
+.badge.ok{border-color:#14532d;color:#4ade80;background:#052e16}
+.badge.warn{border-color:#78350f;color:#fbbf24;background:#451a03}
+.badge.off{border-color:#450a0a;color:#f87171;background:#2a0a0a}
+.term-bar{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+input[type=text],input[type=password]{flex:1;min-width:200px;background:var(--bg);color:var(--txt);border:1px solid var(--border);border-radius:6px;padding:8px 12px;font-family:var(--mono);font-size:13px}
+input:focus{outline:none;border-color:var(--accent)}
+pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:14px;font-family:var(--mono);font-size:12px;overflow-x:auto;white-space:pre-wrap;min-height:220px;max-height:460px;overflow-y:auto;color:#d1d5db}
+.quick{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.quick button{font-size:12px;padding:4px 9px;font-family:var(--mono)}
+#loginModal{position:fixed;inset:0;background:rgba(8,10,16,.92);display:flex;align-items:center;justify-content:center;z-index:50;padding:16px}
+#loginModal.hidden{display:none}
+.login-box{width:100%;max-width:400px;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:24px}
+.login-box h2{font-size:18px;margin-bottom:6px}
+.login-box p{color:var(--muted);font-size:13px;margin-bottom:16px}
+.login-err{color:var(--err);font-size:12px;margin-top:8px;min-height:18px}
+.tbl-wrap{overflow-x:auto}
+</style>
+</head>
+<body>
+<div id="loginModal">
+  <div class="login-box">
+    <div class="brand" style="margin-bottom:14px"><div class="logo">F</div><span>FipSOs v7.8 Hybrid Node</span></div>
+    <h2>Autenticacion del Nodo</h2>
+    <p>Introduce el token administrativo de <code>/etc/fipsos/web_token</code> o <code>/disk/web_token</code>.</p>
+    <form id="loginForm" style="display:flex;flex-direction:column;gap:10px">
+      <input id="tokenInput" type="password" placeholder="Token Bearer / X-FipSOs-Token" autocomplete="off" required>
+      <button class="primary" type="submit">Acceder al Panel</button>
+    </form>
+    <div id="loginErr" class="login-err"></div>
+  </div>
+</div>
+
+<header>
+  <div class="brand">
+    <div class="logo">F</div>
+    <span>FipSOs v7.8 Hybrid Node</span>
+  </div>
+  <div class="hdr-right">
+    <span class="pill"><span id="connDot" class="dot"></span><span id="connTxt">Desconectado</span></span>
+    <span class="pill">Modo: <strong id="nodeMode" style="color:var(--accent)">--</strong></span>
+    <button id="refreshBtn" type="button">Actualizar</button>
+    <button id="logoutBtn" type="button">Cerrar sesion</button>
+  </div>
+</header>
+
+<nav>
+  <button class="tab active" data-tab="overview">Resumen</button>
+  <button class="tab" data-tab="security">Seguridad &amp; Capacidades</button>
+  <button class="tab" data-tab="console">Consola de Diagnostico Remoto</button>
+</nav>
+
+<main>
+  <section id="tab-overview" class="section active">
+    <div class="grid">
+      <div class="card">
+        <h3>Memoria Fisica (RAM)</h3>
+        <div id="memVal" class="metric">-- KiB</div>
+        <div id="memSub" class="sub">UsedFr: -- | FreeFr: --</div>
+        <div class="bar"><div id="memBar" class="bar-fill"></div></div>
+      </div>
+      <div class="card">
+        <h3>Kernel &amp; Uptime</h3>
+        <div id="verVal" class="metric">--</div>
+        <div id="upSub" class="sub">Uptime: -- s</div>
+      </div>
+      <div class="card">
+        <h3>Red &amp; Servicio Web</h3>
+        <div id="ipVal" class="metric">--</div>
+        <div id="webSub" class="sub">GW: -- | Req: 0</div>
+      </div>
+      <div class="card">
+        <h3>Drivers Hardware PCIe</h3>
+        <div id="drvBadges" style="margin-top:6px"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Estado del Framekernel</h3>
+      <div id="summaryNote" class="sub">Esperando telemetria en vivo del nodo FipSOs v7.8...</div>
+    </div>
+  </section>
+
+  <section id="tab-security" class="section">
+    <div class="card" style="margin-bottom:16px">
+      <h3>Capacidades Ring 0 en Tiempo Real (/sys/fipsos/caps)</h3>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>PID</th><th>Proceso</th><th>Mascara Hex</th><th>Capacidades Activas</th></tr></thead>
+          <tbody id="capsBody"><tr><td colspan="4" class="sub">Sin datos</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Perfiles de Aplicaciones (/etc/fipsos/apps.conf)</h3>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Aplicacion</th><th>Binario</th><th>Icono</th><th>Perfil de Capacidades</th></tr></thead>
+          <tbody id="appsBody"><tr><td colspan="4" class="sub">Sin datos</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-console" class="section">
+    <div class="card">
+      <h3>Consola de Diagnostico Remoto (POST /api/exec)</h3>
+      <div class="quick">
+        <button type="button" data-cmd="uname -a">uname -a</button>
+        <button type="button" data-cmd="cat /sys/fipsos/hwmon">hwmon</button>
+        <button type="button" data-cmd="cat /sys/fipsos/caps">caps</button>
+        <button type="button" data-cmd="cat /proc/meminfo">meminfo</button>
+        <button type="button" data-cmd="ps">ps</button>
+        <button type="button" data-cmd="net">net</button>
+      </div>
+      <form id="execForm" class="term-bar">
+        <input id="cmdInput" type="text" placeholder="Ej: uname -a | cat /sys/fipsos/hwmon | ps | free" autocomplete="off">
+        <button class="primary" type="submit">Ejecutar</button>
+      </form>
+      <pre id="termOut">Listo. Introduce un comando de diagnostico del nodo.</pre>
+    </div>
+  </section>
+</main>
+
+<script>
+(function(){
+  const KEY='fipsos_v78_token';
+  let timer=null;
+  const $=id=>document.getElementById(id);
+  const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const getTok=()=>sessionStorage.getItem(KEY)||'';
+
+  function showLogin(msg){
+    $('loginErr').textContent=msg||'';
+    $('loginModal').classList.remove('hidden');
+    $('connDot').className='dot err';
+    $('connTxt').textContent='No autenticado';
+    if(timer){clearInterval(timer);timer=null;}
+  }
+
+  async function api(path,opts){
+    const tok=getTok();
+    const headers=Object.assign({'X-FipSOs-Token':tok,'Authorization':'Bearer '+tok},(opts&&opts.headers)||{});
+    const res=await fetch(path,Object.assign({},opts||{},{headers}));
+    if(res.status===401){
+      sessionStorage.removeItem(KEY);
+      showLogin('Token invalido o sesion expirada (401).');
+      throw new Error('401');
+    }
+    if(!res.ok) throw new Error('HTTP '+res.status);
+    return res.json();
+  }
+
+  function badge(label,ok){
+    return '<span class="badge '+(ok?'ok':'off')+'">'+esc(label)+(ok?' ON':' OFF')+'</span>';
+  }
+
+  async function refreshAll(){
+    if(!getTok()){showLogin('');return;}
+    try{
+      const st=await api('/api/status');
+      $('connDot').className='dot ok';
+      $('connTxt').textContent='En vivo';
+      $('nodeMode').textContent=st.mode||'appliance';
+      const pct=st.memory.total_kib?Math.round((st.memory.used_kib*100)/st.memory.total_kib):0;
+      $('memVal').textContent=st.memory.used_kib+' / '+st.memory.total_kib+' KiB';
+      $('memSub').textContent='UsedFr: '+st.memory.used_frames+' | FreeFr: '+st.memory.free_frames+' ('+pct+'%)';
+      $('memBar').style.width=pct+'%';
+      $('verVal').textContent=st.version;
+      $('upSub').textContent='Uptime: '+st.uptime_sec+' s';
+      $('ipVal').textContent=st.drivers.ip+':'+st.webpanel.port;
+      $('webSub').textContent='GW: '+st.drivers.gw+' | Conns: '+st.webpanel.active_conns+' | Reqs: '+st.webpanel.total_requests;
+      $('drvBadges').innerHTML=
+        badge('e1000e',st.drivers.e1000e)+
+        badge('AHCI',st.drivers.ahci)+
+        badge('NVMe',st.drivers.nvme)+
+        badge('xHCI',st.drivers.xhci);
+      $('summaryNote').textContent=st.banner+' | Kernel '+st.version+' | Modo '+st.mode+' | Refresco automatico cada 3 s.';
+
+      const caps=await api('/api/caps');
+      $('capsBody').innerHTML=(caps.entries||[]).map(e=>
+        '<tr><td class="sub">'+e.pid+'</td><td>'+esc(e.name)+'</td><td class="sub">'+esc(e.caps_hex)+'</td><td>'+
+        String(e.caps||'none').split(',').map(c=>'<span class="badge warn">'+esc(c)+'</span>').join('')+'</td></tr>'
+      ).join('')||'<tr><td colspan="4" class="sub">Sin procesos activos</td></tr>';
+
+      const apps=await api('/api/apps');
+      $('appsBody').innerHTML=(apps.apps||[]).map(a=>
+        '<tr><td><strong>'+esc(a.title)+'</strong></td><td class="sub">'+esc(a.exec)+'</td><td class="sub">'+esc(a.icon)+'</td><td>'+
+        String(a.caps||'all').split(',').map(c=>'<span class="badge ok">'+esc(c)+'</span>').join('')+'</td></tr>'
+      ).join('')||'<tr><td colspan="4" class="sub">Sin aplicaciones registradas</td></tr>';
+    }catch(e){
+      if(e.message!=='401'){
+        $('connDot').className='dot err';
+        $('connTxt').textContent='Sin enlace';
+      }
+    }
+  }
+
+  function startPolling(){
+    $('loginModal').classList.add('hidden');
+    refreshAll();
+    if(timer) clearInterval(timer);
+    timer=setInterval(refreshAll,3000);
+  }
+
+  $('loginForm').addEventListener('submit',async ev=>{
+    ev.preventDefault();
+    const tok=$('tokenInput').value.trim();
+    if(!tok) return;
+    sessionStorage.setItem(KEY,tok);
+    try{
+      await api('/api/status');
+      $('tokenInput').value='';
+      startPolling();
+    }catch(_){}
+  });
+
+  $('logoutBtn').addEventListener('click',()=>{
+    sessionStorage.removeItem(KEY);
+    showLogin('Sesion cerrada.');
+  });
+  $('refreshBtn').addEventListener('click',refreshAll);
+
+  document.querySelectorAll('.tab').forEach(btn=>{
+    btn.addEventListener('click',()=>{
+      document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
+      document.querySelectorAll('.section').forEach(s=>s.classList.remove('active'));
+      btn.classList.add('active');
+      $('tab-'+btn.dataset.tab).classList.add('active');
+    });
+  });
+
+  async function runCmd(cmd){
+    if(!cmd) return;
+    $('termOut').textContent='$ '+cmd+'\nEjecutando...';
+    try{
+      const r=await api('/api/exec',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd})});
+      $('termOut').textContent='$ '+cmd+'\n'+(r.output||'(sin salida)')+(r.truncated?'\n[salida truncada]':'');
+    }catch(e){
+      $('termOut').textContent='$ '+cmd+'\nError: '+e.message;
+    }
+  }
+
+  $('execForm').addEventListener('submit',ev=>{
+    ev.preventDefault();
+    runCmd($('cmdInput').value.trim());
+  });
+  document.querySelectorAll('.quick button').forEach(b=>{
+    b.addEventListener('click',()=>{$('cmdInput').value=b.dataset.cmd;runCmd(b.dataset.cmd);});
+  });
+
+  if(getTok()) startPolling();
+  else showLogin('');
+})();
+</script>
+</body>
+</html>
+"##;

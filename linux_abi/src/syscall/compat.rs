@@ -198,6 +198,9 @@ pub fn sys_fstat(fd: u64, statbuf_addr: u64) -> i64 {
         .get(&owner)
         .and_then(|t| t.descriptors.get(&fd).cloned());
     if let Some(node) = proc_entry {
+        if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
+            return e;
+        }
         return write_linux_stat(statbuf_addr, node_stat_fields(&node, fd));
     }
 
@@ -207,6 +210,9 @@ pub fn sys_fstat(fd: u64, statbuf_addr: u64) -> i64 {
 
     let vfs_node = GLOBAL_VFS.lock().get_node(fd).cloned();
     if let Some(node) = vfs_node {
+        if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
+            return e;
+        }
         return write_linux_stat(statbuf_addr, node_stat_fields(&node, fd));
     }
 
@@ -227,13 +233,14 @@ pub(super) fn query_stat_fields(
         if dirfd as i32 != -100 {
             let fd = dirfd as u64;
             let node = get_process_node(ostd::scheduler::active_slot(), fd).ok_or(-9i64)?;
+            super::sandbox::check_read_fd_sandbox(&node)?;
             return Ok(node_stat_fields(&node, fd));
         }
     }
     let raw_path = if raw_path.is_empty() { String::from(".") } else { raw_path };
     let follow_final = (flags & AT_SYMLINK_NOFOLLOW) == 0;
     let resolved = resolve_at_path(dirfd, &raw_path, follow_final)?;
-    super::sandbox::check_open_sandbox(&resolved, flags)?;
+    super::sandbox::check_read_path_sandbox(&resolved)?;
 
     if crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {
         return Ok(StatMeta::basic(0o020666, 0, 12, 0x0109, 1));

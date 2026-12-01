@@ -388,7 +388,11 @@ void ipc_server_spawn_editor(const char* file_path, bool create_new) noexcept {
     } else {
         argv_buf[1] = nullptr;
     }
-    const uint64_t sflags = app_manifest_spawn_flags_for_path("/bin/fips_editor.elf");
+    uint64_t sflags = 0;
+    if (!app_manifest_spawn_flags_for_path("/bin/fips_editor.elf", sflags)) {
+        set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Editor sin perfil de capacidades valido");
+        return;
+    }
     const int64_t cpid = fipsos::sys_fips_spawn(
         "/bin/fips_editor.elf", argv_buf, nullptr, sflags
     );

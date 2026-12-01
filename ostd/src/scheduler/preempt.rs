@@ -60,6 +60,7 @@ pub struct SpawnExecParams<'a> {
     pub entry_rip: u64,
     pub user_rsp: u64,
     pub auto_reap: bool,
+    pub requested_caps: u64,
     pub name: &'a str,
 }
 
@@ -118,7 +119,8 @@ pub fn spawn_smp_clone_task(
         let slot = table[free_idx].slot;
 
         let (p_leader_slot, p_ppid, p_actions, p_blocked, p_caps, p_sb, p_name, p_len) =
-            if let Some(parent) = table.iter().find(|e| e.slot == p.parent_slot) {
+            if let Some(parent) = table.iter().find(|e| e.slot == p.parent_slot && e.pid == p.parent_pid
+                && e.state != TaskSlotState::Free) {
                 (
                     parent.leader_slot,
                     parent.ppid,
@@ -130,7 +132,9 @@ pub fn spawn_smp_clone_task(
                     parent.name_len,
                 )
             } else {
-                (p.parent_slot, 1, [Default::default(); 32], 0, 0x3F, 0, [0; 32], 0)
+                drop(table);
+                free_reaped_cr3s(freed_cr3s);
+                return None;
             };
 
         let (pid, ppid, leader_slot) = if p.is_thread {
@@ -211,7 +215,7 @@ pub fn spawn_smp_clone_task(
 pub fn spawn_smp_exec_task(
     p: SpawnExecParams<'_>,
     prepare_child: impl FnOnce(u64, u64),
-) -> Option<(u64, u64)> {
+) -> Option<(u64, u64, u64)> {
     let root = p.vm_space.registered_phys()?;
     let mut freed_cr3s = Vec::new();
     let res = {
@@ -225,7 +229,8 @@ pub fn spawn_smp_exec_task(
 
         let new_pid = NEXT_DYNAMIC_PID.fetch_add(1, Ordering::Relaxed);
         let slot = table[free_idx].slot;
-        let Some(parent) = table.iter().find(|e| e.slot == p.parent_slot && e.pid == p.parent_pid) else {
+        let Some(parent) = table.iter().find(|e| e.slot == p.parent_slot && e.pid == p.parent_pid
+            && e.state != TaskSlotState::Free) else {
             drop(table);
             free_reaped_cr3s(freed_cr3s);
             return None;
@@ -261,18 +266,18 @@ pub fn spawn_smp_exec_task(
         dst.blocked_signals = p_blocked;
         dst.sig_actions = p_actions;
         dst.clear_child_tid = 0;
-        dst.cap_mask = p_caps;
+        dst.cap_mask = p_caps & p.requested_caps;
         dst.sandbox_flags = p_sb;
         dst.auto_reap = p.auto_reap;
         dst.set_name(p.name);
 
         let mut ctxs = SLOT_CONTEXTS.lock();
         ctxs[free_idx] = UserCpuContext::new_entry(p.entry_rip, p.user_rsp);
-        Some((slot, new_pid))
+        Some((slot, new_pid, dst.cap_mask))
     };
     free_reaped_cr3s(freed_cr3s);
 
-    let (slot, pid) = res?;
+    let (slot, pid, caps) = res?;
     prepare_child(slot, pid);
     {
         let mut table = SCHEDULER_LOCK.lock();
@@ -281,7 +286,7 @@ pub fn spawn_smp_exec_task(
         child.state = TaskSlotState::Ready;
     }
     let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
-    Some((slot, pid))
+    Some((slot, pid, caps))
 }
 
 /// Performs non-blocking preemptive Ring 3 context switching inside hardware timer ISRs (`0x20`/`0x40`).

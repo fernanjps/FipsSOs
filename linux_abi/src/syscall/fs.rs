@@ -23,6 +23,11 @@ fn lookup_fd_path(proc_node: &Option<VfsDeviceNode>, fd: u64) -> Option<alloc::s
     GLOBAL_VFS.lock().get_node(fd).map(|n| n.path.clone())
 }
 
+pub(super) fn lookup_fd(fd: u64) -> Option<VfsDeviceNode> {
+    get_process_node(ostd::scheduler::active_slot(), fd)
+        .or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned())
+}
+
 /// Linux `sys_read` (syscall 0):
 /// - When `fd == FD_STDIN (0)`: reads an interactive line from `IRQ1` PS/2 keyboard / console with echo,
 ///   unless redirected to a file or pipe.
@@ -34,6 +39,11 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
 
     let slot = ostd::scheduler::active_slot();
     let proc_node = get_process_node(slot, fd);
+    if let Some(node) = proc_node.clone().or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned()) {
+        if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
+            return e as isize;
+        }
+    }
 
     // 1. If reading from a KernelPipe:
     if let Some(ref node) = proc_node {
@@ -141,16 +151,18 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
     if let Err(e) = super::sandbox::check_open_sandbox(resolved, flags) {
         return e;
     }
+    let caps_snapshot = (resolved == crate::vfs::devfs_sysfs::PATH_SYS_CAPS)
+        .then(super::sandbox::build_sys_caps_text);
     let slot = ostd::scheduler::active_slot();
     let mut vfs = GLOBAL_VFS.lock();
     let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
     if (exclusive || flags & O_NOFOLLOW != 0) && crate::vfs::links::is_symlink(resolved) {
         return if exclusive { -17 } else { -40 }; // EEXIST or ELOOP
     }
-    let mut res = vfs.open_with_mode(resolved, flags, mode);
+    let mut res = vfs.open_with_mode(resolved, flags, mode, caps_snapshot);
     if res == Err(-2) && (flags & O_CREAT) != 0 && resolved.starts_with("/disk/") {
         if vfs.create_or_update_disk_file(resolved, &[]).is_ok() {
-            res = vfs.open_with_mode(resolved, flags, mode);
+            res = vfs.open_with_mode(resolved, flags, mode, None);
         }
     }
     match res {
@@ -315,6 +327,11 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
 
     let slot = ostd::scheduler::active_slot();
     let proc_node = get_process_node(slot, fd);
+    if let Some(node) = proc_node.clone().or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned()) {
+        if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) {
+            return e as isize;
+        }
+    }
 
     // 1. If writing to a KernelPipe:
     if let Some(ref node) = proc_node {
@@ -388,9 +405,6 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     };
 
     if let Some(mut pnode) = process_only_regular_node(slot, fd, &proc_node) {
-        if let Err(e) = super::sandbox::check_write_fd_sandbox(&pnode.path, pnode.is_device, pnode.pipe.is_some()) {
-            return e as isize;
-        }
         let mut written = 0usize;
         let mut kernel_buf = [0u8; 4096];
         while written < len {
@@ -413,11 +427,6 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     }
 
     if (is_pipe_or_file || (fd != FD_STDOUT && fd != FD_STDERR && fd != FD_FB0)) && !is_tty_out {
-        if let Some(ref node) = proc_node {
-            if let Err(e) = super::sandbox::check_write_fd_sandbox(&node.path, node.is_device, node.pipe.is_some()) {
-                return e as isize;
-            }
-        }
         let mut written = 0usize;
         let mut kernel_buf = [0u8; 4096];
         while written < len {
@@ -483,6 +492,15 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     }
     if request == crate::vfs::FIPSOS_IOCTL_CONTAINER_CTL {
         return crate::container::dispatch_container_ioctl(arg);
+    }
+    if request == crate::vfs::FIPSOS_IOCTL_WEBPANEL_CTL {
+        if let Err(e) = super::sandbox::check_net_sandbox() {
+            return e;
+        }
+        return match super::httpd_bg::handle_webpanel_ioctl(arg) {
+            Ok(v) => v as i64,
+            Err(e) => e,
+        };
     }
     if request == crate::vfs::BLKGETSIZE64
         || request == crate::vfs::BLKSSZGET

@@ -72,64 +72,75 @@ pub fn check_gui_sandbox() -> Result<(), i64> {
 
 /// Enforces `CAP_FS_READ`, `CAP_FS_WRITE`, `CAP_RAW_FB`, and `SANDBOX_RESTRICT_FAT0` on `open`/`openat`.
 pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
-    let (cap_mask, sb_flags) = ostd::scheduler::slot_capabilities(ostd::scheduler::active_slot());
-    if resolved == "/dev/fb0" && (cap_mask & CAP_RAW_FB) == 0 {
-        return Err(-13); // -EACCES
+    if resolved == "/dev/fb0" {
+        check_raw_fb_sandbox()?;
     }
-
     let acc = flags & 3;
-    let is_write = acc == 1 || acc == 2 || (flags & 0x40) != 0 || (flags & 0x200) != 0;
-    if is_write {
-        if matches!(resolved, "/dev/null" | "/dev/tty" | "/dev/console") {
-            return Ok(());
-        }
-        if (sb_flags & SANDBOX_RESTRICT_FAT0) != 0 {
-            if (cap_mask & CAP_FS_WRITE) != 0
-                && (resolved == "/mnt/fat0/sandbox" || resolved.starts_with("/mnt/fat0/sandbox/"))
-            {
-                return Ok(());
-            }
-            return Err(-13); // -EACCES
-        }
-        if (cap_mask & CAP_FS_WRITE) == 0 {
-            return Err(-13); // -EACCES
-        }
+    let creates_or_truncates = flags & (0x40 | 0x200) != 0;
+    if creates_or_truncates || (matches!(acc, 1 | 2)
+        && !matches!(resolved, "/dev/null" | "/dev/tty" | "/dev/console"))
+    {
+        check_write_path_sandbox(resolved)?;
+    }
+    if acc != 1 {
+        check_read_path_sandbox(resolved)?;
+    }
+    Ok(())
+}
+
+pub fn check_read_path_sandbox(path: &str) -> Result<(), i64> {
+    if path == "/dev/fb0" {
+        return check_raw_fb_sandbox();
+    }
+    if crate::vfs::ext2_io::is_any_virtual_char_dev(path) {
         return Ok(());
     }
+    check_cap(CAP_FS_READ)
+}
 
-    if (cap_mask & CAP_FS_READ) == 0
-        && !resolved.starts_with("/dev/")
-        && !resolved.starts_with("/lib/")
+pub fn check_read_fd_sandbox(node: &crate::vfs::VfsDeviceNode) -> Result<(), i64> {
+    if node.socket_id.is_some() || node.unix_sock_id.is_some() {
+        return check_net_sandbox();
+    }
+    if node.pipe.is_some() || is_console_fd(node) {
+        return Ok(());
+    }
+    check_read_path_sandbox(&node.path)
+}
+
+pub fn check_write_fd_sandbox(node: &crate::vfs::VfsDeviceNode) -> Result<(), i64> {
+    if node.socket_id.is_some() || node.unix_sock_id.is_some() {
+        return check_net_sandbox();
+    }
+    if node.pipe.is_some() || is_console_fd(node)
+        || crate::vfs::ext2_io::is_any_virtual_char_dev(&node.path)
+    {
+        return Ok(());
+    }
+    if node.path == "/dev/fb0" {
+        check_raw_fb_sandbox()?;
+    }
+    check_write_path_sandbox(&node.path)
+}
+
+fn is_console_fd(node: &crate::vfs::VfsDeviceNode) -> bool {
+    node.is_device && matches!(
+        node.path.as_str(), "stdin" | "stdout" | "stderr" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
+    )
+}
+
+/// Enforces write capability and the sandbox path restriction on a filesystem mutation.
+pub fn check_write_path_sandbox(path: &str) -> Result<(), i64> {
+    let (caps, restrictions) = ostd::scheduler::slot_capabilities(ostd::scheduler::active_slot());
+    if caps & CAP_FS_WRITE == 0 || (restrictions & SANDBOX_RESTRICT_FAT0 != 0
+        && path != "/mnt/fat0/sandbox" && !path.starts_with("/mnt/fat0/sandbox/"))
     {
         return Err(-13); // -EACCES
     }
-    Ok(())
-}
-
-/// Enforces write capability on an already-open file descriptor in `sys_write`.
-pub fn check_write_fd_sandbox(path: &str, is_device: bool, is_pipe: bool) -> Result<(), i64> {
-    if is_device || is_pipe {
-        return Ok(());
-    }
-    let (cap_mask, sb_flags) = ostd::scheduler::slot_capabilities(ostd::scheduler::active_slot());
-    if (sb_flags & SANDBOX_RESTRICT_FAT0) != 0 {
-        if (cap_mask & CAP_FS_WRITE) != 0
-            && (path == "/mnt/fat0/sandbox" || path.starts_with("/mnt/fat0/sandbox/"))
-        {
-            return Ok(());
-        }
-        return Err(-13); // -EACCES
-    }
-    if (cap_mask & CAP_FS_WRITE) == 0 {
-        return Err(-13); // -EACCES
+    if path == crate::vfs::devfs_sysfs::PATH_SYS_CAPS {
+        return Err(-30); // -EROFS
     }
     Ok(())
-}
-
-/// Enforces write capability on a resolved path for mutating syscalls (`mkdir`, `unlink`, `rmdir`, `truncate`).
-#[inline]
-pub fn check_write_path_sandbox(resolved: &str) -> Result<(), i64> {
-    check_write_fd_sandbox(resolved, false, false)
 }
 
 /// Formats a capability bitmask into a compact comma-separated label list.
@@ -164,8 +175,11 @@ pub fn build_sys_caps_text() -> String {
     for s in slots {
         let name = s.name_str();
         let display_name = if name.is_empty() { "?" } else { name };
-        let caps = format_cap_mask(s.cap_mask);
-        let _ = writeln!(out, "{} | {} | {}", s.pid, display_name, caps);
+        let _ = write!(out, "{} | ", s.pid);
+        for ch in display_name.chars() {
+            out.push(if ch.is_ascii_graphic() && ch != '|' { ch } else { '.' });
+        }
+        let _ = writeln!(out, " | {}", format_cap_mask(s.cap_mask));
     }
     out
 }

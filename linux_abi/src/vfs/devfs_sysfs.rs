@@ -101,6 +101,7 @@ pub const FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY: u64 = 0xC010_5304;
 pub const FIPSOS_IOCTL_RAM_RW_PROBE: u64 = 0xC010_5305;
 pub const FIPSOS_IOCTL_MSR_GP_TEST: u64 = 0xC010_5306;
 pub const FIPSOS_IOCTL_CONTAINER_CTL: u64 = 0xC010_5307;
+pub const FIPSOS_IOCTL_WEBPANEL_CTL: u64 = 0xC010_5308;
 
 /// Default top-right overlay coordinates and dimensions for `/dev/fb0` Zero-Copy presentation.
 pub const FB_WIDGET_DEFAULT_X: usize = 1096;
@@ -180,7 +181,7 @@ pub fn build_hwmon_text() -> String {
     let nexts = ostd::net::net_ext_stats();
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v7.5 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v7.8 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -292,7 +293,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 7.7.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #17 SMP\n",
+        "FipSOs version 7.8.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #18 SMP\n",
     )
 }
 

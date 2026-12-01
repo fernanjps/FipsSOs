@@ -54,6 +54,10 @@ pub struct ServiceListener {
 }
 
 impl ServiceListener {
+    pub fn is_gui_service(name: &str) -> bool {
+        name.starts_with("fipsos.wm.")
+    }
+
     /// Registers a named IPC service listener in the kernel namespace.
     pub fn register(name: &str) -> Result<Arc<Self>, ServiceError> {
         if !is_valid_service_name(name) {
@@ -85,7 +89,7 @@ impl ServiceListener {
         if q.pending.len() >= MAX_SERVICE_BACKLOG {
             return Err(ServiceError::QueueFull);
         }
-        let (server_ch, client_ch) = Channel::create_pair();
+        let (server_ch, client_ch) = Channel::create_service_pair(Self::is_gui_service(name));
         q.pending.push_back((server_ch, peer_pid));
         Ok(client_ch)
     }

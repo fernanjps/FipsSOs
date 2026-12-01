@@ -2,7 +2,7 @@
 
 //! Per-process Ring-3 Capability Sandbox flags (Fuchsia / OpenBSD pledge style).
 
-/// Permission to open/read regular files outside standard runtime libraries.
+/// Permission to open and read regular files.
 pub const CAP_FS_READ: u64 = 1 << 0;
 /// Alias for `CAP_FS_READ` (`apps.conf` profile naming).
 pub const CAP_FS_RO: u64 = CAP_FS_READ;

@@ -109,7 +109,8 @@ pub fn alloc_inode(fs: &mut Ext2Fs, is_dir: bool) -> Result<u32, i64> {
     let ipg = fs.sb.s_inodes_per_group;
     let min_ino = fs.sb.s_first_ino.max(11);
 
-    for (g_idx, gd) in fs.groups.iter_mut().enumerate() {
+    for g_idx in 0..fs.groups.len() {
+        let gd = fs.groups[g_idx];
         if gd.bg_free_inodes_count == 0 {
             continue;
         }
@@ -136,16 +137,17 @@ pub fn alloc_inode(fs: &mut Ext2Fs, is_dir: bool) -> Result<u32, i64> {
                 continue;
             }
             if (imap[byte_idx] & mask) == 0 {
+                super::inode::init_inode_slot(fs, ino)?;
                 imap[byte_idx] |= mask;
                 write_block(&fs.span, gd.bg_inode_bitmap, bs, &imap).map_err(|_| -5i64)?;
                 NEXT_INO_HINT.store(bit.saturating_add(1), Ordering::Relaxed);
+                let gd = &mut fs.groups[g_idx];
                 gd.bg_free_inodes_count = gd.bg_free_inodes_count.saturating_sub(1);
                 if is_dir {
                     gd.bg_used_dirs_count = gd.bg_used_dirs_count.saturating_add(1);
                 }
                 fs.sb.s_free_inodes_count = fs.sb.s_free_inodes_count.saturating_sub(1);
                 fs.sync_meta().map_err(|_| -5i64)?;
-                super::inode::zero_inode_slot(fs, ino)?;
                 return Ok(ino);
             }
         }

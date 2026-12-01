@@ -18,6 +18,8 @@ pub mod fs;
 pub mod fs_dir;
 pub mod futex_sig;
 pub mod httpd_bg;
+pub mod web_panel_api;
+pub mod web_panel_ui;
 pub mod link_sys;
 pub mod mem;
 pub mod musl_compat;
@@ -422,7 +424,6 @@ fn handle_exit_syscall(frame: &TrapFrame, exit_code: i32, is_group: bool) -> Sys
 
     if has_parent_context() {
         let target_parent_cr3 = peek_parent_cr3().unwrap_or_else(master_kernel_cr3);
-        ostd::scheduler::reset_slot_capabilities(exiting_slot);
         SchedulerRegistry::finish_child_exec(exit_code, frame.user_rip);
         ostd::early_println!(
             "[linux_abi::syscall] sys_exit(status={}) hijo (RIP={:#x}) | CR3: {:#x} -> {:#x}",

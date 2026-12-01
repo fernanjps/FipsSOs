@@ -48,9 +48,9 @@ void _start(void) {
     print("[benchmark] Inicializando vectores de prueba de 128 bits...\n");
 
     // Arrays de 4 floats (16 bytes alineados a 16)
-    alignas(16) float a[4] = { 1.25f, 2.50f, 3.75f, 5.00f };
-    alignas(16) float b[4] = { 2.00f, 2.00f, 2.00f, 2.00f };
-    alignas(16) float out[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    _Alignas(16) float a[4] = { 1.25f, 2.50f, 3.75f, 5.00f };
+    _Alignas(16) float b[4] = { 2.00f, 2.00f, 2.00f, 2.00f };
+    _Alignas(16) float out[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
     // Ejecutar 50,000 iteraciones SIMD SSE2 (addps + mulps)
     for (int iter = 0; iter < 50000; ++iter) {

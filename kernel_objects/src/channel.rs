@@ -121,6 +121,7 @@ impl DirectionQueue {
 }
 
 struct ChannelShared {
+    requires_gui: bool,
     a_to_b: SpinLock<DirectionQueue>,
     b_to_a: SpinLock<DirectionQueue>,
 }
@@ -136,10 +137,15 @@ pub struct Channel {
 impl Channel {
     /// Creates an entangled pair of bidirectional IPC `Channel` endpoints `(endpoint_a, endpoint_b)`.
     pub fn create_pair() -> (Arc<Self>, Arc<Self>) {
+        Self::create_service_pair(false)
+    }
+
+    pub(crate) fn create_service_pair(requires_gui: bool) -> (Arc<Self>, Arc<Self>) {
         let koid_a = Koid::allocate();
         let koid_b = Koid::allocate();
 
         let shared = Arc::new(ChannelShared {
+            requires_gui,
             a_to_b: SpinLock::new(DirectionQueue::new()),
             b_to_a: SpinLock::new(DirectionQueue::new()),
         });
@@ -159,6 +165,10 @@ impl Channel {
         });
 
         (endpoint_a, endpoint_b)
+    }
+
+    pub fn requires_gui(&self) -> bool {
+        self.shared.requires_gui
     }
 
     /// Returns the `Koid` of the entangled peer endpoint.

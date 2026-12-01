@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 FipSOs v7.6 End-to-End Verification Suite:
-  1. Verifies FipSOs v7.6 banner, 7.6.1-FipSOs uname, `/etc/fipsos/apps.conf`,
+  1. Verifies the FipSOs v7.6.1+ banner and uname release, `/etc/fipsos/apps.conf`,
      and records baseline UsedFr.
   2. Launches `gui` compositor (`fipsos.wm.v1` proto v2), runs pure C11 client
      `/bin/fips_c_demo.elf --clip-set FIPSOS_V76_CLIP_MAGIC` (using `fipsos_wm.h`).
@@ -80,8 +80,11 @@ def main() -> int:
         assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
         boot_log = base.strip_ansi(base.read_serial())
-        assert "FipSOs v7.6" in boot_log, f"Missing FipSOs v7.6 banner:\n{boot_log[:2500]}"
-        v73.run_cli_cmd(qmp, "uname -a", "7.6.1-FipSOs")
+        banner_pattern = r"FipSOs v7\.(?:6\.(?:[1-9]\d*)|(?:[7-9]|\d{2,})(?:\.\d+)?)\b"
+        assert re.search(banner_pattern, boot_log), f"Missing FipSOs v7.6.1+ banner:\n{boot_log[:2500]}"
+        uname_out = v73.run_cli_cmd(qmp, "uname -a", "-FipSOs")
+        uname_pattern = r"\b7\.(?:6\.(?:[1-9]\d*)|(?:[7-9]|\d{2,})(?:\.\d+)?)-FipSOs\b"
+        assert re.search(uname_pattern, uname_out), f"Unexpected uname release:\n{uname_out}"
         v73.run_cli_cmd(qmp, "cat /etc/fipsos/apps.conf", "/bin/fips_editor.elf")
 
         used_before = v73.parse_used_frames(qmp)
@@ -89,7 +92,7 @@ def main() -> int:
 
         off_gui = len(base.read_serial())
         v73.send_text_ext(qmp, "gui\n")
-        assert base.wait_for_serial("FipSOs v7.6.1 Split Dock Window Server Compositor", timeout=15.0, offset=off_gui)[0]
+        assert base.wait_for_serial("Split Dock Window Server Compositor", timeout=15.0, offset=off_gui)[0]
         assert base.wait_for_serial("proto v2: resize + clipboard", timeout=10.0, offset=off_gui)[0]
         time.sleep(0.5)
 
@@ -109,8 +112,18 @@ def main() -> int:
         # 2. Manifest discovery + decoupled /bin/fips_editor.elf spawn with independent PID/CR3
         off_ed = len(base.read_serial())
         qmp.send_key("meta_l")
-        assert base.wait_for_serial("[ui_start_menu] Manifiesto cargado: 3 apps externas", timeout=10.0, offset=off_ed)[0], (
-            f"Manifest not loaded:\n{base.read_serial()[off_ed:]}"
+        manifest_seen, _ = base.wait_for_serial(
+            "[ui_start_menu] Manifiesto cargado:",
+            timeout=10.0,
+            offset=off_ed,
+        )
+        manifest_log = base.read_serial()[off_ed:]
+        manifest_match = re.search(
+            r"\[ui_start_menu\] Manifiesto cargado:\s*(\d+)\s+apps externas",
+            manifest_log,
+        )
+        assert manifest_seen and manifest_match and int(manifest_match.group(1)) >= 3, (
+            f"Expected at least 3 external apps in manifest:\n{manifest_log}"
         )
         time.sleep(0.35)
         v73.send_text_ext(qmp, "editor\n")

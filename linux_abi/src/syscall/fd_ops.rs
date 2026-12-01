@@ -25,6 +25,16 @@ pub const FD_CLOEXEC: u64 = 1;
 
 /// Linux `sys_sendfile` (syscall 40): copies data between descriptors in kernel space.
 pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: usize) -> isize {
+    let Some(input) = super::fs::lookup_fd(in_fd) else { return -9; };
+    if let Err(e) = super::sandbox::check_read_fd_sandbox(&input) {
+        return e as isize;
+    }
+    if out_fd != FD_STDOUT && out_fd != FD_STDERR {
+        let Some(output) = super::fs::lookup_fd(out_fd) else { return -9; };
+        if let Err(e) = super::sandbox::check_write_fd_sandbox(&output) {
+            return e as isize;
+        }
+    }
     let mut total = 0;
     let mut buf = [0u8; 4096];
     while total < count {

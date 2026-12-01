@@ -14,6 +14,7 @@ pub const SLOT_BG_DOWNLOADER: u64 = 5;
 
 /// Maximum number of concurrent processes/threads tracked by the dynamic scheduler.
 pub const MAX_PROCESSES: usize = 32;
+const INITIAL_CAP_MASK: u64 = 0x3F;
 
 /// Process and task lifecycle state in the scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +126,7 @@ const fn make_default_slot(slot: u64) -> ProcessSlotDescriptor {
         blocked_signals: 0,
         sig_actions: [EMPTY_SIG_ACTION; 32],
         clear_child_tid: 0,
-        cap_mask: 0x3F,
+        cap_mask: INITIAL_CAP_MASK,
         sandbox_flags: 0,
         auto_reap: false,
         name: [0; 32],
@@ -250,7 +251,7 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     entry.blocked_signals = 0;
     entry.sig_actions = [EMPTY_SIG_ACTION; 32];
     entry.clear_child_tid = 0;
-    entry.cap_mask = 0x3F;
+    entry.cap_mask = INITIAL_CAP_MASK;
     entry.sandbox_flags = 0;
     entry.auto_reap = false;
     entry.name = [0; 32];
@@ -512,18 +513,21 @@ pub fn sync_slot_identity(slot: u64, pid: u64, raw_path: &str) {
 
 pub fn slot_capabilities(slot: u64) -> (u64, u64) {
     let table = SCHEDULER_LOCK.lock();
-    table.iter().find(|e| e.slot == slot).map(|e| (e.cap_mask, e.sandbox_flags)).unwrap_or((0x3F, 0))
+    table.iter().find(|e| e.slot == slot && e.state != TaskSlotState::Free)
+        .map_or((0, 0), |e| (e.cap_mask, e.sandbox_flags))
 }
 
 pub fn narrow_slot_capabilities(slot: u64, mask: u64, flags: u64) -> (u64, u64) {
     let mut table = SCHEDULER_LOCK.lock();
-    if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
-        entry.cap_mask &= mask & 0x3F;
+    let Some(entry) = table.iter().find(|e| e.slot == slot && e.state != TaskSlotState::Free) else {
+        return (0, 0);
+    };
+    let (pid, narrowed, restrictions) = (entry.pid, entry.cap_mask & mask, entry.sandbox_flags | flags);
+    for entry in table.iter_mut().filter(|e| e.pid == pid && e.state != TaskSlotState::Free) {
+        entry.cap_mask &= narrowed;
         entry.sandbox_flags |= flags;
-        (entry.cap_mask, entry.sandbox_flags)
-    } else {
-        (0x3F, 0)
     }
+    (narrowed, restrictions)
 }
 
 pub fn set_slot_auto_reap(slot: u64, enabled: bool) {
@@ -533,35 +537,9 @@ pub fn set_slot_auto_reap(slot: u64, enabled: bool) {
     }
 }
 
-pub fn inherit_slot_capabilities(from_slot: u64, to_slot: u64) {
-    if from_slot == to_slot {
-        return;
-    }
-    let mut table = SCHEDULER_LOCK.lock();
-    let (caps, flags) = table
-        .iter()
-        .find(|e| e.slot == from_slot)
-        .map(|e| (e.cap_mask, e.sandbox_flags))
-        .unwrap_or((0x3F, 0));
-    if let Some(dst) = table.iter_mut().find(|e| e.slot == to_slot) {
-        dst.cap_mask = caps;
-        dst.sandbox_flags = flags;
-    }
-}
-
-pub fn reset_slot_capabilities(slot: u64) {
-    let mut table = SCHEDULER_LOCK.lock();
-    if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
-        entry.cap_mask = 0x3F;
-        entry.sandbox_flags = 0;
-    }
-}
-
 pub fn occupied_slots_snapshot() -> Vec<ProcessSlotDescriptor> {
+    let mut occupied = Vec::with_capacity(MAX_PROCESSES);
     let table = SCHEDULER_LOCK.lock();
-    table
-        .iter()
-        .copied()
-        .filter(|e| e.state != TaskSlotState::Free && e.pid != 0)
-        .collect()
+    occupied.extend(table.iter().copied().filter(|e| e.state != TaskSlotState::Free && e.pid != 0));
+    occupied
 }

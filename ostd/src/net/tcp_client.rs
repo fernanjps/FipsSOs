@@ -34,7 +34,10 @@ pub struct TcpConnection {
     pub local_mac: [u8; 6],
     pub remote_mac: [u8; 6],
     pub snd_nxt: u32,
+    pub snd_una: u32,
     pub rcv_nxt: u32,
+    pub peer_wnd: u16,
+    pub last_activity_tsc: u64,
     pub rx_buffer: VecDeque<u8>,
     pub is_eof: bool,
     pub(super) rst_received: bool,
@@ -88,7 +91,10 @@ pub fn create_socket() -> Result<u64, i64> {
         local_mac: [0; 6],
         remote_mac: [0; 6],
         snd_nxt: 0,
+        snd_una: 0,
         rcv_nxt: 0,
+        peer_wnd: 16384,
+        last_activity_tsc: read_tsc(),
         rx_buffer: VecDeque::new(),
         is_eof: false,
         rst_received: false,
@@ -113,6 +119,7 @@ pub fn insert_accepted_connection(
     remote_mac: [u8; 6],
     snd_nxt: u32,
     rcv_nxt: u32,
+    peer_wnd: u16,
     initial_rx: &[u8],
 ) -> Result<u64, i64> {
     let sock_id = alloc_socket_id();
@@ -132,7 +139,10 @@ pub fn insert_accepted_connection(
         local_mac,
         remote_mac,
         snd_nxt,
+        snd_una: snd_nxt,
         rcv_nxt,
+        peer_wnd: peer_wnd.max(1460),
+        last_activity_tsc: read_tsc(),
         rx_buffer,
         is_eof: false,
         rst_received: false,
@@ -208,6 +218,7 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
         let mut registry = TCP_REGISTRY.lock();
         if let Some(conn) = registry.get_mut(&socket_id) {
             conn.snd_nxt = isn.wrapping_add(1);
+            conn.snd_una = isn;
             conn.state = TcpState::SynSent;
             conn.rst_received = false;
             conn.is_eof = false;

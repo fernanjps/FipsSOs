@@ -374,7 +374,7 @@ impl CapabilityVfs {
 
         let lazy_nodes: &[(&str, bool, bool)] = &[
             (PATH_SYS_HWMON, true, true),
-            (PATH_SYS_CAPS, true, true),
+            (PATH_SYS_CAPS, false, false),
             (PATH_BAT0_CAPACITY, false, true),
             (PATH_BAT0_STATUS, false, true),
             (PATH_BAT0_PROFILE, true, true),

@@ -227,6 +227,7 @@ fn cmd_unmap_vmo(owner: u64, vaddr: u64, len: usize) -> i64 {
 }
 
 fn cmd_chan_msg_send(owner: u64, ch_raw: u64, desc_ptr: u64) -> i64 {
+    let has_gui = super::sandbox::check_gui_sandbox().is_ok();
     let desc = match read_chan_msg_desc(desc_ptr) {
         Ok(d) => d,
         Err(e) => return e,
@@ -267,6 +268,7 @@ fn cmd_chan_msg_send(owner: u64, ch_raw: u64, desc_ptr: u64) -> i64 {
     let Some(ch) = ch_obj.as_channel() else {
         return -22;
     };
+    if ch.requires_gui() && !has_gui { return -13; }
     match ch.send_transferred(tbl, data, &specs[..hcnt]) {
         Ok(()) => 0,
         Err(kernel_objects::ChannelTransferError::Handle(e)) => map_handle_err(e),
@@ -275,6 +277,7 @@ fn cmd_chan_msg_send(owner: u64, ch_raw: u64, desc_ptr: u64) -> i64 {
 }
 
 fn cmd_chan_msg_recv(owner: u64, ch_raw: u64, desc_ptr: u64) -> i64 {
+    let has_gui = super::sandbox::check_gui_sandbox().is_ok();
     let desc = match read_chan_msg_desc(desc_ptr) {
         Ok(d) => d,
         Err(e) => return e,
@@ -299,6 +302,7 @@ fn cmd_chan_msg_recv(owner: u64, ch_raw: u64, desc_ptr: u64) -> i64 {
     let Some(ch) = ch_obj.as_channel() else {
         return -22;
     };
+    if ch.requires_gui() && !has_gui { return -13; }
     let (data, _, installed) = match ch.recv_transferred(tbl) {
         Ok(Some(packet)) => packet,
         Ok(None) => return -11,
@@ -326,6 +330,9 @@ fn cmd_svc_register(owner: u64, name_ptr: u64, name_len: usize) -> i64 {
         Ok(s) => s,
         Err(e) => return e,
     };
+    if ServiceListener::is_gui_service(&name) {
+        if let Err(e) = super::sandbox::check_gui_sandbox() { return e; }
+    }
     let listener = match ServiceListener::register(&name) {
         Ok(l) => l,
         Err(e) => return map_svc_err(e),
@@ -355,6 +362,9 @@ fn cmd_svc_accept(owner: u64, listener_raw: u64, out_pid_ptr: u64) -> i64 {
     let Some(listener) = listener_obj.as_service_listener() else {
         return -22;
     };
+    if ServiceListener::is_gui_service(listener.name()) {
+        if let Err(e) = super::sandbox::check_gui_sandbox() { return e; }
+    }
     let Some((srv_ch, peer_pid)) = listener.try_accept() else {
         return -11; // -EAGAIN
     };
@@ -372,7 +382,7 @@ fn cmd_svc_connect(owner: u64, name_ptr: u64, name_len: usize) -> i64 {
         Ok(s) => s,
         Err(e) => return e,
     };
-    if name == "fipsos.wm.v1" || name.starts_with("fipsos.wm.") {
+    if ServiceListener::is_gui_service(&name) {
         if let Err(e) = super::sandbox::check_gui_sandbox() {
             return e;
         }
