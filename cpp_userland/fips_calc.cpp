@@ -28,11 +28,34 @@ constexpr uint32_t kColClrBdr    = 0xF43F5EU;
 constexpr uint32_t kColText      = 0xF8FAFCU;
 constexpr uint32_t kColSubText   = 0xFBBF24U;
 
-constexpr char kButtons[16] = {
-    '7', '8', '9', '/',
-    '4', '5', '6', '*',
-    '1', '2', '3', '-',
-    'C', '0', '=', '+',
+struct CalcBtn {
+    char ch;
+    int x;
+    int y;
+    int w;
+    int h;
+    bool is_op;
+};
+
+constexpr int kBtnCount = 17;
+constexpr CalcBtn kButtons[kBtnCount] = {
+    {'7', kPadX + 0 * (kBtnW + kGap), kGridY + 0 * (kBtnH + kGap), kBtnW, kBtnH, false},
+    {'8', kPadX + 1 * (kBtnW + kGap), kGridY + 0 * (kBtnH + kGap), kBtnW, kBtnH, false},
+    {'9', kPadX + 2 * (kBtnW + kGap), kGridY + 0 * (kBtnH + kGap), kBtnW, kBtnH, false},
+    {'/', kPadX + 3 * (kBtnW + kGap), kGridY + 0 * (kBtnH + kGap), kBtnW, kBtnH, true},
+    {'4', kPadX + 0 * (kBtnW + kGap), kGridY + 1 * (kBtnH + kGap), kBtnW, kBtnH, false},
+    {'5', kPadX + 1 * (kBtnW + kGap), kGridY + 1 * (kBtnH + kGap), kBtnW, kBtnH, false},
+    {'6', kPadX + 2 * (kBtnW + kGap), kGridY + 1 * (kBtnH + kGap), kBtnW, kBtnH, false},
+    {'*', kPadX + 3 * (kBtnW + kGap), kGridY + 1 * (kBtnH + kGap), kBtnW, kBtnH, true},
+    {'1', kPadX + 0 * (kBtnW + kGap), kGridY + 2 * (kBtnH + kGap), kBtnW, kBtnH, false},
+    {'2', kPadX + 1 * (kBtnW + kGap), kGridY + 2 * (kBtnH + kGap), kBtnW, kBtnH, false},
+    {'3', kPadX + 2 * (kBtnW + kGap), kGridY + 2 * (kBtnH + kGap), kBtnW, kBtnH, false},
+    {'-', kPadX + 3 * (kBtnW + kGap), kGridY + 2 * (kBtnH + kGap), kBtnW, kBtnH, true},
+    {'C', 14,                         kGridY + 3 * (kBtnH + kGap), 37,    kBtnH, false},
+    {'0', 57,                         kGridY + 3 * (kBtnH + kGap), 37,    kBtnH, false},
+    {'.', 100,                        kGridY + 3 * (kBtnH + kGap), 36,    kBtnH, false},
+    {'=', kPadX + 2 * (kBtnW + kGap), kGridY + 3 * (kBtnH + kGap), kBtnW, kBtnH, false},
+    {'+', kPadX + 3 * (kBtnW + kGap), kGridY + 3 * (kBtnH + kGap), kBtnW, kBtnH, true},
 };
 
 struct Glyph5x7 {
@@ -51,6 +74,7 @@ constexpr Glyph5x7 kFont[] = {
     {'7', {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}},
     {'8', {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}},
     {'9', {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}},
+    {'.', {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C}},
     {'+', {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00}},
     {'-', {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00}},
     {'*', {0x00, 0x11, 0x0A, 0x1F, 0x0A, 0x11, 0x00}},
@@ -111,11 +135,36 @@ int str_len_c(const char* s) noexcept {
     return n;
 }
 
+void copy_cstr(char* dst, int cap, const char* src) noexcept {
+    int i = 0;
+    while (i + 1 < cap && src[i] != '\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
 void draw_str(uint32_t* fb, uint32_t stride, const char* s, int x, int y, int scale, uint32_t col) noexcept {
     const int adv = 6 * scale;
     for (int i = 0; s[i] != '\0'; ++i) {
         draw_glyph(fb, stride, s[i], x + i * adv, y, scale, col);
     }
+}
+
+void fmt_u64(uint64_t u, char* out, int cap) noexcept {
+    if (cap < 2) return;
+    char tmp[24];
+    int n = 0;
+    if (u == 0ULL) tmp[n++] = '0';
+    else {
+        while (u > 0ULL && n < 22) {
+            tmp[n++] = static_cast<char>('0' + (u % 10ULL));
+            u /= 10ULL;
+        }
+    }
+    int pos = 0;
+    while (n > 0 && pos + 1 < cap) out[pos++] = tmp[--n];
+    out[pos] = '\0';
 }
 
 void fmt_i64(int64_t val, char* out, int cap) noexcept {
@@ -128,84 +177,173 @@ void fmt_i64(int64_t val, char* out, int cap) noexcept {
     } else {
         u = static_cast<uint64_t>(val);
     }
-    char tmp[24];
-    int n = 0;
-    if (u == 0ULL) tmp[n++] = '0';
-    else {
-        while (u > 0ULL && n < 22) {
-            tmp[n++] = static_cast<char>('0' + (u % 10ULL));
-            u /= 10ULL;
-        }
+    fmt_u64(u, out + pos, cap - pos);
+}
+
+void fmt_double(double val, char* out, int cap) noexcept {
+    if (cap < 4) return;
+    if (val != val || val > 1e12 || val < -1e12) {
+        copy_cstr(out, cap, "ERR");
+        return;
     }
-    while (n > 0 && pos + 1 < cap) out[pos++] = tmp[--n];
+    if (val > -5e-10 && val < 5e-10) {
+        out[0] = '0';
+        out[1] = '\0';
+        return;
+    }
+    int pos = 0;
+    if (val < 0.0) {
+        out[pos++] = '-';
+        val = -val;
+    }
+    constexpr uint64_t kScale = 1000000ULL;
+    const uint64_t scaled = static_cast<uint64_t>(val * 1000000.0 + 0.5);
+    const uint64_t int_part = scaled / kScale;
+    const uint64_t frac_part = scaled % kScale;
+
+    fmt_u64(int_part, out + pos, cap - pos);
+    pos = str_len_c(out);
+    if (frac_part == 0ULL || pos + 2 >= cap) return;
+
+    char fbuf[8];
+    uint64_t rem = frac_part;
+    for (int i = 5; i >= 0; --i) {
+        fbuf[i] = static_cast<char>('0' + (rem % 10ULL));
+        rem /= 10ULL;
+    }
+    int flen = 6;
+    while (flen > 0 && fbuf[flen - 1] == '0') --flen;
+    if (flen <= 0) return;
+
+    out[pos++] = '.';
+    for (int i = 0; i < flen && pos + 1 < cap; ++i) {
+        out[pos++] = fbuf[i];
+    }
     out[pos] = '\0';
 }
 
-struct CalcState {
-    int64_t lhs;
-    int64_t cur;
-    char    op;
-    bool    entering;
-    bool    has_lhs;
-    bool    err;
-    char    expr[32];
-    int     hover_btn;
-    int     pressed_btn;
-};
-
-void set_expr(CalcState& st, const char* s) noexcept {
+double parse_double(const char* s) noexcept {
     int i = 0;
-    while (i + 1 < 32 && s[i] != '\0') {
-        st.expr[i] = s[i];
+    double sign = 1.0;
+    if (s[i] == '-') {
+        sign = -1.0;
         ++i;
     }
-    st.expr[i] = '\0';
+    double val = 0.0;
+    while (s[i] >= '0' && s[i] <= '9') {
+        val = val * 10.0 + static_cast<double>(s[i] - '0');
+        ++i;
+    }
+    if (s[i] == '.') {
+        ++i;
+        double place = 0.1;
+        while (s[i] >= '0' && s[i] <= '9') {
+            val += static_cast<double>(s[i] - '0') * place;
+            place *= 0.1;
+            ++i;
+        }
+    }
+    return sign * val;
+}
+
+struct CalcState {
+    double lhs;
+    double cur;
+    char   op;
+    bool   entering;
+    bool   has_lhs;
+    bool   has_dot;
+    bool   err;
+    char   input[20];
+    int    input_len;
+    char   expr[36];
+    int    hover_btn;
+    int    pressed_btn;
+};
+
+void set_input_from_cur(CalcState& st) noexcept {
+    fmt_double(st.cur, st.input, sizeof(st.input));
+    st.input_len = str_len_c(st.input);
+    st.has_dot = false;
+    for (int i = 0; i < st.input_len; ++i) {
+        if (st.input[i] == '.') st.has_dot = true;
+    }
 }
 
 void reset_calc(CalcState& st) noexcept {
-    st.lhs = 0;
-    st.cur = 0;
+    st.lhs = 0.0;
+    st.cur = 0.0;
     st.op = '\0';
     st.entering = false;
     st.has_lhs = false;
+    st.has_dot = false;
     st.err = false;
-    set_expr(st, "");
+    copy_cstr(st.input, sizeof(st.input), "0");
+    st.input_len = 1;
+    copy_cstr(st.expr, sizeof(st.expr), "");
 }
 
-void apply_op(CalcState& st, int64_t a, char op, int64_t b) noexcept {
-    int64_t res = b;
+void apply_op(CalcState& st, double a, char op, double b) noexcept {
+    double res = b;
     if (op == '+') res = a + b;
     else if (op == '-') res = a - b;
     else if (op == '*') res = a * b;
     else if (op == '/') {
-        if (b == 0) {
+        if (b > -1e-15 && b < 1e-15) {
             st.err = true;
-            st.cur = 0;
-            set_expr(st, "ERR");
+            st.cur = 0.0;
+            copy_cstr(st.expr, sizeof(st.expr), "ERR");
             return;
         }
         res = a / b;
     }
-    char eb[32];
-    fmt_i64(a, eb, 14);
-    int p = str_len_c(eb);
-    eb[p++] = ' ';
-    eb[p++] = op;
-    eb[p++] = ' ';
-    fmt_i64(b, eb + p, 32 - p);
-    set_expr(st, eb);
+    if (res != res || res > 1e12 || res < -1e12) {
+        st.err = true;
+        st.cur = 0.0;
+        copy_cstr(st.expr, sizeof(st.expr), "ERR");
+        return;
+    }
 
-    fipsos::wm::log_str("[fips_calc.elf] EVAL: ");
-    fipsos::wm::log_i64(a);
-    char opbuf[4] = {' ', op, ' ', '\0'};
-    fipsos::wm::log_str(opbuf);
-    fipsos::wm::log_i64(b);
-    fipsos::wm::log_str(" = ");
-    fipsos::wm::log_i64(res);
-    fipsos::wm::log_str("\n");
+    char sa[20], sb[20], sr[24];
+    fmt_double(a, sa, sizeof(sa));
+    fmt_double(b, sb, sizeof(sb));
+    fmt_double(res, sr, sizeof(sr));
+
+    char eb[36];
+    copy_cstr(eb, 16, sa);
+    int p = str_len_c(eb);
+    if (p + 3 < 36) {
+        eb[p++] = ' ';
+        eb[p++] = op;
+        eb[p++] = ' ';
+        eb[p] = '\0';
+        copy_cstr(eb + p, 36 - p, sb);
+    }
+    copy_cstr(st.expr, sizeof(st.expr), eb);
+
+    char log_line[96];
+    copy_cstr(log_line, sizeof(log_line), "[fips_calc.elf] EVAL: ");
+    int lp = str_len_c(log_line);
+    copy_cstr(log_line + lp, sizeof(log_line) - lp, sa);
+    lp = str_len_c(log_line);
+    if (lp + 3 < 96) {
+        log_line[lp++] = ' ';
+        log_line[lp++] = op;
+        log_line[lp++] = ' ';
+        log_line[lp] = '\0';
+    }
+    copy_cstr(log_line + lp, sizeof(log_line) - lp, sb);
+    lp = str_len_c(log_line);
+    copy_cstr(log_line + lp, sizeof(log_line) - lp, " = ");
+    lp = str_len_c(log_line);
+    copy_cstr(log_line + lp, sizeof(log_line) - lp, sr);
+    lp = str_len_c(log_line);
+    copy_cstr(log_line + lp, sizeof(log_line) - lp, "\n");
+    fipsos::wm::log_str(log_line);
 
     st.cur = res;
     st.lhs = res;
+    set_input_from_cur(st);
 }
 
 void press_key(CalcState& st, char key) noexcept {
@@ -215,32 +353,67 @@ void press_key(CalcState& st, char key) noexcept {
     }
     if (st.err) reset_calc(st);
 
-    if (key >= '0' && key <= '9') {
-        const int64_t d = static_cast<int64_t>(key - '0');
+    if (key == '.' || key == ',') {
         if (!st.entering) {
-            st.cur = d;
+            copy_cstr(st.input, sizeof(st.input), "0.");
+            st.input_len = 2;
+            st.has_dot = true;
             st.entering = true;
-        } else if (st.cur < 99999999LL && st.cur > -99999999LL) {
-            st.cur = (st.cur >= 0) ? (st.cur * 10 + d) : (st.cur * 10 - d);
+            st.cur = 0.0;
+        } else if (!st.has_dot && st.input_len + 1 < 15) {
+            st.input[st.input_len++] = '.';
+            st.input[st.input_len] = '\0';
+            st.has_dot = true;
         }
+        return;
+    }
+    if (key == 0x08 || key == 0x7F) {
+        if (st.entering && st.input_len > 0) {
+            if (st.input[st.input_len - 1] == '.') st.has_dot = false;
+            st.input[--st.input_len] = '\0';
+            if (st.input_len == 0) {
+                copy_cstr(st.input, sizeof(st.input), "0");
+                st.input_len = 1;
+                st.entering = false;
+            }
+            st.cur = parse_double(st.input);
+        }
+        return;
+    }
+    if (key >= '0' && key <= '9') {
+        if (!st.entering) {
+            st.input[0] = key;
+            st.input[1] = '\0';
+            st.input_len = 1;
+            st.has_dot = false;
+            st.entering = true;
+        } else if (st.input_len == 1 && st.input[0] == '0' && !st.has_dot) {
+            st.input[0] = key;
+        } else if (st.input_len < 14) {
+            st.input[st.input_len++] = key;
+            st.input[st.input_len] = '\0';
+        }
+        st.cur = parse_double(st.input);
         return;
     }
     if (key == '+' || key == '-' || key == '*' || key == '/') {
         if (st.has_lhs && st.op != '\0' && st.entering) {
             apply_op(st, st.lhs, st.op, st.cur);
+            if (st.err) return;
         } else {
             st.lhs = st.cur;
             st.has_lhs = true;
         }
         st.op = key;
         st.entering = false;
-        char eb[24];
-        fmt_i64(st.lhs, eb, 20);
+        st.has_dot = false;
+        char eb[28];
+        fmt_double(st.lhs, eb, 22);
         const int p = str_len_c(eb);
         eb[p] = ' ';
         eb[p + 1] = key;
         eb[p + 2] = '\0';
-        set_expr(st, eb);
+        copy_cstr(st.expr, sizeof(st.expr), eb);
         return;
     }
     if (key == '=' || key == '\n' || key == '\r') {
@@ -254,12 +427,9 @@ void press_key(CalcState& st, char key) noexcept {
 }
 
 int hit_test_btn(int mx, int my) noexcept {
-    for (int i = 0; i < 16; ++i) {
-        const int col = i % 4;
-        const int row = i / 4;
-        const int bx = kPadX + col * (kBtnW + kGap);
-        const int by = kGridY + row * (kBtnH + kGap);
-        if (mx >= bx && mx < bx + kBtnW && my >= by && my < by + kBtnH) return i;
+    for (int i = 0; i < kBtnCount; ++i) {
+        const CalcBtn& b = kButtons[i];
+        if (mx >= b.x && mx < b.x + b.w && my >= b.y && my < b.y + b.h) return i;
     }
     return -1;
 }
@@ -278,39 +448,41 @@ void render_calc(uint32_t* fb, uint32_t stride, const CalcState& st, int64_t pid
 
     char disp[24];
     if (st.err) {
-        disp[0] = 'E'; disp[1] = 'R'; disp[2] = 'R'; disp[3] = '\0';
+        copy_cstr(disp, sizeof(disp), "ERR");
+    } else if (st.entering) {
+        copy_cstr(disp, sizeof(disp), st.input);
     } else {
-        fmt_i64(st.cur, disp, sizeof(disp));
+        fmt_double(st.cur, disp, sizeof(disp));
     }
-    const int dw = str_len_c(disp) * 18;
-    draw_str(fb, stride, disp, kW - 24 - dw, 46, 3, kColText);
+    const int dlen = str_len_c(disp);
+    const int scale = (dlen <= 12) ? 3 : 2;
+    const int dw = dlen * 6 * scale;
+    const int dx = (kW - 24 - dw > 20) ? (kW - 24 - dw) : 20;
+    const int dy = (scale == 3) ? 46 : 51;
+    draw_str(fb, stride, disp, dx, dy, scale, kColText);
 
-    for (int i = 0; i < 16; ++i) {
-        const int col = i % 4;
-        const int row = i / 4;
-        const int bx = kPadX + col * (kBtnW + kGap);
-        const int by = kGridY + row * (kBtnH + kGap);
-        const char ch = kButtons[i];
+    for (int i = 0; i < kBtnCount; ++i) {
+        const CalcBtn& b = kButtons[i];
         const bool hov = (st.hover_btn == i);
         const bool prs = (st.pressed_btn == i);
 
         uint32_t bg = kColNumBg;
         uint32_t bdr = kColNumBdr;
-        if (ch == 'C') {
+        if (b.ch == 'C') {
             bg = (hov || prs) ? kColClrHover : kColClrBg;
             bdr = kColClrBdr;
-        } else if (ch == '=') {
+        } else if (b.ch == '=') {
             bg = (hov || prs) ? kColEqHover : kColEqBg;
             bdr = 0xFBBF24U;
-        } else if (col == 3) {
+        } else if (b.is_op) {
             bg = (hov || prs) ? kColOpHover : kColOpBg;
             bdr = kColOpBdr;
         } else if (hov || prs) {
             bg = kColNumHover;
             bdr = 0xF59E0BU;
         }
-        draw_round_box(fb, stride, bx, by, kBtnW, kBtnH, bg, bdr);
-        draw_glyph(fb, stride, ch, bx + (kBtnW - 10) / 2, by + (kBtnH - 14) / 2, 2, kColText);
+        draw_round_box(fb, stride, b.x, b.y, b.w, b.h, bg, bdr);
+        draw_glyph(fb, stride, b.ch, b.x + (b.w - 10) / 2, b.y + (b.h - 14) / 2, 2, kColText);
     }
 }
 
@@ -363,7 +535,7 @@ extern "C" void calc_main() noexcept {
                 const int hit = hit_test_btn(ev.x, ev.y);
                 st.hover_btn = hit;
                 st.pressed_btn = hit;
-                if (hit >= 0) press_key(st, kButtons[hit]);
+                if (hit >= 0) press_key(st, kButtons[hit].ch);
                 dirty = true;
             } else if (ev.kind == FIPS_EV_MOUSE_UP) {
                 if (st.pressed_btn != -1) {

@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::SpinLock;
-use super::telemetry::{free_child_index, mark_slot_reclaimed_external, reset_slot_ticks};
+use super::telemetry::{mark_slot_reclaimed_external, reset_slot_ticks};
 
 pub const SLOT_SHELL: u64 = 0;
 pub const SLOT_DAEMON: u64 = 1;
@@ -367,74 +367,22 @@ pub fn set_slot_blocked(slot: u64, blocked: bool) {
     }
 }
 
-/// Allocates a synchronous foreground child slot (for `sys_fork` / default `clone`).
-pub fn allocate_child_slot(parent_pid: u64, child: crate::mm::VmSpaceToken) -> Option<(u64, u64)> {
-    let child_cr3 = child.registered_phys()?;
-    let mut freed_cr3s = Vec::new();
-    let res = {
-        let mut table = SCHEDULER_LOCK.lock();
-        reap_orphan_and_bg_zombies(&mut table, &mut freed_cr3s);
-        let Some(free_idx) = free_child_index(&table) else {
-            drop(table);
-            free_reaped_cr3s(freed_cr3s);
-            return None;
-        };
-
-        let child_pid = NEXT_DYNAMIC_PID.fetch_add(1, Ordering::Relaxed);
-        let slot = table[free_idx].slot;
-        let (p_actions, p_blocked, p_caps, p_sb_flags, p_name, p_len) =
-            if let Some(parent) = table.iter().find(|e| e.pid == parent_pid) {
-                (parent.sig_actions, parent.blocked_signals, parent.cap_mask, parent.sandbox_flags, parent.name, parent.name_len)
-            } else {
-                ([EMPTY_SIG_ACTION; 32], 0, 0x1F, 0, [0; 32], 0)
-            };
-
-        FD_OWNER_SLOTS[slot as usize].store(slot, Ordering::Release);
-        SMP_TASK_FLAGS[slot as usize].store(false, Ordering::Release);
-        IS_THREAD_FLAGS[slot as usize].store(false, Ordering::Release);
-        SLOT_CLEAR_TID[slot as usize].store(0, Ordering::Release);
-
-        let dst = &mut table[free_idx];
-        dst.pid = child_pid;
-        dst.ppid = parent_pid;
-        dst.tid = child_pid;
-        dst.leader_slot = slot;
-        dst.assigned_cpu = 0;
-        dst.pinned_cpu = 0;
-        dst.is_thread = false;
-        dst.is_smp_task = false;
-        dst.state = TaskSlotState::Running;
-        dst.is_running = true;
-        dst.exit_code = 0;
-        dst.cr3_phys = child_cr3;
-        dst.rip = 0;
-        dst.rsp = 0;
-        dst.ticks = 0;
-        dst.switches = 0;
-        dst.pending_signals = 0;
-        dst.blocked_signals = p_blocked;
-        dst.sig_actions = p_actions;
-        dst.clear_child_tid = 0;
-        dst.cap_mask = p_caps;
-        dst.sandbox_flags = p_sb_flags;
-        dst.auto_reap = false;
-        dst.name = p_name;
-        dst.name_len = p_len;
-        Some((slot, child_pid))
-    };
-    free_reaped_cr3s(freed_cr3s);
-    res
-}
-
 /// Marks a terminating process as `Zombie` (or auto-reaps if background/orphaned/thread).
 pub fn mark_process_exit(pid: u64, raw_status: i32) -> Option<(u64, u64)> {
     let active = super::active_slot();
     mark_slot_exit(active, pid, raw_status)
 }
 
-/// Marks a specific terminating slot (`slot` or `pid` match) as exited/zombie.
+/// Marks a specific terminating slot (`slot` or `pid` match) as exited with normal exit code `raw_status`.
 pub fn mark_slot_exit(target_slot: u64, pid: u64, raw_status: i32) -> Option<(u64, u64)> {
+    mark_slot_exit_wait_status(target_slot, pid, (raw_status & 0xff) << 8)
+}
+
+/// Marks a specific terminating slot as `Zombie`/`Free` with pre-encoded POSIX `wait_status`
+/// (`(code & 0xff) << 8` for `WIFEXITED`, or `sig & 0x7f` for `WIFSIGNALED`) and wakes waiting parent.
+pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) -> Option<(u64, u64)> {
     let mut freed_cr3s = Vec::new();
+    let mut wake_parent = false;
     let res = {
         let mut table = SCHEDULER_LOCK.lock();
         let idx = table
@@ -455,10 +403,14 @@ pub fn mark_slot_exit(target_slot: u64, pid: u64, raw_status: i32) -> Option<(u6
         } else {
             table[idx].state = TaskSlotState::Zombie;
             table[idx].is_running = false;
-            table[idx].exit_code = (raw_status & 0xff) << 8;
+            table[idx].exit_code = wait_status;
             if ppid > 0 {
                 if let Some(parent) = table.iter_mut().find(|e| e.pid == ppid && !e.is_thread) {
                     parent.pending_signals |= 1 << 17; // SIGCHLD
+                    if parent.sleep.is_some_and(|s| s.kind == super::SleepKind::WaitChild) {
+                        parent.sleep = None;
+                        wake_parent = true;
+                    }
                 }
             }
         }
@@ -466,6 +418,9 @@ pub fn mark_slot_exit(target_slot: u64, pid: u64, raw_status: i32) -> Option<(u6
         Some((ppid, slot))
     };
     free_reaped_cr3s(freed_cr3s);
+    if wake_parent {
+        let _ = crate::arch::smp::send_ipi_all_excluding_self(crate::arch::idt::RESCHED_IPI_VECTOR as u8);
+    }
     res
 }
 
@@ -486,7 +441,13 @@ pub fn collect_zombie_child(parent_pid: u64, target_pid: i64) -> Result<(u64, i3
                 let has_running = table.iter().any(|e| {
                     e.ppid == parent_pid
                         && !e.is_thread
-                        && matches!(e.state, TaskSlotState::Ready | TaskSlotState::Running | TaskSlotState::Blocked)
+                        && matches!(
+                            e.state,
+                            TaskSlotState::Starting
+                                | TaskSlotState::Ready
+                                | TaskSlotState::Running
+                                | TaskSlotState::Blocked
+                        )
                 });
                 reap_orphan_and_bg_zombies(&mut table, &mut freed_cr3s);
                 if has_running { Err(0) } else { Err(-10) }

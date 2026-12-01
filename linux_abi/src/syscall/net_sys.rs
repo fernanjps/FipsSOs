@@ -52,6 +52,7 @@ pub fn sys_socket(domain: u64, type_: u64, protocol: u64) -> i64 {
 
     let base_type = type_ & 0x0F;
     let nonblock = (type_ & 0x800) != 0;
+    let cloexec = (type_ & 0x80000) != 0;
     if domain != AF_INET && domain != AF_UNSPEC {
         ostd::early_println!("[linux_abi::sys_socket] Dominio no soportado: {}", domain);
         return -97; // -EAFNOSUPPORT
@@ -75,9 +76,14 @@ pub fn sys_socket(domain: u64, type_: u64, protocol: u64) -> i64 {
         let mut vfs = GLOBAL_VFS.lock();
         match vfs.register_socket_id(sock_id) {
             Ok(fd) => {
-                if nonblock {
+                if nonblock || cloexec {
                     if let Some(n) = vfs.get_node_mut(fd) {
-                        n.flags |= 0x800;
+                        if nonblock {
+                            n.flags |= 0x800;
+                        }
+                        if cloexec {
+                            n.flags |= 0x80000;
+                        }
                     }
                 }
                 Ok((fd, vfs.get_node(fd).cloned()))
@@ -196,14 +202,14 @@ pub fn sys_recvfrom(
     }
     let mut kernel_buf = alloc::vec![0u8; max_len];
     let (bytes_read, peer_opt) = if let Some(sock_id) = active_socket_id(fd) {
+        let nonblock = (flags & 0x40) != 0 || node_is_nonblock(fd);
         if ostd::net::udp::is_udp_socket(sock_id) {
-            let nonblock = (flags & 0x40) != 0 || node_is_nonblock(fd);
             match ostd::net::udp::recvfrom(sock_id, &mut kernel_buf, nonblock) {
                 Ok((n, sip, sport)) => (n, Some((sip, sport))),
                 Err(e) => return e,
             }
         } else {
-            match ostd::net::tcp::recv(sock_id, &mut kernel_buf) {
+            match ostd::net::tcp::recv_with_mode(sock_id, &mut kernel_buf, nonblock) {
                 Ok(n) => {
                     let p = ostd::net::socket_peer_addr(sock_id);
                     (n, Some((p.0, p.1)))
@@ -250,6 +256,20 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
         }
         return -88; // -ENOTSOCK
     }
+    if level == 1 && optname == 20 && optlen >= 16 && optval != 0 {
+        // SOL_SOCKET / SO_RCVTIMEO (struct timeval: i64 tv_sec, i64 tv_usec)
+        let mut tv = [0u8; 16];
+        if read_user_bytes(optval, &mut tv).is_err() {
+            return -14;
+        }
+        let sec = i64::from_le_bytes(tv[0..8].try_into().unwrap()).max(0) as u64;
+        let usec = i64::from_le_bytes(tv[8..16].try_into().unwrap()).max(0) as u64;
+        let ms = sec.saturating_mul(1000).saturating_add(usec / 1000);
+        if let Some(sock_id) = active_socket_id(fd) {
+            ostd::net::socket_set_rcv_timeout_ms(sock_id, if ms == 0 { 15_000 } else { ms });
+        }
+        return 0;
+    }
     ostd::early_println!(
         "[linux_abi::sys_setsockopt] setsockopt(fd={}, lvl={}, opt={}) -> 0",
         fd,
@@ -277,6 +297,19 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen_ptr
         if cap > 0 {
             if optval == 0 || validate_user_buffer(optval, cap, true).is_err() {
                 return -14; // -EFAULT
+            }
+            let sid_opt = active_socket_id(fd);
+            if level == 1 && cap >= 4 && matches!(optname, 3 | 4 | 7 | 8) {
+                let val: i32 = match optname {
+                    3 => sid_opt.map(ostd::net::socket_type).unwrap_or(1), // SO_TYPE
+                    4 => sid_opt.map(ostd::net::socket_take_error).unwrap_or(0), // SO_ERROR
+                    _ => 65536, // SO_SNDBUF / SO_RCVBUF
+                };
+                if write_user_bytes(optval, &val.to_le_bytes()).is_err() {
+                    return -14;
+                }
+                let _ = write_user_bytes(optlen_ptr, &4u32.to_le_bytes());
+                return 0;
             }
             let zeros = alloc::vec![0u8; cap.min(16)];
             if write_user_bytes(optval, &zeros).is_err() {

@@ -103,7 +103,7 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
         }
     }
 
-    let elf_bytes = match elf_bytes {
+    let mut elf_bytes = match elf_bytes {
         Ok(bytes) => bytes,
         Err(errno) => return SyscallAction::Continue(errno as u64),
     };
@@ -120,6 +120,49 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
     if args.is_empty() {
         args.push(path_owned.clone());
     }
+
+    // POSIX `#!` shebang script resolution (e.g. `#!/bin/sh` Alpine `apk` trigger scripts).
+    let mut resolved = resolved;
+    if elf_bytes.starts_with(b"#!") {
+        let line_end = elf_bytes
+            .iter()
+            .take(128)
+            .position(|&b| b == b'\n' || b == b'\r')
+            .unwrap_or(elf_bytes.len().min(128));
+        let (interp, opt_arg) = {
+            let line = match core::str::from_utf8(&elf_bytes[2..line_end]) {
+                Ok(s) => s.trim(),
+                Err(_) => return SyscallAction::Continue((-8i64) as u64),
+            };
+            let mut parts = line.splitn(2, |c: char| c == ' ' || c == '\t');
+            let i = String::from(parts.next().unwrap_or("").trim());
+            let a = String::from(parts.next().map(str::trim).unwrap_or(""));
+            (i, a)
+        };
+        if interp.is_empty() {
+            return SyscallAction::Continue((-8i64) as u64);
+        }
+        let interp_resolved = match try_resolve_path(&interp) {
+            Ok(p) => p,
+            Err(e) => return SyscallAction::Continue(e as u64),
+        };
+        elf_bytes = match GLOBAL_VFS.lock().read_all_by_path(&interp_resolved) {
+            Ok(b) => b,
+            Err(e) => return SyscallAction::Continue(e as u64),
+        };
+        resolved = interp_resolved;
+        let mut new_args = Vec::with_capacity(args.len() + 2);
+        new_args.push(interp);
+        if !opt_arg.is_empty() {
+            new_args.push(opt_arg);
+        }
+        new_args.push(path_owned.clone());
+        if args.len() > 1 {
+            new_args.extend(args.drain(1..));
+        }
+        args = new_args;
+    }
+
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
     let env_refs: Vec<&str> = envs.iter().map(|s| s.as_str()).collect();
 
@@ -138,9 +181,7 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
     let pre_exec_slot = ostd::scheduler::active_slot();
     // Replacing a shared VM/descriptor table needs a thread-group exec barrier.
     // Fail before constructing the new image while another live task owns either.
-    let is_inplace_smp = ostd::scheduler::is_slot_smp_task(pre_exec_slot);
-    let is_inplace_fork = ostd::arch::syscall::is_parent_fork();
-    let is_inplace_exec = is_inplace_smp || is_inplace_fork;
+    let is_inplace_exec = ostd::scheduler::is_slot_smp_task(pre_exec_slot);
     if is_inplace_exec && ostd::scheduler::exec_resources_shared(pre_exec_slot, parent_token) {
         return SyscallAction::Continue((-11i64) as u64);
     }
@@ -273,6 +314,7 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
         super::fs::finish_orphan_nodes(close_cloexec_fds(pre_exec_slot));
         ostd::scheduler::set_slot_vm_space(pre_exec_slot, child_token);
         ostd::scheduler::set_slot_name(pre_exec_slot, path_str);
+        ostd::scheduler::reset_sigactions_for_exec(pre_exec_slot);
         ostd::arch::syscall::set_user_fs_base(0);
         let _ = ostd::scheduler::set_active_clear_tid(0);
         crate::vfs::page_cache::cleanup_process_mappings(parent_token);

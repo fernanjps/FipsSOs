@@ -11,11 +11,13 @@ use ostd::sync::SpinLock;
 use crate::vfs::fd_table::get_process_node;
 use super::{set_cwd, GLOBAL_VFS, TCGETS, TIOCGWINSZ};
 
+pub const SYS_FLOCK: u64 = 73;
 pub const SYS_FCHDIR: u64 = 81;
 pub const SYS_CHOWN: u64 = 92;
 pub const SYS_FCHOWN: u64 = 93;
 pub const SYS_LCHOWN: u64 = 94;
 pub const SYS_UMASK: u64 = 95;
+pub const SYS_GETTIMEOFDAY: u64 = 96;
 pub const SYS_GETRLIMIT: u64 = 97;
 pub const SYS_SETUID: u64 = 105;
 pub const SYS_SETGID: u64 = 106;
@@ -27,9 +29,13 @@ pub const SYS_GETRESGID: u64 = 120;
 pub const SYS_GETPGID: u64 = 121;
 pub const SYS_GETSID: u64 = 124;
 pub const SYS_PRCTL: u64 = 157;
+pub const SYS_FSETXATTR: u64 = 190;
+pub const SYS_FGETXATTR: u64 = 193;
+pub const SYS_FLISTXATTR: u64 = 196;
 pub const SYS_MADVISE: u64 = 28;
 pub const SYS_FCHOWNAT: u64 = 260;
 pub const SYS_UTIMENSAT: u64 = 280;
+pub const SYS_RENAMEAT2: u64 = 316;
 pub const SYS_STATX: u64 = 332;
 pub const SYS_FACCESSAT2: u64 = 439;
 
@@ -281,7 +287,7 @@ pub fn sys_utimensat(dirfd: i64, path_addr: u64, times_ptr: u64, flags: u64) -> 
         if get_process_node(slot, dirfd as u64).is_some()
             || GLOBAL_VFS.lock().get_node(dirfd as u64).is_some()
         {
-            return -95;
+            return 0;
         }
         return -9;
     }
@@ -291,13 +297,13 @@ pub fn sys_utimensat(dirfd: i64, path_addr: u64, times_ptr: u64, flags: u64) -> 
         Err(e) => return e,
     };
     if GLOBAL_VFS.lock().path_exists(&resolved) || crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {
-        -95
+        0
     } else {
         -2
     }
 }
 
-pub fn sys_chown_at(dirfd: i64, path_addr: u64, flags: u64) -> i64 {
+pub fn sys_chown_at(dirfd: i64, path_addr: u64, _uid: u32, _gid: u32, flags: u64) -> i64 {
     if path_addr == 0 {
         return -14;
     }
@@ -306,13 +312,13 @@ pub fn sys_chown_at(dirfd: i64, path_addr: u64, flags: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if GLOBAL_VFS.lock().path_exists(&resolved) { -95 } else { -2 }
+    if GLOBAL_VFS.lock().path_exists(&resolved) { 0 } else { -2 }
 }
 
-pub fn sys_fchown(fd: u64) -> i64 {
+pub fn sys_fchown(fd: u64, _uid: u32, _gid: u32) -> i64 {
     let slot = ostd::scheduler::active_slot();
-    if get_process_node(slot, fd).is_some() {
-        -95
+    if get_process_node(slot, fd).is_some() || GLOBAL_VFS.lock().get_node(fd).is_some() {
+        0
     } else {
         -9
     }
@@ -423,4 +429,37 @@ pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
             Some(0)
         }
     }
+}
+
+/// Linux `sys_flock` (syscall 73): advisory file lock validation (`LOCK_SH/EX/UN/NB`) for `apk`.
+pub fn sys_flock(fd: u64, operation: u64) -> i64 {
+    let slot = ostd::scheduler::active_slot();
+    if get_process_node(slot, fd).is_none() && GLOBAL_VFS.lock().get_node(fd).is_none() {
+        return -9; // -EBADF
+    }
+    let op = operation & !4; // strip LOCK_NB (4)
+    if !matches!(op, 1 | 2 | 8) {
+        return -22; // -EINVAL
+    }
+    0
+}
+
+/// Linux `sys_gettimeofday` (syscall 96): fills `struct timeval { tv_sec, tv_usec }` from CMOS RTC.
+pub fn sys_gettimeofday(tv_ptr: u64, tz_ptr: u64) -> i64 {
+    if tv_ptr != 0 {
+        let rtc = ostd::arch::x86_64::rtc_power::read_rtc();
+        let secs = ostd::arch::x86_64::rtc_power::rtc_to_unix_timestamp(&rtc);
+        let ticks = ostd::arch::idt::timer_ticks();
+        let usec = (ticks % 100) * 10_000;
+        let mut buf = [0u8; 16];
+        buf[0..8].copy_from_slice(&secs.to_le_bytes());
+        buf[8..16].copy_from_slice(&usec.to_le_bytes());
+        if write_user_bytes(tv_ptr, &buf).is_err() {
+            return -14; // -EFAULT
+        }
+    }
+    if tz_ptr != 0 && write_user_bytes(tz_ptr, &[0u8; 8]).is_err() {
+        return -14;
+    }
+    0
 }

@@ -11,7 +11,7 @@ use crate::arch::syscall::{
 };
 use crate::sync::SpinLock;
 use super::slots::{
-    free_reaped_cr3s, mark_slot_exit, reap_orphan_and_bg_zombies,
+    free_reaped_cr3s, mark_slot_exit_wait_status, reap_orphan_and_bg_zombies,
     FD_OWNER_SLOTS, IS_THREAD_FLAGS, MAX_PROCESSES, NEXT_DYNAMIC_PID, SCHEDULER_LOCK,
     SLOT_BG_DOWNLOADER, SLOT_CLEAR_TID, SLOT_DAEMON, SMP_TASK_FLAGS, TaskSlotState,
 };
@@ -180,6 +180,7 @@ pub fn spawn_smp_clone_task(
         dst.name_len = p_len;
 
         let fs_base = p.tls_opt.unwrap_or(p.parent_fs_base);
+        crate::arch::x86_64::exec_stack::record_slot_fs_base(slot, fs_base);
         let mut ctx = UserCpuContext::from_syscall_trap(&p.parent_trap, &p.parent_fpu, fs_base);
         ctx.tf.rax = 0;
         if p.newsp != 0 {
@@ -393,7 +394,14 @@ pub fn schedule_yield_or_block(
     }
     super::set_active_slot_on(cpu_id, next_slot);
     drop(table);
+    let deliver_sig = !matches!(
+        sleep.map(|s| s.kind),
+        Some(super::SleepKind::WaitChild | super::SleepKind::RetryIo)
+    );
     super::sleep::finish(sleep, &mut next_ctx);
+    if deliver_sig {
+        crate::arch::sigframe::deliver_signal_to_context(&mut next_ctx);
+    }
     SMP_RING3_SWITCHES.fetch_add(1, Ordering::Relaxed);
     crate::arch::perf::inc_context_switch();
     CPU_CONTROLS[cpu_id].total_switches.fetch_add(1, Ordering::Relaxed);
@@ -418,7 +426,14 @@ pub fn schedule_next_on_exit(cpu_id: usize) -> Option<(u64, UserCpuContext)> {
     }
     super::set_active_slot_on(cpu_id, next_slot);
     drop(table);
+    let deliver_sig = !matches!(
+        sleep.map(|s| s.kind),
+        Some(super::SleepKind::WaitChild | super::SleepKind::RetryIo)
+    );
     super::sleep::finish(sleep, &mut next_ctx);
+    if deliver_sig {
+        crate::arch::sigframe::deliver_signal_to_context(&mut next_ctx);
+    }
     SMP_RING3_SWITCHES.fetch_add(1, Ordering::Relaxed);
     crate::arch::perf::inc_context_switch();
     Some((next_cr3, next_ctx))
@@ -432,14 +447,19 @@ pub fn has_ready_tasks_for_cpu(cpu_id: usize) -> bool {
     pick_ready_index(&table, cpu_id, cur_idx).is_some()
 }
 
-/// Cleanly marks an exiting SMP task as `Zombie` or `Free` and drops its futex waiters.
+/// Cleanly marks an exiting SMP task as `Zombie` or `Free` with normal exit code `exit_code`.
 pub fn finish_smp_task_exit(slot: u64, exit_code: i32) {
+    finish_smp_task_exit_status(slot, (exit_code & 0xff) << 8);
+}
+
+/// Cleanly marks an exiting SMP task as `Zombie` or `Free` with POSIX `wait_status`.
+pub fn finish_smp_task_exit_status(slot: u64, wait_status: i32) {
     super::futex::remove_waiters_for_slot(slot);
     let pid = {
         let table = SCHEDULER_LOCK.lock();
         table.iter().find(|e| e.slot == slot).map(|e| e.pid).unwrap_or(0)
     };
-    let _ = mark_slot_exit(slot, pid, exit_code);
+    let _ = mark_slot_exit_wait_status(slot, pid, wait_status);
 }
 
 /// Terminates all peer threads sharing process `tgid` before freeing their shared `CR3`.

@@ -297,16 +297,24 @@ pub fn any_process_holds_fd(fd: u64) -> bool {
 /// Removes and returns a file descriptor from process `slot`'s table.
 pub fn remove_process_fd(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
     let slot = owner(slot);
-    let mut map = PROCESS_FD_MAP.lock();
-    let table = map.get_mut(&slot)?;
-    let node = table.descriptors.remove(&fd)?;
-    if let Some(ref p) = node.pipe {
-        let mut pipe = p.lock();
-        if node.is_pipe_write {
-            pipe.writers_count = pipe.writers_count.saturating_sub(1);
-        } else {
-            pipe.readers_count = pipe.readers_count.saturating_sub(1);
+    let mut wake_pipe = false;
+    let node = {
+        let mut map = PROCESS_FD_MAP.lock();
+        let table = map.get_mut(&slot)?;
+        let node = table.descriptors.remove(&fd)?;
+        if let Some(ref p) = node.pipe {
+            let mut pipe = p.lock();
+            if node.is_pipe_write {
+                pipe.writers_count = pipe.writers_count.saturating_sub(1);
+            } else {
+                pipe.readers_count = pipe.readers_count.saturating_sub(1);
+            }
+            wake_pipe = true;
         }
+        node
+    };
+    if wake_pipe {
+        ostd::scheduler::wake_io_waiters();
     }
     Some(node)
 }
@@ -363,25 +371,32 @@ pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
 /// returning closed regular file nodes so their VMO handles/dirty state can be flushed.
 pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
     let mut orphans = alloc::vec::Vec::new();
-    let mut map = PROCESS_FD_MAP.lock();
-    if let Some(mut table) = map.remove(&slot) {
-        for (_, node) in core::mem::take(&mut table.descriptors) {
-            if let Some(ref p) = node.pipe {
-                let mut pipe = p.lock();
-                if node.is_pipe_write {
-                    pipe.writers_count = pipe.writers_count.saturating_sub(1);
-                } else {
-                    pipe.readers_count = pipe.readers_count.saturating_sub(1);
+    let mut wake_pipe = false;
+    {
+        let mut map = PROCESS_FD_MAP.lock();
+        if let Some(mut table) = map.remove(&slot) {
+            for (_, node) in core::mem::take(&mut table.descriptors) {
+                if let Some(ref p) = node.pipe {
+                    let mut pipe = p.lock();
+                    if node.is_pipe_write {
+                        pipe.writers_count = pipe.writers_count.saturating_sub(1);
+                    } else {
+                        pipe.readers_count = pipe.readers_count.saturating_sub(1);
+                    }
+                    wake_pipe = true;
+                } else if node.socket_id.is_some()
+                    || node.unix_sock_id.is_some()
+                    || node.epoll_id.is_some()
+                    || node.fd >= FIRST_DYNAMIC_FD
+                    || (!node.is_device && !node.is_dir)
+                {
+                    orphans.push(node);
                 }
-            } else if node.socket_id.is_some()
-                || node.unix_sock_id.is_some()
-                || node.epoll_id.is_some()
-                || node.fd >= FIRST_DYNAMIC_FD
-                || (!node.is_device && !node.is_dir)
-            {
-                orphans.push(node);
             }
         }
+    }
+    if wake_pipe {
+        ostd::scheduler::wake_io_waiters();
     }
     orphans
 }

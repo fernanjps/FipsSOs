@@ -21,7 +21,7 @@ pub mod preempt;
 pub mod signals;
 mod sleep;
 pub(crate) use sleep::park as park_sleep;
-pub use sleep::Sleep;
+pub use sleep::{has_pending_caught_signal, reset_sigactions_for_exec, wake_io_waiters, Sleep, SleepKind};
 pub mod slots;
 pub mod smp_idle;
 pub mod telemetry;

@@ -183,10 +183,10 @@ pub fn auto_format_nvme_gpt_fat32(part: &BlockPartition) -> Result<(), &'static 
 /// Seeds `/mnt/fat0/{fipsos.txt, hello.lua, seq_model.fnn}` when absent.
 pub fn seed_default_files() {
     if super::stat_path("/mnt/fat0/fipsos.txt").is_none() {
-        let _ = super::write_file("/mnt/fat0/fipsos.txt", b"FipSOs v7.4 FAT32 OK (LBA 2048)\n");
+        let _ = super::write_file("/mnt/fat0/fipsos.txt", b"FipSOs v7.5 FAT32 OK (LBA 2048)\n");
     }
     if super::stat_path("/mnt/fat0/hello.lua").is_none() {
-        let _ = super::write_file("/mnt/fat0/hello.lua", b"print(\"FipSOs v7.4 Lua on FAT32 OK\")\n");
+        let _ = super::write_file("/mnt/fat0/hello.lua", b"print(\"FipSOs v7.5 Lua on FAT32 OK\")\n");
     }
     if super::stat_path("/mnt/fat0/seq_model.fnn").is_none() {
         let mut model = alloc::vec::Vec::with_capacity(20 + 108 * 4);
@@ -209,7 +209,7 @@ pub fn seed_nvme_default_files() {
     if super::stat_path("/mnt/nvme0/nvme_ready.txt").is_none() {
         let _ = super::write_file(
             "/mnt/nvme0/nvme_ready.txt",
-            b"FipSOs v7.4 NVMe GPT FAT32 Volume OK\n",
+            b"FipSOs v7.5 NVMe GPT FAT32 Volume OK\n",
         );
     }
     let _ = flush_device_cache(BlockDeviceId::Nvme0n1);

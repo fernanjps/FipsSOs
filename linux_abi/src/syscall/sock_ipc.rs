@@ -250,7 +250,8 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         return 0;
     }
     let mut kbuf = vec![0u8; total_cap];
-    let nonblock = (flags & MSG_DONTWAIT) != 0;
+    let node_nb = get_process_node(slot, fd).map(|n| (n.status_flags() & 0x800) != 0).unwrap_or(false);
+    let nonblock = (flags & MSG_DONTWAIT) != 0 || node_nb;
     let recvd = match backend {
         SocketBackend::Unix(uid) => match unix_sock::read(uid, &mut kbuf, nonblock) {
             Ok(n) => n,

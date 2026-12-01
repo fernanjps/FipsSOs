@@ -180,23 +180,27 @@ pub fn sys_unlink(path_user_addr: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) {
+    unlink_resolved(&resolved)
+}
+
+fn unlink_resolved(resolved: &str) -> i64 {
+    if let Err(e) = super::sandbox::check_write_path_sandbox(resolved) {
         return e;
     }
 
     ostd::early_println!("[linux_abi::syscall] sys_unlink(\"{}\")", resolved);
     ostd::fb_println!("[linux_abi::syscall] sys_unlink(\"{}\")", resolved);
 
-    if crate::ext2::split_ext2_path(&resolved).is_some() && resolved != "/mnt/ext2" {
-        return match crate::ext2::unlink(&resolved) {
+    if crate::ext2::split_ext2_path(resolved).is_some() && resolved != "/mnt/ext2" {
+        return match crate::ext2::unlink(resolved) {
             Ok(()) => 0,
             Err(e) => e,
         };
     }
 
     // If file is on /mnt/fat0/, /mnt/nvme0/, or /disk/, delete from backing storage
-    if crate::fat32::is_fat32_path(&resolved) && resolved != "/mnt/fat0" && resolved != "/mnt/nvme0" {
-        if let Err(e) = crate::fat32::unlink(&resolved) {
+    if crate::fat32::is_fat32_path(resolved) && resolved != "/mnt/fat0" && resolved != "/mnt/nvme0" {
+        if let Err(e) = crate::fat32::unlink(resolved) {
             if e.contains("Es un directorio") {
                 return -21i64; // -EISDIR
             }
@@ -205,7 +209,7 @@ pub fn sys_unlink(path_user_addr: u64) -> i64 {
         return 0;
     }
     if resolved.starts_with("/disk/") {
-        if let Err(e) = crate::diskfs::delete_file(&resolved) {
+        if let Err(e) = crate::diskfs::delete_file(resolved) {
             ostd::early_println!("[linux_abi::syscall] Fallo en sys_unlink: {}", e);
             if e.contains("Es un directorio") {
                 return -21i64; // -EISDIR
@@ -214,7 +218,7 @@ pub fn sys_unlink(path_user_addr: u64) -> i64 {
         }
     }
 
-    let removed = crate::vfs::links::on_ram_unlink(&mut GLOBAL_VFS.lock(), &resolved).unwrap_or(false);
+    let removed = crate::vfs::links::on_ram_unlink(&mut GLOBAL_VFS.lock(), resolved).unwrap_or(false);
     if !resolved.starts_with("/disk/") && !removed {
         return -2;
     }
@@ -228,7 +232,11 @@ pub fn sys_rmdir(path_user_addr: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) {
+    rmdir_resolved(&resolved)
+}
+
+fn rmdir_resolved(resolved: &str) -> i64 {
+    if let Err(e) = super::sandbox::check_write_path_sandbox(resolved) {
         return e;
     }
 
@@ -239,15 +247,15 @@ pub fn sys_rmdir(path_user_addr: u64) -> i64 {
         return -16i64; // -EBUSY
     }
 
-    if crate::ext2::split_ext2_path(&resolved).is_some() {
-        return match crate::ext2::rmdir(&resolved) {
+    if crate::ext2::split_ext2_path(resolved).is_some() {
+        return match crate::ext2::rmdir(resolved) {
             Ok(()) => 0,
             Err(e) => e,
         };
     }
 
-    if crate::fat32::is_fat32_path(&resolved) {
-        if let Err(e) = crate::fat32::rmdir(&resolved) {
+    if crate::fat32::is_fat32_path(resolved) {
+        if let Err(e) = crate::fat32::rmdir(resolved) {
             if e.contains("no vacio") {
                 return -39i64; // -ENOTEMPTY
             } else if e.contains("no encontrado") {
@@ -261,7 +269,7 @@ pub fn sys_rmdir(path_user_addr: u64) -> i64 {
     }
 
     if resolved.starts_with("/disk/") {
-        if let Err(e) = crate::diskfs::delete_directory(&resolved) {
+        if let Err(e) = crate::diskfs::delete_directory(resolved) {
             ostd::early_println!("[linux_abi::syscall] Fallo en sys_rmdir: {}", e);
             if e.contains("no vacio") {
                 return -39i64; // -ENOTEMPTY
@@ -274,7 +282,7 @@ pub fn sys_rmdir(path_user_addr: u64) -> i64 {
         }
     }
 
-    if !GLOBAL_VFS.lock().remove_directory(&resolved) {
+    if !GLOBAL_VFS.lock().remove_directory(resolved) {
         return -39i64; // -ENOTEMPTY
     }
 
@@ -377,24 +385,8 @@ pub(crate) fn read_user_cstr_path(path_user_addr: u64) -> Result<alloc::string::
     Ok(alloc::string::String::from(s))
 }
 
-fn read_user_raw_path(path_user_addr: u64) -> Result<alloc::string::String, i64> {
-    let s = read_user_cstr_path(path_user_addr)?;
-    if s.is_empty() {
-        return Err(-2); // -ENOENT
-    }
-    Ok(s)
-}
-
 fn read_user_resolved_follow(path_user_addr: u64, follow_final: bool) -> Result<alloc::string::String, i64> {
     super::link_sys::read_user_resolved_follow(path_user_addr, follow_final)
-}
-
-fn validate_dirfd_or_abs(dirfd: i64, path_user_addr: u64) -> Result<(), i64> {
-    let raw = read_user_raw_path(path_user_addr)?;
-    if !raw.starts_with('/') && (dirfd as i32) != -100 {
-        return Err(-9); // -EBADF
-    }
-    Ok(())
 }
 
 /// Linux `sys_fsync` / `sys_fdatasync` (74 / 75): flushes open dirty file or block cache to disk.
@@ -433,7 +425,8 @@ pub fn sys_fsync(fd: u64) -> i64 {
     if let Some(ref p) = node_path {
         let _ = crate::vfs::page_cache::sync_range(ostd::mm::active_vm_space_token(), 0, 0, false);
         if crate::ext2::split_ext2_path(p).is_some() {
-            if ostd::storage::flush_device_cache(ostd::storage::BlockDeviceId::Nvme0n1).is_err() {
+            let ext2_dev = crate::ext2::mounted_block_device().unwrap_or(ostd::storage::BlockDeviceId::Nvme0n1);
+            if ostd::storage::flush_device_cache(ext2_dev).is_err() {
                 return -5;
             }
         } else if let Some(bdev) = crate::fat32::device_for_path(p) {
@@ -551,13 +544,14 @@ pub fn sys_fchmodat(dirfd: i64, path_user_addr: u64, mode: u64) -> i64 {
 /// Linux `sys_unlinkat` (263): unlinks a file or removes an empty directory (`AT_REMOVEDIR`).
 pub fn sys_unlinkat(dirfd: i64, path_user_addr: u64, flags: u64) -> i64 {
     const AT_REMOVEDIR: u64 = 0x200;
-    if let Err(e) = validate_dirfd_or_abs(dirfd, path_user_addr) {
-        return e;
-    }
+    let resolved = match super::link_sys::resolve_at_dirfd_user(dirfd, path_user_addr, false) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
     if (flags & AT_REMOVEDIR) != 0 {
-        sys_rmdir(path_user_addr)
+        rmdir_resolved(&resolved)
     } else {
-        sys_unlink(path_user_addr)
+        unlink_resolved(&resolved)
     }
 }
 

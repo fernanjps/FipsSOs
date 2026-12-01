@@ -43,9 +43,12 @@ void copy_bytes(void* dst, const void* src, size_t n) noexcept {
 }
 
 void log_ipc_tag(const char* msg) noexcept {
-    fipsos::print_literal("[ui_ipc_server] ");
-    fipsos::sys_write(fipsos::FD_STDOUT, msg, str_len(msg));
-    fipsos::print_literal("\n");
+    constexpr char prefix[] = "[ui_ipc_server] ";
+    char line[sizeof(prefix) + sizeof(g_ui.fmt)]{};
+    size_t end = fmt_str_cap(line, sizeof(line), 0, prefix);
+    end = fmt_str_cap(line, sizeof(line), end, msg);
+    line[end++] = '\n';
+    fipsos::sys_write(fipsos::FD_STDOUT, line, end);
 }
 
 int ext_idx_from_wid(int wid) noexcept {

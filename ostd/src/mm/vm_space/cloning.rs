@@ -325,6 +325,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
         let mut spaces = PROCESS_VM_SPACES.lock();
         spaces.push(ProcessVmSpace {
             generation: super::NEXT_VM_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            touched_cpus: 0,
             pml4_phys: child_pml4,
             regions,
             vmo_cache,

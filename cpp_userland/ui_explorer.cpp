@@ -381,9 +381,10 @@ void draw_win_explorer(const FloatingWindow& w, bool focused) noexcept {
     stroke_round_rect(cx, bar_y, cw, 22, 5, 0x3A2C4D);
     draw_text(g_ui.exp_status, cx + 8, bar_y + 7, 0xFCD34D, cx + cw - 8);
 
+    const int by = w.y + w.h - 36;
     const int py = cy + 52;
-    const int ph = 200;
-    const int list_w = 212;
+    const int ph = min_i(200, max_i(96, by - py - 6));
+    const int list_w = min_i(212, (cw - 8) / 2);
     const int prev_x = cx + list_w + 8;
     const int prev_w = cw - list_w - 8;
 
@@ -437,13 +438,22 @@ void draw_win_explorer(const FloatingWindow& w, bool focused) noexcept {
         }
     }
 
-    const int by = w.y + w.h - 36;
-    draw_button(w.x + 14,  by, 82,  26, "Refrescar",      0x192B25, 0x34D399, 0xECFDF5);
-    draw_button(w.x + 100, by, 86,  26, "Sig. Arch.",     0x251C36, 0x6E5690, 0xF8FAFC);
-    draw_button(w.x + 190, by, 86,  26, "P\xC3\xA1" "g. Abajo", 0x2A1D3D, 0xA855F7, 0xF5F3FF);
-    draw_button(w.x + 280, by, 110, 26, "Ejecutar [ENT]", 0x362315, 0xF59E0B, 0xFEF3C7);
-    draw_button(w.x + 394, by, 96,  26, "Editar [E]",     0x251C36, 0xD97706, 0xFDE68A);
-    draw_button(w.x + 494, by, 74,  26, "Nuevo [N]",      0x251C36, 0x8B5CF6, 0xF8FAFC);
+    const int avail = cw - 20;
+    constexpr int kWeights[6] = {14, 15, 16, 21, 18, 16};
+    int bx = cx;
+    for (int i = 0; i < 6; ++i) {
+        const int bw = (i == 5) ? (cx + cw - bx) : (avail * kWeights[i] / 100);
+        const char* lbl = nullptr;
+        uint32_t bg = 0x251C36, bdr = 0x6E5690, fg = 0xF8FAFC;
+        if (i == 0)      { lbl = (bw >= 76) ? "Refrescar" : "Refresc."; bg = 0x192B25; bdr = 0x34D399; fg = 0xECFDF5; }
+        else if (i == 1) { lbl = (bw >= 78) ? "Sig. Arch." : "Sig.";     bg = 0x251C36; bdr = 0x6E5690; fg = 0xF8FAFC; }
+        else if (i == 2) { lbl = (bw >= 80) ? "P\xC3\xA1" "g. Abajo" : "P\xC3\xA1" "g. v"; bg = 0x2A1D3D; bdr = 0xA855F7; fg = 0xF5F3FF; }
+        else if (i == 3) { lbl = (bw >= 106) ? "Ejecutar [ENT]" : "Ejec [ENT]"; bg = 0x362315; bdr = 0xF59E0B; fg = 0xFEF3C7; }
+        else if (i == 4) { lbl = (bw >= 84) ? "Editar [E]" : "Edit [E]"; bg = 0x251C36; bdr = 0xD97706; fg = 0xFDE68A; }
+        else             { lbl = (bw >= 72) ? "Nuevo [N]" : "Nuevo";     bg = 0x251C36; bdr = 0x8B5CF6; fg = 0xF8FAFC; }
+        draw_button(bx, by, bw, 26, lbl, bg, bdr, fg);
+        bx += bw + 4;
+    }
 }
 
 bool explorer_handle_window_click(const FloatingWindow& w, int mx, int my) noexcept {
@@ -459,7 +469,7 @@ bool explorer_handle_window_click(const FloatingWindow& w, int mx, int my) noexc
         }
     }
     const int py = cy + 52;
-    const int list_w = 212;
+    const int list_w = min_i(212, (cw - 8) / 2);
     if (pt_in_rect(mx, my, cx, py + 22, list_w, CompositorState::kVisibleDirRows * 19)) {
         const int row = (my - (py + 22)) / 19;
         if (row >= 0 && row < CompositorState::kVisibleDirRows && (g_ui.exp_scroll + row) < g_ui.exp_count) {
@@ -467,12 +477,22 @@ bool explorer_handle_window_click(const FloatingWindow& w, int mx, int my) noexc
             return true;
         }
     }
-    if (pt_in_rect(mx, my, w.x + 14,  by, 82,  26)) { explorer_load_directory(g_ui.exp_dir); return true; }
-    if (pt_in_rect(mx, my, w.x + 100, by, 86,  26)) { explorer_cycle_file(); return true; }
-    if (pt_in_rect(mx, my, w.x + 190, by, 86,  26)) { explorer_scroll(CompositorState::kVisibleDirRows); return true; }
-    if (pt_in_rect(mx, my, w.x + 280, by, 110, 26)) { explorer_execute_selected(); return true; }
-    if (pt_in_rect(mx, my, w.x + 394, by, 96,  26)) { explorer_edit_selected(); return true; }
-    if (pt_in_rect(mx, my, w.x + 494, by, 74,  26)) { editor_new_file(g_ui.exp_dir); return true; }
+    const int avail = cw - 20;
+    constexpr int kWeights[6] = {14, 15, 16, 21, 18, 16};
+    int bx = cx;
+    for (int i = 0; i < 6; ++i) {
+        const int bw = (i == 5) ? (cx + cw - bx) : (avail * kWeights[i] / 100);
+        if (pt_in_rect(mx, my, bx, by, bw, 26)) {
+            if (i == 0) explorer_load_directory(g_ui.exp_dir);
+            else if (i == 1) explorer_cycle_file();
+            else if (i == 2) explorer_scroll(CompositorState::kVisibleDirRows);
+            else if (i == 3) explorer_execute_selected();
+            else if (i == 4) explorer_edit_selected();
+            else editor_new_file(g_ui.exp_dir);
+            return true;
+        }
+        bx += bw + 4;
+    }
     return false;
 }
 

@@ -87,65 +87,119 @@ fn is_blank_sector_pair(span: &Ext2PartSpan) -> bool {
     true
 }
 
-/// Initializes/mounts the GPT Linux Filesystem partition (`/dev/nvme0n1p2`) at `/mnt/ext2`.
-pub fn init_ext2_mount() -> bool {
-    if !ostd::storage::is_device_ready(BlockDeviceId::Nvme0n1) {
-        return false;
+fn part_dev_path(dev: BlockDeviceId, index: u8) -> String {
+    match dev {
+        BlockDeviceId::Nvme0n1 => format!("/dev/nvme0n1p{}", index),
+        BlockDeviceId::Sata0 => format!("/dev/sda{}", index),
     }
-    let part = match ostd::storage::gpt::list_partitions()
-        .into_iter()
-        .find(|p| {
-            p.dev == BlockDeviceId::Nvme0n1 && p.type_guid == ostd::storage::gpt::GUID_LINUX_FS
-        }) {
-        Some(p) => p,
-        None => match ostd::storage::gpt::ensure_linux_fs_partition(BlockDeviceId::Nvme0n1) {
-            Ok(Some(p)) => p,
-            _ => return false,
-        },
-    };
+}
 
+fn try_mount_or_format_part(part: ostd::storage::gpt::BlockPartition, allow_mkfs: bool) -> Option<Ext2Fs> {
     let span = Ext2PartSpan {
         dev: part.dev,
         part_index: part.index,
         start_lba: part.start_lba,
         total_sectors: part.total_sectors,
     };
-
-    let fs = match try_mount_span(span) {
+    let dev_path = part_dev_path(part.dev, part.index);
+    match try_mount_span(span) {
         Ok(existing) => {
             ostd::early_println!(
-                "[ext2] Superbloque existente 0x{:04X} detectado en /dev/nvme0n1p{}",
+                "[ext2] Superbloque existente 0x{:04X} detectado en {}",
                 existing.sb.s_magic,
-                part.index
+                dev_path
             );
-            existing
+            Some(existing)
         }
-        Err(_) => {
+        Err(_) if allow_mkfs => {
             if !is_blank_sector_pair(&span) {
                 ostd::early_println!(
-                    "[ext2] Particion /dev/nvme0n1p{} contiene datos no-ext2: formateo omitido",
-                    part.index
+                    "[ext2] Particion {} contiene datos no-ext2: formateo omitido",
+                    dev_path
                 );
-                return false;
+                return None;
             }
             if let Err(e) = mkfs_ext2(&span) {
-                ostd::early_println!("[ext2] mkfs_ext2 error: {}", e);
-                return false;
+                ostd::early_println!("[ext2] mkfs_ext2 error en {}: {}", dev_path, e);
+                return None;
             }
             match try_mount_span(span) {
-                Ok(created) => created,
+                Ok(created) => Some(created),
                 Err(e) => {
-                    ostd::early_println!("[ext2] Fallo al montar tras mkfs_ext2: {}", e);
-                    return false;
+                    ostd::early_println!("[ext2] Fallo al montar {} tras mkfs_ext2: {}", dev_path, e);
+                    None
                 }
             }
         }
+        Err(_) => None,
+    }
+}
+
+/// Initializes/mounts a Linux `ext2` partition (GPT or MBR) from PCIe NVMe or SATA AHCI at `/mnt/ext2`.
+pub fn init_ext2_mount() -> bool {
+    let all_parts = ostd::storage::gpt::list_partitions();
+    let mut mounted: Option<Ext2Fs> = None;
+
+    // 1. Prefer existing or blank Linux FS partitions (NVMe first, then SATA AHCI GPT/MBR).
+    'outer: for dev in [BlockDeviceId::Nvme0n1, BlockDeviceId::Sata0] {
+        if !ostd::storage::is_device_ready(dev) {
+            continue;
+        }
+        for part in all_parts
+            .iter()
+            .copied()
+            .filter(|p| p.dev == dev && p.type_guid == ostd::storage::gpt::GUID_LINUX_FS)
+        {
+            if let Some(fs) = try_mount_or_format_part(part, true) {
+                mounted = Some(fs);
+                break 'outer;
+            }
+        }
+    }
+
+    // 2. Fallback: probe any other GPT/MBR partition that already holds an ext2 superblock (0xEF53).
+    if mounted.is_none() {
+        'probe: for dev in [BlockDeviceId::Nvme0n1, BlockDeviceId::Sata0] {
+            if !ostd::storage::is_device_ready(dev) {
+                continue;
+            }
+            for part in all_parts
+                .iter()
+                .copied()
+                .filter(|p| p.dev == dev && p.type_guid != ostd::storage::gpt::GUID_LINUX_FS)
+            {
+                if let Some(fs) = try_mount_or_format_part(part, false) {
+                    mounted = Some(fs);
+                    break 'probe;
+                }
+            }
+        }
+    }
+
+    // 3. Last resort: append a new GPT Linux FS partition if unallocated GPT space exists (>= 16 MiB).
+    if mounted.is_none() {
+        for dev in [BlockDeviceId::Nvme0n1, BlockDeviceId::Sata0] {
+            if !ostd::storage::is_device_ready(dev) {
+                continue;
+            }
+            if let Ok(Some(part)) = ostd::storage::gpt::ensure_linux_fs_partition(dev) {
+                if let Some(fs) = try_mount_or_format_part(part, true) {
+                    mounted = Some(fs);
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some(fs) = mounted else {
+        return false;
     };
 
+    let dev_path = part_dev_path(fs.span.dev, fs.span.part_index);
     let blocks_mb = ((fs.sb.s_blocks_count as u64) * (fs.block_size() as u64)) / (1024 * 1024);
     ostd::early_println!(
-        "[ext2] Montado /dev/nvme0n1p{} en {} ({} MiB, bs={} B, inodes={}, magic=0x{:04X})",
-        part.index,
+        "[ext2] Montado {} en {} ({} MiB, bs={} B, inodes={}, magic=0x{:04X})",
+        dev_path,
         EXT2_MOUNT_POINT,
         blocks_mb,
         fs.block_size(),
@@ -153,8 +207,8 @@ pub fn init_ext2_mount() -> bool {
         EXT2_MAGIC
     );
     ostd::fb_println!(
-        "[ext2] /dev/nvme0n1p{} montado en {} ({} MiB R/W)",
-        part.index,
+        "[ext2] {} montado en {} ({} MiB R/W)",
+        dev_path,
         EXT2_MOUNT_POINT,
         blocks_mb
     );
@@ -169,10 +223,14 @@ pub fn is_mounted() -> bool {
 
 pub fn mount_dev_name() -> String {
     if let Some(fs) = EXT2_FS.lock().as_ref() {
-        format!("/dev/nvme0n1p{}", fs.span.part_index)
+        part_dev_path(fs.span.dev, fs.span.part_index)
     } else {
         String::from("/dev/nvme0n1p2")
     }
+}
+
+pub fn mounted_block_device() -> Option<BlockDeviceId> {
+    EXT2_FS.lock().as_ref().map(|fs| fs.span.dev)
 }
 
 /// Strips `/mnt/ext2` prefix if this path targets ext2; returns `None` otherwise.

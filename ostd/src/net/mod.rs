@@ -9,6 +9,7 @@ pub mod loopback;
 pub mod remote_shell;
 pub mod rx_dispatch;
 pub mod tcp_client;
+pub mod tcp_rx;
 pub mod tcp_server;
 pub mod udp;
 
@@ -345,7 +346,7 @@ pub fn http_fetch_url(uri: &str) -> (NetPingResult, Vec<u8>) {
     }
 
     let req = format!(
-        "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: FipSOs/7.0\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: FipSOs/7.5\r\nConnection: close\r\n\r\n",
         path, host_header
     );
     if tcp_client::send(sock_id, req.as_bytes()).is_err() {
@@ -452,11 +453,11 @@ pub fn socket_peer_addr(sid: u64) -> ([u8; 4], u16) {
         .unwrap_or((current_gateway_ipv4(), 8080))
 }
 
-/// Returns unified Linux `POLLIN`/`POLLOUT`/`POLLHUP` readiness bitmask for socket `sid`.
+/// Returns unified Linux `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP` readiness bitmask for socket `sid`.
 pub fn socket_poll_events(sid: u64) -> u32 {
     const POLLIN: u32 = 0x0001;
     const POLLOUT: u32 = 0x0004;
-    let _ = rx_dispatch::drain_nic_frames(4);
+    let _ = rx_dispatch::drain_nic_frames(8);
     if udp::is_udp_socket(sid) {
         let mut ev = POLLOUT;
         if udp::has_readable(sid) {
@@ -470,11 +471,27 @@ pub fn socket_poll_events(sid: u64) -> u32 {
     if tcp_server::is_listener_socket(sid) {
         return if tcp_server::is_listener_readable(sid) { POLLIN } else { 0 };
     }
-    let mut ev = POLLOUT;
-    if tcp_client::has_readable(sid) {
-        ev |= POLLIN;
+    tcp_client::poll_events(sid)
+}
+
+pub fn socket_set_rcv_timeout_ms(sid: u64, ms: u64) {
+    if udp::is_udp_socket(sid) {
+        udp::set_rcv_timeout_ms(sid, ms);
+    } else {
+        tcp_client::set_rcv_timeout_ms(sid, ms);
     }
-    ev
+}
+
+pub fn socket_take_error(sid: u64) -> i32 {
+    if udp::is_udp_socket(sid) || loopback::is_loopback_socket(sid) {
+        0
+    } else {
+        tcp_client::take_last_error(sid)
+    }
+}
+
+pub fn socket_type(sid: u64) -> i32 {
+    if udp::is_udp_socket(sid) { 2 } else { 1 }
 }
 
 pub fn socket_poll_readable(sid: u64) -> bool {

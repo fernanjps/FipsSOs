@@ -209,7 +209,7 @@ impl FramebufferConsole {
         self.fill_rect(0, 0, self.width, HEADER_HEIGHT - 2, COLOR_HEADER_BG);
         self.fill_rect(0, HEADER_HEIGHT - 2, self.width, 2, COLOR_HEADER_BORDER);
 
-        let title = "FipSOs v7.4 Framekernel (x86_64 SMP | Alpine musl | IPC WM | XSAVE64)";
+        let title = "FipSOs v7.5 Framekernel (x86_64 SMP | Async fork | TCP/DNS | SATA ext2 | IPC WM)";
         if self.width >= 1200 {
             self.draw_str_at(title, TEXT_LEFT_X, 16, COLOR_HEADER_TITLE, 2);
         } else {

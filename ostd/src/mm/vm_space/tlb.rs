@@ -64,9 +64,12 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
         return true;
     }
     let cpu = crate::arch::current_cpu_index();
-    let targets = (0..MAX_CPUS)
+    let mut targets = (0..MAX_CPUS)
         .filter(|&i| i != cpu && cpu_control_block(i).is_some())
         .fold(0u64, |mask, i| mask | (1 << i));
+    if let Some(touched_remote) = super::remote_cpus_for_cr3(target_cr3, cpu) {
+        targets &= touched_remote;
+    }
     if targets == 0 {
         return true;
     }
@@ -76,7 +79,7 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
 
     // The request reservation does not disable IRQs. A caller already in an
     // IRQ/syscall can also service the published request while contending.
-    let deadline = crate::time::tsc_deadline_ms(80);
+    let deadline = crate::time::tsc_deadline_ms(500);
     while REQUEST_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         on_tlb_shootdown_ipi();
         if crate::time::tsc_expired(deadline) {
@@ -98,7 +101,7 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
         return shootdown_failed();
     }
     TOTAL_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
-    let deadline = crate::time::tsc_deadline_ms(80);
+    let deadline = crate::time::tsc_deadline_ms(500);
     for (cpu, ack) in ACKS.iter().enumerate() {
         if targets & (1 << cpu) == 0 {
             continue;

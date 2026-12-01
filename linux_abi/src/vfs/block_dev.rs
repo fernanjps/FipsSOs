@@ -151,6 +151,7 @@ pub fn try_unlocked_sock_or_block_rw(
     is_write: bool,
 ) -> Option<isize> {
     let pnode = super::get_process_node(slot, fd);
+    let nonblock = pnode.as_ref().map(|n| (n.status_flags() & 0x800) != 0).unwrap_or(false);
     let (sock_opt, unix_opt, block_opt) = if let Some(ref n) = pnode {
         (n.socket_id, n.unix_sock_id, resolve_block_target(&n.path).map(|t| (t, n.position())))
     } else {
@@ -208,7 +209,7 @@ pub fn try_unlocked_sock_or_block_rw(
                 if validate_user_buffer(user_buf_vaddr + done as u64, chunk, true).is_err() {
                     return Some(-14);
                 }
-                match ostd::net::socket_read(sid, &mut kbuf[..chunk]) {
+                match ostd::net::socket_recv(sid, &mut kbuf[..chunk], nonblock) {
                     Ok(n) => {
                         if n > 0 && write_user_bytes(user_buf_vaddr + done as u64, &kbuf[..n]).is_err() {
                             return Some(-14);

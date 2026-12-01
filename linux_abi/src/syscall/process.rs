@@ -1,20 +1,25 @@
 #![forbid(unsafe_code)]
 
 use ostd::arch::syscall::{write_user_bytes, SyscallAction, TrapFrame};
-use ostd::mm::{active_vm_space_token, destroy_process_vm_space_token};
+use ostd::mm::{active_vm_space_token, destroy_process_vm_space_token, switch_to_vm_space};
 
 use crate::vfs::clone_process_fds;
 
-/// Linux `sys_fork` (syscall 57): duplicates the calling process by creating a new PML4 with
-/// complete Lower-Half memory isolation, registering the child in the scheduler, and returning
-/// `child_pid` to the parent and `0` to the child.
-pub fn sys_fork(_frame: &TrapFrame) -> SyscallAction {
-    if let Err(e) = super::sandbox::check_spawn_sandbox() {
-        return SyscallAction::Continue(e as u64);
-    }
-    super::fs::reclaim_dead_process_fds();
+fn spawn_async_cow_child(
+    frame: &TrapFrame,
+    newsp: u64,
+    clear_child_tid: u64,
+    parent_tidptr: u64,
+    child_tidptr: u64,
+    flags: u64,
+    tls_opt: Option<u64>,
+) -> SyscallAction {
+    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
     let parent_cr3 = active_vm_space_token();
-    let parent_pid = ostd::scheduler::active_pid();
+    let parent_slot = ostd::scheduler::active_slot();
+    let (parent_pid, _) = ostd::scheduler::active_pid_and_tid();
 
     let child_cr3 = match ostd::mm::clone_user_vm_space(parent_cr3) {
         Ok(cr3) => cr3,
@@ -23,42 +28,71 @@ pub fn sys_fork(_frame: &TrapFrame) -> SyscallAction {
             return SyscallAction::Continue((-12i64) as u64); // -ENOMEM
         }
     };
+    crate::vfs::page_cache::clone_shared_mappings_for_fork(parent_cr3, child_cr3);
 
-    let (child_slot, child_pid) = match ostd::scheduler::allocate_child_slot(parent_pid, child_cr3) {
-        Some(res) => res,
-        None => {
-            let _ = destroy_process_vm_space_token(child_cr3);
-            ostd::early_println!("[linux_abi::fork] Tabla de procesos llena (32 procesos)");
-            return SyscallAction::Continue((-11i64) as u64); // -EAGAIN
-        }
+    let mut fpu = ostd::arch::fpu::FpuState::new();
+    fpu.save();
+    let parent_fs_base = ostd::arch::syscall::get_user_fs_base();
+
+    let Some((child_slot, child_pid)) = ostd::scheduler::spawn_smp_clone_task(
+        ostd::scheduler::CloneTaskParams {
+            parent_slot,
+            parent_pid,
+            vm_space: child_cr3,
+            is_thread: false,
+            share_files: false,
+            clear_child_tid,
+            newsp,
+            tls_opt,
+            parent_fs_base,
+            parent_trap: *frame,
+            parent_fpu: fpu,
+        },
+        |child_slot, child_tid| {
+            let p_owner = ostd::scheduler::slot_fd_owner(parent_slot);
+            clone_process_fds(p_owner, child_slot);
+            super::cap_sys::on_fork_slot(p_owner, child_slot);
+            crate::container::on_process_fork(crate::vfs::get_process_container_id(child_slot));
+            if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
+                let _ = write_user_bytes(parent_tidptr, &(child_tid as i32).to_le_bytes());
+            }
+            if (flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
+                switch_to_vm_space(&child_cr3);
+                let _ = write_user_bytes(child_tidptr, &(child_tid as i32).to_le_bytes());
+                switch_to_vm_space(&parent_cr3);
+            }
+        },
+    ) else {
+        crate::vfs::page_cache::cleanup_process_mappings(child_cr3);
+        let _ = destroy_process_vm_space_token(child_cr3);
+        ostd::early_println!("[linux_abi::fork] Tabla de procesos llena (32 procesos)");
+        return SyscallAction::Continue((-11i64) as u64); // -EAGAIN
     };
 
     ostd::early_println!(
-        "[linux_abi::fork] sys_fork() -> Nuevo proceso hijo PID={} (Slot={}) | CR3: {:#x} -> {:#x} | PML4 duplicado con aislamiento W^X",
+        "[linux_abi::fork] sys_fork() -> Nuevo proceso hijo PID={} (Slot={}) | CR3: {:#x} -> {:#x} | SMP CoW Ready",
         child_pid,
         child_slot,
         parent_cr3.phys_addr(),
         child_cr3.phys_addr()
     );
 
-    let parent_slot = ostd::scheduler::active_slot();
-    clone_process_fds(ostd::scheduler::slot_fd_owner(parent_slot), child_slot);
-    super::cap_sys::on_fork_slot(ostd::scheduler::slot_fd_owner(parent_slot), child_slot);
-    crate::vfs::page_cache::clone_shared_mappings_for_fork(parent_cr3, child_cr3);
-    crate::container::on_process_fork(crate::vfs::get_process_container_id(child_slot));
+    SyscallAction::Continue(child_pid)
+}
 
-    SyscallAction::ForkChild {
-        child_pid,
-        child: child_cr3,
-        parent: parent_cr3,
-        child_slot,
-        child_rsp: 0,
+/// Linux `sys_fork` / `sys_vfork` (syscalls 57 / 58): duplicates the calling process via CoW
+/// into an asynchronous SMP `Ready` task and returns `child_pid` immediately to the parent.
+pub fn sys_fork(frame: &TrapFrame) -> SyscallAction {
+    if let Err(e) = super::sandbox::check_spawn_sandbox() {
+        return SyscallAction::Continue(e as u64);
     }
+    super::fs::reclaim_dead_process_fds();
+    spawn_async_cow_child(frame, 0, 0, 0, 0, 0, None)
 }
 
 
-/// Linux `sys_clone` (syscall 56): supports shared-VM multithreading (`CLONE_VM | CLONE_THREAD`),
-/// concurrent background processes (`CLONE_DETACHED`), and synchronous CoW `fork`-like cloning.
+/// Linux `sys_clone` (syscall 56): supports shared-VM SMP threads (`CLONE_VM | CLONE_THREAD`)
+/// and asynchronous SMP CoW `fork`/`vfork` child processes.
 pub fn sys_clone(
     flags: u64,
     newsp: u64,
@@ -69,178 +103,123 @@ pub fn sys_clone(
 ) -> SyscallAction {
     const CLONE_VM: u64 = 0x0000_0100;
     const CLONE_FILES: u64 = 0x0000_0400;
-    const CLONE_VFORK: u64 = 0x0000_4000;
     const CLONE_THREAD: u64 = 0x0001_0000;
     const CLONE_SETTLS: u64 = 0x0008_0000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
     const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
-    const CLONE_DETACHED: u64 = 0x0040_0000;
     const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
     if let Err(e) = super::sandbox::check_spawn_sandbox() {
         return SyscallAction::Continue(e as u64);
     }
     super::fs::reclaim_dead_process_fds();
+
+    let tls_opt = if (flags & CLONE_SETTLS) != 0 {
+        if !ostd::arch::x86_64::exec_stack::is_canonical_user_addr(tls) {
+            return SyscallAction::Continue((-22i64) as u64); // -EINVAL
+        }
+        Some(tls)
+    } else {
+        None
+    };
+
+    let clear_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
+        child_tidptr
+    } else {
+        0
+    };
+
+    let is_thread = (flags & CLONE_VM) != 0 && (flags & CLONE_THREAD) != 0;
+    if !is_thread {
+        return spawn_async_cow_child(frame, newsp, clear_tid, parent_tidptr, child_tidptr, flags, tls_opt);
+    }
+
     let parent_cr3 = active_vm_space_token();
     let parent_slot = ostd::scheduler::active_slot();
     let (parent_pid, _) = ostd::scheduler::active_pid_and_tid();
+    let share_files = (flags & CLONE_FILES) != 0;
 
-    let use_async_clone = (flags & CLONE_THREAD) != 0
-        || ((flags & CLONE_DETACHED) != 0 && (flags & CLONE_VFORK) == 0);
-    if use_async_clone {
-        let is_vm = (flags & CLONE_VM) != 0;
-        let is_thread = is_vm && (flags & CLONE_THREAD) != 0;
-        let share_files = is_vm && (flags & CLONE_FILES) != 0;
+    let mut fpu = ostd::arch::fpu::FpuState::new();
+    fpu.save();
+    let parent_fs_base = ostd::arch::syscall::get_user_fs_base();
 
-        let tls_opt = if (flags & CLONE_SETTLS) != 0 {
-            if !ostd::arch::x86_64::exec_stack::is_canonical_user_addr(tls) {
-                return SyscallAction::Continue((-22i64) as u64); // -EINVAL
+    let Some((_, child_tid)) = ostd::scheduler::spawn_smp_clone_task(
+        ostd::scheduler::CloneTaskParams {
+            parent_slot,
+            parent_pid,
+            vm_space: parent_cr3,
+            is_thread: true,
+            share_files,
+            clear_child_tid: clear_tid,
+            newsp,
+            tls_opt,
+            parent_fs_base,
+            parent_trap: *frame,
+            parent_fpu: fpu,
+        },
+        |child_slot, child_tid| {
+            if !share_files {
+                let p_owner = ostd::scheduler::slot_fd_owner(parent_slot);
+                clone_process_fds(p_owner, child_slot);
             }
-            Some(tls)
-        } else {
-            None
-        };
-
-        let target_cr3 = if is_vm {
-            parent_cr3
-        } else {
-            match ostd::mm::clone_user_vm_space(parent_cr3) {
-                Ok(cr3) => {
-                    crate::vfs::page_cache::clone_shared_mappings_for_fork(parent_cr3, cr3);
-                    cr3
-                }
-                Err(_) => return SyscallAction::Continue((-12i64) as u64), // -ENOMEM
+            if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
+                let _ = write_user_bytes(parent_tidptr, &(child_tid as i32).to_le_bytes());
             }
-        };
-
-        let mut fpu = ostd::arch::fpu::FpuState::new();
-        fpu.save();
-        let parent_fs_base = ostd::arch::syscall::get_user_fs_base();
-        let clear_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
-            child_tidptr
-        } else {
-            0
-        };
-
-        let Some((_, child_tid)) =
-            ostd::scheduler::spawn_smp_clone_task(ostd::scheduler::CloneTaskParams {
-                parent_slot,
-                parent_pid,
-                vm_space: target_cr3,
-                is_thread,
-                share_files,
-                clear_child_tid: clear_tid,
-                newsp,
-                tls_opt,
-                parent_fs_base,
-                parent_trap: *frame,
-                parent_fpu: fpu,
-            }, |child_slot, child_tid| {
-                if !share_files {
-                    let p_owner = ostd::scheduler::slot_fd_owner(parent_slot);
-                    clone_process_fds(p_owner, child_slot);
-                    if !is_thread {
-                        super::cap_sys::on_fork_slot(p_owner, child_slot);
-                        crate::container::on_process_fork(crate::vfs::get_process_container_id(child_slot));
-                    }
-                }
-                if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
-                    let _ = write_user_bytes(parent_tidptr, &(child_tid as i32).to_le_bytes());
-                }
-                if is_vm && (flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
-                    let _ = write_user_bytes(child_tidptr, &(child_tid as i32).to_le_bytes());
-                }
-            })
-        else {
-            if !is_vm {
-                crate::vfs::page_cache::cleanup_process_mappings(target_cr3);
-                let _ = destroy_process_vm_space_token(target_cr3);
+            if (flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
+                let _ = write_user_bytes(child_tidptr, &(child_tid as i32).to_le_bytes());
             }
-            return SyscallAction::Continue((-11i64) as u64); // -EAGAIN
-        };
-
-        return SyscallAction::Continue(child_tid);
-    }
-
-    let child_cr3 = match ostd::mm::clone_user_vm_space(parent_cr3) {
-        Ok(cr3) => cr3,
-        Err(e) => {
-            ostd::early_println!("[linux_abi::clone] Error al clonar espacio VM: {}", e);
-            return SyscallAction::Continue((-12i64) as u64); // -ENOMEM
-        }
+        },
+    ) else {
+        return SyscallAction::Continue((-11i64) as u64); // -EAGAIN
     };
 
-    let (child_slot, child_pid) = match ostd::scheduler::allocate_child_slot(parent_pid, child_cr3) {
-        Some(res) => res,
-        None => {
-            let _ = destroy_process_vm_space_token(child_cr3);
-            return SyscallAction::Continue((-11i64) as u64); // -EAGAIN
-        }
-    };
-
-    let p_owner = ostd::scheduler::slot_fd_owner(parent_slot);
-    clone_process_fds(p_owner, child_slot);
-    super::cap_sys::on_fork_slot(p_owner, child_slot);
-    crate::vfs::page_cache::clone_shared_mappings_for_fork(parent_cr3, child_cr3);
-    crate::container::on_process_fork(crate::vfs::get_process_container_id(child_slot));
-
-    if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
-        let _ = write_user_bytes(parent_tidptr, &(child_pid as i32).to_le_bytes());
-    }
-
-    SyscallAction::ForkChild {
-        child_pid,
-        child: child_cr3,
-        parent: parent_cr3,
-        child_slot,
-        child_rsp: newsp,
-    }
+    SyscallAction::Continue(child_tid)
 }
 
 
-/// Linux `sys_wait4` (syscall 61): waits for child process termination, collects its exit status,
-/// and recycles its process slot in the scheduler table.
-pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, _rusage: u64) -> i64 {
+/// Linux `sys_wait4` (syscall 61): cooperatively waits for child termination without blocking
+/// the CPU, supports `WNOHANG`, returns POSIX `WIFEXITED`/`WIFSIGNALED` status, and recycles slots.
+pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, _rusage: u64) -> SyscallAction {
+    const WNOHANG: u64 = 1;
     let parent_pid = ostd::scheduler::active_pid();
 
-    let mut attempts = 0;
-    loop {
-        super::fs::reclaim_dead_process_fds();
-        match ostd::scheduler::collect_zombie_child(parent_pid, target_pid) {
-            Ok((collected_pid, exit_status, _collected_slot, _residual_cr3)) => {
-                super::fs::reclaim_dead_process_fds();
-                if status_addr != 0 {
-                    let _ = write_user_bytes(status_addr, &exit_status.to_le_bytes());
-                }
+    super::fs::reclaim_dead_process_fds();
+    match ostd::scheduler::collect_zombie_child(parent_pid, target_pid) {
+        Ok((collected_pid, wait_status, _collected_slot, _residual_cr3)) => {
+            super::fs::reclaim_dead_process_fds();
+            if status_addr != 0 && write_user_bytes(status_addr, &wait_status.to_le_bytes()).is_err() {
+                return SyscallAction::Continue((-14i64) as u64); // -EFAULT
+            }
+            if (wait_status & 0x7f) == 0 {
                 ostd::early_println!(
                     "[linux_abi::wait4] sys_wait4(pid={}) -> Recolectado hijo PID={} con status={:#x} (exit={})",
                     target_pid,
                     collected_pid,
-                    exit_status,
-                    (exit_status >> 8) & 0xff
+                    wait_status,
+                    (wait_status >> 8) & 0xff
                 );
-                return collected_pid as i64;
+            } else {
+                ostd::early_println!(
+                    "[linux_abi::wait4] sys_wait4(pid={}) -> Recolectado hijo PID={} con status={:#x} (sig={})",
+                    target_pid,
+                    collected_pid,
+                    wait_status,
+                    wait_status & 0x7f
+                );
             }
-            Err(0) => {
-                // Child is still running
-                if (options & 1) != 0 {
-                    // WNOHANG
-                    return 0;
-                }
-                attempts += 1;
-                if attempts > 1000 {
-                    return -10; // -ECHILD timeout fallback
-                }
-                if attempts > 2 {
-                    ostd::arch::idt::sleep_ticks(1);
-                } else {
-                    let _ = ostd::scheduler::on_sys_sched_yield(0, 0);
-                }
-            }
-            Err(errno) => {
-                return errno as i64;
-            }
+            SyscallAction::Continue(collected_pid)
         }
+        Err(0) => {
+            if (options & WNOHANG) != 0 {
+                return SyscallAction::Continue(0);
+            }
+            if ostd::scheduler::has_pending_caught_signal() {
+                return SyscallAction::Continue((-4i64) as u64); // -EINTR
+            }
+            let deadline = ostd::arch::idt::timer_ticks().saturating_add(5);
+            SyscallAction::Sleep(ostd::scheduler::Sleep::wait_child(deadline))
+        }
+        Err(errno) => SyscallAction::Continue((errno as i64) as u64),
     }
 }
 

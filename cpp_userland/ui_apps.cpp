@@ -402,10 +402,17 @@ void draw_win_appcenter(const FloatingWindow& w, bool focused) noexcept {
     draw_mono_text(g_ui.appcenter_console, cx + 70, con_y + 12, 0xF8FAFC, clip_r);
 
     const int by = w.y + w.h - 36;
-    draw_button(w.x + 14,  by, 160, 26, "Instalar via TCP", 0x251C36, 0x8B5CF6, 0xF8FAFC);
-    draw_button(w.x + 184, by, 140, 26, "Lanzar App",       0x192B25, 0x34D399, 0xECFDF5);
-    draw_button(w.x + 334, by, 130, 26, "Ciclar App",       0x2A1D3D, 0xA855F7, 0xF5F3FF);
-    draw_button(w.x + 474, by, 112, 26, "Guardar Dsk",      0x332416, 0xF59E0B, 0xFEF3C7);
+    const int avail = box_w - 18;
+    constexpr int kWeights[4] = {29, 25, 24, 22};
+    int bx = cx;
+    for (int i = 0; i < 4; ++i) {
+        const int bw = (i == 3) ? (cx + box_w - bx) : (avail * kWeights[i] / 100);
+        if (i == 0)      draw_button(bx, by, bw, 26, (bw >= 146) ? "Instalar via TCP" : "Instalar TCP", 0x251C36, 0x8B5CF6, 0xF8FAFC);
+        else if (i == 1) draw_button(bx, by, bw, 26, "Lanzar App",  0x192B25, 0x34D399, 0xECFDF5);
+        else if (i == 2) draw_button(bx, by, bw, 26, "Ciclar App",  0x2A1D3D, 0xA855F7, 0xF5F3FF);
+        else             draw_button(bx, by, bw, 26, "Guardar Dsk", 0x332416, 0xF59E0B, 0xFEF3C7);
+        bx += bw + 6;
+    }
 }
 
 bool apps_handle_window_click(int wid, const FloatingWindow& w, int mx, int my) noexcept {
@@ -413,16 +420,27 @@ bool apps_handle_window_click(int wid, const FloatingWindow& w, int mx, int my) 
     if (wid == 3) {
         const int cx = w.x + 14;
         const int cy = w.y + 40;
+        const int box_w = w.w - 28;
         for (int i = 0; i < 3; ++i) {
-            if (pt_in_rect(mx, my, cx, cy + 28 + i * 42, w.w - 28, 38)) {
+            if (pt_in_rect(mx, my, cx, cy + 28 + i * 42, box_w, 38)) {
                 g_ui.appcenter_selected = i;
                 return true;
             }
         }
-        if (pt_in_rect(mx, my, w.x + 14,  by, 160, 26)) { action_appcenter_install(); return true; }
-        if (pt_in_rect(mx, my, w.x + 184, by, 140, 26)) { action_appcenter_launch();  return true; }
-        if (pt_in_rect(mx, my, w.x + 334, by, 130, 26)) { action_appcenter_cycle();   return true; }
-        if (pt_in_rect(mx, my, w.x + 474, by, 112, 26)) { action_save_disk();         return true; }
+        const int avail = box_w - 18;
+        constexpr int kWeights[4] = {29, 25, 24, 22};
+        int bx = cx;
+        for (int i = 0; i < 4; ++i) {
+            const int bw = (i == 3) ? (cx + box_w - bx) : (avail * kWeights[i] / 100);
+            if (pt_in_rect(mx, my, bx, by, bw, 26)) {
+                if (i == 0) action_appcenter_install();
+                else if (i == 1) action_appcenter_launch();
+                else if (i == 2) action_appcenter_cycle();
+                else action_save_disk();
+                return true;
+            }
+            bx += bw + 6;
+        }
     }
     return false;
 }

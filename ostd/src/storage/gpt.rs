@@ -432,11 +432,67 @@ pub fn ensure_linux_fs_partition(dev: BlockDeviceId) -> Result<Option<BlockParti
     Ok(find_partition(dev, (free_slot + 1) as u8))
 }
 
-/// Scans all ready block devices (`Sata0`, `Nvme0n1`) and updates the GPT partition registry.
+/// Parses legacy MBR primary partitions (`0x55AA`, non-GPT, non-DiskFS) from hardware block device `dev`.
+pub fn parse_mbr_partitions(dev: BlockDeviceId) -> Vec<BlockPartition> {
+    let mut parts = Vec::new();
+    if !is_device_ready(dev) {
+        return parts;
+    }
+    let total_sectors = device_total_sectors(dev);
+    if total_sectors < 4096 {
+        return parts;
+    }
+    let mut lba0 = [0u8; BLOCK_SECTOR_SIZE];
+    if read_device_sectors_cached(dev, 0, 1, &mut lba0).is_err() {
+        return parts;
+    }
+    if lba0[510] != 0x55 || lba0[511] != 0xAA || &lba0[0..8] == b"FIPS_DSK" {
+        return parts;
+    }
+    // Skip protective MBR (type 0xEE belongs to UEFI GPT).
+    for i in 0..4 {
+        if lba0[446 + i * 16 + 4] == 0xEE {
+            return parts;
+        }
+    }
+    for i in 0..4 {
+        let off = 446 + i * 16;
+        let ptype = lba0[off + 4];
+        if ptype == 0 || ptype == 0x05 || ptype == 0x0F {
+            continue;
+        }
+        let start_lba = u32::from_le_bytes([lba0[off + 8], lba0[off + 9], lba0[off + 10], lba0[off + 11]]) as u64;
+        let count = u32::from_le_bytes([lba0[off + 12], lba0[off + 13], lba0[off + 14], lba0[off + 15]]) as u64;
+        if start_lba == 0 || count < 2048 || start_lba.saturating_add(count) > total_sectors {
+            continue;
+        }
+        let type_guid = match ptype {
+            0x83 => GUID_LINUX_FS,
+            0x0B | 0x0C | 0x0E => GUID_MS_BASIC_DATA,
+            _ => [ptype, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        parts.push(BlockPartition {
+            dev,
+            index: (i + 1) as u8,
+            start_lba,
+            total_sectors: count,
+            type_guid,
+            is_gpt: false,
+        });
+    }
+    parts
+}
+
+/// Scans all ready block devices (`Sata0`, `Nvme0n1`) and updates the GPT/MBR partition registry.
 pub fn scan_all_partitions() {
     let mut all = Vec::new();
     for dev in [BlockDeviceId::Sata0, BlockDeviceId::Nvme0n1] {
-        all.extend(parse_gpt_partitions(dev));
+        let gpt_parts = parse_gpt_partitions(dev);
+        if !gpt_parts.is_empty() {
+            all.extend(gpt_parts);
+        } else {
+            all.extend(parse_mbr_partitions(dev));
+        }
     }
     *GPT_PARTITIONS.lock() = all;
 }

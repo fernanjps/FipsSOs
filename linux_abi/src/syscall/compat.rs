@@ -10,7 +10,7 @@
 use alloc::string::String;
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes, SyscallAction};
 
-use crate::vfs::fd_table::{get_process_node, insert_process_fd};
+use crate::vfs::fd_table::get_process_node;
 use super::{get_cwd, sys_read, sys_write, GLOBAL_VFS};
 
 pub const AT_FDCWD: i64 = -100;
@@ -21,7 +21,6 @@ pub const ARCH_GET_FS: u64 = 0x1003;
 
 const TIMER_ABSTIME: u64 = 1;
 const MAX_IOVCNT: u64 = 1024;
-const O_CREAT: u64 = 0x40;
 
 /// Reads a NUL-terminated path string (up to 127 bytes) from user memory.
 fn read_user_path(addr: u64) -> Result<String, i64> {
@@ -152,6 +151,7 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
 
 /// Linux `sys_openat` (syscall 257): opens a file relative to `dirfd` (`AT_FDCWD = -100`).
 pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, mode: u64) -> i64 {
+    const O_NOFOLLOW: u64 = 0x20000;
     let raw_path = match read_user_path(pathname_addr) {
         Ok(p) => p,
         Err(e) => return e,
@@ -159,45 +159,12 @@ pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, mode: u64) -> i64 
     if raw_path.is_empty() {
         return -2; // -ENOENT
     }
-
-    if (dirfd as i32) == -100 || raw_path.starts_with('/') {
-        let resolved = match resolve_at_dirfd(dirfd, &raw_path, true) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
-        return super::fs::open_resolved_path_mode(&resolved, flags, mode);
-    }
-
-    let resolved = match resolve_at_dirfd(dirfd, &raw_path, true) {
+    let follow_final = (flags & O_NOFOLLOW) == 0;
+    let resolved = match resolve_at_dirfd(dirfd, &raw_path, follow_final) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if let Err(e) = super::sandbox::check_open_sandbox(&resolved, flags) {
-        return e;
-    }
-
-    let slot = ostd::scheduler::active_slot();
-    let mut vfs = GLOBAL_VFS.lock();
-    let mut opened = vfs.open_with_mode(&resolved, flags, mode);
-    if opened.is_err() && (flags & O_CREAT) != 0 && resolved.starts_with("/disk/") {
-        if vfs.create_or_update_disk_file(&resolved, &[]).is_ok() {
-            opened = vfs.open_with_mode(&resolved, flags, mode);
-        }
-    }
-    match opened {
-        Ok(fd) => {
-            let maybe_node = vfs.get_node(fd).cloned();
-            drop(vfs);
-            if let Some(node) = maybe_node {
-                insert_process_fd(slot, fd, node);
-            }
-            fd as i64
-        }
-        Err(errno) => {
-            drop(vfs);
-            errno
-        }
-    }
+    super::fs::open_resolved_path_mode(&resolved, flags, mode)
 }
 
 fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, fd: u64) -> (u32, i64, u64, u64, u64) {
@@ -473,9 +440,9 @@ pub fn sys_clock_nanosleep(clock_id: u64, flags: u64, req_addr: u64, rem_addr: u
     }
     let fractional_ns = nsec as u32 % 10_000_000;
     let padding_ns = 10_000_000 + (10_000_000 - fractional_ns) % 10_000_000;
-    SyscallAction::Sleep(ostd::scheduler::Sleep {
+    SyscallAction::Sleep(ostd::scheduler::Sleep::timer(
         deadline,
-        remainder: if flags == 0 { rem_addr } else { 0 },
+        if flags == 0 { rem_addr } else { 0 },
         padding_ns,
-    })
+    ))
 }

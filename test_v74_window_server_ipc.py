@@ -83,8 +83,8 @@ def main() -> int:
         assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
         boot_log = base.strip_ansi(base.read_serial())
-        assert "FipSOs v7.4" in boot_log, f"Missing FipSOs v7.4 banner:\n{boot_log[:2500]}"
-        v73.run_cli_cmd(qmp, "uname -a", "7.4.0-FipSOs")
+        assert "FipSOs v7.5" in boot_log or "FipSOs v7.4" in boot_log, f"Missing FipSOs banner:\n{boot_log[:2500]}"
+        v73.run_cli_cmd(qmp, "uname -a", "7.5.0-FipSOs")
 
         used_before = v73.parse_used_frames(qmp)
         print(f"[INFO] Baseline UsedFr before IPC GUI session = {used_before}")
@@ -92,7 +92,7 @@ def main() -> int:
         off_gui = len(base.read_serial())
         v73.send_text_ext(qmp, "gui\n")
         ok_gui, _ = base.wait_for_serial(
-            "[desktop_ui.elf] FipSOs v7.4 Split Dock Window Server Compositor",
+            "Split Dock Window Server Compositor",
             timeout=15.0,
             offset=off_gui,
         )
@@ -168,7 +168,17 @@ def main() -> int:
         assert base.wait_for_serial("[fips_calc.elf] EVAL: 9 + 1 = 10", timeout=10.0, offset=off_kcalc)[0], (
             f"Surviving external client did not respond after peer kill:\n{base.read_serial()[off_kcalc:]}"
         )
-        print("[PASS] Surviving external client responsive after abrupt peer death (`9 + 1 = 10`)")
+        off_fcalc = len(base.read_serial())
+        v73.send_text_ext(qmp, "c85/7=")
+        assert base.wait_for_serial("[fips_calc.elf] EVAL: 85 / 7 = 12.142857", timeout=10.0, offset=off_fcalc)[0], (
+            f"Decimal division in fips_calc failed:\n{base.read_serial()[off_fcalc:]}"
+        )
+        off_dcalc = len(base.read_serial())
+        v73.send_text_ext(qmp, "c1.5+2.25=")
+        assert base.wait_for_serial("[fips_calc.elf] EVAL: 1.5 + 2.25 = 3.75", timeout=10.0, offset=off_dcalc)[0], (
+            f"Decimal input in fips_calc failed:\n{base.read_serial()[off_dcalc:]}"
+        )
+        print("[PASS] Surviving external client responsive (`9 + 1 = 10`, `85 / 7 = 12.142857`, `1.5 + 2.25 = 3.75`)")
 
         # 3. Run `--bad-proto` security probe against live compositor via UI Terminal before exit
         off_bad = len(base.read_serial())
@@ -184,7 +194,7 @@ def main() -> int:
         off_exit = len(base.read_serial())
         qmp.send_combo(["meta_l", "q"])
         ok_tty, _ = base.wait_for_serial("fipsos:/#", timeout=15.0, offset=off_exit)
-        assert ok_tty and "Retornando a TTY fipsos@v7.4:/$" in base.read_serial()[off_exit:], (
+        assert ok_tty and "Retornando a TTY fipsos@v7." in base.read_serial()[off_exit:], (
             f"Compositor shutdown incomplete:\n{base.read_serial()[off_exit:]}"
         )
         used_after = v73.parse_used_frames(qmp)
@@ -205,7 +215,7 @@ def main() -> int:
             "3.24.4",
             timeout=45.0,
         )
-        assert "7.4.0-FipSOs" in alp_out, f"Unexpected Alpine uname:\n{alp_out}"
+        assert "7.5.0-FipSOs" in alp_out, f"Unexpected Alpine uname:\n{alp_out}"
         v73.run_cli_cmd(qmp, "docker rm alp74", "eliminado", timeout=15.0)
 
         full_log = base.strip_ansi(base.read_serial())

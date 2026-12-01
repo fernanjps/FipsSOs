@@ -11,6 +11,8 @@ use super::GLOBAL_VFS;
 
 pub use super::fs_dir::*;
 
+pub(crate) const PIPE_RETRY_SENTINEL: isize = -512;
+
 fn lookup_fd_path(proc_node: &Option<VfsDeviceNode>, fd: u64) -> Option<alloc::string::String> {
     if let Some(ref node) = proc_node {
         return Some(node.path.clone());
@@ -41,24 +43,29 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
                 return -14; // -EFAULT
             }
             let mut kernel_buf = [0u8; 4096];
-            loop {
+            for pass in 0..2 {
                 let mut p = pipe.lock();
                 if p.count > 0 {
                     let n = p.read(&mut kernel_buf[..max_len]);
                     drop(p);
+                    ostd::scheduler::wake_io_waiters();
                     if write_user_bytes(user_buf_vaddr, &kernel_buf[..n]).is_err() {
                         return -14;
                     }
                     return n as isize;
                 }
                 if p.writers_count == 0 {
-                    // EOF: All writers have closed and buffer is empty
                     return 0;
                 }
                 drop(p);
-                if node.status_flags() & 0x800 != 0 { return -11; }
-                ostd::scheduler::on_sys_sched_yield(0, 0);
+                if node.status_flags() & 0x800 != 0 {
+                    return -11; // -EAGAIN
+                }
+                if pass == 0 {
+                    reclaim_dead_process_fds();
+                }
             }
+            return PIPE_RETRY_SENTINEL;
         }
     }
 
@@ -128,12 +135,18 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
 
 /// Opens an already-resolved path with POSIX creation `mode` and registers it in `PROCESS_FD_MAP`.
 pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> i64 {
+    const O_CREAT: u64 = 0x40;
     if let Err(e) = super::sandbox::check_open_sandbox(resolved, flags) {
         return e;
     }
     let slot = ostd::scheduler::active_slot();
     let mut vfs = GLOBAL_VFS.lock();
-    let res = vfs.open_with_mode(resolved, flags, mode);
+    let mut res = vfs.open_with_mode(resolved, flags, mode);
+    if res.is_err() && (flags & O_CREAT) != 0 && resolved.starts_with("/disk/") {
+        if vfs.create_or_update_disk_file(resolved, &[]).is_ok() {
+            res = vfs.open_with_mode(resolved, flags, mode);
+        }
+    }
     match res {
         Ok(fd) => {
             let maybe_node = vfs.get_node(fd).cloned();
@@ -300,10 +313,18 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
                 if read_user_bytes(user_buf_vaddr + (written as u64), &mut kernel_buf[..chunk]).is_err() {
                     return if written > 0 { written as isize } else { -14 }; // -EFAULT
                 }
-                let res = pipe.lock().write(&kernel_buf[..chunk]);
+                let mut res = pipe.lock().write(&kernel_buf[..chunk]);
+                if matches!(res, Ok(0)) {
+                    reclaim_dead_process_fds();
+                    res = pipe.lock().write(&kernel_buf[..chunk]);
+                }
                 match res {
-                    Ok(0) if node.status_flags() & 0x800 != 0 => return if written == 0 { -11 } else { written as isize },
-                    Ok(0) => { ostd::scheduler::on_sys_sched_yield(0, 0); }
+                    Ok(0) if written > 0 => {
+                        ostd::scheduler::wake_io_waiters();
+                        return written as isize;
+                    }
+                    Ok(0) if node.status_flags() & 0x800 != 0 => return -11,
+                    Ok(0) => return PIPE_RETRY_SENTINEL,
                     Ok(n) => {
                         written += n;
                         if n < chunk {
@@ -311,9 +332,16 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
                         }
                     }
                     Err(e) => {
-                        return if written > 0 { written as isize } else { e as isize };
+                        if written > 0 {
+                            ostd::scheduler::wake_io_waiters();
+                            return written as isize;
+                        }
+                        return e as isize;
                     }
                 }
+            }
+            if written > 0 {
+                ostd::scheduler::wake_io_waiters();
             }
             return written as isize;
         }

@@ -6,9 +6,11 @@
 #include "docker_build.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -76,6 +78,25 @@ static int cmd_rm(const char *target) {
     if (rc < 0) { fprintf(stderr, "docker rm: no se pudo eliminar '%s' (err=%ld)\n", target, -rc); return 1; }
     printf("Contenedor '%s' eliminado.\n", target);
     return 0;
+}
+
+static void sync_container_resolv_conf(const char *root_path) {
+    char dst_path[192];
+    snprintf(dst_path, sizeof(dst_path), "%s/etc/resolv.conf", root_path);
+    struct stat st;
+    if (stat(dst_path, &st) == 0 && st.st_size > 0) return;
+    int sfd = open("/etc/resolv.conf", O_RDONLY);
+    if (sfd < 0) return;
+    char buf[256];
+    ssize_t n = read(sfd, buf, sizeof(buf));
+    close(sfd);
+    if (n <= 0) return;
+    int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (dfd >= 0) {
+        ssize_t w = write(dfd, buf, (size_t)n);
+        (void)w;
+        close(dfd);
+    }
 }
 
 static int cmd_run(int argc, char **argv) {
@@ -155,6 +176,7 @@ static int cmd_run(int argc, char **argv) {
         struct container_ctl_req sub;
         memset(&sub, 0, sizeof(sub));
         if (ctl_call(&sub, CTR_OP_ATTACH_SELF, (uint32_t)cid) < 0) _exit(125);
+        sync_container_resolv_conf(img_info.root_path);
         if (syscall(SYS_SETHOSTNAME_NR, host_buf, strlen(host_buf)) < 0) _exit(125);
         if (syscall(SYS_CHROOT_NR, img_info.root_path) < 0) _exit(125);
         if (chdir("/") < 0) _exit(125);
@@ -197,7 +219,7 @@ static int cmd_run(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("FipSOs v7.4 Container Engine (/bin/docker)\n"
+        printf("FipSOs v7.5 Container Engine (/bin/docker)\n"
                "Uso: docker <images | import TAR IMG | build -t IMG PATH | run [OPTS] IMG [CMD] | ps | inspect ID | rm ID>\n");
         return 1;
     }

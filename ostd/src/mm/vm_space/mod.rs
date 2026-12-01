@@ -93,6 +93,7 @@ pub(crate) struct MappedVmoCacheEntry {
 pub(crate) struct ProcessVmSpace {
     pub(crate) pml4_phys: PhysAddr,
     generation: u64,
+    pub(crate) touched_cpus: u64,
     pub regions: Vec<UserVmRegion>,
     pub(crate) vmo_cache: Vec<MappedVmoCacheEntry>,
     pub current_brk: VirtAddr,
@@ -105,6 +106,7 @@ impl ProcessVmSpace {
         Self {
             pml4_phys,
             generation: NEXT_VM_GENERATION.fetch_add(1, Ordering::Relaxed),
+            touched_cpus: 0,
             regions: Vec::new(),
             vmo_cache: Vec::new(),
             current_brk: USER_HEAP_BASE_VADDR,
@@ -260,16 +262,39 @@ pub(crate) fn switch_cr3(target: PhysAddr) {
         install_cpu_root(target);
         return;
     }
-    let spaces = PROCESS_VM_SPACES.lock();
-    assert!(spaces.iter().any(|space| space.pml4_phys == target), "CR3 no registrado");
+    let cpu_bit = 1u64 << crate::arch::current_cpu_index().min(63);
+    let mut spaces = PROCESS_VM_SPACES.lock();
+    let space = spaces
+        .iter_mut()
+        .find(|space| space.pml4_phys == target)
+        .expect("CR3 no registrado");
+    space.touched_cpus |= cpu_bit;
     install_cpu_root(target);
 }
 
 /// Switches to a live address-space generation issued by OSTD.
 pub fn switch_to_vm_space(token: &VmSpaceToken) {
-    let spaces = PROCESS_VM_SPACES.lock();
-    assert!(spaces.iter().any(|space| token.matches(space)), "switch_to_vm_space: token VM vencido");
+    let cpu_bit = 1u64 << crate::arch::current_cpu_index().min(63);
+    let mut spaces = PROCESS_VM_SPACES.lock();
+    let space = spaces
+        .iter_mut()
+        .find(|space| token.matches(space))
+        .expect("switch_to_vm_space: token VM vencido");
+    space.touched_cpus |= cpu_bit;
     install_cpu_root(token.pml4_phys);
+}
+
+/// Returns the bitmask of remote CPUs that have ever loaded `target_cr3`, or `None` for kernel/global flushes.
+pub(crate) fn remote_cpus_for_cr3(target_cr3: PhysAddr, self_cpu: usize) -> Option<u64> {
+    if target_cr3 == 0 || target_cr3 == master_kernel_cr3() {
+        return None;
+    }
+    let self_bit = 1u64 << self_cpu.min(63);
+    PROCESS_VM_SPACES
+        .lock()
+        .iter()
+        .find(|s| s.pml4_phys == target_cr3)
+        .map(|s| s.touched_cpus & !self_bit)
 }
 
 fn is_loaded_on_cpu(root: PhysAddr) -> bool {

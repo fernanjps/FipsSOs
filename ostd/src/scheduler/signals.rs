@@ -210,6 +210,10 @@ pub(super) fn caught_signal(entry: &super::ProcessSlotDescriptor) -> Option<usiz
     (1..32).find(|&sig| pending & (1 << sig) != 0 && entry.sig_actions[sig].handler > 1)
 }
 
+pub(super) fn caught_signal_present(entry: &super::ProcessSlotDescriptor) -> bool {
+    caught_signal(entry).is_some()
+}
+
 fn pop_sig_from_entry(entry: &mut super::slots::ProcessSlotDescriptor) -> Option<(usize, SigActionSpec, u64)> {
     let sig = caught_signal(entry)?;
     let spec = entry.sig_actions[sig];

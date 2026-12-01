@@ -251,3 +251,9 @@ pub fn has_readable(sid: u64) -> bool {
         .map(|s| !s.rx_queue.is_empty() || s.read_shutdown)
         .unwrap_or(false)
 }
+
+pub fn set_rcv_timeout_ms(sid: u64, ms: u64) {
+    if let Some(s) = UDP_SOCKETS.lock().get_mut(&sid) {
+        s.rcv_timeout_ms = ms.clamp(100, 60_000);
+    }
+}

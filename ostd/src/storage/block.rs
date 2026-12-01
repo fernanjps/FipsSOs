@@ -87,8 +87,12 @@ pub fn wait_irq_epoch(
             core::arch::asm!("pushfq", "pop {}", out(reg) rflags, options(nomem, preserves_flags));
         }
         let orig_if = (rflags & (1 << 9)) != 0;
-        let can_irq_wait =
-            crate::scheduler::is_boot_complete() && crate::sync::current_cpu_spinlock_depth() == 0;
+        // Hardware MSI vectors (0x41 e1000e, 0x42 AHCI, 0x43 NVMe) are routed to BSP (CPU 0).
+        // Only CPU 0 should `hlt` awaiting an MSI; APs poll `is_done()`/`epoch` directly so
+        // they never stall for an entire 10 ms LAPIC timer tick per sector or packet.
+        let can_irq_wait = crate::arch::current_cpu_index() == 0
+            && crate::scheduler::is_boot_complete()
+            && crate::sync::current_cpu_spinlock_depth() == 0;
 
         if is_done() {
             if can_irq_wait && !orig_if && epoch.load(Ordering::Acquire) == prev_epoch {
@@ -239,13 +243,7 @@ pub fn read_device_sectors_cached(dev: BlockDeviceId, lba: u64, sector_count: us
     if dst.len() < sector_count.saturating_mul(BLOCK_SECTOR_SIZE) {
         return Err("Buffer destino demasiado pequeno");
     }
-    for i in 0..sector_count {
-        let off = i * BLOCK_SECTOR_SIZE;
-        let mut sec = [0u8; BLOCK_SECTOR_SIZE];
-        super::cache::read_cached_sector(dev, lba + i as u64, &mut sec)?;
-        dst[off..off + BLOCK_SECTOR_SIZE].copy_from_slice(&sec);
-    }
-    Ok(())
+    super::cache::read_cached_sectors_batch(dev, lba, sector_count, dst)
 }
 
 pub fn write_device_sectors_writeback(dev: BlockDeviceId, lba: u64, sector_count: usize, src: &[u8]) -> Result<(), &'static str> {

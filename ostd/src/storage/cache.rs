@@ -292,6 +292,73 @@ pub fn read_cached_sector(
     Ok(())
 }
 
+/// Reads `sector_count` contiguous sectors from `(dev, lba)` using a single multi-sector DMA
+/// command whenever a 2..=8 sector range misses the cache cleanly (up to 8x fewer NVMe/AHCI IOs).
+pub fn read_cached_sectors_batch(
+    dev: BlockDeviceId,
+    lba: u64,
+    sector_count: usize,
+    dst: &mut [u8],
+) -> Result<(), &'static str> {
+    if sector_count == 0 {
+        return Ok(());
+    }
+    if sector_count == 1 {
+        let mut sec = [0u8; BLOCK_SECTOR_SIZE];
+        read_cached_sector(dev, lba, &mut sec)?;
+        dst[..BLOCK_SECTOR_SIZE].copy_from_slice(&sec);
+        return Ok(());
+    }
+    if sector_count <= 8 {
+        let dk = dev_key(dev);
+        let (all_hit, any_hit) = {
+            let mut cache = BLOCK_CACHE.lock();
+            let mut hits = 0usize;
+            for i in 0..sector_count {
+                if let Some(&idx) = cache.index.get(&(dk, lba + i as u64)) {
+                    cache.slots[idx].referenced = true;
+                    let off = i * BLOCK_SECTOR_SIZE;
+                    dst[off..off + BLOCK_SECTOR_SIZE].copy_from_slice(&cache.slots[idx].data);
+                    hits += 1;
+                }
+            }
+            (hits == sector_count, hits > 0)
+        };
+        if all_hit {
+            CACHE_HITS.fetch_add(sector_count as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+        if !any_hit {
+            let _io = CACHE_IO.lock();
+            let still_none = {
+                let cache = BLOCK_CACHE.lock();
+                (0..sector_count).all(|i| !cache.index.contains_key(&(dk, lba + i as u64)))
+            };
+            if still_none {
+                let bytes = sector_count * BLOCK_SECTOR_SIZE;
+                CACHE_MISSES.fetch_add(sector_count as u64, Ordering::Relaxed);
+                raw_read_device_sectors(dev, lba, sector_count, &mut dst[..bytes])?;
+                for i in 0..sector_count {
+                    let off = i * BLOCK_SECTOR_SIZE;
+                    let mut sec = [0u8; BLOCK_SECTOR_SIZE];
+                    sec.copy_from_slice(&dst[off..off + BLOCK_SECTOR_SIZE]);
+                    if let Some(newer) = ensure_slot_and_insert(dev, lba + i as u64, &sec, false, false)? {
+                        dst[off..off + BLOCK_SECTOR_SIZE].copy_from_slice(&newer);
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    for i in 0..sector_count {
+        let off = i * BLOCK_SECTOR_SIZE;
+        let mut sec = [0u8; BLOCK_SECTOR_SIZE];
+        read_cached_sector(dev, lba + i as u64, &mut sec)?;
+        dst[off..off + BLOCK_SECTOR_SIZE].copy_from_slice(&sec);
+    }
+    Ok(())
+}
+
 /// Writes a single 512-byte sector to `(dev, lba)` in either write-through or writeback mode.
 pub fn write_cached_sector(
     dev: BlockDeviceId,

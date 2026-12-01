@@ -89,7 +89,8 @@ pub fn slot_live_ticks(slot: u64) -> u64 {
 }
 
 pub(super) fn free_child_index(table: &[ProcessSlotDescriptor; MAX_PROCESSES]) -> Option<usize> {
-    (6..MAX_PROCESSES).chain(2..6).find(|&i| {
+    // Slot 5 belongs to the kernel downloader and is excluded from Ring 3 dispatch.
+    (6..MAX_PROCESSES).chain(2..SLOT_BG_DOWNLOADER as usize).find(|&i| {
         table[i].state == TaskSlotState::Free && !is_slot_reclaim_pending(i as u64)
     })
 }

@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v7.4)
+# FipSOs Architecture & Phase History (v0.1 – v7.5)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v7.4; see Archive for v1 – v5)
+## 3. Phase History (v6.0 – v7.5; see Archive for v1 – v5)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -95,6 +95,10 @@ Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md
   - **Scheduler & Spawn Hardening:** Added `SYS_FIPS_SPAWN = 502` (`spawn_sys.rs` + `spawn_smp_exec_task`) for non-blocking ELF64 external GUI launch from `desktop_ui.elf`, cleared `vmo_cache`/`regions` in `destroy_registered_space`, and added a 50 ms `RESCHED_IPI_VECTOR` remote-core exit barrier in `ostd/src/scheduler/signals.rs` before address-space teardown.
   - **Compositor Window Server (`cpp_userland/ui_ipc_server.*`, `desktop_ui.cpp`, `ui_wm.cpp`, `ui_split_dock.cpp`, `ui_start_menu.cpp`):** Turned `desktop_ui.elf` into a 16-slot (`0..7` native, `8..15` external) non-blocking compositor speaking binary protocol `FIPS_WM_PROTO_V1` (`HELLO/CREATE_WINDOW`, `COMMIT_FRAME` with damage rects, `EVENT` mouse/key/focus/close, `DESTROY_WINDOW`), integrating external windows into the active Split Dock theme (`Atardecer` / `Grafito` / `Claro`), `Super+K` kill, EOF/EPIPE cleanup, and deterministic `ipc_server_shutdown()`.
   - **Native SDK & External Apps (`libs/libfipsos/`, `cpp_userland/`):** Built self-contained freestanding C++20 client SDK `fipsos_wm.{hpp,cpp}` (`fips_win_create`, `fips_win_framebuffer`, `fips_win_commit`, `fips_win_poll_event`, `fips_win_destroy`) and packaged independent external Ring 3 ELF clients `/bin/fips_calc.elf` and `/bin/fips_hello_win.elf` (including `--bad-proto` bounds/safety test).
+- **v7.5 (Async SMP `fork()`/`wait4()`, Outbound TCP/DNS & Alpine `apk`, SATA AHCI `ext2` & UI/Calc Hardening):**
+  - **Asynchronous SMP `fork()`/`vfork()`, Cooperative `wait4()` & `#!` Shebang `execve` (`ostd/src/scheduler/{sleep,slots,preempt}.rs`, `ostd/src/mm/vm_space/{mod,tlb,cloning}.rs`, `ostd/src/arch/x86_64/syscall*.rs`, `linux_abi/src/syscall/{process,fs,exec_sys,mod}.rs`):** Replaced synchronous `ForkChild` blocking with `spawn_smp_clone_task` CoW `Ready` scheduling returning `child_pid` immediately for concurrent `pipe`+`fork` pipelines, Alpine subshells, and `apk` triggers; added restartable cooperative `SleepKind::WaitChild` / `SleepKind::RetryIo` parking (with immediate child-exit and pipe I/O wakeups), `WNOHANG`, `-EINTR`, POSIX `WIFEXITED`/`WIFSIGNALED` status encoding, signal delivery on `YieldOrBlock`/`Exit`, `reset_sigactions_for_exec`, POSIX `#!` shebang script resolution in `sys_execve`, per-`ProcessVmSpace` `touched_cpus` (`mm_cpumask`) TLB shootdown filtering (avoiding unnecessary IPIs on unpublished `execve` PML4s), and deterministic CoW frame reclamation (`UsedFr delta = +0`).
+  - **Hardened Outbound TCP/UDP/DNS & Alpine `apk` ABI (`ostd/src/net/{tcp_client,tcp_rx,udp,mod}.rs`, `linux_abi/src/syscall/{net_sys,sock_ipc,fs_dir,compat,musl_compat,dispatch_ext}.rs`, `docker_fips.c`):** Added `tcp_rx.rs` with handshake completion (`SynSent`), `RST` handling, wrapped sequence overlap & out-of-order dup-ACKs, dynamic receive-window flow control (`65535`), 15 s `SO_RCVTIMEO` (eliminating 300 ms fake-EOF truncation), `SOCK_CLOEXEC`/`SOCK_NONBLOCK` propagation, real `SO_ERROR`/`SO_TYPE`/`SO_RCVTIMEO` options, `POLLHUP`/`POLLERR` readiness, real `dirfd` resolution in `sys_unlinkat` + unified `O_NOFOLLOW` `sys_openat`, `SYS_FLOCK`/`SYS_GETTIMEOFDAY`/`SYS_RENAMEAT2`/xattr `-EOPNOTSUPP`, `chown`/`fchown`/`utimensat`, and automatic `/etc/resolv.conf` container sync verified with Alpine 3.24.4 `nslookup`, `wget`, and `/sbin/apk` (`--version`, `update`, `add fipsdemo` with `busybox` trigger execution, and running `/usr/bin/fipsdemo` on `/mnt/ext2`).
+  - **SATA AHCI `ext2` (GPT/MBR), Multi-Sector Block Cache & `1024x768` UI / Calculator Fixes (`ostd/src/storage/{gpt,block,cache}.rs`, `linux_abi/src/ext2/mod.rs`, `cpp_userland/{fips_calc,ui_explorer,ui_apps}.cpp`):** Added legacy MBR partition scanning alongside UEFI GPT and multi-controller NVMe + SATA AHCI mounting of `/mnt/ext2` (with dynamic `mounted_block_device()` in `sys_fsync`, enabling Alpine & `fipsos_ui.conf` in VirtualBox without NVMe); fixed AP `wait_irq_epoch` MSI polling and added 8-sector batch cache refill (`read_cached_sectors_batch`); upgraded `fips_calc.cpp` with `.` decimal button and SSE2 `double` arithmetic (`85 / 7 = 12.142857`, `1.5 + 2.25 = 3.75`, clean integer `7 * 6 = 42`); fixed right-edge button overflow in `Explorador VFS` (`Nuevo [N]`) and `Centro de Aplicaciones` (`Guardar Dsk`) across `1024x768` and `1280x800`.
 
 ---
 

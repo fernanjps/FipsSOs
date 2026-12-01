@@ -215,6 +215,17 @@ pub fn read_all_by_path(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
 }
 
 
+fn pipe_retry_action(rc: i64) -> SyscallAction {
+    if rc == fs::PIPE_RETRY_SENTINEL as i64 {
+        if ostd::scheduler::has_pending_caught_signal() {
+            return SyscallAction::Continue((-4i64) as u64); // -EINTR
+        }
+        let deadline = ostd::arch::idt::timer_ticks().saturating_add(2);
+        return SyscallAction::Sleep(ostd::scheduler::Sleep::retry_io(deadline));
+    }
+    SyscallAction::Continue(rc as u64)
+}
+
 /// Top-level Linux `x86_64` ABI syscall dispatcher invoked from `ostd::arch::syscall`.
 pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
     let syscall_num = frame.rax;
@@ -240,8 +251,8 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
         return SyscallAction::Continue((-9i64) as u64);
     }
     match syscall_num {
-        SYS_READ => SyscallAction::Continue(sys_read(arg0, arg1, arg2 as usize) as u64),
-        SYS_WRITE => SyscallAction::Continue(sys_write(arg0, arg1, arg2 as usize) as u64),
+        SYS_READ => pipe_retry_action(sys_read(arg0, arg1, arg2 as usize) as i64),
+        SYS_WRITE => pipe_retry_action(sys_write(arg0, arg1, arg2 as usize) as i64),
         SYS_OPEN => SyscallAction::Continue(sys_open(arg0, arg1, arg2) as u64),
         SYS_CLOSE => SyscallAction::Continue(sys_close(arg0) as u64),
         SYS_STAT => {
@@ -261,8 +272,8 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
         SYS_IOCTL => SyscallAction::Continue(sys_ioctl(arg0, arg1, arg2) as u64),
         SYS_PREAD64 => SyscallAction::Continue(sys_pread64(arg0, arg1, arg2 as usize, arg3 as usize) as u64),
         SYS_PWRITE64 => SyscallAction::Continue(sys_pwrite64(arg0, arg1, arg2 as usize, arg3 as usize) as u64),
-        SYS_READV => SyscallAction::Continue(sys_readv(arg0, arg1, arg2) as u64),
-        SYS_WRITEV => SyscallAction::Continue(sys_writev(arg0, arg1, arg2) as u64),
+        SYS_READV => pipe_retry_action(sys_readv(arg0, arg1, arg2)),
+        SYS_WRITEV => pipe_retry_action(sys_writev(arg0, arg1, arg2)),
         SYS_ACCESS => SyscallAction::Continue(sys_access(arg0, arg1) as u64),
         SYS_FACCESSAT => {
             SyscallAction::Continue(musl_compat::sys_faccessat(arg0 as i64, arg1, arg2, 0) as u64)
@@ -300,10 +311,7 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
             let ret = fs_dir::sys_unlinkat(arg0 as i64, arg1, arg2);
             SyscallAction::Continue(ret as u64)
         }
-        SYS_WAIT4 => {
-            let ret = sys_wait4(arg0 as i64, arg1, arg2, arg3);
-            SyscallAction::Continue(ret as u64)
-        }
+        SYS_WAIT4 => sys_wait4(arg0 as i64, arg1, arg2, arg3),
         SYS_GETCWD => {
             let ret = sys_getcwd(arg0, arg1 as usize);
             SyscallAction::Continue(ret as u64)
@@ -407,14 +415,7 @@ fn handle_exit_syscall(frame: &TrapFrame, exit_code: i32, is_group: bool) -> Sys
     if ostd::scheduler::is_slot_smp_task(exiting_slot) {
         return SyscallAction::ExitUser(exit_code);
     }
-    if ostd::arch::syscall::is_parent_fork() {
-        let child_pid = ostd::scheduler::active_pid();
-        let target_parent_cr3 = peek_parent_cr3().unwrap_or_else(master_kernel_cr3);
-        ostd::early_println!(
-            "[linux_abi::syscall] sys_exit(status={}) PID={} (RIP={:#x}) | CR3: {:#x} -> {:#x}",
-            exit_code, child_pid, frame.user_rip, exiting_cr3, target_parent_cr3
-        );
-    } else if has_parent_context() {
+    if has_parent_context() {
         let target_parent_cr3 = peek_parent_cr3().unwrap_or_else(master_kernel_cr3);
         ostd::scheduler::reset_slot_capabilities(exiting_slot);
         SchedulerRegistry::finish_child_exec(exit_code, frame.user_rip);
