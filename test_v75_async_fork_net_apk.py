@@ -271,8 +271,8 @@ def main() -> int:
             assert ok, f"Main boot failed:\n{base.read_serial()[-1500:]}"
 
             boot_log = base.strip_ansi(base.read_serial())
-            assert "FipSOs v7.5.1" in boot_log, f"Missing FipSOs v7.5.1 banner:\n{boot_log[:2500]}"
-            v73.run_cli_cmd(qmp, "uname -a", "7.5.1-FipSOs")
+            assert "FipSOs v7.6" in boot_log, f"Missing FipSOs v7.6 banner:\n{boot_log[:2500]}"
+            v73.run_cli_cmd(qmp, "uname -a", "7.6.0-FipSOs")
 
             # 1. Async SMP fork + 48 KiB concurrent pipe + WNOHANG + WIFEXITED + WIFSIGNALED + UsedFr delta=0
             used_before = v73.parse_used_frames(qmp)

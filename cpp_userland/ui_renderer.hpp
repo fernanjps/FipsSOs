@@ -141,6 +141,13 @@ struct CompositorState {
     int            dragging_win;
     int            drag_off_x;
     int            drag_off_y;
+    int            resizing_win;
+    int            resize_orig_mx;
+    int            resize_orig_my;
+    int            resize_start_w;
+    int            resize_start_h;
+    int            resize_preview_w;
+    int            resize_preview_h;
     uint32_t       theme_id;      // 0=Atardecer, 1=Grafito, 2=Claro
     uint32_t       dock_size;     // 0=Compacto, 1=Normal, 2=Grande
     uint32_t       wp_anim_mode;  // 0=Estatico, 1=Atardecer Animado (Solo AC)

@@ -143,7 +143,7 @@ void terminal_init() noexcept {
     g_ui.term_input_len  = 0;
     g_ui.term_line_count = 0;
     g_ui.term_scroll     = 0;
-    terminal_append_line("FipSOs v7.5.1 Terminal Integrada (C++20 | /mnt/fat0 | /mnt/ext2)");
+    terminal_append_line("FipSOs v7.6 Terminal Integrada (C++20 | /mnt/fat0 | /mnt/ext2)");
     terminal_append_line("Escribe 'help' para comandos o 'lua'/'tcc'/'ls'/'theme'.");
 }
 

@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v7.5.1)
+# FipSOs Architecture & Phase History (v0.1 – v7.6)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -28,7 +28,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 - **`ostd/src/bus/` & `storage/` & `net/`**: `ecam.rs`, `msi.rs`, `usb/xhci*.rs`, `ahci.rs`, `nvme.rs`, `cache.rs`, `gpt.rs`, `e1000.rs`, `rx_dispatch.rs`, `loopback.rs`, `udp.rs`, `dns.rs`, `remote_shell.rs`.
 - **`kernel_objects/src/`**: `lib.rs`, `object.rs`, `handle.rs`, `vmo.rs` (`VmoBacking::PagedFrames`, up to 8 MiB), `channel.rs`, `service.rs` (`ServiceListener` named registry), `executor.rs`, `process.rs`, `thread.rs`.
 - **`linux_abi/src/syscall/`**: `mod.rs`, `cap_sys.rs`, `cap_ipc.rs` (`SYS_FIPS_CAP` cmds 10..18 + `VMO_MAPPINGS` tracking), `spawn_sys.rs` (`SYS_FIPS_SPAWN` 502), `sock_ipc.rs`, `fs.rs`, `epoll.rs`, `futex_sig.rs`, `process.rs`, `exec_sys.rs`, `mem.rs`, `musl_compat.rs`, `dispatch_ext.rs`, `sysinfo.rs`.
-- **`libs/libfipsos/` & `cpp_userland/`**: `fipsos_wm.hpp`, `fipsos_wm.cpp` (`FIPS_WM_PROTO_V1` client SDK), `desktop_ui.cpp`, `ui_ipc_server.cpp/.hpp`, `ui_wm.cpp`, `ui_split_dock.cpp`, `ui_start_menu.cpp`, `fips_calc.cpp`, `fips_hello_win.cpp`, `avatar_cpp.cpp`.
+- **`libs/libfipsos/` & `cpp_userland/`**: `fipsos_wm.h` (Pure C11 POD/`extern "C"` API), `fipsos_wm.hpp`, `fipsos_wm.cpp` (`FIPS_WM_PROTO_V2` dynamic VMO resize & multi-process IPC clipboard), `desktop_ui.cpp`, `ui_ipc_server.cpp/.hpp`, `ui_ipc_proto.cpp/.hpp`, `ui_app_manifest.cpp/.hpp` (`/etc/fipsos/apps.conf`), `ui_wm.cpp`, `ui_split_dock.cpp`, `ui_start_menu.cpp`, `fips_calc.cpp`, `fips_hello_win.cpp`, `fips_editor.cpp/.hpp`, `c_std_userland/fips_c_demo.c`, `avatar_cpp.cpp`.
 
 ---
 
@@ -105,6 +105,11 @@ Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md
 FipSOs runs its Daily Desktop and hardened Node / Intermediary modes on the same x86_64 SMP Framekernel. The Split Dock and `libfipsos` support native and Alpine software. The hardened mode uses a lightweight sandbox of approximately 59 MB for local AVX2 inference and isolated network and security labs with local or browser-based administration. The shared kernel enforces W^X and capability-based access through `HandleTable`, `Channel` and `Vmo`.
 
 The audit fixed syscall resume on caught signals, ordered CoW teardown before `wait4`, synchronized TLB shootdown with CR3 migration, and bounded disk DMA batches, network receive queues and shebang processing. Each `v7.x` implementation phase now closes with a `v7.x.1` Ring 0 audit that prioritizes compatibility through standard interfaces. The two QEMU regressions enforce `UsedFr delta = +0 frames` across fork/pipe teardown and the IPC desktop session.
+
+- **v7.6 (`libfipsos` v2 Dynamic VMO Resize & Multi-Process IPC Clipboard, Pure C11 API, Manifest Start Menu, & Decoupled `/bin/fips_editor.elf`):**
+  - **`FIPS_WM_PROTO_V2` (`cpp_userland/ui_ipc_proto.{hpp,cpp}`, `ui_ipc_server.{hpp,cpp}`, `ui_wm.cpp`, `ui_clipboard.hpp`):** Extended the `fipsos.wm.v1` compositor protocol (backwards-compatible with v1 clients) with dynamic window resize (`FIPS_EV_CONFIGURE` via bottom-right grip/border drag or `Super+G`/`Super+H`, client `FIPS_WM_OP_ATTACH_BUFFER` with new RO+MAP VMO verified via `CAP_VMO_INFO`, RO+NX remapping, deterministic unmap/close of the previous VMO, and `FIPS_WM_OP_ACK_RESIZE`) and bounded multi-process UTF-8 IPC clipboard (`FIPS_WM_OP_CLIPBOARD_SET`, `FIPS_WM_OP_CLIPBOARD_GET`, `FIPS_WM_OP_CLIPBOARD_DATA`, up to 4064 bytes shared between compositor and external processes).
+  - **Pure C11 API (`libs/libfipsos/fipsos_wm.h`, `fipsos_wm.hpp`, `fipsos_wm.cpp`):** Exposed a clean POD `extern "C"` header (`fipsos_wm.h`) with `fips_win_resize()`, `fips_clipboard_set()`, `fips_clipboard_get()`, `FIPS_EV_CONFIGURE`, and an internal event ring buffer so synchronous resize/clipboard RPCs never drop interleaved input events; verified with pure C11 client `/bin/fips_c_demo.elf` (`gcc -std=c11 -Werror`).
+  - **Monolith Decoupling & Dynamic Manifest (`cpp_userland/fips_editor.{cpp,ui.hpp}`, `ui_app_manifest.{hpp,cpp}`, `etc/fipsos/apps.conf`):** Extracted the graphical editor out of `desktop_ui.elf` into independent Ring 3 process `/bin/fips_editor.elf` (with real `/mnt/fat0` & `/disk` file editing, dynamic resize, and `Ctrl+C`/`Ctrl+V` IPC clipboard); removed `ui_editor.cpp` from `desktop_ui.elf` and replaced hardcoded Start Menu external app entries with dynamic discovery from `/etc/fipsos/apps.conf` (extensible via `/mnt/ext2/etc/fipsos/apps.conf` and `/disk/apps.conf`). Verified end-to-end in `test_v76_libfipsos_v2_decouple.py` with `UsedFr delta = +0 frames` across multi-resize, `SIGKILL`-during-resize, and multi-process clipboard tests.
 
 ---
 

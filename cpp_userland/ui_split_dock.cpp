@@ -74,8 +74,9 @@ void draw_chevron_up_glyph(int bx, int by, int bw, int bh, uint32_t rgb) noexcep
 
 void draw_win_icon_by_wid(int wid, int x, int y, int sz) noexcept {
     if (wid >= CompositorState::kNativeWinCount) {
-        if (ipc_server_is_calc(wid)) draw_icon_calc_sized(x, y, sz);
-        else                         draw_icon_ext_app_sized(x, y, sz);
+        if (ipc_server_is_calc(wid))        draw_icon_calc_sized(x, y, sz);
+        else if (ipc_server_is_editor(wid)) draw_icon_editor_sized(x, y, sz);
+        else                                draw_icon_ext_app_sized(x, y, sz);
         return;
     }
     if (wid == 2)      draw_icon_folder_sized(x, y, sz);

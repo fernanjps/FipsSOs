@@ -1,37 +1,17 @@
 #include "ui_start_menu.hpp"
+#include "ui_app_manifest.hpp"
 #include "ui_icons.hpp"
 #include "ui_split_dock.hpp"
 #include "ui_apps.hpp"
-#include "ui_editor.hpp"
 #include "ui_explorer.hpp"
 #include "ui_live_monitor.hpp"
 #include "ui_terminal.hpp"
+#include "ui_ipc_server.hpp"
 #include "ui_wm.hpp"
 
 namespace fipsos::ui {
 
 namespace {
-
-struct StartAppEntry {
-    const char* title;
-    const char* keywords;
-    int         wid;
-    int         kind;
-};
-
-constexpr int kStartAppCount = 10;
-constexpr StartAppEntry kStartApps[kStartAppCount] = {
-    {"Terminal",    "terminal tty consola shell sh",       4, 0},
-    {"Archivos",    "archivos explorador ext2 fat0 vfs",   2, 1},
-    {"Monitor",     "monitor kernel hw cpu perf ram",      0, 2},
-    {"Docker",      "docker contenedores network red",     3, 3},
-    {"Calculadora", "calc calculadora fips_calc ipc",     -1, 8},
-    {"Editor",      "editor codigo c lua txt",             5, 4},
-    {"Esfera 3D",   "esfera 3d phong sse2 visor",          1, 5},
-    {"Seguridad",   "seguridad ia firewall guard",         6, 6},
-    {"Ajustes",     "ajustes tema config prefs dock",      7, 7},
-    {"Hola IPC",    "hola demo hello ventana externa ipc",-2, 9},
-};
 
 char to_low(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
@@ -70,8 +50,9 @@ bool recent_matches_query(int idx) noexcept {
 
 bool app_matches_query(int idx) noexcept {
     if (g_ui.start_query_len == 0) return true;
-    return contains_ci(kStartApps[idx].title, g_ui.start_query) ||
-           contains_ci(kStartApps[idx].keywords, g_ui.start_query);
+    const StartAppEntry& e = app_manifest_get(idx);
+    return contains_ci(e.title, g_ui.start_query) ||
+           contains_ci(e.keywords, g_ui.start_query);
 }
 
 void draw_start_app_icon(int kind, int x, int y, int sz) noexcept {
@@ -114,27 +95,25 @@ void launch_start_app(int app_idx) noexcept {
     g_ui.start_open = false;
     g_ui.start_query[0] = '\0';
     g_ui.start_query_len = 0;
-    if (kStartApps[app_idx].wid < 0) {
-        const char* prog = (kStartApps[app_idx].wid == -1) ? "/bin/fips_calc.elf" : "/bin/fips_hello_win.elf";
-        const int64_t cpid = fipsos::sys_fips_spawn(prog, nullptr, nullptr, fipsos::SPAWN_AUTO_REAP);
+    const StartAppEntry& e = app_manifest_get(app_idx);
+    if (e.wid < 0 && e.exec_path[0] != '\0') {
+        const int64_t cpid = fipsos::sys_fips_spawn(e.exec_path, nullptr, nullptr, fipsos::SPAWN_AUTO_REAP);
         if (cpid > 0) {
             g_ui.app_launches += 1U;
             size_t p = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), 0, "IPC Spawn: ");
-            fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), p, kStartApps[app_idx].title);
+            fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), p, e.title);
         }
         compose_all_to_backbuf();
         flip_full();
         return;
     }
-    if (app_idx == 1) {
+    if (e.wid == 2) {
         open_explorer_at("/mnt/ext2");
-    } else if (app_idx == 3) {
+    } else if (e.wid == 3) {
         refresh_live_containers();
         open_window_instant(3);
-    } else if (app_idx == 8) {
-        open_window_instant(7);
     } else {
-        open_window_instant(kStartApps[app_idx].wid);
+        open_window_instant(e.wid);
     }
 }
 
@@ -151,8 +130,9 @@ void open_recent_entry(int rec_idx) noexcept {
     if (has_recent_suffix(name_copy, ".txt") || has_recent_suffix(name_copy, ".lua") ||
         has_recent_suffix(name_copy, ".c")   || has_recent_suffix(name_copy, ".h")   ||
         has_recent_suffix(name_copy, ".cfg") || has_recent_suffix(name_copy, ".log")) {
-        editor_open_file(path_copy, name_copy);
-        open_window_instant(5);
+        ipc_server_spawn_editor(path_copy, false);
+        compose_all_to_backbuf();
+        flip_full();
     } else {
         open_explorer_at("/mnt/ext2");
     }
@@ -292,16 +272,18 @@ void draw_start_menu() noexcept {
     }
 
     draw_text("Aplicaciones de Inicio", sx + 20, sy + 56, pal.text_primary);
+    const int app_cnt = app_manifest_count();
     int grid_pos = 0;
-    for (int i = 0; i < kStartAppCount; ++i) {
+    for (int i = 0; i < app_cnt && grid_pos < 10; ++i) {
         if (!app_matches_query(i)) continue;
+        const StartAppEntry& e = app_manifest_get(i);
         const int tx = sx + 18 + (grid_pos % 5) * 105;
         const int ty = sy + 76 + (grid_pos / 5) * 74;
         const bool hov = (g_ui.hover_start_tile == grid_pos) || pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, tx, ty, 97, 66);
         blend_round_rect(tx, ty, 97, 66, 10, hov ? pal.hover_fill : pal.card_bg, hov ? 216U : 178U);
         stroke_round_rect(tx, ty, 97, 66, 10, hov ? pal.accent : pal.card_border);
-        draw_start_app_icon(kStartApps[i].kind, tx + (97 - 28) / 2, ty + 8, 28);
-        draw_text_centered(kStartApps[i].title, tx, ty + 41, 97, 18, pal.text_primary);
+        draw_start_app_icon(e.kind, tx + (97 - 28) / 2, ty + 8, 28);
+        draw_text_centered(e.title, tx, ty + 41, 97, 18, pal.text_primary);
         ++grid_pos;
     }
 
@@ -327,7 +309,7 @@ void draw_start_menu() noexcept {
     }
 
     blend_rect(sx + 18, sy + sh - 48, sw - 36, 1, pal.is_light ? 0x6E5D88U : 0xFFFFFFU, 34U);
-    draw_text("FipSOs v7.5.1", sx + 18, sy + sh - 30, pal.accent_bright);
+    draw_text("FipSOs v7.6", sx + 18, sy + sh - 30, pal.accent_bright);
     draw_button(sx + 230, sy + sh - 39, 102, 27, "Volver TTY", 0x291A3BU, 0xA855F7U, 0xF8FAFCU);
     draw_button(sx + 338, sy + sh - 39, 96,  27, "Reiniciar",  0x382315U, 0xF59E0BU, 0xFEF3C7U);
     draw_button(sx + 440, sy + sh - 39, 96,  27, "Apagar",     0x401420U, 0xF43F5EU, 0xFFE4E6U);
@@ -360,7 +342,8 @@ void draw_quick_menu() noexcept {
 bool start_menu_handle_key(uint8_t key) noexcept {
     if (!g_ui.start_open) return false;
     if (key == '\n' || key == '\r') {
-        for (int i = 0; i < kStartAppCount; ++i) {
+        const int app_cnt = app_manifest_count();
+        for (int i = 0; i < app_cnt; ++i) {
             if (app_matches_query(i)) { launch_start_app(i); return true; }
         }
         for (int i = 0; i < g_ui.recent_count; ++i) {
@@ -406,8 +389,9 @@ bool start_menu_handle_left_click(int mx, int my) noexcept {
         fipsos::sys_reboot(fipsos::LINUX_REBOOT_MAGIC1, fipsos::LINUX_REBOOT_MAGIC2, fipsos::LINUX_REBOOT_CMD_POWER_OFF);
         return true;
     }
+    const int app_cnt = app_manifest_count();
     int grid_pos = 0;
-    for (int i = 0; i < kStartAppCount; ++i) {
+    for (int i = 0; i < app_cnt && grid_pos < 10; ++i) {
         if (!app_matches_query(i)) continue;
         const int tx = sx + 18 + (grid_pos % 5) * 105;
         const int ty = sy + 76 + (grid_pos / 5) * 74;
@@ -457,9 +441,10 @@ void start_menu_update_hover(int mx, int my) noexcept {
     if (g_ui.start_open) {
         int sx = 0, sy = 0, sw = 0, sh = 0;
         start_menu_rect(sx, sy, sw, sh);
+        const int app_cnt = app_manifest_count();
         int nt = -1;
         int grid_pos = 0;
-        for (int i = 0; i < kStartAppCount; ++i) {
+        for (int i = 0; i < app_cnt && grid_pos < 10; ++i) {
             if (!app_matches_query(i)) continue;
             const int tx = sx + 18 + (grid_pos % 5) * 105;
             const int ty = sy + 76 + (grid_pos / 5) * 74;

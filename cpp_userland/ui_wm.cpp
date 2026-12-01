@@ -7,9 +7,9 @@
 #include "ui_apps.hpp"
 #include "ui_live_monitor.hpp"
 #include "ui_terminal.hpp"
-#include "ui_editor.hpp"
 #include "ui_security.hpp"
 #include "ui_ipc_server.hpp"
+#include "fipsos_wm.h"
 
 namespace fipsos::ui {
 
@@ -152,9 +152,8 @@ void draw_floating_window(int wid, bool focused) noexcept {
     else if (wid == 2) draw_win_explorer(w, focused);
     else if (wid == 3) draw_win_appcenter(w, focused);
     else if (wid == 4) draw_win_terminal(w, focused);
-    else if (wid == 5) draw_win_editor(w, focused);
     else if (wid == 6) draw_win_security(w, focused);
-    else               draw_win_settings(w, focused);
+    else if (wid == 7) draw_win_settings(w, focused);
 }
 
 void compose_region_to_backbuf(int rx, int ry, int rw, int rh) noexcept {
@@ -206,6 +205,7 @@ void switch_workspace(int ws) noexcept {
     g_ui.start_open = false;
     g_ui.quick_menu_open = false;
     g_ui.dragging_win = -1;
+    g_ui.resizing_win = -1;
     for (int z = CompositorState::kWinCount - 1; z >= 0; --z) {
         const int wid = g_ui.z_order[z];
         if (g_ui.wins[wid].open && !g_ui.wins[wid].minimized && g_ui.wins[wid].workspace == ws) {
@@ -273,6 +273,20 @@ void wm_handle_left_press(int mx, int my) noexcept {
             return;
         }
         if (wid >= CompositorState::kNativeWinCount) {
+            const bool on_grip = (mx >= w.x + w.w - 14 && my >= w.y + w.h - 14) ||
+                                 (mx >= w.x + w.w - 5) || (my >= w.y + w.h - 5);
+            if (on_grip) {
+                g_ui.resizing_win     = wid;
+                g_ui.resize_orig_mx   = mx;
+                g_ui.resize_orig_my   = my;
+                g_ui.resize_start_w   = max_i(FIPS_WM_MIN_W, w.w - 2);
+                g_ui.resize_start_h   = max_i(FIPS_WM_MIN_H, w.h - 35);
+                g_ui.resize_preview_w = g_ui.resize_start_w;
+                g_ui.resize_preview_h = g_ui.resize_start_h;
+                compose_all_to_backbuf();
+                flip_full();
+                return;
+            }
             if (z_changed) {
                 compose_all_to_backbuf();
                 flip_full();
@@ -299,8 +313,6 @@ void wm_handle_left_press(int mx, int my) noexcept {
             explorer_handle_window_click(w, mx, my);
         } else if (wid == 4) {
             terminal_handle_window_click(w, mx, my);
-        } else if (wid == 5) {
-            editor_handle_window_click(w, mx, my);
         } else if (wid == 6) {
             security_handle_window_click(w, mx, my);
         } else if (wid == 7) {
@@ -320,6 +332,17 @@ void wm_handle_left_press(int mx, int my) noexcept {
 
 void wm_handle_pointer_motion(int mx, int my, uint8_t btns) noexcept {
     if ((btns & fipsos::MOUSE_BTN_LEFT) != 0U) {
+        if (g_ui.resizing_win >= CompositorState::kNativeWinCount) {
+            const int nw = clamp_i(g_ui.resize_start_w + (mx - g_ui.resize_orig_mx), FIPS_WM_MIN_W, FIPS_WM_MAX_W);
+            const int nh = clamp_i(g_ui.resize_start_h + (my - g_ui.resize_orig_my), FIPS_WM_MIN_H, FIPS_WM_MAX_H);
+            if (nw != g_ui.resize_preview_w || nh != g_ui.resize_preview_h) {
+                g_ui.resize_preview_w = nw;
+                g_ui.resize_preview_h = nh;
+                compose_all_to_backbuf();
+                flip_full();
+            }
+            return;
+        }
         if (g_ui.dragging_win >= 0) {
             FloatingWindow& w = g_ui.wins[g_ui.dragging_win];
             w.x = clamp_i(mx - g_ui.drag_off_x, 8, g_ui.screen_w - w.w - 8);

@@ -83,8 +83,8 @@ def main() -> int:
         assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
         boot_log = base.strip_ansi(base.read_serial())
-        assert "FipSOs v7.5.1" in boot_log, f"Missing FipSOs v7.5.1 banner:\n{boot_log[:2500]}"
-        v73.run_cli_cmd(qmp, "uname -a", "7.5.1-FipSOs")
+        assert "FipSOs v7.6" in boot_log, f"Missing FipSOs v7.6 banner:\n{boot_log[:2500]}"
+        v73.run_cli_cmd(qmp, "uname -a", "7.6.0-FipSOs")
 
         used_before = v73.parse_used_frames(qmp)
         print(f"[INFO] Baseline UsedFr before IPC GUI session = {used_before}")
@@ -215,7 +215,7 @@ def main() -> int:
             "3.24.4",
             timeout=45.0,
         )
-        assert "7.5.1-FipSOs" in alp_out, f"Unexpected Alpine uname:\n{alp_out}"
+        assert "7.6.0-FipSOs" in alp_out, f"Unexpected Alpine uname:\n{alp_out}"
         v73.run_cli_cmd(qmp, "docker rm alp74", "eliminado", timeout=15.0)
 
         full_log = base.strip_ansi(base.read_serial())

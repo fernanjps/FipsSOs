@@ -36,7 +36,7 @@ fn fipsos_main() {
     linux_abi::init();
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v7.5.1 activo (Async SMP fork | TCP/DNS apk | SATA ext2 | IPC WM | XSAVE64)."
+        "[FipSOs] Framekernel FipSOs v7.6 activo (libfipsos v2 | IPC Resize+Clipboard | Apps Manifest | SMP | XSAVE64)."
     );
 
     boot_checks::run_boot_diagnostics();

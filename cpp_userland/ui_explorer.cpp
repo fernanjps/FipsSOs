@@ -2,7 +2,7 @@
 #include "ui_wm.hpp"
 #include "ui_start_menu.hpp"
 #include "ui_apps.hpp"
-#include "ui_editor.hpp"
+#include "ui_ipc_server.hpp"
 #include "ui_img_preview.hpp"
 
 namespace fipsos::ui {
@@ -357,7 +357,7 @@ void explorer_edit_selected() noexcept {
     if (e.type != fipsos::DT_REG) return;
     char full_path[128];
     build_child_path(full_path, sizeof(full_path), g_ui.exp_dir, e.name);
-    editor_open_file(full_path, e.name);
+    ipc_server_spawn_editor(full_path, false);
 }
 
 void draw_win_explorer(const FloatingWindow& w, bool focused) noexcept {
@@ -488,7 +488,7 @@ bool explorer_handle_window_click(const FloatingWindow& w, int mx, int my) noexc
             else if (i == 2) explorer_scroll(CompositorState::kVisibleDirRows);
             else if (i == 3) explorer_execute_selected();
             else if (i == 4) explorer_edit_selected();
-            else editor_new_file(g_ui.exp_dir);
+            else ipc_server_spawn_editor(g_ui.exp_dir, true);
             return true;
         }
         bx += bw + 4;
