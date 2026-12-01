@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v7.5)
+# FipSOs Architecture & Phase History (v0.1 – v7.5.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v7.5; see Archive for v1 – v5)
+## 3. Phase History (v6.0 – v7.5.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -99,6 +99,12 @@ Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md
   - **Asynchronous SMP `fork()`/`vfork()`, Cooperative `wait4()` & `#!` Shebang `execve` (`ostd/src/scheduler/{sleep,slots,preempt}.rs`, `ostd/src/mm/vm_space/{mod,tlb,cloning}.rs`, `ostd/src/arch/x86_64/syscall*.rs`, `linux_abi/src/syscall/{process,fs,exec_sys,mod}.rs`):** Replaced synchronous `ForkChild` blocking with `spawn_smp_clone_task` CoW `Ready` scheduling returning `child_pid` immediately for concurrent `pipe`+`fork` pipelines, Alpine subshells, and `apk` triggers; added restartable cooperative `SleepKind::WaitChild` / `SleepKind::RetryIo` parking (with immediate child-exit and pipe I/O wakeups), `WNOHANG`, `-EINTR`, POSIX `WIFEXITED`/`WIFSIGNALED` status encoding, signal delivery on `YieldOrBlock`/`Exit`, `reset_sigactions_for_exec`, POSIX `#!` shebang script resolution in `sys_execve`, per-`ProcessVmSpace` `touched_cpus` (`mm_cpumask`) TLB shootdown filtering (avoiding unnecessary IPIs on unpublished `execve` PML4s), and deterministic CoW frame reclamation (`UsedFr delta = +0`).
   - **Hardened Outbound TCP/UDP/DNS & Alpine `apk` ABI (`ostd/src/net/{tcp_client,tcp_rx,udp,mod}.rs`, `linux_abi/src/syscall/{net_sys,sock_ipc,fs_dir,compat,musl_compat,dispatch_ext}.rs`, `docker_fips.c`):** Added `tcp_rx.rs` with handshake completion (`SynSent`), `RST` handling, wrapped sequence overlap & out-of-order dup-ACKs, dynamic receive-window flow control (`65535`), 15 s `SO_RCVTIMEO` (eliminating 300 ms fake-EOF truncation), `SOCK_CLOEXEC`/`SOCK_NONBLOCK` propagation, real `SO_ERROR`/`SO_TYPE`/`SO_RCVTIMEO` options, `POLLHUP`/`POLLERR` readiness, real `dirfd` resolution in `sys_unlinkat` + unified `O_NOFOLLOW` `sys_openat`, `SYS_FLOCK`/`SYS_GETTIMEOFDAY`/`SYS_RENAMEAT2`/xattr `-EOPNOTSUPP`, `chown`/`fchown`/`utimensat`, and automatic `/etc/resolv.conf` container sync verified with Alpine 3.24.4 `nslookup`, `wget`, and `/sbin/apk` (`--version`, `update`, `add fipsdemo` with `busybox` trigger execution, and running `/usr/bin/fipsdemo` on `/mnt/ext2`).
   - **SATA AHCI `ext2` (GPT/MBR), Multi-Sector Block Cache & `1024x768` UI / Calculator Fixes (`ostd/src/storage/{gpt,block,cache}.rs`, `linux_abi/src/ext2/mod.rs`, `cpp_userland/{fips_calc,ui_explorer,ui_apps}.cpp`):** Added legacy MBR partition scanning alongside UEFI GPT and multi-controller NVMe + SATA AHCI mounting of `/mnt/ext2` (with dynamic `mounted_block_device()` in `sys_fsync`, enabling Alpine & `fipsos_ui.conf` in VirtualBox without NVMe); fixed AP `wait_irq_epoch` MSI polling and added 8-sector batch cache refill (`read_cached_sectors_batch`); upgraded `fips_calc.cpp` with `.` decimal button and SSE2 `double` arithmetic (`85 / 7 = 12.142857`, `1.5 + 2.25 = 3.75`, clean integer `7 * 6 = 42`); fixed right-edge button overflow in `Explorador VFS` (`Nuevo [N]`) and `Centro de Aplicaciones` (`Guardar Dsk`) across `1024x768` and `1280x800`.
+
+### v7.5.1 Ring 0 audit
+
+FipSOs runs its Daily Desktop and hardened Node / Intermediary modes on the same x86_64 SMP Framekernel. The Split Dock and `libfipsos` support native and Alpine software. The hardened mode uses a lightweight sandbox of approximately 59 MB for local AVX2 inference and isolated network and security labs with local or browser-based administration. The shared kernel enforces W^X and capability-based access through `HandleTable`, `Channel` and `Vmo`.
+
+The audit fixed syscall resume on caught signals, ordered CoW teardown before `wait4`, synchronized TLB shootdown with CR3 migration, and bounded disk DMA batches, network receive queues and shebang processing. Each `v7.x` implementation phase now closes with a `v7.x.1` Ring 0 audit that prioritizes compatibility through standard interfaces. The two QEMU regressions enforce `UsedFr delta = +0 frames` across fork/pipe teardown and the IPC desktop session.
 
 ---
 

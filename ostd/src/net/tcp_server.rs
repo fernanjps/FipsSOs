@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use crate::sync::SpinLock;
 use super::arp_ipv4::{
-    build_tcp_frame, inspect_and_answer_arp, parse_tcp_frame, TcpParsedHeader,
+    build_tcp_frame, inspect_and_answer_arp, parse_tcp_frame, parse_tcp_segment, TcpParsedHeader,
 };
 use super::e1000::PKT_BUF_SIZE;
 use super::tcp_client::{
@@ -81,33 +81,15 @@ fn match_inbound_tcp<'a>(
     frame: &'a [u8],
     expected_local_port: u16,
 ) -> Option<([u8; 6], [u8; 4], u16, TcpParsedHeader, &'a [u8])> {
-    if frame.len() < 54 {
-        return None;
-    }
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    if ethertype != 0x0800 {
-        return None;
-    }
-    let ip_hdr = &frame[14..];
-    let ihl = ((ip_hdr[0] & 0x0F) as usize) * 4;
-    if ihl < 20 || ip_hdr.len() < ihl + 20 || ip_hdr[9] != 6 {
-        return None;
-    }
-    let src_ip = [ip_hdr[12], ip_hdr[13], ip_hdr[14], ip_hdr[15]];
-    let dst_ip = [ip_hdr[16], ip_hdr[17], ip_hdr[18], ip_hdr[19]];
+    let (src_ip, dst_ip, src_port, dst_port, parsed, payload) = parse_tcp_segment(frame)?;
     let local_ip = current_ipv4();
     if dst_ip != local_ip && dst_ip != [10, 0, 2, 15] {
         return None;
     }
-    let tcp_hdr = &ip_hdr[ihl..];
-    let src_port = u16::from_be_bytes([tcp_hdr[0], tcp_hdr[1]]);
-    let dst_port = u16::from_be_bytes([tcp_hdr[2], tcp_hdr[3]]);
     if dst_port != expected_local_port {
         return None;
     }
     let src_mac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
-    let (parsed, payload) =
-        parse_tcp_frame(frame, dst_ip, src_ip, expected_local_port, src_port)?;
     Some((src_mac, src_ip, src_port, parsed, payload))
 }
 
@@ -145,6 +127,9 @@ pub fn accept(listener_sock_id: u64) -> Result<u64, i64> {
             };
             if let Some(pkt_len) = maybe_frame {
                 let frame = &rx_buf[..pkt_len];
+                if super::rx_dispatch::parse_and_deliver_udp_frame(frame) {
+                    continue;
+                }
                 {
                     let mut guard = NET_STACK.lock();
                     let _ = inspect_and_answer_arp(&mut guard.nic, frame, local_mac);
@@ -202,6 +187,9 @@ pub fn accept(listener_sock_id: u64) -> Result<u64, i64> {
         };
         if let Some(pkt_len) = maybe_frame {
             let frame = &rx_buf[..pkt_len];
+            if super::rx_dispatch::parse_and_deliver_udp_frame(frame) {
+                continue;
+            }
             {
                 let mut guard = NET_STACK.lock();
                 let _ = inspect_and_answer_arp(&mut guard.nic, frame, local_mac);
@@ -214,7 +202,7 @@ pub fn accept(listener_sock_id: u64) -> Result<u64, i64> {
                     && hdr.seq_num == rcv_nxt
                 {
                     let final_rcv = rcv_nxt.wrapping_add(payload.len() as u32);
-                    let client_sock = insert_accepted_connection(
+                    return insert_accepted_connection(
                         port,
                         client_ip,
                         client_port,
@@ -224,7 +212,6 @@ pub fn accept(listener_sock_id: u64) -> Result<u64, i64> {
                         final_rcv,
                         payload,
                     );
-                    return Ok(client_sock);
                 }
             }
         } else {
@@ -237,14 +224,15 @@ pub fn accept(listener_sock_id: u64) -> Result<u64, i64> {
 
 #[derive(Debug, Clone, Copy)]
 struct PendingSyn {
-    port: u16,
     local_mac: [u8; 6],
     client_mac: [u8; 6],
     snd_nxt: u32,
     rcv_nxt: u32,
+    deadline: u64,
 }
 
-static PENDING_SYNS: SpinLock<BTreeMap<([u8; 4], u16), PendingSyn>> =
+const MAX_PENDING_SYNS: usize = 32;
+static PENDING_SYNS: SpinLock<BTreeMap<(u16, [u8; 4], u16), PendingSyn>> =
     SpinLock::new(BTreeMap::new());
 static RX_BACKLOG: SpinLock<VecDeque<Vec<u8>>> = SpinLock::new(VecDeque::new());
 
@@ -255,8 +243,12 @@ pub fn enqueue_rx_frame(frame: &[u8]) {
         return;
     }
     if let Some(mut q) = RX_BACKLOG.try_lock() {
-        if q.len() < 16 {
-            q.push_back(frame.to_vec());
+        let mut packet = Vec::new();
+        if q.len() < 16 && frame.len() <= PKT_BUF_SIZE
+            && q.try_reserve(1).is_ok() && packet.try_reserve_exact(frame.len()).is_ok()
+        {
+            packet.extend_from_slice(frame);
+            q.push_back(packet);
         }
     }
 }
@@ -288,6 +280,9 @@ pub fn try_accept_nonblocking(listener_sock_id: u64) -> Option<u64> {
             guard.nic.receive_frame(&mut rx_buf)?
         };
         let frame = &rx_buf[..pkt_len];
+        if super::rx_dispatch::parse_and_deliver_udp_frame(frame) {
+            continue;
+        }
         if let Some(mut guard) = NET_STACK.try_lock() {
             let _ = inspect_and_answer_arp(&mut guard.nic, frame, local_mac);
         }
@@ -295,6 +290,7 @@ pub fn try_accept_nonblocking(listener_sock_id: u64) -> Option<u64> {
             continue;
         };
 
+        let peer = (port, src_ip, src_port);
         if (hdr.flags & TCP_FLAG_SYN) != 0 && (hdr.flags & TCP_FLAG_ACK) == 0 {
             let server_isn: u32 = ((read_tsc() as u32) ^ 0x5A3C_9E17).wrapping_add(1);
             let rcv_nxt = hdr.seq_num.wrapping_add(1);
@@ -316,36 +312,45 @@ pub fn try_accept_nonblocking(listener_sock_id: u64) -> Option<u64> {
             if let Some(mut guard) = NET_STACK.try_lock() {
                 if guard.nic.transmit_frame(&synack[..synack_len]) {
                     if let Some(mut syns) = PENDING_SYNS.try_lock() {
+                        syns.retain(|_, pending| !crate::time::tsc_expired(pending.deadline));
+                        if syns.len() == MAX_PENDING_SYNS && !syns.contains_key(&peer) {
+                            continue;
+                        }
                         syns.insert(
-                            (src_ip, src_port),
+                            peer,
                             PendingSyn {
-                                port,
                                 local_mac,
                                 client_mac: src_mac,
                                 snd_nxt: server_isn.wrapping_add(1),
                                 rcv_nxt,
+                                deadline: crate::time::tsc_deadline_ms(3000),
                             },
                         );
                     }
                 }
             }
         } else if (hdr.flags & TCP_FLAG_ACK) != 0 {
-            let pending = PENDING_SYNS.try_lock().and_then(|mut syns| syns.remove(&(src_ip, src_port)));
-            if let Some(p) = pending {
-                if p.port == port && hdr.ack_num == p.snd_nxt && hdr.seq_num == p.rcv_nxt {
-                    let final_rcv = p.rcv_nxt.wrapping_add(payload.len() as u32);
-                    let sock = insert_accepted_connection(
-                        port,
-                        src_ip,
-                        src_port,
-                        p.local_mac,
-                        p.client_mac,
-                        p.snd_nxt,
-                        final_rcv,
-                        payload,
-                    );
-                    return Some(sock);
+            let pending = PENDING_SYNS.try_lock().and_then(|mut syns| {
+                let p = syns.get(&peer)?;
+                if crate::time::tsc_expired(p.deadline) {
+                    syns.remove(&peer);
+                } else if hdr.ack_num == p.snd_nxt && hdr.seq_num == p.rcv_nxt {
+                    return syns.remove(&peer);
                 }
+                None
+            });
+            if let Some(p) = pending {
+                let final_rcv = p.rcv_nxt.wrapping_add(payload.len() as u32);
+                return insert_accepted_connection(
+                    port,
+                    src_ip,
+                    src_port,
+                    p.local_mac,
+                    p.client_mac,
+                    p.snd_nxt,
+                    final_rcv,
+                    payload,
+                ).ok();
             }
         }
     }

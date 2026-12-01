@@ -322,14 +322,8 @@ pub fn build_tcp_frame(
     total_len
 }
 
-pub fn parse_tcp_frame<'a>(
-    frame: &'a [u8],
-    expected_local_ip: [u8; 4],
-    expected_remote_ip: [u8; 4],
-    expected_local_port: u16,
-    expected_remote_port: u16,
-) -> Option<(TcpParsedHeader, &'a [u8])> {
-    if frame.len() < 54 {
+pub(super) fn ipv4_transport_payload(frame: &[u8], protocol: u8) -> Option<([u8; 4], [u8; 4], &[u8])> {
+    if frame.len() < 34 {
         return None;
     }
     let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
@@ -339,49 +333,60 @@ pub fn parse_tcp_frame<'a>(
     let ip_hdr = &frame[14..];
     let version = ip_hdr[0] >> 4;
     let ihl = ((ip_hdr[0] & 0x0F) as usize) * 4;
-    if version != 4 || ihl < 20 || ip_hdr.len() < ihl + 20 {
+    if version != 4 || ihl < 20 || ip_hdr.len() < ihl {
         return None;
     }
     let ip_total_len = u16::from_be_bytes([ip_hdr[2], ip_hdr[3]]) as usize;
-    if ip_hdr.len() < ip_total_len || ip_total_len < ihl + 20 {
-        return None;
-    }
-    let proto = ip_hdr[9];
-    if proto != IPPROTO_TCP {
+    let fragment = u16::from_be_bytes([ip_hdr[6], ip_hdr[7]]);
+    if ip_hdr.len() < ip_total_len || ip_total_len < ihl
+        || ip_hdr[9] != protocol || fragment & 0x3fff != 0
+        || internet_checksum(&ip_hdr[..ihl]) != 0
+    {
         return None;
     }
     let src_ip = [ip_hdr[12], ip_hdr[13], ip_hdr[14], ip_hdr[15]];
     let dst_ip = [ip_hdr[16], ip_hdr[17], ip_hdr[18], ip_hdr[19]];
-    if src_ip != expected_remote_ip || dst_ip != expected_local_ip {
+    Some((src_ip, dst_ip, &ip_hdr[ihl..ip_total_len]))
+}
+
+pub(super) fn parse_tcp_segment(frame: &[u8]) -> Option<([u8; 4], [u8; 4], u16, u16, TcpParsedHeader, &[u8])> {
+    let (src_ip, dst_ip, tcp_hdr) = ipv4_transport_payload(frame, IPPROTO_TCP)?;
+    if tcp_hdr.len() < 20 || l4_pseudo_checksum(src_ip, dst_ip, IPPROTO_TCP, tcp_hdr) != 0 {
         return None;
     }
-
-    let tcp_hdr = &ip_hdr[ihl..];
     let src_port = u16::from_be_bytes([tcp_hdr[0], tcp_hdr[1]]);
     let dst_port = u16::from_be_bytes([tcp_hdr[2], tcp_hdr[3]]);
-    if src_port != expected_remote_port || dst_port != expected_local_port {
-        return None;
-    }
 
     let seq_num = u32::from_be_bytes([tcp_hdr[4], tcp_hdr[5], tcp_hdr[6], tcp_hdr[7]]);
     let ack_num = u32::from_be_bytes([tcp_hdr[8], tcp_hdr[9], tcp_hdr[10], tcp_hdr[11]]);
     let data_offset = ((tcp_hdr[12] >> 4) as usize) * 4;
-    if data_offset < 20 || ihl + data_offset > ip_total_len {
+    if data_offset < 20 || data_offset > tcp_hdr.len() {
         return None;
     }
     let flags = tcp_hdr[13];
     let window = u16::from_be_bytes([tcp_hdr[14], tcp_hdr[15]]);
 
-    let payload_len = ip_total_len - (ihl + data_offset);
-    let payload = &ip_hdr[ihl + data_offset..ihl + data_offset + payload_len];
-
     Some((
+        src_ip, dst_ip, src_port, dst_port,
         TcpParsedHeader {
             seq_num,
             ack_num,
             flags,
             window,
         },
-        payload,
+        &tcp_hdr[data_offset..],
     ))
+}
+
+pub fn parse_tcp_frame(
+    frame: &[u8],
+    expected_local_ip: [u8; 4],
+    expected_remote_ip: [u8; 4],
+    expected_local_port: u16,
+    expected_remote_port: u16,
+) -> Option<(TcpParsedHeader, &[u8])> {
+    let (src_ip, dst_ip, src_port, dst_port, header, payload) = parse_tcp_segment(frame)?;
+    (src_ip == expected_remote_ip && dst_ip == expected_local_ip
+        && src_port == expected_remote_port && dst_port == expected_local_port)
+        .then_some((header, payload))
 }

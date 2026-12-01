@@ -78,52 +78,60 @@ fn verify_gpt_header_crc(hdr: &[u8; BLOCK_SECTOR_SIZE]) -> Option<usize> {
 
 /// Parses valid UEFI GPT partition entries from hardware block device `dev`.
 pub fn parse_gpt_partitions(dev: BlockDeviceId) -> Vec<BlockPartition> {
+    read_primary_gpt(dev).map_or_else(Vec::new, |gpt| gpt.parts)
+}
+
+struct PrimaryGpt {
+    header: [u8; BLOCK_SECTOR_SIZE],
+    entries: Vec<u8>,
+    parts: Vec<BlockPartition>,
+}
+
+fn read_primary_gpt(dev: BlockDeviceId) -> Option<PrimaryGpt> {
     let mut parts = Vec::new();
     if !is_device_ready(dev) {
-        return parts;
+        return None;
     }
     let total_sectors = device_total_sectors(dev);
     if total_sectors < 68 {
-        return parts;
+        return None;
     }
 
     let mut hdr = [0u8; BLOCK_SECTOR_SIZE];
     if read_device_sectors_cached(dev, 1, 1, &mut hdr).is_err() || verify_gpt_header_crc(&hdr).is_none() {
-        return parts;
+        return None;
     }
 
     let entry_lba = u64::from_le_bytes([
         hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], hdr[79],
     ]);
-    let num_entries = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]).min(128) as usize;
+    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().ok()?) as usize;
     let entry_size = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]) as usize;
     let expected_entries_crc = u32::from_le_bytes([hdr[88], hdr[89], hdr[90], hdr[91]]);
+    let first_usable = u64::from_le_bytes(hdr[40..48].try_into().ok()?);
+    let last_usable = u64::from_le_bytes(hdr[48..56].try_into().ok()?);
+    let backup_lba = u64::from_le_bytes(hdr[32..40].try_into().ok()?);
     if entry_lba < 2
         || num_entries == 0
+        || num_entries > GPT_NUM_ENTRIES
         || entry_size != GPT_ENTRY_SIZE
-        || entry_lba.saturating_add(GPT_ARRAY_SECTORS as u64) > total_sectors
+        || first_usable > last_usable
+        || last_usable >= backup_lba
+        || backup_lba >= total_sectors
     {
-        return parts;
+        return None;
     }
 
-    let sectors_to_scan = (num_entries * GPT_ENTRY_SIZE)
-        .div_ceil(BLOCK_SECTOR_SIZE)
-        .min(GPT_ARRAY_SECTORS);
+    let sectors_to_scan = (num_entries * GPT_ENTRY_SIZE).div_ceil(BLOCK_SECTOR_SIZE);
+    if entry_lba.checked_add(sectors_to_scan as u64)? > first_usable {
+        return None;
+    }
     let mut entries_buf = vec![0u8; sectors_to_scan * BLOCK_SECTOR_SIZE];
-    for s_idx in 0..sectors_to_scan {
-        let Some(scan_lba) = entry_lba.checked_add(s_idx as u64) else {
-            return parts;
-        };
-        if scan_lba >= total_sectors {
-            return parts;
-        }
-        let slice = &mut entries_buf[s_idx * BLOCK_SECTOR_SIZE..(s_idx + 1) * BLOCK_SECTOR_SIZE];
-        if read_device_sectors_cached(dev, scan_lba, 1, slice).is_err() {
-            return parts;
-        }
+    for (batch, slice) in entries_buf.chunks_mut(8 * BLOCK_SECTOR_SIZE).enumerate() {
+        read_device_sectors_cached(dev, entry_lba + (8 * batch) as u64, slice.len() / BLOCK_SECTOR_SIZE, slice).ok()?;
     }
     if crc32_ieee(&entries_buf[..num_entries * GPT_ENTRY_SIZE]) != expected_entries_crc {
-        return parts;
+        return None;
     }
 
     for entry_idx in 0..num_entries {
@@ -141,8 +149,10 @@ pub fn parse_gpt_partitions(dev: BlockDeviceId) -> Vec<BlockPartition> {
             entries_buf[off + 40], entries_buf[off + 41], entries_buf[off + 42], entries_buf[off + 43],
             entries_buf[off + 44], entries_buf[off + 45], entries_buf[off + 46], entries_buf[off + 47],
         ]);
-        if last_lba < first_lba || last_lba >= total_sectors {
-            continue;
+        if last_lba < first_lba || first_lba < first_usable || last_lba > last_usable
+            || parts.iter().any(|p: &BlockPartition| first_lba < p.start_lba + p.total_sectors && p.start_lba <= last_lba)
+        {
+            return None;
         }
         parts.push(BlockPartition {
             dev,
@@ -153,7 +163,7 @@ pub fn parse_gpt_partitions(dev: BlockDeviceId) -> Vec<BlockPartition> {
             is_gpt: true,
         });
     }
-    parts
+    Some(PrimaryGpt { header: hdr, entries: entries_buf, parts })
 }
 
 fn build_gpt_header(
@@ -356,18 +366,15 @@ pub fn ensure_linux_fs_partition(dev: BlockDeviceId) -> Result<Option<BlockParti
     if !is_device_ready(dev) {
         return Ok(None);
     }
-    let existing = parse_gpt_partitions(dev);
+    let Some(PrimaryGpt { header: hdr, mut entries, parts: existing }) = read_primary_gpt(dev) else {
+        return Ok(None);
+    };
     if let Some(p) = existing.iter().copied().find(|p| p.type_guid == GUID_LINUX_FS) {
         return Ok(Some(p));
     }
 
     let total_sectors = device_total_sectors(dev);
     if total_sectors < MIN_GPT_DISK_SECTORS {
-        return Ok(None);
-    }
-
-    let mut hdr = [0u8; BLOCK_SECTOR_SIZE];
-    if read_device_sectors_cached(dev, 1, 1, &mut hdr).is_err() || verify_gpt_header_crc(&hdr).is_none() {
         return Ok(None);
     }
 
@@ -378,14 +385,16 @@ pub fn ensure_linux_fs_partition(dev: BlockDeviceId) -> Result<Option<BlockParti
     ]);
     let num_entries = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]) as usize;
     let entry_size = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]) as usize;
-    if entry_lba < 2
+    let last_usable = total_sectors - 34;
+    if entry_lba != 2
         || entry_size != GPT_ENTRY_SIZE
         || num_entries != GPT_NUM_ENTRIES
-        || entry_lba.saturating_add(GPT_ARRAY_SECTORS as u64) > total_sectors
+        || hdr[32..40] != (total_sectors - 1).to_le_bytes()
+        || hdr[40..48] != 34u64.to_le_bytes()
+        || hdr[48..56] != last_usable.to_le_bytes()
     {
         return Ok(None);
     }
-    let last_usable = total_sectors - 34;
 
     let max_end = existing
         .iter()
@@ -395,13 +404,6 @@ pub fn ensure_linux_fs_partition(dev: BlockDeviceId) -> Result<Option<BlockParti
     let next_start = max_end.div_ceil(2048).saturating_mul(2048);
     if next_start.saturating_add(32768) > last_usable {
         return Ok(None);
-    }
-
-    let mut entries = vec![0u8; GPT_ARRAY_SECTORS * BLOCK_SECTOR_SIZE];
-    for s in 0..GPT_ARRAY_SECTORS {
-        let mut sec = [0u8; BLOCK_SECTOR_SIZE];
-        read_device_sectors_cached(dev, entry_lba + s as u64, 1, &mut sec)?;
-        entries[s * BLOCK_SECTOR_SIZE..(s + 1) * BLOCK_SECTOR_SIZE].copy_from_slice(&sec);
     }
 
     let free_slot = (0..GPT_NUM_ENTRIES)
@@ -463,8 +465,13 @@ pub fn parse_mbr_partitions(dev: BlockDeviceId) -> Vec<BlockPartition> {
         }
         let start_lba = u32::from_le_bytes([lba0[off + 8], lba0[off + 9], lba0[off + 10], lba0[off + 11]]) as u64;
         let count = u32::from_le_bytes([lba0[off + 12], lba0[off + 13], lba0[off + 14], lba0[off + 15]]) as u64;
-        if start_lba == 0 || count < 2048 || start_lba.saturating_add(count) > total_sectors {
+        if start_lba == 0 || count < 2048 || start_lba + count > total_sectors {
             continue;
+        }
+        if parts.iter().any(|p: &BlockPartition| start_lba < p.start_lba + p.total_sectors
+            && p.start_lba < start_lba + count)
+        {
+            return Vec::new();
         }
         let type_guid = match ptype {
             0x83 => GUID_LINUX_FS,

@@ -50,7 +50,7 @@ LIMINE_REPO    := https://github.com/limine-bootloader/limine.git
 LIMINE_TAG     := v8.x-binary
 
 CC             := gcc
-CFLAGS         := -static -O2 -fno-stack-protector -no-pie -Wall -Wextra
+CFLAGS         := -static -O2 -fno-stack-protector -no-pie -Wall -Wextra -Werror
 
 CXX            := g++
 CXXFLAGS       := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -mno-red-zone -msse2 -mfpmath=sse -fno-pic -fno-pie -no-pie -nostdlib -O2 -Wall -Wextra -Werror
@@ -91,8 +91,8 @@ c_user:
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libfips_dyn.so c_std_userland/dyn/libfips_dyn.c -o $(DYN_LIB_SO)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_dl_start -Wl,-Bsymbolic -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/ld_fipsos.c -o $(LD_FIPSOS_SO)
 	$(CC) -fPIE -pie -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,--dynamic-linker=/lib/ld-fipsos.so -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/dyn_hello.c $(DYN_LIB_SO) -o $(DYN_HELLO_ELF)
-	$(CC) -static -O2 -fno-builtin -no-pie -nostdlib c_std_userland/sample_tool.c -o $(SAMPLE_ELF)
-	$(CC) -static -O2 -fno-builtin -msse2 -no-pie -nostdlib c_std_userland/benchmark_simd.c -o $(BENCHMARK_ELF)
+	$(CC) $(CFLAGS) -fno-builtin -nostdlib c_std_userland/sample_tool.c -o $(SAMPLE_ELF)
+	$(CC) $(CFLAGS) -fno-builtin -msse2 -nostdlib c_std_userland/benchmark_simd.c -o $(BENCHMARK_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/lua/*.c -o $(LUA_ELF) -lm
 	strip $(LUA_ELF)
 	cp -f $(KILO_ELF) $(BUILD_DIR)/editor_kilo.elf
@@ -125,7 +125,7 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/etc $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
-	printf "[MOTD] Bienvenido a FipSOs v7.5 Framekernel (x86_64 SMP | Async fork | TCP/DNS apk | SATA ext2 | IPC WM)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "[MOTD] Bienvenido a FipSOs v7.5.1 Framekernel (x86_64 SMP | Async fork | TCP/DNS apk | SATA ext2 | IPC WM)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf
 	cp -v $(AVATAR_CPP_ELF) $(INITRAMFS_ROOT)/bin/avatar_cpp.elf

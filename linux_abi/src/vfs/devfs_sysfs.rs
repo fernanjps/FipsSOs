@@ -291,7 +291,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 7.5.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #15 SMP\n",
+        "FipSOs version 7.5.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #15 SMP\n",
     )
 }
 

@@ -240,6 +240,7 @@ static CPU_VM_ROOTS: [AtomicU64; crate::scheduler::MAX_CPUS] =
 
 fn load_cr3(target: PhysAddr) {
     // SAFETY: The caller supplies the registered root or the bootloader's kernel root.
+    // The write serializes page walks and flushes non-global translations (PCID is unused).
     unsafe { core::arch::asm!("mov cr3, {}", in(reg) target, options(nostack, preserves_flags)); }
 }
 
@@ -262,7 +263,7 @@ pub(crate) fn switch_cr3(target: PhysAddr) {
         install_cpu_root(target);
         return;
     }
-    let cpu_bit = 1u64 << crate::arch::current_cpu_index().min(63);
+    let cpu_bit = 1u64 << crate::arch::current_cpu_index();
     let mut spaces = PROCESS_VM_SPACES.lock();
     let space = spaces
         .iter_mut()
@@ -274,7 +275,7 @@ pub(crate) fn switch_cr3(target: PhysAddr) {
 
 /// Switches to a live address-space generation issued by OSTD.
 pub fn switch_to_vm_space(token: &VmSpaceToken) {
-    let cpu_bit = 1u64 << crate::arch::current_cpu_index().min(63);
+    let cpu_bit = 1u64 << crate::arch::current_cpu_index();
     let mut spaces = PROCESS_VM_SPACES.lock();
     let space = spaces
         .iter_mut()
@@ -284,17 +285,23 @@ pub fn switch_to_vm_space(token: &VmSpaceToken) {
     install_cpu_root(token.pml4_phys);
 }
 
-/// Returns the bitmask of remote CPUs that have ever loaded `target_cr3`, or `None` for kernel/global flushes.
+/// Snapshots CPUs currently running the target user root under the same lock used to load it.
+/// If a CPU enters after the snapshot, the lock's Release/Acquire pair publishes the updated PTEs
+/// before its serializing CR3 write. User PTEs are non-global, so switching away flushes them too.
 pub(crate) fn remote_cpus_for_cr3(target_cr3: PhysAddr, self_cpu: usize) -> Option<u64> {
     if target_cr3 == 0 || target_cr3 == master_kernel_cr3() {
         return None;
     }
-    let self_bit = 1u64 << self_cpu.min(63);
-    PROCESS_VM_SPACES
-        .lock()
-        .iter()
-        .find(|s| s.pml4_phys == target_cr3)
-        .map(|s| s.touched_cpus & !self_bit)
+    let spaces = PROCESS_VM_SPACES.lock();
+    let space = spaces.iter().find(|s| s.pml4_phys == target_cr3)?;
+    Some((0..CPU_VM_ROOTS.len())
+        .filter(|&cpu| cpu != self_cpu && space.touched_cpus & (1 << cpu) != 0
+            && cpu_has_vm_root(cpu, target_cr3))
+        .fold(0u64, |mask, cpu| mask | (1 << cpu)))
+}
+
+pub(super) fn cpu_has_vm_root(cpu: usize, root: PhysAddr) -> bool {
+    CPU_VM_ROOTS[cpu].load(Ordering::Acquire) == root
 }
 
 fn is_loaded_on_cpu(root: PhysAddr) -> bool {

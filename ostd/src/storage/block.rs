@@ -68,7 +68,7 @@ impl Drop for BlockIoGuard<'_> {
     }
 }
 
-/// Waits for hardware completion (`is_done()`) or an IRQ epoch bump up to `deadline_tsc`.
+/// Waits for hardware completion (`is_done()`) up to `deadline_tsc` and reports MSI progress.
 ///
 /// When kernel boot is complete and no `SpinLockGuard` is held (`current_cpu_spinlock_depth() == 0`),
 /// executes atomic x86_64 `sti; hlt` so hardware MSI vectors wake the CPU instead of busy-spinning.
@@ -94,53 +94,30 @@ pub fn wait_irq_epoch(
             && crate::scheduler::is_boot_complete()
             && crate::sync::current_cpu_spinlock_depth() == 0;
 
-        if is_done() {
-            if can_irq_wait && !orig_if && epoch.load(Ordering::Acquire) == prev_epoch {
-                // SAFETY: Drain any latched IRR interrupt briefly while no SpinLock is held, then restore CLI.
-                unsafe {
-                    core::arch::asm!("sti", "nop", "cli", options(nomem, nostack, preserves_flags));
-                }
-            }
-            return (true, epoch.load(Ordering::Acquire) != prev_epoch);
+        if can_irq_wait {
+            // SAFETY: Close the check-to-halt window. The BSP timer also wakes HLT on a missing MSI.
+            unsafe { core::arch::asm!("cli", options(nostack, preserves_flags)); }
         }
-
-        while !crate::time::tsc_expired(deadline_tsc) {
-            if is_done() {
-                if can_irq_wait && !orig_if && epoch.load(Ordering::Acquire) == prev_epoch {
-                    // SAFETY: Flush pending IRR vector safely before restoring CLI.
-                    unsafe {
-                        core::arch::asm!("sti", "nop", "cli", options(nomem, nostack, preserves_flags));
-                    }
-                }
-                if can_irq_wait && !orig_if { unsafe { core::arch::asm!("cli", options(nomem, nostack)); } }
-                return (true, epoch.load(Ordering::Acquire) != prev_epoch);
-            }
-            if can_irq_wait {
-                // SAFETY: Atomic interrupt-window check -> `sti; hlt` avoids lost IRQ wakeups.
-                unsafe {
-                    core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
-                    let woke_now = epoch.load(Ordering::Acquire) != prev_epoch;
-                    if !woke_now && !is_done() {
-                        core::arch::asm!("sti", "hlt", options(nomem, nostack, preserves_flags));
-                    } else {
-                        core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
-                    }
-                }
+        while !is_done() && !crate::time::tsc_expired(deadline_tsc) {
+            if can_irq_wait && epoch.load(Ordering::Acquire) == prev_epoch {
+                // SAFETY: STI defers IRQ delivery through HLT. CLI closes the window after wake.
+                unsafe { core::arch::asm!("sti", "hlt", "cli", options(nostack, preserves_flags)); }
             } else {
+                // An AP can complete the command by polling, even if the BSP waits on its I/O gate.
+                crate::mm::vm_space::tlb::on_tlb_shootdown_ipi();
                 core::hint::spin_loop();
             }
         }
-
+        let done = is_done();
         if can_irq_wait {
             if orig_if {
-                // SAFETY: Restoring caller's IF=1.
-                unsafe { core::arch::asm!("sti", options(nomem, nostack, preserves_flags)) };
-            } else {
-                // SAFETY: Restoring caller's IF=0.
-                unsafe { core::arch::asm!("cli", options(nomem, nostack, preserves_flags)) };
+                // SAFETY: Restore the original IF.
+                unsafe { core::arch::asm!("sti", options(nostack, preserves_flags)); }
+            } else if done && epoch.load(Ordering::Acquire) == prev_epoch {
+                // SAFETY: Give a latched MSI a delivery window before returning with IF clear.
+                unsafe { core::arch::asm!("sti", "nop", "cli", options(nostack, preserves_flags)); }
             }
         }
-        let done = is_done();
         let woke = epoch.load(Ordering::Acquire) != prev_epoch;
         (done, woke)
     }
@@ -148,7 +125,6 @@ pub fn wait_irq_epoch(
     {
         while !crate::time::tsc_expired(deadline_tsc) {
             if is_done() {
-                if can_irq_wait && !orig_if { unsafe { core::arch::asm!("cli", options(nomem, nostack)); } }
                 return (true, epoch.load(Ordering::Acquire) != prev_epoch);
             }
             core::hint::spin_loop();
@@ -237,29 +213,35 @@ pub fn raw_write_device_sectors(dev: BlockDeviceId, lba: u64, sector_count: usiz
 }
 
 pub fn read_device_sectors_cached(dev: BlockDeviceId, lba: u64, sector_count: usize, dst: &mut [u8]) -> Result<(), &'static str> {
-    if sector_count == 0 {
-        return Ok(());
-    }
-    if dst.len() < sector_count.saturating_mul(BLOCK_SECTOR_SIZE) {
-        return Err("Buffer destino demasiado pequeno");
-    }
     super::cache::read_cached_sectors_batch(dev, lba, sector_count, dst)
 }
 
-pub fn write_device_sectors_writeback(dev: BlockDeviceId, lba: u64, sector_count: usize, src: &[u8]) -> Result<(), &'static str> {
+pub(super) fn check_sector_io(dev: BlockDeviceId, lba: u64, sector_count: usize, buf_len: usize) -> Result<(), &'static str> {
     if sector_count == 0 {
         return Ok(());
     }
-    if src.len() < sector_count.saturating_mul(BLOCK_SECTOR_SIZE) {
-        return Err("Buffer origen demasiado pequeno");
+    if sector_count > buf_len / BLOCK_SECTOR_SIZE {
+        return Err("Buffer de sectores demasiado pequeno");
     }
+    if lba.checked_add(sector_count as u64).is_none_or(|end| end > device_total_sectors(dev)) {
+        return Err("Rango de sectores fuera del dispositivo");
+    }
+    Ok(())
+}
+
+fn write_device_sectors_cached(dev: BlockDeviceId, lba: u64, sector_count: usize, src: &[u8], write_through: bool) -> Result<(), &'static str> {
+    check_sector_io(dev, lba, sector_count, src.len())?;
     for i in 0..sector_count {
         let off = i * BLOCK_SECTOR_SIZE;
         let mut sec = [0u8; BLOCK_SECTOR_SIZE];
         sec.copy_from_slice(&src[off..off + BLOCK_SECTOR_SIZE]);
-        super::cache::write_cached_sector(dev, lba + i as u64, &sec, false)?;
+        super::cache::write_cached_sector(dev, lba + i as u64, &sec, write_through)?;
     }
     Ok(())
+}
+
+pub fn write_device_sectors_writeback(dev: BlockDeviceId, lba: u64, sector_count: usize, src: &[u8]) -> Result<(), &'static str> {
+    write_device_sectors_cached(dev, lba, sector_count, src, false)
 }
 
 pub fn read_device_sectors(dev: BlockDeviceId, lba: u64, sector_count: usize, dst: &mut [u8]) -> Result<(), &'static str> {
@@ -267,19 +249,7 @@ pub fn read_device_sectors(dev: BlockDeviceId, lba: u64, sector_count: usize, ds
 }
 
 pub fn write_device_sectors(dev: BlockDeviceId, lba: u64, sector_count: usize, src: &[u8]) -> Result<(), &'static str> {
-    if sector_count == 0 {
-        return Ok(());
-    }
-    if src.len() < sector_count.saturating_mul(BLOCK_SECTOR_SIZE) {
-        return Err("Buffer origen demasiado pequeno");
-    }
-    for i in 0..sector_count {
-        let off = i * BLOCK_SECTOR_SIZE;
-        let mut sec = [0u8; BLOCK_SECTOR_SIZE];
-        sec.copy_from_slice(&src[off..off + BLOCK_SECTOR_SIZE]);
-        super::cache::write_cached_sector(dev, lba + i as u64, &sec, true)?;
-    }
-    Ok(())
+    write_device_sectors_cached(dev, lba, sector_count, src, true)
 }
 
 /// Reads arbitrary byte ranges (`byte_offset..byte_offset+dst.len()`) from block device `dev`.

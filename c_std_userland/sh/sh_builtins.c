@@ -67,7 +67,7 @@ struct VmoRingHeader {
 void print_banner(void) {
     static const char banner_msg[] =
         "\n\033[1;36m======================================================================\033[0m\n"
-        "\033[1;32m  FipSOs v7.5 Framekernel (x86_64 SMP | Async fork | TCP/DNS | SATA ext2 | IPC WM)\033[0m\n"
+        "\033[1;32m  FipSOs v7.5.1 Framekernel (x86_64 SMP | Async fork | TCP/DNS | SATA ext2 | IPC WM)\033[0m\n"
         "\033[1;33m  Polyglot Kernel: ASM + C11 + Rust + C++20 | System V ABI | Modular Shell\033[0m\n"
         "\033[1;35m  Boot: UEFI/BIOS Hybrid Bare-Metal Ready\033[0m\n"
         "\033[1;36m======================================================================\033[0m\n"

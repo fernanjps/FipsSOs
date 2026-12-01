@@ -17,6 +17,22 @@ use crate::elf::{Elf64Loader, DEFAULT_INTERP_BASE};
 use crate::vfs::{clone_process_fds, close_cloexec_fds};
 use super::{set_active_program_name, try_resolve_path, GLOBAL_VFS};
 
+const MAX_SHEBANG_DEPTH: usize = 4;
+const MAX_SHEBANG_LINE: usize = 256;
+
+fn shebang_interpreter(bytes: &[u8]) -> Result<(&str, &str), i64> {
+    let end = bytes.iter().take(MAX_SHEBANG_LINE)
+        .position(|&byte| byte == b'\n' || byte == b'\r')
+        .or_else(|| (bytes.len() < MAX_SHEBANG_LINE).then_some(bytes.len()))
+        .ok_or(-8i64)?; // ENOEXEC: the interpreter line must fit
+    let line = core::str::from_utf8(&bytes[2..end]).map_err(|_| -8i64)?.trim();
+    let (interp, arg) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    if interp.is_empty() || line.as_bytes().contains(&0) {
+        return Err(-8);
+    }
+    Ok((interp, arg.trim()))
+}
+
 fn read_user_cstr_array(vec_vaddr: u64, max_items: usize) -> Result<Vec<String>, i64> {
     let mut out = Vec::new();
     if vec_vaddr == 0 {
@@ -123,44 +139,35 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
 
     // POSIX `#!` shebang script resolution (e.g. `#!/bin/sh` Alpine `apk` trigger scripts).
     let mut resolved = resolved;
-    if elf_bytes.starts_with(b"#!") {
-        let line_end = elf_bytes
-            .iter()
-            .take(128)
-            .position(|&b| b == b'\n' || b == b'\r')
-            .unwrap_or(elf_bytes.len().min(128));
-        let (interp, opt_arg) = {
-            let line = match core::str::from_utf8(&elf_bytes[2..line_end]) {
-                Ok(s) => s.trim(),
-                Err(_) => return SyscallAction::Continue((-8i64) as u64),
-            };
-            let mut parts = line.splitn(2, |c: char| c == ' ' || c == '\t');
-            let i = String::from(parts.next().unwrap_or("").trim());
-            let a = String::from(parts.next().map(str::trim).unwrap_or(""));
-            (i, a)
-        };
-        if interp.is_empty() {
-            return SyscallAction::Continue((-8i64) as u64);
+    let mut script_path = path_owned.clone();
+    let mut depth = 0;
+    while elf_bytes.starts_with(b"#!") {
+        if depth == MAX_SHEBANG_DEPTH {
+            return SyscallAction::Continue((-40i64) as u64); // ELOOP
         }
-        let interp_resolved = match try_resolve_path(&interp) {
+        let (interp, opt_arg) = match shebang_interpreter(&elf_bytes) {
+            Ok(parts) => parts,
+            Err(e) => return SyscallAction::Continue(e as u64),
+        };
+        let interp_resolved = match try_resolve_path(interp) {
             Ok(p) => p,
             Err(e) => return SyscallAction::Continue(e as u64),
         };
+        let mut new_args = Vec::with_capacity(args.len() + 2);
+        new_args.push(String::from(interp));
+        if !opt_arg.is_empty() {
+            new_args.push(String::from(opt_arg));
+        }
+        new_args.push(script_path);
+        new_args.extend(args.into_iter().skip(1));
+        script_path = String::from(interp);
+        args = new_args;
         elf_bytes = match GLOBAL_VFS.lock().read_all_by_path(&interp_resolved) {
             Ok(b) => b,
             Err(e) => return SyscallAction::Continue(e as u64),
         };
         resolved = interp_resolved;
-        let mut new_args = Vec::with_capacity(args.len() + 2);
-        new_args.push(interp);
-        if !opt_arg.is_empty() {
-            new_args.push(opt_arg);
-        }
-        new_args.push(path_owned.clone());
-        if args.len() > 1 {
-            new_args.extend(args.drain(1..));
-        }
-        args = new_args;
+        depth += 1;
     }
 
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();

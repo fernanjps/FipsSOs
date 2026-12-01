@@ -160,7 +160,7 @@ pub fn sys_sendto(
     }
     if let Some(sock_id) = active_socket_id(fd) {
         if ostd::net::udp::is_udp_socket(sock_id) {
-            let dest = if dest_addr != 0 && addr_len >= 8 {
+            let dest = if dest_addr != 0 {
                 match read_ipv4_sockaddr(dest_addr, addr_len) {
                     Ok(v) => Some(v),
                     Err(e) => return e,
@@ -256,15 +256,21 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
         }
         return -88; // -ENOTSOCK
     }
-    if level == 1 && optname == 20 && optlen >= 16 && optval != 0 {
+    if level == 1 && optname == 20 {
         // SOL_SOCKET / SO_RCVTIMEO (struct timeval: i64 tv_sec, i64 tv_usec)
+        if optlen < 16 {
+            return -22;
+        }
         let mut tv = [0u8; 16];
         if read_user_bytes(optval, &mut tv).is_err() {
             return -14;
         }
-        let sec = i64::from_le_bytes(tv[0..8].try_into().unwrap()).max(0) as u64;
-        let usec = i64::from_le_bytes(tv[8..16].try_into().unwrap()).max(0) as u64;
-        let ms = sec.saturating_mul(1000).saturating_add(usec / 1000);
+        let sec = i64::from_le_bytes(tv[0..8].try_into().unwrap());
+        let usec = i64::from_le_bytes(tv[8..16].try_into().unwrap());
+        if sec < 0 || !(0..1_000_000).contains(&usec) {
+            return -33; // EDOM
+        }
+        let ms = (sec as u64).saturating_mul(1000).saturating_add((usec as u64).div_ceil(1000));
         if let Some(sock_id) = active_socket_id(fd) {
             ostd::net::socket_set_rcv_timeout_ms(sock_id, if ms == 0 { 15_000 } else { ms });
         }

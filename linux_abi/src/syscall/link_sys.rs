@@ -15,21 +15,26 @@ const MS_SYNC: u64 = 0x4;
 
 fn resolve_at_user(dirfd: i64, user_path_addr: u64, follow_final: bool) -> Result<String, i64> {
     let raw = super::fs_dir::read_user_cstr_path(user_path_addr)?;
+    resolve_at_path(dirfd, &raw, follow_final)
+}
+
+pub(super) fn resolve_at_path(dirfd: i64, raw: &str, follow_final: bool) -> Result<String, i64> {
     if raw.is_empty() {
         return Err(-2);
     }
+    let dirfd = dirfd as i32;
     let slot = ostd::scheduler::active_slot();
     let root = get_process_root(slot);
-    if raw.starts_with('/') || (dirfd as i32) == -100 {
+    if raw.starts_with('/') || i64::from(dirfd) == AT_FDCWD {
         let cwd = get_process_cwd(slot);
-        crate::vfs::links::resolve_path_follow(&root, &cwd, &raw, follow_final)
+        crate::vfs::links::resolve_path_follow(&root, &cwd, raw, follow_final)
     } else {
         let base_node = get_process_node(slot, dirfd as u64)
             .ok_or(-9i64)?;
         if !base_node.is_dir {
             return Err(-20); // -ENOTDIR
         }
-        crate::vfs::links::resolve_path_follow(&root, &base_node.path, &raw, follow_final)
+        crate::vfs::links::resolve_path_follow(&root, &base_node.path, raw, follow_final)
     }
 }
 

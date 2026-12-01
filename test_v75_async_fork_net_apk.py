@@ -30,7 +30,8 @@ ISO_PATH = base.ISO_PATH
 SATA_ONLY_IMG = os.path.join(REPO_DIR, "build", "test_v75_sata_only_ext2.img")
 SATA_MAIN_IMG = os.path.join(REPO_DIR, "build", "test_v75_sata_main.img")
 NVME_MAIN_IMG = os.path.join(REPO_DIR, "build", "test_v75_nvme_main.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "test_v75_serial.log")
+SERIAL_LOG = os.path.join(REPO_DIR, "build", "v751_v75_serial.log")
+SATA_SERIAL_LOG = os.path.join(REPO_DIR, "build", "v751_v75_sata_serial.log")
 QMP_PORT = 4508
 
 
@@ -204,22 +205,22 @@ def build_nvme_with_v75_probes(nvme_path: str, alpine_tar: str) -> None:
 def test_sata_ahci_ext2_only() -> None:
     print("\n--- [Phase 1/3] SATA AHCI ext2 (VirtualBox mode, NO NVMe) ---")
     build_sata_mbr_ext2(SATA_ONLY_IMG)
-    if os.path.exists(SERIAL_LOG):
-        os.remove(SERIAL_LOG)
-    base.SERIAL_LOG = SERIAL_LOG
+    if os.path.exists(SATA_SERIAL_LOG):
+        os.remove(SATA_SERIAL_LOG)
+    base.SERIAL_LOG = SATA_SERIAL_LOG
     cmd = [
         "qemu-system-x86_64",
         "-M", "q35", "-cpu", "EPYC,+hypervisor,+avx2", "-smp", "2", "-m", "1024M",
         "-display", "none", "-vga", "std",
         "-cdrom", ISO_PATH, "-boot", "d",
         "-no-reboot", "-no-shutdown",
-        "-serial", f"file:{SERIAL_LOG}",
+        "-serial", f"file:{SATA_SERIAL_LOG}",
         "-qmp", f"tcp:127.0.0.1:{QMP_PORT},server,nowait",
         "-drive", f"id=satadisk,file={SATA_ONLY_IMG},format=raw,if=none",
         "-device", "ide-hd,drive=satadisk,bus=ide.0",
         "-netdev", "user,id=net0", "-device", "e1000e,netdev=net0",
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd)
     qmp = None
     try:
         qmp = base.QmpClient(QMP_PORT)
@@ -233,12 +234,8 @@ def test_sata_ahci_ext2_only() -> None:
         print("[PASS] SATA AHCI MBR /dev/sda1 auto-mounted at /mnt/ext2 without NVMe!")
     finally:
         v73.stop_qemu(proc, qmp)
-        for f in [SATA_ONLY_IMG, SERIAL_LOG]:
-            if os.path.exists(f):
-                try:
-                    os.remove(f)
-                except OSError:
-                    pass
+        if os.path.exists(SATA_ONLY_IMG):
+            os.remove(SATA_ONLY_IMG)
 
 
 def main() -> int:
@@ -274,18 +271,22 @@ def main() -> int:
             assert ok, f"Main boot failed:\n{base.read_serial()[-1500:]}"
 
             boot_log = base.strip_ansi(base.read_serial())
-            assert "FipSOs v7.5" in boot_log, f"Missing FipSOs v7.5 banner:\n{boot_log[:2500]}"
-            v73.run_cli_cmd(qmp, "uname -a", "7.5.0-FipSOs")
+            assert "FipSOs v7.5.1" in boot_log, f"Missing FipSOs v7.5.1 banner:\n{boot_log[:2500]}"
+            v73.run_cli_cmd(qmp, "uname -a", "7.5.1-FipSOs")
 
             # 1. Async SMP fork + 48 KiB concurrent pipe + WNOHANG + WIFEXITED + WIFSIGNALED + UsedFr delta=0
             used_before = v73.parse_used_frames(qmp)
             probe_out = v73.run_cli_cmd(qmp, "/mnt/ext2/v75_async_fork_probe", "V75_ASYNC_FORK_PROBE_OK", timeout=35.0)
-            assert "CONCURRENT_PIPE_48K_OK" in probe_out and "WNOHANG_AND_WIFSIGNALED_OK" in probe_out, probe_out
+            for marker in (
+                "CONCURRENT_PIPE_48K_OK", "WNOHANG_AND_WIFSIGNALED_OK", "PIPE_AND_WAIT_EINTR_OK",
+                "CONCURRENT_COW_EXITS_OK", "KILLED_PARENT_PIPE_EOF_OK", "DIRFD_NOFOLLOW_OK",
+            ):
+                assert marker in probe_out, probe_out
             used_after = v73.parse_used_frames(qmp)
             delta = used_after - used_before
             print(f"[INFO] UsedFr across async fork/pipe/SIGKILL probe: {used_before} -> {used_after} (delta={delta:+d})")
             assert delta == 0, f"Physical frame leak across async fork/waitpid! delta={delta}"
-            print("[PASS] Async SMP fork() + 48 KiB pipe + WNOHANG + WIFSIGNALED + UsedFr delta=+0 verified")
+            print("[PASS] Async fork, EINTR, CoW exits, pipe EOF, dirfd, and UsedFr delta = +0 frames")
 
             # 2. Import Alpine 3.24.4 onto /mnt/ext2
             v73.run_cli_cmd(qmp, "docker import /mnt/ext2/alpine.tar alpine:mini", "Importado 'alpine:mini'", timeout=120.0)
@@ -321,7 +322,8 @@ def main() -> int:
                 f'/sbin/apk --allow-untrusted add fipsdemo && '
                 f'/usr/bin/fipsdemo"'
             )
-            apk_out = v73.run_cli_cmd(qmp, apk_cmd, "FIPSOS_V75_APK_BIN_EXEC_OK", timeout=150.0)
+            # BusyBox's install trigger can spend several minutes updating ext2 under TCG.
+            apk_out = v73.run_cli_cmd(qmp, apk_cmd, "FIPSOS_V75_APK_BIN_EXEC_OK", timeout=240.0)
             assert "apk-tools" in apk_out, f"Missing apk --version output:\n{apk_out}"
             v73.run_cli_cmd(qmp, "docker rm alp_apk", "eliminado", timeout=15.0)
             print("[PASS] Alpine `/sbin/apk` update + install + ELF execution verified on /mnt/ext2!")
@@ -337,11 +339,17 @@ def main() -> int:
                 print("[SERIAL_TAIL_ON_FAIL]\n" + base.strip_ansi(base.read_serial())[-4000:])
             except Exception:
                 pass
+            if qmp is not None:
+                try:
+                    registers = qmp.cmd("human-monitor-command", {"command-line": "info registers -a"})
+                    print("[VCPU_REGISTERS_ON_FAIL]\n" + registers.get("return", "Unavailable"))
+                except OSError as exc:
+                    print(f"[VCPU_REGISTERS_ON_FAIL] {exc}")
             raise
         finally:
             srv.shutdown()
             v73.stop_qemu(proc, qmp)
-            for f in [SATA_MAIN_IMG, NVME_MAIN_IMG, SERIAL_LOG, alpine_tar]:
+            for f in [SATA_MAIN_IMG, NVME_MAIN_IMG, alpine_tar]:
                 if os.path.exists(f):
                     try:
                         os.remove(f)

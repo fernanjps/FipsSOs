@@ -238,6 +238,10 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
 
     ostd::scheduler::record_syscall_frame(frame.user_rip, frame.user_rsp);
 
+    if ostd::scheduler::has_reclaimed_slots() {
+        fs::reclaim_dead_process_fds();
+    }
+
     let needs_fd = matches!(syscall_num, SYS_READ | SYS_WRITE | SYS_CLOSE | SYS_FSTAT | SYS_LSEEK
         | SYS_IOCTL | SYS_PREAD64 | SYS_PWRITE64 | SYS_READV | SYS_WRITEV | SYS_FSYNC
         | SYS_FDATASYNC | SYS_FTRUNCATE | SYS_FCHMOD | SYS_GETDENTS64 | SYS_SENDFILE
@@ -406,15 +410,16 @@ fn handle_exit_syscall(frame: &TrapFrame, exit_code: i32, is_group: bool) -> Sys
     if is_thread && is_group {
         ostd::scheduler::terminate_thread_group_peers(ostd::scheduler::active_pid(), exiting_slot);
     }
+    if ostd::scheduler::is_slot_smp_task(exiting_slot) {
+        crate::vfs::page_cache::cleanup_process_mappings(ostd::mm::active_vm_space_token());
+        return SyscallAction::ExitUser(exit_code);
+    }
     let exiting_cid = crate::vfs::get_process_container_id(owner_slot);
     fs::finish_orphan_nodes(cleanup_process_fds(owner_slot));
     let _ = cap_sys::on_exit_slot(owner_slot);
     crate::vfs::page_cache::cleanup_process_mappings(ostd::mm::active_vm_space_token());
     crate::container::on_process_exit(exiting_cid, exit_code);
 
-    if ostd::scheduler::is_slot_smp_task(exiting_slot) {
-        return SyscallAction::ExitUser(exit_code);
-    }
     if has_parent_context() {
         let target_parent_cr3 = peek_parent_cr3().unwrap_or_else(master_kernel_cr3);
         ostd::scheduler::reset_slot_capabilities(exiting_slot);

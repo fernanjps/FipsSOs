@@ -41,8 +41,9 @@ pub fn on_ap_timer_irq(
         blk.compute_ticks.fetch_add(1, Ordering::Relaxed);
         super::RING3_TICKS.fetch_add(1, Ordering::Relaxed);
         super::telemetry::bump_slot_tick(blk.active_proc_slot.load(Ordering::Relaxed));
-        super::preempt::on_timer_preempt_ring3(cpu_idx, tf, fpu_bytes);
-        crate::arch::x86_64::sigframe::deliver_signal_on_irq_frame(tf, fpu_bytes);
+        if !super::preempt::on_timer_preempt_ring3(cpu_idx, tf, fpu_bytes) {
+            crate::arch::x86_64::sigframe::deliver_signal_on_irq_frame(tf, fpu_bytes);
+        }
     }
 }
 

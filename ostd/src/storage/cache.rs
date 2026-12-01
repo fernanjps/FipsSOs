@@ -8,7 +8,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::block::{raw_read_device_sectors, raw_write_device_sectors, BlockDeviceId, BLOCK_SECTOR_SIZE};
+use super::block::{check_sector_io, raw_read_device_sectors, raw_write_device_sectors, BlockDeviceId, BLOCK_SECTOR_SIZE};
 use crate::sync::SpinLock;
 
 pub const BLOCK_CACHE_SLOTS: usize = 4096; // 2 MiB max resident block cache
@@ -260,7 +260,7 @@ fn ensure_slot_and_insert(
 }
 
 /// Reads a single 512-byte sector from `(dev, lba)` using the unified LRU block cache.
-pub fn read_cached_sector(
+fn read_cached_sector(
     dev: BlockDeviceId,
     lba: u64,
     dst: &mut [u8; BLOCK_SECTOR_SIZE],
@@ -300,6 +300,7 @@ pub fn read_cached_sectors_batch(
     sector_count: usize,
     dst: &mut [u8],
 ) -> Result<(), &'static str> {
+    check_sector_io(dev, lba, sector_count, dst.len())?;
     if sector_count == 0 {
         return Ok(());
     }
@@ -360,12 +361,14 @@ pub fn read_cached_sectors_batch(
 }
 
 /// Writes a single 512-byte sector to `(dev, lba)` in either write-through or writeback mode.
-pub fn write_cached_sector(
+pub(super) fn write_cached_sector(
     dev: BlockDeviceId,
     lba: u64,
     src: &[u8; BLOCK_SECTOR_SIZE],
     write_through: bool,
 ) -> Result<(), &'static str> {
+    // Serialize resident writes with drains as well, so a flush always makes progress.
+    let _io = CACHE_IO.lock();
     if !write_through {
         let mut cache = BLOCK_CACHE.lock();
         if let Some(&idx) = cache.index.get(&(dev_key(dev), lba)) {
@@ -386,7 +389,6 @@ pub fn write_cached_sector(
             }
         }
     }
-    let _io = CACHE_IO.lock();
     if write_through {
         ensure_slot_and_insert(dev, lba, src, true, true)?;
         let (gen, snapshot) = {
@@ -494,17 +496,14 @@ pub fn flush_all() -> Result<usize, &'static str> {
 /// Flushes dirty sectors for `dev` and invalidates its resident cache entries.
 pub fn invalidate_device(dev: BlockDeviceId) -> Result<(), &'static str> {
     let _io = CACHE_IO.lock();
-    loop {
-        flush_filter(Some(dev), None)?;
-        let mut cache = BLOCK_CACHE.lock();
-        if cache.slots.iter().any(|s| s.valid && s.dev == dev && s.dirty) { continue; }
-        for slot in cache.slots.iter_mut().filter(|s| s.dev == dev) {
-            slot.valid = false;
-        }
-        cache.index.retain(|&(key, _), _| key != dev_key(dev));
-        cache.sync_counters();
-        return Ok(());
+    flush_filter(Some(dev), None)?;
+    let mut cache = BLOCK_CACHE.lock();
+    for slot in cache.slots.iter_mut().filter(|s| s.dev == dev) {
+        slot.valid = false;
     }
+    cache.index.retain(|&(key, _), _| key != dev_key(dev));
+    cache.sync_counters();
+    Ok(())
 }
 
 /// Returns a lock-free snapshot of global block cache statistics.

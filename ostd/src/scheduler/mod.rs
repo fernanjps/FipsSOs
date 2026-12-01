@@ -250,8 +250,7 @@ pub fn on_bsp_timer_tick(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8, total_ticks:
 
     futex::wake_expired_waiters(total_ticks);
 
-    if is_ring3 {
-        preempt::on_timer_preempt_ring3(0, tf, fpu_bytes);
+    if is_ring3 && !preempt::on_timer_preempt_ring3(0, tf, fpu_bytes) {
         crate::arch::x86_64::sigframe::deliver_signal_on_irq_frame(tf, fpu_bytes);
     }
 }

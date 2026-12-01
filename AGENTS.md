@@ -6,9 +6,10 @@ Este archivo (`AGENTS.md`) define el contexto maestro, las reglas inquebrantable
 
 ## 1. Visión General del Sistema Operativo
 
-- **Nombre:** **FipSOs**
-- **Arquitectura de Kernel:** **Framekernel** multi-arquitectura (`x86_64` activo, `aarch64` base).
-- **Modelo de Seguridad:** Basado en **Capacidades** (inspirado en Zircon/Fuschia) con personalidades desacopladas (Capa de compatibilidad Linux ABI / POSIX).
+- **FipSOs** es un **SO híbrido de arquitectura Framekernel** con `x86_64` SMP activo y una base `aarch64`. El núcleo aplica W^X, confina las operaciones inseguras a `ostd/` y exige `#![forbid(unsafe_code)]` fuera de ese crate. Usa capacidades mediante `HandleTable`, `Channel` y `Vmo`, con una personalidad Linux ABI / POSIX desacoplada.
+- **Modo Escritorio Diario.** Split Dock, SDK `libs/libfipsos/` y aplicaciones nativas y de Alpine (`musl` y `apk`).
+- **Modo Nodo / Intermediario Endurecido (estilo OPNsense).** Sobre el mismo núcleo, ofrece un sandbox determinista ultraligero (aprox. 59 MB) para IA local en CPU con AVX2 y un laboratorio aislado de red y seguridad, administrable localmente o desde un navegador externo por red. La auditoría de memoria exige `UsedFr delta = +0 frames`.
+- **Ciclo obligatorio.** A cada fase de implementación `v7.x` le sigue una auditoría y pulido de Ring 0 en `v7.x.1`. Se priorizan la compatibilidad y los puentes estándar para aprovechar ecosistemas existentes.
 - **Aceleración y Hardware:** Soporte nativo Zero-Copy para GPU (DRM) y NPU (`/dev/accel`).
 - **Bootloader:** Protocolo **Limine** (Higher-Half Kernel en `0xFFFFFFFF80000000`).
 
@@ -54,7 +55,7 @@ c:\FipsSOs\
 
 2. **La Ley del Framekernel (Seguridad de Memoria):**
    - **`ostd` es el ÚNICO crate** donde se permite `unsafe`, ensamblador inline (`core::arch::asm!`), archivos ensamblador (`.s`) y puentes FFI (`ffi_jail`).
-   - **`kernel_objects`**, **`linux_abi`** y **`kernel_main`** **DEBEN** tener en la primera línea de su `lib.rs` o `main.rs`:
+   - Toda raíz de crate Rust fuera de `ostd/`, incluidas las de userland y los scripts de compilación, debe empezar con:
      ```rust
      #![forbid(unsafe_code)]
      ```

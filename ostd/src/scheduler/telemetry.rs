@@ -19,6 +19,15 @@ static RECLAIMED_SLOTS_MASK: AtomicU32 = AtomicU32::new(0);
 static CLEANING_SLOTS: AtomicU32 = AtomicU32::new(0);
 static SLOT_TICKS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
+pub fn has_reclaimed_slots() -> bool {
+    RECLAIMED_SLOTS_MASK.load(Ordering::Acquire) != 0
+}
+
+/// Returns the wait status while the reclaimed slot remains reserved for cleanup.
+pub fn reclaimed_slot_wait_status(slot: u64) -> i32 {
+    SCHEDULER_LOCK.lock().get(slot as usize).map_or(0, |entry| entry.exit_code)
+}
+
 #[inline]
 pub(crate) fn mark_slot_reclaimed_external(slot: u64) {
     if slot >= 2 && slot < 32 {

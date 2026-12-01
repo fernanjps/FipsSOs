@@ -44,18 +44,8 @@ impl Sleep {
 pub(crate) fn park(cpu: usize, frame: &TrapFrame, sleep: Sleep) {
     let mut fpu = FpuState::new();
     fpu.save();
-    let mut ctx =
+    let ctx =
         UserCpuContext::from_syscall_trap(frame, &fpu, crate::arch::syscall::get_user_fs_base());
-    match sleep.kind {
-        SleepKind::Timer { .. } => {
-            ctx.tf.rax = 0;
-        }
-        SleepKind::WaitChild | SleepKind::RetryIo => {
-            // Rewind RIP to the 2-byte `syscall` opcode (`0x0F 0x05`) so waking re-runs the syscall.
-            ctx.tf.rip = frame.user_rip.saturating_sub(2);
-            ctx.tf.rax = frame.rax;
-        }
-    }
     let mut table = SCHEDULER_LOCK.lock();
     let idx = active_slot_on(cpu) as usize;
     SLOT_CONTEXTS.lock()[idx] = ctx;
@@ -79,22 +69,36 @@ pub(super) fn due(entry: &super::ProcessSlotDescriptor) -> bool {
 
 /// Called in the incoming address space, outside the runqueue and context locks.
 pub(super) fn finish(sleep: Option<Sleep>, ctx: &mut UserCpuContext) {
-    let Some(sleep) = sleep else { return };
-    let SleepKind::Timer { remainder, padding_ns } = sleep.kind else {
-        return;
-    };
-    let remaining = sleep.deadline.saturating_sub(timer_ticks());
-    if remaining == 0 {
+    if super::signals::fatal_signal(super::active_slot()) != 0 {
         return;
     }
-    ctx.tf.rax = (-4i64) as u64;
-    if remainder != 0 {
-        let ns = (u128::from(remaining) * 10_000_000).saturating_sub(u128::from(padding_ns));
-        let mut ts = [0u8; 16];
-        ts[..8].copy_from_slice(&((ns / 1_000_000_000) as u64).to_le_bytes());
-        ts[8..].copy_from_slice(&((ns % 1_000_000_000) as u64).to_le_bytes());
-        if crate::arch::syscall::write_user_bytes(remainder, &ts).is_err() {
-            ctx.tf.rax = (-14i64) as u64;
+    if let Some(sleep) = sleep {
+        match sleep.kind {
+            SleepKind::Timer { remainder, padding_ns } => {
+                let remaining = sleep.deadline.saturating_sub(timer_ticks());
+                ctx.tf.rax = 0;
+                if remaining != 0 {
+                    ctx.tf.rax = (-4i64) as u64;
+                    if remainder != 0 {
+                        let ns = (u128::from(remaining) * 10_000_000).saturating_sub(u128::from(padding_ns));
+                        let mut ts = [0u8; 16];
+                        ts[..8].copy_from_slice(&((ns / 1_000_000_000) as u64).to_le_bytes());
+                        ts[8..].copy_from_slice(&((ns % 1_000_000_000) as u64).to_le_bytes());
+                        if crate::arch::syscall::write_user_bytes(remainder, &ts).is_err() {
+                            ctx.tf.rax = (-14i64) as u64;
+                        }
+                    }
+                }
+            }
+            SleepKind::WaitChild | SleepKind::RetryIo => {
+                if !has_pending_caught_signal() {
+                    // SYSCALL is two bytes. Keep RAX and all six argument registers for retry.
+                    ctx.tf.rip -= 2;
+                    return;
+                }
+                // A signal handler must save the post-syscall RIP and the EINTR result.
+                ctx.tf.rax = (-4i64) as u64;
+            }
         }
     }
     crate::arch::sigframe::deliver_signal_to_context(ctx);
@@ -106,8 +110,8 @@ pub fn wake_io_waiters() {
     {
         let mut table = SCHEDULER_LOCK.lock();
         for entry in table.iter_mut() {
-            if entry.sleep.is_some_and(|s| s.kind == SleepKind::RetryIo) {
-                entry.sleep = None;
+            if let Some(sleep) = entry.sleep.as_mut().filter(|s| s.kind == SleepKind::RetryIo && s.deadline != 0) {
+                sleep.deadline = 0;
                 woke = true;
             }
         }

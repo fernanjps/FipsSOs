@@ -2,7 +2,10 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::arp_ipv4::{build_arp_frame, inspect_and_answer_arp, ETHERTYPE_ARP, ETHERTYPE_IPV4, IPPROTO_TCP, IPPROTO_UDP};
+use super::arp_ipv4::{
+    build_arp_frame, inspect_and_answer_arp, ipv4_transport_payload, l4_pseudo_checksum,
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, IPPROTO_TCP, IPPROTO_UDP,
+};
 use super::e1000::{irq_epoch, irq_epoch_ref, PKT_BUF_SIZE};
 use super::{current_gateway_ipv4, current_ipv4, FALLBACK_SLIRP_GW_MAC, NET_STACK};
 
@@ -28,31 +31,24 @@ pub fn wait_net_irq_brief(prev_epoch: u64, deadline_tsc: u64) -> bool {
 
 /// Dispatches an IPv4/UDP Ethernet frame to matching local UDP sockets. Returns `true` if UDP.
 pub fn parse_and_deliver_udp_frame(frame: &[u8]) -> bool {
-    if frame.len() < 14 + 20 + 8 {
+    let Some((src_ip, dst_ip, udp_hdr)) = ipv4_transport_payload(frame, IPPROTO_UDP) else {
+        return false;
+    };
+    if udp_hdr.len() < 8 {
         return false;
     }
-    if u16::from_be_bytes([frame[12], frame[13]]) != ETHERTYPE_IPV4 {
-        return false;
-    }
-    let ip_hdr = &frame[14..];
-    let ihl = ((ip_hdr[0] & 0x0F) as usize) * 4;
-    if ihl < 20 || ip_hdr.len() < ihl + 8 || ip_hdr[9] != IPPROTO_UDP {
-        return false;
-    }
-    let ip_total_len = (u16::from_be_bytes([ip_hdr[2], ip_hdr[3]]) as usize).min(ip_hdr.len());
-    if ip_total_len < ihl + 8 {
-        return false;
-    }
-    let src_ip = [ip_hdr[12], ip_hdr[13], ip_hdr[14], ip_hdr[15]];
-    let udp_hdr = &ip_hdr[ihl..ip_total_len];
     let src_port = u16::from_be_bytes([udp_hdr[0], udp_hdr[1]]);
     let dst_port = u16::from_be_bytes([udp_hdr[2], udp_hdr[3]]);
-    let udp_len = (u16::from_be_bytes([udp_hdr[4], udp_hdr[5]]) as usize).min(udp_hdr.len());
-    if udp_len < 8 {
+    let udp_len = u16::from_be_bytes([udp_hdr[4], udp_hdr[5]]) as usize;
+    if !(8..=udp_hdr.len()).contains(&udp_len) {
+        return false;
+    }
+    let datagram = &udp_hdr[..udp_len];
+    if udp_hdr[6..8] != [0, 0] && l4_pseudo_checksum(src_ip, dst_ip, IPPROTO_UDP, datagram) != u16::MAX {
         return false;
     }
     if dst_port != 68 {
-        super::udp::deliver_udp_packet(src_ip, src_port, dst_port, &udp_hdr[8..udp_len]);
+        super::udp::deliver_udp_packet(src_ip, src_port, dst_port, &datagram[8..]);
     }
     true
 }

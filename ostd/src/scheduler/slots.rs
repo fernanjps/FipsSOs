@@ -396,6 +396,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         }
         let auto_reap = table[idx].auto_reap || table[idx].is_thread || ppid <= 1;
         table[idx].cr3_phys = 0;
+        table[idx].exit_code = wait_status;
         mark_slot_reclaimed_external(slot);
 
         if auto_reap {
@@ -403,14 +404,13 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         } else {
             table[idx].state = TaskSlotState::Zombie;
             table[idx].is_running = false;
-            table[idx].exit_code = wait_status;
-            if ppid > 0 {
-                if let Some(parent) = table.iter_mut().find(|e| e.pid == ppid && !e.is_thread) {
+            for parent in table.iter_mut().filter(|e| e.pid == ppid) {
+                if !parent.is_thread {
                     parent.pending_signals |= 1 << 17; // SIGCHLD
-                    if parent.sleep.is_some_and(|s| s.kind == super::SleepKind::WaitChild) {
-                        parent.sleep = None;
-                        wake_parent = true;
-                    }
+                }
+                if let Some(sleep) = parent.sleep.as_mut().filter(|s| s.kind == super::SleepKind::WaitChild) {
+                    sleep.deadline = 0;
+                    wake_parent = true;
                 }
             }
         }
@@ -429,11 +429,18 @@ pub fn collect_zombie_child(parent_pid: u64, target_pid: i64) -> Result<(u64, i3
     let mut freed_cr3s = Vec::new();
     let result = {
         let mut table = SCHEDULER_LOCK.lock();
+        let collectable = |entry: &ProcessSlotDescriptor| {
+            entry.state == TaskSlotState::Zombie
+                && !super::telemetry::is_slot_reclaim_pending(entry.slot)
+                && !table.iter().any(|peer| peer.is_thread && peer.pid == entry.pid
+                    && !matches!(peer.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie))
+        };
         if target_pid <= 0 {
-            if let Some(entry) = table
-                .iter_mut()
-                .find(|e| e.ppid == parent_pid && !e.is_thread && e.state == TaskSlotState::Zombie)
+            if let Some(idx) = table
+                .iter()
+                .position(|e| e.ppid == parent_pid && !e.is_thread && collectable(e))
             {
+                let entry = &mut table[idx];
                 let (pid, code, slot, cr3) = (entry.pid, entry.exit_code, entry.slot, entry.cr3_phys);
                 reset_slot_to_free(entry);
                 Ok((pid, code, slot, cr3))
@@ -447,6 +454,7 @@ pub fn collect_zombie_child(parent_pid: u64, target_pid: i64) -> Result<(u64, i3
                                 | TaskSlotState::Ready
                                 | TaskSlotState::Running
                                 | TaskSlotState::Blocked
+                                | TaskSlotState::Zombie
                         )
                 });
                 reap_orphan_and_bg_zombies(&mut table, &mut freed_cr3s);
@@ -454,11 +462,12 @@ pub fn collect_zombie_child(parent_pid: u64, target_pid: i64) -> Result<(u64, i3
             }
         } else {
             let t_pid = target_pid as u64;
-            if let Some(entry) = table
-                .iter_mut()
-                .find(|e| e.pid == t_pid && !e.is_thread && (e.ppid == parent_pid || e.ppid == 0 || parent_pid == 0))
+            if let Some(idx) = table
+                .iter()
+                .position(|e| e.pid == t_pid && !e.is_thread && e.ppid == parent_pid)
             {
-                if entry.state == TaskSlotState::Zombie {
+                if collectable(&table[idx]) {
+                    let entry = &mut table[idx];
                     let (pid, code, slot, cr3) = (entry.pid, entry.exit_code, entry.slot, entry.cr3_phys);
                     reset_slot_to_free(entry);
                     Ok((pid, code, slot, cr3))

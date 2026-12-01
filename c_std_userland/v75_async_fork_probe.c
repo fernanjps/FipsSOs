@@ -6,6 +6,7 @@
  *   3. Signal termination status via kill(SIGKILL) + waitpid -> WIFSIGNALED && WTERMSIG == 9.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -121,11 +122,153 @@ static int test_wnohang_and_wifsignaled(void) {
     return 0;
 }
 
+static volatile sig_atomic_t caught_signals;
+
+static void catch_usr1(int signal_number) {
+    if (signal_number == SIGUSR1) caught_signals++;
+}
+
+static int test_caught_signal(int wait_for_child) {
+    struct sigaction action = { .sa_handler = catch_usr1 };
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, NULL) != 0) return 20;
+
+    int fds[2];
+    if (pipe(fds) != 0) return 21;
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (child < 0) return 22;
+    if (child == 0) {
+        close(fds[0]);
+        usleep(150000);
+        if (kill(parent, SIGUSR1) != 0) _exit(23);
+        usleep(250000);
+        _exit(0);
+    }
+
+    close(fds[1]);
+    sig_atomic_t before = caught_signals;
+    char byte = 0;
+    int status = 0;
+    errno = 0;
+    ssize_t result = wait_for_child ? waitpid(child, &status, 0) : read(fds[0], &byte, 1);
+    int error = errno;
+    int interrupted = result == -1 && error == EINTR && caught_signals == before + 1;
+    close(fds[0]);
+    if (result != child && waitpid(child, &status, 0) != child) return 24;
+    if (!interrupted || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "[v75_fork_probe] %s signal: result=%zd errno=%d handlers=%d status=0x%x\n",
+                wait_for_child ? "waitpid" : "read", result, error, (int)caught_signals, status);
+        return 25;
+    }
+    return 0;
+}
+
+static volatile uint8_t cow_byte = 0x5a;
+
+static int test_concurrent_cow_exits(void) {
+    int gate[2];
+    if (pipe(gate) != 0) return 30;
+    pid_t children[3];
+    for (size_t i = 0; i < 3; i++) {
+        children[i] = fork();
+        if (children[i] < 0) return 31;
+        if (children[i] == 0) {
+            close(gate[1]);
+            char byte;
+            if (read(gate[0], &byte, 1) != 0) _exit(32);
+            cow_byte = (uint8_t)(40 + i);
+            _exit(cow_byte);
+        }
+    }
+    close(gate[0]);
+    close(gate[1]);
+    unsigned seen = 0;
+    for (size_t i = 0; i < 3; i++) {
+        int status = 0;
+        pid_t pid = waitpid(-1, &status, 0);
+        if (pid < 0 || !WIFEXITED(status)) return 33;
+        int index = WEXITSTATUS(status) - 40;
+        if (index < 0 || index >= 3 || pid != children[index] || (seen & (1u << index))) return 34;
+        seen |= 1u << index;
+    }
+    return cow_byte == 0x5a ? 0 : 35;
+}
+
+static int test_killed_parent_pipe(void) {
+    int hold[2], report[2];
+    if (pipe(hold) != 0 || pipe(report) != 0) return 40;
+    pid_t parent = fork();
+    if (parent < 0) return 41;
+    if (parent == 0) {
+        close(report[0]);
+        pid_t child = fork();
+        if (child < 0) _exit(42);
+        if (child == 0) {
+            char byte;
+            close(hold[1]);
+            if (read(hold[0], &byte, 1) != 0) _exit(43);
+            _exit(write(report[1], "D", 1) == 1 ? 0 : 44);
+        }
+        close(hold[0]);
+        if (write(report[1], "R", 1) != 1) _exit(45);
+        sleep(5);
+        _exit(46);
+    }
+
+    close(hold[0]);
+    close(hold[1]);
+    close(report[1]);
+    char byte;
+    if (read(report[0], &byte, 1) != 1 || byte != 'R') return 47;
+    if (kill(parent, SIGKILL) != 0) return 48;
+    int status = 0;
+    if (waitpid(parent, &status, 0) != parent || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return 49;
+    if (read(report[0], &byte, 1) != 1 || byte != 'D' || read(report[0], &byte, 1) != 0) return 50;
+    close(report[0]);
+    return 0;
+}
+
+static int test_dirfd_paths(void) {
+    char path[] = "/mnt/ext2/v751-probe-XXXXXX";
+    if (!mkdtemp(path)) return 51;
+    int dir = open(path, O_RDONLY | O_DIRECTORY);
+    if (dir < 0) return 52;
+    int file = openat(dir, "file", O_CREAT | O_WRONLY, 0600);
+    if (file < 0 || symlinkat("file", dir, "link") != 0) return 53;
+    if (openat(dir, "link", O_RDONLY | O_NOFOLLOW) != -1 || errno != ELOOP) return 54;
+    if (openat(file, "file", O_RDONLY) != -1 || errno != ENOTDIR) return 55;
+    if (unlinkat(-1, "link", 0) != -1 || errno != EBADF) return 56;
+    if (unlinkat(dir, "file", 1) != -1 || errno != EINVAL) return 57;
+    if (unlinkat(dir, "link", 0) != 0) return 58;
+    int surviving = openat(dir, "file", O_RDONLY);
+    if (surviving < 0) return 59;
+    close(surviving);
+    close(file);
+    if (unlinkat(dir, "file", 0) != 0) return 60;
+    close(dir);
+    return rmdir(path) == 0 ? 0 : 61;
+}
+
 int main(void) {
     int rc = test_large_concurrent_pipe();
     if (rc != 0) return rc;
     rc = test_wnohang_and_wifsignaled();
     if (rc != 0) return rc;
+    rc = test_caught_signal(0);
+    if (rc != 0) return rc;
+    rc = test_caught_signal(1);
+    if (rc != 0) return rc;
+    puts("[v75_fork_probe] PIPE_AND_WAIT_EINTR_OK");
+    rc = test_concurrent_cow_exits();
+    if (rc != 0) return rc;
+    puts("[v75_fork_probe] CONCURRENT_COW_EXITS_OK");
+    rc = test_killed_parent_pipe();
+    if (rc != 0) return rc;
+    puts("[v75_fork_probe] KILLED_PARENT_PIPE_EOF_OK");
+    rc = test_dirfd_paths();
+    if (rc != 0) return rc;
+    puts("[v75_fork_probe] DIRFD_NOFOLLOW_OK");
     printf("V75_ASYNC_FORK_PROBE_OK\n");
     return 0;
 }

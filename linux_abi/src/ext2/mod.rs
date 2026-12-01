@@ -52,32 +52,30 @@ pub struct Ext2LsEntry {
 
 fn try_mount_span(span: Ext2PartSpan) -> Result<Ext2Fs, &'static str> {
     let mut sb_buf = [0u8; 1024];
-    read_device_sectors_cached(span.dev, span.start_lba + 2, 1, &mut sb_buf[..512])?;
-    read_device_sectors_cached(span.dev, span.start_lba + 3, 1, &mut sb_buf[512..1024])?;
+    read_device_sectors_cached(span.dev, span.sector_lba(2, 2)?, 2, &mut sb_buf)?;
     let sb = Ext2Superblock::from_bytes(&sb_buf)?;
     let bs = sb.block_size();
-    let groups_count = sb.s_blocks_count.div_ceil(sb.s_blocks_per_group).max(1) as usize;
+    let groups_count = sb.s_blocks_count.saturating_sub(sb.s_first_data_block)
+        .div_ceil(sb.s_blocks_per_group) as usize;
+    if u64::from(sb.s_blocks_count) > span.total_sectors / (bs / BLOCK_SECTOR_SIZE) as u64
+        || groups_count == 0 || groups_count > bs / 32
+    {
+        return Err("Geometria ext2 fuera de los limites admitidos");
+    }
     let gdt_blk = if bs == 1024 { 2 } else { 1 };
     let mut gdt_buf = vec![0u8; bs];
     read_block(&span, gdt_blk, bs, &mut gdt_buf)?;
 
-    let mut groups = Vec::with_capacity(groups_count);
-    for i in 0..groups_count {
-        if (i + 1) * 32 > bs {
-            break;
-        }
-        groups.push(Ext2GroupDesc::from_bytes(&gdt_buf[i * 32..(i + 1) * 32]));
-    }
-    if groups.is_empty() {
-        return Err("Tabla de descriptores de grupo ext2 vacia");
-    }
+    let groups = gdt_buf.chunks_exact(32).take(groups_count)
+        .map(Ext2GroupDesc::from_bytes).collect();
     Ok(Ext2Fs { span, sb, groups })
 }
 
 fn is_blank_sector_pair(span: &Ext2PartSpan) -> bool {
     let mut s = [0u8; BLOCK_SECTOR_SIZE];
     for rel in [0u64, 2u64, 3u64] {
-        if read_device_sectors_cached(span.dev, span.start_lba + rel, 1, &mut s).is_err() {
+        let Ok(lba) = span.sector_lba(rel, 1) else { return false };
+        if read_device_sectors_cached(span.dev, lba, 1, &mut s).is_err() {
             return false;
         }
         if !s.iter().all(|&b| b == 0) {

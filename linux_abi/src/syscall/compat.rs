@@ -11,7 +11,7 @@ use alloc::string::String;
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes, SyscallAction};
 
 use crate::vfs::fd_table::get_process_node;
-use super::{get_cwd, sys_read, sys_write, GLOBAL_VFS};
+use super::{get_cwd, link_sys::resolve_at_path, sys_read, sys_write, GLOBAL_VFS};
 
 pub const AT_FDCWD: i64 = -100;
 pub const AT_EMPTY_PATH: u64 = 0x1000;
@@ -25,22 +25,6 @@ const MAX_IOVCNT: u64 = 1024;
 /// Reads a NUL-terminated path string (up to 127 bytes) from user memory.
 fn read_user_path(addr: u64) -> Result<String, i64> {
     super::fs_dir::read_user_cstr_path(addr)
-}
-
-/// Resolves a path relative to `dirfd` (`AT_FDCWD` or an open directory fd).
-fn resolve_at_dirfd(dirfd: i64, raw_path: &str, follow_final: bool) -> Result<String, i64> {
-    let slot = ostd::scheduler::active_slot();
-    let root_dir = crate::vfs::get_process_root(slot);
-    if raw_path.starts_with('/') || (dirfd as i32) == -100 {
-        return crate::vfs::links::resolve_path_follow(&root_dir, &get_cwd(), raw_path, follow_final);
-    }
-
-    let base_node = get_process_node(slot, dirfd as u64)
-        .ok_or(-9i64)?; // -EBADF
-    if !base_node.is_dir {
-        return Err(-20); // -ENOTDIR
-    }
-    crate::vfs::links::resolve_path_follow(&root_dir, &base_node.path, raw_path, follow_final)
 }
 
 /// Populates and copies a Linux x86_64 `struct stat` (144 bytes) to user space.
@@ -151,20 +135,7 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
 
 /// Linux `sys_openat` (syscall 257): opens a file relative to `dirfd` (`AT_FDCWD = -100`).
 pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, mode: u64) -> i64 {
-    const O_NOFOLLOW: u64 = 0x20000;
-    let raw_path = match read_user_path(pathname_addr) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    if raw_path.is_empty() {
-        return -2; // -ENOENT
-    }
-    let follow_final = (flags & O_NOFOLLOW) == 0;
-    let resolved = match resolve_at_dirfd(dirfd, &raw_path, follow_final) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    super::fs::open_resolved_path_mode(&resolved, flags, mode)
+    super::fs::open_at(dirfd, pathname_addr, flags, mode)
 }
 
 fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, fd: u64) -> (u32, i64, u64, u64, u64) {
@@ -235,7 +206,7 @@ pub(super) fn query_stat_fields(
     }
     let raw_path = if raw_path.is_empty() { String::from(".") } else { raw_path };
     let follow_final = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-    let resolved = resolve_at_dirfd(dirfd, &raw_path, follow_final)?;
+    let resolved = resolve_at_path(dirfd, &raw_path, follow_final)?;
     super::sandbox::check_open_sandbox(&resolved, flags)?;
 
     if crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {

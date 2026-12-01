@@ -53,9 +53,8 @@ pub fn flush_local_range(start_vaddr: VirtAddr, num_pages: usize) {
 }
 
 /// Invalidates `[start_vaddr, start_vaddr + num_pages * PAGE_SIZE)` locally if `target_cr3` matches,
-/// broadcasts an SMP IPI (`vector 0x45`), and waits for ACK from all online remote cores.
-/// Returns `true` iff every remote core acknowledged; returns `false` on timeout so callers
-/// quarantine freed frames rather than risking Use-After-Free.
+/// Broadcasts vector `0x45` and waits for CPUs that could still hold the affected translations.
+/// On timeout, callers keep affected frames quarantined.
 pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pages: usize) -> bool {
     if target_cr3 == 0 || active_cr3() == target_cr3 {
         flush_local_range(start_vaddr, num_pages);
@@ -67,8 +66,9 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
     let mut targets = (0..MAX_CPUS)
         .filter(|&i| i != cpu && cpu_control_block(i).is_some())
         .fold(0u64, |mask, i| mask | (1 << i));
-    if let Some(touched_remote) = super::remote_cpus_for_cr3(target_cr3, cpu) {
-        targets &= touched_remote;
+    let user_targets = super::remote_cpus_for_cr3(target_cr3, cpu);
+    if let Some(mask) = user_targets {
+        targets &= mask;
     }
     if targets == 0 {
         return true;
@@ -107,6 +107,9 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
             continue;
         }
         while ack.load(Ordering::Acquire) != generation {
+            if user_targets.is_some() && !super::cpu_has_vm_root(cpu, target_cr3) {
+                break;
+            }
             if crate::time::tsc_expired(deadline) {
                 return shootdown_failed();
             }
@@ -141,7 +144,8 @@ pub fn tlb_quarantine_stats() -> (u64, u64) {
 pub(crate) fn on_tlb_shootdown_ipi() {
     let cpu = crate::arch::current_cpu_index();
     let generation = GENERATION.load(Ordering::SeqCst);
-    if generation == 0 || generation & 1 != 0 || ACKS[cpu].load(Ordering::Relaxed) >= generation {
+    let last_ack = ACKS[cpu].load(Ordering::Relaxed);
+    if generation == 0 || generation & 1 != 0 || last_ack >= generation {
         return;
     }
     let target = TARGET_CR3.load(Ordering::SeqCst);
@@ -150,7 +154,10 @@ pub(crate) fn on_tlb_shootdown_ipi() {
     if GENERATION.load(Ordering::SeqCst) != generation {
         return;
     }
-    if target == 0 || active_cr3() == target {
+    if last_ack.wrapping_add(2) != generation {
+        // A timed-out request may have been replaced before this CPU could service it.
+        flush_local_range(0, 0);
+    } else if target == 0 || active_cr3() == target {
         flush_local_range(start, count);
     }
     ACKS[cpu].fetch_max(generation, Ordering::Release);

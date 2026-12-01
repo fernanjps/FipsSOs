@@ -12,6 +12,9 @@ use super::GLOBAL_VFS;
 pub use super::fs_dir::*;
 
 pub(crate) const PIPE_RETRY_SENTINEL: isize = -512;
+const O_CREAT: u64 = 0x40;
+const O_EXCL: u64 = 0x80;
+const O_NOFOLLOW: u64 = 0x20000;
 
 fn lookup_fd_path(proc_node: &Option<VfsDeviceNode>, fd: u64) -> Option<alloc::string::String> {
     if let Some(ref node) = proc_node {
@@ -135,14 +138,17 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
 
 /// Opens an already-resolved path with POSIX creation `mode` and registers it in `PROCESS_FD_MAP`.
 pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> i64 {
-    const O_CREAT: u64 = 0x40;
     if let Err(e) = super::sandbox::check_open_sandbox(resolved, flags) {
         return e;
     }
     let slot = ostd::scheduler::active_slot();
     let mut vfs = GLOBAL_VFS.lock();
+    let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
+    if (exclusive || flags & O_NOFOLLOW != 0) && crate::vfs::links::is_symlink(resolved) {
+        return if exclusive { -17 } else { -40 }; // EEXIST or ELOOP
+    }
     let mut res = vfs.open_with_mode(resolved, flags, mode);
-    if res.is_err() && (flags & O_CREAT) != 0 && resolved.starts_with("/disk/") {
+    if res == Err(-2) && (flags & O_CREAT) != 0 && resolved.starts_with("/disk/") {
         if vfs.create_or_update_disk_file(resolved, &[]).is_ok() {
             res = vfs.open_with_mode(resolved, flags, mode);
         }
@@ -166,7 +172,12 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
 /// Linux `sys_open` (syscall 2): resolves a null-terminated virtual device or file path from Ring 3
 /// and returns its capability file descriptor.
 pub fn sys_open(user_path_vaddr: u64, flags: u64, mode: u64) -> i64 {
-    let resolved = match super::link_sys::read_user_resolved_follow(user_path_vaddr, true) {
+    open_at(super::compat::AT_FDCWD, user_path_vaddr, flags, mode)
+}
+
+pub(super) fn open_at(dirfd: i64, user_path_vaddr: u64, flags: u64, mode: u64) -> i64 {
+    let follow_final = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
+    let resolved = match super::link_sys::resolve_at_dirfd_user(dirfd, user_path_vaddr, follow_final) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -264,11 +275,16 @@ pub fn reclaim_dead_process_fds() {
             let cid = crate::vfs::get_process_container_id(slot);
             finish_orphan_nodes(crate::vfs::cleanup_process_fds(slot));
             let _ = super::cap_sys::on_exit_slot(slot);
-            crate::container::on_process_exit(cid, 0);
+            if cid != 0 {
+                let status = ostd::scheduler::reclaimed_slot_wait_status(slot);
+                let signal = status & 0x7f;
+                let exit_code = if signal == 0 { status >> 8 } else { 128 + signal };
+                crate::container::on_process_exit(cid, exit_code);
+            }
         }
     }
-    ostd::scheduler::finish_reclaimed_slots(mask);
     crate::vfs::page_cache::reclaim_orphans();
+    ostd::scheduler::finish_reclaimed_slots(mask);
 }
 
 /// Returns a process-local regular-file node when it is NOT mirrored in `GLOBAL_VFS` (dup'd FDs).

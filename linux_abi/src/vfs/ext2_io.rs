@@ -90,6 +90,7 @@ pub fn open_ext2_direct(
     const O_TRUNC: u64 = 0x200;
     const O_APPEND: u64 = 0x400;
     const O_DIRECTORY: u64 = 0x10000;
+    const O_NOFOLLOW: u64 = 0x20000;
 
     if !crate::ext2::is_mounted() {
         return Err(-2); // -ENOENT
@@ -105,6 +106,9 @@ pub fn open_ext2_direct(
     let existing = crate::ext2::stat_path(path);
     let file_size = match existing {
         Ok(st) => {
+            if st.mode & 0xF000 == 0xA000 && flags & O_NOFOLLOW != 0 {
+                return Err(-40); // ELOOP
+            }
             if (st.mode & 0xF000) == 0x4000 {
                 if (flags & O_ACCMODE) != 0 {
                     return Err(-21); // -EISDIR

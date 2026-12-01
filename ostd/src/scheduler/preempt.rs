@@ -286,26 +286,26 @@ pub fn spawn_smp_exec_task(
 
 /// Performs non-blocking preemptive Ring 3 context switching inside hardware timer ISRs (`0x20`/`0x40`).
 /// Always uses `try_lock()` so an ISR never spins on a cross-core lock holder.
-pub fn on_timer_preempt_ring3(cpu_id: usize, tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
+pub(super) fn on_timer_preempt_ring3(cpu_id: usize, tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) -> bool {
     let cur_slot = super::active_slot_on(cpu_id);
 
     super::signals::exit_if_fatal(tf.rip);
 
     let q = CPU_QUANTUM_COUNTER[cpu_id].fetch_add(1, Ordering::Relaxed) + 1;
     if q < PREEMPT_QUANTUM_TICKS {
-        return;
+        return false;
     }
     CPU_QUANTUM_COUNTER[cpu_id].store(0, Ordering::Relaxed);
 
     let Some(mut table) = SCHEDULER_LOCK.try_lock() else {
-        return;
+        return false;
     };
     let cur_idx = table.iter().position(|e| e.slot == cur_slot);
     let Some(next_idx) = pick_ready_index(&table, cpu_id, cur_idx) else {
-        return;
+        return false;
     };
     let Some(mut ctxs) = SLOT_CONTEXTS.try_lock() else {
-        return;
+        return false;
     };
 
     if let Some(ci) = cur_idx {
@@ -336,6 +336,7 @@ pub fn on_timer_preempt_ring3(cpu_id: usize, tf: &mut IrqTrapFrame, fpu_bytes: *
     }
     super::set_active_slot_on(cpu_id, next_slot);
     drop(table);
+    super::signals::exit_if_fatal(next_ctx.tf.rip);
     super::sleep::finish(sleep, &mut next_ctx);
     // SAFETY: Restoring incoming Ring 3 thread's MSR_IA32_FS_BASE in Ring 0.
     unsafe { write_fs_base_raw(next_ctx.fs_base) };
@@ -345,6 +346,7 @@ pub fn on_timer_preempt_ring3(cpu_id: usize, tf: &mut IrqTrapFrame, fpu_bytes: *
     crate::arch::perf::inc_context_switch();
     super::TOTAL_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
     CPU_CONTROLS[cpu_id].total_switches.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// Switches to the next `Ready` task runnable on `cpu_id` when yielding or blocking on futex.
@@ -394,14 +396,7 @@ pub fn schedule_yield_or_block(
     }
     super::set_active_slot_on(cpu_id, next_slot);
     drop(table);
-    let deliver_sig = !matches!(
-        sleep.map(|s| s.kind),
-        Some(super::SleepKind::WaitChild | super::SleepKind::RetryIo)
-    );
     super::sleep::finish(sleep, &mut next_ctx);
-    if deliver_sig {
-        crate::arch::sigframe::deliver_signal_to_context(&mut next_ctx);
-    }
     SMP_RING3_SWITCHES.fetch_add(1, Ordering::Relaxed);
     crate::arch::perf::inc_context_switch();
     CPU_CONTROLS[cpu_id].total_switches.fetch_add(1, Ordering::Relaxed);
@@ -410,6 +405,15 @@ pub fn schedule_yield_or_block(
 
 /// Picks the next `Ready` runnable task on `cpu_id` after the active slot exits.
 pub fn schedule_next_on_exit(cpu_id: usize) -> Option<(u64, UserCpuContext)> {
+    loop {
+        let next = select_ready_after_exit(cpu_id)?;
+        if !crate::arch::syscall::finish_pending_smp_signal() {
+            return Some(next);
+        }
+    }
+}
+
+fn select_ready_after_exit(cpu_id: usize) -> Option<(u64, UserCpuContext)> {
     let mut table = SCHEDULER_LOCK.lock();
     let ni = pick_ready_index(&table, cpu_id, None)?;
     let ctxs = SLOT_CONTEXTS.lock();
@@ -426,14 +430,7 @@ pub fn schedule_next_on_exit(cpu_id: usize) -> Option<(u64, UserCpuContext)> {
     }
     super::set_active_slot_on(cpu_id, next_slot);
     drop(table);
-    let deliver_sig = !matches!(
-        sleep.map(|s| s.kind),
-        Some(super::SleepKind::WaitChild | super::SleepKind::RetryIo)
-    );
     super::sleep::finish(sleep, &mut next_ctx);
-    if deliver_sig {
-        crate::arch::sigframe::deliver_signal_to_context(&mut next_ctx);
-    }
     SMP_RING3_SWITCHES.fetch_add(1, Ordering::Relaxed);
     crate::arch::perf::inc_context_switch();
     Some((next_cr3, next_ctx))
@@ -447,18 +444,22 @@ pub fn has_ready_tasks_for_cpu(cpu_id: usize) -> bool {
     pick_ready_index(&table, cpu_id, cur_idx).is_some()
 }
 
-/// Cleanly marks an exiting SMP task as `Zombie` or `Free` with normal exit code `exit_code`.
-pub fn finish_smp_task_exit(slot: u64, exit_code: i32) {
-    finish_smp_task_exit_status(slot, (exit_code & 0xff) << 8);
-}
-
-/// Cleanly marks an exiting SMP task as `Zombie` or `Free` with POSIX `wait_status`.
-pub fn finish_smp_task_exit_status(slot: u64, wait_status: i32) {
+/// Detaches an SMP task from its address space before publishing its POSIX wait status.
+pub(crate) fn finish_smp_task_exit(slot: u64, vm: crate::mm::VmSpaceToken, wait_status: i32) {
     super::futex::remove_waiters_for_slot(slot);
-    let pid = {
-        let table = SCHEDULER_LOCK.lock();
-        table.iter().find(|e| e.slot == slot).map(|e| e.pid).unwrap_or(0)
+    let root = vm.phys_addr();
+    let (pid, last_user) = {
+        let mut table = SCHEDULER_LOCK.lock();
+        let entry = &mut table[slot as usize];
+        entry.cr3_phys = 0;
+        let pid = entry.pid;
+        let last_user = !table.iter().any(|e| e.cr3_phys == root
+            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited));
+        (pid, last_user)
     };
+    if last_user && root != crate::mm::master_kernel_cr3() {
+        let _ = crate::mm::destroy_process_vm_space_token(vm);
+    }
     let _ = mark_slot_exit_wait_status(slot, pid, wait_status);
 }
 

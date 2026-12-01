@@ -58,6 +58,15 @@ pub struct Ext2PartSpan {
     pub total_sectors: u64,
 }
 
+impl Ext2PartSpan {
+    pub(super) fn sector_lba(&self, relative: u64, count: usize) -> Result<u64, &'static str> {
+        if relative.checked_add(count as u64).is_none_or(|end| end > self.total_sectors) {
+            return Err("Rango ext2 fuera de particion");
+        }
+        self.start_lba.checked_add(relative).ok_or("LBA ext2 invalido")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Ext2Superblock {
     pub s_inodes_count: u32,
@@ -217,7 +226,7 @@ impl Ext2Fs {
         };
         if bs == 1024 {
             let mut sb_raw = [0u8; 1024];
-            let _ = read_block(&self.span, 1, 1024, &mut sb_raw);
+            read_block(&self.span, 1, 1024, &mut sb_raw)?;
             patch_sb(&self.sb, &mut sb_raw);
             write_block(&self.span, 1, bs, &sb_raw)?;
             blk.fill(0);
@@ -253,13 +262,10 @@ pub fn read_block(
         return Err("Buffer o tamano de bloque ext2 invalido");
     }
     let sectors_per_blk = block_size / BLOCK_SECTOR_SIZE;
-    let rel_lba = (block_no as u64).saturating_mul(sectors_per_blk as u64);
-    if rel_lba.saturating_add(sectors_per_blk as u64) > span.total_sectors {
-        return Err("Lectura de bloque ext2 fuera de particion");
-    }
+    let rel_lba = u64::from(block_no).checked_mul(sectors_per_blk as u64).ok_or("LBA ext2 invalido")?;
     read_device_sectors_cached(
         span.dev,
-        span.start_lba.saturating_add(rel_lba),
+        span.sector_lba(rel_lba, sectors_per_blk)?,
         sectors_per_blk,
         &mut dst[..block_size],
     )
@@ -275,13 +281,10 @@ pub fn write_block(
         return Err("Buffer o tamano de bloque ext2 invalido");
     }
     let sectors_per_blk = block_size / BLOCK_SECTOR_SIZE;
-    let rel_lba = (block_no as u64).saturating_mul(sectors_per_blk as u64);
-    if rel_lba.saturating_add(sectors_per_blk as u64) > span.total_sectors {
-        return Err("Escritura de bloque ext2 fuera de particion");
-    }
+    let rel_lba = u64::from(block_no).checked_mul(sectors_per_blk as u64).ok_or("LBA ext2 invalido")?;
     write_device_sectors_writeback(
         span.dev,
-        span.start_lba.saturating_add(rel_lba),
+        span.sector_lba(rel_lba, sectors_per_blk)?,
         sectors_per_blk,
         &src[..block_size],
     )

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 FipSOs v7.4 End-to-End Window Server IPC & Shared VMO Verification Suite:
-  1. Verifies FipSOs v7.4 banner, uname 7.4.0-FipSOs, and baseline UsedFr.
+  1. Verifies the v7.5.1 banner and uname release, and records baseline UsedFr.
   2. Launches `gui` compositor (`fipsos.wm.v1` IPC server over VMO + Channel).
   3. Launches external `/bin/fips_calc.elf` via Start Menu (`SYS_FIPS_SPAWN`),
      checks distinct PID/CR3, clicks real buttons `7 * 6 =`, asserts `EVAL: 7 * 6 = 42`,
@@ -25,7 +25,7 @@ REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 DISK_PATH = os.path.join(REPO_DIR, "build", "test_v74_sata.img")
 NVME_PATH = os.path.join(REPO_DIR, "build", "nvme_v74_test.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "test_v74_serial.log")
+SERIAL_LOG = os.path.join(REPO_DIR, "build", "v751_v74_serial.log")
 QMP_PORT = 4507
 ARTIFACT_DIR = os.path.join(REPO_DIR, "build")
 
@@ -83,8 +83,8 @@ def main() -> int:
         assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
         boot_log = base.strip_ansi(base.read_serial())
-        assert "FipSOs v7.5" in boot_log or "FipSOs v7.4" in boot_log, f"Missing FipSOs banner:\n{boot_log[:2500]}"
-        v73.run_cli_cmd(qmp, "uname -a", "7.5.0-FipSOs")
+        assert "FipSOs v7.5.1" in boot_log, f"Missing FipSOs v7.5.1 banner:\n{boot_log[:2500]}"
+        v73.run_cli_cmd(qmp, "uname -a", "7.5.1-FipSOs")
 
         used_before = v73.parse_used_frames(qmp)
         print(f"[INFO] Baseline UsedFr before IPC GUI session = {used_before}")
@@ -215,7 +215,7 @@ def main() -> int:
             "3.24.4",
             timeout=45.0,
         )
-        assert "7.5.0-FipSOs" in alp_out, f"Unexpected Alpine uname:\n{alp_out}"
+        assert "7.5.1-FipSOs" in alp_out, f"Unexpected Alpine uname:\n{alp_out}"
         v73.run_cli_cmd(qmp, "docker rm alp74", "eliminado", timeout=15.0)
 
         full_log = base.strip_ansi(base.read_serial())
@@ -232,7 +232,7 @@ def main() -> int:
         raise
     finally:
         v73.stop_qemu(proc, qmp)
-        for temp in [DISK_PATH, NVME_PATH, SERIAL_LOG, alpine_tar] + ppm_files:
+        for temp in [DISK_PATH, NVME_PATH, alpine_tar] + ppm_files:
             if os.path.exists(temp):
                 try:
                     os.remove(temp)

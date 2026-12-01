@@ -230,8 +230,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
                     continue;
                 }
                 if (parent_pdpt_e & PTE_HUGE) != 0 {
-                    unsafe { core::ptr::write_volatile(child_pdpt_ptr.add(pdpt_idx), parent_pdpt_e); }
-                    continue;
+                    return Err("Pagina de usuario de 1 GiB incompatible con CoW");
                 }
 
                 let child_pd = allocate_frame().ok_or("Sin marcos libres para PD hijo")?;
@@ -253,8 +252,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
                         continue;
                     }
                     if (parent_pd_e & PTE_HUGE) != 0 {
-                        unsafe { core::ptr::write_volatile(child_pd_ptr.add(pd_idx), parent_pd_e); }
-                        continue;
+                        return Err("Pagina de usuario de 2 MiB incompatible con CoW");
                     }
 
                     let child_pt = allocate_frame().ok_or("Sin marcos libres para PT hijo")?;
@@ -309,13 +307,15 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
         Ok(())
     })();
 
+    // Even a partial walk may have removed write permission from parent PTEs.
+    let flushed = tlb::shootdown_tlb(parent_cr3, 0, 1024);
     if let Err(err) = walk_res {
         let _ = destroy_registered_space(child_pml4, None, true);
         return Err(err);
     }
 
     // Flush parent TLB entries across BSP + SMP APs so writable->CoW downgrade takes effect everywhere.
-    if !tlb::shootdown_tlb(parent_cr3, 0, 1024) {
+    if !flushed {
         let _ = destroy_registered_space(child_pml4, None, true);
         return Err("Sin ACK SMP al proteger el espacio padre para CoW");
     }

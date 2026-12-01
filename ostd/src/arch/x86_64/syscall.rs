@@ -151,6 +151,7 @@ fn prepare_iretq_context(cpu_idx: usize, cr3_phys: u64, ctx: UserCpuContext) -> 
     if cr3_phys != 0 && cr3_phys != crate::mm::active_cr3() {
         crate::mm::vm_space::switch_cr3(cr3_phys);
     }
+    crate::scheduler::signals::exit_if_fatal(ctx.tf.rip);
     let active_slot = crate::scheduler::active_slot_on(cpu_idx);
     super::exec_stack::record_slot_fs_base(active_slot, ctx.fs_base);
     // SAFETY: Updating MSR_IA32_FS_BASE and per-CPU static `NEXT_USER_CTXS[cpu_idx]`.
@@ -190,12 +191,7 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
     handle_clear_child_tid(cur_slot);
 
     if crate::scheduler::is_slot_smp_task(cur_slot) {
-        if !crate::scheduler::is_active_slot_thread() {
-            crate::scheduler::terminate_thread_group_peers(crate::scheduler::active_pid(), cur_slot);
-        }
-        crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
-        crate::scheduler::preempt::finish_smp_task_exit_status(cur_slot, wait_status);
-        resume::destroy_vm_space_after_exit(vm);
+        finish_current_smp_task(cur_slot, vm, wait_status);
         if let Some((next_cr3, next_ctx)) = crate::scheduler::preempt::schedule_next_on_exit(cpu) {
             prepare_iretq_context(cpu, next_cr3, next_ctx);
             unsafe { __fipsos_iretq_cpu_context(); }
@@ -244,6 +240,28 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
             __fipsos_usermode_exit();
         }
     }
+}
+
+fn finish_current_smp_task(slot: u64, vm: crate::mm::VmSpaceToken, wait_status: i32) {
+    if !crate::scheduler::is_active_slot_thread() {
+        crate::scheduler::terminate_thread_group_peers(crate::scheduler::active_pid(), slot);
+    }
+    crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
+    crate::scheduler::set_active_slot_on(super::current_cpu_index(), crate::scheduler::SLOT_DAEMON);
+    crate::scheduler::preempt::finish_smp_task_exit(slot, vm, wait_status);
+}
+
+/// Discards a killed task selected by the idle scheduler before it can enter Ring 3.
+pub(crate) fn finish_pending_smp_signal() -> bool {
+    let slot = crate::scheduler::active_slot();
+    let sig = crate::scheduler::signals::fatal_signal(slot);
+    if sig == 0 || !crate::scheduler::is_slot_smp_task(slot) {
+        return false;
+    }
+    let vm = crate::mm::active_vm_space_token();
+    handle_clear_child_tid(slot);
+    finish_current_smp_task(slot, vm, i32::from(sig));
+    true
 }
 
 /// CPU register context captured by `trap.s` upon a Ring 3 `syscall` instruction.
@@ -351,6 +369,7 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             resume_runnable_or_idle(cpu)
         }
         SyscallAction::Sleep(sleep) => {
+            crate::scheduler::signals::exit_if_fatal(frame.user_rip);
             crate::scheduler::park_sleep(cpu, frame, sleep);
             resume_runnable_or_idle(cpu)
         }
@@ -383,12 +402,7 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             handle_clear_child_tid(exiting_slot);
 
             if crate::scheduler::is_slot_smp_task(exiting_slot) {
-                if !crate::scheduler::is_active_slot_thread() {
-                    crate::scheduler::preempt::terminate_thread_group_peers(crate::scheduler::active_pid(), exiting_slot);
-                }
-                crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
-                crate::scheduler::preempt::finish_smp_task_exit(exiting_slot, exit_code);
-                resume::destroy_vm_space_after_exit(vm);
+                finish_current_smp_task(exiting_slot, vm, (exit_code & 0xff) << 8);
                 return resume_runnable_or_idle(cpu);
             }
 

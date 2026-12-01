@@ -544,10 +544,22 @@ pub fn sys_fchmodat(dirfd: i64, path_user_addr: u64, mode: u64) -> i64 {
 /// Linux `sys_unlinkat` (263): unlinks a file or removes an empty directory (`AT_REMOVEDIR`).
 pub fn sys_unlinkat(dirfd: i64, path_user_addr: u64, flags: u64) -> i64 {
     const AT_REMOVEDIR: u64 = 0x200;
-    let resolved = match super::link_sys::resolve_at_dirfd_user(dirfd, path_user_addr, false) {
+    if flags & !AT_REMOVEDIR != 0 {
+        return -22; // EINVAL
+    }
+    let raw = match read_user_cstr_path(path_user_addr) {
+        Ok(path) => path,
+        Err(e) => return e,
+    };
+    let trailing_slash = raw.ends_with('/') && raw != "/";
+    let path = if trailing_slash { raw.trim_end_matches('/') } else { &raw };
+    let resolved = match super::link_sys::resolve_at_path(dirfd, if trailing_slash && path.is_empty() { "/" } else { path }, false) {
         Ok(p) => p,
         Err(e) => return e,
     };
+    if trailing_slash && !GLOBAL_VFS.lock().is_directory(&resolved) {
+        return -20; // ENOTDIR
+    }
     if (flags & AT_REMOVEDIR) != 0 {
         rmdir_resolved(&resolved)
     } else {

@@ -45,6 +45,15 @@ pub struct TcpConnection {
     write_shutdown: bool,
 }
 
+impl TcpConnection {
+    pub(super) fn reset(&mut self, error: i32) {
+        self.rst_received = true;
+        self.is_eof = true;
+        self.last_error = error;
+        self.state = TcpState::Closed;
+    }
+}
+
 #[inline]
 pub(super) fn advertised_window(rx_len: usize) -> u16 {
     65535usize.saturating_sub(rx_len).min(65535) as u16
@@ -80,7 +89,7 @@ pub fn create_socket() -> Result<u64, i64> {
         remote_mac: [0; 6],
         snd_nxt: 0,
         rcv_nxt: 0,
-        rx_buffer: VecDeque::with_capacity(8192),
+        rx_buffer: VecDeque::new(),
         is_eof: false,
         rst_received: false,
         last_error: 0,
@@ -105,10 +114,14 @@ pub fn insert_accepted_connection(
     snd_nxt: u32,
     rcv_nxt: u32,
     initial_rx: &[u8],
-) -> u64 {
+) -> Result<u64, i64> {
     let sock_id = alloc_socket_id();
-    let mut rx_buffer = VecDeque::with_capacity(8192);
-    rx_buffer.extend(initial_rx.iter().copied());
+    if initial_rx.len() > u16::MAX as usize {
+        return Err(-90); // EMSGSIZE
+    }
+    let mut rx_buffer = VecDeque::new();
+    rx_buffer.try_reserve_exact(initial_rx.len()).map_err(|_| -105i64)?; // ENOBUFS
+    rx_buffer.extend(initial_rx);
     let conn = TcpConnection {
         socket_id: sock_id,
         state: TcpState::Established,
@@ -130,7 +143,7 @@ pub fn insert_accepted_connection(
         write_shutdown: false,
     };
     TCP_REGISTRY.lock().insert(sock_id, conn);
-    sock_id
+    Ok(sock_id)
 }
 
 /// Executes the RFC 793 Three-Way Handshake (SYN -> SYN-ACK -> ACK) or fast in-kernel loopback.
@@ -275,9 +288,9 @@ pub fn send(socket_id: u64, data: &[u8]) -> Result<usize, i64> {
 
     let max_mss = 1400usize;
     let mut total_sent = 0usize;
+    let mut frame = [0u8; 54 + 1400];
 
     for chunk in data.chunks(max_mss) {
-        let mut frame = alloc::vec![0u8; 14 + 20 + 20 + chunk.len()];
         let wire_len = build_tcp_frame(
             src_mac,
             dst_mac,
@@ -288,7 +301,7 @@ pub fn send(socket_id: u64, data: &[u8]) -> Result<usize, i64> {
             conn.snd_nxt,
             conn.rcv_nxt,
             TCP_FLAG_PSH | TCP_FLAG_ACK,
-            16384,
+            advertised_window(conn.rx_buffer.len()),
             chunk,
             &mut frame,
         );
@@ -344,7 +357,7 @@ pub fn recv_with_mode(socket_id: u64, out: &mut [u8], nonblock: bool) -> Result<
                     *slot = conn.rx_buffer.pop_front().unwrap();
                 }
                 let win = advertised_window(conn.rx_buffer.len());
-                if conn.window_closed && win >= 8192 && conn.remote_ip != [0; 4] {
+                if conn.window_closed && win > 0 && conn.state == TcpState::Established {
                     conn.window_closed = false;
                     let lip = if conn.local_ip == [0; 4] { super::current_ipv4() } else { conn.local_ip };
                     win_ack = Some((
@@ -353,8 +366,8 @@ pub fn recv_with_mode(socket_id: u64, out: &mut [u8], nonblock: bool) -> Result<
                     ));
                 }
                 Some(Ok(to_copy))
-            } else if conn.rst_received {
-                Some(Err(-104)) // -ECONNRESET
+            } else if conn.last_error != 0 {
+                Some(Err(-i64::from(core::mem::take(&mut conn.last_error))))
             } else if conn.is_eof || conn.read_shutdown {
                 Some(Ok(0))
             } else {
@@ -393,7 +406,7 @@ fn send_fin(conn: &mut TcpConnection) -> Result<(), i64> {
     let len = build_tcp_frame(
         conn.local_mac, conn.remote_mac, conn.local_ip, conn.remote_ip,
         conn.local_port, conn.remote_port, conn.snd_nxt, conn.rcv_nxt,
-        TCP_FLAG_FIN | TCP_FLAG_ACK, 16384, &[], &mut frame,
+        TCP_FLAG_FIN | TCP_FLAG_ACK, advertised_window(conn.rx_buffer.len()), &[], &mut frame,
     );
     if !NET_STACK.lock().nic.transmit_frame(&frame[..len]) {
         return Err(-5);
@@ -477,11 +490,11 @@ pub fn poll_events(socket_id: u64) -> u32 {
     if matches!(c.state, TcpState::Established | TcpState::CloseWait) && !c.write_shutdown {
         ev |= POLLOUT;
     }
-    if c.is_eof {
+    if c.is_eof && (c.state == TcpState::Closed || c.write_shutdown) {
         ev |= POLLHUP;
     }
-    if c.rst_received {
-        ev |= POLLERR | POLLHUP | POLLIN;
+    if c.last_error != 0 {
+        ev |= POLLERR;
     }
     ev
 }

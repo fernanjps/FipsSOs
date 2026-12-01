@@ -149,13 +149,25 @@ fn has_bound_port(port: u16) -> bool {
 
 /// Enqueues a received UDP datagram into the matching destination port socket (safe outside `NET_STACK`).
 pub fn deliver_udp_packet(src_ip: [u8; 4], src_port: u16, dst_port: u16, payload: &[u8]) {
+    if payload.len() > MAX_UDP_PAYLOAD {
+        return;
+    }
     let mut map = UDP_SOCKETS.lock();
     for s in map.values_mut() {
-        if s.local_port == dst_port && !s.read_shutdown {
+        if s.local_port == dst_port && !s.read_shutdown
+            && s.remote_ip.is_none_or(|peer| peer == src_ip && s.remote_port == src_port)
+        {
+            let mut data = Vec::new();
+            if data.try_reserve_exact(payload.len()).is_err() {
+                return;
+            }
+            data.extend_from_slice(payload);
             if s.rx_queue.len() >= MAX_RX_DGRAMS {
                 let _ = s.rx_queue.pop_front();
+            } else if s.rx_queue.try_reserve(1).is_err() {
+                return;
             }
-            s.rx_queue.push_back((src_ip, src_port, payload.to_vec()));
+            s.rx_queue.push_back((src_ip, src_port, data));
             UDP_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
             UDP_RX_EPOCH.fetch_add(1, Ordering::Release);
             break;
