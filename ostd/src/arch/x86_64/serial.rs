@@ -19,6 +19,9 @@ pub fn com1_present() -> bool {
 /// Probes an x86 I/O UART base port using LSR (`!= 0xFF`) and Scratch Register (`base + 7`)
 /// read/write verification (`0x5A` and `0xA5`).
 pub fn probe_uart_port(base_port: u16) -> bool {
+    if base_port.checked_add(7).is_none() {
+        return false;
+    }
     // SAFETY: Probing standard legacy UART I/O registers (`base + 5` LSR, `base + 7` SCR) in Ring 0.
     unsafe {
         if inb(base_port + 5) == 0xFF {
@@ -72,13 +75,6 @@ impl SerialPort {
         }
     }
 
-    /// Returns `true` if the UART Transmit Holding Register is empty (bit 5 of LSR).
-    #[inline]
-    fn is_transmit_empty(&self) -> bool {
-        // SAFETY: Reading Line Status Register (base + 5) of COM1 is side-effect free.
-        unsafe { (inb(self.base_port + 5) & 0x20) != 0 }
-    }
-
     fn send_byte(&self, byte: u8, emergency: bool) -> bool {
         if byte == b'\n' && !self.send_raw_byte(b'\r', emergency) {
             return false;
@@ -87,22 +83,29 @@ impl SerialPort {
     }
 
     fn send_raw_byte(&self, byte: u8, emergency: bool) -> bool {
-        let deadline = emergency.then(|| crate::time::tsc_deadline_ms(2));
+        let deadline = crate::time::tsc_deadline_ms(2);
         loop {
             if !emergency && EMERGENCY.load(Ordering::Acquire) {
                 return false;
             }
-            if self.is_transmit_empty() {
-                // SAFETY: THRE is set and normal writers hold the record owner token.
+            // SAFETY: Access to the initialized legacy UART LSR/THR.
+            let status = unsafe { inb(self.base_port + 5) };
+            if status == 0xff {
+                COM1_PRESENT.store(false, Ordering::Release);
+                return false;
+            }
+            if status & 0x20 != 0 {
                 unsafe { outb(self.base_port, byte); }
                 return true;
             }
-            if deadline.is_some_and(crate::time::tsc_expired) {
+            if crate::time::tsc_expired(deadline) {
+                COM1_PRESENT.store(false, Ordering::Release);
                 return false;
             }
             core::hint::spin_loop();
         }
     }
+
 }
 
 fn initialized_port() -> SerialPort {
@@ -118,7 +121,13 @@ fn initialized_port() -> SerialPort {
 fn with_port(write: impl FnOnce(SerialPort)) {
     // This lock is also used before an AP has installed its per-CPU GS base.
     crate::arch::without_interrupts(|| {
-        while PORT_BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        // A trap can interrupt a writer even with maskable IRQs disabled.
+        // Keep SMP records serialized without waiting indefinitely on that CPU.
+        let deadline = crate::time::tsc_deadline_ms(100);
+        while PORT_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            if EMERGENCY.load(Ordering::Acquire) || crate::time::tsc_expired(deadline) {
+                return;
+            }
             core::hint::spin_loop();
         }
         write(initialized_port());
@@ -164,13 +173,28 @@ pub fn write_bytes_atomic(mut bytes: &[u8]) {
 struct RecordWriter {
     buf: [u8; RECORD_BYTES],
     len: usize,
+    emergency: bool,
 }
 
 impl RecordWriter {
     fn flush(&mut self) {
         if self.len != 0 {
-            crate::dmesg::push_bytes(&self.buf[..self.len]);
-            write_record(&self.buf[..self.len]);
+            let bytes = &self.buf[..self.len];
+            if let Ok(text) = core::str::from_utf8(bytes) {
+                crate::dmesg::push_text(text);
+            }
+            if self.emergency {
+                if COM1_PRESENT.load(Ordering::Acquire) {
+                    let port = SerialPort::new_com1();
+                    for &byte in bytes {
+                        if !port.send_byte(byte, true) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                write_record(bytes);
+            }
             self.len = 0;
         }
     }
@@ -178,10 +202,12 @@ impl RecordWriter {
 
 impl Write for RecordWriter {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        for byte in text.bytes() {
-            self.buf[self.len] = byte;
-            self.len += 1;
-            if byte == b'\n' || self.len == RECORD_BYTES {
+        for ch in text.chars() {
+            if self.len + ch.len_utf8() > RECORD_BYTES {
+                self.flush();
+            }
+            self.len += ch.encode_utf8(&mut self.buf[self.len..]).len();
+            if ch == '\n' {
                 self.flush();
             }
         }
@@ -192,22 +218,13 @@ impl Write for RecordWriter {
 /// Internal formatting entrypoint used by the early serial logging macros.
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments<'_>) {
-    let mut writer = RecordWriter { buf: [0; RECORD_BYTES], len: 0 };
-    let _ = writer.write_fmt(args);
-    writer.flush();
+    record_fmt(args, false);
 }
 
-struct EmergencyWriter(SerialPort);
-
-impl Write for EmergencyWriter {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        for byte in text.bytes() {
-            if !self.0.send_byte(byte, true) {
-                return Err(fmt::Error);
-            }
-        }
-        Ok(())
-    }
+fn record_fmt(args: fmt::Arguments<'_>, emergency: bool) {
+    let mut writer = RecordWriter { buf: [0; RECORD_BYTES], len: 0, emergency };
+    let _ = writer.write_fmt(args);
+    writer.flush();
 }
 
 /// Fatal Ring 0 diagnostics bypass ownership and suspend normal writers.
@@ -219,9 +236,7 @@ pub fn write_emergency(args: fmt::Arguments<'_>) {
             initialized_port();
             PORT_BUSY.store(false, Ordering::Release);
         }
-        if COM1_PRESENT.load(Ordering::Acquire) {
-            let _ = EmergencyWriter(SerialPort::new_com1()).write_fmt(args);
-        }
+        record_fmt(args, true);
     }
 }
 
@@ -232,7 +247,8 @@ pub fn try_read_byte() -> Option<u8> {
     }
     // SAFETY: Reading Line Status Register (0x3FD) bit 0 (Data Ready) and Data Register (0x3F8).
     unsafe {
-        if (inb(COM1_BASE_PORT + 5) & 0x01) != 0 {
+        let status = inb(COM1_BASE_PORT + 5);
+        if status != 0xff && status & 0x01 != 0 {
             let b = inb(COM1_BASE_PORT);
             Some(match b {
                 b'\r' => b'\n',

@@ -33,6 +33,9 @@ impl BootTarget {
 
 static QUIET_BOOT: AtomicBool = AtomicBool::new(false);
 static BOOT_TARGET: AtomicU8 = AtomicU8::new(BootTarget::Shell as u8);
+static CMDLINE_OVERRIDES: AtomicU8 = AtomicU8::new(0);
+const TARGET_OVERRIDE: u8 = 1;
+const SPLASH_OVERRIDE: u8 = 2;
 
 #[inline]
 pub fn is_quiet_boot() -> bool {
@@ -54,19 +57,35 @@ pub fn set_boot_target(target: BootTarget) {
     BOOT_TARGET.store(target as u8, Ordering::Release);
 }
 
+/// Applies persistent defaults to the fields Limine did not specify explicitly.
+pub fn apply_persisted_boot(target: Option<BootTarget>, splash: Option<bool>) {
+    let overrides = CMDLINE_OVERRIDES.load(Ordering::Acquire);
+    if let Some(target) = target.filter(|_| overrides & TARGET_OVERRIDE == 0) {
+        set_boot_target(target);
+    }
+    if let Some(splash) = splash.filter(|_| overrides & SPLASH_OVERRIDE == 0) {
+        set_quiet_boot(splash);
+    }
+}
+
 fn parse_boot_cmdline() {
     let Some(cmdline) = kernel_cmdline() else {
         return;
     };
     for token in cmdline.split_ascii_whitespace() {
-        match token {
-            "quiet" => QUIET_BOOT.store(true, Ordering::Release),
-            "verbose" => QUIET_BOOT.store(false, Ordering::Release),
-            "target=shell" => BOOT_TARGET.store(BootTarget::Shell as u8, Ordering::Release),
-            "target=desktop" => BOOT_TARGET.store(BootTarget::Desktop as u8, Ordering::Release),
-            "target=appliance" => BOOT_TARGET.store(BootTarget::Appliance as u8, Ordering::Release),
-            _ => {}
-        }
+        let target = match token {
+            "quiet" | "verbose" => {
+                set_quiet_boot(token == "quiet");
+                CMDLINE_OVERRIDES.fetch_or(SPLASH_OVERRIDE, Ordering::Release);
+                continue;
+            }
+            "target=shell" => BootTarget::Shell,
+            "gui" | "target=desktop" => BootTarget::Desktop,
+            "target=appliance" => BootTarget::Appliance,
+            _ => continue,
+        };
+        set_boot_target(target);
+        CMDLINE_OVERRIDES.fetch_or(TARGET_OVERRIDE, Ordering::Release);
     }
 }
 

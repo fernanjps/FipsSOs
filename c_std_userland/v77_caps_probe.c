@@ -414,7 +414,46 @@ static int run_netcfg_caps(void) {
     return 0;
 }
 
+static int run_v831_caps(int keep_net) {
+    const long bootcfg = 0xC010530AUL;
+    const long ping_ioctl = 0xC010530BUL;
+    uint32_t boot[24] = {1};
+    uint8_t ping[20] = {127, 0, 0, 1, 1};
+    if (raw_sc6(SYS_ioctl, STDOUT_FILENO, bootcfg, (long)boot, 0, 0, 0) != 0 ||
+        raw_sc6(SYS_ioctl, STDOUT_FILENO, ping_ioctl, (long)ping, 0, 0, 0) != 1) {
+        printf("[v831_probe] FAIL privileged ioctl control\n");
+        return 1;
+    }
+    const long mask = CAP_FS_RO | (keep_net ? (1L << 2) : CAP_FS_RW);
+    if (raw_sc6(SYS_FIPS_SANDBOX, mask, 0, 0, 0, 0, 0) != mask) return 1;
+    if (keep_net) {
+        for (uint32_t op = 2; op <= 6; ++op) {
+            boot[0] = op;
+            const long rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, bootcfg, (long)boot, 0, 0, 0);
+            if (rc != EACCES_NEG) {
+                printf("[v831_probe] FAIL bootcfg op=%u rc=%ld\n", op, rc);
+                return 1;
+            }
+        }
+        printf("[v831_probe] BOOTCFG_CAPS_OK rc=-13\n");
+    } else {
+        const long ping_rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, ping_ioctl, (long)ping, 0, 0, 0);
+        boot[0] = 5;
+        const long load_rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, bootcfg, (long)boot, 0, 0, 0);
+        boot[0] = 6;
+        const long auto_rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, bootcfg, (long)boot, 0, 0, 0);
+        if (ping_rc != EACCES_NEG || load_rc != EACCES_NEG || auto_rc != EACCES_NEG) {
+            printf("[v831_probe] FAIL no CAP_NET: ping=%ld load=%ld autostart=%ld\n", ping_rc, load_rc, auto_rc);
+            return 1;
+        }
+        printf("[v831_probe] PING_CAPS_OK rc=-13\n");
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--v831-net-only") == 0) return run_v831_caps(1);
+    if (argc >= 2 && strcmp(argv[1], "--v831-fs-only") == 0) return run_v831_caps(0);
     if (argc >= 2 && strcmp(argv[1], "--netcfg-files") == 0) return run_netcfg_files();
     if (argc >= 2 && strcmp(argv[1], "--netcfg-caps") == 0) {
         return run_netcfg_caps();

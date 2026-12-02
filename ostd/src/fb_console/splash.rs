@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::{FramebufferConsole, FB_CONSOLE};
+use super::{FramebufferConsole, FB_CONSOLE, MOUSE_OVERLAY};
 
 pub(crate) static SPLASH_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -46,7 +46,7 @@ impl FramebufferConsole {
             self.fill_rect(bx + 20, by + 14, 11, 44, COLOR_LOGO_ACCENT);
             self.fill_rect(bx + 20, by + 32, 26, 9, COLOR_LOGO_ACCENT2);
 
-            let title = "FipSOs v8.3";
+            let title = "FipSOs v8.3.1";
             let title_scale = if self.width >= 800 { 3 } else { 2 };
             let title_w = title.len() * 8 * title_scale;
             self.draw_str_at(
@@ -83,24 +83,26 @@ impl FramebufferConsole {
 
 /// Enables the black boot splash and paints the initial frame.
 pub fn begin_boot_splash(percent: u8, stage: &str) {
-    SPLASH_ACTIVE.store(true, Ordering::Release);
     let guard = FB_CONSOLE.lock();
+    let mut overlay = MOUSE_OVERLAY.lock();
+    SPLASH_ACTIVE.store(true, Ordering::Release);
+    overlay.has_prev = false;
     guard.render_boot_splash(percent, stage, true);
 }
 
 /// Advances the animated boot splash progress bar when `quiet` boot splash is active.
 pub fn update_boot_splash(percent: u8, stage: &str) {
-    if !SPLASH_ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
     let guard = FB_CONSOLE.lock();
-    guard.render_boot_splash(percent, stage, false);
+    if SPLASH_ACTIVE.load(Ordering::Acquire) {
+        guard.render_boot_splash(percent, stage, false);
+    }
 }
 
-/// Exits boot splash mode before handing the screen to `fipsos_sh` or `desktop_ui.elf`.
-pub fn finish_boot_splash(clear_to_console: bool) {
-    let was_active = SPLASH_ACTIVE.swap(false, Ordering::AcqRel);
-    if was_active && clear_to_console {
-        FB_CONSOLE.lock().reset_console_surface();
+/// Hands a clean framebuffer back to the console before the initial process runs.
+pub fn finish_boot_splash() {
+    let mut guard = FB_CONSOLE.lock();
+    let _overlay = MOUSE_OVERLAY.lock();
+    if SPLASH_ACTIVE.swap(false, Ordering::AcqRel) {
+        guard.reset_console_surface();
     }
 }

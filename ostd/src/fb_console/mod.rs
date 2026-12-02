@@ -98,6 +98,9 @@ impl FramebufferConsole {
         self.cursor_row = 0;
         self.scroll_offset = 0;
         self.fg_color = COLOR_TEXT_DEFAULT;
+        self.current_line = ConsoleLine::empty();
+        self.ansi_state = AnsiState::Normal;
+        self.ansi_len = 0;
         if !splash::is_splash_active() {
             self.draw_header_banner();
         }
@@ -344,7 +347,9 @@ pub fn _print(args: fmt::Arguments<'_>) {
         return;
     }
     let mut guard = FB_CONSOLE.lock();
-    let _ = guard.write_fmt(args);
+    if !DESKTOP_MODE.load(Ordering::Acquire) && !splash::is_splash_active() {
+        let _ = guard.write_fmt(args);
+    }
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 

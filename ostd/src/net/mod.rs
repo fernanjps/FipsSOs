@@ -42,7 +42,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::sync::SpinLock;
-use e1000::{NicHardwareSnapshot, PKT_BUF_SIZE};
+use e1000::NicHardwareSnapshot;
 use hal::ActiveNic;
 
 static BG_NET_POLL_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
@@ -189,46 +189,9 @@ pub fn ping_gateway() -> NetPingResult {
     let gw_mac = route.as_ref().map_or([0; 6], |route| route.dst_mac);
     let arp_ok = route.is_some();
     let seq = ICMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let start_tsc = read_tsc();
-    let sent = route.is_some_and(|route| {
-        let mut tx_buf = [0u8; 128];
-        let len = build_icmp_echo_frame(
-            route.src_mac, gw_mac, src_ip, gw_ip, seq, b"FipSOs_E1000E_PING_OK_2026", &mut tx_buf,
-        );
-        route.transmit(&tx_buf[..len])
-    });
-
-    let mut rx_buf = [0u8; PKT_BUF_SIZE];
-    let mut success = false;
-    let icmp_dl = crate::time::tsc_deadline_ms(250);
-    while sent && config_epoch() == epoch && !crate::time::tsc_expired(icmp_dl) {
-        let nic_ep = hal::irq_epoch();
-        let processed = rx_dispatch::RX_DISPATCH.try_lock().is_some_and(|_dispatch| {
-            let popped = {
-                let mut guard = NET_STACK.lock();
-                guard.nic.receive_frame(&mut rx_buf).inspect(|_| guard.live_wire_rx = true)
-            };
-            let Some(len) = popped else { return false; };
-            if is_icmp_echo_reply(&rx_buf[..len], seq) {
-                success = true;
-            } else {
-                let local_mac = NET_STACK.lock().nic.mac_address();
-                rx_dispatch::dispatch_frame(&rx_buf[..len], local_mac);
-            }
-            true
-        });
-        if success {
-            break;
-        }
-        if !processed {
-            let _ = rx_dispatch::wait_net_irq_brief(nic_ep, icmp_dl);
-        }
-    }
-
-    let end_tsc = read_tsc();
-    let elapsed_tsc = end_tsc.saturating_sub(start_tsc);
-    let cycles_per_us = (crate::time::tsc_hz() / 1_000_000).max(1);
-    let rtt_us = (elapsed_tsc / cycles_per_us).min(65535) as u16;
+    let reply = route.as_ref().map(|route| icmp::ping_on_route(route, gw_ip, seq, 250));
+    let success = reply.is_some_and(|reply| reply.received);
+    let rtt_us = reply.map_or(0, |reply| reply.rtt_us.min(u16::MAX as u32) as u16);
     let (snap, live_rx) = {
         let mut guard = NET_STACK.lock();
         guard.last_rtt_us = rtt_us;

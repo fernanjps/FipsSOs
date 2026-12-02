@@ -9,7 +9,6 @@ void cmd_ping(int argc, char** argv);
 void cmd_arp(void);
 void cmd_bootcfg(int argc, char** argv);
 void cmd_dmesg(void);
-int bootcfg_apply_startup(void);
 int bootcfg_save_config(void);
 int bootcfg_set_webpanel_autostart(int enabled);
 

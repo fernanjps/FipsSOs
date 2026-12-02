@@ -24,6 +24,10 @@ impl CapabilityVfs {
         const O_TRUNC: u64 = 0x200;
         const O_APPEND: u64 = 0x400;
 
+        if path == PATH_PROC_DMESG && self.registered_files.contains_key(&path) {
+            return self.open_dmesg(flags);
+        }
+
         if super::ext2_io::is_any_virtual_char_dev(&path) {
             let fd = self.alloc_fd();
             let mut node = VfsDeviceNode::new_vmo(fd, path, kernel_objects::HandleId::null(), 0, true);

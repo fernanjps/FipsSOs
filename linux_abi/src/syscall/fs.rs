@@ -512,10 +512,12 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             Err(e) => e,
         };
     }
-    if request == crate::vfs::FIPSOS_IOCTL_NET_PING {
+    if matches!(request, crate::vfs::FIPSOS_IOCTL_NET_PING | crate::vfs::NET_IOCTL_PING_GATEWAY) {
         if let Err(e) = super::sandbox::check_cap(kernel_objects::CAP_NET) {
             return e;
         }
+    }
+    if request == crate::vfs::FIPSOS_IOCTL_NET_PING {
         return match super::netcfg_ctl::handle_net_ping_ioctl(arg) {
             Ok(v) => v as i64,
             Err(e) => e,

@@ -397,12 +397,12 @@ impl CapabilityVfs {
             (PATH_PROC_PARTITIONS, false, false),
             (PATH_PROC_NET_DEV, false, false),
             (PATH_PROC_NET_ARP, false, false),
-            (PATH_PROC_DMESG, false, false),
             (PATH_PROC_PERF, false, false),
         ];
+        self.record_parent_dirs(PATH_PROC_DMESG);
+        self.register_file(String::from(PATH_PROC_DMESG), kernel_objects::HandleId::null(), 0, false);
         for &(path, writable, register_dev) in lazy_nodes {
-            let vmo_size = if path == PATH_PROC_DMESG { 16384 } else { 4096 };
-            let vmo = Vmo::new(vmo_size, VmoUsage::InitramfsFile).expect("VMO lazy sysfs/procfs fail");
+            let vmo = Vmo::new(4096, VmoUsage::InitramfsFile).expect("VMO lazy sysfs/procfs fail");
             let rights = if writable {
                 Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER
             } else {

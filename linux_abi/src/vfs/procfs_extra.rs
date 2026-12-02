@@ -1,9 +1,28 @@
 #![forbid(unsafe_code)]
 
-use alloc::string::String;
+use alloc::{string::String, sync::Arc};
 use core::fmt::Write as _;
+use kernel_objects::{KernelObject, Rights, Vmo, VmoUsage};
 
 use super::devfs_sysfs::*;
+
+impl super::CapabilityVfs {
+    /// Each open descriptor retains a single log snapshot, even across ring wraps.
+    pub(super) fn open_dmesg(&mut self, flags: u64) -> Result<u64, i64> {
+        if flags & (3 | 0x200) != 0 {
+            return Err(-30); // EROFS
+        }
+        let text = ostd::dmesg::snapshot_text();
+        let vmo = Vmo::new(text.len(), VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
+        vmo.write(0, text.as_bytes()).map_err(|_| -5i64)?;
+        let handle = self.handle_table.insert(vmo as Arc<dyn KernelObject>, Rights::READ | Rights::TRANSFER);
+        let fd = self.alloc_fd();
+        let mut node = super::VfsDeviceNode::new_vmo(fd, String::from(PATH_PROC_DMESG), handle, text.len(), false);
+        node.flags = flags;
+        self.devices.insert(fd, node);
+        Ok(fd)
+    }
+}
 
 /// Formats the live 16-entry ARP neighbor cache for `/proc/net/arp` and the `arp` CLI.
 pub fn build_arp_text() -> String {

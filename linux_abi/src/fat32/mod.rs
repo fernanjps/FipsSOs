@@ -367,28 +367,42 @@ pub fn list_dir(vfs_path: &str) -> Vec<Fat32Entry> {
         .unwrap_or_default()
 }
 
+pub(crate) use dir_ops::BOOTCFG_RESERVED;
+
 pub fn read_file(vfs_path: &str) -> Result<Vec<u8>, &'static str> {
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
-    dir_ops::read_file_bytes(&vol, rel)
+    dir_ops::read_file_bytes(&vol, rel, false)
 }
 
-pub fn try_read_file(vfs_path: &str) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn read_small_file(path: &str, dst: &mut [u8]) -> Result<usize, &'static str> {
+    let (idx, rel) = split_mount_path(path).ok_or("Ruta fuera de volumenes FAT32")?;
+    let vol = try_volume_at(idx)?;
+    dir_ops::read_small_file(&vol, rel, dst)
+}
+
+pub(crate) fn try_read_http_file(vfs_path: &str) -> Result<Vec<u8>, &'static str> {
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = try_volume_at(idx)?;
-    dir_ops::read_file_bytes(&vol, rel)
+    dir_ops::read_file_bytes(&vol, rel, true)
 }
 
 pub fn write_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
-    dir_ops::write_file_bytes(&vol, rel, data)
+    dir_ops::write_file_bytes(&vol, rel, data, false)
 }
 
 pub fn try_write_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = try_volume_at(idx)?;
-    dir_ops::write_file_bytes(&vol, rel, data)
+    dir_ops::write_file_bytes(&vol, rel, data, false)
+}
+
+pub(crate) fn try_write_http_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
+    let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
+    let vol = try_volume_at(idx)?;
+    dir_ops::write_file_bytes(&vol, rel, data, true)
 }
 
 pub fn mkdir(vfs_path: &str) -> Result<(), &'static str> {

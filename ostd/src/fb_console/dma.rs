@@ -106,6 +106,10 @@ pub fn draw_mouse_cursor_overlay(x: usize, y: usize, buttons: u8) {
         return;
     };
 
+    if super::splash::is_splash_active() {
+        return;
+    }
+
     let base_ptr = fb_addr as *mut u32;
 
     // 1. Restore previous 12x12 background patch so moving the cursor never leaves trails

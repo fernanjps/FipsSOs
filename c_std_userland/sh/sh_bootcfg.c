@@ -1,6 +1,6 @@
 /*
- * FipSOs v8.3 - sh_bootcfg.c
- * Shell built-ins `bootcfg`, `dmesg`, and initial persistent config loader (`fipsos.cfg`).
+ * FipSOs v8.3.1 - sh_bootcfg.c
+ * Shell built-ins `bootcfg` and `dmesg`.
  */
 
 #include "sh_builtins.h"
@@ -17,7 +17,6 @@
 #define BOOTCFG_OP_SET_TARGET         2U
 #define BOOTCFG_OP_SET_SPLASH         3U
 #define BOOTCFG_OP_SAVE               4U
-#define BOOTCFG_OP_LOAD_APPLY         5U
 #define BOOTCFG_OP_SET_WP_AUTOSTART   6U
 
 struct BootCfgIoctl {
@@ -77,16 +76,6 @@ int bootcfg_set_webpanel_autostart(int enabled) {
     ctl.op = BOOTCFG_OP_SET_WP_AUTOSTART;
     ctl.webpanel_autostart = enabled ? 1U : 0U;
     return ioctl(1, FIPSOS_IOCTL_BOOTCFG_CTL, &ctl);
-}
-
-int bootcfg_apply_startup(void) {
-    struct BootCfgIoctl ctl;
-    memset(&ctl, 0, sizeof(ctl));
-    ctl.op = BOOTCFG_OP_LOAD_APPLY;
-    if (ioctl(1, FIPSOS_IOCTL_BOOTCFG_CTL, &ctl) < 0) {
-        return 0;
-    }
-    return (int)ctl.boot_target;
 }
 
 void cmd_bootcfg(int argc, char **argv) {

@@ -71,21 +71,19 @@ pub fn build_compact_fallback_shell_elf64() -> Vec<u8> {
 
 /// Spawns the initial userland environment and executes the Ring 3 transition.
 pub fn launch_system_processes() {
-    // 1. Gestor de Sesion: Determinar si se solicito arranque grafico directo ('g' o flag "gui")
-    let cmdline_gui = ostd::boot::kernel_cmdline()
-        .map(|cmd| cmd.contains("gui") || cmd.contains("desktop"))
-        .unwrap_or(false);
-    let key_gui = ostd::arch::keyboard::try_pop_key_nonblocking()
-        .map(|k| k == b'g' || k == b'G')
-        .unwrap_or(false);
-    let boot_gui = cmdline_gui || key_gui;
+    use ostd::boot::{boot_target, BootTarget};
 
-    let target_bin = if boot_gui {
-        dual_println!("[FipSOs::session] Arranque grafico solicitado ('g' o cmdline). Iniciando Desktop UI...");
-        "/bin/desktop_ui.elf"
-    } else {
-        "/bin/fipsos_sh.elf"
+    let boot_gui = match boot_target() {
+        BootTarget::Desktop => true,
+        BootTarget::Appliance => false,
+        BootTarget::Shell => ostd::arch::keyboard::try_pop_key_nonblocking()
+            .is_some_and(|key| matches!(key, b'g' | b'G')),
     };
+
+    // Keep the shell as the primary process. Its regular foreground child path
+    // reclaims the desktop's resources before returning to the same TTY.
+    let target_bin = "/bin/fipsos_sh.elf";
+    let args = if boot_gui { &[target_bin, "--boot-desktop"][..] } else { &[target_bin][..] };
 
     let (elf_image, is_compiled_elf) = match linux_abi::read_all_by_path(target_bin) {
         Ok(bytes) => {
@@ -107,8 +105,8 @@ pub fn launch_system_processes() {
         .expect("Fallo al cargar el binario ELF64 inicial en el CR3 aislado");
 
     let initial_rsp = if is_compiled_elf {
-        ostd::arch::syscall::setup_sysv_abi_user_stack(
-            target_bin,
+        ostd::arch::syscall::setup_sysv_abi_user_stack_args(
+            args,
             loaded_elf.entry_point,
             loaded_elf.phdr_vaddr,
             loaded_elf.phentsize,
@@ -149,27 +147,6 @@ pub fn launch_system_processes() {
             .expect("Fallo en la transicion a Anillo 3")
     };
     shell_process.set_state(ProcessState::Exited(exit_code));
-
-    // Si se arranco inicialmente en modo GUI y el usuario salio con 'q' o Salir,
-    // transicionar fluidamente a la consola TTY de /bin/fipsos_sh.elf!
-    if boot_gui {
-        dual_println!("[FipSOs::session] Salida de DesktopUI detectada. Conmutando a Shell TTY /bin/fipsos_sh.elf...");
-        if let Ok(sh_bytes) = linux_abi::read_all_by_path("/bin/fipsos_sh.elf") {
-            let sh_proc = Process::new("/bin/fipsos_sh.elf", ostd::arch::syscall::USER_CODE_BASE_VADDR);
-            ostd::mm::switch_to_vm_space(&sh_proc.vm_token());
-            if let Ok(sh_loaded) = Elf64Loader::load(&sh_bytes, 0) {
-                if let Ok(sh_rsp) = ostd::arch::syscall::setup_sysv_abi_user_stack(
-                    "/bin/fipsos_sh.elf",
-                    sh_loaded.entry_point,
-                    sh_loaded.phdr_vaddr,
-                    sh_loaded.phentsize,
-                    sh_loaded.phnum,
-                ) {
-                    let _ = ostd::arch::syscall::enter_ring3_sysv(sh_loaded.entry_point, sh_rsp);
-                }
-            }
-        }
-    }
 
     // Verificar desde el Kernel los pixeles Zero-Copy dibujados por Anillo 3 en el VMO de /dev/fb0
     let mut fb_sample = [0u8; 4];

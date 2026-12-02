@@ -86,7 +86,7 @@ pub fn handle_net_ping_ioctl(user_arg: u64) -> Result<u64, i64> {
     let dst_ip = [buf[0], buf[1], buf[2], buf[3]];
     let seq = u16::from_le_bytes([buf[4], buf[5]]);
     let timeout_ms = u16::from_le_bytes([buf[6], buf[7]]);
-    if dst_ip == [0, 0, 0, 0] || dst_ip == [255, 255, 255, 255] {
+    if !ostd::net::icmp::is_valid_destination(dst_ip) {
         return Err(-22); // -EINVAL
     }
     let reply = ostd::net::icmp::ping_ipv4(

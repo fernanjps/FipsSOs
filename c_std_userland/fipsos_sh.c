@@ -260,12 +260,8 @@ static int execute_pipeline(char* left_cmd_str, char* right_cmd_str) {
 }
 
 int main(int argc, char** argv) {
-    (void)argc;
-    (void)argv;
-
-    int target = bootcfg_apply_startup();
-    if (target == 1) {
-        char* desk_argv[] = { "/bin/desktop_ui.elf", NULL };
+    if (argc == 2 && strcmp(argv[1], "--boot-desktop") == 0) {
+        char* desk_argv[] = { "desktop", NULL };
         execute_command(1, desk_argv);
     }
 

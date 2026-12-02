@@ -258,6 +258,14 @@ La versión de despliegue es `8.2.1-FipSOs`. La suite `test_v82_dhcp_dynamic_net
   - Implemented real ICMP Echo Request/Reply (RFC 1071 checksum, RTT measurement, incoming ping responder) routed via `NetConfig::resolve_route`, exposed via `CAP_NET`-gated `FIPSOS_IOCTL_NET_PING`, `/proc/net/arp`, shell `ping`/`arp`, and Web Panel remote console quick buttons.
   - Synchronized banners and `uname` to `8.3.0-FipSOs` (`FipSOs v8.3`), verified via `test_v83_splash_persist_icmp.py` across ICMP `ping`, `arp`, `dmesg`, cross-reboot `fipsos.cfg` persistence (auto-started Web Panel with saved token), COM1-absent boot, and `UsedFr delta = +0 frames`.
 
+### v8.3.1 — Endurecimiento del arranque y los diagnósticos
+
+COM1 conserva el registro scratch durante el sondeo y acota la espera de transmisión. El registro circular de 16 KiB mantiene caracteres UTF-8 completos y descarta registros en caso de contención para que un trap o panic pueda continuar. El registro funciona con COM1 ausente.
+
+La configuración persistente se lee con un límite de 2 KiB. Las líneas corruptas o incompletas se ignoran, las opciones explícitas de Limine tienen precedencia y los ioctl de mutación comprueban las capacidades de escritura o red correspondientes. El servidor de archivos del Panel Web reserva `fipsos.cfg` y su alias FAT para proteger la configuración y el token persistente. El splash limpia la superficie antes de entregar el framebuffer. El escritorio usa el ciclo normal de proceso hijo para volver a la misma TTY al salir.
+
+Las respuestas ICMP se comprueban contra una solicitud activa por dirección, identificador, secuencia y datos. El respondedor limita el tamaño a la MTU y conserva la carga útil de solicitudes válidas dirigidas a la interfaz. La suite `test_v83_splash_persist_icmp.py` comprueba persistencia, arranque quiet, ausencia de COM1, permisos, timeouts de ping y `UsedFr delta = +0 frames` en QEMU SMP.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

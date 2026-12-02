@@ -1,10 +1,11 @@
 /*
- * FipSOs v8.3 - sh_netcfg.c
+ * FipSOs v8.3.1 - sh_netcfg.c
  * Shell built-in `netcfg status | dhcp | static <ip> <mask> <gw> [dns]`
  * controlling the Ring 0 dynamic/static IPv4 network stack via FIPSOS_IOCTL_NETCFG_CTL.
  */
 
 #include "sh_builtins.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -204,7 +205,7 @@ struct NetPingIoctl {
 };
 
 void cmd_ping(int argc, char **argv) {
-    if (argc < 2 || !argv[1]) {
+    if (argc < 2 || argc > 3 || !argv[1]) {
         printf("Uso: ping <ip> [count]\n");
         return;
     }
@@ -215,12 +216,14 @@ void cmd_ping(int argc, char **argv) {
     }
     int count = 4;
     if (argc >= 3 && argv[2]) {
-        int c = atoi(argv[2]);
-        if (c < 1 || c > 16) {
+        char *end;
+        errno = 0;
+        long c = strtol(argv[2], &end, 10);
+        if (errno != 0 || end == argv[2] || *end != '\0' || c < 1 || c > 16) {
             printf("\033[1;31m[ping]\033[0m Conteo invalido (1..16).\n");
             return;
         }
-        count = c;
+        count = (int)c;
     }
     printf("PING %u.%u.%u.%u: %d paquetes ICMP Echo\n",
            (unsigned)ip[0], (unsigned)ip[1], (unsigned)ip[2], (unsigned)ip[3], count);
@@ -230,7 +233,7 @@ void cmd_ping(int argc, char **argv) {
         memset(&req, 0, sizeof(req));
         memcpy(req.ip, ip, sizeof(ip));
         req.seq = (uint16_t)seq;
-        req.timeout_ms = 1000U;
+        req.timeout_ms = 600U;
         if (ioctl(1, FIPSOS_IOCTL_NET_PING, &req) < 0) {
             printf("\033[1;31m[ping]\033[0m Error ejecutando ping ICMP (CAP_NET requerido).\n");
             return;

@@ -219,9 +219,25 @@ pub fn resolve_parent_and_entry(
     Err("Ruta vacia")
 }
 
-pub fn read_file_bytes(vol: &Fat32Volume, rel_path: &str) -> Result<Vec<u8>, &'static str> {
-    let (_parent, _name, maybe_entry) = resolve_parent_and_entry(vol, rel_path)?;
-    let entry = maybe_entry.ok_or("Archivo no encontrado en FAT32")?;
+const BOOTCFG_FILENAME: &str = "fipsos.cfg";
+pub(crate) const BOOTCFG_RESERVED: &str = "Archivo reservado para la configuracion de arranque";
+
+fn protect_bootcfg(name: &str, entry: Option<&Fat32Entry>) -> Result<(), &'static str> {
+    if name.eq_ignore_ascii_case(BOOTCFG_FILENAME) || entry.is_some_and(|entry| {
+        entry.name.eq_ignore_ascii_case(BOOTCFG_FILENAME)
+            || entry.short_name.eq_ignore_ascii_case(BOOTCFG_FILENAME)
+    }) {
+        return Err(BOOTCFG_RESERVED);
+    }
+    Ok(())
+}
+
+pub fn read_file_bytes(vol: &Fat32Volume, rel_path: &str, via_http: bool) -> Result<Vec<u8>, &'static str> {
+    let (_, name, entry) = resolve_parent_and_entry(vol, rel_path)?;
+    if via_http {
+        protect_bootcfg(&name, entry.as_ref())?;
+    }
+    let entry = entry.ok_or("Archivo no encontrado en FAT32")?;
     if entry.is_dir {
         return Err("Es un directorio");
     }
@@ -243,6 +259,33 @@ pub fn read_file_bytes(vol: &Fat32Volume, rel_path: &str) -> Result<Vec<u8>, &'s
         remaining -= take;
     }
     Ok(out)
+}
+
+pub(super) fn read_small_file(vol: &Fat32Volume, rel: &str, dst: &mut [u8]) -> Result<usize, &'static str> {
+    use super::fat_table::{read_fat_entry, FAT32_EOC_MIN};
+
+    let (_, _, entry) = resolve_parent_and_entry(vol, rel)?;
+    let entry = entry.ok_or("Archivo no encontrado en FAT32")?;
+    let size = entry.size as usize;
+    if entry.is_dir || size > dst.len() {
+        return Err("Archivo fuera del limite de lectura");
+    }
+    let mut cluster = entry.first_cluster;
+    let mut offset = 0;
+    while offset < size {
+        let data = read_cluster(vol, cluster)?;
+        let count = data.len().min(size - offset);
+        if count == 0 {
+            return Err("Cluster FAT32 sin datos");
+        }
+        dst[offset..offset + count].copy_from_slice(&data[..count]);
+        offset += count;
+        cluster = read_fat_entry(vol, cluster)?;
+    }
+    if size != 0 && cluster < FAT32_EOC_MIN {
+        return Err("Cadena FAT32 inconsistente con el tamano del archivo");
+    }
+    Ok(size)
 }
 
 fn find_contiguous_slots(free_map: &[bool], needed: usize) -> Option<usize> {
@@ -341,8 +384,13 @@ fn write_data_chain(vol: &Fat32Volume, data: &[u8]) -> Result<u32, &'static str>
     Ok(first)
 }
 
-pub fn write_file_bytes(vol: &Fat32Volume, rel_path: &str, data: &[u8]) -> Result<(), &'static str> {
+pub fn write_file_bytes(
+    vol: &Fat32Volume, rel_path: &str, data: &[u8], via_http: bool,
+) -> Result<(), &'static str> {
     let (parent_dir, name, existing) = resolve_parent_and_entry(vol, rel_path)?;
+    if via_http {
+        protect_bootcfg(&name, existing.as_ref())?;
+    }
     if name.is_empty() || name == "." || name == ".." {
         return Err("Nombre de archivo invalido");
     }

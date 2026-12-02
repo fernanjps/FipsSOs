@@ -153,8 +153,9 @@ pub(super) fn dispatch(
         ("GET", "/favicon.ico") => response("200 OK", "image/svg+xml", FAVICON_SVG),
         ("GET", _) => {
             let path = format!("/mnt/fat0/{}", path.trim_start_matches('/'));
-            match crate::fat32::try_read_file(&path) {
+            match crate::fat32::try_read_http_file(&path) {
                 Ok(data) => response("200 OK", "text/plain; charset=utf-8", &data),
+                Err(crate::fat32::BOOTCFG_RESERVED) => reserved_file_response(),
                 Err("Volumen FAT32 ocupado") => {
                     response("503 Service Unavailable", "text/plain", b"FAT32 busy\n")
                 }
@@ -183,7 +184,7 @@ fn upload(query: &str, body: &[u8]) -> Vec<u8> {
         );
     }
     let path = format!("/mnt/fat0/{}", name);
-    match crate::fat32::try_write_file(&path, body) {
+    match crate::fat32::try_write_http_file(&path, body) {
         Ok(()) => {
             let msg = format!(
                 "{{\"ok\":true,\"file\":\"{}\",\"bytes\":{}}}\n",
@@ -192,10 +193,15 @@ fn upload(query: &str, body: &[u8]) -> Vec<u8> {
             );
             response("200 OK", "application/json", msg.as_bytes())
         }
+        Err(crate::fat32::BOOTCFG_RESERVED) => reserved_file_response(),
         Err(_) => response(
             "500 Internal Server Error",
             "text/plain",
             b"FAT32 write failed\n",
         ),
     }
+}
+
+fn reserved_file_response() -> Vec<u8> {
+    response("403 Forbidden", "text/plain", b"Reserved boot configuration file\n")
 }

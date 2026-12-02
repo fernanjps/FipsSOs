@@ -39,28 +39,6 @@ pub(super) fn inspect_and_answer_arp(nic: &mut ActiveNic, frame: &[u8], our_mac:
     }
 }
 
-pub fn is_icmp_echo_reply(frame: &[u8], expected_seq: u16) -> bool {
-    if frame.len() < 42 {
-        return false;
-    }
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    if ethertype != ETHERTYPE_IPV4 {
-        return false;
-    }
-    let ihl = ((frame[14] & 0x0F) as usize) * 4;
-    if ihl < 20 || frame.len() < 14 + ihl + 8 {
-        return false;
-    }
-    if frame[23] != IPPROTO_ICMP {
-        return false;
-    }
-    let icmp = &frame[14 + ihl..];
-    let icmp_type = icmp[0];
-    let icmp_id = u16::from_be_bytes([icmp[4], icmp[5]]);
-    let icmp_seq = u16::from_be_bytes([icmp[6], icmp[7]]);
-    icmp_type == 0 && (icmp_id == 0xF195 || icmp_seq == expected_seq)
-}
-
 pub fn extract_http_payload(frame: &[u8]) -> Option<Vec<u8>> {
     if frame.len() < 54 {
         return None;
@@ -121,48 +99,6 @@ pub fn build_arp_frame(
     pkt[32..38].copy_from_slice(&tha);
     pkt[38..42].copy_from_slice(&tpa);
     pkt
-}
-
-pub fn build_icmp_echo_frame(
-    src_mac: [u8; 6],
-    dst_mac: [u8; 6],
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    seq: u16,
-    payload: &[u8],
-    out: &mut [u8],
-) -> usize {
-    let ip_total_len = 20 + 8 + payload.len();
-    let total_len = 14 + ip_total_len;
-
-    out[0..6].copy_from_slice(&dst_mac);
-    out[6..12].copy_from_slice(&src_mac);
-    out[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
-
-    let ip = &mut out[14..34];
-    ip.fill(0);
-    ip[0] = 0x45; // IPv4, IHL=5 (20B)
-    ip[2..4].copy_from_slice(&(ip_total_len as u16).to_be_bytes());
-    ip[4..6].copy_from_slice(&seq.to_be_bytes());
-    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // Don't Fragment
-    ip[8] = 64; // TTL
-    ip[9] = IPPROTO_ICMP;
-    ip[12..16].copy_from_slice(&src_ip);
-    ip[16..20].copy_from_slice(&dst_ip);
-    let ip_csum = internet_checksum(ip);
-    ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-
-    let icmp = &mut out[34..total_len];
-    icmp[0] = 8; // Echo Request
-    icmp[1] = 0;
-    icmp[2..4].copy_from_slice(&0u16.to_be_bytes());
-    icmp[4..6].copy_from_slice(&0xF195u16.to_be_bytes());
-    icmp[6..8].copy_from_slice(&seq.to_be_bytes());
-    icmp[8..8 + payload.len()].copy_from_slice(payload);
-    let icmp_csum = internet_checksum(icmp);
-    icmp[2..4].copy_from_slice(&icmp_csum.to_be_bytes());
-
-    total_len
 }
 
 #[allow(clippy::too_many_arguments)]

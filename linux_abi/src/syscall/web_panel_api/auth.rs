@@ -87,6 +87,13 @@ pub(in crate::syscall) fn prepare_token() -> Result<(), i64> {
     Ok(())
 }
 
+/// Installs a token that is already stored in the boot configuration.
+pub(in crate::syscall) fn restore_token(text: &str) -> Result<(), i64> {
+    let token = Token::new(text.as_bytes()).ok_or(-22i64)?;
+    *TOKEN.lock() = Some(token);
+    Ok(())
+}
+
 pub(in crate::syscall) fn set_runtime_token(text: &str) -> Result<(), i64> {
     let token = Token::new(text.as_bytes()).ok_or(-22i64)?;
     let mut vfs = GLOBAL_VFS.lock();

@@ -1,100 +1,89 @@
-//! Zero-heap 16 KiB circular kernel log ring buffer (`ostd::dmesg`) backing `/proc/dmesg`.
-//!
-//! Uses a static BSS buffer and an IRQ-safe atomic spinlock so it works from the very first
-//! instruction of early boot (before heap init) and when COM1 is physically absent.
+//! Bounded, allocation-free logging before heap and per-CPU initialization.
 
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-const DMESG_CAPACITY: usize = 16 * 1024;
+const CAPACITY: usize = 16 * 1024;
 
-struct DmesgInner {
-    buf: [u8; DMESG_CAPACITY],
-    write_pos: usize,
+struct Ring {
+    bytes: [u8; CAPACITY],
+    start: usize,
     len: usize,
 }
 
-struct DmesgCell(UnsafeCell<DmesgInner>);
+struct Log(UnsafeCell<Ring>);
 
-// SAFETY: Access to `DmesgInner` is strictly serialized by `DMESG_LOCK` with interrupts disabled.
-unsafe impl Sync for DmesgCell {}
+// SAFETY: Access to the ring is exclusive while OWNER is held.
+unsafe impl Sync for Log {}
 
-static DMESG_LOCK: AtomicBool = AtomicBool::new(false);
-static DMESG: DmesgCell = DmesgCell(UnsafeCell::new(DmesgInner {
-    buf: [0; DMESG_CAPACITY],
-    write_pos: 0,
+static OWNER: AtomicBool = AtomicBool::new(false);
+static LOG: Log = Log(UnsafeCell::new(Ring {
+    bytes: [0; CAPACITY],
+    start: 0,
     len: 0,
 }));
 
-fn with_dmesg<R>(f: impl FnOnce(&mut DmesgInner) -> R) -> R {
+struct Owner;
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        OWNER.store(false, Ordering::Release);
+    }
+}
+
+fn try_ring<R>(f: impl FnOnce(&mut Ring) -> R) -> Option<R> {
     crate::arch::without_interrupts(|| {
-        while DMESG_LOCK
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        // SAFETY: `DMESG_LOCK` grants exclusive mutable access on this CPU with IRQs masked.
-        let res = unsafe { f(&mut *DMESG.0.get()) };
-        DMESG_LOCK.store(false, Ordering::Release);
-        res
+        OWNER.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+        let _owner = Owner;
+        // SAFETY: The owner token grants exclusive access until the closure returns.
+        Some(f(unsafe { &mut *LOG.0.get() }))
     })
 }
 
-/// Appends raw UTF-8/ASCII log bytes into the 16 KiB circular `dmesg` buffer (zero heap).
-pub fn push_bytes(bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    with_dmesg(|ring| {
-        for &b in bytes {
-            if b == b'\r' {
-                continue;
+impl Ring {
+    fn push(&mut self, text: &str) {
+        // Drop whole scalars at the head. The physical wrap may split a scalar, but
+        // concatenating both spans of a snapshot always gives valid UTF-8.
+        for ch in text.chars().filter(|&ch| ch != '\r') {
+            let mut encoded = [0; 4];
+            let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+            while self.len + bytes.len() > CAPACITY {
+                self.start = (self.start + 1) % CAPACITY;
+                self.len -= 1;
+                while self.bytes[self.start] & 0xc0 == 0x80 {
+                    self.start = (self.start + 1) % CAPACITY;
+                    self.len -= 1;
+                }
             }
-            ring.buf[ring.write_pos] = b;
-            ring.write_pos = (ring.write_pos + 1) % DMESG_CAPACITY;
-            if ring.len < DMESG_CAPACITY {
-                ring.len += 1;
-            }
+            let end = (self.start + self.len) % CAPACITY;
+            let first = bytes.len().min(CAPACITY - end);
+            self.bytes[end..end + first].copy_from_slice(&bytes[..first]);
+            self.bytes[..bytes.len() - first].copy_from_slice(&bytes[first..]);
+            self.len += bytes.len();
         }
-    });
+    }
 }
 
-/// Returns a chronological snapshot of the kernel boot/runtime log buffer for `/proc/dmesg`.
+/// Safe from traps and panics. Contended records are dropped instead of waiting on a CPU.
+pub(crate) fn push_text(text: &str) {
+    let _ = try_ring(|ring| ring.push(text));
+}
+
+/// Returns an ordered, UTF-8 snapshot with all allocation outside the ring lock.
 pub fn snapshot_text() -> String {
-    let mut tmp = [0u8; DMESG_CAPACITY];
-    let copied = with_dmesg(|ring| {
-        let len = ring.len;
-        if len == 0 {
-            return 0;
-        }
-        let start = if len == DMESG_CAPACITY {
-            ring.write_pos
-        } else {
-            0
-        };
-        let first = (DMESG_CAPACITY - start).min(len);
-        tmp[..first].copy_from_slice(&ring.buf[start..start + first]);
-        if len > first {
-            let rem = len - first;
-            tmp[first..len].copy_from_slice(&ring.buf[..rem]);
-        }
-        len
+    let mut out = Vec::with_capacity(CAPACITY);
+    let captured = try_ring(|ring| {
+        let first = ring.len.min(CAPACITY - ring.start);
+        out.extend_from_slice(&ring.bytes[ring.start..ring.start + first]);
+        out.extend_from_slice(&ring.bytes[..ring.len - first]);
     });
-    let mut s = String::from_utf8_lossy(&tmp[..copied]).into_owned();
-    if s.len() > DMESG_CAPACITY {
-        let mut end = DMESG_CAPACITY;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s.truncate(end);
+    if captured.is_none() {
+        return String::from("[dmesg] Log ocupado\n");
     }
-    s
+    String::from_utf8(out).unwrap_or_default()
 }
 
-/// Returns `true` if a physical/emulated COM1 (`0x3F8`) UART 16550 was detected at boot.
-#[inline]
 pub fn com1_present() -> bool {
     #[cfg(target_arch = "x86_64")]
     {

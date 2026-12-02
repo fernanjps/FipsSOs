@@ -67,7 +67,7 @@ struct VmoRingHeader {
 void print_banner(void) {
     static const char banner_msg[] =
         "\n\033[1;36m======================================================================\033[0m\n"
-        "\033[1;32m  FipSOs v8.3 Framekernel (x86_64 SMP | COM1 Auto | Splash | Persist | ICMP)\033[0m\n"
+        "\033[1;32m  FipSOs v8.3.1 Framekernel (x86_64 SMP | COM1 Auto | Splash | Persist | ICMP)\033[0m\n"
         "\033[1;33m  Polyglot Kernel: ASM + C11 + Rust + C++20 | System V ABI | Modular Shell\033[0m\n"
         "\033[1;35m  Boot: UEFI/BIOS Hybrid Bare-Metal Ready\033[0m\n"
         "\033[1;36m======================================================================\033[0m\n"
@@ -308,13 +308,12 @@ static void cmd_echo(int argc, char** argv) {
     }
 }
 
-static void cmd_uname(void) {
+static void cmd_uname(int release_only) {
     struct utsname un;
-    if (uname(&un) == 0) {
+    if (uname(&un) != 0) perror("uname");
+    else if (release_only) puts(un.release);
+    else
         printf("%s %s %s %s %s\n", un.sysname, un.nodename, un.release, un.version, un.machine);
-    } else {
-        perror("uname");
-    }
 }
 
 static void cmd_ps(void) {
@@ -562,7 +561,7 @@ int handle_builtin(int argc, char** argv) {
     if (strcmp(cmd, "rm") == 0) { cmd_rm(argc > 1 ? argv[1] : ""); return 1; }
     if (strcmp(cmd, "rmdir") == 0) { cmd_rmdir(argc > 1 ? argv[1] : ""); return 1; }
     if (strcmp(cmd, "echo") == 0) { cmd_echo(argc, argv); return 1; }
-    if (strcmp(cmd, "uname") == 0) { cmd_uname(); return 1; }
+    if (strcmp(cmd, "uname") == 0) { cmd_uname(argc > 1 && strcmp(argv[1], "-r") == 0); return 1; }
     if (strcmp(cmd, "ps") == 0) { cmd_ps(); return 1; }
     if (strcmp(cmd, "kill") == 0) { cmd_kill(argc, argv); return 1; }
     if (strcmp(cmd, "free") == 0 || strcmp(cmd, "mem") == 0 || strcmp(cmd, "sensors") == 0 || strcmp(cmd, "hwmon") == 0) { cmd_sensors(); return 1; }

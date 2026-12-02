@@ -7,10 +7,9 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use ostd::boot::{boot_target, is_quiet_boot, set_boot_target, set_quiet_boot, BootTarget};
+use ostd::boot::{apply_persisted_boot, boot_target, is_quiet_boot, set_boot_target, set_quiet_boot, BootTarget};
 use ostd::mm::{read_user_bytes, write_user_bytes};
 use ostd::net::{apply_static_config, current_config, NetMode};
 use ostd::sync::SpinLock;
@@ -62,15 +61,13 @@ pub fn active_persist_path() -> Option<&'static str> {
     }
 }
 
-fn read_persist_file(path: &str) -> Option<Vec<u8>> {
-    if path.starts_with("/mnt/ext2/") {
-        if !crate::ext2::is_mounted() {
-            return None;
-        }
-        crate::ext2::read_file_all(path).ok()
+fn read_persist_file(path: &str, out: &mut [u8; MAX_CFG_BYTES + 1]) -> Option<usize> {
+    let count = if path.starts_with("/mnt/ext2/") {
+        crate::ext2::read_file(path, 0, out).ok()?
     } else {
-        crate::fat32::try_read_file(path).ok()
-    }
+        crate::fat32::read_small_file(path, &mut out[..MAX_CFG_BYTES]).ok()?
+    };
+    (count != 0 && count <= MAX_CFG_BYTES).then_some(count)
 }
 
 fn write_persist_file(path: &str, data: &[u8]) -> Result<(), i64> {
@@ -78,30 +75,94 @@ fn write_persist_file(path: &str, data: &[u8]) -> Result<(), i64> {
         return Err(-27); // -EFBIG
     }
     if path.starts_with("/mnt/ext2/") {
-        let _ = crate::ext2::write_file(path, 0, data, true, true)?;
+        if crate::ext2::write_file(path, 0, data, true, true)? != data.len() {
+            return Err(-5); // EIO
+        }
     } else {
         crate::fat32::try_write_file(path, data).map_err(|_| -5i64)?;
     }
-    let _ = process::sync_all_filesystems();
-    Ok(())
+    let rc = process::sync_all_filesystems();
+    if rc == 0 { Ok(()) } else { Err(rc) }
 }
 
-fn parse_ipv4_strict(s: &str) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut count = 0usize;
-    for part in s.split('.') {
-        if count >= 4 || part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        out[count] = part.parse::<u8>().ok()?;
-        count += 1;
+fn parse_bool(value: &str) -> Option<bool> {
+    match value {
+        "1" | "true" | "on" => Some(true),
+        "0" | "false" | "off" => Some(false),
+        _ => None,
     }
-    (count == 4).then_some(out)
+}
+
+#[derive(Default)]
+struct BootConfig<'a> {
+    is_static: bool,
+    ip: Option<[u8; 4]>,
+    mask: Option<[u8; 4]>,
+    gateway: Option<[u8; 4]>,
+    dns: Option<Option<[u8; 4]>>,
+    web_token: Option<&'a str>,
+    web_autostart: Option<bool>,
+    web_port: Option<u16>,
+    target: Option<BootTarget>,
+    splash: Option<bool>,
+}
+
+impl<'a> BootConfig<'a> {
+    fn parse(bytes: &'a [u8]) -> Self {
+        let mut cfg = Self::default();
+        for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+            // Every saved field ends in LF. An incomplete final record has no effect.
+            let Some(line) = line.strip_suffix(b"\n") else { break; };
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let Ok(line) = core::str::from_utf8(line) else { continue; };
+            if line.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+                continue;
+            }
+            let Some((key, raw)) = line.split_once('=') else { continue; };
+            let key = key.trim_matches([' ', '\t']);
+            let value = raw.trim_matches([' ', '\t']);
+            let ipv4 = || value.parse::<core::net::Ipv4Addr>().map(|ip| ip.octets());
+            match key {
+                "net_mode" if matches!(value, "static" | "dhcp") => cfg.is_static = value == "static",
+                "ip" => cfg.ip = ipv4().ok(),
+                "mask" => cfg.mask = ipv4().ok(),
+                "gw" => cfg.gateway = ipv4().ok(),
+                "dns" => cfg.dns = Some(ipv4().ok()),
+                "webpanel_token" if (6..=127).contains(&raw.len())
+                    && raw.bytes().all(|b| (0x21..=0x7e).contains(&b)) => cfg.web_token = Some(raw),
+                "webpanel_autostart" => cfg.web_autostart = parse_bool(value).or(cfg.web_autostart),
+                "webpanel_port" if value.bytes().all(|b| b.is_ascii_digit()) => {
+                    cfg.web_port = value.parse::<u16>().ok().filter(|&p| p != 0).or(cfg.web_port);
+                }
+                "boot_target" => {
+                    cfg.target = match value {
+                        "shell" => Some(BootTarget::Shell),
+                        "desktop" => Some(BootTarget::Desktop),
+                        "appliance" => Some(BootTarget::Appliance),
+                        _ => cfg.target,
+                    };
+                }
+                "boot_splash" => cfg.splash = parse_bool(value).or(cfg.splash),
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    fn apply_network(&self) {
+        let (Some(ip), Some(mask), Some(gateway)) = (self.ip, self.mask, self.gateway) else { return; };
+        if let Some(dns) = self.dns.unwrap_or(Some(gateway)) {
+            if apply_static_config(ip, mask, gateway, dns).is_ok() {
+                netcfg_ctl::sync_network_vfs();
+            }
+        }
+    }
 }
 
 /// Serializes active network, webpanel, and boot settings to `fipsos.cfg` and syncs to disk.
 pub fn save_config() -> Result<&'static str, i64> {
     let path = active_persist_path().ok_or(-19i64)?; // -ENODEV
+    sandbox::check_write_path_sandbox(path)?;
     let net = current_config();
     let (_, active_port, _, _) = httpd_bg::webpanel_status_snapshot();
     let (autostart, saved_port, splash) = {
@@ -149,110 +210,46 @@ pub fn load_and_apply_startup() -> bool {
         st.boot_splash = is_quiet_boot();
     }
 
-    let mut found_data: Option<(&'static str, Vec<u8>)> = None;
-    for path in PERSIST_PATHS {
-        if let Some(bytes) = read_persist_file(path) {
-            if !bytes.is_empty() && bytes.len() <= MAX_CFG_BYTES {
-                found_data = Some((path, bytes));
-                break;
-            }
+    let mut bytes = [0; MAX_CFG_BYTES + 1];
+    let mut port = 8080;
+    let mut want_webpanel = false;
+    if let Some((path, count)) = PERSIST_PATHS
+        .into_iter()
+        .find_map(|path| read_persist_file(path, &mut bytes).map(|count| (path, count)))
+    {
+        let cfg = BootConfig::parse(&bytes[..count]);
+        if cfg.is_static {
+            cfg.apply_network();
         }
+        if let Some(token) = cfg.web_token {
+            let _ = web_panel_api::restore_token(token);
+        }
+        apply_persisted_boot(cfg.target, cfg.splash);
+        port = cfg.web_port.unwrap_or(port);
+        want_webpanel = cfg.web_autostart.unwrap_or(false);
+        {
+            let mut st = PERSIST.lock();
+            st.webpanel_autostart = want_webpanel;
+            st.webpanel_port = port;
+            st.boot_splash = is_quiet_boot();
+            st.cfg_loaded = true;
+        }
+        ostd::early_println!("[bootcfg] Configuracion cargada desde {}", path);
     }
 
-    let mut want_webpanel = boot_target() == BootTarget::Appliance;
-    let mut wp_port: u16 = 8080;
-
-    if let Some((path, bytes)) = found_data {
-        if let Ok(text) = core::str::from_utf8(&bytes) {
-            let mut net_static = false;
-            let mut ip: Option<[u8; 4]> = None;
-            let mut mask: Option<[u8; 4]> = None;
-            let mut gw: Option<[u8; 4]> = None;
-            let mut dns: Option<[u8; 4]> = None;
-            let mut wp_token: Option<&str> = None;
-            let mut wp_auto = false;
-            let mut splash = is_quiet_boot();
-            let mut parsed_target: Option<BootTarget> = None;
-
-            for raw_line in text.lines() {
-                let line = raw_line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let Some((k, v)) = line.split_once('=') else {
-                    continue;
-                };
-                let key = k.trim();
-                let val = v.trim();
-                match key {
-                    "net_mode" => net_static = val == "static",
-                    "ip" => ip = parse_ipv4_strict(val),
-                    "mask" => mask = parse_ipv4_strict(val),
-                    "gw" => gw = parse_ipv4_strict(val),
-                    "dns" => dns = parse_ipv4_strict(val),
-                    "webpanel_autostart" => wp_auto = val == "1" || val == "true" || val == "on",
-                    "webpanel_port" => {
-                        if let Ok(p) = val.parse::<u16>() {
-                            if p > 0 {
-                                wp_port = p;
-                            }
-                        }
-                    }
-                    "webpanel_token" if (6..=127).contains(&val.len()) => wp_token = Some(val),
-                    "boot_target" => {
-                        parsed_target = match val {
-                            "shell" => Some(BootTarget::Shell),
-                            "desktop" => Some(BootTarget::Desktop),
-                            "appliance" => Some(BootTarget::Appliance),
-                            _ => None,
-                        };
-                    }
-                    "boot_splash" => splash = val == "1" || val == "true" || val == "on",
-                    _ => {}
-                }
-            }
-
-            if net_static {
-                if let (Some(ip_v), Some(mask_v), Some(gw_v)) = (ip, mask, gw) {
-                    let dns_v = dns.unwrap_or(gw_v);
-                    if apply_static_config(ip_v, mask_v, gw_v, dns_v).is_ok() {
-                        netcfg_ctl::sync_network_vfs();
-                    }
-                }
-            }
-            if let Some(tok) = wp_token {
-                let _ = web_panel_api::set_runtime_token(tok);
-            }
-            if let Some(tgt) = parsed_target {
-                // Limine cmdline target=desktop/appliance takes precedence if explicitly non-shell.
-                if boot_target() == BootTarget::Shell {
-                    set_boot_target(tgt);
-                }
-            }
-            set_quiet_boot(splash || is_quiet_boot());
-            {
-                let mut st = PERSIST.lock();
-                st.webpanel_autostart = wp_auto;
-                st.webpanel_port = wp_port;
-                st.boot_splash = splash;
-                st.cfg_loaded = true;
-            }
-            want_webpanel = wp_auto || boot_target() == BootTarget::Appliance;
-            ostd::early_println!("[bootcfg] Configuracion cargada desde {}", path);
+    if want_webpanel || boot_target() == BootTarget::Appliance {
+        match httpd_bg::start_webpanel(port) {
+            Ok(actual) => ostd::early_println!("[bootcfg] Panel Web auto-iniciado en puerto {}", actual),
+            Err(error) => ostd::early_println!("[bootcfg] No se pudo iniciar el Panel Web ({})", error),
         }
-    }
-
-    if want_webpanel {
-        let _ = httpd_bg::start_webpanel(wp_port);
-        ostd::early_println!("[bootcfg] Panel Web auto-iniciado en puerto {}", wp_port);
     }
 
     PERSIST.lock().cfg_loaded
 }
 
 fn fill_status_buf(buf: &mut [u8; BOOTCFG_IOCTL_SIZE], op: u32) {
-    let st = PERSIST.lock();
     let (_, active_port, _, _) = httpd_bg::webpanel_status_snapshot();
+    let st = PERSIST.lock();
     let port = if active_port != 0 { active_port } else { st.webpanel_port };
     let path = active_persist_path().unwrap_or("none");
 
@@ -316,10 +313,11 @@ pub fn handle_bootcfg_ioctl(user_arg: u64) -> Result<u64, i64> {
             let _ = save_config()?;
         }
         OP_LOAD_APPLY => {
+            sandbox::check_cap(kernel_objects::CAP_FS_RW | kernel_objects::CAP_NET)?;
             let _ = load_and_apply_startup();
         }
         OP_SET_WEBPANEL_AUTOSTART => {
-            sandbox::check_cap(kernel_objects::CAP_NET)?;
+            sandbox::check_cap(kernel_objects::CAP_FS_RW | kernel_objects::CAP_NET)?;
             PERSIST.lock().webpanel_autostart = v3 != 0;
         }
         _ => return Err(-22),
