@@ -2,11 +2,26 @@
 
 //! Authenticated `POST /api/netcfg` JSON parser and deferred network reconfiguration action.
 
+use core::task::Poll;
 use ostd::net::{apply_config, dhcp, validate_static_config, NetConfig};
+use ostd::sync::SpinLock;
 
 use super::super::netcfg_ctl::sync_network_vfs;
 
 const MAX_NETCFG_BODY_LEN: usize = 320;
+static PANEL_DHCP: SpinLock<Option<dhcp::Exchange>> = SpinLock::new(None);
+
+pub(in crate::syscall) fn poll_dhcp() {
+    let exchange = PANEL_DHCP.lock().take();
+    let Some(mut exchange) = exchange else {
+        return;
+    };
+    match exchange.poll() {
+        Poll::Pending => *PANEL_DHCP.lock() = Some(exchange),
+        Poll::Ready(Ok(_)) => sync_network_vfs(),
+        Poll::Ready(Err(reason)) => ostd::early_println!("[webpanel] DHCPv4: {}", reason),
+    }
+}
 
 /// Network reconfiguration executed after the HTTP `200 OK` response is acknowledged.
 #[derive(Clone, Copy)]
@@ -19,8 +34,9 @@ impl NetCfgAction {
     pub(in crate::syscall) fn execute(self) {
         match self {
             Self::Dhcp => {
-                if dhcp::renew_dhcp().is_ok() {
-                    sync_network_vfs();
+                match dhcp::Exchange::start() {
+                    Ok(exchange) => *PANEL_DHCP.lock() = Some(exchange),
+                    Err(reason) => ostd::early_println!("[webpanel] DHCPv4: {}", reason),
                 }
             }
             Self::Static(cfg) => {
@@ -51,10 +67,14 @@ fn parse_ipv4_strict(s: &str) -> Option<[u8; 4]> {
     (count == 4).then_some(out)
 }
 
+fn json_trim(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\r', '\n'])
+}
+
 fn unquote_json_str(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
+    let trimmed = json_trim(raw);
     let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
-    if inner.contains('"') || inner.contains('\\') {
+    if inner.bytes().any(|byte| byte < 0x20 || matches!(byte, b'"' | b'\\')) {
         return None;
     }
     Some(inner)
@@ -68,8 +88,7 @@ pub(super) fn parse_netcfg_request(body: &[u8]) -> Result<NetCfgAction, &'static
         return Err("body_too_large");
     }
     let text = core::str::from_utf8(body).map_err(|_| "invalid_utf8")?;
-    let inner = text
-        .trim()
+    let inner = json_trim(text)
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
         .ok_or("invalid_json")?;
@@ -81,25 +100,24 @@ pub(super) fn parse_netcfg_request(body: &[u8]) -> Result<NetCfgAction, &'static
     let mut dns_s: Option<&str> = None;
 
     for pair in inner.split(',') {
-        let pair = pair.trim();
-        if pair.is_empty() {
-            continue;
-        }
         let (k_raw, v_raw) = pair.split_once(':').ok_or("invalid_json_pair")?;
         let key = unquote_json_str(k_raw).ok_or("invalid_json_key")?;
         let val = unquote_json_str(v_raw).ok_or("invalid_json_val")?;
-        match key {
-            "mode" => mode = Some(val),
-            "ip" => ip_s = Some(val),
-            "netmask" | "mask" => mask_s = Some(val),
-            "gateway" | "gw" => gw_s = Some(val),
-            "dns" => dns_s = Some(val),
+        let field = match key {
+            "mode" => &mut mode,
+            "ip" => &mut ip_s,
+            "netmask" | "mask" => &mut mask_s,
+            "gateway" | "gw" => &mut gw_s,
+            "dns" => &mut dns_s,
             _ => return Err("unknown_field"),
+        };
+        if field.replace(val).is_some() {
+            return Err("duplicate_field");
         }
     }
 
     match mode {
-        Some("dhcp") => Ok(NetCfgAction::Dhcp),
+        Some("dhcp") if [ip_s, mask_s, gw_s, dns_s].iter().all(Option::is_none) => Ok(NetCfgAction::Dhcp),
         Some("static") => {
             let ip = parse_ipv4_strict(ip_s.ok_or("missing_ip")?).ok_or("invalid_ip")?;
             let mask = parse_ipv4_strict(mask_s.ok_or("missing_netmask")?).ok_or("invalid_netmask")?;

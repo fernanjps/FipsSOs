@@ -3,6 +3,8 @@
 use ostd::arch::syscall::write_user_bytes;
 use ostd::mm::validate_user_buffer;
 
+pub(super) const KERNEL_RELEASE: &str = "8.2.1-FipSOs";
+
 /// Linux `sys_uname` (syscall 63): returns system identification in `struct utsname` (390 bytes).
 pub fn sys_uname(buf_addr: u64) -> i64 {
     if validate_user_buffer(buf_addr, 390, true).is_err() {
@@ -11,7 +13,7 @@ pub fn sys_uname(buf_addr: u64) -> i64 {
     let mut uts = [0u8; 390];
     let sysname = b"FipSOs\0";
     let host_str = crate::vfs::get_process_hostname(ostd::scheduler::active_slot());
-    let release = b"8.2.0-FipSOs\0";
+    let release = KERNEL_RELEASE.as_bytes();
     let version = b"#1 SMP Framekernel\0";
     let machine = b"x86_64\0";
     let domain = b"(none)\0";

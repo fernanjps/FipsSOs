@@ -355,7 +355,70 @@ static int run_power_caps(void) {
     return 0;
 }
 
+#define FIPSOS_IOCTL_NETCFG_CTL 0xC0105309UL
+
+static int check_net_file(int fd, const char *expected) {
+    struct linux_stat st = {0};
+    size_t len = strlen(expected);
+    char buf[48] = {0};
+    return raw_sc6(SYS_fstat, fd, (long)&st, 0, 0, 0, 0) == 0
+        && st.st_size == (int64_t)len
+        && lseek(fd, 0, SEEK_END) == (off_t)len
+        && lseek(fd, 0, SEEK_SET) == 0
+        && read(fd, buf, sizeof(buf)) == (ssize_t)len
+        && memcmp(buf, expected, len) == 0;
+}
+
+static int run_netcfg_files(void) {
+    int resolv = open("/etc/resolv.conf", O_RDONLY);
+    int hosts = open("/etc/hosts", O_RDONLY);
+    if (resolv < 0 || hosts < 0) return 1;
+    const char *dhcp_dns = "nameserver 192.168.76.3\n";
+    const char *dhcp_hosts = "127.0.0.1 localhost\n192.168.76.2 host\n";
+    if (!check_net_file(resolv, dhcp_dns) || !check_net_file(hosts, dhcp_hosts)) return 1;
+
+    uint8_t packet[76] = {3};
+    const uint8_t cfg[] = {192, 168, 76, 77, 255, 255, 255, 0, 192, 168, 76, 254, 192, 168, 76, 123};
+    memcpy(packet + 16, cfg, sizeof(cfg));
+    if (raw_sc6(SYS_ioctl, STDOUT_FILENO, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0) != 0) return 1;
+    int static_ok = check_net_file(resolv, "nameserver 192.168.76.123\n")
+        && check_net_file(hosts, "127.0.0.1 localhost\n192.168.76.254 host\n");
+    packet[0] = 2;
+    if (raw_sc6(SYS_ioctl, STDOUT_FILENO, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0) != 0) return 1;
+    if (!static_ok || !check_net_file(resolv, dhcp_dns) || !check_net_file(hosts, dhcp_hosts)) {
+        printf("[v821_probe] FAIL open resolver/hosts across static and DHCP transitions\n");
+        return 1;
+    }
+    close(resolv);
+    close(hosts);
+    printf("[v821_probe] NETCFG_FILES_OK\n");
+    return 0;
+}
+
+static int run_netcfg_caps(void) {
+    uint32_t packet[19] = {1};
+    if (raw_sc6(SYS_ioctl, STDOUT_FILENO, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0) != 0) {
+        printf("[v821_probe] FAIL netcfg status with CAP_NET\n");
+        return 1;
+    }
+    if (raw_sc6(SYS_FIPS_SANDBOX, CAP_FS_RO, 0, 0, 0, 0, 0) != CAP_FS_RO) return 1;
+    for (uint32_t op = 1; op <= 3; ++op) {
+        packet[0] = op;
+        const long rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0);
+        if (rc != EACCES_NEG) {
+            printf("[v821_probe] FAIL netcfg op=%u rc=%ld\n", op, rc);
+            return 1;
+        }
+    }
+    printf("[v821_probe] NETCFG_CAPS_OK rc=-13\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--netcfg-files") == 0) return run_netcfg_files();
+    if (argc >= 2 && strcmp(argv[1], "--netcfg-caps") == 0) {
+        return run_netcfg_caps();
+    }
     if (argc >= 2 && strcmp(argv[1], "--power-caps") == 0) {
         return run_power_caps();
     }

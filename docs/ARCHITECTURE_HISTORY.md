@@ -235,6 +235,14 @@ Release QEMU checks covered CoW fork, SMP context switching, denied power syscal
 - **Synchronization to `FipSOs v8.2` (`8.2.0-FipSOs`) & E2E Suite (`test_v82_dhcp_dynamic_net.py`):**
   - Synchronized boot, framebuffer, shell, remote console, `uname`, and Web Panel banners to `FipSOs v8.2` (`8.2.0-FipSOs`), validated on custom LAN subnet `192.168.76.0/24` (`dhcpstart=192.168.76.50`), hot static switching (`192.168.76.77`), invalid-arg rejection, hot DHCP renewal, and `UsedFr delta = +0 frames`.
 
+### v8.2.1 — Endurecimiento de red IPv4
+
+El cliente DHCP valida los puertos UDP, la cabecera BOOTP, el identificador de transacción y la MAC del NIC. Descarta opciones truncadas y exige el servidor y la dirección seleccionados en DORA. Los reintentos usan almacenamiento fijo. El arranque sin servidor aplica `10.0.2.15/24`, mientras que una renovación fallida conserva la configuración activa.
+
+`NetConfig` y la tabla ARP de 16 entradas se actualizan bajo el mismo lock. El cambio de dirección o ruta reinicia las conexiones TCP anteriores y conserva los listeners. El ioctl de configuración exige `CAP_NET`. El panel valida el token y el JSON antes de responder y aplica el cambio una vez confirmado por TCP el cuerpo completo del `200 OK`. DHCP avanza por pasos fuera del lock HTTP. Los VMOs de `/etc/resolv.conf` y `/etc/hosts` se actualizan en su lugar y la caché de `hwmon` sigue la época de la configuración.
+
+La versión de despliegue es `8.2.1-FipSOs`. La suite `test_v82_dhcp_dynamic_net.py` verifica la LAN `192.168.76.0/24`, los cambios CLI y Web, el rechazo de configuraciónes inválidas y de ioctl sin `CAP_NET`, el arranque sin DHCP y `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

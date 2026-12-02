@@ -406,12 +406,11 @@ impl CapabilityVfs {
         }
         let entry = self.handle_table.get(node.handle, Rights::READ).map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
-        let total_sz = self
-            .shared_vmo_state
-            .get(&node.handle.raw())
-            .map(|(sz, _)| *sz)
-            .unwrap_or(node.file_size)
-            .max(node.file_size);
+        let total_sz = self.network_file_size(node).unwrap_or_else(|| {
+            self.shared_vmo_state
+                .get(&node.handle.raw())
+                .map_or(node.file_size, |(size, _)| (*size).max(node.file_size))
+        });
         if node.position() >= total_sz {
             return Ok(0);
         }

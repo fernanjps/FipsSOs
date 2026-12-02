@@ -117,19 +117,20 @@ pub const PROT_EXEC: u64 = 0x4;
 
 /// Directory entry information returned by `list_directory` for `sys_getdents64`.
 
-static HWMON_CACHE: ostd::sync::SpinLock<(u64, String)> = ostd::sync::SpinLock::new((0, String::new()));
+static HWMON_CACHE: ostd::sync::SpinLock<(u64, u64, String)> = ostd::sync::SpinLock::new((0, 0, String::new()));
 
 pub fn invalidate_hwmon_cache() {
     let mut cache = HWMON_CACHE.lock();
-    cache.1.clear();
+    cache.2.clear();
 }
 
 pub fn build_hwmon_text() -> String {
     let now_tick = ostd::arch::x86_64::idt::timer_ticks();
+    let (net_cfg, net_epoch) = ostd::net::config_snapshot();
     {
         let cache = HWMON_CACHE.lock();
-        if !cache.1.is_empty() && now_tick.saturating_sub(cache.0) < 25 {
-            return cache.1.clone();
+        if cache.1 == net_epoch && !cache.2.is_empty() && now_tick.saturating_sub(cache.0) < 25 {
+            return cache.2.clone();
         }
     }
     let sensors = ostd::arch::x86_64::sensors::snapshot();
@@ -155,7 +156,6 @@ pub fn build_hwmon_text() -> String {
     };
     let usb_str = ostd::bus::xhci::summary_text();
     let nvme_str = ostd::storage::nvme::summary_text();
-    let net_cfg = ostd::net::current_config();
     let local_ip = net_cfg.ip;
     let mask_ip = net_cfg.netmask;
     let gw_ip = net_cfg.gateway;
@@ -222,7 +222,7 @@ pub fn build_hwmon_text() -> String {
     };
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v8.2 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v8.2.1 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -346,14 +346,16 @@ pub fn build_hwmon_text() -> String {
         msr_gp
     );
     let mut cache = HWMON_CACHE.lock();
-    *cache = (now_tick, text.clone());
+    if ostd::net::config_epoch() == net_epoch {
+        *cache = (now_tick, net_epoch, text.clone());
+    }
     text
 }
 
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 8.2.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
+        "FipSOs version 8.2.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
     )
 }
 

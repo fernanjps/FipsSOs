@@ -1,5 +1,5 @@
 /*
- * FipSOs v8.2 - sh_netcfg.c
+ * FipSOs v8.2.1 - sh_netcfg.c
  * Shell built-in `netcfg status | dhcp | static <ip> <mask> <gw> [dns]`
  * controlling the Ring 0 dynamic/static IPv4 network stack via FIPSOS_IOCTL_NETCFG_CTL.
  */

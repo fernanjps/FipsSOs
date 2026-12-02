@@ -29,8 +29,19 @@ SATA_DISK = os.path.join(REPO_DIR, "build", "v81_test_sata.img")
 USB_DISK = os.path.join(REPO_DIR, "build", "v81_usb_stick.img")
 SERIAL_LOG = os.path.join(REPO_DIR, "build", "v811_v81_serial.log")
 QEMU_LOG = os.path.join(REPO_DIR, "build", "v811_v81_qemu.log")
-RELEASE = "8.1.1-FipSOs"
+MINIMUM_VERSION = (8, 1, 0)
+BANNER_VERSION_PATTERN = r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))? Framekernel"
+UNAME_VERSION_PATTERN = r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b"
+STATUS_VERSION_PATTERN = r"^(\d+)\.(\d+)(?:\.(\d+))?-FipSOs$"
 ACPI_CHECK_PAYLOAD = "FipSOs_v81_RELEASE_ACPI_POWEROFF_SYNC_OK_2026"
+
+
+def _version_at_least(text: str, pattern: str, minimum: tuple[int, int, int]) -> bool:
+    match = re.search(pattern, text)
+    if match is None:
+        return False
+    major, minor, patch = (int(value or "0") for value in match.groups())
+    return (major, minor, patch) >= minimum
 
 
 def pick_free_port() -> int:
@@ -86,7 +97,10 @@ def http_req(
 def start_panel(qmp: base.QmpClient) -> dict[str, str]:
     pos = len(read_log())
     qmp.send_text("webpanel start\n")
-    wait_log("Panel Web Hibrido FipSOs v8.1.1 ACTIVO", timeout=15.0, start_pos=pos)
+    panel_end = wait_log(" ACTIVO", timeout=15.0, start_pos=pos)
+    panel_output = read_log()[pos:panel_end]
+    panel_version_pattern = r"Panel Web Hibrido FipSOs v(\d+)\.(\d+)(?:\.(\d+))? ACTIVO"
+    assert _version_at_least(panel_output, panel_version_pattern, MINIMUM_VERSION), panel_output
     tok_pos = wait_log("Token activo: ", timeout=15.0, start_pos=pos)
     deadline = time.monotonic() + 5.0
     token_line = ""
@@ -143,18 +157,23 @@ def main() -> int:
     clean_acpi_exit = False
     try:
         qmp = base.QmpClient(qmp_port, timeout=25.0)
-        wait_log("FipSOs v8.1.1 Framekernel", timeout=45.0)
+        wait_log(" Framekernel", timeout=45.0)
         wait_log("fipsos:/#", timeout=30.0)
         boot = read_log()
+        assert _version_at_least(boot, BANNER_VERSION_PATTERN, MINIMUM_VERSION), (
+            f"Missing minimum-version Framekernel banner:\n{boot[-2500:]}"
+        )
         assert "Teclado USB HID" in boot and "Raton USB HID" in boot, "Missing xHCI HID devices"
         assert "montado en /mnt/usb0" in boot, "USB Mass Storage did not mount at /mnt/usb0"
         print("[v8.1] Release Boot PASS: xHCI HID + USB Mass Storage (/mnt/usb0) active.")
 
-        # 1. Verify uname -a == 8.1.1-FipSOs
+        # 1. Verify uname -a meets the minimum supported version.
         pos = len(read_log())
         qmp.send_text("uname -a\n")
-        wait_log(RELEASE, timeout=15.0, start_pos=pos)
-        print(f"[v8.1] uname -a PASS: {RELEASE}")
+        end_pos = wait_log("-FipSOs", timeout=15.0, start_pos=pos)
+        uname_output = read_log()[pos:end_pos]
+        assert _version_at_least(uname_output, UNAME_VERSION_PATTERN, MINIMUM_VERSION), uname_output
+        print(f"[v8.1] uname -a PASS: {uname_output.strip()}")
 
         # 2. Verify /sys/fipsos/hwmon reports r8169_self_test=PASS 7/7, bot_self_test=PASS 5/5, and thermal label
         pos = len(read_log())
@@ -194,7 +213,10 @@ def main() -> int:
         st, data = http_req(host_port, "GET", "/api/status", auth)
         assert st == 200, f"GET /api/status status={st}"
         js = json.loads(data.decode("utf-8"))
-        assert js["version"] == RELEASE, js
+        status_version = js.get("version")
+        assert isinstance(status_version, str) and _version_at_least(
+            status_version, STATUS_VERSION_PATTERN, MINIMUM_VERSION
+        ), js
         assert js["thermal"]["label"] == "N/A (VM Hypervisor)", js["thermal"]
         drv = js["drivers"]
         assert drv["r8169_self_test"] == {"passed": True, "checks": 7, "total": 7}, drv

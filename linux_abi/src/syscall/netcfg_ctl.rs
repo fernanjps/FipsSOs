@@ -14,11 +14,7 @@ const OP_STATIC: u32 = 3;
 
 /// Synchronizes `/etc/resolv.conf`, `/etc/hosts`, and `/sys/fipsos/hwmon` after any IP/DNS change.
 pub fn sync_network_vfs() {
-    if let Some(mut vfs) = GLOBAL_VFS.try_lock() {
-        vfs.sync_resolv_conf();
-    } else {
-        GLOBAL_VFS.lock().sync_resolv_conf();
-    }
+    GLOBAL_VFS.lock().sync_resolv_conf();
 }
 
 fn fill_status_buf(buf: &mut [u8; NETCFG_IOCTL_SIZE], op: u32) {

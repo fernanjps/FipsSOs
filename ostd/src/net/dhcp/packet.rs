@@ -1,0 +1,203 @@
+//! DHCP wire encoding and validation, kept independent of NIC and exchange state.
+
+use super::super::config::{
+    is_valid_host_in_subnet, is_valid_netmask, is_valid_unicast_ip, same_subnet,
+};
+use super::{NetConfig, NetMode, Selection};
+
+const COOKIE: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
+const HEADER_LEN: usize = 240;
+const PAD: u8 = 0;
+const END: u8 = 255;
+const MASK: u8 = 1;
+const ROUTER: u8 = 3;
+const DNS: u8 = 6;
+const REQUESTED_IP: u8 = 50;
+const LEASE: u8 = 51;
+const OVERLOAD: u8 = 52;
+const TYPE: u8 = 53;
+const SERVER: u8 = 54;
+const PARAMETERS: u8 = 55;
+const DISCOVER: u8 = 1;
+const REQUEST: u8 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum ReplyKind {
+    Offer = 2,
+    Ack = 5,
+    Nak = 6,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Reply {
+    pub kind: ReplyKind,
+    pub config: NetConfig,
+}
+
+pub(super) fn request(xid: u32, mac: [u8; 6], selection: Selection) -> [u8; 300] {
+    let mut out = [0u8; 300];
+    out[..3].copy_from_slice(&[1, 1, 6]);
+    out[4..8].copy_from_slice(&xid.to_be_bytes());
+    out[10] = 0x80; // Broadcast replies until the address is assigned.
+    out[28..34].copy_from_slice(&mac);
+    out[236..HEADER_LEN].copy_from_slice(&COOKIE);
+
+    let mut at = HEADER_LEN;
+    let mut append = |code: u8, value: &[u8]| {
+        out[at] = code;
+        out[at + 1] = value.len() as u8;
+        at += 2;
+        out[at..at + value.len()].copy_from_slice(value);
+        at += value.len();
+    };
+    match selection {
+        Selection::Offer => append(TYPE, &[DISCOVER]),
+        Selection::Ack(offer) => {
+            append(TYPE, &[REQUEST]);
+            append(REQUESTED_IP, &offer.ip);
+            append(SERVER, &offer.dhcp_server);
+        }
+    }
+    append(PARAMETERS, &[MASK, ROUTER, DNS, LEASE]);
+    out[at] = END;
+    out
+}
+
+#[derive(Default)]
+struct Options<'a> {
+    kind: Option<u8>,
+    mask: Option<[u8; 4]>,
+    routers: Option<&'a [u8]>,
+    dns: Option<&'a [u8]>,
+    server: Option<[u8; 4]>,
+    lease: Option<u32>,
+    overload: Option<u8>,
+}
+
+fn set<T>(slot: &mut Option<T>, value: T) -> Option<()> {
+    slot.replace(value).is_none().then_some(())
+}
+
+impl<'a> Options<'a> {
+    fn read(&mut self, mut bytes: &'a [u8], main: bool) -> Option<()> {
+        while let Some((&code, rest)) = bytes.split_first() {
+            bytes = rest;
+            match code {
+                PAD => continue,
+                END => return Some(()),
+                _ => {}
+            }
+            let (&len, rest) = bytes.split_first()?;
+            let (value, remaining) = rest.split_at_checked(usize::from(len))?;
+            bytes = remaining;
+            match code {
+                TYPE if main && value.len() == 1 => set(&mut self.kind, value[0])?,
+                MASK if value.len() == 4 => set(&mut self.mask, value.try_into().ok()?)?,
+                SERVER if value.len() == 4 => set(&mut self.server, value.try_into().ok()?)?,
+                ROUTER if len != 0 && len % 4 == 0 => set(&mut self.routers, value)?,
+                DNS if len != 0 && len % 4 == 0 => set(&mut self.dns, value)?,
+                LEASE if value.len() == 4 => {
+                    set(&mut self.lease, u32::from_be_bytes(value.try_into().ok()?))?;
+                }
+                OVERLOAD if main && value.len() == 1 && matches!(value[0], 1..=3) => {
+                    set(&mut self.overload, value[0])?;
+                }
+                TYPE | MASK | SERVER | ROUTER | DNS | LEASE | OVERLOAD => return None,
+                _ => {}
+            }
+        }
+        None // The field must be terminated by an End option.
+    }
+}
+
+fn addresses(bytes: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
+    bytes.chunks_exact(4).map(|a| [a[0], a[1], a[2], a[3]])
+}
+
+pub(super) fn parse_reply(
+    bytes: &[u8],
+    dst_ip: [u8; 4],
+    xid: u32,
+    mac: [u8; 6],
+    selection: Selection,
+) -> Option<Reply> {
+    let (header, options) = bytes.split_at_checked(HEADER_LEN)?;
+    if xid == 0
+        || header[..3] != [2, 1, 6]
+        || header[4..8] != xid.to_be_bytes()
+        || header[28..34] != mac
+        || header[236..] != COOKIE
+    {
+        return None;
+    }
+    let ip: [u8; 4] = header[16..20].try_into().ok()?;
+    if dst_ip != [255; 4] && (dst_ip == [0; 4] || dst_ip != ip) {
+        return None;
+    }
+    let mut opts = Options::default();
+    opts.read(options, true)?;
+    let overload = opts.overload.unwrap_or(0);
+    if overload & 1 != 0 {
+        opts.read(&header[108..236], false)?;
+    }
+    if overload & 2 != 0 {
+        opts.read(&header[44..108], false)?;
+    }
+
+    let server = opts.server.filter(|&server| is_valid_unicast_ip(server))?;
+    let (kind, default_mask) = match (opts.kind?, selection) {
+        (kind, Selection::Offer) if kind == ReplyKind::Offer as u8 => {
+            // In the absence of option 1, use the default mask for the address class.
+            let mask = match ip[0] {
+                0..=127 => [255, 0, 0, 0],
+                128..=191 => [255, 255, 0, 0],
+                _ => [255, 255, 255, 0],
+            };
+            (ReplyKind::Offer, mask)
+        }
+        (kind, Selection::Ack(offer)) if server == offer.dhcp_server => {
+            if kind == ReplyKind::Nak as u8 && ip == [0; 4] {
+                return Some(Reply {
+                    kind: ReplyKind::Nak,
+                    config: offer,
+                });
+            }
+            if kind != ReplyKind::Ack as u8 || ip != offer.ip {
+                return None;
+            }
+            (ReplyKind::Ack, offer.netmask)
+        }
+        _ => return None,
+    };
+
+    let netmask = opts.mask.unwrap_or(default_mask);
+    if !is_valid_netmask(netmask) || !is_valid_host_in_subnet(ip, netmask) {
+        return None;
+    }
+    let gateway = match opts.routers {
+        Some(routers) => addresses(routers).find(|&router| {
+            router != ip
+                && same_subnet(ip, router, netmask)
+                && is_valid_host_in_subnet(router, netmask)
+        })?,
+        None => [0; 4],
+    };
+    let dns = match opts.dns {
+        Some(servers) => addresses(servers).find(|&dns| is_valid_unicast_ip(dns))?,
+        None => [0; 4],
+    };
+    let lease_secs = opts.lease.filter(|&lease| lease > 0)?;
+    Some(Reply {
+        kind,
+        config: NetConfig {
+            ip,
+            netmask,
+            gateway,
+            dns,
+            dhcp_server: server,
+            lease_secs,
+            mode: NetMode::Dhcp,
+        },
+    })
+}

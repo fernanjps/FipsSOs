@@ -62,7 +62,6 @@ impl NetConfig {
     }
 }
 
-static NET_CONFIG: SpinLock<NetConfig> = SpinLock::new(NetConfig::fallback());
 static NET_CONFIG_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
@@ -70,7 +69,6 @@ struct ArpEntry {
     valid: bool,
     ip: [u8; 4],
     mac: [u8; 6],
-    tick: u64,
 }
 
 impl ArpEntry {
@@ -79,18 +77,27 @@ impl ArpEntry {
             valid: false,
             ip: [0; 4],
             mac: [0; 6],
-            tick: 0,
         }
     }
 }
 
 const ARP_CACHE_LEN: usize = 16;
-static ARP_CACHE: SpinLock<[ArpEntry; ARP_CACHE_LEN]> =
-    SpinLock::new([ArpEntry::empty(); ARP_CACHE_LEN]);
+struct Interface {
+    config: NetConfig,
+    arp: [ArpEntry; ARP_CACHE_LEN],
+    arp_replace: usize,
+}
+
+static INTERFACE: SpinLock<Interface> = SpinLock::new(Interface {
+    config: NetConfig { ip: [0; 4], netmask: [0; 4], gateway: [0; 4], dns: [0; 4],
+        dhcp_server: [0; 4], lease_secs: 0, mode: NetMode::Fallback },
+    arp: [ArpEntry::empty(); ARP_CACHE_LEN],
+    arp_replace: 0,
+});
 
 /// Returns the active IPv4 configuration snapshot.
 pub fn current_config() -> NetConfig {
-    *NET_CONFIG.lock()
+    INTERFACE.lock().config
 }
 
 /// Returns the monotonic configuration epoch incremented on every network config update.
@@ -101,35 +108,67 @@ pub fn config_epoch() -> u64 {
 
 /// Returns the currently assigned IPv4 address.
 pub fn current_ipv4() -> [u8; 4] {
-    NET_CONFIG.lock().ip
+    current_config().ip
 }
 
 /// Returns the currently configured IPv4 subnet mask.
 pub fn current_netmask_ipv4() -> [u8; 4] {
-    NET_CONFIG.lock().netmask
+    current_config().netmask
 }
 
 /// Returns the currently configured default gateway IPv4 address.
 pub fn current_gateway_ipv4() -> [u8; 4] {
-    NET_CONFIG.lock().gateway
+    current_config().gateway
 }
 
 /// Returns the active DNS resolver IPv4 address.
 pub fn current_dns_ipv4() -> [u8; 4] {
-    NET_CONFIG.lock().dns
+    current_config().dns
 }
 
-/// Applies a new `NetConfig`, invalidates the ARP and DNS caches, and bumps the config epoch.
+/// Takes a consistent network snapshot and its epoch.
+pub fn config_snapshot() -> (NetConfig, u64) {
+    let interface = INTERFACE.lock();
+    (interface.config, config_epoch())
+}
+
+/// Applies a configuration and invalidates cached routes and obsolete wire sessions.
 pub fn apply_config(cfg: NetConfig) {
-    *NET_CONFIG.lock() = cfg;
-    arp_cache_clear();
-    if let Some(mut guard) = super::NET_STACK.try_lock() {
-        guard.gateway_mac = None;
-    } else {
-        super::NET_STACK.lock().gateway_mac = None;
+    apply_config_if_current(cfg, None);
+}
+
+pub(super) fn apply_config_if_current(cfg: NetConfig, expected_epoch: Option<u64>) -> bool {
+    // RX dispatch serializes commits and inbound delivery. TX takes the TCP registry before
+    // the NIC. Release both before touching listeners or DNS.
+    let _rx = super::rx_dispatch::RX_DISPATCH.lock();
+    let (old, epoch) = config_snapshot();
+    if expected_epoch.is_some_and(|expected| expected != epoch) {
+        return false;
+    }
+    let identity_changed = (old.ip, old.netmask, old.gateway) != (cfg.ip, cfg.netmask, cfg.gateway);
+    if identity_changed {
+        super::remote_shell::clear_wire_session();
+    }
+    let mut tcp = super::tcp_client::TCP_REGISTRY.lock();
+    {
+        let _nic = super::NET_STACK.lock();
+        let mut interface = INTERFACE.lock();
+        interface.config = cfg;
+        interface.arp.fill(ArpEntry::empty());
+        interface.arp_replace = 0;
+        NET_CONFIG_EPOCH.fetch_add(1, Ordering::Release);
+    }
+    if identity_changed {
+        for conn in tcp.values_mut().filter(|c| c.state != super::tcp_client::TcpState::Closed) {
+            conn.reset(102); // ENETRESET
+        }
+    }
+    drop(tcp);
+    if identity_changed {
+        super::tcp_server::clear_wire_backlog();
     }
     super::dns::clear_cache();
-    NET_CONFIG_EPOCH.fetch_add(1, Ordering::Release);
+    true
 }
 
 /// Validates that `mask` is a contiguous IPv4 subnet mask (excluding `0.0.0.0` and `255.255.255.255`).
@@ -228,10 +267,16 @@ pub const fn same_subnet(a: [u8; 4], b: [u8; 4], mask: [u8; 4]) -> bool {
 /// Returns `true` if `dst_ip` is the limited broadcast (`255.255.255.255`) or subnet directed broadcast.
 #[inline]
 pub fn is_broadcast_ipv4(dst_ip: [u8; 4]) -> bool {
+    broadcast_in_config(current_config(), dst_ip)
+}
+
+pub(super) fn broadcast_in_config(cfg: NetConfig, dst_ip: [u8; 4]) -> bool {
     if dst_ip == [255, 255, 255, 255] {
         return true;
     }
-    let cfg = current_config();
+    if cfg.ip == [0; 4] {
+        return false;
+    }
     let m = u32::from_be_bytes(cfg.netmask);
     let inv = !m;
     if inv <= 1 {
@@ -247,7 +292,10 @@ pub fn is_broadcast_ipv4(dst_ip: [u8; 4]) -> bool {
 /// - External subnet -> route via `gateway`.
 #[inline]
 pub fn next_hop_ipv4(dst_ip: [u8; 4]) -> [u8; 4] {
-    let cfg = current_config();
+    next_hop_for(current_config(), dst_ip)
+}
+
+pub(super) fn next_hop_for(cfg: NetConfig, dst_ip: [u8; 4]) -> [u8; 4] {
     if same_subnet(dst_ip, cfg.ip, cfg.netmask) {
         dst_ip
     } else {
@@ -255,58 +303,30 @@ pub fn next_hop_ipv4(dst_ip: [u8; 4]) -> [u8; 4] {
     }
 }
 
-/// Looks up a cached Ethernet MAC address for `ip`.
-pub fn arp_cache_lookup(ip: [u8; 4]) -> Option<[u8; 6]> {
-    let table = ARP_CACHE.lock();
-    for entry in table.iter() {
-        if entry.valid && entry.ip == ip {
-            return Some(entry.mac);
-        }
+/// Looks up an ARP entry only while the caller's routing snapshot is current.
+pub(super) fn arp_cache_lookup(ip: [u8; 4], epoch: u64) -> Option<[u8; 6]> {
+    let interface = INTERFACE.lock();
+    if config_epoch() != epoch {
+        return None;
     }
-    None
+    interface.arp.iter().find(|entry| entry.valid && entry.ip == ip).map(|entry| entry.mac)
 }
 
-/// Inserts or refreshes `(ip -> mac)` in the bounded ARP table without heap allocation.
-pub fn arp_cache_insert(ip: [u8; 4], mac: [u8; 6]) {
-    if ip == [0, 0, 0, 0] || mac == [0; 6] || mac == [0xFF; 6] {
+/// Learns an on-link neighbour. RX dispatch serializes this with configuration updates.
+pub(super) fn arp_cache_insert(ip: [u8; 4], mac: [u8; 6]) {
+    let mut interface = INTERFACE.lock();
+    let cfg = interface.config;
+    if ip == cfg.ip || !same_subnet(cfg.ip, ip, cfg.netmask)
+        || !is_valid_host_in_subnet(ip, cfg.netmask) || mac == [0; 6] || mac[0] & 1 != 0
+    {
         return;
     }
-    let now = crate::arch::idt::timer_ticks();
-    let mut table = ARP_CACHE.lock();
-    let mut oldest_idx = 0usize;
-    let mut oldest_tick = u64::MAX;
-    for (idx, entry) in table.iter_mut().enumerate() {
-        if entry.valid && entry.ip == ip {
-            entry.mac = mac;
-            entry.tick = now;
-            return;
-        }
-        if !entry.valid {
-            *entry = ArpEntry {
-                valid: true,
-                ip,
-                mac,
-                tick: now,
-            };
-            return;
-        }
-        if entry.tick < oldest_tick {
-            oldest_tick = entry.tick;
-            oldest_idx = idx;
-        }
-    }
-    table[oldest_idx] = ArpEntry {
-        valid: true,
-        ip,
-        mac,
-        tick: now,
-    };
-}
-
-/// Clears all entries from the ARP cache.
-pub fn arp_cache_clear() {
-    let mut table = ARP_CACHE.lock();
-    for entry in table.iter_mut() {
-        *entry = ArpEntry::empty();
-    }
+    let slot = interface.arp.iter().position(|entry| entry.valid && entry.ip == ip)
+        .or_else(|| interface.arp.iter().position(|entry| !entry.valid));
+    let slot = slot.unwrap_or_else(|| {
+        let oldest = interface.arp_replace;
+        interface.arp_replace = (oldest + 1) % ARP_CACHE_LEN;
+        oldest
+    });
+    interface.arp[slot] = ArpEntry { valid: true, ip, mac };
 }

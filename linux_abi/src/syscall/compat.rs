@@ -180,7 +180,13 @@ fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, fd: u64) -> StatMeta {
         }
     }
     let mode = if node.is_dir { 0o040755u32 } else { 0o100755u32 };
-    let size = if node.is_dir { 4096 } else { node.file_size as i64 };
+    let size = if node.is_dir {
+        4096
+    } else if node.path == "/etc/hosts" || node.path.ends_with("/etc/resolv.conf") {
+        GLOBAL_VFS.lock().network_file_size(node).unwrap_or(node.file_size) as i64
+    } else {
+        node.file_size as i64
+    };
     let ino = crate::vfs::links::ram_inode_id(&node.path).unwrap_or(fd + 10);
     let nlink = crate::vfs::links::ram_nlink(&node.path);
     StatMeta::basic(mode, size, ino, 0, nlink)

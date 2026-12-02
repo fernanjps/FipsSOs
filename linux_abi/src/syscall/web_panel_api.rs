@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Authenticated REST API for the FipSOs v8.2 Hybrid Node Web Panel.
+//! Authenticated REST API for the FipSOs v8.2.1 Hybrid Node Web Panel.
 //! Endpoints: `/api/status`, `/api/caps`, `/api/apps`, `/api/exec`, `/api/netcfg`, `/api/power`.
 
 use alloc::format;
@@ -17,7 +17,7 @@ mod exec;
 mod netcfg;
 
 pub(super) use auth::{copy_token, prepare_token, set_runtime_token};
-pub(super) use netcfg::NetCfgAction;
+pub(super) use netcfg::{poll_dhcp, NetCfgAction};
 use exec::{extract_exec_cmd, run_diagnostic_command};
 
 /// Side effect executed only after the HTTP `200 OK` response has been TCP-acknowledged.
@@ -117,7 +117,7 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     };
 
     format!(
-        "{{\"version\":\"8.2.0-FipSOs\",\"banner\":\"FipSOs v8.2 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
+        "{{\"version\":\"8.2.1-FipSOs\",\"banner\":\"FipSOs v8.2.1 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
          \"thermal\":{{\"available\":{},\"celsius\":{},\"tj_max\":{},\"label\":\"{}\"}},\

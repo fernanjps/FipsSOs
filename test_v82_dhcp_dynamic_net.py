@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""
-FipSOs v8.2 End-to-End Verification Suite (Real Physical Networking: DHCPv4 + Dynamic/Static NetConfig):
-  Phase 1 (Custom LAN Subnet via Real DHCPv4 - NOT 10.0.2.x):
-    - Boots QEMU with `-netdev user,id=net0,net=192.168.76.0/24,dhcpstart=192.168.76.50,hostfwd=tcp:127.0.0.1:<port>-:8080`.
-    - Verifies numeric kernel release >= (8, 2, 0).
-    - Verifies real DHCPv4 negotiation: IP=192.168.76.50, MASK=255.255.255.0, GW=192.168.76.2, DNS=192.168.76.3.
-    - Verifies `/etc/resolv.conf` (`nameserver 192.168.76.3`), `netcfg status`, and `/sys/fipsos/hwmon`.
-    - Verifies Web Panel `GET /` and `GET /api/status` (`net_mode == "dhcp"`) with `UsedFr delta = +0 frames`.
-  Phase 2 (Hot Static IP, Invalid-Arg Rejection & Hot DHCP Renewal):
-    - Runs `netcfg static 192.168.76.77 255.255.255.0 192.168.76.2 192.168.76.3` and verifies in `netcfg status` & `hwmon`.
-    - Validates rejection of invalid arguments (`0.0.0.0`, `999.1.1.1`) without mutating active config.
-    - Runs `netcfg dhcp` in hot mode, confirms return to `192.168.76.50` (`MODE=dhcp`), verifies Web Panel HTTP access,
-      and confirms `UsedFr delta = +0 frames`.
-"""
+"""FipSOs v8.2.1 QEMU SMP checks for DHCP on a LAN, hot netcfg and bounded fallback."""
 
 import http.client
 import json
@@ -21,22 +8,27 @@ import re
 import socket
 import subprocess
 import time
+from contextlib import contextmanager
 
 import test_v51_layer3_suite as base
 import test_v80_usb_storage_r8169 as v80
 
 REPO_DIR = base.REPO_DIR
-ISO_PATH = base.ISO_PATH
-SATA_DISK = os.path.join(REPO_DIR, "build", "v82_test_sata.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v82_serial.log")
-QEMU_LOG = os.path.join(REPO_DIR, "build", "v82_qemu.log")
+ISO_PATH = os.environ.get("FIPSOS_V821_ISO", base.ISO_PATH)
+LOG_PREFIX = os.path.join(REPO_DIR, "build", os.environ.get("FIPSOS_V821_LOG_PREFIX", "v821"))
+SATA_DISK = f"{LOG_PREFIX}_test_sata.img"
+SERIAL_LOG = f"{LOG_PREFIX}_serial.log"
+QEMU_LOG = f"{LOG_PREFIX}_qemu.log"
 
-MIN_VERSION = (8, 2, 0)
-EXPECTED_DHCP_IP = "192.168.76.50"
-EXPECTED_STATIC_IP = "192.168.76.77"
-EXPECTED_MASK = "255.255.255.0"
-EXPECTED_GW = "192.168.76.2"
-EXPECTED_DNS = "192.168.76.3"
+VERSION = (8, 2, 1)
+DHCP_IP = "192.168.76.50"
+STATIC_IP = "192.168.76.77"
+MASK = "255.255.255.0"
+DHCP_GW = "192.168.76.2"
+DHCP_DNS = "192.168.76.3"
+STATIC_GW = "192.168.76.254"
+STATIC_DNS = "192.168.76.123"
+STATIC = {"mode": "static", "ip": STATIC_IP, "netmask": MASK, "gateway": STATIC_GW, "dns": STATIC_DNS}
 
 
 def pick_free_port() -> int:
@@ -53,8 +45,8 @@ def read_log() -> str:
 
 
 def wait_log(needle: str, timeout: float = 40.0, start_pos: int = 0) -> int:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         txt = read_log()
         idx = txt.find(needle, start_pos)
         if idx != -1:
@@ -64,17 +56,18 @@ def wait_log(needle: str, timeout: float = 40.0, start_pos: int = 0) -> int:
     raise TimeoutError(f"Timeout waiting for '{needle}' in {SERIAL_LOG}.\nTail:\n{tail}")
 
 
-def run_shell_cmd(qmp: base.QmpClient, cmd: str, tag: str, timeout: float = 20.0) -> str:
+def run_shell_cmd(uart: socket.socket, cmd: str, tag: str, timeout: float = 20.0) -> str:
     pos = len(read_log())
-    qmp.send_text(f"{cmd}\n")
-    time.sleep(0.45)
-    qmp.send_text(f"echo {tag}\n")
-    end_pos = wait_log(tag, timeout=timeout, start_pos=pos)
+    uart.sendall(f"{cmd}\r".encode("ascii"))
+    try:
+        end_pos = wait_log("fipsos:/#", timeout=timeout, start_pos=pos)
+    except TimeoutError as error:
+        raise TimeoutError(f"{tag} running {cmd!r}: {error}") from error
     return read_log()[pos:end_pos]
 
 
-def query_used_frames(qmp: base.QmpClient, tag: str) -> int:
-    snippet = run_shell_cmd(qmp, "cat /proc/meminfo", tag, timeout=20.0)
+def query_used_frames(uart: socket.socket, tag: str) -> int:
+    snippet = run_shell_cmd(uart, "cat /proc/meminfo", tag, timeout=20.0)
     m_tot = re.search(r"MemTotal:\s+(\d+)\s+kB", snippet)
     m_free = re.search(r"MemFree:\s+(\d+)\s+kB", snippet)
     assert m_tot and m_free, f"MemTotal/MemFree not found for {tag} in:\n{snippet}"
@@ -99,9 +92,9 @@ def http_req(
         conn.close()
 
 
-def start_panel(qmp: base.QmpClient) -> dict[str, str]:
+def start_panel(uart: socket.socket) -> dict[str, str]:
     pos = len(read_log())
-    qmp.send_text("webpanel start\n")
+    uart.sendall(b"webpanel start\r")
     wait_log("Panel Web Hibrido FipSOs v", timeout=15.0, start_pos=pos)
     tok_pos = wait_log("Token activo: ", timeout=15.0, start_pos=pos)
     deadline = time.monotonic() + 5.0
@@ -117,21 +110,16 @@ def start_panel(qmp: base.QmpClient) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def stop_panel(qmp: base.QmpClient, tag: str) -> None:
-    out = run_shell_cmd(qmp, "webpanel stop", tag, timeout=15.0)
+def stop_panel(uart: socket.socket, tag: str) -> None:
+    out = run_shell_cmd(uart, "webpanel stop", tag, timeout=15.0)
     assert "Panel Web detenido" in out, f"webpanel stop failed:\n{out}"
 
 
-def main() -> int:
-    assert os.path.exists(ISO_PATH), f"Missing ISO: {ISO_PATH}"
+@contextmanager
+def boot_qemu(netdev: str, uart_port: int, qemu_log: str):
     v80.create_blank_disk(SATA_DISK, 32)
     if os.path.exists(SERIAL_LOG):
         os.remove(SERIAL_LOG)
-
-    qmp_port = pick_free_port()
-    host_port = pick_free_port()
-    while host_port == qmp_port:
-        host_port = pick_free_port()
 
     qemu_cmd = [
         "qemu-system-x86_64",
@@ -143,134 +131,31 @@ def main() -> int:
         "-boot", "d",
         "-drive", f"id=satadisk,file={SATA_DISK},if=none,format=raw",
         "-device", "ide-hd,drive=satadisk,bus=ide.0",
-        "-netdev", (
-            f"user,id=net0,net=192.168.76.0/24,dhcpstart={EXPECTED_DHCP_IP},"
-            f"hostfwd=tcp:127.0.0.1:{host_port}-:8080"
-        ),
+        "-netdev", netdev,
         "-device", "e1000e,netdev=net0",
-        "-serial", f"file:{SERIAL_LOG}",
-        "-qmp", f"tcp:127.0.0.1:{qmp_port},server,nowait",
+        "-chardev", (
+            f"socket,id=uart,host=127.0.0.1,port={uart_port},server=on,wait=off,logfile={SERIAL_LOG}"
+        ),
+        "-serial", "chardev:uart",
         "-display", "none",
         "-no-reboot",
     ]
-    print(f"[v8.2] Launching QEMU on custom LAN 192.168.76.0/24 (hostfwd 127.0.0.1:{host_port} -> :8080)...")
-    with open(QEMU_LOG, "w") as qlog:
+    with open(qemu_log, "w") as qlog:
         proc = subprocess.Popen(qemu_cmd, stdout=qlog, stderr=subprocess.STDOUT)
 
     try:
-        qmp = base.QmpClient(qmp_port, timeout=25.0)
-        wait_log("fipsos:/#", timeout=45.0)
-        boot_log = read_log()
-        assert f"DHCPACK confirmado: IP={EXPECTED_DHCP_IP}" in boot_log, (
-            f"Expected boot DHCPACK for {EXPECTED_DHCP_IP} in serial log"
-        )
-        print(f"[v8.2] Phase 1 Boot DHCPACK PASS: {EXPECTED_DHCP_IP}")
-
-        # Verify numeric version >= (8, 2, 0)
-        uname_out = run_shell_cmd(qmp, "uname -a", "V82_UNAME_END")
-        ver = parse_version_tuple(uname_out)
-        assert ver >= MIN_VERSION, f"Version {ver} < {MIN_VERSION}"
-        print(f"[v8.2] uname -a PASS: {ver[0]}.{ver[1]}.{ver[2]}-FipSOs")
-
-        # Verify /etc/resolv.conf
-        resolv_out = run_shell_cmd(qmp, "cat /etc/resolv.conf", "V82_RESOLV_END")
-        assert f"nameserver {EXPECTED_DNS}" in resolv_out, f"Bad /etc/resolv.conf:\n{resolv_out}"
-        print(f"[v8.2] /etc/resolv.conf PASS: nameserver {EXPECTED_DNS}")
-
-        # Verify netcfg status
-        nc1 = run_shell_cmd(qmp, "netcfg status", "V82_NC1_END")
-        for needle in (
-            f"IP={EXPECTED_DHCP_IP}",
-            f"MASK={EXPECTED_MASK}",
-            f"GW={EXPECTED_GW}",
-            f"DNS={EXPECTED_DNS}",
-            "MODE=dhcp",
-        ):
-            assert needle in nc1, f"Missing '{needle}' in netcfg status:\n{nc1}"
-        print("[v8.2] netcfg status (Phase 1 DHCP) PASS")
-
-        # Verify /sys/fipsos/hwmon
-        hw1 = run_shell_cmd(qmp, "cat /sys/fipsos/hwmon", "V82_HW1_END")
-        for needle in (
-            f"IP={EXPECTED_DHCP_IP}",
-            f"MASK={EXPECTED_MASK}",
-            f"GW={EXPECTED_GW}",
-            f"DNS={EXPECTED_DNS}",
-            "MODE=dhcp",
-        ):
-            assert needle in hw1, f"Missing '{needle}' in hwmon:\n{hw1}"
-        print("[v8.2] /sys/fipsos/hwmon (Phase 1 DHCP) PASS")
-
-        # Phase 1 Web Panel + UsedFr delta = +0 frames
-        used_before_p1 = query_used_frames(qmp, "V82_MEM_P1_BEFORE")
-        headers = start_panel(qmp)
-        code, html = http_req(host_port, "GET", "/")
-        assert code == 200 and b"FipSOs v8.2" in html, f"GET / failed: {code}"
-        code, st_bytes = http_req(host_port, "GET", "/api/status", headers=headers)
-        assert code == 200, f"GET /api/status failed: {code}"
-        st = json.loads(st_bytes.decode("utf-8"))
-        assert parse_version_tuple(st["version"]) >= MIN_VERSION
-        assert st["net_mode"] == "dhcp", f"Expected net_mode=dhcp, got {st.get('net_mode')}"
-        assert st["drivers"]["ip"] == EXPECTED_DHCP_IP, f"Bad status ip: {st['drivers']}"
-        assert st["drivers"]["netmask"] == EXPECTED_MASK
-        assert st["drivers"]["gateway"] == EXPECTED_GW
-        assert st["drivers"]["dns"] == EXPECTED_DNS
-        assert st["drivers"]["net_mode"] == "dhcp"
-        stop_panel(qmp, "V82_PANEL_STOP_P1")
-        time.sleep(0.5)
-        used_after_p1 = query_used_frames(qmp, "V82_MEM_P1_AFTER")
-        delta_p1 = used_after_p1 - used_before_p1
-        assert delta_p1 == 0, f"Phase 1 memory leak: UsedFr delta = {delta_p1:+d} frames"
-        print(f"[v8.2] Phase 1 Web Panel + Memory PASS (UsedFr={used_before_p1} -> {used_after_p1}, delta=+0 frames)")
-
-        # Phase 2: Hot Static IP configuration
-        used_before_p2 = query_used_frames(qmp, "V82_MEM_P2_BEFORE")
-        st_cmd = f"netcfg static {EXPECTED_STATIC_IP} {EXPECTED_MASK} {EXPECTED_GW} {EXPECTED_DNS}"
-        st_out = run_shell_cmd(qmp, st_cmd, "V82_STATIC_END")
-        assert f"IP={EXPECTED_STATIC_IP}" in st_out and "MODE=static" in st_out, (
-            f"netcfg static failed:\n{st_out}"
-        )
-
-        nc2 = run_shell_cmd(qmp, "netcfg status", "V82_NC2_END")
-        assert f"IP={EXPECTED_STATIC_IP}" in nc2 and "MODE=static" in nc2, f"Bad static status:\n{nc2}"
-
-        hw2 = run_shell_cmd(qmp, "cat /sys/fipsos/hwmon", "V82_HW2_END")
-        assert f"IP={EXPECTED_STATIC_IP}" in hw2 and "MODE=static" in hw2, f"Bad static hwmon:\n{hw2}"
-        print(f"[v8.2] Phase 2 Static IP PASS: {EXPECTED_STATIC_IP} (MODE=static)")
-
-        # Reject invalid arguments
-        bad1 = run_shell_cmd(qmp, "netcfg static 0.0.0.0 255.255.255.0 192.168.76.2", "V82_BAD1_END")
-        assert "Error" in bad1, f"Expected error for 0.0.0.0:\n{bad1}"
-        bad2 = run_shell_cmd(qmp, "netcfg static 999.1.1.1 255.255.255.0 192.168.76.2", "V82_BAD2_END")
-        assert "Error" in bad2, f"Expected error for 999.1.1.1:\n{bad2}"
-        nc_still = run_shell_cmd(qmp, "netcfg status", "V82_STILL_END")
-        assert f"IP={EXPECTED_STATIC_IP}" in nc_still, f"Invalid netcfg mutated IP:\n{nc_still}"
-        print("[v8.2] Phase 2 Invalid Argument Rejection PASS")
-
-        # Hot DHCP renewal back to 192.168.76.50
-        dhcp_out = run_shell_cmd(qmp, "netcfg dhcp", "V82_DHCP_HOT_END", timeout=25.0)
-        assert f"IP={EXPECTED_DHCP_IP}" in dhcp_out and "MODE=dhcp" in dhcp_out, (
-            f"Hot netcfg dhcp failed:\n{dhcp_out}"
-        )
-        print(f"[v8.2] Phase 2 Hot DHCP Renewal PASS: returned to {EXPECTED_DHCP_IP} (MODE=dhcp)")
-
-        # Confirm Web Panel HTTP access after hot DHCP renewal + UsedFr delta = +0 frames
-        headers2 = start_panel(qmp)
-        code2, st_bytes2 = http_req(host_port, "GET", "/api/status", headers=headers2)
-        assert code2 == 200, f"Phase 2 GET /api/status failed: {code2}"
-        st2 = json.loads(st_bytes2.decode("utf-8"))
-        assert st2["drivers"]["ip"] == EXPECTED_DHCP_IP and st2["net_mode"] == "dhcp", (
-            f"Unexpected Phase 2 status: {st2['drivers']}"
-        )
-        stop_panel(qmp, "V82_PANEL_STOP_P2")
-        time.sleep(0.5)
-        used_after_p2 = query_used_frames(qmp, "V82_MEM_P2_AFTER")
-        delta_p2 = used_after_p2 - used_before_p2
-        assert delta_p2 == 0, f"Phase 2 memory leak: UsedFr delta = {delta_p2:+d} frames"
-        print(f"[v8.2] Phase 2 Web Panel + Memory PASS (UsedFr={used_before_p2} -> {used_after_p2}, delta=+0 frames)")
-
-        print("[v8.2] ALL CHECKS PASSED (DHCPv4 LAN 192.168.76.0/24, Static IP, Hot DHCP, Web Panel, UsedFr delta=+0).")
-        return 0
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                uart = socket.create_connection(("127.0.0.1", uart_port), timeout=5)
+                break
+            except OSError:
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        with uart:
+            wait_log("fipsos:/#", timeout=45.0)
+            yield uart
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -278,6 +163,141 @@ def main() -> int:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait()
+
+
+def assert_config(uart, tag, ip, mode, gateway, dns):
+    expected = (f"IP={ip}", f"MASK={MASK}", f"GW={gateway}", f"DNS={dns}", f"MODE={mode}")
+    for index, command in enumerate(("netcfg status", "cat /sys/fipsos/hwmon")):
+        out = run_shell_cmd(uart, command, f"{tag}_CFG{index}")
+        assert all(value in out for value in expected), out
+    resolv = run_shell_cmd(uart, "cat /etc/resolv.conf", f"{tag}_DNS")
+    assert f"nameserver {dns}\n" in resolv, resolv
+    hosts = run_shell_cmd(uart, "cat /etc/hosts", f"{tag}_HOSTS")
+    assert f"127.0.0.1 localhost\n{gateway} host\n" in hosts, hosts
+
+
+def assert_panel(port, headers, ip, mode, gateway, dns):
+    status, body = http_req(port, "GET", "/api/status", headers)
+    assert status == 200, (status, body)
+    result = json.loads(body)
+    assert parse_version_tuple(result["version"]) == VERSION, result["version"]
+    assert result["net_mode"] == mode, result
+    for key, value in {"ip": ip, "netmask": MASK, "gateway": gateway, "dns": dns, "net_mode": mode}.items():
+        assert result["drivers"][key] == value, result["drivers"]
+
+
+def post_config(port, headers, payload):
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    return http_req(port, "POST", "/api/netcfg", {**headers, "Content-Type": "application/json"}, body)
+
+
+def assert_frames(uart, before, tag):
+    after = query_used_frames(uart, f"{tag}_MEM_AFTER")
+    delta = after - before
+    assert delta == 0, f"{tag}: UsedFr delta = {delta:+d} frames ({before} -> {after})"
+    print(f"[v8.2.1] {tag} PASS, UsedFr delta = +0 frames ({before} -> {after})")
+
+
+def test_lan():
+    ports = set()
+    while len(ports) < 3:
+        ports.add(pick_free_port())
+    uart_port, dhcp_port, static_port = ports
+    netdev = (
+        f"user,id=net0,net=192.168.76.0/24,dhcpstart={DHCP_IP},"
+        f"hostfwd=tcp:127.0.0.1:{dhcp_port}-{DHCP_IP}:8080,"
+        f"hostfwd=tcp:127.0.0.1:{static_port}-{STATIC_IP}:8080"
+    )
+    with boot_qemu(netdev, uart_port, QEMU_LOG) as uart:
+        assert f"DHCPACK confirmado: IP={DHCP_IP}" in read_log()
+        assert parse_version_tuple(run_shell_cmd(uart, "uname -r", "V821_UNAME")) == VERSION
+        assert_config(uart, "V821_BOOT", DHCP_IP, "dhcp", DHCP_GW, DHCP_DNS)
+        print(f"[v8.2.1] DHCP on custom LAN PASS ({DHCP_IP}/{MASK})")
+
+        before = query_used_frames(uart, "V821_MEM_BEFORE")
+        probe = run_shell_cmd(uart, "/bin/v77_caps_probe.elf --netcfg-caps", "V821_CAPS_END")
+        assert "NETCFG_CAPS_OK rc=-13" in probe, probe
+        print("[v8.2.1] ioctl without CAP_NET PASS (-EACCES for status, DHCP and static)")
+        headers = start_panel(uart)
+        status, body = http_req(dhcp_port, "GET", "/")
+        assert status == 200 and b"FipSOs v8.2.1" in body, (status, body[:80])
+        assert_panel(dhcp_port, headers, DHCP_IP, "dhcp", DHCP_GW, DHCP_DNS)
+
+        status, _ = post_config(dhcp_port, {}, b"malformed")
+        assert status == 401, status
+        for invalid in (
+            b'{"mode":"dhcp",}',
+            b'{"mode":"dhcp","mode":"dhcp"}',
+            b'{"mode":"dhcp","ip":"0.0.0.0"}',
+            {**STATIC, "netmask": "255.0.255.0"},
+            {**STATIC, "ip": "192.168.76.0"},
+            {**STATIC, "ip": "192.168.76.255"},
+            {**STATIC, "ip": "999.1.1.1"},
+            {**STATIC, "gateway": "192.168.77.2"},
+        ):
+            status, body = post_config(dhcp_port, headers, invalid)
+            assert status == 400, (invalid, status, body)
+        bad_mask = run_shell_cmd(
+            uart, f"netcfg static {STATIC_IP} 255.0.255.0 {DHCP_GW}", "V821_BAD_MASK"
+        )
+        assert "Error" in bad_mask, bad_mask
+        assert_panel(dhcp_port, headers, DHCP_IP, "dhcp", DHCP_GW, DHCP_DNS)
+        print("[v8.2.1] Web auth, JSON, IP and mask rejections PASS")
+
+        status, body = post_config(dhcp_port, headers, STATIC)
+        assert status == 200 and json.loads(body) == {"ok": True, "mode": "static", "deferred": True}, (status, body)
+        assert_config(uart, "V821_WEB_STATIC", STATIC_IP, "static", STATIC_GW, STATIC_DNS)
+        assert_panel(static_port, headers, STATIC_IP, "static", STATIC_GW, STATIC_DNS)
+
+        start_pos = len(read_log())
+        status, body = post_config(static_port, headers, {"mode": "dhcp"})
+        assert status == 200 and json.loads(body) == {"ok": True, "mode": "dhcp", "deferred": True}, (status, body)
+        wait_log(f"DHCPACK confirmado: IP={DHCP_IP}", start_pos=start_pos)
+        assert_config(uart, "V821_WEB_DHCP", DHCP_IP, "dhcp", DHCP_GW, DHCP_DNS)
+        assert_panel(dhcp_port, headers, DHCP_IP, "dhcp", DHCP_GW, DHCP_DNS)
+        print("[v8.2.1] Full wire POST responses and panel reconnect after both IP changes PASS")
+
+        cmd = f"netcfg static {STATIC_IP} {MASK} {STATIC_GW} {STATIC_DNS}"
+        out = run_shell_cmd(uart, cmd, "V821_CLI_STATIC")
+        assert f"IP={STATIC_IP}" in out and "MODE=static" in out, out
+        out = run_shell_cmd(uart, "netcfg dhcp", "V821_CLI_DHCP")
+        assert f"IP={DHCP_IP}" in out and "MODE=dhcp" in out, out
+        assert_config(uart, "V821_CLI_DHCP", DHCP_IP, "dhcp", DHCP_GW, DHCP_DNS)
+        assert_panel(dhcp_port, headers, DHCP_IP, "dhcp", DHCP_GW, DHCP_DNS)
+
+        files = run_shell_cmd(uart, "/bin/v77_caps_probe.elf --netcfg-files", "V821_FILES_END")
+        assert "NETCFG_FILES_OK" in files, files
+        print("[v8.2.1] Open resolver and hosts descriptors PASS (read, fstat, and SEEK_END)")
+
+        stop_panel(uart, "V821_PANEL_STOP")
+        assert_frames(uart, before, "LAN")
+
+
+def test_no_dhcp():
+    global SERIAL_LOG
+    SERIAL_LOG = f"{LOG_PREFIX}_fallback_serial.log"
+    # A QEMU hub has an up Ethernet link and no DHCP service or forwarding backend.
+    with boot_qemu("hubport,id=net0,hubid=0", pick_free_port(), f"{LOG_PREFIX}_fallback_qemu.log") as uart:
+        serial = read_log()
+        assert "[ostd::net::dhcp] DORA intento 3/3" in serial, serial[-1400:]
+        assert "fallback IP=10.0.2.15/24" in serial, serial[-1400:]
+        assert_config(uart, "V821_FALLBACK", "10.0.2.15", "fallback", "10.0.2.2", "10.0.2.3")
+        before = query_used_frames(uart, "V821_FALLBACK_MEM_BEFORE")
+        for attempt in range(2):
+            out = run_shell_cmd(uart, "netcfg dhcp", f"V821_NO_DHCP_{attempt}")
+            assert "Error renovando DHCPv4" in out, out
+        assert_config(uart, "V821_FALLBACK_AFTER", "10.0.2.15", "fallback", "10.0.2.2", "10.0.2.3")
+        assert_frames(uart, before, "Fallback")
+
+
+def main() -> int:
+    assert os.path.exists(ISO_PATH), f"Missing ISO: {ISO_PATH}"
+    print("[v8.2.1] Testing SMP DHCP and live netcfg on 192.168.76.0/24")
+    test_lan()
+    test_no_dhcp()
+    print("[v8.2.1] ALL CHECKS PASSED")
+    return 0
 
 
 if __name__ == "__main__":

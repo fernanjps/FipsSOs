@@ -185,8 +185,8 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
         return Ok(());
     }
 
-    let local_ip = super::current_ipv4();
-    let (_, src_mac, dst_mac) = super::rx_dispatch::resolve_next_hop_mac(remote_ip);
+    let route = super::rx_dispatch::resolve_route(remote_ip).ok_or(-113i64)?;
+    let (local_ip, src_mac, dst_mac) = (route.src_ip, route.src_mac, route.dst_mac);
 
     let isn = (read_tsc() as u32) ^ 0x5F19_5001;
     let local_port = {
@@ -200,6 +200,9 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
                     c.socket_id != socket_id && c.state != TcpState::Closed
                         && c.local_port == candidate
                 }) {
+                    if super::config_epoch() != route.epoch {
+                        return Err(-102);
+                    }
                     let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
                     if conn.state != TcpState::Closed {
                         return Err(-106); // EISCONN
@@ -255,9 +258,10 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
     let mut next_syn_tx = 0u64;
     while !crate::time::tsc_expired(total_dl) {
         if next_syn_tx == 0 || crate::time::tsc_expired(next_syn_tx) {
-            {
-                let mut guard = NET_STACK.lock();
-                let _ = guard.nic.transmit_frame(&syn_frame[..syn_len]);
+            let registry = TCP_REGISTRY.lock();
+            let conn = registry.get(&socket_id).ok_or(-9i64)?;
+            if conn.state == TcpState::SynSent {
+                let _ = NET_STACK.lock().nic.transmit_frame(&syn_frame[..syn_len]);
             }
             next_syn_tx = crate::time::tsc_deadline_ms(600);
         }
@@ -266,10 +270,10 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
 
         let st = {
             let registry = TCP_REGISTRY.lock();
-            registry.get(&socket_id).map(|c| (c.state, c.rst_received, c.snd_nxt, c.rcv_nxt))
+            registry.get(&socket_id).map(|c| (c.state, c.rst_received, c.snd_nxt, c.rcv_nxt, c.last_error))
         };
         match st {
-            Some((TcpState::Established, _, snd_nxt, rcv_nxt)) => {
+            Some((TcpState::Established, _, snd_nxt, rcv_nxt, _)) => {
                 crate::early_println!(
                     "[ostd::net::tcp] Three-Way Handshake completado exitosamente: Estado ESTABLISHED (Seq={:#x}, Ack={:#x})",
                     snd_nxt,
@@ -277,10 +281,7 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
                 );
                 return Ok(());
             }
-            Some((_, true, _, _)) => {
-                crate::early_println!("[ostd::net::tcp] Conexion rechazada con RST por el servidor!");
-                return Err(-111); // -ECONNREFUSED
-            }
+            Some((_, true, _, _, error)) => return Err(-i64::from(if error == 0 { 104 } else { error })),
             None => return Err(-9),
             _ => {}
         }
@@ -344,7 +345,6 @@ pub fn recv_with_mode(socket_id: u64, out: &mut [u8], nonblock: bool) -> Result<
     let rx_dl = crate::time::tsc_deadline_ms(timeout_ms);
     let mut drained_once = false;
     loop {
-        let mut win_ack = None;
         let res = {
             let mut registry = TCP_REGISTRY.lock();
             let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
@@ -356,11 +356,13 @@ pub fn recv_with_mode(socket_id: u64, out: &mut [u8], nonblock: bool) -> Result<
                 let win = advertised_window(conn.rx_buffer.len());
                 if conn.window_closed && win > 0 && conn.state == TcpState::Established {
                     conn.window_closed = false;
-                    let lip = if conn.local_ip == [0; 4] { super::current_ipv4() } else { conn.local_ip };
-                    win_ack = Some((
-                        conn.local_mac, conn.remote_mac, lip, conn.remote_ip,
-                        conn.local_port, conn.remote_port, conn.snd_nxt, conn.rcv_nxt, win,
-                    ));
+                    let mut ack = [0u8; 64];
+                    let len = build_tcp_frame(
+                        conn.local_mac, conn.remote_mac, conn.local_ip, conn.remote_ip,
+                        conn.local_port, conn.remote_port, conn.snd_nxt, conn.rcv_nxt,
+                        TCP_FLAG_ACK, win, &[], &mut ack,
+                    );
+                    let _ = NET_STACK.lock().nic.transmit_frame(&ack[..len]);
                 }
                 Some(Ok(to_copy))
             } else if conn.last_error != 0 {
@@ -371,12 +373,6 @@ pub fn recv_with_mode(socket_id: u64, out: &mut [u8], nonblock: bool) -> Result<
                 None
             }
         };
-        if let Some((lm, rm, lip, rip, lp, rp, seq, ack, win)) = win_ack {
-            let mut ack_frame = [0u8; 64];
-            let ack_len = build_tcp_frame(lm, rm, lip, rip, lp, rp, seq, ack, TCP_FLAG_ACK, win, &[], &mut ack_frame);
-            let mut guard = NET_STACK.lock();
-            let _ = guard.nic.transmit_frame(&ack_frame[..ack_len]);
-        }
         if let Some(r) = res {
             return r;
         }

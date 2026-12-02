@@ -6,11 +6,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
-use super::{current_dns_ipv4, read_tsc, udp};
+use super::{config_epoch, config_snapshot, read_tsc, udp};
 
 struct DnsCacheEntry {
     ip: [u8; 4],
     expire_tick: u64,
+    epoch: u64,
+    resolver: ([u8; 4], u16),
 }
 
 static DNS_CACHE: SpinLock<BTreeMap<String, DnsCacheEntry>> = SpinLock::new(BTreeMap::new());
@@ -138,11 +140,16 @@ fn parse_dns_a_reply(pkt: &[u8], expected_txid: u16) -> Option<([u8; 4], u32)> {
 
 /// Resolves an IPv4 address for `hostname` using the DHCP-assigned/configured DNS server (`UDP :53`).
 pub fn resolve_a(hostname: &str) -> Result<[u8; 4], &'static str> {
-    resolve_a_via(hostname, current_dns_ipv4(), 53)
+    let (cfg, epoch) = config_snapshot();
+    resolve(hostname, cfg.dns, 53, epoch)
 }
 
 /// Resolves an IPv4 address for `hostname` by sending an RFC 1035 UDP query to `dns_ip:dns_port`.
 pub fn resolve_a_via(hostname: &str, dns_ip: [u8; 4], dns_port: u16) -> Result<[u8; 4], &'static str> {
+    resolve(hostname, dns_ip, dns_port, config_epoch())
+}
+
+fn resolve(hostname: &str, dns_ip: [u8; 4], dns_port: u16, epoch: u64) -> Result<[u8; 4], &'static str> {
     let name = hostname.trim();
     if let Some(ip) = parse_ipv4_literal(name) {
         return Ok(ip);
@@ -151,36 +158,51 @@ pub fn resolve_a_via(hostname: &str, dns_ip: [u8; 4], dns_port: u16) -> Result<[
         return Ok([127, 0, 0, 1]);
     }
 
+    if dns_ip == [0; 4] {
+        return Err("No hay servidor DNS configurado");
+    }
     let now_tick = crate::arch::idt::timer_ticks();
     {
         let cache = DNS_CACHE.lock();
         if let Some(hit) = cache.get(name) {
-            if now_tick < hit.expire_tick {
+            if now_tick < hit.expire_tick && hit.epoch == epoch
+                && config_epoch() == epoch && hit.resolver == (dns_ip, dns_port)
+            {
                 DNS_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit.ip);
             }
         }
     }
 
-    let sid = udp::create_socket().map_err(|_| "Sin socket UDP para consulta DNS")?;
     let txid = NEXT_TXID.fetch_add(1, Ordering::Relaxed) ^ ((read_tsc() & 0xFF) as u16);
     let query = encode_dns_query(name, txid)?;
+    let sid = udp::create_socket().map_err(|_| "Sin socket UDP para consulta DNS")?;
+    if udp::connect(sid, dns_ip, dns_port).is_err() {
+        let _ = udp::close(sid);
+        return Err("No se pudo asociar el socket DNS");
+    }
     DNS_QUERIES.fetch_add(1, Ordering::Relaxed);
 
     let mut rx_buf = [0u8; 512];
     let mut resolved = None;
     for _attempt in 0..2 {
-        if udp::sendto(sid, &query, Some((dns_ip, dns_port))).is_err() {
+        if config_epoch() != epoch || udp::sendto(sid, &query, None).is_err() {
             break;
         }
         if let Ok((n, _, _)) = udp::recvfrom(sid, &mut rx_buf, false) {
             if let Some((ip, ttl_sec)) = parse_dns_a_reply(&rx_buf[..n], txid) {
                 let ttl_ticks = (ttl_sec as u64).clamp(5, 300) * 100;
-                DNS_CACHE.lock().insert(
+                let mut cache = DNS_CACHE.lock();
+                if config_epoch() != epoch {
+                    break;
+                }
+                cache.insert(
                     String::from(name),
                     DnsCacheEntry {
                         ip,
                         expire_tick: now_tick.saturating_add(ttl_ticks),
+                        epoch,
+                        resolver: (dns_ip, dns_port),
                     },
                 );
                 resolved = Some(ip);

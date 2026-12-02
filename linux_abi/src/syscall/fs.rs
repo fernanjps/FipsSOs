@@ -536,14 +536,14 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
     let proc_node = get_process_node(slot, fd);
     if let Some(pnode) = process_only_regular_node(slot, fd, &proc_node) {
-        let _vfs = GLOBAL_VFS.lock();
+        let vfs = GLOBAL_VFS.lock();
         const SEEK_SET: u64 = 0;
         const SEEK_CUR: u64 = 1;
         const SEEK_END: u64 = 2;
         let new_offset = match whence {
             SEEK_SET => offset,
             SEEK_CUR => (pnode.position() as i64).saturating_add(offset),
-            SEEK_END => (pnode.file_size as i64).saturating_add(offset),
+            SEEK_END => (vfs.network_file_size(&pnode).unwrap_or(pnode.file_size) as i64).saturating_add(offset),
             _ => return -22,
         };
         if new_offset < 0 {

@@ -21,7 +21,7 @@ pub mod udp;
 
 pub use arp_ipv4::*;
 pub use config::{
-    apply_config, apply_static_config, config_epoch, current_config, current_dns_ipv4,
+    apply_config, apply_static_config, config_epoch, config_snapshot, current_config, current_dns_ipv4,
     current_gateway_ipv4, current_ipv4, current_netmask_ipv4, next_hop_ipv4,
     validate_static_config, NetConfig, NetMode,
 };
@@ -43,9 +43,6 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use crate::sync::SpinLock;
 use e1000::{NicHardwareSnapshot, PKT_BUF_SIZE};
 use hal::ActiveNic;
-
-/// Fallback QEMU SLIRP gateway MAC used only when ARP cannot resolve on an isolated/unlinked NIC.
-pub const FALLBACK_SLIRP_GW_MAC: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
 
 static BG_NET_POLL_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
 
@@ -72,7 +69,6 @@ static ICMP_SEQ: AtomicU16 = AtomicU16::new(1);
 
 pub struct NetStackState {
     pub nic: ActiveNic,
-    pub gateway_mac: Option<[u8; 6]>,
     pub last_rtt_us: u16,
     pub live_wire_rx: bool,
 }
@@ -81,7 +77,6 @@ impl NetStackState {
     const fn new() -> Self {
         Self {
             nic: ActiveNic::uninitialized(),
-            gateway_mac: None,
             last_rtt_us: 0,
             live_wire_rx: false,
         }
@@ -186,45 +181,26 @@ pub fn snapshot() -> NicHardwareSnapshot {
 /// Executes a real hardware `ARP Request -> ARP Reply` resolution and `ICMP Echo Request -> Echo Reply`
 /// round-trip against the QEMU Virtual Gateway (`10.0.2.2`) with MSI `0x41` wakeups.
 pub fn ping_gateway() -> NetPingResult {
-    let (present, src_mac, cached_gw) = {
-        let guard = NET_STACK.lock();
-        (guard.nic.is_present(), guard.nic.mac_address(), guard.gateway_mac)
-    };
-    if !present {
-        return NetPingResult::empty();
-    }
-
-    let src_ip = current_ipv4();
-    let gw_ip = current_gateway_ipv4();
-    let (arp_ok, _, gw_mac) = if cached_gw.is_some() {
-        (true, src_mac, cached_gw.unwrap())
-    } else {
-        rx_dispatch::resolve_gateway_mac()
-    };
-
+    let (cfg, epoch) = config_snapshot();
+    let gw_ip = cfg.gateway;
+    let src_ip = cfg.ip;
+    let route = rx_dispatch::resolve_route_at(gw_ip, cfg, epoch);
+    let gw_mac = route.as_ref().map_or([0; 6], |route| route.dst_mac);
+    let arp_ok = route.is_some();
     let seq = ICMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let icmp_payload = b"FipSOs_E1000E_PING_OK_2026";
-    let mut tx_buf = [0u8; 128];
-    let tx_len = build_icmp_echo_frame(
-        src_mac,
-        gw_mac,
-        src_ip,
-        gw_ip,
-        seq,
-        icmp_payload,
-        &mut tx_buf,
-    );
-
     let start_tsc = read_tsc();
-    {
-        let mut guard = NET_STACK.lock();
-        let _ = guard.nic.transmit_frame(&tx_buf[..tx_len]);
-    }
+    let sent = route.is_some_and(|route| {
+        let mut tx_buf = [0u8; 128];
+        let len = build_icmp_echo_frame(
+            route.src_mac, gw_mac, src_ip, gw_ip, seq, b"FipSOs_E1000E_PING_OK_2026", &mut tx_buf,
+        );
+        route.transmit(&tx_buf[..len])
+    });
 
     let mut rx_buf = [0u8; PKT_BUF_SIZE];
     let mut success = false;
     let icmp_dl = crate::time::tsc_deadline_ms(250);
-    while !crate::time::tsc_expired(icmp_dl) {
+    while sent && config_epoch() == epoch && !crate::time::tsc_expired(icmp_dl) {
         let nic_ep = hal::irq_epoch();
         let processed = rx_dispatch::RX_DISPATCH.try_lock().is_some_and(|_dispatch| {
             let popped = {
@@ -235,7 +211,8 @@ pub fn ping_gateway() -> NetPingResult {
             if is_icmp_echo_reply(&rx_buf[..len], seq) {
                 success = true;
             } else {
-                rx_dispatch::dispatch_frame(&rx_buf[..len], src_mac);
+                let local_mac = NET_STACK.lock().nic.mac_address();
+                rx_dispatch::dispatch_frame(&rx_buf[..len], local_mac);
             }
             true
         });

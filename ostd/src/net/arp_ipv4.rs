@@ -1,7 +1,6 @@
 //! Ethernet II, ARP, IPv4, and ICMP Packet Parsing & Serialization (`ostd::net::arp_ipv4`).
 
 use alloc::vec::Vec;
-use super::current_gateway_ipv4;
 use super::current_ipv4;
 use super::hal::ActiveNic;
 
@@ -12,44 +11,32 @@ pub const IPPROTO_ICMP: u8 = 1;
 pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
 
-/// Inspects an incoming Ethernet frame for ARP (`0x0806`):
-/// - Records valid sender `(spa -> sha)` pairs into the bounded ARP cache.
-/// - If it is an ARP Request (`oper == 1`) asking for our active IPv4 address, transmits an ARP Reply (`oper == 2`).
-/// - Returns `Some(sender_mac)` when the sender matches our active default gateway.
-pub fn inspect_and_answer_arp(
-    nic: &mut ActiveNic,
-    frame: &[u8],
-    our_mac: [u8; 6],
-) -> Option<[u8; 6]> {
-    if frame.len() < 42 {
-        return None;
+/// Learns valid Ethernet/IPv4 neighbours and answers requests for the assigned address.
+pub(super) fn inspect_and_answer_arp(nic: &mut ActiveNic, frame: &[u8], our_mac: [u8; 6]) {
+    if frame.len() < 42 || frame[12..20] != [0x08, 0x06, 0, 1, 0x08, 0, 6, 4] {
+        return;
     }
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    if ethertype != ETHERTYPE_ARP {
-        return None;
-    }
-    let oper = u16::from_be_bytes([frame[20], frame[21]]);
-    let mut sha = [0u8; 6];
-    sha.copy_from_slice(&frame[22..28]);
+    let op = u16::from_be_bytes([frame[20], frame[21]]);
+    let sha = [frame[22], frame[23], frame[24], frame[25], frame[26], frame[27]];
     let spa = [frame[28], frame[29], frame[30], frame[31]];
     let tpa = [frame[38], frame[39], frame[40], frame[41]];
-
     let my_ip = current_ipv4();
-    let gw_ip = current_gateway_ipv4();
-
-    if oper == 1 || oper == 2 {
-        super::config::arp_cache_insert(spa, sha);
+    if my_ip == [0; 4] || tpa != my_ip || frame[6..12] != sha
+        || sha == [0; 6] || sha == our_mac || sha[0] & 1 != 0
+    {
+        return;
     }
-
-    if oper == 1 && my_ip != [0, 0, 0, 0] && tpa == my_ip {
-        let arp_reply = build_arp_frame(our_mac, my_ip, sha, sha, spa, 2);
-        let _ = nic.transmit_frame(&arp_reply);
-        crate::early_println!("[ostd::net] ARP Request WHO-HAS answered with ARP Reply");
-        return (spa == gw_ip).then_some(sha);
-    } else if oper == 2 && spa == gw_ip {
-        return Some(sha);
+    match op {
+        1 if frame[..6] == [255; 6] || frame[..6] == our_mac => {
+            super::config::arp_cache_insert(spa, sha);
+            let reply = build_arp_frame(our_mac, my_ip, sha, sha, spa, 2);
+            let _ = nic.transmit_frame(&reply);
+        }
+        2 if frame[..6] == our_mac && frame[32..38] == our_mac => {
+            super::config::arp_cache_insert(spa, sha);
+        }
+        _ => {}
     }
-    None
 }
 
 pub fn is_icmp_echo_reply(frame: &[u8], expected_seq: u16) -> bool {

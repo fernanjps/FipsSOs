@@ -9,7 +9,8 @@ use super::arp_ipv4::{
 };
 use super::e1000::PKT_BUF_SIZE;
 use super::hal::{irq_epoch, irq_epoch_ref};
-use super::{current_gateway_ipv4, current_ipv4, FALLBACK_SLIRP_GW_MAC, NET_STACK};
+use super::config::{self, config_epoch, config_snapshot};
+use super::{current_ipv4, NET_STACK};
 
 pub(super) static RX_DISPATCH: SpinLock<()> = SpinLock::new(());
 static NET_IRQ_WAKEUPS: AtomicU64 = AtomicU64::new(0);
@@ -51,15 +52,15 @@ pub fn parse_and_deliver_udp_frame(frame: &[u8]) -> bool {
     if udp_hdr[6..8] != [0, 0] && l4_pseudo_checksum(src_ip, dst_ip, IPPROTO_UDP, datagram) != u16::MAX {
         return false;
     }
-    let local_ip = current_ipv4();
-    let is_broadcast = dst_ip == [255, 255, 255, 255] || super::config::is_broadcast_ipv4(dst_ip);
-    if dst_port == 68 {
-        super::dhcp::enqueue_rx_payload(src_ip, &datagram[8..]);
-        super::udp::deliver_udp_packet(src_ip, src_port, dst_port, &datagram[8..]);
-        return true;
+    if src_port == 67 && dst_port == 68 {
+        let dst_mac = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]];
+        if super::dhcp::enqueue_rx_payload(&datagram[8..], dst_ip, dst_mac) {
+            return true;
+        }
     }
-    if dst_ip == local_ip || is_broadcast {
-        super::udp::deliver_udp_packet(src_ip, src_port, dst_port, &datagram[8..]);
+    let cfg = config::current_config();
+    if (dst_ip == cfg.ip && cfg.ip != [0; 4]) || config::broadcast_in_config(cfg, dst_ip) {
+        super::udp::deliver_udp_packet(src_ip, src_port, dst_ip, dst_port, &datagram[8..]);
     }
     true
 }
@@ -105,14 +106,15 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
     let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
     if ethertype == ETHERTYPE_ARP {
         let mut guard = NET_STACK.lock();
-        if let Some(mac) = inspect_and_answer_arp(&mut guard.nic, frame, local_mac) {
-            guard.gateway_mac = Some(mac);
-        }
+        inspect_and_answer_arp(&mut guard.nic, frame, local_mac);
     } else if ethertype == ETHERTYPE_IPV4 && frame.len() >= 34 {
         match frame[23] {
             IPPROTO_UDP => { let _ = parse_and_deliver_udp_frame(frame); }
             IPPROTO_TCP => {
                 let Some(segment) = parse_tcp_segment(frame) else { return; };
+                if segment.dst_ip == [0; 4] || segment.dst_ip != current_ipv4() {
+                    return;
+                }
                 let peer_mac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
                 if super::tcp_rx::feed_client_segment(&segment) {
                     return;
@@ -128,66 +130,74 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
     }
 }
 
-/// Resolves the Ethernet MAC address for `dst_ip` using real subnet-mask next-hop routing:
-/// - Broadcast destination -> `FF:FF:FF:FF:FF:FF`
-/// - Same subnet (`(dst_ip & netmask) == (local_ip & netmask)`) -> direct ARP for `dst_ip`
-/// - External subnet -> ARP for `gateway`.
-/// Does not hold `NET_STACK.lock()` across the wait loop so hardware MSI IRQs can fire cleanly.
-pub fn resolve_next_hop_mac(dst_ip: [u8; 4]) -> (bool, [u8; 6], [u8; 6]) {
-    let (present, src_mac) = {
-        let guard = NET_STACK.lock();
-        (guard.nic.is_present(), guard.nic.mac_address())
-    };
-    if !present {
-        return (false, src_mac, FALLBACK_SLIRP_GW_MAC);
-    }
-    if super::config::is_broadcast_ipv4(dst_ip) {
-        return (true, src_mac, [0xFF; 6]);
-    }
-
-    let hop_ip = super::config::next_hop_ipv4(dst_ip);
-    if let Some(mac) = super::config::arp_cache_lookup(hop_ip) {
-        return (true, src_mac, mac);
-    }
-
-    let gw_ip = current_gateway_ipv4();
-    if hop_ip == gw_ip {
-        if let Some(mac) = NET_STACK.lock().gateway_mac {
-            super::config::arp_cache_insert(gw_ip, mac);
-            return (true, src_mac, mac);
-        }
-    }
-
-    let arp_req = build_arp_frame(
-        src_mac,
-        current_ipv4(),
-        [0xFF; 6],
-        [0x00; 6],
-        hop_ip,
-        1,
-    );
-    let prev_epoch = irq_epoch();
-    {
-        let mut guard = NET_STACK.lock();
-        let _ = guard.nic.transmit_frame(&arp_req);
-    }
-
-    let arp_dl = crate::time::tsc_deadline_ms(150);
-    while !crate::time::tsc_expired(arp_dl) {
-        let ep = irq_epoch();
-        let _ = drain_nic_frames(8);
-        if let Some(mac) = super::config::arp_cache_lookup(hop_ip) {
-            if hop_ip == gw_ip {
-                NET_STACK.lock().gateway_mac = Some(mac);
-            }
-            return (true, src_mac, mac);
-        }
-        let _ = wait_net_irq_brief(ep.max(prev_epoch), arp_dl);
-    }
-    (false, src_mac, FALLBACK_SLIRP_GW_MAC)
+pub(super) struct Route {
+    pub epoch: u64,
+    pub src_ip: [u8; 4],
+    pub src_mac: [u8; 6],
+    pub dst_mac: [u8; 6],
 }
 
-/// Returns `(resolved, local_mac, gateway_mac)` for the active default gateway.
+impl Route {
+    /// Serialize transmission with configuration changes after resolving ARP.
+    pub fn transmit(&self, frame: &[u8]) -> bool {
+        let mut net = NET_STACK.lock();
+        config_epoch() == self.epoch && net.nic.transmit_frame(frame)
+    }
+}
+
+/// Resolves the current next hop. No NIC or configuration lock is held during the wait.
+pub(super) fn resolve_route(dst_ip: [u8; 4]) -> Option<Route> {
+    let (cfg, epoch) = config_snapshot();
+    resolve_route_at(dst_ip, cfg, epoch)
+}
+
+pub(super) fn resolve_route_at(dst_ip: [u8; 4], cfg: config::NetConfig, epoch: u64) -> Option<Route> {
+    let src_mac = {
+        let net = NET_STACK.lock();
+        if !net.nic.is_present() || config_epoch() != epoch {
+            return None;
+        }
+        net.nic.mac_address()
+    };
+    let route = |dst_mac| Route { epoch, src_ip: cfg.ip, src_mac, dst_mac };
+    if cfg.ip == [0; 4] || dst_ip == [0; 4] {
+        return None;
+    }
+    if config::broadcast_in_config(cfg, dst_ip) {
+        return Some(route([255; 6]));
+    }
+    let hop = config::next_hop_for(cfg, dst_ip);
+    if !config::is_valid_host_in_subnet(hop, cfg.netmask) {
+        return None;
+    }
+    if let Some(mac) = config::arp_cache_lookup(hop, epoch) {
+        return Some(route(mac));
+    }
+
+    let arp_req = build_arp_frame(src_mac, cfg.ip, [255; 6], [0; 6], hop, 1);
+    if !route([255; 6]).transmit(&arp_req) {
+        return None;
+    }
+    let deadline = crate::time::tsc_deadline_ms(150);
+    while config_epoch() == epoch && !crate::time::tsc_expired(deadline) {
+        let irq = irq_epoch();
+        drain_nic_frames(8);
+        if let Some(mac) = config::arp_cache_lookup(hop, epoch) {
+            return Some(route(mac));
+        }
+        wait_net_irq_brief(irq, deadline);
+    }
+    None
+}
+
+/// Returns `(resolved, local_mac, next_hop_mac)` for diagnostic callers.
+pub fn resolve_next_hop_mac(dst_ip: [u8; 4]) -> (bool, [u8; 6], [u8; 6]) {
+    resolve_route(dst_ip).map_or_else(
+        || (false, NET_STACK.lock().nic.mac_address(), [0; 6]),
+        |route| (true, route.src_mac, route.dst_mac),
+    )
+}
+
 pub fn resolve_gateway_mac() -> (bool, [u8; 6], [u8; 6]) {
-    resolve_next_hop_mac(current_gateway_ipv4())
+    resolve_next_hop_mac(config::current_gateway_ipv4())
 }

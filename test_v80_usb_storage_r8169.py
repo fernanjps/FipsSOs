@@ -27,7 +27,10 @@ USB_DISK = os.path.join(REPO_DIR, "build", "v80_usb_stick.img")
 SERIAL_LOG = os.path.join(REPO_DIR, "build", "v801_e2e_serial.log")
 QEMU_LOG = os.path.join(REPO_DIR, "build", "v801_e2e_qemu.log")
 BAD_SECTOR_LOG = os.path.join(REPO_DIR, "build", "v801_e2e_bad_sector_serial.log")
-RELEASE = "8.0.1-FipSOs"
+MINIMUM_VERSION = (8, 0, 1)
+BANNER_VERSION_PATTERN = r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))? Framekernel"
+UNAME_VERSION_PATTERN = r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b"
+STATUS_VERSION_PATTERN = r"^(\d+)\.(\d+)(?:\.(\d+))?-FipSOs$"
 SEED_TEXT = "FipSOs v8.0.1 USB Mass Storage Seed OK"
 WRITTEN_TEXT = "FipSOs_v80_USB_PERSIST_OK_2026"
 BULK_PAYLOAD = bytes(range(256)) * 32
@@ -40,6 +43,14 @@ dst:write(payload)
 dst:close()
 print("V801_BULK_COPIED")
 '''
+
+
+def _version_at_least(text: str, pattern: str, minimum: tuple[int, int, int]) -> bool:
+    match = re.search(pattern, text)
+    if match is None:
+        return False
+    major, minor, patch = (int(value or "0") for value in match.groups())
+    return (major, minor, patch) >= minimum
 
 
 def pick_free_port() -> int:
@@ -322,20 +333,25 @@ def main() -> int:
     print(f"[v8.0.1] Launching QEMU (xHCI kbd+mouse+usb-storage, hostfwd 127.0.0.1:{host_port} -> :8080)...")
 
     def exercise_mounted_usb(qmp: base.QmpClient) -> None:
-        wait_log("FipSOs v8.0.1 Framekernel", timeout=45.0)
+        wait_log(" Framekernel", timeout=45.0)
         wait_log("fipsos:/#", timeout=30.0)
         boot = read_log()
+        assert _version_at_least(boot, BANNER_VERSION_PATTERN, MINIMUM_VERSION), (
+            f"Missing minimum-version Framekernel banner:\n{boot[-2500:]}"
+        )
         assert "Teclado USB HID" in boot, "Missing USB HID Keyboard on xHCI"
         assert "Raton USB HID" in boot, "Missing USB HID Mouse on xHCI"
         assert "[ostd::bus::xhci::msc]" in boot, "Missing USB Mass Storage enumeration on xHCI"
         assert "montado en /mnt/usb0" in boot, "USB Mass Storage did not auto-mount at /mnt/usb0"
         print("[v8.0.1] Coexistence Boot PASS: xHCI enumerated kbd + mouse + usb-storage -> /mnt/usb0.")
 
-        # 1. uname -a == 8.0.1-FipSOs
+        # 1. uname -a meets the minimum supported version.
         pos = len(read_log())
         qmp.send_text("uname -a\n")
-        wait_log(RELEASE, timeout=15.0, start_pos=pos)
-        print(f"[v8.0.1] uname -a PASS: {RELEASE}")
+        end_pos = wait_log("-FipSOs", timeout=15.0, start_pos=pos)
+        uname_output = read_log()[pos:end_pos]
+        assert _version_at_least(uname_output, UNAME_VERSION_PATTERN, MINIMUM_VERSION), uname_output
+        print(f"[v8.0.1] uname -a PASS: {uname_output.strip()}")
 
         # 2. Read seed file from /mnt/usb0/usb_seed.txt
         pos = len(read_log())
@@ -379,7 +395,10 @@ def main() -> int:
 
         pos = len(read_log())
         qmp.send_text("webpanel start\n")
-        wait_log("Panel Web Hibrido FipSOs v8.0.1 ACTIVO", timeout=15.0, start_pos=pos)
+        panel_end = wait_log(" ACTIVO", timeout=15.0, start_pos=pos)
+        panel_output = read_log()[pos:panel_end]
+        panel_version_pattern = r"Panel Web Hibrido FipSOs v(\d+)\.(\d+)(?:\.(\d+))? ACTIVO"
+        assert _version_at_least(panel_output, panel_version_pattern, MINIMUM_VERSION), panel_output
         tok_pos = wait_log("Token activo: ", timeout=15.0, start_pos=pos)
         deadline = time.monotonic() + 5.0
         token_line = ""
@@ -394,7 +413,10 @@ def main() -> int:
         st, data = http_req(host_port, "GET", "/api/status", {"Authorization": f"Bearer {token}"})
         assert st == 200, f"GET /api/status status={st}"
         js = json.loads(data.decode("utf-8"))
-        assert js["version"] == RELEASE, js
+        status_version = js.get("version")
+        assert isinstance(status_version, str) and _version_at_least(
+            status_version, STATUS_VERSION_PATTERN, MINIMUM_VERSION
+        ), js
         drv = js["drivers"]
         assert drv["r8169_self_test"]["passed"] is True and drv["r8169_self_test"]["checks"] == 6, drv
         msc = drv["usb_msc"]
@@ -451,7 +473,9 @@ def main() -> int:
         assert "Teclado USB HID" in boot and "Raton USB HID" in boot
         pos = len(boot)
         qmp.send_text("uname -r\n")
-        wait_log(RELEASE, timeout=15.0, start_pos=pos, path=BAD_SECTOR_LOG)
+        end_pos = wait_log("-FipSOs", timeout=15.0, start_pos=pos, path=BAD_SECTOR_LOG)
+        uname_output = read_log(BAD_SECTOR_LOG)[pos:end_pos]
+        assert _version_at_least(uname_output, UNAME_VERSION_PATTERN, MINIMUM_VERSION), uname_output
 
     unsupported_cmd = [
         arg + ",logical_block_size=4096,physical_block_size=4096" if arg.startswith("usb-storage,") else arg

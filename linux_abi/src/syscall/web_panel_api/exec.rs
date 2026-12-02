@@ -2,6 +2,7 @@
 
 //! Parsing and execution of the panel's read-only diagnostics.
 
+use crate::syscall::sysinfo::KERNEL_RELEASE;
 use alloc::format;
 use alloc::string::String;
 use core::fmt::Write as _;
@@ -88,10 +89,10 @@ pub(super) fn run_diagnostic_command(cmd: &str) -> (bool, i32, String) {
                 (
                     true,
                     0,
-                    String::from("FipSOs fipsos-node 8.1.1-FipSOs #19 SMP x86_64\n"),
+                    alloc::format!("FipSOs fipsos-node {KERNEL_RELEASE} #1 SMP Framekernel x86_64\n"),
                 )
             } else if arg == "-r" {
-                (true, 0, String::from("8.1.1-FipSOs\n"))
+                (true, 0, alloc::format!("{KERNEL_RELEASE}\n"))
             } else {
                 (true, 0, String::from("FipSOs\n"))
             }

@@ -147,6 +147,16 @@ pub(super) fn reap_listeners() {
     }
 }
 
+/// Purges handshakes and unclaimed wire sockets while retaining listening ports.
+pub(super) fn clear_wire_backlog() {
+    for listener in LISTENERS.lock().values_mut() {
+        listener.pending.clear();
+        for (sid, _) in listener.accepted.drain(..) {
+            super::tcp_client::close_transport(sid);
+        }
+    }
+}
+
 pub(super) fn feed_listener_segment(
     segment: &TcpSegment<'_>,
     local_mac: [u8; 6],

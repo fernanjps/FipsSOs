@@ -86,6 +86,10 @@ impl RemoteConsoleState {
 
 static REMOTE_CONSOLE: SpinLock<RemoteConsoleState> = SpinLock::new(RemoteConsoleState::new());
 
+pub(super) fn clear_wire_session() {
+    REMOTE_CONSOLE.lock().reset_session();
+}
+
 /// Polls the shared NIC dispatcher, including the remote console on port 2222.
 pub fn poll_remote_console_tcp() {
     let _ = super::rx_dispatch::drain_nic_frames(16);
@@ -196,7 +200,7 @@ pub(super) fn feed_remote_console(segment: &TcpSegment<'_>, my_mac: [u8; 6], sen
         // Check if welcome banner has not been transmitted yet (sent on 3-way ACK or first payload)
         if !state.welcome_sent && ((flags & TCP_FLAG_ACK) != 0 || payload_len > 0) {
             state.welcome_sent = true;
-            let welcome = b"\r\n=== Conectado a FipSOs v8.2 Remote Shell (TCP :2222) ===\r\nfipsos:/# ";
+            let welcome = b"\r\n=== Conectado a FipSOs v8.2.1 Remote Shell (TCP :2222) ===\r\nfipsos:/# ";
             let mut banner_frame = alloc::vec![0u8; 14 + 20 + 20 + welcome.len()];
             let flen = build_tcp_frame(
                 my_mac,
@@ -261,7 +265,7 @@ pub fn remote_console_broadcast(data: &[u8]) {
     if data.is_empty() {
         return;
     }
-    let snap = {
+    let (snap, epoch) = {
         let mut state = REMOTE_CONSOLE.lock();
         if !state.established {
             return;
@@ -276,7 +280,7 @@ pub fn remote_console_broadcast(data: &[u8]) {
             state.rcv_nxt,
         );
         state.snd_nxt = state.snd_nxt.wrapping_add(data.len() as u32);
-        res
+        (res, super::config_epoch())
     };
 
     let (src_mac, dst_mac, my_ip, remote_ip, remote_port, snd_nxt, rcv_nxt) = snap;
@@ -297,6 +301,8 @@ pub fn remote_console_broadcast(data: &[u8]) {
     );
 
     if let Some(mut guard) = NET_STACK.try_lock() {
-        let _ = guard.nic.transmit_frame(&frame[..wire_len]);
+        if super::config_epoch() == epoch && my_ip == current_ipv4() {
+            let _ = guard.nic.transmit_frame(&frame[..wire_len]);
+        }
     }
 }

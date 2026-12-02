@@ -17,6 +17,7 @@ pub mod file_nodes;
 pub mod ioctl;
 pub mod links;
 pub mod mount;
+mod network_files;
 mod node;
 pub mod ops;
 pub mod page_cache;

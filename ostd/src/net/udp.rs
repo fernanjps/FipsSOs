@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
 use super::arp_ipv4::build_udp_payload_frame;
-use super::{current_ipv4, NET_STACK};
+use super::current_ipv4;
 
 const MAX_UDP_PAYLOAD: usize = 1472;
 const MAX_RX_DGRAMS: usize = 64;
@@ -52,7 +52,7 @@ pub fn create_socket() -> Result<u64, i64> {
         port = 40000;
     }
     let sock = UdpSocket {
-        local_ip: current_ipv4(),
+        local_ip: [0; 4],
         local_port: port,
         remote_ip: None,
         remote_port: 0,
@@ -112,28 +112,22 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
         } else {
             current_ipv4()
         };
-        deliver_udp_packet(src_ip, src_port, dst_port, data);
+        deliver_udp_packet(src_ip, src_port, dst_ip, dst_port, data);
         super::loopback::record_loopback_packet(data.len() + 28);
         UDP_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
         return Ok(data.len());
     }
 
-    let is_dhcp_bcast = dst_ip == [255, 255, 255, 255] && src_port == 68 && dst_port == 67;
-    let (_, src_mac, dst_mac) = if dst_ip == [255, 255, 255, 255] {
-        let mac = NET_STACK.lock().nic.mac_address();
-        (true, mac, [0xFF; 6])
-    } else {
-        super::rx_dispatch::resolve_next_hop_mac(dst_ip)
-    };
-    let src_ip = if is_dhcp_bcast && bound_ip == [0, 0, 0, 0] {
-        [0, 0, 0, 0]
-    } else {
-        current_ipv4()
-    };
+    let route = super::rx_dispatch::resolve_route(dst_ip).ok_or(-113i64)?;
+    if bound_ip != [0; 4] && bound_ip != route.src_ip {
+        return Err(-99); // EADDRNOTAVAIL after a local address change.
+    }
+    let is_dhcp_bcast = dst_ip == [255; 4] && src_port == 68 && dst_port == 67;
+    let src_ip = if is_dhcp_bcast && bound_ip == [0; 4] { [0; 4] } else { route.src_ip };
     let mut frame = [0u8; 1536];
     let frame_len = build_udp_payload_frame(
-        src_mac,
-        dst_mac,
+        route.src_mac,
+        route.dst_mac,
         src_ip,
         dst_ip,
         src_port,
@@ -141,11 +135,7 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
         data,
         &mut frame,
     );
-    let sent = {
-        let mut guard = NET_STACK.lock();
-        guard.nic.transmit_frame(&frame[..frame_len])
-    };
-    if !sent {
+    if !route.transmit(&frame[..frame_len]) {
         return Err(-5); // -EIO
     }
     UDP_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -157,13 +147,16 @@ fn has_bound_port(port: u16) -> bool {
 }
 
 /// Enqueues a received UDP datagram into the matching destination port socket (safe outside `NET_STACK`).
-pub fn deliver_udp_packet(src_ip: [u8; 4], src_port: u16, dst_port: u16, payload: &[u8]) {
+pub(super) fn deliver_udp_packet(
+    src_ip: [u8; 4], src_port: u16, dst_ip: [u8; 4], dst_port: u16, payload: &[u8],
+) {
     if payload.len() > MAX_UDP_PAYLOAD {
         return;
     }
     let mut map = UDP_SOCKETS.lock();
     for s in map.values_mut() {
         if s.local_port == dst_port && !s.read_shutdown
+            && (s.local_ip == [0; 4] || s.local_ip == dst_ip)
             && s.remote_ip.is_none_or(|peer| peer == src_ip && s.remote_port == src_port)
         {
             let mut data = Vec::new();

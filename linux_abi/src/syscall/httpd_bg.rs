@@ -227,7 +227,7 @@ impl Writing {
         let Some(status) = tcp::tx_status(sid) else {
             return WriteStep::Done;
         };
-        if !status.open_for_write || tsc_expired(self.deadline) {
+        if tsc_expired(self.deadline) {
             return WriteStep::Done;
         }
         let loopback = ostd::net::loopback::is_loopback_socket(sid);
@@ -246,9 +246,12 @@ impl Writing {
             self.retries = 0;
             self.retry_deadline = tsc_deadline_ms(RETRANSMIT_MS);
         }
+        if !status.open_for_write && (self.acked != self.data.len() || self.deferred.is_none()) {
+            return WriteStep::Done;
+        }
         if self.acked == self.data.len() {
             if let Some(action) = self.deferred.take() {
-                if !loopback {
+                if !loopback && status.open_for_write {
                     let _ = ostd::net::shutdown_any_socket(sid, false, true);
                 }
                 return WriteStep::Deferred(action);
@@ -313,6 +316,7 @@ struct PendingRequest {
 }
 
 pub fn poll_bg_httpd() {
+    web_panel_api::poll_dhcp();
     if !ostd::scheduler::bg_httpd_status().0 {
         return;
     }
@@ -329,7 +333,8 @@ pub fn poll_bg_httpd() {
     }
 
     let mut requests = Vec::new();
-    let mut acknowledged_action = None;
+    let mut acknowledged_actions = [None; MAX_HTTP_CONNS];
+    let mut acknowledged_count = 0;
     server.conns.retain_mut(|conn| {
         let keep = match &mut conn.phase {
             Phase::Reading(read) => match read_request(conn.sid, read) {
@@ -364,7 +369,8 @@ pub fn poll_bg_httpd() {
                 }
                 WriteStep::Done => false,
                 WriteStep::Deferred(action) => {
-                    acknowledged_action.get_or_insert(action);
+                    acknowledged_actions[acknowledged_count] = Some(action);
+                    acknowledged_count += 1;
                     matches!(action, DeferredAction::Power(_))
                 }
             },
@@ -399,7 +405,7 @@ pub fn poll_bg_httpd() {
 
     let (listener, port, count) = (server.listener, server.port, server.conns.len());
     drop(guard);
-    if let Some(action) = acknowledged_action {
+    for action in acknowledged_actions.into_iter().take(acknowledged_count).flatten() {
         // The response was acknowledged. Execute power/netcfg with no HTTP or TCP locks held.
         action.execute();
     }
