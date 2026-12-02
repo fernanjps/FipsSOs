@@ -412,4 +412,5 @@ pub fn poll_bg_httpd() {
         server.conns.swap_remove(index);
         let _ = tcp::close(req.sid);
     }
+    web_panel_api::poll_pending_power_action();
 }

@@ -331,7 +331,7 @@ pub const fn realtek_gbe_pending_label(vendor_id: u16, device_id: u16) -> Option
         0x8168 => Some("Realtek RTL8168/8111 GbE (r8169)"),
         0x8111 => Some("Realtek RTL8111 GbE (r8169)"),
         0x8136 => Some("Realtek RTL810xE FE (r8169)"),
-        0x8125 => Some("Realtek RTL8125 2.5GbE (r8169-pending)"),
+        0x8125 => Some("Realtek RTL8125 2.5GbE (r8169)"),
         0x8169 => Some("Realtek RTL8169 GbE (r8169)"),
         _ => None,
     }
@@ -365,12 +365,13 @@ fn realtek_mmio_bar(dev: PciDevice) -> Option<u64> {
     bars[2].or(bars[1]).or(bars[0])
 }
 
-/// Finds a supported legacy Realtek PCI NIC without changing PCI command or MMIO registers.
+/// Finds a supported Realtek `r8169`/`rtl8125` PCI NIC without changing PCI command or MMIO registers.
 pub(crate) fn probe_r8169_nic() -> Option<(PciDevice, u64)> {
     let mut found = None;
     for_each_pci_func(|dev| {
         if dev.class_code == 2 && dev.subclass == 0
-            && dev.vendor_id == 0x10ec && r8169_legacy_device(dev.device_id)
+            && dev.vendor_id == 0x10ec
+            && (r8169_legacy_device(dev.device_id) || dev.device_id == 0x8125)
         {
             if let Some(phys) = realtek_mmio_bar(dev) {
                 found = Some((dev, phys));

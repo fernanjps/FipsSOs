@@ -67,7 +67,7 @@ struct VmoRingHeader {
 void print_banner(void) {
     static const char banner_msg[] =
         "\n\033[1;36m======================================================================\033[0m\n"
-        "\033[1;32m  FipSOs v8.0.1 Framekernel (x86_64 SMP | xHCI HID+MSC | r8169/rtl8139/e1000e | Web Panel)\033[0m\n"
+        "\033[1;32m  FipSOs v8.1 Framekernel (x86_64 SMP | Release | ACPI Power | RTL8125 | xHCI)\033[0m\n"
         "\033[1;33m  Polyglot Kernel: ASM + C11 + Rust + C++20 | System V ABI | Modular Shell\033[0m\n"
         "\033[1;35m  Boot: UEFI/BIOS Hybrid Bare-Metal Ready\033[0m\n"
         "\033[1;36m======================================================================\033[0m\n"
@@ -576,8 +576,8 @@ int handle_builtin(int argc, char** argv) {
     if (strcmp(cmd, "lsblk") == 0) { cmd_cat("/proc/partitions"); return 1; }
     if (strcmp(cmd, "ringtest") == 0) { cmd_ringtest(); return 1; }
     if (strcmp(cmd, "clear") == 0) { printf("\033[2J\033[H"); return 1; }
-    if (strcmp(cmd, "poweroff") == 0) { printf("Apagando ACPI S5...\n"); syscall(SYS_reboot, 0, 0, 0, 0); return 1; }
-    if (strcmp(cmd, "reboot") == 0) { printf("Reiniciando...\n"); syscall(SYS_reboot, 0, 0, 1, 0); return 1; }
+    if (strcmp(cmd, "poweroff") == 0) { printf("Sincronizando discos y apagando ACPI S5...\n"); fflush(stdout); syscall(SYS_reboot, 0xFEE1DEADUL, 672274793UL, 0x4321FEDCUL, 0); return 1; }
+    if (strcmp(cmd, "reboot") == 0) { printf("Sincronizando discos y reiniciando...\n"); fflush(stdout); syscall(SYS_reboot, 0xFEE1DEADUL, 672274793UL, 0x01234567UL, 0); return 1; }
     if (strcmp(cmd, "exit") == 0) { printf("Saliendo de FipSOs Shell.\n"); exit(0); }
 
     return 0;

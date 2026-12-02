@@ -271,6 +271,11 @@ pub fn sys_sched_getaffinity(_pid: i64, cpusetsize: usize, mask_ptr: u64) -> isi
 }
 
 
+/// Flushes all VFS page caches, `ext2`, FAT32, `/mnt/usb0` block caches, and USB SCSI cache.
+pub fn sync_all_filesystems() {
+    let _ = super::fs_dir::sys_sync();
+}
+
 /// Linux `sys_reboot` (169) implementation supporting ACPI S5 shutdown and hardware reset.
 pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64, _arg: u64) -> i64 {
     ostd::early_println!(
@@ -284,8 +289,8 @@ pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64, _arg: u64) -> i64 {
         cmd
     );
 
-    let _ = ostd::storage::flush_all_caches();
-    if cmd == 1 || cmd == 0x0123_4567 || cmd == 0xCDEF_0123 {
+    sync_all_filesystems();
+    if cmd == 1 || cmd == 0x0123_4567 {
         ostd::arch::x86_64::rtc_power::system_reboot();
     } else {
         ostd::arch::x86_64::rtc_power::system_shutdown();

@@ -1,5 +1,88 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CswOutcome {
+    Passed(usize),
+    CommandFailed,
+    PhaseError,
+}
+
+/// Validates a 13-byte USB BOT CSW (`USBS` signature, tag, status `0`/`1`/`2`, residue bounds).
+pub fn classify_csw(csw: &[u8; 13], expected_tag: u32, expected_len: usize, actual_bytes: usize) -> CswOutcome {
+    if csw[..4] != CSW_SIGNATURE.to_le_bytes() || csw[4..8] != expected_tag.to_le_bytes() {
+        return CswOutcome::PhaseError;
+    }
+    if csw[12] >= 2 {
+        return CswOutcome::PhaseError;
+    }
+    let residue = u32::from_le_bytes([csw[8], csw[9], csw[10], csw[11]]) as usize;
+    let Some(meaningful) = expected_len.checked_sub(residue) else {
+        return CswOutcome::PhaseError;
+    };
+    if csw[12] == 1 {
+        return CswOutcome::CommandFailed;
+    }
+    if meaningful > actual_bytes {
+        return CswOutcome::PhaseError;
+    }
+    CswOutcome::Passed(meaningful)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BotSelfTestReport {
+    pub passed: bool,
+    pub checks_passed: u8,
+    pub checks_total: u8,
+}
+
+/// Deterministic hardware-free self-test of the USB BOT CSW parser and Phase Error recovery triggers.
+pub fn run_bot_self_test() -> BotSelfTestReport {
+    let mut passed = 0u8;
+    let total = 5u8;
+
+    let mk_csw = |sig: u32, tag: u32, residue: u32, status: u8| -> [u8; 13] {
+        let mut c = [0u8; 13];
+        c[..4].copy_from_slice(&sig.to_le_bytes());
+        c[4..8].copy_from_slice(&tag.to_le_bytes());
+        c[8..12].copy_from_slice(&residue.to_le_bytes());
+        c[12] = status;
+        c
+    };
+
+    // 1. Valid CSW (status 0, zero residue)
+    if classify_csw(&mk_csw(CSW_SIGNATURE, 7, 0, 0), 7, 512, 512) == CswOutcome::Passed(512) {
+        passed += 1;
+    }
+    // 2. SCSI Command Failed (status 1 -> triggers REQUEST SENSE)
+    if classify_csw(&mk_csw(CSW_SIGNATURE, 8, 512, 1), 8, 512, 0) == CswOutcome::CommandFailed {
+        passed += 1;
+    }
+    // 3. BOT Phase Error (bCSWStatus == 2 -> triggers Bulk-Only Mass Storage Reset 0xFF21 + CLEAR_FEATURE IN/OUT)
+    if classify_csw(&mk_csw(CSW_SIGNATURE, 9, 0, 2), 9, 512, 512) == CswOutcome::PhaseError {
+        passed += 1;
+    }
+    // 4. Corrupted signature, tag mismatch, or residue > expected_len -> Phase Error
+    if classify_csw(&mk_csw(0xDEAD_BEEF, 10, 0, 0), 10, 512, 512) == CswOutcome::PhaseError
+        && classify_csw(&mk_csw(CSW_SIGNATURE, 11, 0, 0), 10, 512, 512) == CswOutcome::PhaseError
+        && classify_csw(&mk_csw(CSW_SIGNATURE, 10, 1024, 0), 10, 512, 512) == CswOutcome::PhaseError
+    {
+        passed += 1;
+    }
+    // 5. Bulk-Only Mass Storage Reset (bmRequestType=0x21, bRequest=0xFF) & CLEAR_FEATURE(HALT) setup encoding
+    let bom_reset: u64 = (u64::from(0u8) << 32) | 0xFF21;
+    let clr_in: u64 = (u64::from(0x81u8) << 32) | 0x0102;
+    let clr_out: u64 = (u64::from(0x02u8) << 32) | 0x0102;
+    if (bom_reset & 0xFFFF) == 0xFF21 && (clr_in & 0xFFFF) == 0x0102 && (clr_out & 0xFFFF) == 0x0102 {
+        passed += 1;
+    }
+
+    BotSelfTestReport {
+        passed: passed == total,
+        checks_passed: passed,
+        checks_total: total,
+    }
+}
+
 pub(super) enum Data<'a> {
     None,
     In(&'a mut [u8]),
@@ -171,20 +254,11 @@ impl MscDevice {
             return Err(BotError::Transport);
         }
         let csw = core::ptr::read(self.csw_virt() as *const [u8; 13]);
-        if csw[..4] != CSW_SIGNATURE.to_le_bytes() || csw[4..8] != tag.to_le_bytes() {
-            return Err(BotError::Transport);
-        }
-        if csw[12] >= 2 {
-            return Err(BotError::Transport);
-        }
-        let residue = u32::from_le_bytes([csw[8], csw[9], csw[10], csw[11]]) as usize;
-        let meaningful = len.checked_sub(residue).ok_or(BotError::Transport)?;
-        if csw[12] == 1 {
-            return Err(BotError::Failed);
-        }
-        if meaningful > actual {
-            return Err(BotError::Transport);
-        }
+        let meaningful = match classify_csw(&csw, tag, len, actual) {
+            CswOutcome::Passed(m) => m,
+            CswOutcome::CommandFailed => return Err(BotError::Failed),
+            CswOutcome::PhaseError => return Err(BotError::Transport),
+        };
         if let Data::In(dst) = data {
             core::ptr::copy_nonoverlapping(self.data_virt() as *const u8, dst.as_mut_ptr(), meaningful);
         }

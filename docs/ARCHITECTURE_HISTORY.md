@@ -199,6 +199,20 @@ COM1 serializes lines of up to 256 bytes and divides longer output into bounded 
 
 The warning-denied workspace check and hybrid USB build passed. QEMU verified a persistent 8 KiB copy after shutdown, rejected a device with 4096-byte logical sectors without interrupting HID, and recovered eight DMA frames on USB detach. The web panel lifecycle and the detach accounting each measured UsedFr delta = +0 frames. The Realtek self-test passed all six hardware-free checks.
 
+### v8.1 — `PROFILE=release`, Real ACPI Power (`poweroff`/`reboot`), RTL8125 2.5GbE & BOT Phase Error Self-Test
+
+- **Verified `PROFILE=release` Build (`Makefile`, `Cargo.toml`, MMIO/SMP barrier audit):**
+  - Verified `make -j4 PROFILE=release usb` compiling the Rust Framekernel with `--release` (`opt-level = 2`, LTO, `codegen-units = 1`) and C11/C++20 userland with `-O2 -Werror -fno-pie`, preserving default `debug` builds and auditing hardware polling loops (`read_volatile`/`write_volatile`, `core::hint::spin_loop()`, atomic fences).
+- **Real ACPI Power Control & Bare-Metal Thermal Telemetry (`ostd/src/arch/x86_64/{acpi_tables,rtc_power,sensors}.rs`, `linux_abi/src/syscall/{process,web_panel_api,httpd_bg}.rs`, `sh_builtins.c`):**
+  - Parsed FADT `PM1a_CNT`/`PM1b_CNT`/`DSDT`/`X_DSDT` and decoded AML `_S5` sleep types (`SLP_TYPa`/`SLP_TYPb`) for clean ACPI S5 poweroff (`(slp_typa << 10) | (1 << 13)` with QEMU/VirtualBox/Bochs port fallbacks) and FADT `RESET_REG` (I/O & MMIO) + 8042 + PCI `0xCF9` reboot.
+  - Updated `sys_reboot` (169) and shell `poweroff`/`reboot` builtins to execute full `sync_all_filesystems()` (Page Cache + Block Cache + USB SCSI `SYNCHRONIZE CACHE`) before power transition, and added authenticated `POST /api/power` (`{"action":"reboot"|"poweroff"}`) flushing the HTTP `200 OK` response before transitioning.
+  - Expanded `#GP Trap Recovery` thermal telemetry (`cpu_thermal_status`) reading Intel `MSR_TEMPERATURE_TARGET` (`0x1A2`) + `IA32_THERM_STATUS` (`0x19C`) on silicon, safe AMD fallback, and `N/A (VM Hypervisor)` in VMs across `/sys/fipsos/hwmon` and `/api/status`.
+- **Realtek 2.5GbE (`RTL8125`) & USB BOT Phase Error Recovery (`ostd/src/net/{r8169_regs,r8169}.rs`, `ostd/src/bus/usb/msc/bot.rs`):**
+  - Separated `R8169Variant::Rtl8125` (`0x10EC:0x8125`, `TxPoll` at `0x90` bit `0x01`, 32-bit `IMR`/`ISR` at `0x38`/`0x3C`, 2500 Mbps `PHYSTATUS`) from `Legacy8168`, expanding `r8169_self_test` to 7 checks covering both families.
+  - Added deterministic `bot_self_test` (5 checks) validating CSW status `0`/`1`/`2` (BOT Phase Error), signature/tag/residue corruption, and `0xFF21` Bulk-Only Mass Storage Reset + `CLEAR_FEATURE` encoding, reported live in `/sys/fipsos/hwmon` and `/api/status`.
+- **Synchronization to `FipSOs v8.1` (`8.1.0-FipSOs`) & Release E2E Suite (`test_v81_release_acpi_baremetal.py`):**
+  - Verified on the `PROFILE=release` image in QEMU: `8.1.0-FipSOs`, `r8169_self_test` (7/7), `bot_self_test` (5/5), thermal telemetry, `webpanel` with `UsedFr delta = +0 frames`, and clean ACPI `poweroff` (QEMU exit code `0`) with host-verified persistence of `/mnt/usb0/acpi_sync_check.txt`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

@@ -73,41 +73,82 @@ pub fn cpu_mhz() -> u32 {
     }
 }
 
-/// Detects package temperature in Celsius via MSR `IA32_THERM_STATUS` (`0x19C`) with `#GP` trap guard.
-///
-/// Returns 0 if running on AMD CPUs (`AuthenticAMD`), inside a hypervisor,
-/// or if MSR `0x19C` is invalid or raises `#GP`.
-pub fn cpu_temperature_celsius() -> u32 {
+/// Detailed thermal sensor status under `#GP Trap Recovery` (Intel DTS + AMD safe fallback).
+#[derive(Debug, Clone, Copy)]
+pub struct ThermalSnapshot {
+    pub available: bool,
+    pub celsius: u32,
+    pub tj_max: u32,
+    pub label: &'static str,
+}
+
+/// Reads bare-metal CPU package temperature safely under `#GP Trap Recovery`:
+/// - Hypervisor (`CPUID.1:ECX[31] == 1`) -> `N/A (VM Hypervisor)`.
+/// - Bare-metal Intel (`GenuineIntel` + DTS) -> `MSR_TEMPERATURE_TARGET` (`0x1A2`) + `IA32_THERM_STATUS` (`0x19C`).
+/// - Bare-metal AMD (`AuthenticAMD`) -> safe k10/Zen MSR probe with clean fallback.
+pub fn cpu_thermal_status() -> ThermalSnapshot {
     let topo = super::topology::detect();
-
-    // Check CPUID leaf 1 ECX bit 31 (Hypervisor present)
-    let is_hypervisor = {
-        let leaf1 = core::arch::x86_64::__cpuid(1);
-        (leaf1.ecx & (1 << 31)) != 0
-    };
-
-    if is_hypervisor || topo.vendor() == "AuthenticAMD" {
-        return 0;
+    let is_hypervisor = (core::arch::x86_64::__cpuid(1).ecx & (1 << 31)) != 0;
+    if is_hypervisor {
+        return ThermalSnapshot {
+            available: false,
+            celsius: 0,
+            tj_max: 0,
+            label: "N/A (VM Hypervisor)",
+        };
     }
 
-    // Check CPUID leaf 6 (Thermal and Power Management) bit 0 (DTS)
-    let dts_supported = {
-        let leaf6 = core::arch::x86_64::__cpuid(6);
-        (leaf6.eax & 0x01) != 0
-    };
-
-    if dts_supported && topo.vendor() == "GenuineIntel" {
-        if let Some(val) = super::msr::rdmsr_safe(0x19C) {
-            let valid = (val & (1 << 31)) != 0;
-            if valid {
-                let delta = ((val >> 16) & 0x7F) as u32;
-                // Standard TjMax = 100 C
-                return 100u32.saturating_sub(delta).clamp(25, 95);
+    if topo.vendor() == "GenuineIntel" {
+        let dts_supported = (core::arch::x86_64::__cpuid(6).eax & 0x01) != 0;
+        if dts_supported {
+            let tj_max = super::msr::rdmsr_safe(0x1A2)
+                .map(|v| ((v >> 16) & 0xFF) as u32)
+                .filter(|&t| (70..=115).contains(&t))
+                .unwrap_or(100);
+            if let Some(val) = super::msr::rdmsr_safe(0x19C) {
+                if (val & (1 << 31)) != 0 {
+                    let delta = ((val >> 16) & 0x7F) as u32;
+                    let c = tj_max.saturating_sub(delta).clamp(20, 110);
+                    return ThermalSnapshot {
+                        available: true,
+                        celsius: c,
+                        tj_max,
+                        label: "Intel DTS MSR",
+                    };
+                }
             }
         }
+        return ThermalSnapshot {
+            available: false,
+            celsius: 0,
+            tj_max: 0,
+            label: "N/A (Intel DTS no disponible)",
+        };
     }
 
-    0
+    if topo.vendor() == "AuthenticAMD" {
+        // Safe probe of AMD k10/Zen hardware P-state MSR; thermal diode lives in SMN/PCI on Zen.
+        let _ = super::msr::rdmsr_safe(0xC001_0064);
+        return ThermalSnapshot {
+            available: false,
+            celsius: 0,
+            tj_max: 0,
+            label: "N/A (AMD bare-metal)",
+        };
+    }
+
+    ThermalSnapshot {
+        available: false,
+        celsius: 0,
+        tj_max: 0,
+        label: "N/A",
+    }
+}
+
+/// Detects package temperature in Celsius via MSR `IA32_THERM_STATUS` (`0x19C`) with `#GP` trap guard.
+pub fn cpu_temperature_celsius() -> u32 {
+    let t = cpu_thermal_status();
+    if t.available { t.celsius } else { 0 }
 }
 
 /// Takes a consolidated snapshot of hardware sensors and all 4 PCIe/platform drivers.

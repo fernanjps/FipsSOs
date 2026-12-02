@@ -92,6 +92,9 @@ pub struct AcpiInfo {
     pub hpet_mmio_base: u64,
     pub pm1a_cnt_blk: u32,
     pub pm1b_cnt_blk: u32,
+    pub dsdt_phys: u64,
+    pub s5_slp_typa: Option<u8>,
+    pub s5_slp_typb: Option<u8>,
     pub reset_reg_space: u8,
     pub reset_reg_addr: u64,
     pub reset_value: u8,
@@ -123,6 +126,9 @@ impl AcpiInfo {
             hpet_mmio_base: 0,
             pm1a_cnt_blk: 0,
             pm1b_cnt_blk: 0,
+            dsdt_phys: 0,
+            s5_slp_typa: None,
+            s5_slp_typb: None,
             reset_reg_space: 0,
             reset_reg_addr: 0,
             reset_value: 0,
@@ -240,6 +246,65 @@ unsafe fn parse_fadt(phys: u64, info: &mut AcpiInfo) {
         let x_pm1a = read_unaligned(base.add(208) as *const GenericAddress);
         if info.pm1a_cnt_blk == 0 && x_pm1a.address_space == 1 && x_pm1a.address != 0 {
             info.pm1a_cnt_blk = x_pm1a.address as u32;
+        }
+    }
+    let dsdt32 = read_unaligned(base.add(40) as *const u32) as u64;
+    let x_dsdt = if len >= 148 {
+        read_unaligned(base.add(140) as *const u64)
+    } else {
+        0
+    };
+    let dsdt_phys = if x_dsdt != 0 { x_dsdt } else { dsdt32 };
+    if dsdt_phys != 0 {
+        info.dsdt_phys = dsdt_phys;
+        parse_dsdt_s5(dsdt_phys, info);
+    }
+}
+
+fn decode_aml_int(aml: &[u8], pos: usize) -> Option<(u8, usize)> {
+    let op = *aml.get(pos)?;
+    match op {
+        0x00 => Some((0, pos + 1)),
+        0x01 => Some((1, pos + 1)),
+        0x0A => Some((*aml.get(pos + 1)?, pos + 2)),
+        0x0B => Some((*aml.get(pos + 1)?, pos + 3)),
+        _ => None,
+    }
+}
+
+unsafe fn parse_dsdt_s5(phys: u64, info: &mut AcpiInfo) {
+    let hdr_ptr = map_acpi(phys, core::mem::size_of::<SdtHeader>());
+    let hdr = read_unaligned(hdr_ptr as *const SdtHeader);
+    let len = hdr.length as usize;
+    if &hdr.signature != b"DSDT" || len < 40 || len > 512 * 1024 {
+        return;
+    }
+    let base = map_acpi(phys, len);
+    if !checksum_ok(base, len) {
+        return;
+    }
+    let aml = core::slice::from_raw_parts(base.add(36), len - 36);
+    for i in 0..aml.len().saturating_sub(8) {
+        if &aml[i..i + 4] != b"_S5_" {
+            continue;
+        }
+        // Expect PackageOp (0x12) immediately after "_S5_"
+        let pkg_pos = i + 4;
+        if aml.get(pkg_pos) != Some(&0x12) {
+            continue;
+        }
+        let lead = match aml.get(pkg_pos + 1) {
+            Some(&b) => b,
+            None => continue,
+        };
+        let pkg_len_bytes = 1 + ((lead >> 6) as usize);
+        let elems_pos = pkg_pos + 1 + pkg_len_bytes;
+        let first_val_pos = elems_pos + 1;
+        if let Some((typa, next_pos)) = decode_aml_int(aml, first_val_pos) {
+            let typb = decode_aml_int(aml, next_pos).map_or(typa, |(v, _)| v);
+            info.s5_slp_typa = Some(typa & 0x07);
+            info.s5_slp_typb = Some(typb & 0x07);
+            return;
         }
     }
 }
@@ -379,6 +444,26 @@ pub fn pm1a_cnt_port() -> Option<u16> {
     let i = *ACPI_INFO.lock();
     if i.valid && i.pm1a_cnt_blk != 0 && i.pm1a_cnt_blk <= u16::MAX as u32 {
         Some(i.pm1a_cnt_blk as u16)
+    } else {
+        None
+    }
+}
+
+/// Returns the FADT `PM1b_CNT_BLK` I/O port if discovered.
+pub fn pm1b_cnt_port() -> Option<u16> {
+    let i = *ACPI_INFO.lock();
+    if i.valid && i.pm1b_cnt_blk != 0 && i.pm1b_cnt_blk <= u16::MAX as u32 {
+        Some(i.pm1b_cnt_blk as u16)
+    } else {
+        None
+    }
+}
+
+/// Returns `(SLP_TYPa, SLP_TYPb)` decoded from the DSDT `_S5` package if discovered.
+pub fn s5_sleep_types() -> Option<(u8, u8)> {
+    let i = *ACPI_INFO.lock();
+    if i.valid {
+        Some((i.s5_slp_typa?, i.s5_slp_typb.unwrap_or(i.s5_slp_typa?)))
     } else {
         None
     }

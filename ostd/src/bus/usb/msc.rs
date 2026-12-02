@@ -16,6 +16,7 @@ use super::xhci_enum::{port_status, XhciRingCtx};
 
 mod bot;
 mod scsi;
+pub use bot::{run_bot_self_test as bot_self_test, BotSelfTestReport};
 use super::xhci_regs::*;
 
 const CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC"

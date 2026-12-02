@@ -8,6 +8,7 @@ pub mod e1000;
 pub mod hal;
 pub mod loopback;
 pub mod r8169;
+pub mod r8169_regs;
 pub mod remote_shell;
 pub mod rtl8139;
 pub mod rx_dispatch;

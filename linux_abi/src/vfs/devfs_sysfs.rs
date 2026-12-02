@@ -144,10 +144,11 @@ pub fn build_hwmon_text() -> String {
     let c1_idle = ostd::scheduler::cpu_control_block(1)
         .map(|b| b.idle_ticks.load(core::sync::atomic::Ordering::Relaxed))
         .unwrap_or(0);
-    let temp_str = if sensors.temp_celsius == 0 {
-        alloc::format!("N/A (VM Hypervisor)")
+    let thermal = ostd::arch::x86_64::sensors::cpu_thermal_status();
+    let temp_str = if thermal.available {
+        alloc::format!("{} C ({}, TjMax={} C)", thermal.celsius, thermal.label, thermal.tj_max)
     } else {
-        alloc::format!("{} C (IA32_THERM_STATUS)", sensors.temp_celsius)
+        alloc::string::String::from(thermal.label)
     };
     let usb_str = ostd::bus::xhci::summary_text();
     let nvme_str = ostd::storage::nvme::summary_text();
@@ -182,20 +183,29 @@ pub fn build_hwmon_text() -> String {
     let net_hw = ostd::net::snapshot();
     let nic_drv = ostd::net::active_driver_name();
     let r8169_st = ostd::net::r8169_self_test();
+    let bot_st = ostd::bus::usb::msc::bot_self_test();
     let msc = ostd::bus::usb::msc::snapshot();
     let msc_str = if msc.present {
         alloc::format!(
-            "{} {} ({} MiB, mount={}, fs={}, rd={}, wr={})",
+            "{} {} ({} MiB, mount={}, fs={}, rd={}, wr={}, bot_self_test={} {}/{})",
             msc.vendor,
             msc.product,
             msc.capacity_mib,
             if msc.mounted { msc.mount_point } else { "unmounted" },
             msc.fs_kind,
             msc.sectors_read,
-            msc.sectors_written
+            msc.sectors_written,
+            if bot_st.passed { "PASS" } else { "FAIL" },
+            bot_st.checks_passed,
+            bot_st.checks_total
         )
     } else {
-        alloc::string::String::from("NO DETECTADO")
+        alloc::format!(
+            "NO DETECTADO (bot_self_test={} {}/{})",
+            if bot_st.passed { "PASS" } else { "FAIL" },
+            bot_st.checks_passed,
+            bot_st.checks_total
+        )
     };
     let nic_link_str = if net_hw.present && net_hw.link_up {
         if nic_drv == "rtl8139" { "LINK UP (100Mbps)" } else { "LINK UP (1Gbps)" }
@@ -206,7 +216,7 @@ pub fn build_hwmon_text() -> String {
     };
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v8.0.1 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v8.1 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -327,7 +337,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 8.0.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #20 SMP\n",
+        "FipSOs version 8.1.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
     )
 }
 

@@ -86,6 +86,7 @@ pub fn read_rtc() -> RtcDateTime {
             uip_clear = true;
             break;
         }
+        core::hint::spin_loop();
     }
     if !uip_clear && cache.valid {
         return cache.dt;
@@ -174,82 +175,67 @@ pub fn rtc_to_unix_timestamp(dt: &RtcDateTime) -> i64 {
     days * 86400 + (dt.hour as i64) * 3600 + (dt.minute as i64) * 60 + (dt.second as i64)
 }
 
-/// Shuts down the system using ACPI FADT `PM1a_CNT_BLK` S5 sleep state (falling back to q35/PIIX4 ports).
+/// Shuts down the system using ACPI FADT `PM1a_CNT_BLK`/`PM1b_CNT_BLK` + DSDT `_S5`
+/// (`(SLP_TYP << 10) | (1 << 13)`), falling back safely to QEMU/VirtualBox/Bochs ports.
 pub fn system_shutdown() -> ! {
-    crate::early_println!("[ACPI::Power] Apagando el equipo (ACPI S5 Power Off)...");
+    let fadt_pm1a = super::acpi_tables::pm1a_cnt_port();
+    let fadt_pm1b = super::acpi_tables::pm1b_cnt_port();
+    let s5 = super::acpi_tables::s5_sleep_types();
+    let (typa, typb) = s5.unwrap_or((0, 0));
+    let val_a = ((typa as u16) << 10) | (1u16 << 13);
+    let val_b = ((typb as u16) << 10) | (1u16 << 13);
+
+    crate::early_println!(
+        "[ACPI::Power] Apagando el equipo (ACPI S5: PM1a={:?}, SLP_TYPa={}, val={:#06x})...",
+        fadt_pm1a, typa, val_a
+    );
     crate::fb_println!("[ACPI] Apagando el equipo (ACPI S5)...");
 
-    let fadt_pm1a = super::acpi_tables::pm1a_cnt_port();
-    // SAFETY: Writing standard ACPI PM1a_CNT S5 sleep bits in Ring 0.
+    // SAFETY: Writing standard ACPI PM1a_CNT / PM1b_CNT S5 sleep bits in Ring 0.
     unsafe {
-        if let Some(port) = fadt_pm1a {
-            core::arch::asm!("out dx, ax", in("dx") port, in("ax") 0x2000u16, options(nomem, nostack));
+        if let Some(port_a) = fadt_pm1a {
+            core::arch::asm!("out dx, ax", in("dx") port_a, in("ax") val_a, options(nomem, nostack));
+        }
+        if let Some(port_b) = fadt_pm1b {
+            core::arch::asm!("out dx, ax", in("dx") port_b, in("ax") val_b, options(nomem, nostack));
         }
         // QEMU q35 ACPI PM1a_CNT port: 0x604
-        core::arch::asm!(
-            "out dx, ax",
-            in("dx") 0x604u16,
-            in("ax") 0x2000u16,
-            options(nomem, nostack)
-        );
-        // QEMU legacy PIIX4 ACPI PM1a_CNT port: 0xB004
-        core::arch::asm!(
-            "out dx, ax",
-            in("dx") 0xB004u16,
-            in("ax") 0x2000u16,
-            options(nomem, nostack)
-        );
-        // QEMU alternative sleep enable
-        core::arch::asm!(
-            "out dx, ax",
-            in("dx") 0x604u16,
-            in("ax") 0x3400u16,
-            options(nomem, nostack)
-        );
+        core::arch::asm!("out dx, ax", in("dx") 0x604u16, in("ax") 0x2000u16, options(nomem, nostack));
+        // QEMU legacy PIIX4 / Bochs ACPI PM1a_CNT port: 0xB004
+        core::arch::asm!("out dx, ax", in("dx") 0xB004u16, in("ax") 0x2000u16, options(nomem, nostack));
+        // VirtualBox ACPI PM1a_CNT port: 0x4004
+        core::arch::asm!("out dx, ax", in("dx") 0x4004u16, in("ax") 0x3400u16, options(nomem, nostack));
+        // QEMU q35 alternative S5 (SLP_TYP=5)
+        core::arch::asm!("out dx, ax", in("dx") 0x604u16, in("ax") 0x3400u16, options(nomem, nostack));
     }
 
     crate::halt_loop()
 }
 
-/// Restarts the system via ACPI FADT `RESET_REG`, `0xCF9 = 0x06`, and PS/2 `0x64 = 0xFE`.
+/// Restarts the system via ACPI FADT `RESET_REG` (I/O or MMIO), PS/2 `0x64 = 0xFE`, and PCI `0xCF9`.
 pub fn system_reboot() -> ! {
-    crate::early_println!("[ACPI::Power] Reiniciando el equipo (ACPI FADT RESET_REG / 0xCF9 / 0x64)...");
+    crate::early_println!("[ACPI::Power] Reiniciando el equipo (ACPI FADT RESET_REG / 0x64 / 0xCF9)...");
     crate::fb_println!("[ACPI] Reiniciando el equipo (Hardware Reset)...");
 
     let fadt_reset = super::acpi_tables::reset_reg();
-    // SAFETY: Writing ACPI FADT RESET_REG / x86 Reset Control Register (0xCF9) and PS/2 (0x64).
+    // SAFETY: Writing ACPI FADT RESET_REG / 8042 / x86 Reset Control Register (0xCF9).
     unsafe {
-        if let Some((1, addr, val)) = fadt_reset {
-            core::arch::asm!("out dx, al", in("dx") addr as u16, in("al") val, options(nomem, nostack));
+        if let Some((space, addr, val)) = fadt_reset {
+            if space == 1 && addr <= u16::MAX as u64 {
+                core::arch::asm!("out dx, al", in("dx") addr as u16, in("al") val, options(nomem, nostack));
+            } else if space == 0 && addr != 0 {
+                let virt = crate::mm::map_kernel_mmio(addr & !0xFFF, 0x1000) + (addr & 0xFFF);
+                core::ptr::write_volatile(virt as *mut u8, val);
+            }
         }
-        // Reset Control Register: write 0x02, then 0x06
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") 0xCF9u16,
-            in("al") 0x02u8,
-            options(nomem, nostack)
-        );
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") 0xCF9u16,
-            in("al") 0x06u8,
-            options(nomem, nostack)
-        );
-        // PS/2 Controller pulse reset line
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") 0x64u16,
-            in("al") 0xFEu8,
-            options(nomem, nostack)
-        );
+        // PS/2 8042 Controller pulse reset line
+        core::arch::asm!("out dx, al", in("dx") 0x64u16, in("al") 0xFEu8, options(nomem, nostack));
+        // PCI Reset Control Register: 0x02 then 0x06
+        core::arch::asm!("out dx, al", in("dx") 0xCF9u16, in("al") 0x02u8, options(nomem, nostack));
+        core::arch::asm!("out dx, al", in("dx") 0xCF9u16, in("al") 0x06u8, options(nomem, nostack));
 
         // Fallback: Triple fault via null IDT
         let null_idt = [0u8; 10];
-        core::arch::asm!(
-            "lidt [{}]",
-            "int 3",
-            in(reg) null_idt.as_ptr(),
-            options(noreturn)
-        );
+        core::arch::asm!("lidt [{}]", "int 3", in(reg) null_idt.as_ptr(), options(noreturn));
     }
 }
