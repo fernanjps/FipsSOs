@@ -35,6 +35,15 @@ LOG_PREFIX = os.environ.get("FIPSOS_V75_LOG_PREFIX", "v782_v75")
 SERIAL_LOG = os.path.join(REPO_DIR, "build", f"{LOG_PREFIX}_serial.log")
 SATA_SERIAL_LOG = os.path.join(REPO_DIR, "build", f"{LOG_PREFIX}_sata_serial.log")
 QMP_PORT = 4508
+MINIMUM_VERSION = (7, 5, 0)
+
+
+def _version_at_least(text: str, pattern: str, minimum: tuple[int, int, int]) -> bool:
+    match = re.search(pattern, text)
+    if match is None:
+        return False
+    major, minor, patch = (int(value or "0") for value in match.groups())
+    return (major, minor, patch) >= minimum
 
 
 def build_local_apk_repo(repo_root: str, alpine_tar: str) -> bytes:
@@ -273,11 +282,14 @@ def main() -> int:
             assert ok, f"Main boot failed:\n{base.read_serial()[-1500:]}"
 
             boot_log = base.strip_ansi(base.read_serial())
-            banner_pattern = r"FipSOs v7\.(?:[5-9]|\d{2,})(?:\.\d+)?\b"
-            assert re.search(banner_pattern, boot_log), f"Missing FipSOs v7.5+ banner:\n{boot_log[:2500]}"
+            assert _version_at_least(
+                boot_log, r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))?", MINIMUM_VERSION
+            ), f"Missing FipSOs v7.5.0+ banner:\n{boot_log[:2500]}"
             uname_out = v73.run_cli_cmd(qmp, "uname -a", "-FipSOs")
-            uname_pattern = r"\b7\.(?:[5-9]|\d{2,})(?:\.\d+)?-FipSOs\b"
-            assert re.search(uname_pattern, uname_out), f"Unexpected uname release:\n{uname_out}"
+            uname_pattern = r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b"
+            assert _version_at_least(uname_out, uname_pattern, MINIMUM_VERSION), (
+                f"Unexpected uname release:\n{uname_out}"
+            )
 
             # 1. Async SMP fork + 48 KiB concurrent pipe + WNOHANG + WIFEXITED + WIFSIGNALED + UsedFr delta=0
             used_before = v73.parse_used_frames(qmp)

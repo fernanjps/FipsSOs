@@ -3,10 +3,10 @@
 //! Decouples ARP/IPv4/UDP/TCP/WebPanel from any single NIC driver.
 //! Priority order on boot:
 //!   1. Intel `e1000` / `e1000e` (`0x8086`) — MSI `0x41` + DMA rings
-//!   2. Realtek Gigabit / 2.5GbE `r8169` (`0x10EC:0x8168/8111/8136/8125/8169`) — MMIO + 64-bit DMA
+//!   2. Realtek Gigabit `r8169` (`0x10EC:0x8168/8111/8136/8169`) — MMIO + 64-bit DMA
 //!   3. Realtek `rtl8139` (`0x10EC:0x8139`) — I/O + 4-slot TX + 8 KiB WRAP RX DMA
 
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
 use super::e1000::{self, E1000Controller, NicHardwareSnapshot};
 use super::r8169::{self, R8169Controller};
 use super::rtl8139::{self, Rtl8139Controller};
@@ -17,6 +17,8 @@ const ACTIVE_R8169: u8 = 2;
 const ACTIVE_RTL8139: u8 = 3;
 
 static ACTIVE_KIND: AtomicU8 = AtomicU8::new(ACTIVE_NONE);
+
+static PENDING_GBE: AtomicU16 = AtomicU16::new(0);
 
 /// Active network controller selected by the Multi-NIC HAL.
 pub enum ActiveNic {
@@ -33,6 +35,11 @@ impl ActiveNic {
 
     /// Probes supported NICs in priority order (`e1000e` -> `r8169` -> `rtl8139`).
     pub fn init_hardware(&mut self) -> bool {
+        if self.is_present() {
+            return true;
+        }
+        let pending = crate::bus::pcie::probe_realtek_gbe_pending().map_or(0, |(dev, _)| dev.device_id);
+        PENDING_GBE.store(pending, Ordering::Release);
         let mut intel = E1000Controller::uninitialized();
         intel.init_hardware();
         if intel.is_present() {
@@ -168,9 +175,10 @@ pub fn active_driver_name() -> &'static str {
     }
 }
 
-/// Kept for backward compatibility; Realtek Gigabit is now handled natively by `r8169`.
+/// Returns the identified RTL8125 that is deferred until its register layout is supported.
 pub fn pending_realtek_gbe() -> Option<(u16, &'static str)> {
-    None
+    let device = PENDING_GBE.load(Ordering::Acquire);
+    crate::bus::pcie::realtek_gbe_pending_label(0x10ec, device).map(|label| (device, label))
 }
 
 #[inline]

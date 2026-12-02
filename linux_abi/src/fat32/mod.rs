@@ -117,16 +117,22 @@ pub fn is_fat32_path(vfs_path: &str) -> bool {
 /// Returns the backing physical `BlockDeviceId` for a mounted `/mnt/fat0` or `/mnt/nvme0` path.
 pub fn device_for_path(vfs_path: &str) -> Option<BlockDeviceId> {
     let (idx, _) = split_mount_path(vfs_path)?;
-    FAT32_VOLUMES.lock()[idx].map(|v| v.partition.dev)
+    volume_at(idx).map(|v| v.partition.dev)
 }
 
 #[inline]
 fn volume_at(idx: usize) -> Option<Fat32Volume> {
+    if idx == 2 && !ostd::storage::is_device_ready(BlockDeviceId::Usb0) {
+        return None;
+    }
     FAT32_VOLUMES.lock()[idx]
 }
 
 #[inline]
 fn try_volume_at(idx: usize) -> Result<Fat32Volume, &'static str> {
+    if idx == 2 && !ostd::storage::is_device_ready(BlockDeviceId::Usb0) {
+        return Err("USB Mass Storage desconectado");
+    }
     let guard = FAT32_VOLUMES.try_lock().ok_or("Volumen FAT32 ocupado")?;
     guard[idx].ok_or("Volumen FAT32 no montado")
 }

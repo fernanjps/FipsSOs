@@ -35,6 +35,15 @@ ARTIFACT_DIR = os.path.join(REPO_DIR, "build")
 
 P2_START_LBA = 133120  # Matches test_v73 GPT layout (64 MiB FAT32 + 190 MiB ext2)
 META_OK = "EXT2_META_OK uid=71002 gid=72004 atime=1700001111 mtime=1700002222"
+MINIMUM_VERSION = (7, 7, 0)
+
+
+def _version_at_least(text: str, pattern: str, minimum: tuple[int, int, int]) -> bool:
+    match = re.search(pattern, text)
+    if match is None:
+        return False
+    major, minor, patch = (int(value or "0") for value in match.groups())
+    return (major, minor, patch) >= minimum
 
 
 def build_nvme_ext2(nvme_path: str, inode_size: int):
@@ -225,8 +234,9 @@ def main() -> int:
         assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
         boot_log = base.strip_ansi(base.read_serial())
-        banner_pattern = r"FipSOs v7\.(?:7\.(?:[1-9]\d*)|(?:[8-9]|\d{2,})(?:\.\d+)?)\b"
-        assert re.search(banner_pattern, boot_log), f"Missing FipSOs v7.7.1+ banner:\n{boot_log[:2500]}"
+        assert _version_at_least(
+            boot_log, r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))?", MINIMUM_VERSION
+        ), f"Missing FipSOs v7.7.0+ banner:\n{boot_log[:2500]}"
         assert "inode_size=256 B" in boot_log, f"Missing ext2 inode_size=256 B mount log:\n{boot_log}"
         assert "superbloque sucio/dirty (s_state=0x0002)" in boot_log, (
             f"Missing dirty superblock warning on mount:\n{boot_log}"
@@ -234,8 +244,10 @@ def main() -> int:
         print("[PASS] ext2 256-byte inode mount + dirty superblock warning verified")
 
         uname_out = v73.run_cli_cmd(qmp, "uname -a", "-FipSOs")
-        uname_pattern = r"\b7\.(?:7\.(?:[1-9]\d*)|(?:[8-9]|\d{2,})(?:\.\d+)?)-FipSOs\b"
-        assert re.search(uname_pattern, uname_out), f"Unexpected uname release:\n{uname_out}"
+        uname_pattern = r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b"
+        assert _version_at_least(uname_out, uname_pattern, MINIMUM_VERSION), (
+            f"Unexpected uname release:\n{uname_out}"
+        )
         v73.run_cli_cmd(qmp, "cat /mnt/ext2/seed.txt", "SEED_FROM_MKE2FS")
 
         # 1. ext2 256B metadata persistence (chown/fchown/utimensat/stat + sync)

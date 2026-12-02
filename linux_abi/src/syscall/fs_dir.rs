@@ -459,12 +459,10 @@ pub fn sys_fsync(fd: u64) -> i64 {
 
 /// Linux `sys_sync` (162): flushes all dirty Page Cache pages and block cache buffers across every physical disk.
 pub fn sys_sync() -> i64 {
-    if crate::vfs::page_cache::sync_all_dirty().is_err() {
-        return -5;
-    }
+    let pages = crate::vfs::page_cache::sync_all_dirty();
     let ext2 = crate::ext2::flush();
     let caches = ostd::storage::flush_all_caches();
-    if ext2.is_ok() && caches.is_ok() { 0 } else { -5 }
+    if pages.is_ok() && ext2.is_ok() && caches.is_ok() { 0 } else { -5 }
 }
 
 /// Linux `sys_ftruncate` (77): truncates or zero-extends an open writable file descriptor.

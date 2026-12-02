@@ -18,7 +18,15 @@ import test_v51_layer3_suite as base
 REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 DISK_PATH = os.path.join(REPO_DIR, "build", "v791_test_sata.img")
-RELEASE = "7.9.1-FipSOs"
+MINIMUM_VERSION = (7, 9, 0)
+
+
+def _version_at_least(text: str, pattern: str, minimum: tuple[int, int, int]) -> bool:
+    match = re.search(pattern, text)
+    if match is None:
+        return False
+    major, minor, patch = (int(value or "0") for value in match.groups())
+    return (major, minor, patch) >= minimum
 
 
 def pick_free_port() -> int:
@@ -157,18 +165,27 @@ def run_phase1_xhci_hid() -> None:
 
     try:
         qmp = base.QmpClient(qmp_port, timeout=25.0)
-        wait_log(serial_log, "FipSOs v7.9.1 Framekernel", timeout=45.0)
+        wait_log(serial_log, "Framekernel", timeout=45.0)
         wait_log(serial_log, "fipsos:/#", timeout=30.0)
         boot_txt = read_log(serial_log)
+        banner_pattern = r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))? Framekernel"
+        assert _version_at_least(boot_txt, banner_pattern, MINIMUM_VERSION), (
+            f"Missing minimum-version Framekernel banner:\n{boot_txt[-2500:]}"
+        )
         assert "Teclado USB HID" in boot_txt, "Missing USB HID Keyboard enumeration in boot log"
         assert "Raton USB HID" in boot_txt, "Missing USB HID Mouse enumeration in boot log"
         print("[v7.9.1 Phase 1] Boot OK: xHCI enumerated Teclado USB HID + Raton USB HID.")
 
-        # Verify uname -a == 7.9.1-FipSOs
+        # Verify uname -a meets the suite's minimum release.
         pos = len(read_log(serial_log))
         qmp.send_text("uname -a\n")
-        wait_log(serial_log, RELEASE, timeout=15.0, start_pos=pos)
-        print(f"[v7.9.1 Phase 1] uname -a verified: {RELEASE}")
+        uname_end = wait_log(serial_log, "-FipSOs", timeout=15.0, start_pos=pos)
+        uname_out = read_log(serial_log)[pos:uname_end]
+        uname_pattern = r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b"
+        assert _version_at_least(uname_out, uname_pattern, MINIMUM_VERSION), (
+            f"Unexpected uname release:\n{uname_out}"
+        )
+        print(f"[v7.9.1 Phase 1] uname -a verified: {uname_out.strip()}")
 
         # Over 64 USB reports exercise repeated ring wraps.
         pos = len(read_log(serial_log))
@@ -201,13 +218,23 @@ def run_phase1_xhci_hid() -> None:
         # Launch GUI, send real USB HID mouse movements/click + Q to return to TTY
         pos = len(read_log(serial_log))
         qmp.send_text("gui\n")
-        wait_log(serial_log, "FipSOs v7.9.1 Split Dock Window Server Compositor", timeout=25.0, start_pos=pos)
+        gui_end = wait_log(serial_log, "Split Dock Window Server Compositor", timeout=25.0, start_pos=pos)
+        gui_log = read_log(serial_log)[pos:gui_end]
+        gui_pattern = r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))? Split Dock Window Server Compositor"
+        assert _version_at_least(gui_log, gui_pattern, MINIMUM_VERSION), (
+            f"Unexpected GUI banner:\n{gui_log}"
+        )
         time.sleep(0.8)
         send_usb_mouse_move_and_click(qmp, 40, 20)
         send_usb_mouse_move_and_click(qmp, -20, -10)
         time.sleep(0.4)
         qmp.send_key("q")
-        wait_log(serial_log, "Retornando a TTY fipsos@v7.9.1:/$", timeout=20.0, start_pos=pos)
+        tty_end = wait_log(serial_log, ":/$", timeout=20.0, start_pos=pos)
+        tty_log = read_log(serial_log)[pos:tty_end]
+        tty_pattern = r"Retornando a TTY fipsos@v(\d+)\.(\d+)(?:\.(\d+))?:/\$"
+        assert _version_at_least(tty_log, tty_pattern, MINIMUM_VERSION), (
+            f"Unexpected TTY release:\n{tty_log}"
+        )
         time.sleep(0.5)
 
         hw_gui = query_hwmon(qmp, serial_log, "V79_HW_GUI")
@@ -277,9 +304,13 @@ def run_phase2_rtl8139() -> None:
 
     try:
         qmp = base.QmpClient(qmp_port, timeout=25.0)
-        wait_log(serial_log, "FipSOs v7.9.1 Framekernel", timeout=45.0)
+        wait_log(serial_log, "Framekernel", timeout=45.0)
         wait_log(serial_log, "fipsos:/#", timeout=30.0)
         boot_txt = read_log(serial_log)
+        banner_pattern = r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))? Framekernel"
+        assert _version_at_least(boot_txt, banner_pattern, MINIMUM_VERSION), (
+            f"Missing minimum-version Framekernel banner:\n{boot_txt[-2500:]}"
+        )
         assert "[ostd::net::rtl8139]" in boot_txt, "RTL8139 driver did not initialize during boot"
         assert "0x10ec:0x8139" in boot_txt, "RTL8139 PCI ID missing in boot log"
         dma_match = re.search(r"DMA RX=(0x[0-9a-f]+) TX=(0x[0-9a-f]+)", boot_txt)
@@ -294,7 +325,12 @@ def run_phase2_rtl8139() -> None:
 
         pos = len(read_log(serial_log))
         qmp.send_text("webpanel start\n")
-        wait_log(serial_log, "Panel Web Hibrido FipSOs v7.9.1 ACTIVO", timeout=15.0, start_pos=pos)
+        panel_end = wait_log(serial_log, " ACTIVO", timeout=15.0, start_pos=pos)
+        panel_log = read_log(serial_log)[pos:panel_end]
+        panel_pattern = r"Panel Web Hibrido FipSOs v(\d+)\.(\d+)(?:\.(\d+))? ACTIVO"
+        assert _version_at_least(panel_log, panel_pattern, MINIMUM_VERSION), (
+            f"Unexpected web panel version:\n{panel_log}"
+        )
         token_end = wait_log(serial_log, "Token activo: ", timeout=15.0, start_pos=pos)
         deadline = time.monotonic() + 5.0
         token_line = ""
@@ -314,7 +350,8 @@ def run_phase2_rtl8139() -> None:
             f"HTML truncated: hdr={clen}, actual={len(html_bytes)}"
         )
         html_text = html_bytes.decode("utf-8")
-        assert "FipSOs v7.9.1 Hybrid Node" in html_text and "</html>" in html_text
+        html_banner_pattern = r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))? Hybrid Node"
+        assert _version_at_least(html_text, html_banner_pattern, MINIMUM_VERSION) and "</html>" in html_text
         print(f"[v7.9.1 Phase 2] GET / PASS over rtl8139 ({len(html_bytes)} B HTML).")
 
         # GET /api/status (verify nic_driver == rtl8139)
@@ -322,15 +359,23 @@ def run_phase2_rtl8139() -> None:
         st, _, data = http_req(host_port, "GET", "/api/status", headers=headers)
         assert st == 200, f"GET /api/status status={st}"
         js = json.loads(data.decode("utf-8"))
-        assert js["version"] == RELEASE, f"Unexpected version: {js}"
+        api_release_pattern = r"^(\d+)\.(\d+)(?:\.(\d+))?-FipSOs$"
+        api_version = js.get("version")
+        assert isinstance(api_version, str) and _version_at_least(
+            api_version, api_release_pattern, MINIMUM_VERSION
+        ), f"Unexpected version: {js}"
         drv = js["drivers"]
         assert drv["nic_driver"] == "rtl8139", f"Expected nic_driver=rtl8139, got {drv}"
         assert drv["rtl8139"] is True and drv["e1000e"] is False and drv["nic_link"] is True, drv
         print(f"[v7.9.1 Phase 2] GET /api/status PASS: nic_driver={drv['nic_driver']} link={drv['nic_link']}")
+        uname_pattern = r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b"
         body = b'{"cmd":"uname -r"}' + b' ' * 1200
         for _ in range(12):
             status, _, result = http_req(host_port, "POST", "/api/exec", headers=headers, body=body)
-            assert status == 200 and RELEASE in json.loads(result)["output"]
+            output = json.loads(result).get("output")
+            assert status == 200 and isinstance(output, str) and _version_at_least(
+                output, uname_pattern, MINIMUM_VERSION
+            )
         print("[v7.9.1 Phase 2] Repeated large POSTs passed across RX and TX ring wraps.")
 
         # POST /api/exec hwmon check

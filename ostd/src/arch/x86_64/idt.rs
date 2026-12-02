@@ -223,7 +223,6 @@ extern "C" fn __rust_exception_dispatcher(
 
     // Emergency lock bypass so fatal Ring 0 faults never deadlock on FB_CONSOLE or SERIAL_LOCK.
     crate::fb_console::emergency_force_unlock();
-    super::serial::emergency_force_unlock();
 
     let mut diag_buf = [0u8; 512];
     let len = unsafe {
@@ -240,7 +239,7 @@ extern "C" fn __rust_exception_dispatcher(
         )
     };
     let diag_str = core::str::from_utf8(&diag_buf[..len]).unwrap_or("[KERNEL PANIC: Diagnostic format error]");
-    crate::early_println!("\n{}", diag_str);
+    super::serial::write_emergency(format_args!("\n{}\n", diag_str));
     let _ = crate::fb_console::with_console(|c| {
         let _ = c.write_str("\n\x1b[1;31m======================================================================\x1b[0m\n");
         let _ = c.write_str("\x1b[1;41;37m [KERNEL PANIC: UNRECOVERABLE RING 0 EXCEPTION]                      \x1b[0m\n");

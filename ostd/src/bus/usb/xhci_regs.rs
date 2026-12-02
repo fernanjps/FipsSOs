@@ -152,6 +152,7 @@ impl StagedTrb {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Event {
     pub parameter: u64,
     pub status: u32,

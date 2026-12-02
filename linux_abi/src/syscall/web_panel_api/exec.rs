@@ -88,10 +88,10 @@ pub(super) fn run_diagnostic_command(cmd: &str) -> (bool, i32, String) {
                 (
                     true,
                     0,
-                    String::from("FipSOs fipsos-node 8.0.0-FipSOs #19 SMP x86_64\n"),
+                    String::from("FipSOs fipsos-node 8.0.1-FipSOs #19 SMP x86_64\n"),
                 )
             } else if arg == "-r" {
-                (true, 0, String::from("8.0.0-FipSOs\n"))
+                (true, 0, String::from("8.0.1-FipSOs\n"))
             } else {
                 (true, 0, String::from("FipSOs\n"))
             }

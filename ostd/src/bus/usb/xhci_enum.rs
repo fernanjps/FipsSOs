@@ -121,25 +121,38 @@ pub(super) struct XhciRingCtx {
 
 impl XhciRingCtx {
     pub unsafe fn queue_disable(&mut self, slot: u8) -> u64 {
-        self.queue_command(0, TRB_TYPE_DISABLE_SLOT, slot)
+        self.queue_command(0, TRB_TYPE_DISABLE_SLOT, slot, 0)
     }
 
     pub unsafe fn clear_slot(&self, slot: u8) {
         core::ptr::write_volatile((self.dcbaa_vaddr + u64::from(slot) * 8) as *mut u64, 0);
     }
 
-    unsafe fn queue_command(&mut self, input: u64, opcode: u32, slot: u8) -> u64 {
-        let trb = self.commands.push(input, 0, (opcode << 10) | (u32::from(slot) << 24));
+    unsafe fn queue_command(&mut self, input: u64, opcode: u32, slot: u8, dci: u8) -> u64 {
+        let trb = self.commands.push(input, 0, (opcode << 10) | (u32::from(dci) << 16) | (u32::from(slot) << 24));
         ring_doorbell(self.dbbase, 0, 0);
         trb
     }
 
     unsafe fn command(&mut self, input: u64, opcode: u32, slot: u8) -> Result<u8, &'static str> {
+        self.command_with(input, opcode, slot, 0, &mut |_| {})
+    }
+
+    pub(super) unsafe fn command_with(
+        &mut self, input: u64, opcode: u32, slot: u8, dci: u8, on_event: &mut impl FnMut(&Event),
+    ) -> Result<u8, &'static str> {
         if self.stalled {
             return Err("Command Ring detenido");
         }
-        let trb = self.queue_command(input, opcode, slot);
-        let event = wait_event(self, |ev| ev.kind() == TRB_TYPE_CMD_COMPLETION && ev.parameter == trb);
+        let trb = self.queue_command(input, opcode, slot, dci);
+        let event = wait_event(self, |ev| {
+            if ev.kind() == TRB_TYPE_CMD_COMPLETION && ev.parameter == trb {
+                true
+            } else {
+                on_event(ev);
+                false
+            }
+        });
         let Some(event) = event else {
             self.stalled = true;
             return Err("timeout esperando Command Completion");
@@ -156,7 +169,7 @@ impl XhciRingCtx {
     }
 }
 
-unsafe fn wait_event(ctx: &mut XhciRingCtx, matches: impl Fn(&Event) -> bool) -> Option<Event> {
+unsafe fn wait_event(ctx: &mut XhciRingCtx, mut matches: impl FnMut(&Event) -> bool) -> Option<Event> {
     let deadline = crate::time::tsc_deadline_ms(XHCI_TX_TIMEOUT_MS);
     while !crate::time::tsc_expired(deadline) {
         if let Some(event) = ctx.events.pop() {
@@ -345,17 +358,11 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
 
 unsafe fn configure_msc_endpoints(
     ctx: &mut XhciRingCtx,
-    slot: XhciHidSlot,
+    slot: &mut XhciHidSlot,
     msc_ep: MscEndpoints,
-) -> Result<MscDevice, (XhciHidSlot, &'static str)> {
-    let mut slot = slot;
-    if let Err(e) = control(ctx, &mut slot, (u64::from(msc_ep.configuration) << 16) | 0x0900, 0) {
-        return Err((slot, e));
-    }
-    let (bulk_frame, dma) = match alloc_msc_dma(ctx.dma_limit) {
-        Ok(v) => v,
-        Err(e) => return Err((slot, e)),
-    };
+    bulk_frame: &VmFrame,
+) -> Result<u8, &'static str> {
+    control(ctx, slot, (u64::from(msc_ep.configuration) << 16) | 0x0900, 0)?;
 
     let cs = ctx.ctx_size as u64;
     let input = slot.input.vaddr();
@@ -383,21 +390,19 @@ unsafe fn configure_msc_endpoints(
     write_mmio_u64(ep_in + 8, (bulk_frame.paddr() + 0x400) | 1);
     core::ptr::write_volatile((ep_in + 16) as *mut u32, 512);
 
-    if let Err(e) = ctx.command(slot.input.paddr(), TRB_TYPE_CONFIGURE_ENDPOINT, slot.slot_id) {
-        return Err((slot, e));
-    }
+    ctx.command(slot.input.paddr(), TRB_TYPE_CONFIGURE_ENDPOINT, slot.slot_id)
+}
 
-    let mut msc = MscDevice::new(
-        slot.slot_id, slot.port_num, slot.output, slot.input, slot.buffers, slot.ep0,
-        bulk_frame, dma, msc_ep,
-    );
-    if let Err(e) = msc.init_scsi(ctx) {
-        // Reconstruct cleanup error via Disable Slot in caller (slot_id is still valid)
-        let _ = ctx.command(0, TRB_TYPE_DISABLE_SLOT, msc.slot_id);
-        ctx.clear_slot(msc.slot_id);
-        return Err((XhciHidSlot::allocate(msc.port_num, ctx.dma_limit).unwrap_or_else(|_| unreachable!()), e));
+unsafe fn disable_probe_slot(ctx: &mut XhciRingCtx, id: u8) -> bool {
+    if ctx.command(0, TRB_TYPE_DISABLE_SLOT, id).is_ok() {
+        ctx.clear_slot(id);
+        crate::early_println!("[ostd::bus::xhci] Disable Slot completado durante enumeracion (Slot={})", id);
+        true
+    } else {
+        // The controller can still DMA until it confirms Disable Slot or halts.
+        ctx.stalled = true;
+        false
     }
-    Ok(msc)
 }
 
 pub(super) unsafe fn enumerate_port(
@@ -416,42 +421,34 @@ pub(super) unsafe fn enumerate_port(
             slots.push(slot);
             Ok(())
         }
-        Ok(Some(msc_ep)) => {
-            if msc_slot.is_some() {
-                if ctx.command(0, TRB_TYPE_DISABLE_SLOT, id).is_ok() {
-                    ctx.clear_slot(id);
-                } else {
-                    ctx.stalled = true;
-                    slots.push(slot);
-                }
-                return Err("dispositivo MSC secundario omitido");
-            }
-            match configure_msc_endpoints(ctx, slot, msc_ep) {
-                Ok(msc) => {
-                    *msc_slot = Some(msc);
-                    Ok(())
-                }
-                Err((failed_slot, error)) => {
-                    if failed_slot.slot_id != 0 {
-                        if ctx.command(0, TRB_TYPE_DISABLE_SLOT, id).is_ok() {
-                            ctx.clear_slot(id);
-                        } else {
-                            ctx.stalled = true;
-                            slots.push(failed_slot);
-                        }
+        Ok(Some(msc_ep)) if msc_slot.is_none() => {
+            let (bulk_frame, dma) = match alloc_msc_dma(ctx.dma_limit) {
+                Ok(dma) => dma,
+                Err(error) => {
+                    if !disable_probe_slot(ctx, id) {
+                        slots.push(slot);
                     }
-                    Err(error)
+                    return Err(error);
                 }
+            };
+            let configured = configure_msc_endpoints(ctx, &mut slot, msc_ep, &bulk_frame);
+            let mut msc = MscDevice::new(
+                id, port, slot.output, slot.input, slot.buffers, slot.ep0, bulk_frame, dma, msc_ep,
+            );
+            if let Err(error) = configured.and_then(|_| msc.init_scsi(ctx)) {
+                if !disable_probe_slot(ctx, id) {
+                    *msc_slot = Some(msc);
+                }
+                return Err(error);
             }
+            *msc_slot = Some(msc);
+            Ok(())
         }
-        Err(error) => {
-            if ctx.command(0, TRB_TYPE_DISABLE_SLOT, id).is_ok() {
-                ctx.clear_slot(id);
-            } else {
-                ctx.stalled = true;
+        other => {
+            if !disable_probe_slot(ctx, id) {
                 slots.push(slot);
             }
-            Err(error)
+            Err(other.err().unwrap_or("dispositivo MSC secundario omitido"))
         }
     }
 }

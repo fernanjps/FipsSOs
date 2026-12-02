@@ -3,7 +3,7 @@
 
 //! `libfipsos` — Safe Ring 3 User-Space SDK for FipSOs ELF64 applications.
 //!
-//! Exposes high-level, zero-`unsafe` wrappers over Linux `x86_64` ABI syscalls
+//! Exposes safe high-level wrappers over Linux `x86_64` ABI syscalls
 //! (`sys_write`, `sys_open`, `sys_read`, `sys_ioctl`, `sys_mmap`, `sys_execve`, `sys_exit`)
 //! and Zero-Copy `/dev/fb0` and `/dev/accel/accel0` helpers.
 

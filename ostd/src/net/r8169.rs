@@ -1,11 +1,11 @@
 //! Realtek Gigabit / 2.5GbE PCIe MMIO + 64-Bit DMA Driver (`ostd::net::r8169`).
 //!
-//! Supports bare-metal Realtek `0x10EC:{0x8168, 0x8111, 0x8136, 0x8125, 0x8169}` controllers
+//! Supports bare-metal Realtek `0x10EC:{0x8168, 0x8111, 0x8136, 0x8169}` controllers
 //! using BAR2/BAR0 MMIO, 64-bit TX/RX descriptor rings (`TNPDS` / `RDSAR`), and includes a
 //! deterministic hardware-free self-test (`r8169_self_test`) for QEMU verification.
 
 use core::sync::atomic::{fence, AtomicU64, Ordering};
-use crate::bus::pcie::{probe_r8169_nic, realtek_gbe_pending_label, PciDevice};
+use crate::bus::pcie::{decode_mmio_bar, pci_set_command, probe_r8169_nic, r8169_legacy_device, realtek_gbe_pending_label, PciDevice};
 use crate::mm::dma::{DmaBuffer, VmFrame};
 use crate::mm::{map_kernel_mmio, PhysAddr, VirtAddr};
 use super::e1000::NicHardwareSnapshot;
@@ -14,12 +14,15 @@ const R8169_MMIO_SIZE: usize = 0x1000;
 const RING_LEN: usize = 32;
 const PKT_STRIDE: usize = 2048;
 
-// Realtek 8168/8169/8125 MMIO Register Offsets
+// Realtek legacy 8168/8169 MMIO register offsets.
 const REG_IDR0: usize = 0x00;
 const REG_TNPDS_LO: usize = 0x20;
 const REG_TNPDS_HI: usize = 0x24;
 const REG_CHIP_CMD: usize = 0x37;
 const REG_TX_POLL: usize = 0x38;
+const PCI_MEMORY_SPACE: u16 = 1 << 1;
+const PCI_BUS_MASTER: u16 = 1 << 2;
+const RING_ALIGNMENT: u64 = 256;
 const REG_IMR: usize = 0x3C;
 const REG_ISR: usize = 0x3E;
 const REG_TCR: usize = 0x40;
@@ -91,6 +94,19 @@ impl R8169Desc {
     }
 }
 
+const fn ring_aligned(phys: u64) -> bool {
+    phys & (RING_ALIGNMENT - 1) == 0
+}
+
+/// Publish OWN only after the buffer address, length metadata and payload are visible to DMA.
+unsafe fn publish_desc(ptr: *mut R8169Desc, desc: R8169Desc) {
+    core::ptr::write_volatile(&raw mut (*ptr).opts2, desc.opts2);
+    core::ptr::write_volatile(&raw mut (*ptr).addr_lo, desc.addr_lo);
+    core::ptr::write_volatile(&raw mut (*ptr).addr_hi, desc.addr_hi);
+    fence(Ordering::Release);
+    core::ptr::write_volatile(&raw mut (*ptr).opts1, desc.opts1);
+}
+
 /// Deterministic hardware-free self-test result for `r8169` (used on QEMU where no rtl8168 model exists).
 #[derive(Debug, Clone, Copy)]
 pub struct R8169SelfTestReport {
@@ -103,7 +119,7 @@ pub struct R8169SelfTestReport {
 /// flags, and TX/RX ring wraparound without touching MMIO.
 pub fn run_self_test() -> R8169SelfTestReport {
     let mut passed = 0u8;
-    let total = 4u8;
+    let total = 6u8;
 
     // 1. PCI ID matching (8168, 8111, 8136, 8125, 8169 accepted; 8139 & Intel rejected)
     let ids_ok = [0x8168u16, 0x8111, 0x8136, 0x8125, 0x8169]
@@ -141,6 +157,21 @@ pub fn run_self_test() -> R8169SelfTestReport {
         idx = (idx + 1) % RING_LEN;
     }
     if idx == 0 && (RING_LEN - 1 + 1) % RING_LEN == 0 {
+        passed += 1;
+    }
+
+    if ring_aligned(0x1_0000_0100) && !ring_aligned(0x1_0000_0080)
+        && decode_mmio_bar(0x0000_0004, 1) == Some(0x1_0000_0000)
+        && decode_mmio_bar(0xf000_0000, 0) == Some(0xf000_0000)
+        && decode_mmio_bar(0x0000_0002, 0).is_none()
+    {
+        passed += 1;
+    }
+    // RTL8125 uses TxPoll at 0x90 and a different IRQ register layout.
+    if REG_TX_POLL == 0x38 && r8169_legacy_device(0x8168) && r8169_legacy_device(0x8169)
+        && !r8169_legacy_device(0x8125)
+        && realtek_gbe_pending_label(0x10ec, 0x8125).is_some_and(|label| label.contains("pending"))
+    {
         passed += 1;
     }
 
@@ -240,7 +271,10 @@ impl R8169Controller {
     }
 
     pub fn init_hardware(&mut self) -> bool {
-        let Some((dev, mmio_phys, pci_cmd)) = probe_r8169_nic() else {
+        if self.present {
+            return true;
+        }
+        let Some((dev, mmio_phys)) = probe_r8169_nic() else {
             return false;
         };
 
@@ -250,8 +284,15 @@ impl R8169Controller {
         let Ok(rx_bufs) = DmaBuffer::allocate(RING_LEN * PKT_STRIDE) else { return false; };
         let Ok(tx_bufs) = DmaBuffer::allocate(RING_LEN * PKT_STRIDE) else { return false; };
 
+        if !ring_aligned(rx_ring.paddr()) || !ring_aligned(tx_ring.paddr())
+            || pci_set_command(dev, PCI_MEMORY_SPACE, PCI_BUS_MASTER) & (PCI_MEMORY_SPACE | PCI_BUS_MASTER)
+                != PCI_MEMORY_SPACE
+        {
+            return false;
+        }
         self.mmio_phys = mmio_phys;
         self.mmio_virt = mmio_virt;
+        let pci_cmd;
 
         unsafe {
             // 1. Software Reset (ChipCmd.RST) with 100 ms TSC timeout
@@ -263,10 +304,16 @@ impl R8169Controller {
                 }
                 core::hint::spin_loop();
             }
+            if self.r8(REG_CHIP_CMD) & CMD_RST != 0 {
+                return false;
+            }
 
             // 2. Read 6-byte hardware MAC from IDR0..IDR5
             for i in 0..6 {
                 self.mac[i] = self.r8(REG_IDR0 + i);
+            }
+            if self.mac == [0; 6] || self.mac[0] & 1 != 0 {
+                return false;
             }
 
             // 3. Populate 64-bit RX & TX descriptor rings
@@ -276,7 +323,7 @@ impl R8169Controller {
             let tx_ptr = tx_ring.vaddr() as *mut R8169Desc;
             for i in 0..RING_LEN {
                 let rx_p = rx_bufs.paddr() + (i * PKT_STRIDE) as u64;
-                core::ptr::write_volatile(rx_ptr.add(i), R8169Desc::pack_rx(rx_p, PKT_STRIDE as u16, i == RING_LEN - 1));
+                publish_desc(rx_ptr.add(i), R8169Desc::pack_rx(rx_p, PKT_STRIDE as u16, i == RING_LEN - 1));
                 let tx_p = tx_bufs.paddr() + (i * PKT_STRIDE) as u64;
                 let eor = if i == RING_LEN - 1 { DESC_EOR } else { 0 };
                 core::ptr::write_volatile(tx_ptr.add(i), R8169Desc {
@@ -293,17 +340,24 @@ impl R8169Controller {
             self.w16(REG_RMS, PKT_STRIDE as u16);
             self.w8(REG_MTPS, 0x3F);
 
-            self.w32(REG_RDSAR_LO, rx_ring.paddr() as u32);
             self.w32(REG_RDSAR_HI, (rx_ring.paddr() >> 32) as u32);
-            self.w32(REG_TNPDS_LO, tx_ring.paddr() as u32);
+            self.w32(REG_RDSAR_LO, rx_ring.paddr() as u32);
             self.w32(REG_TNPDS_HI, (tx_ring.paddr() >> 32) as u32);
+            self.w32(REG_TNPDS_LO, tx_ring.paddr() as u32);
 
             // RCR: Accept Broadcast, Multicast, Physical Match, All Packets + unlimited RX DMA burst
             self.w32(REG_RCR, 0x0000_E70F);
             // TCR: Standard IFG + unlimited TX DMA burst
             self.w32(REG_TCR, 0x0300_0700);
-            self.w8(REG_CHIP_CMD, CMD_RE | CMD_TE);
             self.w8(REG_CFG9346, 0x00);
+            fence(Ordering::SeqCst);
+            pci_cmd = pci_set_command(dev, PCI_BUS_MASTER | PCI_MEMORY_SPACE, 0);
+            if pci_cmd & (PCI_MEMORY_SPACE | PCI_BUS_MASTER) != (PCI_MEMORY_SPACE | PCI_BUS_MASTER) {
+                self.w8(REG_CHIP_CMD, 0);
+                pci_set_command(dev, 0, PCI_BUS_MASTER);
+                return false;
+            }
+            self.w8(REG_CHIP_CMD, CMD_RE | CMD_TE);
         }
 
         let physts = unsafe { self.r8(REG_PHYSTATUS) };
@@ -345,12 +399,12 @@ impl R8169Controller {
         if !self.present || frame.is_empty() || frame.len() > 1518 {
             return false;
         }
-        let (Some(tx_ring), Some(tx_bufs)) = (&self.rx_ring.as_ref().and(self.tx_ring.as_ref()), &self.tx_bufs) else {
+        let (Some(tx_ring), Some(tx_bufs)) = (&self.tx_ring, &self.tx_bufs) else {
             return false;
         };
         let slot = self.tx_cur;
         let desc_ptr = unsafe { (tx_ring.vaddr() as *mut R8169Desc).add(slot) };
-        let cur_opts = unsafe { core::ptr::read_volatile(&(*desc_ptr).opts1) };
+        let cur_opts = unsafe { core::ptr::read_volatile(&raw const (*desc_ptr).opts1) };
         if (cur_opts & DESC_OWN) != 0 {
             return false;
         }
@@ -363,8 +417,7 @@ impl R8169Controller {
             if tx_len > frame.len() {
                 core::ptr::write_bytes((dst_v as *mut u8).add(frame.len()), 0, tx_len - frame.len());
             }
-            fence(Ordering::SeqCst);
-            core::ptr::write_volatile(desc_ptr, R8169Desc::pack_tx(dst_p, tx_len as u16, slot == RING_LEN - 1));
+            publish_desc(desc_ptr, R8169Desc::pack_tx(dst_p, tx_len as u16, slot == RING_LEN - 1));
             fence(Ordering::SeqCst);
             self.w8(REG_TX_POLL, TX_POLL_NPQ);
         }
@@ -381,17 +434,20 @@ impl R8169Controller {
         let (rx_ring, rx_bufs) = (self.rx_ring.as_ref()?, self.rx_bufs.as_ref()?);
         let slot = self.rx_cur;
         let desc_ptr = unsafe { (rx_ring.vaddr() as *mut R8169Desc).add(slot) };
-        fence(Ordering::Acquire);
-        let desc = unsafe { core::ptr::read_volatile(desc_ptr) };
-        if (desc.opts1 & DESC_OWN) != 0 {
+        let opts = unsafe { core::ptr::read_volatile(&raw const (*desc_ptr).opts1) };
+        if (opts & DESC_OWN) != 0 {
             return None;
         }
 
-        let raw_len = (desc.opts1 & DESC_LEN_MASK) as usize;
+        fence(Ordering::Acquire);
+        let raw_len = (opts & DESC_LEN_MASK) as usize;
         let src_v = rx_bufs.vaddr() + (slot * PKT_STRIDE) as u64;
         let src_p = rx_bufs.paddr() + (slot * PKT_STRIDE) as u64;
-        let payload_len = if (18..=1536).contains(&raw_len) {
-            let n = (raw_len - 4).min(out_buf.len());
+        const RX_ERROR: u32 = 1 << 21;
+        let payload_len = if opts & (DESC_FS | DESC_LS | RX_ERROR) == (DESC_FS | DESC_LS)
+            && (18..=1536).contains(&raw_len) && raw_len - 4 <= out_buf.len()
+        {
+            let n = raw_len - 4;
             unsafe { core::ptr::copy_nonoverlapping(src_v as *const u8, out_buf.as_mut_ptr(), n); }
             Some(n)
         } else {
@@ -399,8 +455,7 @@ impl R8169Controller {
         };
 
         unsafe {
-            fence(Ordering::Release);
-            core::ptr::write_volatile(desc_ptr, R8169Desc::pack_rx(src_p, PKT_STRIDE as u16, slot == RING_LEN - 1));
+            publish_desc(desc_ptr, R8169Desc::pack_rx(src_p, PKT_STRIDE as u16, slot == RING_LEN - 1));
             let isr = self.r16(REG_ISR);
             if isr != 0 {
                 self.w16(REG_ISR, isr);

@@ -90,9 +90,11 @@ fn panic(info: &PanicInfo) -> ! {
         let _ = user::sys_write(2, b"[userland PANIC] Abortando proceso de Anillo 3.\n");
         user::sys_exit(101);
     }
+    #[cfg(target_arch = "x86_64")]
+    arch::serial::write_emergency(format_args!("\n[FipSOs PANIC] {}\n", info));
+    #[cfg(not(target_arch = "x86_64"))]
     early_println!("\n[FipSOs PANIC] {}", info);
     fb_console::emergency_force_unlock();
-    arch::serial::emergency_force_unlock();
     fb_console::write_panic_banner(format_args!("\x1b[1;31m\n[FipSOs PANIC] {}\x1b[0m\n", info));
     fb_console::flush();
     halt_loop()

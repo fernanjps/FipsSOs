@@ -241,6 +241,9 @@ fn ensure_slot_and_insert(
     for _ in 0..8 {
         let claim_res = {
             let mut cache = BLOCK_CACHE.lock();
+            if dev == BlockDeviceId::Usb0 && !crate::bus::usb::msc::is_msc_ready() {
+                return Err("USB Mass Storage desconectado");
+            }
             cache.claim_slot_clean(dev, lba, data, dirty, overwrite)
         };
         match claim_res {
@@ -394,7 +397,7 @@ pub(super) fn write_cached_sector(
         ensure_slot_and_insert(dev, lba, src, true, true)?;
         let (gen, snapshot) = {
             let mut cache = BLOCK_CACHE.lock();
-            let idx = cache.index[&(dev_key(dev), lba)];
+            let &idx = cache.index.get(&(dev_key(dev), lba)).ok_or("bloque invalidado durante escritura")?;
             cache.slots[idx].flushing = true;
             (cache.slots[idx].gen, cache.slots[idx].data)
         };
@@ -482,29 +485,59 @@ fn flush_filter(target: Option<BlockDeviceId>, max_sectors: Option<usize>) -> Re
     }
 }
 
-/// Flushes all dirty writeback sectors belonging to `dev` to hardware storage.
-pub fn flush_device(dev: BlockDeviceId) -> Result<usize, &'static str> {
-    let _io = CACHE_IO.lock();
-    flush_filter(Some(dev), None)
+fn flush_to_media(dev: BlockDeviceId) -> Result<usize, &'static str> {
+    let sync_usb = dev == BlockDeviceId::Usb0 && crate::bus::usb::msc::is_msc_ready();
+    let flushed = flush_filter(Some(dev), None)?;
+    if sync_usb {
+        crate::bus::usb::msc::synchronize_cache()?;
+    }
+    Ok(flushed)
 }
 
-/// Flushes all dirty writeback sectors across every block device to hardware storage.
+/// Flushes all dirty writeback sectors belonging to this device to storage.
+pub fn flush_device(dev: BlockDeviceId) -> Result<usize, &'static str> {
+    let _io = CACHE_IO.lock();
+    flush_to_media(dev)
+}
+
+/// Attempts writeback on every device even if one fails.
 pub fn flush_all() -> Result<usize, &'static str> {
     let _io = CACHE_IO.lock();
-    flush_filter(None, None)
+    let mut total = 0;
+    let mut failure = None;
+    for dev in [BlockDeviceId::Sata0, BlockDeviceId::Nvme0n1, BlockDeviceId::Usb0] {
+        match flush_to_media(dev) {
+            Ok(count) => total += count,
+            Err(error) => { failure.get_or_insert(error); }
+        }
+    }
+    failure.map_or(Ok(total), Err)
 }
 
 /// Flushes dirty sectors for `dev` and invalidates its resident cache entries.
 pub fn invalidate_device(dev: BlockDeviceId) -> Result<(), &'static str> {
     let _io = CACHE_IO.lock();
     flush_filter(Some(dev), None)?;
+    discard_cached_device(dev);
+    Ok(())
+}
+
+pub(crate) fn discard_usb_cache() {
+    discard_cached_device(BlockDeviceId::Usb0);
+}
+
+fn discard_cached_device(dev: BlockDeviceId) {
     let mut cache = BLOCK_CACHE.lock();
-    for slot in cache.slots.iter_mut().filter(|s| s.dev == dev) {
+    let mut dirty = 0;
+    for slot in cache.slots.iter_mut().filter(|s| s.valid && s.dev == dev) {
+        dirty += usize::from(slot.dirty);
         slot.valid = false;
+        slot.dirty = false;
+        slot.flushing = false;
     }
+    cache.dirty_count -= dirty;
     cache.index.retain(|&(key, _), _| key != dev_key(dev));
     cache.sync_counters();
-    Ok(())
 }
 
 /// Returns a lock-free snapshot of global block cache statistics.

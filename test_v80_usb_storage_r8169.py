@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-FipSOs v8.0 End-to-End Verification Suite:
+FipSOs v8.0.1 End-to-End Verification Suite:
   - Simultaneous xHCI 3.0 coexistence: usb-kbd + usb-mouse + usb-storage (BOT/SCSI)
   - Auto-mount of USB Mass Storage at /mnt/usb0 (read seed file, write new file + sync)
-  - Host-side raw disk persistence verification after QEMU shutdown
+  - Multi-sector write and host-side raw disk persistence after QEMU shutdown
+  - DMA reclamation on detach and rejection of a 4096-byte logical sector device
   - Unified telemetry (/sys/fipsos/hwmon & GET /api/status) for usb_msc, xhci_hid, and r8169_self_test
   - Strict physical memory accounting: UsedFr delta = +0 frames
 """
@@ -23,11 +24,22 @@ REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 SATA_DISK = os.path.join(REPO_DIR, "build", "v80_test_sata.img")
 USB_DISK = os.path.join(REPO_DIR, "build", "v80_usb_stick.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v80_e2e_serial.log")
-QEMU_LOG = os.path.join(REPO_DIR, "build", "v80_e2e_qemu.log")
-RELEASE = "8.0.0-FipSOs"
-SEED_TEXT = "FipSOs v8.0 USB Mass Storage Seed OK"
+SERIAL_LOG = os.path.join(REPO_DIR, "build", "v801_e2e_serial.log")
+QEMU_LOG = os.path.join(REPO_DIR, "build", "v801_e2e_qemu.log")
+BAD_SECTOR_LOG = os.path.join(REPO_DIR, "build", "v801_e2e_bad_sector_serial.log")
+RELEASE = "8.0.1-FipSOs"
+SEED_TEXT = "FipSOs v8.0.1 USB Mass Storage Seed OK"
 WRITTEN_TEXT = "FipSOs_v80_USB_PERSIST_OK_2026"
+BULK_PAYLOAD = bytes(range(256)) * 32
+BULK_COPY = b'''local src = assert(io.open("/mnt/usb0/bulk_in.bin", "rb"))
+local payload = src:read(8192)
+src:close()
+assert(#payload == 8192)
+local dst = assert(io.open("/mnt/usb0/bulk_out.bin", "wb"))
+dst:write(payload)
+dst:close()
+print("V801_BULK_COPIED")
+'''
 
 
 def pick_free_port() -> int:
@@ -96,7 +108,7 @@ def create_fat32_usb_image(path: str, seed_content: bytes) -> None:
         fat_off = (part_start + reserved + fidx * fat_sectors) * 512
         struct.pack_into("<IIII", img, fat_off, 0x0FFFFFF8, 0x0FFFFFFF, 0x0FFFFFFF, 0x0FFFFFFF)
 
-    # 4. Data region: cluster 2 (root dir) and cluster 3 (usb_seed.txt)
+    # 4. Root directory and contiguous source data for a multi-sector copy.
     data_start = part_start + reserved + num_fats * fat_sectors
     root_off = data_start * 512
     entry = bytearray(32)
@@ -109,6 +121,31 @@ def create_fat32_usb_image(path: str, seed_content: bytes) -> None:
 
     file_off = (data_start + 1) * 512
     img[file_off:file_off + len(seed_content)] = seed_content
+
+    entry[:11] = b"BULK_IN BIN"
+    struct.pack_into("<H", entry, 26, 4)
+    struct.pack_into("<I", entry, 28, len(BULK_PAYLOAD))
+    img[root_off + 32:root_off + 64] = entry
+    chunk_count = len(BULK_PAYLOAD) // 512
+    for fidx in range(num_fats):
+        fat_off = (part_start + reserved + fidx * fat_sectors) * 512
+        for cluster in range(4, 4 + chunk_count):
+            next_cluster = cluster + 1 if cluster < 3 + chunk_count else 0x0FFFFFFF
+            struct.pack_into("<I", img, fat_off + cluster * 4, next_cluster)
+    bulk_off = (data_start + 2) * 512
+    img[bulk_off:bulk_off + len(BULK_PAYLOAD)] = BULK_PAYLOAD
+
+    script_cluster = 4 + chunk_count
+    entry[:11] = b"BULKCOPYLUA"
+    struct.pack_into("<H", entry, 26, script_cluster)
+    struct.pack_into("<I", entry, 28, len(BULK_COPY))
+    img[root_off + 64:root_off + 96] = entry
+    for fidx in range(num_fats):
+        fat_off = (part_start + reserved + fidx * fat_sectors) * 512
+        struct.pack_into("<I", img, fat_off + script_cluster * 4, 0x0FFFFFFF)
+    struct.pack_into("<I", img, fsi_off + 492, script_cluster + 1)
+    script_off = bulk_off + len(BULK_PAYLOAD)
+    img[script_off:script_off + len(BULK_COPY)] = BULK_COPY
 
     with open(path, "wb") as f:
         f.write(img)
@@ -183,23 +220,23 @@ def read_fat32_root_files_host(path: str) -> dict[str, bytes]:
     return files
 
 
-def read_log() -> str:
-    if not os.path.exists(SERIAL_LOG):
+def read_log(path: str = SERIAL_LOG) -> str:
+    if not os.path.exists(path):
         return ""
-    with open(SERIAL_LOG, "r", errors="replace") as f:
+    with open(path, "r", errors="replace") as f:
         return base.strip_ansi(f.read())
 
 
-def wait_log(needle: str, timeout: float = 40.0, start_pos: int = 0) -> int:
+def wait_log(needle: str, timeout: float = 40.0, start_pos: int = 0, path: str = SERIAL_LOG) -> int:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        txt = read_log()
+        txt = read_log(path)
         idx = txt.find(needle, start_pos)
         if idx != -1:
             return idx + len(needle)
         time.sleep(0.25)
-    tail = read_log()[-1200:]
-    raise TimeoutError(f"Timeout waiting for '{needle}' in {SERIAL_LOG}.\nTail:\n{tail}")
+    tail = read_log(path)[-1200:]
+    raise TimeoutError(f"Timeout waiting for '{needle}' in {path}.\nTail:\n{tail}")
 
 
 def query_used_frames(qmp: base.QmpClient, tag: str) -> int:
@@ -225,12 +262,35 @@ def http_req(port: int, method: str, path: str, headers: dict[str, str] | None =
         conn.close()
 
 
+def run_qemu(command: list[str], qmp_port: int, run, serial_log: str = SERIAL_LOG) -> None:
+    if os.path.exists(serial_log):
+        os.remove(serial_log)
+    with open(QEMU_LOG, "a") as qlog:
+        proc = subprocess.Popen(command, stdout=qlog, stderr=subprocess.STDOUT)
+    try:
+        qmp = base.QmpClient(qmp_port, timeout=25.0)
+        try:
+            run(qmp)
+            assert "return" in qmp.cmd("quit")
+        finally:
+            qmp.close()
+        assert proc.wait(timeout=15) == 0, "QEMU did not shut down cleanly"
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
 def main() -> int:
     assert os.path.exists(ISO_PATH), f"Missing ISO: {ISO_PATH}"
     create_blank_disk(SATA_DISK, 32)
     create_fat32_usb_image(USB_DISK, (SEED_TEXT + "\n").encode("ascii"))
-    if os.path.exists(SERIAL_LOG):
-        os.remove(SERIAL_LOG)
+    with open(QEMU_LOG, "w"):
+        pass
 
     qmp_port = pick_free_port()
     host_port = pick_free_port()
@@ -243,8 +303,8 @@ def main() -> int:
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0",
         "-device", "usb-mouse,bus=xhci.0",
-        "-drive", f"id=usbstick,file={USB_DISK},format=raw,if=none",
-        "-device", "usb-storage,bus=xhci.0,drive=usbstick",
+        "-drive", f"id=usbstick,file={USB_DISK},format=raw,if=none,cache=writeback",
+        "-device", "usb-storage,id=usb0,bus=xhci.0,drive=usbstick",
         "-cpu", "max",
         "-smp", "2",
         "-m", "512M",
@@ -259,48 +319,49 @@ def main() -> int:
         "-display", "none",
         "-no-reboot",
     ]
-    print(f"[v8.0] Launching QEMU (xHCI kbd+mouse+usb-storage, hostfwd 127.0.0.1:{host_port} -> :8080)...")
-    with open(QEMU_LOG, "w") as qlog:
-        proc = subprocess.Popen(qemu_cmd, stdout=qlog, stderr=subprocess.STDOUT)
+    print(f"[v8.0.1] Launching QEMU (xHCI kbd+mouse+usb-storage, hostfwd 127.0.0.1:{host_port} -> :8080)...")
 
-    try:
-        qmp = base.QmpClient(qmp_port, timeout=25.0)
-        wait_log("FipSOs v8.0 Framekernel", timeout=45.0)
+    def exercise_mounted_usb(qmp: base.QmpClient) -> None:
+        wait_log("FipSOs v8.0.1 Framekernel", timeout=45.0)
         wait_log("fipsos:/#", timeout=30.0)
         boot = read_log()
         assert "Teclado USB HID" in boot, "Missing USB HID Keyboard on xHCI"
         assert "Raton USB HID" in boot, "Missing USB HID Mouse on xHCI"
         assert "[ostd::bus::xhci::msc]" in boot, "Missing USB Mass Storage enumeration on xHCI"
         assert "montado en /mnt/usb0" in boot, "USB Mass Storage did not auto-mount at /mnt/usb0"
-        print("[v8.0] Coexistence Boot PASS: xHCI enumerated kbd + mouse + usb-storage -> /mnt/usb0.")
+        print("[v8.0.1] Coexistence Boot PASS: xHCI enumerated kbd + mouse + usb-storage -> /mnt/usb0.")
 
-        # 1. uname -a == 8.0.0-FipSOs
+        # 1. uname -a == 8.0.1-FipSOs
         pos = len(read_log())
         qmp.send_text("uname -a\n")
         wait_log(RELEASE, timeout=15.0, start_pos=pos)
-        print(f"[v8.0] uname -a PASS: {RELEASE}")
+        print(f"[v8.0.1] uname -a PASS: {RELEASE}")
 
         # 2. Read seed file from /mnt/usb0/usb_seed.txt
         pos = len(read_log())
         qmp.send_text("cat /mnt/usb0/usb_seed.txt\n")
         wait_log(SEED_TEXT, timeout=15.0, start_pos=pos)
-        print("[v8.0] USB MSC Read PASS: /mnt/usb0/usb_seed.txt verified.")
+        print("[v8.0.1] USB MSC Read PASS: /mnt/usb0/usb_seed.txt verified.")
 
         # 3. Write new file /mnt/usb0/fipsos_v80_written.txt + sync + read back
-        pos = len(read_log())
         qmp.send_text(f"echo {WRITTEN_TEXT} > /mnt/usb0/fipsos_v80_written.txt\n")
         time.sleep(0.6)
+        pos = len(read_log())
+        qmp.send_text("lua /mnt/usb0/bulkcopy.lua\n")
+        wait_log("V801_BULK_COPIED", timeout=20.0, start_pos=pos)
+        pos = len(read_log())
         qmp.send_text("sync\n")
-        time.sleep(0.6)
+        wait_log("sync: Cache de bloques LRU volcada", timeout=15.0, start_pos=pos)
+        pos = len(read_log())
         qmp.send_text("cat /mnt/usb0/fipsos_v80_written.txt\n")
         wait_log(WRITTEN_TEXT, timeout=15.0, start_pos=pos)
-        print("[v8.0] USB MSC Write+Sync PASS: /mnt/usb0/fipsos_v80_written.txt written and read back.")
+        print("[v8.0.1] USB MSC Write+Sync PASS: /mnt/usb0/fipsos_v80_written.txt written and read back.")
 
         # 4. Exercise USB HID mouse after MSC I/O to verify zero disruption
         qmp.cmd("input-send-event", {"events": [{"type": "rel", "data": {"axis": "x", "value": 16}}]})
         time.sleep(0.2)
 
-        # 5. Check /sys/fipsos/hwmon for [USB-MSC] and r8169_self_test=PASS 4/4
+        # 5. Check /sys/fipsos/hwmon for [USB-MSC] and r8169_self_test=PASS 6/6
         pos = len(read_log())
         qmp.send_text("cat /sys/fipsos/hwmon\n")
         time.sleep(0.6)
@@ -308,17 +369,17 @@ def main() -> int:
         end_pos = wait_log("V80_HW_END", timeout=15.0, start_pos=pos)
         hw = read_log()[pos:end_pos]
         assert "[USB-MSC]" in hw and "/mnt/usb0" in hw, f"USB-MSC missing in hwmon:\n{hw}"
-        assert "r8169_self_test=PASS 4/4" in hw, f"r8169_self_test missing/failed in hwmon:\n{hw}"
-        print("[v8.0] hwmon PASS: [USB-MSC] (/mnt/usb0) and r8169_self_test=PASS 4/4 verified.")
+        assert "r8169_self_test=PASS 6/6" in hw, f"r8169_self_test missing/failed in hwmon:\n{hw}"
+        print("[v8.0.1] hwmon PASS: [USB-MSC] (/mnt/usb0) and r8169_self_test=PASS 6/6 verified.")
 
         # 6. Warmup UsedFr, start webpanel, verify GET /api/status, stop webpanel, check UsedFr delta = +0
         _ = query_used_frames(qmp, "V80_WARMUP")
         used_before = query_used_frames(qmp, "V80_BEFORE")
-        print(f"[v8.0] Baseline UsedFr (before webpanel): {used_before}")
+        print(f"[v8.0.1] Baseline UsedFr (before webpanel): {used_before}")
 
         pos = len(read_log())
         qmp.send_text("webpanel start\n")
-        wait_log("Panel Web Hibrido FipSOs v8.0 ACTIVO", timeout=15.0, start_pos=pos)
+        wait_log("Panel Web Hibrido FipSOs v8.0.1 ACTIVO", timeout=15.0, start_pos=pos)
         tok_pos = wait_log("Token activo: ", timeout=15.0, start_pos=pos)
         deadline = time.monotonic() + 5.0
         token_line = ""
@@ -335,15 +396,15 @@ def main() -> int:
         js = json.loads(data.decode("utf-8"))
         assert js["version"] == RELEASE, js
         drv = js["drivers"]
-        assert drv["r8169_self_test"]["passed"] is True and drv["r8169_self_test"]["checks"] == 4, drv
+        assert drv["r8169_self_test"]["passed"] is True and drv["r8169_self_test"]["checks"] == 6, drv
         msc = drv["usb_msc"]
         assert msc["present"] is True and msc["mounted"] is True and msc["mount_point"] == "/mnt/usb0", msc
         assert msc["capacity_mib"] >= 30, msc
         hid = drv["xhci_hid"]
         assert hid["kbd"] >= 1 and hid["mouse"] >= 1 and hid["events"] > 0, hid
         print(
-            f"[v8.0] GET /api/status PASS: usb_msc={msc['vendor']} {msc['product']} "
-            f"({msc['capacity_mib']} MiB @ {msc['mount_point']}), r8169_self_test=PASS (4/4), "
+            f"[v8.0.1] GET /api/status PASS: usb_msc={msc['vendor']} {msc['product']} "
+            f"({msc['capacity_mib']} MiB @ {msc['mount_point']}), r8169_self_test=PASS (6/6), "
             f"xhci_hid=kbd:{hid['kbd']}/mouse:{hid['mouse']}/ev:{hid['events']}"
         )
 
@@ -352,15 +413,22 @@ def main() -> int:
         wait_log("Panel Web detenido limpiamente", timeout=15.0, start_pos=pos)
         used_after = query_used_frames(qmp, "V80_AFTER")
         delta = used_after - used_before
-        print(f"[v8.0] UsedFr before={used_before}, after={used_after}, delta={delta:+d} frames")
+        print(f"[v8.0.1] UsedFr before={used_before}, after={used_after}, delta={delta:+d} frames")
         assert delta == 0, f"Memory leak detected: UsedFr delta = {delta:+d}"
-        qmp.close()
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        pos = len(read_log())
+        assert "return" in qmp.cmd("device_del", {"id": "usb0"})
+        wait_log("Disable Slot completado", timeout=15.0, start_pos=pos)
+        used_detached = query_used_frames(qmp, "V801_DETACHED")
+        dma_frames = 8  # Output/input contexts, EP0, bulk ring and four bounce pages.
+        detach_delta = used_detached - (used_after - dma_frames)
+        print(f"[v8.0.1] USB detach: {used_after - used_detached} DMA frames reclaimed, UsedFr delta = {detach_delta:+d} frames")
+        assert detach_delta == 0, f"USB detach leaked frames: {detach_delta:+d}"
+        pos = len(read_log())
+        qmp.send_text("cat /mnt/usb0/usb_seed.txt\n")
+        wait_log("fipsos:/#", timeout=15.0, start_pos=pos)
+        assert SEED_TEXT not in read_log()[pos:], "Detached FAT32 volume still exposes cached storage"
+
+    run_qemu(qemu_cmd, qmp_port, exercise_mounted_usb)
 
     # 7. Host-side persistence verification on raw USB disk image
     host_files = read_fat32_root_files_host(USB_DISK)
@@ -369,9 +437,31 @@ def main() -> int:
     )
     persisted = host_files["fipsos_v80_written.txt"].decode("ascii", errors="replace").strip()
     assert persisted == WRITTEN_TEXT, f"Host-side content mismatch: expected {WRITTEN_TEXT!r}, got {persisted!r}"
-    print(f"[v8.0] Host Persistence PASS: fipsos_v80_written.txt == {persisted!r} on raw USB image!")
+    print(f"[v8.0.1] Host Persistence PASS: fipsos_v80_written.txt == {persisted!r} on raw USB image!")
 
-    print("\n=== FipSOs v8.0 E2E Suite (xHCI USB MSC + HID + r8169 Self-Test): ALL PASS ===")
+    assert host_files.get("bulk_out.bin") == BULK_PAYLOAD, "Multi-sector copy corrupted on disk"
+    print("[v8.0.1] Host Persistence PASS: 8 KiB binary copy verified after shutdown.")
+
+    def reject_unsupported_sector_size(qmp: base.QmpClient) -> None:
+        wait_log("fipsos:/#", timeout=45.0, path=BAD_SECTOR_LOG)
+        boot = read_log(BAD_SECTOR_LOG)
+        assert "se requiere 512B/sector" in boot, boot[-1200:]
+        assert "Disable Slot completado durante enumeracion" in boot, boot[-1200:]
+        assert "montado en /mnt/usb0" not in boot, "Unsupported disk was mounted"
+        assert "Teclado USB HID" in boot and "Raton USB HID" in boot
+        pos = len(boot)
+        qmp.send_text("uname -r\n")
+        wait_log(RELEASE, timeout=15.0, start_pos=pos, path=BAD_SECTOR_LOG)
+
+    unsupported_cmd = [
+        arg + ",logical_block_size=4096,physical_block_size=4096" if arg.startswith("usb-storage,") else arg
+        for arg in qemu_cmd
+    ]
+    unsupported_cmd[unsupported_cmd.index("-serial") + 1] = f"file:{BAD_SECTOR_LOG}"
+    run_qemu(unsupported_cmd, qmp_port, reject_unsupported_sector_size, serial_log=BAD_SECTOR_LOG)
+    print("[v8.0.1] Unsupported 4 KiB sectors rejected and slot disabled. HID stayed available.")
+
+    print("\n=== FipSOs v8.0.1 E2E Suite (xHCI USB MSC + HID + r8169 Self-Test): ALL PASS ===")
     return 0
 
 

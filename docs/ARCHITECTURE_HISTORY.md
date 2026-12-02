@@ -189,6 +189,16 @@ The warning-denied Rust check and the USB image build with strict C/C++ warnings
   - Serialized complete COM1 buffers/lines atomically via `write_bytes_atomic` under an IRQ-safe spinlock (`without_interrupts` + `SERIAL_LOCK`), eliminating SMP byte interleaving between concurrent Ring 3 processes.
   - Exposed live `usb_msc` telemetry and `r8169_self_test` across `/sys/fipsos/hwmon`, `/api/status`, and the Web Panel, and synchronized all banners and `uname` to `8.0.0-FipSOs`.
 
+### v8.0.1 — USB BOT recovery, Realtek initialization and SMP serial
+
+USB MSC uses a 16 KiB-aligned DMA bounce buffer and checks each Bulk TRB against the physical 64 KiB boundary. BOT validates the transferred CSW length, signature, tag and residue. A failed SCSI command requests sense data. A phase error or invalid CSW triggers the class reset and clears both Bulk endpoint halts. Enumeration failure and unplug retain the DMA buffers until xHCI confirms Disable Slot or a controller halt. Unplug invalidates only the USB block cache and removes the FAT32 volume from lookup. Sync drains USB writeback and issues SCSI SYNCHRONIZE CACHE after writes.
+
+The legacy Realtek driver decodes full PCI BARs, checks 256-byte DMA ring alignment, programs protected registers between Cfg9346 unlock and lock, and publishes descriptor ownership after the descriptor contents and payload. RTL8125 remains identified as pending because its TxPoll and interrupt registers differ. The Intel NIC retains priority.
+
+COM1 serializes lines of up to 256 bytes and divides longer output into bounded records. The syscall write path services maskable IRQs while waiting for COM1. Fatal Ring 0 diagnostics use a bounded emergency path independent of the normal writer token. The boot banner, framebuffer and userspace report FipSOs v8.0.1 and uname reports 8.0.1-FipSOs.
+
+The warning-denied workspace check and hybrid USB build passed. QEMU verified a persistent 8 KiB copy after shutdown, rejected a device with 4096-byte logical sectors without interrupting HID, and recovered eight DMA frames on USB detach. The web panel lifecycle and the detach accounting each measured UsedFr delta = +0 frames. The Realtek self-test passed all six hardware-free checks.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

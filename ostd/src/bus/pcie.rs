@@ -331,44 +331,59 @@ pub const fn realtek_gbe_pending_label(vendor_id: u16, device_id: u16) -> Option
         0x8168 => Some("Realtek RTL8168/8111 GbE (r8169)"),
         0x8111 => Some("Realtek RTL8111 GbE (r8169)"),
         0x8136 => Some("Realtek RTL810xE FE (r8169)"),
-        0x8125 => Some("Realtek RTL8125 2.5GbE (r8169)"),
+        0x8125 => Some("Realtek RTL8125 2.5GbE (r8169-pending)"),
         0x8169 => Some("Realtek RTL8169 GbE (r8169)"),
         _ => None,
     }
 }
 
-/// Reads a 32-bit or 64-bit MMIO BAR at `bar_offset` (`0x10` for BAR0, `0x18` for BAR2).
-pub fn read_mmio_bar_at(bus: u8, device: u8, function: u8, bar_offset: u8) -> Option<u64> {
-    let low = pci_read_u32(bus, device, function, bar_offset);
-    if low == 0xFFFF_FFFF || (low & 0x1) != 0 {
+pub(crate) const fn decode_mmio_bar(low: u32, high: u32) -> Option<u64> {
+    if low == u32::MAX || low & 1 != 0 {
         return None;
     }
-    let bar_type = (low >> 1) & 0x3;
-    let phys = if bar_type == 0x2 {
-        let high = pci_read_u32(bus, device, function, bar_offset + 4);
-        ((high as u64) << 32) | ((low & 0xFFFF_FFF0) as u64)
-    } else {
-        (low & 0xFFFF_FFF0) as u64
+    let low_addr = (low & !0xf) as u64;
+    let phys = match (low >> 1) & 3 {
+        0 => low_addr,
+        2 if high != u32::MAX => ((high as u64) << 32) | low_addr,
+        _ => return None,
     };
     if phys == 0 { None } else { Some(phys) }
 }
 
-/// Probes the PCI/PCIe bus for a Realtek `r8169` family NIC (`0x10EC:0x8168/8111/8136/8125/8169`).
-pub fn probe_r8169_nic() -> Option<(PciDevice, u64, u16)> {
+/// Walks complete BAR entries so a 64-bit BAR's upper half cannot be selected as its own BAR.
+fn realtek_mmio_bar(dev: PciDevice) -> Option<u64> {
+    let mut bars = [None; 3];
+    let read = |offset| pci_read_u32(dev.bus, dev.device, dev.function, offset);
+    let mut index = 0;
+    while index < bars.len() {
+        let offset = 0x10 + (index as u8) * 4;
+        let low = read(offset);
+        let wide = low & 7 == 4;
+        bars[index] = decode_mmio_bar(low, if wide { read(offset + 4) } else { 0 });
+        index += if wide { 2 } else { 1 };
+    }
+    bars[2].or(bars[1]).or(bars[0])
+}
+
+/// Finds a supported legacy Realtek PCI NIC without changing PCI command or MMIO registers.
+pub(crate) fn probe_r8169_nic() -> Option<(PciDevice, u64)> {
     let mut found = None;
     for_each_pci_func(|dev| {
-        if realtek_gbe_pending_label(dev.vendor_id, dev.device_id).is_some() {
-            let pci_cmd = enable_bus_master_and_mmio(dev.bus, dev.device, dev.function);
-            let mmio_phys = read_mmio_bar_at(dev.bus, dev.device, dev.function, 0x18)
-                .or_else(|| read_mmio_bar_at(dev.bus, dev.device, dev.function, 0x10));
-            if let Some(phys) = mmio_phys {
-                found = Some((dev, phys, pci_cmd));
+        if dev.class_code == 2 && dev.subclass == 0
+            && dev.vendor_id == 0x10ec && r8169_legacy_device(dev.device_id)
+        {
+            if let Some(phys) = realtek_mmio_bar(dev) {
+                found = Some((dev, phys));
                 return true;
             }
         }
         false
     });
     found
+}
+
+pub(crate) const fn r8169_legacy_device(device: u16) -> bool {
+    matches!(device, 0x8168 | 0x8111 | 0x8136 | 0x8169)
 }
 
 /// Updates command bits without acknowledging write-one-to-clear PCI status bits.
@@ -403,9 +418,9 @@ pub fn probe_rtl8139_nic() -> Option<(PciDevice, u16)> {
 pub fn probe_realtek_gbe_pending() -> Option<(PciDevice, &'static str)> {
     let mut found = None;
     for_each_pci_func(|dev| {
-        if let Some(label) = realtek_gbe_pending_label(dev.vendor_id, dev.device_id) {
-            found = Some((dev, label));
-            return true;
+        if dev.vendor_id == 0x10ec && dev.device_id == 0x8125 {
+            found = realtek_gbe_pending_label(dev.vendor_id, dev.device_id).map(|label| (dev, label));
+            return found.is_some();
         }
         false
     });

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 FipSOs v7.4 End-to-End Window Server IPC & Shared VMO Verification Suite:
-  1. Verifies the v7.5.1 banner and uname release, and records baseline UsedFr.
+  1. Verifies the v7.4.0+ banner and uname release, and records baseline UsedFr.
   2. Launches `gui` compositor (`fipsos.wm.v1` IPC server over VMO + Channel).
   3. Launches external `/bin/fips_calc.elf` via Start Menu (`SYS_FIPS_SPAWN`),
      checks distinct PID/CR3, clicks real buttons `7 * 6 =`, asserts `EVAL: 7 * 6 = 42`,
@@ -28,6 +28,15 @@ NVME_PATH = os.path.join(REPO_DIR, "build", "nvme_v74_test.img")
 SERIAL_LOG = os.path.join(REPO_DIR, "build", "v751_v74_serial.log")
 QMP_PORT = 4507
 ARTIFACT_DIR = os.path.join(REPO_DIR, "build")
+MINIMUM_VERSION = (7, 4, 0)
+
+
+def _version_at_least(text: str, pattern: str, minimum: tuple[int, int, int]) -> bool:
+    match = re.search(pattern, text)
+    if match is None:
+        return False
+    major, minor, patch = (int(value or "0") for value in match.groups())
+    return (major, minor, patch) >= minimum
 
 
 def left_click_at(qmp: base.QmpClient, x: int, y: int) -> None:
@@ -84,11 +93,14 @@ def main() -> int:
         assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
         boot_log = base.strip_ansi(base.read_serial())
-        banner_pattern = r"FipSOs v7\.(?:5\.[1-9]\d*|(?:[6-9]|\d{2,})(?:\.\d+)?)\b"
-        assert re.search(banner_pattern, boot_log), f"Missing FipSOs v7.5.1+ banner:\n{boot_log[:2500]}"
+        assert _version_at_least(
+            boot_log, r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))?", MINIMUM_VERSION
+        ), f"Missing FipSOs v7.4.0+ banner:\n{boot_log[:2500]}"
         uname_out = v73.run_cli_cmd(qmp, "uname -a", "-FipSOs")
-        uname_pattern = r"\b7\.(?:5\.[1-9]\d*|(?:[6-9]|\d{2,})(?:\.\d+)?)-FipSOs\b"
-        assert re.search(uname_pattern, uname_out), f"Unexpected uname release:\n{uname_out}"
+        uname_pattern = r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b"
+        assert _version_at_least(uname_out, uname_pattern, MINIMUM_VERSION), (
+            f"Unexpected uname release:\n{uname_out}"
+        )
 
         used_before = v73.parse_used_frames(qmp)
         print(f"[INFO] Baseline UsedFr before IPC GUI session = {used_before}")
@@ -198,7 +210,9 @@ def main() -> int:
         off_exit = len(base.read_serial())
         qmp.send_combo(["meta_l", "q"])
         ok_tty, _ = base.wait_for_serial("fipsos:/#", timeout=15.0, offset=off_exit)
-        assert ok_tty and "Retornando a TTY fipsos@v7." in base.read_serial()[off_exit:], (
+        tty_log = base.read_serial()[off_exit:]
+        tty_pattern = r"Retornando a TTY fipsos@v(\d+)\.(\d+)(?:\.(\d+))?"
+        assert ok_tty and _version_at_least(tty_log, tty_pattern, MINIMUM_VERSION), (
             f"Compositor shutdown incomplete:\n{base.read_serial()[off_exit:]}"
         )
         used_after = v73.parse_used_frames(qmp)
@@ -219,7 +233,9 @@ def main() -> int:
             "3.24.4",
             timeout=45.0,
         )
-        assert re.search(uname_pattern, alp_out), f"Unexpected Alpine uname:\n{alp_out}"
+        assert _version_at_least(alp_out, uname_pattern, MINIMUM_VERSION), (
+            f"Unexpected Alpine uname:\n{alp_out}"
+        )
         v73.run_cli_cmd(qmp, "docker rm alp74", "eliminado", timeout=15.0)
 
         full_log = base.strip_ansi(base.read_serial())

@@ -67,7 +67,7 @@ struct VmoRingHeader {
 void print_banner(void) {
     static const char banner_msg[] =
         "\n\033[1;36m======================================================================\033[0m\n"
-        "\033[1;32m  FipSOs v8.0 Framekernel (x86_64 SMP | xHCI HID+MSC | r8169/rtl8139/e1000e | Web Panel)\033[0m\n"
+        "\033[1;32m  FipSOs v8.0.1 Framekernel (x86_64 SMP | xHCI HID+MSC | r8169/rtl8139/e1000e | Web Panel)\033[0m\n"
         "\033[1;33m  Polyglot Kernel: ASM + C11 + Rust + C++20 | System V ABI | Modular Shell\033[0m\n"
         "\033[1;35m  Boot: UEFI/BIOS Hybrid Bare-Metal Ready\033[0m\n"
         "\033[1;36m======================================================================\033[0m\n"
@@ -394,7 +394,10 @@ static void cmd_curl(const char* url) {
 }
 
 static void cmd_sync(void) {
-    syscall(SYS_sync);
+    if (syscall(SYS_sync) < 0) {
+        perror("sync");
+        return;
+    }
     int fb_fd = open("/dev/fb0", O_RDWR);
     if (fb_fd >= 0) {
         ioctl(fb_fd, DISK_IOCTL_SAVE_NOTE, 1);
