@@ -203,7 +203,7 @@ pub fn recvfrom(sid: u64, out: &mut [u8], nonblock: bool) -> Result<(usize, [u8;
 
     let deadline = crate::time::tsc_deadline_ms(timeout_ms);
     while !crate::time::tsc_expired(deadline) {
-        let nic_ep = super::e1000::irq_epoch();
+        let nic_ep = super::hal::irq_epoch();
         let rx_ep = UDP_RX_EPOCH.load(Ordering::Acquire);
         let _ = super::rx_dispatch::drain_nic_frames(8);
         {

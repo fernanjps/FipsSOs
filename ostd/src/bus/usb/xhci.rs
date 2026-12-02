@@ -1,39 +1,34 @@
+//! xHCI USB 3.0 Host Controller Driver (`PCI Class 0x0C:0x03:0x30`).
+//!
+//! Manages controller reset (`USBCMD.HCRST`), DCBAA, Scratchpad Buffers, Command/Event Rings,
+//! ERST, MSI vector `0x44`, root port HID Boot enumeration, and non-blocking Event Ring draining.
+
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::bus::pcie::{DiscoveredUsbDevice, PciDevice};
 use crate::mm::dma::VmFrame;
 use crate::mm::{map_kernel_mmio, PhysAddr, VirtAddr};
 use crate::sync::SpinLock;
-use super::xhci_hid::{
-    arm_interrupt_in, enumerate_port, write_mmio_u64, HidDeviceKind, XhciHidSlot, XhciRingCtx,
-    COMP_SHORT_PACKET, COMP_STALL, COMP_SUCCESS, COMP_USB_TX_ERR, EVENT_RING_ENTRIES,
-    TRB_TYPE_TRANSFER_EVENT,
+
+pub use super::hid::{decode_hid_boot_keycode, handle_hid_kbd_report, parse_hid_mouse_report, process_hid_boot_report};
+use super::xhci_enum::{arm_interrupt_in, enumerate_port, HidDeviceKind, XhciHidSlot, XhciRingCtx};
+use super::xhci_regs::{
+    perform_bios_handoff, write_mmio_u64, COMP_SHORT_PACKET, COMP_STALL, COMP_SUCCESS,
+    COMP_USB_TX_ERR, EVENT_RING_ENTRIES, PORT_REG_STRIDE, PORTSC_CCS, PORTSC_PP, REG_CAP_VER,
+    REG_CONFIG, REG_CRCR, REG_DBOFF, REG_DCBAAP, REG_HCCPARAMS1, REG_HCSPARAMS1, REG_HCSPARAMS2,
+    REG_PORT_BASE, REG_RTSOFF, REG_USBCMD, REG_USBSTS, TRB_TYPE_TRANSFER_EVENT, XHCI_MMIO_SIZE,
 };
-pub use super::xhci_hid::{decode_hid_boot_keycode, handle_hid_kbd_report, process_hid_boot_report};
-use super::{UsbControllerKind, UsbControllerTelemetry, USB_CONTROLLERS, USB_CTRL_TIMEOUT_MS, USB_INITIALIZED};
+use super::{UsbControllerKind, UsbControllerTelemetry, USB_CTRL_TIMEOUT_MS, USB_INITIALIZED};
 
-pub const XHCI_MMIO_SIZE: usize = 0x10000;
 const HID_BUFFER_CAPACITY: usize = 256;
+const MAX_SCRATCHPAD_BUFS: usize = 64;
 
-// Capability Register Offsets
-const REG_CAP_VER: u64 = 0x00;
-const REG_HCSPARAMS1: u64 = 0x04;
-const REG_HCCPARAMS1: u64 = 0x10;
-const REG_DBOFF: u64 = 0x14;
-const REG_RTSOFF: u64 = 0x18;
+static XHCI_IRQ_PENDING: AtomicBool = AtomicBool::new(false);
+static XHCI_MSI_IRQS: AtomicU64 = AtomicU64::new(0);
+static XHCI_HID_KBD_EVENTS: AtomicU64 = AtomicU64::new(0);
+static XHCI_HID_MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
 
-// Operational Register Offsets
-const REG_USBCMD: u64 = 0x00;
-const REG_USBSTS: u64 = 0x04;
-const REG_CRCR: u64 = 0x18;
-const REG_DCBAAP: u64 = 0x30;
-const REG_CONFIG: u64 = 0x38;
-const REG_PORT_BASE: u64 = 0x400;
-const PORT_REG_STRIDE: u64 = 0x10;
-
-const PORTSC_CCS: u32 = 1 << 0;
-const PORTSC_PP: u32 = 1 << 9;
-
+#[derive(Debug, Clone, Copy)]
 pub struct XhciTelemetry {
     pub present: bool,
     pub vendor_id: u16,
@@ -48,6 +43,10 @@ pub struct XhciTelemetry {
     pub active_ports: u8,
     pub hid_keyboards: u8,
     pub hid_mice: u8,
+    pub hid_kbd_events: u64,
+    pub hid_mouse_events: u64,
+    pub hid_total_events: u64,
+    pub msi_irqs: u64,
     pub halted: bool,
 }
 
@@ -64,6 +63,8 @@ struct XhciState {
     active_ports: u8,
     halted: bool,
     _dcbaa_frame: Option<VmFrame>,
+    _scratchpad_array: Option<VmFrame>,
+    _scratchpad_bufs: Vec<VmFrame>,
     _cmd_ring_frame: Option<VmFrame>,
     event_ring_frame: Option<VmFrame>,
     _erst_frame: Option<VmFrame>,
@@ -91,6 +92,8 @@ impl XhciState {
             active_ports: 0,
             halted: true,
             _dcbaa_frame: None,
+            _scratchpad_array: None,
+            _scratchpad_bufs: Vec::new(),
             _cmd_ring_frame: None,
             event_ring_frame: None,
             _erst_frame: None,
@@ -125,21 +128,55 @@ impl XhciState {
 
 static XHCI_DRIVER: SpinLock<XhciState> = SpinLock::new(XhciState::new());
 
+/// Lock-free xHCI MSI/MSI-X ISR hook (vector `0x44`).
+pub fn on_msi_irq() {
+    XHCI_IRQ_PENDING.store(true, Ordering::Release);
+    XHCI_MSI_IRQS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Allocates xHCI Scratchpad Buffer Array and backing pages if `Max Scratchpad Bufs > 0`.
+fn setup_scratchpads(dcbaa: &VmFrame, hcsparams2: u32) -> (Option<VmFrame>, Vec<VmFrame>) {
+    let hi = ((hcsparams2 >> 21) & 0x1F) as usize;
+    let lo = ((hcsparams2 >> 27) & 0x1F) as usize;
+    let count = ((hi << 5) | lo).min(MAX_SCRATCHPAD_BUFS);
+    if count == 0 {
+        return (None, Vec::new());
+    }
+    let Ok(arr_frame) = VmFrame::allocate() else {
+        return (None, Vec::new());
+    };
+    let mut bufs = Vec::with_capacity(count);
+    unsafe {
+        core::ptr::write_bytes(arr_frame.vaddr() as *mut u8, 0, 4096);
+        let arr_ptr = arr_frame.vaddr() as *mut u64;
+        for i in 0..count {
+            let Ok(page) = VmFrame::allocate() else {
+                break;
+            };
+            core::ptr::write_bytes(page.vaddr() as *mut u8, 0, 4096);
+            core::ptr::write_volatile(arr_ptr.add(i), page.paddr());
+            bufs.push(page);
+        }
+        core::ptr::write_volatile(dcbaa.vaddr() as *mut u64, arr_frame.paddr());
+    }
+    (Some(arr_frame), bufs)
+}
+
 pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
     let capbase = map_kernel_mmio(usb.bar0_phys, XHCI_MMIO_SIZE);
 
-    // 1. Read Capability Registers via 32-bit aligned MMIO reads (per xHCI spec & QEMU xhci_cap_ops)
-    let (caplength, hciversion, hcsparams1, hccparams1, dboff, rtsoff) = unsafe {
+    let (caplength, hciversion, hcsparams1, hcsparams2, hccparams1, dboff, rtsoff) = unsafe {
         let cap_ptr = capbase as *const u8;
         let cap_ver = core::ptr::read_volatile(cap_ptr.add(REG_CAP_VER as usize) as *const u32);
         let raw_caplen = (cap_ver & 0xFF) as u8;
         let caplen = if raw_caplen >= 0x20 { raw_caplen } else { 0x40 };
         let ver = ((cap_ver >> 16) & 0xFFFF) as u16;
         let hcs1 = core::ptr::read_volatile(cap_ptr.add(REG_HCSPARAMS1 as usize) as *const u32);
+        let hcs2 = core::ptr::read_volatile(cap_ptr.add(REG_HCSPARAMS2 as usize) as *const u32);
         let hcc1 = core::ptr::read_volatile(cap_ptr.add(REG_HCCPARAMS1 as usize) as *const u32);
         let db = core::ptr::read_volatile(cap_ptr.add(REG_DBOFF as usize) as *const u32);
         let rts = core::ptr::read_volatile(cap_ptr.add(REG_RTSOFF as usize) as *const u32);
-        (caplen as u64, ver, hcs1, hcc1, db, rts)
+        (caplen as u64, ver, hcs1, hcs2, hcc1, db, rts)
     };
 
     let opbase = capbase + caplength;
@@ -149,25 +186,23 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
     let max_ports = (((hcsparams1 >> 24) & 0xFF) as u8).min(64);
     let ctx_size = if (hccparams1 & (1 << 2)) != 0 { 64 } else { 32 };
 
-    // 2. Perform BIOS Handoff via Extended Capabilities (MMIO xECP in BAR0)
     let xecp = ((hccparams1 >> 16) & 0xFFFF) as u16;
     perform_bios_handoff(capbase, xecp);
 
-    // 3. Halt & Reset Host Controller (HCRST) with 100 ms TSC timeout
+    // Halt & Reset Host Controller (USBCMD.HCRST)
     unsafe {
         let usbcmd = core::ptr::read_volatile((opbase + REG_USBCMD) as *const u32);
         core::ptr::write_volatile((opbase + REG_USBCMD) as *mut u32, usbcmd & !0x01);
-        let halt_deadline = crate::time::tsc_deadline_ms(USB_CTRL_TIMEOUT_MS);
-        while !crate::time::tsc_expired(halt_deadline) {
-            let usbsts = core::ptr::read_volatile((opbase + REG_USBSTS) as *const u32);
-            if (usbsts & 0x01) != 0 {
+        let halt_dl = crate::time::tsc_deadline_ms(USB_CTRL_TIMEOUT_MS);
+        while !crate::time::tsc_expired(halt_dl) {
+            if (core::ptr::read_volatile((opbase + REG_USBSTS) as *const u32) & 0x01) != 0 {
                 break;
             }
             core::hint::spin_loop();
         }
-        core::ptr::write_volatile((opbase + REG_USBCMD) as *mut u32, 1 << 1); // HCRST
-        let reset_deadline = crate::time::tsc_deadline_ms(USB_CTRL_TIMEOUT_MS);
-        while !crate::time::tsc_expired(reset_deadline) {
+        core::ptr::write_volatile((opbase + REG_USBCMD) as *mut u32, 1 << 1);
+        let reset_dl = crate::time::tsc_deadline_ms(USB_CTRL_TIMEOUT_MS);
+        while !crate::time::tsc_expired(reset_dl) {
             let cmd = core::ptr::read_volatile((opbase + REG_USBCMD) as *const u32);
             let sts = core::ptr::read_volatile((opbase + REG_USBSTS) as *const u32);
             if (cmd & (1 << 1)) == 0 && (sts & (1 << 11)) == 0 {
@@ -177,11 +212,12 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
         }
     }
 
-    // 4. Allocate contiguous physical DMA frames for DCBAA, Command Ring, and Event Ring
     let dcbaa_frame = VmFrame::allocate().ok();
     let cmd_ring_frame = VmFrame::allocate().ok();
     let event_ring_frame = VmFrame::allocate().ok();
     let erst_frame = VmFrame::allocate().ok();
+    let mut scratchpad_array = None;
+    let mut scratchpad_bufs = Vec::new();
 
     if let (Some(ref dcbaa), Some(ref cmd_ring), Some(ref ev_ring), Some(ref erst)) =
         (&dcbaa_frame, &cmd_ring_frame, &event_ring_frame, &erst_frame)
@@ -191,7 +227,13 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
             core::ptr::write_bytes(cmd_ring.vaddr() as *mut u8, 0, 4096);
             core::ptr::write_bytes(ev_ring.vaddr() as *mut u8, 0, 4096);
             core::ptr::write_bytes(erst.vaddr() as *mut u8, 0, 4096);
+        }
+        let (sp_arr, sp_bufs) = setup_scratchpads(dcbaa, hcsparams2);
+        let sp_count = sp_bufs.len();
+        scratchpad_array = sp_arr;
+        scratchpad_bufs = sp_bufs;
 
+        unsafe {
             core::ptr::write_volatile((opbase + REG_CONFIG) as *mut u32, max_slots as u32);
             write_mmio_u64(opbase + REG_DCBAAP, dcbaa.paddr());
             write_mmio_u64(opbase + REG_CRCR, cmd_ring.paddr() | 1);
@@ -208,12 +250,16 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
             core::ptr::write_volatile((ir0 + 0x00) as *mut u32, 0x02); // IMAN IE=1
         }
         crate::early_println!(
-            "[ostd::bus::xhci] Anillos DMA xHCI configurados (DCBAAP={:#x}, CRCR={:#x}, ERSTBA={:#x}, ERDP={:#x})",
-            dcbaa.paddr(), cmd_ring.paddr(), erst.paddr(), ev_ring.paddr()
+            "[ostd::bus::xhci] Anillos DMA xHCI configurados (DCBAAP={:#x}, CRCR={:#x}, ERSTBA={:#x}, Scratchpads={})",
+            dcbaa.paddr(), cmd_ring.paddr(), erst.paddr(), sp_count
         );
     }
 
-    // 5. Start Host Controller (USBCMD: RS = 1, INTE = 1)
+    // Attempt MSI/MSI-X binding on vector 0x44 (graceful fallback to polling if unavailable)
+    let dest_apic = crate::arch::x86_64::ioapic::bsp_apic_id();
+    let _ = crate::bus::msi::enable_msi_or_msix(usb.dev, 0x44, dest_apic, false, "xhci-usb3");
+
+    // Start Host Controller (USBCMD: RS = 1, INTE = 1)
     let is_running = unsafe {
         let cmd = core::ptr::read_volatile((opbase + REG_USBCMD) as *const u32);
         core::ptr::write_volatile((opbase + REG_USBCMD) as *mut u32, cmd | 0x05);
@@ -221,7 +267,6 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
         (sts & 0x01) == 0
     };
 
-    // 6. Power on root hub ports, detect CCS == 1, and enumerate USB HID slots (Keyboard / Mouse)
     let mut active_ports = 0u8;
     let mut hid_slots = Vec::new();
     let mut ev_dequeue = 0usize;
@@ -292,6 +337,8 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
         guard.active_ports = active_ports;
         guard.halted = !is_running;
         guard._dcbaa_frame = dcbaa_frame;
+        guard._scratchpad_array = scratchpad_array;
+        guard._scratchpad_bufs = scratchpad_bufs;
         guard._cmd_ring_frame = cmd_ring_frame;
         guard.event_ring_frame = event_ring_frame;
         guard._erst_frame = erst_frame;
@@ -315,42 +362,13 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
     }
 }
 
-pub(crate) fn perform_bios_handoff(capbase: u64, xecp_dwords: u16) {
-    if xecp_dwords == 0 {
+/// Non-blocking Event Ring drainer safe to invoke from keyboard/mouse polling or AP worker loops.
+pub fn poll_xhci_events() {
+    if !USB_INITIALIZED.load(Ordering::Relaxed) {
         return;
     }
-    let mut rel_offset = (xecp_dwords as usize) * 4;
-    for _ in 0..16 {
-        if rel_offset + 8 > XHCI_MMIO_SIZE {
-            break;
-        }
-        let cap_addr = capbase + (rel_offset as u64);
-        let cap_dword = unsafe { core::ptr::read_volatile(cap_addr as *const u32) };
-        let cap_id = (cap_dword & 0xFF) as u8;
-        let next_dwords = ((cap_dword >> 8) & 0xFF) as usize;
-        if cap_id == 1 {
-            unsafe {
-                core::ptr::write_volatile(cap_addr as *mut u32, cap_dword | (1 << 24));
-                let ho_deadline = crate::time::tsc_deadline_ms(USB_CTRL_TIMEOUT_MS);
-                while !crate::time::tsc_expired(ho_deadline) {
-                    if (core::ptr::read_volatile(cap_addr as *const u32) & (1 << 16)) == 0 {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
-                let ctlsts = core::ptr::read_volatile((cap_addr + 4) as *const u32);
-                core::ptr::write_volatile((cap_addr + 4) as *mut u32, ctlsts & 0xFFFF_0000);
-            }
-            return;
-        }
-        if next_dwords == 0 {
-            break;
-        }
-        rel_offset = rel_offset.saturating_add(next_dwords * 4);
-    }
-}
+    XHCI_IRQ_PENDING.store(false, Ordering::Relaxed);
 
-pub fn poll_xhci_events() {
     let mut mouse_events = [(0u8, 0i8, 0i8, 0i8); 16];
     let mut mouse_count = 0usize;
     let mut kbd_keys = [(0u8, 0u8); 16];
@@ -372,7 +390,20 @@ pub fn poll_xhci_events() {
             (ev.vaddr(), ev.paddr())
         };
         let dbbase = guard.dbbase;
-        let erdp_addr = guard.rtbase + 0x20 + 0x18;
+        let ir0 = guard.rtbase + 0x20;
+        let erdp_addr = ir0 + 0x18;
+
+        // Clear Interrupt Pending (IP) in IMAN and EINT in USBSTS if asserted
+        unsafe {
+            let iman = core::ptr::read_volatile(ir0 as *const u32);
+            if (iman & 1) != 0 {
+                core::ptr::write_volatile(ir0 as *mut u32, iman | 1);
+            }
+            let sts = core::ptr::read_volatile((guard.opbase + REG_USBSTS) as *const u32);
+            if (sts & (1 << 3)) != 0 {
+                core::ptr::write_volatile((guard.opbase + REG_USBSTS) as *mut u32, 1 << 3);
+            }
+        }
 
         for _ in 0..16 {
             let idx = guard.event_dequeue_idx % EVENT_RING_ENTRIES;
@@ -406,6 +437,7 @@ pub fn poll_xhci_events() {
                     }
                     match slot.kind {
                         HidDeviceKind::Keyboard => {
+                            XHCI_HID_KBD_EVENTS.fetch_add(1, Ordering::Relaxed);
                             handle_hid_kbd_report(
                                 slot,
                                 &rep,
@@ -416,9 +448,10 @@ pub fn poll_xhci_events() {
                             );
                         }
                         HidDeviceKind::Mouse => {
+                            XHCI_HID_MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed);
+                            let m = parse_hid_mouse_report(&rep);
                             if mouse_count < mouse_events.len() {
-                                mouse_events[mouse_count] =
-                                    (rep[0] & 0x07, rep[1] as i8, rep[2] as i8, rep[3] as i8);
+                                mouse_events[mouse_count] = (m.buttons, m.dx, m.dy, m.wheel);
                                 mouse_count += 1;
                             }
                         }
@@ -427,6 +460,7 @@ pub fn poll_xhci_events() {
                     let keycode = (dw0 & 0xFF) as u8;
                     let modifier = ((dw0 >> 8) & 0xFF) as u8;
                     if keycode != 0 && kbd_count < kbd_keys.len() {
+                        XHCI_HID_KBD_EVENTS.fetch_add(1, Ordering::Relaxed);
                         kbd_keys[kbd_count] = (modifier, keycode);
                         kbd_count += 1;
                     }
@@ -467,8 +501,7 @@ pub fn poll_ports() -> (u8, u8) {
     for p in 0..guard.max_ports {
         let port_offset = guard.opbase + REG_PORT_BASE + (p as u64) * PORT_REG_STRIDE;
         unsafe {
-            let portsc = core::ptr::read_volatile(port_offset as *const u32);
-            if (portsc & PORTSC_CCS) != 0 {
+            if (core::ptr::read_volatile(port_offset as *const u32) & PORTSC_CCS) != 0 {
                 active += 1;
             }
         }
@@ -502,6 +535,9 @@ pub fn pop_hid_byte() -> Option<u8> {
 }
 
 pub fn snapshot() -> XhciTelemetry {
+    let kbd_ev = XHCI_HID_KBD_EVENTS.load(Ordering::Relaxed);
+    let mouse_ev = XHCI_HID_MOUSE_EVENTS.load(Ordering::Relaxed);
+    let msi_irqs = XHCI_MSI_IRQS.load(Ordering::Relaxed);
     let guard = XHCI_DRIVER.lock();
     if let Some(dev) = guard.pci_dev {
         let mut kbds = 0u8;
@@ -526,45 +562,31 @@ pub fn snapshot() -> XhciTelemetry {
             active_ports: guard.active_ports,
             hid_keyboards: kbds,
             hid_mice: mice,
+            hid_kbd_events: kbd_ev,
+            hid_mouse_events: mouse_ev,
+            hid_total_events: kbd_ev.saturating_add(mouse_ev),
+            msi_irqs,
             halted: guard.halted,
         };
     }
-    drop(guard);
-
-    let list = USB_CONTROLLERS.lock();
-    if let Some(ctrl) = list.first() {
-        XhciTelemetry {
-            present: true,
-            vendor_id: ctrl.vendor_id,
-            device_id: ctrl.device_id,
-            bus: ctrl.bus,
-            device: ctrl.device,
-            function: ctrl.function,
-            bar0_phys: ctrl.bar0_phys,
-            version: ctrl.version,
-            max_slots: 0,
-            max_ports: ctrl.max_ports,
-            active_ports: ctrl.active_ports,
-            hid_keyboards: 0,
-            hid_mice: 0,
-            halted: ctrl.halted,
-        }
-    } else {
-        XhciTelemetry {
-            present: false,
-            vendor_id: 0,
-            device_id: 0,
-            bus: 0,
-            device: 0,
-            function: 0,
-            bar0_phys: 0,
-            version: 0,
-            max_slots: 0,
-            max_ports: 0,
-            active_ports: 0,
-            hid_keyboards: 0,
-            hid_mice: 0,
-            halted: true,
-        }
+    XhciTelemetry {
+        present: false,
+        vendor_id: 0,
+        device_id: 0,
+        bus: 0,
+        device: 0,
+        function: 0,
+        bar0_phys: 0,
+        version: 0,
+        max_slots: 0,
+        max_ports: 0,
+        active_ports: 0,
+        hid_keyboards: 0,
+        hid_mice: 0,
+        hid_kbd_events: 0,
+        hid_mouse_events: 0,
+        hid_total_events: 0,
+        msi_irqs: 0,
+        halted: true,
     }
 }

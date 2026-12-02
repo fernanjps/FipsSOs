@@ -182,9 +182,18 @@ pub fn scan_bus() -> Vec<PciDevice> {
                 );
             }
             PciDeviceClass::NetworkController => {
+                let tag = if dev.vendor_id == 0x10EC && dev.device_id == 0x8139 {
+                    "Realtek RTL8139"
+                } else if let Some(lbl) = realtek_gbe_pending_label(dev.vendor_id, dev.device_id) {
+                    lbl
+                } else if dev.vendor_id == 0x8086 {
+                    "Intel e1000/e1000e"
+                } else {
+                    "/dev/net/eth0"
+                };
                 crate::early_println!(
-                    "[ostd::bus::pcie] >>> [NIC DETECTADA] {:02x}:{:02x}.{} | Vendor={:#06x} Device={:#06x} | Class={:#04x}:{:#04x} (/dev/net/eth0) BAR0={:#010x}",
-                    dev.bus, dev.device, dev.function, dev.vendor_id, dev.device_id, dev.class_code, dev.subclass, dev.bar0
+                    "[ostd::bus::pcie] >>> [NIC DETECTADA] {:02x}:{:02x}.{} | Vendor={:#06x} Device={:#06x} | Class={:#04x}:{:#04x} ({}) BAR0={:#010x}",
+                    dev.bus, dev.device, dev.function, dev.vendor_id, dev.device_id, dev.class_code, dev.subclass, tag, dev.bar0
                 );
             }
             PciDeviceClass::GpuDisplayController => {
@@ -306,6 +315,57 @@ pub fn probe_e1000_nic() -> Option<(PciDevice, u64, u16)> {
                 None => return false,
             };
             found = Some((dev, bar0_phys, pci_cmd));
+            return true;
+        }
+        false
+    });
+    found
+}
+
+/// Identifies bare-metal Realtek Gigabit/2.5GbE PCIe NICs (`0x10EC:0x8168/0x8111/0x8136/0x8125`).
+pub const fn realtek_gbe_pending_label(vendor_id: u16, device_id: u16) -> Option<&'static str> {
+    if vendor_id != 0x10EC {
+        return None;
+    }
+    match device_id {
+        0x8168 => Some("Realtek RTL8168/8111 GbE (r8169-pending)"),
+        0x8111 => Some("Realtek RTL8111 GbE (r8169-pending)"),
+        0x8136 => Some("Realtek RTL810xE FE (r8169-pending)"),
+        0x8125 => Some("Realtek RTL8125 2.5GbE (r8169-pending)"),
+        _ => None,
+    }
+}
+
+/// Probes the PCI/PCIe bus for a Realtek `rtl8139` (`0x10EC:0x8139`) Fast Ethernet controller.
+/// Returns `(dev, io_base, pci_cmd)` with I/O Space, Memory Space, and Bus Master DMA enabled.
+pub fn probe_rtl8139_nic() -> Option<(PciDevice, u16, u16)> {
+    let mut found = None;
+    for_each_pci_func(|dev| {
+        if dev.vendor_id == 0x10EC && dev.device_id == 0x8139 {
+            let cmd_status = pci_read_u32(dev.bus, dev.device, dev.function, 0x04);
+            let updated = (cmd_status & 0x0000_FFFF) | 0x07; // I/O + MMIO + Bus Master
+            pci_write_u32(dev.bus, dev.device, dev.function, 0x04, updated);
+            let pci_cmd = pci_read_u16(dev.bus, dev.device, dev.function, 0x04);
+            let bar0 = pci_read_u32(dev.bus, dev.device, dev.function, 0x10);
+            if bar0 != 0xFFFF_FFFF && (bar0 & 0x01) != 0 {
+                let io_base = (bar0 & 0xFFFC) as u16;
+                if io_base != 0 {
+                    found = Some((dev, io_base, pci_cmd));
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    found
+}
+
+/// Probes the PCI/PCIe bus for bare-metal Realtek Gigabit controllers marked `r8169-pending`.
+pub fn probe_realtek_gbe_pending() -> Option<(PciDevice, &'static str)> {
+    let mut found = None;
+    for_each_pci_func(|dev| {
+        if let Some(label) = realtek_gbe_pending_label(dev.vendor_id, dev.device_id) {
+            found = Some((dev, label));
             return true;
         }
         false

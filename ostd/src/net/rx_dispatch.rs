@@ -7,7 +7,8 @@ use super::arp_ipv4::{
     build_arp_frame, inspect_and_answer_arp, ipv4_transport_payload, l4_pseudo_checksum, parse_tcp_segment,
     ETHERTYPE_ARP, ETHERTYPE_IPV4, IPPROTO_TCP, IPPROTO_UDP,
 };
-use super::e1000::{irq_epoch, irq_epoch_ref, PKT_BUF_SIZE};
+use super::e1000::PKT_BUF_SIZE;
+use super::hal::{irq_epoch, irq_epoch_ref};
 use super::{current_gateway_ipv4, current_ipv4, FALLBACK_SLIRP_GW_MAC, NET_STACK};
 
 pub(super) static RX_DISPATCH: SpinLock<()> = SpinLock::new(());

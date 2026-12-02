@@ -293,7 +293,7 @@ pub fn try_accept_nonblocking(listener_sock_id: u64) -> Option<u64> {
 pub fn accept(listener_sock_id: u64) -> Result<u64, i64> {
     let deadline = crate::time::tsc_deadline_ms(3_000);
     loop {
-        let epoch = super::e1000::irq_epoch();
+        let epoch = super::hal::irq_epoch();
         let _ = super::rx_dispatch::drain_nic_frames(16);
         if let Some(sid) = take_accepted(listener_sock_id)? {
             return Ok(sid);

@@ -5,8 +5,10 @@ pub mod arp_ipv4;
 pub mod dhcp;
 pub mod dns;
 pub mod e1000;
+pub mod hal;
 pub mod loopback;
 pub mod remote_shell;
+pub mod rtl8139;
 pub mod rx_dispatch;
 pub mod tcp_client;
 pub mod tcp_rx;
@@ -31,7 +33,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::sync::SpinLock;
-use e1000::{E1000Controller, NicHardwareSnapshot, PKT_BUF_SIZE};
+use e1000::{NicHardwareSnapshot, PKT_BUF_SIZE};
+use hal::ActiveNic;
 
 /// Standard QEMU SLIRP guest & gateway IPv4 configuration (used as deterministic fallback).
 pub const LOCAL_IPV4: [u8; 4] = [10, 0, 2, 15];
@@ -75,9 +78,10 @@ pub fn register_bg_net_poll_hook(cb: fn()) {
     *BG_NET_POLL_HOOK.lock() = Some(cb);
 }
 
-/// Lightweight non-blocking network polling helper invoked from the AP worker loop (outside IRQ).
+/// Lightweight non-blocking network and USB HID polling helper invoked from the AP worker loop (outside IRQ).
 pub fn poll_network_and_remote_console() {
-    if e1000::take_rx_pending() {
+    crate::bus::usb::xhci::poll_xhci_events();
+    if hal::take_rx_pending() {
         let _ = rx_dispatch::drain_nic_frames(16);
     }
     remote_shell::poll_remote_console_tcp();
@@ -90,7 +94,7 @@ pub fn poll_network_and_remote_console() {
 static ICMP_SEQ: AtomicU16 = AtomicU16::new(1);
 
 pub struct NetStackState {
-    pub nic: E1000Controller,
+    pub nic: ActiveNic,
     pub gateway_mac: Option<[u8; 6]>,
     pub last_rtt_us: u16,
     pub live_wire_rx: bool,
@@ -99,7 +103,7 @@ pub struct NetStackState {
 impl NetStackState {
     const fn new() -> Self {
         Self {
-            nic: E1000Controller::uninitialized(),
+            nic: ActiveNic::uninitialized(),
             gateway_mac: None,
             last_rtt_us: 0,
             live_wire_rx: false,
@@ -179,6 +183,16 @@ pub fn init() {
     }
 }
 
+/// Returns the active NIC driver name (`"e1000e"`, `"rtl8139"`, or `"none"`).
+pub fn active_driver_name() -> &'static str {
+    hal::active_driver_name()
+}
+
+/// Returns `(device_id, label)` if a bare-metal Realtek Gigabit NIC (`r8169-pending`) was detected.
+pub fn pending_realtek_gbe() -> Option<(u16, &'static str)> {
+    hal::pending_realtek_gbe()
+}
+
 /// Returns a telemetry snapshot of the hardware NIC registers.
 pub fn snapshot() -> NicHardwareSnapshot {
     let guard = NET_STACK.lock();
@@ -227,7 +241,7 @@ pub fn ping_gateway() -> NetPingResult {
     let mut success = false;
     let icmp_dl = crate::time::tsc_deadline_ms(250);
     while !crate::time::tsc_expired(icmp_dl) {
-        let nic_ep = e1000::irq_epoch();
+        let nic_ep = hal::irq_epoch();
         let processed = rx_dispatch::RX_DISPATCH.try_lock().is_some_and(|_dispatch| {
             let popped = {
                 let mut guard = NET_STACK.lock();
@@ -391,7 +405,7 @@ pub fn net_ext_stats() -> NetExtStats {
     let (utx, urx) = udp::stats();
     let (dq, dh) = dns::stats();
     NetExtStats {
-        e1000_msi_irqs: e1000::msi_irq_count(),
+        e1000_msi_irqs: hal::msi_irq_count(),
         net_irq_wakeups: rx_dispatch::net_irq_wakeup_count(),
         loopback_tx: ltx,
         loopback_rx: lrx,

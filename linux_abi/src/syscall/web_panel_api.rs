@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Authenticated REST API for the FipSOs v7.8.2 Hybrid Node Web Panel.
+//! Authenticated REST API for the FipSOs v7.9 Hybrid Node Web Panel.
 //! Endpoints: `/api/status`, `/api/caps`, `/api/apps`, `/api/exec`.
 
 use alloc::format;
@@ -56,6 +56,10 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     use ostd::bus::usb::UsbControllerKind;
     let usb = ostd::bus::usb::snapshot_all();
     let usb_present = |kind| usb.iter().any(|controller| controller.kind == kind);
+    let xhci_tel = ostd::bus::usb::xhci::snapshot();
+    let nic_drv = ostd::net::active_driver_name();
+    let nic_link = ostd::net::snapshot().link_up;
+    let pending_nic = ostd::net::pending_realtek_gbe().map_or("", |(_, lbl)| lbl);
     let ip = ostd::net::current_ipv4();
     let gw = ostd::net::current_gateway_ipv4();
     let mode = if ostd::fb_console::is_desktop_mode() {
@@ -65,10 +69,12 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     };
 
     format!(
-        "{{\"version\":\"7.8.2-FipSOs\",\"banner\":\"FipSOs v7.8.2 Hybrid Node\",\"mode\":\"{}\",\
+        "{{\"version\":\"7.9.0-FipSOs\",\"banner\":\"FipSOs v7.9 Hybrid Node\",\"mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
-         \"drivers\":{{\"e1000e\":{},\"ahci\":{},\"nvme\":{},\"xhci\":{},\"ohci\":{},\"ehci\":{},\
+         \"drivers\":{{\"nic_driver\":\"{}\",\"nic_link\":{},\"e1000e\":{},\"rtl8139\":{},\"pending_nic\":\"{}\",\
+         \"ahci\":{},\"nvme\":{},\"xhci\":{},\"ohci\":{},\"ehci\":{},\
+         \"xhci_hid\":{{\"kbd\":{},\"mouse\":{},\"kbd_events\":{},\"mouse_events\":{},\"events\":{}}},\
          \"ip\":\"{}.{}.{}.{}\",\"gw\":\"{}.{}.{}.{}\"}},\
          \"webpanel\":{{\"port\":{},\"active_conns\":{},\"total_requests\":{}}}}}\n",
         mode,
@@ -79,12 +85,21 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
         mem.total_usable_frames,
         mem.used_frames,
         mem.free_frames,
-        sensors.e1000e_ok,
+        nic_drv,
+        nic_link,
+        nic_drv == "e1000e" && nic_link,
+        nic_drv == "rtl8139" && nic_link,
+        json_escape(pending_nic),
         sensors.ahci_ok,
         nvme_ok,
         usb_present(UsbControllerKind::Xhci),
         usb_present(UsbControllerKind::Ohci),
         usb_present(UsbControllerKind::Ehci),
+        xhci_tel.hid_keyboards,
+        xhci_tel.hid_mice,
+        xhci_tel.hid_kbd_events,
+        xhci_tel.hid_mouse_events,
+        xhci_tel.hid_total_events,
         ip[0], ip[1], ip[2], ip[3],
         gw[0], gw[1], gw[2], gw[3],
         port,

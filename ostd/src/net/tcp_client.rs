@@ -261,7 +261,7 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
             }
             next_syn_tx = crate::time::tsc_deadline_ms(600);
         }
-        let nic_ep = super::e1000::irq_epoch();
+        let nic_ep = super::hal::irq_epoch();
         let _ = super::rx_dispatch::drain_nic_frames(16);
 
         let st = {
@@ -307,7 +307,7 @@ pub fn send_with_mode(socket_id: u64, data: &[u8], nonblock: bool) -> Result<usi
     let mut sent = 0;
     let deadline = crate::time::tsc_deadline_ms(15_000);
     while sent < data.len() {
-        let epoch = super::e1000::irq_epoch();
+        let epoch = super::hal::irq_epoch();
         match super::tcp_tx::send_segment_windowed(socket_id, &data[sent..]) {
             Ok(0) if sent > 0 => break,
             Ok(0) if nonblock || crate::time::tsc_expired(deadline) => return Err(-11),
@@ -391,7 +391,7 @@ pub fn recv_with_mode(socket_id: u64, out: &mut [u8], nonblock: bool) -> Result<
         if crate::time::tsc_expired(rx_dl) {
             return Err(-11); // -EAGAIN (never fake EOF on timeout)
         }
-        let nic_ep = super::e1000::irq_epoch();
+        let nic_ep = super::hal::irq_epoch();
         if super::rx_dispatch::drain_nic_frames(16) == 0 {
             let _ = super::rx_dispatch::wait_net_irq_brief(nic_ep, rx_dl);
         }

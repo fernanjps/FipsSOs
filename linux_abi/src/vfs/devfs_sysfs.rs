@@ -179,9 +179,18 @@ pub fn build_hwmon_text() -> String {
     let bcache = ostd::storage::block_cache_stats();
     let gpt_cnt = ostd::storage::gpt::list_partitions().len();
     let nexts = ostd::net::net_ext_stats();
+    let net_hw = ostd::net::snapshot();
+    let nic_drv = ostd::net::active_driver_name();
+    let nic_link_str = if net_hw.present && net_hw.link_up {
+        if nic_drv == "rtl8139" { "LINK UP (100Mbps)" } else { "LINK UP (1Gbps)" }
+    } else if let Some((_, pending_lbl)) = ostd::net::pending_realtek_gbe() {
+        pending_lbl
+    } else {
+        "NO LINK"
+    };
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v7.8.2 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v7.9 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -193,7 +202,7 @@ pub fn build_hwmon_text() -> String {
          Memoria Fisica: {} KiB Total | {} KiB Usados ({} frames) | {} KiB Libres ({} frames)\n\
          Reloj Real CMOS RTC: {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC\n\
          Drivers Hardware:\n\
-           - [NIC]  PCIe 00:02.0 Intel e1000e   : {} (IP={}.{}.{}.{}, GW={}.{}.{}.{}, MSI={}, UDP_TX={}, UDP_RX={}, LO={})\n\
+           - [NIC]  PCIe {:02x}:{:02x}.{} {:<14} : {} (IP={}.{}.{}.{}, GW={}.{}.{}.{}, MSI={}, UDP_TX={}, UDP_RX={}, LO={})\n\
            - [SATA] PCIe 00:1f.2 ICH9 AHCI DMA  : {} (MSI={}, Wake={})\n\
            - [NVMe] PCIe Storage Controller     : {} (MSI={}, Wake={})\n\
            - [GPU]  Limine Framebuffer          : {}\n\
@@ -248,7 +257,11 @@ pub fn build_hwmon_text() -> String {
         rtc.hour,
         rtc.minute,
         rtc.second,
-        if sensors.e1000e_ok { "LINK UP (1Gbps)" } else { "NO LINK" },
+        net_hw.pci_bus,
+        net_hw.pci_dev,
+        net_hw.pci_fn,
+        nic_drv,
+        nic_link_str,
         local_ip[0],
         local_ip[1],
         local_ip[2],
@@ -293,7 +306,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 7.8.2-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #18 SMP\n",
+        "FipSOs version 7.9.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #19 SMP\n",
     )
 }
 

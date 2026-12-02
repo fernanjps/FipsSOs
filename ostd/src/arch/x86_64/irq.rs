@@ -259,6 +259,7 @@ extern "C" fn __rust_nvme_msi_handler(_frame: &InterruptStackFrame) {
 #[no_mangle]
 extern "C" fn __rust_xhci_msi_handler(_frame: &InterruptStackFrame) {
     XHCI_MSI_IRQS.fetch_add(1, Ordering::Relaxed);
+    crate::bus::usb::xhci::on_msi_irq();
     super::smp::acknowledge_lapic_eoi();
 }
 

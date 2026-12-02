@@ -9,9 +9,11 @@ use crate::mm::PhysAddr;
 use crate::sync::SpinLock;
 
 pub mod ehci;
+pub mod hid;
 pub mod ohci;
 pub mod xhci;
-pub mod xhci_hid;
+pub mod xhci_enum;
+pub mod xhci_regs;
 
 pub use ehci::*;
 pub use ohci::*;
@@ -109,7 +111,6 @@ pub fn snapshot_all() -> Vec<UsbControllerTelemetry> {
 }
 
 pub fn summary_text() -> String {
-    // Snapshot xHCI outside USB_CONTROLLERS lock so fallback scan inside xhci::snapshot() never self-deadlocks.
     let xhci_tel = xhci::snapshot();
     let controllers = USB_CONTROLLERS.lock();
     if controllers.is_empty() {
@@ -117,17 +118,24 @@ pub fn summary_text() -> String {
     }
     let mut parts = Vec::new();
     for c in controllers.iter() {
-        if matches!(c.kind, UsbControllerKind::Xhci) && (xhci_tel.hid_keyboards > 0 || xhci_tel.hid_mice > 0) {
+        if matches!(c.kind, UsbControllerKind::Xhci) {
             parts.push(format!(
-                "{}: {} puertos ({} activos, HID Kbd={} Mouse={})",
+                "{} ON: {} puertos ({} activos, HID kbd={} mouse={}, ev={}/{})",
                 c.kind.as_str(),
                 c.max_ports,
                 c.active_ports,
                 xhci_tel.hid_keyboards,
-                xhci_tel.hid_mice
+                xhci_tel.hid_mice,
+                xhci_tel.hid_kbd_events,
+                xhci_tel.hid_mouse_events
             ));
         } else {
-            parts.push(format!("{}: {} puertos ({} activos)", c.kind.as_str(), c.max_ports, c.active_ports));
+            parts.push(format!(
+                "{}: {} puertos ({} activos)",
+                c.kind.as_str(),
+                c.max_ports,
+                c.active_ports
+            ));
         }
     }
     parts.join(", ")

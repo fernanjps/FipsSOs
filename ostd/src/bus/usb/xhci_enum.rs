@@ -1,43 +1,26 @@
-//! Enumeración USB xHCI de Dispositivos HID Boot Protocol (`Teclado Usage 0x06` y `Ratón Usage 0x02`).
+//! xHCI USB 3.0 Root Port Enumeration, Control Transfers & HID Boot Endpoint Configuration.
 //!
-//! Implementa el ciclo completo de control xHCI sobre puertos activos (`CCS == 1`):
-//! Port Reset (`PR`), `Enable Slot` (TRB 9), `Address Device` (TRB 11), lectura de descriptores
-//! vía EP0, `Configure Endpoint` (TRB 12) y anillo DMA Interrupt IN para reportes HID en vivo.
+//! Executes the full xHCI enumeration pipeline on active root ports (`PORTSC.CCS == 1`):
+//! Port Reset (`PR`), `Enable Slot`, `Address Device`, `GET_DESCRIPTOR` (Device & Configuration),
+//! `SET_CONFIGURATION`, `SET_PROTOCOL(0)` (Boot Protocol), `SET_IDLE(0)`, `Configure Endpoint`
+//! for Interrupt IN, and initial Interrupt IN TRB arming.
 
 use core::sync::atomic::{fence, Ordering};
 use crate::mm::dma::VmFrame;
 use crate::mm::VirtAddr;
-
-pub const TRB_TYPE_NORMAL: u32 = 1;
-pub const TRB_TYPE_SETUP: u32 = 2;
-pub const TRB_TYPE_DATA: u32 = 3;
-pub const TRB_TYPE_STATUS: u32 = 4;
-pub const TRB_TYPE_LINK: u32 = 6;
-pub const TRB_TYPE_ENABLE_SLOT: u32 = 9;
-pub const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
-pub const TRB_TYPE_CONFIGURE_ENDPOINT: u32 = 12;
-pub const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
-pub const TRB_TYPE_CMD_COMPLETION: u32 = 33;
-
-pub const COMP_SUCCESS: u8 = 1;
-pub const COMP_USB_TX_ERR: u8 = 4;
-pub const COMP_STALL: u8 = 6;
-pub const COMP_SHORT_PACKET: u8 = 13;
-pub const XHCI_TX_TIMEOUT_MS: u64 = 150;
-
-pub const EVENT_RING_ENTRIES: usize = 64;
-pub const CMD_RING_USABLE: usize = 63;
-const EP_RING_USABLE: usize = 31;
-
-const PORTSC_PED: u32 = 1 << 1;
-const PORTSC_PR: u32 = 1 << 4;
-const PORTSC_PP: u32 = 1 << 9;
-const PORTSC_RW1C_MASK: u32 = 0x00FE_0000;
+use super::xhci_regs::{
+    init_link_trb, ring_doorbell, write_mmio_u64, write_trb, CMD_RING_USABLE, COMP_SHORT_PACKET,
+    COMP_STALL, COMP_SUCCESS, COMP_USB_TX_ERR, EP_RING_USABLE, EVENT_RING_ENTRIES, PORTSC_PED,
+    PORTSC_PP, PORTSC_PR, PORTSC_PRC, PORTSC_RW1C_MASK, TRB_TYPE_ADDRESS_DEVICE,
+    TRB_TYPE_CMD_COMPLETION, TRB_TYPE_CONFIGURE_ENDPOINT, TRB_TYPE_DATA, TRB_TYPE_DISABLE_SLOT,
+    TRB_TYPE_ENABLE_SLOT, TRB_TYPE_NORMAL, TRB_TYPE_SETUP, TRB_TYPE_STATUS,
+    TRB_TYPE_TRANSFER_EVENT, XHCI_TX_TIMEOUT_MS,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HidDeviceKind {
-    Keyboard, // HID Usage Page 0x01, Usage 0x06
-    Mouse,    // HID Usage Page 0x01, Usage 0x02
+    Keyboard, // bInterfaceClass=0x03, bInterfaceSubClass=0x01, bInterfaceProtocol=0x01
+    Mouse,    // bInterfaceClass=0x03, bInterfaceSubClass=0x01, bInterfaceProtocol=0x02
 }
 
 impl HidDeviceKind {
@@ -56,11 +39,13 @@ impl HidDeviceKind {
     }
 }
 
-/// Estado DMA por ranura (`Slot ID`) para un dispositivo xHCI HID enumerado.
+/// Per-slot DMA state for an enumerated xHCI USB HID Boot device.
 pub struct XhciHidSlot {
     pub slot_id: u8,
     pub port_num: u8,
     pub speed: u8,
+    pub vendor_id: u16,
+    pub product_id: u16,
     pub kind: HidDeviceKind,
     pub ctx_frame: VmFrame,
     pub ring_frame: VmFrame,
@@ -116,41 +101,6 @@ pub struct XhciRingCtx {
     pub ev_paddr: u64,
     pub ev_dequeue: usize,
     pub ev_cycle: u32,
-}
-
-#[inline]
-pub(crate) unsafe fn write_mmio_u64(addr: VirtAddr, val: u64) {
-    let ptr = addr as *mut u32;
-    core::ptr::write_volatile(ptr, val as u32);
-    core::ptr::write_volatile(ptr.add(1), (val >> 32) as u32);
-}
-
-#[inline]
-pub unsafe fn write_trb(base_vaddr: VirtAddr, idx: usize, dw0: u32, dw1: u32, dw2: u32, dw3: u32) {
-    let ptr = (base_vaddr + (idx as u64) * 16) as *mut u32;
-    core::ptr::write_volatile(ptr, dw0);
-    core::ptr::write_volatile(ptr.add(1), dw1);
-    core::ptr::write_volatile(ptr.add(2), dw2);
-    fence(Ordering::Release);
-    core::ptr::write_volatile(ptr.add(3), dw3);
-}
-
-#[inline]
-pub unsafe fn ring_doorbell(dbbase: VirtAddr, slot_id: u8, target: u32) {
-    fence(Ordering::SeqCst);
-    let ptr = (dbbase + (slot_id as u64) * 4) as *mut u32;
-    core::ptr::write_volatile(ptr, target);
-}
-
-unsafe fn init_link_trb(ring_vaddr: VirtAddr, ring_paddr: u64, link_idx: usize, cycle: u32) {
-    write_trb(
-        ring_vaddr,
-        link_idx,
-        ring_paddr as u32,
-        (ring_paddr >> 32) as u32,
-        0,
-        (TRB_TYPE_LINK << 10) | (1 << 1) | (cycle & 1), // TC = 1
-    );
 }
 
 unsafe fn poll_event_for(
@@ -220,6 +170,17 @@ unsafe fn submit_command(
     Ok((comp_code, slot_id))
 }
 
+unsafe fn disable_slot_cleanup(ctx: &mut XhciRingCtx, slot_id: u8) {
+    let _ = submit_command(
+        ctx,
+        0,
+        0,
+        0,
+        (TRB_TYPE_DISABLE_SLOT << 10) | ((slot_id as u32) << 24),
+    );
+    core::ptr::write_volatile((ctx.dcbaa_vaddr + (slot_id as u64) * 8) as *mut u64, 0);
+}
+
 unsafe fn reset_root_port(opbase: VirtAddr, port_idx: u8) -> Result<u8, &'static str> {
     let port_ptr = (opbase + 0x400 + (port_idx as u64) * 0x10) as *mut u32;
     let portsc = core::ptr::read_volatile(port_ptr);
@@ -234,8 +195,10 @@ unsafe fn reset_root_port(opbase: VirtAddr, port_idx: u8) -> Result<u8, &'static
         }
         if (cur & PORTSC_PR) == 0 && (cur & PORTSC_PED) != 0 {
             let speed = ((cur >> 10) & 0x0F) as u8;
-            // Clear Port Reset Change (PRC) without clearing PED
-            core::ptr::write_volatile(port_ptr, (cur & !(PORTSC_PED | PORTSC_RW1C_MASK)) | PORTSC_PP | (1 << 21));
+            core::ptr::write_volatile(
+                port_ptr,
+                (cur & !(PORTSC_PED | PORTSC_RW1C_MASK)) | PORTSC_PP | PORTSC_PRC,
+            );
             return Ok(speed);
         }
         core::hint::spin_loop();
@@ -281,15 +244,27 @@ unsafe fn ep0_control_in(
     Ok(())
 }
 
-unsafe fn ep0_control_no_data(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, setup_lo: u32, setup_hi: u32) -> Result<(), &'static str> {
-    enqueue_ep0(slot, setup_lo, setup_hi, 8, (TRB_TYPE_SETUP << 10) | (1 << 6)); // TRT = 0
-    enqueue_ep0(slot, 0, 0, 0, (TRB_TYPE_STATUS << 10) | (1 << 16) | (1 << 5)); // DIR=IN, IOC=1
+unsafe fn ep0_control_no_data(
+    ctx: &mut XhciRingCtx,
+    slot: &mut XhciHidSlot,
+    setup_lo: u32,
+    setup_hi: u32,
+) -> Result<(), &'static str> {
+    enqueue_ep0(slot, setup_lo, setup_hi, 8, (TRB_TYPE_SETUP << 10) | (1 << 6));
+    enqueue_ep0(slot, 0, 0, 0, (TRB_TYPE_STATUS << 10) | (1 << 16) | (1 << 5));
     ring_doorbell(ctx.dbbase, slot.slot_id, 1);
     let _ = poll_event_for(ctx, TRB_TYPE_TRANSFER_EVENT, Some(slot.slot_id))?;
     Ok(())
 }
 
-fn parse_hid_config_descriptor(buf: &[u8]) -> Option<(HidDeviceKind, u8, u8, u16, u8)> {
+/// Parses a USB Configuration Descriptor looking for a HID Boot Protocol interface
+/// (`bInterfaceClass = 0x03`, `bInterfaceSubClass = 0x01`, `bInterfaceProtocol = 1|2`)
+/// and its Interrupt IN endpoint.
+fn parse_hid_config_descriptor(buf: &[u8]) -> Option<(u8, HidDeviceKind, u8, u8, u16, u8)> {
+    let mut cfg_val = 1u8;
+    if buf.len() >= 9 && buf[1] == 2 && buf[5] != 0 {
+        cfg_val = buf[5];
+    }
     let mut i = 0usize;
     let mut cur_iface_num = 0u8;
     let mut cur_kind: Option<HidDeviceKind> = None;
@@ -301,11 +276,11 @@ fn parse_hid_config_descriptor(buf: &[u8]) -> Option<(HidDeviceKind, u8, u8, u16
             break;
         }
         if dtype == 4 && len >= 9 {
-            // Interface Descriptor: bInterfaceNumber=2, bClass=5, bSubClass=6, bProto=7
             let if_num = buf[i + 2];
             let class = buf[i + 5];
+            let subclass = buf[i + 6];
             let proto = buf[i + 7];
-            if class == 0x03 {
+            if class == 0x03 && subclass == 0x01 {
                 cur_iface_num = if_num;
                 cur_kind = match proto {
                     1 => Some(HidDeviceKind::Keyboard),
@@ -324,7 +299,7 @@ fn parse_hid_config_descriptor(buf: &[u8]) -> Option<(HidDeviceKind, u8, u8, u16
                     let dci = ep_num * 2 + 1;
                     let max_pkt = u16::from_le_bytes([buf[i + 4], buf[i + 5]]).clamp(4, 64);
                     let interval = buf[i + 6];
-                    return Some((kind, cur_iface_num, dci, max_pkt, interval));
+                    return Some((cfg_val, kind, cur_iface_num, dci, max_pkt, interval));
                 }
             }
         }
@@ -333,7 +308,7 @@ fn parse_hid_config_descriptor(buf: &[u8]) -> Option<(HidDeviceKind, u8, u8, u16
     None
 }
 
-/// Encola un Normal TRB en el Interrupt IN Transfer Ring del dispositivo HID y toca su timbre.
+/// Enqueues a Normal TRB on the HID Interrupt IN Transfer Ring and rings its endpoint doorbell.
 pub unsafe fn arm_interrupt_in(dbbase: VirtAddr, slot: &mut XhciHidSlot) {
     if slot.int_enqueue >= EP_RING_USABLE {
         init_link_trb(slot.int_vaddr(), slot.int_paddr(), EP_RING_USABLE, slot.int_cycle);
@@ -356,7 +331,7 @@ pub unsafe fn arm_interrupt_in(dbbase: VirtAddr, slot: &mut XhciHidSlot) {
     ring_doorbell(dbbase, slot.slot_id, slot.int_dci as u32);
 }
 
-/// Resetea y enumera un puerto activo (`CCS == 1`), configurando su slot, EP0 y Endpoint Interrupt IN HID.
+/// Resets and enumerates an active root port (`CCS == 1`), configuring Slot, EP0, and HID Interrupt IN.
 pub unsafe fn enumerate_port(ctx: &mut XhciRingCtx, port_idx: u8) -> Result<XhciHidSlot, &'static str> {
     let speed = reset_root_port(ctx.opbase, port_idx)?;
     let (comp, slot_id) = submit_command(ctx, 0, 0, 0, TRB_TYPE_ENABLE_SLOT << 10)?;
@@ -364,8 +339,20 @@ pub unsafe fn enumerate_port(ctx: &mut XhciRingCtx, port_idx: u8) -> Result<Xhci
         return Err("xHCI: EnableSlot fallo");
     }
 
-    let ctx_frame = VmFrame::allocate().map_err(|_| "xHCI: Sin memoria DMA para ctx")?;
-    let ring_frame = VmFrame::allocate().map_err(|_| "xHCI: Sin memoria DMA para ring")?;
+    let ctx_frame = match VmFrame::allocate() {
+        Ok(f) => f,
+        Err(_) => {
+            disable_slot_cleanup(ctx, slot_id);
+            return Err("xHCI: Sin memoria DMA para ctx");
+        }
+    };
+    let ring_frame = match VmFrame::allocate() {
+        Ok(f) => f,
+        Err(_) => {
+            disable_slot_cleanup(ctx, slot_id);
+            return Err("xHCI: Sin memoria DMA para ring");
+        }
+    };
     core::ptr::write_bytes(ctx_frame.vaddr() as *mut u8, 0, 4096);
     core::ptr::write_bytes(ring_frame.vaddr() as *mut u8, 0, 4096);
 
@@ -392,22 +379,27 @@ pub unsafe fn enumerate_port(ctx: &mut XhciRingCtx, port_idx: u8) -> Result<Xhci
     core::ptr::write_volatile((ep0_ctx + 12) as *mut u32, (ep0_paddr >> 32) as u32);
     core::ptr::write_volatile((ep0_ctx + 16) as *mut u32, 8);
 
-    let (addr_comp, _) = submit_command(
+    let addr_res = submit_command(
         ctx,
         in_ctx_paddr as u32,
         (in_ctx_paddr >> 32) as u32,
         0,
         (TRB_TYPE_ADDRESS_DEVICE << 10) | ((slot_id as u32) << 24),
-    )?;
-    if addr_comp != COMP_SUCCESS {
-        core::ptr::write_volatile((ctx.dcbaa_vaddr + (slot_id as u64) * 8) as *mut u64, 0);
-        return Err("xHCI: AddressDevice rechazado por dispositivo");
+    );
+    match addr_res {
+        Ok((COMP_SUCCESS, _)) => {}
+        _ => {
+            disable_slot_cleanup(ctx, slot_id);
+            return Err("xHCI: AddressDevice rechazado por dispositivo");
+        }
     }
 
     let mut slot = XhciHidSlot {
         slot_id,
         port_num: port_idx + 1,
         speed,
+        vendor_id: 0,
+        product_id: 0,
         kind: HidDeviceKind::Keyboard,
         ctx_frame,
         ring_frame,
@@ -422,24 +414,52 @@ pub unsafe fn enumerate_port(ctx: &mut XhciRingCtx, port_idx: u8) -> Result<Xhci
         super_combo_used: false,
     };
 
-    // GET_DESCRIPTOR (Configuration, index 0, len=64)
-    if let Err(err) = ep0_control_in(ctx, &mut slot, 0x0200_0680, (64u32) << 16, 64) {
-        core::ptr::write_volatile((ctx.dcbaa_vaddr + (slot_id as u64) * 8) as *mut u64, 0);
+    // GET_DESCRIPTOR (Device, index 0, len=18) for VID/PID identification
+    core::ptr::write_bytes(slot.data_vaddr() as *mut u8, 0, 256);
+    if ep0_control_in(ctx, &mut slot, 0x0100_0680, 18u32 << 16, 18).is_ok() {
+        let mut dev_desc = [0u8; 18];
+        core::ptr::copy_nonoverlapping(slot.data_vaddr() as *const u8, dev_desc.as_mut_ptr(), 18);
+        if dev_desc[0] >= 18 && dev_desc[1] == 1 {
+            slot.vendor_id = u16::from_le_bytes([dev_desc[8], dev_desc[9]]);
+            slot.product_id = u16::from_le_bytes([dev_desc[10], dev_desc[11]]);
+        }
+    }
+
+    // GET_DESCRIPTOR (Configuration header 9 bytes, then full wTotalLength up to 256 bytes)
+    core::ptr::write_bytes(slot.data_vaddr() as *mut u8, 0, 256);
+    if let Err(err) = ep0_control_in(ctx, &mut slot, 0x0200_0680, 9u32 << 16, 9) {
+        disable_slot_cleanup(ctx, slot_id);
         return Err(err);
     }
-    let mut cfg_len_buf = [0u8; 64];
-    core::ptr::copy_nonoverlapping(slot.data_vaddr() as *const u8, cfg_len_buf.as_mut_ptr(), 64);
+    let mut hdr = [0u8; 9];
+    core::ptr::copy_nonoverlapping(slot.data_vaddr() as *const u8, hdr.as_mut_ptr(), 9);
+    let total_len = u16::from_le_bytes([hdr[2], hdr[3]]).clamp(9, 256);
 
-    let Some((kind, iface_num, dci, max_pkt, raw_interval)) = parse_hid_config_descriptor(&cfg_len_buf) else {
-        core::ptr::write_volatile((ctx.dcbaa_vaddr + (slot_id as u64) * 8) as *mut u64, 0);
-        return Err("xHCI: Puerto no HID Boot (hub o lector sin medio), omitido");
+    core::ptr::write_bytes(slot.data_vaddr() as *mut u8, 0, total_len as usize);
+    if let Err(err) = ep0_control_in(ctx, &mut slot, 0x0200_0680, (total_len as u32) << 16, total_len) {
+        disable_slot_cleanup(ctx, slot_id);
+        return Err(err);
+    }
+    let mut cfg_buf = [0u8; 256];
+    core::ptr::copy_nonoverlapping(slot.data_vaddr() as *const u8, cfg_buf.as_mut_ptr(), total_len as usize);
+
+    let Some((cfg_val, kind, iface_num, dci, max_pkt, raw_interval)) =
+        parse_hid_config_descriptor(&cfg_buf[..total_len as usize])
+    else {
+        disable_slot_cleanup(ctx, slot_id);
+        return Err("xHCI: Puerto no HID Boot, omitido");
     };
     slot.kind = kind;
     slot.int_dci = dci;
     slot.int_max_pkt = max_pkt;
 
-    ep0_control_no_data(ctx, &mut slot, 0x0001_0900, 0)?;
+    // SET_CONFIGURATION(cfg_val), SET_PROTOCOL(0 = Boot Protocol), SET_IDLE(0)
+    if let Err(err) = ep0_control_no_data(ctx, &mut slot, ((cfg_val as u32) << 16) | 0x0900, 0) {
+        disable_slot_cleanup(ctx, slot_id);
+        return Err(err);
+    }
     let _ = ep0_control_no_data(ctx, &mut slot, 0x0000_0B21, iface_num as u32);
+    let _ = ep0_control_no_data(ctx, &mut slot, 0x0000_0A21, iface_num as u32);
 
     core::ptr::write_bytes(in_ctx_vaddr as *mut u8, 0, 2048);
     core::ptr::write_volatile((in_ctx_vaddr + 4) as *mut u32, (1u32 << 0) | (1u32 << dci));
@@ -456,129 +476,29 @@ pub unsafe fn enumerate_port(ctx: &mut XhciRingCtx, port_idx: u8) -> Result<Xhci
     core::ptr::write_volatile((ep_ctx + 12) as *mut u32, (int_paddr >> 32) as u32);
     core::ptr::write_volatile((ep_ctx + 16) as *mut u32, (max_pkt as u32) | ((max_pkt as u32) << 16));
 
-    let (cfg_comp, _) = submit_command(
+    let cfg_res = submit_command(
         ctx,
         in_ctx_paddr as u32,
         (in_ctx_paddr >> 32) as u32,
         0,
         (TRB_TYPE_CONFIGURE_ENDPOINT << 10) | ((slot_id as u32) << 24),
-    )?;
-    if cfg_comp != COMP_SUCCESS {
-        core::ptr::write_volatile((ctx.dcbaa_vaddr + (slot_id as u64) * 8) as *mut u64, 0);
-        return Err("xHCI: ConfigureEndpoint fallo");
+    );
+    match cfg_res {
+        Ok((COMP_SUCCESS, _)) => {}
+        _ => {
+            disable_slot_cleanup(ctx, slot_id);
+            return Err("xHCI: ConfigureEndpoint fallo");
+        }
     }
 
     core::ptr::write_bytes(slot.data_vaddr() as *mut u8, 0, 64);
     arm_interrupt_in(ctx.dbbase, &mut slot);
 
     crate::early_println!(
-        "[ostd::bus::xhci::hid] Puerto {} -> Slot {} (Speed={}) enumerado: {} (Usage={:#04x}, DCI={}, MaxPkt={})",
-        slot.port_num, slot.slot_id, slot.speed, slot.kind.label(), slot.kind.usage_id(), slot.int_dci, slot.int_max_pkt
+        "[ostd::bus::xhci::hid] Puerto {} -> Slot {} (VID={:#06x} PID={:#06x} Speed={}) enumerado: {} (Usage={:#04x}, DCI={}, MaxPkt={})",
+        slot.port_num, slot.slot_id, slot.vendor_id, slot.product_id, slot.speed,
+        slot.kind.label(), slot.kind.usage_id(), slot.int_dci, slot.int_max_pkt
     );
 
     Ok(slot)
-}
-
-#[inline]
-pub(super) fn hid_keycode_to_ascii(modifier: u8, keycode: u8) -> Option<u8> {
-    if keycode == 0 {
-        return None;
-    }
-    let shift = (modifier & 0x22) != 0;
-    let ctrl = (modifier & 0x11) != 0;
-    match keycode {
-        0x04..=0x1D => {
-            if ctrl {
-                Some((keycode - 0x04) + 1)
-            } else {
-                Some(if shift { b'A' + (keycode - 0x04) } else { b'a' + (keycode - 0x04) })
-            }
-        }
-        0x1E..=0x26 => Some(if shift { b"!@#$%^&*("[(keycode - 0x1E) as usize] } else { b'1' + (keycode - 0x1E) }),
-        0x27 => Some(if shift { b')' } else { b'0' }),
-        0x28 => Some(b'\n'),
-        0x29 => Some(0x1B),
-        0x2A => Some(0x08),
-        0x2B => Some(b'\t'),
-        0x2C => Some(b' '),
-        0x2D => Some(if shift { b'_' } else { b'-' }),
-        0x2E => Some(if shift { b'+' } else { b'=' }),
-        0x2F => Some(if shift { b'{' } else { b'[' }),
-        0x30 => Some(if shift { b'}' } else { b']' }),
-        0x31 => Some(if shift { b'|' } else { b'\\' }),
-        0x33 => Some(if shift { b':' } else { b';' }),
-        0x34 => Some(if shift { b'"' } else { b'\'' }),
-        0x36 => Some(if shift { b'<' } else { b',' }),
-        0x37 => Some(if shift { b'>' } else { b'.' }),
-        0x38 => Some(if shift { b'?' } else { b'/' }),
-        _ => None,
-    }
-}
-
-pub fn decode_hid_boot_keycode(modifier: u8, keycode: u8) {
-    match keycode {
-        0x4A => super::push_hid_bytes(b"\x1b[H"),  // Home
-        0x4B => super::push_hid_bytes(b"\x1b[5~"), // PageUp
-        0x4C => super::push_hid_bytes(b"\x1b[3~"), // Delete
-        0x4D => super::push_hid_bytes(b"\x1b[F"),  // End
-        0x4E => super::push_hid_bytes(b"\x1b[6~"), // PageDown
-        0x4F => super::push_hid_bytes(b"\x1b[C"),  // Right
-        0x50 => super::push_hid_bytes(b"\x1b[D"),  // Left
-        0x51 => super::push_hid_bytes(b"\x1b[B"),  // Down
-        0x52 => super::push_hid_bytes(b"\x1b[A"),  // Up
-        0xE3 | 0xE7 => crate::arch::x86_64::keyboard::push_gui_event(crate::arch::x86_64::keyboard::GUI_EV_SUPER_TAP),
-        _ => if let Some(b) = hid_keycode_to_ascii(modifier, keycode) {
-            super::push_hid_bytes(&[b]);
-        },
-    }
-}
-
-/// Decodes a boot USB HID keyboard report, separating `Super` taps/combos from TTY keys.
-pub fn handle_hid_kbd_report(
-    slot: &mut XhciHidSlot,
-    rep: &[u8; 8],
-    kbd_keys: &mut [(u8, u8); 16],
-    kbd_count: &mut usize,
-    gui_events: &mut [u16; 16],
-    gui_ev_count: &mut usize,
-) {
-    use crate::arch::x86_64::keyboard::{GUI_EV_SUPER_COMBO_BASE, GUI_EV_SUPER_TAP};
-    let modifier = rep[0];
-    let has_gui_key = |m: u8, ks: &[u8]| (m & 0x88) != 0 || ks.iter().any(|&x| x == 0xE3 || x == 0xE7);
-    let prev_gui = has_gui_key(slot.prev_kbd_mod, &slot.prev_kbd_keys);
-    let now_gui = has_gui_key(modifier, &rep[2..8]);
-    if !prev_gui && now_gui {
-        slot.super_combo_used = false;
-    }
-    for &k in &rep[2..8] {
-        if k == 0 || k == 0xE3 || k == 0xE7 || slot.prev_kbd_keys.contains(&k) { continue; }
-        if now_gui {
-            let ch = match k { 0x04..=0x1D => Some(b'a' + (k - 0x04)), 0x1E..=0x26 => Some(b'1' + (k - 0x1E)), 0x27 => Some(b'0'), _ => None };
-            if let Some(c) = ch {
-                slot.super_combo_used = true;
-                if *gui_ev_count < gui_events.len() { gui_events[*gui_ev_count] = GUI_EV_SUPER_COMBO_BASE | (c as u16); *gui_ev_count += 1; }
-            }
-        } else if *kbd_count < kbd_keys.len() {
-            kbd_keys[*kbd_count] = (modifier, k);
-            *kbd_count += 1;
-        }
-    }
-    if prev_gui && !now_gui {
-        if !slot.super_combo_used && *gui_ev_count < gui_events.len() { gui_events[*gui_ev_count] = GUI_EV_SUPER_TAP; *gui_ev_count += 1; }
-        slot.super_combo_used = false;
-    }
-    slot.prev_kbd_mod = modifier;
-    slot.prev_kbd_keys.copy_from_slice(&rep[2..8]);
-}
-
-pub fn process_hid_boot_report(report: &[u8]) {
-    if report.len() < 3 {
-        return;
-    }
-    let modifier = report[0];
-    for &key in &report[2..report.len().min(8)] {
-        if key != 0 {
-            decode_hid_boot_keycode(modifier, key);
-        }
-    }
 }

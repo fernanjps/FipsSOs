@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use super::current_gateway_ipv4;
 use super::current_ipv4;
-use super::e1000::E1000Controller;
+use super::hal::ActiveNic;
 
 pub const ETH_HEADER_LEN: usize = 14;
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
@@ -17,7 +17,7 @@ pub const IPPROTO_UDP: u8 = 17;
 /// - If it is an ARP Request (`oper == 1`) asking for `10.0.2.15`, transmits an ARP Reply (`oper == 2`)
 ///   and learns the requester's MAC if from `10.0.2.2`.
 pub fn inspect_and_answer_arp(
-    nic: &mut E1000Controller,
+    nic: &mut ActiveNic,
     frame: &[u8],
     our_mac: [u8; 6],
 ) -> Option<[u8; 6]> {

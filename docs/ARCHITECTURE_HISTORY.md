@@ -154,6 +154,18 @@ The framebuffer, console, desktop, and HTTP banners report v7.8.2. The status AP
 
 The warning-denied Rust check and USB build passed. Two consecutive v7.5 QEMU runs completed the BusyBox trigger and executed the installed Alpine test package. The inherited-pipe probe observed POLLHUP before waitpid and measured UsedFr at 13,397 before and after in both runs. The v7.8 panel suite checked OHCI/EHCI-only and xHCI QEMU configurations against hwmon and measured UsedFr delta = +0 frames after shutdown in both.
 
+### v7.9 — Real xHCI USB 3.0 HID (Keyboard + Mouse) & Multi-NIC HAL with Realtek `rtl8139`
+
+- **Operational xHCI 3.0 Host Controller & Modular USB Stack (`ostd/src/bus/usb/{xhci_regs,xhci_enum,hid,xhci,mod}.rs`, re-exported via `ostd::usb`):**
+  - Split xHCI into focused submodules (< 400 lines each) with BIOS handoff (`xECP`), `USBCMD.HCRST`, DCBAA, Scratchpad Buffer Array allocation when `HCSPARAMS2` reports `Max Scratchpad Bufs > 0`, Command/Event Rings + ERST, MSI vector `0x44` (`on_msi_irq` lock-free wakeup flag), and clean `Disable Slot` teardown on non-HID or failed ports.
+  - Full root port enumeration (`PORTSC.PR`, `Enable Slot`, `Address Device`, `GET_DESCRIPTOR` Device 18B + Configuration full `wTotalLength`, `SET_CONFIGURATION`, `SET_PROTOCOL(0)` Boot Protocol, `SET_IDLE(0)`, `Configure Endpoint` Interrupt IN) with strict `bInterfaceClass = 0x03`, `bInterfaceSubClass = 0x01` validation for USB Keyboard (`0x01`) and USB Mouse (`0x02`).
+  - Non-blocking Event Ring drainer (`poll_xhci_events`) shared across CLI keyboard polling, `/dev/mouse0`, `desktop_ui.elf`, and the AP background worker loop, injecting decoded HID Boot Keyboard reports (ASCII, ANSI arrows, Shift/Ctrl/Super combos) and 3-4 byte HID Boot Mouse reports (`buttons`, signed `dx`/`dy`, `wheel`) transparently alongside PS/2 with live atomic `hid_kbd_events` / `hid_mouse_events` counters.
+- **Multi-NIC HAL & Realtek `rtl8139` PCI Driver (`ostd/src/net/{hal,rtl8139}.rs`, `ostd/src/bus/pcie.rs`):**
+  - Decoupled ARP/IPv4/UDP/TCP/WebPanel from `e1000e` behind `ActiveNic` (`hal.rs`), preserving `e1000e` as boot priority when present and falling back cleanly to Realtek `rtl8139` (`0x10EC:0x8139`) with BAR0 I/O, MAC read from `IDR0..IDR5`, 4 rotating 2 KiB TX descriptors, and a contiguous 12 KiB `DmaBuffer` RX ring (8 KiB + `WRAP` overflow).
+  - Added PCIe detection and telemetry labeling (`r8169-pending`) for bare-metal Realtek Gigabit/2.5GbE controllers (`0x10EC:0x8168`, `0x8111`, `0x8136`, `0x8125`).
+- **Unified Telemetry & `v7.9` Sync (`devfs_sysfs.rs`, `web_panel_api.rs`, `web_panel_ui.rs`, `test_v79_xhci_hid_multi_nic.py`):**
+  - Updated `/sys/fipsos/hwmon`, `/api/status`, and the OPNsense-style Web Panel to dynamically report the active NIC driver (`e1000e` or `rtl8139`), link state, pending Realtek GbE detection, and xHCI USB HID device/event counts (`xhci_hid`), synchronized all banners and `uname` to `7.9.0-FipSOs`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

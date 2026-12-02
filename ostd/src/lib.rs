@@ -15,6 +15,7 @@ pub mod storage;
 pub mod sync;
 pub mod time;
 pub mod user;
+pub use bus::usb;
 
 use core::panic::PanicInfo;
 
