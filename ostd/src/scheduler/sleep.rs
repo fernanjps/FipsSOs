@@ -62,12 +62,12 @@ impl Sleep {
         }
     }
 
-    pub const fn retry_poll(deadline: u64, epoch: u64, expires_tsc: u64) -> Self {
+    pub const fn retry_poll(deadline: u64, epoch: u64, expires_tick: u64) -> Self {
         Self {
             deadline,
             kind: SleepKind::RetryIo {
                 epoch,
-                poll_deadline: Some(expires_tsc),
+                poll_deadline: Some(expires_tick),
             },
         }
     }

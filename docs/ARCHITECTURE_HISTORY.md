@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v7.8.2)
+# FipSOs Architecture & Phase History (v0.1 – v7.9.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v7.8.2)
+## 3. Phase History (v6.0 – v7.9.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -165,6 +165,16 @@ The warning-denied Rust check and USB build passed. Two consecutive v7.5 QEMU ru
   - Added PCIe detection and telemetry labeling (`r8169-pending`) for bare-metal Realtek Gigabit/2.5GbE controllers (`0x10EC:0x8168`, `0x8111`, `0x8136`, `0x8125`).
 - **Unified Telemetry & `v7.9` Sync (`devfs_sysfs.rs`, `web_panel_api.rs`, `web_panel_ui.rs`, `test_v79_xhci_hid_multi_nic.py`):**
   - Updated `/sys/fipsos/hwmon`, `/api/status`, and the OPNsense-style Web Panel to dynamically report the active NIC driver (`e1000e` or `rtl8139`), link state, pending Realtek GbE detection, and xHCI USB HID device/event counts (`xhci_hid`), synchronized all banners and `uname` to `7.9.0-FipSOs`.
+
+### v7.9.1 — DMA, USB HID and pipe timeout audit
+
+xHCI validates BIOS ownership, halt, reset and page support before enabling rings. Command and transfer rings publish Link TRBs with the outgoing cycle, and the Event Ring toggles its consumer cycle at the ERST wrap. Slots use separate aligned input and output context pages. Disable Slot must complete before those pages and their transfer buffers are freed. A controller that cannot confirm halt has bus mastering disabled and its DMA pages quarantined. The MSI handler only updates an atomic counter, and the event poller publishes input after releasing the controller lock.
+
+RTL8139 allocates the entire RX and TX DMA regions below 4 GiB. RX checks record length and buffer bounds before copying and advances the aligned CAPR after the copy. A ring or FIFO overflow triggers bounded recovery, and TX leaves a slot alone until the NIC relinquishes ownership. Intel networking retains priority and Realtek Gigabit detection is read-only.
+
+Probe exit 68 compared a TSC-driven poll timeout with elapsed CLOCK_MONOTONIC time measured in PIT ticks. With missed or coalesced ticks under virtualization, the two clocks could disagree. Poll and ppoll now use the same monotonic ticks as the probe and round the deadline outward. The probe repeats timed waits before checking POLLHUP and EOF for inherited writers. The suite watchdog bounds hangs without imposing a one-second limit on guest scheduling latency.
+
+The warning-denied Rust check and the USB image build with strict C/C++ warnings passed. The v7.9 QEMU suite exercised HID ring wraps, recovered three device DMA frames after Disable Slot, verified Intel priority with both NICs installed, and ran RTL8139 with 4.5 GiB of guest RAM. It measured UsedFr delta = +0 frames across GUI and panel lifecycles. The v7.5 suite passed the timed pipe probe and the real Alpine package installation, with 13,397 frames both before and after the fork and pipe probe.
 
 ---
 

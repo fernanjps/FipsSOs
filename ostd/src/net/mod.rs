@@ -80,6 +80,7 @@ pub fn register_bg_net_poll_hook(cb: fn()) {
 
 /// Lightweight non-blocking network and USB HID polling helper invoked from the AP worker loop (outside IRQ).
 pub fn poll_network_and_remote_console() {
+    // HID input is delivered before entering the NIC and background-service lock paths.
     crate::bus::usb::xhci::poll_xhci_events();
     if hal::take_rx_pending() {
         let _ = rx_dispatch::drain_nic_frames(16);

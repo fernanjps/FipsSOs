@@ -1,5 +1,5 @@
 use super::{
-    frame::{allocate_contiguous_frames, allocate_frame, deallocate_contiguous_frames},
+    frame::{allocate_dma_frames, allocate_frame, deallocate_contiguous_frames},
     phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE,
 };
 
@@ -28,6 +28,11 @@ impl VmFrame {
     /// Allocates a single zero-initialized 4 KiB physical frame.
     pub fn allocate() -> Result<Self, DmaError> {
         let paddr = allocate_frame().ok_or(DmaError::OutOfContiguousMemory)?;
+        Ok(Self { paddr })
+    }
+
+    pub(crate) fn allocate_below(limit: u64) -> Result<Self, DmaError> {
+        let paddr = allocate_dma_frames(1, limit, 1).ok_or(DmaError::OutOfContiguousMemory)?;
         Ok(Self { paddr })
     }
 
@@ -117,14 +122,21 @@ impl DmaBuffer {
     /// Allocates a zero-initialized, physically contiguous buffer of at least `requested_bytes`
     /// (rounded up to a multiple of `PAGE_SIZE` = 4 KiB).
     pub fn allocate(requested_bytes: usize) -> Result<Self, DmaError> {
+        Self::allocate_below(requested_bytes, u64::MAX, 1)
+    }
+
+    /// The alignment is expressed in pages and the physical limit is exclusive.
+    pub(crate) fn allocate_below(
+        requested_bytes: usize, limit: u64, alignment_pages: usize,
+    ) -> Result<Self, DmaError> {
         if requested_bytes == 0 {
             return Err(DmaError::ZeroSize);
         }
 
         let frame_count = requested_bytes.div_ceil(PAGE_SIZE);
-        let size_bytes = frame_count * PAGE_SIZE;
-        let paddr =
-            allocate_contiguous_frames(frame_count).ok_or(DmaError::OutOfContiguousMemory)?;
+        let size_bytes = frame_count.checked_mul(PAGE_SIZE).ok_or(DmaError::OutOfContiguousMemory)?;
+        let paddr = allocate_dma_frames(frame_count, limit, alignment_pages.max(1))
+            .ok_or(DmaError::OutOfContiguousMemory)?;
 
         Ok(Self {
             paddr,

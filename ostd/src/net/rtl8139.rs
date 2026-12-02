@@ -4,7 +4,7 @@
 //! and 4 rotating 2 KiB TX descriptor buffers for full ARP/IPv4/UDP/TCP wire traffic.
 
 use core::sync::atomic::{fence, AtomicU16, AtomicU64, Ordering};
-use crate::bus::pcie::{probe_rtl8139_nic, PciDevice};
+use crate::bus::pcie::{pci_set_command, probe_rtl8139_nic, PciDevice};
 use crate::mm::dma::DmaBuffer;
 use super::e1000::NicHardwareSnapshot;
 
@@ -34,18 +34,26 @@ const ISR_RER: u16 = 1 << 1;
 const ISR_TOK: u16 = 1 << 2;
 const ISR_TER: u16 = 1 << 3;
 const ISR_RXOVW: u16 = 1 << 4;
+const ISR_FIFOOVW: u16 = 1 << 6;
+const RX_OVERFLOW: u16 = ISR_RXOVW | ISR_FIFOOVW;
 
 // TSD Bits
 const TSD_OWN: u32 = 1 << 13;
+const TSD_TUN: u32 = 1 << 14;
 const TSD_TOK: u32 = 1 << 15;
+const TSD_TABT: u32 = 1 << 30;
+const TCR_CLEAR_ABORT: u32 = 1;
 
-// RCR: Accept Broadcast, Multicast, Physical Match, All Packets + WRAP (bit 7) + 8K ring (RBLEN=00) + MXDMA=1024B
-const RCR_CONFIG: u32 = 0x0000_068F;
+// Broadcast and physical-match receive, linear spill at wrap, 8 KiB ring.
+const RCR_CONFIG: u32 = 0x0000_068A;
 // TCR: Interframe Gap 9.6us (bits 25:24 = 11) + MXDMA 1024B (bits 10:8 = 110)
 const TCR_CONFIG: u32 = 0x0300_0600;
 
 const RX_RING_SIZE: usize = 8192;
 const RX_ALLOC_BYTES: usize = 12 * 1024; // 8 KiB + 16 + 1500 wrap overflow -> 3 contiguous frames
+const EARLY_RX_LEN: usize = 0xfff0;
+const MAX_FRAME_LEN: usize = 1518;
+const DMA32_LIMIT: u64 = 1 << 32;
 const TX_SLOT_COUNT: usize = 4;
 const TX_BUF_STRIDE: usize = 2048;
 const TX_ALLOC_BYTES: usize = TX_SLOT_COUNT * TX_BUF_STRIDE; // 8 KiB -> 2 contiguous frames
@@ -61,7 +69,7 @@ pub fn has_rx_pending() -> bool {
     }
     // SAFETY: `io` was validated from PCI BAR0 during `init_hardware`.
     let cmd = unsafe { inb(io + REG_CMD) };
-    if (cmd & CMD_BUFE) == 0 {
+    if (cmd & CMD_BUFE) == 0 || (unsafe { inw(io + REG_ISR) } & RX_OVERFLOW) != 0 {
         RTL8139_POLL_EPOCH.fetch_add(1, Ordering::Release);
         true
     } else {
@@ -119,58 +127,38 @@ impl Rtl8139Controller {
     }
 
     pub fn init_hardware(&mut self) -> bool {
-        let Some((dev, io_base, pci_cmd)) = probe_rtl8139_nic() else {
+        if self.present {
+            return true;
+        }
+        let Some((dev, io_base)) = probe_rtl8139_nic() else {
             return false;
         };
-
-        let Ok(rx_dma) = DmaBuffer::allocate(RX_ALLOC_BYTES) else {
-            crate::early_println!("[ostd::net::rtl8139] Error: sin memoria DMA contigua para anillo RX.");
+        let Ok(rx_dma) = DmaBuffer::allocate_below(RX_ALLOC_BYTES, DMA32_LIMIT, 1) else {
+            crate::early_println!("[ostd::net::rtl8139] Sin DMA32 contiguo para RX.");
             return false;
         };
-        let Ok(tx_dma) = DmaBuffer::allocate(TX_ALLOC_BYTES) else {
-            crate::early_println!("[ostd::net::rtl8139] Error: sin memoria DMA contigua para buffers TX.");
+        let Ok(tx_dma) = DmaBuffer::allocate_below(TX_ALLOC_BYTES, DMA32_LIMIT, 1) else {
+            crate::early_println!("[ostd::net::rtl8139] Sin DMA32 contiguo para TX.");
             return false;
         };
-
-        if rx_dma.paddr() > u32::MAX as u64 || tx_dma.paddr() + (TX_ALLOC_BYTES as u64) > u32::MAX as u64 {
-            crate::early_println!("[ostd::net::rtl8139] Error: DMA fuera del rango 32-bit de RTL8139.");
+        // Enable I/O decoding while keeping DMA off until reset succeeds.
+        if pci_set_command(dev, 1, 4) & 5 != 1 {
             return false;
         }
-
-        // SAFETY: Programming Realtek RTL8139 I/O registers on validated PCI BAR0.
         unsafe {
-            // 1. Power on device (LWAKE + LWPTN active low)
-            outb(io_base + REG_CONFIG1, 0x00);
-
-            // 2. Software Reset with 100 ms TSC timeout
-            outb(io_base + REG_CMD, CMD_RST);
-            let dl = crate::time::tsc_deadline_ms(100);
-            while !crate::time::tsc_expired(dl) {
-                if (inb(io_base + REG_CMD) & CMD_RST) == 0 {
-                    break;
-                }
-                core::hint::spin_loop();
+            outb(io_base + REG_CONFIG1, 0);
+            if !Self::reset(io_base) {
+                crate::early_println!("[ostd::net::rtl8139] Timeout de reset.");
+                return false;
             }
-
-            // 3. Read 6-byte hardware MAC from IDR0..IDR5
-            for i in 0..6u16 {
-                self.mac[i as usize] = inb(io_base + REG_IDR0 + i);
+            for (i, byte) in self.mac.iter_mut().enumerate() {
+                *byte = inb(io_base + REG_IDR0 + i as u16);
             }
-
-            // 4. Zero DMA buffers and program RBSTART
-            core::ptr::write_bytes(rx_dma.vaddr() as *mut u8, 0, rx_dma.size_bytes());
-            core::ptr::write_bytes(tx_dma.vaddr() as *mut u8, 0, tx_dma.size_bytes());
-            fence(Ordering::SeqCst);
-
-            outl(io_base + REG_RBSTART, rx_dma.paddr() as u32);
-            outw(io_base + REG_IMR, 0x0000); // Pure non-blocking polling; keep INTx masked
-            outw(io_base + REG_ISR, 0xFFFF); // Clear any stale status bits
-
-            // 5. Configure RX (8 KiB + WRAP) and TX, then enable RE + TE
-            outl(io_base + REG_RCR, RCR_CONFIG);
-            outl(io_base + REG_TCR, TCR_CONFIG);
-            outb(io_base + REG_CMD, CMD_RE | CMD_TE);
-            outw(io_base + REG_CAPR, 0xFFF0); // Initial CAPR = 0 - 16
+            Self::program_dma(io_base, &rx_dma, &tx_dma);
+        }
+        let pci_cmd = pci_set_command(dev, 5, 0);
+        if pci_cmd & 5 != 5 {
+            return false;
         }
 
         let media = unsafe { inb(io_base + REG_MEDIA_STATUS) };
@@ -207,6 +195,53 @@ impl Rtl8139Controller {
         true
     }
 
+    unsafe fn reset(io: u16) -> bool {
+        outw(io + REG_IMR, 0);
+        outb(io + REG_CMD, CMD_RST);
+        let deadline = crate::time::tsc_deadline_ms(100);
+        while !crate::time::tsc_expired(deadline) {
+            if inb(io + REG_CMD) & CMD_RST == 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
+    unsafe fn program_dma(io: u16, rx: &DmaBuffer, tx: &DmaBuffer) {
+        fence(Ordering::SeqCst);
+        // The allocator checks the entire page-rounded extent against 4 GiB.
+        outl(io + REG_RBSTART, rx.paddr() as u32);
+        for slot in 0..TX_SLOT_COUNT {
+            outl(io + REG_TSAD0 + slot as u16 * 4, (tx.paddr() + (slot * TX_BUF_STRIDE) as u64) as u32);
+        }
+        outw(io + REG_ISR, u16::MAX);
+        outb(io + REG_CMD, CMD_RE | CMD_TE);
+        outl(io + REG_RCR, RCR_CONFIG);
+        outl(io + REG_TCR, TCR_CONFIG);
+        outw(io + REG_CAPR, 0u16.wrapping_sub(16));
+    }
+
+    fn recover_rx(&mut self) {
+        let (Some(rx), Some(tx)) = (&self.rx_dma, &self.tx_dma) else { return; };
+        unsafe {
+            if !Self::reset(self.io_base) {
+                // Keep the original DMA buffers owned if the device will not stop.
+                if let Some(dev) = self.pci_dev {
+                    self.pci_cmd = pci_set_command(dev, 0, 4);
+                }
+                self.present = false;
+                self.link_up = false;
+                RTL8139_IO_BASE.store(0, Ordering::Release);
+                return;
+            }
+            Self::program_dma(self.io_base, rx, tx);
+        }
+        self.rx_offset = 0;
+        self.tx_cur = 0;
+        self.tx_started = [false; TX_SLOT_COUNT];
+    }
+
     #[inline]
     pub const fn is_present(&self) -> bool {
         self.present
@@ -227,7 +262,7 @@ impl Rtl8139Controller {
     }
 
     pub fn transmit_frame(&mut self, frame: &[u8]) -> bool {
-        if !self.present || frame.is_empty() || frame.len() > 1518 {
+        if !self.present || frame.is_empty() || frame.len() > MAX_FRAME_LEN {
             return false;
         }
         let Some(ref tx_dma) = self.tx_dma else {
@@ -236,24 +271,19 @@ impl Rtl8139Controller {
 
         let slot = self.tx_cur;
         let tsd_port = self.io_base + REG_TSD0 + (slot as u16) * 4;
-        let tsad_port = self.io_base + REG_TSAD0 + (slot as u16) * 4;
-
-        // Wait briefly if this descriptor was previously armed and NIC hasn't finished yet
         if self.tx_started[slot] {
-            let dl = crate::time::tsc_deadline_ms(10);
-            while !crate::time::tsc_expired(dl) {
-                let tsd = unsafe { inl(tsd_port) };
-                if (tsd & (TSD_OWN | TSD_TOK)) != 0 {
-                    break;
-                }
-                core::hint::spin_loop();
+            let status = unsafe { inl(tsd_port) };
+            if status & TSD_TABT != 0 {
+                unsafe { outl(self.io_base + REG_TCR, TCR_CONFIG | TCR_CLEAR_ABORT); }
+            }
+            if status & TSD_OWN == 0 || status & (TSD_TOK | TSD_TUN | TSD_TABT) == 0 {
+                return false;
             }
         }
 
         let tx_len = frame.len().max(60);
         let offset = slot * TX_BUF_STRIDE;
         let dst_vaddr = tx_dma.vaddr() + offset as u64;
-        let dst_paddr = tx_dma.paddr() + offset as u64;
 
         // SAFETY: `offset + tx_len <= TX_ALLOC_BYTES` and `tx_dma` is mapped in HHDM.
         unsafe {
@@ -262,7 +292,6 @@ impl Rtl8139Controller {
                 core::ptr::write_bytes((dst_vaddr as *mut u8).add(frame.len()), 0, tx_len - frame.len());
             }
             fence(Ordering::SeqCst);
-            outl(tsad_port, dst_paddr as u32);
             outl(tsd_port, (tx_len as u32) & 0x1FFF);
             // Acknowledge any pending TOK/TER bits
             let isr = inw(self.io_base + REG_ISR);
@@ -282,52 +311,51 @@ impl Rtl8139Controller {
         if !self.present {
             return None;
         }
-        let rx_dma = self.rx_dma.as_ref()?;
-
-        // SAFETY: Reading RTL8139 CMD/ISR and HHDM-mapped RX ring.
-        unsafe {
-            let cmd = inb(self.io_base + REG_CMD);
-            if (cmd & CMD_BUFE) != 0 {
-                return None;
-            }
-
-            fence(Ordering::Acquire);
-            let hdr_ptr = (rx_dma.vaddr() + self.rx_offset as u64) as *const u8;
-            let status = u16::from_le_bytes([
-                core::ptr::read_volatile(hdr_ptr),
-                core::ptr::read_volatile(hdr_ptr.add(1)),
-            ]);
-            let raw_len = u16::from_le_bytes([
-                core::ptr::read_volatile(hdr_ptr.add(2)),
-                core::ptr::read_volatile(hdr_ptr.add(3)),
-            ]) as usize;
-
-            let valid = (status & 0x01) != 0 && (18..=1536).contains(&raw_len);
-            let payload_len = if valid {
-                let n = (raw_len - 4).min(out_buf.len());
-                core::ptr::copy_nonoverlapping(hdr_ptr.add(4), out_buf.as_mut_ptr(), n);
-                Some(n)
-            } else {
-                None
-            };
-
-            // Advance 4-byte aligned offset and wrap within 8 KiB ring
-            self.rx_offset = (self.rx_offset + raw_len + 4 + 3) & !3;
-            self.rx_offset %= RX_RING_SIZE;
-            outw(self.io_base + REG_CAPR, (self.rx_offset as u16).wrapping_sub(16));
-
-            let isr = inw(self.io_base + REG_ISR);
-            if (isr & (ISR_ROK | ISR_RER | ISR_RXOVW)) != 0 {
-                outw(self.io_base + REG_ISR, isr & (ISR_ROK | ISR_RER | ISR_RXOVW));
-            }
-
-            if let Some(n) = payload_len {
-                self.rx_packets = self.rx_packets.wrapping_add(1);
-                self.rx_bytes = self.rx_bytes.wrapping_add(n as u64);
-                RTL8139_POLL_EPOCH.fetch_add(1, Ordering::Release);
-            }
-            payload_len
+        let io = self.io_base;
+        // Overflow invalidates our view of the ring. Reset before reading any DMA bytes.
+        if unsafe { inw(io + REG_ISR) } & RX_OVERFLOW != 0 {
+            self.recover_rx();
+            return None;
         }
+
+        let rx_dma = self.rx_dma.as_ref()?;
+        for _ in 0..4 {
+            unsafe {
+                if inb(io + REG_CMD) & CMD_BUFE != 0 {
+                    return None;
+                }
+                fence(Ordering::Acquire);
+                let hdr = (rx_dma.vaddr() + self.rx_offset as u64) as *const u16;
+                let status = u16::from_le(core::ptr::read_volatile(hdr));
+                let raw_len = usize::from(u16::from_le(core::ptr::read_volatile(hdr.add(1))));
+                if raw_len == EARLY_RX_LEN {
+                    return None;
+                }
+                if !(18..=MAX_FRAME_LEN + 4).contains(&raw_len)
+                    || self.rx_offset + 4 + raw_len > rx_dma.size_bytes()
+                {
+                    self.recover_rx();
+                    return None;
+                }
+                let len = raw_len - 4;
+                let valid = status & 0x3f == 1 && len >= 60 && len <= out_buf.len();
+                if valid {
+                    core::ptr::copy_nonoverlapping(hdr.add(2).cast::<u8>(), out_buf.as_mut_ptr(), len);
+                }
+                // CAPR gives DMA permission to reuse the record only after the copy.
+                self.rx_offset = (self.rx_offset + 4 + raw_len).next_multiple_of(4) % RX_RING_SIZE;
+                fence(Ordering::Release);
+                outw(io + REG_CAPR, (self.rx_offset as u16).wrapping_sub(16));
+                outw(io + REG_ISR, ISR_ROK | ISR_RER);
+                if valid {
+                    self.rx_packets = self.rx_packets.wrapping_add(1);
+                    self.rx_bytes = self.rx_bytes.wrapping_add(len as u64);
+                    RTL8139_POLL_EPOCH.fetch_add(1, Ordering::Release);
+                    return Some(len);
+                }
+            }
+        }
+        None
     }
 
     pub fn snapshot(&self) -> NicHardwareSnapshot {

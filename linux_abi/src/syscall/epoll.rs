@@ -401,8 +401,15 @@ pub fn sys_poll(frame: &TrapFrame, timeout_ms: i64) -> SyscallAction {
         return error(-14);
     }
 
-    let deadline = ostd::scheduler::take_poll_deadline(frame)
-        .unwrap_or_else(|| deadline_from_ms(timeout_ms).unwrap_or(u64::MAX));
+    let deadline = ostd::scheduler::take_poll_deadline(frame).unwrap_or_else(|| {
+        if timeout_ms < 0 {
+            u64::MAX
+        } else {
+            // Use the same monotonic clock as CLOCK_MONOTONIC. Round outward to
+            // cover the partial PIT tick already elapsed when the syscall starts.
+            ostd::arch::idt::timer_ticks().saturating_add((timeout_ms as u64).div_ceil(10) + 1)
+        }
+    });
     let epoch = ostd::scheduler::io_wake_epoch();
     let slot = ostd::scheduler::active_slot();
     let mut ready = 0;
@@ -423,7 +430,7 @@ pub fn sys_poll(frame: &TrapFrame, timeout_ms: i64) -> SyscallAction {
             ready += 1;
         }
     }
-    if ready > 0 || timeout_ms == 0 || ostd::time::tsc_expired(deadline) {
+    if ready > 0 || timeout_ms == 0 || ostd::arch::idt::timer_ticks() >= deadline {
         return SyscallAction::Continue(ready);
     }
     if ostd::scheduler::has_pending_caught_signal() {

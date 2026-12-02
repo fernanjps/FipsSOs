@@ -14,6 +14,7 @@ pub mod ohci;
 pub mod xhci;
 pub mod xhci_enum;
 pub mod xhci_regs;
+mod xhci_init;
 
 pub use ehci::*;
 pub use ohci::*;
@@ -118,17 +119,21 @@ pub fn summary_text() -> String {
     }
     let mut parts = Vec::new();
     for c in controllers.iter() {
-        if matches!(c.kind, UsbControllerKind::Xhci) {
+        if c.kind == UsbControllerKind::Xhci && !xhci_tel.halted
+            && (c.bus, c.device, c.function) == (xhci_tel.bus, xhci_tel.device, xhci_tel.function)
+        {
             parts.push(format!(
                 "{} ON: {} puertos ({} activos, HID kbd={} mouse={}, ev={}/{})",
                 c.kind.as_str(),
                 c.max_ports,
-                c.active_ports,
+                xhci_tel.active_ports,
                 xhci_tel.hid_keyboards,
                 xhci_tel.hid_mice,
                 xhci_tel.hid_kbd_events,
                 xhci_tel.hid_mouse_events
             ));
+        } else if c.kind == UsbControllerKind::Xhci {
+            parts.push(format!("{} OFF: {} puertos", c.kind.as_str(), c.max_ports));
         } else {
             parts.push(format!(
                 "{}: {} puertos ({} activos)",

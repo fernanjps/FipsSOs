@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Authenticated REST API for the FipSOs v7.9 Hybrid Node Web Panel.
+//! Authenticated REST API for the FipSOs v7.9.1 Hybrid Node Web Panel.
 //! Endpoints: `/api/status`, `/api/caps`, `/api/apps`, `/api/exec`.
 
 use alloc::format;
@@ -69,7 +69,7 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     };
 
     format!(
-        "{{\"version\":\"7.9.0-FipSOs\",\"banner\":\"FipSOs v7.9 Hybrid Node\",\"mode\":\"{}\",\
+        "{{\"version\":\"7.9.1-FipSOs\",\"banner\":\"FipSOs v7.9.1 Hybrid Node\",\"mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
          \"drivers\":{{\"nic_driver\":\"{}\",\"nic_link\":{},\"e1000e\":{},\"rtl8139\":{},\"pending_nic\":\"{}\",\

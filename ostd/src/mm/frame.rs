@@ -205,11 +205,16 @@ impl FrameAllocator {
 
     /// Allocates `count` physically contiguous 4 KiB frames and zeroes their contents.
     pub fn allocate_contiguous(&mut self, count: usize) -> Option<PhysAddr> {
+        self.allocate_contiguous_below(count, u64::MAX, 1)
+    }
+
+    fn allocate_contiguous_below(&mut self, count: usize, limit: u64, alignment: usize) -> Option<PhysAddr> {
         if count == 0 || count > self.free_frames {
             return None;
         }
 
-        let start_frame = self.find_contiguous_free_frames(count)?;
+        let end = self.max_frames.min((limit / PAGE_SIZE as u64) as usize);
+        let start_frame = self.find_contiguous_free_frames(count, end, alignment)?;
         for idx in start_frame..(start_frame + count) {
             self.set_frame_allocated(idx);
             self.refcounts[idx].store(1, Ordering::Release);
@@ -228,40 +233,27 @@ impl FrameAllocator {
         Some(paddr)
     }
 
-    fn find_contiguous_free_frames(&self, count: usize) -> Option<usize> {
-        let total_words = self.bitmap.len();
-        let hint_frame = (self.search_hint_word * 64).min(self.max_frames);
-
-        if let Some(found) = self.scan_range(hint_frame, self.max_frames, count) {
-            return Some(found);
-        }
-        if hint_frame > MIN_ALLOCATABLE_FRAME {
-            return self.scan_range(
-                MIN_ALLOCATABLE_FRAME,
-                (hint_frame + count).min(self.max_frames),
-                count,
-            );
-        }
-        let _ = total_words;
-        None
+    fn find_contiguous_free_frames(&self, count: usize, end: usize, alignment: usize) -> Option<usize> {
+        let hint = (self.search_hint_word * 64).min(end);
+        self.scan_range(hint, end, count, alignment).or_else(|| {
+            self.scan_range(MIN_ALLOCATABLE_FRAME, hint.saturating_add(count).min(end), count, alignment)
+        })
     }
 
-    fn scan_range(&self, start_frame: usize, end_frame: usize, count: usize) -> Option<usize> {
-        let mut run_start = start_frame;
-        let mut run_len = 0usize;
-        let mut idx = start_frame;
+    fn scan_range(&self, start: usize, end: usize, count: usize, alignment: usize) -> Option<usize> {
+        let mut run_start = start;
+        let mut run_len = 0;
+        let mut idx = start;
 
-        while idx < end_frame {
-            // Fast-skip fully allocated 64-frame words when not currently in a free run
-            if run_len == 0 && (idx % 64 == 0) {
-                let word_idx = idx / 64;
-                if word_idx < self.bitmap.len() && self.bitmap[word_idx] == u64::MAX {
-                    idx += 64;
-                    run_start = idx;
-                    continue;
-                }
+        while idx < end {
+            if run_len == 0 && idx % alignment != 0 {
+                idx = idx.next_multiple_of(alignment);
+                continue;
             }
-
+            if run_len == 0 && idx % 64 == 0 && self.bitmap[idx / 64] == u64::MAX {
+                idx += 64;
+                continue;
+            }
             if !self.is_frame_allocated(idx) {
                 if run_len == 0 {
                     run_start = idx;
@@ -363,6 +355,11 @@ pub(crate) fn allocate_frame() -> Option<PhysAddr> {
 /// Allocates `count` physically contiguous zeroed 4 KiB frames.
 pub(crate) fn allocate_contiguous_frames(count: usize) -> Option<PhysAddr> {
     with_allocator(|alloc| alloc.allocate_contiguous(count))
+}
+
+/// Allocates zeroed frames whose entire extent is below the exclusive DMA limit.
+pub(crate) fn allocate_dma_frames(count: usize, limit: u64, alignment: usize) -> Option<PhysAddr> {
+    with_allocator(|alloc| alloc.allocate_contiguous_below(count, limit, alignment))
 }
 
 /// Deallocates `count` physically contiguous 4 KiB frames starting at `base_paddr`.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v7.8.2 End-to-End Verification Suite: Hybrid Node Hardened TCP Server & OPNsense-Style Web Panel.
+FipSOs v7.9.1 End-to-End Verification Suite: Hybrid Node Hardened TCP Server & OPNsense-Style Web Panel.
 
 Verifies over real QEMU SLIRP host->guest port forwarding (hostfwd=tcp:127.0.0.1:<free_port>-:8080):
   1. `GET /` returns `200 OK` with the complete self-contained HTML/CSS/JS panel (> 3 KiB, multi-segment TCP
@@ -8,7 +8,7 @@ Verifies over real QEMU SLIRP host->guest port forwarding (hostfwd=tcp:127.0.0.1
   2. Security: `GET /api/status` and `POST /api/exec` without token (or invalid token) return `401 Unauthorized`,
      and `GET /api/exec` returns `405 Method Not Allowed`.
   3. Authenticated API: `GET /api/status`, `GET /api/caps`, and `GET /api/apps` return valid JSON reflecting
-     `7.8.2-FipSOs`, live `UsedFr`, `/sys/fipsos/caps`, and `/etc/fipsos/apps.conf` profiles.
+     `7.9.1-FipSOs`, live `UsedFr`, `/sys/fipsos/caps`, and `/etc/fipsos/apps.conf` profiles.
   4. `POST /api/exec` executes real system diagnostics (`uname -a` and `cat /sys/fipsos/hwmon`) safely.
   5. Concurrent burst: 4 simultaneous parallel Python threads complete cleanly without deadlocks, and
      stopping the service with idle and partial-request sockets via `webpanel stop` preserves `UsedFr delta = +0 frames`.
@@ -33,7 +33,7 @@ ISO_PATH = base.ISO_PATH
 DISK_PATH = os.path.join(REPO_DIR, "build", "v78_test_sata.img")
 SERIAL_LOG = os.path.join(REPO_DIR, "build", "v782_web_legacy_serial.log")
 QMP_PORT = 4520
-RELEASE = "7.8.2-FipSOs"
+RELEASE = "7.9.1-FipSOs"
 
 
 def pick_free_port() -> int:
@@ -141,7 +141,7 @@ def check_split_post(port: int, token: str) -> None:
             )
             status, _ = wire_response(sock)
             assert status == expected, (length, status, expected)
-    print("[v7.8.2] Framing PASS: split POST, lowercase headers, half-close, JSON controls, 400/413.")
+    print("[v7.9.1] Framing PASS: split POST, lowercase headers, half-close, JSON controls, 400/413.")
 
 
 def check_idle_and_reset(port: int) -> None:
@@ -159,7 +159,7 @@ def check_idle_and_reset(port: int) -> None:
     finally:
         for sock in sockets:
             sock.close()
-    print("[v7.8.2] Lifecycle PASS: 16 idle browser preconnects expired and service recovered after RST.")
+    print("[v7.9.1] Lifecycle PASS: 16 idle browser preconnects expired and service recovered after RST.")
 
 
 def check_tcp_coexistence(qmp: base.QmpClient, inbound_port: int, shell_port: int) -> None:
@@ -200,7 +200,7 @@ def check_tcp_coexistence(qmp: base.QmpClient, inbound_port: int, shell_port: in
             release.set()
             server.shutdown()
             thread.join(timeout=5)
-    print("[v7.8.2] TCP coexistence PASS: outbound pkg, remote shell and inbound panel.")
+    print("[v7.9.1] TCP coexistence PASS: outbound pkg, remote shell and inbound panel.")
 
 
 def run_panel(legacy_usb: bool) -> None:
@@ -235,31 +235,31 @@ def run_panel(legacy_usb: bool) -> None:
         "-display", "none",
         "-no-reboot",
     ]
-    print(f"[v7.8.2] Launching QEMU USB={usb_case} (hostfwd 127.0.0.1:{host_port} -> guest :8080)...")
+    print(f"[v7.9.1] Launching QEMU USB={usb_case} (hostfwd 127.0.0.1:{host_port} -> guest :8080)...")
     with open(os.path.join(REPO_DIR, "build", f"v782_web_{usb_case}_qemu.log"), "w") as qemu_log:
         proc = subprocess.Popen(qemu_cmd, stdout=qemu_log, stderr=subprocess.STDOUT)
 
     try:
         qmp = base.QmpClient(QMP_PORT, timeout=25.0)
-        wait_serial("FipSOs v7.8.2 Framekernel", timeout=45.0)
+        wait_serial("FipSOs v7.9.1 Framekernel", timeout=45.0)
         wait_serial("fipsos:/#", timeout=30.0)
-        print("[v7.8.2] Boot OK -> FipSOs v7.8.2 shell ready.")
+        print("[v7.9.1] Boot OK -> FipSOs v7.9.1 shell ready.")
 
         # Check uname -a
         pos = len(read_serial())
         qmp.send_text("uname -a\n")
         wait_serial(RELEASE, timeout=15.0, start_pos=pos)
-        print("[v7.8.2] uname -a verified: 7.8.2-FipSOs")
+        print("[v7.9.1] uname -a verified: 7.9.1-FipSOs")
 
         # Warm up meminfo once, then measure baseline UsedFr
         _ = query_used_frames(qmp, "V78_WARMUP")
         used_before = query_used_frames(qmp, "V78_BEFORE")
-        print(f"[v7.8.2] Baseline UsedFr (before webpanel): {used_before}")
+        print(f"[v7.9.1] Baseline UsedFr (before webpanel): {used_before}")
 
         # Start webpanel
         pos = len(read_serial())
         qmp.send_text("webpanel start\n")
-        wait_serial("Panel Web Hibrido FipSOs v7.8.2 ACTIVO", timeout=15.0, start_pos=pos)
+        wait_serial("Panel Web Hibrido FipSOs v7.9.1 ACTIVO", timeout=15.0, start_pos=pos)
         token_end = wait_serial("Token activo: ", timeout=15, start_pos=pos)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -284,7 +284,7 @@ def run_panel(legacy_usb: bool) -> None:
         usb_line = next(line for line in json.loads(data)["output"].splitlines() if "[USB]" in line)
         for controller, detected in expected.items():
             assert (controller.lower() in usb_line.lower()) == detected, usb_line
-        print(f"[v7.8.2] USB {usb_case} PASS: {expected}, hwmon matches.")
+        print(f"[v7.9.1] USB {usb_case} PASS: {expected}, hwmon matches.")
 
         if not legacy_usb:
             pos = len(read_serial())
@@ -292,7 +292,7 @@ def run_panel(legacy_usb: bool) -> None:
             wait_serial("Panel Web detenido limpiamente", start_pos=pos)
             used_after = query_used_frames(qmp, "V782_XHCI_AFTER")
             delta = used_after - used_before
-            print(f"[v7.8.2] xHCI UsedFr before={used_before}, after={used_after}, delta={delta:+d} frames")
+            print(f"[v7.9.1] xHCI UsedFr before={used_before}, after={used_after}, delta={delta:+d} frames")
             assert delta == 0
             return
 
@@ -303,16 +303,16 @@ def run_panel(legacy_usb: bool) -> None:
         assert clen == len(html_bytes), f"Content-Length mismatch: hdr={clen} actual={len(html_bytes)}"
         assert len(html_bytes) > 3072, f"HTML too small ({len(html_bytes)} B), expected > 3 KiB"
         html_text = html_bytes.decode("utf-8")
-        assert "FipSOs v7.8.2 Hybrid Node" in html_text, "Missing banner in HTML"
+        assert "FipSOs v7.9.1 Hybrid Node" in html_text, "Missing banner in HTML"
         assert "</html>" in html_text, "HTML truncated before </html>"
         assert "http://" not in html_text and "https://" not in html_text, "External CDN URL found in offline HTML!"
-        print(f"[v7.8.2] Test 1a PASS: GET / -> 200 OK ({len(html_bytes)} B multi-segment HTML, 100% offline)")
+        print(f"[v7.9.1] Test 1a PASS: GET / -> 200 OK ({len(html_bytes)} B multi-segment HTML, 100% offline)")
 
         st, hdrs, fav_bytes = http_req(host_port, "GET", "/favicon.ico")
         assert st in (200, 204), f"GET /favicon.ico status={st}"
         if st == 200:
             assert b"<svg" in fav_bytes, "Unexpected favicon payload"
-        print(f"[v7.8.2] Test 1b PASS: GET /favicon.ico -> {st} ({len(fav_bytes)} B)")
+        print(f"[v7.9.1] Test 1b PASS: GET /favicon.ico -> {st} ({len(fav_bytes)} B)")
 
         # 2. Security: 401 without token or with wrong token, 405 on GET /api/exec
         st, _, _ = http_req(host_port, "GET", "/api/status")
@@ -327,7 +327,7 @@ def run_panel(legacy_usb: bool) -> None:
             assert http_req(host_port, "GET", path)[0] == 401, path
         assert http_req(host_port, "GET", "/api/status", {"x-fipsos-token": ""})[0] == 401
         assert http_req(host_port, "GET", "//api//status/?view=full", {"x-fipsos-token": token})[0] == 200
-        print("[v7.8.2] Test 2 PASS: Auth & method enforcement (401 / 405) verified.")
+        print("[v7.9.1] Test 2 PASS: Auth & method enforcement (401 / 405) verified.")
 
         # 3. Authenticated REST API (/api/status, /api/caps, /api/apps)
         auth_bearer = {"Authorization": f"Bearer {token}"}
@@ -339,14 +339,14 @@ def run_panel(legacy_usb: bool) -> None:
         assert status_json["version"] == RELEASE, f"Unexpected version: {status_json}"
         assert status_json["memory"]["used_frames"] > 0, f"Invalid memory: {status_json}"
         assert status_json["drivers"]["e1000e"] is True, f"e1000e not up: {status_json}"
-        print(f"[v7.8.2] Test 3a PASS: GET /api/status -> version={status_json['version']}, UsedFr={status_json['memory']['used_frames']}, mode={status_json['mode']}")
+        print(f"[v7.9.1] Test 3a PASS: GET /api/status -> version={status_json['version']}, UsedFr={status_json['memory']['used_frames']}, mode={status_json['mode']}")
 
         st, _, data = http_req(host_port, "GET", "/api/caps", headers=auth_hdr)
         assert st == 200, f"GET /api/caps status={st}"
         caps_json = json.loads(data.decode("utf-8"))
         assert isinstance(caps_json.get("entries"), list) and len(caps_json["entries"]) >= 1
         assert all("pid" in e and "caps_hex" in e and "caps" in e for e in caps_json["entries"])
-        print(f"[v7.8.2] Test 3b PASS: GET /api/caps -> {len(caps_json['entries'])} live process entries")
+        print(f"[v7.9.1] Test 3b PASS: GET /api/caps -> {len(caps_json['entries'])} live process entries")
 
         st, _, data = http_req(host_port, "GET", "/api/apps", headers=auth_hdr)
         assert st == 200, f"GET /api/apps status={st}"
@@ -354,7 +354,7 @@ def run_panel(legacy_usb: bool) -> None:
         apps_by_exec = {a["exec"]: a for a in apps_json.get("apps", [])}
         assert "/bin/fips_calc.elf" in apps_by_exec and apps_by_exec["/bin/fips_calc.elf"]["caps"] == "gui"
         assert "/bin/fips_editor.elf" in apps_by_exec and "fs_rw" in apps_by_exec["/bin/fips_editor.elf"]["caps"]
-        print(f"[v7.8.2] Test 3c PASS: GET /api/apps -> {len(apps_by_exec)} apps from apps.conf")
+        print(f"[v7.9.1] Test 3c PASS: GET /api/apps -> {len(apps_by_exec)} apps from apps.conf")
 
         # 4. POST /api/exec
         st, _, data = http_req(
@@ -377,8 +377,8 @@ def run_panel(legacy_usb: bool) -> None:
         )
         assert st == 200, f"POST /api/exec hwmon status={st}"
         exec2 = json.loads(data.decode("utf-8"))
-        assert exec2["ok"] is True and "[HWMON] FipSOs v7.8.2" in exec2["output"], f"Unexpected exec2: {exec2}"
-        print("[v7.8.2] Test 4 PASS: POST /api/exec verified (`uname -a` & `cat /sys/fipsos/hwmon`).")
+        assert exec2["ok"] is True and "[HWMON] FipSOs v7.9.1" in exec2["output"], f"Unexpected exec2: {exec2}"
+        print("[v7.9.1] Test 4 PASS: POST /api/exec verified (`uname -a` & `cat /sys/fipsos/hwmon`).")
 
         check_split_post(host_port, token)
         check_idle_and_reset(host_port)
@@ -404,7 +404,7 @@ def run_panel(legacy_usb: bool) -> None:
             futs = [pool.submit(worker, i) for i in range(4)]
             results = [f.result(timeout=20.0) for f in futs]
         assert all(r[1] == 200 for r in results), f"Concurrent burst failure: {results}"
-        print(f"[v7.8.2] Test 5a PASS: 4 parallel browser-style requests succeeded: {results}")
+        print(f"[v7.9.1] Test 5a PASS: 4 parallel browser-style requests succeeded: {results}")
 
         # Check webpanel status & stop -> verify UsedFr delta == 0
         pos = len(read_serial())
@@ -422,14 +422,14 @@ def run_panel(legacy_usb: bool) -> None:
 
         used_after = query_used_frames(qmp, "V78_AFTER")
         delta = used_after - used_before
-        print(f"[v7.8.2] Test 5b: UsedFr before={used_before}, after={used_after}, delta={delta:+d} frames")
+        print(f"[v7.9.1] Test 5b: UsedFr before={used_before}, after={used_after}, delta={delta:+d} frames")
         assert delta == 0, f"Memory leak detected! UsedFr delta = {delta:+d} frames"
 
         # Exercise outgoing Ring 3 networking after the panel's frame audit, which
         # measures the web service lifecycle independently of process startup.
         pos = len(read_serial())
         qmp.send_text("webpanel start\n")
-        wait_serial("Panel Web Hibrido FipSOs v7.8.2 ACTIVO", start_pos=pos)
+        wait_serial("Panel Web Hibrido FipSOs v7.9.1 ACTIVO", start_pos=pos)
         check_tcp_coexistence(qmp, host_port, shell_port)
         rotated = "test-v781-rotation"
         pos = len(read_serial())
@@ -443,7 +443,7 @@ def run_panel(legacy_usb: bool) -> None:
             qmp.send_text(f"webpanel token {invalid}\n")
             wait_serial("Token invalido", start_pos=pos)
             assert http_req(host_port, "GET", "/api/status", new_auth)[0] == 200
-        print("[v7.8.2] Token PASS: rotation, rejection of old token, spaces and oversized input.")
+        print("[v7.9.1] Token PASS: rotation, rejection of old token, spaces and oversized input.")
         pos = len(read_serial())
         qmp.send_text("webpanel stop\n")
         wait_serial("Panel Web detenido limpiamente", start_pos=pos)
@@ -459,4 +459,4 @@ def run_panel(legacy_usb: bool) -> None:
 if __name__ == "__main__":
     run_panel(legacy_usb=True)
     run_panel(legacy_usb=False)
-    print("\n=== ALL FipSOs v7.8.2 HYBRID NODE WEB PANEL E2E TESTS PASSED (UsedFr delta = +0 frames) ===")
+    print("\n=== ALL FipSOs v7.9.1 HYBRID NODE WEB PANEL E2E TESTS PASSED (UsedFr delta = +0 frames) ===")

@@ -15,15 +15,14 @@ pub struct HidMouseReport {
     pub wheel: i8,
 }
 
-/// Parses a 3-to-8 byte USB HID Boot Protocol mouse report (`[buttons, dx, dy, wheel?]`).
-#[inline]
-pub fn parse_hid_mouse_report(rep: &[u8; 8]) -> HidMouseReport {
-    HidMouseReport {
-        buttons: rep[0] & 0x07,
-        dx: rep[1] as i8,
-        dy: rep[2] as i8,
-        wheel: rep[3] as i8,
-    }
+/// Accepts the three boot bytes and the optional fourth wheel byte.
+pub fn parse_hid_mouse_report(rep: &[u8]) -> Option<HidMouseReport> {
+    let (buttons, dx, dy, wheel) = match rep {
+        [buttons, dx, dy] => (*buttons, *dx, *dy, 0),
+        [buttons, dx, dy, wheel] => (*buttons, *dx, *dy, *wheel),
+        _ => return None,
+    };
+    Some(HidMouseReport { buttons: buttons & 7, dx: dx as i8, dy: dy as i8, wheel: wheel as i8 })
 }
 
 /// Translates a USB HID Keyboard Usage ID + modifier bitmask into an ASCII byte.
@@ -96,22 +95,31 @@ pub fn decode_hid_boot_keycode(modifier: u8, keycode: u8) {
 /// Decodes an 8-byte boot USB HID keyboard report, separating `Super` taps/combos from TTY keys.
 pub fn handle_hid_kbd_report(
     slot: &mut XhciHidSlot,
-    rep: &[u8; 8],
-    kbd_keys: &mut [(u8, u8); 16],
+    rep: &[u8],
+    kbd_keys: &mut [(u8, u8)],
     kbd_count: &mut usize,
-    gui_events: &mut [u16; 16],
+    gui_events: &mut [u16],
     gui_ev_count: &mut usize,
 ) {
     use crate::arch::x86_64::keyboard::{GUI_EV_SUPER_COMBO_BASE, GUI_EV_SUPER_TAP};
-    let modifier = rep[0];
-    let has_gui_key = |m: u8, ks: &[u8]| (m & 0x88) != 0 || ks.iter().any(|&x| x == 0xE3 || x == 0xE7);
-    let prev_gui = has_gui_key(slot.prev_kbd_mod, &slot.prev_kbd_keys);
-    let now_gui = has_gui_key(modifier, &rep[2..8]);
+    let [modifier, _, keys @ ..] = rep else { return; };
+    if keys.len() != 6 {
+        return;
+    }
+    let prev_gui = slot.prev_kbd_mod & 0x88 != 0;
+    let now_gui = modifier & 0x88 != 0;
+    if keys.iter().any(|key| matches!(key, 1..=3)) {
+        // ErrorRollOver/POSTFail/ErrorUndefined are not key transitions. Keep the
+        // last good key set, accept modifier releases and suppress ambiguous taps.
+        slot.prev_kbd_mod = *modifier;
+        slot.super_combo_used = true;
+        return;
+    }
     if !prev_gui && now_gui {
         slot.super_combo_used = false;
     }
-    for &k in &rep[2..8] {
-        if k == 0 || k == 0xE3 || k == 0xE7 || slot.prev_kbd_keys.contains(&k) {
+    for (i, &k) in keys.iter().enumerate() {
+        if k == 0 || (0xe0..=0xe7).contains(&k) || slot.prev_kbd_keys.contains(&k) || keys[..i].contains(&k) {
             continue;
         }
         if now_gui {
@@ -129,7 +137,7 @@ pub fn handle_hid_kbd_report(
                 }
             }
         } else if *kbd_count < kbd_keys.len() {
-            kbd_keys[*kbd_count] = (modifier, k);
+            kbd_keys[*kbd_count] = (*modifier, k);
             *kbd_count += 1;
         }
     }
@@ -140,17 +148,17 @@ pub fn handle_hid_kbd_report(
         }
         slot.super_combo_used = false;
     }
-    slot.prev_kbd_mod = modifier;
-    slot.prev_kbd_keys.copy_from_slice(&rep[2..8]);
+    slot.prev_kbd_mod = *modifier;
+    slot.prev_kbd_keys.copy_from_slice(keys);
 }
 
 /// Processes a raw boot keyboard report slice directly (used by tests and fallback paths).
 pub fn process_hid_boot_report(report: &[u8]) {
-    if report.len() < 3 {
+    if report.len() != 8 || report[2..].iter().any(|key| matches!(key, 1..=3)) {
         return;
     }
     let modifier = report[0];
-    for &key in &report[2..report.len().min(8)] {
+    for &key in &report[2..] {
         if key != 0 {
             decode_hid_boot_keycode(modifier, key);
         }

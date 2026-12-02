@@ -336,24 +336,28 @@ pub const fn realtek_gbe_pending_label(vendor_id: u16, device_id: u16) -> Option
     }
 }
 
-/// Probes the PCI/PCIe bus for a Realtek `rtl8139` (`0x10EC:0x8139`) Fast Ethernet controller.
-/// Returns `(dev, io_base, pci_cmd)` with I/O Space, Memory Space, and Bus Master DMA enabled.
-pub fn probe_rtl8139_nic() -> Option<(PciDevice, u16, u16)> {
+/// Updates command bits without acknowledging write-one-to-clear PCI status bits.
+pub(crate) fn pci_set_command(dev: PciDevice, set: u16, clear: u16) -> u16 {
+    let command = pci_read_u16(dev.bus, dev.device, dev.function, 0x04);
+    let command = (command | set) & !clear;
+    pci_write_u32(dev.bus, dev.device, dev.function, 0x04, u32::from(command));
+    pci_read_u16(dev.bus, dev.device, dev.function, 0x04)
+}
+
+/// Finds a Realtek RTL8139 with a usable I/O aperture. DMA is enabled by the driver.
+pub fn probe_rtl8139_nic() -> Option<(PciDevice, u16)> {
     let mut found = None;
     for_each_pci_func(|dev| {
-        if dev.vendor_id == 0x10EC && dev.device_id == 0x8139 {
-            let cmd_status = pci_read_u32(dev.bus, dev.device, dev.function, 0x04);
-            let updated = (cmd_status & 0x0000_FFFF) | 0x07; // I/O + MMIO + Bus Master
-            pci_write_u32(dev.bus, dev.device, dev.function, 0x04, updated);
-            let pci_cmd = pci_read_u16(dev.bus, dev.device, dev.function, 0x04);
-            let bar0 = pci_read_u32(dev.bus, dev.device, dev.function, 0x10);
-            if bar0 != 0xFFFF_FFFF && (bar0 & 0x01) != 0 {
-                let io_base = (bar0 & 0xFFFC) as u16;
-                if io_base != 0 {
-                    found = Some((dev, io_base, pci_cmd));
-                    return true;
-                }
-            }
+        if dev.vendor_id != 0x10EC || dev.device_id != 0x8139
+            || dev.class_code != PCI_CLASS_NETWORK_CONTROLLER || dev.subclass != 0
+        {
+            return false;
+        }
+        let bar0 = dev.bar0;
+        let base = bar0 & !3;
+        if bar0 & 1 != 0 && (1..=u32::from(u16::MAX) - 0xff).contains(&base) {
+            found = Some((dev, base as u16));
+            return true;
         }
         false
     });

@@ -254,11 +254,20 @@ static int test_inherited_pipe_poll(void) {
     close(output[1]);
     close(gate[0]);
     struct pollfd fd = { .fd = output[0], .events = POLLIN };
-    struct timespec start, end;
-    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0 || poll(&fd, 1, 40) != 0 ||
-        clock_gettime(CLOCK_MONOTONIC, &end) != 0) return 67;
-    int64_t elapsed = (int64_t)(end.tv_sec - start.tv_sec) * 1000000000 + end.tv_nsec - start.tv_nsec;
-    if (elapsed < 30000000 || elapsed > 1000000000) return 68;
+    for (int pass = 0; pass < 4; ++pass) {
+        struct timespec start, end;
+        const struct timespec timeout = { .tv_nsec = 40000000 };
+        if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return 67;
+        int result = pass % 2 == 0 ? poll(&fd, 1, 40) : ppoll(&fd, 1, &timeout, NULL);
+        if (result != 0 || fd.revents != 0 || clock_gettime(CLOCK_MONOTONIC, &end) != 0) return 67;
+        int64_t elapsed = (int64_t)(end.tv_sec - start.tv_sec) * 1000000000
+            + end.tv_nsec - start.tv_nsec;
+        if (elapsed < 40000000) {
+            fprintf(stderr, "[v75_fork_probe] %s returned after %lld ns for 40 ms\n",
+                pass % 2 == 0 ? "poll" : "ppoll", (long long)elapsed);
+            return 68;
+        }
+    }
     close(gate[1]);
 
     /* Wait for HUP before waitpid or read can reclaim any descriptors. */

@@ -2,7 +2,6 @@
 
 use core::sync::atomic::{fence, Ordering};
 use crate::mm::VirtAddr;
-use super::USB_CTRL_TIMEOUT_MS;
 
 pub const XHCI_MMIO_SIZE: usize = 0x10000;
 
@@ -17,6 +16,7 @@ pub const REG_RTSOFF: u64 = 0x18;
 // Operational Register Offsets
 pub const REG_USBCMD: u64 = 0x00;
 pub const REG_USBSTS: u64 = 0x04;
+pub const REG_PAGESIZE: u64 = 0x08;
 pub const REG_CRCR: u64 = 0x18;
 pub const REG_DCBAAP: u64 = 0x30;
 pub const REG_CONFIG: u64 = 0x38;
@@ -41,6 +41,7 @@ pub const TRB_TYPE_ENABLE_SLOT: u32 = 9;
 pub const TRB_TYPE_DISABLE_SLOT: u32 = 10;
 pub const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_TYPE_CONFIGURE_ENDPOINT: u32 = 12;
+pub const TRB_TYPE_EVALUATE_CONTEXT: u32 = 13;
 pub const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
 pub const TRB_TYPE_CMD_COMPLETION: u32 = 33;
 
@@ -94,15 +95,117 @@ pub unsafe fn init_link_trb(ring_vaddr: VirtAddr, ring_paddr: u64, link_idx: usi
     );
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ProducerRing {
+    virt: VirtAddr,
+    phys: u64,
+    usable: usize,
+    next: usize,
+    cycle: u32,
+}
+
+impl ProducerRing {
+    pub const fn new(virt: VirtAddr, phys: u64, usable: usize) -> Self {
+        Self { virt, phys, usable, next: 0, cycle: 1 }
+    }
+
+    /// The caller keeps at most one command or transfer outstanding on this ring.
+    pub unsafe fn push(&mut self, parameter: u64, status: u32, control: u32) -> u64 {
+        let trb = self.stage(parameter, status, control);
+        trb.publish();
+        trb.phys
+    }
+
+    /// Holds ownership of the first TRB until all stages of a control transfer are ready.
+    pub unsafe fn stage(&mut self, parameter: u64, status: u32, control: u32) -> StagedTrb {
+        let idx = self.next;
+        let cycle = self.cycle;
+        self.next += 1;
+        if self.next == self.usable {
+            // Publish the owned Link with the outgoing cycle before the preceding TRB.
+            init_link_trb(self.virt, self.phys, self.usable, cycle);
+            self.next = 0;
+            self.cycle ^= 1;
+        }
+        let control = (control & !1) | cycle;
+        write_trb(self.virt, idx, parameter as u32, (parameter >> 32) as u32, status, control ^ 1);
+        StagedTrb { virt: self.virt + idx as u64 * 16 + 12, phys: self.phys + idx as u64 * 16, control }
+    }
+}
+
+pub(super) struct StagedTrb {
+    virt: VirtAddr,
+    phys: u64,
+    control: u32,
+}
+
+impl StagedTrb {
+    pub unsafe fn publish(&self) {
+        fence(Ordering::Release);
+        core::ptr::write_volatile(self.virt as *mut u32, self.control);
+    }
+}
+
+pub(super) struct Event {
+    pub parameter: u64,
+    pub status: u32,
+    control: u32,
+}
+
+impl Event {
+    pub fn kind(&self) -> u32 { (self.control >> 10) & 0x3f }
+    pub fn slot(&self) -> u8 { (self.control >> 24) as u8 }
+    pub fn endpoint(&self) -> u8 { ((self.control >> 16) & 0x1f) as u8 }
+    pub fn code(&self) -> u8 { (self.status >> 24) as u8 }
+}
+
+pub(super) struct EventRing {
+    virt: VirtAddr,
+    phys: u64,
+    index: usize,
+    cycle: u32,
+}
+
+impl EventRing {
+    pub const fn new(virt: VirtAddr, phys: u64) -> Self {
+        Self { virt, phys, index: 0, cycle: 1 }
+    }
+
+    pub unsafe fn pop(&mut self) -> Option<Event> {
+        let ptr = (self.virt + self.index as u64 * 16) as *const u32;
+        let control = core::ptr::read_volatile(ptr.add(3));
+        if control & 1 != self.cycle {
+            return None;
+        }
+        fence(Ordering::Acquire);
+        let lo = core::ptr::read_volatile(ptr);
+        let hi = core::ptr::read_volatile(ptr.add(1));
+        let status = core::ptr::read_volatile(ptr.add(2));
+        // Event rings have no Link TRB. Toggle CCS after the final ERST segment.
+        self.index += 1;
+        if self.index == EVENT_RING_ENTRIES {
+            self.index = 0;
+            self.cycle ^= 1;
+        }
+        Some(Event { parameter: (u64::from(hi) << 32) | u64::from(lo), status, control })
+    }
+
+    pub unsafe fn acknowledge(&self, ir0: VirtAddr) {
+        // ERDP advances after the CPU has finished reading the event.
+        fence(Ordering::Release);
+        write_mmio_u64(ir0 + 0x18, (self.phys + self.index as u64 * 16) | (1 << 3));
+    }
+}
+
 /// Performs xHCI BIOS-to-OS Legacy Support Handoff via Extended Capabilities (`xECP` in BAR0).
-pub(crate) fn perform_bios_handoff(capbase: u64, xecp_dwords: u16) {
+pub(crate) fn perform_bios_handoff(capbase: u64, xecp_dwords: u16) -> bool {
     if xecp_dwords == 0 {
-        return;
+        return true;
     }
     let mut rel_offset = (xecp_dwords as usize) * 4;
-    for _ in 0..16 {
+    for _ in 0..256 {
         if rel_offset + 8 > XHCI_MMIO_SIZE {
-            break;
+            return false;
         }
         let cap_addr = capbase + (rel_offset as u64);
         let cap_dword = unsafe { core::ptr::read_volatile(cap_addr as *const u32) };
@@ -111,21 +214,26 @@ pub(crate) fn perform_bios_handoff(capbase: u64, xecp_dwords: u16) {
         if cap_id == 1 {
             unsafe {
                 core::ptr::write_volatile(cap_addr as *mut u32, cap_dword | (1 << 24));
-                let ho_deadline = crate::time::tsc_deadline_ms(USB_CTRL_TIMEOUT_MS);
+                let ho_deadline = crate::time::tsc_deadline_ms(1_000);
                 while !crate::time::tsc_expired(ho_deadline) {
                     if (core::ptr::read_volatile(cap_addr as *const u32) & (1 << 16)) == 0 {
                         break;
                     }
                     core::hint::spin_loop();
                 }
+                if core::ptr::read_volatile(cap_addr as *const u32) & (1 << 16) != 0 {
+                    return false;
+                }
+                // Disable legacy SMI sources and acknowledge their W1C status bits.
                 let ctlsts = core::ptr::read_volatile((cap_addr + 4) as *const u32);
-                core::ptr::write_volatile((cap_addr + 4) as *mut u32, ctlsts & 0xFFFF_0000);
+                core::ptr::write_volatile((cap_addr + 4) as *mut u32, ctlsts & 0xE01F_0000);
             }
-            return;
+            return true;
         }
         if next_dwords == 0 {
-            break;
+            return true;
         }
         rel_offset = rel_offset.saturating_add(next_dwords * 4);
     }
+    false
 }

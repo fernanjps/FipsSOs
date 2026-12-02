@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v7.9 End-to-End Verification Suite:
+FipSOs v7.9.1 End-to-End Verification Suite:
   Phase 1: Operational xHCI USB 3.0 HID (Keyboard + Mouse) in CLI and GUI (`UsedFr delta = +0 frames`)
   Phase 2: Multi-NIC HAL with Realtek `rtl8139` (no `e1000e`) + Web Panel over `hostfwd` (`UsedFr delta = +0 frames`)
 """
@@ -17,8 +17,8 @@ import test_v51_layer3_suite as base
 
 REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
-DISK_PATH = os.path.join(REPO_DIR, "build", "v79_test_sata.img")
-RELEASE = "7.9.0-FipSOs"
+DISK_PATH = os.path.join(REPO_DIR, "build", "v791_test_sata.img")
+RELEASE = "7.9.1-FipSOs"
 
 
 def pick_free_port() -> int:
@@ -123,8 +123,8 @@ def http_req(
 
 
 def run_phase1_xhci_hid() -> None:
-    serial_log = os.path.join(REPO_DIR, "build", "v79_phase1_xhci_serial.log")
-    qemu_log_path = os.path.join(REPO_DIR, "build", "v79_phase1_xhci_qemu.log")
+    serial_log = os.path.join(REPO_DIR, "build", "v791_phase1_xhci_serial.log")
+    qemu_log_path = os.path.join(REPO_DIR, "build", "v791_phase1_xhci_qemu.log")
     if os.path.exists(serial_log):
         os.remove(serial_log)
     create_blank_disk(DISK_PATH, 32)
@@ -135,7 +135,7 @@ def run_phase1_xhci_hid() -> None:
         "-M", "q35,usb=off",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0",
-        "-device", "usb-mouse,bus=xhci.0",
+        "-device", "usb-mouse,bus=xhci.0,id=mouse0",
         "-cpu", "max",
         "-smp", "2",
         "-m", "512M",
@@ -145,60 +145,69 @@ def run_phase1_xhci_hid() -> None:
         "-device", "ide-hd,drive=satadisk,bus=ide.0",
         "-netdev", "user,id=net0",
         "-device", "e1000e,netdev=net0",
+        "-netdev", "user,id=standby", "-device", "rtl8139,netdev=standby",
         "-serial", f"file:{serial_log}",
         "-qmp", f"tcp:127.0.0.1:{qmp_port},server,nowait",
         "-display", "none",
         "-no-reboot",
     ]
-    print("[v7.9 Phase 1] Launching QEMU with qemu-xhci + usb-kbd + usb-mouse...")
+    print("[v7.9.1 Phase 1] Launching QEMU with qemu-xhci + usb-kbd + usb-mouse...")
     with open(qemu_log_path, "w") as qlog:
         proc = subprocess.Popen(qemu_cmd, stdout=qlog, stderr=subprocess.STDOUT)
 
     try:
         qmp = base.QmpClient(qmp_port, timeout=25.0)
-        wait_log(serial_log, "FipSOs v7.9 Framekernel", timeout=45.0)
+        wait_log(serial_log, "FipSOs v7.9.1 Framekernel", timeout=45.0)
         wait_log(serial_log, "fipsos:/#", timeout=30.0)
         boot_txt = read_log(serial_log)
         assert "Teclado USB HID" in boot_txt, "Missing USB HID Keyboard enumeration in boot log"
         assert "Raton USB HID" in boot_txt, "Missing USB HID Mouse enumeration in boot log"
-        print("[v7.9 Phase 1] Boot OK: xHCI enumerated Teclado USB HID + Raton USB HID.")
+        print("[v7.9.1 Phase 1] Boot OK: xHCI enumerated Teclado USB HID + Raton USB HID.")
 
-        # Verify uname -a == 7.9.0-FipSOs
+        # Verify uname -a == 7.9.1-FipSOs
         pos = len(read_log(serial_log))
         qmp.send_text("uname -a\n")
         wait_log(serial_log, RELEASE, timeout=15.0, start_pos=pos)
-        print(f"[v7.9 Phase 1] uname -a verified: {RELEASE}")
+        print(f"[v7.9.1 Phase 1] uname -a verified: {RELEASE}")
+
+        # Over 64 USB reports exercise repeated ring wraps.
+        pos = len(read_log(serial_log))
+        marker = "xhci_keyboard_ring_wrap_verified_with_more_than_sixty_four_key_events"
+        qmp.send_text(f"echo {marker}\n")
+        wait_log(serial_log, "\n" + marker, timeout=15, start_pos=pos)
 
         # Exercise USB HID mouse in CLI and verify hwmon counts increment
         send_usb_mouse_move_and_click(qmp, 24, -12)
         time.sleep(0.4)
         hw_cli = query_hwmon(qmp, serial_log, "V79_HW_CLI")
         assert "xHCI USB 3.0 ON" in hw_cli, f"xHCI ON missing in hwmon:\n{hw_cli}"
+        nic_line = next(line for line in hw_cli.splitlines() if "[NIC]" in line)
+        assert "e1000e" in nic_line.lower(), nic_line
         kbd_n, mouse_n, kbd_ev_cli, mouse_ev_cli = parse_xhci_hid_counts(hw_cli)
         assert kbd_n >= 1 and mouse_n >= 1, f"Expected kbd>=1 & mouse>=1, got {kbd_n}/{mouse_n}"
-        assert kbd_ev_cli > 0 and mouse_ev_cli > 0, (
+        assert kbd_ev_cli > 64 and mouse_ev_cli > 0, (
             f"Expected positive CLI USB HID events, got kbd={kbd_ev_cli}, mouse={mouse_ev_cli}"
         )
         print(
-            f"[v7.9 Phase 1] CLI HID PASS: kbd={kbd_n} mouse={mouse_n} "
+            f"[v7.9.1 Phase 1] CLI HID PASS: kbd={kbd_n} mouse={mouse_n} "
             f"ev_kbd={kbd_ev_cli} ev_mouse={mouse_ev_cli}"
         )
 
         # Warm up meminfo and capture baseline before GUI session
         _ = query_used_frames(qmp, serial_log, "V79_P1_WARMUP")
         used_before = query_used_frames(qmp, serial_log, "V79_P1_BEFORE")
-        print(f"[v7.9 Phase 1] Baseline UsedFr (before gui): {used_before}")
+        print(f"[v7.9.1 Phase 1] Baseline UsedFr (before gui): {used_before}")
 
         # Launch GUI, send real USB HID mouse movements/click + Q to return to TTY
         pos = len(read_log(serial_log))
         qmp.send_text("gui\n")
-        wait_log(serial_log, "FipSOs v7.9 Split Dock Window Server Compositor", timeout=25.0, start_pos=pos)
+        wait_log(serial_log, "FipSOs v7.9.1 Split Dock Window Server Compositor", timeout=25.0, start_pos=pos)
         time.sleep(0.8)
         send_usb_mouse_move_and_click(qmp, 40, 20)
         send_usb_mouse_move_and_click(qmp, -20, -10)
         time.sleep(0.4)
         qmp.send_key("q")
-        wait_log(serial_log, "Retornando a TTY fipsos@v7.9:/$", timeout=20.0, start_pos=pos)
+        wait_log(serial_log, "Retornando a TTY fipsos@v7.9.1:/$", timeout=20.0, start_pos=pos)
         time.sleep(0.5)
 
         hw_gui = query_hwmon(qmp, serial_log, "V79_HW_GUI")
@@ -208,14 +217,23 @@ def run_phase1_xhci_hid() -> None:
             f"kbd {kbd_ev_cli}->{kbd_ev_gui}, mouse {mouse_ev_cli}->{mouse_ev_gui}"
         )
         print(
-            f"[v7.9 Phase 1] GUI HID PASS: ev_kbd {kbd_ev_cli}->{kbd_ev_gui}, "
+            f"[v7.9.1 Phase 1] GUI HID PASS: ev_kbd {kbd_ev_cli}->{kbd_ev_gui}, "
             f"ev_mouse {mouse_ev_cli}->{mouse_ev_gui}"
         )
 
         used_after = query_used_frames(qmp, serial_log, "V79_P1_AFTER")
         delta = used_after - used_before
-        print(f"[v7.9 Phase 1] UsedFr before={used_before}, after={used_after}, delta={delta:+d} frames")
+        print(f"[v7.9.1 Phase 1] UsedFr before={used_before}, after={used_after}, delta={delta:+d} frames")
         assert delta == 0, f"Phase 1 memory leak detected: UsedFr delta = {delta:+d}"
+        pos = len(read_log(serial_log))
+        response = qmp.cmd("device_del", {"id": "mouse0"})
+        assert "return" in response, response
+        wait_log(serial_log, "Disable Slot completado", start_pos=pos, timeout=10)
+        after_unplug = query_used_frames(qmp, serial_log, "V791_AFTER_UNPLUG")
+        assert used_after - after_unplug == 3, (used_after, after_unplug)
+        _, mice, _, _ = parse_xhci_hid_counts(query_hwmon(qmp, serial_log, "V791_UNPLUG_HWMON"))
+        assert mice == 0
+        print("[v7.9.1 Phase 1] Disable Slot PASS: returned exactly three device DMA frames.")
         qmp.close()
     finally:
         proc.terminate()
@@ -226,8 +244,8 @@ def run_phase1_xhci_hid() -> None:
 
 
 def run_phase2_rtl8139() -> None:
-    serial_log = os.path.join(REPO_DIR, "build", "v79_phase2_rtl8139_serial.log")
-    qemu_log_path = os.path.join(REPO_DIR, "build", "v79_phase2_rtl8139_qemu.log")
+    serial_log = os.path.join(REPO_DIR, "build", "v791_phase2_rtl8139_serial.log")
+    qemu_log_path = os.path.join(REPO_DIR, "build", "v791_phase2_rtl8139_qemu.log")
     if os.path.exists(serial_log):
         os.remove(serial_log)
     create_blank_disk(DISK_PATH, 32)
@@ -241,7 +259,7 @@ def run_phase2_rtl8139() -> None:
         "-M", "q35",
         "-cpu", "max",
         "-smp", "2",
-        "-m", "512M",
+        "-m", "4608M",
         "-cdrom", ISO_PATH,
         "-boot", "d",
         "-drive", f"id=satadisk,file={DISK_PATH},if=none,format=raw",
@@ -253,26 +271,30 @@ def run_phase2_rtl8139() -> None:
         "-display", "none",
         "-no-reboot",
     ]
-    print(f"[v7.9 Phase 2] Launching QEMU with Realtek rtl8139 (hostfwd 127.0.0.1:{host_port} -> :8080)...")
+    print(f"[v7.9.1 Phase 2] Launching QEMU with Realtek rtl8139 (hostfwd 127.0.0.1:{host_port} -> :8080)...")
     with open(qemu_log_path, "w") as qlog:
         proc = subprocess.Popen(qemu_cmd, stdout=qlog, stderr=subprocess.STDOUT)
 
     try:
         qmp = base.QmpClient(qmp_port, timeout=25.0)
-        wait_log(serial_log, "FipSOs v7.9 Framekernel", timeout=45.0)
+        wait_log(serial_log, "FipSOs v7.9.1 Framekernel", timeout=45.0)
         wait_log(serial_log, "fipsos:/#", timeout=30.0)
         boot_txt = read_log(serial_log)
         assert "[ostd::net::rtl8139]" in boot_txt, "RTL8139 driver did not initialize during boot"
         assert "0x10ec:0x8139" in boot_txt, "RTL8139 PCI ID missing in boot log"
-        print("[v7.9 Phase 2] Boot OK: Realtek rtl8139 (0x10ec:0x8139) active.")
+        dma_match = re.search(r"DMA RX=(0x[0-9a-f]+) TX=(0x[0-9a-f]+)", boot_txt)
+        assert dma_match, "Missing RTL8139 DMA addresses"
+        rx, tx = (int(addr, 16) for addr in dma_match.groups())
+        assert rx + 12 * 1024 <= 1 << 32 and tx + 8 * 1024 <= 1 << 32
+        print(f"[v7.9.1 Phase 2] Realtek active with DMA32 RX={rx:#x}, TX={tx:#x}.")
 
         _ = query_used_frames(qmp, serial_log, "V79_P2_WARMUP")
         used_before = query_used_frames(qmp, serial_log, "V79_P2_BEFORE")
-        print(f"[v7.9 Phase 2] Baseline UsedFr (before webpanel): {used_before}")
+        print(f"[v7.9.1 Phase 2] Baseline UsedFr (before webpanel): {used_before}")
 
         pos = len(read_log(serial_log))
         qmp.send_text("webpanel start\n")
-        wait_log(serial_log, "Panel Web Hibrido FipSOs v7.9 ACTIVO", timeout=15.0, start_pos=pos)
+        wait_log(serial_log, "Panel Web Hibrido FipSOs v7.9.1 ACTIVO", timeout=15.0, start_pos=pos)
         token_end = wait_log(serial_log, "Token activo: ", timeout=15.0, start_pos=pos)
         deadline = time.monotonic() + 5.0
         token_line = ""
@@ -292,8 +314,8 @@ def run_phase2_rtl8139() -> None:
             f"HTML truncated: hdr={clen}, actual={len(html_bytes)}"
         )
         html_text = html_bytes.decode("utf-8")
-        assert "FipSOs v7.9 Hybrid Node" in html_text and "</html>" in html_text
-        print(f"[v7.9 Phase 2] GET / PASS over rtl8139 ({len(html_bytes)} B HTML).")
+        assert "FipSOs v7.9.1 Hybrid Node" in html_text and "</html>" in html_text
+        print(f"[v7.9.1 Phase 2] GET / PASS over rtl8139 ({len(html_bytes)} B HTML).")
 
         # GET /api/status (verify nic_driver == rtl8139)
         headers = {"Authorization": f"Bearer {token}"}
@@ -304,7 +326,12 @@ def run_phase2_rtl8139() -> None:
         drv = js["drivers"]
         assert drv["nic_driver"] == "rtl8139", f"Expected nic_driver=rtl8139, got {drv}"
         assert drv["rtl8139"] is True and drv["e1000e"] is False and drv["nic_link"] is True, drv
-        print(f"[v7.9 Phase 2] GET /api/status PASS: nic_driver={drv['nic_driver']} link={drv['nic_link']}")
+        print(f"[v7.9.1 Phase 2] GET /api/status PASS: nic_driver={drv['nic_driver']} link={drv['nic_link']}")
+        body = b'{"cmd":"uname -r"}' + b' ' * 1200
+        for _ in range(12):
+            status, _, result = http_req(host_port, "POST", "/api/exec", headers=headers, body=body)
+            assert status == 200 and RELEASE in json.loads(result)["output"]
+        print("[v7.9.1 Phase 2] Repeated large POSTs passed across RX and TX ring wraps.")
 
         # POST /api/exec hwmon check
         st, _, data = http_req(
@@ -315,7 +342,7 @@ def run_phase2_rtl8139() -> None:
         out = json.loads(data.decode("utf-8"))["output"]
         nic_line = next((l for l in out.splitlines() if "[NIC]" in l), "")
         assert "rtl8139" in nic_line and "LINK UP" in nic_line, f"Unexpected NIC hwmon line: {nic_line}"
-        print(f"[v7.9 Phase 2] hwmon NIC line PASS: {nic_line.strip()}")
+        print(f"[v7.9.1 Phase 2] hwmon NIC line PASS: {nic_line.strip()}")
 
         pos = len(read_log(serial_log))
         qmp.send_text("webpanel stop\n")
@@ -323,7 +350,7 @@ def run_phase2_rtl8139() -> None:
 
         used_after = query_used_frames(qmp, serial_log, "V79_P2_AFTER")
         delta = used_after - used_before
-        print(f"[v7.9 Phase 2] UsedFr before={used_before}, after={used_after}, delta={delta:+d} frames")
+        print(f"[v7.9.1 Phase 2] UsedFr before={used_before}, after={used_after}, delta={delta:+d} frames")
         assert delta == 0, f"Phase 2 memory leak detected: UsedFr delta = {delta:+d}"
         qmp.close()
     finally:
@@ -338,7 +365,7 @@ def main() -> int:
     assert os.path.exists(ISO_PATH), f"Missing ISO: {ISO_PATH}"
     run_phase1_xhci_hid()
     run_phase2_rtl8139()
-    print("\n=== FipSOs v7.9 E2E Suite (xHCI USB HID + Multi-NIC RTL8139): ALL PASS ===")
+    print("\n=== FipSOs v7.9.1 E2E Suite (xHCI USB HID + Multi-NIC RTL8139): ALL PASS ===")
     return 0
 
 
