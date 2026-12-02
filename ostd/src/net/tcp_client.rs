@@ -186,7 +186,7 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
     }
 
     let local_ip = super::current_ipv4();
-    let (_, src_mac, dst_mac) = super::rx_dispatch::resolve_gateway_mac();
+    let (_, src_mac, dst_mac) = super::rx_dispatch::resolve_next_hop_mac(remote_ip);
 
     let isn = (read_tsc() as u32) ^ 0x5F19_5001;
     let local_port = {

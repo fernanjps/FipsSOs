@@ -10,8 +10,7 @@ use ostd::net::tcp;
 use ostd::sync::SpinLock;
 use ostd::time::{tsc_deadline_ms, tsc_expired};
 
-use super::process::PowerAction;
-use super::web_panel_api;
+use super::web_panel_api::{self, DeferredAction};
 use request::{Framing, MAX_REQUEST_BYTES};
 
 const MAX_HTTP_CONNS: usize = 16;
@@ -38,7 +37,7 @@ struct Reading {
 
 struct Writing {
     data: Vec<u8>,
-    power: Option<PowerAction>,
+    deferred: Option<DeferredAction>,
     start_seq: u32,
     sent: usize,
     acked: usize,
@@ -210,11 +209,11 @@ fn read_request(sid: u64, read: &mut Reading) -> ReadStep {
 }
 
 impl Writing {
-    fn new(sid: u64, data: Vec<u8>, power: Option<PowerAction>) -> Option<Self> {
+    fn new(sid: u64, data: Vec<u8>, deferred: Option<DeferredAction>) -> Option<Self> {
         let status = tcp::tx_status(sid)?;
         status.open_for_write.then(|| Self {
             data,
-            power,
+            deferred,
             start_seq: status.snd_nxt,
             sent: 0,
             acked: 0,
@@ -232,7 +231,7 @@ impl Writing {
             return WriteStep::Done;
         }
         let loopback = ostd::net::loopback::is_loopback_socket(sid);
-        let acked = if loopback && self.power.is_some() {
+        let acked = if loopback && self.deferred.is_some() {
             let Some(consumed) = ostd::net::loopback::tcp_consumed_by_peer(sid) else {
                 return WriteStep::Done;
             };
@@ -248,8 +247,11 @@ impl Writing {
             self.retry_deadline = tsc_deadline_ms(RETRANSMIT_MS);
         }
         if self.acked == self.data.len() {
-            if let Some(action) = self.power.take() {
-                return WriteStep::Power(action);
+            if let Some(action) = self.deferred.take() {
+                if !loopback {
+                    let _ = ostd::net::shutdown_any_socket(sid, false, true);
+                }
+                return WriteStep::Deferred(action);
             }
             if loopback {
                 return WriteStep::Done;
@@ -300,7 +302,7 @@ enum WriteStep {
     Wait,
     FinSent,
     Done,
-    Power(PowerAction),
+    Deferred(DeferredAction),
 }
 
 struct PendingRequest {
@@ -327,7 +329,7 @@ pub fn poll_bg_httpd() {
     }
 
     let mut requests = Vec::new();
-    let mut acknowledged_power = None;
+    let mut acknowledged_action = None;
     server.conns.retain_mut(|conn| {
         let keep = match &mut conn.phase {
             Phase::Reading(read) => match read_request(conn.sid, read) {
@@ -361,9 +363,9 @@ pub fn poll_bg_httpd() {
                     true
                 }
                 WriteStep::Done => false,
-                WriteStep::Power(action) => {
-                    acknowledged_power.get_or_insert(action);
-                    true
+                WriteStep::Deferred(action) => {
+                    acknowledged_action.get_or_insert(action);
+                    matches!(action, DeferredAction::Power(_))
                 }
             },
             Phase::Closing { deadline } => {
@@ -397,8 +399,8 @@ pub fn poll_bg_httpd() {
 
     let (listener, port, count) = (server.listener, server.port, server.conns.len());
     drop(guard);
-    if let Some(action) = acknowledged_power {
-        // The response was acknowledged. Flush storage with no HTTP or TCP locks held.
+    if let Some(action) = acknowledged_action {
+        // The response was acknowledged. Execute power/netcfg with no HTTP or TCP locks held.
         action.execute();
     }
     for req in requests {
@@ -418,8 +420,8 @@ pub fn poll_bg_httpd() {
             }
             continue;
         }
-        let mut power = None;
-        let data = request::dispatch(&req.raw, req.framing, port, count, req.number, &mut power);
+        let mut deferred = None;
+        let data = request::dispatch(&req.raw, req.framing, port, count, req.number, &mut deferred);
         let mut guard = SERVER.lock();
         let Some(server) = guard.as_mut().filter(|s| s.listener == listener) else {
             break;
@@ -427,7 +429,7 @@ pub fn poll_bg_httpd() {
         let Some(index) = server.conns.iter().position(|c| c.sid == req.sid) else {
             continue;
         };
-        if let Some(write) = Writing::new(req.sid, data, power) {
+        if let Some(write) = Writing::new(req.sid, data, deferred) {
             server.conns[index].phase = Phase::Writing(write);
             continue;
         }

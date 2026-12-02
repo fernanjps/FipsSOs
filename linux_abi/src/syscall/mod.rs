@@ -24,6 +24,7 @@ pub mod link_sys;
 pub mod mem;
 pub mod musl_compat;
 pub mod net_sys;
+pub mod netcfg_ctl;
 pub mod perf_sys;
 pub mod process;
 pub mod sandbox;

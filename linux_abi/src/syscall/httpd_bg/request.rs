@@ -111,7 +111,7 @@ pub(super) fn dispatch(
     port: u16,
     active_conns: usize,
     total_reqs: u64,
-    power: &mut Option<super::PowerAction>,
+    deferred: &mut Option<web_panel_api::DeferredAction>,
 ) -> Vec<u8> {
     let headers = core::str::from_utf8(&raw[..framing.header_end]).unwrap_or_default();
     let Some((method, target, _)) = headers.split("\r\n").next().and_then(request_line) else {
@@ -135,7 +135,7 @@ pub(super) fn dispatch(
             body,
             port,
             (active_conns, total_reqs),
-            power,
+            deferred,
         );
         return response(status, content_type, &data);
     }

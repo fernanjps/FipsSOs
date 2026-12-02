@@ -102,6 +102,7 @@ pub const FIPSOS_IOCTL_RAM_RW_PROBE: u64 = 0xC010_5305;
 pub const FIPSOS_IOCTL_MSR_GP_TEST: u64 = 0xC010_5306;
 pub const FIPSOS_IOCTL_CONTAINER_CTL: u64 = 0xC010_5307;
 pub const FIPSOS_IOCTL_WEBPANEL_CTL: u64 = 0xC010_5308;
+pub const FIPSOS_IOCTL_NETCFG_CTL: u64 = 0xC010_5309;
 
 /// Default top-right overlay coordinates and dimensions for `/dev/fb0` Zero-Copy presentation.
 pub const FB_WIDGET_DEFAULT_X: usize = 1096;
@@ -154,8 +155,11 @@ pub fn build_hwmon_text() -> String {
     };
     let usb_str = ostd::bus::xhci::summary_text();
     let nvme_str = ostd::storage::nvme::summary_text();
-    let local_ip = ostd::net::current_ipv4();
-    let gw_ip = ostd::net::current_gateway_ipv4();
+    let net_cfg = ostd::net::current_config();
+    let local_ip = net_cfg.ip;
+    let mask_ip = net_cfg.netmask;
+    let gw_ip = net_cfg.gateway;
+    let dns_ip = net_cfg.dns;
     let bat = ostd::arch::x86_64::power_battery::snapshot();
     #[cfg(target_arch = "x86_64")]
     let msr_gp = ostd::arch::x86_64::msr::msr_gp_recovered_count();
@@ -218,7 +222,7 @@ pub fn build_hwmon_text() -> String {
     };
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v8.1.1 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v8.2 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -230,7 +234,7 @@ pub fn build_hwmon_text() -> String {
          Memoria Fisica: {} KiB Total | {} KiB Usados ({} frames) | {} KiB Libres ({} frames)\n\
          Reloj Real CMOS RTC: {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC\n\
          Drivers Hardware:\n\
-           - [NIC]  PCIe {:02x}:{:02x}.{} {:<14} : {} (IP={}.{}.{}.{}, GW={}.{}.{}.{}, MSI={}, UDP_TX={}, UDP_RX={}, LO={}, r8169_self_test={} {}/{})\n\
+           - [NIC]  PCIe {:02x}:{:02x}.{} {:<14} : {} (IP={}.{}.{}.{}, MASK={}.{}.{}.{}, GW={}.{}.{}.{}, DNS={}.{}.{}.{}, MODE={}, LEASE={}s, MSI={}, UDP_TX={}, UDP_RX={}, LO={}, r8169_self_test={} {}/{})\n\
            - [SATA] PCIe 00:1f.2 ICH9 AHCI DMA  : {} (MSI={}, Wake={})\n\
            - [NVMe] PCIe Storage Controller     : {} (MSI={}, Wake={})\n\
            - [GPU]  Limine Framebuffer          : {}\n\
@@ -295,10 +299,20 @@ pub fn build_hwmon_text() -> String {
         local_ip[1],
         local_ip[2],
         local_ip[3],
+        mask_ip[0],
+        mask_ip[1],
+        mask_ip[2],
+        mask_ip[3],
         gw_ip[0],
         gw_ip[1],
         gw_ip[2],
         gw_ip[3],
+        dns_ip[0],
+        dns_ip[1],
+        dns_ip[2],
+        dns_ip[3],
+        net_cfg.mode.as_str(),
+        net_cfg.lease_secs,
         nexts.e1000_msi_irqs,
         nexts.udp_tx,
         nexts.udp_rx,
@@ -339,7 +353,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 8.1.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
+        "FipSOs version 8.2.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
     )
 }
 

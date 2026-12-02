@@ -67,7 +67,7 @@ struct VmoRingHeader {
 void print_banner(void) {
     static const char banner_msg[] =
         "\n\033[1;36m======================================================================\033[0m\n"
-        "\033[1;32m  FipSOs v8.1.1 Framekernel (x86_64 SMP | Release | ACPI Power | RTL8125 | xHCI)\033[0m\n"
+        "\033[1;32m  FipSOs v8.2 Framekernel (x86_64 SMP | DHCPv4 | Dynamic Net | ACPI | xHCI)\033[0m\n"
         "\033[1;33m  Polyglot Kernel: ASM + C11 + Rust + C++20 | System V ABI | Modular Shell\033[0m\n"
         "\033[1;35m  Boot: UEFI/BIOS Hybrid Bare-Metal Ready\033[0m\n"
         "\033[1;36m======================================================================\033[0m\n"
@@ -568,6 +568,7 @@ int handle_builtin(int argc, char** argv) {
     if (strcmp(cmd, "free") == 0 || strcmp(cmd, "mem") == 0 || strcmp(cmd, "sensors") == 0 || strcmp(cmd, "hwmon") == 0) { cmd_sensors(); return 1; }
     if (strcmp(cmd, "msrtest") == 0) { cmd_msr_test(); return 1; }
     if (strcmp(cmd, "webpanel") == 0) { cmd_webpanel(argc, argv); return 1; }
+    if (strcmp(cmd, "netcfg") == 0) { cmd_netcfg(argc, argv); return 1; }
     if (strcmp(cmd, "net") == 0 || strcmp(cmd, "ping") == 0) { cmd_net_ping(); return 1; }
     if (strcmp(cmd, "wget") == 0) { cmd_wget(argc > 1 ? argv[1] : NULL); return 1; }
     if (strcmp(cmd, "curl") == 0) { cmd_curl(argc > 1 ? argv[1] : NULL); return 1; }

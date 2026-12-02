@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Authenticated REST API for the FipSOs v8.1.1 Hybrid Node Web Panel.
-//! Endpoints: `/api/status`, `/api/caps`, `/api/apps`, `/api/exec`.
+//! Authenticated REST API for the FipSOs v8.2 Hybrid Node Web Panel.
+//! Endpoints: `/api/status`, `/api/caps`, `/api/apps`, `/api/exec`, `/api/netcfg`, `/api/power`.
 
 use alloc::format;
 use alloc::string::String;
@@ -14,9 +14,29 @@ use super::GLOBAL_VFS;
 
 mod auth;
 mod exec;
+mod netcfg;
 
 pub(super) use auth::{copy_token, prepare_token, set_runtime_token};
+pub(super) use netcfg::NetCfgAction;
 use exec::{extract_exec_cmd, run_diagnostic_command};
+
+/// Side effect executed only after the HTTP `200 OK` response has been TCP-acknowledged.
+#[derive(Clone, Copy)]
+pub(super) enum DeferredAction {
+    Power(PowerAction),
+    NetCfg(NetCfgAction),
+}
+
+impl DeferredAction {
+    pub(super) fn execute(self) {
+        match self {
+            Self::Power(action) => {
+                let _ = action.execute();
+            }
+            Self::NetCfg(action) => action.execute(),
+        }
+    }
+}
 
 const MAX_EXEC_OUT_LEN: usize = 4096;
 const MAX_PANEL_FILE_BYTES: usize = 16 * 1024;
@@ -83,8 +103,13 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     let nic_drv = ostd::net::active_driver_name();
     let nic_link = ostd::net::snapshot().link_up;
     let pending_nic = ostd::net::pending_realtek_gbe().map_or("", |(_, lbl)| lbl);
-    let ip = ostd::net::current_ipv4();
-    let gw = ostd::net::current_gateway_ipv4();
+    let net_cfg = ostd::net::current_config();
+    let ip = net_cfg.ip;
+    let mask = net_cfg.netmask;
+    let gw = net_cfg.gateway;
+    let dns = net_cfg.dns;
+    let net_mode = net_cfg.mode.as_str();
+    let lease_secs = net_cfg.lease_secs;
     let mode = if ostd::fb_console::is_desktop_mode() {
         "desktop"
     } else {
@@ -92,19 +117,21 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     };
 
     format!(
-        "{{\"version\":\"8.1.1-FipSOs\",\"banner\":\"FipSOs v8.1.1 Hybrid Node\",\"mode\":\"{}\",\
+        "{{\"version\":\"8.2.0-FipSOs\",\"banner\":\"FipSOs v8.2 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
          \"thermal\":{{\"available\":{},\"celsius\":{},\"tj_max\":{},\"label\":\"{}\"}},\
+         \"network\":{{\"ip\":\"{}.{}.{}.{}\",\"netmask\":\"{}.{}.{}.{}\",\"gateway\":\"{}.{}.{}.{}\",\"dns\":\"{}.{}.{}.{}\",\"net_mode\":\"{}\",\"lease_secs\":{}}},\
          \"drivers\":{{\"nic_driver\":\"{}\",\"nic_link\":{},\"e1000e\":{},\"r8169\":{},\"rtl8139\":{},\"pending_nic\":\"{}\",\
          \"r8169_self_test\":{{\"passed\":{},\"checks\":{},\"total\":{}}},\
          \"bot_self_test\":{{\"passed\":{},\"checks\":{},\"total\":{}}},\
          \"ahci\":{},\"nvme\":{},\"xhci\":{},\"ohci\":{},\"ehci\":{},\
          \"xhci_hid\":{{\"kbd\":{},\"mouse\":{},\"kbd_events\":{},\"mouse_events\":{},\"events\":{}}},\
          \"usb_msc\":{{\"present\":{},\"mounted\":{},\"mount_point\":\"{}\",\"fs\":\"{}\",\"vendor\":\"{}\",\"product\":\"{}\",\"capacity_mib\":{}}},\
-         \"ip\":\"{}.{}.{}.{}\",\"gw\":\"{}.{}.{}.{}\"}},\
+         \"ip\":\"{}.{}.{}.{}\",\"netmask\":\"{}.{}.{}.{}\",\"gateway\":\"{}.{}.{}.{}\",\"gw\":\"{}.{}.{}.{}\",\"dns\":\"{}.{}.{}.{}\",\"net_mode\":\"{}\",\"lease_secs\":{}}},\
          \"webpanel\":{{\"port\":{},\"active_conns\":{},\"total_requests\":{}}}}}\n",
         mode,
+        net_mode,
         uptime_sec,
         mem.total_bytes() / 1024,
         mem.used_bytes() / 1024,
@@ -116,6 +143,12 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
         thermal.celsius,
         thermal.tj_max,
         json_escape(thermal.label),
+        ip[0], ip[1], ip[2], ip[3],
+        mask[0], mask[1], mask[2], mask[3],
+        gw[0], gw[1], gw[2], gw[3],
+        dns[0], dns[1], dns[2], dns[3],
+        net_mode,
+        lease_secs,
         nic_drv,
         nic_link,
         nic_drv == "e1000e" && nic_link,
@@ -146,7 +179,12 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
         json_escape(&msc.product),
         msc.capacity_mib,
         ip[0], ip[1], ip[2], ip[3],
+        mask[0], mask[1], mask[2], mask[3],
         gw[0], gw[1], gw[2], gw[3],
+        gw[0], gw[1], gw[2], gw[3],
+        dns[0], dns[1], dns[2], dns[3],
+        net_mode,
+        lease_secs,
         port,
         active_conns,
         total_reqs
@@ -263,7 +301,7 @@ pub(super) fn handle_api_request(
     body: &[u8],
     port: u16,
     connections: (usize, u64),
-    power: &mut Option<PowerAction>,
+    deferred: &mut Option<DeferredAction>,
 ) -> (&'static str, &'static str, Vec<u8>) {
     if !auth::is_authorized(headers) {
         return (
@@ -342,6 +380,27 @@ pub(super) fn handle_api_request(
             );
             ("200 OK", "application/json; charset=utf-8", resp.into_bytes())
         }
+        "/api/netcfg" => {
+            if method != "POST" {
+                return (
+                    "405 Method Not Allowed",
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
+                );
+            }
+            match netcfg::parse_netcfg_request(body) {
+                Ok(action) => {
+                    let mode_name = action.mode_str();
+                    *deferred = Some(DeferredAction::NetCfg(action));
+                    let resp = format!("{{\"ok\":true,\"mode\":\"{}\",\"deferred\":true}}\n", mode_name);
+                    ("200 OK", "application/json; charset=utf-8", resp.into_bytes())
+                }
+                Err(code) => {
+                    let resp = format!("{{\"error\":\"{}\"}}\n", code);
+                    ("400 Bad Request", "application/json; charset=utf-8", resp.into_bytes())
+                }
+            }
+        }
         "/api/power" => {
             if method != "POST" {
                 return (
@@ -357,7 +416,7 @@ pub(super) fn handle_api_request(
                     b"{\"error\":\"invalid_power_action\"}\n".to_vec(),
                 );
             };
-            *power = Some(action);
+            *deferred = Some(DeferredAction::Power(action));
             let resp = format!("{{\"ok\":true,\"action\":\"{}\",\"sync\":true}}\n", name);
             ("200 OK", "application/json; charset=utf-8", resp.into_bytes())
         }

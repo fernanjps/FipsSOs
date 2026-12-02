@@ -13,9 +13,9 @@ pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
 
 /// Inspects an incoming Ethernet frame for ARP (`0x0806`):
-/// - If it is an ARP Reply (`oper == 2`) from `10.0.2.2`, returns `Some(sender_mac)`.
-/// - If it is an ARP Request (`oper == 1`) asking for `10.0.2.15`, transmits an ARP Reply (`oper == 2`)
-///   and learns the requester's MAC if from `10.0.2.2`.
+/// - Records valid sender `(spa -> sha)` pairs into the bounded ARP cache.
+/// - If it is an ARP Request (`oper == 1`) asking for our active IPv4 address, transmits an ARP Reply (`oper == 2`).
+/// - Returns `Some(sender_mac)` when the sender matches our active default gateway.
 pub fn inspect_and_answer_arp(
     nic: &mut ActiveNic,
     frame: &[u8],
@@ -37,12 +37,16 @@ pub fn inspect_and_answer_arp(
     let my_ip = current_ipv4();
     let gw_ip = current_gateway_ipv4();
 
-    if oper == 1 && (tpa == my_ip || tpa == [10, 0, 2, 15]) {
+    if oper == 1 || oper == 2 {
+        super::config::arp_cache_insert(spa, sha);
+    }
+
+    if oper == 1 && my_ip != [0, 0, 0, 0] && tpa == my_ip {
         let arp_reply = build_arp_frame(our_mac, my_ip, sha, sha, spa, 2);
         let _ = nic.transmit_frame(&arp_reply);
         crate::early_println!("[ostd::net] ARP Request WHO-HAS answered with ARP Reply");
-        return Some(sha);
-    } else if oper == 2 && (spa == gw_ip || spa == [10, 0, 2, 2]) {
+        return (spa == gw_ip).then_some(sha);
+    } else if oper == 2 && spa == gw_ip {
         return Some(sha);
     }
     None

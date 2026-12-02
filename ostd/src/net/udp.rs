@@ -71,7 +71,7 @@ pub fn bind(sid: u64, ip: [u8; 4], port: u16) -> Result<(), i64> {
         return Err(-98); // -EADDRINUSE
     }
     let s = map.get_mut(&sid).ok_or(-88i64)?;
-    s.local_ip = if ip == [0, 0, 0, 0] { current_ipv4() } else { ip };
+    s.local_ip = ip;
     if port != 0 {
         s.local_port = port;
     }
@@ -90,7 +90,7 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
     if data.len() > MAX_UDP_PAYLOAD {
         return Err(-90); // -EMSGSIZE
     }
-    let (src_port, dst_ip, dst_port) = {
+    let (bound_ip, src_port, dst_ip, dst_port) = {
         let map = UDP_SOCKETS.lock();
         let s = map.get(&sid).ok_or(-88i64)?;
         if s.write_shutdown { return Err(-32); }
@@ -101,7 +101,7 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
         if port == 0 {
             return Err(-22);
         }
-        (s.local_port, ip, port)
+        (s.local_ip, s.local_port, ip, port)
     };
 
     if super::loopback::is_loopback_ip(dst_ip)
@@ -118,9 +118,18 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
         return Ok(data.len());
     }
 
-    let (ok_gw, src_mac, dst_mac) = super::rx_dispatch::resolve_gateway_mac();
-    let _ = ok_gw;
-    let src_ip = current_ipv4();
+    let is_dhcp_bcast = dst_ip == [255, 255, 255, 255] && src_port == 68 && dst_port == 67;
+    let (_, src_mac, dst_mac) = if dst_ip == [255, 255, 255, 255] {
+        let mac = NET_STACK.lock().nic.mac_address();
+        (true, mac, [0xFF; 6])
+    } else {
+        super::rx_dispatch::resolve_next_hop_mac(dst_ip)
+    };
+    let src_ip = if is_dhcp_bcast && bound_ip == [0, 0, 0, 0] {
+        [0, 0, 0, 0]
+    } else {
+        current_ipv4()
+    };
     let mut frame = [0u8; 1536];
     let frame_len = build_udp_payload_frame(
         src_mac,

@@ -221,6 +221,20 @@ COM1 serializes records with an IRQ-safe lock and waits for the UART before writ
 
 Release QEMU checks covered CoW fork, SMP context switching, denied power syscalls, the complete HTTP poweroff response and USB persistence after S5. The Web Panel and both ext2 GUI scenarios each measured `UsedFr delta = +0 frames`. COM1 delivered the complete calculator startup record.
 
+### v8.2 — Real Physical Networking: RFC 2131 DHCPv4 Client, Dynamic/Static `NetConfig`, Subnet Routing, `netcfg` CLI & Web Panel Control
+
+- **Central SMP-Safe `NetConfig` & Real Subnet-Mask Next-Hop Routing (`ostd/src/net/{config,arp_ipv4,rx_dispatch,udp,tcp_client,tcp_server,remote_shell,mod}.rs`):**
+  - Replaced hardcoded `10.0.2.15`/`10.0.2.2`/`10.0.2.3` addresses with a central `SpinLock<NetConfig>` (`ip`, `netmask`, `gateway`, `dns`, `dhcp_server`, `lease_secs`, `mode: NetMode::{Dhcp, Static, Fallback}`) and a fixed-size, zero-heap 16-entry ARP cache invalidated atomically on every reconfiguration alongside the DNS cache.
+  - Implemented real subnet routing (`next_hop_ipv4`): same-subnet peers `(dst_ip & netmask) == (local_ip & netmask)` resolve ARP directly to `dst_ip`, while external destinations route via ARP to `gateway`; enabled UDP broadcast (`0.0.0.0:68 -> 255.255.255.255:67`, MAC `FF:FF:FF:FF:FF:FF`) and port `68` RX staging even before IP assignment.
+- **Full RFC 2131 DHCPv4 DORA Client (`ostd/src/net/dhcp.rs`):**
+  - Implemented complete `DISCOVER -> OFFER -> REQUEST -> ACK` with unique `xid`, real NIC MAC in `chaddr`, magic cookie `0x63825363`, broadcast flag, Option `53`/`55` (`[1, 3, 6, 51]`)/`50`/`54`/`255`, bounds-checked TLV parsing, `DHCPNAK` recovery, and bounded retries using a static zero-heap RX ring shared with `rx_dispatch` under SMP.
+  - Runs automatically on boot when `link_up()` is true, falling back cleanly to `10.0.2.15/24`, `gw=10.0.2.2`, `dns=10.0.2.3` (`mode = Fallback`) if no DHCP server responds.
+- **CLI `netcfg`, Live Resolver Sync & Web Panel Network Management (`linux_abi/src/syscall/{netcfg_ctl,fs,web_panel_api,web_panel_api/netcfg,httpd_bg,web_panel_ui}.rs`, `linux_abi/src/vfs/{devfs_sysfs,mount}.rs`, `c_std_userland/sh/sh_netcfg.c`):**
+  - Added `CAP_NET`-gated `FIPSOS_IOCTL_NETCFG_CTL` and the `netcfg status | dhcp | static <ip> <mask> <gw> [dns]` shell builtin with strict IPv4/netmask validation and in-place zero-allocation updates to `/etc/resolv.conf`, `/etc/hosts`, and `/sys/fipsos/hwmon`.
+  - Exposed live `ip`, `netmask`, `gateway`, `dns`, `net_mode`, and `lease_secs` across `/sys/fipsos/hwmon`, `GET /api/status`, and the Web Panel Network card, plus authenticated `POST /api/netcfg` applying DHCP renewal or static IPv4 after TCP acknowledgment of the HTTP `200 OK` response.
+- **Synchronization to `FipSOs v8.2` (`8.2.0-FipSOs`) & E2E Suite (`test_v82_dhcp_dynamic_net.py`):**
+  - Synchronized boot, framebuffer, shell, remote console, `uname`, and Web Panel banners to `FipSOs v8.2` (`8.2.0-FipSOs`), validated on custom LAN subnet `192.168.76.0/24` (`dhcpstart=192.168.76.50`), hot static switching (`192.168.76.77`), invalid-arg rejection, hot DHCP renewal, and `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

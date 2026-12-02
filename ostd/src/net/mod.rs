@@ -2,6 +2,7 @@
 //! + Ethernet II / ARP / IPv4 / ICMP Echo / TCP Socket Transport Stack.
 
 pub mod arp_ipv4;
+pub mod config;
 pub mod dhcp;
 pub mod dns;
 pub mod e1000;
@@ -19,6 +20,11 @@ pub mod tcp_tx;
 pub mod udp;
 
 pub use arp_ipv4::*;
+pub use config::{
+    apply_config, apply_static_config, config_epoch, current_config, current_dns_ipv4,
+    current_gateway_ipv4, current_ipv4, current_netmask_ipv4, next_hop_ipv4,
+    validate_static_config, NetConfig, NetMode,
+};
 pub use remote_shell::*;
 pub use tcp_client::*;
 
@@ -38,40 +44,8 @@ use crate::sync::SpinLock;
 use e1000::{NicHardwareSnapshot, PKT_BUF_SIZE};
 use hal::ActiveNic;
 
-/// Standard QEMU SLIRP guest & gateway IPv4 configuration (used as deterministic fallback).
-pub const LOCAL_IPV4: [u8; 4] = [10, 0, 2, 15];
-pub const GATEWAY_IPV4: [u8; 4] = [10, 0, 2, 2];
+/// Fallback QEMU SLIRP gateway MAC used only when ARP cannot resolve on an isolated/unlinked NIC.
 pub const FALLBACK_SLIRP_GW_MAC: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
-
-static CURRENT_IPV4: SpinLock<[u8; 4]> = SpinLock::new(LOCAL_IPV4);
-static CURRENT_GATEWAY_IPV4: SpinLock<[u8; 4]> = SpinLock::new(GATEWAY_IPV4);
-static CURRENT_DNS_IPV4: SpinLock<[u8; 4]> = SpinLock::new([10, 0, 2, 3]);
-
-/// Returns the currently assigned IPv4 address (from DHCP lease or fallback).
-pub fn current_ipv4() -> [u8; 4] {
-    *CURRENT_IPV4.lock()
-}
-
-/// Returns the currently configured gateway IPv4 address.
-pub fn current_gateway_ipv4() -> [u8; 4] {
-    *CURRENT_GATEWAY_IPV4.lock()
-}
-
-/// Returns the active DNS resolver IPv4 address (DHCP Option 6 or `10.0.2.3`).
-pub fn current_dns_ipv4() -> [u8; 4] {
-    *CURRENT_DNS_IPV4.lock()
-}
-
-/// Updates the active network interface IP and Gateway configuration.
-pub fn set_assigned_ip(ip: [u8; 4], gw: [u8; 4]) {
-    *CURRENT_IPV4.lock() = ip;
-    *CURRENT_GATEWAY_IPV4.lock() = gw;
-}
-
-/// Updates the active DNS resolver IPv4 address.
-pub fn set_assigned_dns(dns: [u8; 4]) {
-    *CURRENT_DNS_IPV4.lock() = dns;
-}
 
 static BG_NET_POLL_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
 
@@ -174,15 +148,17 @@ impl NetPingResult {
     }
 }
 
-/// Initializes the PCIe Intel `e1000`/`e1000e` controller and negotiates DHCP lease if present.
+/// Initializes the active PCIe NIC driver and runs RFC 2131 DHCPv4 when link is up.
 pub fn init() {
     let linked = {
         let mut guard = NET_STACK.lock();
         guard.nic.init_hardware();
-        guard.nic.is_present()
+        guard.nic.is_present() && guard.nic.snapshot().link_up
     };
     if linked {
         dhcp::discover_and_configure();
+    } else {
+        config::apply_config(NetConfig::fallback());
     }
 }
 

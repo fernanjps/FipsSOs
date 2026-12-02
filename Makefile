@@ -76,7 +76,7 @@ c_user:
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) c_std_userland/posix_test.c -o $(C_STD_APP_ELF)
 	$(CC) $(CFLAGS) c_std_userland/pkg.c -o $(PKG_ELF)
-	$(CC) $(CFLAGS) c_std_userland/fipsos_sh.c c_std_userland/sh/sh_readline.c c_std_userland/sh/sh_builtins.c c_std_userland/sh/sh_webpanel.c -o $(FIPSOS_SH_ELF)
+	$(CC) $(CFLAGS) c_std_userland/fipsos_sh.c c_std_userland/sh/sh_readline.c c_std_userland/sh/sh_builtins.c c_std_userland/sh/sh_webpanel.c c_std_userland/sh/sh_netcfg.c -o $(FIPSOS_SH_ELF)
 	$(CC) $(CFLAGS) c_std_userland/kilo_editor.c -o $(KILO_ELF)
 	$(CC) $(CFLAGS) -msse2 -Ic_std_userland c_std_userland/fipsos_httpd.c -o $(HTTPD_ELF)
 	$(CC) $(CFLAGS) c_std_userland/beep.c -o $(BEEP_ELF)

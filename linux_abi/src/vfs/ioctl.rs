@@ -400,7 +400,9 @@ impl CapabilityVfs {
                     (res.rtt_us % 1000) / 10
                 );
                 ostd::fb_println!(
-                    "[Net::eth0] Ping 10.0.2.15->10.0.2.2 MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} Link={} TX={} RX={} RTT={}us",
+                    "[Net::eth0] Ping {}.{}.{}.{}->{}.{}.{}.{} MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} Link={} TX={} RX={} RTT={}us",
+                    res.local_ip[0], res.local_ip[1], res.local_ip[2], res.local_ip[3],
+                    res.gateway_ip[0], res.gateway_ip[1], res.gateway_ip[2], res.gateway_ip[3],
                     res.hw.mac[0], res.hw.mac[1], res.hw.mac[2],
                     res.hw.mac[3], res.hw.mac[4], res.hw.mac[5],
                     if res.hw.link_up { "UP" } else { "DOWN" },
@@ -421,7 +423,9 @@ impl CapabilityVfs {
             let _ = crate::diskfs::save_file(PATH_DOWNLOAD_PKG, &payload);
 
             ostd::early_println!(
-                "[Net::wget] HTTP-Fetch eth0 (10.0.2.15 -> 10.0.2.2) -> VMO {} (64 KiB) -> Guardado en VFS \"{}\" (fd={}, {}, {} B | TX={} RX={})",
+                "[Net::wget] HTTP-Fetch eth0 ({}.{}.{}.{} -> {}.{}.{}.{}) -> VMO {} (64 KiB) -> Guardado en VFS \"{}\" (fd={}, {}, {} B | TX={} RX={})",
+                res.local_ip[0], res.local_ip[1], res.local_ip[2], res.local_ip[3],
+                res.gateway_ip[0], res.gateway_ip[1], res.gateway_ip[2], res.gateway_ip[3],
                 net_vmo_koid,
                 PATH_DOWNLOAD_PKG,
                 dl_fd,

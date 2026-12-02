@@ -497,6 +497,15 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             Err(e) => e,
         };
     }
+    if request == crate::vfs::FIPSOS_IOCTL_NETCFG_CTL {
+        if let Err(e) = super::sandbox::check_cap(kernel_objects::CAP_NET) {
+            return e;
+        }
+        return match super::netcfg_ctl::handle_netcfg_ioctl(arg) {
+            Ok(v) => v as i64,
+            Err(e) => e,
+        };
+    }
     if request == crate::vfs::BLKGETSIZE64
         || request == crate::vfs::BLKSSZGET
         || request == crate::vfs::BLKFLSBUF

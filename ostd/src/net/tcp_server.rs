@@ -153,7 +153,7 @@ pub(super) fn feed_listener_segment(
     peer_mac: [u8; 6],
 ) {
     let local_ip = segment.dst_ip;
-    if local_ip != current_ipv4() && local_ip != super::LOCAL_IPV4 {
+    if local_ip != current_ipv4() {
         return;
     }
     let port = segment.dst_port;

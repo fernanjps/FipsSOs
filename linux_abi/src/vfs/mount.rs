@@ -451,7 +451,11 @@ impl CapabilityVfs {
         self.record_parent_dirs("/etc/resolv.conf");
         self.register_file(String::from("/etc/resolv.conf"), resolv_handle, resolv_text.len(), false);
 
-        let hosts_text = "127.0.0.1 localhost\n10.0.2.2 host\n";
+        let gw_ip = ostd::net::current_gateway_ipv4();
+        let hosts_text = alloc::format!(
+            "127.0.0.1 localhost\n{}.{}.{}.{} host\n",
+            gw_ip[0], gw_ip[1], gw_ip[2], gw_ip[3]
+        );
         let hosts_vmo = Vmo::new(4096, VmoUsage::InitramfsFile).expect("VMO /etc/hosts fail");
         let _ = hosts_vmo.write(0, hosts_text.as_bytes());
         let hosts_handle = self.handle_table.insert(
@@ -522,4 +526,44 @@ impl CapabilityVfs {
         );
     }
 
+    /// Synchronizes `/etc/resolv.conf` (and any container `*/etc/resolv.conf`) and `/etc/hosts`
+    /// in place inside their pre-allocated VMOs without allocating new physical frames.
+    pub fn sync_resolv_conf(&mut self) {
+        let cfg = ostd::net::current_config();
+        let resolv_text = alloc::format!(
+            "nameserver {}.{}.{}.{}\n",
+            cfg.dns[0], cfg.dns[1], cfg.dns[2], cfg.dns[3]
+        );
+        let hosts_text = alloc::format!(
+            "127.0.0.1 localhost\n{}.{}.{}.{} host\n",
+            cfg.gateway[0], cfg.gateway[1], cfg.gateway[2], cfg.gateway[3]
+        );
+
+        for (path, meta) in self.registered_files.iter_mut() {
+            let new_bytes = if path == "/etc/resolv.conf" || path.ends_with("/etc/resolv.conf") {
+                resolv_text.as_bytes()
+            } else if path == "/etc/hosts" {
+                hosts_text.as_bytes()
+            } else {
+                continue;
+            };
+            if let Ok(entry) = self.handle_table.get(meta.handle, Rights::WRITE) {
+                if let Ok(vmo) = entry.as_vmo() {
+                    let _ = vmo.write(0, new_bytes);
+                    meta.file_size = new_bytes.len();
+                    if let Some((sz, _)) = self.shared_vmo_state.get_mut(&meta.handle.raw()) {
+                        *sz = new_bytes.len();
+                    }
+                }
+            }
+        }
+        for node in self.devices.values_mut() {
+            if node.path == "/etc/resolv.conf" || node.path.ends_with("/etc/resolv.conf") {
+                node.file_size = resolv_text.len();
+            } else if node.path == "/etc/hosts" {
+                node.file_size = hosts_text.len();
+            }
+        }
+        super::devfs_sysfs::invalidate_hwmon_cache();
+    }
 }

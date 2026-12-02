@@ -26,6 +26,11 @@ pub fn stats() -> (u64, u64) {
     )
 }
 
+/// Clears all cached DNS A-record resolutions (e.g. after a network reconfiguration).
+pub fn clear_cache() {
+    DNS_CACHE.lock().clear();
+}
+
 fn parse_ipv4_literal(s: &str) -> Option<[u8; 4]> {
     let mut octs = [0u8; 4];
     let mut n = 0usize;

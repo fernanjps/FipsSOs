@@ -1,0 +1,184 @@
+/*
+ * FipSOs v8.2 - sh_netcfg.c
+ * Shell built-in `netcfg status | dhcp | static <ip> <mask> <gw> [dns]`
+ * controlling the Ring 0 dynamic/static IPv4 network stack via FIPSOS_IOCTL_NETCFG_CTL.
+ */
+
+#include "sh_builtins.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+
+#define FIPSOS_IOCTL_NETCFG_CTL 0xC0105309UL
+
+#define NETCFG_OP_STATUS 1U
+#define NETCFG_OP_DHCP   2U
+#define NETCFG_OP_STATIC 3U
+
+struct NetCfgIoctl {
+    uint32_t op;
+    uint32_t mode;
+    uint32_t link_up;
+    uint32_t lease_secs;
+    uint8_t ip[4];
+    uint8_t netmask[4];
+    uint8_t gateway[4];
+    uint8_t dns[4];
+    uint8_t dhcp_server[4];
+    uint8_t mac[6];
+    uint8_t _pad[2];
+    char driver[32];
+};
+
+static const char *mode_name(uint32_t mode) {
+    if (mode == 1U) {
+        return "dhcp";
+    }
+    if (mode == 2U) {
+        return "static";
+    }
+    return "fallback";
+}
+
+static int parse_ipv4_strict(const char *s, uint8_t out[4]) {
+    if (!s || !*s) {
+        return 0;
+    }
+    const char *p = s;
+    for (int i = 0; i < 4; ++i) {
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+        unsigned int val = 0;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10U + (unsigned int)(*p - '0');
+            if (val > 255U) {
+                return 0;
+            }
+            ++p;
+            ++digits;
+            if (digits > 3) {
+                return 0;
+            }
+        }
+        out[i] = (uint8_t)val;
+        if (i < 3) {
+            if (*p != '.') {
+                return 0;
+            }
+            ++p;
+        }
+    }
+    return *p == '\0';
+}
+
+static int is_zero_or_broadcast(const uint8_t ip[4]) {
+    if (ip[0] == 0U && ip[1] == 0U && ip[2] == 0U && ip[3] == 0U) {
+        return 1;
+    }
+    if (ip[0] == 255U && ip[1] == 255U && ip[2] == 255U && ip[3] == 255U) {
+        return 1;
+    }
+    return 0;
+}
+
+static void print_netcfg_usage(void) {
+    printf("Uso: netcfg <status | dhcp | static <ip> <mask> <gw> [dns]>\n");
+}
+
+static void print_netcfg_state(const struct NetCfgIoctl *c) {
+    char drv[32];
+    memcpy(drv, c->driver, sizeof(drv));
+    drv[sizeof(drv) - 1] = '\0';
+    printf(
+        "[netcfg] NIC=%s | MAC=%02x:%02x:%02x:%02x:%02x:%02x | Link=%s\n"
+        "         IP=%u.%u.%u.%u | MASK=%u.%u.%u.%u | GW=%u.%u.%u.%u | DNS=%u.%u.%u.%u\n"
+        "         MODE=%s | LEASE=%us\n",
+        drv[0] ? drv : "none",
+        (unsigned)c->mac[0], (unsigned)c->mac[1], (unsigned)c->mac[2],
+        (unsigned)c->mac[3], (unsigned)c->mac[4], (unsigned)c->mac[5],
+        c->link_up ? "UP" : "DOWN",
+        (unsigned)c->ip[0], (unsigned)c->ip[1], (unsigned)c->ip[2], (unsigned)c->ip[3],
+        (unsigned)c->netmask[0], (unsigned)c->netmask[1], (unsigned)c->netmask[2], (unsigned)c->netmask[3],
+        (unsigned)c->gateway[0], (unsigned)c->gateway[1], (unsigned)c->gateway[2], (unsigned)c->gateway[3],
+        (unsigned)c->dns[0], (unsigned)c->dns[1], (unsigned)c->dns[2], (unsigned)c->dns[3],
+        mode_name(c->mode),
+        (unsigned)c->lease_secs
+    );
+}
+
+void cmd_netcfg(int argc, char **argv) {
+    if (argc < 2 || !argv[1]) {
+        print_netcfg_usage();
+        return;
+    }
+
+    struct NetCfgIoctl ctl;
+    memset(&ctl, 0, sizeof(ctl));
+
+    if (strcmp(argv[1], "status") == 0) {
+        ctl.op = NETCFG_OP_STATUS;
+        if (ioctl(1, FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
+            printf("\033[1;31m[netcfg]\033[0m Error consultando configuracion de red.\n");
+            return;
+        }
+        print_netcfg_state(&ctl);
+        return;
+    }
+
+    if (strcmp(argv[1], "dhcp") == 0) {
+        ctl.op = NETCFG_OP_DHCP;
+        if (ioctl(1, FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
+            printf("\033[1;31m[netcfg]\033[0m Error renovando DHCPv4 (sin respuesta o sin enlace).\n");
+            return;
+        }
+        printf("\033[1;32m[netcfg]\033[0m Lease DHCPv4 aplicado correctamente.\n");
+        print_netcfg_state(&ctl);
+        return;
+    }
+
+    if (strcmp(argv[1], "static") == 0) {
+        if (argc < 5 || argc > 6) {
+            printf("\033[1;31m[netcfg]\033[0m Error: argumentos invalidos.\n");
+            print_netcfg_usage();
+            return;
+        }
+        uint8_t ip[4], mask[4], gw[4], dns[4];
+        memset(dns, 0, sizeof(dns));
+        if (!parse_ipv4_strict(argv[2], ip)
+            || !parse_ipv4_strict(argv[3], mask)
+            || !parse_ipv4_strict(argv[4], gw)
+            || is_zero_or_broadcast(ip)
+            || is_zero_or_broadcast(mask)
+            || is_zero_or_broadcast(gw)) {
+            printf("\033[1;31m[netcfg]\033[0m Error: direccion IPv4 o mascara invalida.\n");
+            return;
+        }
+        if (argc == 6) {
+            if (!parse_ipv4_strict(argv[5], dns) || is_zero_or_broadcast(dns)) {
+                printf("\033[1;31m[netcfg]\033[0m Error: servidor DNS invalido.\n");
+                return;
+            }
+        } else {
+            memcpy(dns, gw, sizeof(dns));
+        }
+
+        ctl.op = NETCFG_OP_STATIC;
+        memcpy(ctl.ip, ip, sizeof(ip));
+        memcpy(ctl.netmask, mask, sizeof(mask));
+        memcpy(ctl.gateway, gw, sizeof(gw));
+        memcpy(ctl.dns, dns, sizeof(dns));
+
+        if (ioctl(1, FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
+            printf("\033[1;31m[netcfg]\033[0m Error: configuracion estatica rechazada por el kernel.\n");
+            return;
+        }
+        printf("\033[1;32m[netcfg]\033[0m Configuracion estatica aplicada correctamente.\n");
+        print_netcfg_state(&ctl);
+        return;
+    }
+
+    print_netcfg_usage();
+}
