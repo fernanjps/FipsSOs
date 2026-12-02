@@ -201,3 +201,8 @@ pub fn kernel_cmdline() -> Option<&'static str> {
 pub fn rsdp_addr() -> Option<u64> {
     RSDP_REQUEST.get_response().map(|r| r.address() as u64)
 }
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn memory_map() -> Option<&'static [&'static limine::memory_map::Entry]> {
+    MEMORY_MAP_REQUEST.get_response().map(|response| response.entries())
+}

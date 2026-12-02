@@ -23,7 +23,7 @@ pub fn sys_fips_sandbox(mask: u64, flags: u64) -> i64 {
     }
     let (new_mask, new_flags) =
         ostd::scheduler::narrow_slot_capabilities(slot, mask, flags & SANDBOX_RESTRICT_FAT0);
-    if new_mask != CAP_ALL || (new_flags & SANDBOX_RESTRICT_FAT0) != 0 {
+    if new_mask & CAP_ALL != CAP_ALL || (new_flags & SANDBOX_RESTRICT_FAT0) != 0 {
         ostd::early_println!(
             "[sandbox] PID={} (slot={}) caps={:#x} flags={:#x}",
             pid,
@@ -153,6 +153,7 @@ pub fn format_cap_mask(mask: u64) -> String {
         (CAP_NET, "net"),
         (CAP_SPAWN, "spawn"),
         (CAP_RAW_FB, "fb"),
+        (ostd::scheduler::CAP_SYS_BOOT, "sys_boot"),
     ];
     for (bit, label) in pairs {
         if (mask & bit) != 0 {

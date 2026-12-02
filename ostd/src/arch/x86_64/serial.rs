@@ -1,14 +1,12 @@
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Base I/O port for the primary UART 16550 serial controller (COM1).
 pub const COM1_BASE_PORT: u16 = 0x3F8;
 
 const RECORD_BYTES: usize = 256;
-const INITIALIZING: u8 = 1;
-const READY: u8 = 2;
-static SERIAL_STATE: AtomicU8 = AtomicU8::new(0);
-static SERIAL_OWNER: AtomicUsize = AtomicUsize::new(0);
+static PORT_BUSY: AtomicBool = AtomicBool::new(false);
+static PORT_READY: AtomicBool = AtomicBool::new(false);
 static EMERGENCY: AtomicBool = AtomicBool::new(false);
 
 /// Safe wrapper around an x86_64 UART 16550 serial port.
@@ -51,15 +49,15 @@ impl SerialPort {
         unsafe { (inb(self.base_port + 5) & 0x20) != 0 }
     }
 
-    fn send_byte(&self, byte: u8, irq_window: bool, emergency: bool) -> bool {
-        if byte == b'\n' && !self.send_raw_byte(b'\r', irq_window, emergency) {
+    fn send_byte(&self, byte: u8, emergency: bool) -> bool {
+        if byte == b'\n' && !self.send_raw_byte(b'\r', emergency) {
             return false;
         }
-        self.send_raw_byte(byte, irq_window, emergency)
+        self.send_raw_byte(byte, emergency)
     }
 
-    fn send_raw_byte(&self, byte: u8, irq_window: bool, emergency: bool) -> bool {
-        let deadline = crate::time::tsc_deadline_ms(2);
+    fn send_raw_byte(&self, byte: u8, emergency: bool) -> bool {
+        let deadline = emergency.then(|| crate::time::tsc_deadline_ms(2));
         loop {
             if !emergency && EMERGENCY.load(Ordering::Acquire) {
                 return false;
@@ -69,86 +67,59 @@ impl SerialPort {
                 unsafe { outb(self.base_port, byte); }
                 return true;
             }
-            if crate::time::tsc_expired(deadline) {
+            if deadline.is_some_and(crate::time::tsc_expired) {
                 return false;
             }
-            wait_for_uart(irq_window);
+            core::hint::spin_loop();
         }
     }
 }
 
-fn wait_for_uart(irq_window: bool) {
-    if irq_window {
-        // SAFETY: The syscall can service maskable IRQs here without yielding its Ring 0 frame.
-        // Close the window again before returning to the caller.
-        unsafe { core::arch::asm!("sti", "nop", "cli", options(nostack, preserves_flags)); }
+fn initialized_port() -> SerialPort {
+    let mut port = SerialPort::new_com1();
+    if !PORT_READY.load(Ordering::Acquire) {
+        port.init();
+        PORT_READY.store(true, Ordering::Release);
     }
-    core::hint::spin_loop();
+    port
 }
 
-fn ensure_initialized() -> bool {
-    if SERIAL_STATE.load(Ordering::Acquire) == READY {
-        return true;
-    }
-    if SERIAL_STATE.compare_exchange(0, INITIALIZING, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-        SerialPort::new_com1().init();
-        SERIAL_STATE.store(READY, Ordering::Release);
-        return true;
-    }
-    false
+fn with_port(write: impl FnOnce(SerialPort)) {
+    // This lock is also used before an AP has installed its per-CPU GS base.
+    crate::arch::without_interrupts(|| {
+        while PORT_BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        write(initialized_port());
+        PORT_BUSY.store(false, Ordering::Release);
+    });
 }
 
 /// Initializes the global COM1 UART 16550 serial port.
 pub fn init() {
-    ensure_initialized();
+    with_port(|_| {});
 }
 
-fn interrupts_enabled() -> bool {
-    let flags: u64;
-    // SAFETY: Reads this CPU's RFLAGS without changing the interrupt mask.
-    unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags)); }
-    flags & (1 << 9) != 0
-}
-
-fn write_record(bytes: &[u8], irq_window: bool) {
-    if EMERGENCY.load(Ordering::Acquire) || !ensure_initialized() {
+fn write_record(bytes: &[u8]) {
+    if EMERGENCY.load(Ordering::Acquire) {
         return;
     }
-    let owner = crate::arch::current_cpu_id() + 1;
-    let deadline = crate::time::tsc_deadline_ms(if irq_window || interrupts_enabled() { 100 } else { 2 });
-    loop {
-        match SERIAL_OWNER.compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => break,
-            // A logger interrupted by another logger on this CPU cannot wait for itself.
-            Err(current) if current == owner => return,
-            Err(_) => {
-                if EMERGENCY.load(Ordering::Acquire) || crate::time::tsc_expired(deadline) {
-                    return;
-                }
-                wait_for_uart(irq_window);
+    // IRQ-save keeps an interrupt logger from reentering while its CPU owns COM1.
+    with_port(|port| {
+        for &byte in bytes {
+            if !port.send_byte(byte, false) {
+                break;
             }
         }
-    }
-    let port = SerialPort::new_com1();
-    for &byte in bytes {
-        if !port.send_byte(byte, irq_window, false) {
-            break;
-        }
-        if irq_window {
-            wait_for_uart(true);
-        }
-    }
-    SERIAL_OWNER.store(0, Ordering::Release);
+    });
 }
 
 /// Emits complete lines up to 256 bytes and bounds longer records to 256-byte chunks.
 pub fn write_bytes_atomic(mut bytes: &[u8]) {
-    let irq_window = !interrupts_enabled() && crate::scheduler::is_boot_complete()
-        && crate::sync::current_cpu_spinlock_depth() == 0;
     while !bytes.is_empty() {
         let limit = bytes.len().min(RECORD_BYTES);
         let len = bytes[..limit].iter().position(|&b| b == b'\n').map_or(limit, |i| i + 1);
-        write_record(&bytes[..len], irq_window);
+        write_record(&bytes[..len]);
         bytes = &bytes[len..];
     }
 }
@@ -161,7 +132,7 @@ struct RecordWriter {
 impl RecordWriter {
     fn flush(&mut self) {
         if self.len != 0 {
-            write_record(&self.buf[..self.len], false);
+            write_record(&self.buf[..self.len]);
             self.len = 0;
         }
     }
@@ -193,7 +164,7 @@ struct EmergencyWriter(SerialPort);
 impl Write for EmergencyWriter {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for byte in text.bytes() {
-            if !self.0.send_byte(byte, false, true) {
+            if !self.0.send_byte(byte, true) {
                 return Err(fmt::Error);
             }
         }
@@ -203,14 +174,20 @@ impl Write for EmergencyWriter {
 
 /// Fatal Ring 0 diagnostics bypass ownership and suspend normal writers.
 pub fn write_emergency(args: fmt::Arguments<'_>) {
-    if !EMERGENCY.swap(true, Ordering::AcqRel) && ensure_initialized() {
+    if !EMERGENCY.swap(true, Ordering::AcqRel) {
+        if !PORT_READY.load(Ordering::Acquire)
+            && PORT_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+        {
+            initialized_port();
+            PORT_BUSY.store(false, Ordering::Release);
+        }
         let _ = EmergencyWriter(SerialPort::new_com1()).write_fmt(args);
     }
 }
 
 /// Attempts a non-blocking read of a single byte from the COM1 (`0x3F8`) receive buffer.
 pub fn try_read_byte() -> Option<u8> {
-    if !ensure_initialized() {
+    if !PORT_READY.load(Ordering::Acquire) {
         return None;
     }
     // SAFETY: Reading Line Status Register (0x3FD) bit 0 (Data Ready) and Data Register (0x3F8).

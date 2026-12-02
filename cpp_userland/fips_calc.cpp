@@ -506,9 +506,12 @@ extern "C" void calc_main() noexcept {
     render_calc(fb, stride, st, pid);
     fips_win_commit(win, 0, 0, kW, kH);
 
-    fipsos::wm::log_str("[fips_calc.elf] PID=");
-    fipsos::wm::log_i64(pid);
-    fipsos::wm::log_str(" ventana externa lista\n");
+    char ready[64] = "[fips_calc.elf] PID=";
+    const int prefix_len = str_len_c(ready);
+    fmt_i64(pid, ready + prefix_len, 21);
+    const int ready_len = str_len_c(ready);
+    copy_cstr(ready + ready_len, sizeof(ready) - ready_len, " ventana externa lista\n");
+    fipsos::wm::log_str(ready);
 
     bool running = true;
     while (running) {

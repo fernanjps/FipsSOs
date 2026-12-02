@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Authenticated REST API for the FipSOs v8.1 Hybrid Node Web Panel.
+//! Authenticated REST API for the FipSOs v8.1.1 Hybrid Node Web Panel.
 //! Endpoints: `/api/status`, `/api/caps`, `/api/apps`, `/api/exec`.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use crate::vfs::devfs_sysfs;
+use super::process::PowerAction;
 use super::GLOBAL_VFS;
 
 mod auth;
@@ -21,46 +21,21 @@ use exec::{extract_exec_cmd, run_diagnostic_command};
 const MAX_EXEC_OUT_LEN: usize = 4096;
 const MAX_PANEL_FILE_BYTES: usize = 16 * 1024;
 
-// Deferred power action triggered by authenticated `POST /api/power` (`1=poweroff`, `2=reboot`).
-static PENDING_POWER_ACTION: AtomicU8 = AtomicU8::new(0);
-static PENDING_POWER_DEADLINE: AtomicU64 = AtomicU64::new(0);
-
-/// Executes a pending `POST /api/power` action after the HTTP `200 OK` response has flushed.
-pub(super) fn poll_pending_power_action() {
-    let act = PENDING_POWER_ACTION.load(Ordering::Acquire);
-    if act == 0 {
-        return;
-    }
-    let dl = PENDING_POWER_DEADLINE.load(Ordering::Acquire);
-    if !ostd::time::tsc_expired(dl) {
-        return;
-    }
-    if PENDING_POWER_ACTION.swap(0, Ordering::AcqRel) == 0 {
-        return;
-    }
-    super::process::sync_all_filesystems();
-    if act == 2 {
-        ostd::arch::x86_64::rtc_power::system_reboot();
-    } else {
-        ostd::arch::x86_64::rtc_power::system_shutdown();
-    }
-}
-
-fn extract_power_action(body: &[u8]) -> Option<&'static str> {
-    let text = core::str::from_utf8(body).ok()?;
-    if text.len() > 256 {
+fn extract_power_action(body: &[u8]) -> Option<(PowerAction, &'static str)> {
+    if body.len() > 256 {
         return None;
     }
-    let key_pos = text.find("\"action\"")?;
-    let after_key = &text[key_pos + 8..];
-    let colon = after_key.find(':')?;
-    let val = after_key[colon + 1..].trim_start();
-    if val.starts_with("\"poweroff\"") {
-        Some("poweroff")
-    } else if val.starts_with("\"reboot\"") {
-        Some("reboot")
-    } else {
-        None
+    let text = core::str::from_utf8(body).ok()?;
+    let trim = |c| matches!(c, ' ' | '\t' | '\r' | '\n');
+    let fields = text.trim_matches(trim).strip_prefix('{')?.strip_suffix('}')?;
+    let (key, value) = fields.split_once(':')?;
+    if key.trim_matches(trim) != "\"action\"" {
+        return None;
+    }
+    match value.trim_matches(trim) {
+        "\"poweroff\"" => Some((PowerAction::PowerOff, "poweroff")),
+        "\"reboot\"" => Some((PowerAction::Reboot, "reboot")),
+        _ => None,
     }
 }
 
@@ -117,7 +92,7 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     };
 
     format!(
-        "{{\"version\":\"8.1.0-FipSOs\",\"banner\":\"FipSOs v8.1 Hybrid Node\",\"mode\":\"{}\",\
+        "{{\"version\":\"8.1.1-FipSOs\",\"banner\":\"FipSOs v8.1.1 Hybrid Node\",\"mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
          \"thermal\":{{\"available\":{},\"celsius\":{},\"tj_max\":{},\"label\":\"{}\"}},\
@@ -281,14 +256,14 @@ fn build_apps_json() -> String {
 }
 
 /// Dispatches an authenticated `/api/*` HTTP request and returns `(status, content_type, body)`.
-pub fn handle_api_request(
+pub(super) fn handle_api_request(
     method: &str,
     clean_uri: &str,
     headers: &str,
     body: &[u8],
     port: u16,
-    active_conns: usize,
-    total_reqs: u64,
+    connections: (usize, u64),
+    power: &mut Option<PowerAction>,
 ) -> (&'static str, &'static str, Vec<u8>) {
     if !auth::is_authorized(headers) {
         return (
@@ -307,7 +282,7 @@ pub fn handle_api_request(
                     b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
                 );
             }
-            let json = build_status_json(port, active_conns, total_reqs);
+            let json = build_status_json(port, connections.0, connections.1);
             ("200 OK", "application/json; charset=utf-8", json.into_bytes())
         }
         "/api/caps" => {
@@ -375,17 +350,15 @@ pub fn handle_api_request(
                     b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
                 );
             }
-            let Some(action) = extract_power_action(body) else {
+            let Some((action, name)) = extract_power_action(body) else {
                 return (
                     "400 Bad Request",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"invalid_power_action\"}\n".to_vec(),
                 );
             };
-            let code = if action == "reboot" { 2u8 } else { 1u8 };
-            PENDING_POWER_DEADLINE.store(ostd::time::tsc_deadline_ms(120), Ordering::Release);
-            PENDING_POWER_ACTION.store(code, Ordering::Release);
-            let resp = format!("{{\"ok\":true,\"action\":\"{}\",\"sync\":true}}\n", action);
+            *power = Some(action);
+            let resp = format!("{{\"ok\":true,\"action\":\"{}\",\"sync\":true}}\n", name);
             ("200 OK", "application/json; charset=utf-8", resp.into_bytes())
         }
         _ => (

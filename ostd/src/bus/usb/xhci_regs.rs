@@ -43,6 +43,7 @@ pub const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_TYPE_CONFIGURE_ENDPOINT: u32 = 12;
 pub const TRB_TYPE_EVALUATE_CONTEXT: u32 = 13;
 pub const TRB_TYPE_RESET_ENDPOINT: u32 = 14;
+pub const TRB_TYPE_STOP_ENDPOINT: u32 = 15;
 pub const TRB_TYPE_SET_TR_DEQUEUE: u32 = 16;
 pub const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
 pub const TRB_TYPE_CMD_COMPLETION: u32 = 33;
@@ -117,9 +118,7 @@ impl ProducerRing {
 
     /// The caller keeps at most one command or transfer outstanding on this ring.
     pub unsafe fn push(&mut self, parameter: u64, status: u32, control: u32) -> u64 {
-        let trb = self.stage(parameter, status, control);
-        trb.publish();
-        trb.phys
+        self.stage(parameter, status, control).publish()
     }
 
     /// Holds ownership of the first TRB until all stages of a control transfer are ready.
@@ -146,9 +145,10 @@ pub(super) struct StagedTrb {
 }
 
 impl StagedTrb {
-    pub unsafe fn publish(&self) {
+    pub unsafe fn publish(&self) -> u64 {
         fence(Ordering::Release);
         core::ptr::write_volatile(self.virt as *mut u32, self.control);
+        self.phys
     }
 }
 

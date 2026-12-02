@@ -11,6 +11,8 @@ const PCI_CONFIG_DATA: u16 = 0x0CFC;
 const ZERO_U64: AtomicU64 = AtomicU64::new(0);
 static BUS_ECAM_VIRT: [AtomicU64; 256] = [ZERO_U64; 256];
 static ECAM_LOCK: SpinLock<()> = SpinLock::new(());
+#[cfg(target_arch = "x86_64")]
+static LEGACY_CONFIG_LOCK: SpinLock<()> = SpinLock::new(());
 static ECAM_PROBED: AtomicBool = AtomicBool::new(false);
 static ECAM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ECAM_PHYS_BASE: AtomicU64 = AtomicU64::new(0);
@@ -72,9 +74,13 @@ fn bus_ecam_virt(bus: u8) -> u64 {
         return again;
     }
     let base_phys = ECAM_PHYS_BASE.load(Ordering::Acquire);
-    let bus_phys = base_phys + (((bus - start_bus) as u64) << 20);
+    let Some(bus_phys) = base_phys.checked_add(u64::from(bus - start_bus) << 20) else {
+        return 0;
+    };
     // 1 MiB covers all 32 devices x 8 functions x 4096 bytes on this PCIe bus
-    let virt = crate::mm::map_kernel_mmio(bus_phys, 1 << 20);
+    let Some(virt) = crate::mm::vm_space::mmio::try_map_kernel_mmio(bus_phys, 1 << 20) else {
+        return 0;
+    };
     BUS_ECAM_VIRT[bus as usize].store(virt, Ordering::Release);
     virt
 }
@@ -93,6 +99,7 @@ fn legacy_cfg_read_u32(bus: u8, device: u8, function: u8, offset: u16) -> u32 {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: Standard x86 PCI Configuration Mechanism #1 ports (0xCF8/0xCFC) in Ring 0.
     unsafe {
+        let _guard = LEGACY_CONFIG_LOCK.lock();
         let value: u32;
         core::arch::asm!("out dx, eax", in("dx") PCI_CONFIG_ADDRESS, in("eax") address, options(nomem, nostack, preserves_flags));
         core::arch::asm!("in eax, dx", out("eax") value, in("dx") PCI_CONFIG_DATA, options(nomem, nostack, preserves_flags));
@@ -119,6 +126,7 @@ fn legacy_cfg_write_u32(bus: u8, device: u8, function: u8, offset: u16, value: u
     #[cfg(target_arch = "x86_64")]
     // SAFETY: Standard x86 PCI Configuration Mechanism #1 ports (0xCF8/0xCFC) in Ring 0.
     unsafe {
+        let _guard = LEGACY_CONFIG_LOCK.lock();
         core::arch::asm!("out dx, eax", in("dx") PCI_CONFIG_ADDRESS, in("eax") address, options(nomem, nostack, preserves_flags));
         core::arch::asm!("out dx, eax", in("dx") PCI_CONFIG_DATA, in("eax") value, options(nomem, nostack, preserves_flags));
     }

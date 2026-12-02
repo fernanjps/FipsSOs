@@ -177,39 +177,56 @@ pub fn rtc_to_unix_timestamp(dt: &RtcDateTime) -> i64 {
 
 /// Shuts down the system using ACPI FADT `PM1a_CNT_BLK`/`PM1b_CNT_BLK` + DSDT `_S5`
 /// (`(SLP_TYP << 10) | (1 << 13)`), falling back safely to QEMU/VirtualBox/Bochs ports.
-pub fn system_shutdown() -> ! {
-    let fadt_pm1a = super::acpi_tables::pm1a_cnt_port();
-    let fadt_pm1b = super::acpi_tables::pm1b_cnt_port();
-    let s5 = super::acpi_tables::s5_sleep_types();
-    let (typa, typb) = s5.unwrap_or((0, 0));
-    let val_a = ((typa as u16) << 10) | (1u16 << 13);
-    let val_b = ((typb as u16) << 10) | (1u16 << 13);
-
-    crate::early_println!(
-        "[ACPI::Power] Apagando el equipo (ACPI S5: PM1a={:?}, SLP_TYPa={}, val={:#06x})...",
-        fadt_pm1a, typa, val_a
-    );
-    crate::fb_println!("[ACPI] Apagando el equipo (ACPI S5)...");
-
-    // SAFETY: Writing standard ACPI PM1a_CNT / PM1b_CNT S5 sleep bits in Ring 0.
-    unsafe {
-        if let Some(port_a) = fadt_pm1a {
-            core::arch::asm!("out dx, ax", in("dx") port_a, in("ax") val_a, options(nomem, nostack));
+pub fn system_shutdown() {
+    let pm1a = super::acpi_tables::pm1a_cnt_port();
+    let pm1b = super::acpi_tables::pm1b_cnt_port();
+    let s5 = pm1a.zip(super::acpi_tables::s5_sleep_types());
+    let hypervisor = core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+    if s5.is_none() && !hypervisor {
+        crate::early_println!("[ACPI::Power] ACPI S5 no disponible");
+        return;
+    }
+    if let Some((port_a, (typa, typb))) = s5 {
+        crate::early_println!(
+            "[ACPI::Power] Apagando el equipo (ACPI S5: PM1a={:#x}, SLP_TYPa={})...",
+            port_a, typa
+        );
+        crate::fb_println!("[ACPI] Apagando el equipo (ACPI S5)...");
+        // SAFETY: FADT provided valid 16-bit System I/O PM1 control blocks.
+        unsafe {
+            let val_a = program_sleep_type(port_a, typa);
+            let val_b = pm1b.map(|port| program_sleep_type(port, typb));
+            write_pm1(port_a, val_a | (1 << 13));
+            if let Some((port, val)) = pm1b.zip(val_b) {
+                write_pm1(port, val | (1 << 13));
+            }
         }
-        if let Some(port_b) = fadt_pm1b {
-            core::arch::asm!("out dx, ax", in("dx") port_b, in("ax") val_b, options(nomem, nostack));
+    }
+
+    // These compatibility ports belong to emulated machines.
+    if hypervisor {
+        unsafe {
+            write_pm1(0x604, 0x2000);
+            write_pm1(0xB004, 0x2000);
+            write_pm1(0x4004, 0x3400);
+            write_pm1(0x604, 0x3400);
         }
-        // QEMU q35 ACPI PM1a_CNT port: 0x604
-        core::arch::asm!("out dx, ax", in("dx") 0x604u16, in("ax") 0x2000u16, options(nomem, nostack));
-        // QEMU legacy PIIX4 / Bochs ACPI PM1a_CNT port: 0xB004
-        core::arch::asm!("out dx, ax", in("dx") 0xB004u16, in("ax") 0x2000u16, options(nomem, nostack));
-        // VirtualBox ACPI PM1a_CNT port: 0x4004
-        core::arch::asm!("out dx, ax", in("dx") 0x4004u16, in("ax") 0x3400u16, options(nomem, nostack));
-        // QEMU q35 alternative S5 (SLP_TYP=5)
-        core::arch::asm!("out dx, ax", in("dx") 0x604u16, in("ax") 0x3400u16, options(nomem, nostack));
     }
 
     crate::halt_loop()
+}
+
+unsafe fn program_sleep_type(port: u16, sleep_type: u8) -> u16 {
+    let value: u16;
+    core::arch::asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack));
+    // Preserve SCI_EN and other control bits. GBL_RLS is write-only and must stay clear.
+    let value = (value & !((0b1111 << 10) | (1 << 2))) | (u16::from(sleep_type) << 10);
+    write_pm1(port, value);
+    value
+}
+
+unsafe fn write_pm1(port: u16, value: u16) {
+    core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack));
 }
 
 /// Restarts the system via ACPI FADT `RESET_REG` (I/O or MMIO), PS/2 `0x64 = 0xFE`, and PCI `0xCF9`.
@@ -223,9 +240,10 @@ pub fn system_reboot() -> ! {
         if let Some((space, addr, val)) = fadt_reset {
             if space == 1 && addr <= u16::MAX as u64 {
                 core::arch::asm!("out dx, al", in("dx") addr as u16, in("al") val, options(nomem, nostack));
-            } else if space == 0 && addr != 0 {
-                let virt = crate::mm::map_kernel_mmio(addr & !0xFFF, 0x1000) + (addr & 0xFFF);
-                core::ptr::write_volatile(virt as *mut u8, val);
+            } else if space == 0 {
+                if let Some(virt) = crate::mm::vm_space::mmio::try_map_kernel_mmio(addr, 1) {
+                    core::ptr::write_volatile(virt as *mut u8, val);
+                }
             }
         }
         // PS/2 8042 Controller pulse reset line

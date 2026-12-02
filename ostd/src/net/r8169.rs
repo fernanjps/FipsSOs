@@ -218,9 +218,15 @@ impl R8169Controller {
             self.w8(REG_CHIP_CMD, CMD_RE | CMD_TE);
         }
 
-        let physts = unsafe { self.r16(REG_PHYSTATUS) };
+        let physts = unsafe {
+            if variant == R8169Variant::Rtl8125 {
+                self.r16(REG_PHYSTATUS)
+            } else {
+                u16::from(self.r8(REG_PHYSTATUS))
+            }
+        };
         self.link_up = (physts & PHY_LINK_STATUS) != 0;
-        self.link_2500 = regs.phy_2500_mask != 0 && (physts & regs.phy_2500_mask) != 0;
+        self.link_2500 = self.link_up && (physts & regs.phy_2500_mask) != 0;
         self.present = true;
         self.pci_dev = Some(dev);
         self.pci_cmd = pci_cmd;
@@ -279,7 +285,11 @@ impl R8169Controller {
             }
             publish_desc(desc_ptr, R8169Desc::pack_tx(dst_p, tx_len as u16, slot == RING_LEN - 1));
             fence(Ordering::SeqCst);
-            self.w8(self.regs.tx_poll, self.regs.tx_poll_npq);
+            if self.variant == R8169Variant::Rtl8125 {
+                self.w16(self.regs.tx_poll, u16::from(self.regs.tx_poll_npq));
+            } else {
+                self.w8(self.regs.tx_poll, self.regs.tx_poll_npq);
+            }
         }
         self.tx_cur = (slot + 1) % RING_LEN;
         self.tx_packets = self.tx_packets.wrapping_add(1);

@@ -29,7 +29,7 @@ REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 DISK_PATH = os.path.join(REPO_DIR, "build", "v77_test_sata.img")
 NVME_PATH = os.path.join(REPO_DIR, "build", "v77_test_nvme.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v771_qemu_256.log")
+SERIAL_LOG = os.path.join(REPO_DIR, "build", "v811_v77_serial_256.log")
 QMP_PORT = 4510
 ARTIFACT_DIR = os.path.join(REPO_DIR, "build")
 
@@ -173,7 +173,7 @@ def parse_spawn_caps(log_slice: str, prog_substr: str) -> tuple[int, int]:
 
 
 def verify_legacy():
-    v73.SERIAL_LOG = os.path.join(REPO_DIR, "build", "v771_qemu_128.log")
+    v73.SERIAL_LOG = os.path.join(REPO_DIR, "build", "v811_v77_serial_128.log")
     v73.create_raw_disk(DISK_PATH, 16)
     fixture = build_nvme_ext2(NVME_PATH, 128)
     proc = v73.launch_qemu()
@@ -286,11 +286,15 @@ def main() -> int:
         )
         time.sleep(0.35)
         v73.send_text_ext(qmp, "calc\n")
-        assert base.wait_for_serial("[fips_calc.elf] PID=", timeout=15.0, offset=off_calc)[0], (
+        assert base.wait_for_serial(" ventana externa lista", timeout=15.0, offset=off_calc)[0], (
             f"fips_calc.elf failed to launch:\n{base.read_serial()[off_calc:]}"
         )
         calc_pid, calc_caps = parse_spawn_caps(base.read_serial()[off_calc:], "fips_calc.elf")
         assert calc_caps == 0x20, f"Expected fips_calc.elf caps=0x20 (gui), got {hex(calc_caps)}"
+        calc_record = f"[fips_calc.elf] PID={calc_pid} ventana externa lista"
+        assert calc_record in base.read_serial()[off_calc:].splitlines(), (
+            f"COM1 truncated or interleaved the calculator record:\n{base.read_serial()[off_calc:]}"
+        )
         print(f"[PASS] apps.conf spawned /bin/fips_calc.elf PID={calc_pid} with caps={hex(calc_caps)} (gui)")
         time.sleep(0.3)
 

@@ -4,8 +4,12 @@
 //! `AcpiInfo::valid` remains `false` and callers must handle absence explicitly.
 
 use core::ptr::read_unaligned;
-use crate::mm::{hhdm_offset, map_kernel_mmio};
+use limine::memory_map::EntryType;
+use crate::mm::{hhdm_offset, vm_space::mmio::map_kernel_firmware};
 use crate::sync::SpinLock;
+
+mod aml;
+use aml::parse_s5;
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -138,40 +142,41 @@ impl AcpiInfo {
 
 static ACPI_INFO: SpinLock<AcpiInfo> = SpinLock::new(AcpiInfo::empty());
 
-#[inline]
-fn map_acpi(phys: u64, size: usize) -> *const u8 {
-    let p = to_phys(phys);
-    map_kernel_mmio(p, size) as *const u8
+const SDT_HEADER_LEN: usize = core::mem::size_of::<SdtHeader>();
+
+fn firmware_bytes(phys: u64, len: usize) -> Option<&'static [u8]> {
+    let end = phys.checked_add(len as u64)?;
+    // Limine revision 3 leaves ACPI pages unmapped. SeaBIOS can mark them RESERVED.
+    if phys == 0 || !crate::boot::memory_map()?.iter().any(|entry| {
+        matches!(entry.entry_type, EntryType::ACPI_RECLAIMABLE | EntryType::ACPI_NVS
+            | EntryType::RESERVED | EntryType::BOOTLOADER_RECLAIMABLE)
+            && phys >= entry.base
+            && entry.base.checked_add(entry.length).is_some_and(|limit| end <= limit)
+    }) {
+        return None;
+    }
+    let vaddr = map_kernel_firmware(phys, len)?;
+    // SAFETY: the entire byte range is contained in firmware memory and mapped by the kernel.
+    Some(unsafe { core::slice::from_raw_parts(vaddr as *const u8, len) })
 }
 
-#[inline]
-fn to_phys(addr: u64) -> u64 {
-    let hhdm = hhdm_offset();
-    if addr >= hhdm { addr - hhdm } else { addr }
+fn checksum_ok(bytes: &[u8]) -> bool {
+    bytes.iter().copied().fold(0u8, u8::wrapping_add) == 0
 }
 
-unsafe fn checksum_ok(ptr: *const u8, len: usize) -> bool {
-    if ptr.is_null() || len == 0 {
-        return false;
+fn sdt(phys: u64, signature: &[u8; 4], min: usize, max: usize) -> Option<&'static [u8]> {
+    let header = firmware_bytes(phys, SDT_HEADER_LEN)?;
+    let len = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+    if &header[..4] != signature || !(min..=max).contains(&len) {
+        return None;
     }
-    let mut sum = 0u8;
-    for i in 0..len {
-        sum = sum.wrapping_add(*ptr.add(i));
-    }
-    sum == 0
+    let table = firmware_bytes(phys, len)?;
+    checksum_ok(table).then_some(table)
 }
 
 unsafe fn parse_madt(phys: u64, info: &mut AcpiInfo) {
-    let hdr_ptr = map_acpi(phys, core::mem::size_of::<SdtHeader>());
-    let hdr = read_unaligned(hdr_ptr as *const SdtHeader);
-    let len = hdr.length as usize;
-    if len < 44 || len > 65536 {
-        return;
-    }
-    let base = map_acpi(phys, len);
-    if !checksum_ok(base, len) {
-        return;
-    }
+    let Some(table) = sdt(phys, b"APIC", 44, 65536) else { return; };
+    let (base, len) = (table.as_ptr(), table.len());
     info.madt_phys = phys;
     info.local_apic_addr = read_unaligned(base.add(36) as *const u32) as u64;
 
@@ -223,103 +228,54 @@ unsafe fn parse_madt(phys: u64, info: &mut AcpiInfo) {
 }
 
 unsafe fn parse_fadt(phys: u64, info: &mut AcpiInfo) {
-    let hdr_ptr = map_acpi(phys, core::mem::size_of::<SdtHeader>());
-    let hdr = read_unaligned(hdr_ptr as *const SdtHeader);
-    let len = hdr.length as usize;
-    if len < 76 || len > 65536 {
-        return;
-    }
-    let base = map_acpi(phys, len);
-    if !checksum_ok(base, len) {
-        return;
-    }
+    let Some(table) = sdt(phys, b"FACP", 116, 65536) else { return; };
+    let base = table.as_ptr();
+    let flags = read_unaligned(base.add(112) as *const u32);
     info.fadt_phys = phys;
-    info.pm1a_cnt_blk = read_unaligned(base.add(64) as *const u32);
-    info.pm1b_cnt_blk = read_unaligned(base.add(68) as *const u32);
-    if len >= 129 {
-        let reset_ga = read_unaligned(base.add(116) as *const GenericAddress);
-        info.reset_reg_space = reset_ga.address_space;
-        info.reset_reg_addr = reset_ga.address;
-        info.reset_value = *base.add(128);
+    if flags & (1 << 20) == 0 && table[89] == 2 {
+        info.pm1a_cnt_blk = pm1_port(table, 196, 64);
+        info.pm1b_cnt_blk = pm1_port(table, 208, 68);
     }
-    if len >= 220 {
-        let x_pm1a = read_unaligned(base.add(208) as *const GenericAddress);
-        if info.pm1a_cnt_blk == 0 && x_pm1a.address_space == 1 && x_pm1a.address != 0 {
-            info.pm1a_cnt_blk = x_pm1a.address as u32;
+    if table.len() >= 129 && flags & (1 << 10) != 0 {
+        let gas = read_unaligned(base.add(116) as *const GenericAddress);
+        if gas.bit_width == 8 && gas.bit_offset == 0 && matches!(gas.access_size, 0 | 1) {
+            info.reset_reg_space = gas.address_space;
+            info.reset_reg_addr = gas.address;
+            info.reset_value = table[128];
         }
     }
-    let dsdt32 = read_unaligned(base.add(40) as *const u32) as u64;
-    let x_dsdt = if len >= 148 {
-        read_unaligned(base.add(140) as *const u64)
-    } else {
-        0
-    };
-    let dsdt_phys = if x_dsdt != 0 { x_dsdt } else { dsdt32 };
-    if dsdt_phys != 0 {
-        info.dsdt_phys = dsdt_phys;
-        parse_dsdt_s5(dsdt_phys, info);
+    let dsdt = read_unaligned(base.add(40) as *const u32) as u64;
+    let x_dsdt = table.get(140..148)
+        .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap_or_default()))
+        .unwrap_or(0);
+    for addr in [x_dsdt, dsdt] {
+        if let Some(dsdt_table) = sdt(addr, b"DSDT", SDT_HEADER_LEN, 512 * 1024) {
+            info.dsdt_phys = addr;
+            if let Some((a, b)) = parse_s5(&dsdt_table[SDT_HEADER_LEN..]) {
+                info.s5_slp_typa = Some(a);
+                info.s5_slp_typb = Some(b);
+            }
+            break;
+        }
     }
 }
 
-fn decode_aml_int(aml: &[u8], pos: usize) -> Option<(u8, usize)> {
-    let op = *aml.get(pos)?;
-    match op {
-        0x00 => Some((0, pos + 1)),
-        0x01 => Some((1, pos + 1)),
-        0x0A => Some((*aml.get(pos + 1)?, pos + 2)),
-        0x0B => Some((*aml.get(pos + 1)?, pos + 3)),
-        _ => None,
-    }
-}
-
-unsafe fn parse_dsdt_s5(phys: u64, info: &mut AcpiInfo) {
-    let hdr_ptr = map_acpi(phys, core::mem::size_of::<SdtHeader>());
-    let hdr = read_unaligned(hdr_ptr as *const SdtHeader);
-    let len = hdr.length as usize;
-    if &hdr.signature != b"DSDT" || len < 40 || len > 512 * 1024 {
-        return;
-    }
-    let base = map_acpi(phys, len);
-    if !checksum_ok(base, len) {
-        return;
-    }
-    let aml = core::slice::from_raw_parts(base.add(36), len - 36);
-    for i in 0..aml.len().saturating_sub(8) {
-        if &aml[i..i + 4] != b"_S5_" {
-            continue;
-        }
-        // Expect PackageOp (0x12) immediately after "_S5_"
-        let pkg_pos = i + 4;
-        if aml.get(pkg_pos) != Some(&0x12) {
-            continue;
-        }
-        let lead = match aml.get(pkg_pos + 1) {
-            Some(&b) => b,
-            None => continue,
-        };
-        let pkg_len_bytes = 1 + ((lead >> 6) as usize);
-        let elems_pos = pkg_pos + 1 + pkg_len_bytes;
-        let first_val_pos = elems_pos + 1;
-        if let Some((typa, next_pos)) = decode_aml_int(aml, first_val_pos) {
-            let typb = decode_aml_int(aml, next_pos).map_or(typa, |(v, _)| v);
-            info.s5_slp_typa = Some(typa & 0x07);
-            info.s5_slp_typb = Some(typb & 0x07);
-            return;
+fn pm1_port(table: &[u8], extended: usize, legacy: usize) -> u32 {
+    if let Some(gas) = table.get(extended..extended + 12) {
+        let address = u64::from_le_bytes(gas[4..].try_into().unwrap_or_default());
+        if gas[0] == 1 && gas[1] == 16 && gas[2] == 0 && matches!(gas[3], 0 | 2)
+            && (1..u16::MAX as u64).contains(&address)
+        {
+            return address as u32;
         }
     }
+    let address = u32::from_le_bytes(table[legacy..legacy + 4].try_into().unwrap_or_default());
+    if address < u16::MAX as u32 { address } else { 0 }
 }
 
 unsafe fn parse_mcfg(phys: u64, info: &mut AcpiInfo) {
-    let hdr_ptr = map_acpi(phys, core::mem::size_of::<SdtHeader>());
-    let hdr = read_unaligned(hdr_ptr as *const SdtHeader);
-    let len = hdr.length as usize;
-    if len < 60 || len > 65536 {
-        return;
-    }
-    let base = map_acpi(phys, len);
-    if !checksum_ok(base, len) {
-        return;
-    }
+    let Some(table) = sdt(phys, b"MCFG", 60, 65536) else { return; };
+    let base = table.as_ptr();
     info.mcfg_phys = phys;
     let base_addr = read_unaligned(base.add(44) as *const u64);
     let segment = read_unaligned(base.add(52) as *const u16);
@@ -334,16 +290,8 @@ unsafe fn parse_mcfg(phys: u64, info: &mut AcpiInfo) {
 }
 
 unsafe fn parse_hpet(phys: u64, info: &mut AcpiInfo) {
-    let hdr_ptr = map_acpi(phys, core::mem::size_of::<SdtHeader>());
-    let hdr = read_unaligned(hdr_ptr as *const SdtHeader);
-    let len = hdr.length as usize;
-    if len < 56 || len > 65536 {
-        return;
-    }
-    let base = map_acpi(phys, len);
-    if !checksum_ok(base, len) {
-        return;
-    }
+    let Some(table) = sdt(phys, b"HPET", 56, 65536) else { return; };
+    let base = table.as_ptr();
     info.hpet_phys = phys;
     let ga = read_unaligned(base.add(40) as *const GenericAddress);
     if ga.address_space == 0 && ga.address != 0 {
@@ -357,64 +305,57 @@ pub fn init() {
         crate::early_println!("[ostd::acpi] Limine RsdpRequest sin respuesta (ACPI no disponible)");
         return;
     };
-    let rsdp_phys = to_phys(raw_addr);
-    let rsdp_ptr = map_acpi(rsdp_phys, 64);
+    let rsdp_phys = raw_addr.checked_sub(hhdm_offset()).unwrap_or(raw_addr);
+    let Some(rsdp) = firmware_bytes(rsdp_phys, core::mem::size_of::<RsdpV1>()) else { return; };
+    if !rsdp.starts_with(b"RSD PTR ") || !checksum_ok(rsdp) {
+        crate::early_println!("[ostd::acpi] RSDP invalido o checksum v1 fallido en {:#x}", rsdp_phys);
+        return;
+    }
 
     let mut info = AcpiInfo::empty();
     info.rsdp_phys = rsdp_phys;
-
-    // SAFETY: `rsdp_ptr` points to Limine-provided RSDP mapped in HHDM.
+    // SAFETY: validated slices below cover each unaligned field accessed by the parsers.
     unsafe {
-        let v1 = read_unaligned(rsdp_ptr as *const RsdpV1);
-        if &v1.signature != b"RSD PTR " || !checksum_ok(rsdp_ptr, core::mem::size_of::<RsdpV1>()) {
-            crate::early_println!("[ostd::acpi] RSDP invalido o checksum v1 fallido en {:#x}", rsdp_phys);
-            return;
-        }
+        let v1 = read_unaligned(rsdp.as_ptr() as *const RsdpV1);
         info.revision = v1.revision;
-        let (sdt_phys, use_xsdt) = if v1.revision >= 2 {
-            let v2 = read_unaligned(rsdp_ptr as *const RsdpV2);
-            let v2_len = (v2.length as usize).clamp(36, 64);
-            if checksum_ok(rsdp_ptr, v2_len) && v2.xsdt_address != 0 {
-                (v2.xsdt_address, true)
-            } else {
-                (v1.rsdt_address as u64, false)
-            }
+        let xsdt = if v1.revision >= 2 {
+            let min = core::mem::size_of::<RsdpV2>();
+            firmware_bytes(rsdp_phys, min).and_then(|head| {
+                let v2 = read_unaligned(head.as_ptr() as *const RsdpV2);
+                let len = v2.length as usize;
+                if !(min..=64).contains(&len) || !checksum_ok(firmware_bytes(rsdp_phys, len)?) {
+                    return None;
+                }
+                sdt(v2.xsdt_address, b"XSDT", SDT_HEADER_LEN, 65536)
+                    .filter(|table| (table.len() - SDT_HEADER_LEN) % 8 == 0)
+            })
         } else {
-            (v1.rsdt_address as u64, false)
+            None
         };
-
-        let sdt_hdr_ptr = map_acpi(sdt_phys, core::mem::size_of::<SdtHeader>());
-        let sdt_hdr = read_unaligned(sdt_hdr_ptr as *const SdtHeader);
-        let sdt_len = sdt_hdr.length as usize;
-        if sdt_len < 36 || sdt_len > 65536 {
-            crate::early_println!("[ostd::acpi] XSDT/RSDT longitud invalida ({}) en {:#x}", sdt_len, sdt_phys);
+        let (root, entry_sz) = if let Some(xsdt) = xsdt {
+            (xsdt, 8)
+        } else if let Some(rsdt) = sdt(u64::from(v1.rsdt_address), b"RSDT", SDT_HEADER_LEN, 65536)
+            .filter(|table| (table.len() - SDT_HEADER_LEN) % 4 == 0)
+        {
+            (rsdt, 4)
+        } else {
+            crate::early_println!("[ostd::acpi] XSDT/RSDT ausente o invalida");
             return;
-        }
-        let sdt_ptr = map_acpi(sdt_phys, sdt_len);
-        if !checksum_ok(sdt_ptr, sdt_len) {
-            crate::early_println!("[ostd::acpi] XSDT/RSDT checksum fallido en {:#x}", sdt_phys);
-            return;
-        }
-        let entry_sz = if use_xsdt { 8usize } else { 4usize };
-        let count = (sdt_len - 36) / entry_sz;
+        };
+        let sdt_ptr = root.as_ptr();
+        let count = (root.len() - SDT_HEADER_LEN) / entry_sz;
         for i in 0..count {
-            let tbl_phys = if use_xsdt {
+            let tbl_phys = if entry_sz == 8 {
                 read_unaligned(sdt_ptr.add(36 + i * 8) as *const u64)
             } else {
                 read_unaligned(sdt_ptr.add(36 + i * 4) as *const u32) as u64
             };
-            if tbl_phys == 0 {
-                continue;
-            }
-            let sig = *(map_acpi(tbl_phys, 4) as *const [u8; 4]);
-            if &sig == b"APIC" {
-                parse_madt(tbl_phys, &mut info);
-            } else if &sig == b"FACP" {
-                parse_fadt(tbl_phys, &mut info);
-            } else if &sig == b"MCFG" {
-                parse_mcfg(tbl_phys, &mut info);
-            } else if &sig == b"HPET" {
-                parse_hpet(tbl_phys, &mut info);
+            match firmware_bytes(tbl_phys, 4) {
+                Some(b"APIC") => parse_madt(tbl_phys, &mut info),
+                Some(b"FACP") => parse_fadt(tbl_phys, &mut info),
+                Some(b"MCFG") => parse_mcfg(tbl_phys, &mut info),
+                Some(b"HPET") => parse_hpet(tbl_phys, &mut info),
+                _ => {}
             }
         }
         info.valid = true;
@@ -463,7 +404,7 @@ pub fn pm1b_cnt_port() -> Option<u16> {
 pub fn s5_sleep_types() -> Option<(u8, u8)> {
     let i = *ACPI_INFO.lock();
     if i.valid {
-        Some((i.s5_slp_typa?, i.s5_slp_typb.unwrap_or(i.s5_slp_typa?)))
+        Some((i.s5_slp_typa?, i.s5_slp_typb?))
     } else {
         None
     }

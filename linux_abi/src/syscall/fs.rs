@@ -458,15 +458,10 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
             return if written > 0 { written as isize } else { -14 }; // -EFAULT
         }
 
-        if let Ok(text) = core::str::from_utf8(&kernel_buf[..chunk]) {
-            ostd::arch::serial::write_bytes_atomic(text.as_bytes());
+        let bytes = &kernel_buf[..chunk];
+        ostd::arch::serial::write_bytes_atomic(bytes);
+        if let Ok(text) = core::str::from_utf8(bytes) {
             ostd::fb_print!("{}", text);
-        } else {
-            ostd::early_println!(
-                "[linux_abi::sys_write] ({} bytes binarios en fd={})",
-                chunk,
-                fd
-            );
         }
         written += chunk;
     }

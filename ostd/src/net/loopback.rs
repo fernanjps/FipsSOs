@@ -38,6 +38,7 @@ struct LoopbackTcpEnd {
     local_port: u16,
     remote_port: u16,
     rx_buf: VecDeque<u8>,
+    tx_consumed: u32,
     peer_closed: bool,
     read_shutdown: bool,
     write_shutdown: bool,
@@ -68,6 +69,7 @@ pub(super) fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16, backl
                 local_port,
                 remote_port: dst_port,
                 rx_buf: VecDeque::with_capacity(4096),
+                tx_consumed: 0,
                 peer_closed: false,
                 read_shutdown: false,
                 write_shutdown: false,
@@ -80,6 +82,7 @@ pub(super) fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16, backl
                 local_port: dst_port,
                 remote_port: local_port,
                 rx_buf: VecDeque::with_capacity(4096),
+                tx_consumed: 0,
                 peer_closed: false,
                 read_shutdown: false,
                 write_shutdown: false,
@@ -143,6 +146,10 @@ pub(super) fn tcp_recv(sid: u64, out: &mut [u8], nonblock: bool) -> Result<usize
                 for slot in out.iter_mut().take(take) {
                     *slot = end.rx_buf.pop_front().unwrap();
                 }
+                let peer_sid = end.peer_sid;
+                if let Some(peer) = streams.get_mut(&peer_sid) {
+                    peer.tx_consumed = peer.tx_consumed.wrapping_add(take as u32);
+                }
                 return Ok(take);
             }
             if end.peer_closed || end.read_shutdown {
@@ -158,6 +165,11 @@ pub(super) fn tcp_recv(sid: u64, out: &mut [u8], nonblock: bool) -> Result<usize
         });
     }
     Ok(0)
+}
+
+/// Returns the number of bytes read by the peer, modulo 2^32.
+pub fn tcp_consumed_by_peer(sid: u64) -> Option<u32> {
+    Some(LOOPBACK_STREAMS.lock().get(&sid)?.tx_consumed)
 }
 
 pub(super) fn tcp_shutdown(sid: u64, read: bool, write: bool) -> Result<(), i64> {

@@ -60,13 +60,13 @@ where
             "pop {}",
             "cli",
             out(reg) saved_rflags,
-            options(nomem, nostack, preserves_flags)
+            options(preserves_flags)
         );
     }
     let res = f();
     if (saved_rflags & (1 << 9)) != 0 {
         unsafe {
-            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+            core::arch::asm!("sti", options(nostack, preserves_flags));
         }
     }
     res

@@ -73,7 +73,7 @@ pub fn cpu_mhz() -> u32 {
     }
 }
 
-/// Detailed thermal sensor status under `#GP Trap Recovery` (Intel DTS + AMD safe fallback).
+/// Detailed thermal sensor status. Intel DTS reads use `#GP` trap recovery.
 #[derive(Debug, Clone, Copy)]
 pub struct ThermalSnapshot {
     pub available: bool,
@@ -82,10 +82,10 @@ pub struct ThermalSnapshot {
     pub label: &'static str,
 }
 
-/// Reads bare-metal CPU package temperature safely under `#GP Trap Recovery`:
+/// Reads bare-metal CPU thermal telemetry:
 /// - Hypervisor (`CPUID.1:ECX[31] == 1`) -> `N/A (VM Hypervisor)`.
 /// - Bare-metal Intel (`GenuineIntel` + DTS) -> `MSR_TEMPERATURE_TARGET` (`0x1A2`) + `IA32_THERM_STATUS` (`0x19C`).
-/// - Bare-metal AMD (`AuthenticAMD`) -> safe k10/Zen MSR probe with clean fallback.
+/// - Bare-metal AMD Zen -> System Management Network temperature control value (Tctl).
 pub fn cpu_thermal_status() -> ThermalSnapshot {
     let topo = super::topology::detect();
     let is_hypervisor = (core::arch::x86_64::__cpuid(1).ecx & (1 << 31)) != 0;
@@ -98,54 +98,76 @@ pub fn cpu_thermal_status() -> ThermalSnapshot {
         };
     }
 
-    if topo.vendor() == "GenuineIntel" {
-        let dts_supported = (core::arch::x86_64::__cpuid(6).eax & 0x01) != 0;
-        if dts_supported {
-            let tj_max = super::msr::rdmsr_safe(0x1A2)
-                .map(|v| ((v >> 16) & 0xFF) as u32)
-                .filter(|&t| (70..=115).contains(&t))
-                .unwrap_or(100);
-            if let Some(val) = super::msr::rdmsr_safe(0x19C) {
-                if (val & (1 << 31)) != 0 {
-                    let delta = ((val >> 16) & 0x7F) as u32;
-                    let c = tj_max.saturating_sub(delta).clamp(20, 110);
-                    return ThermalSnapshot {
-                        available: true,
-                        celsius: c,
-                        tj_max,
-                        label: "Intel DTS MSR",
-                    };
-                }
-            }
-        }
-        return ThermalSnapshot {
-            available: false,
-            celsius: 0,
-            tj_max: 0,
-            label: "N/A (Intel DTS no disponible)",
-        };
-    }
-
-    if topo.vendor() == "AuthenticAMD" {
-        // Safe probe of AMD k10/Zen hardware P-state MSR; thermal diode lives in SMN/PCI on Zen.
-        let _ = super::msr::rdmsr_safe(0xC001_0064);
-        return ThermalSnapshot {
-            available: false,
-            celsius: 0,
-            tj_max: 0,
-            label: "N/A (AMD bare-metal)",
-        };
-    }
-
-    ThermalSnapshot {
-        available: false,
-        celsius: 0,
-        tj_max: 0,
-        label: "N/A",
-    }
+    let (result, label) = match topo.vendor() {
+        "GenuineIntel" => (intel_dts(), "N/A (Intel DTS no disponible)"),
+        "AuthenticAMD" => (
+            amd_zen_tctl(topo.family),
+            "N/A (AMD bare-metal)",
+        ),
+        _ => (None, "N/A"),
+    };
+    result.unwrap_or(ThermalSnapshot { available: false, celsius: 0, tj_max: 0, label })
 }
 
-/// Detects package temperature in Celsius via MSR `IA32_THERM_STATUS` (`0x19C`) with `#GP` trap guard.
+fn intel_dts() -> Option<ThermalSnapshot> {
+    if core::arch::x86_64::__cpuid(0).eax < 6 || core::arch::x86_64::__cpuid(6).eax & 1 == 0 {
+        return None;
+    }
+    let tj_max = ((super::msr::rdmsr_safe(0x1A2)? >> 16) & 0xff) as u32;
+    let status = super::msr::rdmsr_safe(0x19C)?;
+    if !(70..=125).contains(&tj_max) || status & (1 << 31) == 0 {
+        return None;
+    }
+    let delta = ((status >> 16) & 0x7f) as u32;
+    Some(ThermalSnapshot {
+        available: true,
+        celsius: tj_max.checked_sub(delta)?,
+        tj_max,
+        label: "Intel DTS MSR",
+    })
+}
+
+fn amd_zen_tctl(family: u8) -> Option<ThermalSnapshot> {
+    use crate::bus::pcie::{pci_read_u32, pci_write_u32};
+    static SMN: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+    if !matches!(family, 0x17 | 0x19 | 0x1a) {
+        return None;
+    }
+    // Sample the primary host bridge on platforms with a known SMN configuration window.
+    let id = pci_read_u32(0, 0, 0, 0);
+    if id as u16 != 0x1022 || !matches!(
+        id >> 16, 0x1450 | 0x15d0 | 0x1480 | 0x1630 | 0x14b5 | 0x14a4 |
+        0x14d8 | 0x14e8 | 0x153a | 0x1507
+    ) {
+        return None;
+    }
+    let reg = {
+        let _guard = SMN.lock();
+        let previous = pci_read_u32(0, 0, 0, 0x60);
+        pci_write_u32(0, 0, 0, 0x60, 0x0005_9800);
+        let value = pci_read_u32(0, 0, 0, 0x64);
+        pci_write_u32(0, 0, 0, 0x60, previous);
+        value
+    };
+    if matches!(reg, 0 | u32::MAX) {
+        return None;
+    }
+    let mut millicelsius = ((reg >> 21) as i32) * 125;
+    if reg & (1 << 19) != 0 || reg & (3 << 16) == (3 << 16) {
+        millicelsius -= 49_000;
+    }
+    if !(0..=125_000).contains(&millicelsius) {
+        return None;
+    }
+    Some(ThermalSnapshot {
+        available: true,
+        celsius: (millicelsius / 1000) as u32,
+        tj_max: 0,
+        label: "AMD Zen Tctl (SMN)",
+    })
+}
+
+/// Returns the CPU temperature reading in Celsius when available.
 pub fn cpu_temperature_celsius() -> u32 {
     let t = cpu_thermal_status();
     if t.available { t.celsius } else { 0 }

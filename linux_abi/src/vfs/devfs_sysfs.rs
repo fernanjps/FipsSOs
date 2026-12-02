@@ -145,8 +145,10 @@ pub fn build_hwmon_text() -> String {
         .map(|b| b.idle_ticks.load(core::sync::atomic::Ordering::Relaxed))
         .unwrap_or(0);
     let thermal = ostd::arch::x86_64::sensors::cpu_thermal_status();
-    let temp_str = if thermal.available {
+    let temp_str = if thermal.available && thermal.tj_max != 0 {
         alloc::format!("{} C ({}, TjMax={} C)", thermal.celsius, thermal.label, thermal.tj_max)
+    } else if thermal.available {
+        alloc::format!("{} C ({})", thermal.celsius, thermal.label)
     } else {
         alloc::string::String::from(thermal.label)
     };
@@ -216,7 +218,7 @@ pub fn build_hwmon_text() -> String {
     };
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v8.1 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v8.1.1 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -337,7 +339,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 8.1.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
+        "FipSOs version 8.1.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
     )
 }
 

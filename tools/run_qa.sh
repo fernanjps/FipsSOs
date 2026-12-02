@@ -3,11 +3,16 @@ set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 
 RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-unknown-none
+RUSTFLAGS="-D warnings" cargo check --release --workspace --target x86_64-unknown-none
+
+make -j4 PROFILE=release usb > build/qa_usb_release.log 2>&1
+python3 -u test_v81_release_acpi_baremetal.py | tee build/qa_v81.log
+
 make -j4 usb > build/qa_usb.log 2>&1
-python3 -u test_v80_usb_storage_r8169.py | tee build/qa_v80.log
-python3 -u test_v79_xhci_hid_multi_nic.py    | tee build/qa_v79.log
-python3 -u test_v78_hybrid_web_panel.py      | tee build/qa_v78.log
-python3 -u test_v77_ext2_256_app_caps.py     | tee build/qa_v77.log
-python3 -u test_v76_libfipsos_v2_decouple.py | tee build/qa_v76.log
-python3 -u test_v74_window_server_ipc.py     | tee build/qa_v74.log
-python3 -u test_v75_async_fork_net_apk.py    | tee build/qa_v75.log
+python3 -u test_v80_usb_storage_r8169.py      | tee build/qa_v80.log
+python3 -u test_v79_xhci_hid_multi_nic.py     | tee build/qa_v79.log
+python3 -u test_v78_hybrid_web_panel.py       | tee build/qa_v78.log
+python3 -u test_v77_ext2_256_app_caps.py      | tee build/qa_v77.log
+python3 -u test_v76_libfipsos_v2_decouple.py  | tee build/qa_v76.log
+python3 -u test_v74_window_server_ipc.py      | tee build/qa_v74.log
+python3 -u test_v75_async_fork_net_apk.py     | tee build/qa_v75.log

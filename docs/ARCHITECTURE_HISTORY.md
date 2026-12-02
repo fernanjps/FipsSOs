@@ -213,6 +213,14 @@ The warning-denied workspace check and hybrid USB build passed. QEMU verified a 
 - **Synchronization to `FipSOs v8.1` (`8.1.0-FipSOs`) & Release E2E Suite (`test_v81_release_acpi_baremetal.py`):**
   - Verified on the `PROFILE=release` image in QEMU: `8.1.0-FipSOs`, `r8169_self_test` (7/7), `bot_self_test` (5/5), thermal telemetry, `webpanel` with `UsedFr delta = +0 frames`, and clean ACPI `poweroff` (QEMU exit code `0`) with host-verified persistence of `/mnt/usb0/acpi_sync_check.txt`.
 
+### v8.1.1 — Ring 0 hardening
+
+FipSOs reports `8.1.1-FipSOs` in `uname` and `FipSOs v8.1.1` in the boot, framebuffer, desktop and Web Panel banners. ACPI validates the firmware memory ranges and table checksums before decoding the static AML `_S5_` package, and preserves the PM1 control bits when requesting S5. `sys_reboot` validates the Linux magic values and requires the host power capability. The Web Panel authenticates before interpreting the power action and waits for TCP acknowledgement of the full response before syncing storage.
+
+COM1 serializes records with an IRQ-safe lock and waits for the UART before writing each byte. The calculator submits its entire startup record in one write. RTL8125 uses its own MMIO widths for TxPoll and interrupt registers. Intel DTS reads use `#GP` recovery, and supported AMD Zen host bridges expose Tctl via SMN. USB BOT recovery quiesces the bulk endpoints before resetting the device and restores both ring dequeue pointers before another command.
+
+Release QEMU checks covered CoW fork, SMP context switching, denied power syscalls, the complete HTTP poweroff response and USB persistence after S5. The Web Panel and both ext2 GUI scenarios each measured `UsedFr delta = +0 frames`. COM1 delivered the complete calculator startup record.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

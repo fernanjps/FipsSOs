@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-FipSOs v8.1 End-to-End Verification Suite (`PROFILE=release`):
+FipSOs v8.1.1 End-to-End Verification Suite (`PROFILE=release`):
   1. Boots the `PROFILE=release` hybrid image in QEMU with xHCI HID + USB Mass Storage + e1000e hostfwd.
-  2. Verifies `uname -a == 8.1.0-FipSOs`, `r8169_self_test` (7/7 covering RTL8168 + RTL8125),
+  2. Verifies `uname -a == 8.1.1-FipSOs`, `r8169_self_test` (7/7 covering RTL8168 + RTL8125),
      `bot_self_test` (5/5 covering USB BOT Phase Error recovery), thermal telemetry (`N/A (VM Hypervisor)`),
      and `webpanel` open/close with `UsedFr delta = +0 frames`.
-  3. Writes `/mnt/usb0/acpi_sync_check.txt` WITHOUT manual `sync`, then executes `poweroff` from shell:
+  3. Rejects invalid reboot arguments and valid power requests from a GUI-only process.
+  4. Writes `/mnt/usb0/acpi_sync_check.txt`, then waits for the authenticated HTTP response:
      verifies the kernel flushes all caches and powers off QEMU cleanly via ACPI `PM1a_CNT`
      (QEMU exits on its own with exit code `0`, no `kill`), and confirms host-side persistence
      of `/mnt/usb0/acpi_sync_check.txt` on the raw USB stick image.
@@ -26,9 +27,9 @@ REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 SATA_DISK = os.path.join(REPO_DIR, "build", "v81_test_sata.img")
 USB_DISK = os.path.join(REPO_DIR, "build", "v81_usb_stick.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v81_e2e_serial.log")
-QEMU_LOG = os.path.join(REPO_DIR, "build", "v81_e2e_qemu.log")
-RELEASE = "8.1.0-FipSOs"
+SERIAL_LOG = os.path.join(REPO_DIR, "build", "v811_v81_serial.log")
+QEMU_LOG = os.path.join(REPO_DIR, "build", "v811_v81_qemu.log")
+RELEASE = "8.1.1-FipSOs"
 ACPI_CHECK_PAYLOAD = "FipSOs_v81_RELEASE_ACPI_POWEROFF_SYNC_OK_2026"
 
 
@@ -82,10 +83,29 @@ def http_req(
         conn.close()
 
 
+def start_panel(qmp: base.QmpClient) -> dict[str, str]:
+    pos = len(read_log())
+    qmp.send_text("webpanel start\n")
+    wait_log("Panel Web Hibrido FipSOs v8.1.1 ACTIVO", timeout=15.0, start_pos=pos)
+    tok_pos = wait_log("Token activo: ", timeout=15.0, start_pos=pos)
+    deadline = time.monotonic() + 5.0
+    token_line = ""
+    while time.monotonic() < deadline:
+        token_line, nl, _ = read_log()[tok_pos:].partition("\n")
+        if nl:
+            break
+        time.sleep(0.05)
+    token = token_line.strip()
+    assert re.fullmatch(r"[a-f0-9]{48}", token), f"Bad token: {token!r}"
+    wait_log("fipsos:/#", timeout=15.0, start_pos=tok_pos)
+
+    return {"Authorization": f"Bearer {token}"}
+
+
 def main() -> int:
     assert os.path.exists(ISO_PATH), f"Missing ISO: {ISO_PATH}"
     v80.create_blank_disk(SATA_DISK, 32)
-    v80.create_fat32_usb_image(USB_DISK, b"FipSOs v8.1 Release USB Seed OK\n")
+    v80.create_fat32_usb_image(USB_DISK, b"FipSOs v8.1.1 Release USB Seed OK\n")
     if os.path.exists(SERIAL_LOG):
         os.remove(SERIAL_LOG)
 
@@ -123,14 +143,14 @@ def main() -> int:
     clean_acpi_exit = False
     try:
         qmp = base.QmpClient(qmp_port, timeout=25.0)
-        wait_log("FipSOs v8.1 Framekernel", timeout=45.0)
+        wait_log("FipSOs v8.1.1 Framekernel", timeout=45.0)
         wait_log("fipsos:/#", timeout=30.0)
         boot = read_log()
         assert "Teclado USB HID" in boot and "Raton USB HID" in boot, "Missing xHCI HID devices"
         assert "montado en /mnt/usb0" in boot, "USB Mass Storage did not mount at /mnt/usb0"
         print("[v8.1] Release Boot PASS: xHCI HID + USB Mass Storage (/mnt/usb0) active.")
 
-        # 1. Verify uname -a == 8.1.0-FipSOs
+        # 1. Verify uname -a == 8.1.1-FipSOs
         pos = len(read_log())
         qmp.send_text("uname -a\n")
         wait_log(RELEASE, timeout=15.0, start_pos=pos)
@@ -148,26 +168,29 @@ def main() -> int:
         assert "N/A (VM Hypervisor)" in hw, f"Thermal VM label missing in hwmon:\n{hw}"
         print("[v8.1] hwmon PASS: r8169_self_test=PASS 7/7, bot_self_test=PASS 5/5, thermal=N/A (VM Hypervisor).")
 
+        pos = len(read_log())
+        qmp.send_text("/bin/v77_caps_probe.elf --power-caps\n")
+        end = wait_log("fipsos:/#", timeout=15.0, start_pos=pos)
+        probe = read_log()[pos:end]
+        assert re.search(r"REBOOT_CAPS_OK poweroff=-(?:1|13) reboot=-(?:1|13)\b", probe), probe
+        print("[v8.1.1] sys_reboot rejected invalid parameters and GUI-only poweroff/reboot.")
+
+        for command, marker in [
+            ("/bin/smp_thread_probe", r"\[smp_thread_probe\] .*SIGRETURN_OK=1 PASS\b"),
+            ("/bin/vm_cow_probe", r"\[vm_cow_probe\] COW_FORK_DELTA_KB=.*\bPASS\b"),
+        ]:
+            pos = len(read_log())
+            qmp.send_text(f"{command}\n")
+            end = wait_log("fipsos:/#", timeout=30.0, start_pos=pos)
+            assert re.search(marker, read_log()[pos:end]), read_log()[pos:end]
+        print("[v8.1.1] Release CoW fork and SMP context-switch probes passed.")
+
         # 3. Verify webpanel /api/status, /api/power auth/validation, and UsedFr delta = +0 frames
         _ = query_used_frames(qmp, "V81_WARMUP")
         used_before = query_used_frames(qmp, "V81_BEFORE")
         print(f"[v8.1] Baseline UsedFr (before webpanel): {used_before}")
 
-        pos = len(read_log())
-        qmp.send_text("webpanel start\n")
-        wait_log("Panel Web Hibrido FipSOs v8.1 ACTIVO", timeout=15.0, start_pos=pos)
-        tok_pos = wait_log("Token activo: ", timeout=15.0, start_pos=pos)
-        deadline = time.monotonic() + 5.0
-        token_line = ""
-        while time.monotonic() < deadline:
-            token_line, nl, _ = read_log()[tok_pos:].partition("\n")
-            if nl:
-                break
-            time.sleep(0.05)
-        token = token_line.strip()
-        assert re.fullmatch(r"[a-f0-9]{48}", token), f"Bad token: {token!r}"
-
-        auth = {"Authorization": f"Bearer {token}"}
+        auth = start_panel(qmp)
         st, data = http_req(host_port, "GET", "/api/status", auth)
         assert st == 200, f"GET /api/status status={st}"
         js = json.loads(data.decode("utf-8"))
@@ -179,10 +202,11 @@ def main() -> int:
         assert drv["usb_msc"]["mounted"] is True and drv["usb_msc"]["mount_point"] == "/mnt/usb0", drv
 
         # Verify POST /api/power enforces auth (401) and rejects invalid action (400)
-        st_unauth, _ = http_req(host_port, "POST", "/api/power", body=b'{"action":"poweroff"}')
+        st_unauth, _ = http_req(host_port, "POST", "/api/power", body=b"not JSON")
         assert st_unauth == 401, f"Expected 401 on unauth /api/power, got {st_unauth}"
-        st_bad, _ = http_req(host_port, "POST", "/api/power", auth, body=b'{"action":"invalid"}')
-        assert st_bad == 400, f"Expected 400 on invalid /api/power action, got {st_bad}"
+        for body in (b'{"action":"invalid"}', b'{"action":"poweroff","action":"reboot"}'):
+            st_bad, _ = http_req(host_port, "POST", "/api/power", auth, body=body)
+            assert st_bad == 400, f"Expected 400 on invalid /api/power action, got {st_bad}"
         print("[v8.1] API PASS: /api/status (r8169 7/7, bot 5/5, thermal) & /api/power auth/validation verified.")
 
         pos = len(read_log())
@@ -193,11 +217,15 @@ def main() -> int:
         print(f"[v8.1] UsedFr before={used_before}, after={used_after}, delta={delta:+d} frames")
         assert delta == 0, f"Memory leak detected: UsedFr delta = {delta:+d}"
 
-        # 4. Write /mnt/usb0/acpi_sync_check.txt and invoke `poweroff` (must auto-sync + ACPI S5 exit 0!)
+        # 4. Leave the USB write dirty, then request poweroff.
+        auth = start_panel(qmp)
         pos = len(read_log())
         qmp.send_text(f"echo {ACPI_CHECK_PAYLOAD} > /mnt/usb0/acpi_sync_check.txt\n")
-        time.sleep(0.6)
-        qmp.send_text("poweroff\n")
+        wait_log("fipsos:/#", timeout=15.0, start_pos=pos)
+        pos = len(read_log())
+        status, reply = http_req(host_port, "POST", "/api/power", auth, b'{"action":"poweroff"}')
+        assert status == 200 and json.loads(reply) == {"ok": True, "action": "poweroff", "sync": True}
+        print("[v8.1.1] HTTP poweroff returned the full 200 OK response.")
         wait_log("[ACPI::Power] Apagando el equipo (ACPI S5:", timeout=15.0, start_pos=pos)
         qmp.close()
 
@@ -224,7 +252,7 @@ def main() -> int:
     )
     print(f"[v8.1] Host Persistence PASS: acpi_sync_check.txt == {persisted!r} after ACPI poweroff!")
 
-    print("\n=== FipSOs v8.1 E2E Suite (PROFILE=release + ACPI Poweroff + RTL8125 + BOT): ALL PASS ===")
+    print("\n=== FipSOs v8.1.1 E2E Suite (PROFILE=release + ACPI Poweroff + RTL8125 + BOT): ALL PASS ===")
     return 0
 
 

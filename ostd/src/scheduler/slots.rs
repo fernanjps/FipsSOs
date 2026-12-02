@@ -14,7 +14,9 @@ pub const SLOT_BG_DOWNLOADER: u64 = 5;
 
 /// Maximum number of concurrent processes/threads tracked by the dynamic scheduler.
 pub const MAX_PROCESSES: usize = 32;
-const INITIAL_CAP_MASK: u64 = 0x3F;
+/// Host power management for trusted tasks. App spawns only grant app capabilities.
+pub const CAP_SYS_BOOT: u64 = 1 << 6;
+const INITIAL_CAP_MASK: u64 = 0x3F | CAP_SYS_BOOT;
 
 /// Process and task lifecycle state in the scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -333,7 +333,32 @@ static int run_inheritance(void) {
     return 0;
 }
 
+static int run_power_caps(void) {
+    const long magic1 = 0xFEE1DEADL, magic2 = 672274793L;
+    const long restart = 0x01234567L, poweroff = 0x4321FEDCL;
+    const long bad1 = raw_sc6(SYS_reboot, 0, magic2, poweroff, 0, 0, 0);
+    const long bad2 = raw_sc6(SYS_reboot, magic1, 0, restart, 0, 0, 0);
+    const long bad_cmd = raw_sc6(SYS_reboot, magic1, magic2, 0, 0, 0, 0);
+    if (bad1 != -EINVAL || bad2 != -EINVAL || bad_cmd != -EINVAL) {
+        printf("[v81_probe] FAIL reboot magic1=%ld magic2=%ld cmd=%ld\n", bad1, bad2, bad_cmd);
+        return 1;
+    }
+    const long gui = 1L << 5;
+    if (raw_sc6(SYS_FIPS_SANDBOX, gui, 0, 0, 0, 0, 0) != gui) return 1;
+    const long off = raw_sc6(SYS_reboot, magic1, magic2, poweroff, 0, 0, 0);
+    const long reset = raw_sc6(SYS_reboot, magic1, magic2, restart, 0, 0, 0);
+    if ((off != -EPERM && off != -EACCES) || (reset != -EPERM && reset != -EACCES)) {
+        printf("[v81_probe] FAIL GUI-only poweroff=%ld reboot=%ld\n", off, reset);
+        return 1;
+    }
+    printf("[v81_probe] REBOOT_CAPS_OK poweroff=%ld reboot=%ld\n", off, reset);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--power-caps") == 0) {
+        return run_power_caps();
+    }
     if (argc >= 2 && strcmp(argv[1], "--ext2-meta") == 0) {
         return run_ext2_meta();
     }

@@ -10,6 +10,7 @@ use ostd::net::tcp;
 use ostd::sync::SpinLock;
 use ostd::time::{tsc_deadline_ms, tsc_expired};
 
+use super::process::PowerAction;
 use super::web_panel_api;
 use request::{Framing, MAX_REQUEST_BYTES};
 
@@ -37,6 +38,7 @@ struct Reading {
 
 struct Writing {
     data: Vec<u8>,
+    power: Option<PowerAction>,
     start_seq: u32,
     sent: usize,
     acked: usize,
@@ -208,10 +210,11 @@ fn read_request(sid: u64, read: &mut Reading) -> ReadStep {
 }
 
 impl Writing {
-    fn new(sid: u64, data: Vec<u8>) -> Option<Self> {
+    fn new(sid: u64, data: Vec<u8>, power: Option<PowerAction>) -> Option<Self> {
         let status = tcp::tx_status(sid)?;
         status.open_for_write.then(|| Self {
             data,
+            power,
             start_seq: status.snd_nxt,
             sent: 0,
             acked: 0,
@@ -229,7 +232,12 @@ impl Writing {
             return WriteStep::Done;
         }
         let loopback = ostd::net::loopback::is_loopback_socket(sid);
-        let acked = if loopback {
+        let acked = if loopback && self.power.is_some() {
+            let Some(consumed) = ostd::net::loopback::tcp_consumed_by_peer(sid) else {
+                return WriteStep::Done;
+            };
+            consumed as usize
+        } else if loopback {
             self.sent
         } else {
             status.snd_una.wrapping_sub(self.start_seq) as usize
@@ -240,6 +248,9 @@ impl Writing {
             self.retry_deadline = tsc_deadline_ms(RETRANSMIT_MS);
         }
         if self.acked == self.data.len() {
+            if let Some(action) = self.power.take() {
+                return WriteStep::Power(action);
+            }
             if loopback {
                 return WriteStep::Done;
             }
@@ -289,6 +300,7 @@ enum WriteStep {
     Wait,
     FinSent,
     Done,
+    Power(PowerAction),
 }
 
 struct PendingRequest {
@@ -315,6 +327,7 @@ pub fn poll_bg_httpd() {
     }
 
     let mut requests = Vec::new();
+    let mut acknowledged_power = None;
     server.conns.retain_mut(|conn| {
         let keep = match &mut conn.phase {
             Phase::Reading(read) => match read_request(conn.sid, read) {
@@ -322,7 +335,7 @@ pub fn poll_bg_httpd() {
                 ReadStep::Closed => false,
                 ReadStep::Reject(status) => {
                     let data = request::response(status, "text/plain", status.as_bytes());
-                    Writing::new(conn.sid, data).is_some_and(|write| {
+                    Writing::new(conn.sid, data, None).is_some_and(|write| {
                         conn.phase = Phase::Writing(write);
                         true
                     })
@@ -348,6 +361,10 @@ pub fn poll_bg_httpd() {
                     true
                 }
                 WriteStep::Done => false,
+                WriteStep::Power(action) => {
+                    acknowledged_power.get_or_insert(action);
+                    true
+                }
             },
             Phase::Closing { deadline } => {
                 !tsc_expired(*deadline)
@@ -380,6 +397,10 @@ pub fn poll_bg_httpd() {
 
     let (listener, port, count) = (server.listener, server.port, server.conns.len());
     drop(guard);
+    if let Some(action) = acknowledged_power {
+        // The response was acknowledged. Flush storage with no HTTP or TCP locks held.
+        action.execute();
+    }
     for req in requests {
         // Diagnostics can acquire VFS, scheduler and NIC locks. No server lock is held here.
         if !SERVER
@@ -397,7 +418,8 @@ pub fn poll_bg_httpd() {
             }
             continue;
         }
-        let data = request::dispatch(&req.raw, req.framing, port, count, req.number);
+        let mut power = None;
+        let data = request::dispatch(&req.raw, req.framing, port, count, req.number, &mut power);
         let mut guard = SERVER.lock();
         let Some(server) = guard.as_mut().filter(|s| s.listener == listener) else {
             break;
@@ -405,12 +427,11 @@ pub fn poll_bg_httpd() {
         let Some(index) = server.conns.iter().position(|c| c.sid == req.sid) else {
             continue;
         };
-        if let Some(write) = Writing::new(req.sid, data) {
+        if let Some(write) = Writing::new(req.sid, data, power) {
             server.conns[index].phase = Phase::Writing(write);
             continue;
         }
         server.conns.swap_remove(index);
         let _ = tcp::close(req.sid);
     }
-    web_panel_api::poll_pending_power_action();
 }

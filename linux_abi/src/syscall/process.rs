@@ -272,28 +272,56 @@ pub fn sys_sched_getaffinity(_pid: i64, cpusetsize: usize, mask_ptr: u64) -> isi
 
 
 /// Flushes all VFS page caches, `ext2`, FAT32, `/mnt/usb0` block caches, and USB SCSI cache.
-pub fn sync_all_filesystems() {
-    let _ = super::fs_dir::sys_sync();
+pub fn sync_all_filesystems() -> i64 {
+    super::fs_dir::sys_sync()
 }
 
 /// Linux `sys_reboot` (169) implementation supporting ACPI S5 shutdown and hardware reset.
 pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64, _arg: u64) -> i64 {
-    ostd::early_println!(
-        "[linux_abi::syscall] sys_reboot(magic1={:#x}, magic2={:#x}, cmd={:#x})",
-        magic1,
-        magic2,
-        cmd
-    );
-    ostd::fb_println!(
-        "[linux_abi::syscall] sys_reboot(cmd={:#x})",
-        cmd
-    );
+    if super::sandbox::check_cap(ostd::scheduler::CAP_SYS_BOOT).is_err()
+        || crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0
+    {
+        return -1; // EPERM
+    }
+    if magic1 as u32 != 0xFEE1_DEAD
+        || !matches!(magic2 as u32, 672274793 | 85072278 | 369367448 | 537993216)
+    {
+        return -22; // EINVAL
+    }
+    match cmd as u32 {
+        0x0123_4567 => PowerAction::Reboot.execute(),
+        0x4321_FEDC => PowerAction::PowerOff.execute(),
+        _ => -22,
+    }
+}
 
-    sync_all_filesystems();
-    if cmd == 1 || cmd == 0x0123_4567 {
-        ostd::arch::x86_64::rtc_power::system_reboot();
-    } else {
-        ostd::arch::x86_64::rtc_power::system_shutdown();
+#[derive(Clone, Copy)]
+pub(super) enum PowerAction {
+    PowerOff,
+    Reboot,
+}
+
+impl PowerAction {
+    pub(super) fn execute(self) -> i64 {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static POWER_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+        if POWER_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+            return -16; // EBUSY
+        }
+        let sync = sync_all_filesystems();
+        if sync != 0 {
+            ostd::early_println!("[ACPI::Power] Error al sincronizar los discos ({})", sync);
+            POWER_IN_PROGRESS.store(false, Ordering::Release);
+            return sync;
+        }
+        match self {
+            Self::PowerOff => {
+                ostd::arch::x86_64::rtc_power::system_shutdown();
+                POWER_IN_PROGRESS.store(false, Ordering::Release);
+                -95 // EOPNOTSUPP
+            }
+            Self::Reboot => ostd::arch::x86_64::rtc_power::system_reboot(),
+        }
     }
 }
 
