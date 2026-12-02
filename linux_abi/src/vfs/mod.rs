@@ -23,6 +23,8 @@ pub mod ops;
 pub mod page_cache;
 pub mod pipe;
 pub mod procfs_extra;
+pub mod pty;
+pub mod pty_ldisc;
 pub mod telemetry;
 pub mod unix_sock;
 

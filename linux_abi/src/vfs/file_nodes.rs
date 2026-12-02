@@ -266,6 +266,9 @@ impl CapabilityVfs {
     pub fn path_exists(&self, raw_path: &str) -> bool {
         let norm = normalize_path(raw_path);
         if norm == "/"
+            || super::pty::is_ptmx_path(&norm)
+            || super::pty::is_pts_dir_path(&norm)
+            || super::pty::is_active_pts_path(&norm)
             || super::links::is_symlink(&norm)
             || (crate::fat32::is_fat32_path(&norm) && crate::fat32::stat_path(&norm).is_some())
             || (crate::ext2::split_ext2_path(&norm).is_some() && crate::ext2::stat_path(&norm).is_ok())

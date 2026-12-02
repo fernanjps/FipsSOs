@@ -9,7 +9,7 @@ use ostd::mm::validate_user_buffer;
 use ostd::sync::SpinLock;
 
 use crate::vfs::fd_table::get_process_node;
-use super::{set_cwd, GLOBAL_VFS, TCGETS, TIOCGWINSZ};
+use super::{set_cwd, GLOBAL_VFS};
 
 pub const SYS_FLOCK: u64 = 73;
 pub const SYS_FCHDIR: u64 = 81;
@@ -43,18 +43,9 @@ const MAX_ENOSYS_LOGS: u64 = 64;
 static ENOSYS_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 static SEEN_ENOSYS: SpinLock<[u64; 32]> = SpinLock::new([u64::MAX; 32]);
 static SLOT_UMASKS: SpinLock<[u16; 32]> = SpinLock::new([0o022u16; 32]);
-// Linux x86_64 kernel termios has 19 control characters (36 bytes total).
-const fn raw_termios() -> [u8; 36] {
-    let mut term = [0; 36];
-    term[8] = 0x30; // CS8
-    term[23] = 1; // VMIN
-    term
-}
-
-static TTY_TERMIOS: SpinLock<[u8; 36]> = SpinLock::new(raw_termios());
 
 pub(super) fn read_tty(addr: u64, len: usize) -> isize {
-    let settings = *TTY_TERMIOS.lock();
+    let settings = super::tty_sys::console_termios_snapshot();
     let mut bytes = [0u8; 128];
     let limit = len.min(bytes.len());
     if limit == 0 { return 0; }
@@ -77,9 +68,6 @@ pub(super) fn read_tty(addr: u64, len: usize) -> isize {
     }
     n as isize
 }
-
-static TTY_PGRP: AtomicU64 = AtomicU64::new(0);
-static SLOT_PGIDS: SpinLock<[u64; 32]> = SpinLock::new([0u64; 32]);
 
 /// Rate-limited, deduplicated serial tracer for unimplemented Linux syscalls returning `-ENOSYS`.
 pub fn trace_enosys(syscall_num: u64, user_rip: u64) {
@@ -109,16 +97,6 @@ pub fn trace_enosys(syscall_num: u64, user_rip: u64) {
     }
 }
 
-pub fn active_pgid() -> u64 {
-    let slot = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot()) as usize;
-    let recorded = if slot < 32 { SLOT_PGIDS.lock()[slot] } else { 0 };
-    if recorded != 0 {
-        recorded
-    } else {
-        ostd::scheduler::active_pid().max(1)
-    }
-}
-
 pub fn sys_umask(mask: u64) -> i64 {
     let slot = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot()) as usize;
     if slot >= 32 {
@@ -128,38 +106,6 @@ pub fn sys_umask(mask: u64) -> i64 {
     let old = tbl[slot];
     tbl[slot] = (mask as u16) & 0o777;
     old as i64
-}
-
-pub fn sys_setpgid(pid: i64, pgid: i64) -> i64 {
-    if pid < 0 || pgid < 0 {
-        return -22; // -EINVAL
-    }
-    let cur_pid = ostd::scheduler::active_pid();
-    let target_pgid = if pgid == 0 { cur_pid } else { pgid as u64 };
-    let slot = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot()) as usize;
-    if (pid == 0 || pid as u64 == cur_pid) && slot < 32 {
-        SLOT_PGIDS.lock()[slot] = target_pgid;
-    }
-    0
-}
-
-pub fn sys_getpgid(pid: i64) -> i64 {
-    if pid < 0 {
-        return -22;
-    }
-    if pid == 0 || pid as u64 == ostd::scheduler::active_pid() {
-        return active_pgid() as i64;
-    }
-    pid
-}
-
-pub fn sys_setsid() -> i64 {
-    let cur_pid = ostd::scheduler::active_pid().max(1);
-    let slot = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot()) as usize;
-    if slot < 32 {
-        SLOT_PGIDS.lock()[slot] = cur_pid;
-    }
-    cur_pid as i64
 }
 
 pub fn sys_fchdir(fd: u64) -> i64 {
@@ -190,7 +136,11 @@ pub fn sys_faccessat(dirfd: i64, path_addr: u64, _mode: u64, flags: u64) -> i64 
         Err(e) => return e,
     };
     if let Err(e) = super::sandbox::check_read_path_sandbox(&resolved) { return e; }
-    if crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {
+    if crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved)
+        || crate::vfs::pty::is_ptmx_path(&resolved)
+        || crate::vfs::pty::is_pts_dir_path(&resolved)
+        || crate::vfs::pty::is_active_pts_path(&resolved)
+    {
         return 0;
     }
     let exists = GLOBAL_VFS.lock().path_exists(&resolved);
@@ -400,84 +350,6 @@ pub fn read_virtual_byte_dev_user(path: &str, user_buf_vaddr: u64, len: usize) -
         }
     }
     done as isize
-}
-
-/// Handles POSIX TTY ioctl requests (`TCGETS`, `TIOCGWINSZ`, `TIOCGPGRP`, `TIOCSPGRP`, `TCSETS*`).
-pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
-    const TIOCGPGRP: u64 = 0x540F;
-    const TIOCSPGRP: u64 = 0x5410;
-    let is_tty_req = request == TCGETS
-        || request == TIOCGWINSZ
-        || request == TIOCGPGRP
-        || request == TIOCSPGRP
-        || (0x5402..=0x5404).contains(&request);
-    if !is_tty_req {
-        return None;
-    }
-    let slot = ostd::scheduler::active_slot();
-    let check_tty = |n: &crate::vfs::VfsDeviceNode| {
-        n.is_device
-            && n.pipe.is_none()
-            && !crate::vfs::ext2_io::is_virtual_byte_dev(&n.path)
-            && (fd <= 2 || crate::vfs::ext2_io::is_virtual_tty(&n.path))
-    };
-    let is_tty = get_process_node(slot, fd)
-        .map(|n| check_tty(&n))
-        .unwrap_or_else(|| GLOBAL_VFS.lock().get_node(fd).map_or(false, check_tty));
-    if !is_tty {
-        return Some(-25); // -ENOTTY
-    }
-    match request {
-        TCGETS => {
-            if arg == 0 {
-                return Some(-14); // -EFAULT
-            }
-            let termios = *TTY_TERMIOS.lock();
-            Some(if write_user_bytes(arg, &termios).is_err() { -14 } else { 0 })
-        }
-        TIOCGWINSZ => {
-            if arg == 0 {
-                return Some(-14); // -EFAULT
-            }
-            let (cols, rows, width, height) = ostd::fb_console::terminal_size();
-            let mut winsz = [0u8; 8];
-            winsz[0..2].copy_from_slice(&rows.to_le_bytes());
-            winsz[2..4].copy_from_slice(&cols.to_le_bytes());
-            winsz[4..6].copy_from_slice(&width.to_le_bytes());
-            winsz[6..8].copy_from_slice(&height.to_le_bytes());
-            Some(if write_user_bytes(arg, &winsz).is_err() { -14 } else { 0 })
-        }
-        TIOCGPGRP => {
-            if arg == 0 {
-                return Some(-14); // -EFAULT
-            }
-            let pgid = (TTY_PGRP.load(Ordering::Acquire) as i32).to_le_bytes();
-            Some(if write_user_bytes(arg, &pgid).is_err() { -14 } else { 0 })
-        }
-        TIOCSPGRP => {
-            let mut buf = [0u8; 4];
-            if arg == 0 || read_user_bytes(arg, &mut buf).is_err() {
-                return Some(-14);
-            }
-            let pgid = i32::from_le_bytes(buf);
-            if pgid <= 0 { return Some(-22); }
-            TTY_PGRP.store(pgid as u64, Ordering::Release);
-            Some(0)
-        }
-        _ => {
-            let mut requested = [0u8; 36];
-            if read_user_bytes(arg, &mut requested).is_err() { return Some(-14); }
-            let mut supported = raw_termios();
-            supported[12] = requested[12] & 8; // ECHO
-            supported[23] = requested[23].min(1); // VMIN 0 or 1
-            if requested != supported { return Some(-95); }
-            if request == 0x5404 {
-                while ostd::arch::keyboard::try_pop_key_nonblocking().is_some() {}
-            }
-            *TTY_TERMIOS.lock() = requested;
-            Some(0)
-        }
-    }
 }
 
 /// Linux `sys_flock` (syscall 73): advisory file lock validation (`LOCK_SH/EX/UN/NB`) for `apk`.

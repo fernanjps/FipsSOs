@@ -45,6 +45,9 @@ pub struct ProcessSlotDescriptor {
     pub slot: u64,
     pub pid: u64,
     pub ppid: u64,
+    pub pgid: u64,
+    pub sid: u64,
+    pub ctty: i16,
     pub tid: u64,
     pub leader_slot: u64,
     pub assigned_cpu: u32,
@@ -109,6 +112,9 @@ const fn make_default_slot(slot: u64) -> ProcessSlotDescriptor {
         slot,
         pid: 0,
         ppid: 0,
+        pgid: 0,
+        sid: 0,
+        ctty: -1,
         tid: 0,
         leader_slot: slot,
         assigned_cpu: 0,
@@ -146,6 +152,9 @@ const fn init_scheduler_table() -> [ProcessSlotDescriptor; MAX_PROCESSES] {
     let (shell_name, shell_name_len) = encode_const_name("fipsos_sh");
     table[0].pid = 1033;
     table[0].ppid = 1;
+    table[0].pgid = 1033;
+    table[0].sid = 1033;
+    table[0].ctty = -1;
     table[0].tid = 1034;
     table[0].state = TaskSlotState::Running;
     table[0].is_running = true;
@@ -239,6 +248,9 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     entry.is_running = false;
     entry.pid = 0;
     entry.ppid = 0;
+    entry.pgid = 0;
+    entry.sid = 0;
+    entry.ctty = -1;
     entry.tid = 0;
     entry.leader_slot = slot;
     entry.assigned_cpu = 0;

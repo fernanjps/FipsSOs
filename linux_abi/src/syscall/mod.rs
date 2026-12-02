@@ -32,6 +32,7 @@ pub mod sandbox;
 pub mod sock_ipc;
 pub mod spawn_sys;
 pub mod sysinfo;
+pub mod tty_sys;
 
 pub use cap_ipc::*;
 pub use cap_sys::*;

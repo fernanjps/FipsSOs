@@ -142,19 +142,29 @@ fn deliver_to_table_index(
     if fatal {
         set_fatal_signal(target_slot, sig as u8);
         table[i].pending_signals |= 1 << sig;
+        if let Some(ref mut sl) = table[i].sleep {
+            sl.deadline = 0;
+        }
         drop(table);
         super::futex::cancel_waiters_for_signal(target_slot, tid);
         let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
         return Ok(());
     }
 
-    if handler == 0 && sig == 17 /* SIGCHLD */ {
+    if handler == 0 && matches!(sig, 17 | 28) /* SIGCHLD | SIGWINCH */ {
         return Ok(());
     }
 
     table[i].pending_signals |= 1 << sig;
     let unblocked = (blocked & (1 << sig)) == 0;
-    let need_ipi = unblocked && state == TaskSlotState::Running && assigned_cpu != crate::arch::current_cpu_index();
+    let was_sleeping = table[i].sleep.is_some();
+    if unblocked {
+        if let Some(ref mut sl) = table[i].sleep {
+            sl.deadline = 0;
+        }
+    }
+    let need_ipi = unblocked
+        && (was_sleeping || (state == TaskSlotState::Running && assigned_cpu != crate::arch::current_cpu_index()));
     drop(table);
 
     if unblocked && state == TaskSlotState::Blocked {
@@ -279,4 +289,152 @@ pub fn kill_task(target: u64, sig: u64) -> Result<u64, i64> {
 
     send_signal(target, sig as usize)?;
     Ok(target)
+}
+
+/// Sends signal `sig` to every active process in process group `pgid`.
+pub fn send_signal_pgrp(pgid: u64, sig: usize) -> Result<(), i64> {
+    if pgid == 0 || sig >= 32 {
+        return Err(-22); // -EINVAL
+    }
+    let mut targets = [0usize; 32];
+    let mut count = 0usize;
+    {
+        let table = SCHEDULER_LOCK.lock();
+        for (i, e) in table.iter().enumerate() {
+            if !e.is_thread
+                && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie | TaskSlotState::Starting)
+            {
+                let eff_pgid = if e.pgid != 0 { e.pgid } else { e.pid };
+                if eff_pgid == pgid {
+                    targets[count] = i;
+                    count += 1;
+                }
+            }
+        }
+    }
+    if count == 0 {
+        return Err(-3); // -ESRCH
+    }
+    let mut delivered = 0usize;
+    for &idx in &targets[..count] {
+        let table = SCHEDULER_LOCK.lock();
+        let e = &table[idx];
+        let eff_pgid = if e.pgid != 0 { e.pgid } else { e.pid };
+        if !e.is_thread
+            && eff_pgid == pgid
+            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie | TaskSlotState::Starting)
+        {
+            if deliver_to_table_index(table, idx, sig).is_ok() {
+                delivered += 1;
+            }
+        }
+    }
+    if delivered > 0 || sig == 0 { Ok(()) } else { Err(-3) }
+}
+
+pub fn get_active_pgid() -> u64 {
+    let slot = super::slot_fd_owner(super::active_slot());
+    let table = SCHEDULER_LOCK.lock();
+    table
+        .iter()
+        .find(|e| e.slot == slot && e.state != TaskSlotState::Free)
+        .map(|e| if e.pgid != 0 { e.pgid } else { e.pid.max(1) })
+        .unwrap_or_else(|| super::active_pid().max(1))
+}
+
+pub fn get_active_sid() -> u64 {
+    let slot = super::slot_fd_owner(super::active_slot());
+    let table = SCHEDULER_LOCK.lock();
+    table
+        .iter()
+        .find(|e| e.slot == slot && e.state != TaskSlotState::Free)
+        .map(|e| if e.sid != 0 { e.sid } else { e.pid.max(1) })
+        .unwrap_or_else(|| super::active_pid().max(1))
+}
+
+pub fn get_active_ctty() -> i16 {
+    let slot = super::slot_fd_owner(super::active_slot());
+    let table = SCHEDULER_LOCK.lock();
+    table
+        .iter()
+        .find(|e| e.slot == slot && e.state != TaskSlotState::Free)
+        .map(|e| e.ctty)
+        .unwrap_or(-1)
+}
+
+pub fn set_active_ctty(pty_id: i16) {
+    let slot = super::slot_fd_owner(super::active_slot());
+    let pid = super::active_pid();
+    let mut table = SCHEDULER_LOCK.lock();
+    for e in table.iter_mut() {
+        if (e.slot == slot || e.pid == pid) && e.state != TaskSlotState::Free {
+            e.ctty = pty_id;
+        }
+    }
+}
+
+/// POSIX `setsid()`: creates a new session and process group led by the caller.
+pub fn create_new_session() -> Result<u64, i64> {
+    let slot = super::slot_fd_owner(super::active_slot());
+    let cur_pid = super::active_pid().max(1);
+    let mut table = SCHEDULER_LOCK.lock();
+    // POSIX: EPERM if any process already has pgid == cur_pid.
+    let is_pgrp_leader = table.iter().any(|e| {
+        !e.is_thread
+            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+            && e.pgid == cur_pid
+    });
+    if is_pgrp_leader {
+        return Err(-1); // -EPERM
+    }
+    for e in table.iter_mut() {
+        if (e.slot == slot || e.pid == cur_pid) && e.state != TaskSlotState::Free {
+            e.sid = cur_pid;
+            e.pgid = cur_pid;
+            e.ctty = -1;
+        }
+    }
+    Ok(cur_pid)
+}
+
+/// POSIX `setpgid(pid, pgid)`.
+pub fn set_process_pgid(pid: u64, pgid: u64) -> Result<(), i64> {
+    let cur_pid = super::active_pid().max(1);
+    let target_pid = if pid == 0 { cur_pid } else { pid };
+    let target_pgid = if pgid == 0 { target_pid } else { pgid };
+    let mut table = SCHEDULER_LOCK.lock();
+    let mut found = false;
+    for e in table.iter_mut() {
+        if e.pid == target_pid && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie) {
+            e.pgid = target_pgid;
+            found = true;
+        }
+    }
+    if found { Ok(()) } else { Err(-3) }
+}
+
+/// POSIX `getpgid(pid)`.
+pub fn get_process_pgid(pid: u64) -> Result<u64, i64> {
+    if pid == 0 {
+        return Ok(get_active_pgid());
+    }
+    let table = SCHEDULER_LOCK.lock();
+    table
+        .iter()
+        .find(|e| e.pid == pid && !e.is_thread && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited))
+        .map(|e| if e.pgid != 0 { e.pgid } else { e.pid })
+        .ok_or(-3)
+}
+
+/// POSIX `getsid(pid)`.
+pub fn get_process_sid(pid: u64) -> Result<u64, i64> {
+    if pid == 0 {
+        return Ok(get_active_sid());
+    }
+    let table = SCHEDULER_LOCK.lock();
+    table
+        .iter()
+        .find(|e| e.pid == pid && !e.is_thread && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited))
+        .map(|e| if e.sid != 0 { e.sid } else { e.pid })
+        .ok_or(-3)
 }

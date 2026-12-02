@@ -65,6 +65,9 @@ fn path_basename(path: &str) -> &str {
 impl CapabilityVfs {
     pub fn is_directory(&self, path: &str) -> bool {
         let norm = normalize_path(path);
+        if super::pty::is_pts_dir_path(&norm) {
+            return true;
+        }
         if crate::ext2::split_ext2_path(&norm).is_some() {
             return crate::ext2::is_dir(&norm);
         }
@@ -86,6 +89,28 @@ impl CapabilityVfs {
         let norm_dir = normalize_path(dir_path);
         let mut entries = alloc::vec::Vec::new();
         let mut seen = alloc::collections::BTreeSet::new();
+
+        if super::pty::is_pts_dir_path(&norm_dir) {
+            for name in [".", ".."] {
+                entries.push(DirEntryInfo {
+                    name: String::from(name),
+                    is_dir: true,
+                    is_chr: false,
+                    is_lnk: false,
+                    size: 4096,
+                });
+            }
+            for pts_name in super::pty::active_pts_names() {
+                entries.push(DirEntryInfo {
+                    name: pts_name,
+                    is_dir: false,
+                    is_chr: true,
+                    is_lnk: false,
+                    size: 0,
+                });
+            }
+            return entries;
+        }
 
         if crate::ext2::split_ext2_path(&norm_dir).is_some() {
             for (name, is_dir, size) in [

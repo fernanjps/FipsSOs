@@ -266,6 +266,19 @@ La configuración persistente se lee con un límite de 2 KiB. Las líneas corrup
 
 Las respuestas ICMP se comprueban contra una solicitud activa por dirección, identificador, secuencia y datos. El respondedor limita el tamaño a la MTU y conserva la carga útil de solicitudes válidas dirigidas a la interfaz. La suite `test_v83_splash_persist_icmp.py` comprueba persistencia, arranque quiet, ausencia de COM1, permisos, timeouts de ping y `UsedFr delta = +0 frames` en QEMU SMP.
 
+### v8.4 — Subsistema PTY (`/dev/ptmx` + `/dev/pts/N`), Disciplina de Línea `termios`, Sesiones/Grupos de Procesos (`SIGWINCH` / `Ctrl+C`) y Alpine Interactivo Real
+
+- **Subsistema PTY Acotado y Disciplina de Línea Zero-Heap (`linux_abi/src/vfs/{pty,pty_ldisc,node,fd_table,dir,mount,file_nodes}.rs`, `linux_abi/src/syscall/fd_ops.rs`):**
+  - Implementó tabla estática SMP-safe de 16 PTYs (`0..15`) con colas circulares fijas (sin asignaciones de heap en `open`/`close`, garantizando `UsedFr delta = +0 frames`).
+  - Expuso `/dev/ptmx` y `/dev/pts/<N>` (tanto en el host como dentro de `chroot` de contenedores Alpine), con bloqueo inicial hasta `TIOCSPTLCK(0)`, conteo estricto de referencias master/slave en `dup`/`dup2`/`dup3`/`fcntl`/`fork`/`close`/salida SMP y liberación inmediata de `POLLHUP` en `poll`/`ppoll`/`epoll`.
+  - Implementó disciplina de línea completa (`pty_ldisc.rs`): modo canónico (`ICANON`, `ECHO`, `ECHOE` con `VERASE` `0x7F`/`0x08`, `ICRNL`, `ONLCR`, entrega por `\n` y `VEOF` `Ctrl+D` `0x04`) y modo *raw* (`!ICANON`, `VMIN`/`VTIME`), además de soporte de `/dev/tty` enlazado a la terminal controladora (`ctty`).
+- **`termios`, Geometría `winsize`, Sesiones POSIX y Señales de Control (`linux_abi/src/syscall/{tty_sys,process,fs,epoll,dispatch_ext,compat}.rs`, `ostd/src/scheduler/{slots,preempt,signals}.rs`):**
+  - Añadió `pgid`, `sid` y `ctty` en `ProcessSlotDescriptor` con herencia en `fork()`/`clone()`/`exec`, señalización a grupo `send_signal_pgrp` (`kill(-pgid, sig)` y `kill(0, sig)`), y syscalls `setsid` (112), `setpgid` (109), `getpgid` (121), `getpgrp` (111) y `getsid` (124).
+  - Implementó `TCGETS`/`TCSETS`/`TCSETSW`/`TCSETSF`, `TIOCGWINSZ`/`TIOCSWINSZ` (con entrega real de `SIGWINCH` 28 al grupo en primer plano al cambiar tamaño), `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPGRP`, `TIOCSPGRP`, `TIOCSCTTY` y `FIONREAD`.
+  - Generación de señales desde la disciplina de línea (`ISIG`): `0x03` (`Ctrl+C`/`VINTR`) y `0x1C` (`Ctrl+\`/`VQUIT`) envían `SIGINT`/`SIGQUIT` al *foreground process group* despertando tareas dormidas en `nanosleep`/`read`/`poll`/`wait4`.
+- **Alpine Interactivo sobre PTY, Sonda `v84_pty_probe` y Sincronización `FipSOs v8.4` (`c_std_userland/{docker_fips,v84_pty_probe}.c`, `test_v84_pty_termios_interactive.py`):**
+  - Añadió `docker run -t`/`-it` con control de grupo en primer plano y aislamiento de `SIGINT` en el padre `docker`, verificado en QEMU con `/bin/v84_pty_probe.elf` y sesión real de Alpine BusyBox (`stty size` == `40 120`, `stty -a`, interrupción en vivo de `sleep 30` con `Ctrl+C` y `UsedFr delta = +0 frames`).
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

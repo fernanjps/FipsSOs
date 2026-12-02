@@ -211,7 +211,7 @@ def test_lan():
     )
     with boot_qemu(netdev, uart_port, QEMU_LOG) as uart:
         assert f"DHCPACK confirmado: IP={DHCP_IP}" in read_log()
-        assert parse_version_tuple(run_shell_cmd(uart, "uname -r", "V821_UNAME")) == VERSION
+        assert parse_version_tuple(run_shell_cmd(uart, "uname -r", "V821_UNAME")) >= VERSION
         assert_config(uart, "V821_BOOT", DHCP_IP, "dhcp", DHCP_GW, DHCP_DNS)
         print(f"[v8.2.1] DHCP on custom LAN PASS ({DHCP_IP}/{MASK})")
 

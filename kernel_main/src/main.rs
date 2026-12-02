@@ -41,7 +41,7 @@ fn fipsos_main() {
     ostd::fb_console::update_boot_splash(100, "Iniciando sistema...");
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v8.3.1 activo (COM1 Auto | Boot Splash | Persist | ICMP | DHCPv4)."
+        "[FipSOs] Framekernel FipSOs v8.4 activo (PTY | termios | SIGWINCH | Ctrl+C | Alpine Interactive)."
     );
 
     boot_checks::run_boot_diagnostics();

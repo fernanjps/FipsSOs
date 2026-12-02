@@ -133,6 +133,9 @@ fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 
     } else {
         cloned.flags &= !0x80000;
     }
+    if let Some(ep) = cloned.pty {
+        crate::vfs::pty::inc_ref(ep);
+    }
     if let Some(ref p) = cloned.pipe {
         let mut pipe = p.lock();
         if cloned.is_pipe_write {
@@ -144,7 +147,7 @@ fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 
     let displaced = replace_table_fd(table, newfd, cloned);
     drop(map);
     if let Some(prev) = displaced {
-        if prev.pipe.is_some() {
+        if prev.pipe.is_some() || prev.pty.is_some() {
             ostd::scheduler::wake_io_waiters();
         } else {
             finish_orphan_nodes(alloc::vec![prev]);

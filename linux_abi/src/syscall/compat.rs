@@ -156,6 +156,14 @@ pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, mode: u64) -> i64 
 }
 
 fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, fd: u64) -> StatMeta {
+    if let Some(ep) = node.pty {
+        let (mode, rdev) = if ep.is_master {
+            (0o020666, (5u64 << 8) | 2)
+        } else {
+            (0o020620, (136u64 << 8) | (ep.id as u64))
+        };
+        return StatMeta::basic(mode, 0, 500 + (ep.id as u64) * 2 + u64::from(ep.is_master), rdev, 1);
+    }
     if node.pipe.is_some() {
         return StatMeta::basic(0o010600, 0, fd + 1000, 0, 1); // S_IFIFO | 0600
     }
@@ -248,6 +256,19 @@ pub(super) fn query_stat_fields(
     let resolved = resolve_at_path(dirfd, &raw_path, follow_final)?;
     super::sandbox::check_read_path_sandbox(&resolved)?;
 
+    if crate::vfs::pty::is_ptmx_path(&resolved) {
+        return Ok(StatMeta::basic(0o020666, 0, 499, (5u64 << 8) | 2, 1));
+    }
+    if crate::vfs::pty::is_pts_dir_path(&resolved) {
+        return Ok(StatMeta::basic(0o040755, 4096, 498, 0, 2));
+    }
+    if let Some(id) = crate::vfs::pty::parse_pts_index(&resolved) {
+        return if crate::vfs::pty::is_active_pts_path(&resolved) {
+            Ok(StatMeta::basic(0o020620, 0, 500 + (id as u64) * 2, (136u64 << 8) | (id as u64), 1))
+        } else {
+            Err(-2)
+        };
+    }
     if crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {
         return Ok(StatMeta::basic(0o020666, 0, 12, 0x0109, 1));
     }

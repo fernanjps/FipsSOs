@@ -7,9 +7,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -102,11 +104,14 @@ static void sync_container_resolv_conf(const char *root_path) {
 static int cmd_run(int argc, char **argv) {
     const char *name = NULL, *hostname = NULL;
     uint32_t mem_mb = 0;
+    int tty_mode = 0;
     int idx = 2;
     while (idx < argc && argv[idx][0] == '-') {
         if (!strcmp(argv[idx], "--name") && idx + 1 < argc) name = argv[++idx];
         else if (!strcmp(argv[idx], "--mem") && idx + 1 < argc) mem_mb = (uint32_t)atoi(argv[++idx]);
         else if (!strcmp(argv[idx], "--hostname") && idx + 1 < argc) hostname = argv[++idx];
+        else if (!strcmp(argv[idx], "-t") || !strcmp(argv[idx], "-it") || !strcmp(argv[idx], "-ti") || !strcmp(argv[idx], "--tty")) tty_mode = 1;
+        else if (!strcmp(argv[idx], "-i") || !strcmp(argv[idx], "--interactive")) { /* interactive stdin */ }
         else { fprintf(stderr, "docker run: opcion desconocida '%s'\n", argv[idx]); return 1; }
         idx++;
     }
@@ -165,14 +170,26 @@ static int cmd_run(int argc, char **argv) {
     if (eff_host && *eff_host) copy_field(host_buf, sizeof(host_buf), eff_host);
     else snprintf(host_buf, sizeof(host_buf), "ctr-%ld", cid);
 
+    int use_tty = tty_mode || isatty(0);
+    void (*old_sigint)(int) = SIG_DFL;
+    if (use_tty) old_sigint = signal(SIGINT, SIG_IGN);
+
     pid_t pid = fork();
     if (pid < 0) {
+        if (use_tty) signal(SIGINT, old_sigint);
         req.exit_code = 1;
         ctl_call(&req, CTR_OP_FINISH, (uint32_t)cid);
         perror("docker run fork");
         return 1;
     }
     if (pid == 0) {
+        if (use_tty) {
+            signal(SIGINT, SIG_DFL);
+            signal(SIGQUIT, SIG_DFL);
+            pid_t my_pgid = getpid();
+            setpgid(0, my_pgid);
+            (void)ioctl(0, TIOCSPGRP, &my_pgid);
+        }
         struct container_ctl_req sub;
         memset(&sub, 0, sizeof(sub));
         if (ctl_call(&sub, CTR_OP_ATTACH_SELF, (uint32_t)cid) < 0) _exit(125);
@@ -210,8 +227,9 @@ static int cmd_run(int argc, char **argv) {
     }
 
     int wstatus = 0;
-    waitpid(pid, &wstatus, 0);
-    int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : 1;
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+    if (use_tty) signal(SIGINT, old_sigint);
+    int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : (WIFSIGNALED(wstatus) ? (128 + WTERMSIG(wstatus)) : 1);
     req.exit_code = exit_code;
     ctl_call(&req, CTR_OP_FINISH, (uint32_t)cid);
     return exit_code;

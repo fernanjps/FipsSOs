@@ -326,16 +326,27 @@ impl PowerAction {
 }
 
 
-/// Linux `sys_kill` (62) implementation for signaling or terminating a process/daemon.
+/// Linux `sys_kill` (62) implementation for signaling or terminating a process, process group, or daemon.
 pub fn sys_kill(pid: u64, sig: u64) -> i64 {
-    ostd::early_println!("[linux_abi::syscall] sys_kill(pid={}, sig={})", pid, sig);
+    let spid = pid as i64;
+    ostd::early_println!("[linux_abi::syscall] sys_kill(pid={}, sig={})", spid, sig);
 
     if sig >= 32 {
         return -22; // -EINVAL
     }
-    let res = match ostd::scheduler::kill_task(pid, sig) {
-        Ok(_) => 0,
-        Err(err) => err,
+    let res = if spid == 0 {
+        let pgid = ostd::scheduler::get_active_pgid();
+        ostd::scheduler::send_signal_pgrp(pgid, sig as usize).map_or_else(|e| e, |()| 0)
+    } else if spid < -1 {
+        let pgid = spid.wrapping_neg() as u64;
+        ostd::scheduler::send_signal_pgrp(pgid, sig as usize).map_or_else(|e| e, |()| 0)
+    } else if spid == -1 {
+        -1 // -EPERM (broadcast kill -1 unsupported)
+    } else {
+        match ostd::scheduler::kill_task(pid, sig) {
+            Ok(_) => 0,
+            Err(err) => err,
+        }
     };
     super::fs::reclaim_dead_process_fds();
     res

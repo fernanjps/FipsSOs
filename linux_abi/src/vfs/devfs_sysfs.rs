@@ -25,6 +25,8 @@ pub const PATH_DEV_ZERO: &str = "/dev/zero";
 pub const PATH_DEV_URANDOM: &str = "/dev/urandom";
 pub const PATH_DEV_RANDOM: &str = "/dev/random";
 pub const PATH_DEV_TTY: &str = "/dev/tty";
+pub const PATH_DEV_PTMX: &str = "/dev/ptmx";
+pub const PATH_DEV_PTS: &str = "/dev/pts";
 pub const PATH_DOWNLOAD_PKG: &str = "/downloads/fipsos_pkg.txt";
 pub const PATH_INDEX_HTML: &str = "/disk/index.html";
 pub const PATH_AI_MODEL_V2: &str = "/disk/ai_model_v2.bin";
@@ -226,7 +228,7 @@ pub fn build_hwmon_text() -> String {
     };
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v8.3.1 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v8.4 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -359,7 +361,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 8.3.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
+        "FipSOs version 8.4.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
     )
 }
 

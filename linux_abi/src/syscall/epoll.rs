@@ -104,6 +104,9 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
     if let Some(sid) = node.socket_id {
         return ostd::net::socket_poll_events(sid);
     }
+    if let Some(ep) = node.pty {
+        return crate::vfs::pty::poll_mask(ep);
+    }
     if let Some(ref pipe) = node.pipe {
         let p = pipe.lock();
         let mut ev = 0u32;

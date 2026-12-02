@@ -5,6 +5,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 use kernel_objects::HandleId;
 use ostd::sync::SpinLock;
+use super::pty::PtyEndpoint;
 use super::{KernelPipe, FD_STDIN};
 
 /// Metadata for a virtual device node, file, directory, or pipe backed by a Vmo or kernel circular pipe.
@@ -26,6 +27,7 @@ pub struct VfsDeviceNode {
     pub epoll_id: Option<u64>,
     pub perf_id: Option<u64>,
     pub unix_sock_id: Option<u64>,
+    pub pty: Option<PtyEndpoint>,
 }
 
 impl core::fmt::Debug for VfsDeviceNode {
@@ -44,6 +46,7 @@ impl core::fmt::Debug for VfsDeviceNode {
             .field("epoll_id", &self.epoll_id)
             .field("perf_id", &self.perf_id)
             .field("unix_sock_id", &self.unix_sock_id)
+            .field("pty", &self.pty)
             .finish()
     }
 }
@@ -98,6 +101,7 @@ impl VfsDeviceNode {
             epoll_id: None,
             perf_id: None,
             unix_sock_id: None,
+            pty: None,
         }
     }
 
@@ -119,6 +123,7 @@ impl VfsDeviceNode {
             epoll_id: None,
             perf_id: None,
             unix_sock_id: None,
+            pty: None,
         }
     }
 
@@ -140,6 +145,7 @@ impl VfsDeviceNode {
             epoll_id: None,
             perf_id: None,
             unix_sock_id: None,
+            pty: None,
         }
     }
 
@@ -161,6 +167,7 @@ impl VfsDeviceNode {
             epoll_id: Some(epoll_id),
             perf_id: None,
             unix_sock_id: None,
+            pty: None,
         }
     }
 
@@ -182,6 +189,7 @@ impl VfsDeviceNode {
             epoll_id: None,
             perf_id: Some(perf_id),
             unix_sock_id: None,
+            pty: None,
         }
     }
 
@@ -203,6 +211,29 @@ impl VfsDeviceNode {
             epoll_id: None,
             perf_id: None,
             unix_sock_id: Some(unix_sock_id),
+            pty: None,
+        }
+    }
+
+    pub fn new_pty(fd: u64, path: String, pty: PtyEndpoint, flags: u64) -> Self {
+        Self {
+            fd,
+            path,
+            handle: HandleId::null(),
+            file_size: 0,
+            is_device: true,
+            cursor: Arc::default(),
+            status: Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
+            flags,
+            is_dir: false,
+            dirty: false,
+            pipe: None,
+            is_pipe_write: false,
+            socket_id: None,
+            epoll_id: None,
+            perf_id: None,
+            unix_sock_id: None,
+            pty: Some(pty),
         }
     }
 
@@ -224,6 +255,7 @@ impl VfsDeviceNode {
             epoll_id: None,
             perf_id: None,
             unix_sock_id: None,
+            pty: None,
         }
     }
 
@@ -245,6 +277,7 @@ impl VfsDeviceNode {
             epoll_id: None,
             perf_id: None,
             unix_sock_id: None,
+            pty: None,
         }
     }
 }

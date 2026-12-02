@@ -45,7 +45,10 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         }
     }
 
-    // 1. If reading from a KernelPipe:
+    // 1. If reading from a PTY or KernelPipe:
+    if let Some(rc) = super::tty_sys::try_pty_read(&proc_node, user_buf_vaddr, len) {
+        return rc;
+    }
     if let Some(ref node) = proc_node {
         if let Some(ref pipe) = node.pipe {
             if node.is_pipe_write {
@@ -154,6 +157,12 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
     let caps_snapshot = (resolved == crate::vfs::devfs_sysfs::PATH_SYS_CAPS)
         .then(super::sandbox::build_sys_caps_text);
     let slot = ostd::scheduler::active_slot();
+    if let Some(res) = crate::vfs::pty::try_open_pty_node(resolved, flags) {
+        return match res {
+            Ok(node) => { let fd = node.fd; insert_process_fd(slot, fd, node); fd as i64 }
+            Err(e) => e,
+        };
+    }
     let mut vfs = GLOBAL_VFS.lock();
     let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
     if (exclusive || flags & O_NOFOLLOW != 0) && crate::vfs::links::is_symlink(resolved) {
@@ -333,7 +342,10 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         }
     }
 
-    // 1. If writing to a KernelPipe:
+    // 1. If writing to a PTY or KernelPipe:
+    if let Some(rc) = super::tty_sys::try_pty_write(&proc_node, user_buf_vaddr, len) {
+        return rc;
+    }
     if let Some(ref node) = proc_node {
         if let Some(ref pipe) = node.pipe {
             if !node.is_pipe_write {
@@ -473,7 +485,7 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
 /// Linux `sys_ioctl` (syscall 16): dispatches device control operations, including POSIX terminal
 /// inquiries (`TCGETS` 0x5401 and `TIOCGWINSZ` 0x5413) and capability devices.
 pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
-    if let Some(rc) = super::musl_compat::try_tty_ioctl(fd, request, arg) {
+    if let Some(rc) = super::tty_sys::try_tty_ioctl(fd, request, arg) {
         return rc;
     }
     if fd == FD_FB0 {

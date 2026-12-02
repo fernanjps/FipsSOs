@@ -210,14 +210,18 @@ pub fn insert_process_fd(slot: u64, fd: u64, node: VfsDeviceNode) -> Option<VfsD
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
     let displaced = replace_table_fd(table, fd, node);
     drop(map);
-    if displaced.as_ref().is_some_and(|node| node.pipe.is_some()) {
+    if displaced.as_ref().is_some_and(|node| node.pipe.is_some() || node.pty.is_some()) {
         ostd::scheduler::wake_io_waiters();
     }
     displaced
 }
 
-/// Closes one installed endpoint. Cloned inspection snapshots never change these counts.
+/// Closes one installed pipe or PTY endpoint. Cloned inspection snapshots never change these counts.
 fn close_pipe_end(node: &VfsDeviceNode) -> bool {
+    if let Some(ep) = node.pty {
+        super::pty::dec_ref(ep);
+        return true;
+    }
     let Some(pipe) = &node.pipe else { return false; };
     let mut pipe = pipe.lock();
     if node.is_pipe_write {
@@ -338,6 +342,9 @@ pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
     let mut map = PROCESS_FD_MAP.lock();
     let parent_table = map.get(&parent_slot).cloned().unwrap_or_else(ProcessFdTable::new);
     for node in parent_table.descriptors.values() {
+        if let Some(ep) = node.pty {
+            super::pty::inc_ref(ep);
+        }
         if let Some(ref p) = node.pipe {
             let mut pipe = p.lock();
             if node.is_pipe_write {

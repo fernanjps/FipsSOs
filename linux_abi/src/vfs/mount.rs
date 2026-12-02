@@ -26,6 +26,7 @@ impl CapabilityVfs {
         self.directories.insert(String::from("/dev/snd"));
         self.directories.insert(String::from("/dev/shm"));
         self.directories.insert(String::from("/dev/ipc"));
+        self.directories.insert(String::from("/dev/pts"));
         self.directories.insert(String::from("/disk"));
         self.directories.insert(String::from("/disk/bin"));
         self.directories.insert(String::from("/downloads"));
@@ -191,6 +192,7 @@ impl CapabilityVfs {
             PATH_DEV_URANDOM,
             PATH_DEV_RANDOM,
             PATH_DEV_TTY,
+            PATH_DEV_PTMX,
         ] {
             self.record_parent_dirs(dev_path);
             self.register_file(String::from(dev_path), kernel_objects::HandleId::null(), 0, true);
