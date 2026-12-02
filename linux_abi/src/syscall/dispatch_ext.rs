@@ -14,7 +14,7 @@ use super::musl_compat::{
 use super::tty_sys::{sys_getpgid, sys_getpgrp, sys_getsid, sys_setpgid, sys_setsid};
 use super::{
     sys_accept, sys_arch_prctl, sys_bind, sys_clock_gettime, sys_clock_nanosleep, sys_connect,
-    sys_epoll_create, sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_fips_sandbox,
+    sys_epoll_create, sys_epoll_create1, sys_epoll_ctl, sys_fips_sandbox,
     sys_fstatfs, sys_getcpu, sys_getpeername, sys_getrandom, sys_getsockname, sys_getsockopt,
     sys_gettid, sys_link, sys_linkat, sys_listen, sys_msync, sys_nanosleep, sys_perf_event_open,
     sys_prlimit64, sys_pselect6, sys_reboot, sys_recvfrom, sys_rename,
@@ -23,7 +23,7 @@ use super::{
     sys_socket, sys_statfs, sys_symlink, sys_symlinkat, sys_sync, sys_sysinfo, sys_tgkill,
     sys_tkill, sys_uname, SYS_ACCEPT, SYS_ARCH_PRCTL, SYS_BIND, SYS_CLOCK_GETTIME,
     SYS_CLOCK_NANOSLEEP, SYS_CONNECT, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL,
-    SYS_EPOLL_PWAIT, SYS_EPOLL_WAIT, SYS_FIPS_SANDBOX, SYS_FSTATFS, SYS_GETCPU, SYS_GETEGID,
+    SYS_FIPS_SANDBOX, SYS_FSTATFS, SYS_GETCPU, SYS_GETEGID,
     SYS_GETEUID, SYS_GETGID, SYS_GETPEERNAME, SYS_GETPGRP, SYS_GETPPID, SYS_GETRANDOM,
     SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID, SYS_GETUID, SYS_LINK, SYS_LINKAT, SYS_LISTEN,
     SYS_MSYNC, SYS_NANOSLEEP, SYS_PERF_EVENT_OPEN, SYS_PRLIMIT64,
@@ -58,9 +58,6 @@ pub fn dispatch_ext_syscall(
         SYS_EPOLL_CREATE => SyscallAction::Continue(sys_epoll_create(arg0 as i64) as u64),
         SYS_EPOLL_CREATE1 => SyscallAction::Continue(sys_epoll_create1(arg0) as u64),
         SYS_EPOLL_CTL => SyscallAction::Continue(sys_epoll_ctl(arg0, arg1, arg2 as i32, arg3) as u64),
-        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
-            SyscallAction::Continue(sys_epoll_wait(arg0, arg1, arg2 as i32, arg3 as i32) as u64)
-        }
         SYS_SYNC => SyscallAction::Continue(sys_sync() as u64),
         SYS_SENDFILE => {
             SyscallAction::Continue(sys_sendfile(arg0, arg1, arg2, arg3 as usize) as u64)

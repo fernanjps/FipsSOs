@@ -171,6 +171,7 @@ static int cmd_run(int argc, char **argv) {
     else snprintf(host_buf, sizeof(host_buf), "ctr-%ld", cid);
 
     int use_tty = tty_mode || isatty(0);
+    pid_t previous_fg = use_tty ? tcgetpgrp(0) : -1;
     void (*old_sigint)(int) = SIG_DFL;
     if (use_tty) old_sigint = signal(SIGINT, SIG_IGN);
 
@@ -187,8 +188,7 @@ static int cmd_run(int argc, char **argv) {
             signal(SIGINT, SIG_DFL);
             signal(SIGQUIT, SIG_DFL);
             pid_t my_pgid = getpid();
-            setpgid(0, my_pgid);
-            (void)ioctl(0, TIOCSPGRP, &my_pgid);
+            if (setpgid(0, my_pgid) < 0 || (previous_fg >= 0 && tcsetpgrp(0, my_pgid) < 0)) _exit(125);
         }
         struct container_ctl_req sub;
         memset(&sub, 0, sizeof(sub));
@@ -227,9 +227,11 @@ static int cmd_run(int argc, char **argv) {
     }
 
     int wstatus = 0;
-    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+    pid_t waited;
+    do { waited = waitpid(pid, &wstatus, 0); } while (waited < 0 && errno == EINTR);
+    if (previous_fg > 0) (void)tcsetpgrp(0, previous_fg);
     if (use_tty) signal(SIGINT, old_sigint);
-    int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : (WIFSIGNALED(wstatus) ? (128 + WTERMSIG(wstatus)) : 1);
+    int exit_code = waited < 0 ? 125 : WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : (WIFSIGNALED(wstatus) ? (128 + WTERMSIG(wstatus)) : 1);
     req.exit_code = exit_code;
     ctl_call(&req, CTR_OP_FINISH, (uint32_t)cid);
     return exit_code;

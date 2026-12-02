@@ -10,7 +10,7 @@ use ostd::sync::SpinLock;
 use crate::vfs::fd_table::{get_process_node, VfsDeviceNode};
 use crate::vfs::pty;
 use crate::vfs::pty_ldisc::{Termios, Winsize};
-use super::fs::{reclaim_dead_process_fds, PIPE_RETRY_SENTINEL};
+use super::fs::PIPE_RETRY_SENTINEL;
 use super::GLOBAL_VFS;
 
 pub const TCGETS: u64 = 0x5401;
@@ -29,8 +29,12 @@ pub const TIOCSPTLCK: u64 = 0x4004_5431;
 const SIGWINCH: usize = 28;
 const O_NONBLOCK: u64 = 0x800;
 
-/// Per-slot deadline for raw-mode `VTIME` reads (`0` = no active timer).
-static VTIME_DEADLINES: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+/// Original monotonic tick of a read, preserved across scheduler retries.
+static READ_START: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+pub fn begin_read(start: u64) {
+    READ_START[ostd::scheduler::active_slot() as usize].store(start, Ordering::Release);
+}
 
 /// Console TTY fallback state (when stdin/stdout/stderr are not redirected to a PTY).
 const fn console_default_termios() -> [u8; 36] {
@@ -55,51 +59,20 @@ pub fn try_pty_read(proc_node: &Option<VfsDeviceNode>, user_buf_vaddr: u64, len:
     if validate_user_buffer(user_buf_vaddr, max_len, true).is_err() {
         return Some(-14); // -EFAULT
     }
-    let slot = (ostd::scheduler::active_slot() as usize).min(31);
+    let start = READ_START[ostd::scheduler::active_slot() as usize].load(Ordering::Acquire);
+    let nonblock = node.status_flags() & O_NONBLOCK != 0;
     let mut kbuf = [0u8; 4096];
-    for pass in 0..2 {
-        match pty::read_endpoint(ep, &mut kbuf[..max_len]) {
-            Ok(n) => {
-                VTIME_DEADLINES[slot].store(0, Ordering::Release);
-                if n > 0 {
-                    ostd::scheduler::wake_io_waiters();
-                    if write_user_bytes(user_buf_vaddr, &kbuf[..n]).is_err() {
-                        return Some(-14);
-                    }
-                }
-                return Some(n as isize);
+    Some(match pty::read_endpoint(ep, &mut kbuf[..max_len], nonblock, start) {
+        Ok(n) => {
+            if n > 0 {
+                ostd::scheduler::wake_io_waiters();
+                if write_user_bytes(user_buf_vaddr, &kbuf[..n]).is_err() { return Some(-14); }
             }
-            Err(-11) => {
-                if (node.status_flags() & O_NONBLOCK) != 0 {
-                    VTIME_DEADLINES[slot].store(0, Ordering::Release);
-                    return Some(-11); // -EAGAIN
-                }
-                if pass == 0 {
-                    reclaim_dead_process_fds();
-                    continue;
-                }
-                if !ep.is_master {
-                    let vtime_ticks = pty::raw_vtime_ticks(ep.id);
-                    if vtime_ticks > 0 {
-                        let now = ostd::arch::idt::timer_ticks();
-                        let dl = VTIME_DEADLINES[slot].load(Ordering::Acquire);
-                        if dl == 0 {
-                            VTIME_DEADLINES[slot].store(now.saturating_add(vtime_ticks), Ordering::Release);
-                        } else if now >= dl {
-                            VTIME_DEADLINES[slot].store(0, Ordering::Release);
-                            return Some(0);
-                        }
-                    }
-                }
-                return Some(PIPE_RETRY_SENTINEL);
-            }
-            Err(e) => {
-                VTIME_DEADLINES[slot].store(0, Ordering::Release);
-                return Some(e as isize);
-            }
+            n as isize
         }
-    }
-    Some(PIPE_RETRY_SENTINEL)
+        Err(-11) if !nonblock => PIPE_RETRY_SENTINEL,
+        Err(e) => e as isize,
+    })
 }
 
 /// Handles `sys_write` when `proc_node` is a PTY master or slave descriptor.
@@ -114,14 +87,14 @@ pub fn try_pty_write(proc_node: &Option<VfsDeviceNode>, user_buf_vaddr: u64, len
             return Some(if written > 0 { written as isize } else { -14 });
         }
         match pty::write_endpoint(ep, &kbuf[..chunk]) {
-            Ok((n, sig, fg_pgrp)) => {
+            Ok((n, sig, (sid, fg_pgrp))) => {
                 written += n;
                 if let Some(signum) = sig {
                     if fg_pgrp > 0 {
-                        let _ = ostd::scheduler::send_signal_pgrp(fg_pgrp, signum as usize);
+                        let _ = ostd::scheduler::send_signal_pgrp(sid, fg_pgrp, signum as usize);
                     }
                 }
-                if n < chunk {
+                if n < chunk && sig.is_none() {
                     break;
                 }
             }
@@ -193,7 +166,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpoint, request: u64, arg: u64) -> i64 {
     match request {
         TCGETS => {
             if arg == 0 { return -14; }
-            match pty::get_termios(ep.id) {
+            match pty::get_termios(ep) {
                 Ok(t) => if write_user_bytes(arg, &t.to_bytes()).is_err() { -14 } else { 0 },
                 Err(e) => e,
             }
@@ -203,7 +176,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpoint, request: u64, arg: u64) -> i64 {
             let mut raw = [0u8; 36];
             if read_user_bytes(arg, &mut raw).is_err() { return -14; }
             let next = Termios::from_bytes(&raw);
-            let res = pty::set_termios(ep.id, next, request == TCSETSF);
+            let res = pty::set_termios(ep, next, request == TCSETSF);
             if res.is_ok() {
                 ostd::scheduler::wake_io_waiters();
             }
@@ -211,7 +184,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpoint, request: u64, arg: u64) -> i64 {
         }
         TIOCGWINSZ => {
             if arg == 0 { return -14; }
-            match pty::get_winsize(ep.id) {
+            match pty::get_winsize(ep) {
                 Ok(ws) => if write_user_bytes(arg, &ws.to_bytes()).is_err() { -14 } else { 0 },
                 Err(e) => e,
             }
@@ -221,9 +194,9 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpoint, request: u64, arg: u64) -> i64 {
             let mut raw = [0u8; 8];
             if read_user_bytes(arg, &mut raw).is_err() { return -14; }
             let next = Winsize::from_bytes(&raw);
-            match pty::set_winsize(ep.id, next) {
-                Ok(Some(fg_pgrp)) => {
-                    let _ = ostd::scheduler::send_signal_pgrp(fg_pgrp, SIGWINCH);
+            match pty::set_winsize(ep, next) {
+                Ok(Some((sid, fg_pgrp))) => {
+                    let _ = ostd::scheduler::send_signal_pgrp(sid, fg_pgrp, SIGWINCH);
                     0
                 }
                 Ok(None) => 0,
@@ -242,11 +215,11 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpoint, request: u64, arg: u64) -> i64 {
             let mut raw = [0u8; 4];
             if read_user_bytes(arg, &mut raw).is_err() { return -14; }
             let lock_val = i32::from_le_bytes(raw);
-            pty::set_lock(ep.id, lock_val != 0).map_or_else(|e| e, |()| 0)
+            pty::set_lock(ep, lock_val != 0).map_or_else(|e| e, |()| 0)
         }
         TIOCGPGRP => {
             if arg == 0 { return -14; }
-            match pty::get_pgrp(ep.id) {
+            match pty::get_pgrp(ep) {
                 Ok(pgid) => if write_user_bytes(arg, &(pgid as i32).to_le_bytes()).is_err() { -14 } else { 0 },
                 Err(e) => e,
             }
@@ -257,15 +230,17 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpoint, request: u64, arg: u64) -> i64 {
             if read_user_bytes(arg, &mut raw).is_err() { return -14; }
             let pgid = i32::from_le_bytes(raw);
             if pgid <= 0 { return -22; }
-            pty::set_pgrp(ep.id, pgid as u64).map_or_else(|e| e, |()| 0)
+            let sid = ostd::scheduler::get_active_sid();
+            if ostd::scheduler::send_signal_pgrp(sid, pgid as u64, 0).is_err() { return -1; }
+            pty::set_pgrp(ep, sid, pgid as u64).map_or_else(|e| e, |()| 0)
         }
         TIOCSCTTY => {
             let sid = ostd::scheduler::get_active_sid();
             let pgid = ostd::scheduler::get_active_pgid();
-            if let Err(e) = pty::set_ctty(ep.id, sid, pgid) {
+            if sid != ostd::scheduler::active_pid() || ep.is_master { return -1; }
+            if let Err(e) = pty::set_ctty(ep, sid, pgid) {
                 return e;
             }
-            ostd::scheduler::set_active_ctty(ep.id as i16);
             0
         }
         FIONREAD => {

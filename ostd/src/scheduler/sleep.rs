@@ -226,6 +226,7 @@ pub fn reset_sigactions_for_exec(slot: u64) {
         .iter_mut()
         .find(|e| e.slot == slot && e.state != TaskSlotState::Free)
     {
+        entry.execed = true;
         for action in &mut entry.sig_actions {
             if action.handler > 1 {
                 *action = Default::default();

@@ -228,7 +228,7 @@ pub fn build_hwmon_text() -> String {
     };
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v8.4 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v8.4.1 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -361,7 +361,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 8.4.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
+        "FipSOs version 8.4.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
     )
 }
 

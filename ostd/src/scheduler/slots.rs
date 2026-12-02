@@ -46,8 +46,8 @@ pub struct ProcessSlotDescriptor {
     pub pid: u64,
     pub ppid: u64,
     pub pgid: u64,
+    pub execed: bool,
     pub sid: u64,
-    pub ctty: i16,
     pub tid: u64,
     pub leader_slot: u64,
     pub assigned_cpu: u32,
@@ -113,8 +113,8 @@ const fn make_default_slot(slot: u64) -> ProcessSlotDescriptor {
         pid: 0,
         ppid: 0,
         pgid: 0,
+        execed: false,
         sid: 0,
-        ctty: -1,
         tid: 0,
         leader_slot: slot,
         assigned_cpu: 0,
@@ -154,7 +154,6 @@ const fn init_scheduler_table() -> [ProcessSlotDescriptor; MAX_PROCESSES] {
     table[0].ppid = 1;
     table[0].pgid = 1033;
     table[0].sid = 1033;
-    table[0].ctty = -1;
     table[0].tid = 1034;
     table[0].state = TaskSlotState::Running;
     table[0].is_running = true;
@@ -249,8 +248,8 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     entry.pid = 0;
     entry.ppid = 0;
     entry.pgid = 0;
+    entry.execed = false;
     entry.sid = 0;
-    entry.ctty = -1;
     entry.tid = 0;
     entry.leader_slot = slot;
     entry.assigned_cpu = 0;
@@ -383,28 +382,6 @@ pub fn set_slot_blocked(slot: u64, blocked: bool) {
     }
 }
 
-type PipeExitHandler = fn(u64) -> bool;
-static PIPE_EXIT_HANDLER: SpinLock<Option<PipeExitHandler>> = SpinLock::new(None);
-
-/// Registers a non-blocking callback that only closes pipe ends in the given FD table.
-pub fn register_pipe_exit_handler(handler: PipeExitHandler) {
-    *PIPE_EXIT_HANDLER.lock() = Some(handler);
-}
-
-// Called under SCHEDULER_LOCK before the departing slot becomes a zombie or can be recycled.
-pub(super) fn close_last_pipe_table(table: &mut [ProcessSlotDescriptor], slot: u64) -> bool {
-    let owner = slot_fd_owner(slot);
-    let has_peer = table.iter().any(|e| {
-        e.slot != slot && e.leader_slot == owner
-            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
-    });
-    if has_peer {
-        return false;
-    }
-    let handler = *PIPE_EXIT_HANDLER.lock();
-    handler.is_some_and(|close| close(owner)) && super::sleep::wake_io_waiters_locked(table)
-}
-
 /// Marks a terminating process as `Zombie` (or auto-reaps if background/orphaned/thread).
 pub fn mark_process_exit(pid: u64, raw_status: i32) -> Option<(u64, u64)> {
     let active = super::active_slot();
@@ -435,7 +412,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         let auto_reap = table[idx].auto_reap || table[idx].is_thread || ppid <= 1;
         table[idx].cr3_phys = 0;
         table[idx].exit_code = wait_status;
-        wake_waiters |= close_last_pipe_table(&mut *table, slot);
+        wake_waiters |= super::terminal_exit::close_last_pipe_table(&mut *table, slot);
         mark_slot_reclaimed_external(slot);
 
         if auto_reap {
@@ -456,6 +433,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         reap_orphan_and_bg_zombies(&mut table, &mut freed_cr3s);
         Some((ppid, slot))
     };
+    super::terminal_exit::deliver_exit_hangups();
     free_reaped_cr3s(freed_cr3s);
     if wake_waiters {
         let _ = crate::arch::smp::send_ipi_all_excluding_self(crate::arch::idt::RESCHED_IPI_VECTOR as u8);

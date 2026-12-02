@@ -33,6 +33,7 @@ pub const EPOLL_CTL_MOD: u64 = 3;
 
 #[derive(Clone, Copy)]
 struct EpollEntry {
+    revision: u64,
     events: u32,
     data: u64,
     armed: bool,
@@ -43,6 +44,7 @@ struct EpollInstance {
     entries: BTreeMap<i32, EpollEntry>,
 }
 
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 static NEXT_EPOLL_ID: AtomicU64 = AtomicU64::new(1);
 static EPOLL_INSTANCES: SpinLock<BTreeMap<u64, EpollInstance>> = SpinLock::new(BTreeMap::new());
 
@@ -160,27 +162,8 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
     POLLIN | POLLOUT
 }
 
-fn wait_loop_step() {
-    let _ = ostd::net::rx_dispatch::drain_nic_frames(4);
-    let step_dl = ostd::time::tsc_deadline_ms(2);
-    ostd::storage::wait_brief_event(step_dl);
-}
-
-#[inline]
-fn deadline_from_ms(timeout_ms: i64) -> Option<u64> {
-    if timeout_ms < 0 {
-        None
-    } else if timeout_ms == 0 {
-        Some(ostd::time::tsc_deadline_ms(0))
-    } else {
-        Some(ostd::time::tsc_deadline_ms(timeout_ms as u64))
-    }
-}
-
-#[inline]
-fn deadline_expired(dl: Option<u64>) -> bool {
-    dl.map_or(false, ostd::time::tsc_expired)
-}
+mod select;
+pub use select::{sys_select, sys_pselect6};
 
 /// Linux `sys_epoll_create1` (syscall 291): creates an eventpoll descriptor.
 pub fn sys_epoll_create1(flags: u64) -> i64 {
@@ -271,6 +254,7 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
             inst.entries.insert(
                 fd,
                 EpollEntry {
+                    revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
                     events: ev_bits,
                     data: data_val,
                     armed: true,
@@ -283,6 +267,7 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
             let Some(entry) = inst.entries.get_mut(&fd) else {
                 return -2; // -ENOENT
             };
+            entry.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
             entry.events = ev_bits;
             entry.data = data_val;
             entry.armed = true;
@@ -300,7 +285,15 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
 }
 
 /// Linux `sys_epoll_wait` / `sys_epoll_pwait` (syscalls 232 / 281): waits for events on packed 12B `epoll_event`.
-pub fn sys_epoll_wait(epfd: u64, events_ptr: u64, maxevents: i32, timeout_ms: i32) -> i64 {
+pub fn sys_epoll_wait(frame: &TrapFrame) -> SyscallAction {
+    let timeout = frame.r10 as i32 as i64;
+    let deadline = poll_deadline(frame, timeout);
+    let epoch = ostd::scheduler::io_wake_epoch();
+    let rc = scan_epoll(frame.rdi, frame.rsi, frame.rdx as i32);
+    finish_poll(rc as u64, timeout, deadline, epoch)
+}
+
+fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
     if maxevents <= 0 || maxevents > 1024 {
         return -22; // -EINVAL
     }
@@ -316,80 +309,48 @@ pub fn sys_epoll_wait(epfd: u64, events_ptr: u64, maxevents: i32, timeout_ms: i3
         return -14; // -EFAULT
     }
 
-    let dl = deadline_from_ms(timeout_ms as i64);
-    loop {
-        let snapshot: Vec<(i32, EpollEntry)> = {
-            let instances = EPOLL_INSTANCES.lock();
-            let Some(inst) = instances.get(&eid) else {
-                return -9;
-            };
-            inst.entries.iter().map(|(&fd, &e)| (fd, e)).collect()
+    let snapshot: Vec<(i32, EpollEntry)> = {
+        let instances = EPOLL_INSTANCES.lock();
+        let Some(inst) = instances.get(&eid) else {
+            return -9;
         };
+        inst.entries.iter().map(|(&fd, &e)| (fd, e)).collect()
+    };
 
-        let mut ready: Vec<(i32, u32, u64)> = Vec::new();
-        let mut updates: Vec<(i32, u32, bool)> = Vec::new();
-        for (fd, ent) in snapshot {
-            if !ent.armed {
-                continue;
-            }
-            let raw = poll_fd_inner(slot, fd, 0);
-            let matched = if (raw & POLLNVAL) != 0 {
-                POLLERR
-            } else {
-                raw & ((ent.events & 0x0FFF_FFFF) | POLLERR | POLLHUP)
-            };
-
-            if (ent.events & EPOLLET) != 0 {
-                if matched == 0 {
-                    if ent.last_ready != 0 {
-                        updates.push((fd, 0, false));
-                    }
-                    continue;
-                }
-                let edge_mask = matched & !ent.last_ready;
-                if edge_mask != 0 && ready.len() < maxevents as usize {
-                    ready.push((fd, matched, ent.data));
-                    updates.push((fd, matched, (ent.events & EPOLLONESHOT) != 0));
-                }
-            } else if matched != 0 && ready.len() < maxevents as usize {
-                ready.push((fd, matched, ent.data));
-                if (ent.events & EPOLLONESHOT) != 0 {
-                    updates.push((fd, matched, true));
-                }
-            }
+    let mut ready: Vec<(i32, u32, u64)> = Vec::new();
+    for (fd, snapshot_entry) in snapshot {
+        if !snapshot_entry.armed { continue; }
+        let raw = poll_fd_inner(slot, fd, 0);
+        let mut instances = EPOLL_INSTANCES.lock();
+        let Some(entry) = instances.get_mut(&eid).and_then(|inst| inst.entries.get_mut(&fd)) else { continue; };
+        if !entry.armed || entry.revision != snapshot_entry.revision { continue; }
+        let matched = if raw & POLLNVAL != 0 { POLLERR } else {
+            raw & ((entry.events & 0x0FFF_FFFF) | POLLERR | POLLHUP)
+        };
+        let edge = entry.events & EPOLLET != 0;
+        let report = if edge { matched & !entry.last_ready } else { matched };
+        if report != 0 && ready.len() < maxevents as usize {
+            ready.push((fd, matched, entry.data));
+            entry.armed = entry.events & EPOLLONESHOT == 0;
+            entry.last_ready = matched;
+        } else if edge {
+            entry.last_ready &= matched;
         }
-
-        if !updates.is_empty() {
-            let mut instances = EPOLL_INSTANCES.lock();
-            if let Some(inst) = instances.get_mut(&eid) {
-                for (fd, last_r, disarm) in updates {
-                    if let Some(e) = inst.entries.get_mut(&fd) {
-                        e.last_ready = last_r;
-                        if disarm {
-                            e.armed = false;
-                        }
-                    }
-                }
-            }
-        }
-
-        if !ready.is_empty() {
-            for (idx, (_, ev, data)) in ready.iter().enumerate() {
-                let mut raw = [0u8; 12];
-                raw[0..4].copy_from_slice(&ev.to_le_bytes());
-                raw[4..12].copy_from_slice(&data.to_le_bytes());
-                if write_user_bytes(events_ptr + (idx as u64) * 12, &raw).is_err() {
-                    return if idx > 0 { idx as i64 } else { -14 };
-                }
-            }
-            return ready.len() as i64;
-        }
-
-        if timeout_ms == 0 || deadline_expired(dl) {
-            return 0;
-        }
-        wait_loop_step();
     }
+
+    if !ready.is_empty() {
+        for (idx, (_, ev, data)) in ready.iter().enumerate() {
+            let mut raw = [0u8; 12];
+            raw[0..4].copy_from_slice(&ev.to_le_bytes());
+            raw[4..12].copy_from_slice(&data.to_le_bytes());
+            if write_user_bytes(events_ptr + (idx as u64) * 12, &raw).is_err() {
+                return if idx > 0 { idx as i64 } else { -14 };
+            }
+        }
+        return ready.len() as i64;
+    }
+
+    0
 }
 
 /// Linux poll(2). Scan once and park the syscall if no descriptor is ready.
@@ -404,15 +365,7 @@ pub fn sys_poll(frame: &TrapFrame, timeout_ms: i64) -> SyscallAction {
         return error(-14);
     }
 
-    let deadline = ostd::scheduler::take_poll_deadline(frame).unwrap_or_else(|| {
-        if timeout_ms < 0 {
-            u64::MAX
-        } else {
-            // Use the same monotonic clock as CLOCK_MONOTONIC. Round outward to
-            // cover the partial PIT tick already elapsed when the syscall starts.
-            ostd::arch::idt::timer_ticks().saturating_add((timeout_ms as u64).div_ceil(10) + 1)
-        }
-    });
+    let deadline = poll_deadline(frame, timeout_ms);
     let epoch = ostd::scheduler::io_wake_epoch();
     let slot = ostd::scheduler::active_slot();
     let mut ready = 0;
@@ -433,9 +386,26 @@ pub fn sys_poll(frame: &TrapFrame, timeout_ms: i64) -> SyscallAction {
             ready += 1;
         }
     }
+    finish_poll(ready, timeout_ms, deadline, epoch)
+}
+
+fn poll_deadline(frame: &TrapFrame, timeout_ms: i64) -> u64 {
+    ostd::scheduler::take_poll_deadline(frame).unwrap_or_else(|| {
+        if timeout_ms < 0 {
+            u64::MAX
+        } else {
+            // Use the same monotonic clock as CLOCK_MONOTONIC. Round outward to
+            // cover the partial PIT tick already elapsed when the syscall starts.
+            ostd::arch::idt::timer_ticks().saturating_add((timeout_ms as u64).div_ceil(10) + 1)
+        }
+    })
+}
+
+fn finish_poll(ready: u64, timeout_ms: i64, deadline: u64, epoch: u64) -> SyscallAction {
     if ready > 0 || timeout_ms == 0 || ostd::arch::idt::timer_ticks() >= deadline {
         return SyscallAction::Continue(ready);
     }
+    let error = |errno: i64| SyscallAction::Continue(errno as u64);
     if ostd::scheduler::has_pending_caught_signal() {
         return error(-4);
     }
@@ -462,113 +432,4 @@ pub fn sys_ppoll(frame: &TrapFrame) -> SyscallAction {
         sec.saturating_mul(1000).saturating_add((nsec + 999_999) / 1_000_000)
     };
     sys_poll(frame, timeout_ms)
-}
-
-fn read_fdset(ptr: u64, nbytes: usize) -> Result<[u8; 128], i64> {
-    let mut set = [0u8; 128];
-    if ptr != 0 && nbytes > 0 {
-        if validate_user_buffer(ptr, nbytes, true).is_err() {
-            return Err(-14);
-        }
-        if read_user_bytes(ptr, &mut set[..nbytes]).is_err() {
-            return Err(-14);
-        }
-    }
-    Ok(set)
-}
-
-fn do_select(nfds: u64, readfds: u64, writefds: u64, exceptfds: u64, timeout_ms: i64) -> i64 {
-    if nfds > 1024 {
-        return -22; // -EINVAL
-    }
-    let nbytes = ((nfds as usize).div_ceil(64) * 8).min(128);
-    let orig_r = match read_fdset(readfds, nbytes) { Ok(s) => s, Err(e) => return e };
-    let orig_w = match read_fdset(writefds, nbytes) { Ok(s) => s, Err(e) => return e };
-    let orig_e = match read_fdset(exceptfds, nbytes) { Ok(s) => s, Err(e) => return e };
-
-    let slot = ostd::scheduler::active_slot();
-    let dl = deadline_from_ms(timeout_ms);
-    loop {
-        let mut out_r = [0u8; 128];
-        let mut out_w = [0u8; 128];
-        let mut out_e = [0u8; 128];
-        let mut total_ready = 0i64;
-
-        for fd in 0..(nfds as usize) {
-            let want_r = readfds != 0 && ((orig_r[fd / 8] >> (fd % 8)) & 1) != 0;
-            let want_w = writefds != 0 && ((orig_w[fd / 8] >> (fd % 8)) & 1) != 0;
-            let want_e = exceptfds != 0 && ((orig_e[fd / 8] >> (fd % 8)) & 1) != 0;
-            if !want_r && !want_w && !want_e {
-                continue;
-            }
-            let ev = poll_fd_inner(slot, fd as i32, 0);
-            if (ev & POLLNVAL) != 0 {
-                return -9; // -EBADF
-            }
-            if want_r && (ev & (POLLIN | POLLHUP | POLLERR)) != 0 {
-                out_r[fd / 8] |= 1u8 << (fd % 8);
-                total_ready += 1;
-            }
-            if want_w && (ev & (POLLOUT | POLLERR)) != 0 {
-                out_w[fd / 8] |= 1u8 << (fd % 8);
-                total_ready += 1;
-            }
-            if want_e && (ev & (POLLPRI | POLLERR | POLLHUP)) != 0 {
-                out_e[fd / 8] |= 1u8 << (fd % 8);
-                total_ready += 1;
-            }
-        }
-
-        if total_ready > 0 || timeout_ms == 0 || deadline_expired(dl) {
-            if readfds != 0 && nbytes > 0 && write_user_bytes(readfds, &out_r[..nbytes]).is_err() {
-                return -14;
-            }
-            if writefds != 0 && nbytes > 0 && write_user_bytes(writefds, &out_w[..nbytes]).is_err() {
-                return -14;
-            }
-            if exceptfds != 0 && nbytes > 0 && write_user_bytes(exceptfds, &out_e[..nbytes]).is_err() {
-                return -14;
-            }
-            return total_ready;
-        }
-        wait_loop_step();
-    }
-}
-
-/// Linux `sys_select` (syscall 23): synchronous I/O multiplexing with `struct timeval`.
-pub fn sys_select(nfds: u64, readfds: u64, writefds: u64, exceptfds: u64, timeout_ptr: u64) -> i64 {
-    let timeout_ms = if timeout_ptr == 0 {
-        -1i64
-    } else {
-        let mut tv = [0u8; 16];
-        if read_user_bytes(timeout_ptr, &mut tv).is_err() {
-            return -14;
-        }
-        let sec = i64::from_le_bytes([tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7]]);
-        let usec = i64::from_le_bytes([tv[8], tv[9], tv[10], tv[11], tv[12], tv[13], tv[14], tv[15]]);
-        if sec < 0 || usec < 0 {
-            return -22;
-        }
-        sec.saturating_mul(1000).saturating_add((usec + 999) / 1000)
-    };
-    do_select(nfds, readfds, writefds, exceptfds, timeout_ms)
-}
-
-/// Linux `sys_pselect6` (syscall 270): decodes `struct timespec` timeout and runs `do_select`.
-pub fn sys_pselect6(nfds: u64, readfds: u64, writefds: u64, exceptfds: u64, timeout_ptr: u64) -> i64 {
-    let timeout_ms = if timeout_ptr == 0 {
-        -1i64
-    } else {
-        let mut ts = [0u8; 16];
-        if read_user_bytes(timeout_ptr, &mut ts).is_err() {
-            return -14;
-        }
-        let sec = i64::from_le_bytes([ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7]]);
-        let nsec = i64::from_le_bytes([ts[8], ts[9], ts[10], ts[11], ts[12], ts[13], ts[14], ts[15]]);
-        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
-            return -22;
-        }
-        sec.saturating_mul(1000).saturating_add((nsec + 999_999) / 1_000_000)
-    };
-    do_select(nfds, readfds, writefds, exceptfds, timeout_ms)
 }

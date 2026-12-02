@@ -1,5 +1,5 @@
 /*
- * FipSOs v8.4 - PTY, termios, winsize, SIGWINCH, Ctrl+C (SIGINT), POLLHUP & Alpine PTY Probe.
+ * FipSOs v8.4.1 - PTY, termios, winsize, SIGWINCH, Ctrl+C (SIGINT), POLLHUP & Alpine PTY Probe.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/epoll.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -52,6 +53,8 @@ static int open_pty_pair(int *master_out, int *slave_out, char *pts_path, size_t
         close(mfd);
         return -1;
     }
+
+    if (errno != EIO && errno != EACCES) { close(mfd); return -1; }
 
     int unlock = 0;
     if (ioctl(mfd, TIOCSPTLCK, &unlock) < 0) {
@@ -142,6 +145,15 @@ static int test_canonical_and_raw(void) {
         return 6;
     }
 
+    char line[1100];
+    memset(line, 'a', sizeof(line));
+    line[sizeof(line)-1] = '\n';
+    if (write(mfd, "\x7f\x7f", 2) != 2 || write(mfd, line, sizeof(line)) != sizeof(line)
+        || read(sfd, line, sizeof(line)) != 1024 || line[1023] != '\n') return 19;
+    while (ioctl(mfd, FIONREAD, &avail) == 0 && avail > 0) {
+        if (read(mfd, line, sizeof(line)) <= 0) return 19;
+    }
+
     /* 2. Ctrl+D (VEOF) on empty line -> EOF (0) */
     char eof_ch = 0x04;
     if (write(mfd, &eof_ch, 1) != 1) {
@@ -196,9 +208,23 @@ static int test_canonical_and_raw(void) {
         return 14;
     }
 
+    tio.c_cc[VMIN] = 0;
+    tio.c_cc[VTIME] = 1;
+    struct timespec before, after;
+    if (ioctl(sfd, TCSETS, &tio) || clock_gettime(CLOCK_MONOTONIC, &before)
+        || read(sfd, sbuf, sizeof(sbuf)) != 0 || clock_gettime(CLOCK_MONOTONIC, &after)) return 15;
+    long elapsed = (after.tv_sec - before.tv_sec) * 1000 + (after.tv_nsec - before.tv_nsec) / 1000000;
+    if (elapsed < 90 || elapsed > 2000) return 16;
+    tio.c_cc[VMIN] = 3;
+    if (ioctl(sfd, TCSETS, &tio) || write(mfd, "q", 1) != 1
+        || read(sfd, sbuf, sizeof(sbuf)) != 1 || sbuf[0] != 'q') return 17;
+    if (fcntl(sfd, F_SETFL, O_NONBLOCK) || read(sfd, sbuf, sizeof(sbuf)) != -1 || errno != EAGAIN
+        || write(mfd, "x", 1) != 1 || read(sfd, sbuf, sizeof(sbuf)) != 1 || sbuf[0] != 'x') return 18;
+    puts("PTY_LOCK_VTIME_NONBLOCK_OK");
+
     close(sfd);
     close(mfd);
-    printf("[v8.4] PTY_CANON_RAW_OK (%s)\n", pts_path);
+    printf("[v8.4.1] PTY_CANON_RAW_OK (%s)\n", pts_path);
     return 0;
 }
 
@@ -264,7 +290,7 @@ static int test_winsize_and_sigwinch(void) {
         fprintf(stderr, "SIGWINCH test failed st=0x%x buf=%s\n", st, buf);
         return 34;
     }
-    printf("[v8.4] PTY_SIGWINCH_OK (40x120)\n");
+    printf("[v8.4.1] PTY_SIGWINCH_OK (40x120)\n");
     return 0;
 }
 
@@ -326,7 +352,7 @@ static int test_ctrl_c_and_pollhup(void) {
     }
 
     close(mfd);
-    printf("[v8.4] PTY_CTRL_C_POLLHUP_OK (sig=%d, POLLHUP=1)\n", WTERMSIG(st));
+    printf("[v8.4.1] PTY_CTRL_C_POLLHUP_OK (sig=%d, POLLHUP=1)\n", WTERMSIG(st));
     return 0;
 }
 
@@ -370,7 +396,14 @@ static int run_alpine_pty_session(void) {
         fprintf(stderr, "alpine stty size mismatch: %s\n", buf);
         goto fail;
     }
-    printf("[v8.4] ALPINE_STTY_SIZE_OK (40 120)\n");
+    printf("[v8.4.1] ALPINE_STTY_SIZE_OK (40 120)\n");
+
+    const char *paths = "if ( : </dev/pts/+0 ) || ( : </dev/pts/0/ ) || ( : </dev/pts/16 ); "
+                        "then echo BAD; else echo __PTS_\"DENIED\"__; fi\n";
+    if (write(mfd, paths, strlen(paths)) != (ssize_t)strlen(paths)) goto fail;
+    read_until_token(mfd, buf, sizeof(buf), "__PTS_DENIED__", 8000);
+    if (!strstr(buf, "__PTS_DENIED__")) goto fail;
+    puts("ALPINE_PTS_PATHS_OK");
 
     const char *cmd2 = "stty -a; echo __STTY_\"OK\"__\n";
     if (write(mfd, cmd2, strlen(cmd2)) != (ssize_t)strlen(cmd2)) goto fail;
@@ -379,7 +412,7 @@ static int run_alpine_pty_session(void) {
         fprintf(stderr, "alpine stty -a missing geometry: %s\n", buf);
         goto fail;
     }
-    printf("[v8.4] ALPINE_STTY_A_OK\n");
+    printf("[v8.4.1] ALPINE_STTY_A_OK\n");
 
     const char *cmd3 = "sleep 30 && echo __NEV\"ER\"__\n";
     if (write(mfd, cmd3, strlen(cmd3)) != (ssize_t)strlen(cmd3)) goto fail;
@@ -395,14 +428,14 @@ static int run_alpine_pty_session(void) {
         fprintf(stderr, "alpine Ctrl+C recovery failed: %s\n", buf);
         goto fail;
     }
-    printf("[v8.4] ALPINE_CTRL_C_OK\n");
+    printf("[v8.4.1] ALPINE_CTRL_C_OK\n");
 
     const char *cmd5 = "exit 0\n";
     if (write(mfd, cmd5, strlen(cmd5)) != (ssize_t)strlen(cmd5)) goto fail;
     read_until_token(mfd, buf, sizeof(buf), NULL, 2000);
 
     int st = 0;
-    waitpid(pid, &st, 0);
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) { close(mfd); return 71; }
     close(mfd);
     printf("V84_ALPINE_PTY_PASS (status=0x%x)\n", st);
     return 0;
@@ -414,11 +447,89 @@ fail:
     return 70;
 }
 
+static int test_epoll_and_hangup(void) {
+    int master, slave;
+    char path[32];
+    if (open_pty_pair(&master, &slave, path, sizeof(path))) return 90;
+    const char *invalid[] = { "/dev/pts/+0", "/dev/pts/00", "/dev/pts/16",
+                              "/dev/pts/0 ", "/dev/pts/0/", "/dev/pts/0/../0" };
+    for (size_t i = 0; i < sizeof(invalid)/sizeof(invalid[0]); ++i) {
+        if (open(invalid[i], O_RDWR) >= 0) return 91;
+    }
+    int eq = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = master };
+    if (eq < 0 || epoll_ctl(eq, EPOLL_CTL_ADD, master, &ev)) return 92;
+    pid_t child = fork();
+    if (child < 0) return 93;
+    if (!child) {
+        close(master);
+        close(eq);
+        if (setsid() < 0 || ioctl(slave, TIOCSCTTY, 0)) _exit(94);
+        if (kill(0, 0) || kill(-getpgrp(), 0)) _exit(94);
+        sleep_ms(100);
+        if (write(slave, "R", 1) != 1) _exit(95);
+        sleep_ms(2000);
+        _exit(96);
+    }
+    close(slave);
+    int ready = epoll_wait(eq, &ev, 1, 1200);
+    char byte;
+    int ok = ready == 1 && ev.data.fd == master && (ev.events & EPOLLIN)
+             && read(master, &byte, 1) == 1 && byte == 'R';
+    if (kill(-child, 0) != -1) ok = 0;
+    close(master);
+    close(eq);
+    int status;
+    if (waitpid(child, &status, 0) != child || !ok || !WIFSIGNALED(status)
+        || WTERMSIG(status) != SIGHUP) return 97;
+    puts("PTY_EPOLL_SIGHUP_OK");
+    return 0;
+}
+
+static int test_slot_reclamation(void) {
+    int master[16], slave[16];
+    char path[32];
+    for (int i = 0; i < 16; ++i) {
+        if (open_pty_pair(&master[i], &slave[i], path, sizeof(path))) return 80;
+    }
+    pid_t child = fork();
+    if (child < 0) return 81;
+    if (!child) {
+        for (;;) sleep_ms(500);
+    }
+    for (int i = 0; i < 16; ++i) { close(master[i]); close(slave[i]); }
+    int full = open("/dev/ptmx", O_RDWR);
+    int held = full == -1 && errno == ENOSPC;
+    if (full >= 0) close(full);
+    int status;
+    if (kill(child, SIGKILL) || waitpid(child, &status, 0) != child || !WIFSIGNALED(status)
+        || WTERMSIG(status) != SIGKILL || !held) return 82;
+    for (int i = 0; i < 16; ++i) {
+        if (open_pty_pair(&master[i], &slave[i], path, sizeof(path))) return 83;
+    }
+    for (int i = 0; i < 16; ++i) close(master[i]);
+    if (open("/dev/ptmx", O_RDWR) >= 0 || errno != ENOSPC) return 84;
+    for (int i = 0; i < 16; ++i) {
+        struct pollfd p = { .fd = slave[i], .events = POLLIN };
+        char byte;
+        struct timespec now = {0};
+        if (ppoll(&p, 1, &now, NULL) != 1 || !(p.revents & POLLHUP)
+            || read(slave[i], &byte, 1) != 0) return 85;
+        close(slave[i]);
+    }
+    puts("PTY_SIGKILL_16_SLOTS_OK");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--alpine") == 0) {
         return run_alpine_pty_session();
     }
     int rc = test_canonical_and_raw();
+    if (rc != 0) return rc;
+    rc = test_epoll_and_hangup();
+    if (rc != 0) return rc;
+    rc = test_slot_reclamation();
     if (rc != 0) return rc;
     rc = test_winsize_and_sigwinch();
     if (rc != 0) return rc;

@@ -69,7 +69,7 @@ pub fn resolve_path_follow(
     raw_path: &str,
     follow_final: bool,
 ) -> Result<String, i64> {
-    let p = raw_path.trim();
+    let p = raw_path;
     if p.is_empty() {
         return Err(-2);
     }
@@ -103,6 +103,10 @@ pub fn resolve_path_follow(
             continue;
         }
         let is_last = queue.is_empty();
+        if parts.len() >= 2 && parts[parts.len()-2] == "dev" && parts[parts.len()-1] == "pts"
+            && (!is_last || has_trailing_slash) {
+            return Err(-20); // PTY endpoints cannot be traversed as directories.
+        }
         parts.push(seg);
 
         if !is_last || follow_final || has_trailing_slash {

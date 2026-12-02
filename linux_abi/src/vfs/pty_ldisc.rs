@@ -335,7 +335,7 @@ impl LineDiscipline {
                     }
                     sig = Some(2); // SIGINT
                     consumed += 1;
-                    continue;
+                    break;
                 }
                 if vquit != 0 && b == vquit {
                     if self.termios.is_echo() {
@@ -347,7 +347,7 @@ impl LineDiscipline {
                     }
                     sig = Some(3); // SIGQUIT
                     consumed += 1;
-                    continue;
+                    break;
                 }
             }
 
@@ -384,13 +384,9 @@ impl LineDiscipline {
                 if veof != 0 && b == veof {
                     if self.canon_len > 0 {
                         let len = self.canon_len;
-                        let pushed = self.in_queue.push_slice(&self.canon_buf[..len]);
-                        if pushed < len {
-                            self.canon_buf.copy_within(pushed..len, 0);
-                            self.canon_len = len - pushed;
-                        } else {
-                            self.canon_len = 0;
-                        }
+                        if self.in_queue.free_space() < len { break; }
+                        self.in_queue.push_slice(&self.canon_buf[..len]);
+                        self.canon_len = 0;
                     } else {
                         self.eof_pending = self.eof_pending.saturating_add(1);
                     }
@@ -398,25 +394,19 @@ impl LineDiscipline {
                     continue;
                 }
                 if b == b'\n' || (veol != 0 && b == veol) {
-                    if self.canon_len < self.canon_buf.len() {
-                        self.canon_buf[self.canon_len] = b;
-                        self.canon_len += 1;
-                    }
+                    if self.in_queue.free_space() <= self.canon_len { break; }
+                    self.canon_buf[self.canon_len] = b;
+                    self.canon_len += 1;
                     if self.termios.is_echo() || (b == b'\n' && (self.termios.c_lflag & ECHONL) != 0) {
                         self.echo_byte(b);
                     }
                     let len = self.canon_len;
-                    let pushed = self.in_queue.push_slice(&self.canon_buf[..len]);
-                    if pushed < len {
-                        self.canon_buf.copy_within(pushed..len, 0);
-                        self.canon_len = len - pushed;
-                    } else {
-                        self.canon_len = 0;
-                    }
+                    self.in_queue.push_slice(&self.canon_buf[..len]);
+                    self.canon_len = 0;
                     consumed += 1;
                     continue;
                 }
-                if self.canon_len < self.canon_buf.len() {
+                if self.canon_len + 1 < self.canon_buf.len() {
                     self.canon_buf[self.canon_len] = b;
                     self.canon_len += 1;
                     if self.termios.is_echo() {
@@ -468,11 +458,8 @@ impl LineDiscipline {
             !self.in_queue.is_empty() || self.eof_pending > 0
         } else {
             let vmin = self.termios.c_cc[VMIN] as usize;
-            if vmin == 0 {
-                true
-            } else {
-                self.in_queue.len() >= vmin || !self.in_queue.is_empty()
-            }
+            let threshold = if self.termios.c_cc[VTIME] == 0 { vmin.max(1) } else { 1 };
+            self.in_queue.len() >= threshold
         }
     }
 }

@@ -118,7 +118,7 @@ pub fn spawn_smp_clone_task(
         let new_tid = NEXT_DYNAMIC_PID.fetch_add(1, Ordering::Relaxed);
         let slot = table[free_idx].slot;
 
-        let (p_leader_slot, p_ppid, p_pgid, p_sid, p_ctty, p_actions, p_blocked, p_caps, p_sb, p_name, p_len) =
+        let (p_leader_slot, p_ppid, p_pgid, p_sid, p_actions, p_blocked, p_caps, p_sb, p_name, p_len) =
             if let Some(parent) = table.iter().find(|e| e.slot == p.parent_slot && e.pid == p.parent_pid
                 && e.state != TaskSlotState::Free) {
                 (
@@ -126,7 +126,6 @@ pub fn spawn_smp_clone_task(
                     parent.ppid,
                     if parent.pgid != 0 { parent.pgid } else { parent.pid },
                     if parent.sid != 0 { parent.sid } else { parent.pid },
-                    parent.ctty,
                     parent.sig_actions,
                     parent.blocked_signals,
                     parent.cap_mask,
@@ -164,7 +163,6 @@ pub fn spawn_smp_clone_task(
         dst.ppid = ppid;
         dst.pgid = p_pgid;
         dst.sid = p_sid;
-        dst.ctty = p_ctty;
         dst.tid = new_tid;
         dst.leader_slot = leader_slot;
         dst.assigned_cpu = 0;
@@ -241,10 +239,9 @@ pub fn spawn_smp_exec_task(
             free_reaped_cr3s(freed_cr3s);
             return None;
         };
-        let (p_pgid, p_sid, p_ctty, p_blocked, p_caps, p_sb) = (
+        let (p_pgid, p_sid, p_blocked, p_caps, p_sb) = (
             if parent.pgid != 0 { parent.pgid } else { parent.pid },
             if parent.sid != 0 { parent.sid } else { parent.pid },
-            parent.ctty,
             parent.blocked_signals,
             parent.cap_mask,
             parent.sandbox_flags,
@@ -263,7 +260,6 @@ pub fn spawn_smp_exec_task(
         dst.ppid = p.parent_pid;
         dst.pgid = p_pgid;
         dst.sid = p_sid;
-        dst.ctty = p_ctty;
         dst.tid = new_pid;
         dst.leader_slot = slot;
         dst.assigned_cpu = 0;

@@ -69,7 +69,7 @@ impl TarFs {
         Self::append_ustar_file(
             &mut archive,
             "etc/motd.txt",
-            b"[MOTD] Bienvenido a FipSOs v8.4 Framekernel (x86_64 SMP | PTY | termios | SIGWINCH | Alpine Interactive)\n",
+            b"[MOTD] Bienvenido a FipSOs v8.4.1 Framekernel (x86_64 SMP | PTY | termios | SIGWINCH | Alpine Interactive)\n",
         );
         Self::append_ustar_file(
             &mut archive,

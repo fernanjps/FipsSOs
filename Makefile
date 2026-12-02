@@ -54,7 +54,7 @@ LIMINE_REPO    := https://github.com/limine-bootloader/limine.git
 LIMINE_TAG     := v8.x-binary
 
 CC             := gcc
-CFLAGS         := -std=gnu11 -static -O2 -fno-stack-protector -no-pie -Wall -Wextra -Werror
+CFLAGS         := -std=c11 -D_DEFAULT_SOURCE -static -O2 -fno-stack-protector -no-pie -Wall -Wextra -Werror
 
 CXX            := g++
 CXXFLAGS       := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -mno-red-zone -msse2 -mfpmath=sse -fno-pic -fno-pie -no-pie -nostdlib -O2 -Wall -Wextra -Werror
@@ -133,7 +133,7 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
-	printf "[MOTD] Bienvenido a FipSOs v8.4 Framekernel (x86_64 SMP | PTY | termios | SIGWINCH | Alpine Interactive)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "[MOTD] Bienvenido a FipSOs v8.4.1 Framekernel (x86_64 SMP | PTY | termios | SIGWINCH | Alpine Interactive)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf

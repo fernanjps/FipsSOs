@@ -204,7 +204,11 @@ pub(crate) fn try_resolve_path(path: &str) -> Result<alloc::string::String, i64>
 /// Initializes the capability VFS and registers the Linux `x86_64` syscall dispatcher with `ostd`.
 pub fn init() {
     GLOBAL_VFS.lock().mount_default_nodes();
-    ostd::scheduler::register_pipe_exit_handler(crate::vfs::fd_table::close_process_pipes);
+    ostd::scheduler::register_terminal_exit_hooks(ostd::scheduler::TerminalExitHooks {
+        close_fds: crate::vfs::fd_table::close_process_pipes,
+        detach_session: crate::vfs::pty::detach_session,
+        deliver_hangups: crate::vfs::pty::deliver_hangups,
+    });
     ostd::arch::syscall::register_dispatcher(dispatch_syscall);
 }
 
@@ -221,19 +225,29 @@ pub fn read_all_by_path(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
 }
 
 
-fn pipe_retry_action(rc: i64, epoch: u64) -> SyscallAction {
+fn pipe_retry_action(rc: i64, epoch: u64, start: Option<u64>) -> SyscallAction {
     if rc == fs::PIPE_RETRY_SENTINEL as i64 {
         if ostd::scheduler::has_pending_caught_signal() {
             return SyscallAction::Continue((-4i64) as u64); // -EINTR
         }
         let deadline = ostd::arch::idt::timer_ticks().saturating_add(2);
-        return SyscallAction::Sleep(ostd::scheduler::Sleep::retry_io(deadline, epoch));
+        let sleep = match start {
+            Some(tick) => ostd::scheduler::Sleep::retry_poll(deadline, epoch, tick),
+            None => ostd::scheduler::Sleep::retry_io(deadline, epoch),
+        };
+        return SyscallAction::Sleep(sleep);
     }
     SyscallAction::Continue(rc as u64)
 }
 
 /// Top-level Linux `x86_64` ABI syscall dispatcher invoked from `ostd::arch::syscall`.
 pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
+    let action = dispatch_inner(frame);
+    crate::vfs::pty::deliver_hangups();
+    action
+}
+
+fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
     let syscall_num = frame.rax;
     let arg0 = frame.rdi;
     let arg1 = frame.rsi;
@@ -262,9 +276,15 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
     }
     let pipe_io = |run: fn(u64, u64, u64) -> i64| {
         let epoch = ostd::scheduler::io_wake_epoch();
-        pipe_retry_action(run(arg0, arg1, arg2), epoch)
+        let start = matches!(syscall_num, SYS_READ | SYS_READV).then(|| {
+            let tick = ostd::scheduler::take_poll_deadline(frame).unwrap_or_else(ostd::arch::idt::timer_ticks);
+            tty_sys::begin_read(tick);
+            tick
+        });
+        pipe_retry_action(run(arg0, arg1, arg2), epoch, start)
     };
     match syscall_num {
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => epoll::sys_epoll_wait(frame),
         SYS_POLL => epoll::sys_poll(frame, arg2 as i32 as i64),
         SYS_PPOLL => epoll::sys_ppoll(frame),
         SYS_READ => pipe_io(|fd, buf, len| sys_read(fd, buf, len as usize) as i64),

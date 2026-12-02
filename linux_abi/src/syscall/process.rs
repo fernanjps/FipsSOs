@@ -328,22 +328,20 @@ impl PowerAction {
 
 /// Linux `sys_kill` (62) implementation for signaling or terminating a process, process group, or daemon.
 pub fn sys_kill(pid: u64, sig: u64) -> i64 {
-    let spid = pid as i64;
+    let spid = i64::from(pid as i32); // Linux pid_t is signed 32-bit.
     ostd::early_println!("[linux_abi::syscall] sys_kill(pid={}, sig={})", spid, sig);
 
     if sig >= 32 {
         return -22; // -EINVAL
     }
-    let res = if spid == 0 {
-        let pgid = ostd::scheduler::get_active_pgid();
-        ostd::scheduler::send_signal_pgrp(pgid, sig as usize).map_or_else(|e| e, |()| 0)
-    } else if spid < -1 {
-        let pgid = spid.wrapping_neg() as u64;
-        ostd::scheduler::send_signal_pgrp(pgid, sig as usize).map_or_else(|e| e, |()| 0)
+    let res = if spid == 0 || spid < -1 {
+        let pgid = if spid == 0 { ostd::scheduler::get_active_pgid() } else { (-spid) as u64 };
+        let sid = ostd::scheduler::get_active_sid();
+        ostd::scheduler::send_signal_pgrp(sid, pgid, sig as usize).map_or_else(|e| e, |()| 0)
     } else if spid == -1 {
         -1 // -EPERM (broadcast kill -1 unsupported)
     } else {
-        match ostd::scheduler::kill_task(pid, sig) {
+        match ostd::scheduler::kill_task(spid as u64, sig) {
             Ok(_) => 0,
             Err(err) => err,
         }

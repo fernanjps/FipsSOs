@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-FipSOs v8.4 End-to-End Verification Suite:
-  1. Verifies uname -r >= (8, 4, 0) and FipSOs v8.4 banners.
+FipSOs v8.4.1 End-to-End Verification Suite:
+  1. Verifies uname -r == (8, 4, 1) and FipSOs v8.4.1 banners.
   2. Runs /bin/v84_pty_probe.elf verifying:
      - /dev/ptmx -> TIOCGPTN -> TIOCSPTLCK -> /dev/pts/N
      - Canonical line discipline (ECHO, ECHOE Backspace 0x7F, ONLCR, Ctrl+D EOF) & Raw mode (termios)
@@ -27,9 +27,9 @@ BUILD_DIR = os.path.join(REPO_DIR, "build")
 SATA_IMG = os.path.join(BUILD_DIR, "test_v84_sata.img")
 NVME_IMG = os.path.join(BUILD_DIR, "test_v84_nvme.img")
 ALPINE_TAR = os.path.join(BUILD_DIR, "alpine-v84.tar")
-SERIAL_LOG = os.path.join(BUILD_DIR, "v84_e2e_serial.log")
+SERIAL_LOG = os.path.join(BUILD_DIR, "v841_serial.log")
 QMP_PORT = 4524
-MIN_VERSION = (8, 4, 0)
+EXPECTED_VERSION = (8, 4, 1)
 
 
 def parse_version_tuple(text: str) -> tuple[int, int, int]:
@@ -39,7 +39,7 @@ def parse_version_tuple(text: str) -> tuple[int, int, int]:
 
 
 def main() -> int:
-    print("=== FipSOs v8.4 E2E Suite: PTY, termios, SIGWINCH, Ctrl+C & Interactive Alpine ===")
+    print("=== FipSOs v8.4.1 E2E Suite: PTY, termios, SIGWINCH, Ctrl+C & Interactive Alpine ===")
     v73.DISK_PATH = SATA_IMG
     v73.NVME_PATH = NVME_IMG
     v73.SERIAL_LOG = SERIAL_LOG
@@ -58,18 +58,21 @@ def main() -> int:
         assert ok, f"Boot failed:\n{base.read_serial()[-1500:]}"
 
         boot_log = base.strip_ansi(base.read_serial())
-        assert "FipSOs v8.4" in boot_log, f"Missing FipSOs v8.4 banner:\n{boot_log[:2500]}"
+        assert "FipSOs v8.4.1" in boot_log, f"Missing FipSOs v8.4.1 banner:\n{boot_log[:2500]}"
 
         uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
         ver = parse_version_tuple(uname_out)
-        assert ver >= MIN_VERSION, f"Expected version >= {MIN_VERSION}, got {ver}"
-        print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (>= 8.4.0)")
+        assert ver == EXPECTED_VERSION, f"Expected version {EXPECTED_VERSION}, got {ver}"
+        print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs")
 
         # 1. Native PTY probe + UsedFr delta = +0
         used_before = v73.parse_used_frames(qmp)
         probe_out = v73.run_cli_cmd(qmp, "/bin/v84_pty_probe.elf", "V84_PTY_PROBE_ALL_PASS", timeout=35.0)
         for marker in (
             "PTY_CANON_RAW_OK",
+            "PTY_LOCK_VTIME_NONBLOCK_OK",
+            "PTY_SIGKILL_16_SLOTS_OK",
+            "PTY_EPOLL_SIGHUP_OK",
             "PTY_SIGWINCH_OK (40x120)",
             "PTY_CTRL_C_POLLHUP_OK",
             "V84_PTY_PROBE_ALL_PASS",
@@ -90,6 +93,7 @@ def main() -> int:
         for marker in (
             "ALPINE_STTY_SIZE_OK (40 120)",
             "ALPINE_STTY_A_OK",
+            "ALPINE_PTS_PATHS_OK",
             "ALPINE_CTRL_C_OK",
             "V84_ALPINE_PTY_PASS",
         ):
@@ -100,7 +104,7 @@ def main() -> int:
         assert delta2 == 0, f"Frame leak in Alpine PTY session! delta={delta2}"
         print("[PASS] Interactive Alpine BusyBox over PTY (stty size 40 120, stty -a, live Ctrl+C) & UsedFr delta = +0")
 
-        print("=== ALL FipSOs v8.4 E2E CHECKS PASSED ===")
+        print("=== ALL FipSOs v8.4.1 E2E CHECKS PASSED ===")
         return 0
     finally:
         v73.stop_qemu(proc, qmp)

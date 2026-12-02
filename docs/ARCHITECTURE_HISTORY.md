@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v7.9.1)
+# FipSOs Architecture & Phase History (v0.1 – v8.4.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -278,6 +278,19 @@ Las respuestas ICMP se comprueban contra una solicitud activa por dirección, id
   - Generación de señales desde la disciplina de línea (`ISIG`): `0x03` (`Ctrl+C`/`VINTR`) y `0x1C` (`Ctrl+\`/`VQUIT`) envían `SIGINT`/`SIGQUIT` al *foreground process group* despertando tareas dormidas en `nanosleep`/`read`/`poll`/`wait4`.
 - **Alpine Interactivo sobre PTY, Sonda `v84_pty_probe` y Sincronización `FipSOs v8.4` (`c_std_userland/{docker_fips,v84_pty_probe}.c`, `test_v84_pty_termios_interactive.py`):**
   - Añadió `docker run -t`/`-it` con control de grupo en primer plano y aislamiento de `SIGINT` en el padre `docker`, verificado en QEMU con `/bin/v84_pty_probe.elf` y sesión real de Alpine BusyBox (`stty size` == `40 120`, `stty -a`, interrupción en vivo de `sleep 30` con `Ctrl+C` y `UsedFr delta = +0 frames`).
+
+### v8.4.1 — Cierre de PTY bajo SMP
+
+Cada descriptor conserva la generación del slot al duplicarse o heredarse. El cierre del último
+master captura la sesión y el grupo en primer plano para entregar SIGHUP después de liberar
+los locks. El slot vuelve a estar disponible cuando ambos contadores llegan a cero. La salida
+del líder de sesión también libera el terminal controlador.
+
+En modo raw, el planificador conserva el inicio monotónico de cada lectura entre reintentos.
+VMIN con VTIME usa el último byte recibido para el plazo entre bytes. Poll, ppoll y epoll
+ceden la CPU mientras esperan. La sonda nativa llena los 16 slots, termina a su propietario
+con SIGKILL y vuelve a abrir los 16 pares. La suite mide los frames físicos antes y después
+de esa sonda y de una sesión interactiva de Alpine.
 
 ---
 

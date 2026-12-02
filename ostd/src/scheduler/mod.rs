@@ -23,6 +23,8 @@ mod sleep;
 pub(crate) use sleep::park as park_sleep;
 pub use sleep::{has_pending_caught_signal, io_wake_epoch, take_poll_deadline, reset_sigactions_for_exec, wake_io_waiters, Sleep, SleepKind};
 pub mod slots;
+mod terminal_exit;
+pub use terminal_exit::{register_terminal_exit_hooks, TerminalExitHooks};
 pub mod smp_idle;
 pub mod telemetry;
 
@@ -352,7 +354,7 @@ pub fn on_exit_child(exit_rip: u64) -> (u64, u64) {
     let mut table = SCHEDULER_LOCK.lock();
     let mut wake_io = false;
     if prev_slot != resumed_parent {
-        wake_io = slots::close_last_pipe_table(&mut *table, prev_slot);
+        wake_io = terminal_exit::close_last_pipe_table(&mut *table, prev_slot);
         match prev_slot {
             SLOT_DESKTOP_UI => DESKTOP_UI_CR3.store(0, Ordering::Release),
             SLOT_CHILD_CPP => CHILD_CPP_CR3.store(0, Ordering::Release),
@@ -368,6 +370,7 @@ pub fn on_exit_child(exit_rip: u64) -> (u64, u64) {
         entry.state = TaskSlotState::Running;
     }
     drop(table);
+    terminal_exit::deliver_exit_hangups();
     if wake_io {
         let _ = crate::arch::smp::send_ipi_all_excluding_self(crate::arch::idt::RESCHED_IPI_VECTOR as u8);
     }
