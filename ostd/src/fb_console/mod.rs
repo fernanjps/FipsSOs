@@ -7,11 +7,13 @@ pub mod ansi;
 pub mod dma;
 pub mod render;
 pub mod scrollback;
+pub mod splash;
 
 pub use ansi::*;
 pub use dma::*;
 pub(crate) use render::*;
 pub use scrollback::*;
+pub use splash::{begin_boot_splash, finish_boot_splash, is_splash_active, update_boot_splash};
 
 pub(crate) static LOCKFREE_FB_ADDR: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static LOCKFREE_FB_WIDTH: AtomicUsize = AtomicUsize::new(0);
@@ -80,7 +82,9 @@ impl FramebufferConsole {
         self.ansi_state = AnsiState::Normal;
         self.ansi_len = 0;
 
-        self.draw_header_banner();
+        if !splash::is_splash_active() {
+            self.draw_header_banner();
+        }
     }
 
     #[inline]
@@ -94,7 +98,9 @@ impl FramebufferConsole {
         self.cursor_row = 0;
         self.scroll_offset = 0;
         self.fg_color = COLOR_TEXT_DEFAULT;
-        self.draw_header_banner();
+        if !splash::is_splash_active() {
+            self.draw_header_banner();
+        }
     }
 
     fn newline(&mut self) {
@@ -334,7 +340,7 @@ pub fn is_desktop_mode() -> bool {
 /// with zero heap allocations and race-free hardware PS/2 cursor restoration.
 
 pub fn _print(args: fmt::Arguments<'_>) {
-    if DESKTOP_MODE.load(Ordering::Acquire) {
+    if DESKTOP_MODE.load(Ordering::Acquire) || splash::is_splash_active() {
         return;
     }
     let mut guard = FB_CONSOLE.lock();
@@ -355,6 +361,7 @@ pub fn flush_console() {
 
 /// Forces exit from Desktop compositor mode and flushes the framebuffer console during panic.
 pub fn flush() {
+    splash::SPLASH_ACTIVE.store(false, Ordering::Release);
     DESKTOP_MODE.store(false, Ordering::Release);
     with_console(|console| {
         console.redraw_view();
@@ -363,6 +370,7 @@ pub fn flush() {
 
 /// Forcibly unlocks `FB_CONSOLE` (only for fatal Ring 0 exceptions/panics so output never deadlocks).
 pub fn emergency_force_unlock() {
+    splash::SPLASH_ACTIVE.store(false, Ordering::Release);
     DESKTOP_MODE.store(false, Ordering::Release);
     // SAFETY: Emergency panic/exception path forces release of stuck lock before diagnostic rendering.
     unsafe {

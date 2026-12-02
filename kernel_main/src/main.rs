@@ -34,9 +34,10 @@ ostd::kernel_main!(fipsos_main);
 fn fipsos_main() {
     ostd::boot::init();
     linux_abi::init();
+    ostd::fb_console::update_boot_splash(100, "Iniciando sistema...");
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v8.2.1 activo (DHCPv4 | Dynamic Net | ACPI Power | RTL8125/r8169 | xHCI HID+MSC)."
+        "[FipSOs] Framekernel FipSOs v8.3 activo (COM1 Auto | Boot Splash | Persist | ICMP | DHCPv4)."
     );
 
     boot_checks::run_boot_diagnostics();
@@ -44,5 +45,7 @@ fn fipsos_main() {
     boot_checks::run_kernel_objects_executor_check(&mut executor);
     *KERNEL_EXECUTOR.lock() = Some(executor);
     ostd::scheduler::register_executor_poll(poll_kernel_executor);
+    let clear_to_console = ostd::boot::boot_target() != ostd::boot::BootTarget::Desktop;
+    ostd::fb_console::finish_boot_splash(clear_to_console);
     process_launch::launch_system_processes();
 }

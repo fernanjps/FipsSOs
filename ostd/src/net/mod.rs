@@ -7,6 +7,7 @@ pub mod dhcp;
 pub mod dns;
 pub mod e1000;
 pub mod hal;
+pub mod icmp;
 pub mod loopback;
 pub mod r8169;
 pub mod r8169_regs;

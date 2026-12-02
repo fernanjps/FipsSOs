@@ -243,6 +243,21 @@ El cliente DHCP valida los puertos UDP, la cabecera BOOTP, el identificador de t
 
 La versión de despliegue es `8.2.1-FipSOs`. La suite `test_v82_dhcp_dynamic_net.py` verifica la LAN `192.168.76.0/24`, los cambios CLI y Web, el rechazo de configuraciónes inválidas y de ioctl sin `CAP_NET`, el arranque sin DHCP y `UsedFr delta = +0 frames`.
 
+### v8.3 — Bare-Metal OS Experience: Real COM1 UART Detection, Quiet Black Boot Splash, `dmesg`, Persistent `fipsos.cfg` & Native ICMP `ping` / `arp`
+
+- **Hardware COM1 UART Detection & Zero-Heap 16 KiB `dmesg` Ring (`ostd/src/arch/x86_64/serial.rs`, `ostd/src/dmesg.rs`):**
+  - Added real 16550 UART presence probing during `serial::init()` via Scratch Register (`0x3F8 + 7`: `0x5A`/`0xA5` readback) and `LSR != 0xFF`. When COM1 is physically absent (modern bare-metal laptops or VMs without serial), `COM1_PRESENT = false` bypasses serial I/O timeouts immediately while preserving the 16 KiB circular `dmesg` ring (`/proc/dmesg`) and framebuffer output.
+  - Preserved the v8.1.1 SMP IRQ-safe atomic serial writer intact when COM1 is present.
+- **Limine Command Line (`quiet`/`verbose`/`target=shell|desktop|appliance`), Black Boot Splash & Auto-Boot (`ostd/src/boot.rs`, `ostd/src/fb_console/splash.rs`, `limine.conf`):**
+  - Added Limine cmdline parsing and clean `limine.conf` entries (preserving default QA-compatible verbose boot alongside `Splash / Quiet`, `Desktop Auto-Boot`, and `Appliance Auto-Boot`).
+  - In `quiet` mode, renders a clean black boot splash with centered FipSOs emblem and stage-animated progress bar while keeping full logs in COM1 (when present) and `/proc/dmesg`.
+- **Automatic Disk Configuration Persistence (`linux_abi/src/syscall/bootcfg_ctl.rs`, `c_std_userland/sh/{sh_bootcfg,sh_netcfg,sh_webpanel}.c`, `fipsos_sh.c`):**
+  - Implemented unified `fipsos.cfg` (`<= 2 KiB`) auto-selecting the first writable persistent volume (`/mnt/ext2`, `/mnt/fat0`, or `/mnt/usb0`) with real disk `sync_all_filesystems()`.
+  - Added `bootcfg status | target <shell|desktop|appliance> | splash <on|off> | save`, `netcfg save`, `webpanel autostart <on|off>`, `webpanel save`, and `dmesg`, plus automatic startup restoration in `fipsos_sh` (applying static network, saved Web Panel token/autostart, and boot target).
+- **Native ICMP `ping`, `arp` Table & `FipSOs v8.3` Sync (`ostd/src/net/icmp.rs`, `linux_abi/src/vfs/procfs_extra.rs`, `web_panel_api/exec.rs`, `web_panel_ui.rs`, `test_v83_splash_persist_icmp.py`):**
+  - Implemented real ICMP Echo Request/Reply (RFC 1071 checksum, RTT measurement, incoming ping responder) routed via `NetConfig::resolve_route`, exposed via `CAP_NET`-gated `FIPSOS_IOCTL_NET_PING`, `/proc/net/arp`, shell `ping`/`arp`, and Web Panel remote console quick buttons.
+  - Synchronized banners and `uname` to `8.3.0-FipSOs` (`FipSOs v8.3`), verified via `test_v83_splash_persist_icmp.py` across ICMP `ping`, `arp`, `dmesg`, cross-reboot `fipsos.cfg` persistence (auto-started Web Panel with saved token), COM1-absent boot, and `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

@@ -7,7 +7,32 @@ pub const COM1_BASE_PORT: u16 = 0x3F8;
 const RECORD_BYTES: usize = 256;
 static PORT_BUSY: AtomicBool = AtomicBool::new(false);
 static PORT_READY: AtomicBool = AtomicBool::new(false);
+static COM1_PRESENT: AtomicBool = AtomicBool::new(false);
 static EMERGENCY: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if a real or emulated 16550 UART was detected at COM1 (`0x3F8`).
+#[inline]
+pub fn com1_present() -> bool {
+    COM1_PRESENT.load(Ordering::Acquire)
+}
+
+/// Probes an x86 I/O UART base port using LSR (`!= 0xFF`) and Scratch Register (`base + 7`)
+/// read/write verification (`0x5A` and `0xA5`).
+pub fn probe_uart_port(base_port: u16) -> bool {
+    // SAFETY: Probing standard legacy UART I/O registers (`base + 5` LSR, `base + 7` SCR) in Ring 0.
+    unsafe {
+        if inb(base_port + 5) == 0xFF {
+            return false;
+        }
+        let saved = inb(base_port + 7);
+        outb(base_port + 7, 0x5A);
+        let r1 = inb(base_port + 7);
+        outb(base_port + 7, 0xA5);
+        let r2 = inb(base_port + 7);
+        outb(base_port + 7, saved);
+        r1 == 0x5A && r2 == 0xA5 && inb(base_port + 5) != 0xFF
+    }
+}
 
 /// Safe wrapper around an x86_64 UART 16550 serial port.
 pub struct SerialPort {
@@ -22,9 +47,13 @@ impl SerialPort {
         }
     }
 
-    /// Initializes the UART 16550 controller (38400 baud, 8N1, FIFO enabled).
-    pub fn init(&mut self) {
-        // SAFETY: Accessing standard x86_64 COM1 I/O ports (0x3F8..0x3FD) in Ring 0.
+    /// Probes and initializes the UART 16550 controller (38400 baud, 8N1, FIFO enabled).
+    /// Returns `false` immediately when no physical/emulated UART is attached to COM1.
+    pub fn init(&mut self) -> bool {
+        if !probe_uart_port(self.base_port) {
+            return false;
+        }
+        // SAFETY: Verified 16550 UART exists at `self.base_port` (0x3F8..0x3FF) in Ring 0.
         unsafe {
             // Disable all UART interrupts
             outb(self.base_port + 1, 0x00);
@@ -39,6 +68,7 @@ impl SerialPort {
             outb(self.base_port + 2, 0xC7);
             // Auxiliary output 2 (IRQ enable), RTS and DTR set
             outb(self.base_port + 4, 0x0B);
+            inb(self.base_port + 5) != 0xFF
         }
     }
 
@@ -78,7 +108,8 @@ impl SerialPort {
 fn initialized_port() -> SerialPort {
     let mut port = SerialPort::new_com1();
     if !PORT_READY.load(Ordering::Acquire) {
-        port.init();
+        let present = port.init();
+        COM1_PRESENT.store(present, Ordering::Release);
         PORT_READY.store(true, Ordering::Release);
     }
     port
@@ -95,7 +126,7 @@ fn with_port(write: impl FnOnce(SerialPort)) {
     });
 }
 
-/// Initializes the global COM1 UART 16550 serial port.
+/// Initializes the global COM1 UART 16550 serial port (or disables COM1 I/O if absent).
 pub fn init() {
     with_port(|_| {});
 }
@@ -104,8 +135,14 @@ fn write_record(bytes: &[u8]) {
     if EMERGENCY.load(Ordering::Acquire) {
         return;
     }
+    if PORT_READY.load(Ordering::Acquire) && !COM1_PRESENT.load(Ordering::Acquire) {
+        return;
+    }
     // IRQ-save keeps an interrupt logger from reentering while its CPU owns COM1.
     with_port(|port| {
+        if !COM1_PRESENT.load(Ordering::Acquire) {
+            return;
+        }
         for &byte in bytes {
             if !port.send_byte(byte, false) {
                 break;
@@ -132,6 +169,7 @@ struct RecordWriter {
 impl RecordWriter {
     fn flush(&mut self) {
         if self.len != 0 {
+            crate::dmesg::push_bytes(&self.buf[..self.len]);
             write_record(&self.buf[..self.len]);
             self.len = 0;
         }
@@ -181,13 +219,15 @@ pub fn write_emergency(args: fmt::Arguments<'_>) {
             initialized_port();
             PORT_BUSY.store(false, Ordering::Release);
         }
-        let _ = EmergencyWriter(SerialPort::new_com1()).write_fmt(args);
+        if COM1_PRESENT.load(Ordering::Acquire) {
+            let _ = EmergencyWriter(SerialPort::new_com1()).write_fmt(args);
+        }
     }
 }
 
 /// Attempts a non-blocking read of a single byte from the COM1 (`0x3F8`) receive buffer.
 pub fn try_read_byte() -> Option<u8> {
-    if !PORT_READY.load(Ordering::Acquire) {
+    if !PORT_READY.load(Ordering::Acquire) || !COM1_PRESENT.load(Ordering::Acquire) {
         return None;
     }
     // SAFETY: Reading Line Status Register (0x3FD) bit 0 (Data Ready) and Data Register (0x3F8).

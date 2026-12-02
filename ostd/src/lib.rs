@@ -5,6 +5,7 @@ extern crate alloc;
 pub mod arch;
 pub mod boot;
 pub mod bus;
+pub mod dmesg;
 pub mod fb_console;
 pub mod ffi_jail;
 pub mod ipc;

@@ -10,48 +10,8 @@ use super::devfs_sysfs::*;
 use super::dir::normalize_path;
 use super::fd_table::*;
 use super::pipe::KernelPipe;
+use super::procfs_extra::dynamic_sysfs_text;
 use super::CapabilityVfs;
-
-fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
-    if path == PATH_SYS_HWMON {
-        Ok(Some(build_hwmon_text()))
-    } else if path == PATH_PROC_MEMINFO {
-        Ok(Some(build_meminfo_text()))
-    } else if path == PATH_PROC_MOUNTS || path == PATH_PROC_SELF_MOUNTS || path == PATH_ETC_MTAB {
-        Ok(Some(build_mounts_text()))
-    } else if path == PATH_PROC_UPTIME {
-        Ok(Some(build_uptime_text()))
-    } else if path == PATH_PROC_VERSION {
-        Ok(Some(build_version_text()))
-    } else if path == PATH_PROC_INTERRUPTS {
-        Ok(Some(build_interrupts_text()))
-    } else if path == PATH_PROC_PARTITIONS {
-        Ok(Some(super::block_dev::build_partitions_text()))
-    } else if path == PATH_PROC_NET_DEV {
-        Ok(Some(super::block_dev::build_net_dev_text()))
-    } else if path == PATH_PROC_PERF {
-        Ok(Some(crate::syscall::perf_sys::build_proc_perf_text()))
-    } else if path == PATH_PROC_CPUINFO {
-        Ok(Some(build_cpuinfo_text()))
-    } else if path == PATH_PROC_STAT {
-        Ok(Some(build_stat_text()))
-    } else if path == PATH_BAT0_CAPACITY {
-        match build_bat0_capacity_text() {
-            Some(t) => Ok(Some(t)),
-            None => Err(-19i64), // -ENODEV: sin bateria fisica EC
-        }
-    } else if path == PATH_BAT0_STATUS {
-        Ok(Some(build_bat0_status_text()))
-    } else if path == PATH_BAT0_PROFILE {
-        Ok(Some(build_bat0_profile_text()))
-    } else if path == PATH_BAT0_BOOST {
-        Ok(Some(build_bat0_boost_text()))
-    } else if path == PATH_WLAN0_OPERSTATE {
-        Ok(Some(build_wlan0_operstate_text()))
-    } else {
-        Ok(None)
-    }
-}
 
 impl CapabilityVfs {
     pub fn open(&mut self, raw_path: &str, flags: u64) -> Result<u64, i64> {

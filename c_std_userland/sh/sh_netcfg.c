@@ -1,16 +1,20 @@
 /*
- * FipSOs v8.2.1 - sh_netcfg.c
+ * FipSOs v8.3 - sh_netcfg.c
  * Shell built-in `netcfg status | dhcp | static <ip> <mask> <gw> [dns]`
  * controlling the Ring 0 dynamic/static IPv4 network stack via FIPSOS_IOCTL_NETCFG_CTL.
  */
 
 #include "sh_builtins.h"
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <unistd.h>
 
 #define FIPSOS_IOCTL_NETCFG_CTL 0xC0105309UL
+#define FIPSOS_IOCTL_NET_PING   0xC010530BUL
 
 #define NETCFG_OP_STATUS 1U
 #define NETCFG_OP_DHCP   2U
@@ -85,7 +89,7 @@ static int is_zero_or_broadcast(const uint8_t ip[4]) {
 }
 
 static void print_netcfg_usage(void) {
-    printf("Uso: netcfg <status | dhcp | static <ip> <mask> <gw> [dns]>\n");
+    printf("Uso: netcfg <status | dhcp | static <ip> <mask> <gw> [dns] | save>\n");
 }
 
 static void print_netcfg_state(const struct NetCfgIoctl *c) {
@@ -180,5 +184,83 @@ void cmd_netcfg(int argc, char **argv) {
         return;
     }
 
+    if (strcmp(argv[1], "save") == 0) {
+        if (bootcfg_save_config() < 0) {
+            printf("\033[1;31m[netcfg]\033[0m Error guardando configuracion en disco persistente.\n");
+        }
+        return;
+    }
+
     print_netcfg_usage();
+}
+
+struct NetPingIoctl {
+    uint8_t ip[4];
+    uint16_t seq;
+    uint16_t timeout_ms;
+    uint32_t received;
+    uint32_t ttl;
+    uint32_t rtt_us;
+};
+
+void cmd_ping(int argc, char **argv) {
+    if (argc < 2 || !argv[1]) {
+        printf("Uso: ping <ip> [count]\n");
+        return;
+    }
+    uint8_t ip[4];
+    if (!parse_ipv4_strict(argv[1], ip) || is_zero_or_broadcast(ip)) {
+        printf("\033[1;31m[ping]\033[0m Direccion IPv4 invalida: %s\n", argv[1]);
+        return;
+    }
+    int count = 4;
+    if (argc >= 3 && argv[2]) {
+        int c = atoi(argv[2]);
+        if (c < 1 || c > 16) {
+            printf("\033[1;31m[ping]\033[0m Conteo invalido (1..16).\n");
+            return;
+        }
+        count = c;
+    }
+    printf("PING %u.%u.%u.%u: %d paquetes ICMP Echo\n",
+           (unsigned)ip[0], (unsigned)ip[1], (unsigned)ip[2], (unsigned)ip[3], count);
+    int rx = 0;
+    for (int seq = 1; seq <= count; ++seq) {
+        struct NetPingIoctl req;
+        memset(&req, 0, sizeof(req));
+        memcpy(req.ip, ip, sizeof(ip));
+        req.seq = (uint16_t)seq;
+        req.timeout_ms = 1000U;
+        if (ioctl(1, FIPSOS_IOCTL_NET_PING, &req) < 0) {
+            printf("\033[1;31m[ping]\033[0m Error ejecutando ping ICMP (CAP_NET requerido).\n");
+            return;
+        }
+        if (req.received) {
+            ++rx;
+            printf("64 bytes from %u.%u.%u.%u: icmp_seq=%d ttl=%u time=%u.%03u ms\n",
+                   (unsigned)ip[0], (unsigned)ip[1], (unsigned)ip[2], (unsigned)ip[3],
+                   seq, (unsigned)req.ttl,
+                   (unsigned)(req.rtt_us / 1000U), (unsigned)(req.rtt_us % 1000U));
+        } else {
+            printf("Request timeout for icmp_seq=%d\n", seq);
+        }
+    }
+    printf("--- %u.%u.%u.%u ping statistics ---\n%d packets transmitted, %d received\n",
+           (unsigned)ip[0], (unsigned)ip[1], (unsigned)ip[2], (unsigned)ip[3], count, rx);
+}
+
+void cmd_arp(void) {
+    int fd = open("/proc/net/arp", O_RDONLY);
+    if (fd < 0) {
+        printf("\033[1;31m[arp]\033[0m No se pudo leer /proc/net/arp.\n");
+        return;
+    }
+    char buf[512];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        if (write(1, buf, (size_t)n) < 0) {
+            break;
+        }
+    }
+    close(fd);
 }

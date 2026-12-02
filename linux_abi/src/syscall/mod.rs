@@ -7,6 +7,7 @@ use ostd::sync::IoMutex;
 
 use crate::vfs::{cleanup_process_fds, CapabilityVfs};
 
+pub mod bootcfg_ctl;
 pub mod cap_ipc;
 pub mod cap_sys;
 pub mod compat;

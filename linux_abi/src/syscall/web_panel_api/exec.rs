@@ -101,6 +101,46 @@ pub(super) fn run_diagnostic_command(cmd: &str) -> (bool, i32, String) {
         "caps" => (true, 0, sandbox::build_sys_caps_text()),
         "uptime" => (true, 0, devfs_sysfs::build_uptime_text()),
         "free" | "mem" => (true, 0, devfs_sysfs::build_meminfo_text()),
+        "dmesg" => (true, 0, ostd::dmesg::snapshot_text()),
+        "arp" => (true, 0, crate::vfs::procfs_extra::build_arp_text()),
+        "bootcfg" => (true, 0, super::super::bootcfg_ctl::status_summary_text()),
+        "ping" => {
+            let mut parts = arg.split_ascii_whitespace();
+            let ip_str = parts.next().unwrap_or("");
+            let count = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(2).clamp(1, 4);
+            let dst_ip = if ip_str.is_empty() {
+                ostd::net::current_gateway_ipv4()
+            } else {
+                let mut octs = [0u8; 4];
+                let mut n = 0usize;
+                for p in ip_str.split('.') {
+                    if n < 4 {
+                        if let Ok(v) = p.parse::<u8>() {
+                            octs[n] = v;
+                            n += 1;
+                        }
+                    }
+                }
+                if n != 4 || octs == [0; 4] || octs == [255; 4] {
+                    return (false, 1, format!("ping: IPv4 invalida '{}'\n", ip_str));
+                }
+                octs
+            };
+            let mut out = format!("PING {}.{}.{}.{}: {} paquetes ICMP Echo\n", dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3], count);
+            let mut rx = 0u16;
+            for seq in 1..=count {
+                let r = ostd::net::icmp::ping_ipv4(dst_ip, seq, 600);
+                if r.received {
+                    rx += 1;
+                    let _ = writeln!(out, "64 bytes from {}.{}.{}.{}: icmp_seq={} ttl={} time={}.{:03} ms",
+                        dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3], seq, r.ttl, r.rtt_us / 1000, r.rtt_us % 1000);
+                } else {
+                    let _ = writeln!(out, "Request timeout for icmp_seq={}", seq);
+                }
+            }
+            let _ = writeln!(out, "{} packets transmitted, {} received", count, rx);
+            (rx > 0, if rx > 0 { 0 } else { 1 }, out)
+        }
         "ps" => {
             let slots = ostd::scheduler::occupied_slots_snapshot();
             let mut out = String::from("PID   | NAME               | CAPS\n");
@@ -153,6 +193,12 @@ pub(super) fn run_diagnostic_command(cmd: &str) -> (bool, i32, String) {
             }
             if arg == "/proc/interrupts" {
                 return (true, 0, devfs_sysfs::build_interrupts_text());
+            }
+            if arg == "/proc/net/arp" {
+                return (true, 0, crate::vfs::procfs_extra::build_arp_text());
+            }
+            if arg == "/proc/dmesg" {
+                return (true, 0, ostd::dmesg::snapshot_text());
             }
             match read_vfs_file_nonblocking(arg) {
                 Some(bytes) => {

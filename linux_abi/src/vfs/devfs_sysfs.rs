@@ -53,6 +53,8 @@ pub const PATH_PROC_VERSION: &str = "/proc/version";
 pub const PATH_PROC_INTERRUPTS: &str = "/proc/interrupts";
 pub const PATH_PROC_PARTITIONS: &str = "/proc/partitions";
 pub const PATH_PROC_NET_DEV: &str = "/proc/net/dev";
+pub const PATH_PROC_NET_ARP: &str = "/proc/net/arp";
+pub const PATH_PROC_DMESG: &str = "/proc/dmesg";
 pub const PATH_PROC_PERF: &str = "/proc/perf";
 pub const PATH_PROC_SELF_MOUNTS: &str = "/proc/self/mounts";
 pub const PATH_DEV_SDA: &str = "/dev/sda";
@@ -103,6 +105,8 @@ pub const FIPSOS_IOCTL_MSR_GP_TEST: u64 = 0xC010_5306;
 pub const FIPSOS_IOCTL_CONTAINER_CTL: u64 = 0xC010_5307;
 pub const FIPSOS_IOCTL_WEBPANEL_CTL: u64 = 0xC010_5308;
 pub const FIPSOS_IOCTL_NETCFG_CTL: u64 = 0xC010_5309;
+pub const FIPSOS_IOCTL_BOOTCFG_CTL: u64 = 0xC010_530A;
+pub const FIPSOS_IOCTL_NET_PING: u64 = 0xC010_530B;
 
 /// Default top-right overlay coordinates and dimensions for `/dev/fb0` Zero-Copy presentation.
 pub const FB_WIDGET_DEFAULT_X: usize = 1096;
@@ -222,7 +226,7 @@ pub fn build_hwmon_text() -> String {
     };
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v8.2.1 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v8.3 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -355,7 +359,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 8.2.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
+        "FipSOs version 8.3.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
     )
 }
 

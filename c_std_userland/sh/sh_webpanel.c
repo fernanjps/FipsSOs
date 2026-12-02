@@ -1,5 +1,5 @@
 /*
- * FipSOs v8.2.1 - sh_webpanel.c
+ * FipSOs v8.3 - sh_webpanel.c
  * Shell built-in `webpanel start|stop|status|token` controlling the Hybrid Node Web Panel.
  */
 
@@ -32,7 +32,7 @@ static int valid_token_chars(const char *token) {
 }
 
 static void print_webpanel_usage(void) {
-    printf("Uso: webpanel <start [puerto] | stop | status | token <nuevo_token>>\n");
+    printf("Uso: webpanel <start [puerto] | stop | status | token <tok> | autostart <on|off> | save>\n");
 }
 
 void cmd_webpanel(int argc, char** argv) {
@@ -60,7 +60,7 @@ void cmd_webpanel(int argc, char** argv) {
         }
         ctl.token[sizeof(ctl.token) - 1] = '\0';
         printf(
-            "\033[1;32m[webpanel]\033[0m Panel Web Hibrido FipSOs v8.2.1 ACTIVO en el puerto %u\n"
+            "\033[1;32m[webpanel]\033[0m Panel Web Hibrido FipSOs v8.3 ACTIVO en el puerto %u\n"
             "           Token activo: %s\n",
             (unsigned)ctl.port,
             ctl.token
@@ -115,6 +115,32 @@ void cmd_webpanel(int argc, char** argv) {
         }
         ctl.token[sizeof(ctl.token) - 1] = '\0';
         printf("\033[1;32m[webpanel]\033[0m Token rotado correctamente: %s\n", ctl.token);
+        return;
+    }
+
+    if (strcmp(argv[1], "autostart") == 0 && argc >= 3 && argv[2]) {
+        int en = -1;
+        if (strcmp(argv[2], "on") == 0 || strcmp(argv[2], "1") == 0) {
+            en = 1;
+        } else if (strcmp(argv[2], "off") == 0 || strcmp(argv[2], "0") == 0) {
+            en = 0;
+        }
+        if (en < 0) {
+            printf("\033[1;31m[webpanel]\033[0m Uso: webpanel autostart <on|off>\n");
+            return;
+        }
+        if (bootcfg_set_webpanel_autostart(en) < 0) {
+            printf("\033[1;31m[webpanel]\033[0m Error configurando autostart.\n");
+            return;
+        }
+        printf("\033[1;32m[webpanel]\033[0m Autostart configurado en: %s\n", en ? "on" : "off");
+        return;
+    }
+
+    if (strcmp(argv[1], "save") == 0) {
+        if (bootcfg_save_config() < 0) {
+            printf("\033[1;31m[webpanel]\033[0m Error guardando configuracion en disco persistente.\n");
+        }
         return;
     }
 

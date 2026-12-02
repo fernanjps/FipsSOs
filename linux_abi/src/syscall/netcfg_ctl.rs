@@ -73,3 +73,30 @@ pub fn handle_netcfg_ioctl(user_arg: u64) -> Result<u64, i64> {
         _ => Err(-22), // -EINVAL
     }
 }
+
+/// Dispatches `FIPSOS_IOCTL_NET_PING` (20-byte packet: ip[4], seq:u16, timeout_ms:u16,
+/// received:u32, ttl:u32, rtt_us:u32), protected by `CAP_NET` in `sys_ioctl`.
+pub fn handle_net_ping_ioctl(user_arg: u64) -> Result<u64, i64> {
+    const PING_IOCTL_SIZE: usize = 20;
+    if user_arg == 0 {
+        return Err(-14); // -EFAULT
+    }
+    let mut buf = [0u8; PING_IOCTL_SIZE];
+    read_user_bytes(user_arg, &mut buf).map_err(|_| -14i64)?;
+    let dst_ip = [buf[0], buf[1], buf[2], buf[3]];
+    let seq = u16::from_le_bytes([buf[4], buf[5]]);
+    let timeout_ms = u16::from_le_bytes([buf[6], buf[7]]);
+    if dst_ip == [0, 0, 0, 0] || dst_ip == [255, 255, 255, 255] {
+        return Err(-22); // -EINVAL
+    }
+    let reply = ostd::net::icmp::ping_ipv4(
+        dst_ip,
+        if seq == 0 { 1 } else { seq },
+        if timeout_ms == 0 { 1000 } else { u64::from(timeout_ms) },
+    );
+    buf[8..12].copy_from_slice(&u32::from(reply.received).to_le_bytes());
+    buf[12..16].copy_from_slice(&u32::from(reply.ttl).to_le_bytes());
+    buf[16..20].copy_from_slice(&reply.rtt_us.to_le_bytes());
+    write_user_bytes(user_arg, &buf).map_err(|_| -14i64)?;
+    Ok(u64::from(reply.received))
+}

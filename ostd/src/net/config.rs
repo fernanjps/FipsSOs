@@ -330,3 +330,17 @@ pub(super) fn arp_cache_insert(ip: [u8; 4], mac: [u8; 6]) {
     });
     interface.arp[slot] = ArpEntry { valid: true, ip, mac };
 }
+
+/// Returns a zero-heap snapshot of all valid entries in the 16-entry ARP cache.
+pub fn arp_cache_snapshot() -> ([([u8; 4], [u8; 6]); ARP_CACHE_LEN], usize) {
+    let interface = INTERFACE.lock();
+    let mut out = [([0u8; 4], [0u8; 6]); ARP_CACHE_LEN];
+    let mut count = 0usize;
+    for entry in interface.arp.iter() {
+        if entry.valid && count < ARP_CACHE_LEN {
+            out[count] = (entry.ip, entry.mac);
+            count += 1;
+        }
+    }
+    (out, count)
+}

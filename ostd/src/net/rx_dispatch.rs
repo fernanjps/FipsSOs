@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::SpinLock;
 use super::arp_ipv4::{
     build_arp_frame, inspect_and_answer_arp, ipv4_transport_payload, l4_pseudo_checksum, parse_tcp_segment,
-    ETHERTYPE_ARP, ETHERTYPE_IPV4, IPPROTO_TCP, IPPROTO_UDP,
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
 };
 use super::e1000::PKT_BUF_SIZE;
 use super::hal::{irq_epoch, irq_epoch_ref};
@@ -109,6 +109,10 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
         inspect_and_answer_arp(&mut guard.nic, frame, local_mac);
     } else if ethertype == ETHERTYPE_IPV4 && frame.len() >= 34 {
         match frame[23] {
+            IPPROTO_ICMP => {
+                let peer_mac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
+                super::icmp::handle_incoming_icmp(frame, local_mac, peer_mac);
+            }
             IPPROTO_UDP => { let _ = parse_and_deliver_udp_frame(frame); }
             IPPROTO_TCP => {
                 let Some(segment) = parse_tcp_segment(frame) else { return; };

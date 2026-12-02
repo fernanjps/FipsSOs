@@ -1,8 +1,74 @@
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use limine::request::{
     ExecutableFileRequest, FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest,
     MpRequest, RequestsEndMarker, RequestsStartMarker, RsdpRequest,
 };
 use limine::BaseRevision;
+
+/// Boot auto-launch target selectable via Limine `target=shell|desktop|appliance` or `fipsos.cfg`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootTarget {
+    Shell = 0,
+    Desktop = 1,
+    Appliance = 2,
+}
+
+impl BootTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::Desktop => "desktop",
+            Self::Appliance => "appliance",
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Desktop,
+            2 => Self::Appliance,
+            _ => Self::Shell,
+        }
+    }
+}
+
+static QUIET_BOOT: AtomicBool = AtomicBool::new(false);
+static BOOT_TARGET: AtomicU8 = AtomicU8::new(BootTarget::Shell as u8);
+
+#[inline]
+pub fn is_quiet_boot() -> bool {
+    QUIET_BOOT.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_quiet_boot(quiet: bool) {
+    QUIET_BOOT.store(quiet, Ordering::Release);
+}
+
+#[inline]
+pub fn boot_target() -> BootTarget {
+    BootTarget::from_u8(BOOT_TARGET.load(Ordering::Acquire))
+}
+
+#[inline]
+pub fn set_boot_target(target: BootTarget) {
+    BOOT_TARGET.store(target as u8, Ordering::Release);
+}
+
+fn parse_boot_cmdline() {
+    let Some(cmdline) = kernel_cmdline() else {
+        return;
+    };
+    for token in cmdline.split_ascii_whitespace() {
+        match token {
+            "quiet" => QUIET_BOOT.store(true, Ordering::Release),
+            "verbose" => QUIET_BOOT.store(false, Ordering::Release),
+            "target=shell" => BOOT_TARGET.store(BootTarget::Shell as u8, Ordering::Release),
+            "target=desktop" => BOOT_TARGET.store(BootTarget::Desktop as u8, Ordering::Release),
+            "target=appliance" => BOOT_TARGET.store(BootTarget::Appliance as u8, Ordering::Release),
+            _ => {}
+        }
+    }
+}
 
 /// Marks the start of the Limine boot request section.
 #[used]
@@ -81,6 +147,7 @@ pub extern "C" fn _start() -> ! {
 /// hardware linear framebuffer, and initializes `ostd::mm` (HHDM, FrameAllocator, and Heap).
 pub fn init() {
     crate::arch::serial::init();
+    parse_boot_cmdline();
 
     assert!(
         BASE_REVISION.is_supported(),
@@ -101,6 +168,8 @@ pub fn init() {
     let pitch = framebuffer.pitch() as usize;
     let bpp = framebuffer.bpp() as usize;
     let fb_ptr = framebuffer.addr();
+    let quiet = is_quiet_boot();
+    let clear_rgb = if quiet { 0x0000_0000 } else { BOOT_FB_COLOR_RGB };
 
     if bpp == 32 {
         let pixels_per_row = pitch / 4;
@@ -112,20 +181,28 @@ pub fn init() {
                 // of `height * pitch`.
                 unsafe {
                     let pixel_ptr = fb_ptr.cast::<u32>().add(row_offset + x);
-                    core::ptr::write_volatile(pixel_ptr, BOOT_FB_COLOR_RGB);
+                    core::ptr::write_volatile(pixel_ptr, clear_rgb);
                 }
             }
         }
     }
 
+    if quiet {
+        crate::fb_console::splash::SPLASH_ACTIVE.store(true, Ordering::Release);
+    }
     crate::fb_console::init(fb_ptr, width, height, pitch, bpp);
+    if quiet {
+        crate::fb_console::begin_boot_splash(12, "Inicializando memoria y MMU...");
+    }
 
     crate::early_println!(
-        "[ostd::boot] Limine Higher-Half OK | Framebuffer {}x{} ({} bpp, pitch={}) pintado con #1B2A4A",
+        "[ostd::boot] Limine Higher-Half OK | FB {}x{} ({} bpp) | COM1={} | quiet={} | target={}",
         width,
         height,
         bpp,
-        pitch
+        if crate::dmesg::com1_present() { "ON" } else { "OFF" },
+        quiet,
+        boot_target().as_str()
     );
     crate::fb_println!(
         "[ostd::boot] Limine Higher-Half OK | Framebuffer {}x{} ({} bpp, pitch={}) Consola 8x8 activa",
@@ -145,15 +222,19 @@ pub fn init() {
 
     crate::mm::init(hhdm_response.offset(), memmap_response.entries());
     crate::fb_console::init_ram_backbuffer();
+    crate::fb_console::update_boot_splash(35, "Activando SMP y arquitectura x86_64...");
     #[cfg(target_arch = "x86_64")]
     crate::arch::fpu::init();
     crate::arch::init();
+    crate::fb_console::update_boot_splash(55, "Configurando red DHCPv4...");
     crate::net::init();
+    crate::fb_console::update_boot_splash(72, "Inicializando almacenamiento y USB xHCI...");
     crate::storage::init();
     crate::bus::xhci::init();
     if crate::bus::usb::msc::is_msc_ready() {
         let _ = crate::storage::gpt::scan_all_partitions();
     }
+    crate::fb_console::update_boot_splash(88, "Montando VFS y subsistema POSIX...");
 
     if let Some(initramfs) = initramfs_slice() {
         crate::early_println!(

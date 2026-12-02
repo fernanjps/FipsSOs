@@ -1,6 +1,74 @@
 #![forbid(unsafe_code)]
 
 use alloc::string::String;
+use core::fmt::Write as _;
+
+use super::devfs_sysfs::*;
+
+/// Formats the live 16-entry ARP neighbor cache for `/proc/net/arp` and the `arp` CLI.
+pub fn build_arp_text() -> String {
+    let (entries, count) = ostd::net::config::arp_cache_snapshot();
+    let mut out = String::from("IP address       HW address         State       Device\n");
+    if count == 0 {
+        out.push_str("(tabla ARP vacia)\n");
+        return out;
+    }
+    for (ip, mac) in entries.iter().take(count) {
+        let ip_s = alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+        let _ = writeln!(
+            out,
+            "{:<16} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}  REACHABLE   eth0",
+            ip_s, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        );
+    }
+    out
+}
+
+/// Dispatches dynamic `/proc/*` and `/sys/*` virtual file text generation.
+pub(super) fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
+    if path == PATH_SYS_HWMON {
+        Ok(Some(build_hwmon_text()))
+    } else if path == PATH_PROC_MEMINFO {
+        Ok(Some(build_meminfo_text()))
+    } else if path == PATH_PROC_MOUNTS || path == PATH_PROC_SELF_MOUNTS || path == PATH_ETC_MTAB {
+        Ok(Some(build_mounts_text()))
+    } else if path == PATH_PROC_UPTIME {
+        Ok(Some(build_uptime_text()))
+    } else if path == PATH_PROC_VERSION {
+        Ok(Some(build_version_text()))
+    } else if path == PATH_PROC_INTERRUPTS {
+        Ok(Some(build_interrupts_text()))
+    } else if path == PATH_PROC_PARTITIONS {
+        Ok(Some(super::block_dev::build_partitions_text()))
+    } else if path == PATH_PROC_NET_DEV {
+        Ok(Some(super::block_dev::build_net_dev_text()))
+    } else if path == PATH_PROC_NET_ARP {
+        Ok(Some(build_arp_text()))
+    } else if path == PATH_PROC_DMESG {
+        Ok(Some(ostd::dmesg::snapshot_text()))
+    } else if path == PATH_PROC_PERF {
+        Ok(Some(crate::syscall::perf_sys::build_proc_perf_text()))
+    } else if path == PATH_PROC_CPUINFO {
+        Ok(Some(build_cpuinfo_text()))
+    } else if path == PATH_PROC_STAT {
+        Ok(Some(build_stat_text()))
+    } else if path == PATH_BAT0_CAPACITY {
+        match build_bat0_capacity_text() {
+            Some(t) => Ok(Some(t)),
+            None => Err(-19i64), // -ENODEV: sin bateria fisica EC
+        }
+    } else if path == PATH_BAT0_STATUS {
+        Ok(Some(build_bat0_status_text()))
+    } else if path == PATH_BAT0_PROFILE {
+        Ok(Some(build_bat0_profile_text()))
+    } else if path == PATH_BAT0_BOOST {
+        Ok(Some(build_bat0_boost_text()))
+    } else if path == PATH_WLAN0_OPERSTATE {
+        Ok(Some(build_wlan0_operstate_text()))
+    } else {
+        Ok(None)
+    }
+}
 
 /// Builds the real-time memory and block-cache statistics text for `/proc/meminfo`.
 pub fn build_meminfo_text() -> String {
