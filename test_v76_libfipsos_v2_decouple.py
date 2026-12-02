@@ -6,7 +6,7 @@ FipSOs v7.6 End-to-End Verification Suite:
   2. Launches `gui` compositor (`fipsos.wm.v1` proto v2), runs pure C11 client
      `/bin/fips_c_demo.elf --clip-set FIPSOS_V76_CLIP_MAGIC` (using `fipsos_wm.h`).
   3. Opens Start Menu, verifies dynamic discovery from `/etc/fipsos/apps.conf`
-     (`Manifiesto cargado: 3 apps externas`), and spawns decoupled `/bin/fips_editor.elf`
+     (`Manifiesto cargado: 3+ apps externas`), and spawns decoupled `/bin/fips_editor.elf`
      with independent PID and CR3.
   4. Verifies dynamic multi-resize with VMO renegotiation (`FIPS_EV_CONFIGURE` via
      `Super+G` / `Super+H`, `ATTACH_BUFFER` + `CAP_VMO_INFO` + RO+NX + `ACK_RESIZE`).
@@ -38,7 +38,8 @@ ARTIFACT_DIR = os.path.join(REPO_DIR, "build")
 def parse_spawn_record(log_slice: str, prog_substr: str) -> tuple[int, int, int]:
     pat = re.compile(
         r'\[linux_abi::spawn\] sys_fips_spawn\("[^"]*' + re.escape(prog_substr) +
-        r'[^"]*"\) -> PID=(\d+) \(Slot=\d+\) \| CR3=(0x[0-9a-fA-F]+) \(ParentCR3=(0x[0-9a-fA-F]+)\)'
+        r'[^"]*"\) -> PID=(\d+) \(Slot=\d+\)(?: \| caps=0x[0-9a-fA-F]+)? '
+        r'\| CR3=(0x[0-9a-fA-F]+) \(ParentCR3=(0x[0-9a-fA-F]+)\)'
     )
     m = pat.search(log_slice)
     assert m, f"Missing sys_fips_spawn record for {prog_substr!r} in:\n{log_slice}"
@@ -206,7 +207,7 @@ def main() -> int:
         off_exit = len(base.read_serial())
         qmp.send_combo(["meta_l", "q"])
         ok_tty, _ = base.wait_for_serial("fipsos:/#", timeout=15.0, offset=off_exit)
-        assert ok_tty and "Retornando a TTY fipsos@v7.6.1" in base.read_serial()[off_exit:], (
+        assert ok_tty and "Retornando a TTY fipsos@v7." in base.read_serial()[off_exit:], (
             f"Compositor shutdown incomplete:\n{base.read_serial()[off_exit:]}"
         )
         used_after = v73.parse_used_frames(qmp)

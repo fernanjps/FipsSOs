@@ -52,9 +52,11 @@ pub fn is_loopback_socket(sid: u64) -> bool {
 }
 
 /// Connects `client_sid` to a listening loopback TCP port (`127.0.0.1:dst_port`).
-pub fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16) -> Result<(), i64> {
-    if !super::tcp_server::is_listening_port(dst_port) {
-        return Err(-111); // -ECONNREFUSED
+pub(super) fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16, backlog: usize) -> Result<(), i64> {
+    let mut pending = LOOPBACK_PENDING.lock();
+    let queue = pending.entry(dst_port).or_default();
+    if queue.len() >= backlog {
+        return Err(-111);
     }
     let server_sid = super::tcp_client::alloc_socket_id();
     {
@@ -84,10 +86,7 @@ pub fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16) -> Result<()
             },
         );
     }
-    {
-        let mut pend = LOOPBACK_PENDING.lock();
-        pend.entry(dst_port).or_insert_with(VecDeque::new).push_back(server_sid);
-    }
+    queue.push_back(server_sid);
     record_loopback_packet(40);
     Ok(())
 }
@@ -95,7 +94,20 @@ pub fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16) -> Result<()
 /// Pops a pending loopback server socket waiting to be `accept`ed on `port`.
 pub fn tcp_try_accept(port: u16) -> Option<u64> {
     let mut pend = LOOPBACK_PENDING.lock();
-    pend.get_mut(&port).and_then(|q| q.pop_front())
+    let queue = pend.get_mut(&port)?;
+    let sid = queue.pop_front();
+    if queue.is_empty() {
+        pend.remove(&port);
+    }
+    sid
+}
+
+/// Drops server endpoints that were still waiting for this listener.
+pub(super) fn tcp_close_pending(port: u16) {
+    let queue = LOOPBACK_PENDING.lock().remove(&port);
+    for sid in queue.into_iter().flatten() {
+        tcp_close(sid);
+    }
 }
 
 /// Transfers payload bytes directly into the connected loopback peer's receive queue.

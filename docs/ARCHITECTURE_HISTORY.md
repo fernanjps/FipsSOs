@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v7.8)
+# FipSOs Architecture & Phase History (v0.1 – v7.8.2)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v7.8)
+## 3. Phase History (v6.0 – v7.8.2)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -135,6 +135,24 @@ The warning-denied Rust check and USB build passed. `test_v77_ext2_256_app_caps.
   - **Hardened Inbound TCP Stack (`ostd/src/net/{tcp_server,tcp_tx,tcp_rx,tcp_client,rx_dispatch,remote_shell,mod}.rs`):** Centralized NIC TCP frame dispatch in `rx_dispatch` / `tcp_server::feed_listener_frame` with parallel `PENDING_SYNS` (32 slots, SYN retransmit deduplication, RST cleanup, piggybacked-ACK payload ACKs) and per-port `ACCEPTED_QUEUE` (32 slots), plus `snd_una` / `peer_wnd` tracking in `tcp_rx.rs` and non-blocking windowed multi-segment transmission + 250 ms retransmission in `tcp_tx.rs`.
   - **Non-Blocking Multi-Connection HTTP/1.1 Server & Authenticated REST API (`linux_abi/src/syscall/{httpd_bg,web_panel_api,web_panel_ui}.rs`):** Upgraded `httpd_bg.rs` to a 16-slot concurrent HTTP/1.1 state machine (4 KiB headers, exact `Content-Length`, `Connection: close`, clean `FIN`/`ACK` teardown and zero-leak stop). Enforced constant-time Bearer / `X-FipSOs-Token` authentication (`401 Unauthorized` without valid token from `/etc/fipsos/web_token`, `/disk/web_token`, or runtime rotation) across `GET /api/status`, `GET /api/caps`, `GET /api/apps`, and `POST /api/exec` (bounded safe diagnostic command execution), plus `GET /favicon.ico`.
   - **100% Offline OPNsense-Style UI & `webpanel` CLI (`web_panel_ui.rs`, `c_std_userland/sh/sh_webpanel.c`, `FIPSOS_IOCTL_WEBPANEL_CTL = 0xC010_5308`):** Served a self-contained dark responsive admin panel in `GET /` (zero external CDNs, login modal using `sessionStorage`, 3 s live telemetry refresh, Security & Capabilities tables, and Remote Diagnostic Console) controllable via `webpanel start|stop|status|token` in `fipsos_sh`. Verified end-to-end from host over QEMU `hostfwd` in `test_v78_hybrid_web_panel.py` including 4-thread parallel bursts and `UsedFr delta = +0 frames`.
+
+### v7.8.1 — Ring 0 audit of the hybrid web panel
+
+The shared receive dispatcher preserves TCP endpoint tuples across the HTTP listener, outbound clients, and remote shell. TCP honors the peer window across sequence wraparound. Expired handshakes, idle sockets, resets, and panel shutdown release their slots. HTTP validates request framing before dispatch, waits for the declared body, and runs diagnostics outside the server lock.
+
+API aliases require the same credentials as canonical routes. Fresh guests generate a token when no token file is configured. The CLI validates rotation, and the browser renders API values as text and reopens login on HTTP 401.
+
+The warning-denied Rust check, USB build with strict C/C++ warnings, and QEMU panel suite passed. The suite covered split POST, lowercase headers, JSON control characters, concurrent clients, token rotation, and shutdown with UsedFr delta = +0 frames.
+
+### v7.8.2 — SMP pipe EOF and USB controller reporting
+
+The BusyBox trigger and its helper exited through the SMP path. After detaching their address spaces, the scheduler queued FD cleanup for a later syscall. An apk parent already inside the Ring 0 poll loop could keep seeing a live writer count after both exits. Its syscall never returned to the dispatcher that drained the cleanup queue, and the wait loop could also keep a runnable child from using the same CPU.
+
+Process exit now removes the last owner's pipe endpoints under the FD-table and pipe locks before publishing the wait status. Shared FD tables stay open while another thread still uses them. Explicit close, descriptor replacement, and close-on-exec publish readiness changes too. Poll and ppoll park cooperatively, retain the original absolute timeout, and use an I/O epoch to detect closes between the readiness scan and parking. Buffered data remains readable alongside POLLHUP, followed by EOF when the buffer drains.
+
+The framebuffer, console, desktop, and HTTP banners report v7.8.2. The status API reports xHCI, OHCI, and EHCI from the enumerated PCI controller types. The browser displays xHCI OFF on legacy-only systems and identifies the legacy USB controllers.
+
+The warning-denied Rust check and USB build passed. Two consecutive v7.5 QEMU runs completed the BusyBox trigger and executed the installed Alpine test package. The inherited-pipe probe observed POLLHUP before waitpid and measured UsedFr at 13,397 before and after in both runs. The v7.8 panel suite checked OHCI/EHCI-only and xHCI QEMU configurations against hwmon and measured UsedFr delta = +0 frames after shutdown in both.
 
 ---
 

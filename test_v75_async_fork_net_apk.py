@@ -31,8 +31,9 @@ ISO_PATH = base.ISO_PATH
 SATA_ONLY_IMG = os.path.join(REPO_DIR, "build", "test_v75_sata_only_ext2.img")
 SATA_MAIN_IMG = os.path.join(REPO_DIR, "build", "test_v75_sata_main.img")
 NVME_MAIN_IMG = os.path.join(REPO_DIR, "build", "test_v75_nvme_main.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v751_v75_serial.log")
-SATA_SERIAL_LOG = os.path.join(REPO_DIR, "build", "v751_v75_sata_serial.log")
+LOG_PREFIX = os.environ.get("FIPSOS_V75_LOG_PREFIX", "v782_v75")
+SERIAL_LOG = os.path.join(REPO_DIR, "build", f"{LOG_PREFIX}_serial.log")
+SATA_SERIAL_LOG = os.path.join(REPO_DIR, "build", f"{LOG_PREFIX}_sata_serial.log")
 QMP_PORT = 4508
 
 
@@ -284,6 +285,7 @@ def main() -> int:
             for marker in (
                 "CONCURRENT_PIPE_48K_OK", "WNOHANG_AND_WIFSIGNALED_OK", "PIPE_AND_WAIT_EINTR_OK",
                 "CONCURRENT_COW_EXITS_OK", "KILLED_PARENT_PIPE_EOF_OK", "DIRFD_NOFOLLOW_OK",
+                "INHERITED_PIPE_POLLHUP_BEFORE_WAIT_OK",
             ):
                 assert marker in probe_out, probe_out
             used_after = v73.parse_used_frames(qmp)
@@ -329,6 +331,9 @@ def main() -> int:
             # BusyBox's install trigger can spend several minutes updating ext2 under TCG.
             apk_out = v73.run_cli_cmd(qmp, apk_cmd, "FIPSOS_V75_APK_BIN_EXEC_OK", timeout=240.0)
             assert "apk-tools" in apk_out, f"Missing apk --version output:\n{apk_out}"
+            assert re.search(r"Executing busybox-[^\s]+\.trigger", apk_out), (
+                f"Missing BusyBox trigger execution:\n{apk_out}"
+            )
             v73.run_cli_cmd(qmp, "docker rm alp_apk", "eliminado", timeout=15.0)
             print("[PASS] Alpine `/sbin/apk` update + install + ELF execution verified on /mnt/ext2!")
 

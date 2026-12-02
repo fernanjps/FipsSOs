@@ -201,6 +201,7 @@ pub(crate) fn try_resolve_path(path: &str) -> Result<alloc::string::String, i64>
 /// Initializes the capability VFS and registers the Linux `x86_64` syscall dispatcher with `ostd`.
 pub fn init() {
     GLOBAL_VFS.lock().mount_default_nodes();
+    ostd::scheduler::register_pipe_exit_handler(crate::vfs::fd_table::close_process_pipes);
     ostd::arch::syscall::register_dispatcher(dispatch_syscall);
 }
 
@@ -217,13 +218,13 @@ pub fn read_all_by_path(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
 }
 
 
-fn pipe_retry_action(rc: i64) -> SyscallAction {
+fn pipe_retry_action(rc: i64, epoch: u64) -> SyscallAction {
     if rc == fs::PIPE_RETRY_SENTINEL as i64 {
         if ostd::scheduler::has_pending_caught_signal() {
             return SyscallAction::Continue((-4i64) as u64); // -EINTR
         }
         let deadline = ostd::arch::idt::timer_ticks().saturating_add(2);
-        return SyscallAction::Sleep(ostd::scheduler::Sleep::retry_io(deadline));
+        return SyscallAction::Sleep(ostd::scheduler::Sleep::retry_io(deadline, epoch));
     }
     SyscallAction::Continue(rc as u64)
 }
@@ -256,9 +257,15 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
     {
         return SyscallAction::Continue((-9i64) as u64);
     }
+    let pipe_io = |run: fn(u64, u64, u64) -> i64| {
+        let epoch = ostd::scheduler::io_wake_epoch();
+        pipe_retry_action(run(arg0, arg1, arg2), epoch)
+    };
     match syscall_num {
-        SYS_READ => pipe_retry_action(sys_read(arg0, arg1, arg2 as usize) as i64),
-        SYS_WRITE => pipe_retry_action(sys_write(arg0, arg1, arg2 as usize) as i64),
+        SYS_POLL => epoll::sys_poll(frame, arg2 as i32 as i64),
+        SYS_PPOLL => epoll::sys_ppoll(frame),
+        SYS_READ => pipe_io(|fd, buf, len| sys_read(fd, buf, len as usize) as i64),
+        SYS_WRITE => pipe_io(|fd, buf, len| sys_write(fd, buf, len as usize) as i64),
         SYS_OPEN => SyscallAction::Continue(sys_open(arg0, arg1, arg2) as u64),
         SYS_CLOSE => SyscallAction::Continue(sys_close(arg0) as u64),
         SYS_STAT => {
@@ -278,8 +285,8 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
         SYS_IOCTL => SyscallAction::Continue(sys_ioctl(arg0, arg1, arg2) as u64),
         SYS_PREAD64 => SyscallAction::Continue(sys_pread64(arg0, arg1, arg2 as usize, arg3 as usize) as u64),
         SYS_PWRITE64 => SyscallAction::Continue(sys_pwrite64(arg0, arg1, arg2 as usize, arg3 as usize) as u64),
-        SYS_READV => pipe_retry_action(sys_readv(arg0, arg1, arg2)),
-        SYS_WRITEV => pipe_retry_action(sys_writev(arg0, arg1, arg2)),
+        SYS_READV => pipe_io(sys_readv),
+        SYS_WRITEV => pipe_io(sys_writev),
         SYS_ACCESS => SyscallAction::Continue(sys_access(arg0, arg1) as u64),
         SYS_FACCESSAT => {
             SyscallAction::Continue(musl_compat::sys_faccessat(arg0 as i64, arg1, arg2, 0) as u64)

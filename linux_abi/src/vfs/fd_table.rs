@@ -208,20 +208,43 @@ pub fn insert_process_fd(slot: u64, fd: u64, node: VfsDeviceNode) -> Option<VfsD
     let slot = owner(slot);
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
-    replace_table_fd(table, fd, node)
+    let displaced = replace_table_fd(table, fd, node);
+    drop(map);
+    if displaced.as_ref().is_some_and(|node| node.pipe.is_some()) {
+        ostd::scheduler::wake_io_waiters();
+    }
+    displaced
+}
+
+/// Closes one installed endpoint. Cloned inspection snapshots never change these counts.
+fn close_pipe_end(node: &VfsDeviceNode) -> bool {
+    let Some(pipe) = &node.pipe else { return false; };
+    let mut pipe = pipe.lock();
+    if node.is_pipe_write {
+        pipe.writers_count -= 1;
+    } else {
+        pipe.readers_count -= 1;
+    }
+    true
+}
+
+/// Scheduler exit hook. Only FD-table and pipe locks are allowed here.
+pub(crate) fn close_process_pipes(owner_slot: u64) -> bool {
+    let mut closed = false;
+    if let Some(table) = PROCESS_FD_MAP.lock().get_mut(&owner_slot) {
+        table.descriptors.retain(|_, node| {
+            let is_pipe = close_pipe_end(node);
+            closed |= is_pipe;
+            !is_pipe
+        });
+    }
+    closed
 }
 
 pub(crate) fn replace_table_fd(table: &mut ProcessFdTable, fd: u64, node: VfsDeviceNode) -> Option<VfsDeviceNode> {
     let displaced = table.descriptors.insert(fd, node);
     if let Some(ref prev) = displaced {
-        if let Some(ref p) = prev.pipe {
-            let mut pipe = p.lock();
-            if prev.is_pipe_write {
-                pipe.writers_count = pipe.writers_count.saturating_sub(1);
-            } else {
-                pipe.readers_count = pipe.readers_count.saturating_sub(1);
-            }
-        }
+        close_pipe_end(prev);
     }
     if fd >= table.next_fd {
         table.next_fd = fd + 1;
@@ -297,21 +320,12 @@ pub fn any_process_holds_fd(fd: u64) -> bool {
 /// Removes and returns a file descriptor from process `slot`'s table.
 pub fn remove_process_fd(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
     let slot = owner(slot);
-    let mut wake_pipe = false;
-    let node = {
+    let (node, wake_pipe) = {
         let mut map = PROCESS_FD_MAP.lock();
         let table = map.get_mut(&slot)?;
         let node = table.descriptors.remove(&fd)?;
-        if let Some(ref p) = node.pipe {
-            let mut pipe = p.lock();
-            if node.is_pipe_write {
-                pipe.writers_count = pipe.writers_count.saturating_sub(1);
-            } else {
-                pipe.readers_count = pipe.readers_count.saturating_sub(1);
-            }
-            wake_pipe = true;
-        }
-        node
+        let wake_pipe = close_pipe_end(&node);
+        (node, wake_pipe)
     };
     if wake_pipe {
         ostd::scheduler::wake_io_waiters();
@@ -333,7 +347,17 @@ pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
             }
         }
     }
-    map.insert(child_slot, parent_table);
+    let replaced = map.insert(child_slot, parent_table);
+    let mut wake_pipe = false;
+    if let Some(table) = replaced {
+        for node in table.descriptors.values() {
+            wake_pipe |= close_pipe_end(node);
+        }
+    }
+    drop(map);
+    if wake_pipe {
+        ostd::scheduler::wake_io_waiters();
+    }
 }
 
 /// Closes all `FD_CLOEXEC` (`0x80000`) descriptors belonging to `slot` on POSIX `execve`.
@@ -350,19 +374,19 @@ pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
         .filter(|(_, n)| (n.flags & 0x80000) != 0)
         .map(|(&fd, _)| fd)
         .collect();
+    let mut wake_pipe = false;
     for fd in fds {
         if let Some(node) = table.descriptors.remove(&fd) {
-            if let Some(ref p) = node.pipe {
-                let mut pipe = p.lock();
-                if node.is_pipe_write {
-                    pipe.writers_count = pipe.writers_count.saturating_sub(1);
-                } else {
-                    pipe.readers_count = pipe.readers_count.saturating_sub(1);
-                }
+            if close_pipe_end(&node) {
+                wake_pipe = true;
             } else {
                 closed.push(node);
             }
         }
+    }
+    drop(map);
+    if wake_pipe {
+        ostd::scheduler::wake_io_waiters();
     }
     closed
 }
@@ -376,13 +400,7 @@ pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
         let mut map = PROCESS_FD_MAP.lock();
         if let Some(mut table) = map.remove(&slot) {
             for (_, node) in core::mem::take(&mut table.descriptors) {
-                if let Some(ref p) = node.pipe {
-                    let mut pipe = p.lock();
-                    if node.is_pipe_write {
-                        pipe.writers_count = pipe.writers_count.saturating_sub(1);
-                    } else {
-                        pipe.readers_count = pipe.readers_count.saturating_sub(1);
-                    }
+                if close_pipe_end(&node) {
                     wake_pipe = true;
                 } else if node.socket_id.is_some()
                     || node.unix_sock_id.is_some()

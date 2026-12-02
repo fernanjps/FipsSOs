@@ -5,14 +5,17 @@
  *   2. 2-stage concurrent pipeline (producer -> consumer -> parent) + WNOHANG + WIFEXITED.
  *   3. Signal termination status via kill(SIGKILL) + waitpid -> WIFSIGNALED && WTERMSIG == 9.
  */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int test_large_concurrent_pipe(void) {
@@ -229,6 +232,48 @@ static int test_killed_parent_pipe(void) {
     return 0;
 }
 
+static int test_inherited_pipe_poll(void) {
+    int output[2], gate[2];
+    if (pipe(output) != 0 || pipe(gate) != 0) return 62;
+    pid_t trigger = fork();
+    if (trigger < 0) return 63;
+    if (trigger == 0) {
+        close(output[0]);
+        close(gate[1]);
+        pid_t helper = fork();
+        if (helper < 0) _exit(64);
+        if (helper == 0) {
+            char byte;
+            if (read(gate[0], &byte, 1) != 0) _exit(65);
+            _exit(write(output[1], "T", 1) == 1 ? 0 : 66);
+        }
+        /* Both processes exit with the same inherited writer still open. */
+        _exit(0);
+    }
+
+    close(output[1]);
+    close(gate[0]);
+    struct pollfd fd = { .fd = output[0], .events = POLLIN };
+    struct timespec start, end;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0 || poll(&fd, 1, 40) != 0 ||
+        clock_gettime(CLOCK_MONOTONIC, &end) != 0) return 67;
+    int64_t elapsed = (int64_t)(end.tv_sec - start.tv_sec) * 1000000000 + end.tv_nsec - start.tv_nsec;
+    if (elapsed < 30000000 || elapsed > 1000000000) return 68;
+    close(gate[1]);
+
+    /* Wait for HUP before waitpid or read can reclaim any descriptors. */
+    fd.events = 0;
+    if (ppoll(&fd, 1, NULL, NULL) != 1 || fd.revents != POLLHUP) return 69;
+    fd.events = POLLIN;
+    if (poll(&fd, 1, 0) != 1 || fd.revents != (POLLIN | POLLHUP)) return 70;
+    char byte;
+    if (read(output[0], &byte, 1) != 1 || byte != 'T' || read(output[0], &byte, 1) != 0) return 71;
+    close(output[0]);
+    int status;
+    if (waitpid(trigger, &status, 0) != trigger || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 72;
+    return 0;
+}
+
 static int test_dirfd_paths(void) {
     char path[] = "/mnt/ext2/v751-probe-XXXXXX";
     if (!mkdtemp(path)) return 51;
@@ -266,6 +311,12 @@ int main(void) {
     rc = test_killed_parent_pipe();
     if (rc != 0) return rc;
     puts("[v75_fork_probe] KILLED_PARENT_PIPE_EOF_OK");
+    rc = test_inherited_pipe_poll();
+    if (rc != 0) {
+        fprintf(stderr, "[v75_fork_probe] inherited pipe poll failed: %d\n", rc);
+        return rc;
+    }
+    puts("[v75_fork_probe] INHERITED_PIPE_POLLHUP_BEFORE_WAIT_OK");
     rc = test_dirfd_paths();
     if (rc != 0) return rc;
     puts("[v75_fork_probe] DIRFD_NOFOLLOW_OK");

@@ -1,0 +1,140 @@
+#![forbid(unsafe_code)]
+
+//! Web panel credentials shared by the control ioctl and authenticated HTTP requests.
+
+use ostd::sync::SpinLock;
+
+use super::GLOBAL_VFS;
+
+const MAX_TOKEN_LEN: usize = 127;
+const MIN_TOKEN_LEN: usize = 6;
+const TOKEN_PATHS: [&str; 3] = [
+    "/etc/fipsos/web_token",
+    "/mnt/ext2/etc/fipsos/web_token",
+    "/disk/web_token",
+];
+
+struct Token {
+    len: usize,
+    bytes: [u8; MAX_TOKEN_LEN],
+}
+
+impl Token {
+    fn new(text: &[u8]) -> Option<Self> {
+        if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&text.len())
+            || text.iter().any(|&b| !(0x21..=0x7e).contains(&b))
+        {
+            return None;
+        }
+        let mut bytes = [0; MAX_TOKEN_LEN];
+        bytes[..text.len()].copy_from_slice(text);
+        Some(Self {
+            len: text.len(),
+            bytes,
+        })
+    }
+
+    fn matches(&self, provided: &[u8]) -> bool {
+        let mut diff = self.len ^ provided.len();
+        for (i, &expected) in self.bytes.iter().enumerate() {
+            let byte = provided.get(i).copied().unwrap_or(0);
+            diff |= usize::from(expected ^ byte);
+        }
+        diff == 0
+    }
+}
+
+// Cache the credential so VFS contention cannot change which token HTTP accepts.
+static TOKEN: SpinLock<Option<Token>> = SpinLock::new(None);
+
+pub(in crate::syscall) fn prepare_token() -> Result<(), i64> {
+    if TOKEN.lock().is_some() {
+        return Ok(());
+    }
+    let configured = {
+        let vfs = GLOBAL_VFS.lock();
+        TOKEN_PATHS.iter().find_map(|path| {
+            if vfs.get_file_size_by_path(path)? > MAX_TOKEN_LEN + 2 {
+                return None;
+            }
+            let bytes = vfs.read_all_by_path(path).ok()?;
+            let text = core::str::from_utf8(&bytes).ok()?;
+            Token::new(text.trim_end_matches(['\r', '\n']).as_bytes())
+        })
+    };
+    let mut guard = TOKEN.lock();
+    if guard.is_none() {
+        *guard = Some(match configured {
+            Some(token) => token,
+            None => {
+                let mut random = [0; 24];
+                ostd::arch::x86_64::entropy::fill_bytes(&mut random).map_err(|_| -11i64)?;
+                let hex = b"0123456789abcdef";
+                let mut bytes = [0; MAX_TOKEN_LEN];
+                for (pair, byte) in bytes.chunks_exact_mut(2).zip(random) {
+                    pair.copy_from_slice(&[
+                        hex[usize::from(byte >> 4)],
+                        hex[usize::from(byte & 15)],
+                    ]);
+                }
+                Token {
+                    len: random.len() * 2,
+                    bytes,
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+pub(in crate::syscall) fn set_runtime_token(text: &str) -> Result<(), i64> {
+    let token = Token::new(text.as_bytes()).ok_or(-22i64)?;
+    let mut vfs = GLOBAL_VFS.lock();
+    let mut line = [0; MAX_TOKEN_LEN + 1];
+    line[..text.len()].copy_from_slice(text.as_bytes());
+    line[text.len()] = b'\n';
+    let _ = vfs.create_or_update_disk_file(TOKEN_PATHS[2], &line[..=text.len()]);
+    *TOKEN.lock() = Some(token);
+    Ok(())
+}
+
+pub(in crate::syscall) fn copy_token(out: &mut [u8]) {
+    out.fill(0);
+    if let Some(token) = TOKEN.lock().as_ref() {
+        let len = token.len.min(out.len().saturating_sub(1));
+        out[..len].copy_from_slice(&token.bytes[..len]);
+    }
+}
+
+pub(super) fn is_authorized(headers: &str) -> bool {
+    let guard = TOKEN.lock();
+    let Some(token) = guard.as_ref() else {
+        return false;
+    };
+    let mut custom = false;
+    let mut authorization = false;
+    for line in headers.split("\r\n").skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("x-fipsos-token") {
+            if custom || !token.matches(value.as_bytes()) {
+                return false;
+            }
+            custom = true;
+        } else if name.eq_ignore_ascii_case("authorization") {
+            let Some((scheme, credentials)) = value.split_once(' ') else {
+                return false;
+            };
+            if authorization
+                || !scheme.eq_ignore_ascii_case("bearer")
+                || !token.matches(credentials.trim_start_matches(' ').as_bytes())
+            {
+                return false;
+            }
+            authorization = true;
+        }
+    }
+    custom || authorization
+}

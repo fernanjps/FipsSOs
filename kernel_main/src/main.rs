@@ -36,7 +36,7 @@ fn fipsos_main() {
     linux_abi::init();
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v7.8 activo (Hybrid Node Web Panel | ext2 256B | App Caps | SMP | XSAVE64)."
+        "[FipSOs] Framekernel FipSOs v7.8.2 activo (Hybrid Node Web Panel | ext2 256B | App Caps | SMP | XSAVE64)."
     );
 
     boot_checks::run_boot_diagnostics();

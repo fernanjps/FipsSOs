@@ -9,7 +9,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
+use ostd::arch::syscall::{read_user_bytes, write_user_bytes, SyscallAction, TrapFrame};
 use ostd::mm::validate_user_buffer;
 use ostd::sync::SpinLock;
 
@@ -389,84 +389,69 @@ pub fn sys_epoll_wait(epfd: u64, events_ptr: u64, maxevents: i32, timeout_ms: i3
     }
 }
 
-/// Linux `sys_poll` (syscall 7): polls file descriptors for readiness with millisecond timeout.
-pub fn sys_poll(fds_ptr: u64, nfds: u64, timeout_ms: i64) -> i64 {
-    if nfds == 0 {
-        if timeout_ms > 0 {
-            let dl = deadline_from_ms(timeout_ms);
-            while !deadline_expired(dl) {
-                wait_loop_step();
-            }
-        }
-        return 0;
-    }
-    if fds_ptr == 0 {
-        return -14; // -EFAULT
-    }
+/// Linux poll(2). Scan once and park the syscall if no descriptor is ready.
+pub fn sys_poll(frame: &TrapFrame, timeout_ms: i64) -> SyscallAction {
+    let fds_ptr = frame.rdi;
+    let nfds = frame.rsi;
+    let error = |errno: i64| SyscallAction::Continue(errno as u64);
     if nfds > 1024 {
-        return -22; // -EINVAL
+        return error(-22);
     }
-    let total_bytes = (nfds as usize) * 8;
-    if validate_user_buffer(fds_ptr, total_bytes, true).is_err() {
-        return -14;
+    if nfds != 0 && validate_user_buffer(fds_ptr, nfds as usize * 8, true).is_err() {
+        return error(-14);
     }
 
+    let deadline = ostd::scheduler::take_poll_deadline(frame)
+        .unwrap_or_else(|| deadline_from_ms(timeout_ms).unwrap_or(u64::MAX));
+    let epoch = ostd::scheduler::io_wake_epoch();
     let slot = ostd::scheduler::active_slot();
-    let dl = deadline_from_ms(timeout_ms);
-    loop {
-        let mut ready_count = 0i64;
-        for i in 0..nfds {
-            let entry_addr = fds_ptr + i * 8;
-            let mut buf = [0u8; 8];
-            if read_user_bytes(entry_addr, &mut buf).is_err() {
-                return -14;
-            }
-            let fd_val = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-            let events = i16::from_le_bytes([buf[4], buf[5]]) as u16 as u32;
-            let revents = if fd_val < 0 {
-                0u32
-            } else {
-                let avail = poll_fd_inner(slot, fd_val, 0);
-                if (avail & POLLNVAL) != 0 {
-                    POLLNVAL
-                } else {
-                    avail & (events | POLLERR | POLLHUP)
-                }
-            };
-            let rb = (revents as u16 as i16).to_le_bytes();
-            buf[6] = rb[0];
-            buf[7] = rb[1];
-            if write_user_bytes(entry_addr, &buf).is_err() {
-                return -14;
-            }
-            if revents != 0 {
-                ready_count += 1;
-            }
+    let mut ready = 0;
+    for i in 0..nfds {
+        let addr = fds_ptr + i * 8;
+        let mut pollfd = [0; 8];
+        if read_user_bytes(addr, &mut pollfd).is_err() {
+            return error(-14);
         }
-        if ready_count > 0 || timeout_ms == 0 || deadline_expired(dl) {
-            return ready_count;
+        let fd = i32::from_le_bytes([pollfd[0], pollfd[1], pollfd[2], pollfd[3]]);
+        let events = u16::from_le_bytes([pollfd[4], pollfd[5]]) as u32;
+        let available = poll_fd_inner(slot, fd, 0);
+        let revents = available & (events | POLLERR | POLLHUP | POLLNVAL);
+        if write_user_bytes(addr + 6, &(revents as u16).to_le_bytes()).is_err() {
+            return error(-14);
         }
-        wait_loop_step();
+        if revents != 0 {
+            ready += 1;
+        }
     }
+    if ready > 0 || timeout_ms == 0 || ostd::time::tsc_expired(deadline) {
+        return SyscallAction::Continue(ready);
+    }
+    if ostd::scheduler::has_pending_caught_signal() {
+        return error(-4);
+    }
+
+    // I/O wakes can interrupt this sleep. A short periodic rescan covers devices without wake hooks.
+    let next_probe = ostd::arch::idt::timer_ticks().saturating_add(1);
+    SyscallAction::Sleep(ostd::scheduler::Sleep::retry_poll(next_probe, epoch, deadline))
 }
 
-/// Linux `sys_ppoll` (syscall 271): decodes `struct timespec` timeout and runs `sys_poll`.
-pub fn sys_ppoll(fds_ptr: u64, nfds: u64, tmo_p: u64) -> i64 {
-    let timeout_ms = if tmo_p == 0 {
-        -1i64
+/// Linux ppoll(2). Convert the userspace timeout once to the poll retry deadline.
+pub fn sys_ppoll(frame: &TrapFrame) -> SyscallAction {
+    let timeout_ms = if frame.rdx == 0 {
+        -1
     } else {
         let mut ts = [0u8; 16];
-        if read_user_bytes(tmo_p, &mut ts).is_err() {
-            return -14;
+        if read_user_bytes(frame.rdx, &mut ts).is_err() {
+            return SyscallAction::Continue((-14i64) as u64);
         }
         let sec = i64::from_le_bytes([ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7]]);
         let nsec = i64::from_le_bytes([ts[8], ts[9], ts[10], ts[11], ts[12], ts[13], ts[14], ts[15]]);
         if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
-            return -22;
+            return SyscallAction::Continue((-22i64) as u64);
         }
         sec.saturating_mul(1000).saturating_add((nsec + 999_999) / 1_000_000)
     };
-    sys_poll(fds_ptr, nfds, timeout_ms)
+    sys_poll(frame, timeout_ms)
 }
 
 fn read_fdset(ptr: u64, nbytes: usize) -> Result<[u8; 128], i64> {

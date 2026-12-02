@@ -1,20 +1,21 @@
 //! Incoming TCP handshake, in-order delivery, and flow-control acknowledgments.
 
-use super::arp_ipv4::{build_tcp_frame, parse_tcp_segment, TcpParsedHeader};
+use super::arp_ipv4::{build_tcp_frame, parse_tcp_segment, TcpSegment};
 use super::tcp_client::{
     advertised_window, TcpConnection, TcpState, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST,
     TCP_FLAG_SYN, TCP_REGISTRY,
 };
 use super::NET_STACK;
 
-/// Returns whether to ACK this segment after applying any valid state change.
-fn receive_segment(conn: &mut TcpConnection, hdr: TcpParsedHeader, payload: &[u8]) -> bool {
+/// Returns whether to send a cumulative ACK.
+fn receive_segment(conn: &mut TcpConnection, segment: &TcpSegment<'_>) -> bool {
+    let hdr = &segment.header;
+    let payload = segment.payload;
     let ack = hdr.flags & TCP_FLAG_ACK != 0;
     let syn = hdr.flags & TCP_FLAG_SYN != 0;
     let fin = hdr.flags & TCP_FLAG_FIN != 0;
     let rst = hdr.flags & TCP_FLAG_RST != 0;
 
-    conn.last_activity_tsc = super::read_tsc();
     if conn.state == TcpState::SynSent {
         if !ack || hdr.ack_num != conn.snd_nxt {
             return false;
@@ -23,87 +24,105 @@ fn receive_segment(conn: &mut TcpConnection, hdr: TcpParsedHeader, payload: &[u8
             conn.reset(111); // ECONNREFUSED
         } else if syn && !fin {
             conn.snd_una = hdr.ack_num;
-            conn.peer_wnd = hdr.window.max(1460);
+            conn.peer_wnd = hdr.window;
+            conn.window_update = (hdr.seq_num, hdr.ack_num);
             conn.rcv_nxt = hdr.seq_num.wrapping_add(1);
             conn.state = TcpState::Established;
             return true;
         }
         return false;
     }
+
+    let seq_delta = hdr.seq_num.wrapping_sub(conn.rcv_nxt);
+    let window = u32::from(advertised_window(conn.rx_buffer.len()));
     if rst {
-        if hdr.seq_num == conn.rcv_nxt
-            || hdr.seq_num.wrapping_sub(conn.rcv_nxt) < u32::from(advertised_window(conn.rx_buffer.len()))
-        {
+        if seq_delta == 0 {
             conn.reset(104); // ECONNRESET
         }
-        return false;
-    }
-    if !ack || hdr.ack_num.wrapping_sub(conn.snd_nxt) as i32 > 0 {
-        return false;
-    }
-    conn.peer_wnd = hdr.window;
-    let ack_delta = hdr.ack_num.wrapping_sub(conn.snd_una) as i32;
-    let max_delta = conn.snd_nxt.wrapping_sub(conn.snd_una) as i32;
-    if ack_delta > 0 && ack_delta <= max_delta {
-        conn.snd_una = hdr.ack_num;
+        return seq_delta != 0 && seq_delta < window;
     }
     if syn {
-        // A retransmitted SYN-ACK may mean the peer missed our handshake ACK.
-        return hdr.seq_num.wrapping_add(1) == conn.rcv_nxt;
+        // The peer may retransmit its SYN-ACK if our last handshake ACK was lost.
+        return ack && hdr.seq_num.wrapping_add(1) == conn.rcv_nxt;
     }
+
+    let overlap = conn.rcv_nxt.wrapping_sub(hdr.seq_num) as usize;
+    let seg_len = payload.len() + usize::from(fin);
+    let acceptable = if window == 0 {
+        seq_delta == 0 && seg_len == 0
+    } else {
+        seq_delta < window || overlap < seg_len
+    };
+    if !acceptable || !ack {
+        return !acceptable;
+    }
+    if hdr.ack_num.wrapping_sub(conn.snd_nxt) as i32 > 0 {
+        return true;
+    }
+
+    let in_flight = conn.snd_nxt.wrapping_sub(conn.snd_una);
+    if hdr.ack_num.wrapping_sub(conn.snd_una) <= in_flight {
+        conn.snd_una = hdr.ack_num;
+        let (last_seq, last_ack) = conn.window_update;
+        if hdr.seq_num.wrapping_sub(last_seq) as i32 > 0
+            || (hdr.seq_num == last_seq && hdr.ack_num.wrapping_sub(last_ack) as i32 >= 0)
+        {
+            conn.peer_wnd = hdr.window;
+            conn.window_update = (hdr.seq_num, hdr.ack_num);
+        }
+    }
+
     if conn.state == TcpState::Established {
-        // Distances within one packet work across u32 wrap. A segment ahead of RCV.NXT
-        // has a large backward distance and leaves the receive buffer untouched.
-        let overlap = conn.rcv_nxt.wrapping_sub(hdr.seq_num) as usize;
         if let Some(fresh) = payload.get(overlap..) {
-            let accepted = if conn.read_shutdown {
-                fresh.len()
-            } else {
-                let len = fresh.len().min(advertised_window(conn.rx_buffer.len()) as usize);
-                if conn.rx_buffer.try_reserve(len).is_ok() {
-                    conn.rx_buffer.extend(&fresh[..len]);
-                    len
+            let mut accepted = fresh.len().min(window as usize);
+            if !conn.read_shutdown {
+                if conn.rx_buffer.try_reserve(accepted).is_ok() {
+                    conn.rx_buffer.extend(&fresh[..accepted]);
                 } else {
-                    0
+                    accepted = 0;
                 }
-            };
+            }
             conn.rcv_nxt = conn.rcv_nxt.wrapping_add(accepted as u32);
         }
-        if fin && hdr.seq_num.wrapping_add(payload.len() as u32) == conn.rcv_nxt {
+        let fin_seq = hdr.seq_num.wrapping_add(payload.len() as u32);
+        if fin && fin_seq == conn.rcv_nxt && seq_delta.wrapping_add(payload.len() as u32) < window {
             conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
             conn.is_eof = true;
             conn.state = TcpState::CloseWait;
         }
     }
-    // Repeat the cumulative ACK for out-of-order bytes, retransmissions and FINs.
     fin || !payload.is_empty()
 }
 
-/// Dispatches a validated segment to its local and remote IPv4/port tuple.
-/// Returns `true` if an active `TcpConnection` matched the 4-tuple.
-pub fn feed_client_socket(frame: &[u8]) -> bool {
-    let Some((src_ip, dst_ip, src_port, dst_port, hdr, payload)) = parse_tcp_segment(frame) else {
+/// Dispatches a validated segment to its exact local and remote IPv4/port tuple.
+pub(super) fn feed_client_segment(segment: &TcpSegment<'_>) -> bool {
+    let mut registry = TCP_REGISTRY.lock();
+    let Some(conn) = registry.values_mut().find(|conn| conn.matches(segment)) else {
         return false;
     };
-    let ack_info = {
-        let mut registry = TCP_REGISTRY.lock();
-        let Some(conn) = registry.values_mut().find(|conn| {
-            conn.state != TcpState::Closed
-                && conn.local_port == dst_port && conn.local_ip == dst_ip
-                && conn.remote_port == src_port && conn.remote_ip == src_ip
-        }) else {
-            return false;
-        };
-        if !receive_segment(conn, hdr, payload) {
-            return true;
-        }
+    if receive_segment(conn, segment) {
         let win = advertised_window(conn.rx_buffer.len());
         conn.window_closed = win == 0;
-        (conn.local_mac, conn.remote_mac, conn.snd_nxt, conn.rcv_nxt, win)
-    };
-    let (lm, rm, seq, ack, win) = ack_info;
-    let mut ack_frame = [0u8; 64];
-    let ack_len = build_tcp_frame(lm, rm, dst_ip, src_ip, dst_port, src_port, seq, ack, TCP_FLAG_ACK, win, &[], &mut ack_frame);
-    let _ = NET_STACK.lock().nic.transmit_frame(&ack_frame[..ack_len]);
+        let mut frame = [0u8; 64];
+        let len = build_tcp_frame(
+            conn.local_mac,
+            conn.remote_mac,
+            conn.local_ip,
+            conn.remote_ip,
+            conn.local_port,
+            conn.remote_port,
+            conn.snd_nxt,
+            conn.rcv_nxt,
+            TCP_FLAG_ACK,
+            win,
+            &[],
+            &mut frame,
+        );
+        let _ = NET_STACK.lock().nic.transmit_frame(&frame[..len]);
+    }
     true
+}
+
+pub fn feed_client_socket(frame: &[u8]) -> bool {
+    parse_tcp_segment(frame).is_some_and(|segment| feed_client_segment(&segment))
 }

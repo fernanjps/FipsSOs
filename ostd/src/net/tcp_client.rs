@@ -3,10 +3,10 @@
 //! Transmission & Orderly FIN/ACK Teardown over Intel e1000e PCIe Bus Master DMA.
 
 use alloc::collections::{BTreeMap, VecDeque};
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
-use super::arp_ipv4::build_tcp_frame;
+use super::arp_ipv4::{build_tcp_frame, TcpSegment};
 use super::{read_tsc, NET_STACK};
 
 pub const TCP_FLAG_FIN: u8 = 0x01;
@@ -37,7 +37,7 @@ pub struct TcpConnection {
     pub snd_una: u32,
     pub rcv_nxt: u32,
     pub peer_wnd: u16,
-    pub last_activity_tsc: u64,
+    pub(super) window_update: (u32, u32),
     pub rx_buffer: VecDeque<u8>,
     pub is_eof: bool,
     pub(super) rst_received: bool,
@@ -45,15 +45,27 @@ pub struct TcpConnection {
     rcv_timeout_ms: u64,
     pub(super) window_closed: bool,
     pub(super) read_shutdown: bool,
-    write_shutdown: bool,
+    pub(super) write_shutdown: bool,
 }
 
 impl TcpConnection {
+    pub(super) fn matches(&self, segment: &TcpSegment<'_>) -> bool {
+        self.state != TcpState::Closed
+            && self.local_port == segment.dst_port && self.local_ip == segment.dst_ip
+            && self.remote_port == segment.src_port && self.remote_ip == segment.src_ip
+    }
+
+    pub(super) fn send_window(&self) -> usize {
+        let in_flight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
+        usize::from(self.peer_wnd).saturating_sub(in_flight)
+    }
+
     pub(super) fn reset(&mut self, error: i32) {
         self.rst_received = true;
         self.is_eof = true;
         self.last_error = error;
         self.state = TcpState::Closed;
+        self.rx_buffer = VecDeque::new();
     }
 }
 
@@ -64,7 +76,22 @@ pub(super) fn advertised_window(rx_len: usize) -> u16 {
 
 pub(super) static TCP_REGISTRY: SpinLock<BTreeMap<u64, TcpConnection>> = SpinLock::new(BTreeMap::new());
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
-static NEXT_EPHEMERAL_PORT: AtomicU16 = AtomicU16::new(49152);
+const EPHEMERAL_START: u16 = 49152;
+const EPHEMERAL_END: u16 = 65000;
+static NEXT_EPHEMERAL_PORT: AtomicU64 = AtomicU64::new(0);
+
+fn next_ephemeral_port() -> u16 {
+    let count = u64::from(EPHEMERAL_END - EPHEMERAL_START + 1);
+    EPHEMERAL_START + (NEXT_EPHEMERAL_PORT.fetch_add(1, Ordering::Relaxed) % count) as u16
+}
+
+pub(super) fn connected_on_port(port: u16) -> bool {
+    TCP_REGISTRY.lock().values().any(|c| c.state != TcpState::Closed && c.local_port == port)
+}
+
+pub(super) fn socket_reset(sid: u64) -> bool {
+    TCP_REGISTRY.lock().get(&sid).is_none_or(|c| c.rst_received)
+}
 
 
 #[inline]
@@ -74,11 +101,7 @@ pub fn alloc_socket_id() -> u64 {
 
 pub fn create_socket() -> Result<u64, i64> {
     let sock_id = alloc_socket_id();
-    let mut local_port = NEXT_EPHEMERAL_PORT.fetch_add(1, Ordering::SeqCst);
-    if local_port >= 65000 {
-        NEXT_EPHEMERAL_PORT.store(49152, Ordering::SeqCst);
-        local_port = 49152;
-    }
+    let local_port = next_ephemeral_port();
 
     let local_ip = super::current_ipv4();
     let conn = TcpConnection {
@@ -94,7 +117,7 @@ pub fn create_socket() -> Result<u64, i64> {
         snd_una: 0,
         rcv_nxt: 0,
         peer_wnd: 16384,
-        last_activity_tsc: read_tsc(),
+        window_update: (0, 0),
         rx_buffer: VecDeque::new(),
         is_eof: false,
         rst_received: false,
@@ -111,39 +134,30 @@ pub fn create_socket() -> Result<u64, i64> {
 }
 
 /// Registers an already-established inbound TCP connection (accepted by `tcp_server`) in `TCP_REGISTRY`.
-pub fn insert_accepted_connection(
-    local_port: u16,
-    remote_ip: [u8; 4],
-    remote_port: u16,
-    local_mac: [u8; 6],
-    remote_mac: [u8; 6],
-    snd_nxt: u32,
-    rcv_nxt: u32,
-    peer_wnd: u16,
-    initial_rx: &[u8],
+pub(super) fn insert_accepted_connection(
+    segment: &TcpSegment<'_>, local_mac: [u8; 6], remote_mac: [u8; 6],
 ) -> Result<u64, i64> {
-    let sock_id = alloc_socket_id();
-    if initial_rx.len() > u16::MAX as usize {
-        return Err(-90); // EMSGSIZE
+    let mut registry = TCP_REGISTRY.lock();
+    if registry.values().any(|conn| conn.matches(segment)) {
+        return Err(-98);
     }
-    let mut rx_buffer = VecDeque::new();
-    rx_buffer.try_reserve_exact(initial_rx.len()).map_err(|_| -105i64)?; // ENOBUFS
-    rx_buffer.extend(initial_rx);
+    let sock_id = alloc_socket_id();
+    let hdr = &segment.header;
     let conn = TcpConnection {
         socket_id: sock_id,
         state: TcpState::Established,
-        local_ip: super::current_ipv4(),
-        local_port,
-        remote_ip,
-        remote_port,
+        local_ip: segment.dst_ip,
+        local_port: segment.dst_port,
+        remote_ip: segment.src_ip,
+        remote_port: segment.src_port,
         local_mac,
         remote_mac,
-        snd_nxt,
-        snd_una: snd_nxt,
-        rcv_nxt,
-        peer_wnd: peer_wnd.max(1460),
-        last_activity_tsc: read_tsc(),
-        rx_buffer,
+        snd_nxt: hdr.ack_num,
+        snd_una: hdr.ack_num,
+        rcv_nxt: hdr.seq_num,
+        peer_wnd: hdr.window,
+        window_update: (hdr.seq_num, hdr.ack_num),
+        rx_buffer: VecDeque::new(),
         is_eof: false,
         rst_received: false,
         last_error: 0,
@@ -152,7 +166,7 @@ pub fn insert_accepted_connection(
         read_shutdown: false,
         write_shutdown: false,
     };
-    TCP_REGISTRY.lock().insert(sock_id, conn);
+    registry.insert(sock_id, conn);
     Ok(sock_id)
 }
 
@@ -166,7 +180,7 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
             .get(&socket_id)
             .map(|c| c.local_port)
             .ok_or(-9i64)?;
-        super::loopback::tcp_connect(socket_id, local_port, remote_port)?;
+        super::tcp_server::connect_loopback(socket_id, local_port, remote_port)?;
         TCP_REGISTRY.lock().remove(&socket_id);
         return Ok(());
     }
@@ -174,18 +188,41 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
     let local_ip = super::current_ipv4();
     let (_, src_mac, dst_mac) = super::rx_dispatch::resolve_gateway_mac();
 
-    let (local_port, isn) = {
-        let mut registry = TCP_REGISTRY.lock();
-        let conn = registry.get_mut(&socket_id).ok_or(-9i64)?; // -EBADF
-        conn.local_ip = local_ip;
-        conn.remote_ip = remote_ip;
-        conn.remote_port = remote_port;
-        conn.local_mac = src_mac;
-        conn.remote_mac = dst_mac;
-
-        let isn: u32 = ((read_tsc() as u32) ^ 0x5F19_5001) & 0x7FFF_FFFF;
-        conn.snd_nxt = isn;
-        (conn.local_port, isn)
+    let isn = (read_tsc() as u32) ^ 0x5F19_5001;
+    let local_port = {
+        let _ports = super::tcp_server::PORT_ASSIGNMENT.lock();
+        let mut candidate = TCP_REGISTRY.lock().get(&socket_id).ok_or(-9i64)?.local_port;
+        let mut assigned = None;
+        for _ in EPHEMERAL_START..=EPHEMERAL_END {
+            if !super::tcp_server::is_bound_port(candidate) {
+                let mut registry = TCP_REGISTRY.lock();
+                if !registry.values().any(|c| {
+                    c.socket_id != socket_id && c.state != TcpState::Closed
+                        && c.local_port == candidate
+                }) {
+                    let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
+                    if conn.state != TcpState::Closed {
+                        return Err(-106); // EISCONN
+                    }
+                    conn.local_port = candidate;
+                    conn.local_ip = local_ip;
+                    conn.remote_ip = remote_ip;
+                    conn.remote_port = remote_port;
+                    conn.local_mac = src_mac;
+                    conn.remote_mac = dst_mac;
+                    conn.snd_nxt = isn.wrapping_add(1);
+                    conn.snd_una = isn;
+                    conn.state = TcpState::SynSent;
+                    conn.rst_received = false;
+                    conn.is_eof = false;
+                    conn.last_error = 0;
+                    assigned = Some(candidate);
+                    break;
+                }
+            }
+            candidate = next_ephemeral_port();
+        }
+        assigned.ok_or(-99i64)? // EADDRNOTAVAIL
     };
 
     crate::early_println!(
@@ -213,18 +250,6 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
         &[],
         &mut syn_frame,
     );
-
-    {
-        let mut registry = TCP_REGISTRY.lock();
-        if let Some(conn) = registry.get_mut(&socket_id) {
-            conn.snd_nxt = isn.wrapping_add(1);
-            conn.snd_una = isn;
-            conn.state = TcpState::SynSent;
-            conn.rst_received = false;
-            conn.is_eof = false;
-            conn.last_error = 0;
-        }
-    }
 
     let total_dl = crate::time::tsc_deadline_ms(3000);
     let mut next_syn_tx = 0u64;
@@ -275,67 +300,28 @@ pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(
 
 /// Transmits payload data over an established TCP connection (loopback or `e1000e` wire DMA).
 pub fn send(socket_id: u64, data: &[u8]) -> Result<usize, i64> {
-    if data.is_empty() {
-        return Ok(0);
-    }
-    if super::loopback::is_loopback_socket(socket_id) {
-        return super::loopback::tcp_send(socket_id, data);
-    }
-    let mut registry = TCP_REGISTRY.lock();
-    let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
-    if conn.write_shutdown {
-        return Err(-32); // -EPIPE
-    }
-    if !matches!(conn.state, TcpState::Established | TcpState::CloseWait) {
-        return Err(-107); // -ENOTCONN
-    }
+    send_with_mode(socket_id, data, false)
+}
 
-    let src_mac = conn.local_mac;
-    let dst_mac = conn.remote_mac;
-    let local_ip = if conn.local_ip == [0; 4] { super::current_ipv4() } else { conn.local_ip };
-    let local_port = conn.local_port;
-    let remote_ip = conn.remote_ip;
-    let remote_port = conn.remote_port;
-
-    let max_mss = 1400usize;
-    let mut total_sent = 0usize;
-    let mut frame = [0u8; 54 + 1400];
-
-    for chunk in data.chunks(max_mss) {
-        let wire_len = build_tcp_frame(
-            src_mac,
-            dst_mac,
-            local_ip,
-            remote_ip,
-            local_port,
-            remote_port,
-            conn.snd_nxt,
-            conn.rcv_nxt,
-            TCP_FLAG_PSH | TCP_FLAG_ACK,
-            advertised_window(conn.rx_buffer.len()),
-            chunk,
-            &mut frame,
-        );
-
-        let sent = {
-            let mut guard = NET_STACK.lock();
-            guard.nic.transmit_frame(&frame[..wire_len])
-        };
-
-        if !sent {
-            if total_sent > 0 {
-                return Ok(total_sent);
-            } else {
-                return Err(-5); // -EIO
+pub fn send_with_mode(socket_id: u64, data: &[u8], nonblock: bool) -> Result<usize, i64> {
+    let mut sent = 0;
+    let deadline = crate::time::tsc_deadline_ms(15_000);
+    while sent < data.len() {
+        let epoch = super::e1000::irq_epoch();
+        match super::tcp_tx::send_segment_windowed(socket_id, &data[sent..]) {
+            Ok(0) if sent > 0 => break,
+            Ok(0) if nonblock || crate::time::tsc_expired(deadline) => return Err(-11),
+            Ok(0) => {
+                if super::rx_dispatch::drain_nic_frames(16) == 0 {
+                    let _ = super::rx_dispatch::wait_net_irq_brief(epoch, deadline);
+                }
             }
+            Ok(n) => sent += n,
+            Err(e) if sent == 0 => return Err(e),
+            Err(_) => break,
         }
-
-        conn.snd_nxt = conn.snd_nxt.wrapping_add(chunk.len() as u32);
-        total_sent += chunk.len();
     }
-
-    crate::early_println!("[ostd::net::tcp] Enviados {} bytes TCP PSH+ACK -> Seq={:#x}", total_sent, conn.snd_nxt);
-    Ok(total_sent)
+    Ok(sent)
 }
 
 /// Reads received stream data from the TCP buffer (loopback or `e1000e` wire IRQ-driven RX).
@@ -449,9 +435,14 @@ pub(super) fn shutdown(socket_id: u64, read: bool, write: bool) -> Result<(), i6
 /// Closes the descriptor's transport, sending a FIN if the write side is still open.
 pub fn close(socket_id: u64) -> Result<(), i64> {
     super::tcp_server::unbind(socket_id);
+    close_transport(socket_id);
+    Ok(())
+}
+
+pub(super) fn close_transport(socket_id: u64) {
     if super::loopback::is_loopback_socket(socket_id) {
         super::loopback::tcp_close(socket_id);
-        return Ok(());
+        return;
     }
     let mut registry = TCP_REGISTRY.lock();
     if let Some(mut conn) = registry.remove(&socket_id) {
@@ -459,7 +450,6 @@ pub fn close(socket_id: u64) -> Result<(), i64> {
             let _ = send_fin(&mut conn);
         }
     }
-    Ok(())
 }
 
 pub fn socket_addrs(socket_id: u64) -> Option<(([u8; 4], u16), ([u8; 4], u16))> {
@@ -498,7 +488,9 @@ pub fn poll_events(socket_id: u64) -> u32 {
     if !c.rx_buffer.is_empty() || c.is_eof || c.read_shutdown {
         ev |= POLLIN;
     }
-    if matches!(c.state, TcpState::Established | TcpState::CloseWait) && !c.write_shutdown {
+    if matches!(c.state, TcpState::Established | TcpState::CloseWait)
+        && !c.write_shutdown && c.send_window() > 0
+    {
         ev |= POLLOUT;
     }
     if c.is_eof && (c.state == TcpState::Closed || c.write_shutdown) {

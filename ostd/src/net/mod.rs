@@ -228,31 +228,23 @@ pub fn ping_gateway() -> NetPingResult {
     let icmp_dl = crate::time::tsc_deadline_ms(250);
     while !crate::time::tsc_expired(icmp_dl) {
         let nic_ep = e1000::irq_epoch();
-        let popped = {
-            let mut guard = NET_STACK.lock();
-            if let Some(len) = guard.nic.receive_frame(&mut rx_buf) {
-                guard.live_wire_rx = true;
-                Some(len)
-            } else {
-                None
-            }
-        };
-        if let Some(len) = popped {
-            let ethertype = u16::from_be_bytes([rx_buf[12], rx_buf[13]]);
-            if ethertype == ETHERTYPE_ARP {
+        let processed = rx_dispatch::RX_DISPATCH.try_lock().is_some_and(|_dispatch| {
+            let popped = {
                 let mut guard = NET_STACK.lock();
-                if let Some(updated_gw) =
-                    inspect_and_answer_arp(&mut guard.nic, &rx_buf[..len], src_mac)
-                {
-                    guard.gateway_mac = Some(updated_gw);
-                }
-            } else if is_icmp_echo_reply(&rx_buf[..len], seq) {
+                guard.nic.receive_frame(&mut rx_buf).inspect(|_| guard.live_wire_rx = true)
+            };
+            let Some(len) = popped else { return false; };
+            if is_icmp_echo_reply(&rx_buf[..len], seq) {
                 success = true;
-                break;
-            } else if len >= 34 && ethertype == ETHERTYPE_IPV4 && rx_buf[23] == IPPROTO_UDP {
-                let _ = rx_dispatch::parse_and_deliver_udp_frame(&rx_buf[..len]);
+            } else {
+                rx_dispatch::dispatch_frame(&rx_buf[..len], src_mac);
             }
-        } else {
+            true
+        });
+        if success {
+            break;
+        }
+        if !processed {
             let _ = rx_dispatch::wait_net_irq_brief(nic_ep, icmp_dl);
         }
     }
@@ -351,9 +343,15 @@ pub fn http_fetch_url(uri: &str) -> (NetPingResult, Vec<u8>) {
         "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: FipSOs/7.5\r\nConnection: close\r\n\r\n",
         path, host_header
     );
-    if tcp_client::send(sock_id, req.as_bytes()).is_err() {
-        let _ = tcp_client::close(sock_id);
-        return (ping_info, Vec::new());
+    let mut request = req.as_bytes();
+    while !request.is_empty() {
+        match tcp_client::send(sock_id, request) {
+            Ok(n) if n > 0 => request = &request[n..],
+            _ => {
+                let _ = tcp_client::close(sock_id);
+                return (ping_info, Vec::new());
+            }
+        }
     }
 
     let mut raw_resp = Vec::new();

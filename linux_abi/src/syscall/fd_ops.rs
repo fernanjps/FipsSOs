@@ -147,7 +147,13 @@ fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 
     }
     let displaced = replace_table_fd(table, newfd, cloned);
     drop(map);
-    if let Some(prev) = displaced { finish_orphan_nodes(alloc::vec![prev]); }
+    if let Some(prev) = displaced {
+        if prev.pipe.is_some() {
+            ostd::scheduler::wake_io_waiters();
+        } else {
+            finish_orphan_nodes(alloc::vec![prev]);
+        }
+    }
     newfd as i64
 }
 

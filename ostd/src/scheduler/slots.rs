@@ -226,6 +226,7 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     let slot = entry.slot;
     mark_slot_reclaimed_external(slot);
     reset_slot_ticks(slot);
+    super::sleep::clear_poll_retry(slot);
     if (slot as usize) < MAX_PROCESSES {
         FD_OWNER_SLOTS[slot as usize].store(slot, Ordering::Release);
         SMP_TASK_FLAGS[slot as usize].store(false, Ordering::Release);
@@ -368,6 +369,28 @@ pub fn set_slot_blocked(slot: u64, blocked: bool) {
     }
 }
 
+type PipeExitHandler = fn(u64) -> bool;
+static PIPE_EXIT_HANDLER: SpinLock<Option<PipeExitHandler>> = SpinLock::new(None);
+
+/// Registers a non-blocking callback that only closes pipe ends in the given FD table.
+pub fn register_pipe_exit_handler(handler: PipeExitHandler) {
+    *PIPE_EXIT_HANDLER.lock() = Some(handler);
+}
+
+// Called under SCHEDULER_LOCK before the departing slot becomes a zombie or can be recycled.
+pub(super) fn close_last_pipe_table(table: &mut [ProcessSlotDescriptor], slot: u64) -> bool {
+    let owner = slot_fd_owner(slot);
+    let has_peer = table.iter().any(|e| {
+        e.slot != slot && e.leader_slot == owner
+            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+    });
+    if has_peer {
+        return false;
+    }
+    let handler = *PIPE_EXIT_HANDLER.lock();
+    handler.is_some_and(|close| close(owner)) && super::sleep::wake_io_waiters_locked(table)
+}
+
 /// Marks a terminating process as `Zombie` (or auto-reaps if background/orphaned/thread).
 pub fn mark_process_exit(pid: u64, raw_status: i32) -> Option<(u64, u64)> {
     let active = super::active_slot();
@@ -383,7 +406,7 @@ pub fn mark_slot_exit(target_slot: u64, pid: u64, raw_status: i32) -> Option<(u6
 /// (`(code & 0xff) << 8` for `WIFEXITED`, or `sig & 0x7f` for `WIFSIGNALED`) and wakes waiting parent.
 pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) -> Option<(u64, u64)> {
     let mut freed_cr3s = Vec::new();
-    let mut wake_parent = false;
+    let mut wake_waiters = false;
     let res = {
         let mut table = SCHEDULER_LOCK.lock();
         let idx = table
@@ -398,6 +421,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         let auto_reap = table[idx].auto_reap || table[idx].is_thread || ppid <= 1;
         table[idx].cr3_phys = 0;
         table[idx].exit_code = wait_status;
+        wake_waiters |= close_last_pipe_table(&mut *table, slot);
         mark_slot_reclaimed_external(slot);
 
         if auto_reap {
@@ -411,7 +435,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
                 }
                 if let Some(sleep) = parent.sleep.as_mut().filter(|s| s.kind == super::SleepKind::WaitChild) {
                     sleep.deadline = 0;
-                    wake_parent = true;
+                    wake_waiters = true;
                 }
             }
         }
@@ -419,7 +443,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         Some((ppid, slot))
     };
     free_reaped_cr3s(freed_cr3s);
-    if wake_parent {
+    if wake_waiters {
         let _ = crate::arch::smp::send_ipi_all_excluding_self(crate::arch::idt::RESCHED_IPI_VECTOR as u8);
     }
     res

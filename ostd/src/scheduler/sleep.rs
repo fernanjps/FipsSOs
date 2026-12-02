@@ -1,4 +1,10 @@
 //! Park a syscall context until a monotonic PIT deadline, child exit, I/O wakeup, or signal.
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use super::{
+    active_slot_on, set_active_slot_on, ProcessSlotDescriptor, TaskSlotState, MAX_PROCESSES,
+    SCHEDULER_LOCK, SLOT_CONTEXTS, SLOT_DAEMON,
+};
 use crate::arch::{
     fpu::FpuState,
     idt::{timer_ticks, RESCHED_IPI_VECTOR},
@@ -6,9 +12,7 @@ use crate::arch::{
     smp::send_ipi_all_excluding_self,
     syscall::TrapFrame,
 };
-use super::{
-    active_slot_on, set_active_slot_on, TaskSlotState, SCHEDULER_LOCK, SLOT_CONTEXTS, SLOT_DAEMON,
-};
+use crate::sync::SpinLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SleepKind {
@@ -18,7 +22,10 @@ pub enum SleepKind {
         padding_ns: u32,
     },
     WaitChild,
-    RetryIo,
+    RetryIo {
+        epoch: u64,
+        poll_deadline: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -29,24 +36,84 @@ pub struct Sleep {
 
 impl Sleep {
     pub const fn timer(deadline: u64, remainder: u64, padding_ns: u32) -> Self {
-        Self { deadline, kind: SleepKind::Timer { remainder, padding_ns } }
+        Self {
+            deadline,
+            kind: SleepKind::Timer {
+                remainder,
+                padding_ns,
+            },
+        }
     }
 
     pub const fn wait_child(deadline: u64) -> Self {
-        Self { deadline, kind: SleepKind::WaitChild }
+        Self {
+            deadline,
+            kind: SleepKind::WaitChild,
+        }
     }
 
-    pub const fn retry_io(deadline: u64) -> Self {
-        Self { deadline, kind: SleepKind::RetryIo }
+    pub const fn retry_io(deadline: u64, epoch: u64) -> Self {
+        Self {
+            deadline,
+            kind: SleepKind::RetryIo {
+                epoch,
+                poll_deadline: None,
+            },
+        }
+    }
+
+    pub const fn retry_poll(deadline: u64, epoch: u64, expires_tsc: u64) -> Self {
+        Self {
+            deadline,
+            kind: SleepKind::RetryIo {
+                epoch,
+                poll_deadline: Some(expires_tsc),
+            },
+        }
     }
 }
 
-pub(crate) fn park(cpu: usize, frame: &TrapFrame, sleep: Sleep) {
+static IO_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+type PollCall = [u64; 6];
+static POLL_RETRIES: SpinLock<[Option<(PollCall, u64)>; MAX_PROCESSES]> =
+    SpinLock::new([None; MAX_PROCESSES]);
+
+pub fn io_wake_epoch() -> u64 {
+    IO_EPOCH.load(Ordering::Acquire)
+}
+
+/// Carries the original absolute timeout through a replay of this exact syscall.
+pub fn take_poll_deadline(frame: &TrapFrame) -> Option<u64> {
+    let slot = super::active_slot() as usize;
+    let call = [
+        frame.user_rip,
+        frame.user_rsp,
+        frame.rax,
+        frame.rdi,
+        frame.rsi,
+        frame.rdx,
+    ];
+    POLL_RETRIES.lock()[slot]
+        .take_if(|(saved, _)| *saved == call)
+        .map(|(_, deadline)| deadline)
+}
+
+pub(super) fn clear_poll_retry(slot: u64) {
+    POLL_RETRIES.lock()[slot as usize] = None;
+}
+
+pub(crate) fn park(cpu: usize, frame: &TrapFrame, mut sleep: Sleep) {
     let mut fpu = FpuState::new();
     fpu.save();
     let ctx =
         UserCpuContext::from_syscall_trap(frame, &fpu, crate::arch::syscall::get_user_fs_base());
     let mut table = SCHEDULER_LOCK.lock();
+    if let SleepKind::RetryIo { epoch, .. } = sleep.kind {
+        if epoch != io_wake_epoch() {
+            sleep.deadline = 0;
+        }
+    }
     let idx = active_slot_on(cpu) as usize;
     SLOT_CONTEXTS.lock()[idx] = ctx;
     let entry = &mut table[idx];
@@ -74,13 +141,17 @@ pub(super) fn finish(sleep: Option<Sleep>, ctx: &mut UserCpuContext) {
     }
     if let Some(sleep) = sleep {
         match sleep.kind {
-            SleepKind::Timer { remainder, padding_ns } => {
+            SleepKind::Timer {
+                remainder,
+                padding_ns,
+            } => {
                 let remaining = sleep.deadline.saturating_sub(timer_ticks());
                 ctx.tf.rax = 0;
                 if remaining != 0 {
                     ctx.tf.rax = (-4i64) as u64;
                     if remainder != 0 {
-                        let ns = (u128::from(remaining) * 10_000_000).saturating_sub(u128::from(padding_ns));
+                        let ns = (u128::from(remaining) * 10_000_000)
+                            .saturating_sub(u128::from(padding_ns));
                         let mut ts = [0u8; 16];
                         ts[..8].copy_from_slice(&((ns / 1_000_000_000) as u64).to_le_bytes());
                         ts[8..].copy_from_slice(&((ns % 1_000_000_000) as u64).to_le_bytes());
@@ -90,8 +161,17 @@ pub(super) fn finish(sleep: Option<Sleep>, ctx: &mut UserCpuContext) {
                     }
                 }
             }
-            SleepKind::WaitChild | SleepKind::RetryIo => {
+            SleepKind::WaitChild | SleepKind::RetryIo { .. } => {
                 if !has_pending_caught_signal() {
+                    if let SleepKind::RetryIo {
+                        poll_deadline: Some(deadline),
+                        ..
+                    } = sleep.kind
+                    {
+                        let tf = &ctx.tf;
+                        let call = [tf.rip, tf.rsp, tf.rax, tf.rdi, tf.rsi, tf.rdx];
+                        POLL_RETRIES.lock()[super::active_slot() as usize] = Some((call, deadline));
+                    }
                     // SYSCALL is two bytes. Keep RAX and all six argument registers for retry.
                     ctx.tf.rip -= 2;
                     return;
@@ -104,18 +184,26 @@ pub(super) fn finish(sleep: Option<Sleep>, ctx: &mut UserCpuContext) {
     crate::arch::sigframe::deliver_signal_to_context(ctx);
 }
 
-/// Wakes any Ring 3 task parked in cooperative pipe/I/O retry sleep.
-pub fn wake_io_waiters() {
+/// Publishes an I/O transition while holding the runqueue lock used by park().
+pub(super) fn wake_io_waiters_locked(table: &mut [ProcessSlotDescriptor]) -> bool {
+    IO_EPOCH.fetch_add(1, Ordering::Release);
     let mut woke = false;
-    {
-        let mut table = SCHEDULER_LOCK.lock();
-        for entry in table.iter_mut() {
-            if let Some(sleep) = entry.sleep.as_mut().filter(|s| s.kind == SleepKind::RetryIo && s.deadline != 0) {
-                sleep.deadline = 0;
-                woke = true;
-            }
+    for entry in table {
+        if let Some(sleep) = entry
+            .sleep
+            .as_mut()
+            .filter(|s| matches!(s.kind, SleepKind::RetryIo { .. }) && s.deadline != 0)
+        {
+            sleep.deadline = 0;
+            woke = true;
         }
     }
+    woke
+}
+
+/// Wakes any Ring 3 task parked in cooperative pipe/I/O retry sleep.
+pub fn wake_io_waiters() {
+    let woke = wake_io_waiters_locked(&mut *SCHEDULER_LOCK.lock());
     if woke {
         let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
     }
@@ -134,7 +222,10 @@ pub fn has_pending_caught_signal() -> bool {
 /// Resets caught signal dispositions (`handler > 1`) to `SIG_DFL` on POSIX `execve`, preserving `SIG_IGN`.
 pub fn reset_sigactions_for_exec(slot: u64) {
     let mut table = SCHEDULER_LOCK.lock();
-    if let Some(entry) = table.iter_mut().find(|e| e.slot == slot && e.state != TaskSlotState::Free) {
+    if let Some(entry) = table
+        .iter_mut()
+        .find(|e| e.slot == slot && e.state != TaskSlotState::Free)
+    {
         for action in &mut entry.sig_actions {
             if action.handler > 1 {
                 *action = Default::default();

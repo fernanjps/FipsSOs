@@ -2,13 +2,15 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::sync::SpinLock;
 use super::arp_ipv4::{
-    build_arp_frame, inspect_and_answer_arp, ipv4_transport_payload, l4_pseudo_checksum,
+    build_arp_frame, inspect_and_answer_arp, ipv4_transport_payload, l4_pseudo_checksum, parse_tcp_segment,
     ETHERTYPE_ARP, ETHERTYPE_IPV4, IPPROTO_TCP, IPPROTO_UDP,
 };
 use super::e1000::{irq_epoch, irq_epoch_ref, PKT_BUF_SIZE};
 use super::{current_gateway_ipv4, current_ipv4, FALLBACK_SLIRP_GW_MAC, NET_STACK};
 
+pub(super) static RX_DISPATCH: SpinLock<()> = SpinLock::new(());
 static NET_IRQ_WAKEUPS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -56,6 +58,10 @@ pub fn parse_and_deliver_udp_frame(frame: &[u8]) -> bool {
 /// Drains up to `max_frames` frames from `e1000e` DMA RX ring without holding `NET_STACK.lock()`
 /// across upper-layer UDP/TCP delivery callbacks.
 pub fn drain_nic_frames(max_frames: usize) -> usize {
+    let Some(_dispatch) = RX_DISPATCH.try_lock() else {
+        return 0;
+    };
+    super::tcp_server::reap_listeners();
     let mut processed = 0usize;
     let mut rx_buf = [0u8; PKT_BUF_SIZE];
     for _ in 0..max_frames {
@@ -78,27 +84,39 @@ pub fn drain_nic_frames(max_frames: usize) -> usize {
         };
         processed += 1;
         let frame = &rx_buf[..len];
-        if frame.len() < 14 {
-            continue;
-        }
-        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-        if ethertype == ETHERTYPE_ARP {
-            let mut guard = NET_STACK.lock();
-            if let Some(mac) = inspect_and_answer_arp(&mut guard.nic, frame, src_mac) {
-                guard.gateway_mac = Some(mac);
-            }
-        } else if ethertype == ETHERTYPE_IPV4 && frame.len() >= 34 {
-            let proto = frame[23];
-            if proto == IPPROTO_UDP {
-                let _ = parse_and_deliver_udp_frame(frame);
-            } else if proto == IPPROTO_TCP {
-                if !super::tcp_client::feed_client_socket(frame) {
-                    let _ = super::tcp_server::feed_listener_frame(frame, src_mac);
-                }
-            }
-        }
+        dispatch_frame(frame, src_mac);
     }
     processed
+}
+
+pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
+    if frame.len() < 14 {
+        return;
+    }
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    if ethertype == ETHERTYPE_ARP {
+        let mut guard = NET_STACK.lock();
+        if let Some(mac) = inspect_and_answer_arp(&mut guard.nic, frame, local_mac) {
+            guard.gateway_mac = Some(mac);
+        }
+    } else if ethertype == ETHERTYPE_IPV4 && frame.len() >= 34 {
+        match frame[23] {
+            IPPROTO_UDP => { let _ = parse_and_deliver_udp_frame(frame); }
+            IPPROTO_TCP => {
+                let Some(segment) = parse_tcp_segment(frame) else { return; };
+                let peer_mac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
+                if super::tcp_rx::feed_client_segment(&segment) {
+                    return;
+                }
+                if segment.dst_port == super::remote_shell::REMOTE_CONSOLE_PORT {
+                    super::remote_shell::feed_remote_console(&segment, local_mac, peer_mac);
+                } else {
+                    super::tcp_server::feed_listener_segment(&segment, local_mac, peer_mac);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Returns `(local_mac, gateway_mac)`, resolving via ARP without holding `NET_STACK.lock()`

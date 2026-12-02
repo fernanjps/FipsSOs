@@ -1,5 +1,5 @@
 /*
- * FipSOs v7.8 - sh_webpanel.c
+ * FipSOs v7.8.2 - sh_webpanel.c
  * Shell built-in `webpanel start|stop|status|token` controlling the Hybrid Node Web Panel.
  */
 
@@ -21,6 +21,15 @@ struct WebPanelCtl {
     uint64_t total_reqs;
     char token[128];
 };
+
+static int valid_token_chars(const char *token) {
+    for (const unsigned char *p = (const unsigned char *)token; *p; ++p) {
+        if (*p < 0x21 || *p > 0x7e) {
+            return 0;
+        }
+    }
+    return 1;
+}
 
 static void print_webpanel_usage(void) {
     printf("Uso: webpanel <start [puerto] | stop | status | token <nuevo_token>>\n");
@@ -51,7 +60,7 @@ void cmd_webpanel(int argc, char** argv) {
         }
         ctl.token[sizeof(ctl.token) - 1] = '\0';
         printf(
-            "\033[1;32m[webpanel]\033[0m Panel Web Hibrido FipSOs v7.8 ACTIVO en http://10.0.2.15:%u/\n"
+            "\033[1;32m[webpanel]\033[0m Panel Web Hibrido FipSOs v7.8.2 ACTIVO en el puerto %u\n"
             "           Token activo: %s\n",
             (unsigned)ctl.port,
             ctl.token
@@ -91,12 +100,15 @@ void cmd_webpanel(int argc, char** argv) {
     }
 
     if (strcmp(argv[1], "token") == 0) {
-        if (argc < 3 || !argv[2] || strlen(argv[2]) < 6) {
-            printf("\033[1;31m[webpanel]\033[0m Token invalido (minimo 6 caracteres ASCII imprimibles).\n");
+        const char *token = argc == 3 ? argv[2] : NULL;
+        size_t len = token ? strlen(token) : 0;
+        if (len < 6 || len >= sizeof(ctl.token)
+            || !valid_token_chars(token)) {
+            printf("\033[1;31m[webpanel]\033[0m Token invalido (6 a 127 caracteres ASCII visibles, sin espacios).\n");
             return;
         }
         ctl.op = 4;
-        snprintf(ctl.token, sizeof(ctl.token), "%s", argv[2]);
+        memcpy(ctl.token, token, len);
         if (ioctl(1, FIPSOS_IOCTL_WEBPANEL_CTL, &ctl) < 0) {
             printf("\033[1;31m[webpanel]\033[0m Error rotando token.\n");
             return;

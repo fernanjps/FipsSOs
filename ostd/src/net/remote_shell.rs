@@ -4,12 +4,9 @@
 //! reconnection support (handling new `SYN`, clean `FIN`, and abrupt `RST`).
 
 use crate::sync::SpinLock;
-use super::arp_ipv4::{
-    build_tcp_frame, inspect_and_answer_arp, ETHERTYPE_IPV4, IPPROTO_TCP,
-};
-use super::e1000::PKT_BUF_SIZE;
+use super::arp_ipv4::{build_tcp_frame, TcpSegment};
 use super::tcp_client::{
-    feed_client_socket, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
+    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN,
 };
 use super::{current_ipv4, read_tsc, NET_STACK};
 
@@ -21,6 +18,7 @@ struct RemoteConsoleState {
     active: bool,
     established: bool,
     welcome_sent: bool,
+    local_ip: [u8; 4],
     remote_ip: [u8; 4],
     remote_port: u16,
     local_mac: [u8; 6],
@@ -39,6 +37,7 @@ impl RemoteConsoleState {
             active: false,
             established: false,
             welcome_sent: false,
+            local_ip: [0; 4],
             remote_ip: [0; 4],
             remote_port: 0,
             local_mac: [0; 6],
@@ -56,6 +55,7 @@ impl RemoteConsoleState {
         self.active = false;
         self.established = false;
         self.welcome_sent = false;
+        self.local_ip = [0; 4];
         self.remote_ip = [0; 4];
         self.remote_port = 0;
         self.snd_nxt = 0;
@@ -86,78 +86,21 @@ impl RemoteConsoleState {
 
 static REMOTE_CONSOLE: SpinLock<RemoteConsoleState> = SpinLock::new(RemoteConsoleState::new());
 
-/// Polls `e1000e` NIC for incoming TCP frames targeting the remote console (port 2222),
-/// completing the 3-way handshake or buffering input data.
+/// Polls the shared NIC dispatcher, including the remote console on port 2222.
 pub fn poll_remote_console_tcp() {
-    for _ in 0..16 {
-        if !poll_one_remote_console_packet() {
-            break;
-        }
-    }
+    let _ = super::rx_dispatch::drain_nic_frames(16);
 }
 
-fn poll_one_remote_console_packet() -> bool {
-    let mut rx_buf = [0u8; PKT_BUF_SIZE];
-    let frame_info = {
-        let mut guard = match NET_STACK.try_lock() {
-            Some(g) => g,
-            None => return false,
-        };
-        if let Some(len) = guard.nic.receive_frame(&mut rx_buf) {
-            let src_mac = guard.nic.mac_address();
-            let _ = inspect_and_answer_arp(&mut guard.nic, &rx_buf[..len], src_mac);
-            Some((len, src_mac))
-        } else {
-            None
-        }
-    };
-
-    let Some((pkt_len, my_mac)) = frame_info else {
-        return false;
-    };
-
-    let frame = &rx_buf[..pkt_len];
-    // This poller shares the NIC's receive ring with the UDP socket path.
-    if super::rx_dispatch::parse_and_deliver_udp_frame(frame) {
-        return true;
+pub(super) fn feed_remote_console(segment: &TcpSegment<'_>, my_mac: [u8; 6], sender_mac: [u8; 6]) {
+    let my_ip = segment.dst_ip;
+    if my_ip != current_ipv4() && my_ip != super::LOCAL_IPV4 {
+        return;
     }
-    if frame.len() < 54 {
-        return true;
-    }
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    if ethertype != ETHERTYPE_IPV4 {
-        return true;
-    }
-    let ip_hdr = &frame[14..];
-    let ihl = ((ip_hdr[0] & 0x0F) as usize) * 4;
-    if ip_hdr.len() < ihl + 20 || ip_hdr[9] != IPPROTO_TCP {
-        return true;
-    }
-    let ip_total_len = (u16::from_be_bytes([ip_hdr[2], ip_hdr[3]]) as usize).min(frame.len() - 14);
-    let src_ip = [ip_hdr[12], ip_hdr[13], ip_hdr[14], ip_hdr[15]];
-    let dst_ip = [ip_hdr[16], ip_hdr[17], ip_hdr[18], ip_hdr[19]];
-    let my_ip = current_ipv4();
-    if dst_ip != my_ip && dst_ip != [255, 255, 255, 255] && dst_ip != [10, 0, 2, 15] {
-        return true;
-    }
-
-    let tcp_hdr = &ip_hdr[ihl..];
-    let src_port = u16::from_be_bytes([tcp_hdr[0], tcp_hdr[1]]);
-    let dst_port = u16::from_be_bytes([tcp_hdr[2], tcp_hdr[3]]);
-
-    if dst_port != REMOTE_CONSOLE_PORT {
-        if !feed_client_socket(frame) {
-            let _ = super::tcp_server::feed_listener_frame(frame, my_mac);
-        }
-        return true;
-    }
-
-    let seq_num = u32::from_be_bytes([tcp_hdr[4], tcp_hdr[5], tcp_hdr[6], tcp_hdr[7]]);
-    let _ack_num = u32::from_be_bytes([tcp_hdr[8], tcp_hdr[9], tcp_hdr[10], tcp_hdr[11]]);
-    let data_offset = ((tcp_hdr[12] >> 4) as usize) * 4;
-    let flags = tcp_hdr[13];
-    let payload_len = ip_total_len.saturating_sub(ihl + data_offset);
-    let sender_mac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
+    let src_ip = segment.src_ip;
+    let src_port = segment.src_port;
+    let seq_num = segment.header.seq_num;
+    let flags = segment.header.flags;
+    let payload_len = segment.payload.len();
 
     // 1. Connection initiation: SYN packet (supports infinite reconnection from any port/client)
     if (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0 {
@@ -171,6 +114,7 @@ fn poll_one_remote_console_packet() -> bool {
             state.active = true;
             state.established = true;
             state.welcome_sent = false;
+            state.local_ip = my_ip;
             state.remote_ip = src_ip;
             state.remote_port = src_port;
             state.local_mac = my_mac;
@@ -203,19 +147,21 @@ fn poll_one_remote_console_packet() -> bool {
             "[ostd::net::remote_shell] Remote Console TCP :2222: Nueva sesion aceptada desde {}.{}.{}.{}:{} (SYN+ACK)",
             src_ip[0], src_ip[1], src_ip[2], src_ip[3], src_port
         );
-        return true;
+        return;
     }
 
     // 2. Incoming data, ACK handshake completion, or FIN / RST on active connection
     let mut state = REMOTE_CONSOLE.lock();
-    if state.established && state.remote_port == src_port && state.remote_ip == src_ip {
+    if state.established && state.local_ip == my_ip
+        && state.remote_port == src_port && state.remote_ip == src_ip
+    {
         // Handle RST: immediate disconnect and reset to LISTEN
         if (flags & TCP_FLAG_RST) != 0 {
             state.reset_session();
             crate::early_println!(
                 "[ostd::net::remote_shell] Remote Console TCP :2222: Sesion reseteada por cliente (RST) -> Estado LISTEN"
             );
-            return true;
+            return;
         }
 
         // Handle FIN: orderly termination with ACK and return to LISTEN
@@ -244,13 +190,13 @@ fn poll_one_remote_console_packet() -> bool {
             crate::early_println!(
                 "[ostd::net::remote_shell] Remote Console TCP :2222: Sesion finalizada por cliente (FIN+ACK) -> Estado LISTEN"
             );
-            return true;
+            return;
         }
 
         // Check if welcome banner has not been transmitted yet (sent on 3-way ACK or first payload)
         if !state.welcome_sent && ((flags & TCP_FLAG_ACK) != 0 || payload_len > 0) {
             state.welcome_sent = true;
-            let welcome = b"\r\n=== Conectado a FipSOs v7.7.1 Remote Shell (TCP :2222) ===\r\nfipsos:/# ";
+            let welcome = b"\r\n=== Conectado a FipSOs v7.8.2 Remote Shell (TCP :2222) ===\r\nfipsos:/# ";
             let mut banner_frame = alloc::vec![0u8; 14 + 20 + 20 + welcome.len()];
             let flen = build_tcp_frame(
                 my_mac,
@@ -273,12 +219,14 @@ fn poll_one_remote_console_packet() -> bool {
         }
 
         // Buffer incoming data payload and acknowledge
-        if payload_len > 0 && ihl + data_offset + payload_len <= ip_hdr.len() {
-            let payload = &ip_hdr[ihl + data_offset..ihl + data_offset + payload_len];
-            for &b in payload {
+        if payload_len > 0 {
+            let overlap = state.rcv_nxt.wrapping_sub(seq_num) as usize;
+            let fresh = segment.payload.get(overlap..).unwrap_or_default();
+            let count = fresh.len().min(REMOTE_BUF_SIZE - state.rx_len);
+            for &b in &fresh[..count] {
                 state.push_byte(b);
             }
-            state.rcv_nxt = seq_num.wrapping_add(payload_len as u32);
+            state.rcv_nxt = state.rcv_nxt.wrapping_add(count as u32);
 
             let mut ack_pkt = [0u8; 64];
             let flen = build_tcp_frame(
@@ -300,10 +248,7 @@ fn poll_one_remote_console_packet() -> bool {
                 let _ = guard.nic.transmit_frame(&ack_pkt[..flen]);
             }
         }
-        return true;
     }
-
-    false
 }
 
 /// Pops a received byte from the TCP Remote Console stream buffer.
@@ -324,6 +269,7 @@ pub fn remote_console_broadcast(data: &[u8]) {
         let res = (
             state.local_mac,
             state.remote_mac,
+            state.local_ip,
             state.remote_ip,
             state.remote_port,
             state.snd_nxt,
@@ -333,8 +279,7 @@ pub fn remote_console_broadcast(data: &[u8]) {
         res
     };
 
-    let (src_mac, dst_mac, remote_ip, remote_port, snd_nxt, rcv_nxt) = snap;
-    let my_ip = current_ipv4();
+    let (src_mac, dst_mac, my_ip, remote_ip, remote_port, snd_nxt, rcv_nxt) = snap;
     let mut frame = alloc::vec![0u8; 14 + 20 + 20 + data.len()];
     let wire_len = build_tcp_frame(
         src_mac,

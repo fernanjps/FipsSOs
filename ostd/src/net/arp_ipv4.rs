@@ -349,7 +349,16 @@ pub(super) fn ipv4_transport_payload(frame: &[u8], protocol: u8) -> Option<([u8;
     Some((src_ip, dst_ip, &ip_hdr[ihl..ip_total_len]))
 }
 
-pub(super) fn parse_tcp_segment(frame: &[u8]) -> Option<([u8; 4], [u8; 4], u16, u16, TcpParsedHeader, &[u8])> {
+pub(super) struct TcpSegment<'a> {
+    pub src_ip: [u8; 4],
+    pub dst_ip: [u8; 4],
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub header: TcpParsedHeader,
+    pub payload: &'a [u8],
+}
+
+pub(super) fn parse_tcp_segment(frame: &[u8]) -> Option<TcpSegment<'_>> {
     let (src_ip, dst_ip, tcp_hdr) = ipv4_transport_payload(frame, IPPROTO_TCP)?;
     if tcp_hdr.len() < 20 || l4_pseudo_checksum(src_ip, dst_ip, IPPROTO_TCP, tcp_hdr) != 0 {
         return None;
@@ -366,16 +375,16 @@ pub(super) fn parse_tcp_segment(frame: &[u8]) -> Option<([u8; 4], [u8; 4], u16, 
     let flags = tcp_hdr[13];
     let window = u16::from_be_bytes([tcp_hdr[14], tcp_hdr[15]]);
 
-    Some((
+    Some(TcpSegment {
         src_ip, dst_ip, src_port, dst_port,
-        TcpParsedHeader {
+        header: TcpParsedHeader {
             seq_num,
             ack_num,
             flags,
             window,
         },
-        &tcp_hdr[data_offset..],
-    ))
+        payload: &tcp_hdr[data_offset..],
+    })
 }
 
 pub fn parse_tcp_frame(
@@ -385,8 +394,8 @@ pub fn parse_tcp_frame(
     expected_local_port: u16,
     expected_remote_port: u16,
 ) -> Option<(TcpParsedHeader, &[u8])> {
-    let (src_ip, dst_ip, src_port, dst_port, header, payload) = parse_tcp_segment(frame)?;
-    (src_ip == expected_remote_ip && dst_ip == expected_local_ip
-        && src_port == expected_remote_port && dst_port == expected_local_port)
-        .then_some((header, payload))
+    let segment = parse_tcp_segment(frame)?;
+    (segment.src_ip == expected_remote_ip && segment.dst_ip == expected_local_ip
+        && segment.src_port == expected_remote_port && segment.dst_port == expected_local_port)
+        .then_some((segment.header, segment.payload))
 }

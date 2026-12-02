@@ -143,7 +143,7 @@ pub fn sys_sendto(
     fd: u64,
     buf_user_vaddr: u64,
     len: usize,
-    _flags: u64,
+    flags: u64,
     dest_addr: u64,
     addr_len: u64,
 ) -> i64 {
@@ -173,7 +173,8 @@ pub fn sys_sendto(
                 Err(e) => e,
             };
         }
-        return match ostd::net::tcp::send(sock_id, &kernel_buf) {
+        let nonblock = (flags & 0x40) != 0 || node_is_nonblock(fd);
+        return match ostd::net::tcp::send_with_mode(sock_id, &kernel_buf, nonblock) {
             Ok(n) => n as i64,
             Err(e) => e,
         };

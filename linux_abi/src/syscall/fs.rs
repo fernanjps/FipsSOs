@@ -211,7 +211,7 @@ fn close_socket_node(fd: u64, sid: u64) {
             close_hw_sock = true;
         }
     }
-    if close_hw_sock {
+    if close_hw_sock && !super::httpd_bg::owns_listener(sid) {
         let _ = ostd::net::close_any_socket(sid);
     }
 }
@@ -494,7 +494,7 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         return crate::container::dispatch_container_ioctl(arg);
     }
     if request == crate::vfs::FIPSOS_IOCTL_WEBPANEL_CTL {
-        if let Err(e) = super::sandbox::check_net_sandbox() {
+        if let Err(e) = super::sandbox::check_cap(kernel_objects::CAP_NET | kernel_objects::CAP_FS_READ) {
             return e;
         }
         return match super::httpd_bg::handle_webpanel_ioctl(arg) {
