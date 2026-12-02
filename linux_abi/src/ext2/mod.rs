@@ -116,6 +116,7 @@ fn part_dev_path(dev: BlockDeviceId, index: u8) -> String {
     match dev {
         BlockDeviceId::Nvme0n1 => format!("/dev/nvme0n1p{}", index),
         BlockDeviceId::Sata0 => format!("/dev/sda{}", index),
+        BlockDeviceId::Usb0 => format!("/dev/usb0p{}", index),
     }
 }
 

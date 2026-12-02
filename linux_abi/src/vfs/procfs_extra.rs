@@ -84,6 +84,11 @@ pub fn build_mounts_text() -> String {
     } else {
         ""
     };
+    let usb_line = if crate::fat32::is_usb_mounted() {
+        "/dev/usb0 /mnt/usb0 vfat rw 0 0\n"
+    } else {
+        ""
+    };
     let ext2_line = if crate::ext2::is_mounted() {
         alloc::format!("{} /mnt/ext2 ext2 rw,relatime 0 0\n", crate::ext2::mount_dev_name())
     } else {
@@ -95,10 +100,12 @@ pub fn build_mounts_text() -> String {
          {}\
          {}\
          {}\
+         {}\
          proc /proc proc rw 0 0\n\
          devtmpfs /dev devtmpfs rw 0 0\n",
         fat_line,
         nvme_line,
+        usb_line,
         ext2_line
     )
 }

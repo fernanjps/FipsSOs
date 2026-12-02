@@ -284,6 +284,7 @@ pub fn build_partitions_text() -> String {
             let pname = match d.id {
                 BlockDeviceId::Nvme0n1 => format!("nvme0n1p{}", p.index),
                 BlockDeviceId::Sata0 => format!("sda{}", p.index),
+                BlockDeviceId::Usb0 => format!("usb0p{}", p.index),
             };
             let _ = writeln!(out, "{:>4} {:>5} {:>9} {}", d.major, p.index as u32, pblocks_1k, pname);
         }

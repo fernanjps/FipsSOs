@@ -20,6 +20,7 @@ pub use partition::{Fat32Partition, PartitionScheme};
 
 pub const FAT32_MOUNT_POINT: &str = "/mnt/fat0";
 pub const NVME_MOUNT_POINT: &str = "/mnt/nvme0";
+pub const USB_MOUNT_POINT: &str = "/mnt/usb0";
 
 /// Parámetros BPB calculados para un volumen FAT32 montado.
 #[derive(Debug, Clone, Copy)]
@@ -37,7 +38,7 @@ pub struct Fat32Volume {
     pub total_clusters: u32,
 }
 
-static FAT32_VOLUMES: SpinLock<[Option<Fat32Volume>; 2]> = SpinLock::new([None, None]);
+static FAT32_VOLUMES: SpinLock<[Option<Fat32Volume>; 3]> = SpinLock::new([None, None, None]);
 
 fn parse_bpb(partition: Fat32Partition) -> Result<Fat32Volume, &'static str> {
     let mut bpb = [0u8; 512];
@@ -99,6 +100,10 @@ fn split_mount_path(vfs_path: &str) -> Option<(usize, &str)> {
         Some((1, ""))
     } else if let Some(rel) = vfs_path.strip_prefix("/mnt/nvme0/") {
         Some((1, rel))
+    } else if vfs_path == USB_MOUNT_POINT {
+        Some((2, ""))
+    } else if let Some(rel) = vfs_path.strip_prefix("/mnt/usb0/") {
+        Some((2, rel))
     } else {
         None
     }
@@ -244,6 +249,65 @@ pub fn is_mounted() -> bool {
 
 pub fn is_nvme_mounted() -> bool {
     volume_at(1).is_some()
+}
+
+pub fn is_usb_mounted() -> bool {
+    volume_at(2).is_some()
+}
+
+/// Detecta y monta automáticamente una partición FAT32 (GPT, MBR o superfloppy raw en LBA 0)
+/// desde USB Mass Storage (`BlockDeviceId::Usb0`) en `/mnt/usb0`.
+pub fn mount_usb_fat32() -> Option<Fat32Volume> {
+    if !ostd::storage::is_device_ready(BlockDeviceId::Usb0) {
+        return None;
+    }
+    let total_usb = ostd::storage::device_total_sectors(BlockDeviceId::Usb0);
+    let mut candidates = alloc::vec::Vec::new();
+    for p in ostd::storage::gpt::list_partitions() {
+        if p.dev == BlockDeviceId::Usb0 && p.total_sectors >= 64 {
+            candidates.push((
+                if p.is_gpt { PartitionScheme::Gpt } else { PartitionScheme::Mbr },
+                p.index,
+                p.start_lba,
+                p.total_sectors,
+            ));
+        }
+    }
+    if total_usb >= 64 {
+        candidates.push((PartitionScheme::Superfloppy, 0, 0, total_usb));
+    }
+
+    for (scheme, index, start_lba, sectors) in candidates {
+        let Some(fat_part) = partition::validate_fat32_candidate(
+            BlockDeviceId::Usb0,
+            scheme,
+            index,
+            start_lba,
+            sectors,
+        ) else {
+            continue;
+        };
+        if let Ok(vol) = parse_bpb(fat_part) {
+            let mib = (vol.partition.total_sectors.saturating_mul(512)) / (1024 * 1024);
+            ostd::early_println!(
+                "[FAT32] USB Mass Storage ({} #{}, LBA={}, {} MiB) montado en {}",
+                vol.partition.scheme.as_str(),
+                vol.partition.index,
+                vol.partition.start_lba,
+                mib,
+                USB_MOUNT_POINT
+            );
+            ostd::fb_println!(
+                "[FAT32] USB Mass Storage montado en {} ({} MiB)",
+                USB_MOUNT_POINT,
+                mib
+            );
+            FAT32_VOLUMES.lock()[2] = Some(vol);
+            ostd::bus::usb::msc::set_mount_info(true, "fat32");
+            return Some(vol);
+        }
+    }
+    None
 }
 
 pub fn is_dir(vfs_path: &str) -> bool {

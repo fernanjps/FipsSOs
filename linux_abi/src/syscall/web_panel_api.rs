@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Authenticated REST API for the FipSOs v7.9.1 Hybrid Node Web Panel.
+//! Authenticated REST API for the FipSOs v8.0 Hybrid Node Web Panel.
 //! Endpoints: `/api/status`, `/api/caps`, `/api/apps`, `/api/exec`.
 
 use alloc::format;
@@ -57,6 +57,8 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     let usb = ostd::bus::usb::snapshot_all();
     let usb_present = |kind| usb.iter().any(|controller| controller.kind == kind);
     let xhci_tel = ostd::bus::usb::xhci::snapshot();
+    let msc = ostd::bus::usb::msc::snapshot();
+    let r8169_st = ostd::net::r8169_self_test();
     let nic_drv = ostd::net::active_driver_name();
     let nic_link = ostd::net::snapshot().link_up;
     let pending_nic = ostd::net::pending_realtek_gbe().map_or("", |(_, lbl)| lbl);
@@ -69,12 +71,14 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     };
 
     format!(
-        "{{\"version\":\"7.9.1-FipSOs\",\"banner\":\"FipSOs v7.9.1 Hybrid Node\",\"mode\":\"{}\",\
+        "{{\"version\":\"8.0.0-FipSOs\",\"banner\":\"FipSOs v8.0 Hybrid Node\",\"mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
-         \"drivers\":{{\"nic_driver\":\"{}\",\"nic_link\":{},\"e1000e\":{},\"rtl8139\":{},\"pending_nic\":\"{}\",\
+         \"drivers\":{{\"nic_driver\":\"{}\",\"nic_link\":{},\"e1000e\":{},\"r8169\":{},\"rtl8139\":{},\"pending_nic\":\"{}\",\
+         \"r8169_self_test\":{{\"passed\":{},\"checks\":{},\"total\":{}}},\
          \"ahci\":{},\"nvme\":{},\"xhci\":{},\"ohci\":{},\"ehci\":{},\
          \"xhci_hid\":{{\"kbd\":{},\"mouse\":{},\"kbd_events\":{},\"mouse_events\":{},\"events\":{}}},\
+         \"usb_msc\":{{\"present\":{},\"mounted\":{},\"mount_point\":\"{}\",\"fs\":\"{}\",\"vendor\":\"{}\",\"product\":\"{}\",\"capacity_mib\":{}}},\
          \"ip\":\"{}.{}.{}.{}\",\"gw\":\"{}.{}.{}.{}\"}},\
          \"webpanel\":{{\"port\":{},\"active_conns\":{},\"total_requests\":{}}}}}\n",
         mode,
@@ -88,8 +92,12 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
         nic_drv,
         nic_link,
         nic_drv == "e1000e" && nic_link,
+        nic_drv == "r8169" && nic_link,
         nic_drv == "rtl8139" && nic_link,
         json_escape(pending_nic),
+        r8169_st.passed,
+        r8169_st.checks_passed,
+        r8169_st.checks_total,
         sensors.ahci_ok,
         nvme_ok,
         usb_present(UsbControllerKind::Xhci),
@@ -100,6 +108,13 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
         xhci_tel.hid_kbd_events,
         xhci_tel.hid_mouse_events,
         xhci_tel.hid_total_events,
+        msc.present,
+        msc.mounted,
+        json_escape(msc.mount_point),
+        json_escape(msc.fs_kind),
+        json_escape(&msc.vendor),
+        json_escape(&msc.product),
+        msc.capacity_mib,
         ip[0], ip[1], ip[2], ip[3],
         gw[0], gw[1], gw[2], gw[3],
         port,

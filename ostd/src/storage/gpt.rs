@@ -348,6 +348,7 @@ pub fn init_gpt_single_partition_if_blank(dev: BlockDeviceId) -> Result<Option<B
     let dev_name = match dev {
         BlockDeviceId::Sata0 => "sda",
         BlockDeviceId::Nvme0n1 => "nvme0n1",
+        BlockDeviceId::Usb0 => "usb0",
     };
     crate::early_println!(
         "[GPT] Tabla UEFI GPT en {} (p1={}..{}, p2={}..{}, CRC32={:#x})",
@@ -490,10 +491,10 @@ pub fn parse_mbr_partitions(dev: BlockDeviceId) -> Vec<BlockPartition> {
     parts
 }
 
-/// Scans all ready block devices (`Sata0`, `Nvme0n1`) and updates the GPT/MBR partition registry.
+/// Scans all ready block devices (`Sata0`, `Nvme0n1`, `Usb0`) and updates the GPT/MBR partition registry.
 pub fn scan_all_partitions() {
     let mut all = Vec::new();
-    for dev in [BlockDeviceId::Sata0, BlockDeviceId::Nvme0n1] {
+    for dev in [BlockDeviceId::Sata0, BlockDeviceId::Nvme0n1, BlockDeviceId::Usb0] {
         let gpt_parts = parse_gpt_partitions(dev);
         if !gpt_parts.is_empty() {
             all.extend(gpt_parts);

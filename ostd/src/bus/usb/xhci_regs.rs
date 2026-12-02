@@ -42,6 +42,8 @@ pub const TRB_TYPE_DISABLE_SLOT: u32 = 10;
 pub const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_TYPE_CONFIGURE_ENDPOINT: u32 = 12;
 pub const TRB_TYPE_EVALUATE_CONTEXT: u32 = 13;
+pub const TRB_TYPE_RESET_ENDPOINT: u32 = 14;
+pub const TRB_TYPE_SET_TR_DEQUEUE: u32 = 16;
 pub const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
 pub const TRB_TYPE_CMD_COMPLETION: u32 = 33;
 
@@ -107,6 +109,10 @@ pub(super) struct ProducerRing {
 impl ProducerRing {
     pub const fn new(virt: VirtAddr, phys: u64, usable: usize) -> Self {
         Self { virt, phys, usable, next: 0, cycle: 1 }
+    }
+
+    pub const fn dequeue_ptr(&self) -> u64 {
+        (self.phys + (self.next as u64) * 16) | (self.cycle as u64)
     }
 
     /// The caller keeps at most one command or transfer outstanding on this ring.

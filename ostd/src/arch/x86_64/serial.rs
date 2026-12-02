@@ -94,28 +94,46 @@ pub fn emergency_force_unlock() {
     SERIAL_LOCK.store(false, Ordering::Release);
 }
 
+/// Acquires the global COM1 spinlock with local IRQs disabled to prevent SMP byte interleaving
+/// or same-CPU timer preemption while emitting a complete line or buffer.
+fn with_serial_lock<F: FnOnce(&mut SerialPort)>(f: F) {
+    init();
+    crate::arch::without_interrupts(|| {
+        let mut lock_timeout: u32 = 2_000_000;
+        while SERIAL_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+            lock_timeout -= 1;
+            if lock_timeout == 0 {
+                return;
+            }
+        }
+        let mut port = SerialPort::new_com1();
+        f(&mut port);
+        SERIAL_LOCK.store(false, Ordering::Release);
+    });
+}
+
+/// Atomically writes a complete byte slice to COM1 under an IRQ-safe SMP spinlock.
+pub fn write_bytes_atomic(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    with_serial_lock(|port| {
+        for &b in bytes {
+            port.send_byte(b);
+        }
+    });
+}
+
 /// Internal formatting entrypoint used by `ostd::early_print!` and `ostd::early_println!`.
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments<'_>) {
-    init();
-
-    // Acquire simple atomic spinlock to prevent interleaved serial output
-    let mut lock_timeout: u32 = 100_000;
-    while SERIAL_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-        lock_timeout -= 1;
-        if lock_timeout == 0 {
-            return;
-        }
-    }
-
-    let mut port = SerialPort::new_com1();
-    let _ = port.write_fmt(args);
-
-    SERIAL_LOCK.store(false, Ordering::Release);
+    with_serial_lock(|port| {
+        let _ = port.write_fmt(args);
+    });
 }
 
 /// Attempts a non-blocking read of a single byte from the COM1 (`0x3F8`) receive buffer.

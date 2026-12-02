@@ -322,18 +322,53 @@ pub fn probe_e1000_nic() -> Option<(PciDevice, u64, u16)> {
     found
 }
 
-/// Identifies bare-metal Realtek Gigabit/2.5GbE PCIe NICs (`0x10EC:0x8168/0x8111/0x8136/0x8125`).
+/// Identifies bare-metal Realtek Gigabit/2.5GbE PCIe NICs (`0x10EC:0x8168/0x8111/0x8136/0x8125/0x8169`).
 pub const fn realtek_gbe_pending_label(vendor_id: u16, device_id: u16) -> Option<&'static str> {
     if vendor_id != 0x10EC {
         return None;
     }
     match device_id {
-        0x8168 => Some("Realtek RTL8168/8111 GbE (r8169-pending)"),
-        0x8111 => Some("Realtek RTL8111 GbE (r8169-pending)"),
-        0x8136 => Some("Realtek RTL810xE FE (r8169-pending)"),
-        0x8125 => Some("Realtek RTL8125 2.5GbE (r8169-pending)"),
+        0x8168 => Some("Realtek RTL8168/8111 GbE (r8169)"),
+        0x8111 => Some("Realtek RTL8111 GbE (r8169)"),
+        0x8136 => Some("Realtek RTL810xE FE (r8169)"),
+        0x8125 => Some("Realtek RTL8125 2.5GbE (r8169)"),
+        0x8169 => Some("Realtek RTL8169 GbE (r8169)"),
         _ => None,
     }
+}
+
+/// Reads a 32-bit or 64-bit MMIO BAR at `bar_offset` (`0x10` for BAR0, `0x18` for BAR2).
+pub fn read_mmio_bar_at(bus: u8, device: u8, function: u8, bar_offset: u8) -> Option<u64> {
+    let low = pci_read_u32(bus, device, function, bar_offset);
+    if low == 0xFFFF_FFFF || (low & 0x1) != 0 {
+        return None;
+    }
+    let bar_type = (low >> 1) & 0x3;
+    let phys = if bar_type == 0x2 {
+        let high = pci_read_u32(bus, device, function, bar_offset + 4);
+        ((high as u64) << 32) | ((low & 0xFFFF_FFF0) as u64)
+    } else {
+        (low & 0xFFFF_FFF0) as u64
+    };
+    if phys == 0 { None } else { Some(phys) }
+}
+
+/// Probes the PCI/PCIe bus for a Realtek `r8169` family NIC (`0x10EC:0x8168/8111/8136/8125/8169`).
+pub fn probe_r8169_nic() -> Option<(PciDevice, u64, u16)> {
+    let mut found = None;
+    for_each_pci_func(|dev| {
+        if realtek_gbe_pending_label(dev.vendor_id, dev.device_id).is_some() {
+            let pci_cmd = enable_bus_master_and_mmio(dev.bus, dev.device, dev.function);
+            let mmio_phys = read_mmio_bar_at(dev.bus, dev.device, dev.function, 0x18)
+                .or_else(|| read_mmio_bar_at(dev.bus, dev.device, dev.function, 0x10));
+            if let Some(phys) = mmio_phys {
+                found = Some((dev, phys, pci_cmd));
+                return true;
+            }
+        }
+        false
+    });
+    found
 }
 
 /// Updates command bits without acknowledging write-one-to-clear PCI status bits.

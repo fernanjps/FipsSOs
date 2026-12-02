@@ -366,6 +366,10 @@ impl CapabilityVfs {
             self.directories.insert(String::from("/mnt"));
             self.directories.insert(String::from("/mnt/ext2"));
         }
+        if crate::fat32::mount_usb_fat32().is_some() {
+            self.directories.insert(String::from("/mnt"));
+            self.directories.insert(String::from("/mnt/usb0"));
+        }
 
         // 1. Mount /proc and /sys nodes lazily (content generated on open/read via dynamic_sysfs_text)
         ostd::early_println!("[VFS] Montando /proc y /sys...");
@@ -428,6 +432,7 @@ impl CapabilityVfs {
             let ppath = match part.dev {
                 ostd::storage::BlockDeviceId::Nvme0n1 => alloc::format!("/dev/nvme0n1p{}", part.index),
                 ostd::storage::BlockDeviceId::Sata0 => alloc::format!("/dev/sda{}", part.index),
+                ostd::storage::BlockDeviceId::Usb0 => alloc::format!("/dev/usb0p{}", part.index),
             };
             let psz = part.total_sectors.saturating_mul(512) as usize;
             self.record_parent_dirs(&ppath);

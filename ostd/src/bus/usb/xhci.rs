@@ -297,6 +297,99 @@ pub fn pop_hid_byte() -> Option<u8> {
     Some(byte)
 }
 
+unsafe fn dispatch_other_event(
+    slots: &mut [super::xhci_enum::XhciHidSlot],
+    dbbase: crate::mm::VirtAddr,
+    ev: &super::xhci_regs::Event,
+    input: &mut InputBatch,
+) {
+    if ev.kind() != TRB_TYPE_TRANSFER_EVENT {
+        return;
+    }
+    let Some(slot) = slots.iter_mut().find(|s| s.slot_id == ev.slot()) else { return; };
+    let mut report = [0u8; 64];
+    let Some(len) = slot.finish_report(ev, &mut report) else { return; };
+    slot.arm(dbbase);
+    match slot.kind() {
+        Some(HidDeviceKind::Keyboard) if len == 8 => {
+            KBD_EVENTS.fetch_add(1, Ordering::Relaxed);
+            handle_hid_kbd_report(
+                slot,
+                &report[..len],
+                &mut input.keys,
+                &mut input.key_count,
+                &mut input.gui,
+                &mut input.gui_count,
+            );
+        }
+        Some(HidDeviceKind::Mouse) => {
+            if let Some(mouse) = parse_hid_mouse_report(&report[..len]) {
+                if input.mouse_count < input.mouse.len() {
+                    MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed);
+                    input.mouse(mouse);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn msc_read_sectors(lba: u64, sector_count: usize, dst: &mut [u8]) -> Result<(), &'static str> {
+    let _drain = DRAIN.lock();
+    let mut input = InputBatch::new();
+    let res = {
+        let mut guard = DRIVER.lock();
+        let Some(driver) = guard.as_mut() else {
+            return Err("xHCI no inicializado");
+        };
+        if driver.controller.halted {
+            return Err("xHCI detenido");
+        }
+        let Some(dma) = driver.controller.dma.as_mut() else {
+            return Err("xHCI DMA no disponible");
+        };
+        let Some(msc) = dma.msc.as_mut() else {
+            return Err("Dispositivo USB Mass Storage no presente");
+        };
+        let dbbase = dma.rings.dbbase;
+        let slots = &mut dma.slots;
+        let mut on_other = |ev: &super::xhci_regs::Event| unsafe {
+            dispatch_other_event(slots, dbbase, ev, &mut input);
+        };
+        unsafe { msc.read_sectors_inner(&mut dma.rings, lba, sector_count, dst, &mut on_other) }
+    };
+    input.emit();
+    res
+}
+
+pub(super) fn msc_write_sectors(lba: u64, sector_count: usize, src: &[u8]) -> Result<(), &'static str> {
+    let _drain = DRAIN.lock();
+    let mut input = InputBatch::new();
+    let res = {
+        let mut guard = DRIVER.lock();
+        let Some(driver) = guard.as_mut() else {
+            return Err("xHCI no inicializado");
+        };
+        if driver.controller.halted {
+            return Err("xHCI detenido");
+        }
+        let Some(dma) = driver.controller.dma.as_mut() else {
+            return Err("xHCI DMA no disponible");
+        };
+        let Some(msc) = dma.msc.as_mut() else {
+            return Err("Dispositivo USB Mass Storage no presente");
+        };
+        let dbbase = dma.rings.dbbase;
+        let slots = &mut dma.slots;
+        let mut on_other = |ev: &super::xhci_regs::Event| unsafe {
+            dispatch_other_event(slots, dbbase, ev, &mut input);
+        };
+        unsafe { msc.write_sectors_inner(&mut dma.rings, lba, sector_count, src, &mut on_other) }
+    };
+    input.emit();
+    res
+}
+
 pub fn snapshot() -> XhciTelemetry {
     let guard = DRIVER.lock();
     let Some(driver) = guard.as_ref() else {

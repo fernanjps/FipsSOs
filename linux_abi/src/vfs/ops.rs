@@ -83,7 +83,7 @@ impl CapabilityVfs {
             self.devices.insert(fd, node);
             return Ok(fd);
         }
-        if crate::fat32::is_fat32_path(&path) && path != "/mnt/fat0" && path != "/mnt/nvme0" {
+        if crate::fat32::is_fat32_path(&path) && path != "/mnt/fat0" && path != "/mnt/nvme0" && path != "/mnt/usb0" {
             return self.open_backing_fs(&path, flags, false);
         }
 
@@ -534,7 +534,7 @@ impl CapabilityVfs {
             super::page_cache::overlay_read(&norm, 0, &mut data);
             return Ok(data);
         }
-        if crate::fat32::is_fat32_path(&norm) && norm != "/mnt/fat0" && norm != "/mnt/nvme0" {
+        if crate::fat32::is_fat32_path(&norm) && norm != "/mnt/fat0" && norm != "/mnt/nvme0" && norm != "/mnt/usb0" {
             let mut data = crate::fat32::read_file(&norm).map_err(|_| -2i64)?;
             super::page_cache::overlay_read(&norm, 0, &mut data);
             return Ok(data);

@@ -151,6 +151,9 @@ pub fn init() {
     crate::net::init();
     crate::storage::init();
     crate::bus::xhci::init();
+    if crate::bus::usb::msc::is_msc_ready() {
+        let _ = crate::storage::gpt::scan_all_partitions();
+    }
 
     if let Some(initramfs) = initramfs_slice() {
         crate::early_println!(

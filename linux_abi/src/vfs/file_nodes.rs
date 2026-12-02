@@ -278,7 +278,7 @@ impl CapabilityVfs {
     /// Truncates an arbitrary path (`truncate`).
     pub fn truncate_path(&mut self, raw_path: &str, new_len: usize) -> Result<(), i64> {
         let norm = normalize_path(raw_path);
-        let is_fat = crate::fat32::is_fat32_path(&norm) && norm != "/mnt/fat0" && norm != "/mnt/nvme0";
+        let is_fat = crate::fat32::is_fat32_path(&norm) && norm != "/mnt/fat0" && norm != "/mnt/nvme0" && norm != "/mnt/usb0";
         let is_ext2 = crate::ext2::split_ext2_path(&norm).is_some() && norm != "/mnt/ext2";
         if is_fat || is_ext2 {
             let mut data = if is_ext2 {

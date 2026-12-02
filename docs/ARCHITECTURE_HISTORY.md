@@ -176,6 +176,19 @@ Probe exit 68 compared a TSC-driven poll timeout with elapsed CLOCK_MONOTONIC ti
 
 The warning-denied Rust check and the USB image build with strict C/C++ warnings passed. The v7.9 QEMU suite exercised HID ring wraps, recovered three device DMA frames after Disable Slot, verified Intel priority with both NICs installed, and ran RTL8139 with 4.5 GiB of guest RAM. It measured UsedFr delta = +0 frames across GUI and panel lifecycles. The v7.5 suite passed the timed pipe probe and the real Alpine package installation, with 13,397 frames both before and after the fork and pipe probe.
 
+### v8.0 — USB Mass Storage BOT/SCSI (`/mnt/usb0`), Realtek Gigabit `r8169` & Atomic SMP Serial
+
+- **USB Mass Storage over xHCI 3.0 (`ostd/src/bus/usb/msc.rs`, `xhci_enum.rs`, `xhci.rs`, `ostd/src/storage/{block,cache,gpt}.rs`, `linux_abi/src/fat32/mod.rs`):**
+  - Extended xHCI root port enumeration to coexist across USB HID Keyboard, USB HID Mouse, and USB Mass Storage BOT (`bInterfaceClass = 0x08`, `bInterfaceSubClass = 0x06`, `bInterfaceProtocol = 0x50`) on the same bus and Event Ring without dropping HID reports during Bulk I/O.
+  - Configured independent Bulk IN / Bulk OUT Transfer Rings and implemented Bulk-Only Transport (31-byte CBW -> DMA data phase -> 13-byte CSW with `USBS`/tag validation and `Reset Endpoint` / `CLEAR_FEATURE` / `Set TR Dequeue` STALL recovery) plus SCSI `INQUIRY`, `TEST UNIT READY`, `REQUEST SENSE`, `READ CAPACITY (10)`, `READ (10)` and `WRITE (10)`.
+  - Added `BlockDeviceId::Usb0` (`/dev/usb0`) to the block cache, partition scanner, and multi-volume FAT32 VFS mount table, auto-mounting MBR/GPT/raw USB volumes at `/mnt/usb0` with full read/write/`sync` persistence.
+- **Realtek Gigabit / 2.5GbE `r8169` Bare-Metal Driver (`ostd/src/net/r8169.rs`, `hal.rs`, `pcie.rs`):**
+  - Replaced `r8169-pending` with a full PCIe MMIO (BAR2/BAR0) + 64-bit DMA ring (`TNPDS` / `RDSAR`, `OWN`/`EOR`/`FS`/`LS`, `PHYSTATUS`) driver for Realtek `0x10EC:{0x8168, 0x8111, 0x8136, 0x8125, 0x8169}`, integrated into `ActiveNic` with priority `e1000e` -> `r8169` -> `rtl8139`.
+  - Added deterministic hardware-free `r8169_self_test` verifying PCI ID matching, >4 GiB 64-bit descriptor packing, flag bits, and ring wraparound, reported live in `/sys/fipsos/hwmon` and `/api/status`.
+- **Atomic SMP Serial & Unified `v8.0` Telemetry (`ostd/src/arch/x86_64/serial.rs`, `devfs_sysfs.rs`, `web_panel_api.rs`, `web_panel_ui.rs`, `test_v80_usb_storage_r8169.py`):**
+  - Serialized complete COM1 buffers/lines atomically via `write_bytes_atomic` under an IRQ-safe spinlock (`without_interrupts` + `SERIAL_LOCK`), eliminating SMP byte interleaving between concurrent Ring 3 processes.
+  - Exposed live `usb_msc` telemetry and `r8169_self_test` across `/sys/fipsos/hwmon`, `/api/status`, and the Web Panel, and synchronized all banners and `uname` to `8.0.0-FipSOs`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

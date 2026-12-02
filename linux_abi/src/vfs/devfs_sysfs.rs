@@ -181,6 +181,22 @@ pub fn build_hwmon_text() -> String {
     let nexts = ostd::net::net_ext_stats();
     let net_hw = ostd::net::snapshot();
     let nic_drv = ostd::net::active_driver_name();
+    let r8169_st = ostd::net::r8169_self_test();
+    let msc = ostd::bus::usb::msc::snapshot();
+    let msc_str = if msc.present {
+        alloc::format!(
+            "{} {} ({} MiB, mount={}, fs={}, rd={}, wr={})",
+            msc.vendor,
+            msc.product,
+            msc.capacity_mib,
+            if msc.mounted { msc.mount_point } else { "unmounted" },
+            msc.fs_kind,
+            msc.sectors_read,
+            msc.sectors_written
+        )
+    } else {
+        alloc::string::String::from("NO DETECTADO")
+    };
     let nic_link_str = if net_hw.present && net_hw.link_up {
         if nic_drv == "rtl8139" { "LINK UP (100Mbps)" } else { "LINK UP (1Gbps)" }
     } else if let Some((_, pending_lbl)) = ostd::net::pending_realtek_gbe() {
@@ -190,7 +206,7 @@ pub fn build_hwmon_text() -> String {
     };
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v7.9.1 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v8.0 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -202,11 +218,12 @@ pub fn build_hwmon_text() -> String {
          Memoria Fisica: {} KiB Total | {} KiB Usados ({} frames) | {} KiB Libres ({} frames)\n\
          Reloj Real CMOS RTC: {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC\n\
          Drivers Hardware:\n\
-           - [NIC]  PCIe {:02x}:{:02x}.{} {:<14} : {} (IP={}.{}.{}.{}, GW={}.{}.{}.{}, MSI={}, UDP_TX={}, UDP_RX={}, LO={})\n\
+           - [NIC]  PCIe {:02x}:{:02x}.{} {:<14} : {} (IP={}.{}.{}.{}, GW={}.{}.{}.{}, MSI={}, UDP_TX={}, UDP_RX={}, LO={}, r8169_self_test={} {}/{})\n\
            - [SATA] PCIe 00:1f.2 ICH9 AHCI DMA  : {} (MSI={}, Wake={})\n\
            - [NVMe] PCIe Storage Controller     : {} (MSI={}, Wake={})\n\
            - [GPU]  Limine Framebuffer          : {}\n\
            - [USB]  Host Controllers (PCIe)    : {}\n\
+           - [USB-MSC] Mass Storage BOT/SCSI    : {}\n\
            - [SIMD] Motor SSE2/AVX Engine C11   : {}\n\
            - [IPC]  Anillos VMO Zero-Syscall    : ACTIVO (/dev/shm/io_ring, /dev/ipc/ring0)\n\
            - [PWR]  Bateria ACPI/EC (BAT0)     : {} ({}, AC: {}, Perfil: {}, Boost: {})\n\
@@ -274,6 +291,9 @@ pub fn build_hwmon_text() -> String {
         nexts.udp_tx,
         nexts.udp_rx,
         nexts.loopback_rx,
+        if r8169_st.passed { "PASS" } else { "FAIL" },
+        r8169_st.checks_passed,
+        r8169_st.checks_total,
         if sensors.ahci_ok { "LINK UP (/dev/sda DMA)" } else { "NO LINK" },
         birq.ahci_msi_irqs,
         birq.ahci_irq_wakeups,
@@ -282,6 +302,7 @@ pub fn build_hwmon_text() -> String {
         birq.nvme_irq_wakeups,
         if sensors.fb0_ok { "ACTIVO (Doble Buffer DMA)" } else { "INACTIVO" },
         usb_str,
+        msc_str,
         if sensors.npu_ok { "ACTIVO (FP32 SSE2 FfiJail)" } else { "INACTIVO" },
         bat.capacity_pct.map_or_else(
             || alloc::string::String::from("N/A"),
@@ -306,7 +327,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 7.9.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #19 SMP\n",
+        "FipSOs version 8.0.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #20 SMP\n",
     )
 }
 

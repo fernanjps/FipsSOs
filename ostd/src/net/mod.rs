@@ -7,6 +7,7 @@ pub mod dns;
 pub mod e1000;
 pub mod hal;
 pub mod loopback;
+pub mod r8169;
 pub mod remote_shell;
 pub mod rtl8139;
 pub mod rx_dispatch;
@@ -192,6 +193,11 @@ pub fn active_driver_name() -> &'static str {
 /// Returns `(device_id, label)` if a bare-metal Realtek Gigabit NIC (`r8169-pending`) was detected.
 pub fn pending_realtek_gbe() -> Option<(u16, &'static str)> {
     hal::pending_realtek_gbe()
+}
+
+/// Runs the deterministic hardware-free `r8169` driver self-test (PCI IDs, 64-bit DMA packing, ring wrap).
+pub fn r8169_self_test() -> r8169::R8169SelfTestReport {
+    r8169::run_self_test()
 }
 
 /// Returns a telemetry snapshot of the hardware NIC registers.

@@ -70,8 +70,8 @@ pub(super) fn read_tty(addr: u64, len: usize) -> isize {
     }
     if write_user_bytes(addr, &bytes[..n]).is_err() { return -14; }
     if settings[12] & 8 != 0 {
+        ostd::arch::serial::write_bytes_atomic(&bytes[..n]);
         for &ch in &bytes[..n] {
-            ostd::early_print!("{}", ch as char);
             ostd::fb_print!("{}", ch as char);
         }
     }

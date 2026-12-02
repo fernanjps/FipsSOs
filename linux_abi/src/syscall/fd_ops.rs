@@ -51,13 +51,9 @@ pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: usize) -> i
             }
         };
         if out_fd == FD_STDOUT || out_fd == FD_STDERR {
+            ostd::arch::serial::write_bytes_atomic(&buf[..n]);
             if let Ok(text) = core::str::from_utf8(&buf[..n]) {
-                ostd::early_print!("{}", text);
                 ostd::fb_print!("{}", text);
-            } else {
-                for &b in &buf[..n] {
-                    ostd::early_print!("{}", b as char);
-                }
             }
             total += n;
         } else {

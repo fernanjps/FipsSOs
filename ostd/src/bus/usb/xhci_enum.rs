@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use crate::mm::dma::VmFrame;
 use crate::mm::VirtAddr;
+use super::msc::{alloc_msc_dma, parse_msc_endpoints, MscDevice, MscEndpoints};
 use super::xhci_regs::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,7 +270,7 @@ fn parse_boot_endpoint(buf: &[u8]) -> Option<BootEndpoint> {
     None
 }
 
-unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u8) -> Result<(), &'static str> {
+unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u8) -> Result<Option<MscEndpoints>, &'static str> {
     let cs = ctx.ctx_size as u64;
     let input = slot.input.vaddr();
     let ep0 = input + 2 * cs;
@@ -306,53 +307,151 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
     }
     control(ctx, slot, (u64::from(total) << 48) | 0x0200_0680, total)?;
     let descriptor = core::slice::from_raw_parts(slot.data_virt() as *const u8, usize::from(total));
-    let endpoint = parse_boot_endpoint(descriptor).ok_or("interfaz sin HID Boot")?;
+    if let Some(endpoint) = parse_boot_endpoint(descriptor) {
+        control(ctx, slot, (u64::from(endpoint.configuration) << 16) | 0x0900, 0)?;
+        control(ctx, slot, (u64::from(endpoint.interface) << 32) | 0x0b21, 0)?;
 
-    control(ctx, slot, (u64::from(endpoint.configuration) << 16) | 0x0900, 0)?;
-    control(ctx, slot, (u64::from(endpoint.interface) << 32) | 0x0b21, 0)?;
+        core::ptr::write_bytes(input as *mut u8, 0, slot.input.size_bytes());
+        core::ptr::write_volatile((input + 4) as *mut u32, 1 | (1 << endpoint.dci));
+        core::ptr::copy_nonoverlapping(slot.output.vaddr() as *const u8, slot_ctx as *mut u8, ctx.ctx_size);
+        let dw0 = core::ptr::read_volatile(slot_ctx as *const u32);
+        core::ptr::write_volatile(slot_ctx as *mut u32, (dw0 & !(0x1f << 27)) | (u32::from(endpoint.dci) << 27));
+        let interval = if speed >= 3 {
+            u32::from(endpoint.interval.clamp(1, 16) - 1)
+        } else {
+            (u32::from(endpoint.interval) * 8).ilog2().min(10)
+        };
+        let ep = input + (u64::from(endpoint.dci) + 1) * cs;
+        let mps = u32::from(endpoint.max_packet);
+        core::ptr::write_volatile(ep as *mut u32, interval << 16);
+        core::ptr::write_volatile((ep + 4) as *mut u32, (3 << 1) | (7 << 3) | (mps << 16));
+        write_mmio_u64(ep + 8, (slot.buffers.paddr() + 0x400) | 1);
+        core::ptr::write_volatile((ep + 16) as *mut u32, mps | (mps << 16));
+        ctx.command(slot.input.paddr(), TRB_TYPE_CONFIGURE_ENDPOINT, slot.slot_id)?;
+        crate::early_println!(
+            "[ostd::bus::xhci::hid] Puerto {} -> Slot {} (Speed={}) enumerado: {} (Usage={:#04x}, DCI={}, MaxPkt={})",
+            slot.port_num, slot.slot_id, speed, endpoint.kind.label(), endpoint.kind.usage_id(),
+            endpoint.dci, endpoint.max_packet
+        );
+        slot.endpoint = Some(endpoint);
+        return Ok(None);
+    }
 
-    core::ptr::write_bytes(input as *mut u8, 0, slot.input.size_bytes());
-    core::ptr::write_volatile((input + 4) as *mut u32, 1 | (1 << endpoint.dci));
-    core::ptr::copy_nonoverlapping(slot.output.vaddr() as *const u8, slot_ctx as *mut u8, ctx.ctx_size);
-    let dw0 = core::ptr::read_volatile(slot_ctx as *const u32);
-    core::ptr::write_volatile(slot_ctx as *mut u32, (dw0 & !(0x1f << 27)) | (u32::from(endpoint.dci) << 27));
-    let interval = if speed >= 3 {
-        u32::from(endpoint.interval.clamp(1, 16) - 1)
-    } else {
-        (u32::from(endpoint.interval) * 8).ilog2().min(10)
-    };
-    let ep = input + (u64::from(endpoint.dci) + 1) * cs;
-    let mps = u32::from(endpoint.max_packet);
-    core::ptr::write_volatile(ep as *mut u32, interval << 16);
-    core::ptr::write_volatile((ep + 4) as *mut u32, (3 << 1) | (7 << 3) | (mps << 16));
-    write_mmio_u64(ep + 8, (slot.buffers.paddr() + 0x400) | 1);
-    core::ptr::write_volatile((ep + 16) as *mut u32, mps | (mps << 16));
-    ctx.command(slot.input.paddr(), TRB_TYPE_CONFIGURE_ENDPOINT, slot.slot_id)?;
-    crate::early_println!(
-        "[ostd::bus::xhci::hid] Puerto {} -> Slot {} (Speed={}) enumerado: {} (Usage={:#04x}, DCI={}, MaxPkt={})",
-        slot.port_num, slot.slot_id, speed, endpoint.kind.label(), endpoint.kind.usage_id(),
-        endpoint.dci, endpoint.max_packet
-    );
-    slot.endpoint = Some(endpoint);
-    Ok(())
+    if let Some(msc_ep) = parse_msc_endpoints(descriptor) {
+        return Ok(Some(msc_ep));
+    }
+    Err("interfaz sin HID Boot ni Mass Storage BOT")
 }
 
-pub(super) unsafe fn enumerate_port(ctx: &mut XhciRingCtx, port: u8, slots: &mut Vec<XhciHidSlot>) -> Result<(), &'static str> {
+unsafe fn configure_msc_endpoints(
+    ctx: &mut XhciRingCtx,
+    slot: XhciHidSlot,
+    msc_ep: MscEndpoints,
+) -> Result<MscDevice, (XhciHidSlot, &'static str)> {
+    let mut slot = slot;
+    if let Err(e) = control(ctx, &mut slot, (u64::from(msc_ep.configuration) << 16) | 0x0900, 0) {
+        return Err((slot, e));
+    }
+    let (bulk_frame, dma) = match alloc_msc_dma(ctx.dma_limit) {
+        Ok(v) => v,
+        Err(e) => return Err((slot, e)),
+    };
+
+    let cs = ctx.ctx_size as u64;
+    let input = slot.input.vaddr();
+    let slot_ctx = input + cs;
+    let max_dci = msc_ep.bulk_in_dci.max(msc_ep.bulk_out_dci);
+
+    core::ptr::write_bytes(input as *mut u8, 0, slot.input.size_bytes());
+    core::ptr::write_volatile(
+        (input + 4) as *mut u32,
+        1 | (1 << msc_ep.bulk_out_dci) | (1 << msc_ep.bulk_in_dci),
+    );
+    core::ptr::copy_nonoverlapping(slot.output.vaddr() as *const u8, slot_ctx as *mut u8, ctx.ctx_size);
+    let dw0 = core::ptr::read_volatile(slot_ctx as *const u32);
+    core::ptr::write_volatile(slot_ctx as *mut u32, (dw0 & !(0x1f << 27)) | (u32::from(max_dci) << 27));
+
+    // Bulk OUT Endpoint Context (EP Type = 2)
+    let ep_out = input + (u64::from(msc_ep.bulk_out_dci) + 1) * cs;
+    core::ptr::write_volatile((ep_out + 4) as *mut u32, (3 << 1) | (2 << 3) | (u32::from(msc_ep.bulk_out_mps) << 16));
+    write_mmio_u64(ep_out + 8, bulk_frame.paddr() | 1);
+    core::ptr::write_volatile((ep_out + 16) as *mut u32, 512);
+
+    // Bulk IN Endpoint Context (EP Type = 6)
+    let ep_in = input + (u64::from(msc_ep.bulk_in_dci) + 1) * cs;
+    core::ptr::write_volatile((ep_in + 4) as *mut u32, (3 << 1) | (6 << 3) | (u32::from(msc_ep.bulk_in_mps) << 16));
+    write_mmio_u64(ep_in + 8, (bulk_frame.paddr() + 0x400) | 1);
+    core::ptr::write_volatile((ep_in + 16) as *mut u32, 512);
+
+    if let Err(e) = ctx.command(slot.input.paddr(), TRB_TYPE_CONFIGURE_ENDPOINT, slot.slot_id) {
+        return Err((slot, e));
+    }
+
+    let mut msc = MscDevice::new(
+        slot.slot_id, slot.port_num, slot.output, slot.input, slot.buffers, slot.ep0,
+        bulk_frame, dma, msc_ep,
+    );
+    if let Err(e) = msc.init_scsi(ctx) {
+        // Reconstruct cleanup error via Disable Slot in caller (slot_id is still valid)
+        let _ = ctx.command(0, TRB_TYPE_DISABLE_SLOT, msc.slot_id);
+        ctx.clear_slot(msc.slot_id);
+        return Err((XhciHidSlot::allocate(msc.port_num, ctx.dma_limit).unwrap_or_else(|_| unreachable!()), e));
+    }
+    Ok(msc)
+}
+
+pub(super) unsafe fn enumerate_port(
+    ctx: &mut XhciRingCtx,
+    port: u8,
+    slots: &mut Vec<XhciHidSlot>,
+    msc_slot: &mut Option<MscDevice>,
+) -> Result<(), &'static str> {
     let speed = reset_root_port(ctx.opbase, port)?;
     let mut slot = XhciHidSlot::allocate(port, ctx.dma_limit)?;
     let id = ctx.command(0, TRB_TYPE_ENABLE_SLOT, 0)?;
     slot.slot_id = id;
     core::ptr::write_volatile((ctx.dcbaa_vaddr + u64::from(id) * 8) as *mut u64, slot.output.paddr());
-    if let Err(error) = configure_slot(ctx, &mut slot, speed) {
-        if ctx.command(0, TRB_TYPE_DISABLE_SLOT, id).is_ok() {
-            ctx.clear_slot(id);
-        } else {
-            // The controller may still be using these pages. Reclaim only after halt.
-            ctx.stalled = true;
+    match configure_slot(ctx, &mut slot, speed) {
+        Ok(None) => {
             slots.push(slot);
+            Ok(())
         }
-        return Err(error);
+        Ok(Some(msc_ep)) => {
+            if msc_slot.is_some() {
+                if ctx.command(0, TRB_TYPE_DISABLE_SLOT, id).is_ok() {
+                    ctx.clear_slot(id);
+                } else {
+                    ctx.stalled = true;
+                    slots.push(slot);
+                }
+                return Err("dispositivo MSC secundario omitido");
+            }
+            match configure_msc_endpoints(ctx, slot, msc_ep) {
+                Ok(msc) => {
+                    *msc_slot = Some(msc);
+                    Ok(())
+                }
+                Err((failed_slot, error)) => {
+                    if failed_slot.slot_id != 0 {
+                        if ctx.command(0, TRB_TYPE_DISABLE_SLOT, id).is_ok() {
+                            ctx.clear_slot(id);
+                        } else {
+                            ctx.stalled = true;
+                            slots.push(failed_slot);
+                        }
+                    }
+                    Err(error)
+                }
+            }
+        }
+        Err(error) => {
+            if ctx.command(0, TRB_TYPE_DISABLE_SLOT, id).is_ok() {
+                ctx.clear_slot(id);
+            } else {
+                ctx.stalled = true;
+                slots.push(slot);
+            }
+            Err(error)
+        }
     }
-    slots.push(slot);
-    Ok(())
 }

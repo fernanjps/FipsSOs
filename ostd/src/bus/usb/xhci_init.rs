@@ -6,6 +6,7 @@ use core::sync::atomic::{fence, Ordering};
 use crate::bus::pcie::{pci_set_command, DiscoveredUsbDevice};
 use crate::mm::dma::{DmaBuffer, VmFrame};
 use crate::mm::{map_kernel_mmio, VirtAddr};
+use super::msc::MscDevice;
 use super::xhci_enum::{enumerate_port, XhciHidSlot, XhciRingCtx};
 use super::xhci_regs::*;
 
@@ -48,6 +49,7 @@ pub(super) struct RunningDma {
     _scratch: Option<Scratchpads>,
     pub rings: XhciRingCtx,
     pub slots: Vec<XhciHidSlot>,
+    pub msc: Option<MscDevice>,
 }
 
 pub(super) struct Controller {
@@ -167,7 +169,7 @@ impl Controller {
         let msi = crate::bus::msi::enable_msi_or_msix(self.usb.dev, 0x44, dest, false, "xhci-usb3").is_some();
         core::ptr::write_volatile(ir0 as *mut u32, if msi { 3 } else { 1 });
         self.dma = Some(RunningDma { _dcbaa: dcbaa, _command: command, _event: event, _erst: erst,
-            _scratch: scratch, rings, slots });
+            _scratch: scratch, rings, slots, msc: None });
         core::ptr::write_volatile(cmd, if msi { 5 } else { 1 });
         if !wait_until(100, || status(op) & (HCH | FATAL_STATUS) == 0) {
             self.stop_after_start_failure();
@@ -191,7 +193,7 @@ impl Controller {
             let reg = (op + REG_PORT_BASE + u64::from(p) * PORT_REG_STRIDE) as *const u32;
             if core::ptr::read_volatile(reg) & PORTSC_CCS != 0 {
                 self.active_ports += 1;
-                if let Err(reason) = enumerate_port(&mut dma.rings, p + 1, &mut dma.slots) {
+                if let Err(reason) = enumerate_port(&mut dma.rings, p + 1, &mut dma.slots, &mut dma.msc) {
                     crate::early_println!("[ostd::bus::xhci] Puerto {}: {}", p + 1, reason);
                 }
                 if dma.rings.stalled {

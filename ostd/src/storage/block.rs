@@ -13,6 +13,7 @@ pub const BLOCK_SECTOR_SIZE: usize = 512;
 pub enum BlockDeviceId {
     Sata0,
     Nvme0n1,
+    Usb0,
 }
 
 /// Consolidated live snapshot of a physical block device.
@@ -172,6 +173,24 @@ pub fn list_block_devices() -> Vec<BlockDeviceInfo> {
             ready: super::nvme::is_nvme_ready(),
         });
     }
+    let usb = crate::bus::usb::msc::snapshot();
+    if usb.present {
+        devs.push(BlockDeviceInfo {
+            id: BlockDeviceId::Usb0,
+            name: "usb0",
+            dev_path: "/dev/usb0",
+            backend: "USB xHCI MSC",
+            major: 8,
+            minor: 16,
+            sector_size: usb.sector_size as usize,
+            total_sectors: usb.total_sectors,
+            sectors_read: usb.sectors_read,
+            sectors_written: usb.sectors_written,
+            msi_irqs: 0,
+            irq_wakeups: 0,
+            ready: true,
+        });
+    }
     devs
 }
 
@@ -180,6 +199,7 @@ pub fn is_device_ready(dev: BlockDeviceId) -> bool {
     match dev {
         BlockDeviceId::Sata0 => super::ahci::is_ahci_ready(),
         BlockDeviceId::Nvme0n1 => super::nvme::is_nvme_ready(),
+        BlockDeviceId::Usb0 => crate::bus::usb::msc::is_msc_ready(),
     }
 }
 
@@ -188,6 +208,7 @@ pub fn device_total_sectors(dev: BlockDeviceId) -> u64 {
     match dev {
         BlockDeviceId::Sata0 => super::ahci::total_sectors(),
         BlockDeviceId::Nvme0n1 => super::nvme::total_sectors(),
+        BlockDeviceId::Usb0 => crate::bus::usb::msc::total_sectors(),
     }
 }
 
@@ -201,6 +222,7 @@ pub fn raw_read_device_sectors(dev: BlockDeviceId, lba: u64, sector_count: usize
     match dev {
         BlockDeviceId::Sata0 => super::ahci::read_sectors(lba, sector_count, dst),
         BlockDeviceId::Nvme0n1 => super::nvme::read_sectors(lba, sector_count, dst),
+        BlockDeviceId::Usb0 => crate::bus::usb::msc::read_sectors(lba, sector_count, dst),
     }
 }
 
@@ -209,6 +231,7 @@ pub fn raw_write_device_sectors(dev: BlockDeviceId, lba: u64, sector_count: usiz
     match dev {
         BlockDeviceId::Sata0 => super::ahci::write_sectors(lba, sector_count, src),
         BlockDeviceId::Nvme0n1 => super::nvme::write_sectors(lba, sector_count, src),
+        BlockDeviceId::Usb0 => crate::bus::usb::msc::write_sectors(lba, sector_count, src),
     }
 }
 

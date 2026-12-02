@@ -95,7 +95,7 @@ pub fn resolve_cache_identity(file_path: &str) -> Option<(u32, u64, usize)> {
         if is_dir {
             return None;
         }
-        let dev_id = if file_path.starts_with("/mnt/nvme0") { DEV_NVME0 } else { DEV_FAT0 };
+        let dev_id = if file_path.starts_with("/mnt/nvme0") { DEV_NVME0 } else if file_path.starts_with("/mnt/usb0") { 4 } else { DEV_FAT0 };
         return Some((dev_id, fnv1a_path_ino(file_path), sz));
     }
     None

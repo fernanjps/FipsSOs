@@ -39,6 +39,7 @@ const fn dev_key(dev: BlockDeviceId) -> u8 {
     match dev {
         BlockDeviceId::Sata0 => 0,
         BlockDeviceId::Nvme0n1 => 1,
+        BlockDeviceId::Usb0 => 2,
     }
 }
 

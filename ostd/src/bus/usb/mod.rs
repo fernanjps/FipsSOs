@@ -10,6 +10,7 @@ use crate::sync::SpinLock;
 
 pub mod ehci;
 pub mod hid;
+pub mod msc;
 pub mod ohci;
 pub mod xhci;
 pub mod xhci_enum;
