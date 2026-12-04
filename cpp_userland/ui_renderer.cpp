@@ -477,8 +477,8 @@ void flip_full() noexcept {
 void flip_dirty_rect(const Rect& r) noexcept {
     const int x0 = clamp_i(r.x, 0, g_ui.screen_w);
     const int y0 = clamp_i(r.y, 0, g_ui.screen_h);
-    const int x1 = clamp_i(r.x + r.w, 0, g_ui.screen_w);
-    const int y1 = clamp_i(r.y + r.h, 0, g_ui.screen_h);
+    const int x1 = clipped_end(r.x, r.w, g_ui.screen_w);
+    const int y1 = clipped_end(r.y, r.h, g_ui.screen_h);
     if (x0 >= x1 || y0 >= y1) return;
     const int rw = x1 - x0;
     const int rh = y1 - y0;

@@ -197,11 +197,8 @@ void apply_csi(char final_ch) noexcept {
 }
 
 void feed_byte(uint8_t b) noexcept {
+    if (b == 0x1B) { s_pty.esc_state = 1; return; }
     if (s_pty.esc_state == 0) {
-        if (b == 0x1BU) {
-            s_pty.esc_state = 1;
-            return;
-        }
         if (b == '\r') {
             s_pty.cur_col = 0;
             return;
@@ -238,25 +235,31 @@ void feed_byte(uint8_t b) noexcept {
         }
         return;
     }
+    if (s_pty.esc_state == 3) {
+        if (b < 0x20U || (b >= 0x40U && b <= 0x7EU)) s_pty.esc_state = 0;
+        return;
+    }
     // esc_state == 2 (CSI)
     if (b >= '0' && b <= '9') {
         if (s_pty.csi_count == 0) s_pty.csi_count = 1;
         int& cur = s_pty.csi_params[s_pty.csi_count - 1];
-        cur = cur * 10 + static_cast<int>(b - '0');
+        cur = min_i(9999, cur * 10 + static_cast<int>(b - '0'));
         return;
     }
     if (b == ';') {
         if (s_pty.csi_count == 0) s_pty.csi_count = 1;
         if (s_pty.csi_count < 4) {
             s_pty.csi_params[s_pty.csi_count++] = 0;
+        } else {
+            s_pty.esc_state = 3;
         }
         return;
     }
     if (b >= 0x40U && b <= 0x7EU) {
         apply_csi(static_cast<char>(b));
         s_pty.esc_state = 0;
-    } else if (b < 0x20U) {
-        s_pty.esc_state = 0;
+    } else {
+        s_pty.esc_state = b < 0x20U ? 0 : 3;
     }
 }
 
@@ -270,24 +273,19 @@ void compute_dims(int win_w, int win_h, int& out_cols, int& out_rows) noexcept {
 void reap_child_blocking_bounded() noexcept {
     if (s_pty.child_pid <= 0) return;
     int32_t st = 0;
+    fipsos::sys_kill(static_cast<uint64_t>(s_pty.child_pid), 15);
     for (int i = 0; i < 20; ++i) {
         const int64_t r = sys_wait4_raw(s_pty.child_pid, &st, kWnohang);
-        if (r == s_pty.child_pid || r < 0) {
+        if (r == s_pty.child_pid || r == -10) {
             s_pty.child_pid = -1;
             return;
         }
         fipsos::yield_sleep_ms(10);
     }
     fipsos::sys_kill(static_cast<uint64_t>(s_pty.child_pid), kSigKill);
-    for (int i = 0; i < 20; ++i) {
-        const int64_t r = sys_wait4_raw(s_pty.child_pid, &st, kWnohang);
-        if (r == s_pty.child_pid || r < 0) {
-            s_pty.child_pid = -1;
-            return;
-        }
-        fipsos::yield_sleep_ms(10);
-    }
-    s_pty.child_pid = -1;
+    int64_t result;
+    do { result = sys_wait4_raw(s_pty.child_pid, &st, 0); } while (result == -4);
+    if (result == s_pty.child_pid || result == -10) s_pty.child_pid = -1;
 }
 
 } // namespace
@@ -299,6 +297,7 @@ bool pty_term_is_active() noexcept {
 bool pty_term_start(int win_w, int win_h) noexcept {
     if (pty_term_is_active()) return true;
     pty_term_shutdown();
+    if (s_pty.child_pid > 0) return false;
     reset_screen_buf();
     s_pty.cmd_track[0]  = '\0';
     s_pty.cmd_track_len = 0;
@@ -322,7 +321,10 @@ bool pty_term_start(int win_w, int win_h) noexcept {
     s_pty.cols = cols;
     s_pty.rows = rows;
     Winsize ws{static_cast<uint16_t>(rows), static_cast<uint16_t>(cols), 0, 0};
-    fipsos::sys_ioctl(static_cast<uint64_t>(mfd), TIOCSWINSZ, reinterpret_cast<uint64_t>(&ws));
+    if (fipsos::sys_ioctl(mfd, TIOCSWINSZ, reinterpret_cast<uint64_t>(&ws)) < 0) {
+        fipsos::sys_close(mfd);
+        return false;
+    }
 
     char pts_path[32];
     size_t pp = fmt_str_cap(pts_path, sizeof(pts_path), 0, "/dev/pts/");
@@ -334,13 +336,13 @@ bool pty_term_start(int win_w, int win_h) noexcept {
         return false;
     }
     if (pid == 0) {
-        sys_setsid_raw();
+        if (sys_setsid_raw() < 0) fipsos::sys_exit(126);
         const int64_t sfd = fipsos::sys_open(pts_path, fipsos::O_RDWR);
         if (sfd < 0) fipsos::sys_exit(126);
-        fipsos::sys_ioctl(static_cast<uint64_t>(sfd), TIOCSCTTY, 0ULL);
-        fipsos::sys_dup2(static_cast<uint64_t>(sfd), fipsos::FD_STDIN);
-        fipsos::sys_dup2(static_cast<uint64_t>(sfd), fipsos::FD_STDOUT);
-        fipsos::sys_dup2(static_cast<uint64_t>(sfd), fipsos::FD_STDERR);
+        if (fipsos::sys_ioctl(sfd, TIOCSCTTY, 0) < 0 ||
+            fipsos::sys_dup2(sfd, fipsos::FD_STDIN) < 0 ||
+            fipsos::sys_dup2(sfd, fipsos::FD_STDOUT) < 0 ||
+            fipsos::sys_dup2(sfd, fipsos::FD_STDERR) < 0) fipsos::sys_exit(126);
         if (sfd > 2) fipsos::sys_close(static_cast<uint64_t>(sfd));
         fipsos::sys_close(static_cast<uint64_t>(mfd));
         if (g_ui.fb_fd >= 0)    fipsos::sys_close(static_cast<uint64_t>(g_ui.fb_fd));
@@ -375,7 +377,7 @@ void pty_term_shutdown() noexcept {
     reap_child_blocking_bounded();
     if (s_pty.active) {
         s_pty.active = false;
-        fipsos::print_literal("[ui_pty_term] PTY closed and child reaped cleanly\n");
+        if (s_pty.child_pid < 0) fipsos::print_literal("[ui_pty_term] PTY closed and child reaped cleanly\n");
     }
 }
 
@@ -404,11 +406,7 @@ bool pty_term_poll() noexcept {
         const int64_t w = sys_wait4_raw(s_pty.child_pid, &st, kWnohang);
         if (w == s_pty.child_pid) {
             s_pty.child_pid = -1;
-            if (s_pty.master_fd >= 0) {
-                fipsos::sys_close(static_cast<uint64_t>(s_pty.master_fd));
-                s_pty.master_fd = -1;
-            }
-            s_pty.active = false;
+            pty_term_shutdown();
             changed = true;
         }
     }

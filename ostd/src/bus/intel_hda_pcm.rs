@@ -44,6 +44,15 @@ fn sine_sample_u8(phase: u8) -> i16 {
     }
 }
 
+unsafe fn wait_ctl(mmio: VirtAddr, sd: u64, mask: u32, expected: u32) -> Result<(), i64> {
+    let deadline = crate::time::tsc_deadline_ms(25);
+    while mmio_r32(mmio, sd + SD_OFF_CTL) & mask != expected {
+        if crate::time::tsc_expired(deadline) { return Err(-110); }
+        core::hint::spin_loop();
+    }
+    Ok(())
+}
+
 /// Runs a single BDL DMA transfer on stream descriptor `sd_base`, verifies `LPIB` advance,
 /// and stops the stream cleanly (`RUN=0`) before returning the maximum observed `LPIB`.
 pub(super) unsafe fn run_stream_dma(
@@ -54,11 +63,13 @@ pub(super) unsafe fn run_stream_dma(
     pcm_phys: u64,
     cbl_len: usize,
     wait_ms: u64,
-) -> u32 {
+) -> Result<u32, i64> {
+    mmio_w32(mmio, sd_base + SD_OFF_CTL, 0);
+    wait_ctl(mmio, sd_base, 2, 0)?;
     let bdl_phys = bdl.paddr();
     // Intel HDA Spec 3.3.42: BDL base address must be 128-byte aligned.
     if (bdl_phys & 0x7F) != 0 {
-        return 0;
+        return Err(-22);
     }
 
     let half = (cbl_len / 2) as u32;
@@ -66,27 +77,14 @@ pub(super) unsafe fn run_stream_dma(
     let e1 = BdlEntry { addr: pcm_phys + half as u64, len: (cbl_len as u32) - half, ioc: 1 };
     let b0: [u8; 16] = core::mem::transmute(e0);
     let b1: [u8; 16] = core::mem::transmute(e1);
-    let _ = bdl.write_bytes(0, &b0);
-    let _ = bdl.write_bytes(16, &b1);
+    bdl.write_bytes(0, &b0).map_err(|_| -5i64)?;
+    bdl.write_bytes(16, &b1).map_err(|_| -5i64)?;
 
-    // Stop and reset stream descriptor
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, 0x00);
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, 0x01); // SRST=1
-    let srst_set_dl = crate::time::tsc_deadline_ms(25);
-    while !crate::time::tsc_expired(srst_set_dl) {
-        if (mmio_r32(mmio, sd_base + SD_OFF_CTL) & 1) != 0 {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, 0x00); // SRST=0
-    let srst_clr_dl = crate::time::tsc_deadline_ms(25);
-    while !crate::time::tsc_expired(srst_clr_dl) {
-        if (mmio_r32(mmio, sd_base + SD_OFF_CTL) & 1) == 0 {
-            break;
-        }
-        core::hint::spin_loop();
-    }
+    mmio_w32(mmio, sd_base + SD_OFF_CTL, 1);
+    let reset = wait_ctl(mmio, sd_base, 1, 1);
+    mmio_w32(mmio, sd_base + SD_OFF_CTL, 0);
+    reset?;
+    wait_ctl(mmio, sd_base, 1, 0)?;
 
     mmio_w8(mmio, sd_base + SD_OFF_STS, 0x1C); // Clear BCIS/FIFOE/DESE
     mmio_w32(mmio, sd_base + SD_OFF_CBL, cbl_len as u32);
@@ -101,32 +99,19 @@ pub(super) unsafe fn run_stream_dma(
 
     let mut max_lpib = 0u32;
     let deadline = crate::time::tsc_deadline_ms(wait_ms.max(25));
-    while !crate::time::tsc_expired(deadline) {
+    let result = loop {
         let lpib = mmio_r32(mmio, sd_base + SD_OFF_LPIB);
-        if lpib > max_lpib {
-            max_lpib = lpib;
-        }
+        max_lpib = max_lpib.max(lpib);
         let sts = mmio_r32(mmio, sd_base + SD_OFF_CTL) >> 24;
-        if (sts & 0x04) != 0 && max_lpib > 0 {
-            break;
-        }
-        if max_lpib >= (cbl_len as u32 / 2) {
-            break;
-        }
+        if sts & 0x18 != 0 { break Err(-5); }
+        if sts & 0x04 != 0 && max_lpib > 0 { break Ok(max_lpib); }
+        if crate::time::tsc_expired(deadline) { break Err(-110); }
         core::hint::spin_loop();
-    }
-
-    // Stop stream cleanly (RUN=0) and wait for DMA stop
+    };
     mmio_w32(mmio, sd_base + SD_OFF_CTL, stream_tag << 20);
-    let stop_dl = crate::time::tsc_deadline_ms(10);
-    while !crate::time::tsc_expired(stop_dl) {
-        if (mmio_r32(mmio, sd_base + SD_OFF_CTL) & 0x02) == 0 {
-            break;
-        }
-        core::hint::spin_loop();
-    }
+    wait_ctl(mmio, sd_base, 2, 0)?;
     mmio_w8(mmio, sd_base + SD_OFF_STS, 0x1C);
-    max_lpib
+    result
 }
 
 fn play_chunk_locked(ctl: &mut HdaController, chunk: &[u8]) -> Result<u32, i64> {
@@ -135,14 +120,16 @@ fn play_chunk_locked(ctl: &mut HdaController, chunk: &[u8]) -> Result<u32, i64> 
     }
     let sd_base = 0x80 + (ctl.info.iss as u64) * 0x20;
     let copy_len = chunk.len().min(PCM_DMA_BYTES);
-    let cbl_len = copy_len.max(64).min(PCM_DMA_BYTES) & !3;
+    let cbl_len = copy_len.next_multiple_of(256);
+    // An earlier stop timeout leaves the buffer owned by the device.
+    unsafe { wait_ctl(ctl.mmio, sd_base, 2, 0)?; }
     let pcm_phys = {
         let pcm = ctl.pcm_dma.as_ref().ok_or(-19i64)?;
         if copy_len < cbl_len {
-            let zeros = [0u8; 64];
-            let _ = pcm.write_bytes(0, &zeros);
+            let zeros = [0u8; 256];
+            pcm.write_bytes(copy_len, &zeros[..cbl_len - copy_len]).map_err(|_| -5i64)?;
         }
-        let _ = pcm.write_bytes(0, &chunk[..copy_len]);
+        pcm.write_bytes(0, &chunk[..copy_len]).map_err(|_| -5i64)?;
         pcm.paddr()
     };
     let mmio = ctl.mmio;
@@ -150,7 +137,7 @@ fn play_chunk_locked(ctl: &mut HdaController, chunk: &[u8]) -> Result<u32, i64> 
     let lpib = {
         let bdl = ctl.bdl_dma.as_ref().ok_or(-19i64)?;
         // SAFETY: `mmio` maps Intel HDA BAR0 registers in Ring 0; `bdl` and `pcm_phys` are valid DMA.
-        unsafe { run_stream_dma(mmio, sd_base, 1, bdl, pcm_phys, cbl_len, wait_ms) }
+        unsafe { run_stream_dma(mmio, sd_base, 1, bdl, pcm_phys, cbl_len, wait_ms)? }
     };
     let frames = (copy_len / 4) as u64;
     ctl.info.frames_played = ctl.info.frames_played.saturating_add(frames);
@@ -248,20 +235,20 @@ pub fn read_pcm(dst: &mut [u8]) -> Result<usize, i64> {
     }
     let sd_base = 0x80u64;
     let copy_len = dst.len().min(PCM_DMA_BYTES);
-    let cbl_len = copy_len.max(64).min(PCM_DMA_BYTES) & !3;
+    let cbl_len = copy_len.next_multiple_of(256);
     let pcm_phys = ctl.in_pcm_dma.as_ref().ok_or(-19i64)?.paddr();
     let mmio = ctl.mmio;
     {
         let bdl = ctl.in_bdl_dma.as_ref().ok_or(-19i64)?;
         // SAFETY: Configuring HDA input stream descriptor `ISD0` mapped at `mmio`.
         unsafe {
-            let _ = run_stream_dma(mmio, sd_base, 2, bdl, pcm_phys, cbl_len, 25);
+            run_stream_dma(mmio, sd_base, 2, bdl, pcm_phys, cbl_len, 125)?;
         }
     }
     fence(Ordering::SeqCst);
     {
         let pcm = ctl.in_pcm_dma.as_ref().ok_or(-19i64)?;
-        let _ = pcm.read_bytes(0, &mut dst[..copy_len]);
+        pcm.read_bytes(0, &mut dst[..copy_len]).map_err(|_| -5i64)?;
     }
     ctl.info.frames_captured = ctl.info.frames_captured.saturating_add((copy_len / 4) as u64);
     Ok(copy_len)

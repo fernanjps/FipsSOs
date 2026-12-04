@@ -19,11 +19,16 @@ import test_v80_usb_storage_r8169 as v80
 BUILD = os.path.join(base.REPO_DIR, "build")
 SATA_DISK = os.path.join(BUILD, "v831_test_sata.img")
 USB_DISK = os.path.join(BUILD, "v831_persist_usb.img")
-VERSION = "8.3.1-FipSOs"
+MIN_VERSION = (8, 3, 0)
 TOKEN = "persist-v831-test"
 GW = "192.168.76.2"
 IP = "192.168.76.50"
 UNREACHABLE = "192.168.76.240"
+
+
+def supported_version(output):
+    match = re.search(r"^(\d+)\.(\d+)(?:\.(\d+))?-FipSOs$", output.strip(), re.MULTILINE)
+    return match is not None and tuple(int(n or 0) for n in match.groups()) >= MIN_VERSION
 
 
 def wait_log(path, needle, start=0, timeout=45):
@@ -183,7 +188,7 @@ def capture(qmp, label):
 def test_save():
     with boot("save", base.ISO_PATH) as (proc, _, _, uart, serial):
         wait_log(serial, "fipsos:/#")
-        assert VERSION in shell(uart, serial, "uname -r").splitlines()
+        assert supported_version(shell(uart, serial, "uname -r"))
         before = used_frames(uart, serial)
         out = shell(uart, serial, f"ping {GW} 3")
         assert f"64 bytes from {GW}: icmp_seq=1" in out and "3 packets transmitted, 3 received" in out, out
@@ -234,7 +239,7 @@ def test_appliance(iso):
             finally:
                 conn.close()
         st = web_status(port)
-        assert st["version"] == VERSION and st["drivers"]["ip"] == IP
+        assert supported_version(st["version"]) and st["drivers"]["ip"] == IP
         cfg = shell(uart, serial, "bootcfg status")
         assert all(text in cfg for text in ("Target=appliance", "Splash=on", "WebPanelAutostart=on", "loaded=yes")), cfg
         before = used_frames(uart, serial)
@@ -254,7 +259,7 @@ def test_no_com(iso):
     with boot("no_com1", iso, with_com=False) as (_, _, port, _, _):
         start = time.monotonic()
         status = web_status(port)
-        assert status["version"] == VERSION
+        assert supported_version(status["version"])
         elapsed = time.monotonic() - start
         assert "COM1=absent" in web_exec(port, "bootcfg status")["output"]
         dmesg = web_exec(port, "dmesg")["output"]
@@ -271,12 +276,12 @@ def test_desktop(iso):
         assert len(set(pixels[::18])) > 16, "Desktop frame was not composed"
         assert "Target=desktop" in web_exec(port, "bootcfg status")["output"]
         before = web_status(port)["memory"]["used_frames"]
-        assert web_exec(port, "uname -r")["output"].strip() == VERSION
+        assert supported_version(web_exec(port, "uname -r")["output"].strip())
         assert_delta(before, web_status(port)["memory"]["used_frames"], "Quiet desktop")
         start = len(read_log(serial))
         qmp.send_key("q")
         wait_log(serial, "fipsos:/#", start, timeout=12)
-        assert VERSION in shell(uart, serial, "uname -r").splitlines()
+        assert supported_version(shell(uart, serial, "uname -r"))
         width, _, pixels = capture(qmp, "desktop_to_tty")
         assert pixels.count(bytes.fromhex("1b2a4a")) > 10000, "TTY did not reclaim the framebuffer"
         # The title ends before the right-hand mouse coordinates.

@@ -307,6 +307,14 @@ de esa sonda y de una sesión interactiva de Alpine.
   - Añadió pantalla de login gráfica oscura activable vía `--login` o `fipsos.cfg` (`login=on`) con verificación en tiempo constante contra `/etc/fipsos/users.conf` (o credencial por defecto `fipsos`), manteniendo `gui` directo al escritorio para retrocompatibilidad.
   - Amplió el Explorador VFS con pestañas dinámicas multi-volumen (`/mnt/ext2`, `/mnt/fat0`, `/mnt/usb0`, `/etc/fipsos`, `/disk`, `/bin`) y atajo `Super+U` para `/mnt/usb0`, sincronizando banners, `uname` (`8.5.0-FipSOs`) y Panel Web a `FipSOs v8.5`.
 
+### FipSOs v8.5.1
+
+- El login registra el servicio IPC después de autenticar. Requiere un archivo completo de hasta 1023 bytes en `/etc/fipsos/users.conf`, con entradas `usuario:clave` de 1 a 31 caracteres por campo. Los errores de lectura y formato mantienen el bloqueo. La pantalla borra la clave después de cada intento.
+- El compositor recorta las coordenadas antes de empaquetar cada región. El explorador descarta nombres y rutas que exceden sus buffers.
+- La terminal cierra el master, solicita la terminación del hijo y lo recoge con `wait4`. El analizador CSI limita los parámetros y el kernel valida las dimensiones del PTY.
+- El controlador HDA comprueba la confirmación de reset, la finalización DMA y la parada del stream antes de contabilizar la transferencia. El dispositivo acepta PCM estéreo S16LE a 48 kHz en escrituras de hasta 64 KiB.
+- En QEMU las suites v8.5 y v7.4 registraron `UsedFr delta = +0 frames` tras el ciclo de audio y Panel Web, las sesiones PTY y el cierre del servidor IPC. El arranque sin Intel HDA devolvió `-ENODEV`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

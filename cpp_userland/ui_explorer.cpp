@@ -123,19 +123,19 @@ void preview_vfs_file(const char* full_path, const char* display_name) noexcept 
     size_t lp = 0;
     lp = fmt_str_cap(log_buf, sizeof(log_buf), lp, "[ui_explorer::preview] ");
     lp = fmt_str_cap(log_buf, sizeof(log_buf), lp, full_path);
-    lp = fmt_str_cap(log_buf, sizeof(log_buf), lp, " -> ");
-    lp = fmt_str_cap(log_buf, sizeof(log_buf), lp, g_ui.exp_preview_lines[0]);
     lp = fmt_str_cap(log_buf, sizeof(log_buf), lp, "\n");
     fipsos::sys_write(fipsos::FD_STDOUT, log_buf, lp);
 }
 
-void build_child_path(char* dst, size_t cap, const char* dir, const char* name) noexcept {
+bool build_child_path(char* dst, size_t cap, const char* dir, const char* name) noexcept {
     size_t p = 0;
+    if (str_len(dir) + 1 + str_len(name) >= cap) return false;
     p = fmt_str_cap(dst, cap, p, dir);
     if (p > 1 && dst[p - 1] != '/') {
         p = fmt_str_cap(dst, cap, p, "/");
     }
     fmt_str_cap(dst, cap, p, name);
+    return true;
 }
 
 void log_exec_preview(const char* kind, const char* full_path) noexcept {
@@ -155,6 +155,7 @@ void log_exec_preview(const char* kind, const char* full_path) noexcept {
 } // namespace
 
 void explorer_load_directory(const char* path) noexcept {
+    if (str_len(path) >= sizeof(g_ui.exp_dir)) return;
     set_cstr(g_ui.exp_dir, sizeof(g_ui.exp_dir), path);
     size_t tp = 0;
     tp = fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), tp, "Explorador VFS Real (");
@@ -194,7 +195,11 @@ void explorer_load_directory(const char* path) noexcept {
 
             const uint8_t d_type = dbuf[pos + 18];
             const char* d_name   = reinterpret_cast<const char*>(dbuf + pos + 19);
-            if (!str_eq(d_name, ".") && !str_eq(d_name, "..")) {
+            size_t length = 0;
+            const size_t available = reclen - 19;
+            while (length < available && d_name[length] && d_name[length] != '/') ++length;
+            if (length && length < available && !d_name[length] &&
+                length < sizeof(g_ui.exp_entries[0].name) && !str_eq(d_name, ".") && !str_eq(d_name, "..")) {
                 VfsEntry& e = g_ui.exp_entries[g_ui.exp_count++];
                 set_cstr(e.name, sizeof(e.name), d_name);
                 e.type = d_type;
@@ -244,7 +249,7 @@ void explorer_select_entry(int idx) noexcept {
     if (idx < 0 || idx >= g_ui.exp_count) return;
     const VfsEntry& e = g_ui.exp_entries[idx];
     char full_path[128];
-    build_child_path(full_path, sizeof(full_path), g_ui.exp_dir, e.name);
+    if (!build_child_path(full_path, sizeof(full_path), g_ui.exp_dir, e.name)) return;
 
     if (e.type == fipsos::DT_DIR) {
         explorer_load_directory(full_path);
@@ -331,7 +336,7 @@ void explorer_execute_selected() noexcept {
     if (g_ui.exp_selected < 0 || g_ui.exp_selected >= g_ui.exp_count) return;
     const VfsEntry& e = g_ui.exp_entries[g_ui.exp_selected];
     char full_path[128];
-    build_child_path(full_path, sizeof(full_path), g_ui.exp_dir, e.name);
+    if (!build_child_path(full_path, sizeof(full_path), g_ui.exp_dir, e.name)) return;
 
     if (e.type == fipsos::DT_DIR) {
         explorer_load_directory(full_path);
@@ -380,7 +385,7 @@ void explorer_edit_selected() noexcept {
     const VfsEntry& e = g_ui.exp_entries[g_ui.exp_selected];
     if (e.type != fipsos::DT_REG) return;
     char full_path[128];
-    build_child_path(full_path, sizeof(full_path), g_ui.exp_dir, e.name);
+    if (!build_child_path(full_path, sizeof(full_path), g_ui.exp_dir, e.name)) return;
     ipc_server_spawn_editor(full_path, false);
 }
 

@@ -34,59 +34,52 @@ bool check_cfg_login_on(const char* path) noexcept {
     return false;
 }
 
-bool verify_users_conf(const char* user, size_t ulen, const char* pass, size_t plen, bool& file_found) noexcept {
-    const int64_t fd = fipsos::sys_openat(fipsos::AT_FDCWD, "/etc/fipsos/users.conf", fipsos::O_RDONLY, 0);
-    if (fd < 0) {
-        file_found = false;
-        return false;
-    }
-    file_found = true;
-    char buf[1024];
-    const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), buf, sizeof(buf) - 1);
-    fipsos::sys_close(static_cast<uint64_t>(fd));
-    if (n <= 0) return false;
-    buf[n] = '\0';
-
-    bool matched = false;
-    int64_t pos = 0;
-    while (pos < n) {
-        int64_t end = pos;
-        while (end < n && buf[end] != '\n' && buf[end] != '\r') ++end;
-        if (end > pos && buf[pos] != '#') {
-            int64_t colon = -1;
-            for (int64_t k = pos; k < end; ++k) {
-                if (buf[k] == ':') { colon = k; break; }
-            }
-            if (colon > pos && colon + 1 <= end) {
-                const size_t cu_len = static_cast<size_t>(colon - pos);
-                const size_t cp_len = static_cast<size_t>(end - (colon + 1));
-                const bool u_ok = ct_str_eq(user, ulen, buf + pos, cu_len);
-                const bool p_ok = ct_str_eq(pass, plen, buf + colon + 1, cp_len);
-                if (u_ok && p_ok) matched = true;
-            }
-        }
-        pos = end;
-        while (pos < n && (buf[pos] == '\n' || buf[pos] == '\r')) ++pos;
-    }
-    return matched;
+void wipe(char* buf, size_t size) noexcept {
+    volatile char* dest = buf;
+    while (size--) *dest++ = 0;
 }
 
 bool verify_credentials(const char* user, const char* pass) noexcept {
-    const size_t ulen = str_len(user);
-    const size_t plen = str_len(pass);
-    bool conf_found = false;
-    if (verify_users_conf(user, ulen, pass, plen, conf_found)) {
-        return true;
+    const int64_t fd = fipsos::sys_openat(fipsos::AT_FDCWD, "/etc/fipsos/users.conf", fipsos::O_RDONLY, 0);
+    if (fd < 0) return false;
+    char buf[1024];
+    size_t used = 0;
+    bool complete = false;
+    while (used < sizeof(buf)) {
+        const int64_t n = fipsos::sys_read(fd, buf + used, sizeof(buf) - used);
+        if (n <= 0) {
+            complete = n == 0;
+            break;
+        }
+        used += static_cast<size_t>(n);
     }
-    if (conf_found) {
-        return false;
+    fipsos::sys_close(fd);
+    bool matched = false;
+    const size_t ulen = str_len(user), plen = str_len(pass);
+    for (size_t start = 0; complete && start < used;) {
+        size_t end = start;
+        while (end < used && buf[end] != '\n') ++end;
+        size_t next = end + 1;
+        if (end > start && buf[end - 1] == '\r') --end;
+        size_t sep = start;
+        for (size_t i = start; i < end; ++i) {
+            if (buf[i] < ' ' || buf[i] > '~') complete = false;
+            if (buf[i] == ':' && sep == start) sep = i;
+        }
+        if (end > start && buf[start] != '#') {
+            if (buf[start] == ':' || sep == start || sep + 1 >= end ||
+                sep - start >= 32 || end - sep - 1 >= 32) {
+                complete = false;
+            } else {
+                const bool user_ok = ct_str_eq(user, ulen, buf + start, sep - start);
+                const bool pass_ok = ct_str_eq(pass, plen, buf + sep + 1, end - sep - 1);
+                matched |= user_ok && pass_ok;
+            }
+        }
+        start = next;
     }
-    // Fallback default credentials when /etc/fipsos/users.conf is absent
-    static constexpr const char kDefUser[] = "fipsos";
-    static constexpr const char kDefPass[] = "fipsos";
-    const bool u_ok = ct_str_eq(user, ulen, kDefUser, 6);
-    const bool p_ok = ct_str_eq(pass, plen, kDefPass, 6);
-    return u_ok && p_ok;
+    wipe(buf, sizeof(buf));
+    return complete && matched;
 }
 
 void draw_login_ui(
@@ -109,7 +102,7 @@ void draw_login_ui(
     stroke_round_rect(cx, cy, cw, ch, 14, 0x5B4575U);
 
     fill_round_rect(cx + 1, cy + 1, cw - 2, 54, 13, 0x221930U);
-    draw_text_centered("FipSOs v8.5 — Inicio de Sesi\xC3\xB3" "n", cx, cy + 8, cw, 22, 0xFBBF24U);
+    draw_text_centered("FipSOs v8.5.1 — Inicio de Sesi\xC3\xB3" "n", cx, cy + 8, cw, 22, 0xFBBF24U);
     draw_text_centered("Framekernel x86_64 SMP | Escritorio", cx, cy + 30, cw, 18, 0xB4A9C8U);
 
     const int fx = cx + 28;
@@ -182,6 +175,8 @@ bool run_login_screen() noexcept {
         }
         const uint8_t key = static_cast<uint8_t>(ev & 0xFFU);
         if (key == 0x1BU) {
+            wipe(user, sizeof(user));
+            wipe(pass, sizeof(pass));
             fipsos::print_literal("[ui_login] Cancelled by user\n");
             return false;
         }
@@ -189,18 +184,15 @@ bool run_login_screen() noexcept {
             focus_field = 1 - focus_field;
         } else if (key == '\n' || key == '\r') {
             if (verify_credentials(user, pass)) {
-                char ok_log[80];
-                size_t p = fmt_str_cap(ok_log, sizeof(ok_log), 0, "[ui_login] Authentication succeeded for user=");
-                p = fmt_str_cap(ok_log, sizeof(ok_log), p, user);
-                p = fmt_str_cap(ok_log, sizeof(ok_log), p, "\n");
-                fipsos::sys_write(fipsos::FD_STDOUT, ok_log, p);
-                for (size_t i = 0; i < sizeof(pass); ++i) pass[i] = '\0';
+                wipe(pass, sizeof(pass));
+                wipe(user, sizeof(user));
+                fipsos::print_literal("[ui_login] Authentication succeeded\n");
                 return true;
             }
             fipsos::print_literal("[ui_login] Authentication failed\n");
             set_cstr(status, sizeof(status), "Credenciales invalidas");
             is_error = true;
-            for (size_t i = 0; i < sizeof(pass); ++i) pass[i] = '\0';
+            wipe(pass, sizeof(pass));
             plen = 0;
         } else if (key == 0x08U || key == 0x7FU) {
             if (focus_field == 0 && ulen > 0) {

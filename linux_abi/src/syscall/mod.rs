@@ -16,6 +16,7 @@ pub mod epoll;
 pub mod exec_sys;
 pub mod fd_ops;
 pub mod fs;
+mod fs_ioctl;
 pub mod fs_dir;
 pub mod futex_sig;
 pub mod httpd_bg;

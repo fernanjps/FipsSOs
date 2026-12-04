@@ -227,7 +227,7 @@ pub fn flip_dma_double_buffer(dma_buf: &DmaBuffer, x: usize, y: usize, w: usize,
     let width = LOCKFREE_FB_WIDTH.load(Ordering::Acquire);
     let height = LOCKFREE_FB_HEIGHT.load(Ordering::Acquire);
     let pitch_pixels = LOCKFREE_FB_PITCH_PIXELS.load(Ordering::Acquire);
-    if fb_addr == 0 || width == 0 || height == 0 || pitch_pixels == 0 || w == 0 || h == 0 {
+    if fb_addr == 0 || width == 0 || height == 0 || pitch_pixels < width || w == 0 || h == 0 {
         return 0;
     }
     if x >= width || y >= height {
@@ -236,7 +236,9 @@ pub fn flip_dma_double_buffer(dma_buf: &DmaBuffer, x: usize, y: usize, w: usize,
 
     let copy_w = w.min(width - x);
     let copy_h = h.min(height - y);
-    let required_bytes = ((y + copy_h - 1) * width + (x + copy_w)) * 4;
+    let Some(required_bytes) = (y + copy_h - 1).checked_mul(pitch_pixels)
+        .and_then(|row| row.checked_add(x + copy_w))
+        .and_then(|pixels| pixels.checked_mul(4)) else { return 0; };
     if required_bytes > dma_buf.size_bytes() {
         return 0;
     }
@@ -275,7 +277,7 @@ pub fn flip_dma_double_buffer(dma_buf: &DmaBuffer, x: usize, y: usize, w: usize,
             crate::mm::vm_space::tlb::on_tlb_shootdown_ipi();
         }
         let ry = y + row;
-        let src_off = ry * width + x;
+        let src_off = ry * pitch_pixels + x;
         let dst_off = ry * pitch_pixels + x;
         // SAFETY: `src_off + copy_w` is within `dma_buf.size_bytes() / 4` in HHDM, and
         // `dst_off + copy_w` is within the Limine 32-bpp linear framebuffer; regions do not overlap.

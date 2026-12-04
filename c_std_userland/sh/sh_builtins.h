@@ -2,6 +2,7 @@
 #define FIPSOS_SH_BUILTINS_H
 
 int handle_builtin(int argc, char** argv);
+void cmd_help(void);
 void print_banner(void);
 void cmd_webpanel(int argc, char** argv);
 void cmd_netcfg(int argc, char** argv);

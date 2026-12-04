@@ -17,6 +17,7 @@ use crate::sync::SpinLock;
 pub mod cloning;
 pub mod cow_fault;
 pub mod mapping;
+mod page_table;
 pub mod mmio;
 pub mod shared_map;
 pub mod tlb;

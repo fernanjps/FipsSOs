@@ -25,7 +25,7 @@ REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 DISK_PATH = os.path.join(REPO_DIR, "build", "test_v74_sata.img")
 NVME_PATH = os.path.join(REPO_DIR, "build", "nvme_v74_test.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v751_v74_serial.log")
+SERIAL_LOG = os.path.join(REPO_DIR, "build", "v851_v74_serial.log")
 QMP_PORT = 4507
 ARTIFACT_DIR = os.path.join(REPO_DIR, "build")
 MINIMUM_VERSION = (7, 4, 0)
@@ -200,10 +200,14 @@ def main() -> int:
         off_bad = len(base.read_serial())
         qmp.send_combo(["meta_l", "t"])
         time.sleep(0.5)
-        v73.send_text_ext(qmp, "/bin/fips_hello_win.elf --bad-proto &\n")
-        assert base.wait_for_serial("[fips_hello_win.elf] BAD_PROTO rechazado de forma segura OK", timeout=10.0, offset=off_bad)[0], (
-            f"--bad-proto security probe failed:\n{base.read_serial()[off_bad:]}"
-        )
+        v73.send_text_ext(qmp, "/bin/fips_hello_win.elf --bad-proto\n")
+        assert base.wait_for_serial("cerrado (CREATE_WINDOW invalido)", timeout=10, offset=off_bad)[0]
+        rejected = re.search(r"Slot wid=\d+ pid=(\d+) cerrado \(CREATE_WINDOW invalido\)",
+                             base.read_serial()[off_bad:])
+        assert rejected, base.read_serial()[off_bad:]
+        # The foreground client writes to the PTY and exits zero only on OP_ERROR.
+        collected = f"Recolectado hijo PID={rejected[1]} con status=0x0 (exit=0)"
+        assert base.wait_for_serial(collected, timeout=10, offset=off_bad)[0], base.read_serial()[off_bad:]
         print("[PASS] Invalid bounds/VMO (`--bad-proto`) safely rejected without crashing compositor")
 
         # 4. Exit compositor (`Super+Q`) and verify zero leaked physical frames

@@ -39,28 +39,43 @@ pub fn read_dsp(dst: &mut [u8]) -> Result<usize, i64> {
     ostd::bus::intel_hda::read_pcm(dst)
 }
 
+/// Transfer directly through a validated process descriptor, including a dup of /dev/dsp.
+pub(crate) fn transfer(addr: u64, len: usize, playback: bool) -> isize {
+    let mut buf = [0u8; 4096];
+    let mut done = 0;
+    while done < len {
+        let size = (len - done).min(buf.len());
+        let Some(ptr) = addr.checked_add(done as u64) else { return if done == 0 { -14 } else { done as isize }; };
+        let chunk = &mut buf[..size];
+        let result = if playback {
+            ostd::arch::syscall::read_user_bytes(ptr, chunk).map_err(|_| -14i64)
+                .and_then(|_| write_dsp(chunk))
+        } else {
+            read_dsp(chunk).and_then(|n| ostd::arch::syscall::write_user_bytes(ptr, &chunk[..n])
+                .map(|_| n).map_err(|_| -14i64))
+        };
+        match result {
+            Ok(n) => { done += n; if n < size { break; } }
+            Err(e) => return if done == 0 { e as isize } else { done as isize },
+        }
+    }
+    done as isize
+}
+
 /// Returns `true` if `request` is a `/dev/dsp` audio ioctl command.
 pub fn is_dsp_ioctl(request: u64) -> bool {
     matches!(request, DSP_IOCTL_GET_STATUS | DSP_IOCTL_PLAY_TONE | DSP_IOCTL_SET_RATE)
 }
 
-/// Dispatches `/dev/dsp` ioctls when `path == PATH_DSP`.
-pub fn try_dsp_ioctl(path: &str, request: u64, arg: u64) -> Option<Result<u64, i64>> {
-    if path == PATH_DSP && is_dsp_ioctl(request) {
-        Some(ioctl_dsp(request, arg))
-    } else {
-        None
-    }
-}
-
 /// Handles `/dev/dsp` ioctls (`DSP_IOCTL_GET_STATUS`, `DSP_IOCTL_PLAY_TONE`, `DSP_IOCTL_SET_RATE`).
 pub fn ioctl_dsp(request: u64, arg: u64) -> Result<u64, i64> {
+    let info = ostd::bus::intel_hda::info();
+    if !info.present || info.oss == 0 { return Err(-19); }
     match request {
         DSP_IOCTL_GET_STATUS => {
             if arg == 0 {
                 return Err(-14); // -EFAULT
             }
-            let info = ostd::bus::intel_hda::info();
             let mut buf = [0u8; 32];
             buf[0..4].copy_from_slice(&(u32::from(info.present && info.oss > 0)).to_le_bytes());
             buf[4..8].copy_from_slice(&48_000u32.to_le_bytes());

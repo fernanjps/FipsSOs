@@ -160,8 +160,8 @@ void draw_floating_window(int wid, bool focused) noexcept {
 void compose_region_to_backbuf(int rx, int ry, int rw, int rh) noexcept {
     const int x0 = clamp_i(rx, 0, g_ui.screen_w);
     const int y0 = clamp_i(ry, 0, g_ui.screen_h);
-    const int x1 = clamp_i(rx + rw, 0, g_ui.screen_w);
-    const int y1 = clamp_i(ry + rh, 0, g_ui.screen_h);
+    const int x1 = clipped_end(rx, rw, g_ui.screen_w);
+    const int y1 = clipped_end(ry, rh, g_ui.screen_h);
     if (x0 >= x1 || y0 >= y1) return;
 
     g_ui.clip = Rect{x0, y0, x1 - x0, y1 - y0};

@@ -10,6 +10,11 @@ struct Rect {
     int h;
 };
 
+inline int clipped_end(int origin, int extent, int limit) noexcept {
+    const int64_t end = static_cast<int64_t>(origin) + extent;
+    return end <= 0 ? 0 : (end >= limit ? limit : static_cast<int>(end));
+}
+
 inline bool pt_in_rect(int px, int py, int rx, int ry, int rw, int rh) noexcept {
     return px >= rx && px < (rx + rw) && py >= ry && py < (ry + rh);
 }
@@ -79,10 +84,8 @@ struct DirtyRectList {
         if (full_redraw || screen_w <= 0 || screen_h <= 0) return;
         const int x0 = (raw.x < 0) ? 0 : (raw.x > screen_w ? screen_w : raw.x);
         const int y0 = (raw.y < 0) ? 0 : (raw.y > screen_h ? screen_h : raw.y);
-        const int rx1 = raw.x + raw.w;
-        const int ry1 = raw.y + raw.h;
-        const int x1 = (rx1 < 0) ? 0 : (rx1 > screen_w ? screen_w : rx1);
-        const int y1 = (ry1 < 0) ? 0 : (ry1 > screen_h ? screen_h : ry1);
+        const int x1 = clipped_end(raw.x, raw.w, screen_w);
+        const int y1 = clipped_end(raw.y, raw.h, screen_h);
         if (x0 >= x1 || y0 >= y1) return;
 
         Rect r{x0, y0, x1 - x0, y1 - y0};

@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <signal.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -166,11 +167,7 @@ static int execute_command(int argc, char** argv) {
         ? (pid_t)syscall(56 /* SYS_clone */, 0x00400011UL /* CLONE_DETACHED | SIGCHLD */, 0UL, 0UL, 0UL, 0UL)
         : fork();
     if (pid < 0) {
-        /* Fork failed: try direct execution fallback */
-        int ret = execve(binary_path, argv, envp);
-        if (ret < 0) {
-            fprintf(stderr, "fipsos: comando no encontrado: '%s' (intente 'help')\n", cmd);
-        }
+        perror("fork");
         return -1;
     } else if (pid == 0) {
         /* Child process */
@@ -180,6 +177,18 @@ static int execute_command(int argc, char** argv) {
         if (is_sandbox) {
             /* CAP_FS_READ(1) | CAP_FS_WRITE(2) | CAP_SPAWN(8) = 0x0B, SANDBOX_RESTRICT_FAT0 = 1 */
             syscall(SYS_FIPS_SANDBOX, 0x0BUL, 1UL);
+        }
+        /* The legacy BusyBox static image overlaps the reserved user stack.
+           Run integer sleep in the foreground/background child with normal job signals. */
+        if (strcmp(cmd, "sleep") == 0 && argc == 2 && argv[1][0] >= '0' && argv[1][0] <= '9') {
+            char* end;
+            errno = 0;
+            unsigned long seconds = strtoul(argv[1], &end, 10);
+            if (!errno && !*end && seconds <= UINT_MAX) {
+                signal(SIGINT, SIG_DFL);
+                while (seconds) seconds = sleep((unsigned int)seconds);
+                _exit(0);
+            }
         }
         int ret = execve(binary_path, argv, envp);
         if (ret < 0 && cmd[0] != '/' && cmd[0] != '.') {
@@ -298,7 +307,7 @@ int main(int argc, char** argv) {
     if (pty_mode) {
         signal(SIGINT, sh_on_sigint);
         signal(SIGWINCH, sh_on_sigwinch);
-        printf("FipSOs v8.5 PTY Terminal Ready\n");
+        printf("FipSOs v8.5.1 PTY Terminal Ready\n");
         fflush(stdout);
     } else {
         if (argc == 2 && strcmp(argv[1], "--boot-desktop") == 0) {

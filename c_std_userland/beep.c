@@ -66,7 +66,11 @@ static int run_hda_test(uint32_t freq_hz, uint32_t dur_ms) {
     uint8_t tail[256];
     memset(tail, 0, sizeof(tail));
     ssize_t wr = write(fd, tail, sizeof(tail));
-    (void)wr;
+    if (wr != (ssize_t)sizeof(tail)) {
+        perror("[audio] PCM write");
+        close(fd);
+        return 1;
+    }
 
     dsp_status_t st;
     memset(&st, 0, sizeof(st));
@@ -78,7 +82,28 @@ static int run_hda_test(uint32_t freq_hz, uint32_t dur_ms) {
     return (st.last_lpib > 0) ? 0 : 1;
 }
 
+static int check_dsp(void) {
+    uint8_t frame[4] = {0};
+    int fd = open("/dev/dsp", O_RDONLY);
+    if (fd < 0) return 1;
+    int ok = write(fd, frame, sizeof(frame)) == -1 && errno == EBADF;
+    ok = ok && ioctl(fd, DSP_IOCTL_PLAY_TONE, 0UL) == -1 && errno == EBADF;
+    close(fd);
+    fd = open("/dev/dsp", O_WRONLY);
+    if (fd < 0) return 1;
+    static uint8_t oversized[65540];
+    ok = ok && write(fd, frame, 3) == -1 && errno == EINVAL;
+    ok = ok && write(fd, oversized, sizeof(oversized)) == -1 && errno == EINVAL;
+    ok = ok && ioctl(fd, DSP_IOCTL_SET_RATE, 44100UL) == -1 && errno == EINVAL;
+    ok = ok && ioctl(fd, DSP_IOCTL_SET_RATE, 48000UL) == 48000;
+    for (int i = 0; ok && i < 3; ++i) ok = write(fd, frame, sizeof(frame)) == sizeof(frame);
+    close(fd);
+    puts(ok ? "[audio] DSP checks passed" : "[audio] DSP checks failed");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && strcmp(argv[1], "--check-dsp") == 0) return check_dsp();
     if (argc >= 2 && strcmp(argv[1], "--hda") == 0) {
         uint32_t freq = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 440U;
         uint32_t dur  = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 200U;

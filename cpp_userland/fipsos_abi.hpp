@@ -78,7 +78,9 @@ struct fb_info {
     uint32_t height;
     uint32_t pitch;
     uint32_t bpp;
+    uint32_t reserved[12]; // GET_INFO returns the full 64-byte geometry record.
 };
+static_assert(sizeof(fb_info) == 64);
 constexpr uint64_t ACCEL_IOCTL_RUN_INFERENCE  = 0xC0104102ULL;
 constexpr uint64_t FB_IOCTL_PRESENT_RECT      = 0xC0104601ULL;
 constexpr uint64_t FB_IOCTL_POLL_KEY          = 0xC0104602ULL;

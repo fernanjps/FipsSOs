@@ -20,6 +20,7 @@ import socket
 import struct
 import subprocess
 import time
+import tempfile
 
 import test_v51_layer3_suite as base
 
@@ -27,9 +28,9 @@ REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 SATA_DISK = os.path.join(REPO_DIR, "build", "v85_test_sata.img")
 USB_DISK = os.path.join(REPO_DIR, "build", "v85_usb_stick.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v85_e2e_serial.log")
-QEMU_LOG = os.path.join(REPO_DIR, "build", "v85_e2e_qemu.log")
-MINIMUM_VERSION = (8, 5, 0)
+SERIAL_LOG = os.path.join(REPO_DIR, "build", "v851_e2e_serial.log")
+QEMU_LOG = os.path.join(REPO_DIR, "build", "v851_e2e_qemu.log")
+MINIMUM_VERSION = (8, 5, 1)
 SEED_TEXT = b"FipSOs v8.5 USB Multi-Volume Explorer Seed OK\n"
 
 
@@ -115,6 +116,27 @@ def create_fat32_usb_image(path: str, seed_content: bytes) -> None:
     file_off = (data_start + 1) * 512
     img[file_off:file_off + len(seed_content)] = seed_content
 
+    # Keep test credentials on the disposable USB. Provisioning never types them on COM1.
+    files = [(b"LOGIN   CFG", b"fipsos:desk851\n"),
+             (b"CORRUPT CFG", b"fipsos:desk851\ninvalid\x00record\n"),
+             (b"LARGE   CFG", b"fipsos:desk851\n#" + b"x" * 1024)]
+    cluster = 4
+    for index, (name, data) in enumerate(files, start=1):
+        entry = bytearray(32)
+        entry[:11] = name
+        entry[11] = 0x20
+        struct.pack_into("<H", entry, 26, cluster)
+        struct.pack_into("<I", entry, 28, len(data))
+        img[root_off + index * 32:root_off + (index + 1) * 32] = entry
+        for offset in range(0, len(data), 512):
+            chunk = data[offset:offset + 512]
+            address = (data_start + cluster - 2) * 512
+            img[address:address + len(chunk)] = chunk
+            link = cluster + 1 if offset + 512 < len(data) else 0x0FFFFFFF
+            for fat in range(num_fats):
+                struct.pack_into("<I", img, (part_start + reserved + fat * fat_sectors) * 512 + cluster * 4, link)
+            cluster += 1
+
     with open(path, "wb") as f:
         f.write(img)
 
@@ -169,8 +191,10 @@ def send_combo(qmp: base.QmpClient, keys: list[str]) -> None:
     )
 
 
-def main() -> None:
-    for p in (SERIAL_LOG, QEMU_LOG):
+def run_vm(with_hda: bool) -> None:
+    serial = SERIAL_LOG if with_hda else SERIAL_LOG.replace("serial", "no_hda_serial")
+    qemu_log = QEMU_LOG if with_hda else QEMU_LOG.replace("qemu", "no_hda_qemu")
+    for p in (serial, qemu_log):
         if os.path.exists(p):
             os.remove(p)
 
@@ -194,46 +218,65 @@ def main() -> None:
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0",
         "-device", "usb-mouse,bus=xhci.0",
-        "-drive", f"id=usbdisk,file={USB_DISK},format=raw,if=none",
-        "-device", "usb-storage,drive=usbdisk,bus=xhci.0",
-        "-audiodev", "none,id=aud0",
-        "-device", "intel-hda",
-        "-device", "hda-duplex,audiodev=aud0",
+        *(["-drive", f"id=usbdisk,file={USB_DISK},format=raw,if=none",
+           "-device", "usb-storage,drive=usbdisk,bus=xhci.0"] if with_hda else []),
+        *(["-audiodev", "none,id=aud0", "-device", "intel-hda",
+           "-device", "hda-duplex,audiodev=aud0"] if with_hda else []),
         "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{http_port}-:8080",
         "-device", "e1000e,netdev=net0",
-        "-serial", f"file:{SERIAL_LOG}",
+        "-serial", f"file:{serial}",
         "-qmp", f"tcp:127.0.0.1:{qmp_port},server,nowait",
     ]
 
     print(f"[v8.5] Launching QEMU (QMP={qmp_port}, HTTP={http_port})...")
-    with open(QEMU_LOG, "wb") as qlog:
+    with open(qemu_log, "wb") as qlog:
         proc = subprocess.Popen(qemu_cmd, stdout=qlog, stderr=subprocess.STDOUT)
 
     try:
         qmp = base.QmpClient(qmp_port, timeout=25.0)
-        wait_log(SERIAL_LOG, "fipsos:/#", timeout=50.0)
+        wait_log(serial, "fipsos:/#", timeout=50.0)
         print("[v8.5] Shell prompt reached.")
 
+        if not with_hda:
+            pos = len(read_log(serial))
+            qmp.send_text("audio test\n")
+            wait_log(serial, "errno=19)", start_pos=pos)
+            wait_log(serial, "fipsos:/#", start_pos=pos)
+            print("[PASS] /dev/dsp returned ENODEV without Intel HDA")
+            pos = len(read_log(serial))
+            qmp.send_text("gui\n")
+            wait_log(serial, "Split Dock Window Server Compositor", start_pos=pos)
+            for key in ("u", "e"):
+                send_combo(qmp, ["meta_l", key])
+                time.sleep(0.3)
+            send_combo(qmp, ["meta_l", "q"])
+            wait_log(serial, "Sesion de escritorio cerrada", start_pos=pos)
+            print("[PASS] Unmounted USB/ext2 paths leave desktop responsive")
+            return
+
         # 1. Verify uname -r >= (8, 5, 0)
-        pos = len(read_log(SERIAL_LOG))
+        pos = len(read_log(serial))
         qmp.send_text("uname -r\n")
-        end_pos = wait_log(SERIAL_LOG, "-FipSOs", timeout=15.0, start_pos=pos)
-        uname_out = read_log(SERIAL_LOG)[pos:end_pos + 32]
+        end_pos = wait_log(serial, "-FipSOs", timeout=15.0, start_pos=pos)
+        uname_out = read_log(serial)[pos:end_pos + 32]
         assert _version_at_least(uname_out, r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b", MINIMUM_VERSION), (
             f"uname -r < {MINIMUM_VERSION}: {uname_out}"
         )
-        print("[v8.5] PASS: uname -r >= 8.5.0-FipSOs")
+        print("[v8.5] PASS: uname -r >= 8.5.1-FipSOs")
 
         # 2. Intel HDA PCM DMA real playback + hwmon + /api/status + UsedFr delta = +0
         # Warm up meminfo once so shell history/stdio buffers are steady
-        _ = query_used_frames(qmp, SERIAL_LOG, "WARMUP_V85")
-        used_before_hda = query_used_frames(qmp, SERIAL_LOG, "BEFORE_HDA")
+        _ = query_used_frames(qmp, serial, "WARMUP_V85")
+        used_before_hda = query_used_frames(qmp, serial, "BEFORE_HDA")
 
-        pos = len(read_log(SERIAL_LOG))
+        pos = len(read_log(serial))
+        qmp.send_text("/bin/beep --check-dsp\n")
+        wait_log(serial, "[audio] DSP checks passed", timeout=15, start_pos=pos)
+        pos = len(read_log(serial))
         qmp.send_text("audio test\n")
-        end_pos = wait_log(SERIAL_LOG, "[audio] Intel HDA PCM:", timeout=20.0, start_pos=pos)
+        end_pos = wait_log(serial, "[audio] Intel HDA PCM:", timeout=20.0, start_pos=pos)
         time.sleep(0.4)
-        audio_snip = read_log(SERIAL_LOG)[pos:end_pos + 200]
+        audio_snip = read_log(serial)[pos:end_pos + 200]
         assert "PLAYED" in audio_snip, f"Expected Intel HDA PCM PLAYED:\n{audio_snip}"
         m_lpib = re.search(r"LPIB=(\d+)", audio_snip)
         m_frames = re.search(r"frames=(\d+)", audio_snip)
@@ -241,12 +284,12 @@ def main() -> None:
         assert m_frames and int(m_frames.group(1)) > 0, f"Expected frames > 0 in:\n{audio_snip}"
         print(f"[v8.5] PASS: Intel HDA PCM DMA played (frames={m_frames.group(1)}, LPIB={m_lpib.group(1)})")
 
-        pos = len(read_log(SERIAL_LOG))
+        pos = len(read_log(serial))
         qmp.send_text("cat /sys/fipsos/hwmon\n")
         time.sleep(0.5)
         qmp.send_text("echo HWMON_HDA_DONE\n")
-        end_pos = wait_log(SERIAL_LOG, "HWMON_HDA_DONE", timeout=20.0, start_pos=pos)
-        hwmon_txt = read_log(SERIAL_LOG)[pos:end_pos]
+        end_pos = wait_log(serial, "HWMON_HDA_DONE", timeout=20.0, start_pos=pos)
+        hwmon_txt = read_log(serial)[pos:end_pos]
         assert "Intel HDA PCM" in hwmon_txt and "PLAYED" in hwmon_txt, (
             f"hwmon missing Intel HDA PCM PLAYED:\n{hwmon_txt}"
         )
@@ -254,13 +297,13 @@ def main() -> None:
 
         # Web Panel /api/status check
         token = "fipsos_v85_tok"
-        pos = len(read_log(SERIAL_LOG))
+        pos = len(read_log(serial))
         qmp.send_text(f"webpanel token {token}\n")
-        wait_log(SERIAL_LOG, "Token rotado", timeout=15.0, start_pos=pos)
+        wait_log(serial, "Token rotado", timeout=15.0, start_pos=pos)
 
-        pos = len(read_log(SERIAL_LOG))
+        pos = len(read_log(serial))
         qmp.send_text("webpanel start\n")
-        wait_log(SERIAL_LOG, "ACTIVO en el puerto", timeout=15.0, start_pos=pos)
+        wait_log(serial, "ACTIVO en el puerto", timeout=15.0, start_pos=pos)
         time.sleep(0.5)
         st_code, st_json = http_get_json(http_port, "/api/status", token)
         assert st_code == 200, f"GET /api/status failed: {st_code} {st_json}"
@@ -273,80 +316,133 @@ def main() -> None:
         )
         print(f"[v8.5] PASS: GET /api/status reports version={st_json['version']} audio={aud}")
 
-        pos = len(read_log(SERIAL_LOG))
+        pos = len(read_log(serial))
         qmp.send_text("webpanel stop\n")
-        wait_log(SERIAL_LOG, "detenido", timeout=15.0, start_pos=pos)
+        wait_log(serial, "detenido", timeout=15.0, start_pos=pos)
         time.sleep(0.4)
 
-        used_after_hda = query_used_frames(qmp, SERIAL_LOG, "AFTER_HDA")
+        used_after_hda = query_used_frames(qmp, serial, "AFTER_HDA")
         hda_delta = used_after_hda - used_before_hda
         print(f"[v8.5] HDA+WebPanel UsedFr: before={used_before_hda} after={used_after_hda} delta={hda_delta:+d}")
         assert hda_delta == 0, f"Memory leak after HDA+WebPanel: delta={hda_delta:+d} frames"
 
         # 3. Graphical session with --login, multi-volume /mnt/usb0 explorer, real PTY terminal + Ctrl+C, Dirty Rects
-        used_before_gui = query_used_frames(qmp, SERIAL_LOG, "BEFORE_GUI")
-        pos = len(read_log(SERIAL_LOG))
+        for source, password in [(None, "fipsos"), ("empty", "fipsos"),
+                                 ("corrupt.cfg", "desk851"), ("large.cfg", "desk851")]:
+            if source:
+                pos = len(read_log(serial))
+                if source == "empty":
+                    qmp.send_text("touch /etc/fipsos/users.conf\n")
+                    wait_log(serial, "fipsos:/#", start_pos=pos)
+                else:
+                    qmp.send_text(f"cat /mnt/usb0/{source} > /etc/fipsos/users.conf\n")
+                    wait_log(serial, "salida redirigida", start_pos=pos)
+            pos = len(read_log(serial))
+            qmp.send_text("gui --login\n")
+            wait_log(serial, "Login screen active", start_pos=pos)
+            qmp.send_text(password + "\n")
+            wait_log(serial, "Authentication failed", start_pos=pos)
+            qmp.send_key("esc")
+            wait_log(serial, "Sesion de escritorio cerrada", start_pos=pos)
+
+        pos = len(read_log(serial))
+        qmp.send_text("cat /mnt/usb0/login.cfg > /etc/fipsos/users.conf\n")
+        wait_log(serial, "salida redirigida", start_pos=pos)
+        used_before_gui = query_used_frames(qmp, serial, "BEFORE_GUI")
+        pos = len(read_log(serial))
         qmp.send_text("gui --login\n")
-        wait_log(SERIAL_LOG, "[ui_login] Login screen active", timeout=25.0, start_pos=pos)
+        wait_log(serial, "[ui_login] Login screen active", timeout=25.0, start_pos=pos)
         time.sleep(0.4)
 
+        locked = len(read_log(serial))
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(serial)) as directory:
+            def screen():
+                path = os.path.join(directory, "locked.ppm")
+                qmp.cmd("screendump", {"filename": path})
+                with open(path, "rb") as fb:
+                    return fb.read()
+            initial = screen()
+            for keys in (["meta_l"], ["meta_l", "u"], ["meta_l", "t"], ["meta_l", "q"]):
+                send_combo(qmp, keys)
+                time.sleep(0.2)
+                assert screen() == initial, f"Locked desktop changed after {keys}"
+        qmp.click_at(640, 768)
+        time.sleep(0.2)
+        locked_log = read_log(serial)[locked:]
+        assert not any(t in locked_log for t in ("[ui_explorer]", "[ui_pty_term]", "[ui_ipc_server]", "Sesion de escritorio cerrada")), locked_log
+
         # 3a. Wrong password must fail
-        pos_fail = len(read_log(SERIAL_LOG))
+        pos_fail = len(read_log(serial))
         qmp.send_text("wrongpass\n")
-        wait_log(SERIAL_LOG, "[ui_login] Authentication failed", timeout=15.0, start_pos=pos_fail)
+        wait_log(serial, "[ui_login] Authentication failed", timeout=15.0, start_pos=pos_fail)
         print("[v8.5] PASS: Graphical login rejected invalid password")
 
         # 3b. Valid password must succeed and enter desktop
-        pos_ok = len(read_log(SERIAL_LOG))
-        qmp.send_text("fipsos\n")
-        wait_log(SERIAL_LOG, "[ui_login] Authentication succeeded", timeout=15.0, start_pos=pos_ok)
-        wait_log(SERIAL_LOG, "[desktop_ui.elf] FipSOs v8.5", timeout=20.0, start_pos=pos_ok)
+        pos_ok = len(read_log(serial))
+        qmp.send_text("desk851\n")
+        wait_log(serial, "[ui_login] Authentication succeeded", timeout=15.0, start_pos=pos_ok)
+        wait_log(serial, "[desktop_ui.elf] FipSOs v8.5", timeout=20.0, start_pos=pos_ok)
         time.sleep(0.6)
         print("[v8.5] PASS: Graphical login succeeded -> Desktop v8.5 active")
 
+        login_log = read_log(serial)[locked:]
+        assert "wrongpass" not in login_log and "desk851" not in login_log, "Login echoed input"
+
         # 3c. Multi-volume File Explorer on /mnt/usb0 via Super+U
-        pos_usb = len(read_log(SERIAL_LOG))
+        pos_usb = len(read_log(serial))
         send_combo(qmp, ["meta_l", "u"])
-        end_usb = wait_log(SERIAL_LOG, "[ui_explorer] dir=/mnt/usb0", timeout=20.0, start_pos=pos_usb)
+        end_usb = wait_log(serial, "[ui_explorer] dir=/mnt/usb0", timeout=20.0, start_pos=pos_usb)
         time.sleep(0.4)
-        usb_line = read_log(SERIAL_LOG)[pos_usb:end_usb + 120]
+        usb_line = read_log(serial)[pos_usb:end_usb + 120]
         assert "USB_SEED" in usb_line.upper(), f"Expected USB_SEED.TXT in /mnt/usb0 explorer:\n{usb_line}"
         print(f"[v8.5] PASS: Multi-volume Explorer opened /mnt/usb0 ({usb_line.splitlines()[-1]})")
 
         # 3d. Open real PTY graphical terminal via Super+T
-        pos_pty = len(read_log(SERIAL_LOG))
+        pos_pty = len(read_log(serial))
         send_combo(qmp, ["meta_l", "t"])
-        wait_log(SERIAL_LOG, "[ui_pty_term] PTY active on /dev/pts/", timeout=20.0, start_pos=pos_pty)
+        wait_log(serial, "[ui_pty_term] PTY active on /dev/pts/", timeout=20.0, start_pos=pos_pty)
         time.sleep(1.0)
         print("[v8.5] PASS: Graphical Terminal connected to real /dev/pts/N")
 
         # 3e. Run interactive command `sleep 30` and interrupt with Ctrl+C
-        pos_cmd = len(read_log(SERIAL_LOG))
+        pos_cmd = len(read_log(serial))
         qmp.send_text("sleep 30\n")
-        wait_log(SERIAL_LOG, "[ui_terminal::exec] sleep 30", timeout=15.0, start_pos=pos_cmd)
+        wait_log(serial, "[ui_terminal::exec] sleep 30", timeout=15.0, start_pos=pos_cmd)
         time.sleep(0.8)
 
-        pos_sig = len(read_log(SERIAL_LOG))
+        pos_sig = len(read_log(serial))
         send_combo(qmp, ["ctrl", "c"])
-        wait_log(SERIAL_LOG, "[ui_pty_term] sent Ctrl+C (SIGINT)", timeout=15.0, start_pos=pos_sig)
-        time.sleep(0.8)
+        wait_log(serial, "[ui_pty_term] sent Ctrl+C (SIGINT)", timeout=15.0, start_pos=pos_sig)
+        wait_log(serial, "(sig=2)", timeout=10, start_pos=pos_sig)
 
         # Verify shell is still responsive after Ctrl+C
-        pos_alive = len(read_log(SERIAL_LOG))
+        pos_alive = len(read_log(serial))
         qmp.send_text("echo V85_PTY_ALIVE\n")
-        wait_log(SERIAL_LOG, "[ui_terminal::exec] echo V85_PTY_ALIVE", timeout=15.0, start_pos=pos_alive)
+        wait_log(serial, "[ui_terminal::exec] echo V85_PTY_ALIVE", timeout=15.0, start_pos=pos_alive)
         time.sleep(0.6)
         print("[v8.5] PASS: PTY interactive sleep interrupted by Ctrl+C and shell survived")
 
+        for action in ("exit", "close"):
+            pos = len(read_log(serial))
+            if action == "exit":
+                qmp.send_text("exit\n")
+            else:
+                qmp.click_at(846, 112)
+            wait_log(serial, "PTY closed and child reaped cleanly", timeout=15, start_pos=pos)
+            pos = len(read_log(serial))
+            send_combo(qmp, ["meta_l", "t"])
+            wait_log(serial, "PTY active on /dev/pts/0", timeout=15, start_pos=pos)
+            time.sleep(0.5)
+
         # 3f. Clean exit from desktop via Super+Q -> check dirty_blits > 0 and PTY reap
-        pos_exit = len(read_log(SERIAL_LOG))
+        pos_exit = len(read_log(serial))
         send_combo(qmp, ["meta_l", "q"])
-        wait_log(SERIAL_LOG, "[ui_pty_term] PTY closed and child reaped cleanly", timeout=20.0, start_pos=pos_exit)
-        dirty_end = wait_log(SERIAL_LOG, "[desktop_ui::dirty]", timeout=20.0, start_pos=pos_exit)
-        wait_log(SERIAL_LOG, "Sesion de escritorio cerrada", timeout=20.0, start_pos=pos_exit)
+        wait_log(serial, "[ui_pty_term] PTY closed and child reaped cleanly", timeout=20.0, start_pos=pos_exit)
+        dirty_end = wait_log(serial, "[desktop_ui::dirty]", timeout=20.0, start_pos=pos_exit)
+        wait_log(serial, "Sesion de escritorio cerrada", timeout=20.0, start_pos=pos_exit)
         time.sleep(0.6)
 
-        dirty_snip = read_log(SERIAL_LOG)[pos_exit:dirty_end + 120]
+        dirty_snip = read_log(serial)[pos_exit:dirty_end + 120]
         m_dirty = re.search(r"dirty_blits=(\d+)\s+full_blits=(\d+)\s+saved_bytes=(\d+)", dirty_snip)
         assert m_dirty, f"Missing dirty rect telemetry in:\n{dirty_snip}"
         dirty_blits = int(m_dirty.group(1))
@@ -357,11 +453,16 @@ def main() -> None:
         )
         print(f"[v8.5] PASS: Dirty Rects verified (dirty_blits={dirty_blits}, full_blits={full_blits}, saved_bytes={saved_bytes})")
 
-        used_after_gui = query_used_frames(qmp, SERIAL_LOG, "AFTER_GUI")
+        used_after_gui = query_used_frames(qmp, serial, "AFTER_GUI")
         gui_delta = used_after_gui - used_before_gui
         print(f"[v8.5] GUI+PTY+Login UsedFr: before={used_before_gui} after={used_after_gui} delta={gui_delta:+d}")
         assert gui_delta == 0, f"Memory leak after GUI+PTY session: delta={gui_delta:+d} frames"
 
+        pos = len(read_log(serial))
+        qmp.send_text("dmesg\n")
+        wait_log(serial, "fipsos:/#", start_pos=pos)
+        output = read_log(serial)
+        assert not any(secret in output for secret in ("desk851", "wrongpass")), "Secret in COM1/dmesg"
         print("\n=== ALL FipSOs v8.5 E2E CHECKS PASSED (UsedFr delta = +0 frames) ===")
     finally:
         proc.terminate()
@@ -372,4 +473,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    run_vm(False)
+    run_vm(True)

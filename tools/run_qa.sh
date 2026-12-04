@@ -6,6 +6,7 @@ RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-unknown-none
 RUSTFLAGS="-D warnings" cargo check --release --workspace --target x86_64-unknown-none
 
 make -j4 PROFILE=release usb > build/qa_usb_release.log 2>&1
+python3 -u test_v85_desktop_pty_hda.py         | tee build/qa_v85.log
 python3 -u test_v84_pty_termios_interactive.py | tee build/qa_v84.log
 python3 -u test_v83_splash_persist_icmp.py     | tee build/qa_v83.log
 python3 -u test_v82_dhcp_dynamic_net.py        | tee build/qa_v82.log

@@ -194,6 +194,7 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpoint, request: u64, arg: u64) -> i64 {
             let mut raw = [0u8; 8];
             if read_user_bytes(arg, &mut raw).is_err() { return -14; }
             let next = Winsize::from_bytes(&raw);
+            if next.ws_row < 4 || next.ws_col < 16 { return -22; }
             match pty::set_winsize(ep, next) {
                 Ok(Some((sid, fg_pgrp))) => {
                     let _ = ostd::scheduler::send_signal_pgrp(sid, fg_pgrp, SIGWINCH);

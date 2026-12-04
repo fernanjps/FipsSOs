@@ -292,7 +292,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v8.5 (Super=Inicio | 1-8 | Q TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v8.5.1 (Super=Inicio | 1-8 | Q TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;
@@ -363,7 +363,7 @@ void open_window_instant(int wid) noexcept {
         return;
     }
     if (wid < 0 || wid >= CompositorState::kWinCount) return;
-    const bool need_load = (!g_ui.wins[wid].open) || (wid == 2 && g_ui.exp_count == 0);
+    const bool need_load = (!g_ui.wins[wid].open) || (wid == 4 && !pty_term_is_active()) || (wid == 2 && g_ui.exp_count == 0);
     g_ui.start_open = false;
     g_ui.quick_menu_open = false;
     g_ui.tray_open = false;
@@ -430,6 +430,9 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     if (g_ui.fb_fd < 0) sys_exit(1);
 
     query_framebuffer_geometry();
+    if (g_ui.screen_w <= 0 || g_ui.screen_w > 65535 || g_ui.screen_h <= 0 ||
+        g_ui.screen_h > 65535 || g_ui.bpp != 32 || g_ui.fb_pitch < g_ui.screen_w * 4 ||
+        g_ui.fb_pitch % 4 || int64_t(g_ui.fb_pitch) * g_ui.screen_h > INT32_MAX) sys_exit(2);
     g_ui.taskbar_h = 64;
     g_ui.taskbar_y = g_ui.screen_h - g_ui.taskbar_h;
 
@@ -452,6 +455,17 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     refresh_live_containers();
     read_bat0_telemetry(true);
     refresh_ai_guard_cache();
+    sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 1ULL);
+    if (login_should_enable(argc, argv) && !run_login_screen()) {
+        sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 0ULL);
+        destroy_wallpaper_buf();
+        if (g_ui.model_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.model_fd));
+        if (g_ui.accel_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.accel_fd));
+        if (g_ui.net_fd >= 0)   sys_close(static_cast<uint64_t>(g_ui.net_fd));
+        if (g_ui.mouse_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.mouse_fd));
+        sys_close(static_cast<uint64_t>(g_ui.fb_fd));
+        sys_exit(0);
+    }
     if (g_ui.mouse_fd >= 0) {
         const int64_t mraw = sys_ioctl(static_cast<uint64_t>(g_ui.mouse_fd), MOUSE_IOCTL_POLL_STATE, 0ULL);
         if (mraw >= 0) {
@@ -464,21 +478,10 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
         }
     }
 
-    sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 1ULL);
-    if (login_should_enable(argc, argv) && !run_login_screen()) {
-        sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 0ULL);
-        destroy_wallpaper_buf();
-        if (g_ui.model_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.model_fd));
-        if (g_ui.accel_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.accel_fd));
-        if (g_ui.net_fd >= 0)   sys_close(static_cast<uint64_t>(g_ui.net_fd));
-        if (g_ui.mouse_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.mouse_fd));
-        sys_close(static_cast<uint64_t>(g_ui.fb_fd));
-        sys_exit(0);
-    }
     ipc_server_init();
     compose_all_to_backbuf();
     flip_full();
-    print_literal("[desktop_ui.elf] FipSOs v8.5 Split Dock Window Server Compositor (DirtyRects | PTY | HDA | Login) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v8.5.1 Split Dock Window Server Compositor (DirtyRects | PTY | HDA | Login) activo!\n");
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -547,7 +550,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     if (g_ui.mouse_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.mouse_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v8.5:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v8.5.1:/$\n");
     sys_exit(0);
 }
 
