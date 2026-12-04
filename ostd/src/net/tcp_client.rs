@@ -68,6 +68,8 @@ impl TcpConnection {
         self.is_eof = true;
         self.last_error = error;
         self.state = TcpState::Closed;
+        self.syn_deadline_tsc = 0;
+        self.syn_next_tx_tsc = 0;
         self.rx_buffer = VecDeque::new();
     }
 }
@@ -333,15 +335,13 @@ pub fn close(socket_id: u64) -> Result<(), i64> {
 }
 
 pub(super) fn close_transport(socket_id: u64) {
-    if super::loopback::is_loopback_socket(socket_id) {
-        super::loopback::tcp_close(socket_id);
-        return;
-    }
     let mut registry = TCP_REGISTRY.lock();
     if let Some(mut conn) = registry.remove(&socket_id) {
         if !conn.write_shutdown && matches!(conn.state, TcpState::Established | TcpState::CloseWait) {
             let _ = send_fin(&mut conn);
         }
+    } else {
+        super::loopback::tcp_close(socket_id);
     }
 }
 
@@ -405,10 +405,11 @@ pub fn set_rcv_timeout_ms(socket_id: u64, ms: u64) {
 }
 
 pub fn take_last_error(socket_id: u64) -> i32 {
+    super::tcp_connect::advance_syn_sent(socket_id);
     TCP_REGISTRY
         .lock()
         .get_mut(&socket_id)
-        .map(|c| core::mem::replace(&mut c.last_error, 0))
+        .map(|c| core::mem::take(&mut c.last_error))
         .unwrap_or(0)
 }
 

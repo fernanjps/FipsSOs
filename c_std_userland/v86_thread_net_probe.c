@@ -1,5 +1,5 @@
 /*
- * FipSOs v8.6 Probe:
+ * FipSOs v8.6.1 Probe:
  *  1) 4 SMP CLONE_THREAD workers with independent FS_BASE, futex mutex/timeout,
  *     and deterministic clear_child_tid join.
  *  2) Concurrent SOCK_NONBLOCK / fcntl(O_NONBLOCK) TCP sockets multiplexed with poll(),
@@ -15,9 +15,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -148,6 +150,14 @@ static int test_threads_and_futex(void) {
         return -1;
     }
 
+    ts.tv_nsec = 1000000000;
+    if (syscall(SYS_futex, &dummy, FUTEX_WAIT_PRIVATE, 42U, &ts, 0UL, 0U) != -1 || errno != EINVAL ||
+        syscall(SYS_futex, (char *)&dummy + 1, FUTEX_WAIT_PRIVATE, 42U, NULL, 0UL, 0U) != -1 || errno != EINVAL ||
+        syscall(SYS_futex, UINT64_MAX - 3u, FUTEX_WAKE_PRIVATE, 1U, NULL, 0UL, 0U) != -1 || errno != EFAULT) {
+        printf("FAIL: futex accepted invalid address or timeout\n");
+        return -1;
+    }
+
     void *stacks[NUM_WORKERS];
     unsigned long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
                           CLONE_THREAD | CLONE_SETTLS | CLONE_PARENT_SETTID |
@@ -206,13 +216,91 @@ static int test_threads_and_futex(void) {
     long gr = syscall(SYS_getrandom, rnd, sizeof(rnd), 0UL);
     uint8_t acc = 0;
     for (size_t i = 0; i < sizeof(rnd); i++) acc |= rnd[i];
-    if (gr != 32 || acc == 0) {
+    uint8_t second[sizeof(rnd)];
+    if (gr != 32 || acc == 0 || syscall(SYS_getrandom, second, sizeof(second), 1UL) != 32 ||
+        memcmp(rnd, second, sizeof(rnd)) == 0 ||
+        syscall(SYS_getrandom, UINT64_MAX - 1u, 16u, 0UL) != -1 || errno != EFAULT) {
         printf("FAIL: getrandom rc=%ld acc=%u\n", gr, acc);
         return -1;
     }
 
     printf("V86_THREADS_FUTEX_FSBASE_OK (workers=%d sum=%ld)\n", NUM_WORKERS, g_shared_counter);
     return 0;
+}
+
+static uint32_t exit_ready;
+static uint32_t exit_gate;
+static uint32_t exit_wait;
+static uint32_t exit_cpus;
+
+static void record_exit_cpu(void) {
+    unsigned cpu = 32;
+    (void)syscall(SYS_getcpu, &cpu, NULL, NULL);
+    if (cpu < 32) __atomic_fetch_or(&exit_cpus, 1u << cpu, __ATOMIC_RELAXED);
+}
+
+static int exit_worker(void *arg) {
+    uintptr_t mode = (uintptr_t)arg;
+    record_exit_cpu();
+    __atomic_add_fetch(&exit_ready, 1u, __ATOMIC_RELEASE);
+    if (mode == 2) {
+        syscall(SYS_futex, &exit_wait, FUTEX_WAIT_PRIVATE, 0U, NULL, 0UL, 0U);
+        return 99;
+    }
+    while (__atomic_load_n(&exit_gate, __ATOMIC_ACQUIRE) == 0) {
+        record_exit_cpu();
+        syscall(SYS_sched_yield);
+    }
+    if (mode == 1) syscall(SYS_exit_group, 23);
+    return 0;
+}
+
+static int test_exit_races(void) {
+    for (int group = 0; group <= 1; group++) {
+        for (int round = 0; round < 4; round++) {
+            pid_t pid = fork();
+            if (pid < 0) return -1;
+            if (pid == 0) {
+                unsigned long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+                int worker_count = group ? 2 : 1;
+                exit_ready = exit_gate = exit_wait = exit_cpus = 0;
+                for (int i = 0; i < worker_count; i++) {
+                    void *stk = mmap(NULL, STACK_BYTES, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if (stk == MAP_FAILED ||
+                        __v86_spawn_thread(flags, (char *)stk + STACK_BYTES, NULL, NULL,
+                                           0, exit_worker, (void *)(uintptr_t)(group ? i + 1 : 0)) <= 0) {
+                        _exit(90);
+                    }
+                }
+                do {
+                    record_exit_cpu();
+                    syscall(SYS_sched_yield);
+                } while (__atomic_load_n(&exit_ready, __ATOMIC_ACQUIRE) != (unsigned)worker_count ||
+                         __atomic_load_n(&exit_cpus, __ATOMIC_RELAXED) != 3u);
+                __atomic_store_n(&exit_gate, 1u, __ATOMIC_RELEASE);
+                if (!group) syscall(SYS_exit, 0);
+                for (;;) syscall(SYS_sched_yield);
+            }
+
+            int status;
+            if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+                WEXITSTATUS(status) != (group ? 23 : 0)) {
+                printf("FAIL: SMP exit group=%d round=%d\n", group, round);
+                return -1;
+            }
+        }
+    }
+    printf("V861_SMP_EXIT_RACES_OK\n");
+    return 0;
+}
+
+static int connect_to(int fd, const char *host, uint16_t port) {
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return -1;
+    return connect(fd, (struct sockaddr *)&sa, sizeof(sa));
 }
 
 static int start_nb_connect(const char *host, uint16_t port, int via_fcntl, int *saw_inprogress) {
@@ -225,16 +313,8 @@ static int start_nb_connect(const char *host, uint16_t port, int via_fcntl, int 
             return -1;
         }
     }
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(port);
-    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
-        close(fd);
-        return -1;
-    }
     errno = 0;
-    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    int rc = connect_to(fd, host, port);
     if (rc == 0) {
         return fd;
     }
@@ -244,6 +324,27 @@ static int start_nb_connect(const char *host, uint16_t port, int via_fcntl, int 
     }
     close(fd);
     return -1;
+}
+
+static int test_close_synsent(const char *host, uint16_t p_closed) {
+    int epfd = epoll_create1(0);
+    if (epfd < 0) return -1;
+    for (int i = 0; i < 12; i++) {
+        int pending = 0;
+        int fd = start_nb_connect(host, p_closed, 0, &pending);
+        struct epoll_event ev = { .events = EPOLLOUT, .data.fd = fd };
+        if (fd < 0 || !pending || connect_to(fd, host, p_closed) != -1 || errno != EALREADY ||
+            epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) != 0 || close(fd) != 0 ||
+            epoll_wait(epfd, &ev, 1, 0) != 0) {
+            printf("FAIL: repeated connect, close or epoll cleanup in SynSent (errno=%d)\n", errno);
+            close(epfd);
+            return -1;
+        }
+    }
+    close(epfd);
+    printf("V861_TCP_CLOSE_SYNSENT_OK\n");
+
+    return 0;
 }
 
 static int test_nonblock_tcp(const char *host, uint16_t p1, uint16_t p2, uint16_t p_closed) {
@@ -284,8 +385,9 @@ static int test_nonblock_tcp(const char *host, uint16_t p1, uint16_t p2, uint16_
                     so_err[i] = err;
                 }
                 done[i] = 1;
-                if (i == 2 && (err == ECONNREFUSED || (pfds[i].revents & (POLLERR | POLLHUP)))) {
-                    closed_ok = 1;
+                if (i == 2 && so_err[i] == ECONNREFUSED) {
+                    elen = sizeof(err);
+                    closed_ok = getsockopt(fd3, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0;
                 }
             }
         }
@@ -299,6 +401,13 @@ static int test_nonblock_tcp(const char *host, uint16_t p1, uint16_t p2, uint16_
         close(fd2);
         return -1;
     }
+
+    if (connect_to(fd1, host, p1) != -1 || errno != EISCONN) {
+        printf("FAIL: repeated connect on established socket (errno=%d)\n", errno);
+        close(fd1); close(fd2);
+        return -1;
+    }
+    printf("V861_TCP_SO_ERROR_CLEARED_OK\n");
 
     /* Exchange HTTP-like probe on both open non-blocking sockets & verify EAGAIN + shutdown(SHUT_WR) */
     const char *req = "GET /ping HTTP/1.1\r\nHost: probe\r\nConnection: close\r\n\r\n";
@@ -360,14 +469,17 @@ static int test_nonblock_tcp(const char *host, uint16_t p1, uint16_t p2, uint16_
 int main(int argc, char **argv) {
     const char *host = NULL;
     uint16_t p1 = 0, p2 = 0, p_closed = 0;
+    int synsent_only = 0;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
+        if (strcmp(argv[i], "--synsent") == 0) synsent_only = 1;
+        else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--port1") == 0 && i + 1 < argc) p1 = (uint16_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--port2") == 0 && i + 1 < argc) p2 = (uint16_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--closed") == 0 && i + 1 < argc) p_closed = (uint16_t)atoi(argv[++i]);
     }
 
-    if (test_threads_and_futex() != 0) return 1;
+    if (synsent_only) return host && p_closed && test_close_synsent(host, p_closed) == 0 ? 0 : 2;
+    if (test_threads_and_futex() != 0 || test_exit_races() != 0) return 1;
     if (host && p1 && p2 && p_closed) {
         if (test_nonblock_tcp(host, p1, p2, p_closed) != 0) return 2;
     }

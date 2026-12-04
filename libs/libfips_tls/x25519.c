@@ -1,4 +1,5 @@
 #include "x25519.h"
+#include "sha256_hkdf.h"
 
 #include <string.h>
 
@@ -11,7 +12,7 @@ static void car25519(gf o) {
         o[i] += (1LL << 16);
         int64_t c = o[i] >> 16;
         o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
-        o[i] -= c << 16;
+        o[i] -= c * 65536;
     }
 }
 
@@ -47,6 +48,8 @@ static void pack25519(uint8_t o[32], const gf n) {
         o[2 * i] = (uint8_t)(t[i] & 0xff);
         o[2 * i + 1] = (uint8_t)((t[i] >> 8) & 0xff);
     }
+    fips_zeroize(m, sizeof(m));
+    fips_zeroize(t, sizeof(t));
 }
 
 static void unpack25519(gf o, const uint8_t n[32]) {
@@ -80,6 +83,7 @@ static void gf_mul(gf o, const gf a, const gf b) {
     }
     car25519(o);
     car25519(o);
+    fips_zeroize(t, sizeof(t));
 }
 
 static void gf_sq(gf o, const gf a) {
@@ -96,6 +100,7 @@ static void gf_inv(gf o, const gf i) {
         }
     }
     for (int a = 0; a < 16; a++) o[a] = c[a];
+    fips_zeroize(c, sizeof(c));
 }
 
 int fips_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[32]) {
@@ -150,6 +155,14 @@ int fips_x25519(uint8_t out[32], const uint8_t scalar[32], const uint8_t point[3
     for (int i = 0; i < 32; i++) {
         nz |= out[i];
     }
+    fips_zeroize(z, sizeof(z));
+    fips_zeroize(x, sizeof(x));
+    fips_zeroize(a, sizeof(a));
+    fips_zeroize(b, sizeof(b));
+    fips_zeroize(c, sizeof(c));
+    fips_zeroize(d, sizeof(d));
+    fips_zeroize(e, sizeof(e));
+    fips_zeroize(f, sizeof(f));
     return (nz == 0) ? -1 : 0;
 }
 

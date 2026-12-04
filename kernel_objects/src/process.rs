@@ -313,8 +313,8 @@ impl SchedulerRegistry {
 
     /// Transitions the active child process to `Exited(exit_code)` and restores its stacked parent
     /// (`Desktop UI` or `fipsos-shell.elf`) to `Running` when the child calls `sys_exit`.
-    pub fn finish_child_exec(exit_code: i32, exit_rip: u64) {
-        let (exited_slot, resumed_parent_slot) = ostd::scheduler::on_exit_child(exit_rip);
+    pub fn finish_child_exec(exit_code: i32, exit_rip: u64, wait_status: i32) {
+        let (exited_slot, resumed_parent_slot) = ostd::scheduler::on_exit_child(exit_rip, wait_status);
         let snap = ostd::scheduler::snapshot();
         let guard = SCHEDULER_REGISTRY.lock();
         for rec in &guard.entries {

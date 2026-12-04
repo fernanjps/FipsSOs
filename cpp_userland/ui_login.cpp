@@ -102,7 +102,7 @@ void draw_login_ui(
     stroke_round_rect(cx, cy, cw, ch, 14, 0x5B4575U);
 
     fill_round_rect(cx + 1, cy + 1, cw - 2, 54, 13, 0x221930U);
-    draw_text_centered("FipSOs v8.6 — Inicio de Sesi\xC3\xB3" "n", cx, cy + 8, cw, 22, 0xFBBF24U);
+    draw_text_centered("FipSOs v8.6.1 — Inicio de Sesi\xC3\xB3" "n", cx, cy + 8, cw, 22, 0xFBBF24U);
     draw_text_centered("Framekernel x86_64 SMP | Escritorio", cx, cy + 30, cw, 18, 0xB4A9C8U);
 
     const int fx = cx + 28;

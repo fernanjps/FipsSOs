@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v8.6)
+# FipSOs Architecture & Phase History (v0.1 – v8.6.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -326,6 +326,13 @@ de esa sonda y de una sesión interactiva de Alpine.
 - **Librería Cliente TLS 1.3 (RFC 8446) en Userland y `/bin/fips_fetch.elf` (`libs/libfips_tls/{sha256_hkdf,chacha20_poly1305,x25519,rsa_verify,x509_verify,tls13_record,tls13_client}.{h,c}`, `c_std_userland/fips_fetch.c`):**
   - Implementó una pila TLS 1.3 modular en C11 (`-Werror`, cero dependencias externas, cada módulo `< 450` líneas) usando `getrandom()` para entropía: SHA-256/HMAC/HKDF-Expand-Label, AEAD `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`) con comparación de tag en tiempo constante, X25519 en tiempo constante, verificación RSA-PSS-SHA256 / PKCS#1 v1.5 y parser DER/PEM X.509 con validación de cadena CA, fechas y SAN DNS/IPv4.
   - Creó `/bin/fips_fetch.elf` (`http://` y `https://`, `--ca <archivo>`, `--insecure` solo explícito, `Content-Length` y `Transfer-Encoding: chunked`), la sonda `/bin/v86_thread_net_probe.elf`, la corrección de versión numérica en `test_v84_pty_termios_interactive.py` y la suite E2E `test_v86_pthreads_nonblock_tls13.py` contra OpenSSL TLS 1.3 real en QEMU SMP con `UsedFr delta = +0 frames`.
+
+### v8.6.1 — Auditoría de cierre del Volumen 8
+
+- El cliente TLS 1.3 comprueba el secreto X25519, los límites de registro, la secuencia del nonce y los autenticadores en tiempo constante. Borra las claves y los secretos temporales tras el cierre o un error. La validación X.509 exige SAN DNS o IPv4, vigencia según el RTC y una cadena RSA autorizada por la CA. `fips_fetch` rechaza longitudes HTTP ambiguas, desbordadas o truncadas.
+- Cada CPU abandona el CR3 antes de soltar su referencia. El último hilo libera la memoria compartida, la reclamación de descriptores espera al último usuario de la tabla y `exit_group` conserva el estado de salida del grupo. El futex valida y retiene su página, serializa la comparación con el despertar y evita que otro núcleo reanude un hilo antes de que la CPU saliente lo haya apartado del planificador.
+- TCP distingue `EALREADY` en `SynSent` y `EISCONN` en una conexión establecida, consume el error pendiente al leer `SO_ERROR` y descarta los reintentos y registros de `epoll` al cerrar el último descriptor del socket. La suite v8.6 comprueba estos casos en QEMU de dos CPU junto con la salida simultánea, el rechazo de SAN y el balance de frames. Las pruebas de host con UBSan cubren además SAN DNS, entradas DER truncadas y el encuadre de HTTP.
+- `uname -r`, el arranque, la franja del framebuffer, el escritorio y el Panel Web muestran v8.6.1.
 
 ---
 

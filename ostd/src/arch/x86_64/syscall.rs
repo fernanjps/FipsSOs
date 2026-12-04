@@ -140,10 +140,7 @@ pub fn trigger_ring3_fault_test() {
 fn handle_clear_child_tid(slot: u64) {
     let ctid = crate::scheduler::take_slot_clear_tid(slot);
     if ctid != 0 {
-        let _ = write_user_bytes(ctid, &0i32.to_le_bytes());
-        if let Some(phys) = crate::mm::resolve_user_phys_addr(ctid, false) {
-            let _ = crate::scheduler::futex::futex_wake(phys, 1, u32::MAX);
-        }
+        crate::scheduler::futex::clear_child_tid(ctid);
     }
 }
 
@@ -186,13 +183,14 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
     let cpu = super::current_cpu_index();
     let cur_slot = crate::scheduler::active_slot_on(cpu);
     let vm = crate::mm::active_vm_space_token();
-    let faulted_cr3 = vm.phys_addr();
-    let wait_status = resume::signal_num_from_fault_code(signal_exit_code);
+    let wait_status = crate::scheduler::group_exit_status(cur_slot)
+        .unwrap_or_else(|| resume::signal_num_from_fault_code(signal_exit_code));
+    let exit_code = if wait_status & 0x7f == 0 { wait_status >> 8 } else { 128 + (wait_status & 0x7f) };
     handle_clear_child_tid(cur_slot);
 
     if crate::scheduler::is_slot_smp_task(cur_slot) {
         if !crate::scheduler::is_active_slot_thread() {
-            crate::scheduler::terminate_thread_group_peers(crate::scheduler::active_pid(), cur_slot);
+            crate::scheduler::terminate_thread_group_peers(crate::scheduler::active_pid(), cur_slot, wait_status);
         }
         finish_current_smp_task(cur_slot, vm, wait_status);
         if let Some((next_cr3, next_ctx)) = crate::scheduler::preempt::schedule_next_on_exit(cpu) {
@@ -208,19 +206,13 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
         unsafe { __fipsos_iretq_cpu_context(); }
     }
 
-    let (faulted_pid, _) = crate::scheduler::active_pid_and_tid();
-    crate::scheduler::preempt::terminate_thread_group_peers(faulted_pid, cur_slot);
+    crate::scheduler::terminate_thread_group_peers(crate::scheduler::active_pid(), cur_slot, wait_status);
 
     let parent_opt = PARENT_CONTEXT_STACKS[cpu].lock().pop();
     if let Some(parent_ctx) = parent_opt {
         crate::mm::vm_space::switch_cr3(parent_ctx.parent_cr3);
-        crate::scheduler::on_exit_child(fault_rip);
-        if faulted_cr3 != parent_ctx.parent_cr3
-            && faulted_cr3 != crate::mm::master_kernel_cr3()
-            && !crate::scheduler::is_cr3_referenced(faulted_cr3)
-        {
-            let _ = crate::mm::destroy_process_vm_space(faulted_cr3);
-        }
+        crate::scheduler::preempt::detach_exiting_vm(cur_slot, vm);
+        crate::scheduler::finish_foreground_exit(exit_code, fault_rip, wait_status);
         crate::scheduler::set_active_slot(parent_ctx.parent_slot);
         crate::scheduler::set_slot_blocked(parent_ctx.parent_slot, false);
         parent_ctx.fpu_state.restore();
@@ -228,15 +220,13 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
         unsafe {
             core::ptr::write_volatile(&raw mut (*current_cpu_local_ptr()).saved_kernel_rsp, parent_ctx.saved_kernel_rsp);
             let mut tf = parent_ctx.trap_frame;
-            tf.rax = (signal_exit_code as i64) as u64;
+            tf.rax = (exit_code as i64) as u64;
             __fipsos_resume_from_fault(&tf);
         }
     } else {
-        crate::scheduler::mark_slot_exit_wait_status(cur_slot, faulted_pid, wait_status);
         crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
-        if faulted_cr3 != crate::mm::master_kernel_cr3() && !crate::scheduler::is_cr3_referenced(faulted_cr3) {
-            let _ = crate::mm::destroy_process_vm_space(faulted_cr3);
-        }
+        let pid = crate::scheduler::preempt::detach_exiting_vm(cur_slot, vm);
+        crate::scheduler::mark_slot_exit_wait_status(cur_slot, pid, wait_status);
         unsafe {
             (*current_cpu_local_ptr()).user_exit_code = signal_exit_code as i64;
             __fipsos_usermode_exit();
@@ -396,7 +386,6 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
         }
         SyscallAction::ExitUser(exit_code) => {
             let vm = crate::mm::active_vm_space_token();
-            let exiting_cr3 = vm.phys_addr();
             let exiting_slot = crate::scheduler::active_slot_on(cpu);
             handle_clear_child_tid(exiting_slot);
 
@@ -405,17 +394,11 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 return resume_runnable_or_idle(cpu);
             }
 
-            let (exited_pid, _) = crate::scheduler::active_pid_and_tid();
-
             let parent_opt = PARENT_CONTEXT_STACKS[cpu].lock().pop();
             if let Some(parent_ctx) = parent_opt {
                 crate::mm::vm_space::switch_cr3(parent_ctx.parent_cr3);
-                if exiting_cr3 != parent_ctx.parent_cr3
-                    && exiting_cr3 != crate::mm::master_kernel_cr3()
-                    && !crate::scheduler::is_cr3_referenced(exiting_cr3)
-                {
-                    let _ = crate::mm::destroy_process_vm_space(exiting_cr3);
-                }
+                crate::scheduler::preempt::detach_exiting_vm(exiting_slot, vm);
+                crate::scheduler::finish_foreground_exit(exit_code, frame.user_rip, (exit_code & 0xff) << 8);
                 crate::scheduler::set_active_slot(parent_ctx.parent_slot);
                 crate::scheduler::set_slot_blocked(parent_ctx.parent_slot, false);
                 *frame = parent_ctx.trap_frame;
@@ -428,11 +411,9 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 }
                 0
             } else {
-                crate::scheduler::mark_slot_exit(exiting_slot, exited_pid, exit_code);
                 crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
-                if exiting_cr3 != crate::mm::master_kernel_cr3() && !crate::scheduler::is_cr3_referenced(exiting_cr3) {
-                    let _ = crate::mm::destroy_process_vm_space(exiting_cr3);
-                }
+                let pid = crate::scheduler::preempt::detach_exiting_vm(exiting_slot, vm);
+                crate::scheduler::mark_slot_exit(exiting_slot, pid, exit_code);
                 unsafe { (*current_cpu_local_ptr()).user_exit_code = exit_code as i64; }
                 1
             }

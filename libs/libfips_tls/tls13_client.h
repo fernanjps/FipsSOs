@@ -27,6 +27,9 @@ typedef struct {
     uint8_t app_buf[FIPS_TLS_MAX_RECORD];
     size_t app_pos;
     size_t app_len;
+    size_t ticket_remaining;
+    size_t ticket_header_len;
+    uint8_t ticket_header[4];
 } fips_tls_conn_t;
 
 /* Performs full RFC 8446 TLS 1.3 client handshake over connected TCP socket `fd`.
@@ -38,7 +41,7 @@ int fips_tls_connect(fips_tls_conn_t *conn, int fd, const char *hostname,
 /* Writes plaintext bytes over an established TLS 1.3 connection. */
 ssize_t fips_tls_write(fips_tls_conn_t *conn, const void *buf, size_t len);
 
-/* Reads decrypted plaintext bytes; returns 0 on clean close_notify/EOF, <0 on error. */
+/* Reads decrypted plaintext bytes; returns 0 on authenticated close_notify, <0 on error. */
 ssize_t fips_tls_read(fips_tls_conn_t *conn, void *buf, size_t len);
 
 /* Sends close_notify alert and wipes cryptographic state. */

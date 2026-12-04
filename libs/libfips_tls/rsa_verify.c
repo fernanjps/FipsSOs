@@ -109,6 +109,8 @@ static int rsa_pub_op(const fips_rsa_pub_t *pub, const uint8_t *sig, size_t sig_
         pub->e_len == 0 || pub->e_len > sizeof(pub->e) || sig_len != pub->n_len) {
         return -1;
     }
+    if (pub->n[0] == 0 || pub->e[0] == 0 ||
+        (pub->e_len == 1u && pub->e[0] < 3u) || !(pub->e[pub->e_len - 1u] & 1u)) return -1;
     if ((pub->n[pub->n_len - 1u] & 1u) == 0) {
         return -1; /* Modulus must be odd */
     }

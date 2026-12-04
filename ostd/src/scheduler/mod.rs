@@ -25,6 +25,7 @@ pub use sleep::{has_pending_caught_signal, io_wake_epoch, take_poll_deadline, re
 pub mod slots;
 mod terminal_exit;
 pub use terminal_exit::{register_terminal_exit_hooks, TerminalExitHooks};
+pub(crate) use terminal_exit::finish_foreground_exit;
 pub mod smp_idle;
 pub mod telemetry;
 
@@ -328,7 +329,7 @@ pub fn on_enter_child(slot: u64, child_pid: u64, child_tid: u64, entry_rip: u64,
 }
 
 /// Restores the active foreground slot to the stacked parent when a child calls `sys_exit`.
-pub fn on_exit_child(exit_rip: u64) -> (u64, u64) {
+pub fn on_exit_child(exit_rip: u64, wait_status: i32) -> (u64, u64) {
     let cur_depth = PARENT_SLOT_DEPTH.load(Ordering::Acquire);
     let resumed_parent = if cur_depth > 0 {
         let new_depth = cur_depth - 1;
@@ -362,6 +363,7 @@ pub fn on_exit_child(exit_rip: u64) -> (u64, u64) {
             _ => {}
         }
         if let Some(entry) = table.iter_mut().find(|e| e.slot == prev_slot) {
+            entry.exit_code = entry.group_exit_status.unwrap_or(wait_status);
             reset_slot_to_free(entry);
         }
     }

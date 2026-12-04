@@ -41,7 +41,7 @@ struct EpollEntry {
 }
 
 struct EpollInstance {
-    entries: BTreeMap<i32, EpollEntry>,
+    entries: BTreeMap<(i32, Option<u64>), EpollEntry>,
 }
 
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -51,6 +51,12 @@ static EPOLL_INSTANCES: SpinLock<BTreeMap<u64, EpollInstance>> = SpinLock::new(B
 /// Destroys a kernel `epoll` instance when its last referencing descriptor closes.
 pub fn destroy_epoll_instance(epoll_id: u64) {
     EPOLL_INSTANCES.lock().remove(&epoll_id);
+}
+
+pub(super) fn remove_socket_watches(sid: u64) {
+    for inst in EPOLL_INSTANCES.lock().values_mut() {
+        inst.entries.retain(|(_, socket), _| *socket != Some(sid));
+    }
 }
 
 pub(super) fn close_epoll_node(fd: u64, eid: u64) {
@@ -135,7 +141,7 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
         if depth >= 1 {
             return 0;
         }
-        let watched: Vec<(i32, u32)> = EPOLL_INSTANCES
+        let watched: Vec<((i32, Option<u64>), u32)> = EPOLL_INSTANCES
             .lock()
             .get(&eid)
             .map(|inst| {
@@ -146,8 +152,12 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
                     .collect()
             })
             .unwrap_or_default();
-        for (wfd, mask) in watched {
-            if (poll_fd_inner(slot, wfd, depth + 1) & mask) != 0 {
+        for ((wfd, socket), mask) in watched {
+            let ready = socket.map_or_else(
+                || poll_fd_inner(slot, wfd, depth + 1),
+                ostd::net::socket_poll_events,
+            );
+            if ready & mask != 0 {
                 return POLLIN;
             }
         }
@@ -246,13 +256,23 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
     let Some(inst) = instances.get_mut(&eid) else {
         return -9;
     };
+    let node = get_process_node(slot, fd as u64)
+        .or_else(|| GLOBAL_VFS.lock().get_node(fd as u64).cloned());
+    if node.is_none() && fd as u64 > FD_STDERR {
+        return -9;
+    }
+    let socket = node.and_then(|node| node.socket_id);
+    if socket.is_some_and(|sid| !crate::vfs::any_process_holds_socket(sid)) {
+        return -9;
+    }
+    let key = (fd, socket);
     match op {
         EPOLL_CTL_ADD => {
-            if inst.entries.contains_key(&fd) {
+            if inst.entries.contains_key(&key) {
                 return -17; // -EEXIST
             }
             inst.entries.insert(
-                fd,
+                key,
                 EpollEntry {
                     revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
                     events: ev_bits,
@@ -264,7 +284,7 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
             0
         }
         EPOLL_CTL_MOD => {
-            let Some(entry) = inst.entries.get_mut(&fd) else {
+            let Some(entry) = inst.entries.get_mut(&key) else {
                 return -2; // -ENOENT
             };
             entry.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
@@ -275,7 +295,7 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
             0
         }
         EPOLL_CTL_DEL => {
-            if inst.entries.remove(&fd).is_none() {
+            if inst.entries.remove(&key).is_none() {
                 return -2; // -ENOENT
             }
             0
@@ -309,7 +329,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
         return -14; // -EFAULT
     }
 
-    let snapshot: Vec<(i32, EpollEntry)> = {
+    let snapshot: Vec<_> = {
         let instances = EPOLL_INSTANCES.lock();
         let Some(inst) = instances.get(&eid) else {
             return -9;
@@ -318,11 +338,11 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
     };
 
     let mut ready: Vec<(i32, u32, u64)> = Vec::new();
-    for (fd, snapshot_entry) in snapshot {
+    for (key @ (fd, socket), snapshot_entry) in snapshot {
         if !snapshot_entry.armed { continue; }
-        let raw = poll_fd_inner(slot, fd, 0);
+        let raw = socket.map_or_else(|| poll_fd_inner(slot, fd, 0), ostd::net::socket_poll_events);
         let mut instances = EPOLL_INSTANCES.lock();
-        let Some(entry) = instances.get_mut(&eid).and_then(|inst| inst.entries.get_mut(&fd)) else { continue; };
+        let Some(entry) = instances.get_mut(&eid).and_then(|inst| inst.entries.get_mut(&key)) else { continue; };
         if !entry.armed || entry.revision != snapshot_entry.revision { continue; }
         let matched = if raw & POLLNVAL != 0 { POLLERR } else {
             raw & ((entry.events & 0x0FFF_FFFF) | POLLERR | POLLHUP)

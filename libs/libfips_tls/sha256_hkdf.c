@@ -139,6 +139,7 @@ void fips_sha256(const uint8_t *data, size_t len, uint8_t out[FIPS_SHA256_DIGEST
         fips_sha256_update(&ctx, data, len);
     }
     fips_sha256_final(&ctx, out);
+    fips_zeroize(&ctx, sizeof(ctx));
 }
 
 void fips_hmac_sha256(const uint8_t *key, size_t key_len,
@@ -170,7 +171,12 @@ void fips_hmac_sha256(const uint8_t *key, size_t key_len,
     fips_sha256_init(&ctx);
     fips_sha256_update(&ctx, opad, 64u);
     fips_sha256_update(&ctx, inner, 32u);
+    fips_zeroize(kblock, sizeof(kblock));
+    fips_zeroize(ipad, sizeof(ipad));
+    fips_zeroize(opad, sizeof(opad));
+    fips_zeroize(inner, sizeof(inner));
     fips_sha256_final(&ctx, out);
+    fips_zeroize(&ctx, sizeof(ctx));
 }
 
 void fips_hkdf_extract(const uint8_t *salt, size_t salt_len,
@@ -208,6 +214,8 @@ int fips_hkdf_expand(const uint8_t prk[FIPS_SHA256_DIGEST_SIZE],
         memcpy(okm + pos, t, take);
         pos += take;
     }
+    fips_zeroize(t, sizeof(t));
+    fips_zeroize(buf, sizeof(buf));
     return 0;
 }
 
@@ -244,8 +252,13 @@ int fips_derive_secret(const uint8_t secret[FIPS_SHA256_DIGEST_SIZE],
     return fips_hkdf_expand_label(secret, label, transcript_hash, 32u, out, 32u);
 }
 
+void fips_zeroize(void *ptr, size_t len) {
+    volatile uint8_t *p = ptr;
+    while (len-- != 0) *p++ = 0;
+}
+
 int fips_ct_memcmp(const uint8_t *a, const uint8_t *b, size_t len) {
-    uint8_t diff = 0;
+    volatile uint8_t diff = 0;
     for (size_t i = 0; i < len; i++) {
         diff |= (uint8_t)(a[i] ^ b[i]);
     }

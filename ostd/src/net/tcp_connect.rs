@@ -46,6 +46,17 @@ pub(super) fn advance_syn_sent(socket_id: u64) {
     }
 }
 
+fn check_connect_state(socket_id: u64) -> Result<(), i64> {
+    let registry = TCP_REGISTRY.lock();
+    match registry.get(&socket_id).map(|conn| conn.state) {
+        Some(TcpState::Established | TcpState::CloseWait) => Err(-106), // -EISCONN
+        Some(TcpState::SynSent) => Err(-114),                           // -EALREADY
+        Some(TcpState::Closed) => Ok(()),
+        None if super::loopback::is_loopback_socket(socket_id) => Err(-106),
+        None => Err(-9),
+    }
+}
+
 /// Executes a blocking or non-blocking (`O_NONBLOCK` -> `-EINPROGRESS`) TCP connect.
 pub fn connect_with_mode(
     socket_id: u64,
@@ -56,27 +67,11 @@ pub fn connect_with_mode(
     if super::loopback::is_loopback_ip(remote_ip)
         || (remote_ip == super::current_ipv4() && super::tcp_server::is_listening_port(remote_port))
     {
-        let local_port = TCP_REGISTRY
-            .lock()
-            .get(&socket_id)
-            .map(|c| c.local_port)
-            .ok_or(-9i64)?;
-        super::tcp_server::connect_loopback(socket_id, local_port, remote_port)?;
-        TCP_REGISTRY.lock().remove(&socket_id);
-        return Ok(());
+        return super::tcp_server::connect_loopback(socket_id, remote_port);
     }
 
     // Check existing state before resolving route or allocating port.
-    {
-        let registry = TCP_REGISTRY.lock();
-        let conn = registry.get(&socket_id).ok_or(-9i64)?;
-        match conn.state {
-            TcpState::Established | TcpState::CloseWait => return Err(-106), // -EISCONN
-            TcpState::SynSent => return Err(-114),                           // -EALREADY
-            TcpState::Closed => {}
-        }
-    }
-
+    check_connect_state(socket_id)?;
     let route = super::rx_dispatch::resolve_route(remote_ip).ok_or(-113i64)?;
     let (local_ip, src_mac, dst_mac) = (route.src_ip, route.src_mac, route.dst_mac);
     let isn = (read_tsc() as u32) ^ 0x5F19_5001 ^ ((socket_id as u32).wrapping_mul(0x9E37_79B9));
@@ -85,7 +80,11 @@ pub fn connect_with_mode(
 
     let local_port = {
         let _ports = super::tcp_server::PORT_ASSIGNMENT.lock();
-        let mut candidate = TCP_REGISTRY.lock().get(&socket_id).ok_or(-9i64)?.local_port;
+        let candidate = TCP_REGISTRY.lock().get(&socket_id).map(|conn| conn.local_port);
+        let mut candidate = match candidate {
+            Some(port) => port,
+            None => return check_connect_state(socket_id),
+        };
         let mut assigned = None;
         for _ in EPHEMERAL_START..=EPHEMERAL_END {
             if !super::tcp_server::is_bound_port(candidate) {
@@ -98,7 +97,9 @@ pub fn connect_with_mode(
                     if super::config_epoch() != route.epoch {
                         return Err(-102);
                     }
-                    let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
+                    let Some(conn) = registry.get_mut(&socket_id) else {
+                        return Err(if super::loopback::is_loopback_socket(socket_id) { -106 } else { -9 });
+                    };
                     if conn.state == TcpState::SynSent {
                         return Err(-114);
                     }
@@ -117,6 +118,8 @@ pub fn connect_with_mode(
                     conn.snd_nxt = isn.wrapping_add(1);
                     conn.snd_una = isn;
                     conn.state = TcpState::SynSent;
+                    conn.read_shutdown = false;
+                    conn.write_shutdown = false;
                     conn.rst_received = false;
                     conn.is_eof = false;
                     conn.last_error = 0;

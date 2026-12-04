@@ -110,12 +110,25 @@ pub fn is_listener_socket(socket_id: u64) -> bool {
     LISTENERS.lock().values().any(|l| l.socket_id == socket_id)
 }
 
-pub(super) fn connect_loopback(socket_id: u64, local_port: u16, port: u16) -> Result<(), i64> {
+pub(super) fn connect_loopback(socket_id: u64, port: u16) -> Result<(), i64> {
+    use super::tcp_client::{TcpState, TCP_REGISTRY};
+
     let listeners = LISTENERS.lock();
+    let mut registry = TCP_REGISTRY.lock();
+    let Some(conn) = registry.get(&socket_id) else {
+        return Err(if super::loopback::is_loopback_socket(socket_id) { -106 } else { -9 });
+    };
+    match conn.state {
+        TcpState::Established | TcpState::CloseWait => return Err(-106),
+        TcpState::SynSent => return Err(-114),
+        TcpState::Closed => {}
+    }
     if !listeners.get(&port).is_some_and(|l| l.listening) {
         return Err(-111);
     }
-    super::loopback::tcp_connect(socket_id, local_port, port, MAX_ACCEPTED)
+    super::loopback::tcp_connect(socket_id, conn.local_port, port, MAX_ACCEPTED)?;
+    registry.remove(&socket_id);
+    Ok(())
 }
 
 pub fn is_listener_readable(socket_id: u64) -> bool {

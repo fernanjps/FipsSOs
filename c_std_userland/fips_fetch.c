@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -72,12 +73,20 @@ static int parse_url(const char *url, int *is_https, char *host, size_t host_cap
     host[hlen] = '\0';
 
     if (colon) {
-        long pv = strtol(colon + 1, NULL, 10);
-        if (pv <= 0 || pv > 65535) return -1;
+        unsigned pv = 0;
+        for (const char *c = colon + 1; c < host_end; c++) {
+            if (*c < '0' || *c > '9') return -1;
+            pv = pv * 10u + (unsigned)(*c - '0');
+            if (pv > UINT16_MAX) return -1;
+        }
+        if (pv == 0) return -1;
         *port = (uint16_t)pv;
     }
     if (slash) {
         if (strlen(slash) >= path_cap) return -1;
+        for (const unsigned char *c = (const unsigned char *)slash; *c; c++) {
+            if (*c <= 0x20u || *c == 0x7fu) return -1;
+        }
         strcpy(path, slash);
     } else {
         strcpy(path, "/");
@@ -85,89 +94,151 @@ static int parse_url(const char *url, int *is_https, char *host, size_t host_cap
     return 0;
 }
 
-static int ci_starts_with(const char *line, const char *prefix) {
-    while (*prefix) {
-        if (tolower((unsigned char)*line) != tolower((unsigned char)*prefix)) return 0;
-        line++; prefix++;
+static int parse_size(const char *p, size_t len, unsigned base, size_t *out) {
+    if (len == 0) return -1;
+    size_t value = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)p[i];
+        unsigned digit;
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10u;
+        else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10u;
+        else return -1;
+        if (digit >= base || value > (SIZE_MAX - digit) / base) return -1;
+        value = value * base + digit;
     }
-    return 1;
+    *out = value;
+    return 0;
 }
 
-static int ci_contains(const char *hay, const char *needle) {
-    size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; p++) {
-        size_t i = 0;
-        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            i++;
+static int parse_field(char *line, char **value) {
+    char *colon = strchr(line, ':');
+    if (!colon || colon == line) return -1;
+    for (char *p = line; p < colon; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!isalnum(c) && !strchr("!#$%&'*+-.^_\x60|~", c)) return -1;
+    }
+    *colon = '\0';
+    char *start = colon + 1;
+    while (*start == ' ' || *start == '\t') start++;
+    char *end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    *end = '\0';
+    for (const unsigned char *p = (const unsigned char *)start; *p; p++) {
+        if ((*p < 0x20u && *p != '\t') || *p == 0x7fu) return -1;
+    }
+    *value = start;
+    return 0;
+}
+
+typedef struct {
+    int status;
+    int chunked;
+    int has_length;
+    size_t content_length;
+} response_t;
+
+static int parse_headers(char *header, response_t *resp) {
+    char *eol = strstr(header, "\r\n");
+    if (!eol || eol - header < 12 ||
+        (strncmp(header, "HTTP/1.0 ", 9u) != 0 && strncmp(header, "HTTP/1.1 ", 9u) != 0) ||
+        (eol - header > 12 && header[12] != ' ')) return -1;
+    size_t status;
+    if (parse_size(header + 9, 3u, 10u, &status) != 0 || status < 200u || status > 599u) return -1;
+    resp->status = (int)status;
+
+    for (char *line = eol + 2; *line; line = eol + 2) {
+        eol = strstr(line, "\r\n");
+        if (!eol) return -1;
+        *eol = '\0';
+        char *value;
+        if (parse_field(line, &value) != 0) return -1;
+        if (strcasecmp(line, "content-length") == 0) {
+            size_t length;
+            if (parse_size(value, strlen(value), 10u, &length) != 0 ||
+                (resp->has_length && length != resp->content_length)) return -1;
+            resp->has_length = 1;
+            resp->content_length = length;
+        } else if (strcasecmp(line, "transfer-encoding") == 0) {
+            if (resp->chunked || strcasecmp(value, "chunked") != 0) return -1;
+            resp->chunked = 1;
         }
-        if (i == nlen) return 1;
+    }
+    return resp->has_length && resp->chunked ? -1 : 0;
+}
+
+typedef struct {
+    transport_t *tr;
+    uint8_t buf[16384];
+    size_t pos, len;
+} body_reader_t;
+
+static int body_fill(body_reader_t *r) {
+    ssize_t n = tr_read(r->tr, r->buf, sizeof(r->buf));
+    r->pos = 0;
+    r->len = n > 0 ? (size_t)n : 0;
+    return n < 0 ? -1 : n != 0;
+}
+
+static int body_byte(body_reader_t *r) {
+    if (r->pos == r->len && body_fill(r) <= 0) return -1;
+    return r->buf[r->pos++];
+}
+
+static int body_line(body_reader_t *r, char *line, size_t cap) {
+    size_t len = 0;
+    for (;;) {
+        int c = body_byte(r);
+        if (c == '\r') {
+            if (body_byte(r) != '\n') return -1;
+            line[len] = '\0';
+            return 0;
+        }
+        if (c < 0 || c == 0 || c == '\n' || len + 1u == cap) return -1;
+        line[len++] = (char)c;
+    }
+}
+
+static int stream_body(body_reader_t *r, size_t remaining, int has_length) {
+    while (!has_length || remaining != 0) {
+        if (r->pos == r->len) {
+            int n = body_fill(r);
+            if (n <= 0) return n == 0 && !has_length ? 0 : -1;
+        }
+        size_t take = r->len - r->pos;
+        if (has_length && take > remaining) take = remaining;
+        if (fwrite(r->buf + r->pos, 1, take, stdout) != take) return -1;
+        r->pos += take;
+        if (has_length) remaining -= take;
     }
     return 0;
 }
 
-static int decode_chunked(transport_t *tr, const uint8_t *initial, size_t init_len) {
-    static uint8_t buf[32768];
-    size_t len = 0, pos = 0;
-    if (init_len > sizeof(buf)) return -1;
-    if (init_len > 0) {
-        memcpy(buf, initial, init_len);
-        len = init_len;
-    }
+static int decode_chunked(body_reader_t *r) {
+    char line[1024];
     for (;;) {
-        /* Find chunk size line ending with \r\n */
-        size_t crlf = pos;
-        int found = 0;
-        for (;;) {
-            for (size_t i = pos; i + 1u < len; i++) {
-                if (buf[i] == '\r' && buf[i + 1u] == '\n') { crlf = i; found = 1; break; }
+        if (body_line(r, line, sizeof(line)) != 0) return -1;
+        char *ext = strchr(line, ';');
+        size_t len = ext ? (size_t)(ext - line) : strlen(line);
+        size_t chunk_size;
+        if (parse_size(line, len, 16u, &chunk_size) != 0) return -1;
+        if (ext) {
+            for (const unsigned char *p = (const unsigned char *)ext + 1; *p; p++) {
+                if ((*p < 0x20u && *p != '\t') || *p == 0x7fu) return -1;
             }
-            if (found) break;
-            if (pos > 0) {
-                memmove(buf, buf + pos, len - pos);
-                len -= pos; pos = 0;
-            }
-            if (len >= sizeof(buf)) return -1;
-            ssize_t r = tr_read(tr, buf + len, sizeof(buf) - len);
-            if (r <= 0) return -1;
-            len += (size_t)r;
         }
-        size_t chunk_sz = 0;
-        for (size_t i = pos; i < crlf; i++) {
-            char c = (char)buf[i];
-            if (c == ';') break;
-            if (c >= '0' && c <= '9') chunk_sz = (chunk_sz << 4) | (size_t)(c - '0');
-            else if (c >= 'a' && c <= 'f') chunk_sz = (chunk_sz << 4) | (size_t)(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') chunk_sz = (chunk_sz << 4) | (size_t)(c - 'A' + 10);
-            else if (c != ' ' && c != '\t') return -1;
-        }
-        pos = crlf + 2u;
-        if (chunk_sz == 0) return 0;
+        if (chunk_size == 0) break;
+        if (stream_body(r, chunk_size, 1) != 0 || body_byte(r) != '\r' || body_byte(r) != '\n') return -1;
+    }
 
-        size_t rem = chunk_sz;
-        while (rem > 0) {
-            if (pos < len) {
-                size_t take = (len - pos < rem) ? (len - pos) : rem;
-                if (fwrite(buf + pos, 1, take, stdout) != take) return -1;
-                pos += take;
-                rem -= take;
-            } else {
-                pos = 0; len = 0;
-                ssize_t r = tr_read(tr, buf, sizeof(buf));
-                if (r <= 0) return -1;
-                len = (size_t)r;
-            }
-        }
-        /* Consume trailing \r\n after chunk data */
-        while (len - pos < 2u) {
-            if (pos > 0) {
-                memmove(buf, buf + pos, len - pos);
-                len -= pos; pos = 0;
-            }
-            ssize_t r = tr_read(tr, buf + len, sizeof(buf) - len);
-            if (r <= 0) return -1;
-            len += (size_t)r;
-        }
-        pos += 2u;
+    size_t trailer_bytes = 0;
+    for (;;) {
+        if (body_line(r, line, sizeof(line)) != 0) return -1;
+        if (!line[0]) return 0;
+        trailer_bytes += strlen(line) + 2u;
+        char *value;
+        if (trailer_bytes > sizeof(r->buf) || parse_field(line, &value) != 0 ||
+            strcasecmp(line, "content-length") == 0 || strcasecmp(line, "transfer-encoding") == 0) return -1;
     }
 }
 
@@ -238,9 +309,9 @@ int main(int argc, char **argv) {
 
     char req[1024];
     int req_len = snprintf(req, sizeof(req),
-        "GET %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: fips_fetch/8.6\r\nConnection: close\r\n\r\n",
+        "GET %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: fips_fetch/8.6.1\r\nConnection: close\r\n\r\n",
         path, host, port);
-    if (req_len <= 0 || tr_write(&tr, req, (size_t)req_len) != req_len) {
+    if (req_len <= 0 || (size_t)req_len >= sizeof(req) || tr_write(&tr, req, (size_t)req_len) != req_len) {
         fprintf(stderr, "[fips_fetch] HTTP request write failed\n");
         if (is_https) fips_tls_close(&tr.tls);
         close(fd);
@@ -248,78 +319,40 @@ int main(int argc, char **argv) {
     }
 
     static uint8_t hdr_buf[16384];
-    size_t hlen = 0, hdr_end = 0;
-    int got_hdr = 0;
-    while (!got_hdr && hlen < sizeof(hdr_buf) - 1u) {
-        ssize_t r = tr_read(&tr, hdr_buf + hlen, sizeof(hdr_buf) - 1u - hlen);
-        if (r <= 0) break;
-        hlen += (size_t)r;
-        for (size_t i = 0; i + 3u < hlen; i++) {
-            if (hdr_buf[i] == '\r' && hdr_buf[i + 1] == '\n' &&
-                hdr_buf[i + 2] == '\r' && hdr_buf[i + 3] == '\n') {
-                hdr_end = i + 4u;
-                got_hdr = 1;
+    size_t hlen = 0, hdr_end = 0, scan = 0;
+    while (hdr_end == 0 && hlen < sizeof(hdr_buf)) {
+        ssize_t n = tr_read(&tr, hdr_buf + hlen, sizeof(hdr_buf) - hlen);
+        if (n <= 0) break;
+        hlen += (size_t)n;
+        for (; scan + 3u < hlen; scan++) {
+            if (memcmp(hdr_buf + scan, "\r\n\r\n", 4u) == 0) {
+                hdr_end = scan + 4u;
                 break;
             }
         }
     }
-    if (!got_hdr) {
-        fprintf(stderr, "[fips_fetch] Incomplete HTTP headers\n");
-        if (is_https) fips_tls_close(&tr.tls);
-        close(fd);
-        return 3;
-    }
 
-    int status_code = 0;
-    long content_length = -1;
-    int chunked = 0;
-    char *hstr = (char *)hdr_buf;
-    hstr[hdr_end - 2u] = '\0';
-    char *line = hstr;
-    int first = 1;
-    while (line && *line) {
-        char *eol = strstr(line, "\r\n");
-        if (eol) *eol = '\0';
-        if (first) {
-            char *sp = strchr(line, ' ');
-            if (sp) status_code = atoi(sp + 1);
-            first = 0;
-        } else if (ci_starts_with(line, "content-length:")) {
-            content_length = strtol(line + 15, NULL, 10);
-        } else if (ci_starts_with(line, "transfer-encoding:") && ci_contains(line + 18, "chunked")) {
-            chunked = 1;
-        }
-        line = eol ? (eol + 2) : NULL;
-    }
-
-    size_t body_init = hlen - hdr_end;
-    int body_rc = 0;
-    if (chunked) {
-        body_rc = decode_chunked(&tr, hdr_buf + hdr_end, body_init);
-    } else {
-        size_t written = 0;
-        if (body_init > 0) {
-            size_t to_w = body_init;
-            if (content_length >= 0 && to_w > (size_t)content_length) to_w = (size_t)content_length;
-            fwrite(hdr_buf + hdr_end, 1, to_w, stdout);
-            written += to_w;
-        }
-        static uint8_t io_buf[8192];
-        while (content_length < 0 || written < (size_t)content_length) {
-            ssize_t r = tr_read(&tr, io_buf, sizeof(io_buf));
-            if (r <= 0) break;
-            size_t to_w = (size_t)r;
-            if (content_length >= 0 && written + to_w > (size_t)content_length) {
-                to_w = (size_t)content_length - written;
-            }
-            fwrite(io_buf, 1, to_w, stdout);
-            written += to_w;
+    response_t resp = {0};
+    int body_rc = -1;
+    if (hdr_end != 0 && !memchr(hdr_buf, '\0', hdr_end)) {
+        hdr_buf[hdr_end - 2u] = '\0';
+        if (parse_headers((char *)hdr_buf, &resp) == 0) {
+            static body_reader_t reader;
+            reader.tr = &tr;
+            reader.len = hlen - hdr_end;
+            memcpy(reader.buf, hdr_buf + hdr_end, reader.len);
+            if (resp.status == 204 || resp.status == 304) body_rc = 0;
+            else if (resp.chunked) body_rc = decode_chunked(&reader);
+            else body_rc = stream_body(&reader, resp.content_length, resp.has_length);
         }
     }
-    fflush(stdout);
 
+    if (fflush(stdout) != 0) body_rc = -1;
     if (is_https) fips_tls_close(&tr.tls);
     close(fd);
-    if (body_rc != 0) return 3;
-    return (status_code >= 200 && status_code < 300) ? 0 : 1;
+    if (body_rc != 0) {
+        fprintf(stderr, "[fips_fetch] Invalid or incomplete HTTP response\n");
+        return 3;
+    }
+    return resp.status < 300 ? 0 : 1;
 }

@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -70,82 +71,81 @@ int fips_tls_send_plain_record(int fd, uint8_t content_type, uint16_t legacy_ver
 
 int fips_tls_send_enc_record(int fd, fips_tls_cipher_t *tx, uint8_t inner_ct,
                              const uint8_t *data, size_t len) {
-    if (!tx->active || len > FIPS_TLS_MAX_PLAINTEXT) return -1;
-    static uint8_t pt[FIPS_TLS_MAX_PLAINTEXT + 1];
-    static uint8_t ct[FIPS_TLS_MAX_PLAINTEXT + 1 + 16];
-    if (len > 0) {
-        memcpy(pt, data, len);
-    }
-    pt[len] = inner_ct;
+    if (!tx->active || len > FIPS_TLS_MAX_PLAINTEXT || tx->seq == UINT64_MAX) return -1;
     size_t inner_len = len + 1u;
     size_t enc_len = inner_len + 16u;
-
-    uint8_t hdr[5];
-    hdr[0] = FIPS_TLS_CT_APPDATA;
-    hdr[1] = 0x03u;
-    hdr[2] = 0x03u;
-    hdr[3] = (uint8_t)(enc_len >> 8);
-    hdr[4] = (uint8_t)(enc_len & 0xffu);
+    uint8_t *record = malloc(5u + enc_len);
+    if (!record) return -1;
+    uint8_t *body = record + 5;
+    record[0] = FIPS_TLS_CT_APPDATA;
+    record[1] = 0x03u;
+    record[2] = 0x03u;
+    record[3] = (uint8_t)(enc_len >> 8);
+    record[4] = (uint8_t)enc_len;
+    if (len != 0) memcpy(body, data, len);
+    body[len] = inner_ct;
 
     uint8_t nonce[12];
-    build_nonce(tx->iv, tx->seq, nonce);
-    tx->seq++;
-
-    fips_aead_chacha20_poly1305_seal(tx->key, nonce, hdr, 5u, pt, inner_len, ct, ct + inner_len);
-    if (write_all(fd, hdr, 5u) != 0) return -1;
-    if (write_all(fd, ct, enc_len) != 0) return -1;
-    return 0;
+    build_nonce(tx->iv, tx->seq++, nonce);
+    fips_aead_chacha20_poly1305_seal(tx->key, nonce, record, 5u, body, inner_len,
+                                    body, body + inner_len);
+    fips_zeroize(nonce, sizeof(nonce));
+    int rc = write_all(fd, record, 5u + enc_len);
+    free(record);
+    return rc;
 }
 
 int fips_tls_recv_record(int fd, fips_tls_cipher_t *rx, uint8_t *out_ct,
                          uint8_t *out_buf, size_t out_cap) {
-    static uint8_t raw[FIPS_TLS_MAX_RECORD + 256];
     for (;;) {
         uint8_t hdr[5];
-        if (read_exact(fd, hdr, 5u) != 0) return -1;
+        if (read_exact(fd, hdr, sizeof(hdr)) != 0) return -1;
         uint8_t ct = hdr[0];
         size_t rlen = ((size_t)hdr[3] << 8) | hdr[4];
-        if (rlen > sizeof(raw)) return -1;
-        if (rlen > 0 && read_exact(fd, raw, rlen) != 0) return -1;
+        if (hdr[1] != 3u || hdr[2] != 3u) return -1;
 
-        /* RFC 8446 Section 5: ignore middlebox ChangeCipherSpec records. */
-        if (ct == FIPS_TLS_CT_CCS && rlen == 1u && raw[0] == 0x01u) {
+        /* RFC 8446 permits this compatibility record before the peer's Finished. */
+        if (ct == FIPS_TLS_CT_CCS && rx->allow_ccs && rlen == 1u) {
+            uint8_t ccs;
+            if (read_exact(fd, &ccs, 1u) != 0 || ccs != 1u) return -1;
             continue;
         }
-
         if (!rx->active) {
-            if (rlen > out_cap) return -1;
-            if (rlen > 0) memcpy(out_buf, raw, rlen);
+            if ((ct != FIPS_TLS_CT_HANDSHAKE && ct != FIPS_TLS_CT_ALERT) ||
+                rlen == 0 || rlen > FIPS_TLS_MAX_PLAINTEXT || rlen > out_cap ||
+                read_exact(fd, out_buf, rlen) != 0) return -1;
             *out_ct = ct;
             return (int)rlen;
         }
 
-        if (ct == FIPS_TLS_CT_ALERT && rlen == 2u) {
-            *out_ct = FIPS_TLS_CT_ALERT;
-            if (out_cap < 2u) return -1;
-            out_buf[0] = raw[0];
-            out_buf[1] = raw[1];
-            return 2;
-        }
-
-        if (ct != FIPS_TLS_CT_APPDATA || rlen < 17u) return -1;
+        if (ct != FIPS_TLS_CT_APPDATA || rlen < 17u || rlen > FIPS_TLS_MAX_RECORD ||
+            rx->seq == UINT64_MAX) return -1;
+        uint8_t *raw = malloc(rlen);
+        if (!raw) return -1;
         size_t inner_len = rlen - 16u;
-        if (inner_len > out_cap) return -1;
-
-        uint8_t nonce[12];
-        build_nonce(rx->iv, rx->seq, nonce);
-        rx->seq++;
-
-        if (fips_aead_chacha20_poly1305_open(rx->key, nonce, hdr, 5u,
-                                             raw, inner_len, raw + inner_len, out_buf) != 0) {
-            return -1;
+        int rc = -1;
+        if (read_exact(fd, raw, rlen) == 0) {
+            uint8_t nonce[12];
+            build_nonce(rx->iv, rx->seq++, nonce);
+            if (fips_aead_chacha20_poly1305_open(rx->key, nonce, hdr, sizeof(hdr),
+                                                raw, inner_len, raw + inner_len, raw) == 0) {
+                while (inner_len > 0 && raw[inner_len - 1u] == 0) inner_len--;
+                if (inner_len > 0) {
+                    ct = raw[--inner_len];
+                    if (inner_len <= FIPS_TLS_MAX_PLAINTEXT && inner_len <= out_cap &&
+                        (ct == FIPS_TLS_CT_APPDATA ||
+                         (ct == FIPS_TLS_CT_ALERT && inner_len == 2u) ||
+                         (ct == FIPS_TLS_CT_HANDSHAKE && inner_len != 0))) {
+                        memcpy(out_buf, raw, inner_len);
+                        *out_ct = ct;
+                        rc = (int)inner_len;
+                    }
+                }
+            }
+            fips_zeroize(nonce, sizeof(nonce));
         }
-        /* Strip trailing zero padding to find TLSInnerPlaintext content type. */
-        while (inner_len > 0 && out_buf[inner_len - 1u] == 0) {
-            inner_len--;
-        }
-        if (inner_len == 0) return -1;
-        *out_ct = out_buf[inner_len - 1u];
-        return (int)(inner_len - 1u);
+        fips_zeroize(raw, rlen);
+        free(raw);
+        return rc;
     }
 }

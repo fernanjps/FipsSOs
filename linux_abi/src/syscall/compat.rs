@@ -426,7 +426,7 @@ pub fn sys_getrandom(buf_addr: u64, buflen: usize, flags: u64) -> i64 {
     if buflen == 0 {
         return 0;
     }
-    if buf_addr == 0 {
+    if ostd::mm::validate_user_buffer(buf_addr, buflen, true).is_err() {
         return -14; // -EFAULT
     }
 

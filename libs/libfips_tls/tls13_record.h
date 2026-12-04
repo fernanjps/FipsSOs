@@ -17,6 +17,7 @@ typedef struct {
     uint8_t iv[12];
     uint64_t seq;
     int active;
+    int allow_ccs;
 } fips_tls_cipher_t;
 
 int fips_tls_set_traffic_keys(fips_tls_cipher_t *c, const uint8_t secret[32]);

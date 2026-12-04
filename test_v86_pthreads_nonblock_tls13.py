@@ -1,24 +1,8 @@
 #!/usr/bin/env python3
-"""
-FipSOs v8.6 End-to-End Verification Suite:
-  1. Verifies boot banner & uname -r >= (8, 6, 0).
-  2. Runs /bin/v86_thread_net_probe.elf against 2 live host TCP servers + 1 closed port
-     via QEMU user-mode gateway (10.0.2.2):
-     - 4 concurrent CLONE_THREAD SMP workers with independent FS_BASE, futex mutex/timeout,
-       clear_child_tid join, and getrandom(2) entropy.
-     - 2 concurrent SOCK_NONBLOCK / fcntl(O_NONBLOCK) TCP sockets + 1 closed port multiplexed
-       with poll(): verifies -EINPROGRESS, SO_ERROR == 0, -EAGAIN on idle recv, shutdown(SHUT_WR),
-       and ECONNREFUSED on closed port.
-  3. Runs a real Python OpenSSL TLS 1.3 HTTPS server (signed by an on-the-fly CA placed on disk
-     at /mnt/fat0/CA.PEM) + a second HTTPS server with an untrusted self-signed cert:
-     - Executes /bin/fips_fetch.elf --ca /mnt/fat0/CA.PEM https://10.0.2.2:<port>/hello
-       and verifies exact TLS 1.3 decrypted body.
-     - Confirms /bin/fips_fetch.elf --ca /mnt/fat0/CA.PEM https://10.0.2.2:<bad_port>/hello
-       REJECTS the untrusted certificate.
-  4. Verifies strict physical memory accounting: UsedFr delta = +0 frames across the full cycle.
-"""
+"""Boot v8.6.1 in QEMU and check SMP exit, TCP, HTTPS and physical frame accounting."""
 
 import http.server
+import argparse
 import os
 import re
 import socket
@@ -37,10 +21,10 @@ REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 ISO_PATH = base.ISO_PATH
 SATA_IMG = os.path.join(BUILD_DIR, "v86_test_sata.img")
-SERIAL_LOG = os.path.join(BUILD_DIR, "v86_e2e_serial.log")
-QEMU_LOG = os.path.join(BUILD_DIR, "v86_e2e_qemu.log")
+SERIAL_LOG = os.path.join(BUILD_DIR, "v861_e2e_serial.log")
+QEMU_LOG = os.path.join(BUILD_DIR, "v861_e2e_qemu.log")
 QMP_PORT = 4526
-MIN_VERSION = (8, 6, 0)
+EXPECTED_VERSION = (8, 6, 1)
 HTTPS_BODY = b"FIPSOS_V86_TLS13_OPENSSL_VERIFIED_OK\n"
 
 
@@ -138,7 +122,7 @@ def create_fat32_sata_with_ca(path: str, ca_pem_bytes: bytes) -> None:
         f.write(img)
 
 
-def generate_test_certs(td: str) -> tuple[str, str, str, str, str]:
+def generate_test_certs(td: str) -> tuple[str, str, str, str, str, str]:
     ca_key = os.path.join(td, "ca.key")
     ca_pem = os.path.join(td, "ca.pem")
     srv_key = os.path.join(td, "srv.key")
@@ -147,15 +131,17 @@ def generate_test_certs(td: str) -> tuple[str, str, str, str, str]:
     ext_cnf = os.path.join(td, "ext.cnf")
     bad_key = os.path.join(td, "bad.key")
     bad_pem = os.path.join(td, "bad.pem")
+    wrong_pem = os.path.join(td, "wrong.pem")
 
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
         "-keyout", ca_key, "-out", ca_pem, "-days", "30",
         "-subj", "/CN=FipSOs-v86-Root-CA",
+        "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
     ], check=True, stderr=subprocess.DEVNULL)
 
     with open(ext_cnf, "w") as f:
-        f.write("subjectAltName=IP:10.0.2.2,IP:127.0.0.1\n")
+        f.write("subjectAltName=IP:10.0.2.2,IP:127.0.0.1,DNS:localhost\n")
 
     subprocess.run([
         "openssl", "req", "-newkey", "rsa:2048", "-nodes",
@@ -169,13 +155,22 @@ def generate_test_certs(td: str) -> tuple[str, str, str, str, str]:
         "-out", srv_pem, "-days", "30", "-extfile", ext_cnf,
     ], check=True, stderr=subprocess.DEVNULL)
 
+    # Reuse the valid leaf key and CN; only the CA-signed SAN changes.
+    with open(ext_cnf, "w") as f:
+        f.write("subjectAltName=IP:192.0.2.7,DNS:other.invalid\n")
+    subprocess.run([
+        "openssl", "x509", "-req", "-in", srv_csr,
+        "-CA", ca_pem, "-CAkey", ca_key, "-CAserial", os.path.join(td, "ca.srl"),
+        "-out", wrong_pem, "-days", "30", "-extfile", ext_cnf,
+    ], check=True, stderr=subprocess.DEVNULL)
+
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
         "-keyout", bad_key, "-out", bad_pem, "-days", "30",
         "-subj", "/CN=10.0.2.2", "-addext", "subjectAltName=IP:10.0.2.2",
     ], check=True, stderr=subprocess.DEVNULL)
 
-    return ca_pem, srv_pem, srv_key, bad_pem, bad_key
+    return ca_pem, srv_pem, srv_key, bad_pem, bad_key, wrong_pem
 
 
 class ProbeHttpHandler(http.server.BaseHTTPRequestHandler):
@@ -236,18 +231,90 @@ def launch_qemu() -> subprocess.Popen:
         "-device", "e1000e,netdev=net0",
         "-cdrom", ISO_PATH,
     ]
-    log_f = open(QEMU_LOG, "wb")
-    return subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
+    with open(QEMU_LOG, "wb") as log_f:
+        return subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
+
+
+def run_host_ubsan() -> int:
+    lib_dir = os.path.join(REPO_DIR, "libs", "libfips_tls")
+    flags = [
+        "gcc", "-std=c11", "-D_DEFAULT_SOURCE", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", lib_dir,
+    ]
+    sources = sorted(os.path.join(lib_dir, f) for f in os.listdir(lib_dir) if f.endswith(".c"))
+    with tempfile.TemporaryDirectory() as td:
+        ca, good, key, _, _, wrong = generate_test_certs(td)
+        good_der, wrong_der = os.path.join(td, "good.der"), os.path.join(td, "wrong.der")
+        for pem, der in ((good, good_der), (wrong, wrong_der)):
+            subprocess.run(["openssl", "x509", "-in", pem, "-outform", "DER", "-out", der], check=True)
+        probe = os.path.join(td, "probe")
+        fetch = os.path.join(td, "fetch")
+        for executable, source in (
+            (probe, "test_v861_tls_host.c"),
+            (fetch, "c_std_userland/fips_fetch.c"),
+        ):
+            subprocess.run(flags + sources + [os.path.join(REPO_DIR, source), "-o", executable], check=True)
+        subprocess.run([probe, ca, good_der, wrong_der], check=True, timeout=10)
+
+        server, port = start_tls13_server(good, key)
+        try:
+            response = subprocess.run(
+                [fetch, "--ca", ca, f"https://127.0.0.1:{port}/hello"],
+                check=True, capture_output=True, timeout=10,
+            )
+            assert response.stdout == HTTPS_BODY and not response.stderr, response
+        finally:
+            server.shutdown()
+            server.server_close()
+        print("[PASS] UBSan OpenSSL TLS 1.3 HTTPS handshake and authenticated body")
+
+        body = b"x" * 20_000
+        prefix = b"HTTP/1.1 200 OK\r\n"
+        chunked = b"Transfer-Encoding: chunked\r\n\r\n"
+        cases = (
+            ("chunk split across buffers", chunked + b"4e20\r\n" + body + b"\r\n0\r\nX-Trailer: yes\r\n\r\n", 0),
+            ("missing final CRLF", chunked + b"1\r\nx\r\n0\r\n", 3),
+            ("invalid chunk terminator", chunked + b"1\r\nx00\r\n", 3),
+            ("overflowing chunk", chunked + b"10000000000000000\r\n", 3),
+            ("negative length", b"Content-Length: -1\r\n\r\n", 3),
+            ("overflowing length", b"Content-Length: 18446744073709551616\r\n\r\n", 3),
+            ("truncated body", b"Content-Length: 4\r\n\r\nx", 3),
+            ("conflicting lengths", b"Content-Length: 1\r\nContent-Length: 0\r\n\r\nx", 3),
+            ("ambiguous framing", b"Content-Length: 0\r\n" + chunked + b"0\r\n\r\n", 3),
+            ("oversized headers", b"X: " + body + b"\r\n\r\n", 3),
+        )
+        for name, wire, code in cases:
+            with socket.create_server(("127.0.0.1", 0)) as listener:
+                with subprocess.Popen(
+                    [fetch, f"http://127.0.0.1:{listener.getsockname()[1]}/"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) as client:
+                    listener.settimeout(5)
+                    conn, _ = listener.accept()
+                    with conn:
+                        conn.settimeout(5)
+                        request = conn.makefile("rb")
+                        with request:
+                            while request.readline() not in (b"\r\n", b""):
+                                pass
+                        conn.sendall(prefix + wire)
+                    stdout, stderr = client.communicate(timeout=5)
+                assert client.returncode == code, (name, client.returncode, stderr)
+                assert not stderr or stderr == b"[fips_fetch] Invalid or incomplete HTTP response\n", (name, stderr)
+                if code == 0:
+                    assert stdout == body, name
+        print("[PASS] UBSan HTTP framing, header cap, overflow and truncation")
+    return 0
 
 
 def main() -> int:
-    print("=== FipSOs v8.6 E2E Suite: POSIX SMP Threads, Non-Blocking TCP & Real TLS 1.3 HTTPS ===")
+    print("=== FipSOs v8.6.1 E2E Suite: POSIX SMP Threads, Non-Blocking TCP & Real TLS 1.3 HTTPS ===")
     base.SERIAL_LOG = SERIAL_LOG
     v73.SERIAL_LOG = SERIAL_LOG
     v73.QMP_PORT = QMP_PORT
 
     with tempfile.TemporaryDirectory() as td:
-        ca_pem, srv_pem, srv_key, bad_pem, bad_key = generate_test_certs(td)
+        ca_pem, srv_pem, srv_key, bad_pem, bad_key, wrong_pem = generate_test_certs(td)
         with open(ca_pem, "rb") as f:
             ca_bytes = f.read()
         create_fat32_sata_with_ca(SATA_IMG, ca_bytes)
@@ -257,8 +324,9 @@ def main() -> int:
         closed_port = pick_closed_port()
         tls_ok_srv, tls_ok_port = start_tls13_server(srv_pem, srv_key)
         tls_bad_srv, tls_bad_port = start_tls13_server(bad_pem, bad_key)
+        tls_wrong_srv, tls_wrong_port = start_tls13_server(wrong_pem, srv_key)
         print(f"[INFO] Host servers: HTTP=({port1},{port2}) closed={closed_port} "
-              f"TLS1.3_OK={tls_ok_port} TLS1.3_BAD={tls_bad_port}")
+              f"TLS1.3_OK={tls_ok_port} TLS1.3_BAD={tls_bad_port} TLS1.3_WRONG_SAN={tls_wrong_port}")
 
         proc = launch_qemu()
         qmp = None
@@ -269,11 +337,11 @@ def main() -> int:
 
             boot_log = base.strip_ansi(base.read_serial())
             bver = parse_banner_version(boot_log)
-            assert bver >= MIN_VERSION, f"Expected banner >= {MIN_VERSION}, got {bver}"
+            assert bver == EXPECTED_VERSION, f"Expected banner = {EXPECTED_VERSION}, got {bver}"
 
             uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
             ver = parse_version_tuple(uname_out)
-            assert ver >= MIN_VERSION, f"Expected uname -r >= {MIN_VERSION}, got {ver}"
+            assert ver == EXPECTED_VERSION, f"Expected uname -r = {EXPECTED_VERSION}, got {ver}"
             print(f"[PASS] Banner v{bver[0]}.{bver[1]}.{bver[2]} & uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs")
 
             # Warm up FAT32 /mnt/fat0 mount & verify ca.pem is on disk
@@ -292,10 +360,26 @@ def main() -> int:
             for marker in (
                 "V86_THREADS_FUTEX_FSBASE_OK",
                 "V86_NONBLOCK_TCP_POLL_OK",
+                "V861_SMP_EXIT_RACES_OK",
+                "V861_TCP_SO_ERROR_CLEARED_OK",
                 "V86_PROBE_ALL_PASS",
             ):
                 assert marker in probe_out, f"Missing {marker} in:\n{probe_out}"
-            print("[PASS] SMP CLONE_THREAD + FS_BASE + futex + non-blocking TCP poll/SO_ERROR/ECONNREFUSED")
+            print("[PASS] CLONE_THREAD, FS_BASE, futex, getrandom and concurrent exit/exit_group on SMP")
+            # Hold network packets while the two connect calls run, so an immediate RST
+            # from the local closed port cannot move the socket out of SynSent first.
+            result = qmp.cmd("object-add", {
+                "qom-type": "filter-buffer", "id": "v861-hold-syn", "netdev": "net0",
+                "queue": "all", "interval": 60_000_000,
+            })
+            assert "return" in result, result
+            try:
+                syn_cmd = f"/bin/v86_thread_net_probe.elf --synsent --host 10.0.2.2 --closed {closed_port}"
+                v73.run_cli_cmd(qmp, syn_cmd, "V861_TCP_CLOSE_SYNSENT_OK", timeout=20.0)
+            finally:
+                result = qmp.cmd("object-del", {"id": "v861-hold-syn"})
+                assert "return" in result, result
+            print("[PASS] TCP EALREADY/EISCONN, destructive SO_ERROR read and close in SynSent")
 
             # 2. Real TLS 1.3 HTTPS fetch against host OpenSSL 3.x with trusted CA
             ok_cmd = f"/bin/fips_fetch.elf --ca /mnt/fat0/ca.pem https://10.0.2.2:{tls_ok_port}/hello"
@@ -312,13 +396,18 @@ def main() -> int:
             assert "err=-3" in bad_out, f"Expected cert verify error (-3), got:\n{bad_out}"
             print("[PASS] Untrusted self-signed TLS 1.3 server certificate rejected (err=-3)")
 
+            wrong_cmd = f"/bin/fips_fetch.elf --ca /mnt/fat0/ca.pem https://10.0.2.2:{tls_wrong_port}/hello"
+            wrong_out = v73.run_cli_cmd(qmp, wrong_cmd, "TLS 1.3 handshake failed", timeout=35.0)
+            assert "err=-3" in wrong_out and HTTPS_BODY.decode().strip() not in wrong_out, wrong_out
+            print("[PASS] Trusted CA signature and matching CN with mismatched IP SAN rejected")
+
             # 4. Strict physical frame accounting: UsedFr delta = +0 frames
             used_after = v73.parse_used_frames(qmp)
             delta = used_after - used_before
-            print(f"[INFO] UsedFr across full v8.6 cycle: {used_before} -> {used_after} (delta={delta:+d})")
+            print(f"[INFO] UsedFr across full v8.6.1 cycle: {used_before} -> {used_after} (delta={delta:+d})")
             assert delta == 0, f"Physical frame leak detected! delta={delta:+d}"
             print("[PASS] Strict physical memory accounting: UsedFr delta = +0 frames")
-            print("=== FipSOs v8.6 E2E SUITE: ALL PASSED ===")
+            print("=== FipSOs v8.6.1 E2E SUITE: ALL PASSED ===")
             return 0
         finally:
             if qmp is not None:
@@ -331,7 +420,7 @@ def main() -> int:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-            for srv in (plain1, plain2, tls_ok_srv, tls_bad_srv):
+            for srv in (plain1, plain2, tls_ok_srv, tls_bad_srv, tls_wrong_srv):
                 try:
                     srv.shutdown()
                     srv.server_close()
@@ -340,4 +429,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host-ubsan", action="store_true", help="run the Linux host regressions")
+    sys.exit(run_host_ubsan() if parser.parse_args().host_ubsan else main())

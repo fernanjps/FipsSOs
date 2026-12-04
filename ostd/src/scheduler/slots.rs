@@ -57,6 +57,7 @@ pub struct ProcessSlotDescriptor {
     pub state: TaskSlotState,
     pub is_running: bool,
     pub exit_code: i32,
+    pub(super) group_exit_status: Option<i32>,
     pub cr3_phys: u64,
     pub rip: u64,
     pub rsp: u64,
@@ -124,6 +125,7 @@ const fn make_default_slot(slot: u64) -> ProcessSlotDescriptor {
         state: TaskSlotState::Free,
         is_running: false,
         exit_code: 0,
+        group_exit_status: None,
         cr3_phys: 0,
         rip: 0,
         rsp: 0,
@@ -268,6 +270,7 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     entry.cap_mask = INITIAL_CAP_MASK;
     entry.sandbox_flags = 0;
     entry.auto_reap = false;
+    entry.group_exit_status = None;
     entry.name = [0; 32];
     entry.name_len = 0;
 }
@@ -319,27 +322,8 @@ pub(crate) fn is_cr3_referenced(cr3_phys: u64) -> bool {
     })
 }
 
-/// Returns `true` if any live slot (excluding `exclude_slot`) shares FD owner `owner_slot`.
-pub fn has_live_fd_owner_peers(owner_slot: u64, exclude_slot: u64) -> bool {
-    let table = SCHEDULER_LOCK.lock();
-    table.iter().any(|e| {
-        e.slot != exclude_slot
-            && e.leader_slot == owner_slot
-            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
-    })
-}
-
-/// Returns `true` if any live peer thread (excluding `exclude_slot`) belongs to thread group `tgid`.
-pub fn has_live_thread_group_peers(tgid: u64, exclude_slot: u64) -> bool {
-    if tgid == 0 {
-        return false;
-    }
-    let table = SCHEDULER_LOCK.lock();
-    table.iter().any(|e| {
-        e.slot != exclude_slot
-            && e.pid == tgid
-            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
-    })
+pub(crate) fn group_exit_status(slot: u64) -> Option<i32> {
+    SCHEDULER_LOCK.lock()[slot as usize].group_exit_status
 }
 
 /// Returns the slot that owns the FD/CWD/chroot table for `slot` (supports `CLONE_FILES`).
@@ -433,21 +417,10 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
             return None;
         }
         let auto_reap = table[idx].auto_reap || table[idx].is_thread || ppid <= 1;
-        let fd_owner = table[idx].leader_slot;
         table[idx].cr3_phys = 0;
-        table[idx].exit_code = wait_status;
+        table[idx].exit_code = table[idx].group_exit_status.unwrap_or(wait_status);
         wake_waiters |= super::terminal_exit::close_last_pipe_table(&mut *table, slot);
         mark_slot_reclaimed_external(slot);
-        if fd_owner != slot
-            && !table.iter().any(|e| {
-                e.slot != slot
-                    && e.leader_slot == fd_owner
-                    && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
-            })
-        {
-            mark_slot_reclaimed_external(fd_owner);
-        }
-
         if auto_reap {
             reset_slot_to_free(&mut table[idx]);
         } else {

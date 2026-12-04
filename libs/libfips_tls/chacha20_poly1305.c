@@ -51,6 +51,8 @@ static void chacha20_block(const uint8_t key[32], const uint8_t nonce[12],
     for (int i = 0; i < 16; i++) {
         store_le32(out + (size_t)i * 4u, w[i] + st[i]);
     }
+    fips_zeroize(w, sizeof(w));
+    fips_zeroize(st, sizeof(st));
 }
 
 void fips_chacha20_xor(const uint8_t key[32], const uint8_t nonce[12],
@@ -65,6 +67,7 @@ void fips_chacha20_xor(const uint8_t key[32], const uint8_t nonce[12],
         }
         off += n;
     }
+    fips_zeroize(block, sizeof(block));
 }
 
 /* Poly1305-Donna 26-bit limb implementation (RFC 8439, constant-time, pure C11). */
@@ -214,6 +217,8 @@ static void poly1305_aead_tag(const uint8_t key[32], const uint8_t nonce[12],
     store_le64(lens + 8, (uint64_t)ct_len);
     poly1305_update(&pst, lens, 16u);
     poly1305_final(&pst, tag);
+    fips_zeroize(&pst, sizeof(pst));
+    fips_zeroize(otk, sizeof(otk));
 }
 
 void fips_aead_chacha20_poly1305_seal(
@@ -234,7 +239,9 @@ int fips_aead_chacha20_poly1305_open(
     const uint8_t tag[16], uint8_t *pt) {
     uint8_t expected[16];
     poly1305_aead_tag(key, nonce, aad, aad_len, ct, ct_len, expected);
-    if (fips_ct_memcmp(expected, tag, 16u) != 0) {
+    int mismatch = fips_ct_memcmp(expected, tag, sizeof(expected));
+    fips_zeroize(expected, sizeof(expected));
+    if (mismatch != 0) {
         return -1;
     }
     if (ct_len > 0) {

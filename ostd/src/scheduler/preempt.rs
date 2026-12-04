@@ -69,7 +69,9 @@ fn slot_runnable_on_cpu(e: &super::slots::ProcessSlotDescriptor, cpu_id: usize) 
     if e.state != TaskSlotState::Ready || e.pid == 0 || e.cr3_phys == 0 {
         return false;
     }
-    if e.slot == SLOT_DAEMON || e.slot == SLOT_BG_DOWNLOADER || !super::sleep::due(e) {
+    if e.slot == SLOT_DAEMON || e.slot == SLOT_BG_DOWNLOADER || !super::sleep::due(e)
+        || (e.assigned_cpu as usize != cpu_id && super::active_slot_on(e.assigned_cpu as usize) == e.slot)
+    {
         return false;
     }
     if cpu_id == 0 {
@@ -120,7 +122,8 @@ pub fn spawn_smp_clone_task(
 
         let (p_leader_slot, p_ppid, p_pgid, p_sid, p_actions, p_blocked, p_caps, p_sb, p_name, p_len) =
             if let Some(parent) = table.iter().find(|e| e.slot == p.parent_slot && e.pid == p.parent_pid
-                && e.state != TaskSlotState::Free) {
+                && e.state == TaskSlotState::Running && e.group_exit_status.is_none()
+                && super::signals::fatal_signal(e.slot) == 0) {
                 (
                     parent.leader_slot,
                     parent.ppid,
@@ -465,24 +468,32 @@ pub fn has_ready_tasks_for_cpu(cpu_id: usize) -> bool {
 /// Detaches an SMP task from its address space before publishing its POSIX wait status.
 pub(crate) fn finish_smp_task_exit(slot: u64, vm: crate::mm::VmSpaceToken, wait_status: i32) {
     super::futex::remove_waiters_for_slot(slot);
-    let root = vm.phys_addr();
-    let (pid, last_user) = {
-        let mut table = SCHEDULER_LOCK.lock();
-        let entry = &mut table[slot as usize];
-        entry.cr3_phys = 0;
-        let pid = entry.pid;
-        let last_user = !table.iter().any(|e| e.cr3_phys == root
-            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited));
-        (pid, last_user)
-    };
-    if last_user && root != crate::mm::master_kernel_cr3() {
-        let _ = crate::mm::destroy_process_vm_space_token(vm);
-    }
+    let pid = detach_exiting_vm(slot, vm);
     let _ = mark_slot_exit_wait_status(slot, pid, wait_status);
 }
 
-/// Terminates all peer threads sharing process `tgid` before freeing their shared `CR3`.
-pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64) {
+/// Releases the slot's VM reference after its CPU has switched to another root.
+pub(crate) fn detach_exiting_vm(slot: u64, vm: crate::mm::VmSpaceToken) -> u64 {
+    let (pid, last_user) = {
+        let mut table = SCHEDULER_LOCK.lock();
+        let root = vm.phys_addr();
+        let entry = &mut table[slot as usize];
+        let detached = root != 0 && entry.cr3_phys == root;
+        if detached {
+            entry.cr3_phys = 0;
+        }
+        let pid = entry.pid;
+        (pid, detached && !table.iter().any(|e| e.cr3_phys == root))
+    };
+    if last_user {
+        super::terminal_exit::cleanup_vm(vm);
+        let _ = crate::mm::destroy_process_vm_space_token(vm);
+    }
+    pid
+}
+
+/// Marks the group for exit. Each CPU releases its own task's resources at the Ring 3 boundary.
+pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64, wait_status: i32) {
     if tgid == 0 {
         return;
     }
@@ -490,8 +501,14 @@ pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64) {
     let mut count = 0;
     {
         let mut table = SCHEDULER_LOCK.lock();
-        for entry in table.iter_mut().filter(|e| e.pid == tgid && e.slot != except_slot
-            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)) {
+        let group_status = table[except_slot as usize].group_exit_status.unwrap_or(wait_status);
+        for entry in table.iter_mut().filter(|e| e.pid == tgid
+            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie))
+        {
+            entry.group_exit_status = Some(group_status);
+            if entry.slot == except_slot {
+                continue;
+            }
             super::signals::set_fatal_signal(entry.slot, 9);
             entry.pending_signals |= 1 << 9;
             if let Some(sleep) = entry.sleep.as_mut() {
@@ -504,7 +521,9 @@ pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64) {
     for &(slot, tid) in &peers[..count] {
         super::futex::cancel_waiters_for_signal(slot, tid);
     }
-    if count != 0 { let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8); }
+    if count != 0 {
+        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+    }
 }
 
 /// Called from `ap_worker_loop` on Application Processors (`cpu_id > 0`) to pick up and execute

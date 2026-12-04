@@ -44,6 +44,7 @@ int fips_derive_secret(const uint8_t secret[FIPS_SHA256_DIGEST_SIZE],
                        uint8_t out[FIPS_SHA256_DIGEST_SIZE]);
 
 /* Constant-time byte comparison: returns 0 if equal, non-zero otherwise. */
+void fips_zeroize(void *ptr, size_t len);
 int fips_ct_memcmp(const uint8_t *a, const uint8_t *b, size_t len);
 
 /* Fill buffer with cryptographically secure random bytes via getrandom(2). */

@@ -11,10 +11,10 @@ use ostd::scheduler::{
     futex_prepare_wait, futex_requeue, futex_wake, get_sigaction_spec, get_sigprocmask,
     send_signal_tid, set_sigaction_spec, set_sigprocmask, SigActionSpec, FUTEX_BITSET_MATCH_ANY,
     FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
-    FUTEX_WAKE_BITSET,
+    FUTEX_WAKE_BITSET, FutexWord,
 };
 
-fn parse_futex_timeout_ticks(timeout_ptr: u64, is_absolute: bool) -> Result<Option<u64>, i64> {
+fn parse_futex_timeout_ticks(timeout_ptr: u64, absolute: bool, realtime: bool) -> Result<Option<u64>, i64> {
     if timeout_ptr == 0 {
         return Ok(None);
     }
@@ -30,11 +30,14 @@ fn parse_futex_timeout_ticks(timeout_ptr: u64, is_absolute: bool) -> Result<Opti
     let ticks = (sec as u64)
         .saturating_mul(100)
         .saturating_add((nsec as u64).div_ceil(10_000_000));
-    if is_absolute {
-        return Ok(Some(ticks));
+    let now = ostd::arch::idt::timer_ticks();
+    if realtime {
+        use ostd::arch::x86_64::rtc_power::{read_rtc, rtc_to_unix_timestamp};
+        let rtc_sec = rtc_to_unix_timestamp(&read_rtc()).max(0) as u64;
+        let wall = rtc_sec.saturating_mul(100).saturating_add(now % 100);
+        return Ok(Some(now.saturating_add(ticks.saturating_sub(wall))));
     }
-    let rel = if sec == 0 && nsec == 0 { 0 } else { ticks.max(1) };
-    Ok(Some(ostd::arch::idt::timer_ticks().saturating_add(rel)))
+    Ok(Some(if absolute { ticks } else { now.saturating_add(ticks) }))
 }
 
 /// Linux `sys_futex` (syscall 202): supports `WAIT`, `WAKE`, `REQUEUE`, `CMP_REQUEUE`, `WAIT_BITSET`, `WAKE_BITSET`.
@@ -47,52 +50,43 @@ pub fn sys_futex(
     val3: u32,
     frame: &TrapFrame,
 ) -> SyscallAction {
-    if uaddr == 0 || (uaddr & 3) != 0 {
-        return SyscallAction::Continue((-22i64) as u64); // -EINVAL
-    }
+    const PRIVATE: u64 = 128;
+    const CLOCK_REALTIME: u64 = 256;
     let cmd = op & 0x7F;
-    let Some(phys1) = ostd::mm::resolve_user_phys_addr(uaddr, false) else {
-        return SyscallAction::Continue((-14i64) as u64); // -EFAULT
-    };
+    let private = op & PRIVATE != 0;
+    let realtime = op & CLOCK_REALTIME != 0;
+    if op & !(0x7f | PRIVATE | CLOCK_REALTIME) != 0 || (realtime && cmd != FUTEX_WAIT_BITSET) {
+        return SyscallAction::Continue((-38i64) as u64);
+    }
 
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let bitset = if cmd == FUTEX_WAIT_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY };
-            let deadline = match parse_futex_timeout_ticks(timeout_or_val2, cmd == FUTEX_WAIT_BITSET) {
+            let deadline = match parse_futex_timeout_ticks(timeout_or_val2, cmd == FUTEX_WAIT_BITSET, realtime) {
                 Ok(d) => d,
                 Err(e) => return SyscallAction::Continue(e as u64),
             };
-            if let Some(dl) = deadline {
-                if ostd::arch::idt::timer_ticks() >= dl {
-                    let mut cur_bytes = [0u8; 4];
-                    if read_user_bytes(uaddr, &mut cur_bytes).is_err() {
-                        return SyscallAction::Continue((-14i64) as u64);
-                    }
-                    let cur = u32::from_le_bytes(cur_bytes);
-                    return SyscallAction::Continue(if cur != val { (-11i64) as u64 } else { (-110i64) as u64 });
-                }
-            }
             let mut fpu = FpuState::new();
             fpu.save();
             let ctx = UserCpuContext::from_syscall_trap(frame, &fpu, get_user_fs_base());
-            match futex_prepare_wait(phys1, val, bitset, deadline, ostd::scheduler::active_slot(), &ctx) {
+            match futex_prepare_wait(uaddr, private, val, bitset, deadline, ostd::scheduler::active_slot(), &ctx) {
                 Ok(()) => SyscallAction::YieldOrBlock { mark_blocked: true },
                 Err(e) => SyscallAction::Continue(e as u64),
             }
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
             let bitset = if cmd == FUTEX_WAKE_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY };
-            SyscallAction::Continue(futex_wake(phys1, val, bitset) as u64)
-        }
-        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
-            if uaddr2 == 0 || (uaddr2 & 3) != 0 {
+            if bitset == 0 {
                 return SyscallAction::Continue((-22i64) as u64);
             }
-            let Some(phys2) = ostd::mm::resolve_user_phys_addr(uaddr2, false) else {
-                return SyscallAction::Continue((-14i64) as u64);
-            };
+            match FutexWord::lookup(uaddr, private) {
+                Ok(word) => SyscallAction::Continue(futex_wake(&word, val, bitset) as u64),
+                Err(err) => SyscallAction::Continue(err as u64),
+            }
+        }
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
             let cmp = if cmd == FUTEX_CMP_REQUEUE { Some(val3) } else { None };
-            match futex_requeue(phys1, val, phys2, timeout_or_val2 as u32, cmp) {
+            match futex_requeue(uaddr, val, uaddr2, timeout_or_val2 as u32, cmp, private) {
                 Ok(n) => SyscallAction::Continue(n as u64),
                 Err(e) => SyscallAction::Continue(e as u64),
             }

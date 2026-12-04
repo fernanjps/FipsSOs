@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define FIPS_X509_MAX_SANS      16
-#define FIPS_X509_MAX_DNS_LEN   128
+#define FIPS_X509_MAX_DNS_LEN   254
 #define FIPS_X509_MAX_CA_CERTS  16
 #define FIPS_X509_MAX_DER_LEN   4096
 
@@ -29,12 +29,18 @@ typedef struct {
     fips_rsa_pub_t pub;
     int64_t not_before;
     int64_t not_after;
-    char subject_cn[FIPS_X509_MAX_DNS_LEN];
     char san_dns[FIPS_X509_MAX_SANS][FIPS_X509_MAX_DNS_LEN];
     size_t san_dns_count;
     uint8_t san_ip4[FIPS_X509_MAX_SANS][4];
     size_t san_ip4_count;
     int has_san;
+    int has_constraints;
+    int is_ca;
+    int path_len;
+    int has_key_usage;
+    uint8_t key_usage;
+    int has_eku;
+    int server_auth;
 } fips_x509_cert_t;
 
 typedef struct {

@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
 
 use kernel_objects::SchedulerRegistry;
-use ostd::arch::syscall::{has_parent_context, peek_parent_cr3, SyscallAction, TrapFrame};
-use ostd::mm::{active_cr3, master_kernel_cr3};
+use ostd::arch::syscall::{SyscallAction, TrapFrame};
 use ostd::sync::IoMutex;
 
-use crate::vfs::{cleanup_process_fds, CapabilityVfs};
+use crate::vfs::CapabilityVfs;
 
 pub mod bootcfg_ctl;
 pub mod cap_ipc;
@@ -209,6 +208,8 @@ pub fn init() {
         close_fds: crate::vfs::fd_table::close_process_pipes,
         detach_session: crate::vfs::pty::detach_session,
         deliver_hangups: crate::vfs::pty::deliver_hangups,
+        cleanup_vm: crate::vfs::page_cache::cleanup_process_mappings,
+        finish_foreground: SchedulerRegistry::finish_child_exec,
     });
     ostd::arch::syscall::register_dispatcher(dispatch_syscall);
 }
@@ -417,8 +418,8 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
         SYS_CLONE => sys_clone(arg0, arg1, arg2, arg3, arg4, frame),
         SYS_FORK | SYS_VFORK => sys_fork(frame),
         SYS_EXECVE => sys_execve(arg0, arg1, arg2),
-        SYS_EXIT => handle_exit_syscall(frame, arg0 as i32, false),
-        SYS_EXIT_GROUP => handle_exit_syscall(frame, arg0 as i32, true),
+        SYS_EXIT => handle_exit_syscall(arg0 as i32, false),
+        SYS_EXIT_GROUP => handle_exit_syscall(arg0 as i32, true),
         unknown => {
             if let Some(action) =
                 dispatch_ext::dispatch_ext_syscall(unknown, arg0, arg1, arg2, arg3, arg4, arg5)
@@ -431,48 +432,13 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
     }
 }
 
-fn handle_exit_syscall(frame: &TrapFrame, exit_code: i32, is_group: bool) -> SyscallAction {
-    let exiting_slot = ostd::scheduler::active_slot();
-    let active_pid = ostd::scheduler::active_pid();
-    let is_thread = ostd::scheduler::is_active_slot_thread();
-    if !is_group && (is_thread || ostd::scheduler::has_live_thread_group_peers(active_pid, exiting_slot)) {
-        return SyscallAction::ExitUser(exit_code);
-    }
-
-    let exiting_cr3 = active_cr3();
-    let owner_slot = ostd::scheduler::slot_fd_owner(exiting_slot);
+fn handle_exit_syscall(exit_code: i32, is_group: bool) -> SyscallAction {
     if is_group {
-        ostd::scheduler::terminate_thread_group_peers(active_pid, exiting_slot);
-    }
-    if ostd::scheduler::is_slot_smp_task(exiting_slot) {
-        if !ostd::scheduler::has_live_thread_group_peers(active_pid, exiting_slot) {
-            crate::vfs::page_cache::cleanup_process_mappings(ostd::mm::active_vm_space_token());
-        }
-        return SyscallAction::ExitUser(exit_code);
-    }
-    let exiting_cid = crate::vfs::get_process_container_id(owner_slot);
-    if !ostd::scheduler::has_live_fd_owner_peers(owner_slot, exiting_slot) {
-        fs::finish_orphan_nodes(cleanup_process_fds(owner_slot));
-        let _ = cap_sys::on_exit_slot(owner_slot);
-    }
-    if !ostd::scheduler::has_live_thread_group_peers(active_pid, exiting_slot) {
-        crate::vfs::page_cache::cleanup_process_mappings(ostd::mm::active_vm_space_token());
-    }
-    crate::container::on_process_exit(exiting_cid, exit_code);
-
-    if has_parent_context() {
-        let target_parent_cr3 = peek_parent_cr3().unwrap_or_else(master_kernel_cr3);
-        SchedulerRegistry::finish_child_exec(exit_code, frame.user_rip);
-        ostd::early_println!(
-            "[linux_abi::syscall] sys_exit(status={}) hijo (RIP={:#x}) | CR3: {:#x} -> {:#x}",
-            exit_code, frame.user_rip, exiting_cr3, target_parent_cr3
-        );
-    } else {
-        ostd::early_println!(
-            "[linux_abi::syscall] sys_exit(status={}) raiz (RIP={:#x}) | CR3: {:#x} -> {:#x}",
-            exit_code, frame.user_rip, exiting_cr3, master_kernel_cr3()
+        ostd::scheduler::terminate_thread_group_peers(
+            ostd::scheduler::active_pid(),
+            ostd::scheduler::active_slot(),
+            (exit_code & 0xff) << 8,
         );
     }
     SyscallAction::ExitUser(exit_code)
 }
-

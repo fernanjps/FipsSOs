@@ -224,8 +224,11 @@ fn close_socket_node(fd: u64, sid: u64) {
             close_hw_sock = true;
         }
     }
-    if close_hw_sock && !super::httpd_bg::owns_listener(sid) {
-        let _ = ostd::net::close_any_socket(sid);
+    if close_hw_sock {
+        super::epoll::remove_socket_watches(sid);
+        if !super::httpd_bg::owns_listener(sid) {
+            let _ = ostd::net::close_any_socket(sid);
+        }
     }
 }
 
@@ -297,9 +300,6 @@ pub fn reclaim_dead_process_fds() {
     }
     for slot in 2..32u64 {
         if (mask & (1u32 << slot)) != 0 {
-            if ostd::scheduler::has_live_fd_owner_peers(slot, slot) {
-                continue;
-            }
             let cid = crate::vfs::get_process_container_id(slot);
             finish_orphan_nodes(crate::vfs::cleanup_process_fds(slot));
             let _ = super::cap_sys::on_exit_slot(slot);
