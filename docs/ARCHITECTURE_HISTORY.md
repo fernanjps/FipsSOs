@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v8.5)
+# FipSOs Architecture & Phase History (v0.1 – v8.6)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -314,6 +314,18 @@ de esa sonda y de una sesión interactiva de Alpine.
 - La terminal cierra el master, solicita la terminación del hijo y lo recoge con `wait4`. El analizador CSI limita los parámetros y el kernel valida las dimensiones del PTY.
 - El controlador HDA comprueba la confirmación de reset, la finalización DMA y la parada del stream antes de contabilizar la transferencia. El dispositivo acepta PCM estéreo S16LE a 48 kHz en escrituras de hasta 64 KiB.
 - En QEMU las suites v8.5 y v7.4 registraron `UsedFr delta = +0 frames` tras el ciclo de audio y Panel Web, las sesiones PTY y el cierre del servidor IPC. El arranque sin Intel HDA devolvió `-ENODEV`.
+
+### v8.6 — Cierre del Volumen 8: Hilos POSIX SMP (`CLONE_THREAD` + `futex` + `FS_BASE`), Sockets TCP No Bloqueantes (`O_NONBLOCK` / `EINPROGRESS` / `SO_ERROR`) y Cliente TLS 1.3 / HTTPS Real
+
+- **Hilos POSIX SMP Endurecidos (`ostd/src/scheduler/{slots,preempt}.rs`, `ostd/src/arch/x86_64/syscall.rs`, `linux_abi/src/syscall/{mod,process,fs,futex_sig}.rs`):**
+  - Endureció `sys_clone` con `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID` garantizando sincronización segura de `CR3` y tabla de descriptores compartida (`has_live_fd_owner_peers` / `has_live_thread_group_peers`) sin liberar `CR3` ni cerrar FDs mientras quede un hilo vivo del grupo.
+  - Separó estrictamente `sys_exit` (60, termina solo el hilo actual escribiendo `0` en `clear_child_tid` + `FUTEX_WAKE`) frente a `sys_exit_group` (231, termina todo el grupo de hilos despertando sleepers y liberando `CR3` con `UsedFr delta = +0`), manteniendo `MSR_IA32_FS_BASE` restaurado en cada cambio de contexto BSP/AP y timeouts monotónicos precisos en `FUTEX_WAIT`/`FUTEX_WAIT_PRIVATE`/`FUTEX_WAIT_BITSET` junto a `sys_getrandom` (318) sobre `ostd::arch::x86_64::entropy`.
+- **Sockets TCP No Bloqueantes y Multiplexación `poll`/`epoll` (`ostd/src/net/{tcp_connect,tcp_client,tcp_tx,mod}.rs`, `linux_abi/src/syscall/{net_sys,sock_ipc}.rs`, `linux_abi/src/vfs/block_dev.rs`):**
+  - Extrajo `tcp_connect.rs` soportando `SOCK_NONBLOCK` y `fcntl(F_SETFL, O_NONBLOCK)` en `connect()` con inicio inmediato de SYN y retorno `-EINPROGRESS` (`-115`), retransmisión y timeout conducidos por `poll`/`ppoll`/`epoll` (`POLLOUT` al completar, `POLLERR|POLLHUP` al fallar) y reporte exacto en `getsockopt(SOL_SOCKET, SO_ERROR)` (`0`, `ECONNREFUSED`, `ETIMEDOUT`).
+  - Unificó `O_NONBLOCK` en `read`/`recv`, `write`/`send`/`sendmsg` (`-EAGAIN` sin datos/ventana) y `shutdown(SHUT_WR)` limpio con soporte para múltiples conexiones TCP salientes concurrentes sin fugas de memoria física.
+- **Librería Cliente TLS 1.3 (RFC 8446) en Userland y `/bin/fips_fetch.elf` (`libs/libfips_tls/{sha256_hkdf,chacha20_poly1305,x25519,rsa_verify,x509_verify,tls13_record,tls13_client}.{h,c}`, `c_std_userland/fips_fetch.c`):**
+  - Implementó una pila TLS 1.3 modular en C11 (`-Werror`, cero dependencias externas, cada módulo `< 450` líneas) usando `getrandom()` para entropía: SHA-256/HMAC/HKDF-Expand-Label, AEAD `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`) con comparación de tag en tiempo constante, X25519 en tiempo constante, verificación RSA-PSS-SHA256 / PKCS#1 v1.5 y parser DER/PEM X.509 con validación de cadena CA, fechas y SAN DNS/IPv4.
+  - Creó `/bin/fips_fetch.elf` (`http://` y `https://`, `--ca <archivo>`, `--insecure` solo explícito, `Content-Length` y `Transfer-Encoding: chunked`), la sonda `/bin/v86_thread_net_probe.elf`, la corrección de versión numérica en `test_v84_pty_termios_interactive.py` y la suite E2E `test_v86_pthreads_nonblock_tls13.py` contra OpenSSL TLS 1.3 real en QEMU SMP con `UsedFr delta = +0 frames`.
 
 ---
 

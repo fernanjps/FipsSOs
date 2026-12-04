@@ -127,10 +127,11 @@ pub fn sys_connect(fd: u64, addr_user_vaddr: u64, addr_len: u64) -> i64 {
         None => return -88, // -ENOTSOCK
     };
 
+    let nonblock = node_is_nonblock(fd);
     let res = if ostd::net::udp::is_udp_socket(sock_id) {
         ostd::net::udp::connect(sock_id, sin_addr, sin_port)
     } else {
-        ostd::net::tcp::connect(sock_id, sin_addr, sin_port)
+        ostd::net::tcp::connect_with_mode(sock_id, sin_addr, sin_port, nonblock)
     };
     match res {
         Ok(_) => 0,

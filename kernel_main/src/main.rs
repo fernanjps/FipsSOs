@@ -41,7 +41,7 @@ fn fipsos_main() {
     ostd::fb_console::update_boot_splash(100, "Iniciando sistema...");
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v8.5.1 activo (DirtyRects | PTY Terminal | Intel HDA PCM | Login | Multi-Volume)."
+        "[FipSOs] Framekernel FipSOs v8.6 activo (POSIX SMP Threads | Non-Blocking TCP | TLS 1.3 | PTY | HDA PCM)."
     );
 
     boot_checks::run_boot_diagnostics();

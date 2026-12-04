@@ -319,6 +319,29 @@ pub(crate) fn is_cr3_referenced(cr3_phys: u64) -> bool {
     })
 }
 
+/// Returns `true` if any live slot (excluding `exclude_slot`) shares FD owner `owner_slot`.
+pub fn has_live_fd_owner_peers(owner_slot: u64, exclude_slot: u64) -> bool {
+    let table = SCHEDULER_LOCK.lock();
+    table.iter().any(|e| {
+        e.slot != exclude_slot
+            && e.leader_slot == owner_slot
+            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+    })
+}
+
+/// Returns `true` if any live peer thread (excluding `exclude_slot`) belongs to thread group `tgid`.
+pub fn has_live_thread_group_peers(tgid: u64, exclude_slot: u64) -> bool {
+    if tgid == 0 {
+        return false;
+    }
+    let table = SCHEDULER_LOCK.lock();
+    table.iter().any(|e| {
+        e.slot != exclude_slot
+            && e.pid == tgid
+            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+    })
+}
+
 /// Returns the slot that owns the FD/CWD/chroot table for `slot` (supports `CLONE_FILES`).
 #[inline]
 pub fn slot_fd_owner(slot: u64) -> u64 {
@@ -410,10 +433,20 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
             return None;
         }
         let auto_reap = table[idx].auto_reap || table[idx].is_thread || ppid <= 1;
+        let fd_owner = table[idx].leader_slot;
         table[idx].cr3_phys = 0;
         table[idx].exit_code = wait_status;
         wake_waiters |= super::terminal_exit::close_last_pipe_table(&mut *table, slot);
         mark_slot_reclaimed_external(slot);
+        if fd_owner != slot
+            && !table.iter().any(|e| {
+                e.slot != slot
+                    && e.leader_slot == fd_owner
+                    && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+            })
+        {
+            mark_slot_reclaimed_external(fd_owner);
+        }
 
         if auto_reap {
             reset_slot_to_free(&mut table[idx]);

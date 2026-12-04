@@ -29,12 +29,18 @@ NVME_IMG = os.path.join(BUILD_DIR, "test_v84_nvme.img")
 ALPINE_TAR = os.path.join(BUILD_DIR, "alpine-v84.tar")
 SERIAL_LOG = os.path.join(BUILD_DIR, "v841_serial.log")
 QMP_PORT = 4524
-EXPECTED_VERSION = (8, 4, 1)
+MIN_VERSION = (8, 4, 0)
 
 
 def parse_version_tuple(text: str) -> tuple[int, int, int]:
     match = re.search(r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b", text)
     assert match is not None, f"Could not parse FipSOs version from:\n{text}"
+    return tuple(int(g or "0") for g in match.groups())
+
+
+def parse_banner_version(text: str) -> tuple[int, int, int]:
+    match = re.search(r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))?", text)
+    assert match is not None, f"Missing FipSOs version banner:\n{text[:2500]}"
     return tuple(int(g or "0") for g in match.groups())
 
 
@@ -58,11 +64,12 @@ def main() -> int:
         assert ok, f"Boot failed:\n{base.read_serial()[-1500:]}"
 
         boot_log = base.strip_ansi(base.read_serial())
-        assert "FipSOs v8.4.1" in boot_log, f"Missing FipSOs v8.4.1 banner:\n{boot_log[:2500]}"
+        banner_ver = parse_banner_version(boot_log)
+        assert banner_ver >= MIN_VERSION, f"Expected FipSOs banner >= {MIN_VERSION}, got {banner_ver}"
 
         uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
         ver = parse_version_tuple(uname_out)
-        assert ver == EXPECTED_VERSION, f"Expected version {EXPECTED_VERSION}, got {ver}"
+        assert ver >= MIN_VERSION, f"Expected version >= {MIN_VERSION}, got {ver}"
         print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs")
 
         # 1. Native PTY probe + UsedFr delta = +0

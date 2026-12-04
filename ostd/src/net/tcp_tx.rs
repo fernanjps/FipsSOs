@@ -87,6 +87,9 @@ fn check_write(conn: &TcpConnection) -> Result<(), i64> {
     if conn.write_shutdown {
         return Err(-32);
     }
+    if conn.state == TcpState::SynSent {
+        return Err(-11); // -EAGAIN while non-blocking handshake is in progress
+    }
     if !matches!(conn.state, TcpState::Established | TcpState::CloseWait) {
         return Err(-107);
     }

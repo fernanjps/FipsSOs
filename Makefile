@@ -33,6 +33,9 @@ AVX_SMP_PROBE  := $(BUILD_DIR)/avx_smp_probe.elf
 V71_PROBE_ELF  := $(BUILD_DIR)/v71_soundness_probe.elf
 V77_PROBE_ELF  := $(BUILD_DIR)/v77_caps_probe.elf
 V84_PROBE_ELF  := $(BUILD_DIR)/v84_pty_probe.elf
+V86_PROBE_ELF  := $(BUILD_DIR)/v86_thread_net_probe.elf
+FIPS_FETCH_ELF := $(BUILD_DIR)/fips_fetch.elf
+TLS13_SRCS     := libs/libfips_tls/sha256_hkdf.c libs/libfips_tls/chacha20_poly1305.c libs/libfips_tls/x25519.c libs/libfips_tls/rsa_verify.c libs/libfips_tls/x509_verify.c libs/libfips_tls/tls13_record.c libs/libfips_tls/tls13_client.c
 PERF_ELF       := $(BUILD_DIR)/perf
 DOCKER_ELF     := $(BUILD_DIR)/docker
 LD_FIPSOS_SO   := $(BUILD_DIR)/ld-fipsos.so
@@ -94,6 +97,8 @@ c_user:
 	$(CC) $(CFLAGS) -Werror c_std_userland/v71_soundness_probe.c -o $(V71_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v77_caps_probe.c -o $(V77_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v84_pty_probe.c -o $(V84_PROBE_ELF)
+	$(CC) $(CFLAGS) -Werror c_std_userland/v86_thread_net_probe.c -o $(V86_PROBE_ELF)
+	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_tls $(TLS13_SRCS) c_std_userland/fips_fetch.c -o $(FIPS_FETCH_ELF)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libfips_dyn.so c_std_userland/dyn/libfips_dyn.c -o $(DYN_LIB_SO)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_dl_start -Wl,-Bsymbolic -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/ld_fipsos.c -o $(LD_FIPSOS_SO)
 	$(CC) -fPIE -pie -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,--dynamic-linker=/lib/ld-fipsos.so -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/dyn_hello.c $(DYN_LIB_SO) -o $(DYN_HELLO_ELF)
@@ -133,7 +138,7 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
-	printf "[MOTD] Bienvenido a FipSOs v8.5.1 Framekernel (x86_64 SMP | DirtyRects | PTY Terminal | Intel HDA PCM | Login)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "[MOTD] Bienvenido a FipSOs v8.6 Framekernel (x86_64 SMP | POSIX Threads | Non-Blocking TCP | TLS 1.3)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf
@@ -167,6 +172,8 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	cp -v $(V71_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v71_soundness_probe
 	cp -v $(V77_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v77_caps_probe.elf
 	cp -v $(V84_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v84_pty_probe.elf
+	cp -v $(V86_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v86_thread_net_probe.elf
+	cp -v $(FIPS_FETCH_ELF) $(INITRAMFS_ROOT)/bin/fips_fetch.elf
 	cp -v $(GOOSE_MON) $(INITRAMFS_ROOT)/bin/goose_mon
 	cp -v $(GOOSE_AUDIT) $(INITRAMFS_ROOT)/bin/goose_audit
 	cp -v $(FIPS_AI) $(INITRAMFS_ROOT)/bin/fips_ai
@@ -176,7 +183,7 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	cp -v c_std_userland/tcc_sysroot/include/sys/*.h $(INITRAMFS_ROOT)/usr/include/sys/
 	cp -v build/tcc_sysroot/lib/crt1.o build/tcc_sysroot/lib/crti.o build/tcc_sysroot/lib/crtn.o build/tcc_sysroot/lib/libc.a build/tcc_sysroot/lib/libtcc1.a $(INITRAMFS_ROOT)/usr/lib/
 	cp -v build/busybox_bin/busybox $(INITRAMFS_ROOT)/bin/busybox
-	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) etc/motd.txt etc/fipsos/apps.conf models/avatar_v1.bin lib/ld-fipsos.so lib/libfips_dyn.so bin/npu_infer.elf bin/avatar_cpp.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_editor.elf bin/fips_c_demo.elf bin/c_std_app.elf bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/sandbox_probe bin/docker bin/dyn_hello.elf bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe bin/perf bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
+	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) etc/motd.txt etc/fipsos/apps.conf models/avatar_v1.bin lib/ld-fipsos.so lib/libfips_dyn.so bin/npu_infer.elf bin/avatar_cpp.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_editor.elf bin/fips_c_demo.elf bin/c_std_app.elf bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/sandbox_probe bin/docker bin/dyn_hello.elf bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe bin/perf bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/fips_fetch.elf bin/sample_tool.elf bin/benchmark_simd.elf bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
 
 build/busybox_bin/busybox:
 	mkdir -p $(BUILD_DIR)/busybox_bin

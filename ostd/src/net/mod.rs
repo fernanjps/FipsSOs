@@ -15,6 +15,7 @@ pub mod remote_shell;
 pub mod rtl8139;
 pub mod rx_dispatch;
 pub mod tcp_client;
+pub mod tcp_connect;
 pub mod tcp_rx;
 pub mod tcp_server;
 pub mod tcp_tx;
@@ -367,10 +368,14 @@ pub fn socket_recv(sid: u64, dst: &mut [u8], nonblock: bool) -> Result<usize, i6
 }
 
 pub fn socket_write(sid: u64, src: &[u8]) -> Result<usize, i64> {
+    socket_send(sid, src, false)
+}
+
+pub fn socket_send(sid: u64, src: &[u8], nonblock: bool) -> Result<usize, i64> {
     if udp::is_udp_socket(sid) {
         udp::sendto(sid, src, None)
     } else {
-        tcp_client::send(sid, src)
+        tcp_client::send_with_mode(sid, src, nonblock)
     }
 }
 

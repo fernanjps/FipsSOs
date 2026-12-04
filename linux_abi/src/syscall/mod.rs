@@ -432,25 +432,32 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
 }
 
 fn handle_exit_syscall(frame: &TrapFrame, exit_code: i32, is_group: bool) -> SyscallAction {
+    let exiting_slot = ostd::scheduler::active_slot();
+    let active_pid = ostd::scheduler::active_pid();
     let is_thread = ostd::scheduler::is_active_slot_thread();
-    if is_thread && !is_group {
+    if !is_group && (is_thread || ostd::scheduler::has_live_thread_group_peers(active_pid, exiting_slot)) {
         return SyscallAction::ExitUser(exit_code);
     }
 
     let exiting_cr3 = active_cr3();
-    let exiting_slot = ostd::scheduler::active_slot();
     let owner_slot = ostd::scheduler::slot_fd_owner(exiting_slot);
-    if is_thread && is_group {
-        ostd::scheduler::terminate_thread_group_peers(ostd::scheduler::active_pid(), exiting_slot);
+    if is_group {
+        ostd::scheduler::terminate_thread_group_peers(active_pid, exiting_slot);
     }
     if ostd::scheduler::is_slot_smp_task(exiting_slot) {
-        crate::vfs::page_cache::cleanup_process_mappings(ostd::mm::active_vm_space_token());
+        if !ostd::scheduler::has_live_thread_group_peers(active_pid, exiting_slot) {
+            crate::vfs::page_cache::cleanup_process_mappings(ostd::mm::active_vm_space_token());
+        }
         return SyscallAction::ExitUser(exit_code);
     }
     let exiting_cid = crate::vfs::get_process_container_id(owner_slot);
-    fs::finish_orphan_nodes(cleanup_process_fds(owner_slot));
-    let _ = cap_sys::on_exit_slot(owner_slot);
-    crate::vfs::page_cache::cleanup_process_mappings(ostd::mm::active_vm_space_token());
+    if !ostd::scheduler::has_live_fd_owner_peers(owner_slot, exiting_slot) {
+        fs::finish_orphan_nodes(cleanup_process_fds(owner_slot));
+        let _ = cap_sys::on_exit_slot(owner_slot);
+    }
+    if !ostd::scheduler::has_live_thread_group_peers(active_pid, exiting_slot) {
+        crate::vfs::page_cache::cleanup_process_mappings(ostd::mm::active_vm_space_token());
+    }
     crate::container::on_process_exit(exiting_cid, exit_code);
 
     if has_parent_context() {

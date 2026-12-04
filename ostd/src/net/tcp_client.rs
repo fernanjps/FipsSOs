@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
 use super::arp_ipv4::{build_tcp_frame, TcpSegment};
-use super::{read_tsc, NET_STACK};
+use super::NET_STACK;
 
 pub const TCP_FLAG_FIN: u8 = 0x01;
 pub const TCP_FLAG_SYN: u8 = 0x02;
@@ -46,6 +46,9 @@ pub struct TcpConnection {
     pub(super) window_closed: bool,
     pub(super) read_shutdown: bool,
     pub(super) write_shutdown: bool,
+    pub(super) syn_isn: u32,
+    pub(super) syn_deadline_tsc: u64,
+    pub(super) syn_next_tx_tsc: u64,
 }
 
 impl TcpConnection {
@@ -76,11 +79,11 @@ pub(super) fn advertised_window(rx_len: usize) -> u16 {
 
 pub(super) static TCP_REGISTRY: SpinLock<BTreeMap<u64, TcpConnection>> = SpinLock::new(BTreeMap::new());
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
-const EPHEMERAL_START: u16 = 49152;
-const EPHEMERAL_END: u16 = 65000;
+pub(super) const EPHEMERAL_START: u16 = 49152;
+pub(super) const EPHEMERAL_END: u16 = 65000;
 static NEXT_EPHEMERAL_PORT: AtomicU64 = AtomicU64::new(0);
 
-fn next_ephemeral_port() -> u16 {
+pub(super) fn next_ephemeral_port() -> u16 {
     let count = u64::from(EPHEMERAL_END - EPHEMERAL_START + 1);
     EPHEMERAL_START + (NEXT_EPHEMERAL_PORT.fetch_add(1, Ordering::Relaxed) % count) as u16
 }
@@ -126,6 +129,9 @@ pub fn create_socket() -> Result<u64, i64> {
         window_closed: false,
         read_shutdown: false,
         write_shutdown: false,
+        syn_isn: 0,
+        syn_deadline_tsc: 0,
+        syn_next_tx_tsc: 0,
     };
 
     TCP_REGISTRY.lock().insert(sock_id, conn);
@@ -165,6 +171,9 @@ pub(super) fn insert_accepted_connection(
         window_closed: false,
         read_shutdown: false,
         write_shutdown: false,
+        syn_isn: 0,
+        syn_deadline_tsc: 0,
+        syn_next_tx_tsc: 0,
     };
     registry.insert(sock_id, conn);
     Ok(sock_id)
@@ -172,131 +181,17 @@ pub(super) fn insert_accepted_connection(
 
 /// Executes the RFC 793 Three-Way Handshake (SYN -> SYN-ACK -> ACK) or fast in-kernel loopback.
 pub fn connect(socket_id: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(), i64> {
-    if super::loopback::is_loopback_ip(remote_ip)
-        || (remote_ip == super::current_ipv4() && super::tcp_server::is_listening_port(remote_port))
-    {
-        let local_port = TCP_REGISTRY
-            .lock()
-            .get(&socket_id)
-            .map(|c| c.local_port)
-            .ok_or(-9i64)?;
-        super::tcp_server::connect_loopback(socket_id, local_port, remote_port)?;
-        TCP_REGISTRY.lock().remove(&socket_id);
-        return Ok(());
-    }
+    super::tcp_connect::connect_with_mode(socket_id, remote_ip, remote_port, false)
+}
 
-    let route = super::rx_dispatch::resolve_route(remote_ip).ok_or(-113i64)?;
-    let (local_ip, src_mac, dst_mac) = (route.src_ip, route.src_mac, route.dst_mac);
-
-    let isn = (read_tsc() as u32) ^ 0x5F19_5001;
-    let local_port = {
-        let _ports = super::tcp_server::PORT_ASSIGNMENT.lock();
-        let mut candidate = TCP_REGISTRY.lock().get(&socket_id).ok_or(-9i64)?.local_port;
-        let mut assigned = None;
-        for _ in EPHEMERAL_START..=EPHEMERAL_END {
-            if !super::tcp_server::is_bound_port(candidate) {
-                let mut registry = TCP_REGISTRY.lock();
-                if !registry.values().any(|c| {
-                    c.socket_id != socket_id && c.state != TcpState::Closed
-                        && c.local_port == candidate
-                }) {
-                    if super::config_epoch() != route.epoch {
-                        return Err(-102);
-                    }
-                    let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
-                    if conn.state != TcpState::Closed {
-                        return Err(-106); // EISCONN
-                    }
-                    conn.local_port = candidate;
-                    conn.local_ip = local_ip;
-                    conn.remote_ip = remote_ip;
-                    conn.remote_port = remote_port;
-                    conn.local_mac = src_mac;
-                    conn.remote_mac = dst_mac;
-                    conn.snd_nxt = isn.wrapping_add(1);
-                    conn.snd_una = isn;
-                    conn.state = TcpState::SynSent;
-                    conn.rst_received = false;
-                    conn.is_eof = false;
-                    conn.last_error = 0;
-                    assigned = Some(candidate);
-                    break;
-                }
-            }
-            candidate = next_ephemeral_port();
-        }
-        assigned.ok_or(-99i64)? // EADDRNOTAVAIL
-    };
-
-    crate::early_println!(
-        "[ostd::net::tcp] Iniciando Three-Way Handshake TCP: {}.{}.{}.{}:{} -> {}.{}.{}.{}:{} (ISN={:#x})",
-        local_ip[0], local_ip[1], local_ip[2], local_ip[3],
-        local_port,
-        remote_ip[0], remote_ip[1], remote_ip[2], remote_ip[3],
-        remote_port,
-        isn
-    );
-
-    // 1. Enter SynSent and transmit TCP SYN (with periodic retransmit up to 3000 ms)
-    let mut syn_frame = [0u8; 128];
-    let syn_len = build_tcp_frame(
-        src_mac,
-        dst_mac,
-        local_ip,
-        remote_ip,
-        local_port,
-        remote_port,
-        isn,
-        0,
-        TCP_FLAG_SYN,
-        65535,
-        &[],
-        &mut syn_frame,
-    );
-
-    let total_dl = crate::time::tsc_deadline_ms(3000);
-    let mut next_syn_tx = 0u64;
-    while !crate::time::tsc_expired(total_dl) {
-        if next_syn_tx == 0 || crate::time::tsc_expired(next_syn_tx) {
-            let registry = TCP_REGISTRY.lock();
-            let conn = registry.get(&socket_id).ok_or(-9i64)?;
-            if conn.state == TcpState::SynSent {
-                let _ = NET_STACK.lock().nic.transmit_frame(&syn_frame[..syn_len]);
-            }
-            next_syn_tx = crate::time::tsc_deadline_ms(600);
-        }
-        let nic_ep = super::hal::irq_epoch();
-        let _ = super::rx_dispatch::drain_nic_frames(16);
-
-        let st = {
-            let registry = TCP_REGISTRY.lock();
-            registry.get(&socket_id).map(|c| (c.state, c.rst_received, c.snd_nxt, c.rcv_nxt, c.last_error))
-        };
-        match st {
-            Some((TcpState::Established, _, snd_nxt, rcv_nxt, _)) => {
-                crate::early_println!(
-                    "[ostd::net::tcp] Three-Way Handshake completado exitosamente: Estado ESTABLISHED (Seq={:#x}, Ack={:#x})",
-                    snd_nxt,
-                    rcv_nxt
-                );
-                return Ok(());
-            }
-            Some((_, true, _, _, error)) => return Err(-i64::from(if error == 0 { 104 } else { error })),
-            None => return Err(-9),
-            _ => {}
-        }
-        let _ = super::rx_dispatch::wait_net_irq_brief(nic_ep, total_dl);
-    }
-
-    {
-        let mut registry = TCP_REGISTRY.lock();
-        if let Some(conn) = registry.get_mut(&socket_id) {
-            conn.state = TcpState::Closed;
-            conn.last_error = 110;
-        }
-    }
-    crate::early_println!("[ostd::net::tcp] Timeout esperando SYN-ACK del servidor!");
-    Err(-110) // -ETIMEDOUT
+/// Executes a blocking or non-blocking (`O_NONBLOCK` -> `-EINPROGRESS`) TCP handshake.
+pub fn connect_with_mode(
+    socket_id: u64,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    nonblock: bool,
+) -> Result<(), i64> {
+    super::tcp_connect::connect_with_mode(socket_id, remote_ip, remote_port, nonblock)
 }
 
 /// Transmits payload data over an established TCP connection (loopback or `e1000e` wire DMA).
@@ -365,6 +260,8 @@ pub fn recv_with_mode(socket_id: u64, out: &mut [u8], nonblock: bool) -> Result<
                     let _ = NET_STACK.lock().nic.transmit_frame(&ack[..len]);
                 }
                 Some(Ok(to_copy))
+            } else if conn.state == TcpState::SynSent && nonblock {
+                Some(Err(-11)) // -EAGAIN while handshake is in progress
             } else if conn.last_error != 0 {
                 Some(Err(-i64::from(core::mem::take(&mut conn.last_error))))
             } else if conn.is_eof || conn.read_shutdown {
@@ -475,11 +372,14 @@ pub fn poll_events(socket_id: u64) -> u32 {
     const POLLOUT: u32 = 0x0004;
     const POLLERR: u32 = 0x0008;
     const POLLHUP: u32 = 0x0010;
-    let _ = super::rx_dispatch::drain_nic_frames(8);
+    super::tcp_connect::advance_syn_sent(socket_id);
     let registry = TCP_REGISTRY.lock();
     let Some(c) = registry.get(&socket_id) else {
         return POLLOUT;
     };
+    if c.state == TcpState::SynSent {
+        return 0;
+    }
     let mut ev = 0u32;
     if !c.rx_buffer.is_empty() || c.is_eof || c.read_shutdown {
         ev |= POLLIN;
@@ -493,7 +393,7 @@ pub fn poll_events(socket_id: u64) -> u32 {
         ev |= POLLHUP;
     }
     if c.last_error != 0 {
-        ev |= POLLERR;
+        ev |= POLLERR | POLLOUT;
     }
     ev
 }

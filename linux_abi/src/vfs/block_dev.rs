@@ -196,7 +196,7 @@ pub fn try_unlocked_sock_or_block_rw(
                 if read_user_bytes(user_buf_vaddr + done as u64, &mut kbuf[..chunk]).is_err() {
                     return Some(if done > 0 { done as isize } else { -14 });
                 }
-                match ostd::net::socket_write(sid, &kbuf[..chunk]) {
+                match ostd::net::socket_send(sid, &kbuf[..chunk], nonblock) {
                     Ok(n) => {
                         done += n;
                         if n < chunk {

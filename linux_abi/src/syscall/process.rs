@@ -102,12 +102,15 @@ pub fn sys_clone(
     frame: &TrapFrame,
 ) -> SyscallAction {
     const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_FS: u64 = 0x0000_0200;
     const CLONE_FILES: u64 = 0x0000_0400;
+    const CLONE_SIGHAND: u64 = 0x0000_0800;
     const CLONE_THREAD: u64 = 0x0001_0000;
     const CLONE_SETTLS: u64 = 0x0008_0000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
     const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
     const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+    let _ = (CLONE_FS, CLONE_SIGHAND);
 
     if let Err(e) = super::sandbox::check_spawn_sandbox() {
         return SyscallAction::Continue(e as u64);
@@ -123,7 +126,10 @@ pub fn sys_clone(
         None
     };
 
-    let clear_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
+    let clear_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 && child_tidptr != 0 {
+        if !ostd::arch::x86_64::exec_stack::is_canonical_user_addr(child_tidptr) {
+            return SyscallAction::Continue((-14i64) as u64); // -EFAULT
+        }
         child_tidptr
     } else {
         0

@@ -191,6 +191,9 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
     handle_clear_child_tid(cur_slot);
 
     if crate::scheduler::is_slot_smp_task(cur_slot) {
+        if !crate::scheduler::is_active_slot_thread() {
+            crate::scheduler::terminate_thread_group_peers(crate::scheduler::active_pid(), cur_slot);
+        }
         finish_current_smp_task(cur_slot, vm, wait_status);
         if let Some((next_cr3, next_ctx)) = crate::scheduler::preempt::schedule_next_on_exit(cpu) {
             prepare_iretq_context(cpu, next_cr3, next_ctx);
@@ -242,9 +245,6 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
 }
 
 fn finish_current_smp_task(slot: u64, vm: crate::mm::VmSpaceToken, wait_status: i32) {
-    if !crate::scheduler::is_active_slot_thread() {
-        crate::scheduler::terminate_thread_group_peers(crate::scheduler::active_pid(), slot);
-    }
     crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
     crate::scheduler::set_active_slot_on(super::current_cpu_index(), crate::scheduler::SLOT_DAEMON);
     crate::scheduler::preempt::finish_smp_task_exit(slot, vm, wait_status);
@@ -406,9 +406,6 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             }
 
             let (exited_pid, _) = crate::scheduler::active_pid_and_tid();
-            if !crate::scheduler::is_active_slot_thread() {
-                crate::scheduler::preempt::terminate_thread_group_peers(exited_pid, exiting_slot);
-            }
 
             let parent_opt = PARENT_CONTEXT_STACKS[cpu].lock().pop();
             if let Some(parent_ctx) = parent_opt {

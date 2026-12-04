@@ -355,6 +355,7 @@ pub(super) fn on_timer_preempt_ring3(cpu_id: usize, tf: &mut IrqTrapFrame, fpu_b
     drop(table);
     super::signals::exit_if_fatal(next_ctx.tf.rip);
     super::sleep::finish(sleep, &mut next_ctx);
+    crate::arch::x86_64::exec_stack::record_slot_fs_base(next_slot, next_ctx.fs_base);
     // SAFETY: Restoring incoming Ring 3 thread's MSR_IA32_FS_BASE in Ring 0.
     unsafe { write_fs_base_raw(next_ctx.fs_base) };
     next_ctx.write_to_irq(tf, fpu_bytes);
@@ -493,6 +494,9 @@ pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64) {
             && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)) {
             super::signals::set_fatal_signal(entry.slot, 9);
             entry.pending_signals |= 1 << 9;
+            if let Some(sleep) = entry.sleep.as_mut() {
+                sleep.deadline = 0;
+            }
             peers[count] = (entry.slot, entry.tid);
             count += 1;
         }
@@ -513,6 +517,7 @@ pub fn run_ready_task_on_ap(cpu_id: usize) -> bool {
     if next_cr3 != 0 && next_cr3 != crate::mm::active_cr3() {
         crate::mm::vm_space::switch_cr3(next_cr3);
     }
+    crate::arch::x86_64::exec_stack::record_slot_fs_base(super::active_slot_on(cpu_id), next_ctx.fs_base);
     // SAFETY: Setting incoming Ring 3 thread's TLS base on this AP core.
     unsafe {
         write_fs_base_raw(next_ctx.fs_base);

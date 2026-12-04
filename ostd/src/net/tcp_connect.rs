@@ -1,0 +1,175 @@
+//! Blocking and Non-Blocking (`O_NONBLOCK` / `-EINPROGRESS`) TCP Three-Way Handshake Engine.
+
+use super::arp_ipv4::build_tcp_frame;
+use super::tcp_client::{
+    next_ephemeral_port, TcpConnection, TcpState, EPHEMERAL_END, EPHEMERAL_START, TCP_FLAG_SYN,
+    TCP_REGISTRY,
+};
+use super::{read_tsc, NET_STACK};
+
+fn transmit_syn_for(conn: &TcpConnection) {
+    let mut syn_frame = [0u8; 128];
+    let syn_len = build_tcp_frame(
+        conn.local_mac,
+        conn.remote_mac,
+        conn.local_ip,
+        conn.remote_ip,
+        conn.local_port,
+        conn.remote_port,
+        conn.syn_isn,
+        0,
+        TCP_FLAG_SYN,
+        65535,
+        &[],
+        &mut syn_frame,
+    );
+    let _ = NET_STACK.lock().nic.transmit_frame(&syn_frame[..syn_len]);
+}
+
+/// Advances any in-progress non-blocking `SynSent` handshake (NIC RX drain, SYN retransmit, timeout).
+pub(super) fn advance_syn_sent(socket_id: u64) {
+    let _ = super::rx_dispatch::drain_nic_frames(16);
+    let mut registry = TCP_REGISTRY.lock();
+    let Some(conn) = registry.get_mut(&socket_id) else {
+        return;
+    };
+    if conn.state != TcpState::SynSent {
+        return;
+    }
+    if conn.syn_deadline_tsc != 0 && crate::time::tsc_expired(conn.syn_deadline_tsc) {
+        conn.reset(110); // ETIMEDOUT
+        return;
+    }
+    if conn.syn_next_tx_tsc != 0 && crate::time::tsc_expired(conn.syn_next_tx_tsc) {
+        transmit_syn_for(conn);
+        conn.syn_next_tx_tsc = crate::time::tsc_deadline_ms(600);
+    }
+}
+
+/// Executes a blocking or non-blocking (`O_NONBLOCK` -> `-EINPROGRESS`) TCP connect.
+pub fn connect_with_mode(
+    socket_id: u64,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    nonblock: bool,
+) -> Result<(), i64> {
+    if super::loopback::is_loopback_ip(remote_ip)
+        || (remote_ip == super::current_ipv4() && super::tcp_server::is_listening_port(remote_port))
+    {
+        let local_port = TCP_REGISTRY
+            .lock()
+            .get(&socket_id)
+            .map(|c| c.local_port)
+            .ok_or(-9i64)?;
+        super::tcp_server::connect_loopback(socket_id, local_port, remote_port)?;
+        TCP_REGISTRY.lock().remove(&socket_id);
+        return Ok(());
+    }
+
+    // Check existing state before resolving route or allocating port.
+    {
+        let registry = TCP_REGISTRY.lock();
+        let conn = registry.get(&socket_id).ok_or(-9i64)?;
+        match conn.state {
+            TcpState::Established | TcpState::CloseWait => return Err(-106), // -EISCONN
+            TcpState::SynSent => return Err(-114),                           // -EALREADY
+            TcpState::Closed => {}
+        }
+    }
+
+    let route = super::rx_dispatch::resolve_route(remote_ip).ok_or(-113i64)?;
+    let (local_ip, src_mac, dst_mac) = (route.src_ip, route.src_mac, route.dst_mac);
+    let isn = (read_tsc() as u32) ^ 0x5F19_5001 ^ ((socket_id as u32).wrapping_mul(0x9E37_79B9));
+    let total_dl = crate::time::tsc_deadline_ms(3000);
+    let next_syn = crate::time::tsc_deadline_ms(600);
+
+    let local_port = {
+        let _ports = super::tcp_server::PORT_ASSIGNMENT.lock();
+        let mut candidate = TCP_REGISTRY.lock().get(&socket_id).ok_or(-9i64)?.local_port;
+        let mut assigned = None;
+        for _ in EPHEMERAL_START..=EPHEMERAL_END {
+            if !super::tcp_server::is_bound_port(candidate) {
+                let mut registry = TCP_REGISTRY.lock();
+                if !registry.values().any(|c| {
+                    c.socket_id != socket_id
+                        && c.state != TcpState::Closed
+                        && c.local_port == candidate
+                }) {
+                    if super::config_epoch() != route.epoch {
+                        return Err(-102);
+                    }
+                    let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
+                    if conn.state == TcpState::SynSent {
+                        return Err(-114);
+                    }
+                    if conn.state != TcpState::Closed {
+                        return Err(-106);
+                    }
+                    conn.local_port = candidate;
+                    conn.local_ip = local_ip;
+                    conn.remote_ip = remote_ip;
+                    conn.remote_port = remote_port;
+                    conn.local_mac = src_mac;
+                    conn.remote_mac = dst_mac;
+                    conn.syn_isn = isn;
+                    conn.syn_deadline_tsc = total_dl;
+                    conn.syn_next_tx_tsc = next_syn;
+                    conn.snd_nxt = isn.wrapping_add(1);
+                    conn.snd_una = isn;
+                    conn.state = TcpState::SynSent;
+                    conn.rst_received = false;
+                    conn.is_eof = false;
+                    conn.last_error = 0;
+                    transmit_syn_for(conn);
+                    assigned = Some(candidate);
+                    break;
+                }
+            }
+            candidate = next_ephemeral_port();
+        }
+        assigned.ok_or(-99i64)? // -EADDRNOTAVAIL
+    };
+
+    crate::early_println!(
+        "[ostd::net::tcp] Handshake TCP ({}): {}.{}.{}.{}:{} -> {}.{}.{}.{}:{} (ISN={:#x})",
+        if nonblock { "nonblock" } else { "sync" },
+        local_ip[0], local_ip[1], local_ip[2], local_ip[3], local_port,
+        remote_ip[0], remote_ip[1], remote_ip[2], remote_ip[3], remote_port,
+        isn
+    );
+
+    if nonblock {
+        return Err(-115); // -EINPROGRESS
+    }
+
+    while !crate::time::tsc_expired(total_dl) {
+        let nic_ep = super::hal::irq_epoch();
+        advance_syn_sent(socket_id);
+
+        let st = TCP_REGISTRY
+            .lock()
+            .get(&socket_id)
+            .map(|c| (c.state, c.rst_received, c.snd_nxt, c.rcv_nxt, c.last_error));
+        match st {
+            Some((TcpState::Established, _, snd_nxt, rcv_nxt, _)) => {
+                crate::early_println!(
+                    "[ostd::net::tcp] Three-Way Handshake completado: ESTABLISHED (Seq={:#x}, Ack={:#x})",
+                    snd_nxt, rcv_nxt
+                );
+                return Ok(());
+            }
+            Some((_, true, _, _, error)) => {
+                return Err(-i64::from(if error == 0 { 104 } else { error }));
+            }
+            None => return Err(-9),
+            _ => {}
+        }
+        let _ = super::rx_dispatch::wait_net_irq_brief(nic_ep, total_dl);
+    }
+
+    if let Some(conn) = TCP_REGISTRY.lock().get_mut(&socket_id) {
+        conn.reset(110); // ETIMEDOUT
+    }
+    crate::early_println!("[ostd::net::tcp] Timeout esperando SYN-ACK del servidor!");
+    Err(-110)
+}

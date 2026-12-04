@@ -14,7 +14,7 @@ use ostd::scheduler::{
     FUTEX_WAKE_BITSET,
 };
 
-fn parse_futex_timeout_ticks(timeout_ptr: u64) -> Result<Option<u64>, i64> {
+fn parse_futex_timeout_ticks(timeout_ptr: u64, is_absolute: bool) -> Result<Option<u64>, i64> {
     if timeout_ptr == 0 {
         return Ok(None);
     }
@@ -27,14 +27,14 @@ fn parse_futex_timeout_ticks(timeout_ptr: u64) -> Result<Option<u64>, i64> {
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return Err(-22); // -EINVAL
     }
-    let ticks = if sec == 0 && nsec == 0 {
-        0
-    } else {
-        ((sec as u64).saturating_mul(100))
-            .saturating_add((nsec as u64).div_ceil(10_000_000))
-            .max(1)
-    };
-    Ok(Some(ostd::arch::idt::timer_ticks().saturating_add(ticks)))
+    let ticks = (sec as u64)
+        .saturating_mul(100)
+        .saturating_add((nsec as u64).div_ceil(10_000_000));
+    if is_absolute {
+        return Ok(Some(ticks));
+    }
+    let rel = if sec == 0 && nsec == 0 { 0 } else { ticks.max(1) };
+    Ok(Some(ostd::arch::idt::timer_ticks().saturating_add(rel)))
 }
 
 /// Linux `sys_futex` (syscall 202): supports `WAIT`, `WAKE`, `REQUEUE`, `CMP_REQUEUE`, `WAIT_BITSET`, `WAKE_BITSET`.
@@ -58,10 +58,20 @@ pub fn sys_futex(
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let bitset = if cmd == FUTEX_WAIT_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY };
-            let deadline = match parse_futex_timeout_ticks(timeout_or_val2) {
+            let deadline = match parse_futex_timeout_ticks(timeout_or_val2, cmd == FUTEX_WAIT_BITSET) {
                 Ok(d) => d,
                 Err(e) => return SyscallAction::Continue(e as u64),
             };
+            if let Some(dl) = deadline {
+                if ostd::arch::idt::timer_ticks() >= dl {
+                    let mut cur_bytes = [0u8; 4];
+                    if read_user_bytes(uaddr, &mut cur_bytes).is_err() {
+                        return SyscallAction::Continue((-14i64) as u64);
+                    }
+                    let cur = u32::from_le_bytes(cur_bytes);
+                    return SyscallAction::Continue(if cur != val { (-11i64) as u64 } else { (-110i64) as u64 });
+                }
+            }
             let mut fpu = FpuState::new();
             fpu.save();
             let ctx = UserCpuContext::from_syscall_trap(frame, &fpu, get_user_fs_base());
