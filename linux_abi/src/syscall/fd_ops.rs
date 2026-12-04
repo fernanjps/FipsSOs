@@ -29,12 +29,17 @@ pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: usize) -> i
     if let Err(e) = super::sandbox::check_read_fd_sandbox(&input) {
         return e as isize;
     }
-    if out_fd != FD_STDOUT && out_fd != FD_STDERR {
-        let Some(output) = super::fs::lookup_fd(out_fd) else { return -9; };
-        if let Err(e) = super::sandbox::check_write_fd_sandbox(&output) {
+    let out_node = super::fs::lookup_fd(out_fd);
+    let out_is_redirected = out_node
+        .as_ref()
+        .is_some_and(|n| n.pipe.is_some() || n.socket_id.is_some() || !n.is_device);
+    if out_is_redirected || (out_fd != FD_STDOUT && out_fd != FD_STDERR) {
+        let Some(ref output) = out_node else { return -9; };
+        if let Err(e) = super::sandbox::check_write_fd_sandbox(output) {
             return e as isize;
         }
     }
+    let slot = ostd::scheduler::active_slot();
     let mut total = 0;
     let mut buf = [0u8; 4096];
     while total < count {
@@ -50,12 +55,31 @@ pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: usize) -> i
                 }
             }
         };
-        if out_fd == FD_STDOUT || out_fd == FD_STDERR {
+        if !out_is_redirected && (out_fd == FD_STDOUT || out_fd == FD_STDERR) {
             ostd::arch::serial::write_bytes_atomic(&buf[..n]);
             if let Ok(text) = core::str::from_utf8(&buf[..n]) {
                 ostd::fb_print!("{}", text);
             }
             total += n;
+        } else if let Some(mut pnode) = crate::vfs::get_process_node(slot, out_fd)
+            .filter(|n| !n.is_device && n.pipe.is_none() && n.socket_id.is_none())
+        {
+            match GLOBAL_VFS.lock().write_node_vmo(&mut pnode, &buf[..n]) {
+                Ok(w) => {
+                    crate::vfs::update_process_node(slot, out_fd, pnode);
+                    total += w;
+                    if w < n {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if total > 0 {
+                        break;
+                    } else {
+                        return e as isize;
+                    }
+                }
+            }
         } else {
             match GLOBAL_VFS.lock().write_file(out_fd, &buf[..n]) {
                 Ok(w) => {

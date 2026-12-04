@@ -82,6 +82,7 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
             };
             let cid = reg.next_id;
             reg.next_id = cid.saturating_add(1);
+            let short_id = crate::container_runtime::make_short_id(cid);
             reg.slots[pos] = ContainerSlot {
                 active: true,
                 id: cid,
@@ -89,13 +90,23 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
                 pid_count: 0,
                 last_exit_code: 0,
                 init_pid: 0,
+                pgid: 0,
+                created_tick: ostd::arch::x86_64::idt::timer_ticks(),
+                finished_tick: 0,
+                stopping: false,
+                detached: false,
                 mem_limit_pages: (mem_mb as u64) * 256,
                 used_pages: 0,
                 peak_pages: 0,
+                short_id,
                 name: if name.is_empty() { format!("ctr-{}", cid) } else { name },
                 image: if image.is_empty() { String::from("fipsos/base:6.4") } else { image },
                 root_path,
                 hostname: if hostname.is_empty() { format!("ctr-{}", cid) } else { hostname },
+                cmd: String::new(),
+                log_path: String::new(),
+                env_blob: String::new(),
+                binds: alloc::vec::Vec::new(),
             };
             cid as i64
         }
@@ -106,10 +117,15 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
             let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == id) else {
                 return -2;
             };
+            let detached = c.detached;
             c.status = CTR_STATUS_RUNNING;
             c.init_pid = pid;
+            c.pgid = pid;
             c.pid_count = 1;
             drop(reg);
+            if detached {
+                ostd::scheduler::set_slot_auto_reap(slot, true);
+            }
             set_process_container_id(slot, id);
             0
         }
@@ -157,21 +173,13 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
             write_user_bytes(data_ptr, &info).map(|_| 0).unwrap_or(-14)
         }
         CTR_OP_REMOVE => {
-            let mut reg = CONTAINERS.lock();
-            let Some(c) = reg
-                .slots
-                .iter_mut()
-                .find(|c| c.active && (c.id == id || (!name.is_empty() && c.name == name)))
-            else {
-                return -2;
-            };
-            if c.status == CTR_STATUS_RUNNING && c.pid_count > 0 {
-                return -16; // -EBUSY
+            match crate::container_runtime::remove_container(id, &name, mem_mb != 0) {
+                Ok(_) => 0,
+                Err(e) => e,
             }
-            *c = ContainerSlot::empty();
-            0
         }
         7..=9 => crate::container_img::dispatch_image_op(op, data_ptr, &image, &root_path),
+        10..=16 => crate::container_runtime::dispatch_runtime_op(op, id, mem_mb, data_ptr, &name),
         _ => -22,
     }
 }

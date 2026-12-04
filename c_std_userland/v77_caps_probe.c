@@ -414,6 +414,30 @@ static int run_netcfg_caps(void) {
     return 0;
 }
 
+static int run_fw_caps(void) {
+    const long fw_ioctl = 0xC010530CUL;
+    uint8_t status_buf[800];
+    uint64_t req[5] = {0};
+    req[0] = 1ULL; /* FW_OP_STATUS */
+    req[3] = (uint64_t)(uintptr_t)status_buf;
+    req[4] = sizeof(status_buf);
+    if (raw_sc6(SYS_ioctl, STDOUT_FILENO, fw_ioctl, (long)req, 0, 0, 0) < 0) {
+        printf("[v87_probe] FAIL fw status with CAP_NET\n");
+        return 1;
+    }
+    if (raw_sc6(SYS_FIPS_SANDBOX, CAP_FS_RO, 0, 0, 0, 0, 0) != CAP_FS_RO) return 1;
+    for (uint32_t op = 1; op <= 4; ++op) {
+        req[0] = (uint64_t)op;
+        const long rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, fw_ioctl, (long)req, 0, 0, 0);
+        if (rc != EACCES_NEG) {
+            printf("[v87_probe] FAIL fw op=%u rc=%ld\n", op, rc);
+            return 1;
+        }
+    }
+    printf("[v87_probe] FW_CAPS_OK rc=-13\n");
+    return 0;
+}
+
 static int run_v831_caps(int keep_net) {
     const long bootcfg = 0xC010530AUL;
     const long ping_ioctl = 0xC010530BUL;
@@ -452,6 +476,7 @@ static int run_v831_caps(int keep_net) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--fw-caps") == 0) return run_fw_caps();
     if (argc >= 2 && strcmp(argv[1], "--v831-net-only") == 0) return run_v831_caps(1);
     if (argc >= 2 && strcmp(argv[1], "--v831-fs-only") == 0) return run_v831_caps(0);
     if (argc >= 2 && strcmp(argv[1], "--netcfg-files") == 0) return run_netcfg_files();

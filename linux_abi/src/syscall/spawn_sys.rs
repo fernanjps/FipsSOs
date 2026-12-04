@@ -254,3 +254,87 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
     );
     child_pid as i64
 }
+
+/// Spawns a Ring 3 ELF64 binary asynchronously from kernel context (e.g. Web Panel deferred actions).
+/// Auto-reaps on exit and never blocks the caller.
+pub fn spawn_kernel_elf(path_str: &str, args: &[String], envs: &[String]) -> Result<u64, i64> {
+    let slots = ostd::scheduler::occupied_slots_snapshot();
+    let (parent_slot, parent_pid) = slots
+        .iter()
+        .find(|s| (s.cap_mask & kernel_objects::CAP_SPAWN) != 0 && (s.cap_mask & kernel_objects::CAP_NET) != 0)
+        .or_else(|| slots.first())
+        .map(|s| (s.slot, s.pid))
+        .ok_or(-11i64)?;
+    let elf_bytes = GLOBAL_VFS.lock().read_all_by_path(path_str)?;
+    super::fs::reclaim_dead_process_fds();
+    let parent_token = active_vm_space_token();
+    let child_token = create_process_vm_space().map_err(|_| -12i64)?;
+    switch_to_vm_space(&child_token);
+    reset_user_brk();
+
+    let abort = |p: VmSpaceToken, c: VmSpaceToken| {
+        switch_to_vm_space(&p);
+        let _ = destroy_process_vm_space_token(c);
+    };
+
+    let pie_base = Elf64Loader::choose_pie_base(&elf_bytes);
+    let Ok(main_elf) = Elf64Loader::load(&elf_bytes, pie_base) else {
+        abort(parent_token, child_token);
+        return Err(-8);
+    };
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let env_refs: Vec<&str> = envs.iter().map(|s| s.as_str()).collect();
+    let stack_params = ExecStackParams {
+        main_entry_rip: main_elf.entry_point,
+        phdr_vaddr: main_elf.phdr_vaddr,
+        phent: main_elf.phentsize,
+        phnum: main_elf.phnum,
+        interp_base: 0,
+    };
+    let Ok(child_rsp) = setup_sysv_abi_user_stack_exec(&arg_refs, &env_refs, path_str, stack_params) else {
+        abort(parent_token, child_token);
+        return Err(-12);
+    };
+    switch_to_vm_space(&parent_token);
+
+    let params = SpawnExecParams {
+        parent_slot,
+        parent_pid,
+        vm_space: child_token,
+        entry_rip: main_elf.entry_point,
+        user_rsp: child_rsp,
+        auto_reap: true,
+        requested_caps: kernel_objects::CAP_ALL,
+        name: path_str,
+    };
+    let resolved = String::from(path_str);
+    let Some((child_slot, child_pid, _)) = spawn_smp_exec_task(params, |slot, _pid| {
+        let null_in = VfsDeviceNode::new_vmo(
+            FD_STDIN,
+            String::from("/dev/null"),
+            kernel_objects::HandleId::null(),
+            0,
+            true,
+        );
+        insert_process_fd(slot, FD_STDIN, null_in);
+        insert_process_fd(slot, FD_STDOUT, VfsDeviceNode::new_console(FD_STDOUT, "stdout"));
+        insert_process_fd(slot, FD_STDERR, VfsDeviceNode::new_console(FD_STDERR, "stderr"));
+        set_process_root(slot, String::from("/"));
+        set_process_cwd(slot, String::from("/"));
+        set_process_hostname(slot, String::from("fipsos"));
+        set_process_container_id(slot, 0);
+        set_process_program_name(slot, resolved.clone());
+    }) else {
+        let _ = destroy_process_vm_space_token(child_token);
+        return Err(-11);
+    };
+    ostd::early_println!(
+        "[linux_abi::spawn] spawn_kernel_elf(\"{}\") -> PID={} (Slot={}, parent={}/{})",
+        path_str,
+        child_pid,
+        child_slot,
+        parent_slot,
+        parent_pid
+    );
+    Ok(child_pid)
+}

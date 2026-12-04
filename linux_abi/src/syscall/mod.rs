@@ -14,6 +14,7 @@ pub mod dispatch_ext;
 pub mod epoll;
 pub mod exec_sys;
 pub mod fd_ops;
+pub mod firewall_ctl;
 pub mod fs;
 mod fs_ioctl;
 pub mod fs_dir;

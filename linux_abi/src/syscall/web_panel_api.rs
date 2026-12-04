@@ -13,7 +13,9 @@ use super::process::PowerAction;
 use super::GLOBAL_VFS;
 
 mod auth;
+mod containers;
 mod exec;
+mod firewall;
 mod netcfg;
 
 pub(super) use auth::{copy_token, prepare_token, restore_token, set_runtime_token};
@@ -21,10 +23,11 @@ pub(super) use netcfg::{poll_dhcp, NetCfgAction};
 use exec::{extract_exec_cmd, run_diagnostic_command};
 
 /// Side effect executed only after the HTTP `200 OK` response has been TCP-acknowledged.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum DeferredAction {
     Power(PowerAction),
     NetCfg(NetCfgAction),
+    Container(containers::ContainerWebAction),
 }
 
 impl DeferredAction {
@@ -34,6 +37,7 @@ impl DeferredAction {
                 let _ = action.execute();
             }
             Self::NetCfg(action) => action.execute(),
+            Self::Container(action) => action.execute(),
         }
     }
 }
@@ -117,14 +121,18 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     } else {
         "appliance"
     };
+    let fw = ostd::net::firewall::snapshot();
+    let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     format!(
-        "{{\"version\":\"8.6.1-FipSOs\",\"banner\":\"FipSOs v8.6.1 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
+        "{{\"version\":\"8.7.0-FipSOs\",\"banner\":\"FipSOs v8.7 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
          \"thermal\":{{\"available\":{},\"celsius\":{},\"tj_max\":{},\"label\":\"{}\"}},\
          \"audio\":{{\"present\":{},\"state\":\"{}\",\"sample_rate\":48000,\"frames_played\":{},\"last_lpib\":{}}},\
          \"network\":{{\"ip\":\"{}.{}.{}.{}\",\"netmask\":\"{}.{}.{}.{}\",\"gateway\":\"{}.{}.{}.{}\",\"dns\":\"{}.{}.{}.{}\",\"net_mode\":\"{}\",\"lease_secs\":{}}},\
+         \"firewall\":{{\"policy\":\"ALLOW\",\"rule_count\":{},\"rx_allowed\":{},\"rx_dropped\":{}}},\
+         \"containers\":{{\"total\":{},\"running\":{}}},\
          \"drivers\":{{\"nic_driver\":\"{}\",\"nic_link\":{},\"e1000e\":{},\"r8169\":{},\"rtl8139\":{},\"pending_nic\":\"{}\",\
          \"r8169_self_test\":{{\"passed\":{},\"checks\":{},\"total\":{}}},\
          \"bot_self_test\":{{\"passed\":{},\"checks\":{},\"total\":{}}},\
@@ -156,6 +164,11 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
         dns[0], dns[1], dns[2], dns[3],
         net_mode,
         lease_secs,
+        fw.rule_count,
+        fw.rx_allowed,
+        fw.rx_dropped,
+        ctr_total,
+        ctr_running,
         nic_drv,
         nic_link,
         nic_drv == "e1000e" && nic_link,
@@ -408,6 +421,39 @@ pub(super) fn handle_api_request(
                 }
             }
         }
+        "/api/containers" => {
+            if method != "GET" {
+                return (
+                    "405 Method Not Allowed",
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
+                );
+            }
+            ("200 OK", "application/json; charset=utf-8", containers::build_containers_json().into_bytes())
+        }
+        "/api/containers/action" => {
+            if method != "POST" {
+                return (
+                    "405 Method Not Allowed",
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
+                );
+            }
+            let (st, payload) = containers::handle_container_action(body, deferred);
+            (st, "application/json; charset=utf-8", payload)
+        }
+        "/api/firewall" => match method {
+            "GET" => ("200 OK", "application/json; charset=utf-8", firewall::build_firewall_json().into_bytes()),
+            "POST" => {
+                let (st, payload) = firewall::handle_firewall_post(body);
+                (st, "application/json; charset=utf-8", payload)
+            }
+            _ => (
+                "405 Method Not Allowed",
+                "application/json; charset=utf-8",
+                b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
+            ),
+        },
         "/api/power" => {
             if method != "POST" {
                 return (

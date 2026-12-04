@@ -109,6 +109,7 @@ pub const FIPSOS_IOCTL_WEBPANEL_CTL: u64 = 0xC010_5308;
 pub const FIPSOS_IOCTL_NETCFG_CTL: u64 = 0xC010_5309;
 pub const FIPSOS_IOCTL_BOOTCFG_CTL: u64 = 0xC010_530A;
 pub const FIPSOS_IOCTL_NET_PING: u64 = 0xC010_530B;
+pub const FIPSOS_IOCTL_FIREWALL_CTL: u64 = 0xC010_530C;
 
 /// Default top-right overlay coordinates and dimensions for `/dev/fb0` Zero-Copy presentation.
 pub const FB_WIDGET_DEFAULT_X: usize = 1096;
@@ -238,8 +239,11 @@ pub fn build_hwmon_text() -> String {
         alloc::string::String::from("OFF")
     };
 
+    let fw = ostd::net::firewall::snapshot();
+    let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
+
     let text = alloc::format!(
-        "[HWMON] FipSOs v8.6.1 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v8.7 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -261,6 +265,8 @@ pub fn build_hwmon_text() -> String {
            - [SIMD] Motor SSE2/AVX Engine C11   : {}\n\
            - [IPC]  Anillos VMO Zero-Syscall    : ACTIVO (/dev/shm/io_ring, /dev/ipc/ring0)\n\
            - [PWR]  Bateria ACPI/EC (BAT0)     : {} ({}, AC: {}, Perfil: {}, Boost: {})\n\
+           - [FW]   Firewall Ring 0            : Policy=ALLOW Rules={} Allowed={} Dropped={}\n\
+           - [CTR]  Motor Contenedores Docker  : Running={}/{} activos\n\
          Recuperacion de Fallos Anillo 3 (#PF/#GP): {} fallos capturados (Kernel intacto)\n\
          Proteccion Ring 0 MSR (#GP Safe): {} traps recuperados\n",
         topo.brand(),
@@ -361,6 +367,11 @@ pub fn build_hwmon_text() -> String {
         },
         bat.profile.as_str(),
         ostd::arch::x86_64::power_battery::boost_str(),
+        fw.rule_count,
+        fw.rx_allowed,
+        fw.rx_dropped,
+        ctr_running,
+        ctr_total,
         faults,
         msr_gp
     );
@@ -374,7 +385,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 8.6.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #22 SMP\n",
+        "FipSOs version 8.7.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #22 SMP\n",
     )
 }
 

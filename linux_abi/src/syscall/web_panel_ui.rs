@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Self-contained OPNsense-style dark administrative web panel (`FipSOs v8.6.1 Hybrid Node`).
+//! Self-contained OPNsense-style dark administrative web panel (`FipSOs v8.7 Hybrid Node`).
 //! 100% offline: zero external CDNs, fonts, or scripts.
 
 pub const FAVICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#1b1726"/><path d="M9 7h14v4H13v4h8v4h-8v6H9z" fill="#f59e0b"/></svg>"##;
@@ -10,7 +10,7 @@ pub const PANEL_HTML: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FipSOs v8.6.1 Hybrid Node</title>
+<title>FipSOs v8.7 Hybrid Node</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.ico">
 <style>
 :root{--bg:#0e1017;--panel:#171a24;--panel2:#1f2433;--border:#2b3145;--accent:#f59e0b;--accent2:#fb923c;--ok:#22c55e;--err:#ef4444;--txt:#e5e7eb;--muted:#9ca3af;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
@@ -66,7 +66,7 @@ pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:
 <body>
 <div id="loginModal">
   <div class="login-box">
-    <div class="brand" style="margin-bottom:14px"><div class="logo">F</div><span>FipSOs v8.6.1 Hybrid Node</span></div>
+    <div class="brand" style="margin-bottom:14px"><div class="logo">F</div><span>FipSOs v8.7 Hybrid Node</span></div>
     <h2>Autenticacion del Nodo</h2>
     <p>Introduce el token que muestra <code>webpanel status</code> en la consola de FipSOs.</p>
     <form id="loginForm" style="display:flex;flex-direction:column;gap:10px">
@@ -80,7 +80,7 @@ pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:
 <header>
   <div class="brand">
     <div class="logo">F</div>
-    <span>FipSOs v8.6.1 Hybrid Node</span>
+    <span>FipSOs v8.7 Hybrid Node</span>
   </div>
   <div class="hdr-right">
     <span class="pill"><span id="connDot" class="dot"></span><span id="connTxt">Desconectado</span></span>
@@ -92,8 +92,10 @@ pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:
 
 <nav>
   <button class="tab active" data-tab="overview">Resumen</button>
+  <button class="tab" data-tab="containers">Contenedores</button>
+  <button class="tab" data-tab="firewall">Firewall Ring 0</button>
   <button class="tab" data-tab="security">Seguridad &amp; Capacidades</button>
-  <button class="tab" data-tab="console">Consola de Diagnostico Remoto</button>
+  <button class="tab" data-tab="console">Consola Remota</button>
 </nav>
 
 <main>
@@ -135,7 +137,51 @@ pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:
     </div>
     <div class="card">
       <h3>Estado del Framekernel</h3>
-      <div id="summaryNote" class="sub">Esperando telemetria en vivo del nodo FipSOs v8.6.1...</div>
+      <div id="summaryNote" class="sub">Esperando telemetria en vivo del nodo FipSOs v8.7...</div>
+    </div>
+  </section>
+
+  <section id="tab-containers" class="section">
+    <div class="card" style="margin-bottom:14px">
+      <h3>Lanzar Contenedor (POST /api/containers/action)</h3>
+      <form id="ctrRunForm" class="term-bar">
+        <input id="ctrImg" type="text" placeholder="Imagen (ej: alpine:mini)" value="alpine:mini" style="min-width:140px">
+        <input id="ctrName" type="text" placeholder="Nombre (ej: web1)" style="min-width:120px">
+        <input id="ctrCmd" type="text" placeholder="Comando (ej: /bin/sh -c ...)" style="min-width:200px">
+        <button class="primary" type="submit">Lanzar</button>
+      </form>
+      <div id="ctrMsg" class="sub"></div>
+    </div>
+    <div class="card" style="margin-bottom:14px">
+      <h3>Contenedores Activos &amp; Detenidos (GET /api/containers)</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>ID</th><th>Nombre</th><th>Imagen</th><th>Estado</th><th>PID</th><th>Acciones</th></tr></thead>
+        <tbody id="ctrBody"><tr><td colspan="6" class="sub">Sin contenedores</td></tr></tbody>
+      </table></div>
+    </div>
+    <div class="card"><h3>Logs del Contenedor</h3><pre id="ctrLogOut" style="min-height:110px">Selecciona Logs en un contenedor.</pre></div>
+  </section>
+
+  <section id="tab-firewall" class="section">
+    <div class="card" style="margin-bottom:14px">
+      <h3>Firewall Ring 0 (GET/POST /api/firewall)</h3>
+      <div id="fwStats" class="sub" style="margin-bottom:10px">Policy: ALLOW | Allowed: 0 | Dropped: 0</div>
+      <form id="fwAddForm" class="term-bar">
+        <input id="fwAct" type="text" placeholder="allow|deny" value="deny" style="min-width:90px">
+        <input id="fwProto" type="text" placeholder="tcp|udp|icmp|any" value="icmp" style="min-width:100px">
+        <input id="fwSrc" type="text" placeholder="any o IP/pref" value="any" style="min-width:130px">
+        <input id="fwPort" type="text" placeholder="puerto o 0" value="0" style="min-width:90px">
+        <button class="primary" type="submit">Agregar Regla</button>
+        <button id="fwResetBtn" type="button">Reset</button>
+      </form>
+      <div id="fwMsg" class="sub"></div>
+    </div>
+    <div class="card">
+      <h3>Reglas Activas</h3>
+      <div class="tbl-wrap"><table>
+        <thead><tr><th>ID</th><th>Accion</th><th>Proto</th><th>Origen</th><th>Puerto</th><th>Hits</th><th></th></tr></thead>
+        <tbody id="fwBody"><tr><td colspan="7" class="sub">Sin reglas</td></tr></tbody>
+      </table></div>
     </div>
   </section>
 
@@ -299,6 +345,25 @@ pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:
         textNode('td',a.title),textNode('td',a.exec,'sub'),
         textNode('td',a.icon,'sub'),capabilityCell(a.caps||'all','ok')
       ],'Sin aplicaciones registradas');
+
+      const ctrs=await api('/api/containers');
+      renderRows('ctrBody',ctrs.containers||[],c=>{
+        const td=document.createElement('td');
+        const mk=(lbl,act,f)=>{const b=textNode('button',lbl);b.onclick=()=>ctrAct(act,c.name||String(c.id),f);return b;};
+        td.append(mk('Logs','logs',false),' ',mk('Stop','stop',false),' ',mk('Rm','rm',true));
+        return [textNode('td',c.short_id||c.id,'sub'),textNode('td',c.name),textNode('td',c.image,'sub'),
+          badge(c.status,c.status==='RUNNING'?'ok':'warn'),textNode('td',c.pid,'sub'),td];
+      },'Sin contenedores');
+
+      const fw=await api('/api/firewall');
+      $('fwStats').textContent=`Policy: ${fw.policy} | Rules: ${fw.rule_count} | rx_allowed: ${fw.rx_allowed} | rx_dropped: ${fw.rx_dropped}`;
+      renderRows('fwBody',fw.rules||[],r=>{
+        const td=document.createElement('td');
+        const b=textNode('button','Del');b.onclick=()=>fwDel(r.id);td.append(b);
+        return [textNode('td',r.id,'sub'),badge(r.action.toUpperCase(),r.action==='deny'?'off':'ok'),
+          textNode('td',r.proto,'sub'),textNode('td',r.src,'sub'),textNode('td',r.dst_port||'any','sub'),
+          textNode('td',r.hits,'sub'),td];
+      },'Sin reglas activas');
     }catch(e){
       if(current===session){
         $('connDot').className='dot err';
@@ -390,6 +455,38 @@ pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:
   });
   document.querySelectorAll('.quick button').forEach(b=>{
     b.addEventListener('click',()=>{$('cmdInput').value=b.dataset.cmd;runCmd(b.dataset.cmd);});
+  });
+
+  async function ctrAct(action,target,force){
+    try{
+      const r=await api('/api/containers/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,target,force})});
+      if(action==='logs') $('ctrLogOut').textContent=r.logs||'(sin salida)';
+      else{$('ctrMsg').textContent='OK: '+action+' '+target;refreshAll();}
+    }catch(e){$('ctrMsg').textContent='Error: '+e.message;}
+  }
+  $('ctrRunForm').addEventListener('submit',async ev=>{
+    ev.preventDefault();
+    try{
+      await api('/api/containers/action',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'run',image:$('ctrImg').value.trim(),name:$('ctrName').value.trim(),cmd:$('ctrCmd').value.trim()})});
+      $('ctrMsg').textContent='Contenedor programado.';setTimeout(refreshAll,600);
+    }catch(e){$('ctrMsg').textContent='Error: '+e.message;}
+  });
+  async function fwDel(id){
+    try{await api('/api/firewall',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'del',id})});refreshAll();}
+    catch(e){$('fwMsg').textContent='Error: '+e.message;}
+  }
+  $('fwAddForm').addEventListener('submit',async ev=>{
+    ev.preventDefault();
+    try{
+      await api('/api/firewall',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'add',rule_action:$('fwAct').value.trim(),proto:$('fwProto').value.trim(),src:$('fwSrc').value.trim(),dst_port:Number($('fwPort').value)||0})});
+      $('fwMsg').textContent='Regla agregada.';refreshAll();
+    }catch(e){$('fwMsg').textContent='Error: '+e.message;}
+  });
+  $('fwResetBtn').addEventListener('click',async()=>{
+    try{await api('/api/firewall',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'reset'})});$('fwMsg').textContent='Firewall reseteado.';refreshAll();}
+    catch(e){$('fwMsg').textContent='Error: '+e.message;}
   });
 
   if(getTok()) startPolling();

@@ -1,7 +1,6 @@
 /*
- * FipSOs v6.4 - /bin/docker CLI
- * Container runtime frontend: UTS/Mount/PID namespaces, Memory Cgroups,
- * `docker images`, `docker import`, `docker build`, `docker run`, `ps`, `inspect`, `rm`.
+ * FipSOs v8.7 - /bin/docker CLI
+ * Full container lifecycle: images, import, build, run [-d|-t|-v|-e|--name|--mem], ps [-a], logs, exec, stop, rm [-f], inspect.
  */
 #include "docker_build.h"
 
@@ -11,114 +10,95 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
-static const char *status_label(uint32_t st) {
-    return (st == CTR_STATUS_RUNNING) ? "Running" : (st == CTR_STATUS_EXITED ? "Exited" : "Created");
-}
-
-static void parse_target(struct container_ctl_req *req, const char *arg) {
-    char *endp = NULL;
-    unsigned long v = strtoul(arg, &endp, 10);
-    if (endp && *endp == '\0' && v > 0) req->id = (uint32_t)v;
-    else copy_field(req->name, sizeof(req->name), arg);
-}
-
-static int cmd_ps(void) {
-    struct container_info list[8];
-    struct container_ctl_req req;
-    memset(&req, 0, sizeof(req));
-    req.data_ptr = (uint64_t)(uintptr_t)list;
-    long count = ctl_call(&req, CTR_OP_LIST, 0);
-    if (count < 0) {
-        fprintf(stderr, "docker ps: error leyendo contenedores (errno=%ld)\n", -count);
-        return 1;
+static void append_env_item(char *blob, size_t cap, const char *kv) {
+    if (!kv || !*kv || !strchr(kv, '=')) return;
+    size_t cur = strlen(blob);
+    size_t add = strlen(kv);
+    if (cur > 0) {
+        if (cur + 1 + add >= cap) return;
+        blob[cur++] = ';';
+    } else if (add >= cap) {
+        return;
     }
-    printf("%-4s %-14s %-22s %-12s %-10s %-18s %s\n",
-           "ID", "NAME", "IMAGE", "HOSTNAME", "STATUS", "MEM (PEAK/LIM)", "PIDS");
-    for (long i = 0; i < count; i++) {
-        const struct container_info *c = &list[i];
-        printf("%-4u %-14s %-22s %-12s %-8s(%d) %llu KiB / %llu MB   %u\n",
-               c->id, c->name, c->image, c->hostname, status_label(c->status), c->last_exit_code,
-               (unsigned long long)(c->peak_pages * 4ULL),
-               (unsigned long long)(c->mem_limit_pages / 256ULL), c->pid_count);
-    }
-    return 0;
+    memcpy(blob + cur, kv, add + 1);
 }
 
-static int cmd_inspect(const char *target) {
-    if (!target || !*target) { fprintf(stderr, "Uso: docker inspect <id|nombre>\n"); return 1; }
-    struct container_info info;
-    struct container_ctl_req req;
-    memset(&req, 0, sizeof(req));
-    req.data_ptr = (uint64_t)(uintptr_t)&info;
-    parse_target(&req, target);
-    if (ctl_call(&req, CTR_OP_INSPECT, req.id) < 0) {
-        fprintf(stderr, "docker inspect: contenedor '%s' no encontrado\n", target);
-        return 1;
-    }
-    printf("{\n  \"Id\": %u,\n  \"Name\": \"%s\",\n  \"Image\": \"%s\",\n  \"RootPath\": \"%s\",\n"
-           "  \"Hostname\": \"%s\",\n  \"Status\": \"%s\",\n  \"InitPID\": %llu,\n  \"Pids\": %u,\n"
-           "  \"MemLimitPages\": %llu,\n  \"MemLimitMB\": %llu,\n  \"UsedPages\": %llu,\n"
-           "  \"PeakPages\": %llu,\n  \"LastExitCode\": %d\n}\n",
-           info.id, info.name, info.image, info.root_path, info.hostname, status_label(info.status),
-           (unsigned long long)info.init_pid, info.pid_count, (unsigned long long)info.mem_limit_pages,
-           (unsigned long long)(info.mem_limit_pages / 256ULL), (unsigned long long)info.used_pages,
-           (unsigned long long)info.peak_pages, info.last_exit_code);
-    return 0;
-}
-
-static int cmd_rm(const char *target) {
-    if (!target || !*target) { fprintf(stderr, "Uso: docker rm <id|nombre>\n"); return 1; }
-    struct container_ctl_req req;
-    memset(&req, 0, sizeof(req));
-    parse_target(&req, target);
-    long rc = ctl_call(&req, CTR_OP_REMOVE, req.id);
-    if (rc < 0) { fprintf(stderr, "docker rm: no se pudo eliminar '%s' (err=%ld)\n", target, -rc); return 1; }
-    printf("Contenedor '%s' eliminado.\n", target);
-    return 0;
-}
-
-static void sync_container_resolv_conf(const char *root_path) {
-    char dst_path[192];
-    snprintf(dst_path, sizeof(dst_path), "%s/etc/resolv.conf", root_path);
+static void prepare_detached_log_path(const char *short_id, char *out, size_t cap) {
     struct stat st;
-    if (stat(dst_path, &st) == 0 && st.st_size > 0) return;
-    int sfd = open("/etc/resolv.conf", O_RDONLY);
-    if (sfd < 0) return;
-    char buf[256];
-    ssize_t n = read(sfd, buf, sizeof(buf));
-    close(sfd);
-    if (n <= 0) return;
-    int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (dfd >= 0) {
-        ssize_t w = write(dfd, buf, (size_t)n);
-        (void)w;
-        close(dfd);
+    if (stat("/mnt/ext2", &st) == 0 && S_ISDIR(st.st_mode)) {
+        (void)mkdir("/mnt/ext2/containers", 0755);
+        char dir[80];
+        snprintf(dir, sizeof(dir), "/mnt/ext2/containers/%s", short_id);
+        (void)mkdir(dir, 0755);
+        snprintf(out, cap, "%s/stdout.log", dir);
+    } else {
+        snprintf(out, cap, "/tmp/ctr_%s.log", short_id);
     }
+    int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static int parse_bind_spec(const char *spec, struct container_bind_req *out) {
+    const char *colon = strchr(spec, ':');
+    if (!colon || colon == spec || !colon[1]) return -1;
+    size_t hlen = (size_t)(colon - spec);
+    if (hlen >= sizeof(out->host_path)) return -1;
+    memset(out, 0, sizeof(*out));
+    memcpy(out->host_path, spec, hlen);
+    out->host_path[hlen] = '\0';
+    copy_field(out->container_path, sizeof(out->container_path), colon + 1);
+    return 0;
 }
 
 static int cmd_run(int argc, char **argv) {
     const char *name = NULL, *hostname = NULL;
     uint32_t mem_mb = 0;
-    int tty_mode = 0;
+    int tty_mode = 0, detached = 0;
+    struct container_bind_req binds[DOCKER_MAX_BINDS];
+    int bind_cnt = 0;
+    const char *cli_envs[12];
+    int cli_env_cnt = 0;
+
     int idx = 2;
     while (idx < argc && argv[idx][0] == '-') {
         if (!strcmp(argv[idx], "--name") && idx + 1 < argc) name = argv[++idx];
         else if (!strcmp(argv[idx], "--mem") && idx + 1 < argc) mem_mb = (uint32_t)atoi(argv[++idx]);
         else if (!strcmp(argv[idx], "--hostname") && idx + 1 < argc) hostname = argv[++idx];
-        else if (!strcmp(argv[idx], "-t") || !strcmp(argv[idx], "-it") || !strcmp(argv[idx], "-ti") || !strcmp(argv[idx], "--tty")) tty_mode = 1;
-        else if (!strcmp(argv[idx], "-i") || !strcmp(argv[idx], "--interactive")) { /* interactive stdin */ }
-        else { fprintf(stderr, "docker run: opcion desconocida '%s'\n", argv[idx]); return 1; }
+        else if (!strcmp(argv[idx], "-d") || !strcmp(argv[idx], "--detach")) detached = 1;
+        else if ((!strcmp(argv[idx], "-v") || !strcmp(argv[idx], "--volume")) && idx + 1 < argc) {
+            if (bind_cnt >= DOCKER_MAX_BINDS || parse_bind_spec(argv[++idx], &binds[bind_cnt]) != 0) {
+                fprintf(stderr, "docker run: volumen -v invalido\n");
+                return 1;
+            }
+            bind_cnt++;
+        } else if ((!strcmp(argv[idx], "-e") || !strcmp(argv[idx], "--env")) && idx + 1 < argc) {
+            const char *kv = argv[++idx];
+            if (!strchr(kv, '=')) {
+                fprintf(stderr, "docker run: -e requiere KEY=VAL\n");
+                return 1;
+            }
+            if (cli_env_cnt < 12) cli_envs[cli_env_cnt++] = kv;
+        } else if (!strcmp(argv[idx], "-t") || !strcmp(argv[idx], "-it") ||
+                   !strcmp(argv[idx], "-ti") || !strcmp(argv[idx], "--tty")) {
+            tty_mode = 1;
+        } else if (!strcmp(argv[idx], "-i") || !strcmp(argv[idx], "--interactive")) {
+            /* interactive stdin */
+        } else {
+            fprintf(stderr, "docker run: opcion desconocida '%s'\n", argv[idx]);
+            return 1;
+        }
         idx++;
     }
     if (idx >= argc) {
-        fprintf(stderr, "Uso: docker run [--name N] [--mem MB] [--hostname H] <imagen> [cmd args...]\n");
+        fprintf(stderr, "Uso: docker run [-d] [-t] [--name N] [--mem MB] [-v H:C] [-e K=V] <imagen> [cmd...]\n");
         return 1;
     }
+
     const char *image = argv[idx++];
     struct container_image_info img_info;
     memset(&img_info, 0, sizeof(img_info));
@@ -164,13 +144,60 @@ static int cmd_run(int argc, char **argv) {
     copy_field(req.root_path, sizeof(req.root_path), img_info.root_path);
     copy_field(req.hostname, sizeof(req.hostname), eff_host ? eff_host : "");
     long cid = ctl_call(&req, CTR_OP_CREATE, 0);
-    if (cid <= 0) { fprintf(stderr, "docker run: fallo al crear contenedor (err=%ld)\n", -cid); return 1; }
+    if (cid <= 0) {
+        fprintf(stderr, "docker run: fallo al crear contenedor (err=%ld)\n", -cid);
+        return 1;
+    }
+
+    for (int b = 0; b < bind_cnt; b++) {
+        struct container_ctl_req breq;
+        memset(&breq, 0, sizeof(breq));
+        breq.data_ptr = (uint64_t)(uintptr_t)&binds[b];
+        long brc = ctl_call(&breq, CTR_OP_ADD_BIND, (uint32_t)cid);
+        if (brc < 0) {
+            fprintf(stderr, "docker run: bind '%s:%s' rechazado (err=%ld)\n",
+                    binds[b].host_path, binds[b].container_path, -brc);
+            ctl_call(&breq, CTR_OP_REMOVE, (uint32_t)cid);
+            return 1;
+        }
+    }
+
+    struct container_ext_info ext;
+    memset(&ext, 0, sizeof(ext));
+    struct container_ctl_req ireq;
+    memset(&ireq, 0, sizeof(ireq));
+    ireq.data_ptr = (uint64_t)(uintptr_t)&ext;
+    (void)ctl_call(&ireq, CTR_OP_INSPECT_EXT, (uint32_t)cid);
+
+    struct container_meta_req meta;
+    memset(&meta, 0, sizeof(meta));
+    for (int a = 0; run_argv[a]; a++) {
+        size_t cur = strlen(meta.cmd);
+        if (cur > 0 && cur + 1 < sizeof(meta.cmd)) meta.cmd[cur++] = ' ';
+        size_t rem = sizeof(meta.cmd) - cur - 1;
+        if (rem == 0) break;
+        size_t alen = strlen(run_argv[a]);
+        if (alen > rem) alen = rem;
+        memcpy(meta.cmd + cur, run_argv[a], alen);
+        meta.cmd[cur + alen] = '\0';
+    }
+    if (img_info.default_env[0]) copy_field(meta.env_blob, sizeof(meta.env_blob), img_info.default_env);
+    for (int e = 0; e < cli_env_cnt; e++) append_env_item(meta.env_blob, sizeof(meta.env_blob), cli_envs[e]);
+    if (detached) {
+        prepare_detached_log_path(ext.short_id[0] ? ext.short_id : "ctr", meta.log_path, sizeof(meta.log_path));
+    }
+
+    struct container_ctl_req mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.mem_mb = detached ? 1U : 0U;
+    mreq.data_ptr = (uint64_t)(uintptr_t)&meta;
+    (void)ctl_call(&mreq, CTR_OP_SET_META, (uint32_t)cid);
 
     char host_buf[32];
     if (eff_host && *eff_host) copy_field(host_buf, sizeof(host_buf), eff_host);
     else snprintf(host_buf, sizeof(host_buf), "ctr-%ld", cid);
 
-    int use_tty = tty_mode || isatty(0);
+    int use_tty = !detached && (tty_mode || isatty(0));
     pid_t previous_fg = use_tty ? tcgetpgrp(0) : -1;
     void (*old_sigint)(int) = SIG_DFL;
     if (use_tty) old_sigint = signal(SIGINT, SIG_IGN);
@@ -184,7 +211,9 @@ static int cmd_run(int argc, char **argv) {
         return 1;
     }
     if (pid == 0) {
-        if (use_tty) {
+        if (detached) {
+            (void)setpgid(0, getpid());
+        } else if (use_tty) {
             signal(SIGINT, SIG_DFL);
             signal(SIGQUIT, SIG_DFL);
             pid_t my_pgid = getpid();
@@ -193,26 +222,28 @@ static int cmd_run(int argc, char **argv) {
         struct container_ctl_req sub;
         memset(&sub, 0, sizeof(sub));
         if (ctl_call(&sub, CTR_OP_ATTACH_SELF, (uint32_t)cid) < 0) _exit(125);
+        if (detached && meta.log_path[0]) {
+            int lfd = open(meta.log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (lfd >= 0) {
+                (void)dup2(lfd, 1);
+                (void)dup2(lfd, 2);
+                if (lfd > 2) close(lfd);
+            }
+            int nfd = open("/dev/null", O_RDONLY);
+            if (nfd >= 0) {
+                (void)dup2(nfd, 0);
+                if (nfd > 2) close(nfd);
+            }
+        }
         sync_container_resolv_conf(img_info.root_path);
         if (syscall(SYS_SETHOSTNAME_NR, host_buf, strlen(host_buf)) < 0) _exit(125);
         if (syscall(SYS_CHROOT_NR, img_info.root_path) < 0) _exit(125);
         if (chdir("/") < 0) _exit(125);
 
-        char env_buf[80];
-        copy_field(env_buf, sizeof(env_buf), img_info.default_env);
-        char *envp[20];
-        int ec = 0;
-        envp[ec++] = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-        envp[ec++] = "HOME=/root";
-        envp[ec++] = "TERM=xterm";
-        char *ep = env_buf;
-        while (*ep && ec < 19) {
-            char *semi = strchr(ep, ';');
-            if (semi) *semi = '\0';
-            if (*ep) envp[ec++] = ep;
-            ep = semi ? (semi + 1) : (ep + strlen(ep));
-        }
-        envp[ec] = NULL;
+        char env_buf[256];
+        copy_field(env_buf, sizeof(env_buf), meta.env_blob);
+        char *envp[24];
+        docker_build_envp(env_buf, envp);
 
         if (execve(run_argv[0], run_argv, envp) >= 0) _exit(0);
         if (run_argv[0][0] != '/') {
@@ -224,6 +255,16 @@ static int cmd_run(int argc, char **argv) {
         }
         fprintf(stderr, "docker: comando no ejecutable '%s' (errno=%d)\n", run_argv[0], errno);
         _exit(errno == ENOMEM ? 137 : 127);
+    }
+
+    if (detached) {
+        struct timespec ts = { 0, 10000000L }; /* 10 ms */
+        for (int i = 0; i < 50; i++) {
+            if (ctl_call(&ireq, CTR_OP_INSPECT_EXT, (uint32_t)cid) == 0 && ext.init_pid != 0) break;
+            nanosleep(&ts, NULL);
+        }
+        printf("%s\n", ext.short_id[0] ? ext.short_id : host_buf);
+        return 0;
     }
 
     int wstatus = 0;
@@ -239,17 +280,21 @@ static int cmd_run(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("FipSOs v7.5 Container Engine (/bin/docker)\n"
-               "Uso: docker <images | import TAR IMG | build -t IMG PATH | run [OPTS] IMG [CMD] | ps | inspect ID | rm ID>\n");
+        printf("FipSOs v8.7 Container Engine (/bin/docker)\n"
+               "Uso: docker <images | import TAR IMG | build -t IMG PATH | run [OPTS] IMG [CMD]\n"
+               "             | ps [-a] | logs ID | exec ID CMD... | stop ID | rm [-f] ID | inspect ID>\n");
         return 1;
     }
     if (!strcmp(argv[1], "images")) return cmd_images();
     if (!strcmp(argv[1], "import")) return cmd_import(argc, argv);
     if (!strcmp(argv[1], "build")) return cmd_build(argc, argv);
     if (!strcmp(argv[1], "run")) return cmd_run(argc, argv);
-    if (!strcmp(argv[1], "ps")) return cmd_ps();
+    if (!strcmp(argv[1], "ps")) return cmd_ps(argc, argv);
+    if (!strcmp(argv[1], "logs")) return cmd_logs(argc > 2 ? argv[2] : "");
+    if (!strcmp(argv[1], "exec")) return cmd_exec(argc, argv);
+    if (!strcmp(argv[1], "stop")) return cmd_stop(argc > 2 ? argv[2] : "");
+    if (!strcmp(argv[1], "rm")) return cmd_rm(argc, argv);
     if (!strcmp(argv[1], "inspect")) return cmd_inspect(argc > 2 ? argv[2] : "");
-    if (!strcmp(argv[1], "rm")) return cmd_rm(argc > 2 ? argv[2] : "");
     fprintf(stderr, "docker: subcomando desconocido '%s'\n", argv[1]);
     return 1;
 }

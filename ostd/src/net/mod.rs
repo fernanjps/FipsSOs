@@ -6,6 +6,7 @@ pub mod config;
 pub mod dhcp;
 pub mod dns;
 pub mod e1000;
+pub mod firewall;
 pub mod hal;
 pub mod icmp;
 pub mod loopback;

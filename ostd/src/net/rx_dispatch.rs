@@ -108,6 +108,9 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
         let mut guard = NET_STACK.lock();
         inspect_and_answer_arp(&mut guard.nic, frame, local_mac);
     } else if ethertype == ETHERTYPE_IPV4 && frame.len() >= 34 {
+        if !super::firewall::evaluate_ipv4_rx(frame) {
+            return;
+        }
         match frame[23] {
             IPPROTO_ICMP => {
                 let peer_mac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];

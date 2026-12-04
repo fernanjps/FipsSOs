@@ -309,7 +309,7 @@ int main(int argc, char **argv) {
 
     char req[1024];
     int req_len = snprintf(req, sizeof(req),
-        "GET %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: fips_fetch/8.6.1\r\nConnection: close\r\n\r\n",
+        "GET %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: fips_fetch/8.7\r\nConnection: close\r\n\r\n",
         path, host, port);
     if (req_len <= 0 || (size_t)req_len >= sizeof(req) || tr_write(&tr, req, (size_t)req_len) != req_len) {
         fprintf(stderr, "[fips_fetch] HTTP request write failed\n");

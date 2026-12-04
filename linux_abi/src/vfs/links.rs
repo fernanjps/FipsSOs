@@ -83,7 +83,9 @@ pub fn resolve_path_follow(
             queue.push_back(String::from(seg));
         }
     } else {
-        if !crate::container::inside_root(root_dir, cwd_phys) { return Err(-13); }
+        let cid = crate::vfs::get_process_container_id(ostd::scheduler::active_slot());
+        let in_bind = cid != 0 && crate::container_runtime::reverse_map_container_bind(cid, cwd_phys).is_some();
+        if !crate::container::inside_root(root_dir, cwd_phys) && !in_bind { return Err(-13); }
         let vcwd = crate::container::virtual_cwd(root_dir, cwd_phys);
         for seg in vcwd.split('/').filter(|s| !s.is_empty()) {
             parts.push(String::from(seg));
@@ -144,6 +146,14 @@ pub fn resolve_path_follow(
     }
     if final_virt.is_empty() {
         final_virt.push('/');
+    }
+    if !root_dir.is_empty() && root_dir != "/" {
+        let cid = crate::vfs::get_process_container_id(ostd::scheduler::active_slot());
+        if cid != 0 {
+            if let Some(mapped) = crate::container_runtime::remap_container_bind(cid, &final_virt) {
+                return Ok(mapped);
+            }
+        }
     }
     Ok(join_confined(root_dir, &final_virt))
 }

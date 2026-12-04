@@ -9,6 +9,7 @@ extern crate alloc;
 pub mod container;
 pub mod container_ctl;
 pub mod container_img;
+pub mod container_runtime;
 pub mod diskfs;
 pub mod elf;
 pub mod ext2;

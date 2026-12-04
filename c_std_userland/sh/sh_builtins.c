@@ -514,6 +514,7 @@ int handle_builtin(int argc, char** argv) {
     if (strcmp(cmd, "webpanel") == 0) { cmd_webpanel(argc, argv); return 1; }
     if (strcmp(cmd, "netcfg") == 0) { cmd_netcfg(argc, argv); return 1; }
     if (strcmp(cmd, "bootcfg") == 0) { cmd_bootcfg(argc, argv); return 1; }
+    if (strcmp(cmd, "fw") == 0) { cmd_fw(argc, argv); return 1; }
     if (strcmp(cmd, "dmesg") == 0) { cmd_dmesg(); return 1; }
     if (strcmp(cmd, "arp") == 0) { cmd_arp(); return 1; }
     if (strcmp(cmd, "ping") == 0) { if (argc > 1) cmd_ping(argc, argv); else cmd_net_ping(); return 1; }

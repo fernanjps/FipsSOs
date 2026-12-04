@@ -55,6 +55,15 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             Err(e) => e,
         };
     }
+    if request == crate::vfs::FIPSOS_IOCTL_FIREWALL_CTL {
+        if let Err(e) = super::sandbox::check_cap(kernel_objects::CAP_NET) {
+            return e;
+        }
+        return match super::firewall_ctl::handle_firewall_ioctl(arg) {
+            Ok(v) => v as i64,
+            Err(e) => e,
+        };
+    }
     use crate::vfs::audio_dev::{self, DSP_IOCTL_GET_STATUS};
     if audio_dev::is_dsp_ioctl(request) {
         let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };

@@ -334,6 +334,19 @@ de esa sonda y de una sesión interactiva de Alpine.
 - TCP distingue `EALREADY` en `SynSent` y `EISCONN` en una conexión establecida, consume el error pendiente al leer `SO_ERROR` y descarta los reintentos y registros de `epoll` al cerrar el último descriptor del socket. La suite v8.6 comprueba estos casos en QEMU de dos CPU junto con la salida simultánea, el rechazo de SAN y el balance de frames. Las pruebas de host con UBSan cubren además SAN DNS, entradas DER truncadas y el encuadre de HTTP.
 - `uname -r`, el arranque, la franja del framebuffer, el escritorio y el Panel Web muestran v8.6.1.
 
+### v8.7 — Motor de Contenedores Docker Completo, Firewall Ring 0 y Gestión Integrada en el Panel Web
+
+- **Motor de Contenedores Docker Completo (`linux_abi/src/{container,container_ctl,container_runtime}.rs`, `linux_abi/src/vfs/links.rs`, `c_std_userland/{docker_build.h,docker_fips.c,docker_ops.c}`):**
+  - Amplió el registro de contenedores del kernel a 16 slots SMP-safe con ID corto único, estado (`CREATED`/`RUNNING`/`EXITED`/`STOPPED`), grupo de procesos (`pgid`), timestamps, variables de entorno y log persistente acotado (`/mnt/ext2/containers/<short_id>/stdout.log`).
+  - Añadió volúmenes bind (`-v <host_path>:<container_path>`) integrados directamente en `resolve_path_follow` y `virtual_cwd` con validación estricta anti path-traversal (`..`) y lectura/escritura real persistente sobre `/mnt/usb0`, `/mnt/fat0` o `/mnt/ext2`.
+  - Implementó el ciclo de vida completo en `/bin/docker`: `run -d` (captura de `stdout`/`stderr` y `auto_reap` limpio), `-v`, `-e KEY=VAL`, `ps [-a]`, `logs`, `exec` (heredando `chroot`, volúmenes y entorno), `stop` (`SIGTERM` -> espera acotada -> `SIGKILL` + recolección sin zombis) y `rm [-f]` con limpieza de logs y `UsedFr delta = +0 frames`.
+- **Firewall de Paquetes en Ring 0 (`ostd/src/net/{firewall,rx_dispatch}.rs`, `linux_abi/src/syscall/firewall_ctl.rs`, `c_std_userland/sh/sh_fw.c`):**
+  - Implementó una tabla fija zero-heap SMP-safe de hasta 32 reglas ordenadas por prioridad con política por defecto `ALLOW`, evaluación IPv4 previa a TCP/UDP/ICMP en `rx_dispatch.rs`, contadores atómicos `rx_allowed`/`rx_dropped`/`hits`, protección DHCPv4 local y control `FIPSOS_IOCTL_FIREWALL_CTL` protegido por `CAP_NET` (`-EACCES` sin permiso).
+  - Añadió el comando de shell `fw` (`status`, `add`, `del`, `reset`).
+- **Panel Web OPNsense Integrado y Verificación E2E (`linux_abi/src/syscall/web_panel_api/{containers,firewall}.rs`, `web_panel_api.rs`, `web_panel_ui.rs`, `devfs_sysfs.rs`, `test_v87_docker_firewall_panel.py`):**
+  - Expuso los endpoints autenticados `GET /api/containers`, `POST /api/containers/action` (con ejecución asíncrona no bloqueante para `run` mediante `spawn_kernel_elf`), `GET/POST /api/firewall`, resúmenes en `/api/status` y `/sys/fipsos/hwmon`, y pestañas offline de Contenedores y Firewall en el Panel Web.
+  - Sincronizó `uname -r` (`8.7.0-FipSOs`), banners, escritorio y Panel Web a `FipSOs v8.7` y añadió la suite E2E `test_v87_docker_firewall_panel.py`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

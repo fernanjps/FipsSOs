@@ -5,6 +5,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use ostd::arch::syscall::read_user_bytes;
 use ostd::sync::SpinLock;
 
@@ -18,11 +19,19 @@ pub use crate::container_ctl::{dispatch_container_ioctl, seed_container_images};
 
 pub const SYS_CHROOT: u64 = 161;
 pub const SYS_SETHOSTNAME: u64 = 170;
-pub const MAX_CONTAINERS: usize = 8;
+pub const MAX_CONTAINERS: usize = 16;
+pub const MAX_CTR_BINDS: usize = 4;
 
 pub const CTR_STATUS_CREATED: u32 = 0;
 pub const CTR_STATUS_RUNNING: u32 = 1;
 pub const CTR_STATUS_EXITED: u32 = 2;
+pub const CTR_STATUS_STOPPED: u32 = 3;
+
+#[derive(Clone)]
+pub(crate) struct BindMount {
+    pub host_path: String,
+    pub container_path: String,
+}
 
 #[derive(Clone)]
 pub(crate) struct ContainerSlot {
@@ -32,13 +41,23 @@ pub(crate) struct ContainerSlot {
     pub pid_count: u32,
     pub last_exit_code: i32,
     pub init_pid: u64,
+    pub pgid: u64,
+    pub created_tick: u64,
+    pub finished_tick: u64,
+    pub stopping: bool,
+    pub detached: bool,
     pub mem_limit_pages: u64,
     pub used_pages: u64,
     pub peak_pages: u64,
+    pub short_id: String,
     pub name: String,
     pub image: String,
     pub root_path: String,
     pub hostname: String,
+    pub cmd: String,
+    pub log_path: String,
+    pub env_blob: String,
+    pub binds: Vec<BindMount>,
 }
 
 impl ContainerSlot {
@@ -50,13 +69,23 @@ impl ContainerSlot {
             pid_count: 0,
             last_exit_code: 0,
             init_pid: 0,
+            pgid: 0,
+            created_tick: 0,
+            finished_tick: 0,
+            stopping: false,
+            detached: false,
             mem_limit_pages: 0,
             used_pages: 0,
             peak_pages: 0,
+            short_id: String::new(),
             name: String::new(),
             image: String::new(),
             root_path: String::new(),
             hostname: String::new(),
+            cmd: String::new(),
+            log_path: String::new(),
+            env_blob: String::new(),
+            binds: Vec::new(),
         }
     }
 }
@@ -85,6 +114,12 @@ pub(crate) fn inside_root(root: &str, path: &str) -> bool {
 pub fn virtual_cwd(root_dir: &str, cwd_phys: &str) -> String {
     if root_dir.is_empty() || root_dir == "/" {
         return normalize_path(cwd_phys);
+    }
+    let cid = get_process_container_id(ostd::scheduler::active_slot());
+    if cid != 0 {
+        if let Some(virt) = crate::container_runtime::reverse_map_container_bind(cid, cwd_phys) {
+            return virt;
+        }
     }
     if let Some(rest) = cwd_phys.strip_prefix(root_dir).filter(|_| inside_root(root_dir, cwd_phys)) {
         if rest.is_empty() { String::from("/") } else { normalize_path(rest) }
@@ -213,9 +248,10 @@ pub fn on_process_exit(cid: u32, exit_code: i32) {
         c.peak_pages = c.peak_pages.max(used);
         c.pid_count = pids;
         if pids == 0 {
-            c.status = CTR_STATUS_EXITED;
+            c.status = if c.stopping { CTR_STATUS_STOPPED } else { CTR_STATUS_EXITED };
             c.last_exit_code = exit_code;
             c.used_pages = 0;
+            c.finished_tick = ostd::arch::x86_64::idt::timer_ticks();
         }
     }
 }

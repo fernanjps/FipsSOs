@@ -333,7 +333,7 @@ pub fn poll_bg_httpd() {
     }
 
     let mut requests = Vec::new();
-    let mut acknowledged_actions = [None; MAX_HTTP_CONNS];
+    let mut acknowledged_actions = [const { None }; MAX_HTTP_CONNS];
     let mut acknowledged_count = 0;
     server.conns.retain_mut(|conn| {
         let keep = match &mut conn.phase {
@@ -369,9 +369,10 @@ pub fn poll_bg_httpd() {
                 }
                 WriteStep::Done => false,
                 WriteStep::Deferred(action) => {
+                    let is_power = matches!(action, DeferredAction::Power(_));
                     acknowledged_actions[acknowledged_count] = Some(action);
                     acknowledged_count += 1;
-                    matches!(action, DeferredAction::Power(_))
+                    is_power
                 }
             },
             Phase::Closing { deadline } => {
