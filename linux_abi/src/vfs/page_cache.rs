@@ -517,9 +517,9 @@ pub fn unmap_shared_range(cr3: VmSpaceToken, addr: u64, len: usize) -> bool {
     true
 }
 
-/// Detaches `SharedMapping` metadata on process exit while preserving `dirty` bits captured before CR3 destruction.
+/// Flushes dirty `MAP_SHARED` pages and detaches `SharedMapping` metadata on process exit so frames reclaim cleanly.
 pub fn cleanup_process_mappings(cr3: VmSpaceToken) {
-    harvest_pte_dirty(Some(cr3), 0, 0, false);
+    let _ = sync_range(cr3, 0, 0, false);
     let mut st = PAGE_CACHE.lock();
     st.mappings.retain(|m| m.cr3 != cr3);
     reclaim_unreferenced_clean_locked(&mut st);

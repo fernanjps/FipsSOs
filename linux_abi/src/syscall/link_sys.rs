@@ -3,8 +3,7 @@
 //! Syscalls POSIX de Enlaces (`link`, `symlink`, `readlink`, `lstat`, `rename`) y `msync` (`linux_abi::syscall::link_sys`).
 
 use alloc::string::String;
-use alloc::vec;
-use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
+use ostd::arch::syscall::write_user_bytes;
 
 use crate::vfs::{get_process_cwd, get_process_node, get_process_root};
 use super::{get_active_program_name, GLOBAL_VFS};
@@ -223,69 +222,6 @@ pub fn sys_msync(addr: u64, len: usize, flags: u64) -> i64 {
     let ms_sync = (flags & MS_SYNC) != 0;
     match crate::vfs::page_cache::sync_range(cr3, addr, len, ms_sync) {
         Ok(_) => 0,
-        Err(e) => e,
-    }
-}
-
-/// Linux `sys_pread64` (syscall 17): positional read without advancing persistent FD offset.
-pub fn sys_pread64(fd: u64, buf_addr: u64, count: usize, offset: usize) -> i64 {
-    if count == 0 {
-        return 0;
-    }
-    if buf_addr == 0 {
-        return -14;
-    }
-    let slot = ostd::scheduler::active_slot();
-    let mut tmp = match get_process_node(slot, fd).or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned()) {
-        Some(n) => n,
-        None => return -9,
-    };
-    if tmp.is_dir {
-        return -21;
-    }
-    if let Err(e) = super::sandbox::check_read_fd_sandbox(&tmp) {
-        return e;
-    }
-    tmp.positional_io(offset);
-    let take = count.min(4 * 1024 * 1024);
-    let mut kbuf = vec![0u8; take];
-    let n = match GLOBAL_VFS.lock().read_node_vmo(&mut tmp, &mut kbuf) {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    if n > 0 && write_user_bytes(buf_addr, &kbuf[..n]).is_err() {
-        return -14;
-    }
-    n as i64
-}
-
-/// Linux `sys_pwrite64` (syscall 18): positional write without advancing persistent FD offset.
-pub fn sys_pwrite64(fd: u64, buf_addr: u64, count: usize, offset: usize) -> i64 {
-    if count == 0 {
-        return 0;
-    }
-    if buf_addr == 0 {
-        return -14;
-    }
-    let slot = ostd::scheduler::active_slot();
-    let mut tmp = match get_process_node(slot, fd).or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned()) {
-        Some(n) => n,
-        None => return -9,
-    };
-    if tmp.is_dir {
-        return -21;
-    }
-    if let Err(e) = super::sandbox::check_write_fd_sandbox(&tmp) {
-        return e;
-    }
-    let put = count.min(4 * 1024 * 1024);
-    let mut kbuf = vec![0u8; put];
-    if read_user_bytes(buf_addr, &mut kbuf).is_err() {
-        return -14;
-    }
-    tmp.positional_io(offset);
-    match GLOBAL_VFS.lock().write_node_vmo(&mut tmp, &kbuf) {
-        Ok(w) => w as i64,
         Err(e) => e,
     }
 }

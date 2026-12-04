@@ -352,17 +352,9 @@ pub fn read_virtual_byte_dev_user(path: &str, user_buf_vaddr: u64, len: usize) -
     done as isize
 }
 
-/// Linux `sys_flock` (syscall 73): advisory file lock validation (`LOCK_SH/EX/UN/NB`) for `apk`.
-pub fn sys_flock(fd: u64, operation: u64) -> i64 {
-    let slot = ostd::scheduler::active_slot();
-    if get_process_node(slot, fd).is_none() && GLOBAL_VFS.lock().get_node(fd).is_none() {
-        return -9; // -EBADF
-    }
-    let op = operation & !4; // strip LOCK_NB (4)
-    if !matches!(op, 1 | 2 | 8) {
-        return -22; // -EINVAL
-    }
-    0
+/// Linux `sys_flock` (syscall 73): SMP-safe advisory file lock (`LOCK_SH`/`LOCK_EX`/`LOCK_UN`/`LOCK_NB`).
+pub fn sys_flock(fd: u64, operation: u64) -> ostd::arch::syscall::SyscallAction {
+    crate::vfs::flock::sys_flock(fd, operation)
 }
 
 /// Linux `sys_gettimeofday` (syscall 96): fills `struct timeval { tv_sec, tv_usec }` from CMOS RTC.

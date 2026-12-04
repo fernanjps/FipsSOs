@@ -118,7 +118,14 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
     if let Some(ref pipe) = node.pipe {
         let p = pipe.lock();
         let mut ev = 0u32;
-        if node.is_pipe_write {
+        if (node.flags & 3) == 2 {
+            if p.count > 0 {
+                ev |= POLLIN;
+            }
+            if p.count < 4096 {
+                ev |= POLLOUT;
+            }
+        } else if node.is_pipe_write {
             if p.readers_count == 0 {
                 ev |= POLLERR;
             } else if p.count < 4096 {

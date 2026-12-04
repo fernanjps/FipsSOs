@@ -15,6 +15,7 @@ pub mod dir;
 pub mod ext2_io;
 pub mod fd_table;
 pub mod file_nodes;
+pub mod flock;
 pub mod ioctl;
 pub mod links;
 pub mod mount;

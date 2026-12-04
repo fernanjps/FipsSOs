@@ -71,39 +71,15 @@ pub fn sys_mmap(
         }
         Some(node)
     };
-    if let Some(node) = file_node.filter(|_| flags & crate::vfs::MAP_SHARED != 0) {
-        let writable = (prot & crate::vfs::PROT_WRITE) != 0;
-        let executable = (prot & crate::vfs::PROT_EXEC) != 0;
-        if writable {
-            if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) {
-                return e;
-            }
-            if node.flags & 3 == 0 {
-                return -13; // -EACCES: read-only FD cannot be mapped PROT_WRITE|MAP_SHARED
-            }
-        }
-        if writable && executable {
-            return -13;
-        }
-        let is_fixed = (flags & crate::vfs::MAP_FIXED) != 0;
-        let target_vaddr = if is_fixed {
-            if addr == 0 || (addr & 0xFFF) != 0 || addr < ostd::mm::USER_SPACE_LOW_BASE {
-                return -22;
-            }
-            addr
-        } else {
-            0
-        };
-        if !node.is_device && crate::vfs::page_cache::resolve_cache_identity(&node.path).is_some() {
-            match crate::vfs::page_cache::map_file_shared(
-                target_vaddr, len, writable, executable, &node.path, offset,
-            ) {
+    if let Some(ref node) = file_node {
+        if let Some(res) = super::file_mmap::try_mmap_regular_file(node, addr, len, prot, flags, offset) {
+            return match res {
                 Ok(vaddr) => {
                     crate::container::refresh_current_container_pages();
-                    return vaddr as i64;
+                    vaddr as i64
                 }
-                Err(e) => return e,
-            }
+                Err(e) => e,
+            };
         }
     }
     match crate::vfs::CapabilityVfs::mmap(addr, len, prot, flags, fd, offset) {

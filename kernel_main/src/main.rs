@@ -41,7 +41,7 @@ fn fipsos_main() {
     ostd::fb_console::update_boot_splash(100, "Iniciando sistema...");
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v8.7.1 activo (Docker Runtime | Ring 0 Firewall | Web Panel | POSIX SMP)."
+        "[FipSOs] Framekernel FipSOs v8.8 activo (Git POSIX Compat | File mmap | Docker | Firewall Ring 0)."
     );
 
     boot_checks::run_boot_diagnostics();

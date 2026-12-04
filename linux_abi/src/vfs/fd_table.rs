@@ -334,6 +334,7 @@ pub fn remove_process_fd(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
     if wake_pipe {
         ostd::scheduler::wake_io_waiters();
     }
+    super::flock::release_fd_lock(slot, fd);
     Some(node)
 }
 
@@ -392,6 +393,9 @@ pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
         }
     }
     drop(map);
+    for node in &closed {
+        super::flock::release_fd_lock(slot, node.fd);
+    }
     if wake_pipe {
         ostd::scheduler::wake_io_waiters();
     }
@@ -423,6 +427,7 @@ pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
     if wake_pipe {
         ostd::scheduler::wake_io_waiters();
     }
+    super::flock::release_owner_locks(slot);
     orphans
 }
 

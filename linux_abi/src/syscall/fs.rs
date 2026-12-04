@@ -55,7 +55,7 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     }
     if let Some(ref node) = proc_node {
         if let Some(ref pipe) = node.pipe {
-            if node.is_pipe_write {
+            if node.is_pipe_write && (node.flags & 3) != 2 {
                 return -9; // -EBADF
             }
             let max_len = len.min(4096);
@@ -360,7 +360,7 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     }
     if let Some(ref node) = proc_node {
         if let Some(ref pipe) = node.pipe {
-            if !node.is_pipe_write {
+            if !node.is_pipe_write && (node.flags & 3) != 2 {
                 return -9; // -EBADF
             }
             let mut written = 0usize;

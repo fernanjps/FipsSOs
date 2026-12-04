@@ -354,6 +354,18 @@ de esa sonda y de una sesión interactiva de Alpine.
 - El Panel autentica antes de analizar el JSON. Para lanzamientos web acepta imágenes registradas y volúmenes bajo `/mnt/usb0` o `/mnt/ext2/volumes`. El campo de logs queda limitado a 4096 bytes de JSON escapado. El lanzador de ELF restaura el espacio de direcciones activo y libera las páginas de la imagen si falla la carga o la publicación del proceso.
 - Versión sincronizada en uname -r, banners, framebuffer y Panel Web. La suite v8.7.1 cubre sendfile con dup2 y offsets explícitos, el ciclo de vida de contenedores en SMP, la capacidad CAP_NET y el límite y orden de las reglas. Las suites de escritorio y POSIX conservan pisos numéricos de versión. En QEMU con dos CPU, el ciclo Docker y las operaciones del Panel midieron 9107 frames antes y después en ambos casos (delta +0).
 
+### v8.8 — Compatibilidad Real con Git (`pread64`/`pwrite64`, `mmap` de Archivo, `flock`, Semántica `ext2` Completa y `git` Oficial de Alpine)
+
+- **E/S Posicional y `mmap` Respaldado por Archivo (`linux_abi/src/syscall/{file_pos_io,file_mmap,mem}.rs`, `linux_abi/src/vfs/page_cache.rs`):**
+  - Extrajo `sys_pread64` (17) y `sys_pwrite64` (18) a `file_pos_io.rs` con validación estricta de `offset < 0` (`-EINVAL`), rechazo `-ESPIPE` en pipes/sockets/PTYs/dispositivos y preservación del cursor `pos` del descriptor.
+  - Extrajo `file_mmap.rs` para soportar `mmap` respaldado por archivo regular (`MAP_PRIVATE` y `MAP_SHARED`) sobre `ext2`, `FAT32`, `TarFS`, `DiskFS` y RAM VFS con alineación de página, relleno de ceros tras EOF, aplicación estricta de `W^X`, sincronización de páginas sucias en `msync`/`munmap`/`exit_group` y liberación exacta de frames (`UsedFr delta = +0`).
+- **Bloqueos Consultivos `flock` y Semántica POSIX para Lockfiles de Git (`linux_abi/src/vfs/{flock,fd_table}.rs`, `linux_abi/src/syscall/musl_compat.rs`):**
+  - Implementó tabla acotada SMP-safe de 64 bloqueos `flock` (`LOCK_SH`/`LOCK_EX`/`LOCK_UN`/`LOCK_NB`) con contención real entre descriptores/procesos, espera no ocupada (`Sleep::retry_io`) y liberación automática al cerrar FD, `execve(O_CLOEXEC)` y salida de proceso.
+  - Verificó la semántica completa en `ext2` (`rename` atómico sobrescribiendo destino, `link`/`unlink` con `i_links_count`, `ftruncate` encoger/extender con ceros, `pipe2(O_CLOEXEC|O_NONBLOCK)`, `utimensat`, `statx`).
+- **Sonda POSIX, `git` Real de Alpine y Suite E2E (`c_std_userland/v88_git_posix_probe.c`, `test_v88_git_posix_compat.py`):**
+  - Creó `/bin/v88_git_posix_probe.elf` y la suite `test_v88_git_posix_compat.py` en QEMU SMP (`PROFILE=release`) validando tanto la sonda como el binario oficial **`git` (Alpine x86_64 musl)**: `git init`, `add`, `commit`, `diff`, `branch`/`checkout`, `log`, `clone` local y `clone` real por red HTTP desde el host (`10.0.2.2`), confirmando `UsedFr delta = +0 frames`.
+  - Sincronizó `uname -r` (`8.8.0-FipSOs`), banners, escritorio y Panel Web a `FipSOs v8.8`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

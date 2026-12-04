@@ -14,6 +14,8 @@ pub mod dispatch_ext;
 pub mod epoll;
 pub mod exec_sys;
 pub mod fd_ops;
+pub mod file_mmap;
+pub mod file_pos_io;
 pub mod firewall_ctl;
 pub mod fs;
 mod fs_ioctl;
@@ -41,6 +43,7 @@ pub use compat::*;
 pub use epoll::*;
 pub use exec_sys::*;
 pub use fd_ops::*;
+pub use file_pos_io::*;
 pub use fs::*;
 pub use futex_sig::*;
 pub use link_sys::*;
@@ -164,6 +167,7 @@ pub const SYS_PSELECT6: u64 = 270;
 pub const SYS_PPOLL: u64 = 271;
 pub const SYS_SET_ROBUST_LIST: u64 = 273;
 pub const SYS_EPOLL_PWAIT: u64 = 281;
+pub const SYS_EVENTFD2: u64 = 290;
 pub const SYS_EPOLL_CREATE1: u64 = 291;
 pub const SYS_DUP3: u64 = 292;
 pub const SYS_PIPE2: u64 = 293;
@@ -313,8 +317,8 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
         SYS_MUNMAP => SyscallAction::Continue(sys_munmap(arg0, arg1 as usize) as u64),
         SYS_BRK => SyscallAction::Continue(sys_brk(arg0) as u64),
         SYS_IOCTL => SyscallAction::Continue(sys_ioctl(arg0, arg1, arg2) as u64),
-        SYS_PREAD64 => SyscallAction::Continue(sys_pread64(arg0, arg1, arg2 as usize, arg3 as usize) as u64),
-        SYS_PWRITE64 => SyscallAction::Continue(sys_pwrite64(arg0, arg1, arg2 as usize, arg3 as usize) as u64),
+        SYS_PREAD64 => SyscallAction::Continue(sys_pread64(arg0, arg1, arg2 as usize, arg3 as i64) as u64),
+        SYS_PWRITE64 => SyscallAction::Continue(sys_pwrite64(arg0, arg1, arg2 as usize, arg3 as i64) as u64),
         SYS_READV => pipe_io(sys_readv),
         SYS_WRITEV => pipe_io(sys_writev),
         SYS_ACCESS => SyscallAction::Continue(sys_access(arg0, arg1) as u64),
@@ -323,6 +327,7 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
         }
         SYS_PIPE => SyscallAction::Continue(sys_pipe2(arg0, 0) as u64),
         SYS_PIPE2 => SyscallAction::Continue(sys_pipe2(arg0, arg1) as u64),
+        SYS_EVENTFD2 => SyscallAction::Continue(sys_eventfd2(arg0 as u32, arg1) as u64),
         SYS_DUP => SyscallAction::Continue(sys_dup(arg0) as u64),
         SYS_DUP2 => SyscallAction::Continue(sys_dup2(arg0, arg1) as u64),
         SYS_DUP3 => SyscallAction::Continue(sys_dup3(arg0, arg1, arg2) as u64),

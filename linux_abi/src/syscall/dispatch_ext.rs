@@ -88,7 +88,7 @@ pub fn dispatch_ext_syscall(
         SYS_GETPPID => SyscallAction::Continue(ostd::scheduler::get_active_ppid()),
         SYS_GETPGRP => SyscallAction::Continue(sys_getpgrp() as u64),
         SYS_UMASK => SyscallAction::Continue(sys_umask(arg0) as u64),
-        SYS_FLOCK => SyscallAction::Continue(sys_flock(arg0, arg1) as u64),
+        SYS_FLOCK => sys_flock(arg0, arg1),
         SYS_GETTIMEOFDAY => SyscallAction::Continue(sys_gettimeofday(arg0, arg1) as u64),
         SYS_FSETXATTR | SYS_FGETXATTR | SYS_FLISTXATTR => {
             SyscallAction::Continue((-95i64) as u64) // -EOPNOTSUPP

@@ -187,6 +187,30 @@ pub fn sys_pipe2(pipefd_addr: u64, flags: u64) -> i64 {
     0
 }
 
+/// Linux `sys_eventfd2` (syscall 290): creates a bidirectional wakeup descriptor (`O_RDWR` pipe-backed)
+/// supporting `EFD_CLOEXEC` (`0x80000`), `EFD_NONBLOCK` (`0x800`), `read`/`write`, and `poll`/`epoll`.
+pub fn sys_eventfd2(initval: u32, flags: u64) -> i64 {
+    if (flags & !(0x80000 | 0x800 | 1)) != 0 {
+        return -22; // -EINVAL
+    }
+    let slot = ostd::scheduler::active_slot();
+    let pipe = alloc::sync::Arc::new(SpinLock::new(KernelPipe::new()));
+    if initval != 0 {
+        let _ = pipe.lock().write(&(initval as u64).to_le_bytes());
+    }
+    let fd = alloc_unified_fd();
+    let mut node = VfsDeviceNode::new_pipe(fd, pipe, false);
+    node.flags |= (flags & (0x80000 | 0x800)) | 2; // O_RDWR marks eventfd2 bidirectional
+    let owner = ostd::scheduler::slot_fd_owner(slot);
+    let mut map = PROCESS_FD_MAP.lock();
+    let table = map.entry(owner).or_insert_with(ProcessFdTable::new);
+    table.descriptors.insert(fd, node);
+    if fd >= table.next_fd {
+        table.next_fd = fd + 1;
+    }
+    fd as i64
+}
+
 fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 {
     if target > i32::MAX as u64 { return if find_free { -22 } else { -9 }; }
     let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
