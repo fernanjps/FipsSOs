@@ -9,13 +9,36 @@ namespace fipsos::ui {
 
 namespace {
 
-constexpr const char* kDirTabs[5] = {
-    "/mnt/fat0",
+constexpr int kDirTabCount = 6;
+constexpr const char* kDirTabs[kDirTabCount] = {
     "/mnt/ext2",
+    "/mnt/fat0",
+    "/mnt/usb0",
+    "/etc/fipsos",
     "/disk",
     "/bin",
-    "/usr/include",
 };
+constexpr const char* kDirTabLabels[kDirTabCount] = {
+    "ext2",
+    "fat0",
+    "usb0",
+    "etc",
+    "disk",
+    "bin",
+};
+bool s_tab_present[kDirTabCount] = {true, true, false, true, true, true};
+
+void probe_mounted_tabs() noexcept {
+    for (int t = 0; t < kDirTabCount; ++t) {
+        const int64_t dfd = fipsos::sys_openat(fipsos::AT_FDCWD, kDirTabs[t], fipsos::O_RDONLY, 0);
+        if (dfd >= 0) {
+            fipsos::sys_close(static_cast<uint64_t>(dfd));
+            s_tab_present[t] = true;
+        } else {
+            s_tab_present[t] = false;
+        }
+    }
+}
 
 bool has_suffix(const char* name, const char* suf) noexcept {
     const size_t n = str_len(name);
@@ -137,8 +160,9 @@ void explorer_load_directory(const char* path) noexcept {
     tp = fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), tp, "Explorador VFS Real (");
     tp = fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), tp, g_ui.exp_dir);
     fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), tp, ")");
+    probe_mounted_tabs();
     g_ui.exp_active_tab = -1;
-    for (int t = 0; t < 5; ++t) {
+    for (int t = 0; t < kDirTabCount; ++t) {
         if (str_eq(g_ui.exp_dir, kDirTabs[t])) {
             g_ui.exp_active_tab = t;
             break;
@@ -212,7 +236,7 @@ void explorer_load_directory(const char* path) noexcept {
 }
 
 void explorer_switch_dir_tab(int tab_idx) noexcept {
-    if (tab_idx < 0 || tab_idx >= 5) return;
+    if (tab_idx < 0 || tab_idx >= kDirTabCount) return;
     explorer_load_directory(kDirTabs[tab_idx]);
 }
 
@@ -366,14 +390,16 @@ void draw_win_explorer(const FloatingWindow& w, bool focused) noexcept {
     const int cy = w.y + 40;
     const int cw = w.w - 28;
 
-    const int tab_w = (cw - 24) / 5;
-    for (int t = 0; t < 5; ++t) {
-        const int tx = cx + t * (tab_w + 6);
+    const int tab_gap = 4;
+    const int tab_w = (cw - tab_gap * (kDirTabCount - 1)) / kDirTabCount;
+    for (int t = 0; t < kDirTabCount; ++t) {
+        const int tx = cx + t * (tab_w + tab_gap);
         const bool active = (g_ui.exp_active_tab == t);
-        draw_button(tx, cy, tab_w, 22, kDirTabs[t],
-                    active ? 0x362417 : 0x1D1628,
-                    active ? 0xF59E0B : 0x3E2F52,
-                    active ? 0xFEF3C7 : 0xCBD5E1);
+        const bool avail  = s_tab_present[t];
+        draw_button(tx, cy, tab_w, 22, kDirTabLabels[t],
+                    active ? 0x362417 : (avail ? 0x1D1628 : 0x14101C),
+                    active ? 0xF59E0B : (avail ? 0x5B4575 : 0x2E243C),
+                    active ? 0xFEF3C7 : (avail ? 0xE2E8F0 : 0x64748B));
     }
 
     const int bar_y = cy + 26;
@@ -461,9 +487,10 @@ bool explorer_handle_window_click(const FloatingWindow& w, int mx, int my) noexc
     const int cx = w.x + 14;
     const int cy = w.y + 40;
     const int cw = w.w - 28;
-    const int tab_w = (cw - 24) / 5;
-    for (int t = 0; t < 5; ++t) {
-        if (pt_in_rect(mx, my, cx + t * (tab_w + 6), cy, tab_w, 22)) {
+    const int tab_gap = 4;
+    const int tab_w = (cw - tab_gap * (kDirTabCount - 1)) / kDirTabCount;
+    for (int t = 0; t < kDirTabCount; ++t) {
+        if (pt_in_rect(mx, my, cx + t * (tab_w + tab_gap), cy, tab_w, 22)) {
             explorer_switch_dir_tab(t);
             return true;
         }

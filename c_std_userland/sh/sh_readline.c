@@ -4,6 +4,7 @@
  */
 
 #include "sh_readline.h"
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -37,7 +38,17 @@ int read_shell_line(char* buf, size_t max_len, const char* prompt) {
     while (1) {
         char c = 0;
         int n = read(0, &c, 1);
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR) {
+                pos = 0;
+                buf[0] = '\0';
+                printf("\n%s", prompt);
+                fflush(stdout);
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
             if (pos > 0) {
                 buf[pos] = '\0';
                 return (int)pos;

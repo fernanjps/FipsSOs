@@ -110,6 +110,8 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     let dns = net_cfg.dns;
     let net_mode = net_cfg.mode.as_str();
     let lease_secs = net_cfg.lease_secs;
+    let hda = ostd::bus::intel_hda::info();
+    let hda_state = crate::vfs::audio_dev::hda_status_label();
     let mode = if ostd::fb_console::is_desktop_mode() {
         "desktop"
     } else {
@@ -117,10 +119,11 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     };
 
     format!(
-        "{{\"version\":\"8.4.1-FipSOs\",\"banner\":\"FipSOs v8.4.1 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
+        "{{\"version\":\"8.5.0-FipSOs\",\"banner\":\"FipSOs v8.5 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
          \"thermal\":{{\"available\":{},\"celsius\":{},\"tj_max\":{},\"label\":\"{}\"}},\
+         \"audio\":{{\"present\":{},\"state\":\"{}\",\"sample_rate\":48000,\"frames_played\":{},\"last_lpib\":{}}},\
          \"network\":{{\"ip\":\"{}.{}.{}.{}\",\"netmask\":\"{}.{}.{}.{}\",\"gateway\":\"{}.{}.{}.{}\",\"dns\":\"{}.{}.{}.{}\",\"net_mode\":\"{}\",\"lease_secs\":{}}},\
          \"drivers\":{{\"nic_driver\":\"{}\",\"nic_link\":{},\"e1000e\":{},\"r8169\":{},\"rtl8139\":{},\"pending_nic\":\"{}\",\
          \"r8169_self_test\":{{\"passed\":{},\"checks\":{},\"total\":{}}},\
@@ -143,6 +146,10 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
         thermal.celsius,
         thermal.tj_max,
         json_escape(thermal.label),
+        hda.present && hda.oss > 0,
+        hda_state,
+        hda.frames_played,
+        hda.last_lpib,
         ip[0], ip[1], ip[2], ip[3],
         mask[0], mask[1], mask[2], mask[3],
         gw[0], gw[1], gw[2], gw[3],

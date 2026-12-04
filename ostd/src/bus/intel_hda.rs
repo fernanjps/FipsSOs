@@ -23,27 +23,30 @@ const REG_RIRBUBASE: u64 = 0x54;
 const REG_RIRBWP: u64 = 0x58;
 const REG_RINTCNT: u64 = 0x5A;
 const REG_RIRBCTL: u64 = 0x5C;
+const REG_RIRBSTS: u64 = 0x5D;
 const REG_RIRBSIZE: u64 = 0x5E;
 
-const SD_OFF_CTL: u64 = 0x00;
-const SD_OFF_STS: u64 = 0x03;
-const SD_OFF_LPIB: u64 = 0x04;
-const SD_OFF_CBL: u64 = 0x08;
-const SD_OFF_LVI: u64 = 0x0C;
-const SD_OFF_FMT: u64 = 0x12;
-const SD_OFF_BDLPL: u64 = 0x18;
-const SD_OFF_BDLPU: u64 = 0x1C;
+pub(super) const SD_OFF_CTL: u64 = 0x00;
+pub(super) const SD_OFF_STS: u64 = 0x03;
+pub(super) const SD_OFF_LPIB: u64 = 0x04;
+pub(super) const SD_OFF_CBL: u64 = 0x08;
+pub(super) const SD_OFF_LVI: u64 = 0x0C;
+pub(super) const SD_OFF_FMT: u64 = 0x12;
+pub(super) const SD_OFF_BDLPL: u64 = 0x18;
+pub(super) const SD_OFF_BDLPU: u64 = 0x1C;
 
 const HDA_MMIO_SIZE: usize = 0x4000;
-const PCM_DMA_BYTES: usize = 16 * 1024;
-const FMT_48KHZ_16BIT_2CH: u16 = 0x0011;
+pub(super) const PCM_DMA_BYTES: usize = 16 * 1024;
+pub(super) const FMT_48KHZ_16BIT_2CH: u16 = 0x0011;
+
+pub use super::intel_hda_pcm::{HdaPlayStats, play_pcm_stats, play_test_tone, read_pcm};
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
-struct BdlEntry {
-    addr: u64,
-    len: u32,
-    ioc: u32,
+pub(super) struct BdlEntry {
+    pub(super) addr: u64,
+    pub(super) len: u32,
+    pub(super) ioc: u32,
 }
 
 /// Hardware telemetry and codec state for an Intel HDA controller.
@@ -63,6 +66,8 @@ pub struct HdaInfo {
     pub oss: u8,
     pub frames_played: u64,
     pub frames_captured: u64,
+    pub last_lpib: u32,
+    pub streams_played: u32,
 }
 
 impl HdaInfo {
@@ -82,24 +87,26 @@ impl HdaInfo {
             oss: 0,
             frames_played: 0,
             frames_captured: 0,
+            last_lpib: 0,
+            streams_played: 0,
         }
     }
 }
 
-struct HdaController {
-    info: HdaInfo,
-    mmio: VirtAddr,
+pub(super) struct HdaController {
+    pub(super) info: HdaInfo,
+    pub(super) mmio: VirtAddr,
     corb_dma: Option<DmaBuffer>,
     rirb_dma: Option<DmaBuffer>,
-    bdl_dma: Option<DmaBuffer>,
-    pcm_dma: Option<DmaBuffer>,
-    in_bdl_dma: Option<DmaBuffer>,
-    in_pcm_dma: Option<DmaBuffer>,
+    pub(super) bdl_dma: Option<DmaBuffer>,
+    pub(super) pcm_dma: Option<DmaBuffer>,
+    pub(super) in_bdl_dma: Option<DmaBuffer>,
+    pub(super) in_pcm_dma: Option<DmaBuffer>,
     corb_wp: u16,
     rirb_rp: u16,
 }
 
-static HDA: SpinLock<HdaController> = SpinLock::new(HdaController {
+pub(super) static HDA: SpinLock<HdaController> = SpinLock::new(HdaController {
     info: HdaInfo::empty(),
     mmio: 0,
     corb_dma: None,
@@ -113,32 +120,32 @@ static HDA: SpinLock<HdaController> = SpinLock::new(HdaController {
 });
 
 #[inline]
-unsafe fn mmio_r8(base: VirtAddr, off: u64) -> u8 {
+pub(super) unsafe fn mmio_r8(base: VirtAddr, off: u64) -> u8 {
     read_volatile((base + off) as *const u8)
 }
 
 #[inline]
-unsafe fn mmio_w8(base: VirtAddr, off: u64, v: u8) {
+pub(super) unsafe fn mmio_w8(base: VirtAddr, off: u64, v: u8) {
     write_volatile((base + off) as *mut u8, v);
 }
 
 #[inline]
-unsafe fn mmio_r16(base: VirtAddr, off: u64) -> u16 {
+pub(super) unsafe fn mmio_r16(base: VirtAddr, off: u64) -> u16 {
     read_volatile((base + off) as *const u16)
 }
 
 #[inline]
-unsafe fn mmio_w16(base: VirtAddr, off: u64, v: u16) {
+pub(super) unsafe fn mmio_w16(base: VirtAddr, off: u64, v: u16) {
     write_volatile((base + off) as *mut u16, v);
 }
 
 #[inline]
-unsafe fn mmio_r32(base: VirtAddr, off: u64) -> u32 {
+pub(super) unsafe fn mmio_r32(base: VirtAddr, off: u64) -> u32 {
     read_volatile((base + off) as *const u32)
 }
 
 #[inline]
-unsafe fn mmio_w32(base: VirtAddr, off: u64, v: u32) {
+pub(super) unsafe fn mmio_w32(base: VirtAddr, off: u64, v: u32) {
     write_volatile((base + off) as *mut u32, v);
 }
 
@@ -206,7 +213,8 @@ unsafe fn setup_corb_rirb(ctl: &mut HdaController) -> bool {
     mmio_w32(mmio, REG_RIRBLBASE, r_phys as u32);
     mmio_w32(mmio, REG_RIRBUBASE, (r_phys >> 32) as u32);
     mmio_w16(mmio, REG_RIRBWP, 0x8000);
-    mmio_w16(mmio, REG_RINTCNT, 1);
+    mmio_w16(mmio, REG_RINTCNT, 0xFF);
+    mmio_w8(mmio, REG_RIRBSTS, 0x05);
     ctl.rirb_rp = 0;
 
     mmio_w8(mmio, REG_CORBCTL, 0x02);
@@ -229,6 +237,7 @@ unsafe fn send_verb(ctl: &mut HdaController, codec: u8, nid: u8, verb: u32) -> O
         let wp = mmio_r16(ctl.mmio, REG_RIRBWP) & 0xFF;
         if wp != ctl.rirb_rp {
             ctl.rirb_rp = (ctl.rirb_rp + 1) & 0xFF;
+            mmio_w8(ctl.mmio, REG_RIRBSTS, 0x05);
             let mut buf = [0u8; 8];
             let _ = rirb.read_bytes((ctl.rirb_rp as usize) * 8, &mut buf);
             return Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]));
@@ -388,6 +397,8 @@ pub fn init() {
             oss,
             frames_played: 0,
             frames_captured: 0,
+            last_lpib: 0,
+            streams_played: 0,
         };
         crate::early_println!(
             "[ostd::hda] Intel HDA {:04x}:{:04x} BAR0={:#x} | CORB/RIRB DMA OK | STATESTS={:#x} Codec={} DAC={} PinOut={} ADC={} PinIn={} (ISS={}, OSS={})",
@@ -397,111 +408,10 @@ pub fn init() {
     }
 }
 
-unsafe fn run_stream_dma(
-    mmio: VirtAddr,
-    sd_base: u64,
-    stream_tag: u32,
-    bdl: &DmaBuffer,
-    pcm_phys: u64,
-    cbl_len: usize,
-) {
-    let half = (cbl_len / 2) as u32;
-    let e0 = BdlEntry { addr: pcm_phys, len: half, ioc: 0 };
-    let e1 = BdlEntry { addr: pcm_phys + half as u64, len: (cbl_len as u32) - half, ioc: 1 };
-    // SAFETY: `BdlEntry` is `#[repr(C, packed)]` and exactly 16 bytes with no invalid bit patterns.
-    let b0: [u8; 16] = core::mem::transmute(e0);
-    // SAFETY: Same 16-byte POD layout as `b0`.
-    let b1: [u8; 16] = core::mem::transmute(e1);
-    let _ = bdl.write_bytes(0, &b0);
-    let _ = bdl.write_bytes(16, &b1);
-    let bdl_phys = bdl.paddr();
-
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, 0x01); // SRST=1
-    let srst_set_dl = crate::time::tsc_deadline_ms(25);
-    while !crate::time::tsc_expired(srst_set_dl) {
-        if (mmio_r32(mmio, sd_base + SD_OFF_CTL) & 1) != 0 { break; }
-        core::hint::spin_loop();
-    }
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, 0x00); // SRST=0
-    let srst_clr_dl = crate::time::tsc_deadline_ms(25);
-    while !crate::time::tsc_expired(srst_clr_dl) {
-        if (mmio_r32(mmio, sd_base + SD_OFF_CTL) & 1) == 0 { break; }
-        core::hint::spin_loop();
-    }
-    mmio_w8(mmio, sd_base + SD_OFF_STS, 0x1C);
-    mmio_w32(mmio, sd_base + SD_OFF_CBL, cbl_len as u32);
-    mmio_w16(mmio, sd_base + SD_OFF_LVI, 1);
-    mmio_w16(mmio, sd_base + SD_OFF_FMT, FMT_48KHZ_16BIT_2CH);
-    mmio_w32(mmio, sd_base + SD_OFF_BDLPL, bdl_phys as u32);
-    mmio_w32(mmio, sd_base + SD_OFF_BDLPU, (bdl_phys >> 32) as u32);
-    fence(Ordering::SeqCst);
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, (stream_tag << 20) | 0x02); // RUN=1
-    let lpib_dl = crate::time::tsc_deadline_ms(25);
-    while !crate::time::tsc_expired(lpib_dl) {
-        if mmio_r32(mmio, sd_base + SD_OFF_LPIB) > 0 { break; }
-        core::hint::spin_loop();
-    }
-}
-
 /// Plays raw PCM samples over the Intel HDA output stream (`OSD0`) BDL DMA engine.
 /// Returns `Err(-19)` (`-ENODEV`) if no Intel HDA controller is present.
 pub fn play_pcm(data: &[u8]) -> Result<usize, i64> {
-    let mut ctl = HDA.lock();
-    if !ctl.info.present || ctl.info.oss == 0 {
-        return Err(-19); // -ENODEV
-    }
-    if data.is_empty() {
-        return Ok(0);
-    }
-    let sd_base = 0x80 + (ctl.info.iss as u64) * 0x20;
-    let copy_len = data.len().min(PCM_DMA_BYTES);
-    let cbl_len = copy_len.max(64).min(PCM_DMA_BYTES) & !3;
-    let pcm_phys = {
-        let pcm = ctl.pcm_dma.as_ref().ok_or(-19i64)?;
-        let _ = pcm.write_bytes(0, &data[..copy_len]);
-        pcm.paddr()
-    };
-    let mmio = ctl.mmio;
-    {
-        let bdl = ctl.bdl_dma.as_ref().ok_or(-19i64)?;
-        // SAFETY: Configuring HDA output stream descriptor registers mapped at `mmio`.
-        unsafe { run_stream_dma(mmio, sd_base, 1, bdl, pcm_phys, cbl_len); }
-    }
-    ctl.info.frames_played = ctl.info.frames_played.saturating_add(copy_len as u64);
-    Ok(copy_len)
-}
-
-/// Captures raw PCM samples from the Intel HDA input stream (`ISD0`) BDL DMA engine.
-/// Returns `Err(-19)` (`-ENODEV`) if no Intel HDA controller or input stream is present.
-pub fn read_pcm(dst: &mut [u8]) -> Result<usize, i64> {
-    let mut ctl = HDA.lock();
-    if !ctl.info.present || ctl.info.iss == 0 {
-        return Err(-19); // -ENODEV
-    }
-    if dst.is_empty() {
-        return Ok(0);
-    }
-    let sd_base = 0x80u64; // ISD0 is always the first stream descriptor at MMIO + 0x80
-    let copy_len = dst.len().min(PCM_DMA_BYTES);
-    let cbl_len = copy_len.max(64).min(PCM_DMA_BYTES) & !3;
-    let pcm_phys = ctl.in_pcm_dma.as_ref().ok_or(-19i64)?.paddr();
-    let mmio = ctl.mmio;
-    {
-        let bdl = ctl.in_bdl_dma.as_ref().ok_or(-19i64)?;
-        // SAFETY: Configuring HDA input stream descriptor `ISD0` mapped at `mmio`.
-        unsafe {
-            run_stream_dma(mmio, sd_base, 2, bdl, pcm_phys, cbl_len);
-            crate::time::tsc_delay_us(500);
-            mmio_w32(mmio, sd_base + SD_OFF_CTL, 2 << 20); // Stop ISD0 after burst capture
-        }
-    }
-    fence(Ordering::SeqCst);
-    {
-        let pcm = ctl.in_pcm_dma.as_ref().ok_or(-19i64)?;
-        let _ = pcm.read_bytes(0, &mut dst[..copy_len]);
-    }
-    ctl.info.frames_captured = ctl.info.frames_captured.saturating_add(copy_len as u64);
-    Ok(copy_len)
+    play_pcm_stats(data).map(|s| s.bytes_played)
 }
 
 /// Returns the current Intel HDA controller and codec telemetry snapshot.

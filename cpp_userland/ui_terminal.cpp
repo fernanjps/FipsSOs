@@ -1,4 +1,5 @@
 #include "ui_terminal.hpp"
+#include "ui_pty_term.hpp"
 #include "ui_wm.hpp"
 #include "ui_explorer.hpp"
 #include "ui_apps.hpp"
@@ -143,7 +144,7 @@ void terminal_init() noexcept {
     g_ui.term_input_len  = 0;
     g_ui.term_line_count = 0;
     g_ui.term_scroll     = 0;
-    terminal_append_line("FipSOs v8.4.1 Terminal Integrada (C++20 | /mnt/fat0 | /mnt/ext2)");
+    terminal_append_line("FipSOs v8.5 Terminal Integrada (PTY /dev/ptmx | C++20 | /mnt/fat0 | /mnt/ext2)");
     terminal_append_line("Escribe 'help' para comandos o 'lua'/'tcc'/'ls'/'theme'.");
 }
 
@@ -157,6 +158,10 @@ void terminal_flush_keys() noexcept {
 }
 
 void terminal_scroll(int delta) noexcept {
+    if (pty_term_is_active()) {
+        pty_term_scroll(delta);
+        return;
+    }
     const int max_scroll = max_i(0, g_ui.term_line_count - kTermVisibleRows);
     g_ui.term_scroll = clamp_i(g_ui.term_scroll + delta, 0, max_scroll);
 }
@@ -306,6 +311,14 @@ void terminal_exec_command(const char* cmdline) noexcept {
 }
 
 void terminal_handle_key(uint8_t key) noexcept {
+    if (pty_term_is_active()) {
+        if (key == 0x16U) { // Ctrl+V: pegar en el PTY
+            pty_term_send_str(clipboard_get());
+            return;
+        }
+        pty_term_send_key(key);
+        return;
+    }
     if (key == 0x03U) { // Ctrl+C: copiar entrada actual o ultima linea
         if (g_ui.term_input_len > 0) {
             clipboard_set_cstr(g_ui.term_input);
@@ -353,6 +366,10 @@ void terminal_handle_key(uint8_t key) noexcept {
 }
 
 void draw_win_terminal(const FloatingWindow& w, bool focused) noexcept {
+    if (pty_term_is_active()) {
+        pty_term_draw(w, focused);
+        return;
+    }
     draw_window_chrome(w, focused);
     const int bx     = w.x + 14;
     const int by     = w.y + 42;
@@ -395,11 +412,13 @@ void draw_win_terminal(const FloatingWindow& w, bool focused) noexcept {
 bool terminal_handle_window_click(const FloatingWindow& w, int mx, int my) noexcept {
     const int btn_y = w.y + w.h - 34;
     if (pt_in_rect(mx, my, w.x + 14, btn_y, 92, 24)) {
-        terminal_handle_key('\n');
+        if (pty_term_is_active()) pty_term_send_key(0x03U);
+        else                      terminal_handle_key('\n');
         return true;
     }
     if (pt_in_rect(mx, my, w.x + 114, btn_y, 82, 24)) {
-        terminal_exec_command("clear");
+        if (pty_term_is_active()) pty_term_clear();
+        else                      terminal_exec_command("clear");
         return true;
     }
     if (pt_in_rect(mx, my, w.x + 204, btn_y, 76, 24)) {

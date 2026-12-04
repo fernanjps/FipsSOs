@@ -115,7 +115,7 @@ cpp_user:
 	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/fips_hello_win.cpp $(LIBFIPSOS_WM_O) -o $(FIPS_HELLO_ELF)
 	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -Icpp_userland -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/fips_editor.cpp $(LIBFIPSOS_WM_O) -o $(FIPS_EDITOR_ELF)
 	$(CC) -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -no-pie -nostdlib -O2 -Wall -Wextra -Werror -Ilibs/libfipsos -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 c_std_userland/fips_c_demo.c $(LIBFIPSOS_WM_O) -o $(FIPS_C_DEMO_ELF)
-	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -T cpp_userland/linker_desktop_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/desktop_ui.cpp cpp_userland/ui_renderer.cpp cpp_userland/ui_wallpaper.cpp cpp_userland/ui_split_dock.cpp cpp_userland/ui_start_menu.cpp cpp_userland/ui_app_manifest.cpp cpp_userland/ui_wm.cpp cpp_userland/ui_explorer.cpp cpp_userland/ui_apps.cpp cpp_userland/ui_live_monitor.cpp cpp_userland/ui_terminal.cpp cpp_userland/ui_security.cpp cpp_userland/ui_ipc_server.cpp cpp_userland/ui_ipc_proto.cpp -o $(DESKTOP_UI_ELF)
+	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -T cpp_userland/linker_desktop_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/desktop_ui.cpp cpp_userland/ui_renderer.cpp cpp_userland/ui_wallpaper.cpp cpp_userland/ui_split_dock.cpp cpp_userland/ui_start_menu.cpp cpp_userland/ui_app_manifest.cpp cpp_userland/ui_wm.cpp cpp_userland/ui_explorer.cpp cpp_userland/ui_apps.cpp cpp_userland/ui_live_monitor.cpp cpp_userland/ui_terminal.cpp cpp_userland/ui_pty_term.cpp cpp_userland/ui_login.cpp cpp_userland/ui_security.cpp cpp_userland/ui_ipc_server.cpp cpp_userland/ui_ipc_proto.cpp -o $(DESKTOP_UI_ELF)
 
 goose_userland/%.gen.c: goose_userland/%.goose
 	@if command -v goose >/dev/null 2>&1; then \
@@ -133,7 +133,7 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
-	printf "[MOTD] Bienvenido a FipSOs v8.4.1 Framekernel (x86_64 SMP | PTY | termios | SIGWINCH | Alpine Interactive)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "[MOTD] Bienvenido a FipSOs v8.5 Framekernel (x86_64 SMP | DirtyRects | PTY Terminal | Intel HDA PCM | Login)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf

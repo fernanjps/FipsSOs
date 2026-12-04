@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v8.4.1)
+# FipSOs Architecture & Phase History (v0.1 – v8.5)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -291,6 +291,21 @@ VMIN con VTIME usa el último byte recibido para el plazo entre bytes. Poll, ppo
 ceden la CPU mientras esperan. La sonda nativa llena los 16 slots, termina a su propietario
 con SIGKILL y vuelve a abrir los 16 pares. La suite mide los frames físicos antes y después
 de esa sonda y de una sesión interactiva de Alpine.
+
+### v8.5 — Experiencia de Escritorio de Uso Real: Dirty Rects, Terminal Gráfica sobre PTY Real, Audio PCM Intel HDA (`/dev/dsp`), Login Gráfico y Explorador Multi-Volumen
+
+- **Compositor con Regiones Sucias (`DirtyRectList`) y Telemetría (`cpp_userland/ui_dirty.hpp`, `ui_renderer.{hpp,cpp}`, `ui_wm.cpp`, `desktop_ui.cpp`):**
+  - Introdujo el acumulador acotado `DirtyRectList` (hasta 16 rectángulos con fusión de regiones solapadas/adyacentes y colapso automático a `full_redraw` si supera 75% de pantalla o 16 regiones) para limitar `FB_IOCTL_FLIP_BUFFER` a las áreas modificadas (arrastre de ventanas, teclas/salida de terminal, actualizaciones de dock y monitor).
+  - Expuso telemetría de render al cierre (`[desktop_ui::dirty] dirty_blits=... full_blits=... saved_bytes=... copied_bytes=...`) manteniendo `full_redraw` en cambios de wallpaper/tema y apertura/cierre de ventanas.
+- **Terminal Gráfica sobre PTY Real (`cpp_userland/ui_pty_term.{hpp,cpp}`, `ui_terminal.cpp`, `desktop_ui.cpp`, `c_std_userland/{fipsos_sh,sh/sh_readline}.c`):**
+  - Conectó la terminal del escritorio a un par PTY real (`/dev/ptmx` -> `TIOCGPTN` -> `TIOCSPTLCK(0)` -> `/dev/pts/N`) lanzando `/bin/fipsos_sh.elf --pty` en un hijo con `setsid()` + `TIOCSCTTY` + `stdin/stdout/stderr` enlazados al slave, drenado de forma no bloqueante vía `poll(POLLIN, 0)` + `O_NONBLOCK`.
+  - Propagó pulsaciones (incluyendo `Ctrl+C` -> `0x03`, `Ctrl+D` -> `0x04`, Backspace, flechas ANSI) y geometría `TIOCSWINSZ` (`SIGWINCH`), con emulador ANSI básico (colores SGR, limpieza, cursor y scroll) y recolección determinista (`close(master_fd)` + `waitpid`) con `UsedFr delta = +0 frames`, conservando compatibilidad con `[ui_terminal::exec]`.
+- **Audio PCM Real sobre Intel HDA (`/dev/dsp`) (`ostd/src/bus/{intel_hda,intel_hda_pcm}.rs`, `linux_abi/src/vfs/{audio_dev,devfs_sysfs,mount,ops}.rs`, `linux_abi/src/syscall/{fs,web_panel_api}.rs`, `c_std_userland/beep.c`):**
+  - Modularizó el motor PCM DMA en `intel_hda_pcm.rs` con BDL alineado a 128 bytes, streaming 48 kHz 16-bit estéreo por trozos acotados, verificación real de avance de `LPIB`, detención limpia (`RUN=0`) y generador sinusoidal zero-heap (~200 ms).
+  - Expuso `/dev/dsp` (`write()` PCM S16LE + `DSP_IOCTL_GET_STATUS` / `DSP_IOCTL_PLAY_TONE` / `DSP_IOCTL_SET_RATE`), comando `audio test` / `beep --hda`, y estado en vivo `Intel HDA PCM: READY/PLAYED/OFF` en `/sys/fipsos/hwmon` y `GET /api/status`.
+- **Login Gráfico Opcional, Explorador Multi-Volumen y Sincronización `FipSOs v8.5` (`cpp_userland/ui_login.{hpp,cpp}`, `ui_explorer.cpp`, `test_v85_desktop_pty_hda.py`):**
+  - Añadió pantalla de login gráfica oscura activable vía `--login` o `fipsos.cfg` (`login=on`) con verificación en tiempo constante contra `/etc/fipsos/users.conf` (o credencial por defecto `fipsos`), manteniendo `gui` directo al escritorio para retrocompatibilidad.
+  - Amplió el Explorador VFS con pestañas dinámicas multi-volumen (`/mnt/ext2`, `/mnt/fat0`, `/mnt/usb0`, `/etc/fipsos`, `/disk`, `/bin`) y atajo `Super+U` para `/mnt/usb0`, sincronizando banners, `uname` (`8.5.0-FipSOs`) y Panel Web a `FipSOs v8.5`.
 
 ---
 

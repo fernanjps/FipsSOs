@@ -193,6 +193,7 @@ impl CapabilityVfs {
             PATH_DEV_RANDOM,
             PATH_DEV_TTY,
             PATH_DEV_PTMX,
+            super::audio_dev::PATH_DSP,
         ] {
             self.record_parent_dirs(dev_path);
             self.register_file(String::from(dev_path), kernel_objects::HandleId::null(), 0, true);

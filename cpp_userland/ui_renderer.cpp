@@ -113,6 +113,25 @@ size_t fmt_u32(char* buf, size_t pos, uint32_t val, size_t cap) noexcept {
     return pos;
 }
 
+size_t fmt_u64(char* buf, size_t pos, uint64_t val, size_t cap) noexcept {
+    if (cap == 0) return pos;
+    char tmp[24];
+    size_t n = 0;
+    if (val == 0ULL) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0ULL && n < sizeof(tmp)) {
+            tmp[n++] = static_cast<char>('0' + static_cast<uint32_t>(val % 10ULL));
+            val /= 10ULL;
+        }
+    }
+    while (n > 0 && pos + 1 < cap) {
+        buf[pos++] = tmp[--n];
+    }
+    if (pos < cap) buf[pos] = '\0';
+    return pos;
+}
+
 size_t fmt_u32_pad2(char* buf, size_t pos, uint32_t val, size_t cap) noexcept {
     if (cap < 2) return pos;
     if (val < 10U && pos + 1 < cap) {
@@ -451,6 +470,7 @@ void recompute_sphere_tile() noexcept {
 }
 
 void flip_full() noexcept {
+    g_ui.dirty.record_full_blit();
     fipsos::sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), fipsos::FB_IOCTL_FLIP_BUFFER, 0ULL);
 }
 
@@ -460,13 +480,39 @@ void flip_dirty_rect(const Rect& r) noexcept {
     const int x1 = clamp_i(r.x + r.w, 0, g_ui.screen_w);
     const int y1 = clamp_i(r.y + r.h, 0, g_ui.screen_h);
     if (x0 >= x1 || y0 >= y1) return;
+    const int rw = x1 - x0;
+    const int rh = y1 - y0;
+    g_ui.dirty.record_dirty_blit(rw, rh, g_ui.screen_h, g_ui.fb_pitch);
     const uint64_t packed = fipsos::pack_dirty_rect(
         static_cast<uint16_t>(x0),
         static_cast<uint16_t>(y0),
-        static_cast<uint16_t>(x1 - x0),
-        static_cast<uint16_t>(y1 - y0)
+        static_cast<uint16_t>(rw),
+        static_cast<uint16_t>(rh)
     );
     fipsos::sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), fipsos::FB_IOCTL_FLIP_BUFFER, packed);
+}
+
+void mark_dirty(const Rect& r) noexcept {
+    g_ui.dirty.add(r, g_ui.screen_w, g_ui.screen_h);
+}
+
+void mark_full_redraw() noexcept {
+    g_ui.dirty.mark_full();
+}
+
+void log_dirty_telemetry() noexcept {
+    char line[160];
+    size_t p = 0;
+    p = fmt_str_cap(line, sizeof(line), p, "[desktop_ui::dirty] dirty_blits=");
+    p = fmt_u64(line, p, g_ui.dirty.dirty_blits, sizeof(line));
+    p = fmt_str_cap(line, sizeof(line), p, " full_blits=");
+    p = fmt_u64(line, p, g_ui.dirty.full_blits, sizeof(line));
+    p = fmt_str_cap(line, sizeof(line), p, " saved_bytes=");
+    p = fmt_u64(line, p, g_ui.dirty.bytes_saved, sizeof(line));
+    p = fmt_str_cap(line, sizeof(line), p, " copied_bytes=");
+    p = fmt_u64(line, p, g_ui.dirty.dirty_bytes_copied, sizeof(line));
+    p = fmt_str_cap(line, sizeof(line), p, "\n");
+    fipsos::sys_write(fipsos::FD_STDOUT, line, p);
 }
 
 } // namespace fipsos::ui

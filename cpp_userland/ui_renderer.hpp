@@ -1,5 +1,6 @@
 #pragma once
 #include "fipsos_abi.hpp"
+#include "ui_dirty.hpp"
 
 namespace fipsos::ui {
 
@@ -67,21 +68,6 @@ inline int max_i(int a, int b) noexcept {
     return (a > b) ? a : b;
 }
 
-struct Rect {
-    int x;
-    int y;
-    int w;
-    int h;
-};
-
-inline bool pt_in_rect(int px, int py, int rx, int ry, int rw, int rh) noexcept {
-    return px >= rx && px < (rx + rw) && py >= ry && py < (ry + rh);
-}
-
-inline bool rects_intersect(const Rect& a, const Rect& b) noexcept {
-    return !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y);
-}
-
 struct FloatingWindow {
     int         id;
     int         x;
@@ -117,6 +103,7 @@ struct CompositorState {
     int64_t   pid;
 
     Rect clip;
+    DirtyRectList dirty;
 
     static constexpr int kMaxW = 2560;
     static constexpr int kMaxH = 1600;
@@ -260,6 +247,7 @@ void   set_cstr(char* dst, size_t cap, const char* src) noexcept;
 size_t fmt_str(char* buf, size_t pos, const char* s) noexcept;
 size_t fmt_str_cap(char* buf, size_t cap, size_t pos, const char* s) noexcept;
 size_t fmt_u32(char* buf, size_t pos, uint32_t val, size_t cap = 128) noexcept;
+size_t fmt_u64(char* buf, size_t pos, uint64_t val, size_t cap = 128) noexcept;
 size_t fmt_u32_pad2(char* buf, size_t pos, uint32_t val, size_t cap = 128) noexcept;
 size_t fmt_hex_byte(char* buf, size_t pos, uint8_t b, size_t cap = 128) noexcept;
 size_t fmt_hex_u64(char* buf, size_t pos, uint64_t val, size_t cap = 128) noexcept;
@@ -330,5 +318,9 @@ void destroy_wallpaper_buf() noexcept;
 void recompute_sphere_tile() noexcept;
 void flip_full() noexcept;
 void flip_dirty_rect(const Rect& r) noexcept;
+void mark_dirty(const Rect& r) noexcept;
+void mark_full_redraw() noexcept;
+void flush_dirty_regions() noexcept;
+void log_dirty_telemetry() noexcept;
 
 } // namespace fipsos::ui

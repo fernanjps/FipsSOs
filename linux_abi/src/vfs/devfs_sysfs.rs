@@ -227,8 +227,19 @@ pub fn build_hwmon_text() -> String {
         "NO LINK"
     };
 
+    let hda_info = ostd::bus::intel_hda::info();
+    let hda_state = super::audio_dev::hda_status_label();
+    let hda_str = if hda_info.present && hda_info.oss > 0 {
+        alloc::format!(
+            "{} (48000Hz S16LE 2ch, DAC={}, PinOut={}, frames={}, LPIB={})",
+            hda_state, hda_info.dac_nid, hda_info.pin_nid, hda_info.frames_played, hda_info.last_lpib
+        )
+    } else {
+        alloc::string::String::from("OFF")
+    };
+
     let text = alloc::format!(
-        "[HWMON] FipSOs v8.4.1 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v8.5 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -246,6 +257,7 @@ pub fn build_hwmon_text() -> String {
            - [GPU]  Limine Framebuffer          : {}\n\
            - [USB]  Host Controllers (PCIe)    : {}\n\
            - [USB-MSC] Mass Storage BOT/SCSI    : {}\n\
+           - [HDA]  Intel HDA PCM               : {}\n\
            - [SIMD] Motor SSE2/AVX Engine C11   : {}\n\
            - [IPC]  Anillos VMO Zero-Syscall    : ACTIVO (/dev/shm/io_ring, /dev/ipc/ring0)\n\
            - [PWR]  Bateria ACPI/EC (BAT0)     : {} ({}, AC: {}, Perfil: {}, Boost: {})\n\
@@ -335,6 +347,7 @@ pub fn build_hwmon_text() -> String {
         if sensors.fb0_ok { "ACTIVO (Doble Buffer DMA)" } else { "INACTIVO" },
         usb_str,
         msc_str,
+        hda_str,
         if sensors.npu_ok { "ACTIVO (FP32 SSE2 FfiJail)" } else { "INACTIVO" },
         bat.capacity_pct.map_or_else(
             || alloc::string::String::from("N/A"),
@@ -361,7 +374,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 8.4.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #21 SMP\n",
+        "FipSOs version 8.5.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #22 SMP\n",
     )
 }
 

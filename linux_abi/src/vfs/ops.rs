@@ -204,6 +204,9 @@ impl CapabilityVfs {
         if node.path == PATH_AUDIO {
             return ostd::arch::x86_64::audio::read_audio(dst);
         }
+        if node.path == super::audio_dev::PATH_DSP {
+            return super::audio_dev::read_dsp(dst);
+        }
         if let Some(target) = super::block_dev::resolve_block_target(&node.path) {
             let n = super::block_dev::read_block_target_bytes(target, node.position() as u64, dst).map_err(|_| -5i64)?;
             node.advance(n);
@@ -261,6 +264,9 @@ impl CapabilityVfs {
         }
         if node.path == PATH_AUDIO {
             return ostd::arch::x86_64::audio::write_audio(src);
+        }
+        if node.path == super::audio_dev::PATH_DSP {
+            return super::audio_dev::write_dsp(src);
         }
         if let Some(target) = super::block_dev::resolve_block_target(&node.path) {
             let n = super::block_dev::write_block_target_bytes(target, node.position() as u64, src).map_err(|_| -5i64)?;

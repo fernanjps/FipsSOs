@@ -7,6 +7,8 @@
  * - fipsos_sh.c: Main REPL, pipe parsing, redirection & process execution
  */
 
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +19,19 @@
 #include <sys/wait.h>
 #include "sh/sh_readline.h"
 #include "sh/sh_builtins.h"
+
+static volatile sig_atomic_t g_sh_sigint = 0;
+static volatile sig_atomic_t g_sh_winch = 0;
+
+static void sh_on_sigint(int sig) {
+    (void)sig;
+    g_sh_sigint = 1;
+}
+
+static void sh_on_sigwinch(int sig) {
+    (void)sig;
+    g_sh_winch = 1;
+}
 
 #define MAX_LINE 512
 #define MAX_ARGS 32
@@ -102,7 +117,21 @@ static int execute_command(int argc, char** argv) {
 
     /* 2. Program shortcut aliases */
     char binary_path[256];
-    if (strcmp(cmd, "gui") == 0 || strcmp(cmd, "desktop") == 0) {
+    char* audio_argv[5];
+    if (strcmp(cmd, "audio") == 0) {
+        snprintf(binary_path, sizeof(binary_path), "/bin/beep");
+        audio_argv[0] = "/bin/beep";
+        if (argc >= 2 && strcmp(argv[1], "test") == 0) {
+            audio_argv[1] = "--hda";
+            audio_argv[2] = (argc >= 3) ? argv[2] : NULL;
+            audio_argv[3] = (argc >= 4) ? argv[3] : NULL;
+            audio_argv[4] = NULL;
+        } else {
+            audio_argv[1] = "--status";
+            audio_argv[2] = NULL;
+        }
+        argv = audio_argv;
+    } else if (strcmp(cmd, "gui") == 0 || strcmp(cmd, "desktop") == 0) {
         snprintf(binary_path, sizeof(binary_path), "/bin/desktop_ui.elf");
     } else if (strcmp(cmd, "capp") == 0) {
         snprintf(binary_path, sizeof(binary_path), "/bin/c_std_app.elf");
@@ -110,7 +139,7 @@ static int execute_command(int argc, char** argv) {
         snprintf(binary_path, sizeof(binary_path), "/bin/npu_infer.elf");
     } else if (strcmp(cmd, "avatar") == 0 || strcmp(cmd, "cpp") == 0) {
         snprintf(binary_path, sizeof(binary_path), "/bin/avatar_cpp.elf");
-    } else if (strcmp(cmd, "busybox") == 0 || strcmp(cmd, "nproc") == 0) {
+    } else if (strcmp(cmd, "busybox") == 0 || strcmp(cmd, "nproc") == 0 || strcmp(cmd, "sleep") == 0) {
         snprintf(binary_path, sizeof(binary_path), "/bin/busybox");
     } else if (strcmp(cmd, "fault") == 0) {
         snprintf(binary_path, sizeof(binary_path), "/bin/fault_test.elf");
@@ -179,7 +208,7 @@ static int execute_command(int argc, char** argv) {
             printf("[bg] PID=%d\n", (int)pid);
         } else {
             int wstatus = 0;
-            waitpid(pid, &wstatus, 0);
+            while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
             if (strcmp(cmd, "gui") == 0 || strcmp(cmd, "desktop") == 0) {
                 printf("\n\033[1;32m[fipsos_sh]\033[0m Sesion de escritorio cerrada. Consola TTY 1280x800 restaurada OK.\n");
             }
@@ -260,12 +289,24 @@ static int execute_pipeline(char* left_cmd_str, char* right_cmd_str) {
 }
 
 int main(int argc, char** argv) {
-    if (argc == 2 && strcmp(argv[1], "--boot-desktop") == 0) {
-        char* desk_argv[] = { "desktop", NULL };
-        execute_command(1, desk_argv);
+    int pty_mode = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--pty") == 0) {
+            pty_mode = 1;
+        }
     }
-
-    print_banner();
+    if (pty_mode) {
+        signal(SIGINT, sh_on_sigint);
+        signal(SIGWINCH, sh_on_sigwinch);
+        printf("FipSOs v8.5 PTY Terminal Ready\n");
+        fflush(stdout);
+    } else {
+        if (argc == 2 && strcmp(argv[1], "--boot-desktop") == 0) {
+            char* desk_argv[] = { "desktop", NULL };
+            execute_command(1, desk_argv);
+        }
+        print_banner();
+    }
 
     char line[MAX_LINE];
     char* cmd_args[MAX_ARGS];

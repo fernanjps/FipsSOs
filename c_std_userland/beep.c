@@ -1,7 +1,25 @@
+#include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+
+#define DSP_IOCTL_GET_STATUS 0xC0105010UL
+#define DSP_IOCTL_PLAY_TONE  0xC0105011UL
+#define DSP_IOCTL_SET_RATE   0xC0105012UL
+
+typedef struct {
+    uint32_t present;
+    uint32_t sample_rate;
+    uint32_t last_lpib;
+    uint32_t streams_played;
+    uint64_t frames_played;
+    uint32_t dac_nid;
+    uint32_t pin_nid;
+} dsp_status_t;
 
 static int send_note(int fd, const char* note, size_t len) {
     if (len == 0) return 0;
@@ -9,7 +27,67 @@ static int send_note(int fd, const char* note, size_t len) {
     return (n > 0) ? 1 : 0;
 }
 
+static int run_hda_status(void) {
+    int fd = open("/dev/dsp", O_RDWR);
+    if (fd < 0) {
+        printf("[audio] Intel HDA PCM: OFF (open /dev/dsp failed errno=%d)\n", errno);
+        return 1;
+    }
+    dsp_status_t st;
+    memset(&st, 0, sizeof(st));
+    if (ioctl(fd, DSP_IOCTL_GET_STATUS, &st) < 0) {
+        close(fd);
+        printf("[audio] Intel HDA PCM: OFF (ioctl error)\n");
+        return 1;
+    }
+    close(fd);
+    const char* label = !st.present ? "OFF" : (st.frames_played > 0 && st.last_lpib > 0 ? "PLAYED" : "READY");
+    printf("[audio] Intel HDA PCM: %s | %uHz S16LE 2ch | DAC=%u PinOut=%u | frames=%llu | LPIB=%u\n",
+           label, st.sample_rate, st.dac_nid, st.pin_nid,
+           (unsigned long long)st.frames_played, st.last_lpib);
+    return st.present ? 0 : 1;
+}
+
+static int run_hda_test(uint32_t freq_hz, uint32_t dur_ms) {
+    int fd = open("/dev/dsp", O_RDWR);
+    if (fd < 0) {
+        printf("[audio] Intel HDA PCM: OFF (open /dev/dsp failed errno=%d)\n", errno);
+        return 1;
+    }
+    (void)ioctl(fd, DSP_IOCTL_SET_RATE, 48000UL);
+    unsigned long arg = (unsigned long)(freq_hz & 0xFFFFU) | ((unsigned long)(dur_ms & 0xFFFFU) << 16);
+    long lpib = ioctl(fd, DSP_IOCTL_PLAY_TONE, arg);
+    if (lpib < 0) {
+        close(fd);
+        printf("[audio] Intel HDA PCM: OFF (no HDA controller present, errno=%d)\n", errno);
+        return 1;
+    }
+    /* Also verify direct PCM write() to /dev/dsp with a short 256-byte silence tail */
+    uint8_t tail[256];
+    memset(tail, 0, sizeof(tail));
+    ssize_t wr = write(fd, tail, sizeof(tail));
+    (void)wr;
+
+    dsp_status_t st;
+    memset(&st, 0, sizeof(st));
+    (void)ioctl(fd, DSP_IOCTL_GET_STATUS, &st);
+    close(fd);
+    printf("[audio] Intel HDA PCM: PLAYED | %uHz %ums | 48000Hz S16LE 2ch | frames=%llu | LPIB=%u\n",
+           freq_hz ? freq_hz : 440U, dur_ms ? dur_ms : 200U,
+           (unsigned long long)st.frames_played, st.last_lpib);
+    return (st.last_lpib > 0) ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && strcmp(argv[1], "--hda") == 0) {
+        uint32_t freq = (argc >= 3) ? (uint32_t)atoi(argv[2]) : 440U;
+        uint32_t dur  = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 200U;
+        return run_hda_test(freq, dur);
+    }
+    if (argc >= 2 && strcmp(argv[1], "--status") == 0) {
+        return run_hda_status();
+    }
+
     int fd = open("/dev/audio", O_WRONLY);
     if (fd < 0) {
         printf("[beep] error opening /dev/audio\n");

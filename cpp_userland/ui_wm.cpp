@@ -7,6 +7,7 @@
 #include "ui_apps.hpp"
 #include "ui_live_monitor.hpp"
 #include "ui_terminal.hpp"
+#include "ui_pty_term.hpp"
 #include "ui_security.hpp"
 #include "ui_ipc_server.hpp"
 #include "fipsos_wm.h"
@@ -194,9 +195,29 @@ void compose_all_to_backbuf() noexcept {
     compose_region_to_backbuf(0, 0, g_ui.screen_w, g_ui.screen_h);
 }
 
+void flush_dirty_regions() noexcept {
+    if (!g_ui.dirty.has_pending()) return;
+    if (g_ui.dirty.full_redraw) {
+        g_ui.dirty.clear_pending();
+        compose_all_to_backbuf();
+        flip_full();
+        return;
+    }
+    const int n = g_ui.dirty.count;
+    Rect local[DirtyRectList::kMaxRects];
+    for (int i = 0; i < n; ++i) {
+        local[i] = g_ui.dirty.rects[i];
+    }
+    g_ui.dirty.clear_pending();
+    for (int i = 0; i < n; ++i) {
+        compose_region_to_backbuf(local[i].x, local[i].y, local[i].w, local[i].h);
+        flip_dirty_rect(local[i]);
+    }
+}
+
 void repaint_and_flip(const Rect& r) noexcept {
-    compose_region_to_backbuf(r.x, r.y, r.w, r.h);
-    flip_dirty_rect(r);
+    mark_dirty(r);
+    flush_dirty_regions();
 }
 
 void switch_workspace(int ws) noexcept {
@@ -257,6 +278,7 @@ void wm_handle_left_press(int mx, int my) noexcept {
                 ipc_server_request_close(wid);
             } else {
                 w.open = false;
+                if (wid == 4) pty_term_shutdown();
                 compose_all_to_backbuf();
                 flip_full();
             }
@@ -345,10 +367,16 @@ void wm_handle_pointer_motion(int mx, int my, uint8_t btns) noexcept {
         }
         if (g_ui.dragging_win >= 0) {
             FloatingWindow& w = g_ui.wins[g_ui.dragging_win];
-            w.x = clamp_i(mx - g_ui.drag_off_x, 8, g_ui.screen_w - w.w - 8);
-            w.y = clamp_i(my - g_ui.drag_off_y, 8, g_ui.taskbar_y - w.h - 6);
-            compose_all_to_backbuf();
-            flip_full();
+            const Rect old_r = win_shadow_rect(w);
+            const int nx = clamp_i(mx - g_ui.drag_off_x, 8, g_ui.screen_w - w.w - 8);
+            const int ny = clamp_i(my - g_ui.drag_off_y, 8, g_ui.taskbar_y - w.h - 6);
+            if (nx != w.x || ny != w.y) {
+                w.x = nx;
+                w.y = ny;
+                mark_dirty(old_r);
+                mark_dirty(win_shadow_rect(w));
+                flush_dirty_regions();
+            }
             return;
         }
         const FloatingWindow& w1 = g_ui.wins[1];
@@ -381,6 +409,53 @@ void wm_handle_pointer_motion(int mx, int my, uint8_t btns) noexcept {
         !g_ui.start_open && !g_ui.quick_menu_open && !g_ui.tray_open) {
         ipc_server_send_mouse(top_w, 1U /* MOUSE_MOVE */, mx, my, btns);
     }
+}
+
+int64_t exec_child_capturing(const char* prog, const char* const* argv, const char* log_path, bool append, bool detach_stdin) noexcept {
+    using namespace fipsos;
+    g_ui.start_open = false;
+    g_ui.quick_menu_open = false;
+    const int64_t saved_in  = detach_stdin ? sys_dup(FD_STDIN) : -1;
+    const int64_t saved_out = (log_path != nullptr) ? sys_dup(FD_STDOUT) : -1;
+    const int64_t saved_err = (log_path != nullptr) ? sys_dup(FD_STDERR) : -1;
+    if (detach_stdin) {
+        const int64_t nfd = sys_open("/dev/null", O_RDONLY);
+        if (nfd >= 0) {
+            sys_dup2(static_cast<uint64_t>(nfd), FD_STDIN);
+            sys_close(static_cast<uint64_t>(nfd));
+        }
+    }
+    int64_t log_fd = -1;
+    if (log_path != nullptr) {
+        const uint64_t flags = O_CREAT | O_RDWR | O_APPEND | (append ? 0ULL : O_TRUNC);
+        log_fd = sys_openat(AT_FDCWD, log_path, flags, 0644);
+        if (log_fd >= 0) {
+            sys_dup2(static_cast<uint64_t>(log_fd), FD_STDOUT);
+            sys_dup2(static_cast<uint64_t>(log_fd), FD_STDERR);
+            sys_close(static_cast<uint64_t>(log_fd));
+        }
+    }
+    const int64_t rc = (argv != nullptr) ? sys_execve_args(prog, argv) : sys_execve(prog);
+    if (saved_in >= 0) {
+        sys_dup2(static_cast<uint64_t>(saved_in), FD_STDIN);
+        sys_close(static_cast<uint64_t>(saved_in));
+    }
+    if (saved_out >= 0) {
+        sys_dup2(static_cast<uint64_t>(saved_out), FD_STDOUT);
+        sys_close(static_cast<uint64_t>(saved_out));
+    } else if (log_fd >= 0) {
+        sys_close(FD_STDOUT);
+    }
+    if (saved_err >= 0) {
+        sys_dup2(static_cast<uint64_t>(saved_err), FD_STDERR);
+        sys_close(static_cast<uint64_t>(saved_err));
+    } else if (log_fd >= 0) {
+        sys_close(FD_STDERR);
+    }
+    if (g_ui.fb_fd >= 0) {
+        sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 1ULL);
+    }
+    return rc;
 }
 
 } // namespace fipsos::ui

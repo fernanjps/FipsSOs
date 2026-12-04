@@ -538,12 +538,16 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if request == crate::vfs::BLKGETSIZE64
         || request == crate::vfs::BLKSSZGET
         || request == crate::vfs::BLKFLSBUF
+        || crate::vfs::audio_dev::is_dsp_ioctl(request)
     {
         let slot = ostd::scheduler::active_slot();
         let path_opt = get_process_node(slot, fd)
             .map(|n| n.path)
             .or_else(|| GLOBAL_VFS.lock().get_node(fd).map(|n| n.path.clone()));
         if let Some(p) = path_opt {
+            if let Some(res) = crate::vfs::audio_dev::try_dsp_ioctl(&p, request, arg) {
+                return res.map_or_else(|e| e, |v| v as i64);
+            }
             if let Some(res) = crate::vfs::try_block_ioctl(&p, request, arg) {
                 return res.map_or_else(|e| e, |v| v as i64);
             }
