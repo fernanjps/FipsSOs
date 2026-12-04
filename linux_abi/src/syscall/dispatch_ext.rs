@@ -19,7 +19,7 @@ use super::{
     sys_gettid, sys_link, sys_linkat, sys_listen, sys_msync, sys_nanosleep, sys_perf_event_open,
     sys_prlimit64, sys_pselect6, sys_reboot, sys_recvfrom, sys_rename,
     sys_renameat, sys_rt_sigaction, sys_rt_sigprocmask, sys_sched_getaffinity, sys_select,
-    sys_sendfile, sys_sendto, sys_set_robust_list, sys_set_tid_address, sys_setsockopt,
+    sys_sendto, sys_set_robust_list, sys_set_tid_address, sys_setsockopt,
     sys_socket, sys_statfs, sys_symlink, sys_symlinkat, sys_sync, sys_sysinfo, sys_tgkill,
     sys_tkill, sys_uname, SYS_ACCEPT, SYS_ARCH_PRCTL, SYS_BIND, SYS_CLOCK_GETTIME,
     SYS_CLOCK_NANOSLEEP, SYS_CONNECT, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL,
@@ -28,7 +28,7 @@ use super::{
     SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID, SYS_GETUID, SYS_LINK, SYS_LINKAT, SYS_LISTEN,
     SYS_MSYNC, SYS_NANOSLEEP, SYS_PERF_EVENT_OPEN, SYS_PRLIMIT64,
     SYS_PSELECT6, SYS_REBOOT, SYS_RECVFROM, SYS_RECVMSG, SYS_RENAME, SYS_RENAMEAT, SYS_RSEQ,
-    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SCHED_GETAFFINITY, SYS_SELECT, SYS_SENDFILE,
+    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SCHED_GETAFFINITY, SYS_SELECT,
     SYS_SENDMSG, SYS_SENDTO, SYS_SETITIMER, SYS_SETSOCKOPT, SYS_SET_ROBUST_LIST,
     SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATFS, SYS_SYMLINK,
     SYS_SYMLINKAT, SYS_SYNC, SYS_SYSINFO, SYS_TGKILL, SYS_TKILL, SYS_UNAME,
@@ -59,9 +59,6 @@ pub fn dispatch_ext_syscall(
         SYS_EPOLL_CREATE1 => SyscallAction::Continue(sys_epoll_create1(arg0) as u64),
         SYS_EPOLL_CTL => SyscallAction::Continue(sys_epoll_ctl(arg0, arg1, arg2 as i32, arg3) as u64),
         SYS_SYNC => SyscallAction::Continue(sys_sync() as u64),
-        SYS_SENDFILE => {
-            SyscallAction::Continue(sys_sendfile(arg0, arg1, arg2, arg3 as usize) as u64)
-        }
         SYS_SOCKET => SyscallAction::Continue(sys_socket(arg0, arg1, arg2) as u64),
         SYS_CONNECT => SyscallAction::Continue(sys_connect(arg0, arg1, arg2) as u64),
         SYS_ACCEPT => SyscallAction::Continue(sys_accept(arg0, arg1, arg2) as u64),

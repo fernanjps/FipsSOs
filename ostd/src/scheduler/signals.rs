@@ -136,9 +136,15 @@ fn deliver_to_table_index(
     let tid = table[i].tid;
     let blocked = table[i].blocked_signals;
     let state = table[i].state;
-    if state == TaskSlotState::Starting { return Err(-3); }
     let assigned_cpu = table[i].assigned_cpu as usize;
     let fatal = sig == 9 || (handler == 0 && matches!(sig, 1 | 2 | 3 | 15));
+    if state == TaskSlotState::Starting {
+        if fatal {
+            set_fatal_signal(target_slot, sig as u8);
+        }
+        table[i].pending_signals |= 1 << sig;
+        return Ok(());
+    }
     if fatal {
         set_fatal_signal(target_slot, sig as u8);
         table[i].pending_signals |= 1 << sig;

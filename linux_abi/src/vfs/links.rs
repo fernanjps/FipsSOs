@@ -61,64 +61,86 @@ fn readlink_raw_any(phys_path: &str) -> Option<String> {
     None
 }
 
-/// Resolves `raw_path` relative to `(root_dir, cwd_phys)` enforcing chroot jail confinement
-/// and dereferencing symlinks recursively up to `MAX_SYMLINK_DEPTH` (`-ELOOP = -40`).
+/// Rejects symlinks anywhere in a physical path, including its final component.
+pub(crate) fn reject_symlink_ancestors(path: &str) -> Result<(), i64> {
+    let mut prefix = String::new();
+    for component in path.split('/').filter(|s| !s.is_empty()) {
+        prefix.push('/');
+        prefix.push_str(component);
+        if readlink_raw_any(&prefix).is_some() {
+            return Err(-13);
+        }
+    }
+    Ok(())
+}
+
+fn virtual_path(parts: &[String]) -> String {
+    if parts.is_empty() {
+        return String::from("/");
+    }
+    let mut path = String::new();
+    for part in parts {
+        path.push('/');
+        path.push_str(part);
+    }
+    path
+}
+
+/// Resolves guest symlinks in the chroot and checks physical components of bind paths.
 pub fn resolve_path_follow(
     root_dir: &str,
     cwd_phys: &str,
     raw_path: &str,
     follow_final: bool,
 ) -> Result<String, i64> {
-    let p = raw_path;
-    if p.is_empty() {
+    if raw_path.is_empty() {
         return Err(-2);
     }
-    let has_trailing_slash = p.ends_with('/') && p != "/";
-
+    let has_trailing_slash = raw_path.ends_with('/') && raw_path != "/";
+    let cid = crate::vfs::get_process_container_id(ostd::scheduler::active_slot());
+    let binds = crate::container_runtime::container_binds(cid, root_dir);
+    let map_bind = |virt: &str| crate::container_runtime::remap_container_bind(&binds, virt);
     let mut parts: Vec<String> = Vec::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-
-    if p.starts_with('/') {
-        for seg in p.split('/').filter(|s| !s.is_empty()) {
-            queue.push_back(String::from(seg));
-        }
-    } else {
-        let cid = crate::vfs::get_process_container_id(ostd::scheduler::active_slot());
-        let in_bind = cid != 0 && crate::container_runtime::reverse_map_container_bind(cid, cwd_phys).is_some();
-        if !crate::container::inside_root(root_dir, cwd_phys) && !in_bind { return Err(-13); }
-        let vcwd = crate::container::virtual_cwd(root_dir, cwd_phys);
-        for seg in vcwd.split('/').filter(|s| !s.is_empty()) {
-            parts.push(String::from(seg));
-        }
-        for seg in p.split('/').filter(|s| !s.is_empty()) {
-            queue.push_back(String::from(seg));
-        }
+    if !raw_path.starts_with('/') {
+        let bound_cwd = crate::container_runtime::reverse_map_container_bind(&binds, cwd_phys);
+        let cwd = if let Some(guest) = bound_cwd {
+            reject_symlink_ancestors(cwd_phys)?;
+            guest
+        } else if crate::container::inside_root(root_dir, cwd_phys) {
+            crate::container::virtual_cwd(root_dir, cwd_phys)
+        } else {
+            return Err(-13);
+        };
+        parts.extend(cwd.split('/').filter(|s| !s.is_empty()).map(String::from));
     }
 
-    let mut depth = 0usize;
-    while let Some(seg) = queue.pop_front() {
-        if seg.is_empty() || seg == "." {
+    let mut queue: VecDeque<(String, bool)> = raw_path.split('/')
+        .filter(|s| !s.is_empty()).map(|s| (String::from(s), false)).collect();
+    let mut depth = 0;
+    while let Some((seg, from_link)) = queue.pop_front() {
+        if seg == "." {
             continue;
         }
         if seg == ".." {
-            parts.pop();
+            if parts.pop().is_none() && from_link && root_dir != "/" {
+                return Err(-13);
+            }
             continue;
         }
         let is_last = queue.is_empty();
-        if parts.len() >= 2 && parts[parts.len()-2] == "dev" && parts[parts.len()-1] == "pts"
-            && (!is_last || has_trailing_slash) {
-            return Err(-20); // PTY endpoints cannot be traversed as directories.
+        if parts.len() >= 2 && parts[parts.len() - 2] == "dev" && parts[parts.len() - 1] == "pts"
+            && (!is_last || has_trailing_slash)
+        {
+            return Err(-20);
         }
         parts.push(seg);
-
+        let virt = virtual_path(&parts);
+        if let Some(bound) = map_bind(&virt) {
+            reject_symlink_ancestors(&bound)?;
+            continue;
+        }
         if !is_last || follow_final || has_trailing_slash {
-            let mut virt = String::new();
-            for item in &parts {
-                virt.push('/');
-                virt.push_str(item);
-            }
-            let cand_phys = join_confined(root_dir, if virt.is_empty() { "/" } else { &virt });
-            if let Some(target) = readlink_raw_any(&cand_phys) {
+            if let Some(target) = readlink_raw_any(&join_confined(root_dir, &virt)) {
                 depth += 1;
                 if depth > MAX_SYMLINK_DEPTH {
                     return Err(ELOOP);
@@ -127,35 +149,19 @@ pub fn resolve_path_follow(
                 if target.starts_with('/') {
                     parts.clear();
                 }
-                let mut target_segs: Vec<String> = target
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
-                while let Some(t) = target_segs.pop() {
-                    queue.push_front(t);
+                for item in target.rsplit('/').filter(|s| !s.is_empty()) {
+                    queue.push_front((String::from(item), true));
                 }
             }
         }
     }
 
-    let mut final_virt = String::new();
-    for item in &parts {
-        final_virt.push('/');
-        final_virt.push_str(item);
+    let virt = virtual_path(&parts);
+    if let Some(bound) = map_bind(&virt) {
+        reject_symlink_ancestors(&bound)?;
+        return Ok(bound);
     }
-    if final_virt.is_empty() {
-        final_virt.push('/');
-    }
-    if !root_dir.is_empty() && root_dir != "/" {
-        let cid = crate::vfs::get_process_container_id(ostd::scheduler::active_slot());
-        if cid != 0 {
-            if let Some(mapped) = crate::container_runtime::remap_container_bind(cid, &final_virt) {
-                return Ok(mapped);
-            }
-        }
-    }
-    Ok(join_confined(root_dir, &final_virt))
+    Ok(join_confined(root_dir, &virt))
 }
 
 /// Checks if a normalized physical path is a symbolic link on RAM VFS or `ext2`.

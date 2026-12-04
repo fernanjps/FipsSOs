@@ -237,6 +237,7 @@ impl CapabilityVfs {
             }
             (node.handle, node.file_size, node.path.clone())
         };
+        crate::container_log::check_size(&node_path, new_len)?;
         let entry = self.handle_table.get(handle_raw, Rights::WRITE).map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
         if new_len > vmo.size_bytes() {
@@ -281,6 +282,7 @@ impl CapabilityVfs {
     /// Truncates an arbitrary path (`truncate`).
     pub fn truncate_path(&mut self, raw_path: &str, new_len: usize) -> Result<(), i64> {
         let norm = normalize_path(raw_path);
+        crate::container_log::check_size(&norm, new_len)?;
         let is_fat = crate::fat32::is_fat32_path(&norm) && norm != "/mnt/fat0" && norm != "/mnt/nvme0" && norm != "/mnt/usb0";
         let is_ext2 = crate::ext2::split_ext2_path(&norm).is_some() && norm != "/mnt/ext2";
         if is_fat || is_ext2 {
@@ -363,11 +365,11 @@ impl CapabilityVfs {
             .shared_vmo_state
             .get(&node.handle.raw())
             .map(|(sz, _)| *sz)
-            .unwrap_or(node.file_size)
-            .max(node.file_size);
+            .unwrap_or(node.file_size);
         if (node.status_flags() & 0x400) != 0 {
             node.seek_to(base_size);
         }
+        let src = &src[..crate::container_log::bounded_write(&node.path, node.position(), src.len())?];
         let write_end = node.position().saturating_add(src.len());
         let to_write = if write_end > vmo.size_bytes() {
             let avail = vmo.size_bytes().saturating_sub(node.position());
@@ -399,6 +401,18 @@ impl CapabilityVfs {
         Ok(to_write)
     }
 
+    /// Reads a bounded tail directly from a registered VMO.
+    pub(crate) fn read_registered_tail(&self, path: &str, dst: &mut [u8]) -> Result<usize, i64> {
+        let meta = self.registered_files.get(path).ok_or(-2i64)?;
+        let entry = self.handle_table.get(meta.handle, Rights::READ).map_err(|_| -13i64)?;
+        let vmo = entry.as_vmo().map_err(|_| -19i64)?;
+        let len = meta.file_size.min(dst.len());
+        if len != 0 {
+            vmo.read(meta.file_size - len, &mut dst[..len]).map_err(|_| -22i64)?;
+        }
+        Ok(len)
+    }
+
     /// Reads into `dst` from a regular VMO or direct `ext2` node (used for process-dup'd FDs).
     pub fn read_node_vmo(&self, node: &mut VfsDeviceNode, dst: &mut [u8]) -> Result<usize, i64> {
         if super::ext2_io::is_any_virtual_char_dev(&node.path) || crate::ext2::split_ext2_path(&node.path).is_some() {
@@ -412,7 +426,7 @@ impl CapabilityVfs {
         let total_sz = self.network_file_size(node).unwrap_or_else(|| {
             self.shared_vmo_state
                 .get(&node.handle.raw())
-                .map_or(node.file_size, |(size, _)| (*size).max(node.file_size))
+                .map_or(node.file_size, |(size, _)| *size)
         });
         if node.position() >= total_sz {
             return Ok(0);

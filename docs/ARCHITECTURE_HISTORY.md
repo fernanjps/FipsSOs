@@ -347,6 +347,13 @@ de esa sonda y de una sesión interactiva de Alpine.
   - Expuso los endpoints autenticados `GET /api/containers`, `POST /api/containers/action` (con ejecución asíncrona no bloqueante para `run` mediante `spawn_kernel_elf`), `GET/POST /api/firewall`, resúmenes en `/api/status` y `/sys/fipsos/hwmon`, y pestañas offline de Contenedores y Firewall en el Panel Web.
   - Sincronizó `uname -r` (`8.7.0-FipSOs`), banners, escritorio y Panel Web a `FipSOs v8.7` y añadió la suite E2E `test_v87_docker_firewall_panel.py`.
 
+### v8.7.1 — Auditoría de Ring 0
+
+- El VFS comprueba los binds por componente y rechaza enlaces simbólicos en el trayecto físico de un bind. Los enlaces del rootfs se resuelven dentro del chroot. El registro SMP bloquea nuevas sesiones de exec cuando empieza la detención y conserva el slot hasta la recolección de los procesos. Los logs gestionados tienen un tope de 64 KiB por archivo.
+- El firewall valida la cabecera IPv4 y la longitud de transporte antes de aplicar reglas por puerto. Descarta fragmentos porque el stack carece de reensamblado. La excepción DHCPv4 solo se aplica a respuestas aceptadas por el cliente durante un intercambio activo. La tabla de 32 entradas conserva el orden y los identificadores de las reglas que sobreviven a una eliminación. El ioctl exige CAP_NET.
+- El Panel autentica antes de analizar el JSON. Para lanzamientos web acepta imágenes registradas y volúmenes bajo `/mnt/usb0` o `/mnt/ext2/volumes`. El campo de logs queda limitado a 4096 bytes de JSON escapado. El lanzador de ELF restaura el espacio de direcciones activo y libera las páginas de la imagen si falla la carga o la publicación del proceso.
+- Versión sincronizada en uname -r, banners, framebuffer y Panel Web. La suite v8.7.1 cubre sendfile con dup2 y offsets explícitos, el ciclo de vida de contenedores en SMP, la capacidad CAP_NET y el límite y orden de las reglas. Las suites de escritorio y POSIX conservan pisos numéricos de versión. En QEMU con dos CPU, el ciclo Docker y las operaciones del Panel midieron 9107 frames antes y después en ambos casos (delta +0).
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

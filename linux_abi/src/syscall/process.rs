@@ -52,7 +52,7 @@ fn spawn_async_cow_child(
             let p_owner = ostd::scheduler::slot_fd_owner(parent_slot);
             clone_process_fds(p_owner, child_slot);
             super::cap_sys::on_fork_slot(p_owner, child_slot);
-            crate::container::on_process_fork(crate::vfs::get_process_container_id(child_slot));
+            crate::container::on_process_fork(crate::vfs::get_process_container_id(child_slot), child_tid);
             if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
                 let _ = write_user_bytes(parent_tidptr, &(child_tid as i32).to_le_bytes());
             }

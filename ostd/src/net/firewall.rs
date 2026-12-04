@@ -124,7 +124,6 @@ impl FirewallTable {
 }
 
 static FW_TABLE: SpinLock<FirewallTable> = SpinLock::new(FirewallTable::new());
-static FW_RULE_HITS: [AtomicU64; MAX_FW_RULES] = [const { AtomicU64::new(0) }; MAX_FW_RULES];
 static FW_RX_ALLOWED: AtomicU64 = AtomicU64::new(0);
 static FW_RX_DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -174,7 +173,7 @@ pub fn add_rule(
     }
     let idx = tbl.count;
     let id = tbl.next_id;
-    tbl.next_id = tbl.next_id.saturating_add(1).max(1);
+    tbl.next_id = id.checked_add(1).ok_or(-28i64)?;
     tbl.rules[idx] = FwRule {
         active: true,
         id,
@@ -185,7 +184,6 @@ pub fn add_rule(
         dst_port,
         hits: 0,
     };
-    FW_RULE_HITS[idx].store(0, Ordering::Relaxed);
     tbl.count += 1;
     Ok(id)
 }
@@ -209,11 +207,8 @@ pub fn delete_rule(id: u32) -> Result<(), i64> {
     let last = tbl.count - 1;
     for i in idx..last {
         tbl.rules[i] = tbl.rules[i + 1];
-        let next_hits = FW_RULE_HITS[i + 1].load(Ordering::Relaxed);
-        FW_RULE_HITS[i].store(next_hits, Ordering::Relaxed);
     }
     tbl.rules[last] = FwRule::empty();
-    FW_RULE_HITS[last].store(0, Ordering::Relaxed);
     tbl.count = last;
     Ok(())
 }
@@ -223,10 +218,8 @@ pub fn reset_rules() {
     let mut tbl = FW_TABLE.lock();
     for i in 0..MAX_FW_RULES {
         tbl.rules[i] = FwRule::empty();
-        FW_RULE_HITS[i].store(0, Ordering::Relaxed);
     }
     tbl.count = 0;
-    tbl.next_id = 1;
 }
 
 /// Returns a consistent snapshot of firewall policy, counters, and active rules.
@@ -235,9 +228,7 @@ pub fn snapshot() -> FwSnapshot {
     let mut rules = [FwRule::empty(); MAX_FW_RULES];
     let count = tbl.count;
     for i in 0..count {
-        let mut r = tbl.rules[i];
-        r.hits = FW_RULE_HITS[i].load(Ordering::Relaxed);
-        rules[i] = r;
+        rules[i] = tbl.rules[i];
     }
     FwSnapshot {
         default_allow: true,
@@ -248,63 +239,26 @@ pub fn snapshot() -> FwSnapshot {
     }
 }
 
-/// Evaluates an incoming Ethernet/IPv4 frame in Ring 0 before L4 delivery.
-/// Returns `true` if the packet is allowed, `false` if dropped.
-pub fn evaluate_ipv4_rx(frame: &[u8]) -> bool {
-    if frame.len() < 34 || (frame[14] >> 4) != 4 {
-        return true;
-    }
-    let ihl = ((frame[14] & 0x0F) as usize) * 4;
-    if ihl < 20 || 14 + ihl > frame.len() {
-        return true;
-    }
-    let ip_proto = frame[23];
-    let src_ip = [frame[26], frame[27], frame[28], frame[29]];
-    let (src_port, dst_port, has_ports) =
-        if (ip_proto == IPPROTO_TCP || ip_proto == IPPROTO_UDP) && 14 + ihl + 4 <= frame.len() {
-            let off = 14 + ihl;
-            (
-                u16::from_be_bytes([frame[off], frame[off + 1]]),
-                u16::from_be_bytes([frame[off + 2], frame[off + 3]]),
-                true,
-            )
-        } else {
-            (0, 0, false)
-        };
+pub(super) fn record_rx(allowed: bool) -> bool {
+    let counter = if allowed { &FW_RX_ALLOWED } else { &FW_RX_DROPPED };
+    counter.fetch_add(1, Ordering::Relaxed);
+    allowed
+}
 
-    // Always permit DHCPv4 replies (UDP 67 -> 68) so link configuration never stalls.
-    if ip_proto == IPPROTO_UDP && has_ports && src_port == 67 && dst_port == 68 {
-        FW_RX_ALLOWED.fetch_add(1, Ordering::Relaxed);
-        return true;
-    }
-
-    let tbl = FW_TABLE.lock();
-    for i in 0..tbl.count {
-        let r = &tbl.rules[i];
-        if !r.active {
-            continue;
-        }
-        if !r.proto.matches_ip_proto(ip_proto) {
-            continue;
-        }
-        if !cidr_matches(src_ip, r.src_ip, r.src_prefix_len) {
-            continue;
-        }
-        if r.dst_port != 0 && (!has_ports || dst_port != r.dst_port) {
-            continue;
-        }
-        FW_RULE_HITS[i].fetch_add(1, Ordering::Relaxed);
-        return match r.action {
-            FwAction::Allow => {
-                FW_RX_ALLOWED.fetch_add(1, Ordering::Relaxed);
-                true
-            }
-            FwAction::Deny => {
-                FW_RX_DROPPED.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-        };
-    }
-    FW_RX_ALLOWED.fetch_add(1, Ordering::Relaxed);
-    true
+/// Evaluates a validated IPv4 packet in insertion order before transport delivery.
+pub(super) fn evaluate_ipv4_rx(ip_proto: u8, src_ip: [u8; 4], dst_port: Option<u16>) -> bool {
+    let allowed = {
+        let mut table = FW_TABLE.lock();
+        let count = table.count;
+        let rule = table.rules[..count].iter_mut().find(|rule| {
+            rule.proto.matches_ip_proto(ip_proto)
+                && cidr_matches(src_ip, rule.src_ip, rule.src_prefix_len)
+                && (rule.dst_port == 0 || dst_port == Some(rule.dst_port))
+        });
+        rule.is_none_or(|rule| {
+            rule.hits = rule.hits.saturating_add(1);
+            rule.action == FwAction::Allow
+        })
+    };
+    record_rx(allowed)
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-FipSOs v8.7 End-to-End Verification Suite:
-  1. Verifies uname -r >= (8, 7, 0) and FipSOs v8.7 banners in QEMU SMP (PROFILE=release).
+FipSOs v8.7.1 End-to-End Verification Suite:
+  1. Verifies uname -r >= (8, 7, 1) and FipSOs v8.7.1 banners in QEMU SMP (PROFILE=release).
   2. Imports alpine:mini on NVMe ext2, launches detached container with bind mount /mnt/usb0:/data
      and env -e MODE=v87, verifies docker ps, docker logs, docker exec, host persistence on
      /mnt/usb0/docker_vol.txt, docker stop + docker rm, and UsedFr delta == +0 frames.
@@ -30,10 +30,10 @@ SATA_IMG = os.path.join(BUILD_DIR, "test_v87_sata.img")
 NVME_IMG = os.path.join(BUILD_DIR, "test_v87_nvme.img")
 USB_IMG = os.path.join(BUILD_DIR, "test_v87_usb.img")
 ALPINE_TAR = os.path.join(BUILD_DIR, "alpine-v87.tar")
-SERIAL_LOG = os.path.join(BUILD_DIR, "v87_serial.log")
-QEMU_LOG = os.path.join(BUILD_DIR, "v87_qemu.log")
+SERIAL_LOG = os.path.join(BUILD_DIR, "v871_serial.log")
+QEMU_LOG = os.path.join(BUILD_DIR, "v871_qemu.log")
 QMP_PORT = 4527
-MIN_VERSION = (8, 7, 0)
+MIN_VERSION = (8, 7, 1)
 USB_SEED_TEXT = b"USB_SEED_V87_PERSIST_OK\n"
 
 
@@ -163,7 +163,7 @@ def http_req(port: int, method: str, path: str, headers: dict | None = None, bod
 
 
 def main() -> int:
-    print("=== FipSOs v8.7 E2E Suite: Docker Lifecycle, Ring 0 Firewall & Web Panel ===")
+    print("=== FipSOs v8.7.1 E2E Suite: Docker Lifecycle, Ring 0 Firewall & Web Panel ===")
     v73.DISK_PATH = SATA_IMG
     v73.NVME_PATH = NVME_IMG
     v73.SERIAL_LOG = SERIAL_LOG
@@ -190,10 +190,14 @@ def main() -> int:
         uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
         ver = parse_version_tuple(uname_out)
         assert ver >= MIN_VERSION, f"Expected version >= {MIN_VERSION}, got {ver}"
-        print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner >= v8.7)")
+        print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner >= v8.7.1)")
 
         # 1. Import Alpine image onto /mnt/ext2
         v73.run_cli_cmd(qmp, "docker import /mnt/ext2/alpine.tar alpine:mini", "Importado 'alpine:mini'", timeout=120.0)
+
+        probe = v73.run_cli_cmd(qmp, "/bin/v871_sendfile_probe.elf", "SENDFILE_QA_OK", timeout=15.0)
+        assert "SENDFILE_QA_OK" in probe, probe
+        print("[PASS] sendfile offsets and dup2 verified for files, pipes, PTYs and the console")
 
         # 2. Full Docker container lifecycle (-d, --name, -v /mnt/usb0:/data, -e MODE=v87, ps, logs, exec, stop, rm)
         used_before_ctr = v73.parse_used_frames(qmp)
@@ -209,6 +213,11 @@ def main() -> int:
         ps_out = v73.run_cli_cmd(qmp, "docker ps", "worker1", timeout=15.0)
         assert "RUNNING" in ps_out and "worker1" in ps_out, f"docker ps missing RUNNING worker1:\n{ps_out}"
         print("[PASS] docker ps shows worker1 RUNNING")
+
+        duplicate = v73.run_cli_cmd(
+            qmp, "docker run -d --name worker1 alpine:mini /bin/true", "err=17", timeout=15.0
+        )
+        assert "err=17" in duplicate, duplicate
 
         logs_out = v73.run_cli_cmd(qmp, "docker logs worker1", "WORKER_READY_v87", timeout=15.0)
         assert "USB_SEED_V87_PERSIST_OK" in logs_out, f"docker logs missing usb_seed.txt content:\n{logs_out}"
@@ -228,8 +237,17 @@ def main() -> int:
         print("[PASS] Host persistence verified at /mnt/usb0/docker_vol.txt")
 
         stop_out = v73.run_cli_cmd(qmp, "docker stop worker1", "detenido", timeout=20.0)
+        stopped_exec = v73.run_cli_cmd(qmp, "docker exec worker1 /bin/true", "no esta en ejecucion", timeout=15.0)
+        assert "no esta en ejecucion" in stopped_exec, stopped_exec
+        print("[PASS] docker exec rejects a stopped container")
         assert "detenido" in stop_out, f"docker stop failed:\n{stop_out}"
         rm_out = v73.run_cli_cmd(qmp, "docker rm worker1", "eliminado", timeout=15.0)
+        v73.run_cli_cmd(
+            qmp, 'docker run -d --name forceqa alpine:mini /bin/sh -c "sleep 30"',
+            None, timeout=15.0,
+        )
+        forced = v73.run_cli_cmd(qmp, "docker rm -f forceqa", "eliminado", timeout=15.0)
+        assert "eliminado" in forced, forced
         assert "eliminado" in rm_out, f"docker rm failed:\n{rm_out}"
 
         used_after_ctr = v73.parse_used_frames(qmp)
@@ -257,6 +275,14 @@ def main() -> int:
         ping_rec = v73.run_cli_cmd(qmp, "ping 10.0.2.2 1", "1 received", timeout=15.0)
         assert "1 received" in ping_rec, f"ICMP did not recover after fw del:\n{ping_rec}"
         print("[PASS] Traffic recovered immediately after fw del 1")
+
+        dhcp_rule = v73.run_cli_cmd(qmp, "fw add deny udp any 68", "agregada", timeout=15.0)
+        dhcp_id = re.search(r"Regla #(\d+) agregada", dhcp_rule)
+        assert dhcp_id, dhcp_rule
+        lease = v73.run_cli_cmd(qmp, "netcfg dhcp", "Lease DHCPv4 aplicado", timeout=20.0)
+        assert "MODE=dhcp" in lease, lease
+        v73.run_cli_cmd(qmp, f"fw del {dhcp_id.group(1)}", "eliminada", timeout=15.0)
+        print("[PASS] Firewall accepts verified replies during a real DHCPv4 exchange")
 
         cap_out = v73.run_cli_cmd(qmp, "/bin/v77_caps_probe.elf --fw-caps", "FW_CAPS_OK rc=-13", timeout=15.0)
         assert "FW_CAPS_OK rc=-13" in cap_out, f"CAP_NET denial failed:\n{cap_out}"
@@ -293,9 +319,9 @@ def main() -> int:
         # POST /api/firewall invalid rule -> 400
         st, _ = http_req(
             web_port, "POST", "/api/firewall", auth_hdr,
-            json.dumps({"action": "add", "rule_action": "deny", "proto": "tcp", "src": "10.0.0.1/99", "dst_port": 80}).encode(),
+            json.dumps({"action": "add", "rule_action": "deny", "proto": "tcp", "src": "10.0.0.1/33", "dst_port": 80}).encode(),
         )
-        assert st == 400, f"Expected 400 on invalid prefix /99, got {st}"
+        assert st == 400, f"Expected 400 on invalid prefix /33, got {st}"
 
         # POST /api/firewall add + GET + del
         st, body = http_req(
@@ -314,10 +340,38 @@ def main() -> int:
         assert st == 200
         print("[PASS] GET/POST /api/firewall add, validate(400), list, and delete verified")
 
+        # Fill the table with valid rules, preserving the order and IDs of surviving entries.
+        def firewall_post(payload: dict) -> tuple[int, bytes]:
+            return http_req(web_port, "POST", "/api/firewall", auth_hdr, json.dumps(payload).encode())
+
+        rule = {"action": "add", "rule_action": "allow", "proto": "tcp", "dst_port": 65535}
+        ids = []
+        for i in range(32):
+            st, body = firewall_post(dict(rule, src=f"192.0.2.{i}/32"))
+            assert st == 200, (i, st, body)
+            ids.append(json.loads(body)["id"])
+        assert len(set(ids)) == 32
+        assert firewall_post(dict(rule, src="192.0.2.32/32"))[0] == 400
+        assert firewall_post({"action": "del", "id": ids[15]})[0] == 200
+        st, body = firewall_post(dict(rule, src="192.0.2.32/32"))
+        assert st == 200, (st, body)
+        replacement = json.loads(body)["id"]
+        st, body = http_req(web_port, "GET", "/api/firewall", auth_hdr)
+        assert st == 200, (st, body)
+        assert [item["id"] for item in json.loads(body)["rules"]] == ids[:15] + ids[16:] + [replacement]
+        assert firewall_post({"action": "reset"})[0] == 200
+        print("[PASS] Firewall enforces the 32-rule limit and preserves priority and IDs")
+
+        st, _ = http_req(
+            web_port, "POST", "/api/containers/action", auth_hdr,
+            json.dumps({"action": "run", "image": "missing-image:qa", "name": "missingqa"}).encode(),
+        )
+        assert st == 400, st
+
         # POST /api/containers/action run -> poll GET /api/containers -> logs -> stop -> rm
         st, body = http_req(
             web_port, "POST", "/api/containers/action", auth_hdr,
-            json.dumps({"action": "run", "image": "alpine:mini", "name": "webctr", "cmd": "/bin/sh -c \"echo WEB_PANEL_CTR_OK; sleep 30\""}).encode(),
+            json.dumps({"action": "run", "image": "alpine:mini", "name": "webctr", "cmd": "/bin/sh -c \"printf %05000d 0; cat /data/usb_seed.txt; echo WEB_PANEL_CTR_OK; sleep 30\"", "volumes": ["/mnt/usb0:/data"]}).encode(),
         )
         assert st == 200, (st, body)
 
@@ -344,6 +398,8 @@ def main() -> int:
                 break
             time.sleep(0.3)
         assert "WEB_PANEL_CTR_OK" in logs_json.get("logs", ""), logs_json
+        assert USB_SEED_TEXT.decode().strip() in logs_json["logs"], logs_json
+        assert 4000 <= len(logs_json["logs"].encode()) <= 4096, logs_json
 
         st, _ = http_req(
             web_port, "POST", "/api/containers/action", auth_hdr,
@@ -364,7 +420,7 @@ def main() -> int:
         delta_web = used_after_web - used_before_web
         print(f"[INFO] UsedFr across Web Panel API operations: {used_before_web} -> {used_after_web} (delta={delta_web:+d})")
         assert delta_web == 0, f"Frame leak in Web Panel container/firewall API! delta={delta_web}"
-        print("[PASS] ALL FipSOs v8.7 E2E CHECKS PASSED (UsedFr delta = +0 frames)")
+        print("[PASS] ALL FipSOs v8.7.1 E2E CHECKS PASSED (UsedFr delta = +0 frames)")
         return 0
     finally:
         if qmp is not None:

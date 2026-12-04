@@ -11,10 +11,11 @@ use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 
 use crate::container::{
     live_container_usage, BindMount, ContainerSlot, CONTAINERS, CTR_STATUS_EXITED,
-    CTR_STATUS_RUNNING, CTR_STATUS_STOPPED, MAX_CONTAINERS, MAX_CTR_BINDS,
+    CTR_STATUS_CREATED, CTR_STATUS_RUNNING, CTR_STATUS_STOPPED, MAX_CONTAINERS, MAX_CTR_BINDS,
 };
+use crate::container_config::{checked_absolute_path, read_fixed, valid_env_blob};
 use crate::syscall::GLOBAL_VFS;
-use crate::vfs::{collect_container_slots, normalize_path, set_process_container_id};
+use crate::vfs::{collect_container_slots, set_process_container_id};
 
 pub const CTR_OP_ADD_BIND: u32 = 10;
 pub const CTR_OP_SET_META: u32 = 11;
@@ -61,11 +62,6 @@ pub fn make_short_id(cid: u32) -> String {
     format!("{:08x}", mixed)
 }
 
-fn read_cstr(buf: &[u8]) -> String {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from(core::str::from_utf8(&buf[..end]).unwrap_or("").trim())
-}
-
 fn write_fixed(dst: &mut [u8], s: &str) {
     dst.fill(0);
     let b = s.as_bytes();
@@ -73,88 +69,69 @@ fn write_fixed(dst: &mut [u8], s: &str) {
     dst[..n].copy_from_slice(&b[..n]);
 }
 
-pub(crate) fn matches_target(c: &ContainerSlot, id: u32, key: &str) -> bool {
-    if !c.active {
-        return false;
+fn find_target(reg: &crate::container::ContainerRegistry, id: u32, key: &str) -> Option<usize> {
+    let active = reg.slots.iter().enumerate().filter(|(_, c)| c.active);
+    if id != 0 {
+        if let Some((idx, _)) = active.clone().find(|(_, c)| c.id == id) {
+            return Some(idx);
+        }
     }
-    if id != 0 && c.id == id {
-        return true;
+    if let Some((idx, _)) = active.clone().find(|(_, c)| c.name == key || c.short_id == key) {
+        return Some(idx);
     }
-    if key.is_empty() {
-        return false;
+    if key.len() < 4 {
+        return None;
     }
-    c.name == key || c.short_id == key || (key.len() >= 4 && c.short_id.starts_with(key))
+    let mut prefixes = active.filter(|(_, c)| c.short_id.starts_with(key));
+    let (idx, _) = prefixes.next()?;
+    prefixes.next().is_none().then_some(idx)
 }
 
-fn has_dotdot_segment(raw: &str) -> bool {
-    raw.split('/').any(|seg| seg == "..")
-}
-
-/// Strictly validates a bind-mount `<host_path>:<container_path>` pair against path traversal.
+/// Validates both bind endpoints and rejects symlinked host ancestors.
 pub fn validate_bind_pair(host_raw: &str, ctr_raw: &str) -> Result<(String, String), i64> {
-    if host_raw.is_empty() || ctr_raw.is_empty() {
-        return Err(-22);
-    }
-    if !host_raw.starts_with('/') || !ctr_raw.starts_with('/') {
-        return Err(-22);
-    }
-    if has_dotdot_segment(host_raw) || has_dotdot_segment(ctr_raw) {
-        return Err(-13); // -EACCES: reject path traversal
-    }
-    let host = normalize_path(host_raw);
-    let ctr = normalize_path(ctr_raw);
-    if host == "/" || ctr == "/" {
-        return Err(-22);
-    }
+    let host = checked_absolute_path(host_raw)?;
+    let guest = checked_absolute_path(ctr_raw)?;
+    crate::vfs::links::reject_symlink_ancestors(&host)?;
     if !GLOBAL_VFS.lock().is_directory(&host) {
-        return Err(-2); // -ENOENT
+        return Err(-2);
     }
-    Ok((host, ctr))
+    Ok((host, guest))
 }
 
-/// Maps a container-virtual path (e.g. `/data/file.txt`) to its bound host path (e.g. `/mnt/usb0/file.txt`).
-pub fn remap_container_bind(cid: u32, virt_path: &str) -> Option<String> {
-    if cid == 0 {
-        return None;
-    }
-    let reg = CONTAINERS.lock();
-    let c = reg.slots.iter().find(|s| s.active && s.id == cid)?;
-    for b in &c.binds {
-        if virt_path == b.container_path {
-            return Some(b.host_path.clone());
-        }
-        if let Some(tail) = virt_path.strip_prefix(b.container_path.as_str()) {
-            if tail.starts_with('/') {
-                return Some(format!("{}{}", b.host_path, tail));
-            }
-        }
-    }
-    None
+fn path_suffix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    path.strip_prefix(prefix).filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
-/// Reverse-maps a physical host path inside a bind mount back to the container's virtual path.
-pub fn reverse_map_container_bind(cid: u32, phys_path: &str) -> Option<String> {
+/// Returns the bind namespace for the current container root.
+pub(crate) fn container_binds(cid: u32, root: &str) -> Vec<BindMount> {
     if cid == 0 {
-        return None;
+        return Vec::new();
     }
-    let reg = CONTAINERS.lock();
-    let c = reg.slots.iter().find(|s| s.active && s.id == cid)?;
-    for b in &c.binds {
-        if phys_path == b.host_path {
-            return Some(b.container_path.clone());
-        }
-        if let Some(tail) = phys_path.strip_prefix(b.host_path.as_str()) {
-            if tail.starts_with('/') {
-                return Some(format!("{}{}", b.container_path, tail));
-            }
-        }
-    }
-    None
+    CONTAINERS.lock().slots.iter()
+        .find(|c| c.active && c.id == cid && c.root_path == root)
+        .map_or_else(Vec::new, |c| c.binds.clone())
+}
+
+pub(crate) fn remap_container_bind(binds: &[BindMount], virt: &str) -> Option<String> {
+    let mount = binds.iter()
+        .filter_map(|b| path_suffix(virt, &b.container_path).map(|tail| (b, tail)))
+        .max_by_key(|(b, _)| b.container_path.len())?;
+    Some(format!("{}{}", mount.0.host_path, mount.1))
+}
+
+pub(crate) fn reverse_map_container_bind(binds: &[BindMount], physical: &str) -> Option<String> {
+    let mount = binds.iter()
+        .filter_map(|b| path_suffix(physical, &b.host_path).map(|tail| (b, tail)))
+        .filter(|(b, tail)| {
+            let virtual_path = format!("{}{}", b.container_path, tail);
+            remap_container_bind(binds, &virtual_path).as_deref() == Some(physical)
+        })
+        .max_by_key(|(b, _)| b.host_path.len())?;
+    Some(format!("{}{}", mount.0.container_path, mount.1))
 }
 
 /// Reaps dead/orphan container processes and reconciles registry state so `ps`/`stop`/`rm` stay accurate.
 pub fn refresh_all_containers() {
-    ostd::scheduler::reap_orphan_zombies();
     crate::syscall::fs::reclaim_dead_process_fds();
     let active_ids: Vec<u32> = {
         let reg = CONTAINERS.lock();
@@ -165,18 +142,12 @@ pub fn refresh_all_containers() {
             .collect()
     };
     for cid in active_ids {
-        let (used, pids) = live_container_usage(cid);
         let mut reg = CONTAINERS.lock();
-        if let Some(c) = reg.slots.iter_mut().find(|s| s.active && s.id == cid) {
+        if let Some(c) = reg.slots.iter_mut().find(|s| s.active && s.id == cid && s.status == CTR_STATUS_RUNNING) {
+            let (used, pids) = live_container_usage(cid);
             c.peak_pages = c.peak_pages.max(used);
             c.pid_count = pids;
-            if pids == 0 && c.status == CTR_STATUS_RUNNING {
-                c.status = if c.stopping { CTR_STATUS_STOPPED } else { CTR_STATUS_EXITED };
-                c.used_pages = 0;
-                c.finished_tick = ostd::arch::x86_64::idt::timer_ticks();
-            } else {
-                c.used_pages = used;
-            }
+            c.used_pages = used;
         }
     }
 }
@@ -221,68 +192,63 @@ pub fn snapshot_containers() -> Vec<ContainerSummary> {
         .collect()
 }
 
-/// Sends `sig` (SIGTERM=15 or SIGKILL=9) to a container's process group and all member slots.
-/// Returns `Ok(true)` if processes remain alive, `Ok(false)` if already stopped/exited.
+/// Signals member processes using a stable container ID and individual PIDs.
 pub fn signal_container(id: u32, key: &str, sig: u8) -> Result<bool, i64> {
     refresh_all_containers();
-    let (cid, pgid, status) = {
+    let (cid, pids) = {
         let mut reg = CONTAINERS.lock();
-        let Some(c) = reg.slots.iter_mut().find(|s| matches_target(s, id, key)) else {
-            return Err(-2);
-        };
+        let idx = find_target(&reg, id, key).ok_or(-2i64)?;
+        let c = &mut reg.slots[idx];
+        if c.status == CTR_STATUS_CREATED {
+            c.status = CTR_STATUS_STOPPED;
+            c.finished_tick = ostd::arch::x86_64::idt::timer_ticks();
+        }
         if c.status != CTR_STATUS_RUNNING {
             return Ok(false);
         }
         c.stopping = true;
-        (c.id, c.pgid, c.status)
-    };
-    if status != CTR_STATUS_RUNNING {
-        return Ok(false);
-    }
-    if pgid > 1 {
-        let _ = ostd::scheduler::send_signal_pgrp(0, pgid, sig as usize);
-    }
-    let slots = collect_container_slots(cid);
-    for info in ostd::scheduler::occupied_slots_snapshot() {
-        if slots.contains(&info.slot) {
-            let _ = ostd::scheduler::send_signal(info.pid, sig as usize);
+        if sig == 9 {
+            c.kill_pending = true;
         }
+        let slots = collect_container_slots(c.id);
+        let pids: Vec<_> = ostd::scheduler::occupied_slots_snapshot().into_iter()
+            .filter(|info| slots.contains(&info.slot))
+            .map(|info| info.pid)
+            .collect();
+        (c.id, pids)
+    };
+    for pid in pids {
+        let _ = ostd::scheduler::send_signal(pid, sig as usize);
     }
     refresh_all_containers();
-    let still_running = {
-        let reg = CONTAINERS.lock();
-        reg.slots
-            .iter()
-            .find(|s| s.active && s.id == cid)
-            .is_some_and(|s| s.status == CTR_STATUS_RUNNING)
-    };
-    Ok(still_running)
+    let reg = CONTAINERS.lock();
+    Ok(reg.slots.iter().any(|c| c.active && c.id == cid && c.status == CTR_STATUS_RUNNING))
 }
 
-/// Removes a container entry by ID, name, or short ID (optionally forcing SIGKILL first).
-/// Returns its `log_path` so caller/API can clean up temporary log files.
+/// Removes a quiescent container. Forced removal first requests termination of all members.
 pub fn remove_container(id: u32, key: &str, force: bool) -> Result<String, i64> {
+    let cid = {
+        let reg = CONTAINERS.lock();
+        reg.slots[find_target(&reg, id, key).ok_or(-2i64)?].id
+    };
     if force {
-        let _ = signal_container(id, key, 9);
+        signal_container(cid, "", 9)?;
     }
     refresh_all_containers();
     let mut reg = CONTAINERS.lock();
-    let Some(c) = reg.slots.iter_mut().find(|s| matches_target(s, id, key)) else {
-        return Err(-2);
-    };
-    if c.status == CTR_STATUS_RUNNING && c.pid_count > 0 {
-        return Err(-16); // -EBUSY
+    let idx = find_target(&reg, cid, "").ok_or(-2i64)?;
+    let c = &mut reg.slots[idx];
+    if c.status == CTR_STATUS_RUNNING || !collect_container_slots(cid).is_empty() {
+        return Err(-16);
     }
-    let log_path = c.log_path.clone();
+    let log_path = core::mem::take(&mut c.log_path);
     *c = ContainerSlot::empty();
     Ok(log_path)
 }
 
 pub fn lookup_log_path(id: u32, key: &str) -> Result<(u32, String), i64> {
     let reg = CONTAINERS.lock();
-    let Some(c) = reg.slots.iter().find(|s| matches_target(s, id, key)) else {
-        return Err(-2);
-    };
+    let c = &reg.slots[find_target(&reg, id, key).ok_or(-2i64)?];
     Ok((c.id, c.log_path.clone()))
 }
 
@@ -321,9 +287,10 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             if read_user_bytes(data_ptr, &mut buf).is_err() {
                 return -14;
             }
-            let host_raw = read_cstr(&buf[0..64]);
-            let ctr_raw = read_cstr(&buf[64..128]);
-            let (host_path, container_path) = match validate_bind_pair(&host_raw, &ctr_raw) {
+            let pair = read_fixed(&buf[..64]).and_then(|host| {
+                validate_bind_pair(host, read_fixed(&buf[64..])?)
+            });
+            let (host_path, container_path) = match pair {
                 Ok(pair) => pair,
                 Err(e) => return e,
             };
@@ -331,6 +298,12 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             let Some(c) = reg.slots.iter_mut().find(|s| s.active && s.id == id) else {
                 return -2;
             };
+            if c.status != CTR_STATUS_CREATED {
+                return -16;
+            }
+            if c.binds.iter().any(|b| b.container_path == container_path || b.host_path == host_path) {
+                return -17;
+            }
             if c.binds.len() >= MAX_CTR_BINDS {
                 return -28;
             }
@@ -345,16 +318,31 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             if read_user_bytes(data_ptr, &mut buf).is_err() {
                 return -14;
             }
-            let cmd = read_cstr(&buf[0..128]);
-            let log_path = read_cstr(&buf[128..224]);
-            let env_blob = read_cstr(&buf[224..480]);
+            let (Ok(cmd), Ok(log_path), Ok(env_blob)) = (
+                read_fixed(&buf[..128]), read_fixed(&buf[128..224]), read_fixed(&buf[224..]),
+            ) else {
+                return -22;
+            };
+            if !valid_env_blob(env_blob) || param > 1
+                || (!log_path.is_empty() && crate::vfs::links::reject_symlink_ancestors(log_path).is_err())
+            {
+                return -22;
+            }
             let mut reg = CONTAINERS.lock();
             let Some(c) = reg.slots.iter_mut().find(|s| s.active && s.id == id) else {
                 return -2;
             };
-            c.cmd = cmd;
-            c.log_path = log_path;
-            c.env_blob = env_blob;
+            if c.status != CTR_STATUS_CREATED {
+                return -16;
+            }
+            if (param == 1 && !crate::container_log::matches_id(log_path, &c.short_id))
+                || (param == 0 && !log_path.is_empty())
+            {
+                return -22;
+            }
+            c.cmd = String::from(cmd);
+            c.log_path = String::from(log_path);
+            c.env_blob = String::from(env_blob);
             c.detached = (param & 1) != 0;
             0
         }
@@ -380,7 +368,7 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
                     .collect()
             };
             for (i, raw) in items.iter().enumerate() {
-                if write_user_bytes(data_ptr + (i * EXT_INFO_BYTES) as u64, raw).is_err() {
+                if write_user_bytes(match data_ptr.checked_add((i * EXT_INFO_BYTES) as u64) { Some(ptr) => ptr, None => return -14 }, raw).is_err() {
                     return -14;
                 }
             }
@@ -393,10 +381,7 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             refresh_all_containers();
             let raw = {
                 let reg = CONTAINERS.lock();
-                reg.slots
-                    .iter()
-                    .find(|c| matches_target(c, id, name))
-                    .map(encode_ext_info)
+                find_target(&reg, id, name).map(|idx| encode_ext_info(&reg.slots[idx]))
             };
             let Some(info) = raw else { return -2 };
             write_user_bytes(data_ptr, &info).map(|_| 0).unwrap_or(-14)
@@ -407,10 +392,7 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             }
             let env_str = {
                 let reg = CONTAINERS.lock();
-                reg.slots
-                    .iter()
-                    .find(|c| matches_target(c, id, name))
-                    .map(|c| c.env_blob.clone())
+                find_target(&reg, id, name).map(|idx| reg.slots[idx].env_blob.clone())
             };
             let Some(env_val) = env_str else { return -2 };
             let mut out = [0u8; ENV_BLOB_BYTES];
@@ -423,12 +405,11 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             let Some(c) = reg.slots.iter_mut().find(|s| s.active && s.id == id) else {
                 return -2;
             };
-            if c.status != CTR_STATUS_RUNNING {
-                return -19; // -ENODEV (not running)
+            if c.status != CTR_STATUS_RUNNING || c.stopping {
+                return -19;
             }
-            c.pid_count = c.pid_count.saturating_add(1);
-            drop(reg);
             set_process_container_id(slot, id);
+            c.pid_count = c.pid_count.saturating_add(1);
             0
         }
         _ => -22,

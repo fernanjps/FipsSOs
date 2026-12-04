@@ -39,10 +39,11 @@ pub(super) fn enqueue_rx_payload(payload: &[u8], dst_ip: [u8; 4], dst_mac: [u8; 
     let Some(rx) = receive.as_mut() else {
         return false;
     };
-    if rx.reply.is_none() && (dst_mac == rx.mac || dst_mac == [255; 6]) {
-        rx.reply = packet::parse_reply(payload, dst_ip, rx.xid, rx.mac, rx.selection);
+    if rx.reply.is_some() || (dst_mac != rx.mac && dst_mac != [255; 6]) {
+        return false;
     }
-    true
+    rx.reply = packet::parse_reply(payload, dst_ip, rx.xid, rx.mac, rx.selection);
+    rx.reply.is_some()
 }
 
 /// Snapshot of the active DHCPv4 lease, or the default values when no lease is active.

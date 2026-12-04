@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
 use super::arp_ipv4::{
-    build_arp_frame, inspect_and_answer_arp, ipv4_transport_payload, l4_pseudo_checksum, parse_tcp_segment,
+    build_arp_frame, inspect_and_answer_arp, l4_pseudo_checksum, parse_ipv4_packet, parse_tcp_segment, Ipv4Packet,
     ETHERTYPE_ARP, ETHERTYPE_IPV4, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
 };
 use super::e1000::PKT_BUF_SIZE;
@@ -33,36 +33,30 @@ pub fn wait_net_irq_brief(prev_epoch: u64, deadline_tsc: u64) -> bool {
     woke
 }
 
-/// Dispatches an IPv4/UDP Ethernet frame to matching local UDP sockets and DHCP client port 68.
-/// Returns `true` if UDP.
-pub fn parse_and_deliver_udp_frame(frame: &[u8]) -> bool {
-    let Some((src_ip, dst_ip, udp_hdr)) = ipv4_transport_payload(frame, IPPROTO_UDP) else {
-        return false;
-    };
-    if udp_hdr.len() < 8 {
-        return false;
+fn deliver_udp(frame: &[u8], ip: &Ipv4Packet<'_>) {
+    let udp = ip.payload;
+    if udp.len() < 8 || usize::from(u16::from_be_bytes([udp[4], udp[5]])) != udp.len()
+        || (udp[6..8] != [0, 0] && l4_pseudo_checksum(ip.src_ip, ip.dst_ip, IPPROTO_UDP, udp) != u16::MAX)
+    {
+        super::firewall::record_rx(false);
+        return;
     }
-    let src_port = u16::from_be_bytes([udp_hdr[0], udp_hdr[1]]);
-    let dst_port = u16::from_be_bytes([udp_hdr[2], udp_hdr[3]]);
-    let udp_len = u16::from_be_bytes([udp_hdr[4], udp_hdr[5]]) as usize;
-    if !(8..=udp_hdr.len()).contains(&udp_len) {
-        return false;
-    }
-    let datagram = &udp_hdr[..udp_len];
-    if udp_hdr[6..8] != [0, 0] && l4_pseudo_checksum(src_ip, dst_ip, IPPROTO_UDP, datagram) != u16::MAX {
-        return false;
-    }
+    let src_port = u16::from_be_bytes([udp[0], udp[1]]);
+    let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
     if src_port == 67 && dst_port == 68 {
         let dst_mac = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]];
-        if super::dhcp::enqueue_rx_payload(&datagram[8..], dst_ip, dst_mac) {
-            return true;
+        if super::dhcp::enqueue_rx_payload(&udp[8..], ip.dst_ip, dst_mac) {
+            super::firewall::record_rx(true);
+            return;
         }
     }
-    let cfg = config::current_config();
-    if (dst_ip == cfg.ip && cfg.ip != [0; 4]) || config::broadcast_in_config(cfg, dst_ip) {
-        super::udp::deliver_udp_packet(src_ip, src_port, dst_ip, dst_port, &datagram[8..]);
+    if !super::firewall::evaluate_ipv4_rx(IPPROTO_UDP, ip.src_ip, Some(dst_port)) {
+        return;
     }
-    true
+    let cfg = config::current_config();
+    if (ip.dst_ip == cfg.ip && cfg.ip != [0; 4]) || config::broadcast_in_config(cfg, ip.dst_ip) {
+        super::udp::deliver_udp_packet(ip.src_ip, src_port, ip.dst_ip, dst_port, &udp[8..]);
+    }
 }
 
 /// Drains up to `max_frames` frames from `e1000e` DMA RX ring without holding `NET_STACK.lock()`
@@ -107,18 +101,28 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
     if ethertype == ETHERTYPE_ARP {
         let mut guard = NET_STACK.lock();
         inspect_and_answer_arp(&mut guard.nic, frame, local_mac);
-    } else if ethertype == ETHERTYPE_IPV4 && frame.len() >= 34 {
-        if !super::firewall::evaluate_ipv4_rx(frame) {
+    } else if ethertype == ETHERTYPE_IPV4 {
+        let Some(ip) = parse_ipv4_packet(frame) else {
+            super::firewall::record_rx(false);
             return;
-        }
-        match frame[23] {
+        };
+        match ip.protocol {
             IPPROTO_ICMP => {
+                if !super::firewall::evaluate_ipv4_rx(IPPROTO_ICMP, ip.src_ip, None) {
+                    return;
+                }
                 let peer_mac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
                 super::icmp::handle_incoming_icmp(frame, local_mac, peer_mac);
             }
-            IPPROTO_UDP => { let _ = parse_and_deliver_udp_frame(frame); }
+            IPPROTO_UDP => deliver_udp(frame, &ip),
             IPPROTO_TCP => {
-                let Some(segment) = parse_tcp_segment(frame) else { return; };
+                let Some(segment) = parse_tcp_segment(frame) else {
+                    super::firewall::record_rx(false);
+                    return;
+                };
+                if !super::firewall::evaluate_ipv4_rx(IPPROTO_TCP, ip.src_ip, Some(segment.dst_port)) {
+                    return;
+                }
                 if segment.dst_ip == [0; 4] || segment.dst_ip != current_ipv4() {
                     return;
                 }
@@ -132,7 +136,7 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
                     super::tcp_server::feed_listener_segment(&segment, local_mac, peer_mac);
                 }
             }
-            _ => {}
+            _ => { super::firewall::evaluate_ipv4_rx(ip.protocol, ip.src_ip, None); }
         }
     }
 }

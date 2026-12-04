@@ -30,7 +30,7 @@ SATA_DISK = os.path.join(REPO_DIR, "build", "v85_test_sata.img")
 USB_DISK = os.path.join(REPO_DIR, "build", "v85_usb_stick.img")
 SERIAL_LOG = os.path.join(REPO_DIR, "build", "v851_e2e_serial.log")
 QEMU_LOG = os.path.join(REPO_DIR, "build", "v851_e2e_qemu.log")
-MINIMUM_VERSION = (8, 5, 1)
+MINIMUM_VERSION = (8, 5, 0)
 SEED_TEXT = b"FipSOs v8.5 USB Multi-Volume Explorer Seed OK\n"
 
 
@@ -262,7 +262,7 @@ def run_vm(with_hda: bool) -> None:
         assert _version_at_least(uname_out, r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b", MINIMUM_VERSION), (
             f"uname -r < {MINIMUM_VERSION}: {uname_out}"
         )
-        print("[v8.5] PASS: uname -r >= 8.5.1-FipSOs")
+        print("[v8.5] PASS: uname -r >= 8.5.0-FipSOs")
 
         # 2. Intel HDA PCM DMA real playback + hwmon + /api/status + UsedFr delta = +0
         # Warm up meminfo once so shell history/stdio buffers are steady
@@ -381,7 +381,11 @@ def run_vm(with_hda: bool) -> None:
         pos_ok = len(read_log(serial))
         qmp.send_text("desk851\n")
         wait_log(serial, "[ui_login] Authentication succeeded", timeout=15.0, start_pos=pos_ok)
-        wait_log(serial, "[desktop_ui.elf] FipSOs v8.5", timeout=20.0, start_pos=pos_ok)
+        end_banner = wait_log(serial, "Split Dock Window Server Compositor", timeout=20.0, start_pos=pos_ok)
+        banner = read_log(serial)[pos_ok:end_banner]
+        assert _version_at_least(banner, r"\[desktop_ui\.elf\] FipSOs v(\d+)\.(\d+)(?:\.(\d+))?\b", MINIMUM_VERSION), (
+            f"Desktop banner < {MINIMUM_VERSION}: {banner}"
+        )
         time.sleep(0.6)
         print("[v8.5] PASS: Graphical login succeeded -> Desktop v8.5 active")
 

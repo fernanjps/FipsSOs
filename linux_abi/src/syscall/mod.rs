@@ -292,6 +292,10 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
         SYS_PPOLL => epoll::sys_ppoll(frame),
         SYS_READ => pipe_io(|fd, buf, len| sys_read(fd, buf, len as usize) as i64),
         SYS_WRITE => pipe_io(|fd, buf, len| sys_write(fd, buf, len as usize) as i64),
+        SYS_SENDFILE => {
+            let epoch = ostd::scheduler::io_wake_epoch();
+            pipe_retry_action(sys_sendfile(arg0, arg1, arg2, arg3 as usize) as i64, epoch, None)
+        }
         SYS_OPEN => SyscallAction::Continue(sys_open(arg0, arg1, arg2) as u64),
         SYS_CLOSE => SyscallAction::Continue(sys_close(arg0) as u64),
         SYS_STAT => {

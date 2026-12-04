@@ -410,6 +410,7 @@ pub fn write_file_with_mode(
     truncate: bool,
     mode: u16,
 ) -> Result<usize, i64> {
+    let data = &data[..crate::container_log::bounded_write(vfs_path, offset, data.len())?];
     let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;

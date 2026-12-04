@@ -219,10 +219,12 @@ impl CapabilityVfs {
             .map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
 
-        if node.position() >= node.file_size {
+        let size = self.shared_vmo_state.get(&node.handle.raw())
+            .map_or(node.file_size, |(size, _)| *size);
+        if node.position() >= size {
             return Ok(0); // EOF
         }
-        let available = node.file_size - node.position();
+        let available = size - node.position();
         let start_off = node.position();
         let to_read = dst.len().min(available);
         if to_read > 0 {
@@ -291,12 +293,12 @@ impl CapabilityVfs {
             .shared_vmo_state
             .get(&node.handle.raw())
             .map(|(sz, _)| *sz)
-            .unwrap_or(node.file_size)
-            .max(node.file_size);
+            .unwrap_or(node.file_size);
         if (node.status_flags() & 0x400) != 0 {
             node.seek_to(cur_size);
         }
 
+        let src = &src[..crate::container_log::bounded_write(&node.path, node.position(), src.len())?];
         let write_end = node.position().saturating_add(src.len());
         let to_write = if write_end > vmo.size_bytes() {
             let avail = vmo.size_bytes().saturating_sub(node.position());
@@ -349,7 +351,7 @@ impl CapabilityVfs {
                 if crate::ext2::split_ext2_path(&node.path).is_some() {
                     crate::ext2::stat_path(&node.path).map(|s| s.size as i64).unwrap_or(node.file_size as i64)
                 } else {
-                    node.file_size as i64
+                    self.shared_vmo_state.get(&node.handle.raw()).map_or(node.file_size, |(size, _)| *size) as i64
                 }
             });
 

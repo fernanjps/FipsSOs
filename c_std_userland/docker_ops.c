@@ -1,5 +1,5 @@
 /*
- * FipSOs v8.7 - docker_ops.c
+ * FipSOs v8.7.1 - docker_ops.c
  * Container lifecycle operations: ps [-a], inspect, logs, exec, stop, rm [-f].
  */
 #include "docker_build.h"
@@ -24,29 +24,32 @@ static const char *status_label_ext(uint32_t st) {
 }
 
 void docker_parse_target(struct container_ctl_req *req, const char *arg) {
-    if (!arg || !*arg) return;
-    char *endp = NULL;
-    unsigned long v = strtoul(arg, &endp, 10);
-    if (endp && *endp == '\0' && v > 0) req->id = (uint32_t)v;
-    else copy_field(req->name, sizeof(req->name), arg);
+    if (!arg || !*arg || strlen(arg) >= sizeof(req->name)) return;
+    if (strspn(arg, "0123456789") == strlen(arg)) {
+        errno = 0;
+        unsigned long value = strtoul(arg, NULL, 10);
+        if (errno == 0 && value > 0 && value <= UINT32_MAX) req->id = (uint32_t)value;
+    }
+    copy_field(req->name, sizeof(req->name), arg);
 }
 
-void sync_container_resolv_conf(const char *root_path) {
-    char dst_path[192];
-    snprintf(dst_path, sizeof(dst_path), "%s/etc/resolv.conf", root_path);
+ssize_t read_host_resolv_conf(char *buf, size_t capacity) {
+    int fd = open("/etc/resolv.conf", O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, capacity);
+    close(fd);
+    return n;
+}
+
+void sync_container_resolv_conf(const char *buf, size_t len) {
+    const char *path = "/etc/resolv.conf";
     struct stat st;
-    if (stat(dst_path, &st) == 0 && st.st_size > 0) return;
-    int sfd = open("/etc/resolv.conf", O_RDONLY);
-    if (sfd < 0) return;
-    char buf[256];
-    ssize_t n = read(sfd, buf, sizeof(buf));
-    close(sfd);
-    if (n <= 0) return;
-    int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (dfd >= 0) {
-        ssize_t w = write(dfd, buf, (size_t)n);
-        (void)w;
-        close(dfd);
+    if (stat(path, &st) == 0 && st.st_size > 0) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd >= 0) {
+        ssize_t written = write(fd, buf, len);
+        (void)written;
+        close(fd);
     }
 }
 
@@ -145,7 +148,7 @@ int cmd_logs(const char *target) {
     if (!info.log_path[0]) {
         return 0;
     }
-    int fd = open(info.log_path, O_RDONLY);
+    int fd = open(info.log_path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
         fprintf(stderr, "docker logs: no se pudo abrir '%s' (errno=%d)\n", info.log_path, errno);
         return 1;
@@ -181,7 +184,10 @@ int cmd_exec(int argc, char **argv) {
     struct container_ctl_req req;
     memset(&req, 0, sizeof(req));
     req.data_ptr = (uint64_t)(uintptr_t)env_blob;
-    (void)ctl_call(&req, CTR_OP_GET_ENV, info.id);
+    if (ctl_call(&req, CTR_OP_GET_ENV, info.id) < 0) {
+        fprintf(stderr, "docker exec: no se pudo obtener el entorno del contenedor\n");
+        return 1;
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -215,32 +221,30 @@ int cmd_exec(int argc, char **argv) {
     return waited < 0 ? 125 : WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : 1;
 }
 
-static int stop_container_internal(const char *target) {
-    struct container_ctl_req req;
-    memset(&req, 0, sizeof(req));
-    docker_parse_target(&req, target);
-    req.mem_mb = 15; /* SIGTERM */
-    long rc = ctl_call(&req, CTR_OP_STOP, req.id);
-    if (rc < 0) return (int)rc;
-
-    struct container_ext_info info;
-    if (rc > 0) {
-        for (int i = 0; i < 30; i++) {
-            sleep_ms(50);
-            if (inspect_ext(target, &info) != 0 || info.status != CTR_STATUS_RUNNING) {
-                return 0;
-            }
-        }
-        req.mem_mb = 9; /* SIGKILL */
-        (void)ctl_call(&req, CTR_OP_STOP, req.id);
-        for (int i = 0; i < 20; i++) {
-            sleep_ms(50);
-            if (inspect_ext(target, &info) != 0 || info.status != CTR_STATUS_RUNNING) {
-                return 0;
-            }
-        }
+static int wait_stopped(uint32_t id, unsigned attempts) {
+    struct container_ctl_req req = {0};
+    struct container_ext_info info = {0};
+    req.data_ptr = (uint64_t)(uintptr_t)&info;
+    for (unsigned i = 0; i < attempts; i++) {
+        long rc = ctl_call(&req, CTR_OP_INSPECT_EXT, id);
+        if (rc == -ENOENT) return 0;
+        if (rc < 0) return (int)rc;
+        if (info.status != CTR_STATUS_RUNNING) return 0;
+        sleep_ms(50);
     }
-    return 0;
+    return -EBUSY;
+}
+
+static int stop_container_internal(uint32_t id) {
+    struct container_ctl_req req = {0};
+    req.mem_mb = 15;
+    long rc = ctl_call(&req, CTR_OP_STOP, id);
+    if (rc <= 0) return (int)rc;
+    if (wait_stopped(id, 30) == 0) return 0;
+    req.mem_mb = 9;
+    rc = ctl_call(&req, CTR_OP_STOP, id);
+    if (rc <= 0) return (int)rc;
+    return wait_stopped(id, 20);
 }
 
 int cmd_stop(const char *target) {
@@ -248,9 +252,10 @@ int cmd_stop(const char *target) {
         fprintf(stderr, "Uso: docker stop <id|nombre>\n");
         return 1;
     }
-    int rc = stop_container_internal(target);
+    struct container_ext_info info;
+    int rc = inspect_ext(target, &info) == 0 ? stop_container_internal(info.id) : -ENOENT;
     if (rc < 0) {
-        fprintf(stderr, "docker stop: contenedor '%s' no encontrado (err=%d)\n", target, -rc);
+        fprintf(stderr, "docker stop: no se pudo detener '%s' (err=%d)\n", target, -rc);
         return 1;
     }
     printf("Contenedor '%s' detenido.\n", target);
@@ -262,27 +267,29 @@ int cmd_rm(int argc, char **argv) {
     const char *target = NULL;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--force") == 0) force = 1;
-        else target = argv[i];
+        else if (!target) target = argv[i];
+        else return 1;
     }
     if (!target || !*target) {
         fprintf(stderr, "Uso: docker rm [-f] <id|nombre>\n");
         return 1;
     }
     struct container_ext_info info;
-    int has_info = (inspect_ext(target, &info) == 0);
-    if (force && has_info && info.status == CTR_STATUS_RUNNING) {
-        (void)stop_container_internal(target);
+    if (inspect_ext(target, &info) != 0) {
+        fprintf(stderr, "docker rm: contenedor '%s' no encontrado\n", target);
+        return 1;
     }
-    struct container_ctl_req req;
-    memset(&req, 0, sizeof(req));
-    docker_parse_target(&req, target);
+    struct container_ctl_req req = {0};
     req.mem_mb = (uint32_t)force;
-    long rc = ctl_call(&req, CTR_OP_REMOVE, req.id);
+    long rc = ctl_call(&req, CTR_OP_REMOVE, info.id);
+    if (force && rc == -EBUSY && wait_stopped(info.id, 20) == 0) {
+        rc = ctl_call(&req, CTR_OP_REMOVE, info.id);
+    }
     if (rc < 0) {
         fprintf(stderr, "docker rm: no se pudo eliminar '%s' (err=%ld)\n", target, -rc);
         return 1;
     }
-    if (has_info && info.log_path[0]) {
+    if (info.log_path[0]) {
         (void)unlink(info.log_path);
         if (strncmp(info.log_path, "/mnt/ext2/containers/", 21) == 0 && info.short_id[0]) {
             char dir_buf[96];

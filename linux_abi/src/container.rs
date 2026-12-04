@@ -45,6 +45,7 @@ pub(crate) struct ContainerSlot {
     pub created_tick: u64,
     pub finished_tick: u64,
     pub stopping: bool,
+    pub kill_pending: bool,
     pub detached: bool,
     pub mem_limit_pages: u64,
     pub used_pages: u64,
@@ -73,6 +74,7 @@ impl ContainerSlot {
             created_tick: 0,
             finished_tick: 0,
             stopping: false,
+            kill_pending: false,
             detached: false,
             mem_limit_pages: 0,
             used_pages: 0,
@@ -116,10 +118,9 @@ pub fn virtual_cwd(root_dir: &str, cwd_phys: &str) -> String {
         return normalize_path(cwd_phys);
     }
     let cid = get_process_container_id(ostd::scheduler::active_slot());
-    if cid != 0 {
-        if let Some(virt) = crate::container_runtime::reverse_map_container_bind(cid, cwd_phys) {
-            return virt;
-        }
+    let binds = crate::container_runtime::container_binds(cid, root_dir);
+    if let Some(virt) = crate::container_runtime::reverse_map_container_bind(&binds, cwd_phys) {
+        return virt;
     }
     if let Some(rest) = cwd_phys.strip_prefix(root_dir).filter(|_| inside_root(root_dir, cwd_phys)) {
         if rest.is_empty() { String::from("/") } else { normalize_path(rest) }
@@ -228,13 +229,19 @@ pub fn refresh_current_container_pages() {
     }
 }
 
-pub fn on_process_fork(cid: u32) {
+pub fn on_process_fork(cid: u32, child_pid: u64) {
     if cid == 0 {
         return;
     }
-    let mut reg = CONTAINERS.lock();
-    if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == cid) {
-        c.pid_count = c.pid_count.saturating_add(1);
+    let pending_signal = {
+        let mut reg = CONTAINERS.lock();
+        reg.slots.iter_mut().find(|c| c.active && c.id == cid).and_then(|c| {
+            c.pid_count = c.pid_count.saturating_add(1);
+            c.stopping.then_some(if c.kill_pending { 9 } else { 15 })
+        })
+    };
+    if let Some(signal) = pending_signal {
+        let _ = ostd::scheduler::send_signal(child_pid, signal);
     }
 }
 
@@ -242,12 +249,13 @@ pub fn on_process_exit(cid: u32, exit_code: i32) {
     if cid == 0 {
         return;
     }
-    let (used, pids) = live_container_usage(cid);
     let mut reg = CONTAINERS.lock();
     if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == cid) {
+        let (used, pids) = live_container_usage(cid);
         c.peak_pages = c.peak_pages.max(used);
         c.pid_count = pids;
-        if pids == 0 {
+        c.used_pages = used;
+        if crate::vfs::collect_container_slots(cid).is_empty() {
             c.status = if c.stopping { CTR_STATUS_STOPPED } else { CTR_STATUS_EXITED };
             c.last_exit_code = exit_code;
             c.used_pages = 0;

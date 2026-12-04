@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <sys/types.h>
 
 extern long syscall(long number, ...);
 
@@ -105,7 +106,8 @@ int cmd_build(int argc, char **argv);
 
 /* docker_ops.c */
 void docker_parse_target(struct container_ctl_req *req, const char *arg);
-void sync_container_resolv_conf(const char *root_path);
+ssize_t read_host_resolv_conf(char *buf, size_t capacity);
+void sync_container_resolv_conf(const char *buf, size_t len);
 void docker_build_envp(char *env_buf, char *envp[24]);
 int cmd_ps(int argc, char **argv);
 int cmd_inspect(const char *target);

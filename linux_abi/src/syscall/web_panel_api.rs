@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Authenticated REST API for the FipSOs v8.4.1 Hybrid Node Web Panel.
+//! Authenticated REST API for the FipSOs v8.7.1 Hybrid Node Web Panel.
 //! Endpoints: `/api/status`, `/api/caps`, `/api/apps`, `/api/exec`, `/api/netcfg`, `/api/power`.
 
 use alloc::format;
@@ -16,6 +16,7 @@ mod auth;
 mod containers;
 mod exec;
 mod firewall;
+mod flat_json;
 mod netcfg;
 
 pub(super) use auth::{copy_token, prepare_token, restore_token, set_runtime_token};
@@ -72,8 +73,20 @@ fn read_vfs_file_nonblocking(path: &str) -> Option<Vec<u8>> {
 }
 
 pub(super) fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
+    json_escape_bounded(s, usize::MAX)
+}
+
+fn json_escape_bounded(s: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(s.len().saturating_add(8).min(max_bytes));
     for ch in s.chars() {
+        let encoded_len = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' => 2,
+            '\0'..='\x1f' => 6,
+            _ => ch.len_utf8(),
+        };
+        if encoded_len > max_bytes - out.len() {
+            break;
+        }
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -125,7 +138,7 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     format!(
-        "{{\"version\":\"8.7.0-FipSOs\",\"banner\":\"FipSOs v8.7 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
+        "{{\"version\":\"{}\",\"banner\":\"FipSOs v8.7.1 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
          \"thermal\":{{\"available\":{},\"celsius\":{},\"tj_max\":{},\"label\":\"{}\"}},\
@@ -141,6 +154,7 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
          \"usb_msc\":{{\"present\":{},\"mounted\":{},\"mount_point\":\"{}\",\"fs\":\"{}\",\"vendor\":\"{}\",\"product\":\"{}\",\"capacity_mib\":{}}},\
          \"ip\":\"{}.{}.{}.{}\",\"netmask\":\"{}.{}.{}.{}\",\"gateway\":\"{}.{}.{}.{}\",\"gw\":\"{}.{}.{}.{}\",\"dns\":\"{}.{}.{}.{}\",\"net_mode\":\"{}\",\"lease_secs\":{}}},\
          \"webpanel\":{{\"port\":{},\"active_conns\":{},\"total_requests\":{}}}}}\n",
+        super::sysinfo::KERNEL_RELEASE,
         mode,
         net_mode,
         uptime_sec,

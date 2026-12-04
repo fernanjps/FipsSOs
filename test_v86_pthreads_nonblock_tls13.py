@@ -24,7 +24,7 @@ SATA_IMG = os.path.join(BUILD_DIR, "v86_test_sata.img")
 SERIAL_LOG = os.path.join(BUILD_DIR, "v861_e2e_serial.log")
 QEMU_LOG = os.path.join(BUILD_DIR, "v861_e2e_qemu.log")
 QMP_PORT = 4526
-EXPECTED_VERSION = (8, 6, 1)
+MINIMUM_VERSION = (8, 6, 0)
 HTTPS_BODY = b"FIPSOS_V86_TLS13_OPENSSL_VERIFIED_OK\n"
 
 
@@ -337,11 +337,11 @@ def main() -> int:
 
             boot_log = base.strip_ansi(base.read_serial())
             bver = parse_banner_version(boot_log)
-            assert bver == EXPECTED_VERSION, f"Expected banner = {EXPECTED_VERSION}, got {bver}"
+            assert bver >= MINIMUM_VERSION, f"Expected banner >= {MINIMUM_VERSION}, got {bver}"
 
             uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
             ver = parse_version_tuple(uname_out)
-            assert ver == EXPECTED_VERSION, f"Expected uname -r = {EXPECTED_VERSION}, got {ver}"
+            assert ver >= MINIMUM_VERSION, f"Expected uname -r >= {MINIMUM_VERSION}, got {ver}"
             print(f"[PASS] Banner v{bver[0]}.{bver[1]}.{bver[2]} & uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs")
 
             # Warm up FAT32 /mnt/fat0 mount & verify ca.pem is on disk

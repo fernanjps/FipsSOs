@@ -18,6 +18,7 @@ const FW_OP_RESET: u32 = 4;
 
 /// Dispatches `FIPSOS_IOCTL_FIREWALL_CTL` (`0xC010_530C`).
 pub fn handle_firewall_ioctl(user_arg: u64) -> Result<u64, i64> {
+    super::sandbox::check_cap(kernel_objects::CAP_NET)?;
     if user_arg == 0 {
         return Err(-14); // -EFAULT
     }
@@ -62,9 +63,14 @@ pub fn handle_firewall_ioctl(user_arg: u64) -> Result<u64, i64> {
         FW_OP_ADD => {
             let action = FwAction::from_u8(action_raw).ok_or(-22i64)?;
             let proto = FwProto::from_u8(proto_raw).ok_or(-22i64)?;
+            let id_ptr = user_arg.checked_add(4).ok_or(-14i64)?;
+            ostd::mm::validate_user_buffer(id_ptr, 4, true).map_err(|_| -14i64)?;
             let new_id = firewall::add_rule(action, proto, src_ip, prefix_len, dst_port)?;
-            req[4..8].copy_from_slice(&new_id.to_le_bytes());
-            write_user_bytes(user_arg, &req).map_err(|_| -14i64)?;
+            // Validate the output before changing the policy and roll back if copying fails.
+            if write_user_bytes(id_ptr, &new_id.to_le_bytes()).is_err() {
+                let _ = firewall::delete_rule(new_id);
+                return Err(-14);
+            }
             crate::vfs::devfs_sysfs::invalidate_hwmon_cache();
             Ok(new_id as u64)
         }

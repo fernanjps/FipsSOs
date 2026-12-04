@@ -8,33 +8,9 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use ostd::net::firewall::{self, FwAction, FwProto};
+use super::flat_json;
 
 const MAX_FW_BODY_LEN: usize = 320;
-
-fn json_trim(s: &str) -> &str {
-    s.trim_matches([' ', '\t', '\r', '\n'])
-}
-
-fn unquote_str(raw: &str) -> Option<&str> {
-    let inner = json_trim(raw).strip_prefix('"')?.strip_suffix('"')?;
-    if inner.bytes().any(|b| b < 0x20 || matches!(b, b'"' | b'\\')) {
-        return None;
-    }
-    Some(inner)
-}
-
-fn parse_u32_val(raw: &str) -> Option<u32> {
-    let t = json_trim(raw);
-    let digits = if let Some(s) = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
-        s
-    } else {
-        t
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse::<u32>().ok()
-}
 
 fn parse_cidr_strict(s: &str) -> Option<([u8; 4], u8)> {
     if s == "any" || s == "0.0.0.0/0" {
@@ -111,38 +87,54 @@ pub(super) fn handle_firewall_post(body: &[u8]) -> (&'static str, Vec<u8>) {
     let Ok(text) = core::str::from_utf8(body) else {
         return ("400 Bad Request", b"{\"error\":\"invalid_utf8\"}\n".to_vec());
     };
-    let Some(inner) = json_trim(text).strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+    let Some(fields) = flat_json::object(text) else {
         return ("400 Bad Request", b"{\"error\":\"invalid_json\"}\n".to_vec());
     };
-
-    let mut op: Option<&str> = None;
-    let mut rule_act: Option<&str> = None;
-    let mut proto: Option<&str> = None;
-    let mut src: Option<&str> = None;
-    let mut dst_port_raw: Option<&str> = None;
-    let mut id_raw: Option<&str> = None;
-
-    for pair in inner.split(',') {
-        let Some((k_raw, v_raw)) = pair.split_once(':') else {
-            return ("400 Bad Request", b"{\"error\":\"invalid_json_pair\"}\n".to_vec());
+    let mut op = None;
+    let mut rule_act = None;
+    let mut proto = None;
+    let mut src = None;
+    let mut dst_port = None;
+    let mut id = None;
+    for (key, value) in &fields {
+        let accepted = match key.as_str() {
+            "action" if op.is_none() => {
+                op = value.as_str();
+                op.is_some()
+            }
+            "rule_action" | "verdict" | "target" if rule_act.is_none() => {
+                rule_act = value.as_str();
+                rule_act.is_some()
+            }
+            "proto" | "protocol" if proto.is_none() => {
+                proto = value.as_str();
+                proto.is_some()
+            }
+            "src" | "source" if src.is_none() => {
+                src = value.as_str();
+                src.is_some()
+            }
+            "dst_port" | "port" if dst_port.is_none() => {
+                dst_port = if value.as_str() == Some("any") {
+                    Some(0)
+                } else {
+                    value.as_u32().and_then(|number| u16::try_from(number).ok())
+                };
+                dst_port.is_some()
+            }
+            "id" if id.is_none() => {
+                id = value.as_u32().filter(|&number| number != 0);
+                id.is_some()
+            }
+            _ => false,
         };
-        let Some(key) = unquote_str(k_raw) else {
-            return ("400 Bad Request", b"{\"error\":\"invalid_json_key\"}\n".to_vec());
-        };
-        let v_trim = json_trim(v_raw);
-        match key {
-            "action" => op = unquote_str(v_trim),
-            "rule_action" | "verdict" | "target" => rule_act = unquote_str(v_trim),
-            "proto" | "protocol" => proto = unquote_str(v_trim),
-            "src" | "source" => src = unquote_str(v_trim),
-            "dst_port" | "port" => dst_port_raw = Some(v_trim),
-            "id" => id_raw = Some(v_trim),
-            _ => return ("400 Bad Request", b"{\"error\":\"unknown_field\"}\n".to_vec()),
+        if !accepted {
+            return ("400 Bad Request", b"{\"error\":\"invalid_field\"}\n".to_vec());
         }
     }
 
     match op {
-        Some("add") => {
+        Some("add") if id.is_none() => {
             let act = match rule_act {
                 Some("allow") | Some("ALLOW") => FwAction::Allow,
                 Some("deny") | Some("DENY") => FwAction::Deny,
@@ -158,22 +150,7 @@ pub(super) fn handle_firewall_post(body: &[u8]) -> (&'static str, Vec<u8>) {
             let Some((src_ip, prefix)) = parse_cidr_strict(src.unwrap_or("any")) else {
                 return ("400 Bad Request", b"{\"error\":\"invalid_src_cidr\"}\n".to_vec());
             };
-            let dst_port: u16 = match dst_port_raw {
-                None => 0,
-                Some(raw) => {
-                    if unquote_str(raw) == Some("any") {
-                        0
-                    } else if let Some(v) = parse_u32_val(raw) {
-                        if v > 65535 {
-                            return ("400 Bad Request", b"{\"error\":\"invalid_port\"}\n".to_vec());
-                        }
-                        v as u16
-                    } else {
-                        return ("400 Bad Request", b"{\"error\":\"invalid_port\"}\n".to_vec());
-                    }
-                }
-            };
-            match firewall::add_rule(act, pr, src_ip, prefix, dst_port) {
+            match firewall::add_rule(act, pr, src_ip, prefix, dst_port.unwrap_or(0)) {
                 Ok(id) => {
                     crate::vfs::devfs_sysfs::invalidate_hwmon_cache();
                     let resp = format!("{{\"ok\":true,\"action\":\"add\",\"id\":{}}}\n", id);
@@ -182,8 +159,8 @@ pub(super) fn handle_firewall_post(body: &[u8]) -> (&'static str, Vec<u8>) {
                 Err(_) => ("400 Bad Request", b"{\"error\":\"rule_rejected\"}\n".to_vec()),
             }
         }
-        Some("del") => {
-            let Some(id) = id_raw.and_then(parse_u32_val).filter(|&v| v > 0) else {
+        Some("del") if fields.len() == 2 => {
+            let Some(id) = id else {
                 return ("400 Bad Request", b"{\"error\":\"invalid_id\"}\n".to_vec());
             };
             match firewall::delete_rule(id) {
@@ -195,7 +172,7 @@ pub(super) fn handle_firewall_post(body: &[u8]) -> (&'static str, Vec<u8>) {
                 Err(_) => ("404 Not Found", b"{\"error\":\"rule_not_found\"}\n".to_vec()),
             }
         }
-        Some("reset") => {
+        Some("reset") if fields.len() == 1 => {
             firewall::reset_rules();
             crate::vfs::devfs_sysfs::invalidate_hwmon_cache();
             ("200 OK", b"{\"ok\":true,\"action\":\"reset\"}\n".to_vec())

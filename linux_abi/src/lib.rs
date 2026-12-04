@@ -7,7 +7,9 @@
 extern crate alloc;
 
 pub mod container;
-pub mod container_ctl;
+pub mod container_config;
+mod container_log;
+mod container_ctl;
 pub mod container_img;
 pub mod container_runtime;
 pub mod diskfs;

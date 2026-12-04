@@ -1,5 +1,5 @@
 /*
- * FipSOs v8.7 - sh_fw.c
+ * FipSOs v8.7.1 - sh_fw.c
  * Shell built-in `fw <status | add <allow|deny> <tcp|udp|icmp|any> <src_ip/prefix|any> <port|any> | del <id> | reset>`
  * controlling the Ring 0 Packet Firewall via FIPSOS_IOCTL_FIREWALL_CTL (requires CAP_NET).
  */

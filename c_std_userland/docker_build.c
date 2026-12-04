@@ -17,7 +17,8 @@
 long ctl_call(struct container_ctl_req *req, uint32_t op, uint32_t id) {
     req->op = op;
     req->id = id;
-    return syscall(SYS_IOCTL_NR, 1L, (long)FIPSOS_IOCTL_CONTAINER_CTL, (long)(uintptr_t)req);
+    long result = syscall(SYS_IOCTL_NR, 1L, (long)FIPSOS_IOCTL_CONTAINER_CTL, (long)(uintptr_t)req);
+    return result == -1 ? -errno : result;
 }
 
 void copy_field(char *dst, size_t cap, const char *src) {

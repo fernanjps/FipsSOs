@@ -137,6 +137,15 @@ pub fn seed_default_images() {
     });
 }
 
+pub(crate) fn is_web_image(tag: &str) -> bool {
+    let root = IMAGES.lock().slots.iter()
+        .find(|image| image.active && image.repo_tag == tag)
+        .map(|image| image.root_path.clone());
+    root.is_some_and(|root| {
+        is_allowed_container_root(&root) && crate::vfs::links::reject_symlink_ancestors(&root).is_ok()
+    })
+}
+
 fn is_allowed_container_root(p: &str) -> bool {
     (p.starts_with("/containers/") && p.len() > "/containers/".len())
         || (p.starts_with("/mnt/ext2/containers/") && p.len() > "/mnt/ext2/containers/".len())

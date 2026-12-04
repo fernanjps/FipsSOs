@@ -18,6 +18,9 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         reclaim_dead_process_fds();
     }
     if request == crate::vfs::FIPSOS_IOCTL_CONTAINER_CTL {
+        if let Err(e) = super::sandbox::check_cap(kernel_objects::CAP_FS_READ | kernel_objects::CAP_SPAWN) {
+            return e;
+        }
         return crate::container::dispatch_container_ioctl(arg);
     }
     if request == crate::vfs::FIPSOS_IOCTL_WEBPANEL_CTL {
@@ -56,9 +59,6 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         };
     }
     if request == crate::vfs::FIPSOS_IOCTL_FIREWALL_CTL {
-        if let Err(e) = super::sandbox::check_cap(kernel_objects::CAP_NET) {
-            return e;
-        }
         return match super::firewall_ctl::handle_firewall_ioctl(arg) {
             Ok(v) => v as i64,
             Err(e) => e,

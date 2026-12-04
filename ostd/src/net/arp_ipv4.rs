@@ -249,31 +249,38 @@ pub fn build_tcp_frame(
     total_len
 }
 
-pub(super) fn ipv4_transport_payload(frame: &[u8], protocol: u8) -> Option<([u8; 4], [u8; 4], &[u8])> {
-    if frame.len() < 34 {
+pub(super) struct Ipv4Packet<'a> {
+    pub protocol: u8,
+    pub src_ip: [u8; 4],
+    pub dst_ip: [u8; 4],
+    pub payload: &'a [u8],
+}
+
+/// Validates the IPv4 envelope. The receive stack has no fragment reassembly.
+pub(super) fn parse_ipv4_packet(frame: &[u8]) -> Option<Ipv4Packet<'_>> {
+    if frame.len() < 34 || frame[12..14] != ETHERTYPE_IPV4.to_be_bytes() {
         return None;
     }
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    if ethertype != ETHERTYPE_IPV4 {
-        return None;
-    }
-    let ip_hdr = &frame[14..];
-    let version = ip_hdr[0] >> 4;
-    let ihl = ((ip_hdr[0] & 0x0F) as usize) * 4;
-    if version != 4 || ihl < 20 || ip_hdr.len() < ihl {
-        return None;
-    }
-    let ip_total_len = u16::from_be_bytes([ip_hdr[2], ip_hdr[3]]) as usize;
-    let fragment = u16::from_be_bytes([ip_hdr[6], ip_hdr[7]]);
-    if ip_hdr.len() < ip_total_len || ip_total_len < ihl
-        || ip_hdr[9] != protocol || fragment & 0x3fff != 0
-        || internet_checksum(&ip_hdr[..ihl]) != 0
+    let ip = &frame[14..];
+    let ihl = usize::from(ip[0] & 0x0f) * 4;
+    let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+    let fragment = u16::from_be_bytes([ip[6], ip[7]]);
+    if ip[0] >> 4 != 4 || ihl < 20 || total < ihl || total > ip.len()
+        || fragment & 0xbfff != 0 || internet_checksum(&ip[..ihl]) != 0
     {
         return None;
     }
-    let src_ip = [ip_hdr[12], ip_hdr[13], ip_hdr[14], ip_hdr[15]];
-    let dst_ip = [ip_hdr[16], ip_hdr[17], ip_hdr[18], ip_hdr[19]];
-    Some((src_ip, dst_ip, &ip_hdr[ihl..ip_total_len]))
+    Some(Ipv4Packet {
+        protocol: ip[9],
+        src_ip: ip[12..16].try_into().ok()?,
+        dst_ip: ip[16..20].try_into().ok()?,
+        payload: &ip[ihl..total],
+    })
+}
+
+pub(super) fn ipv4_transport_payload(frame: &[u8], protocol: u8) -> Option<([u8; 4], [u8; 4], &[u8])> {
+    let packet = parse_ipv4_packet(frame)?;
+    (packet.protocol == protocol).then_some((packet.src_ip, packet.dst_ip, packet.payload))
 }
 
 pub(super) struct TcpSegment<'a> {
