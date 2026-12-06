@@ -8,6 +8,8 @@
 #include "ui_live_monitor.hpp"
 #include "ui_wm.hpp"
 #include "ui_ipc_server.hpp"
+#include "ui_relief_fx.hpp"
+#include "ui_quick_carousel.hpp"
 
 namespace fipsos::ui {
 
@@ -89,10 +91,6 @@ void draw_win_icon_by_wid(int wid, int x, int y, int sz) noexcept {
     else               draw_icon_settings_sized(x, y, sz);
 }
 
-void draw_dock_app_icon(int idx, int x, int y, int sz) noexcept {
-    draw_win_icon_by_wid(kDockWinMap[idx], x, y, sz);
-}
-
 int collect_open_windows(int* out_wids, int max_out) noexcept {
     int cnt = 0;
     for (int i = 0; i < CompositorState::kWinCount && cnt < max_out; ++i) {
@@ -151,13 +149,18 @@ LeftCapsuleLayout compute_left_layout(const DockMetrics& dm) noexcept {
     return L;
 }
 
-void right_capsule_geom(const DockMetrics& dm, int& rx, int& rw, int& icon_x0) noexcept {
+void right_capsule_geom(const DockMetrics& dm, int& rx, int& rw, int& icon_x0,
+                        int& rchev_x, int& rchev_y, int& rchev_sz) noexcept {
     const int cx = g_ui.screen_w / 2;
     const int pad = 16;
+    rchev_sz = clamp_i(dm.dock_h - 20, 22, 28);
     rx = cx + dm.sigil_gap;
     const int content_w = (kDockCount - 1) * dm.stride + dm.slot_w;
-    rw = min_i(g_ui.screen_w - rx - 18, pad * 2 + content_w);
-    icon_x0 = rx + (rw - content_w) / 2;
+    const int right_extra = 12 + rchev_sz;
+    rw = min_i(g_ui.screen_w - rx - 18, pad * 2 + content_w + right_extra);
+    icon_x0 = rx + pad;
+    rchev_x = rx + rw - pad - rchev_sz + 4;
+    rchev_y = dm.dock_y + (dm.dock_h - rchev_sz) / 2;
 }
 
 } // namespace
@@ -201,6 +204,23 @@ void split_dock_chevron_bounds(int& bx, int& by, int& bw, int& bh) noexcept {
     by = L.chev_y;
     bw = L.chev_sz;
     bh = L.chev_sz;
+}
+
+void split_dock_right_chevron_bounds(int& bx, int& by, int& bw, int& bh) noexcept {
+    const DockMetrics dm = current_dock_metrics();
+    int rx = 0, rw = 0, ix0 = 0;
+    right_capsule_geom(dm, rx, rw, ix0, bx, by, bw);
+    bh = bw;
+}
+
+void split_dock_slot0_bounds(int& bx, int& by, int& bw, int& bh) noexcept {
+    const DockMetrics dm = current_dock_metrics();
+    int rx = 0, rw = 0, ix0 = 0, rcx = 0, rcy = 0, rcsz = 0;
+    right_capsule_geom(dm, rx, rw, ix0, rcx, rcy, rcsz);
+    bx = ix0;
+    by = dm.dock_y + (dm.dock_h - dm.slot_h) / 2;
+    bw = dm.slot_w;
+    bh = dm.slot_h;
 }
 
 void draw_desktop_shortcuts() noexcept {
@@ -319,9 +339,9 @@ void draw_taskbar() noexcept {
     const bool sig_hov = g_ui.hover_fps_sigil || pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, scx - shw, scy - shh, shw * 2, shh * 2);
     draw_fps_sigil(scx, scy, dm.sigil_sz, sig_hov, g_ui.start_open || g_ui.quick_menu_open);
 
-    // 3. Right Pinned Apps Capsule (Clean borderless pinned icons + compact dot indicators below open apps)
-    int rx = 0, rw = 0, ix0 = 0;
-    right_capsule_geom(dm, rx, rw, ix0);
+    // 3. Right Pinned Apps Capsule (2.5D relief icons + symmetrical '^' carousel chevron)
+    int rx = 0, rw = 0, ix0 = 0, rcx = 0, rcy = 0, rcsz = 0;
+    right_capsule_geom(dm, rx, rw, ix0, rcx, rcy, rcsz);
     draw_glass_panel(rx, dm.dock_y, rw, dm.dock_h, dm.radius, pal.glass_tint, pal.glass_alpha, pal.glass_border);
 
     for (int i = 0; i < kDockCount; ++i) {
@@ -333,27 +353,25 @@ void draw_taskbar() noexcept {
         const bool hov = (g_ui.hover_dock == i) ||
                          pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, bx_app, by_app, dm.slot_w, dm.slot_h);
         if (hov) {
-            // Subtle borderless hover highlight only (never a heavy active box)
             blend_round_rect(bx_app, by_app, dm.slot_w, dm.slot_h, 10, pal.hover_fill, 132U);
         }
-        const int ic_x = bx_app + (dm.slot_w - dm.icon_sz) / 2;
-        const int ic_y = dm.dock_y + (dm.dock_h - dm.icon_sz) / 2 - 3;
-        draw_dock_app_icon(i, ic_x, ic_y, dm.icon_sz);
-
-        if (is_open) {
-            const float dot_x = static_cast<float>(bx_app) + static_cast<float>(dm.slot_w) * 0.5f;
-            const float dot_y = static_cast<float>(ic_y + dm.icon_sz + 5);
-            if (focused) {
-                icon_detail::draw_aa_disc(dot_x, dot_y, 3.6f, pal.dot_focused, 74U);
-                icon_detail::draw_aa_disc(dot_x, dot_y, 2.1f, pal.dot_focused, 256U);
-            } else {
-                icon_detail::draw_aa_disc(dot_x, dot_y, 1.7f, pal.dot_open, 232U);
-            }
-        }
+        relief_fx_draw_dock_icon(i, wid, bx_app, by_app, dm.slot_w, dm.slot_h, dm.icon_sz, dm.dock_y, is_open, focused);
     }
 
+    blend_rect(rcx - 8, dm.dock_y + 10, 1, dm.dock_h - 20, pal.is_light ? 0x6E5D88U : 0xFFFFFFU, 58U);
+    const bool rchev_open = quick_carousel_is_open();
+    const bool rchev_hov = g_ui.hover_carousel_btn ||
+                           pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, rcx, rcy, rcsz, rcsz);
+    if (rchev_hov || rchev_open) {
+        blend_round_rect(rcx, rcy, rcsz, rcsz, 7,
+                         rchev_open ? pal.accent_soft_bg : pal.hover_fill, 196U);
+        stroke_round_rect(rcx, rcy, rcsz, rcsz, 7, pal.accent);
+    }
+    draw_chevron_up_glyph(rcx, rcy, rcsz, rcsz,
+                          (rchev_hov || rchev_open) ? pal.accent_bright : pal.text_primary);
+
     if (g_ui.hover_dock >= 0 && g_ui.hover_dock < kDockCount &&
-        !g_ui.start_open && !g_ui.quick_menu_open && !g_ui.tray_open) {
+        !g_ui.start_open && !g_ui.quick_menu_open && !g_ui.tray_open && !quick_carousel_is_open()) {
         const char* tip = kDockLabels[g_ui.hover_dock];
         const int tw = text_width(tip) + 20;
         const int tx = clamp_i(ix0 + g_ui.hover_dock * dm.stride + dm.slot_w / 2 - tw / 2, 8, g_ui.screen_w - tw - 8);
@@ -398,11 +416,16 @@ bool split_dock_handle_left_click(int mx, int my) noexcept {
         }
     }
 
-    int rx = 0, rw = 0, ix0 = 0;
-    right_capsule_geom(dm, rx, rw, ix0);
+    int rx = 0, rw = 0, ix0 = 0, rcx = 0, rcy = 0, rcsz = 0;
+    right_capsule_geom(dm, rx, rw, ix0, rcx, rcy, rcsz);
+    if (pt_in_rect(mx, my, rcx, rcy, rcsz, rcsz)) {
+        quick_carousel_toggle();
+        return true;
+    }
     const int by_app = dm.dock_y + (dm.dock_h - dm.slot_h) / 2;
     for (int i = 0; i < kDockCount; ++i) {
         if (pt_in_rect(mx, my, ix0 + i * dm.stride, by_app, dm.slot_w, dm.slot_h)) {
+            quick_carousel_close();
             g_ui.start_open = false;
             g_ui.quick_menu_open = false;
             g_ui.tray_open = false;
@@ -452,14 +475,17 @@ bool split_dock_handle_desktop_click(int mx, int my) noexcept {
 void split_dock_update_hover(int mx, int my) noexcept {
     const DockMetrics dm = current_dock_metrics();
     const LeftCapsuleLayout L = compute_left_layout(dm);
-    int rx = 0, rw = 0, ix0 = 0;
-    right_capsule_geom(dm, rx, rw, ix0);
+    int rx = 0, rw = 0, ix0 = 0, rcx = 0, rcy = 0, rcsz = 0;
+    right_capsule_geom(dm, rx, rw, ix0, rcx, rcy, rcsz);
 
     int new_dock = -1;
     int new_lapp = -1;
     bool new_tray_btn = false;
+    bool new_carousel_btn = false;
+    const int by_app = dm.dock_y + (dm.dock_h - dm.slot_h) / 2;
     if (my >= g_ui.taskbar_y) {
         new_tray_btn = pt_in_rect(mx, my, L.chev_x, L.chev_y, L.chev_sz, L.chev_sz);
+        new_carousel_btn = pt_in_rect(mx, my, rcx, rcy, rcsz, rcsz);
         for (int i = 0; i < L.open_cnt; ++i) {
             const int ax = L.app_x0 + i * L.app_stride;
             const int ay = dm.dock_y + (dm.dock_h - L.app_sz) / 2 - 2;
@@ -468,7 +494,6 @@ void split_dock_update_hover(int mx, int my) noexcept {
                 break;
             }
         }
-        const int by_app = dm.dock_y + (dm.dock_h - dm.slot_h) / 2;
         for (int i = 0; i < kDockCount; ++i) {
             if (pt_in_rect(mx, my, ix0 + i * dm.stride, by_app, dm.slot_w, dm.slot_h)) {
                 new_dock = i;
@@ -476,6 +501,8 @@ void split_dock_update_hover(int mx, int my) noexcept {
             }
         }
     }
+    relief_fx_on_dock_hover(new_dock, mx, my, ix0, by_app, dm.slot_w, dm.slot_h, dm.stride, dm.dock_y);
+
     int scx = 0, scy = 0, shw = 0, shh = 0;
     split_dock_sigil_bounds(scx, scy, shw, shh);
     const bool new_sig = pt_in_rect(mx, my, scx - shw, scy - shh, shw * 2, shh * 2);
@@ -485,11 +512,17 @@ void split_dock_update_hover(int mx, int my) noexcept {
     for (int i = 0; i < 4; ++i) {
         if (pt_in_rect(mx, my, 20, kYs[i], 88, 78)) { new_dsk = i; break; }
     }
-    if (new_dock != g_ui.hover_dock || new_sig != g_ui.hover_fps_sigil ||
-        new_tray_btn != g_ui.hover_tray_btn || new_lapp != g_ui.hover_left_app) {
+    if (new_dock != g_ui.hover_dock) {
+        const int old_d = g_ui.hover_dock;
         g_ui.hover_dock = new_dock;
+        if (old_d >= 0) mark_dirty(Rect{ix0 + old_d * dm.stride - 26, g_ui.taskbar_y - 30, dm.slot_w + 52, g_ui.taskbar_h + 30});
+        if (new_dock >= 0) mark_dirty(Rect{ix0 + new_dock * dm.stride - 26, g_ui.taskbar_y - 30, dm.slot_w + 52, g_ui.taskbar_h + 30});
+    }
+    if (new_sig != g_ui.hover_fps_sigil || new_tray_btn != g_ui.hover_tray_btn ||
+        new_carousel_btn != g_ui.hover_carousel_btn || new_lapp != g_ui.hover_left_app) {
         g_ui.hover_fps_sigil = new_sig;
         g_ui.hover_tray_btn = new_tray_btn;
+        g_ui.hover_carousel_btn = new_carousel_btn;
         g_ui.hover_left_app = new_lapp;
         repaint_and_flip(Rect{0, g_ui.taskbar_y - 30, g_ui.screen_w, g_ui.taskbar_h + 30});
     }

@@ -147,6 +147,7 @@ struct CompositorState {
     bool should_exit;
     bool hover_fps_sigil;
     bool hover_tray_btn;
+    bool hover_carousel_btn;
     bool audio_present;
     int  hover_dock;
     int  hover_left_app;

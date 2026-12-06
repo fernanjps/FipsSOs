@@ -8,6 +8,7 @@ RUSTFLAGS="-D warnings" cargo check --release --workspace --target x86_64-unknow
 python3 -u test_v891_sdk_host.py               | tee build/qa_v891_host.log
 
 make -j4 PROFILE=release usb > build/qa_usb_release.log 2>&1
+python3 -u test_v895_dock_carousel_relief.py   | tee build/qa_v895.log
 python3 -u test_v89_native_sdk.py              | tee build/qa_v89.log
 python3 -u test_v88_git_posix_compat.py        | tee build/qa_v88.log
 python3 -u test_v87_docker_firewall_panel.py   | tee build/qa_v87.log

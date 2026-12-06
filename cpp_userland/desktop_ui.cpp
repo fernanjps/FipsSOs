@@ -11,6 +11,8 @@
 #include "ui_login.hpp"
 #include "ui_security.hpp"
 #include "ui_ipc_server.hpp"
+#include "ui_relief_fx.hpp"
+#include "ui_quick_carousel.hpp"
 
 namespace fipsos::ui {
 
@@ -36,6 +38,7 @@ void handle_key_event(uint32_t ev) noexcept {
         else if (ch == 'm' || ch == 'M') open_window_instant(0);
         else if (ch == 'i' || ch == 'I') open_window_instant(7);
         else if (ch == 'b' || ch == 'B') tray_popup_toggle();
+        else if (ch == 'c' || ch == 'C') quick_carousel_toggle();
         else if (ch == 'd' || ch == 'D') wm_toggle_show_desktop();
         else if (ch == 'x' || ch == 'X') quick_menu_toggle();
         else if (ch == 'k' || ch == 'K') ipc_server_kill_top_external();
@@ -57,7 +60,9 @@ void handle_key_event(uint32_t ev) noexcept {
             return;
         }
         s_esc_state = 0;
-        if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open) {
+        if (quick_carousel_is_open()) {
+            quick_carousel_close();
+        } else if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open) {
             g_ui.start_open = false;
             g_ui.quick_menu_open = false;
             g_ui.tray_open = false;
@@ -69,6 +74,7 @@ void handle_key_event(uint32_t ev) noexcept {
         return;
     } else if (s_esc_state == 2) {
         s_esc_state = 0;
+        if (quick_carousel_handle_arrow(key)) return;
         const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
         if (top_w >= CompositorState::kNativeWinCount && g_ui.wins[top_w].open &&
             !g_ui.wins[top_w].minimized && g_ui.wins[top_w].workspace == g_ui.current_ws) {
@@ -102,6 +108,9 @@ void handle_key_event(uint32_t ev) noexcept {
         return;
     }
 
+    if (quick_carousel_handle_key(key)) {
+        return;
+    }
     if (g_ui.start_open && start_menu_handle_key(key)) {
         return;
     }
@@ -206,7 +215,9 @@ void check_standalone_esc() noexcept {
         s_esc_idle += 1U;
         if (s_esc_idle >= 3U) {
             s_esc_state = 0;
-            if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open) {
+            if (quick_carousel_is_open()) {
+                quick_carousel_close();
+            } else if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open) {
                 g_ui.start_open = false;
                 g_ui.quick_menu_open = false;
                 g_ui.tray_open = false;
@@ -292,7 +303,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v8.9.1 (Super=Inicio | 1-8 | Q TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v8.9.5 (Super=Inicio | 1-8 | Q TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;
@@ -413,6 +424,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     g_ui.hover_desktop_icon = -1;
     g_ui.hover_fps_sigil    = false;
     g_ui.hover_tray_btn     = false;
+    g_ui.hover_carousel_btn = false;
     g_ui.start_open         = false;
     g_ui.quick_menu_open    = false;
     g_ui.tray_open          = false;
@@ -479,9 +491,11 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     }
 
     ipc_server_init();
+    relief_fx_init();
+    quick_carousel_init();
     compose_all_to_backbuf();
     flip_full();
-    print_literal("[desktop_ui.elf] FipSOs v8.9.1 Split Dock Window Server Compositor (DirtyRects | PTY | HDA | Login) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v8.9.5 Split Dock Window Server Compositor (DirtyRects | PTY | HDA | Login) activo!\n");
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -513,6 +527,9 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
 
         if (!had_event && !g_ui.should_exit) {
             yield_sleep_ms(10);
+            if (relief_fx_tick() || quick_carousel_tick()) {
+                flush_dirty_regions();
+            }
             refresh_kernel_telemetry();
             if (g_ui.wp_anim_mode == 1U && g_ui.bat_ac_online && g_ui.dragging_win < 0) {
                 anim_sub_ticks += 1U;
@@ -539,6 +556,8 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
         }
     }
 
+    quick_carousel_shutdown();
+    relief_fx_shutdown();
     pty_term_shutdown();
     ipc_server_shutdown();
     log_dirty_telemetry();
@@ -550,7 +569,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     if (g_ui.mouse_fd >= 0) sys_close(static_cast<uint64_t>(g_ui.mouse_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v8.9.1:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v8.9.5:/$\n");
     sys_exit(0);
 }
 

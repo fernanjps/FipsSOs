@@ -41,7 +41,7 @@ fn fipsos_main() {
     ostd::fb_console::update_boot_splash(100, "Iniciando sistema...");
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v8.9.1 activo (FipSOs SDK: libfips_c | libfips_net | libfips_gfx | POSIX SMP)."
+        "[FipSOs] Framekernel FipSOs v8.9.5 activo (FipSOs SDK: libfips_c | libfips_net | libfips_gfx | POSIX SMP)."
     );
 
     boot_checks::run_boot_diagnostics();

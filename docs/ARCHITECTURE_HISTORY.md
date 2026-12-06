@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v8.6.1)
+# FipSOs Architecture & Phase History (v0.1 – v8.9.5)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -394,6 +394,16 @@ de esa sonda y de una sesión interactiva de Alpine.
 - El mutex vuelve a comprobar su estado tras cada retorno de futex. La espera del hilo usa el despertar de `clear_child_tid` y `join` libera la pila. El arnés host fuerza un error de `clone` y comprueba que el mapeo se libera. La demo vuelve a incluir un PNG válido y destruye la ventana si falla la superficie o el envío IPC.
 - `uname -r` devuelve `8.9.1-FipSOs`. Los banners, la franja del framebuffer, el escritorio y el Panel Web muestran `v8.9.1`. La suite DHCP compara numéricamente el banner HTML y la versión de la API. La suite de Git acepta versiones a partir de `8.8.1`.
 - El arnés host pasó con ASan, LeakSanitizer y UBSan. En QEMU release con dos CPU, la sonda SDK, la demo con y sin servidor de ventanas, la suite de hilos y TLS, y las rutas DHCP LAN y fallback conservaron 9090 frames en cada tramo (`UsedFr delta = +0 frames`).
+
+### v8.9.5 — Cierre Estético del Volumen 8: Split Dock 2.5D, Flecha Simétrica (`^`) y Carrusel Rápido Tipo TV/Consola
+
+- **Motor de Relieve 2.5D (`cpp_userland/ui_relief_fx.{hpp,cpp}`, `build/libfips_gfx.a`):**
+  - Integró las primitivas auditadas de `libfips_gfx` (`fips_surface_drop_shadow`, `fips_surface_rounded_rect`, `fips_surface_scale_bilinear`, `fips_surface_bevel_rim`) sobre un búfer estático en `.bss` (cero asignaciones dinámicas y cero fugas de frames).
+  - Añadió animación hover *ease-out* de 7 pasos (+20% escala, elevación de 6 px, sombra proyectada atenuada, bisel superior iluminado y micro-paralaje especular 1–3 px según posición del cursor) invalidando únicamente rectángulos locales expandidos (`~88x88 px`) en `DirtyRectList`.
+- **Flecha Simétrica Derecha (`^`) y Carrusel Horizontal Tipo TV/Consola (`cpp_userland/ui_quick_carousel.{hpp,cpp}`, `ui_split_dock.cpp`, `desktop_ui.cpp`, `ui_wm.cpp`):**
+  - Añadió el botón `^` simétrico al extremo derecho del Split Dock y la franja horizontal translúcida de acceso rápido con tarjetas en relieve 2.5D, tarjeta central ampliada, navegación `<`/`>`, flechas, rueda/arrastre, `+ Fijar`/`× Quitar` y persistencia en `/mnt/fat0/quick_carousel.cfg` (con fallback `/mnt/usb0/quick_carousel.cfg` y lista por defecto en memoria).
+- **Sincronización y Verificación (`test_v895_dock_carousel_relief.py`):**
+  - Sincronizó `uname -r` (`8.9.5-FipSOs`), banners, framebuffer, escritorio y Panel Web a `FipSOs v8.9.5`, verificando en QEMU SMP (`PROFILE=release`) `test_v895_dock_carousel_relief.py` y `test_v85_desktop_pty_hda.py` con `UsedFr delta = +0 frames`.
 
 ---
 

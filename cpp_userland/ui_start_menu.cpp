@@ -8,6 +8,7 @@
 #include "ui_terminal.hpp"
 #include "ui_ipc_server.hpp"
 #include "ui_wm.hpp"
+#include "ui_quick_carousel.hpp"
 
 namespace fipsos::ui {
 
@@ -223,6 +224,7 @@ void start_menu_refresh_recents() noexcept {
 }
 
 void start_menu_toggle() noexcept {
+    quick_carousel_close();
     const bool had_other = g_ui.quick_menu_open || g_ui.tray_open;
     g_ui.quick_menu_open = false;
     g_ui.tray_open = false;
@@ -245,6 +247,7 @@ void start_menu_toggle() noexcept {
 }
 
 void quick_menu_toggle() noexcept {
+    quick_carousel_close();
     const bool had_other = g_ui.start_open || g_ui.tray_open;
     g_ui.start_open = false;
     g_ui.tray_open = false;
@@ -319,7 +322,7 @@ void draw_start_menu() noexcept {
     }
 
     blend_rect(sx + 18, sy + sh - 48, sw - 36, 1, pal.is_light ? 0x6E5D88U : 0xFFFFFFU, 34U);
-    draw_text("FipSOs v8.9.1", sx + 18, sy + sh - 30, pal.accent_bright);
+    draw_text("FipSOs v8.9.5", sx + 18, sy + sh - 30, pal.accent_bright);
     draw_button(sx + 230, sy + sh - 39, 102, 27, "Volver TTY", 0x291A3BU, 0xA855F7U, 0xF8FAFCU);
     draw_button(sx + 338, sy + sh - 39, 96,  27, "Reiniciar",  0x382315U, 0xF59E0BU, 0xFEF3C7U);
     draw_button(sx + 440, sy + sh - 39, 96,  27, "Apagar",     0x401420U, 0xF43F5EU, 0xFFE4E6U);

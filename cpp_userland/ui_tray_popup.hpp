@@ -5,6 +5,7 @@
 #include "ui_apps.hpp"
 #include "ui_live_monitor.hpp"
 #include "ui_wm.hpp"
+#include "ui_quick_carousel.hpp"
 
 namespace fipsos::ui {
 
@@ -54,6 +55,7 @@ inline void tray_popup_rect(int& tx, int& ty, int& tw, int& th) noexcept {
 }
 
 inline void tray_popup_toggle() noexcept {
+    quick_carousel_close();
     g_ui.start_open = false;
     g_ui.quick_menu_open = false;
     g_ui.tray_open = !g_ui.tray_open;

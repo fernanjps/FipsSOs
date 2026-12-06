@@ -291,7 +291,7 @@ int fips_http_stream(const fips_http_req_t *req, fips_http_sink_fn sink, void *s
         if (!token_char(*p)) return FIPS_HTTP_ERR_ARG;
     }
     char hdr_req[2048];
-    const char *ua = (req->user_agent && req->user_agent[0]) ? req->user_agent : "libfips_net/8.9.1";
+    const char *ua = (req->user_agent && req->user_agent[0]) ? req->user_agent : "libfips_net/8.9.5";
     const char *ct = (req->content_type && req->content_type[0]) ? req->content_type : "application/octet-stream";
     const char *extra = req->extra_headers ? req->extra_headers : "";
     if (!field_value_valid(ua, strlen(ua)) || !field_value_valid(ct, strlen(ct)) ||

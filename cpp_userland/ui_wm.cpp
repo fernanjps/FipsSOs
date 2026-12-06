@@ -10,6 +10,7 @@
 #include "ui_pty_term.hpp"
 #include "ui_security.hpp"
 #include "ui_ipc_server.hpp"
+#include "ui_quick_carousel.hpp"
 #include "fipsos_wm.h"
 
 namespace fipsos::ui {
@@ -42,6 +43,7 @@ void focus_window(int wid) noexcept {
 }
 
 void wm_toggle_show_desktop() noexcept {
+    quick_carousel_close();
     g_ui.start_open = false;
     g_ui.quick_menu_open = false;
     g_ui.tray_open = false;
@@ -183,9 +185,10 @@ void compose_region_to_backbuf(int rx, int ry, int rw, int rh) noexcept {
         if (g_ui.start_open)      draw_start_menu();
         if (g_ui.quick_menu_open) draw_quick_menu();
         if (g_ui.tray_open)       draw_tray_popup();
+        if (quick_carousel_is_visible()) draw_quick_carousel();
     }
 
-    if (y1 > g_ui.taskbar_y) {
+    if (y1 > g_ui.taskbar_y - 32) {
         draw_taskbar();
     }
     g_ui.clip = Rect{0, 0, g_ui.screen_w, g_ui.screen_h};
@@ -222,6 +225,7 @@ void repaint_and_flip(const Rect& r) noexcept {
 
 void switch_workspace(int ws) noexcept {
     if (ws < 0 || ws > 3 || ws == g_ui.current_ws) return;
+    quick_carousel_close();
     g_ui.current_ws = ws;
     g_ui.start_open = false;
     g_ui.quick_menu_open = false;
@@ -243,7 +247,8 @@ void switch_workspace(int ws) noexcept {
 
 void wm_handle_right_press(int mx, int my) noexcept {
     if (split_dock_handle_right_click(mx, my)) return;
-    if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open) {
+    if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open || quick_carousel_is_open()) {
+        quick_carousel_close();
         g_ui.start_open = false;
         g_ui.quick_menu_open = false;
         g_ui.tray_open = false;
@@ -254,6 +259,7 @@ void wm_handle_right_press(int mx, int my) noexcept {
 
 void wm_handle_left_press(int mx, int my) noexcept {
     if (split_dock_handle_left_click(mx, my)) return;
+    if (quick_carousel_handle_left_click(mx, my)) return;
     if (tray_popup_handle_left_click(mx, my)) return;
     if (quick_menu_handle_left_click(mx, my)) return;
     if (start_menu_handle_left_click(mx, my)) return;
@@ -401,6 +407,7 @@ void wm_handle_pointer_motion(int mx, int my, uint8_t btns) noexcept {
     }
 
     split_dock_update_hover(mx, my);
+    quick_carousel_update_hover(mx, my, btns);
     start_menu_update_hover(mx, my);
     tray_popup_update_hover(mx, my);
     const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
