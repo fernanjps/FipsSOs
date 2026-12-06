@@ -3,6 +3,7 @@
 #include "fips_sys.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -117,6 +118,7 @@ static int skip_dns_name(const uint8_t *pkt, size_t pkt_len, size_t offset, size
     size_t cur = offset;
     int jumped = 0;
     int jumps = 0;
+    size_t expanded_len = 1; /* Root label. */
     while (cur < pkt_len) {
         uint8_t len = pkt[cur];
         if (len == 0) {
@@ -133,7 +135,8 @@ static int skip_dns_name(const uint8_t *pkt, size_t pkt_len, size_t offset, size
             }
             cur = ptr;
         } else if ((len & 0xC0u) == 0) {
-            if (cur + 1U + len > pkt_len) return -1;
+            if (cur + 1U + len > pkt_len || expanded_len + 1U + len > 255U) return -1;
+            expanded_len += 1U + len;
             cur += 1U + len;
         } else {
             return -1;
@@ -142,20 +145,22 @@ static int skip_dns_name(const uint8_t *pkt, size_t pkt_len, size_t offset, size
     return -1;
 }
 
-static int parse_dns_response(const uint8_t *pkt, size_t len, uint16_t tx_id, char *out_ipv4, size_t out_cap) {
+static int parse_dns_response(const uint8_t *pkt, size_t len, uint16_t tx_id,
+                              const uint8_t *query, size_t qlen, char *out_ipv4, size_t out_cap) {
     if (len < 12U) return -1;
     uint16_t id = (uint16_t)(((uint16_t)pkt[0] << 8) | pkt[1]);
     uint16_t flags = (uint16_t)(((uint16_t)pkt[2] << 8) | pkt[3]);
     uint16_t qdcount = (uint16_t)(((uint16_t)pkt[4] << 8) | pkt[5]);
     uint16_t ancount = (uint16_t)(((uint16_t)pkt[6] << 8) | pkt[7]);
-    if (id != tx_id || (flags & 0x800Fu) != 0x8000u || ancount == 0) return -1;
+    if (id != tx_id || (flags & 0xFA0Fu) != 0x8000u || qdcount != 1 || ancount == 0) return -1;
 
-    size_t off = 12U;
-    for (uint16_t q = 0; q < qdcount; q++) {
-        if (skip_dns_name(pkt, len, off, &off) != 0 || off + 4U > len) return -1;
-        off += 4U;
+    if (len < qlen) return -1;
+    for (size_t i = 12; i < qlen; i++) {
+        if (tolower(pkt[i]) != tolower(query[i])) return -1;
     }
 
+    size_t off = qlen;
+    const uint8_t *address = NULL;
     for (uint16_t a = 0; a < ancount; a++) {
         if (skip_dns_name(pkt, len, off, &off) != 0 || off + 10U > len) return -1;
         uint16_t rtype = (uint16_t)(((uint16_t)pkt[off] << 8) | pkt[off + 1]);
@@ -163,13 +168,10 @@ static int parse_dns_response(const uint8_t *pkt, size_t len, uint16_t tx_id, ch
         uint16_t rdlen = (uint16_t)(((uint16_t)pkt[off + 8] << 8) | pkt[off + 9]);
         off += 10U;
         if (off + rdlen > len) return -1;
-        if (rtype == 1U && rclass == 1U && rdlen == 4U) {
-            if (!inet_ntop(AF_INET, pkt + off, out_ipv4, (socklen_t)out_cap)) return -1;
-            return 0;
-        }
+        if (!address && rtype == 1U && rclass == 1U && rdlen == 4U) address = pkt + off;
         off += rdlen;
     }
-    return -1;
+    return address && inet_ntop(AF_INET, address, out_ipv4, (socklen_t)out_cap) ? 0 : -1;
 }
 
 int fips_dns_resolve(const char *host, char *out_ipv4, size_t out_cap, uint32_t timeout_ms) {
@@ -223,7 +225,9 @@ int fips_dns_resolve(const char *host, char *out_ipv4, size_t out_cap, uint32_t 
         socklen_t flen = sizeof(from);
         ssize_t n = recvfrom(fd, resp, sizeof(resp), MSG_DONTWAIT, (struct sockaddr *)&from, &flen);
         if (n > 0) {
-            if (parse_dns_response(resp, (size_t)n, tx_id, out_ipv4, out_cap) == 0) {
+            if (flen >= sizeof(from) && from.sin_family == AF_INET &&
+                from.sin_port == ns_addr.sin_port && from.sin_addr.s_addr == ns_addr.sin_addr.s_addr &&
+                parse_dns_response(resp, (size_t)n, tx_id, query, qlen, out_ipv4, out_cap) == 0) {
                 rc = 0;
                 break;
             }

@@ -65,31 +65,33 @@ static int parse_color(const char *v, size_t len, uint32_t *out) {
 static int parse_px(const char *v, size_t len, int16_t *out) {
     v = trim_span(v, &len);
     if (len == 0) return -1;
-    if (len >= 2 && strncasecmp(v + len - 2, "px", 2) == 0) len -= 2;
-    else if (len >= 2 && strncasecmp(v + len - 2, "em", 2) == 0) {
-        int64_t em = 0;
-        if (fips_parse_i64(v, len - 2, &em) != 0) return -1;
-        *out = (int16_t)(em * 12);
-        return 0;
-    }
+    int em = len >= 2 && strncasecmp(v + len - 2, "em", 2) == 0;
+    if (em || (len >= 2 && strncasecmp(v + len - 2, "px", 2) == 0)) len -= 2;
     int64_t val = 0;
     if (fips_parse_i64(v, len, &val) != 0) return -1;
+    if (em) {
+        if (val < -17) val = -17;
+        if (val > 34) val = 34;
+        val *= 12;
+    }
     if (val < -200) val = -200;
     if (val > 400) val = 400;
     *out = (int16_t)val;
     return 0;
 }
 
-static void parse_box4(const char *v, size_t len, int16_t box[4]) {
+static int parse_box4(const char *v, size_t len, int16_t box[4]) {
     v = trim_span(v, &len);
     int16_t vals[4] = {0, 0, 0, 0};
     int cnt = 0;
     size_t i = 0;
-    while (i < len && cnt < 4) {
+    while (i < len) {
         while (i < len && isspace((unsigned char)v[i])) i++;
         size_t s = i;
         while (i < len && !isspace((unsigned char)v[i])) i++;
-        if (i > s && parse_px(v + s, i - s, &vals[cnt]) == 0) cnt++;
+        if (i == s) break;
+        if (cnt == 4 || parse_px(v + s, i - s, &vals[cnt]) != 0) return -1;
+        cnt++;
     }
     if (cnt == 1) {
         box[0] = box[1] = box[2] = box[3] = vals[0];
@@ -100,6 +102,11 @@ static void parse_box4(const char *v, size_t len, int16_t box[4]) {
     } else if (cnt == 4) {
         for (int k = 0; k < 4; k++) box[k] = vals[k];
     }
+    return cnt == 0 ? -1 : 0;
+}
+
+static int value_is(const char *val, size_t len, const char *keyword) {
+    return len == strlen(keyword) && strncasecmp(val, keyword, len) == 0;
 }
 
 static void apply_decl(const char *name, size_t nlen, const char *val, size_t vlen,
@@ -112,7 +119,7 @@ static void apply_decl(const char *name, size_t nlen, const char *val, size_t vl
         if (parse_color(val, vlen, &st->color) == 0) *mask |= CSS_SET_COLOR;
     } else if ((nlen == 16 && strncasecmp(name, "background-color", 16) == 0) ||
                (nlen == 10 && strncasecmp(name, "background", 10) == 0)) {
-        if (strncasecmp(val, "none", vlen) == 0 || strncasecmp(val, "transparent", vlen) == 0) {
+        if (value_is(val, vlen, "none") || value_is(val, vlen, "transparent")) {
             st->has_bg = 0;
             *mask |= CSS_SET_BG;
         } else if (parse_color(val, vlen, &st->bg_color) == 0) {
@@ -122,21 +129,21 @@ static void apply_decl(const char *name, size_t nlen, const char *val, size_t vl
     } else if (nlen == 9 && strncasecmp(name, "font-size", 9) == 0) {
         if (parse_px(val, vlen, &st->font_size) == 0) *mask |= CSS_SET_FONTSIZE;
     } else if (nlen == 6 && strncasecmp(name, "margin", 6) == 0) {
-        parse_box4(val, vlen, st->margin); *mask |= CSS_SET_MARGIN;
+        if (parse_box4(val, vlen, st->margin) == 0) *mask |= CSS_SET_MARGIN;
     } else if (nlen == 10 && strncasecmp(name, "margin-top", 10) == 0) {
-        parse_px(val, vlen, &st->margin[0]); *mask |= CSS_SET_MARGIN;
+        if (parse_px(val, vlen, &st->margin[0]) == 0) *mask |= CSS_SET_MARGIN;
     } else if (nlen == 13 && strncasecmp(name, "margin-bottom", 13) == 0) {
-        parse_px(val, vlen, &st->margin[2]); *mask |= CSS_SET_MARGIN;
+        if (parse_px(val, vlen, &st->margin[2]) == 0) *mask |= CSS_SET_MARGIN;
     } else if (nlen == 11 && strncasecmp(name, "margin-left", 11) == 0) {
-        parse_px(val, vlen, &st->margin[3]); *mask |= CSS_SET_MARGIN;
+        if (parse_px(val, vlen, &st->margin[3]) == 0) *mask |= CSS_SET_MARGIN;
     } else if (nlen == 7 && strncasecmp(name, "padding", 7) == 0) {
-        parse_box4(val, vlen, st->padding); *mask |= CSS_SET_PADDING;
+        if (parse_box4(val, vlen, st->padding) == 0) *mask |= CSS_SET_PADDING;
     } else if (nlen == 11 && strncasecmp(name, "padding-top", 11) == 0) {
-        parse_px(val, vlen, &st->padding[0]); *mask |= CSS_SET_PADDING;
+        if (parse_px(val, vlen, &st->padding[0]) == 0) *mask |= CSS_SET_PADDING;
     } else if (nlen == 14 && strncasecmp(name, "padding-bottom", 14) == 0) {
-        parse_px(val, vlen, &st->padding[2]); *mask |= CSS_SET_PADDING;
+        if (parse_px(val, vlen, &st->padding[2]) == 0) *mask |= CSS_SET_PADDING;
     } else if (nlen == 12 && strncasecmp(name, "padding-left", 12) == 0) {
-        parse_px(val, vlen, &st->padding[3]); *mask |= CSS_SET_PADDING;
+        if (parse_px(val, vlen, &st->padding[3]) == 0) *mask |= CSS_SET_PADDING;
     } else if (nlen == 6 && strncasecmp(name, "border", 6) == 0) {
         st->border_w = 1;
         st->border_color = 0xFF94A3B8u;
@@ -147,23 +154,25 @@ static void apply_decl(const char *name, size_t nlen, const char *val, size_t vl
         if (sp && parse_color(sp + 1, (size_t)((val + vlen) - (sp + 1)), &st->border_color) != 0) {
             /* keep default border color */
         }
-        if (strncasecmp(val, "none", vlen) == 0 || val[0] == '0') st->border_w = 0;
+        if (value_is(val, vlen, "none") || val[0] == '0') st->border_w = 0;
         *mask |= CSS_SET_BORDER;
     } else if (nlen == 7 && strncasecmp(name, "display", 7) == 0) {
-        if (strncasecmp(val, "block", vlen) == 0) st->display = WEB_DISP_BLOCK;
-        else if (strncasecmp(val, "inline", vlen) == 0) st->display = WEB_DISP_INLINE;
-        else if (strncasecmp(val, "none", vlen) == 0) st->display = WEB_DISP_NONE;
+        if (value_is(val, vlen, "block")) st->display = WEB_DISP_BLOCK;
+        else if (value_is(val, vlen, "inline")) st->display = WEB_DISP_INLINE;
+        else if (value_is(val, vlen, "none")) st->display = WEB_DISP_NONE;
+        else return;
         *mask |= CSS_SET_DISPLAY;
     } else if (nlen == 10 && strncasecmp(name, "text-align", 10) == 0) {
-        if (strncasecmp(val, "center", vlen) == 0) st->text_align = WEB_ALIGN_CENTER;
-        else if (strncasecmp(val, "right", vlen) == 0) st->text_align = WEB_ALIGN_RIGHT;
-        else st->text_align = WEB_ALIGN_LEFT;
+        if (value_is(val, vlen, "center")) st->text_align = WEB_ALIGN_CENTER;
+        else if (value_is(val, vlen, "right")) st->text_align = WEB_ALIGN_RIGHT;
+        else if (value_is(val, vlen, "left")) st->text_align = WEB_ALIGN_LEFT;
+        else return;
         *mask |= CSS_SET_ALIGN;
     } else if (nlen == 11 && strncasecmp(name, "font-weight", 11) == 0) {
-        st->bold = (strncasecmp(val, "bold", vlen) == 0 || (vlen == 3 && val[0] >= '6')) ? 1 : 0;
+        st->bold = (value_is(val, vlen, "bold") || (vlen == 3 && val[0] >= '6')) ? 1 : 0;
         *mask |= CSS_SET_BOLD;
     } else if (nlen == 15 && strncasecmp(name, "text-decoration", 15) == 0) {
-        st->underline = (strncasecmp(val, "underline", vlen) == 0) ? 1 : 0;
+        st->underline = (value_is(val, vlen, "underline")) ? 1 : 0;
         *mask |= CSS_SET_UNDERLINE;
     }
 }
@@ -197,9 +206,11 @@ int web_css_parse_sheet(const char *css, size_t len, web_sheet_t *sheet) {
     const char *end = css + len;
     while (p < end && sheet->rule_count < WEB_MAX_CSS_RULES) {
         while (p < end && isspace((unsigned char)*p)) p++;
-        if (p + 1 < end && p[0] == '/' && p[1] == '*') {
-            const char *ce = strstr(p + 2, "*/");
-            p = (ce && ce < end) ? (ce + 2) : end;
+        if (end - p >= 2 && p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (end - p >= 2 && (p[0] != '*' || p[1] != '/')) p++;
+            if (end - p < 2) break;
+            p += 2;
             continue;
         }
         const char *lb = memchr(p, '{', (size_t)(end - p));
@@ -211,7 +222,7 @@ int web_css_parse_sheet(const char *css, size_t len, web_sheet_t *sheet) {
         uint32_t mask = 0;
         parse_decls(lb + 1, (size_t)(rb - (lb + 1)), &rule_st, &mask);
 
-        const char *sp = p;
+        const char *sp = mask ? p : lb;
         while (sp < lb && sheet->rule_count < WEB_MAX_CSS_RULES) {
             const char *comma = memchr(sp, ',', (size_t)(lb - sp));
             const char *send = comma ? comma : lb;
@@ -270,6 +281,7 @@ static void apply_rule(const web_css_rule_t *r, web_style_t *st) {
 
 void web_css_compute_style(const web_doc_t *doc, const web_sheet_t *sheet,
                            int node_idx, const web_style_t *parent_st, web_style_t *out) {
+    if (!out) return;
     memset(out, 0, sizeof(*out));
     out->color = parent_st ? parent_st->color : 0xFF1E293Bu;
     out->font_size = parent_st ? parent_st->font_size : 12;

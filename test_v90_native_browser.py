@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 FipSOs v9.0 End-to-End Verification Suite (Native Web Browser FipSBrowser + libfips_web):
-  1. Verifies uname -r >= (9, 0, 0) and FipSOs v9.0 banners in QEMU SMP (PROFILE=release).
+  1. Verifies uname -r >= (9, 0, 1) and the release banner in QEMU SMP (PROFILE=release).
   2. Runs /bin/v90_web_probe.elf against host HTTP + HTTPS TLS 1.3 + untrusted-CA TLS 1.3 servers:
      - web_url_parse / web_url_resolve, fips_dns_resolve (IPv4 + localhost -> 127.0.0.1)
      - HTTP 302 redirect (/go -> /page2.html)
@@ -12,6 +12,8 @@ FipSOs v9.0 End-to-End Verification Suite (Native Web Browser FipSBrowser + libf
      - Verifies IPC window creation, about:home, HTTPS load, inline PNG decode, form submit,
        bookmark save, new tab + HTTP 302 redirect, TLS error page, clean close,
        clean return to TTY, and UsedFr delta == +0 frames.
+  4. Boots without a disk and verifies session bookmarks, /tmp downloads,
+     tab closure and UsedFr delta == +0 frames.
 """
 
 import http.server
@@ -32,10 +34,11 @@ import test_v86_pthreads_nonblock_tls13 as v86
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 SATA_IMG = os.path.join(BUILD_DIR, "v90_test_sata.img")
-SERIAL_LOG = os.path.join(BUILD_DIR, "v90_e2e_serial.log")
-QEMU_LOG = os.path.join(BUILD_DIR, "v90_e2e_qemu.log")
+LOG_PREFIX = os.path.join(BUILD_DIR, os.environ.get("FIPSOS_V90_LOG_PREFIX", "v90_e2e"))
+SERIAL_LOG = f"{LOG_PREFIX}_serial.log"
+QEMU_LOG = f"{LOG_PREFIX}_qemu.log"
 QMP_PORT = 4530
-MIN_VERSION = (9, 0, 0)
+MIN_VERSION = (9, 0, 1)
 
 
 def make_test_png_16x16() -> bytes:
@@ -129,8 +132,8 @@ def start_https_server(cert_file: str, key_file: str) -> http.server.ThreadingHT
     return srv
 
 
-def launch_qemu() -> subprocess.Popen:
-    for p in (SERIAL_LOG, QEMU_LOG):
+def launch_qemu(serial_log=SERIAL_LOG, qemu_log=QEMU_LOG, with_disk=True) -> subprocess.Popen:
+    for p in (serial_log, qemu_log):
         if os.path.exists(p):
             os.remove(p)
     cmd = [
@@ -143,18 +146,66 @@ def launch_qemu() -> subprocess.Popen:
         "-no-reboot",
         "-no-shutdown",
         "-cdrom", base.ISO_PATH,
-        "-drive", f"id=satadisk,file={SATA_IMG},format=raw,if=none",
-        "-device", "ide-hd,drive=satadisk,bus=ide.0",
         "-netdev", "user,id=net0",
         "-device", "e1000e,netdev=net0",
-        "-serial", f"file:{SERIAL_LOG}",
+        "-serial", f"file:{serial_log}",
         "-qmp", f"tcp:127.0.0.1:{QMP_PORT},server,nowait",
         "-display", "none",
     ]
-    with open(QEMU_LOG, "wb") as log_fh:
+    if with_disk:
+        cmd += ["-drive", f"id=satadisk,file={SATA_IMG},format=raw,if=none",
+                "-device", "ide-hd,drive=satadisk,bus=ide.0"]
+    with open(qemu_log, "wb") as log_fh:
         proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
     time.sleep(1.5)
     return proc
+
+
+def stop_qemu(proc, qmp):
+    try:
+        if qmp is not None:
+            qmp.close()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def check_diskless(http_port):
+    serial_log = f"{LOG_PREFIX}_diskless_serial.log"
+    base.SERIAL_LOG = serial_log
+    v73.SERIAL_LOG = serial_log
+    proc = launch_qemu(serial_log, f"{LOG_PREFIX}_diskless_qemu.log", with_disk=False)
+    qmp = None
+    try:
+        qmp = base.QmpClient(QMP_PORT)
+        booted, _ = base.wait_for_serial("fipsos:/#", timeout=55.0)
+        assert booted, base.read_serial()[-1500:]
+        used_before = v73.parse_used_frames(qmp)
+        qmp.send_text(f"/bin/fips_browser.elf --auto-test --url http://10.0.2.2:{http_port}/download.bin ")
+        qmp.cmd("send-key", {"keys": [{"type": "qcode", "data": "shift"}, {"type": "qcode", "data": "7"}]})
+        qmp.send_text("\n")
+        time.sleep(0.4)
+        qmp.send_text("gui\n")
+        for marker in ("download=/tmp/download.bin", "storage=session", "BROWSER_CLOSED_OK"):
+            seen, _ = base.wait_for_serial(marker, timeout=30.0)
+            assert seen, f"Diskless browser missing {marker}:\n{base.read_serial()[-2000:]}"
+        time.sleep(0.5)
+        offset = len(base.read_serial())
+        qmp.cmd("send-key", {"keys": [{"type": "qcode", "data": "q"}]})
+        returned, _ = base.wait_for_serial("fipsos:/#", timeout=20.0, offset=offset)
+        assert returned, base.read_serial()[-1500:]
+        v73.run_cli_cmd(qmp, "cat /tmp/download.bin", "FIPSOS_BIN_PAYLOAD_V90")
+        v73.run_cli_cmd(qmp, "rm /tmp/download.bin")
+        used_after = v73.parse_used_frames(qmp)
+        assert used_after == used_before, f"Diskless browser UsedFr leak: {used_before} -> {used_after}"
+        print(f"[PASS] Diskless browser download and session bookmark, UsedFr delta = +0 frames ({used_before} -> {used_after})")
+    finally:
+        stop_qemu(proc, qmp)
 
 
 def main() -> int:
@@ -192,7 +243,7 @@ def main() -> int:
             assert ok, f"Boot failed:\n{base.read_serial()[-1500:]}"
 
             boot_log = base.strip_ansi(base.read_serial())
-            assert v86.parse_banner_version(boot_log) >= MIN_VERSION, "Banner < 9.0.0"
+            assert v86.parse_banner_version(boot_log) >= MIN_VERSION, "Banner < 9.0.1"
             uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
             ver = v86.parse_version_tuple(uname_out)
             assert ver >= MIN_VERSION, f"Expected >= {MIN_VERSION}, got {ver}"
@@ -230,6 +281,7 @@ def main() -> int:
                 "[fips_browser] form_submit=",
                 "[fips_browser] bookmark=",
                 "[fips_browser] redirect=",
+                "[fips_browser] tab=close:1",
                 "[fips_browser] tls_error=",
                 "[fips_browser] BROWSER_AUTOTEST_PASS",
                 "[fips_browser] BROWSER_CLOSED_OK",
@@ -246,24 +298,16 @@ def main() -> int:
 
             used_gui1 = v73.parse_used_frames(qmp)
             assert used_gui1 == used_gui0, f"GUI UsedFr leak: {used_gui0} -> {used_gui1}"
-            print(f"[PASS] ALL FipSOs v9.0 E2E CHECKS PASSED (UsedFr delta = +0 frames)")
+            stop_qemu(proc, qmp)
+            qmp = None
+            check_diskless(http_port)
+            print("[PASS] ALL FipSOs v9.0.1 E2E CHECKS PASSED (UsedFr delta = +0 frames)")
             return 0
         finally:
             for srv in (https_srv, bad_srv, http_srv):
                 srv.shutdown()
                 srv.server_close()
-            if qmp is not None:
-                try:
-                    qmp.close()
-                except Exception:
-                    pass
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+            stop_qemu(proc, qmp)
 
 
 if __name__ == "__main__":

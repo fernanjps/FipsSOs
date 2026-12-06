@@ -5,14 +5,17 @@ export PATH="$HOME/.cargo/bin:$PATH"
 RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-unknown-none
 RUSTFLAGS="-D warnings" cargo check --release --workspace --target x86_64-unknown-none
 
-python3 -u test_v891_sdk_host.py               | tee build/qa_v891_host.log
+mkdir -p build
+make -j4 sdk_host_san > build/v901_sdk_host.log 2>&1
+make -j4 web_host_san > build/v901_host_san.log 2>&1
 
-make -j4 PROFILE=release usb > build/qa_usb_release.log 2>&1
-python3 -u test_v895_dock_carousel_relief.py   | tee build/qa_v895.log
-python3 -u test_v89_native_sdk.py              | tee build/qa_v89.log
+make -j4 PROFILE=release usb > build/v901_usb_release.log 2>&1
+FIPSOS_V90_LOG_PREFIX=v901_v90 python3 -u test_v90_native_browser.py > build/v901_qemu_v90.log 2>&1
+FIPSOS_V895_LOG_PREFIX=v901_v895 python3 -u test_v895_dock_carousel_relief.py > build/v901_qemu_v895.log 2>&1
+FIPSOS_V89_LOG_PREFIX=v901_v89 python3 -u test_v89_native_sdk.py > build/v901_qemu_v89.log 2>&1
 python3 -u test_v88_git_posix_compat.py        | tee build/qa_v88.log
 python3 -u test_v87_docker_firewall_panel.py   | tee build/qa_v87.log
-python3 -u test_v86_pthreads_nonblock_tls13.py | tee build/qa_v86.log
+FIPSOS_V86_LOG_PREFIX=v901_v86 python3 -u test_v86_pthreads_nonblock_tls13.py > build/v901_qemu_v86.log 2>&1
 python3 -u test_v85_desktop_pty_hda.py         | tee build/qa_v85.log
 python3 -u test_v84_pty_termios_interactive.py | tee build/qa_v84.log
 python3 -u test_v83_splash_persist_icmp.py     | tee build/qa_v83.log

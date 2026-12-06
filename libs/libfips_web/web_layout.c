@@ -2,12 +2,12 @@
 
 #include <ctype.h>
 #include <string.h>
+#include <strings.h>
 
 typedef struct {
     const web_doc_t *doc;
     const web_sheet_t *sheet;
     web_layout_t *out;
-    int viewport_w;
     int32_t cur_x;
     int32_t cur_y;
     int32_t line_h;
@@ -57,116 +57,101 @@ static void newline(layout_ctx_t *ctx, int32_t left_x, int32_t min_h) {
     ctx->line_h = 0;
 }
 
+static int32_t fit_width(int32_t width, int32_t left, int32_t right) {
+    return width < right - left ? width : right - left;
+}
+
+static void emit_line(layout_ctx_t *ctx, const web_style_t *st, const char *line,
+                      size_t len, int32_t start, int32_t left, int32_t right,
+                      int16_t node_idx, int16_t href_node) {
+    if (!len) return;
+    uint8_t font = st->font_size < 1 ? 1 : (st->font_size > 255 ? 255 : (uint8_t)st->font_size);
+    web_box_t *b = push_box(ctx, WEB_BOX_TEXT);
+    if (b) {
+        b->x = start;
+        b->w = fit_width((int32_t)len * char_adv(font), start, right);
+        if (start == left && st->text_align == WEB_ALIGN_CENTER) b->x += (right - left - b->w) / 2;
+        if (start == left && st->text_align == WEB_ALIGN_RIGHT) b->x = right - b->w;
+        b->y = ctx->cur_y; b->h = line_height_for(font);
+        b->color = st->color; b->font_size = font;
+        b->bold = st->bold; b->underline = st->underline;
+        b->node_idx = node_idx; b->href_node = href_node;
+        b->text_off = alloc_text(ctx->out, line, len);
+    }
+    if (ctx->line_h < line_height_for(font)) ctx->line_h = line_height_for(font);
+}
+
 static void emit_text_runs(layout_ctx_t *ctx, const char *raw, const web_style_t *st,
-                           int32_t left_x, int32_t right_x, int16_t node_idx,
+                           int32_t left, int32_t right, int16_t node_idx,
                            int16_t href_node, int preserve_ws) {
-    int cw = char_adv((uint8_t)st->font_size);
-    int lh = line_height_for((uint8_t)st->font_size);
-    int avail_w = right_x - left_x;
-    if (avail_w < 40) avail_w = 40;
+    uint8_t font = st->font_size < 1 ? 1 : (st->font_size > 255 ? 255 : (uint8_t)st->font_size);
+    int32_t cw = char_adv(font);
+    int32_t lh = line_height_for(font);
+    char line[256];
+    size_t len = 0;
+    int32_t start = ctx->cur_x;
+    int space = 0;
 
-    char line_buf[256];
-    size_t line_len = 0;
-    int32_t line_start_x = ctx->cur_x;
-
-    const char *p = raw;
-    int pending_space = 0;
-    while (*p) {
-        if (!preserve_ws && isspace((unsigned char)*p)) {
-            pending_space = (ctx->cur_x > left_x || line_len > 0);
-            while (*p && isspace((unsigned char)*p)) p++;
-            continue;
-        }
-        if (preserve_ws && *p == '\n') {
-            if (line_len > 0) {
-                web_box_t *b = push_box(ctx, WEB_BOX_TEXT);
-                if (b) {
-                    b->x = line_start_x; b->y = ctx->cur_y;
-                    b->w = (int32_t)line_len * cw; b->h = lh;
-                    b->color = st->color; b->font_size = (uint8_t)st->font_size;
-                    b->bold = st->bold; b->underline = st->underline;
-                    b->node_idx = node_idx; b->href_node = href_node;
-                    b->text_off = alloc_text(ctx->out, line_buf, line_len);
-                }
-                line_len = 0;
-            }
-            ctx->line_h = lh;
-            newline(ctx, left_x, lh);
-            line_start_x = ctx->cur_x;
-            p++;
-            continue;
-        }
-
-        const char *ws = p;
-        while (*p && (preserve_ws ? (*p != '\n') : !isspace((unsigned char)*p))) {
-            if (preserve_ws && *p == '\r') break;
-            p++;
-            if (preserve_ws) break;
-        }
-        size_t wlen = (size_t)(p - ws);
+    for (const char *p = raw; *p && ctx->out->box_count < WEB_MAX_BOXES;) {
         if (preserve_ws && *p == '\r') { p++; continue; }
-        if (wlen == 0) continue;
-
-        int32_t word_w = (int32_t)wlen * cw;
-        int32_t sp_w = pending_space ? cw : 0;
-        if (ctx->cur_x + sp_w + word_w > right_x && (ctx->cur_x > left_x || line_len > 0)) {
-            if (line_len > 0) {
-                web_box_t *b = push_box(ctx, WEB_BOX_TEXT);
-                if (b) {
-                    b->x = line_start_x; b->y = ctx->cur_y;
-                    b->w = (int32_t)line_len * cw; b->h = lh;
-                    b->color = st->color; b->font_size = (uint8_t)st->font_size;
-                    b->bold = st->bold; b->underline = st->underline;
-                    b->node_idx = node_idx; b->href_node = href_node;
-                    b->text_off = alloc_text(ctx->out, line_buf, line_len);
-                }
-                line_len = 0;
-            }
-            ctx->line_h = lh;
-            newline(ctx, left_x, lh);
-            line_start_x = ctx->cur_x;
-            pending_space = 0;
-            sp_w = 0;
+        if (!preserve_ws && isspace((unsigned char)*p)) {
+            space = ctx->cur_x > left;
+            do { p++; } while (isspace((unsigned char)*p));
+            continue;
+        }
+        const char *word = p;
+        size_t count = 0;
+        if (!preserve_ws) {
+            while (*p && !isspace((unsigned char)*p)) p++;
+            count = (size_t)(p - word);
+        } else if (*p++ != '\n') {
+            count = 1;
         }
 
-        if (pending_space && line_len + 1 < sizeof(line_buf)) {
-            line_buf[line_len++] = ' ';
+        int32_t room = right - ctx->cur_x;
+        int32_t word_width = (int32_t)(count + (size_t)space) * cw;
+        if (!count || (word_width > room && ctx->cur_x > left)) {
+            emit_line(ctx, st, line, len, start, left, right, node_idx, href_node);
+            newline(ctx, left, lh);
+            start = ctx->cur_x;
+            len = 0;
+            space = 0;
+        }
+        if (space && len < sizeof(line)) {
+            line[len++] = ' ';
             ctx->cur_x += cw;
-            pending_space = 0;
         }
-        size_t copy = wlen < (sizeof(line_buf) - 1 - line_len) ? wlen : (sizeof(line_buf) - 1 - line_len);
-        if (copy > 0) {
-            memcpy(line_buf + line_len, ws, copy);
-            line_len += copy;
-            ctx->cur_x += (int32_t)copy * cw;
-        }
-        if (ctx->line_h < lh) ctx->line_h = lh;
-    }
-
-    if (line_len > 0) {
-        web_box_t *b = push_box(ctx, WEB_BOX_TEXT);
-        if (b) {
-            int32_t tw = (int32_t)line_len * cw;
-            int32_t bx = line_start_x;
-            if (st->text_align == WEB_ALIGN_CENTER && line_start_x == left_x && tw < avail_w) {
-                bx = left_x + (avail_w - tw) / 2;
-            } else if (st->text_align == WEB_ALIGN_RIGHT && line_start_x == left_x && tw < avail_w) {
-                bx = right_x - tw;
+        space = 0;
+        while (count && ctx->out->box_count < WEB_MAX_BOXES) {
+            size_t take = (size_t)((right - ctx->cur_x) / cw);
+            if (!take && ctx->cur_x == left) take = 1;
+            if (take > count) take = count;
+            if (take > sizeof(line) - len) take = sizeof(line) - len;
+            memcpy(line + len, word, take);
+            len += take;
+            ctx->cur_x += fit_width((int32_t)take * cw, ctx->cur_x, right);
+            word += take;
+            count -= take;
+            if (count) {
+                emit_line(ctx, st, line, len, start, left, right, node_idx, href_node);
+                newline(ctx, left, lh);
+                start = left;
+                len = 0;
             }
-            b->x = bx; b->y = ctx->cur_y; b->w = tw; b->h = lh;
-            b->color = st->color; b->font_size = (uint8_t)st->font_size;
-            b->bold = st->bold; b->underline = st->underline;
-            b->node_idx = node_idx; b->href_node = href_node;
-            b->text_off = alloc_text(ctx->out, line_buf, line_len);
         }
-        if (ctx->line_h < lh) ctx->line_h = lh;
     }
+    emit_line(ctx, st, line, len, start, left, right, node_idx, href_node);
+}
+
+static void place_inline(layout_ctx_t *ctx, int32_t left, int32_t right,
+                         int32_t width, int32_t height) {
+    if (width > right - ctx->cur_x && ctx->cur_x > left) newline(ctx, left, height);
 }
 
 static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *parent_st,
                         int32_t left_x, int32_t right_x, int16_t href_node,
                         int16_t form_node, int preserve_ws) {
-    if (nid < 0 || nid >= ctx->doc->node_count) return;
+    if (nid < 0 || nid >= ctx->doc->node_count || ctx->out->box_count >= WEB_MAX_BOXES) return;
     const web_node_t *n = &ctx->doc->nodes[nid];
 
     if (n->tag == WEB_TAG_TEXT) {
@@ -204,8 +189,8 @@ static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *paren
         return;
     }
     if (n->tag == WEB_TAG_IMG) {
-        const int32_t iw = 64, ih = 64;
-        if (ctx->cur_x + iw > right_x && ctx->cur_x > left_x) newline(ctx, left_x, ih);
+        const int32_t iw = fit_width(64, left_x, right_x), ih = iw;
+        place_inline(ctx, left_x, right_x, iw, ih);
         web_box_t *b = push_box(ctx, WEB_BOX_IMG);
         if (b) {
             b->x = ctx->cur_x; b->y = ctx->cur_y; b->w = iw; b->h = ih;
@@ -214,7 +199,7 @@ static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *paren
             const char *alt = web_doc_attr(ctx->doc, n->attr_alt);
             if (alt[0]) b->text_off = alloc_text(ctx->out, alt, strlen(alt));
         }
-        ctx->cur_x += iw + 8;
+        ctx->cur_x += fit_width(iw + 8, ctx->cur_x, right_x);
         if (ctx->line_h < ih + 4) ctx->line_h = ih + 4;
         return;
     }
@@ -225,7 +210,8 @@ static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *paren
             if (!lbl[0]) lbl = "Enviar";
             int32_t bw = (int32_t)strlen(lbl) * 7 + 20;
             if (bw < 68) bw = 68;
-            if (ctx->cur_x + bw > right_x && ctx->cur_x > left_x) newline(ctx, left_x, 28);
+            bw = fit_width(bw, left_x, right_x);
+            place_inline(ctx, left_x, right_x, bw, 28);
             web_box_t *b = push_box(ctx, WEB_BOX_BUTTON);
             if (b) {
                 b->x = ctx->cur_x; b->y = ctx->cur_y; b->w = bw; b->h = 24;
@@ -233,12 +219,12 @@ static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *paren
                 b->color = 0xFF2563EBu; b->border_color = 0xFF1D4ED8u; b->border_w = 1;
                 b->text_off = alloc_text(ctx->out, lbl, strlen(lbl));
             }
-            ctx->cur_x += bw + 8;
+            ctx->cur_x += fit_width(bw + 8, ctx->cur_x, right_x);
             if (ctx->line_h < 28) ctx->line_h = 28;
             return;
         }
-        const int32_t iw = 190, ih = 24;
-        if (ctx->cur_x + iw > right_x && ctx->cur_x > left_x) newline(ctx, left_x, 28);
+        const int32_t iw = fit_width(190, left_x, right_x), ih = 24;
+        place_inline(ctx, left_x, right_x, iw, 28);
         web_box_t *b = push_box(ctx, WEB_BOX_INPUT);
         if (b) {
             b->x = ctx->cur_x; b->y = ctx->cur_y; b->w = iw; b->h = ih;
@@ -247,7 +233,7 @@ static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *paren
             const char *val = web_doc_attr(ctx->doc, n->attr_value);
             if (val[0]) b->text_off = alloc_text(ctx->out, val, strlen(val));
         }
-        ctx->cur_x += iw + 8;
+        ctx->cur_x += fit_width(iw + 8, ctx->cur_x, right_x);
         if (ctx->line_h < 28) ctx->line_h = 28;
         return;
     }
@@ -261,7 +247,8 @@ static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *paren
         }
         int32_t bw = (int32_t)strlen(lbl) * 7 + 20;
         if (bw < 68) bw = 68;
-        if (ctx->cur_x + bw > right_x && ctx->cur_x > left_x) newline(ctx, left_x, 28);
+        bw = fit_width(bw, left_x, right_x);
+        place_inline(ctx, left_x, right_x, bw, 28);
         web_box_t *b = push_box(ctx, WEB_BOX_BUTTON);
         if (b) {
             b->x = ctx->cur_x; b->y = ctx->cur_y; b->w = bw; b->h = 24;
@@ -269,7 +256,7 @@ static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *paren
             b->color = 0xFF2563EBu; b->border_color = 0xFF1D4ED8u; b->border_w = 1;
             b->text_off = alloc_text(ctx->out, lbl, strlen(lbl));
         }
-        ctx->cur_x += bw + 8;
+        ctx->cur_x += fit_width(bw + 8, ctx->cur_x, right_x);
         if (ctx->line_h < 28) ctx->line_h = 28;
         return;
     }
@@ -282,10 +269,8 @@ static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *paren
     if (is_block) {
         if (ctx->cur_x > left_x) newline(ctx, left_x, 0);
         ctx->cur_y += st.margin[0];
-        inner_left = left_x + st.margin[3];
-        inner_right = right_x - st.margin[1];
-        if (inner_right < inner_left + 40) inner_right = inner_left + 40;
-        ctx->cur_x = inner_left + st.padding[3];
+        if (st.margin[3] > 0) inner_left += fit_width(st.margin[3], left_x, right_x - 1);
+        if (st.margin[1] > 0) inner_right -= fit_width(st.margin[1], inner_left, right_x - 1);
         if (st.has_bg || st.border_w > 0) {
             int idx = ctx->out->box_count;
             web_box_t *bg = push_box(ctx, WEB_BOX_RECT);
@@ -300,7 +285,7 @@ static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *paren
             }
         }
         ctx->cur_y += st.padding[0];
-        if (n->tag == WEB_TAG_LI) {
+        if (n->tag == WEB_TAG_LI && inner_left >= 10) {
             web_box_t *bul = push_box(ctx, WEB_BOX_TEXT);
             if (bul) {
                 bul->x = inner_left - 10; bul->y = ctx->cur_y;
@@ -311,8 +296,13 @@ static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *paren
         }
     }
 
-    int32_t child_left = is_block ? (inner_left + st.padding[3]) : left_x;
-    int32_t child_right = is_block ? (inner_right - st.padding[1]) : right_x;
+    int32_t child_left = inner_left;
+    int32_t child_right = inner_right;
+    if (is_block) {
+        if (st.padding[3] > 0) child_left += fit_width(st.padding[3], inner_left, inner_right - 1);
+        if (st.padding[1] > 0) child_right -= fit_width(st.padding[1], child_left, inner_right - 1);
+        ctx->cur_x = child_left;
+    }
     for (int16_t ch = n->first_child; ch >= 0; ch = ctx->doc->nodes[ch].next_sibling) {
         layout_node(ctx, ch, &st, child_left, child_right, next_href, next_form, next_pre);
     }
@@ -330,7 +320,7 @@ static void layout_node(layout_ctx_t *ctx, int16_t nid, const web_style_t *paren
 
 int web_layout_build(const web_doc_t *doc, const web_sheet_t *sheet,
                      int viewport_w, web_layout_t *out) {
-    if (!doc || !out || viewport_w < 80) return -1;
+    if (!doc || !out || viewport_w <= 0) return -1;
     memset(out, 0, sizeof(*out));
     out->page_bg = 0xFFF8FAFCu;
 
@@ -339,8 +329,9 @@ int web_layout_build(const web_doc_t *doc, const web_sheet_t *sheet,
     root_st.font_size = 12;
     root_st.display = WEB_DISP_BLOCK;
 
-    layout_ctx_t ctx = {doc, sheet, out, viewport_w, 0, 4, 0};
-    layout_node(&ctx, 0, &root_st, 0, viewport_w - 14, -1, -1, 0);
+    layout_ctx_t ctx = {doc, sheet, out, 0, 4, 0};
+    int right = viewport_w > 32 ? viewport_w - 14 : viewport_w;
+    layout_node(&ctx, 0, &root_st, 0, right, -1, -1, 0);
     if (ctx.cur_x > 0) ctx.cur_y += ctx.line_h;
     out->content_height = ctx.cur_y + 16;
     return 0;

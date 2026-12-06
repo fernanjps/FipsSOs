@@ -2,8 +2,10 @@
 #include "fips_dns.h"
 #include "fips_str.h"
 #include "fips_sys.h"
+#include "fips_url_path.h"
 #include "tls13_client.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -11,6 +13,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -52,30 +55,26 @@ int fips_http_parse_url(const char *url, int *is_https, char *host, size_t host_
                         uint16_t *port, char *path, size_t path_cap) {
     if (!url || !is_https || !host || !port || !path || path_cap < 2U) return -1;
     const char *p = NULL;
-    if (strncmp(url, "https://", 8) == 0) {
+    if (strncasecmp(url, "https://", 8) == 0) {
         *is_https = 1;
         *port = 443;
         p = url + 8;
-    } else if (strncmp(url, "http://", 7) == 0) {
+    } else if (strncasecmp(url, "http://", 7) == 0) {
         *is_https = 0;
         *port = 80;
         p = url + 7;
     } else {
         return -1;
     }
-    const char *slash = strchr(p, '/');
-    const char *host_end = slash ? slash : (p + strlen(p));
-    const char *colon = NULL;
-    for (const char *c = p; c < host_end; c++) {
-        if (*c == ':') { colon = c; break; }
-    }
+    const char *host_end = p + strcspn(p, "/?#");
+    const char *colon = memchr(p, ':', (size_t)(host_end - p));
     size_t hlen = (size_t)((colon ? colon : host_end) - p);
     if (hlen == 0 || hlen >= host_cap) return -1;
     for (size_t i = 0; i < hlen; i++) {
         unsigned char c = (unsigned char)p[i];
-        if (c <= 0x20u || c == 0x7fu) return -1;
+        if (c <= 0x20u || c == 0x7fu || c == '@') return -1;
+        host[i] = (char)tolower(c);
     }
-    memcpy(host, p, hlen);
     host[hlen] = '\0';
 
     if (colon) {
@@ -86,15 +85,21 @@ int fips_http_parse_url(const char *url, int *is_https, char *host, size_t host_
         }
         *port = (uint16_t)pv;
     }
-    if (slash) {
-        if (strlen(slash) >= path_cap) return -1;
-        for (const unsigned char *c = (const unsigned char *)slash; *c; c++) {
-            if (*c <= 0x20u || *c == 0x7fu) return -1;
-        }
-        fips_strlcpy(path, slash, path_cap);
-    } else {
-        fips_strlcpy(path, "/", path_cap);
+    const char *query = host_end + strcspn(host_end, "?#");
+    const char *end = query + strcspn(query, "#");
+    for (const unsigned char *c = (const unsigned char *)host_end; c < (const unsigned char *)end; c++) {
+        if (*c <= 0x20u || *c == 0x7fu) return -1;
     }
+    if (host_end == query) {
+        fips_strlcpy(path, "/", path_cap);
+    } else if (fips_url_normalize_path(host_end, (size_t)(query - host_end), path, path_cap) != 0) {
+        return -1;
+    }
+    size_t used = strlen(path);
+    size_t query_len = (size_t)(end - query);
+    if (query_len >= path_cap - used) return -1;
+    memcpy(path + used, query, query_len);
+    path[used + query_len] = '\0';
     return 0;
 }
 
@@ -162,8 +167,6 @@ static int parse_headers(char *header, http_hdr_meta_t *resp) {
         (eol - header > 12 && header[12] != ' ')) return -1;
     uint64_t status = 0;
     if (fips_parse_u64(header + 9, 3u, 10u, &status) != 0 || status < 200u || status > 599u) return -1;
-    resp->status = (int)status;
-
     for (char *line = eol + 2; *line; line = eol + 2) {
         eol = strstr(line, "\r\n");
         if (!eol) return -1;
@@ -180,12 +183,15 @@ static int parse_headers(char *header, http_hdr_meta_t *resp) {
             if (resp->chunked || strcasecmp(value, "chunked") != 0) return -1;
             resp->chunked = 1;
         } else if (strcasecmp(line, "location") == 0) {
-            fips_strlcpy(resp->location, value, sizeof(resp->location));
+            if (resp->location[0] || fips_strlcpy(resp->location, value,
+                                                 sizeof(resp->location)) >= sizeof(resp->location)) return -1;
         } else if (strcasecmp(line, "content-type") == 0) {
             fips_strlcpy(resp->content_type, value, sizeof(resp->content_type));
         }
     }
-    return (resp->has_length && resp->chunked) ? -1 : 0;
+    if (resp->has_length && resp->chunked) return -1;
+    resp->status = (int)status;
+    return 0;
 }
 
 typedef struct {
@@ -282,41 +288,51 @@ static int is_redirect_status(int status) {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
 
-static int resolve_redirect_url(int is_https, const char *host, uint16_t port,
-                                const char *cur_path, const char *loc,
-                                char *out, size_t out_cap) {
-    if (!loc || !loc[0] || !out || out_cap < 16U) return -1;
-    if (strncmp(loc, "http://", 7) == 0 || strncmp(loc, "https://", 8) == 0) {
-        if (strlen(loc) >= out_cap) return -1;
-        fips_strlcpy(out, loc, out_cap);
-        return 0;
-    }
+static int format_http_url(int is_https, const char *host, uint16_t port,
+                           const char *path, char *out, size_t cap) {
     const char *scheme = is_https ? "https" : "http";
+    int n = port == (is_https ? 443 : 80) ?
+        snprintf(out, cap, "%s://%s%s", scheme, host, path) :
+        snprintf(out, cap, "%s://%s:%u%s", scheme, host, (unsigned)port, path);
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
+static int normalize_http_url(const char *url, int require_https, char *out, size_t cap) {
+    int is_https = 0;
+    uint16_t port = 0;
+    char host[256], path[512];
+    if (fips_http_parse_url(url, &is_https, host, sizeof(host), &port, path, sizeof(path)) != 0 ||
+        (require_https && !is_https)) return -1;
+    return format_http_url(is_https, host, port, path, out, cap);
+}
+
+static int resolve_redirect_url(const char *base, const char *loc, char *out, size_t cap) {
+    int is_https = 0;
+    uint16_t port = 0;
+    char host[256], path[512], merged[1024];
+    if (fips_http_parse_url(base, &is_https, host, sizeof(host), &port, path, sizeof(path)) != 0) return -1;
+    if (loc[strcspn(loc, ":/?#")] == ':') return normalize_http_url(loc, is_https, out, cap);
     if (strncmp(loc, "//", 2) == 0) {
-        int n = snprintf(out, out_cap, "%s:%s", scheme, loc);
-        return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
+        int n = snprintf(merged, sizeof(merged), "%s:%s", is_https ? "https" : "http", loc);
+        if (n <= 0 || (size_t)n >= sizeof(merged)) return -1;
+    } else {
+        if (loc[0] == '#') return format_http_url(is_https, host, port, path, out, cap);
+        size_t keep = strcspn(path, "?");
+        if (loc[0] == '/') keep = 0;
+        else if (loc[0] != '?') {
+            while (keep && path[keep - 1] != '/') keep--;
+        }
+        char target[1024];
+        int n = snprintf(target, sizeof(target), "%.*s%s", (int)keep, path, loc);
+        if (n <= 0 || (size_t)n >= sizeof(target) ||
+            format_http_url(is_https, host, port, target, merged, sizeof(merged)) != 0) return -1;
     }
-    char port_part[16] = "";
-    if ((is_https && port != 443) || (!is_https && port != 80)) {
-        snprintf(port_part, sizeof(port_part), ":%u", (unsigned)port);
-    }
-    if (loc[0] == '/') {
-        int n = snprintf(out, out_cap, "%s://%s%s%s", scheme, host, port_part, loc);
-        return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
-    }
-    char base_dir[512];
-    fips_strlcpy(base_dir, cur_path ? cur_path : "/", sizeof(base_dir));
-    char *q = strchr(base_dir, '?');
-    if (q) *q = '\0';
-    char *slash = strrchr(base_dir, '/');
-    if (slash) slash[1] = '\0';
-    else fips_strlcpy(base_dir, "/", sizeof(base_dir));
-    int n = snprintf(out, out_cap, "%s://%s%s%s%s", scheme, host, port_part, base_dir, loc);
-    return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
+    return normalize_http_url(merged, is_https, out, cap);
 }
 
 static int fips_http_stream_once(const fips_http_req_t *req, const char *url,
                                  const char *method, const void *body, size_t body_len,
+                                 const char *extra,
                                  fips_http_sink_fn sink, void *sink_ctx,
                                  http_hdr_meta_t *out_meta, int *out_tls_err) {
     int is_https = 0;
@@ -329,9 +345,8 @@ static int fips_http_stream_once(const fips_http_req_t *req, const char *url,
         if (!token_char(*p)) return FIPS_HTTP_ERR_ARG;
     }
     char hdr_req[2048];
-    const char *ua = (req->user_agent && req->user_agent[0]) ? req->user_agent : "libfips_net/9.0";
+    const char *ua = (req->user_agent && req->user_agent[0]) ? req->user_agent : "libfips_net/9.0.1";
     const char *ct = (req->content_type && req->content_type[0]) ? req->content_type : "application/octet-stream";
-    const char *extra = req->extra_headers ? req->extra_headers : "";
     if (!field_value_valid(ua, strlen(ua)) || !field_value_valid(ct, strlen(ct)) ||
         !extra_headers_valid(extra)) return FIPS_HTTP_ERR_ARG;
 
@@ -354,6 +369,12 @@ static int fips_http_stream_once(const fips_http_req_t *req, const char *url,
     }
     int fd = fips_tcp_connect_ipv4(ip_str, port, req->timeout_ms);
     if (fd < 0) return FIPS_HTTP_ERR_CONNECT;
+    uint32_t timeout_ms = req->timeout_ms ? req->timeout_ms : 5000U;
+    const struct timeval timeout = {timeout_ms / 1000U, (timeout_ms % 1000U) * 1000U};
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) {
+        close(fd);
+        return FIPS_HTTP_ERR_TLS_IO;
+    }
 
     struct {
         http_tr_t tr;
@@ -437,48 +458,56 @@ int fips_http_stream(const fips_http_req_t *req, fips_http_sink_fn sink, void *s
         return FIPS_HTTP_ERR_ARG;
     }
 
-    int max_hops = (req->max_redirects < 0) ? 0 :
-                   (req->max_redirects == 0 ? 5 : (req->max_redirects > 5 ? 5 : req->max_redirects));
-    char cur_url[1024];
-    fips_strlcpy(cur_url, req->url, sizeof(cur_url));
-    char cur_method[32];
-    fips_strlcpy(cur_method, (req->method && req->method[0]) ? req->method : "GET", sizeof(cur_method));
+    enum { MAX_HOPS = 5 };
+    int max_hops = req->max_redirects;
+    if (max_hops == 0 || max_hops > MAX_HOPS) max_hops = MAX_HOPS;
+    if (max_hops < 0) max_hops = 0;
+    char visited[MAX_HOPS + 1][1024];
+    const char *methods[MAX_HOPS + 1];
+    const char *cur_method = (req->method && req->method[0]) ? req->method : "GET";
+    if (normalize_http_url(req->url, 0, visited[0], sizeof(visited[0])) != 0) return FIPS_HTTP_ERR_ARG;
     const void *cur_body = req->body;
     size_t cur_body_len = req->body_len;
+    const char *extra = req->extra_headers ? req->extra_headers : "";
 
     for (int hop = 0; hop <= max_hops; hop++) {
-        http_hdr_meta_t meta;
-        int rc = fips_http_stream_once(req, cur_url, cur_method, cur_body, cur_body_len,
+        const char *cur_url = visited[hop];
+        methods[hop] = cur_method;
+        http_hdr_meta_t meta = {0};
+        int rc = fips_http_stream_once(req, cur_url, cur_method, cur_body, cur_body_len, extra,
                                        sink, sink_ctx, &meta, out_tls_err);
+        if (meta.status) {
+            if (out_status) *out_status = meta.status;
+            if (req->content_type_buf && req->content_type_cap) {
+                fips_strlcpy(req->content_type_buf, meta.content_type, req->content_type_cap);
+            }
+            if (req->final_url_buf && req->final_url_cap) {
+                fips_strlcpy(req->final_url_buf, cur_url, req->final_url_cap);
+            }
+            if (req->out_redirects) *req->out_redirects = hop;
+        }
         if (rc != FIPS_HTTP_OK) return rc;
-        if (out_status) *out_status = meta.status;
-        if (req->content_type_buf && req->content_type_cap) {
-            fips_strlcpy(req->content_type_buf, meta.content_type, req->content_type_cap);
-        }
-        if (req->final_url_buf && req->final_url_cap) {
-            fips_strlcpy(req->final_url_buf, cur_url, req->final_url_cap);
-        }
-        if (req->out_redirects) *req->out_redirects = hop;
 
         if (!is_redirect_status(meta.status)) return FIPS_HTTP_OK;
         if (hop == max_hops || !meta.location[0]) return FIPS_HTTP_ERR_PROTO;
 
-        int is_https = 0;
-        uint16_t port = 0;
-        char host[256], path[512];
-        if (fips_http_parse_url(cur_url, &is_https, host, sizeof(host), &port, path, sizeof(path)) != 0) {
+        char *next_url = visited[hop + 1];
+        if (resolve_redirect_url(cur_url, meta.location, next_url, sizeof(visited[0])) != 0) {
             return FIPS_HTTP_ERR_PROTO;
         }
-        char next_url[1024];
-        if (resolve_redirect_url(is_https, host, port, path, meta.location, next_url, sizeof(next_url)) != 0) {
-            return FIPS_HTTP_ERR_PROTO;
-        }
-        fips_strlcpy(cur_url, next_url, sizeof(cur_url));
+        size_t origin_len = (size_t)(strchr(strstr(cur_url, "://") + 3, '/') - cur_url);
+        size_t next_origin_len = (size_t)(strchr(strstr(next_url, "://") + 3, '/') - next_url);
+        if (origin_len != next_origin_len || memcmp(cur_url, next_url, origin_len) != 0) extra = "";
         if ((meta.status == 301 || meta.status == 302 || meta.status == 303) &&
             strcmp(cur_method, "HEAD") != 0) {
-            fips_strlcpy(cur_method, "GET", sizeof(cur_method));
+            cur_method = "GET";
             cur_body = NULL;
             cur_body_len = 0;
+        }
+        for (int i = 0; i <= hop; i++) {
+            if (strcmp(visited[i], next_url) == 0 && strcmp(methods[i], cur_method) == 0) {
+                return FIPS_HTTP_ERR_PROTO;
+            }
         }
     }
     return FIPS_HTTP_ERR_PROTO;
@@ -508,22 +537,22 @@ int fips_http_request(const fips_http_req_t *req, fips_http_resp_t *resp) {
     resp->redirects = 0;
 
     fips_http_req_t local = *req;
+    char final_url[1024], content_type[sizeof(resp->content_type)];
     if (local.max_response_bytes == 0 || local.max_response_bytes > resp->body_cap) {
         local.max_response_bytes = resp->body_cap;
     }
-    if (!local.final_url_buf) {
-        local.final_url_buf = resp->final_url;
-        local.final_url_cap = sizeof(resp->final_url);
-    }
-    if (!local.content_type_buf) {
-        local.content_type_buf = resp->content_type;
-        local.content_type_cap = sizeof(resp->content_type);
-    }
-    if (!local.out_redirects) {
-        local.out_redirects = &resp->redirects;
-    }
+    local.final_url_buf = final_url;
+    local.final_url_cap = sizeof(final_url);
+    local.content_type_buf = content_type;
+    local.content_type_cap = sizeof(content_type);
+    local.out_redirects = &resp->redirects;
     mem_sink_t ms = { resp->body, resp->body_cap, 0 };
     int rc = fips_http_stream(&local, mem_sink_cb, &ms, &resp->status_code, &resp->tls_err);
+    fips_strlcpy(resp->final_url, final_url, sizeof(resp->final_url));
+    fips_strlcpy(resp->content_type, content_type, sizeof(resp->content_type));
+    if (req->final_url_buf && req->final_url_cap) fips_strlcpy(req->final_url_buf, final_url, req->final_url_cap);
+    if (req->content_type_buf && req->content_type_cap) fips_strlcpy(req->content_type_buf, content_type, req->content_type_cap);
+    if (req->out_redirects) *req->out_redirects = resp->redirects;
     resp->body_len = ms.len;
     if (ms.len < resp->body_cap) {
         resp->body[ms.len] = '\0';

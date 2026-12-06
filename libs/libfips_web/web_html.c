@@ -180,7 +180,7 @@ static void parse_attrs(web_doc_t *doc, web_node_t *n, const char *p, const char
 
 static const char *find_ci_substr(const char *hay, const char *end, const char *needle) {
     size_t nlen = strlen(needle);
-    for (const char *p = hay; p + nlen <= end; p++) {
+    for (const char *p = hay; (size_t)(end - p) >= nlen; p++) {
         if (strncasecmp(p, needle, nlen) == 0) return p;
     }
     return NULL;
@@ -194,19 +194,31 @@ int web_html_parse(const char *html, size_t len, web_doc_t *doc) {
     const char *p = html;
     const char *end = html + len;
     while (p < end) {
+        if (doc->node_count >= WEB_MAX_NODES) break;
         if (*p == '<') {
-            if (p + 4 <= end && strncmp(p, "<!--", 4) == 0) {
-                const char *ce = strstr(p + 4, "-->");
-                p = (ce && ce < end) ? (ce + 3) : end;
+            if ((size_t)(end - p) >= 4 && strncmp(p, "<!--", 4) == 0) {
+                const char *ce = find_ci_substr(p + 4, end, "-->");
+                p = ce ? (ce + 3) : end;
                 continue;
             }
-            if (p + 2 <= end && p[1] == '!') {
+            if ((size_t)(end - p) >= 2 && p[1] == '!') {
                 const char *gt = memchr(p, '>', (size_t)(end - p));
                 p = gt ? (gt + 1) : end;
                 continue;
             }
-            const char *gt = memchr(p, '>', (size_t)(end - p));
-            if (!gt) break;
+            const char *gt = p + 1;
+            char quote = '\0';
+            while (gt < end) {
+                if (quote) {
+                    if (*gt == quote) quote = '\0';
+                } else if (*gt == '"' || *gt == '\'') {
+                    quote = *gt;
+                } else if (*gt == '>') {
+                    break;
+                }
+                gt++;
+            }
+            if (gt == end) break;
 
             const char *in = p + 1;
             int is_close = 0;
@@ -247,7 +259,7 @@ int web_html_parse(const char *html, size_t len, web_doc_t *doc) {
                 const char *body_end = se ? se : end;
                 size_t slen = (size_t)(body_end - (gt + 1));
                 if (slen > 0 && doc->style_len + 1 < WEB_STYLE_POOL) {
-                    size_t copy = slen < (WEB_STYLE_POOL - doc->style_len - 1) ? slen : (WEB_STYLE_POOL - doc->style_len - 1);
+                    size_t copy = slen < (WEB_STYLE_POOL - doc->style_len - 2) ? slen : (WEB_STYLE_POOL - doc->style_len - 2);
                     memcpy(doc->style_pool + doc->style_len, gt + 1, copy);
                     doc->style_len += copy;
                     doc->style_pool[doc->style_len++] = '\n';

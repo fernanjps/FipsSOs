@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack
+from pathlib import Path
 
 from test_v86_pthreads_nonblock_tls13 import generate_test_certs, start_tls13_server
 
@@ -21,4 +22,5 @@ def main(executable):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    default = Path(__file__).resolve().parent / "build" / "test_v891_sdk_host"
+    main(sys.argv[1] if len(sys.argv) > 1 else default)

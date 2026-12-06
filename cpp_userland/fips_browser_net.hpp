@@ -50,6 +50,7 @@ struct BrowserTab {
     bool         active;
     char         url[kUrlCap];
     char         title[128];
+    char         status[160];
     char         history[kMaxHistory][kUrlCap];
     int          hist_count;
     int          hist_pos;
@@ -70,7 +71,6 @@ struct BrowserState {
     bool          url_focused;
     int           focused_input;
     char          ca_path[256];
-    char          status[160];
     BookmarkEntry bookmarks[kMaxBookmarks];
     int           bookmark_count;
     bool          dirty;
@@ -79,6 +79,9 @@ struct BrowserState {
 BrowserState* browser_state_alloc() noexcept;
 void browser_state_free(BrowserState* st) noexcept;
 
+void browser_escape_html(const char* src, char* out, size_t cap) noexcept;
+bool browser_write_download(const web_url_t& url, const uint8_t* data, size_t len,
+                            char* path, size_t cap) noexcept;
 void browser_load_bookmarks(BrowserState* st) noexcept;
 bool browser_add_bookmark(BrowserState* st, const char* title, const char* url) noexcept;
 
@@ -87,6 +90,7 @@ void browser_reload_layout(BrowserTab* tab) noexcept;
 bool browser_submit_form(BrowserState* st, int tab_idx, int16_t form_node) noexcept;
 
 int  browser_new_tab(BrowserState* st, const char* url) noexcept;
+void browser_select_tab(BrowserState* st, int tab_idx) noexcept;
 void browser_close_tab(BrowserState* st, int tab_idx) noexcept;
 void browser_go_back(BrowserState* st) noexcept;
 void browser_go_forward(BrowserState* st) noexcept;

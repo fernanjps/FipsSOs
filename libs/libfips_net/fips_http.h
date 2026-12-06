@@ -18,14 +18,14 @@ extern "C" {
 
 typedef struct {
     const char *method;       /* "GET" (default if NULL) or "POST" */
-    const char *url;          /* http:// or https:// IPv4 literal URL */
+    const char *url;          /* http:// or https:// hostname or IPv4 literal URL */
     const char *ca_path;      /* Optional CA PEM path for https:// */
     int insecure;             /* 0 = verify CA/SAN, 1 = skip verification */
     const char *content_type; /* Optional Content-Type for POST */
-    const char *extra_headers;/* Optional CRLF-terminated fields, excluding framing and routing headers */
+    const char *extra_headers;/* Optional CRLF-terminated fields, stripped on cross-origin redirects */
     const void *body;         /* Optional request body */
     size_t body_len;          /* Request body length */
-    uint32_t timeout_ms;      /* Connect timeout in ms (0 = default 5000) */
+    uint32_t timeout_ms;      /* Connect and receive timeouts in ms (0 = default 5000) */
     size_t max_response_bytes;/* Optional cap (0 = body_cap or unlimited stream) */
     const char *user_agent;   /* Optional User-Agent string */
     int max_redirects;        /* 0 = default 5, <0 = disable redirects */

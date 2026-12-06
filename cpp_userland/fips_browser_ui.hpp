@@ -162,8 +162,8 @@ inline void render_browser(fips_surface_t* s, BrowserState* st) noexcept {
 
     // 4. Status bar
     fips_surface_fill_rect(s, 0, kWinH - kStatusBarH, kWinW, kStatusBarH, 0xFF0F172AU);
-    draw_text_clipped(s, st->status, 10, kWinH - kStatusBarH + 3, 0x94A3B8U, kWinW - 120, kWinH - kStatusBarH, kWinH);
-    draw_text_clipped(s, "FipSBrowser v9.0", kWinW - 115, kWinH - kStatusBarH + 3, 0x38BDF8U, kWinW - 6, kWinH - kStatusBarH, kWinH);
+    draw_text_clipped(s, tab->status, 10, kWinH - kStatusBarH + 3, 0x94A3B8U, kWinW - 120, kWinH - kStatusBarH, kWinH);
+    draw_text_clipped(s, "FipSBrowser v9.0.1", kWinW - 115, kWinH - kStatusBarH + 3, 0x38BDF8U, kWinW - 6, kWinH - kStatusBarH, kWinH);
 }
 
 } // namespace fipsos::browser

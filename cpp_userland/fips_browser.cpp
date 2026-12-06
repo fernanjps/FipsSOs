@@ -74,10 +74,7 @@ void handle_click(BrowserState* st, int mx, int my) noexcept {
                 if (mx >= tx + 148) {
                     browser_close_tab(st, i);
                 } else {
-                    st->active_tab = i;
-                    fips_strlcpy(st->url_bar, st->tabs[i].url, sizeof(st->url_bar));
-                    st->url_len = strlen(st->url_bar);
-                    st->dirty = true;
+                    browser_select_tab(st, i);
                 }
                 return;
             }
@@ -168,9 +165,10 @@ int run_autotest(FipsWindow* win, fips_surface_t* surf, BrowserState* st,
     }
 
     if (redir_url && redir_url[0]) {
-        browser_new_tab(st, redir_url);
+        int tab = browser_new_tab(st, redir_url);
         render_browser(surf, st);
         fips_win_commit(win, 0, 0, kWinW, kWinH);
+        browser_close_tab(st, tab);
     }
 
     if (bad_tls_url && bad_tls_url[0]) {
@@ -207,10 +205,10 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--auto-test") == 0) auto_test = true;
     }
 
-    FipsWindow* win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.0", 0x38BDF8U);
+    FipsWindow* win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.0.1", 0x38BDF8U);
     for (int r = 0; !win && (auto_exit || auto_test) && r < 40; ++r) {
         fipsos::wm::sleep_ms(100);
-        win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.0", 0x38BDF8U);
+        win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.0.1", 0x38BDF8U);
     }
     if (!win) {
         printf("[fips_browser] Error conectando con servidor de ventanas\n");

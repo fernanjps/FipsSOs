@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v8.9.5)
+# FipSOs Architecture & Phase History (v0.1 – v9.0.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -425,6 +425,14 @@ de esa sonda y de una sesión interactiva de Alpine.
 - **Sonda, Sincronización y Suite E2E (`c_std_userland/v90_web_probe.c`, `test_v90_native_browser.py`):**
   - Sincronizó `uname -r` (`9.0.0-FipSOs`), banners, framebuffer, escritorio y Panel Web a `FipSOs v9.0`.
   - Validado en QEMU SMP (`PROFILE=release`) con `/bin/v90_web_probe.elf`, `/bin/fips_browser.elf --auto-test` y `UsedFr delta = +0 frames`.
+
+### v9.0.1 — Cierre de FipSBrowser y del SDK Web
+
+- DNS coteja la pregunta y el origen de la respuesta UDP. HTTP valida el encuadre y los límites del cuerpo, conserva el estado de cabeceras válidas si falla la lectura y limita la espera de recepción. Las redirecciones entre orígenes omiten las cabeceras adicionales del solicitante y conservan la validación TLS de CA y SAN.
+- `libfips_web` normaliza rutas relativas y acota el procesamiento de HTML, CSS y layout. FipSBrowser mantiene el historial y el estado por pestaña y libera las imágenes al navegar, cerrar una pestaña o salir. El cliente de ventanas conserva un símbolo débil `fips_sleep_ms` para los clientes freestanding y permite enlazar la definición de `libfips_c`.
+- Sin disco montado, los marcadores duran lo que dure la sesión y las descargas usan `/tmp`. El carrusel conserva su catálogo en un encabezado auxiliar.
+- `uname -r` anuncia `9.0.1-FipSOs`. Los banners, el framebuffer, el escritorio y el Panel Web muestran `FipSOs v9.0.1`.
+- Verificado con `cargo check` en debug y release con `-D warnings`, compilación C11/C++20 con `-Werror`, e instrumentación ASan/UBSan en el host. Las suites v9.0, v8.9, v8.9.5 y v8.6 pasaron en QEMU SMP con la imagen release y `UsedFr delta = +0 frames`.
 
 ---
 

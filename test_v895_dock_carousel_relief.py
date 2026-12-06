@@ -22,10 +22,11 @@ import test_v51_layer3_suite as base
 REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 SATA_DISK = os.path.join(REPO_DIR, "build", "v895_test_sata.img")
-SERIAL_A = os.path.join(REPO_DIR, "build", "v895_phase_a_serial.log")
-QEMU_A = os.path.join(REPO_DIR, "build", "v895_phase_a_qemu.log")
-SERIAL_B = os.path.join(REPO_DIR, "build", "v895_phase_b_serial.log")
-QEMU_B = os.path.join(REPO_DIR, "build", "v895_phase_b_qemu.log")
+LOG_PREFIX = os.path.join(REPO_DIR, "build", os.environ.get("FIPSOS_V895_LOG_PREFIX", "v895"))
+SERIAL_A = f"{LOG_PREFIX}_phase_a_serial.log"
+QEMU_A = f"{LOG_PREFIX}_phase_a_qemu.log"
+SERIAL_B = f"{LOG_PREFIX}_phase_b_serial.log"
+QEMU_B = f"{LOG_PREFIX}_phase_b_qemu.log"
 MIN_VERSION = (8, 9, 5)
 
 

@@ -11,13 +11,11 @@ extern "C" {
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
 
 namespace fipsos::browser {
 
 namespace {
 
-constexpr const char* kBookmarksPath = "/mnt/fat0/bookmarks.cfg";
 constexpr size_t kMaxHtmlBytes = 64U * 1024U;
 constexpr size_t kMaxImgBytes  = 128U * 1024U;
 
@@ -37,6 +35,16 @@ void clear_tab_images(BrowserTab* tab) noexcept {
         tab->images[i].width = 0;
         tab->images[i].height = 0;
     }
+}
+
+void push_history(BrowserTab* tab) noexcept {
+    if (tab->hist_pos >= 0 && strcmp(tab->history[tab->hist_pos], tab->url) == 0) return;
+    if (tab->hist_pos == kMaxHistory - 1) {
+        memmove(tab->history, tab->history + 1, sizeof(tab->history) - sizeof(tab->history[0]));
+        --tab->hist_pos;
+    }
+    fips_strlcpy(tab->history[++tab->hist_pos], tab->url, sizeof(tab->history[0]));
+    tab->hist_count = tab->hist_pos + 1;
 }
 
 void sync_inputs_from_doc(BrowserTab* tab) noexcept {
@@ -72,17 +80,15 @@ void render_html_into_tab(BrowserTab* tab, const char* html, size_t len, const c
 
 void load_about_home(BrowserState* st, BrowserTab* tab) noexcept {
     char html[4096];
-    size_t pos = 0;
-    auto append = [&](const char* s) {
-        size_t sl = strlen(s);
-        if (pos + sl < sizeof(html)) { memcpy(html + pos, s, sl); pos += sl; html[pos] = '\0'; }
-    };
+    fips_buf_t buf;
+    fips_buf_init(&buf, html, sizeof(html));
+    auto append = [&](const char* s) { fips_buf_append_cstr(&buf, s); };
     append("<html><head><title>Inicio - FipSBrowser</title><style>"
            "body{background-color:#F8FAFC;color:#0F172A;}"
            ".card{background-color:#FFFFFF;border:1px solid #CBD5E1;padding:10px;margin:6px;}"
            "h1{color:#1E3A8A;}"
            "</style></head><body>"
-           "<h1>FipSBrowser v9.0</h1>"
+           "<h1>FipSBrowser v9.0.1</h1>"
            "<p>Navegador Web Ligero Nativo de FipSOs (HTTP/1.1 + TLS 1.3 + DNS + HTML/CSS).</p>"
            "<div class=\"card\"><h3>Accesos Directos</h3><ul>"
            "<li><a href=\"http://127.0.0.1:8080/\">Panel Web Local (127.0.0.1:8080)</a></li>"
@@ -92,32 +98,38 @@ void load_about_home(BrowserState* st, BrowserTab* tab) noexcept {
         append("<li>Sin marcadores guardados (pulsa * para guardar).</li>");
     } else {
         for (int i = 0; i < st->bookmark_count; ++i) {
+            const BookmarkEntry& b = st->bookmarks[i];
+            char url[sizeof(b.url) * 6], title[sizeof(b.title) * 6];
+            browser_escape_html(b.url, url, sizeof(url));
+            browser_escape_html(b.title, title, sizeof(title));
+            if (buf.len + strlen(url) + strlen(title) + 48 >= sizeof(html)) break;
             append("<li><a href=\"");
-            append(st->bookmarks[i].url);
+            append(url);
             append("\">");
-            append(st->bookmarks[i].title[0] ? st->bookmarks[i].title : st->bookmarks[i].url);
+            append(title);
             append("</a></li>");
         }
     }
     append("</ul></div></body></html>");
-    render_html_into_tab(tab, html, pos, "Inicio - FipSBrowser");
-    fips_strlcpy(st->status, "Listo (about:home)", sizeof(st->status));
+    render_html_into_tab(tab, html, buf.len, "Inicio - FipSBrowser");
+    fips_strlcpy(tab->status, "Listo (about:home)", sizeof(tab->status));
 }
 
-void load_about_guide(BrowserState* st, BrowserTab* tab) noexcept {
+void load_about_guide(BrowserTab* tab) noexcept {
     static constexpr const char kGuide[] =
         "<html><head><title>Guia FipSBrowser</title></head><body>"
-        "<h1>Guia de FipSBrowser v9.0</h1>"
+        "<h1>Guia de FipSBrowser v9.0.1</h1>"
         "<p>Atajos: Enter en barra de direcciones navega, Up/Down/PgUp/PgDn desplazan, Esc/Q sale.</p>"
         "<p>Motor: libfips_web (URL, HTML, CSS, Layout) + libfips_net (DNS UDP + HTTP 3xx + TLS 1.3).</p>"
         "<p><a href=\"about:home\">Volver a Inicio</a></p>"
         "</body></html>";
     render_html_into_tab(tab, kGuide, sizeof(kGuide) - 1, "Guia FipSBrowser");
-    fips_strlcpy(st->status, "Listo (about:guide)", sizeof(st->status));
+    fips_strlcpy(tab->status, "Listo (about:guide)", sizeof(tab->status));
 }
 
-void load_error_page(BrowserState* st, BrowserTab* tab, const char* title, const char* detail, bool is_tls) noexcept {
-    char html[1024];
+void load_error_page(BrowserTab* tab, const char* title, const char* detail, bool is_tls = false) noexcept {
+    char html[1024], escaped[640];
+    browser_escape_html(detail, escaped, sizeof(escaped));
     snprintf(html, sizeof(html),
              "<html><head><title>%s</title><style>"
              "body{background-color:#FEF2F2;color:#7F1D1D;}"
@@ -125,9 +137,9 @@ void load_error_page(BrowserState* st, BrowserTab* tab, const char* title, const
              "</style></head><body><div class=\"err\">"
              "<h1>%s</h1><p>%s</p>"
              "<p><a href=\"about:home\">Volver a Inicio</a></p>"
-             "</div></body></html>", title, title, detail);
+             "</div></body></html>", title, title, escaped);
     render_html_into_tab(tab, html, strlen(html), title);
-    fips_strlcpy(st->status, title, sizeof(st->status));
+    fips_strlcpy(tab->status, title, sizeof(tab->status));
     if (is_tls) log_kv("tls_error", detail);
 }
 
@@ -188,15 +200,12 @@ void fetch_tab_images(BrowserState* st, BrowserTab* tab, const web_url_t* base_u
     free(scratch);
 }
 
-void save_download(BrowserState* st, BrowserTab* tab, const char* url, const uint8_t* data, size_t len) noexcept {
-    const char* leaf = strrchr(url, '/');
-    leaf = (leaf && leaf[1]) ? (leaf + 1) : "download.bin";
+void save_download(BrowserTab* tab, const web_url_t& url,
+                   const uint8_t* data, size_t len) noexcept {
     char path[256];
-    mkdir("/mnt/fat0/downloads", 0755);
-    snprintf(path, sizeof(path), "/mnt/fat0/downloads/%s", leaf);
-    if (fips_write_file(path, data, len) != 0) {
-        snprintf(path, sizeof(path), "/tmp/%s", leaf);
-        fips_write_file(path, data, len);
+    if (!browser_write_download(url, data, len, path, sizeof(path))) {
+        load_error_page(tab, "Error de descarga", "No se pudo guardar el archivo.");
+        return;
     }
     log_kv("download", path);
     char html[512];
@@ -205,7 +214,7 @@ void save_download(BrowserState* st, BrowserTab* tab, const char* url, const uin
              "<h2>Archivo descargado</h2><p>Guardado en: %s (%zu bytes)</p>"
              "<p><a href=\"about:home\">Volver a Inicio</a></p></body></html>", path, len);
     render_html_into_tab(tab, html, strlen(html), "Descarga Completa");
-    snprintf(st->status, sizeof(st->status), "Descargado: %.120s", path);
+    snprintf(tab->status, sizeof(tab->status), "Descargado: %.120s", path);
 }
 
 } // namespace
@@ -225,80 +234,33 @@ void browser_state_free(BrowserState* st) noexcept {
     free(st);
 }
 
-void browser_load_bookmarks(BrowserState* st) noexcept {
-    st->bookmark_count = 0;
-    uint8_t buf[2048];
-    size_t len = 0;
-    if (fips_read_file(kBookmarksPath, buf, sizeof(buf) - 1, &len) != 0) return;
-    buf[len] = '\0';
-    char* p = reinterpret_cast<char*>(buf);
-    while (*p && st->bookmark_count < kMaxBookmarks) {
-        char* eol = strchr(p, '\n');
-        if (eol) *eol = '\0';
-        char* sep = strchr(p, '|');
-        if (sep && sep[1] != '\0') {
-            *sep = '\0';
-            BookmarkEntry& b = st->bookmarks[st->bookmark_count++];
-            fips_strlcpy(b.title, p, sizeof(b.title));
-            fips_strlcpy(b.url, sep + 1, sizeof(b.url));
-        }
-        if (!eol) break;
-        p = eol + 1;
-    }
-}
-
-bool browser_add_bookmark(BrowserState* st, const char* title, const char* url) noexcept {
-    if (!st || !url || !url[0]) return false;
-    for (int i = 0; i < st->bookmark_count; ++i) {
-        if (strcmp(st->bookmarks[i].url, url) == 0) return true;
-    }
-    if (st->bookmark_count >= kMaxBookmarks) return false;
-    BookmarkEntry& b = st->bookmarks[st->bookmark_count++];
-    fips_strlcpy(b.title, (title && title[0]) ? title : url, sizeof(b.title));
-    fips_strlcpy(b.url, url, sizeof(b.url));
-
-    char out[2048];
-    size_t pos = 0;
-    for (int i = 0; i < st->bookmark_count; ++i) {
-        int n = snprintf(out + pos, sizeof(out) - pos, "%s|%s\n",
-                         st->bookmarks[i].title, st->bookmarks[i].url);
-        if (n > 0 && pos + static_cast<size_t>(n) < sizeof(out)) pos += static_cast<size_t>(n);
-    }
-    (void)fips_write_file(kBookmarksPath, reinterpret_cast<const uint8_t*>(out), pos);
-    log_kv("bookmark", url);
-    snprintf(st->status, sizeof(st->status), "Marcador guardado: %s", b.title);
-    st->dirty = true;
-    return true;
-}
-
 void browser_reload_layout(BrowserTab* tab) noexcept {
     web_layout_build(&tab->doc, &tab->sheet, kWinW - 16, &tab->layout);
 }
 
 bool browser_load_url(BrowserState* st, int tab_idx, const char* url, bool push_hist) noexcept {
-    if (!st || tab_idx < 0 || tab_idx >= kMaxTabs || !url || !url[0]) return false;
+    if (!st || tab_idx < 0 || tab_idx >= kMaxTabs || !url) return false;
     BrowserTab* tab = &st->tabs[tab_idx];
-    tab->active = true;
+    if (!tab->active) return false;
+    char requested[kUrlCap];
+    if (fips_strlcpy(requested, url, sizeof(requested)) >= sizeof(requested)) return false;
+    url = requested;
     tab->scroll_y = 0;
     clear_tab_images(tab);
-    st->focused_input = -1;
+    fips_strlcpy(tab->url, url, sizeof(tab->url));
+    if (tab_idx == st->active_tab) browser_select_tab(st, tab_idx);
+    log_kv("load", url);
 
     web_url_t parsed{};
     if (web_url_parse(url, &parsed) != 0) {
-        load_error_page(st, tab, "URL invalida", url, false);
+        load_error_page(tab, "URL invalida", url);
+        if (push_hist) push_history(tab);
         st->dirty = true;
         return false;
     }
 
-    fips_strlcpy(tab->url, url, sizeof(tab->url));
-    if (tab_idx == st->active_tab) {
-        fips_strlcpy(st->url_bar, url, sizeof(st->url_bar));
-        st->url_len = strlen(st->url_bar);
-    }
-    log_kv("load", url);
-
     if (parsed.is_about) {
-        if (strcmp(parsed.path, "guide") == 0) load_about_guide(st, tab);
+        if (strcmp(parsed.path, "guide") == 0) load_about_guide(tab);
         else load_about_home(st, tab);
     } else if (parsed.is_file) {
         uint8_t* fbuf = static_cast<uint8_t*>(malloc(kMaxHtmlBytes));
@@ -306,68 +268,62 @@ bool browser_load_url(BrowserState* st, int tab_idx, const char* url, bool push_
         if (fbuf && fips_read_file(parsed.path, fbuf, kMaxHtmlBytes - 1, &flen) == 0) {
             fbuf[flen] = '\0';
             render_html_into_tab(tab, reinterpret_cast<const char*>(fbuf), flen, parsed.path);
-            snprintf(st->status, sizeof(st->status), "Archivo local: %.120s", parsed.path);
+            snprintf(tab->status, sizeof(tab->status), "Archivo local: %.120s", parsed.path);
         } else {
-            load_error_page(st, tab, "Archivo no encontrado", parsed.path, false);
+            load_error_page(tab, "Archivo no encontrado", parsed.path);
         }
         free(fbuf);
     } else {
         uint8_t* hbuf = static_cast<uint8_t*>(malloc(kMaxHtmlBytes));
-        if (!hbuf) return false;
+        if (!hbuf) {
+            load_error_page(tab, "Memoria insuficiente", "No se pudo reservar el buffer de pagina.");
+            if (push_hist) push_history(tab);
+            st->dirty = true;
+            return false;
+        }
         fips_http_req_t req{};
         req.method = "GET";
         req.url = url;
         req.ca_path = st->ca_path[0] ? st->ca_path : "/mnt/fat0/ca.pem";
         req.timeout_ms = 5000;
-        req.user_agent = "FipSBrowser/9.0";
+        req.user_agent = "FipSBrowser/9.0.1";
+        char final_url[1024];
+        req.final_url_buf = final_url;
+        req.final_url_cap = sizeof(final_url);
 
         fips_http_resp_t resp{};
         resp.body = hbuf;
         resp.body_cap = kMaxHtmlBytes - 1;
         int rc = fips_http_request(&req, &resp);
         if (rc == FIPS_HTTP_ERR_TLS_CERT) {
-            load_error_page(st, tab, "Error de Certificado TLS",
+            load_error_page(tab, "Error de Certificado TLS",
                             "La autoridad certificadora (CA) o el SAN del servidor no es confiable.", true);
         } else if (rc != FIPS_HTTP_OK) {
             char msg[96];
             snprintf(msg, sizeof(msg), "Error de red HTTP (%d)", rc);
-            load_error_page(st, tab, "Error de Conexion", msg, false);
+            load_error_page(tab, "Error de Conexion", msg);
+        } else if (strlen(final_url) >= sizeof(tab->url) || web_url_parse(final_url, &parsed) != 0) {
+            load_error_page(tab, "URL final invalida", final_url);
         } else {
-            if (resp.redirects > 0 && resp.final_url[0]) {
-                log_kv("redirect", resp.final_url);
-                fips_strlcpy(tab->url, resp.final_url, sizeof(tab->url));
-                if (tab_idx == st->active_tab) {
-                    fips_strlcpy(st->url_bar, resp.final_url, sizeof(st->url_bar));
-                    st->url_len = strlen(st->url_bar);
-                }
-                web_url_parse(tab->url, &parsed);
+            if (resp.redirects > 0) {
+                log_kv("redirect", final_url);
+                fips_strlcpy(tab->url, final_url, sizeof(tab->url));
+                if (tab_idx == st->active_tab) browser_select_tab(st, tab_idx);
             }
             if (strncasecmp(resp.content_type, "application/octet-stream", 24) == 0) {
-                save_download(st, tab, tab->url, hbuf, resp.body_len);
+                save_download(tab, parsed, hbuf, resp.body_len);
             } else {
                 hbuf[resp.body_len] = '\0';
                 render_html_into_tab(tab, reinterpret_cast<const char*>(hbuf), resp.body_len, tab->url);
                 fetch_tab_images(st, tab, &parsed);
-                snprintf(st->status, sizeof(st->status), "HTTP %d (%zu bytes)", resp.status_code, resp.body_len);
+                snprintf(tab->status, sizeof(tab->status), "HTTP %d (%zu bytes)", resp.status_code, resp.body_len);
             }
         }
         free(hbuf);
     }
 
     log_kv("title", tab->title);
-    if (push_hist) {
-        if (tab->hist_count == 0 || tab->hist_pos < 0) {
-            fips_strlcpy(tab->history[0], tab->url, sizeof(tab->history[0]));
-            tab->hist_count = 1;
-            tab->hist_pos = 0;
-        } else if (strcmp(tab->history[tab->hist_pos], tab->url) != 0) {
-            if (tab->hist_pos + 1 < kMaxHistory) {
-                tab->hist_pos++;
-                fips_strlcpy(tab->history[tab->hist_pos], tab->url, sizeof(tab->history[0]));
-                tab->hist_count = tab->hist_pos + 1;
-            }
-        }
-    }
+    if (push_hist) push_history(tab);
     st->dirty = true;
     return true;
 }
@@ -375,11 +331,11 @@ bool browser_load_url(BrowserState* st, int tab_idx, const char* url, bool push_
 bool browser_submit_form(BrowserState* st, int tab_idx, int16_t form_node) noexcept {
     if (!st || tab_idx < 0 || tab_idx >= kMaxTabs) return false;
     BrowserTab* tab = &st->tabs[tab_idx];
-    const char* action = (form_node >= 0 && form_node < tab->doc.node_count)
-                             ? web_doc_attr(&tab->doc, tab->doc.nodes[form_node].attr_action)
-                             : "";
+    if (!tab->active || form_node < 0 || form_node >= tab->doc.node_count ||
+        tab->doc.nodes[form_node].tag != WEB_TAG_FORM) return false;
+    const char* action = web_doc_attr(&tab->doc, tab->doc.nodes[form_node].attr_action);
     web_url_t base{};
-    web_url_parse(tab->url, &base);
+    if (web_url_parse(tab->url, &base) != 0) return false;
     char target[kUrlCap];
     if (web_url_resolve(&base, action[0] ? action : tab->url, target, sizeof(target)) != 0) return false;
 
@@ -387,15 +343,18 @@ bool browser_submit_form(BrowserState* st, int tab_idx, int16_t form_node) noexc
     size_t qpos = 0;
     for (int i = 0; i < tab->input_count; ++i) {
         if (tab->inputs[i].form_node != form_node || !tab->inputs[i].name[0]) continue;
-        char kenc[64], venc[160];
+        char kenc[sizeof(tab->inputs[i].name) * 3], venc[sizeof(tab->inputs[i].value) * 3];
         web_url_encode(tab->inputs[i].name, kenc, sizeof(kenc));
         web_url_encode(tab->inputs[i].value, venc, sizeof(venc));
         int n = snprintf(query + qpos, sizeof(query) - qpos, "%s%s=%s", qpos ? "&" : "", kenc, venc);
-        if (n > 0 && qpos + static_cast<size_t>(n) < sizeof(query)) qpos += static_cast<size_t>(n);
+        if (n < 0 || static_cast<size_t>(n) >= sizeof(query) - qpos) return false;
+        qpos += static_cast<size_t>(n);
     }
     if (qpos > 0) {
-        fips_strlcat(target, strchr(target, '?') ? "&" : "?", sizeof(target));
-        fips_strlcat(target, query, sizeof(target));
+        char* fragment = strchr(target, '#');
+        if (fragment) *fragment = '\0';
+        if (fips_strlcat(target, strchr(target, '?') ? "&" : "?", sizeof(target)) >= sizeof(target) ||
+            fips_strlcat(target, query, sizeof(target)) >= sizeof(target)) return false;
     }
     log_kv("form_submit", target);
     return browser_load_url(st, tab_idx, target, true);
@@ -411,11 +370,21 @@ int browser_new_tab(BrowserState* st, const char* url) noexcept {
             char msg[32];
             snprintf(msg, sizeof(msg), "open:%d", i);
             log_kv("tab", msg);
-            browser_load_url(st, i, url ? url : "about:home", true);
+            const char* initial_url = url && strlen(url) < kUrlCap ? url : "about:home";
+            browser_load_url(st, i, initial_url, true);
             return i;
         }
     }
     return -1;
+}
+
+void browser_select_tab(BrowserState* st, int tab_idx) noexcept {
+    st->active_tab = tab_idx;
+    st->focused_input = -1;
+    st->url_focused = false;
+    fips_strlcpy(st->url_bar, st->tabs[tab_idx].url, sizeof(st->url_bar));
+    st->url_len = strlen(st->url_bar);
+    st->dirty = true;
 }
 
 void browser_close_tab(BrowserState* st, int tab_idx) noexcept {
@@ -430,9 +399,7 @@ void browser_close_tab(BrowserState* st, int tab_idx) noexcept {
     if (st->active_tab == tab_idx) {
         for (int i = 0; i < kMaxTabs; ++i) {
             if (st->tabs[i].active) {
-                st->active_tab = i;
-                fips_strlcpy(st->url_bar, st->tabs[i].url, sizeof(st->url_bar));
-                st->url_len = strlen(st->url_bar);
+                browser_select_tab(st, i);
                 break;
             }
         }
