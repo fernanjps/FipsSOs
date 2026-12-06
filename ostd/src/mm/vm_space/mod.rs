@@ -25,6 +25,11 @@ pub mod tlb;
 pub use cloning::*;
 pub use cow_fault::*;
 pub use mapping::*;
+
+/// Services a pending shootdown while a syscall is waiting with interrupts masked.
+pub fn service_pending_tlb_shootdown() {
+    tlb::on_tlb_shootdown_ipi();
+}
 pub(crate) use mmio::map_kernel_mmio;
 pub use shared_map::*;
 pub use tlb::*;

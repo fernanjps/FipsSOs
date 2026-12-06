@@ -410,7 +410,7 @@ def run_vm(with_hda: bool) -> None:
 
         # 3e. Run interactive command `sleep 30` and interrupt with Ctrl+C
         pos_cmd = len(read_log(serial))
-        qmp.send_text("sleep 30\n")
+        qmp.send_text("sleep 30\n", delay=0.12)
         wait_log(serial, "[ui_terminal::exec] sleep 30", timeout=15.0, start_pos=pos_cmd)
         time.sleep(0.8)
 
@@ -421,7 +421,8 @@ def run_vm(with_hda: bool) -> None:
 
         # Verify shell is still responsive after Ctrl+C
         pos_alive = len(read_log(serial))
-        qmp.send_text("echo V85_PTY_ALIVE\n")
+        time.sleep(0.2)  # Let the PTY settle after SIGINT and release each QMP key before the next.
+        qmp.send_text("echo V85_PTY_ALIVE\n", delay=0.12)
         wait_log(serial, "[ui_terminal::exec] echo V85_PTY_ALIVE", timeout=15.0, start_pos=pos_alive)
         time.sleep(0.6)
         print("[v8.5] PASS: PTY interactive sleep interrupted by Ctrl+C and shell survived")
@@ -429,7 +430,7 @@ def run_vm(with_hda: bool) -> None:
         for action in ("exit", "close"):
             pos = len(read_log(serial))
             if action == "exit":
-                qmp.send_text("exit\n")
+                qmp.send_text("exit\n", delay=0.12)
             else:
                 qmp.click_at(846, 112)
             wait_log(serial, "PTY closed and child reaped cleanly", timeout=15, start_pos=pos)

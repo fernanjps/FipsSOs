@@ -4,11 +4,12 @@ use ostd::mm::{expand_user_brk, protect_user_segment};
 
 const PROT_WRITE: u64 = 0x2;
 const PROT_EXEC: u64 = 0x4;
+const USER_END: u64 = 0x0000_7fff_ffff_f000;
 
 /// Linux `sys_mprotect` (syscall 10): applies real `W^X` page table protections (`R`/`W`/`X`)
 /// over mapped Lower-Half User Space pages via `ostd::mm::protect_user_segment`.
 pub fn sys_mprotect(addr: u64, len: usize, prot: u64) -> i64 {
-    if (addr & 0xFFF) != 0 || addr >= 0x0000_7FFF_FFFF_F000 {
+    if (addr & 0xFFF) != 0 || addr >= USER_END {
         return -22; // -EINVAL
     }
     if len == 0 {
@@ -19,6 +20,10 @@ pub fn sys_mprotect(addr: u64, len: usize, prot: u64) -> i64 {
     if writable && executable {
         return -13; // -EACCES (strict W^X enforcement)
     }
+    if addr.checked_add(len as u64).is_none_or(|end| end > USER_END) {
+        return -12;
+    }
+    let _vm = crate::vfs::page_cache::lock_vm_operations();
     match protect_user_segment(addr, len, writable, executable) {
         Ok(()) => 0,
         Err(ostd::mm::vm_space::CAP_PROTECTION_DENIED) => -13,
@@ -58,7 +63,20 @@ pub fn sys_mmap(
     fd: u64,
     offset: usize,
 ) -> i64 {
-    let file_node = if (flags & crate::vfs::MAP_ANONYMOUS) != 0 || fd == u64::MAX {
+    let anonymous = flags & crate::vfs::MAP_ANONYMOUS != 0;
+    let fixed = flags & crate::vfs::MAP_FIXED != 0;
+    if len == 0 || offset & 0xfff != 0 || len as u64 >= USER_END
+        || (!anonymous && (offset as u64).checked_add(len as u64).is_none_or(|end| end > i64::MAX as u64))
+        || (fixed && (addr < ostd::mm::USER_SPACE_LOW_BASE || addr & 0xfff != 0
+            || addr.checked_add(len as u64).is_none_or(|end| end > USER_END)))
+    {
+        return -22;
+    }
+    if prot & (PROT_WRITE | PROT_EXEC) == PROT_WRITE | PROT_EXEC {
+        return -13;
+    }
+    let _vm = crate::vfs::page_cache::lock_vm_operations();
+    let file_node = if anonymous {
         let add_pages = len.div_ceil(4096);
         if let Err(e) = crate::container::check_and_reserve_cgroup_pages(add_pages) {
             return e;
@@ -82,6 +100,11 @@ pub fn sys_mmap(
             };
         }
     }
+    if fixed {
+        if let Err(e) = crate::vfs::page_cache::unmap_shared_range(ostd::mm::active_vm_space_token(), addr, len) {
+            return e;
+        }
+    }
     match crate::vfs::CapabilityVfs::mmap(addr, len, prot, flags, fd, offset) {
         Ok(mapped_addr) => {
             crate::container::refresh_current_container_pages();
@@ -95,14 +118,18 @@ pub fn sys_mmap(
 /// Linux `sys_munmap` (syscall 11): unmaps Lower-Half user pages, flushes TLB, and frees physical frames.
 pub fn sys_munmap(addr: u64, len: usize) -> i64 {
     if len == 0 || addr & 0xfff != 0 || addr < ostd::mm::USER_SPACE_LOW_BASE
-        || addr.saturating_add(len as u64) > 0x0000_7fff_ffff_f000
+        || addr.saturating_add(len as u64) > USER_END
     {
         return -22;
     }
+    let _vm = crate::vfs::page_cache::lock_vm_operations();
     let cr3 = ostd::mm::active_vm_space_token();
-    if crate::vfs::page_cache::unmap_shared_range(cr3, addr, len) {
-        crate::container::refresh_current_container_pages();
-        return 0;
+    match crate::vfs::page_cache::unmap_shared_range(cr3, addr, len) {
+        Ok(false) => {}
+        result => {
+            crate::container::refresh_current_container_pages();
+            return result.map_or_else(|e| e, |_| 0);
+        }
     }
     match ostd::mm::unmap_user_pages(addr, len) {
         Ok(()) => {

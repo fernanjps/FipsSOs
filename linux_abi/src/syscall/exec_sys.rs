@@ -324,10 +324,10 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
         ostd::scheduler::reset_sigactions_for_exec(pre_exec_slot);
         ostd::arch::syscall::set_user_fs_base(0);
         let _ = ostd::scheduler::set_active_clear_tid(0);
-        crate::vfs::page_cache::cleanup_process_mappings(parent_token);
         if parent_cr3 != ostd::mm::master_kernel_cr3()
             && !ostd::scheduler::is_vm_space_referenced(parent_token)
         {
+            crate::vfs::page_cache::cleanup_process_mappings(parent_token);
             let _ = destroy_process_vm_space_token(parent_token);
         }
         set_active_program_name(resolved);

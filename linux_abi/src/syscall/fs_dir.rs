@@ -360,7 +360,7 @@ pub fn sys_fsync(fd: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
     let pnode = crate::vfs::get_process_node(slot, fd);
     let node_path = if let Some(ref pn) = pnode {
-        if pn.pipe.is_some() || (pn.is_device && crate::vfs::resolve_block_device(&pn.path).is_none()) {
+        if pn.pipe.is_some() || pn.eventfd.is_some() || (pn.is_device && crate::vfs::resolve_block_device(&pn.path).is_none()) {
             return -22; // -EINVAL
         }
         Some(pn.path.clone())
@@ -423,7 +423,7 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
     }
     let slot = ostd::scheduler::active_slot();
     let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
-    if node.pipe.is_some() || node.is_device {
+    if node.pipe.is_some() || node.eventfd.is_some() || node.is_device {
         return -22; // -EINVAL
     }
     if let Err(e) = super::sandbox::check_write_path_sandbox(&node.path) {
@@ -432,8 +432,10 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
     if node.flags & 3 == 0 {
         return -22; // -EINVAL: ftruncate needs a writable descriptor
     }
-    if crate::ext2::split_ext2_path(&node.path).is_some() {
-        return GLOBAL_VFS.lock().truncate_path(&node.path, length as usize).map_or_else(|e| e, |()| 0);
+    if let Some(inode) = &node.ext2_inode {
+        let _vfs = GLOBAL_VFS.lock();
+        return crate::vfs::ext2_io::truncate_ext2_inode(&node.path, inode, length as usize)
+            .map_or_else(|e| e, |()| 0);
     }
     let res = GLOBAL_VFS.lock().truncate_fd(fd, length as usize);
     match res {

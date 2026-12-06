@@ -169,7 +169,7 @@ pub fn sys_statx(dirfd: i64, path_addr: u64, flags: u64, mask: u64, statx_ptr: u
     let blocks = (meta.size.max(0) as u64).div_ceil(512);
     out[0..4].copy_from_slice(&0x07FFu32.to_le_bytes()); // type, mode, links, uid/gid, times, inode, size, blocks
     out[4..8].copy_from_slice(&4096u32.to_le_bytes()); // stx_blksize
-    out[16..20].copy_from_slice(&(meta.nlink.max(1) as u32).to_le_bytes()); // stx_nlink
+    out[16..20].copy_from_slice(&(meta.nlink as u32).to_le_bytes()); // stx_nlink
     out[20..24].copy_from_slice(&meta.uid.to_le_bytes()); // stx_uid
     out[24..28].copy_from_slice(&meta.gid.to_le_bytes()); // stx_gid
     out[28..30].copy_from_slice(&(meta.mode as u16).to_le_bytes()); // stx_mode

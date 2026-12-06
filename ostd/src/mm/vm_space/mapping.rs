@@ -264,6 +264,19 @@ pub fn map_anonymous_user_memory(len: usize, writable: bool) -> Result<VirtAddr,
 /// Strictly ordered `munmap`: (1) clear PTEs, (2) invalidate local TLB + wait for SMP
 /// shootdown ACK, (3) deallocate non-VMO frames on ACK (or quarantine on timeout).
 pub fn unmap_user_pages_checked(vaddr: VirtAddr, len: usize) -> Result<bool, &'static str> {
+    unmap_user_pages_inner(vaddr, len, None)
+}
+
+/// Unmaps pages and returns the dirty virtual addresses captured when their PTEs were cleared.
+pub fn unmap_user_pages_with_dirty(vaddr: VirtAddr, len: usize) -> Result<(bool, alloc::vec::Vec<VirtAddr>), &'static str> {
+    let mut dirty = alloc::vec::Vec::new();
+    let acked = unmap_user_pages_inner(vaddr, len, Some(&mut dirty))?;
+    Ok((acked, dirty))
+}
+
+fn unmap_user_pages_inner(
+    vaddr: VirtAddr, len: usize, mut dirty: Option<&mut alloc::vec::Vec<VirtAddr>>,
+) -> Result<bool, &'static str> {
     if len == 0 {
         return Ok(true);
     }
@@ -312,12 +325,18 @@ pub fn unmap_user_pages_checked(vaddr: VirtAddr, len: usize) -> Result<bool, &'s
             }
             let pt_ptr = phys_to_virt(pd_entry & PTE_ADDR_MASK) as *mut u64;
             let pt_idx = ((page_vaddr >> 12) & 0x1FF) as usize;
-            let pt_entry = unsafe { core::ptr::read_volatile(pt_ptr.add(pt_idx)) };
+            // An atomic clear captures accessed/dirty bits that hardware may set concurrently.
+            let pt_entry = unsafe { core::sync::atomic::AtomicU64::from_ptr(pt_ptr.add(pt_idx)) }
+                .swap(0, core::sync::atomic::Ordering::AcqRel);
             if (pt_entry & PTE_PRESENT) != 0 {
+                if pt_entry & super::PTE_DIRTY != 0 {
+                    if let Some(dirty) = dirty.as_mut() {
+                        dirty.push(page_vaddr);
+                    }
+                }
                 let leaf_frame = pt_entry & PTE_ADDR_MASK;
                 // SAFETY: Phase 1 - Clear PTE before TLB shootdown and frame deallocation.
                 unsafe {
-                    core::ptr::write_volatile(pt_ptr.add(pt_idx), 0u64);
                     core::arch::asm!("invlpg [{}]", in(reg) page_vaddr, options(nostack, preserves_flags));
                 }
                 if leaf_frame != 0 {

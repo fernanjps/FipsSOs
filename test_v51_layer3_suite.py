@@ -115,7 +115,7 @@ class QmpClient:
     def send_combo(self, qcodes: list[str]) -> None:
         self.cmd("send-key", {"keys": [{"type": "qcode", "data": k} for k in qcodes]})
 
-    def send_text(self, text: str) -> None:
+    def send_text(self, text: str, delay: float = 0.04) -> None:
         special = {
             "\n": ["ret"],
             " ": ["spc"],
@@ -151,7 +151,7 @@ class QmpClient:
                 self.send_combo(["shift", ch.lower()])
             else:
                 self.send_key(ch)
-            time.sleep(0.04)
+            time.sleep(delay)
 
     def click_at(self, x: int, y: int) -> None:
         dx = x - self.mouse_x

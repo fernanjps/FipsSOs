@@ -33,20 +33,26 @@ pub(super) fn lookup_fd(fd: u64) -> Option<VfsDeviceNode> {
 ///   unless redirected to a file or pipe.
 /// - When `fd` is a pipe, file or device: reads up to `len` bytes from the backing descriptor.
 pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
-    if len == 0 {
-        return 0;
-    }
-
     let slot = ostd::scheduler::active_slot();
     let proc_node = get_process_node(slot, fd);
     if let Some(node) = proc_node.clone().or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned()) {
         if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
             return e as isize;
         }
+        if let Some(event) = &node.eventfd {
+            return event.read(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
+        }
+        if len == 0 {
+            return 0;
+        }
         if node.path == crate::vfs::audio_dev::PATH_DSP {
             if proc_node.is_none() || node.flags & 3 == 1 { return -9; }
             return crate::vfs::audio_dev::transfer(user_buf_vaddr, len, false);
         }
+    }
+
+    if len == 0 {
+        return 0;
     }
 
     // 1. If reading from a PTY or KernelPipe:
@@ -55,7 +61,7 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     }
     if let Some(ref node) = proc_node {
         if let Some(ref pipe) = node.pipe {
-            if node.is_pipe_write && (node.flags & 3) != 2 {
+            if node.is_pipe_write {
                 return -9; // -EBADF
             }
             let max_len = len.min(4096);
@@ -318,7 +324,7 @@ pub fn reclaim_dead_process_fds() {
 /// Returns a process-local regular-file node when it is NOT mirrored in `GLOBAL_VFS` (dup'd FDs).
 fn process_only_regular_node(slot: u64, fd: u64, proc_node: &Option<VfsDeviceNode>) -> Option<VfsDeviceNode> {
     let node = proc_node.as_ref()?;
-    if node.is_device || node.is_dir || node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() {
+    if node.is_device || node.is_dir || node.eventfd.is_some() || node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() {
         return None;
     }
     let mirrored = GLOBAL_VFS
@@ -337,15 +343,17 @@ fn process_only_regular_node(slot: u64, fd: u64, proc_node: &Option<VfsDeviceNod
 /// Linux `sys_write` (syscall 1): writes bytes from a verified Ring 3 user buffer
 /// to the serial port / Framebuffer console, or to regular files / pipes.
 pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
-    if len == 0 {
-        return 0;
-    }
-
     let slot = ostd::scheduler::active_slot();
     let proc_node = get_process_node(slot, fd);
     if let Some(node) = proc_node.clone().or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned()) {
         if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) {
             return e as isize;
+        }
+        if let Some(event) = &node.eventfd {
+            return event.write(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
+        }
+        if len == 0 {
+            return 0;
         }
         if node.path == crate::vfs::audio_dev::PATH_DSP {
             if proc_node.is_none() || node.flags & 3 == 0 { return -9; }
@@ -354,13 +362,17 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         }
     }
 
+    if len == 0 {
+        return 0;
+    }
+
     // 1. If writing to a PTY or KernelPipe:
     if let Some(rc) = super::tty_sys::try_pty_write(&proc_node, user_buf_vaddr, len) {
         return rc;
     }
     if let Some(ref node) = proc_node {
         if let Some(ref pipe) = node.pipe {
-            if !node.is_pipe_write && (node.flags & 3) != 2 {
+            if !node.is_pipe_write {
                 return -9; // -EBADF
             }
             let mut written = 0usize;
@@ -504,6 +516,9 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     }
     let slot = ostd::scheduler::active_slot();
     let proc_node = get_process_node(slot, fd);
+    if proc_node.as_ref().is_some_and(|node| node.eventfd.is_some()) {
+        return -29;
+    }
     if let Some(pnode) = process_only_regular_node(slot, fd, &proc_node) {
         let vfs = GLOBAL_VFS.lock();
         const SEEK_SET: u64 = 0;
@@ -512,7 +527,8 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
         let new_offset = match whence {
             SEEK_SET => offset,
             SEEK_CUR => (pnode.position() as i64).saturating_add(offset),
-            SEEK_END => (vfs.network_file_size(&pnode).unwrap_or(pnode.file_size) as i64).saturating_add(offset),
+            SEEK_END => (pnode.ext2_inode.as_ref().and_then(|inode| inode.stat().ok()).map(|st| st.size as usize)
+                .or_else(|| vfs.network_file_size(&pnode)).unwrap_or(pnode.file_size) as i64).saturating_add(offset),
             _ => return -22,
         };
         if new_offset < 0 {

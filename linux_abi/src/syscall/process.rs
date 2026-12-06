@@ -21,15 +21,13 @@ fn spawn_async_cow_child(
     let parent_slot = ostd::scheduler::active_slot();
     let (parent_pid, _) = ostd::scheduler::active_pid_and_tid();
 
-    let child_cr3 = match ostd::mm::clone_user_vm_space(parent_cr3) {
+    let child_cr3 = match crate::vfs::page_cache::clone_vm_for_fork(parent_cr3) {
         Ok(cr3) => cr3,
         Err(e) => {
             ostd::early_println!("[linux_abi::fork] Error al clonar espacio VM: {}", e);
             return SyscallAction::Continue((-12i64) as u64); // -ENOMEM
         }
     };
-    crate::vfs::page_cache::clone_shared_mappings_for_fork(parent_cr3, child_cr3);
-
     let mut fpu = ostd::arch::fpu::FpuState::new();
     fpu.save();
     let parent_fs_base = ostd::arch::syscall::get_user_fs_base();

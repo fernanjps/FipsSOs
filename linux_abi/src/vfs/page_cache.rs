@@ -7,11 +7,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use ostd::mm::{
-    check_and_clear_pte_dirty_in_cr3, frame_refcount, map_shared_frames_to_user,
-    unmap_user_pages_checked, VmFrame, VmSpaceToken, PAGE_SIZE,
-};
-use ostd::sync::SpinLock;
+use ostd::mm::{map_shared_frames_to_user, unmap_user_pages_with_dirty, VmFrame, VmSpaceToken, PAGE_SIZE};
+use ostd::sync::{IoMutex, SpinLockGuard};
+
+use super::VfsDeviceNode;
 
 pub const DEV_EXT2: u32 = 1;
 pub const DEV_FAT0: u32 = 2;
@@ -22,19 +21,18 @@ static PC_MISSES: AtomicU64 = AtomicU64::new(0);
 static PC_WRITEBACKS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PageCacheKey {
+struct PageCacheKey {
     pub dev_id: u32,
     pub inode_id: u64,
     pub page_index: u64,
 }
 
 #[derive(Clone)]
-pub struct PageCacheEntry {
+struct PageCacheEntry {
     frame: Arc<VmFrame>,
     pub dirty: bool,
     pub quarantined: bool,
-    pub file_path: String,
-    pub file_size: usize,
+    backing: BackingFile,
 }
 
 #[derive(Clone)]
@@ -61,7 +59,19 @@ impl PageCacheState {
     }
 }
 
-static PAGE_CACHE: SpinLock<PageCacheState> = SpinLock::new(PageCacheState::new());
+static PAGE_CACHE: IoMutex<PageCacheState> = IoMutex::new(PageCacheState::new());
+static VM_OPERATIONS: IoMutex<()> = IoMutex::new(());
+
+/// Serializes PTE and file-mapping metadata changes across syscalls and process teardown.
+pub(crate) fn lock_vm_operations() -> SpinLockGuard<'static, (), false> {
+    loop {
+        if let Some(guard) = VM_OPERATIONS.try_lock() {
+            return guard;
+        }
+        ostd::mm::vm_space::service_pending_tlb_shootdown();
+        core::hint::spin_loop();
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PageCacheStats {
@@ -81,121 +91,72 @@ fn fnv1a_path_ino(path: &str) -> u64 {
     h.max(1)
 }
 
-/// Identifies `(dev_id, inode_id, file_size)` for Page Cache-eligible regular files (`ext2` & `FAT32`).
-pub fn resolve_cache_identity(file_path: &str) -> Option<(u32, u64, usize)> {
-    if crate::ext2::split_ext2_path(file_path).is_some() {
-        let st = crate::ext2::stat_path(file_path).ok()?;
-        if (st.mode & crate::ext2::superblock::EXT2_S_IFMT) == crate::ext2::superblock::EXT2_S_IFDIR {
-            return None;
-        }
-        return Some((DEV_EXT2, st.ino as u64, st.size as usize));
+fn fat_identity(path: &str) -> Option<(u32, u64)> {
+    if !crate::fat32::is_fat32_path(path) {
+        return None;
     }
-    if crate::fat32::is_fat32_path(file_path) {
-        let (is_dir, sz) = crate::fat32::stat_path(file_path)?;
-        if is_dir {
-            return None;
-        }
-        let dev_id = if file_path.starts_with("/mnt/nvme0") { DEV_NVME0 } else if file_path.starts_with("/mnt/usb0") { 4 } else { DEV_FAT0 };
-        return Some((dev_id, fnv1a_path_ino(file_path), sz));
-    }
-    None
-}
-
-fn read_backing_page(dev_id: u32, file_path: &str, page_idx: u64) -> Result<([u8; PAGE_SIZE], usize), i64> {
-    let mut page = [0u8; PAGE_SIZE];
-    let offset = (page_idx as usize).saturating_mul(PAGE_SIZE);
-    if dev_id == DEV_EXT2 {
-        let st = crate::ext2::stat_path(file_path)?;
-        let _ = crate::ext2::read_file(file_path, offset, &mut page)?;
-        return Ok((page, st.size as usize));
-    }
-    let data = crate::fat32::read_file(file_path).map_err(|_| -2i64)?;
-    let fsize = data.len();
-    if offset < fsize {
-        let take = (fsize - offset).min(PAGE_SIZE);
-        page[..take].copy_from_slice(&data[offset..offset + take]);
-    }
-    Ok((page, fsize))
-}
-
-fn write_backing_page(
-    dev_id: u32,
-    inode_id: u64,
-    file_path: &str,
-    page_idx: u64,
-    page: &[u8; PAGE_SIZE],
-    file_size: usize,
-) -> Result<(), i64> {
-    let offset = (page_idx as usize).saturating_mul(PAGE_SIZE);
-    let write_len = if file_size > offset {
-        (file_size - offset).min(PAGE_SIZE)
+    let dev = if path.starts_with("/mnt/nvme0") {
+        DEV_NVME0
+    } else if path.starts_with("/mnt/usb0") {
+        4
     } else {
-        0
+        DEV_FAT0
     };
-    if write_len == 0 {
-        return Ok(());
-    }
-    if dev_id == DEV_EXT2 {
-        crate::ext2::write_inode_data_by_ino(inode_id as u32, offset, &page[..write_len])?;
-        return Ok(());
-    }
-    let mut existing = crate::fat32::read_file(file_path).unwrap_or_default();
-    let req_end = offset.saturating_add(write_len);
-    if existing.len() < req_end {
-        existing.resize(req_end, 0);
-    }
-    existing[offset..req_end].copy_from_slice(&page[..write_len]);
-    crate::fat32::write_file(file_path, &existing).map_err(|_| -5i64)
+    Some((dev, fnv1a_path_ino(path)))
 }
 
-/// Fetches or populates a 4 KiB physical frame inside Page Cache for `(dev_id, inode_id, page_idx)`.
-fn get_or_load_page(
-    dev_id: u32,
-    inode_id: u64,
-    page_idx: u64,
-    file_path: &str,
-    min_size: usize,
-) -> Result<Arc<VmFrame>, i64> {
-    let key = PageCacheKey {
-        dev_id,
-        inode_id,
-        page_index: page_idx,
-    };
-    {
-        let mut st = PAGE_CACHE.lock();
-        if let Some(entry) = st.entries.get_mut(&key) {
-            if min_size > entry.file_size {
-                entry.file_size = min_size;
+#[derive(Clone)]
+enum BackingFile {
+    Ext2(Arc<crate::ext2::OpenInode>),
+    Fat(String),
+}
+
+impl BackingFile {
+    fn read_page(&self, offset: usize, page: &mut [u8; PAGE_SIZE]) -> Result<(), i64> {
+        match self {
+            Self::Ext2(inode) => { inode.read(offset, page)?; }
+            Self::Fat(path) => {
+                let data = crate::fat32::read_file(path).map_err(|_| -2i64)?;
+                if offset < data.len() {
+                    let take = (data.len() - offset).min(PAGE_SIZE);
+                    page[..take].copy_from_slice(&data[offset..offset + take]);
+                }
             }
-            PC_HITS.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(&entry.frame));
         }
+        Ok(())
     }
 
-    let (page_bytes, disk_size) = read_backing_page(dev_id, file_path, page_idx)?;
-    let frame = Arc::new(VmFrame::allocate().map_err(|_| -12i64)?);
-    frame.write_bytes(0, &page_bytes).map_err(|_| -5i64)?;
-
-    let mut st = PAGE_CACHE.lock();
-    if let Some(existing) = st.entries.get_mut(&key) {
-        if min_size > existing.file_size {
-            existing.file_size = min_size;
+    fn write_page(&self, offset: usize, page: &[u8; PAGE_SIZE]) -> Result<(), i64> {
+        match self {
+            Self::Ext2(inode) => { inode.write(offset, page, true)?; }
+            Self::Fat(path) => crate::fat32::write_mapped_range(path, offset, page).map_err(|_| -5i64)?,
         }
+        Ok(())
+    }
+}
+
+fn get_or_load_page(key: PageCacheKey, backing: &BackingFile) -> Result<Arc<VmFrame>, i64> {
+    if let Some(entry) = PAGE_CACHE.lock().entries.get(&key) {
         PC_HITS.fetch_add(1, Ordering::Relaxed);
-        return Ok(Arc::clone(&existing.frame));
+        return Ok(Arc::clone(&entry.frame));
     }
-    PC_MISSES.fetch_add(1, Ordering::Relaxed);
-    st.entries.insert(
-        key,
+
+    let mut bytes = [0; PAGE_SIZE];
+    backing.read_page(key.page_index as usize * PAGE_SIZE, &mut bytes)?;
+    let frame = Arc::new(VmFrame::allocate().map_err(|_| -12i64)?);
+    frame.write_bytes(0, &bytes).map_err(|_| -5i64)?;
+
+    let mut state = PAGE_CACHE.lock();
+    let entry = state.entries.entry(key).or_insert_with(|| {
+        PC_MISSES.fetch_add(1, Ordering::Relaxed);
         PageCacheEntry {
-            frame: Arc::clone(&frame),
+            frame,
             dirty: false,
             quarantined: false,
-            file_path: String::from(file_path),
-            file_size: disk_size.max(min_size),
-        },
-    );
-    Ok(frame)
+            backing: backing.clone(),
+        }
+    });
+    Ok(Arc::clone(&entry.frame))
 }
 
 /// Maps `MAP_SHARED` file pages directly into active Ring 3 CR3 via Page Cache physical frames.
@@ -204,53 +165,54 @@ pub fn map_file_shared(
     len: usize,
     writable: bool,
     executable: bool,
-    file_path: &str,
+    may_write: bool,
+    node: &VfsDeviceNode,
     offset: usize,
-) -> Result<u64, i64> {
-    if len == 0 || (offset % PAGE_SIZE) != 0 {
-        return Err(-22);
-    }
-    let (dev_id, inode_id, disk_sz) = resolve_cache_identity(file_path).ok_or(-19i64)?;
-    let base_page_idx = (offset / PAGE_SIZE) as u64;
-    let num_pages = len.div_ceil(PAGE_SIZE);
-
-    let mut frames = Vec::with_capacity(num_pages);
-    for i in 0..num_pages {
-        frames.push(get_or_load_page(
-            dev_id,
-            inode_id,
-            base_page_idx + i as u64,
-            file_path,
-            disk_sz,
-        )?);
-    }
-
-    let mapped_vaddr = map_shared_frames_to_user(target_vaddr, &frames, writable, executable)
-        .map_err(|_| -12i64)?;
-    let aligned_len = num_pages * PAGE_SIZE;
-    let cr3 = ostd::mm::active_vm_space_token();
-
-    {
-        let mut st = PAGE_CACHE.lock();
-        if target_vaddr != 0 {
-            trim_mappings_for_range(
-                &mut st.mappings,
-                cr3,
-                mapped_vaddr,
-                mapped_vaddr.saturating_add(aligned_len as u64),
-            );
+) -> Option<Result<u64, i64>> {
+    let ((dev_id, inode_id), backing) = if let Some(inode) = &node.ext2_inode {
+        ((DEV_EXT2, u64::from(inode.number())), BackingFile::Ext2(Arc::clone(inode)))
+    } else {
+        let id = fat_identity(&node.path)?;
+        (id, BackingFile::Fat(node.path.clone()))
+    };
+    let result = (|| {
+        let base_page_idx = (offset / PAGE_SIZE) as u64;
+        let num_pages = len.div_ceil(PAGE_SIZE);
+        crate::container::check_and_reserve_cgroup_pages(num_pages)?;
+        // Reject ranges larger than physical memory before reserving heap storage for frames.
+        if num_pages > ostd::mm::memory_stats().total_usable_frames {
+            return Err(-12);
         }
-        st.mappings.push(SharedMapping {
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(num_pages).map_err(|_| -12i64)?;
+        for i in 0..num_pages {
+            frames.push(get_or_load_page(PageCacheKey {
+                dev_id,
+                inode_id,
+                page_index: base_page_idx + i as u64,
+            }, &backing)?);
+        }
+
+        let cr3 = ostd::mm::active_vm_space_token();
+        if target_vaddr != 0 {
+            unmap_shared_range(cr3, target_vaddr, len)?;
+        }
+        let mapped_vaddr = map_shared_frames_to_user(target_vaddr, &frames, writable, executable, may_write)
+            .map_err(|_| -12i64)?;
+        PAGE_CACHE.lock().mappings.push(SharedMapping {
             cr3,
             vaddr: mapped_vaddr,
-            len: aligned_len,
+            len: num_pages * PAGE_SIZE,
             dev_id,
             inode_id,
             base_page_idx,
         });
+        Ok(mapped_vaddr)
+    })();
+    if result.is_err() {
+        reclaim_orphans();
     }
-
-    Ok(mapped_vaddr)
+    Some(result)
 }
 
 fn trim_mappings_for_range(mappings: &mut Vec<SharedMapping>, cr3: VmSpaceToken, start: u64, end: u64) {
@@ -283,8 +245,10 @@ fn trim_mappings_for_range(mappings: &mut Vec<SharedMapping>, cr3: VmSpaceToken,
     *mappings = updated;
 }
 
-/// Duplicates parent's `SharedMapping` metadata into `child_cr3` after `clone_user_vm_space`.
-pub fn clone_shared_mappings_for_fork(parent_cr3: VmSpaceToken, child_cr3: VmSpaceToken) {
+/// Clones the page tables and the corresponding shared file ranges as one operation.
+pub(crate) fn clone_vm_for_fork(parent_cr3: VmSpaceToken) -> Result<VmSpaceToken, &'static str> {
+    let _vm = lock_vm_operations();
+    let child_cr3 = ostd::mm::clone_user_vm_space(parent_cr3)?;
     let mut st = PAGE_CACHE.lock();
     let mut cloned = Vec::new();
     for m in &st.mappings {
@@ -295,6 +259,7 @@ pub fn clone_shared_mappings_for_fork(parent_cr3: VmSpaceToken, child_cr3: VmSpa
         }
     }
     st.mappings.extend(cloned);
+    Ok(child_cr3)
 }
 
 fn any_mapping_covers(mappings: &[SharedMapping], key: PageCacheKey) -> bool {
@@ -310,14 +275,12 @@ fn any_mapping_covers(mappings: &[SharedMapping], key: PageCacheKey) -> bool {
 }
 
 fn reclaim_unreferenced_clean_locked(st: &mut PageCacheState) {
-    st.mappings.retain(|m| ostd::scheduler::is_vm_space_referenced(m.cr3));
     let mut to_remove = Vec::new();
     for (&key, entry) in &st.entries {
         if !entry.quarantined
             && !entry.dirty
             && !any_mapping_covers(&st.mappings, key)
             && Arc::strong_count(&entry.frame) == 1
-            && frame_refcount(entry.frame.paddr()) <= 1
         {
             to_remove.push(key);
         }
@@ -332,201 +295,43 @@ pub fn reclaim_orphans() {
     reclaim_unreferenced_clean_locked(&mut st);
 }
 
-fn matching_probes(
-    mappings: &[SharedMapping],
-    filter_cr3: Option<VmSpaceToken>,
-    start: u64,
-    end: u64,
-) -> Vec<(VmSpaceToken, u64, PageCacheKey)> {
-    let mut out = Vec::new();
-    for m in mappings {
-        if filter_cr3.is_some_and(|c| c != m.cr3)
-            || (end != 0 && (m.vaddr >= end || m.vaddr + m.len as u64 <= start))
-        {
-            continue;
-        }
-        for i in 0..(m.len / PAGE_SIZE) {
-            let va = m.vaddr + ((i * PAGE_SIZE) as u64);
-            if end == 0 || (va >= start && va < end) {
-                let key = PageCacheKey {
-                    dev_id: m.dev_id,
-                    inode_id: m.inode_id,
-                    page_index: m.base_page_idx + i as u64,
-                };
-                out.push((m.cr3, va, key));
-            }
-        }
-    }
-    out
-}
+mod writeback;
+pub use writeback::{sync_all_dirty, sync_range};
 
-/// Inspects `PTE_DIRTY` across matching live `SharedMapping` entries without holding `PAGE_CACHE` during TLB shootdowns.
-fn harvest_pte_dirty(filter_cr3: Option<VmSpaceToken>, start: u64, end: u64, include_peers: bool) {
-    let probes: Vec<(VmSpaceToken, u64, PageCacheKey)> = {
-        let mut st = PAGE_CACHE.lock();
-        st.mappings.retain(|m| ostd::scheduler::is_vm_space_referenced(m.cr3));
-        let base = matching_probes(&st.mappings, filter_cr3, start, end);
-        if include_peers && !base.is_empty() {
-            let mut target_keys = Vec::new();
-            for &(_, _, k) in &base {
-                if !target_keys.contains(&k) {
-                    target_keys.push(k);
-                }
-            }
-            matching_probes(&st.mappings, None, 0, 0)
-                .into_iter()
-                .filter(|(_, _, k)| target_keys.contains(k))
-                .collect()
-        } else {
-            base
-        }
-    };
+/// Unmaps shared and ordinary PTEs in the range, harvesting dirty bits as the leaves are removed.
+pub fn unmap_shared_range(cr3: VmSpaceToken, addr: u64, len: usize) -> Result<bool, i64> {
+    let end = addr + (len.div_ceil(PAGE_SIZE) * PAGE_SIZE) as u64;
+    let probes = writeback::matching_probes(&PAGE_CACHE.lock().mappings, Some(cr3), addr, end);
     if probes.is_empty() {
-        return;
+        return Ok(false);
     }
-    let mut dirty_keys = Vec::new();
-    for (m_cr3, va, key) in probes {
-        if check_and_clear_pte_dirty_in_cr3(m_cr3, va) && !dirty_keys.contains(&key) {
-            dirty_keys.push(key);
-        }
-    }
-    if !dirty_keys.is_empty() {
-        let mut st = PAGE_CACHE.lock();
-        for k in dirty_keys {
-            if let Some(entry) = st.entries.get_mut(&k) {
-                entry.dirty = true;
-            }
-        }
-    }
-}
-
-/// Flushes dirty Page Cache pages for `cr3` (within `[addr, addr+len)` if `len > 0`) to disk.
-pub fn sync_range(cr3: VmSpaceToken, addr: u64, len: usize, ms_sync: bool) -> Result<u64, i64> {
-    let end = if len == 0 { 0 } else { addr.saturating_add(len as u64) };
-    harvest_pte_dirty(Some(cr3), addr, end, true);
-    let to_write: Vec<(PageCacheKey, u32, String, [u8; PAGE_SIZE], usize)> = {
-        let mut st = PAGE_CACHE.lock();
-        let mappings = st.mappings.clone();
-        let mut flush_list = Vec::new();
-        for (&key, entry) in st.entries.iter_mut() {
-            if !entry.dirty {
-                continue;
-            }
-            let covered = end == 0
-                || mappings.iter().any(|m| {
-                    m.cr3 == cr3
-                        && m.dev_id == key.dev_id
-                        && m.inode_id == key.inode_id
-                        && key.page_index >= m.base_page_idx
-                        && key.page_index < m.base_page_idx + ((m.len / PAGE_SIZE) as u64)
-                        && m.vaddr < end
-                        && m.vaddr + (m.len as u64) > addr
-                });
-            if covered {
-                let mut buf = [0u8; PAGE_SIZE];
-                if entry.frame.read_bytes(0, &mut buf).is_ok() {
-                    entry.dirty = false;
-                    flush_list.push((key, key.dev_id, entry.file_path.clone(), buf, entry.file_size));
-                }
-            }
-        }
-        flush_list
-    };
-
-    let count = to_write.len() as u64;
-    for (key, dev_id, path, buf, fsize) in to_write {
-        write_backing_page(dev_id, key.inode_id, &path, key.page_index, &buf, fsize)?;
-        PC_WRITEBACKS.fetch_add(1, Ordering::Relaxed);
-    }
-    if ms_sync {
-        let _ = ostd::storage::flush_all_caches();
-    }
-    Ok(count)
-}
-
-/// Flushes all dirty Page Cache entries across all live mappings and backing storage.
-pub fn sync_all_dirty() -> Result<(), i64> {
-    harvest_pte_dirty(None, 0, 0, false);
-    let items: Vec<(PageCacheKey, u32, String, [u8; PAGE_SIZE], usize)> = {
-        let mut st = PAGE_CACHE.lock();
-        let mut out = Vec::new();
-        for (&key, entry) in st.entries.iter_mut() {
-            if entry.dirty {
-                let mut buf = [0u8; PAGE_SIZE];
-                if entry.frame.read_bytes(0, &mut buf).is_ok() {
-                    entry.dirty = false;
-                    out.push((key, key.dev_id, entry.file_path.clone(), buf, entry.file_size));
-                }
-            }
-        }
-        out
-    };
-    for (key, dev_id, path, buf, fsize) in items {
-        write_backing_page(dev_id, key.inode_id, &path, key.page_index, &buf, fsize)?;
-        PC_WRITEBACKS.fetch_add(1, Ordering::Relaxed);
-    }
-    Ok(())
-}
-
-/// Unmaps a `MAP_SHARED` range in `cr3`, drops refcounts via `unmap_user_pages`, and frees clean unreferenced pages.
-pub fn unmap_shared_range(cr3: VmSpaceToken, addr: u64, len: usize) -> bool {
-    let aligned_start = addr & !((PAGE_SIZE as u64) - 1);
-    let aligned_end = addr.saturating_add(len as u64).div_ceil(PAGE_SIZE as u64) * (PAGE_SIZE as u64);
-
-    let has_shared = {
-        let st = PAGE_CACHE.lock();
-        st.mappings
-            .iter()
-            .any(|m| m.cr3 == cr3 && m.vaddr < aligned_end && m.vaddr + (m.len as u64) > aligned_start)
-    };
-    if !has_shared {
-        return false;
-    }
-
-    let _ = sync_range(cr3, aligned_start, (aligned_end - aligned_start) as usize, false);
-    let Ok(shootdown_acked) = unmap_user_pages_checked(addr, len) else {
-        return true;
-    };
+    let (acked, dirty) = unmap_user_pages_with_dirty(addr, len).map_err(|_| -22i64)?;
+    let keys = probes.iter().map(|&(_, _, key)| key).collect();
     {
         let mut st = PAGE_CACHE.lock();
-        if !shootdown_acked {
-            let unmapped_keys: Vec<PageCacheKey> = st
-                .mappings
-                .iter()
-                .filter(|m| m.cr3 == cr3 && m.vaddr < aligned_end && m.vaddr + (m.len as u64) > aligned_start)
-                .flat_map(|m| {
-                    (0..(m.len / PAGE_SIZE)).filter_map(move |i| {
-                        let va = m.vaddr + ((i * PAGE_SIZE) as u64);
-                        (va >= aligned_start && va < aligned_end).then_some(PageCacheKey {
-                            dev_id: m.dev_id,
-                            inode_id: m.inode_id,
-                            page_index: m.base_page_idx + i as u64,
-                        })
-                    })
-                })
-                .collect();
-            for k in unmapped_keys {
-                if let Some(entry) = st.entries.get_mut(&k) {
-                    entry.quarantined = true;
-                }
+        for (_, va, key) in probes {
+            if let Some(entry) = st.entries.get_mut(&key) {
+                entry.dirty |= dirty.binary_search(&va).is_ok();
+                entry.quarantined |= !acked;
             }
         }
-        trim_mappings_for_range(&mut st.mappings, cr3, aligned_start, aligned_end);
-        reclaim_unreferenced_clean_locked(&mut st);
+        trim_mappings_for_range(&mut st.mappings, cr3, addr, end);
     }
-    true
+    let result = writeback::flush_keys(Some(&keys));
+    reclaim_orphans();
+    result.map(|_| true)
 }
 
-/// Flushes dirty `MAP_SHARED` pages and detaches `SharedMapping` metadata on process exit so frames reclaim cleanly.
+/// Harvest while the detached process's page tables still exist, then remove its metadata.
 pub fn cleanup_process_mappings(cr3: VmSpaceToken) {
-    let _ = sync_range(cr3, 0, 0, false);
-    let mut st = PAGE_CACHE.lock();
-    st.mappings.retain(|m| m.cr3 != cr3);
-    reclaim_unreferenced_clean_locked(&mut st);
+    let _vm = lock_vm_operations();
+    let _ = writeback::sync_range_locked(cr3, 0, 0, false);
+    PAGE_CACHE.lock().mappings.retain(|m| m.cr3 != cr3);
+    reclaim_orphans();
 }
 
 mod overlay;
-pub use overlay::{overlay_read, overlay_write};
+pub use overlay::{overlay_read, overlay_read_ext2, overlay_write, overlay_write_ext2, resize_ext2};
 
 pub fn stats() -> PageCacheStats {
     let st = PAGE_CACHE.lock();

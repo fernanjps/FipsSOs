@@ -348,8 +348,8 @@ impl CapabilityVfs {
         let end_size = target_opt
             .map(|t| t.size_bytes() as i64)
             .unwrap_or_else(|| {
-                if crate::ext2::split_ext2_path(&node.path).is_some() {
-                    crate::ext2::stat_path(&node.path).map(|s| s.size as i64).unwrap_or(node.file_size as i64)
+                if let Some(inode) = &node.ext2_inode {
+                    inode.stat().map(|s| s.size as i64).unwrap_or(node.file_size as i64)
                 } else {
                     self.shared_vmo_state.get(&node.handle.raw()).map_or(node.file_size, |(size, _)| *size) as i64
                 }

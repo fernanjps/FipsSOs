@@ -1,13 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! File-backed `mmap` (`MAP_PRIVATE` & `MAP_SHARED`) for regular files across `ext2`, `FAT32`,
-//! `TarFS`, `DiskFS`, and RAM VFS, enforcing `W^X` and zero-fill past EOF.
+//! Private file mappings across the VFS, with page-cache shared mappings on ext2 and FAT32.
 
 use alloc::vec;
 use ostd::arch::syscall::write_user_bytes;
-use ostd::mm::{
-    map_anonymous_user_memory_at, protect_user_segment, unmap_user_pages, USER_SPACE_LOW_BASE,
-};
+use ostd::mm::{map_anonymous_user_memory_at, protect_user_segment, unmap_user_pages};
 
 use crate::vfs::{VfsDeviceNode, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_WRITE};
 use super::GLOBAL_VFS;
@@ -22,14 +19,12 @@ pub fn try_mmap_regular_file(
     flags: u64,
     offset: usize,
 ) -> Option<Result<u64, i64>> {
-    if node.is_device || node.pipe.is_some() || node.pty.is_some() || node.socket_id.is_some() {
+    if node.is_device || node.pipe.is_some() || node.pty.is_some() || node.socket_id.is_some()
+        || node.unix_sock_id.is_some() || node.eventfd.is_some() || node.epoll_id.is_some() {
         return None;
     }
     if node.is_dir {
         return Some(Err(-19)); // -ENODEV
-    }
-    if len == 0 || (offset & 0xFFF) != 0 {
-        return Some(Err(-22)); // -EINVAL
     }
     let is_shared = (flags & MAP_SHARED) != 0;
     let is_private = (flags & MAP_PRIVATE) != 0;
@@ -37,42 +32,25 @@ pub fn try_mmap_regular_file(
         return Some(Err(-22)); // -EINVAL: must specify exactly one of MAP_SHARED or MAP_PRIVATE
     }
 
+    let access = node.status_flags() & 3;
+    if access == 1 {
+        return Some(Err(-13));
+    }
     let writable = (prot & PROT_WRITE) != 0;
     let executable = (prot & PROT_EXEC) != 0;
-    if writable && executable {
-        return Some(Err(-13)); // -EACCES (strict W^X)
-    }
-
     let is_fixed = (flags & MAP_FIXED) != 0;
-    let target_vaddr = if is_fixed {
-        if addr == 0 || (addr & 0xFFF) != 0 || addr < USER_SPACE_LOW_BASE {
-            return Some(Err(-22));
-        }
-        addr
-    } else {
-        0
-    };
+    let target_vaddr = if is_fixed { addr } else { 0 };
 
     if is_shared {
+        let write_access = if access == 2 { super::sandbox::check_write_fd_sandbox(node) } else { Err(-13) };
         if writable {
-            if let Err(e) = super::sandbox::check_write_fd_sandbox(node) {
+            if let Err(e) = write_access {
                 return Some(Err(e));
             }
-            if node.flags & 3 == 0 {
-                return Some(Err(-13)); // -EACCES
-            }
         }
-        if crate::vfs::page_cache::resolve_cache_identity(&node.path).is_some() {
-            return Some(crate::vfs::page_cache::map_file_shared(
-                target_vaddr,
-                len,
-                writable,
-                executable,
-                &node.path,
-                offset,
-            ));
-        }
-        return None;
+        return crate::vfs::page_cache::map_file_shared(
+            target_vaddr, len, writable, executable, write_access.is_ok(), node, offset,
+        );
     }
 
     // MAP_PRIVATE on any regular file (`ext2`, `fat32`, `tarfs`, `diskfs`, RAM VFS):
@@ -80,6 +58,11 @@ pub fn try_mmap_regular_file(
     let add_pages = len.div_ceil(4096);
     if let Err(e) = crate::container::check_and_reserve_cgroup_pages(add_pages) {
         return Some(Err(e));
+    }
+    if is_fixed {
+        if let Err(e) = crate::vfs::page_cache::unmap_shared_range(ostd::mm::active_vm_space_token(), addr, len) {
+            return Some(Err(e));
+        }
     }
     let mapped_vaddr = match map_anonymous_user_memory_at(target_vaddr, len, true, false) {
         Ok(v) => v,

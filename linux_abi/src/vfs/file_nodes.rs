@@ -285,18 +285,14 @@ impl CapabilityVfs {
         crate::container_log::check_size(&norm, new_len)?;
         let is_fat = crate::fat32::is_fat32_path(&norm) && norm != "/mnt/fat0" && norm != "/mnt/nvme0" && norm != "/mnt/usb0";
         let is_ext2 = crate::ext2::split_ext2_path(&norm).is_some() && norm != "/mnt/ext2";
-        if is_fat || is_ext2 {
-            let mut data = if is_ext2 {
-                crate::ext2::read_file_all(&norm)?
-            } else {
-                crate::fat32::read_file(&norm).map_err(|_| -2i64)?
-            };
+        if is_ext2 {
+            let inode = crate::ext2::OpenInode::open(&norm)?;
+            return super::ext2_io::truncate_ext2_inode(&norm, &inode, new_len);
+        }
+        if is_fat {
+            let mut data = crate::fat32::read_file(&norm).map_err(|_| -2i64)?;
             data.resize(new_len, 0);
-            if is_ext2 {
-                crate::ext2::write_file(&norm, 0, &data, true, true)?;
-            } else {
-                crate::fat32::write_file(&norm, &data).map_err(|_| -5i64)?;
-            }
+            crate::fat32::write_file(&norm, &data).map_err(|_| -5i64)?;
             for node in self.devices.values_mut() {
                 if node.path == norm {
                     if let Ok(entry) = self.handle_table.get(node.handle, Rights::WRITE) {

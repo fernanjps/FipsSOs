@@ -115,6 +115,7 @@ pub fn open_ext2_direct(
                 }
                 let fd = vfs.alloc_fd();
                 let mut node = VfsDeviceNode::new_dir(fd, String::from(path));
+                node.ext2_inode = Some(crate::ext2::OpenInode::open(path)?);
                 node.flags = flags;
                 vfs.devices_insert(fd, node);
                 return Ok(fd);
@@ -146,8 +147,12 @@ pub fn open_ext2_direct(
 
     let fd = vfs.alloc_fd();
     let mut node = VfsDeviceNode::new_vmo(fd, String::from(path), HandleId::null(), file_size, false);
+    node.ext2_inode = Some(crate::ext2::OpenInode::open(path)?);
     node.flags = flags;
     node.seek_to(if (flags & O_APPEND) != 0 { file_size } else { 0 });
+    if flags & O_TRUNC != 0 && flags & O_ACCMODE != 0 {
+        super::page_cache::resize_ext2(node.ext2_inode.as_ref().ok_or(-9i64)?, 0);
+    }
     vfs.devices_insert(fd, node);
     Ok(fd)
 }
@@ -158,9 +163,10 @@ pub fn read_ext2_node(node: &mut VfsDeviceNode, dst: &mut [u8]) -> Result<usize,
         return res;
     }
     let off = node.position();
-    let n = crate::ext2::read_file(&node.path, off, dst)?;
+    let inode = node.ext2_inode.as_ref().ok_or(-9i64)?;
+    let n = inode.read(off, dst)?;
     if n > 0 {
-        super::page_cache::overlay_read(&node.path, off, &mut dst[..n]);
+        super::page_cache::overlay_read_ext2(inode, off, &mut dst[..n]);
         node.seek_to(off.saturating_add(n));
     }
     Ok(n)
@@ -179,19 +185,29 @@ pub fn write_ext2_node(node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i6
         return Ok(src.len());
     }
     const O_APPEND: u64 = 0x400;
-    if (node.status_flags() & O_APPEND) != 0 {
-        if let Ok(st) = crate::ext2::stat_path(&node.path) {
-            node.seek_to(st.size as usize);
-        }
+    let inode = node.ext2_inode.as_ref().ok_or(-9i64)?;
+    if node.status_flags() & O_APPEND != 0 {
+        node.seek_to(inode.stat()?.size as usize);
     }
     let off = node.position();
-    let w = crate::ext2::write_file(&node.path, off, src, true, false)?;
+    let limit = crate::container_log::bounded_write(&node.path, off, src.len())?;
+    let w = inode.write(off, &src[..limit], false)?;
     if w > 0 {
-        super::page_cache::overlay_write(&node.path, off, &src[..w]);
+        super::page_cache::overlay_write_ext2(inode, off, &src[..w]);
         node.seek_to(off.saturating_add(w));
         node.file_size = node.file_size.max(node.position());
     }
     Ok(w)
+}
+
+pub fn truncate_ext2_inode(path: &str, inode: &crate::ext2::OpenInode, len: usize) -> Result<(), i64> {
+    crate::container_log::check_size(path, len)?;
+    let mut data = alloc::vec![0; len];
+    let n = inode.read(0, &mut data)?;
+    super::page_cache::overlay_read_ext2(inode, 0, &mut data[..n]);
+    inode.replace_contents(&data)?;
+    super::page_cache::resize_ext2(inode, n);
+    Ok(())
 }
 
 /// Maps a private copy (`MAP_PRIVATE`) of an `ext2` regular file via streaming `ext2::read_file`.

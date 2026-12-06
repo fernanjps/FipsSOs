@@ -222,29 +222,42 @@ pub fn init_empty_dir_block(
     write_inode(fs, dir_ino, dir_inode)
 }
 
-pub fn dir_update_dotdot(fs: &mut Ext2Fs, dir_ino: u32, new_parent_ino: u32) -> Result<(), i64> {
-    let dir_inode = read_inode(fs, dir_ino)?;
-    if !dir_inode.is_dir() {
+pub fn dir_update_dotdot(fs: &Ext2Fs, dir_ino: u32, new_parent_ino: u32) -> Result<(), i64> {
+    dir_replace_entry(fs, dir_ino, "..", new_parent_ino, EXT2_FT_DIR)
+}
+
+pub fn dir_replace_entry(
+    fs: &Ext2Fs,
+    dir_ino: u32,
+    name: &str,
+    child_ino: u32,
+    file_type: u8,
+) -> Result<(), i64> {
+    let dir = read_inode(fs, dir_ino)?;
+    if !dir.is_dir() {
         return Err(-20);
     }
-    let Some(pblk) = map_data_block(fs, &dir_inode, 0)? else {
-        return Err(-5);
-    };
     let bs = fs.block_size();
     let mut blk = vec![0u8; bs];
-    read_block(&fs.span, pblk, bs, &mut blk).map_err(|_| -5i64)?;
-    let mut off = 0usize;
-    while off + 8 <= bs {
-        let rec_len = le16(&blk, off + 4) as usize;
-        let nlen = blk[off + 6] as usize;
-        if rec_len < 8 || off + rec_len > bs {
-            break;
+    for lblk in 0..(dir.i_size as usize).div_ceil(bs) as u32 {
+        let Some(pblk) = map_data_block(fs, &dir, lblk)? else { continue; };
+        read_block(&fs.span, pblk, bs, &mut blk).map_err(|_| -5i64)?;
+        let mut off = 0;
+        while off + 8 <= bs {
+            let rec_len = le16(&blk, off + 4) as usize;
+            let name_len = blk[off + 6] as usize;
+            if rec_len < 8 || off + rec_len > bs {
+                break;
+            }
+            if le32(&blk, off) != 0 && 8 + name_len <= rec_len
+                && &blk[off + 8..off + 8 + name_len] == name.as_bytes()
+            {
+                put_le32(&mut blk, off, child_ino);
+                blk[off + 7] = disk_file_type(fs, file_type);
+                return write_block(&fs.span, pblk, bs, &blk).map_err(|_| -5i64);
+            }
+            off += rec_len;
         }
-        if nlen == 2 && &blk[off + 8..off + 10] == b".." {
-            put_le32(&mut blk, off, new_parent_ino);
-            return write_block(&fs.span, pblk, bs, &blk).map_err(|_| -5i64);
-        }
-        off += rec_len;
     }
-    Ok(())
+    Err(-2)
 }

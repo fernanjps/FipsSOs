@@ -13,15 +13,17 @@ use super::GLOBAL_VFS;
 const MAX_POS_IO_CHUNK: usize = 4 * 1024 * 1024;
 
 fn is_non_seekable(node: &VfsDeviceNode) -> bool {
-    node.pipe.is_some()
+    node.eventfd.is_some()
+        || node.epoll_id.is_some()
+        || node.pipe.is_some()
         || node.socket_id.is_some()
         || node.unix_sock_id.is_some()
         || node.pty.is_some()
         || node.is_device
 }
 
-fn lookup_positional_node(fd: u64, offset: i64) -> Result<VfsDeviceNode, i64> {
-    if offset < 0 {
+fn lookup_positional_node(fd: u64, offset: i64, count: usize) -> Result<VfsDeviceNode, i64> {
+    if offset < 0 || i64::try_from(count).ok().and_then(|n| offset.checked_add(n)).is_none() {
         return Err(-22); // -EINVAL
     }
     let slot = ostd::scheduler::active_slot();
@@ -39,10 +41,13 @@ fn lookup_positional_node(fd: u64, offset: i64) -> Result<VfsDeviceNode, i64> {
 
 /// Linux `sys_pread64` (syscall 17): positional read without advancing persistent FD offset.
 pub fn sys_pread64(fd: u64, buf_addr: u64, count: usize, offset: i64) -> i64 {
-    let mut tmp = match lookup_positional_node(fd, offset) {
+    let mut tmp = match lookup_positional_node(fd, offset, count) {
         Ok(n) => n,
         Err(e) => return e,
     };
+    if tmp.status_flags() & 3 == 1 {
+        return -9;
+    }
     if let Err(e) = super::sandbox::check_read_fd_sandbox(&tmp) {
         return e;
     }
@@ -67,7 +72,7 @@ pub fn sys_pread64(fd: u64, buf_addr: u64, count: usize, offset: i64) -> i64 {
 
 /// Linux `sys_pwrite64` (syscall 18): positional write without advancing persistent FD offset.
 pub fn sys_pwrite64(fd: u64, buf_addr: u64, count: usize, offset: i64) -> i64 {
-    let mut tmp = match lookup_positional_node(fd, offset) {
+    let mut tmp = match lookup_positional_node(fd, offset, count) {
         Ok(n) => n,
         Err(e) => return e,
     };

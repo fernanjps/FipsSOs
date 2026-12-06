@@ -1,0 +1,40 @@
+# FipSOs Native SDK (`v8.9`)
+
+El **FipSOs SDK** agrupa librerías estáticas modulares en C11/C++20 bajo `libs/` compiladas con `-Wall -Wextra -Werror`:
+
+1. **`libfips_c` (`build/libfips_c.a`, headers en `libs/libfips_c/`):**
+   - `fips_sys.h`: reloj monotónico (`fips_monotonic_ms`), `fips_sleep_ms`, `fips_getrandom`, E/S de archivos (`fips_read_file`/`fips_write_file`), `fips_tcp_connect_ipv4` no bloqueante con timeout, `fips_poll_fd`, `fips_mmap_anon`/`fips_munmap`, `fips_path_join`.
+   - `fips_str.h`: `fips_strlcpy`, `fips_strlcat`, `fips_streq_nocase`, `fips_buf_t` acotado, `fips_parse_u64`/`i64`/`hex_u32`.
+   - `fips_thread.h`: `fips_thread_spawn`/`fips_thread_join` sobre `CLONE_THREAD` + `clear_child_tid` + `futex`, y `fips_mutex_lock`/`unlock`.
+
+2. **`libfips_tls` (`build/libfips_tls.a`, headers en `libs/libfips_tls/`):**
+   - Cliente TLS 1.3 (RFC 8446) en C11 puro: `TLS_CHACHA20_POLY1305_SHA256`, X25519, RSA-PSS/PKCS#1 v1.5 y validación X.509 (CA/SAN/vigencia).
+
+3. **`libfips_net` (`build/libfips_net.a`, headers en `libs/libfips_net/`):**
+   - `fips_http.h`: cliente HTTP/1.1 + HTTPS unificado (`fips_http_request` y `fips_http_stream`) con `GET`/`POST`, headers personalizados, `Content-Length`, `Transfer-Encoding: chunked` y verificación de CA por defecto.
+   - `fips_json.h`: parser de tokens acotado (sin heap, profundidad máxima `16`) y escritor JSON seguro (`fips_json_w_*`).
+
+4. **`libfips_gfx` (`build/libfips_gfx.a`, headers en `libs/libfips_gfx/`):**
+   - Compilada en modo *freestanding* (`-ffreestanding`), apta tanto para binarios libc C11 como para aplicaciones gráficas `-nostdlib` en C++20.
+   - `fips_inflate.h`: descompresor zlib/DEFLATE RFC 1950/1951 con verificación Adler-32.
+   - `fips_png.h`: decodificador PNG (RGB/RGBA 8 bpc, verificación CRC32 por chunk, 5 filtros) y BMP 24/32-bit.
+   - `fips_surface.h`: superficies ARGB32 con *alpha blending*, rectángulo redondeado suavizado, sombra difusa, bisel 2.5D y escalado bilineal.
+
+5. **`libfipsos` (`libs/libfipsos/fipsos_wm.hpp`):**
+   - Cliente del servidor de ventanas VMO (`fips_win_create`, `fips_win_framebuffer`, `fips_win_commit`, `fips_win_poll_event`).
+
+## Ejemplo de Compilación
+
+- **Aplicación CLI/Red (C11 con libc):**
+  ```sh
+  gcc -std=c11 -D_DEFAULT_SOURCE -static -O2 -fno-stack-protector -no-pie -Werror \
+      -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_gfx \
+      mi_app.c build/libfips_net.a build/libfips_tls.a build/libfips_gfx.a build/libfips_c.a -o mi_app.elf
+  ```
+- **Aplicación Gráfica GUI (C++20 `-nostdlib`):**
+  ```sh
+  g++ -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -mno-red-zone \
+      -msse2 -mfpmath=sse -fno-pic -fno-pie -no-pie -nostdlib -O2 -Werror \
+      -Ilibs/libfipsos -Ilibs/libfips_gfx -T cpp_userland/linker_cpp_user.ld \
+      mi_gui.cpp build/libfipsos_wm.o build/libfips_gfx.a -o mi_gui.elf
+  ```

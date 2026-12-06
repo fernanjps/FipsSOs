@@ -366,6 +366,27 @@ de esa sonda y de una sesión interactiva de Alpine.
   - Creó `/bin/v88_git_posix_probe.elf` y la suite `test_v88_git_posix_compat.py` en QEMU SMP (`PROFILE=release`) validando tanto la sonda como el binario oficial **`git` (Alpine x86_64 musl)**: `git init`, `add`, `commit`, `diff`, `branch`/`checkout`, `log`, `clone` local y `clone` real por red HTTP desde el host (`10.0.2.2`), confirmando `UsedFr delta = +0 frames`.
   - Sincronizó `uname -r` (`8.8.0-FipSOs`), banners, escritorio y Panel Web a `FipSOs v8.8`.
 
+### v8.8.1 — Auditoría de Ring 0 y compatibilidad POSIX
+
+- `mmap` y `mprotect` comprueban alineación, rangos y `W^X`. Los mapeos compartidos de un descriptor abierto solo para lectura conservan esa restricción al cambiar de protección. El writeback de ext2 y FAT32 respeta el EOF vigente y recoge páginas sucias al desmapear parcialmente o al destruir el espacio de direcciones tras `exit_group` o `SIGKILL`. `pread64` y `pwrite64` validan el rango de offsets y preservan el cursor compartido del descriptor.
+- `flock` sigue la descripción de archivo a través de `dup` y `fork`. Libera la modalidad anterior al convertir un bloqueo y despierta a los competidores tras soltar los locks. `eventfd2` usa un contador de 64 bits con límite `UINT64_MAX - 1`, soporte de `EFD_SEMAPHORE` y transiciones de disponibilidad observables mediante `poll` y `epoll`.
+- Ext2 comprueba el inodo de origen antes de resolver un `rename` como operación sin cambios. Valida los tipos y el contenido del directorio destino bajo el lock del sistema de archivos. Conserva el inodo de un archivo sin enlaces hasta que se cierran sus descriptores y mapeos.
+- `uname -r` devuelve `8.8.1-FipSOs`. Los banners, el framebuffer, el escritorio y el Panel Web muestran `v8.8.1`. La prueba de terminal PTY espacia las pulsaciones QMP para que TCG pueda registrar cada carácter tras `Ctrl+C`.
+- En QEMU SMP de dos CPU, `test_v88_git_posix_compat.py` verificó los casos límite y los clones local y HTTP con Git de Alpine. La sonda POSIX y las operaciones de Git midieron 9095 frames antes y después de cada tramo (`UsedFr delta = +0 frames`).
+- `test_v85_desktop_pty_hda.py` verificó la respuesta de la PTY después de `Ctrl+C`, su cierre y el retorno al TTY. HDA y Panel Web, así como escritorio, PTY y login, midieron 9120 frames antes y después de cada tramo.
+
+### v8.9 — FipSOs SDK: Librerías Nativas Propias (`libfips_c`, `libfips_net`, `libfips_gfx`), Sonda SDK y Demo Nativa
+
+- **`libs/libfips_c/` (`build/libfips_c.a`):**
+  - Consolidó la capa base C11/POSIX nativa sin duplicar *boilerplate*: `fips_sys.h/.c` (reloj monotónico, `getrandom`, E/S de archivos, `poll`, `fips_tcp_connect_ipv4` no bloqueante con timeout, `mmap`/`munmap`), `fips_str.h/.c` (`fips_strlcpy`/`cat`, `fips_buf_t` acotado, parseo entero/hex sin UB) y `fips_thread.h/.c` (`fips_thread_spawn`/`join` sobre `CLONE_THREAD` + `clear_child_tid` + `futex`, y `fips_mutex_lock`/`unlock`).
+- **`libs/libfips_net/` (`build/libfips_net.a`) y Refactor de `fips_fetch.c`:**
+  - Implementó `fips_http.h/.c` (cliente HTTP/1.1 + HTTPS sobre `libs/libfips_tls/`, `GET`/`POST`, headers, `Content-Length`, `Transfer-Encoding: chunked`, validación estricta CA/SAN por defecto) y `fips_json.h/.c` (parser de tokens sin heap acotado a profundidad 16 + escritor JSON seguro `fips_json_w_*`).
+  - Refactorizó `c_std_userland/fips_fetch.c` sobre `fips_http_stream()` preservando 100% compatibilidad CLI y de códigos de salida con `test_v86_pthreads_nonblock_tls13.py`.
+- **`libs/libfips_gfx/` (`build/libfips_gfx.a`, C11 *freestanding*) y `docs/SDK_GUIDE.md`:**
+  - Implementó `fips_inflate.h/.c` (zlib/DEFLATE RFC 1950/1951 con bloques almacenados, Huffman fijo y dinámico, y verificación Adler-32), `fips_png.h/.c` (PNG RGB/RGBA 8 bpc con CRC32 por chunk y 5 filtros + BMP 24/32-bit) y `fips_surface.h/.c` (composición alpha, rectángulo redondeado suavizado, sombra difusa, bisel 2.5D y escalado bilineal con *clamping* de bordes).
+- **Sonda SDK, Demo Gráfica y Suite E2E (`c_std_userland/v89_sdk_probe.c`, `cpp_userland/fips_sdk_demo.cpp`, `test_v89_native_sdk.py`):**
+  - Creó `/bin/v89_sdk_probe.elf` y `/bin/fips_sdk_demo.elf` (ventana VMO con icono PNG decodificado + sombra + bisel + escalado bilineal), sincronizó `uname -r` (`8.9.0-FipSOs`) y banners a `FipSOs v8.9`, y verificó `test_v89_native_sdk.py` + `test_v86_pthreads_nonblock_tls13.py` en QEMU SMP con `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

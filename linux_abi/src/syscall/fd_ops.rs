@@ -187,27 +187,25 @@ pub fn sys_pipe2(pipefd_addr: u64, flags: u64) -> i64 {
     0
 }
 
-/// Linux `sys_eventfd2` (syscall 290): creates a bidirectional wakeup descriptor (`O_RDWR` pipe-backed)
-/// supporting `EFD_CLOEXEC` (`0x80000`), `EFD_NONBLOCK` (`0x800`), `read`/`write`, and `poll`/`epoll`.
+/// Linux `eventfd2` creates a shared counter with independent descriptor flags.
 pub fn sys_eventfd2(initval: u32, flags: u64) -> i64 {
-    if (flags & !(0x80000 | 0x800 | 1)) != 0 {
-        return -22; // -EINVAL
-    }
-    let slot = ostd::scheduler::active_slot();
-    let pipe = alloc::sync::Arc::new(SpinLock::new(KernelPipe::new()));
-    if initval != 0 {
-        let _ = pipe.lock().write(&(initval as u64).to_le_bytes());
+    if flags & !(0x80000 | 0x800 | 1) != 0 {
+        return -22;
     }
     let fd = alloc_unified_fd();
-    let mut node = VfsDeviceNode::new_pipe(fd, pipe, false);
-    node.flags |= (flags & (0x80000 | 0x800)) | 2; // O_RDWR marks eventfd2 bidirectional
-    let owner = ostd::scheduler::slot_fd_owner(slot);
-    let mut map = PROCESS_FD_MAP.lock();
-    let table = map.entry(owner).or_insert_with(ProcessFdTable::new);
-    table.descriptors.insert(fd, node);
-    if fd >= table.next_fd {
-        table.next_fd = fd + 1;
-    }
+    let mut node = VfsDeviceNode::new_vmo(
+        fd,
+        alloc::string::String::from("anon_inode:[eventfd]"),
+        kernel_objects::HandleId::null(),
+        0,
+        false,
+    );
+    node.flags = (flags & (0x80000 | 0x800)) | 2;
+    node.eventfd = Some(alloc::sync::Arc::new(crate::vfs::eventfd::EventFd::new(
+        initval,
+        flags & 1 != 0,
+    )));
+    crate::vfs::insert_process_fd(ostd::scheduler::active_slot(), fd, node);
     fd as i64
 }
 
@@ -238,11 +236,18 @@ fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 
         }
     }
     let displaced = replace_table_fd(table, newfd, cloned);
+    let released = displaced.is_some() && crate::vfs::flock::prune_closed_locks(&map);
     drop(map);
+    if released {
+        ostd::scheduler::wake_io_waiters();
+    }
     if let Some(prev) = displaced {
         if prev.pipe.is_some() || prev.pty.is_some() {
             ostd::scheduler::wake_io_waiters();
         } else {
+            if prev.eventfd.is_some() {
+                ostd::scheduler::wake_io_waiters();
+            }
             finish_orphan_nodes(alloc::vec![prev]);
         }
     }

@@ -387,37 +387,58 @@ pub(crate) fn try_read_http_file(vfs_path: &str) -> Result<Vec<u8>, &'static str
     dir_ops::read_file_bytes(&vol, rel, true)
 }
 
+static FILE_MUTATIONS: ostd::sync::IoMutex<()> = ostd::sync::IoMutex::new(());
+
+pub(super) fn write_mapped_range(vfs_path: &str, offset: usize, data: &[u8]) -> Result<(), &'static str> {
+    let _mutation = FILE_MUTATIONS.lock();
+    let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
+    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
+    let mut file = dir_ops::read_file_bytes(&vol, rel, false)?;
+    let len = file.len().saturating_sub(offset).min(data.len());
+    if len == 0 {
+        return Ok(());
+    }
+    file[offset..offset + len].copy_from_slice(&data[..len]);
+    dir_ops::write_file_bytes(&vol, rel, &file, false)
+}
+
 pub fn write_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
+    let _mutation = FILE_MUTATIONS.lock();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
     dir_ops::write_file_bytes(&vol, rel, data, false)
 }
 
 pub fn try_write_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
+    let _mutation = FILE_MUTATIONS.lock();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = try_volume_at(idx)?;
     dir_ops::write_file_bytes(&vol, rel, data, false)
 }
 
 pub(crate) fn try_write_http_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
+    let _mutation = FILE_MUTATIONS.lock();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = try_volume_at(idx)?;
     dir_ops::write_file_bytes(&vol, rel, data, true)
 }
 
 pub fn mkdir(vfs_path: &str) -> Result<(), &'static str> {
+    let _mutation = FILE_MUTATIONS.lock();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
     dir_ops::create_directory(&vol, rel)
 }
 
 pub fn unlink(vfs_path: &str) -> Result<(), &'static str> {
+    let _mutation = FILE_MUTATIONS.lock();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
     dir_ops::remove_entry(&vol, rel, false)
 }
 
 pub fn rmdir(vfs_path: &str) -> Result<(), &'static str> {
+    let _mutation = FILE_MUTATIONS.lock();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
     dir_ops::remove_entry(&vol, rel, true)

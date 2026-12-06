@@ -456,25 +456,8 @@ pub fn write_file_with_mode(
     write_inode_data(fs, ino, &mut node, offset, data)
 }
 
-/// Writes directly to an existing `ext2` inode ID without resolving directory paths.
-pub fn write_inode_data_by_ino(ino: u32, offset: usize, data: &[u8]) -> Result<usize, i64> {
-    if ino == 0 {
-        return Err(-2);
-    }
-    let mut guard = EXT2_FS.lock();
-    let fs = guard.as_mut().ok_or(-19i64)?;
-    let mut node = read_inode(fs, ino)?;
-    if node.is_dir() {
-        return Err(-21);
-    }
-    if node.i_links_count == 0 && node.i_mode == 0 {
-        return Err(-2);
-    }
-    if data.is_empty() {
-        return Ok(0);
-    }
-    write_inode_data(fs, ino, &mut node, offset, data)
-}
+mod open_inode;
+pub use open_inode::OpenInode;
 
 /// Returns `(total_blocks, free_blocks, total_inodes, free_inodes)` from live `ext2` superblock.
 pub fn statfs_info() -> Option<(u64, u64, u64, u64)> {

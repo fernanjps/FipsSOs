@@ -67,8 +67,8 @@ pub fn rmdir(vfs_path: &str) -> Result<(), i64> {
         return Err(-39); // -ENOTEMPTY
     }
     dir_remove_entry(fs, parent_ino, &name)?;
-    truncate_inode_blocks(fs, dir_ino, &mut dir_node)?;
-    free_inode(fs, dir_ino, true)?;
+    dir_node.i_links_count = 0;
+    super::open_inode::remove_unlinked_inode(fs, dir_ino, &mut dir_node)?;
     let mut parent = read_inode(fs, parent_ino)?;
     parent.i_links_count = parent.i_links_count.saturating_sub(1);
     write_inode(fs, parent_ino, &parent)
@@ -86,13 +86,7 @@ pub fn unlink(vfs_path: &str) -> Result<(), i64> {
     }
     dir_remove_entry(fs, parent_ino, &name)?;
     target.i_links_count = target.i_links_count.saturating_sub(1);
-    if target.i_links_count == 0 {
-        truncate_inode_blocks(fs, target_ino, &mut target)?;
-        free_inode(fs, target_ino, false)?;
-    } else {
-        write_inode(fs, target_ino, &target)?;
-    }
-    Ok(())
+    super::open_inode::remove_unlinked_inode(fs, target_ino, &mut target)
 }
 
 pub fn link(old_vfs_path: &str, new_vfs_path: &str) -> Result<(), i64> {
@@ -114,9 +108,13 @@ pub fn link(old_vfs_path: &str, new_vfs_path: &str) -> Result<(), i64> {
         EXT2_FT_REG_FILE
     };
     let (new_parent, new_name) = split_parent_leaf(fs, new_rel)?;
+    target.i_links_count = target.i_links_count.checked_add(1).ok_or(-31i64)?;
     dir_add_entry(fs, new_parent, target_ino, &new_name, ftype)?;
-    target.i_links_count = target.i_links_count.saturating_add(1);
-    write_inode(fs, target_ino, &target)
+    if let Err(e) = write_inode(fs, target_ino, &target) {
+        let _ = dir_remove_entry(fs, new_parent, &new_name);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn symlink(target_str: &str, link_vfs_path: &str) -> Result<(), i64> {
@@ -161,36 +159,45 @@ pub fn readlink(vfs_path: &str) -> Result<String, i64> {
 
 fn is_descendant_dir(fs: &Ext2Fs, start_dir: u32, ancestor: u32) -> Result<bool, i64> {
     let mut cur = start_dir;
-    for _ in 0..64 {
+    for _ in 0..fs.sb.s_inodes_count {
         if cur == ancestor {
             return Ok(true);
         }
         if cur <= EXT2_ROOT_INO {
-            break;
+            return Ok(false);
         }
-        cur = dir_lookup(fs, cur, "..")?.map(|(p, _)| p).unwrap_or(EXT2_ROOT_INO);
+        cur = dir_lookup(fs, cur, "..")?.ok_or(-5i64)?.0;
     }
-    Ok(false)
+    Err(-5)
+}
+
+fn inode_file_type(inode: &Ext2Inode) -> u8 {
+    if inode.is_dir() {
+        EXT2_FT_DIR
+    } else if inode.is_symlink() {
+        EXT2_FT_SYMLINK
+    } else {
+        EXT2_FT_REG_FILE
+    }
 }
 
 pub fn rename(old_vfs_path: &str, new_vfs_path: &str) -> Result<(), i64> {
     let old_rel = split_ext2_path(old_vfs_path).ok_or(-18i64)?;
     let new_rel = split_ext2_path(new_vfs_path).ok_or(-18i64)?;
-    if old_rel == new_rel {
-        return Ok(());
-    }
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
     let (old_parent, old_name) = split_parent_leaf(fs, old_rel)?;
     let (new_parent, new_name) = split_parent_leaf(fs, new_rel)?;
-    let (ino, ftype) = dir_lookup(fs, old_parent, &old_name)?.ok_or(-2i64)?;
+    let (ino, _) = dir_lookup(fs, old_parent, &old_name)?.ok_or(-2i64)?;
+    let source = read_inode(fs, ino)?;
+    let ftype = inode_file_type(&source);
 
     if ftype == EXT2_FT_DIR && is_descendant_dir(fs, new_parent, ino)? {
         return Err(-22); // -EINVAL (cycle)
     }
 
     let mut replaced: Option<(u32, Ext2Inode, u8)> = None;
-    if let Ok(existing_ino) = walk_ino(fs, new_rel) {
+    if let Some((existing_ino, _)) = dir_lookup(fs, new_parent, &new_name)? {
         if existing_ino == ino {
             return Ok(());
         }
@@ -204,27 +211,20 @@ pub fn rename(old_vfs_path: &str, new_vfs_path: &str) -> Result<(), i64> {
         if ex.is_dir() && !dir_is_empty(fs, existing_ino)? {
             return Err(-39);
         }
-        let ex_ft = if ex.is_dir() {
-            EXT2_FT_DIR
-        } else if ex.is_symlink() {
-            EXT2_FT_SYMLINK
-        } else {
-            EXT2_FT_REG_FILE
-        };
-        dir_remove_entry(fs, new_parent, &new_name)?;
+        let ex_ft = inode_file_type(&ex);
         replaced = Some((existing_ino, ex, ex_ft));
     }
 
-    if let Err(e) = dir_add_entry(fs, new_parent, ino, &new_name, ftype) {
-        if let Some((ex_ino, _, ex_ft)) = replaced {
-            let _ = dir_add_entry(fs, new_parent, ex_ino, &new_name, ex_ft);
-        }
-        return Err(e);
+    if replaced.is_some() {
+        super::dir::dir_replace_entry(fs, new_parent, &new_name, ino, ftype)?;
+    } else {
+        dir_add_entry(fs, new_parent, ino, &new_name, ftype)?;
     }
     if let Err(e) = dir_remove_entry(fs, old_parent, &old_name) {
-        let _ = dir_remove_entry(fs, new_parent, &new_name);
         if let Some((ex_ino, _, ex_ft)) = replaced {
-            let _ = dir_add_entry(fs, new_parent, ex_ino, &new_name, ex_ft);
+            let _ = super::dir::dir_replace_entry(fs, new_parent, &new_name, ex_ino, ex_ft);
+        } else {
+            let _ = dir_remove_entry(fs, new_parent, &new_name);
         }
         return Err(e);
     }
@@ -232,16 +232,11 @@ pub fn rename(old_vfs_path: &str, new_vfs_path: &str) -> Result<(), i64> {
     if let Some((ex_ino, mut ex, _)) = replaced {
         let was_dir = ex.is_dir();
         ex.i_links_count = ex.i_links_count.saturating_sub(if was_dir { 2 } else { 1 });
-        if ex.i_links_count == 0 {
-            let _ = truncate_inode_blocks(fs, ex_ino, &mut ex);
-            let _ = free_inode(fs, ex_ino, was_dir);
-        } else {
-            let _ = write_inode(fs, ex_ino, &ex);
-        }
+        super::open_inode::remove_unlinked_inode(fs, ex_ino, &mut ex)?;
         if was_dir {
             let mut np = read_inode(fs, new_parent)?;
             np.i_links_count = np.i_links_count.saturating_sub(1);
-            let _ = write_inode(fs, new_parent, &np);
+            write_inode(fs, new_parent, &np)?;
         }
     }
 

@@ -1,168 +1,121 @@
 #![forbid(unsafe_code)]
 
-//! Bounded SMP-Safe POSIX Advisory File Locks (`flock`, syscall 73).
-//! Supports `LOCK_SH` (1), `LOCK_EX` (2), `LOCK_UN` (8), and `LOCK_NB` (4),
-//! with automatic lock release on `close()`, `execve(O_CLOEXEC)`, and process exit.
+//! Advisory locks follow the open file description through dup and fork.
 
-use alloc::string::String;
+use alloc::{collections::BTreeMap, string::String};
+use ostd::arch::syscall::SyscallAction;
 use ostd::sync::SpinLock;
 
-use crate::syscall::GLOBAL_VFS;
-use crate::vfs::fd_table::get_process_node;
+use super::fd_table::{ProcessFdTable, VfsDeviceNode, PROCESS_FD_MAP};
 
-pub const LOCK_SH: u64 = 1;
-pub const LOCK_EX: u64 = 2;
-pub const LOCK_NB: u64 = 4;
-pub const LOCK_UN: u64 = 8;
-
+const LOCK_SH: u64 = 1;
+const LOCK_EX: u64 = 2;
+const LOCK_NB: u64 = 4;
+const LOCK_UN: u64 = 8;
 const MAX_FLOCKS: usize = 64;
 
+#[derive(PartialEq, Eq)]
+enum FileKey {
+    Ext2(u32),
+    Vmo(u32),
+    Path(String),
+}
+
+impl FileKey {
+    fn from_node(node: &VfsDeviceNode) -> Self {
+        if let Some(inode) = &node.ext2_inode {
+            Self::Ext2(inode.number())
+        } else if node.handle != kernel_objects::HandleId::null() {
+            Self::Vmo(node.handle.raw())
+        } else {
+            Self::Path(node.path.clone())
+        }
+    }
+}
+
 struct FlockEntry {
-    active: bool,
-    path: String,
-    owner_slot: u64,
-    fd: u64,
+    file: FileKey,
+    description: usize,
     exclusive: bool,
 }
 
-impl FlockEntry {
-    const fn empty() -> Self {
-        Self {
-            active: false,
-            path: String::new(),
-            owner_slot: 0,
-            fd: 0,
-            exclusive: false,
+static FLOCKS: SpinLock<[Option<FlockEntry>; MAX_FLOCKS]> =
+    SpinLock::new([const { None }; MAX_FLOCKS]);
+
+/// Called under PROCESS_FD_MAP so a new lock cannot race the final close.
+pub(crate) fn prune_closed_locks(tables: &BTreeMap<u64, ProcessFdTable>) -> bool {
+    let mut locks = FLOCKS.lock();
+    let mut released = false;
+    for slot in locks.iter_mut() {
+        let Some(entry) = slot else { continue; };
+        let held = tables.values().filter(|table| !table.exited).any(|table| {
+            table.descriptors.values().any(|node| node.description_id() == entry.description)
+        });
+        if !held {
+            *slot = None;
+            released = true;
         }
     }
+    released
 }
 
-struct FlockTable {
-    entries: [FlockEntry; MAX_FLOCKS],
-}
-
-impl FlockTable {
-    const fn new() -> Self {
-        Self {
-            entries: [const { FlockEntry::empty() }; MAX_FLOCKS],
+fn apply(node: &VfsDeviceNode, op: u64) -> (Result<(), i64>, bool) {
+    let description = node.description_id();
+    let file = FileKey::from_node(node);
+    let exclusive = op == LOCK_EX;
+    let mut locks = FLOCKS.lock();
+    let mut released = false;
+    if let Some(slot) = locks.iter_mut().find(|slot| {
+        slot.as_ref().is_some_and(|entry| entry.description == description)
+    }) {
+        if op != LOCK_UN && slot.as_ref().is_some_and(|entry| entry.exclusive == exclusive) {
+            return (Ok(()), false);
         }
+        // Drop the previous mode before checking for conflicts. Two shared holders can
+        // both request an upgrade without keeping each other blocked indefinitely.
+        *slot = None;
+        released = true;
     }
-}
-
-static FLOCKS: SpinLock<FlockTable> = SpinLock::new(FlockTable::new());
-
-/// Releases any `flock` held by `(owner_slot, fd)` when a descriptor is closed.
-pub fn release_fd_lock(owner_slot: u64, fd: u64) {
-    let mut tbl = FLOCKS.lock();
-    let mut freed = false;
-    for e in &mut tbl.entries {
-        if e.active && e.owner_slot == owner_slot && e.fd == fd {
-            *e = FlockEntry::empty();
-            freed = true;
-        }
-    }
-    drop(tbl);
-    if freed {
-        ostd::scheduler::wake_io_waiters();
-    }
-}
-
-/// Releases all `flock` entries held by `owner_slot` upon process exit.
-pub fn release_owner_locks(owner_slot: u64) {
-    let mut tbl = FLOCKS.lock();
-    let mut freed = false;
-    for e in &mut tbl.entries {
-        if e.active && e.owner_slot == owner_slot {
-            *e = FlockEntry::empty();
-            freed = true;
-        }
-    }
-    drop(tbl);
-    if freed {
-        ostd::scheduler::wake_io_waiters();
-    }
-}
-
-fn try_apply_lock(path: &str, owner_slot: u64, fd: u64, op: u64) -> Result<(), i64> {
-    let mut tbl = FLOCKS.lock();
-
     if op == LOCK_UN {
-        let mut freed = false;
-        for e in &mut tbl.entries {
-            if e.active && e.owner_slot == owner_slot && e.fd == fd {
-                *e = FlockEntry::empty();
-                freed = true;
-            }
-        }
-        drop(tbl);
-        if freed {
-            ostd::scheduler::wake_io_waiters();
-        }
-        return Ok(());
+        return (Ok(()), released);
     }
-
-    let want_ex = op == LOCK_EX;
-    for e in &tbl.entries {
-        if !e.active || e.path != path {
-            continue;
-        }
-        if e.owner_slot == owner_slot && e.fd == fd {
-            continue; // same descriptor: upgrade/downgrade allowed
-        }
-        if want_ex || e.exclusive {
-            return Err(-11); // -EWOULDBLOCK / -EAGAIN
-        }
+    if locks.iter().flatten().any(|entry| entry.file == file && (entry.exclusive || exclusive)) {
+        return (Err(-11), released);
     }
-
-    // Update existing entry for `(owner_slot, fd)` if present
-    for e in &mut tbl.entries {
-        if e.active && e.owner_slot == owner_slot && e.fd == fd {
-            e.exclusive = want_ex;
-            return Ok(());
-        }
-    }
-
-    // Allocate a free slot
-    let Some(slot) = tbl.entries.iter_mut().find(|e| !e.active) else {
-        return Err(-37); // -ENOLCK
+    let Some(slot) = locks.iter_mut().find(|slot| slot.is_none()) else {
+        return (Err(-37), released);
     };
-    *slot = FlockEntry {
-        active: true,
-        path: String::from(path),
-        owner_slot,
-        fd,
-        exclusive: want_ex,
-    };
-    Ok(())
+    *slot = Some(FlockEntry { file, description, exclusive });
+    (Ok(()), released)
 }
 
-/// Linux `sys_flock` (syscall 73): SMP-safe advisory file locking (`LOCK_SH`/`LOCK_EX`/`LOCK_UN`/`LOCK_NB`).
-pub fn sys_flock(fd: u64, operation: u64) -> ostd::arch::syscall::SyscallAction {
-    use ostd::arch::syscall::SyscallAction;
-    if (operation & !(LOCK_SH | LOCK_EX | LOCK_NB | LOCK_UN)) != 0 {
-        return SyscallAction::Continue((-22i64) as u64); // -EINVAL
-    }
+pub fn sys_flock(fd: u64, operation: u64) -> SyscallAction {
     let op = operation & !LOCK_NB;
     if !matches!(op, LOCK_SH | LOCK_EX | LOCK_UN) {
-        return SyscallAction::Continue((-22i64) as u64); // -EINVAL
+        return SyscallAction::Continue((-22i64) as u64);
     }
-    let nonblock = (operation & LOCK_NB) != 0;
-
-    let raw_slot = ostd::scheduler::active_slot();
-    let owner_slot = ostd::scheduler::slot_fd_owner(raw_slot);
-    let Some(node) = get_process_node(raw_slot, fd).or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned()) else {
-        return SyscallAction::Continue((-9i64) as u64); // -EBADF
-    };
-
+    let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
     let epoch = ostd::scheduler::io_wake_epoch();
-    match try_apply_lock(&node.path, owner_slot, fd, op) {
+    let (result, released) = {
+        let map = PROCESS_FD_MAP.lock();
+        let Some(node) = map.get(&owner).filter(|table| !table.exited)
+            .and_then(|table| table.descriptors.get(&fd))
+        else {
+            return SyscallAction::Continue((-9i64) as u64);
+        };
+        apply(node, op)
+    };
+    if released {
+        ostd::scheduler::wake_io_waiters();
+    }
+    match result {
         Ok(()) => SyscallAction::Continue(0),
-        Err(-11) if !nonblock => {
+        Err(-11) if operation & LOCK_NB == 0 => {
             if ostd::scheduler::has_pending_caught_signal() {
-                SyscallAction::Continue((-4i64) as u64) // -EINTR
+                SyscallAction::Continue((-4i64) as u64)
             } else {
                 SyscallAction::Sleep(ostd::scheduler::Sleep::retry_io(
-                    ostd::time::tsc_deadline_ms(10),
+                    ostd::arch::idt::timer_ticks().saturating_add(2),
                     epoch,
                 ))
             }

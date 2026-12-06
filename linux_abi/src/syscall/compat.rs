@@ -56,7 +56,7 @@ fn write_linux_stat(statbuf_addr: u64, m: StatMeta) -> i64 {
     let mut stat = [0u8; 144];
     stat[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
     stat[8..16].copy_from_slice(&m.ino.max(1).to_le_bytes()); // st_ino
-    stat[16..24].copy_from_slice(&m.nlink.max(1).to_le_bytes()); // st_nlink
+    stat[16..24].copy_from_slice(&m.nlink.to_le_bytes()); // st_nlink
     stat[24..28].copy_from_slice(&m.mode.to_le_bytes()); // st_mode
     stat[28..32].copy_from_slice(&m.uid.to_le_bytes()); // st_uid
     stat[32..36].copy_from_slice(&m.gid.to_le_bytes()); // st_gid
@@ -164,6 +164,9 @@ fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, fd: u64) -> StatMeta {
         };
         return StatMeta::basic(mode, 0, 500 + (ep.id as u64) * 2 + u64::from(ep.is_master), rdev, 1);
     }
+    if node.eventfd.is_some() {
+        return StatMeta::basic(0o600, 0, fd + 1000, 0, 1);
+    }
     if node.pipe.is_some() {
         return StatMeta::basic(0o010600, 0, fd + 1000, 0, 1); // S_IFIFO | 0600
     }
@@ -171,8 +174,8 @@ fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, fd: u64) -> StatMeta {
         let rdev = if node.fd <= 2 { 0x8801 } else { 0x0109 };
         return StatMeta::basic(0o020666, 0, fd + 1, rdev, 1);
     }
-    if crate::ext2::split_ext2_path(&node.path).is_some() {
-        if let Ok(st) = crate::ext2::stat_path(&node.path) {
+    if let Some(inode) = &node.ext2_inode {
+        if let Ok(st) = inode.stat() {
             return StatMeta {
                 mode: st.mode as u32,
                 size: st.size as i64,

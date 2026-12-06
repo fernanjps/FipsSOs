@@ -21,6 +21,8 @@ pub struct VfsDeviceNode {
     pub flags: u64,
     pub is_dir: bool,
     pub dirty: bool,
+    pub eventfd: Option<Arc<super::eventfd::EventFd>>,
+    pub ext2_inode: Option<Arc<crate::ext2::OpenInode>>,
     pub pipe: Option<Arc<SpinLock<KernelPipe>>>,
     pub is_pipe_write: bool,
     pub socket_id: Option<u64>,
@@ -73,6 +75,10 @@ impl VfsDeviceNode {
         self.status.store(flags & 0xc00, Ordering::Relaxed);
     }
 
+    pub(super) fn description_id(&self) -> usize {
+        Arc::as_ptr(&self.cursor) as usize
+    }
+
     pub fn same_description(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.cursor, &other.cursor)
     }
@@ -95,6 +101,8 @@ impl VfsDeviceNode {
             flags: 0,
             is_dir: false,
             dirty: false,
+            eventfd: None,
+            ext2_inode: None,
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
@@ -117,6 +125,8 @@ impl VfsDeviceNode {
             flags: 0,
             is_dir: true,
             dirty: false,
+            eventfd: None,
+            ext2_inode: None,
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
@@ -139,6 +149,8 @@ impl VfsDeviceNode {
             flags: 0,
             is_dir: false,
             dirty: false,
+            eventfd: None,
+            ext2_inode: None,
             pipe: None,
             is_pipe_write: false,
             socket_id: Some(socket_id),
@@ -161,6 +173,8 @@ impl VfsDeviceNode {
             flags: 0,
             is_dir: false,
             dirty: false,
+            eventfd: None,
+            ext2_inode: None,
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
@@ -183,6 +197,8 @@ impl VfsDeviceNode {
             flags: 0,
             is_dir: false,
             dirty: false,
+            eventfd: None,
+            ext2_inode: None,
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
@@ -205,6 +221,8 @@ impl VfsDeviceNode {
             flags,
             is_dir: false,
             dirty: false,
+            eventfd: None,
+            ext2_inode: None,
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
@@ -227,6 +245,8 @@ impl VfsDeviceNode {
             flags,
             is_dir: false,
             dirty: false,
+            eventfd: None,
+            ext2_inode: None,
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
@@ -249,6 +269,8 @@ impl VfsDeviceNode {
             flags: 0,
             is_dir: false,
             dirty: false,
+            eventfd: None,
+            ext2_inode: None,
             pipe: None,
             is_pipe_write: fd != FD_STDIN,
             socket_id: None,
@@ -271,6 +293,8 @@ impl VfsDeviceNode {
             flags: 0,
             is_dir: false,
             dirty: false,
+            eventfd: None,
+            ext2_inode: None,
             pipe: Some(pipe),
             is_pipe_write,
             socket_id: None,

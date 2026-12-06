@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-FipSOs v8.8 End-to-End Verification Suite (Real Upstream Git Compatibility):
-  1. Verifies uname -r >= (8, 8, 0) and FipSOs v8.8 banners in QEMU SMP (PROFILE=release).
+FipSOs v8.8.1 End-to-End Verification Suite (Real Upstream Git Compatibility):
+  1. Verifies uname -r and FipSOs v8.8.1 banners in QEMU SMP (PROFILE=release).
   2. Runs /bin/v88_git_posix_probe.elf on /mnt/ext2 verifying:
      - pread64/pwrite64 (cursor preservation, -EINVAL on offset < 0, -ESPIPE on pipe)
      - File-backed mmap (MAP_PRIVATE isolation, MAP_SHARED writeback + msync, W^X rejection)
      - Hard links (st_nlink == 2, unlink persistence) + atomic rename over existing target
      - ftruncate (shrink/zero-extend), flock (LOCK_EX|LOCK_NB contention + close auto-release),
        pipe2(O_CLOEXEC|O_NONBLOCK), utimensat + statx
+     - EOF writeback after partial munmap, fork/exit_group and SIGKILL, plus eventfd/poll/epoll
      - UsedFr delta == +0 frames
   3. Runs official upstream Alpine Linux x86_64 (musl) `git` inside FipSOs on /mnt/ext2:
      - `git --version`, `git init`, `git config`, `git add`, `git commit`, `git status`,
@@ -43,10 +44,10 @@ CACHE_DIR = os.path.join(BUILD_DIR, "cache", "alpine_v324")
 SATA_IMG = os.path.join(BUILD_DIR, "test_v88_sata.img")
 NVME_IMG = os.path.join(BUILD_DIR, "test_v88_nvme.img")
 ALPINE_TAR = os.path.join(BUILD_DIR, "alpine-v88.tar")
-SERIAL_LOG = os.path.join(BUILD_DIR, "v88_serial.log")
-QEMU_LOG = os.path.join(BUILD_DIR, "v88_qemu.log")
+SERIAL_LOG = os.path.join(BUILD_DIR, "v881_serial.log")
+QEMU_LOG = os.path.join(BUILD_DIR, "v881_qemu.log")
 QMP_PORT = 4528
-MIN_VERSION = (8, 8, 0)
+EXPECTED_VERSION = (8, 8, 1)
 ALPINE_MAIN_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64"
 
 
@@ -323,7 +324,7 @@ def launch_qemu_v88() -> subprocess.Popen:
 
 
 def main() -> int:
-    print("=== FipSOs v8.8 E2E Suite: Real Git POSIX Compatibility (Local + Network HTTP Clone) ===")
+    print("=== FipSOs v8.8.1 E2E Suite: Real Git POSIX Compatibility (Local + Network HTTP Clone) ===")
     v73.DISK_PATH = SATA_IMG
     v73.NVME_PATH = NVME_IMG
     v73.SERIAL_LOG = SERIAL_LOG
@@ -344,21 +345,24 @@ def main() -> int:
 
             boot_log = base.strip_ansi(base.read_serial())
             banner_ver = parse_banner_version(boot_log)
-            assert banner_ver >= MIN_VERSION, f"Expected FipSOs banner >= {MIN_VERSION}, got {banner_ver}"
+            assert banner_ver == EXPECTED_VERSION, f"Expected FipSOs banner == {EXPECTED_VERSION}, got {banner_ver}"
 
             uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
             ver = parse_version_tuple(uname_out)
-            assert ver >= MIN_VERSION, f"Expected version >= {MIN_VERSION}, got {ver}"
-            print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner >= v8.8)")
+            assert ver == EXPECTED_VERSION, f"Expected version == {EXPECTED_VERSION}, got {ver}"
+            print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner v8.8.1)")
 
             # 1. Native POSIX probe + UsedFr delta == +0
             used_before_probe = v73.parse_used_frames(qmp)
-            probe_out = v73.run_cli_cmd(qmp, "/bin/v88_git_posix_probe.elf", "V88_GIT_POSIX_PROBE_ALL_PASS", timeout=30.0)
+            probe_out = v73.run_cli_cmd(qmp, "/bin/v88_git_posix_probe.elf", "V88_GIT_POSIX_PROBE_ALL_PASS", timeout=45.0)
             for marker in (
                 "PREAD_PWRITE_OK",
                 "FILE_MMAP_OK",
                 "LINK_RENAME_ATOMIC_OK",
                 "TRUNCATE_FLOCK_PIPE2_STATX_OK",
+                "V881_MMAP_LIFECYCLE_OK",
+                "V881_EVENTFD_OK",
+                "V881_EXT2_FLOCK_OK",
                 "V88_GIT_POSIX_PROBE_ALL_PASS",
             ):
                 assert marker in probe_out, f"Missing {marker} in:\n{probe_out}"
@@ -415,7 +419,7 @@ def main() -> int:
             delta_git = used_after_git - used_before_git
             print(f"[INFO] UsedFr across real Alpine git session: {used_before_git} -> {used_after_git} (delta={delta_git:+d})")
             assert delta_git == 0, f"Frame leak across real Alpine git session! delta={delta_git}"
-            print("[PASS] ALL FipSOs v8.8 E2E CHECKS PASSED (UsedFr delta = +0 frames)")
+            print("[PASS] ALL FipSOs v8.8.1 E2E CHECKS PASSED (UsedFr delta = +0 frames)")
             return 0
         finally:
             httpd.shutdown()

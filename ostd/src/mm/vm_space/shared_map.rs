@@ -21,11 +21,12 @@ pub fn map_shared_frames_to_user(
     frames: &[Arc<VmFrame>],
     writable: bool,
     executable: bool,
+    may_write: bool,
 ) -> Result<VirtAddr, &'static str> {
     if frames.is_empty() {
         return Err("Lista vacia de marcos compartidos");
     }
-    if writable && executable {
+    if writable && (executable || !may_write) {
         return Err("Violacion W^X en map_shared_frames_to_user");
     }
     let num_pages = frames.len();
@@ -54,8 +55,9 @@ pub fn map_shared_frames_to_user(
         return Err("Rango compartido fuera del espacio de usuario");
     }
     let cr3 = active_cr3();
+    let limits = if may_write { 0 } else { PTE_CAP_RO };
     let installed = with_active_vm_space(|space| {
-        let installed = install_shared_pages(user_base, frames.iter().map(|f| f.paddr()), writable, executable, 0);
+        let installed = install_shared_pages(user_base, frames.iter().map(|f| f.paddr()), writable, executable, limits);
         if installed > 0 { space.upsert_region(user_base, installed, writable, executable); }
         installed
     });
@@ -145,13 +147,9 @@ pub fn check_and_clear_pte_dirty_in_cr3(token: super::VmSpaceToken, user_vaddr: 
         // SAFETY: Reading and clearing `PTE_DIRTY` on valid Lower-Half leaf PTE via HHDM.
         unsafe {
             if let Some(pte_ptr) = lookup_user_leaf_pte_mut(cr3, page_vaddr) {
-                let leaf = core::ptr::read_volatile(pte_ptr);
-                if (leaf & PTE_PRESENT) != 0 && (leaf & PTE_DIRTY) != 0 {
-                    core::ptr::write_volatile(pte_ptr, leaf & !PTE_DIRTY);
-                    true
-                } else {
-                    false
-                }
+                let pte = core::sync::atomic::AtomicU64::from_ptr(pte_ptr);
+                let leaf = pte.fetch_and(!PTE_DIRTY, core::sync::atomic::Ordering::Relaxed);
+                leaf & (PTE_PRESENT | PTE_DIRTY) == PTE_PRESENT | PTE_DIRTY
             } else {
                 false
             }

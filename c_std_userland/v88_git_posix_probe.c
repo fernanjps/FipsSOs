@@ -1,5 +1,5 @@
 /*
- * FipSOs v8.8 - /bin/v88_git_posix_probe.elf
+ * FipSOs v8.8.1 - /bin/v88_git_posix_probe.elf
  * Deterministic POSIX verification probe for Git requirements on /mnt/ext2:
  *   1. pread64 / pwrite64 (cursor preservation, -EINVAL on offset < 0, -ESPIPE on pipe)
  *   2. File-backed mmap (MAP_PRIVATE isolation, MAP_SHARED writeback + msync, W^X rejection)
@@ -321,11 +321,18 @@ static int test_truncate_flock_pipe2_statx(void) {
     return 0;
 }
 
-int main(void) {
+int test_v881_posix_edges(void);
+
+int main(int argc, char *argv[]) {
+    if (argc == 2 && strcmp(argv[1], "flock-exec-child") == 0) {
+        sleep(30);
+        return 0;
+    }
     if (test_pread_pwrite() != 0) return 1;
     if (test_file_mmap() != 0) return 1;
     if (test_link_and_atomic_rename() != 0) return 1;
     if (test_truncate_flock_pipe2_statx() != 0) return 1;
+    if (test_v881_posix_edges() != 0) return 1;
     printf("[v88_probe] V88_GIT_POSIX_PROBE_ALL_PASS\n");
     return 0;
 }

@@ -293,9 +293,6 @@ pub fn sync_shared_handle_size(vfs: &mut CapabilityVfs, handle: HandleId, new_si
 pub fn vfs_rename(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Result<(), i64> {
     let old_p = normalize_path(old_phys);
     let new_p = normalize_path(new_phys);
-    if old_p == new_p {
-        return Ok(());
-    }
     let old_ext2 = crate::ext2::split_ext2_path(&old_p).is_some();
     let new_ext2 = crate::ext2::split_ext2_path(&new_p).is_some();
     if old_ext2 && new_ext2 {
@@ -305,6 +302,9 @@ pub fn vfs_rename(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Re
         return Err(-18); // -EXDEV
     }
 
+    if old_p == new_p {
+        return if vfs.path_exists(&old_p) { Ok(()) } else { Err(-2) };
+    }
     let mut tbl = RAM_LINKS.lock();
     tbl.symlinks.remove(&new_p);
     if let Some(victim_ino) = tbl.hardlinks.remove(&new_p) {

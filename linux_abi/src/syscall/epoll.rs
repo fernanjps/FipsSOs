@@ -8,6 +8,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU64, Ordering};
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes, SyscallAction, TrapFrame};
 use ostd::mm::validate_user_buffer;
@@ -31,17 +32,27 @@ pub const EPOLL_CTL_ADD: u64 = 1;
 pub const EPOLL_CTL_DEL: u64 = 2;
 pub const EPOLL_CTL_MOD: u64 = 3;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WatchSource {
+    Descriptor,
+    Socket(u64),
+    EventFd(usize),
+}
+
+type WatchKey = (i32, WatchSource);
+
 struct EpollEntry {
     revision: u64,
     events: u32,
     data: u64,
     armed: bool,
     last_ready: u32,
+    event_epochs: [u64; 2],
+    eventfd: Option<Weak<crate::vfs::eventfd::EventFd>>,
 }
 
 struct EpollInstance {
-    entries: BTreeMap<(i32, Option<u64>), EpollEntry>,
+    entries: BTreeMap<WatchKey, EpollEntry>,
 }
 
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -55,7 +66,7 @@ pub fn destroy_epoll_instance(epoll_id: u64) {
 
 pub(super) fn remove_socket_watches(sid: u64) {
     for inst in EPOLL_INSTANCES.lock().values_mut() {
-        inst.entries.retain(|(_, socket), _| *socket != Some(sid));
+        inst.entries.retain(|(_, socket), _| *socket != WatchSource::Socket(sid));
     }
 }
 
@@ -115,17 +126,13 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
     if let Some(ep) = node.pty {
         return crate::vfs::pty::poll_mask(ep);
     }
+    if let Some(event) = &node.eventfd {
+        return event.readiness().0;
+    }
     if let Some(ref pipe) = node.pipe {
         let p = pipe.lock();
         let mut ev = 0u32;
-        if (node.flags & 3) == 2 {
-            if p.count > 0 {
-                ev |= POLLIN;
-            }
-            if p.count < 4096 {
-                ev |= POLLOUT;
-            }
-        } else if node.is_pipe_write {
+        if node.is_pipe_write {
             if p.readers_count == 0 {
                 ev |= POLLERR;
             } else if p.count < 4096 {
@@ -148,22 +155,22 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
         if depth >= 1 {
             return 0;
         }
-        let watched: Vec<((i32, Option<u64>), u32)> = EPOLL_INSTANCES
+        let watched: Vec<_> = EPOLL_INSTANCES
             .lock()
             .get(&eid)
             .map(|inst| {
-                inst.entries
-                    .iter()
-                    .filter(|(_, e)| e.armed)
-                    .map(|(&wfd, e)| (wfd, (e.events & 0x0FFF_FFFF) | POLLERR | POLLHUP))
-                    .collect()
+                inst.entries.iter().filter(|(_, entry)| entry.armed).map(|(&key, entry)| {
+                    (key, (entry.events & 0x0FFF_FFFF) | POLLERR | POLLHUP, entry.eventfd.clone())
+                }).collect()
             })
             .unwrap_or_default();
-        for ((wfd, socket), mask) in watched {
-            let ready = socket.map_or_else(
-                || poll_fd_inner(slot, wfd, depth + 1),
-                ostd::net::socket_poll_events,
-            );
+        for ((wfd, source), mask, eventfd) in watched {
+            let ready = match source {
+                WatchSource::Descriptor => poll_fd_inner(slot, wfd, depth + 1),
+                WatchSource::Socket(sid) => ostd::net::socket_poll_events(sid),
+                WatchSource::EventFd(_) => eventfd.and_then(|event| event.upgrade())
+                    .map_or(0, |event| event.readiness().0),
+            };
             if ready & mask != 0 {
                 return POLLIN;
             }
@@ -259,20 +266,27 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
         (0, 0)
     };
 
-    let mut instances = EPOLL_INSTANCES.lock();
-    let Some(inst) = instances.get_mut(&eid) else {
-        return -9;
-    };
     let node = get_process_node(slot, fd as u64)
         .or_else(|| GLOBAL_VFS.lock().get_node(fd as u64).cloned());
     if node.is_none() && fd as u64 > FD_STDERR {
         return -9;
     }
-    let socket = node.and_then(|node| node.socket_id);
+    let socket = node.as_ref().and_then(|node| node.socket_id);
     if socket.is_some_and(|sid| !crate::vfs::any_process_holds_socket(sid)) {
         return -9;
     }
-    let key = (fd, socket);
+    let eventfd = node.as_ref().and_then(|node| node.eventfd.as_ref());
+    let source = if let Some(event) = eventfd {
+        WatchSource::EventFd(Arc::as_ptr(event) as usize)
+    } else {
+        socket.map_or(WatchSource::Descriptor, WatchSource::Socket)
+    };
+    let key = (fd, source);
+    let mut instances = EPOLL_INSTANCES.lock();
+    let Some(inst) = instances.get_mut(&eid) else {
+        return -9;
+    };
+    inst.entries.retain(|_, entry| entry.eventfd.as_ref().is_none_or(|event| event.strong_count() != 0));
     match op {
         EPOLL_CTL_ADD => {
             if inst.entries.contains_key(&key) {
@@ -286,6 +300,8 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
                     data: data_val,
                     armed: true,
                     last_ready: 0,
+                    event_epochs: [0; 2],
+                    eventfd: eventfd.map(Arc::downgrade),
                 },
             );
             0
@@ -299,6 +315,7 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
             entry.data = data_val;
             entry.armed = true;
             entry.last_ready = 0;
+            entry.event_epochs = [0; 2];
             0
         }
         EPOLL_CTL_DEL => {
@@ -337,29 +354,43 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
     }
 
     let snapshot: Vec<_> = {
-        let instances = EPOLL_INSTANCES.lock();
-        let Some(inst) = instances.get(&eid) else {
+        let mut instances = EPOLL_INSTANCES.lock();
+        let Some(inst) = instances.get_mut(&eid) else {
             return -9;
         };
-        inst.entries.iter().map(|(&fd, &e)| (fd, e)).collect()
+        inst.entries.retain(|_, entry| entry.eventfd.as_ref().is_none_or(|event| event.strong_count() != 0));
+        inst.entries.iter().filter(|(_, entry)| entry.armed)
+            .map(|(&key, entry)| (key, entry.revision)).collect()
     };
 
     let mut ready: Vec<(i32, u32, u64)> = Vec::new();
-    for (key @ (fd, socket), snapshot_entry) in snapshot {
-        if !snapshot_entry.armed { continue; }
-        let raw = socket.map_or_else(|| poll_fd_inner(slot, fd, 0), ostd::net::socket_poll_events);
+    for (key @ (fd, source), revision) in snapshot {
+        let raw = match source {
+            WatchSource::Descriptor => poll_fd_inner(slot, fd, 0),
+            WatchSource::Socket(sid) => ostd::net::socket_poll_events(sid),
+            WatchSource::EventFd(_) => 0,
+        };
         let mut instances = EPOLL_INSTANCES.lock();
         let Some(entry) = instances.get_mut(&eid).and_then(|inst| inst.entries.get_mut(&key)) else { continue; };
-        if !entry.armed || entry.revision != snapshot_entry.revision { continue; }
+        if !entry.armed || entry.revision != revision { continue; }
+        let (raw, epochs) = if let Some(event) = &entry.eventfd {
+            let Some(event) = event.upgrade() else { continue; };
+            event.readiness()
+        } else {
+            (raw, [0; 2])
+        };
         let matched = if raw & POLLNVAL != 0 { POLLERR } else {
             raw & ((entry.events & 0x0FFF_FFFF) | POLLERR | POLLHUP)
         };
         let edge = entry.events & EPOLLET != 0;
-        let report = if edge { matched & !entry.last_ready } else { matched };
+        let changed = if epochs[0] != entry.event_epochs[0] { POLLIN } else { 0 }
+            | if epochs[1] != entry.event_epochs[1] { POLLOUT } else { 0 };
+        let report = if edge { matched & (!entry.last_ready | changed) } else { matched };
         if report != 0 && ready.len() < maxevents as usize {
             ready.push((fd, matched, entry.data));
             entry.armed = entry.events & EPOLLONESHOT == 0;
             entry.last_ready = matched;
+            entry.event_epochs = epochs;
         } else if edge {
             entry.last_ready &= matched;
         }

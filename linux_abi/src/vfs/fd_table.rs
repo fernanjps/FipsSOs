@@ -18,6 +18,7 @@ pub struct ProcessFdTable {
     pub root_dir: String,
     pub hostname: String,
     pub container_id: u32,
+    pub(super) exited: bool,
 }
 
 impl ProcessFdTable {
@@ -34,6 +35,7 @@ impl ProcessFdTable {
             root_dir: String::from("/"),
             hostname: String::from("fipsos-pc"),
             container_id: 0,
+            exited: false,
         }
     }
 }
@@ -209,8 +211,9 @@ pub fn insert_process_fd(slot: u64, fd: u64, node: VfsDeviceNode) -> Option<VfsD
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
     let displaced = replace_table_fd(table, fd, node);
+    let released = displaced.is_some() && super::flock::prune_closed_locks(&map);
     drop(map);
-    if displaced.as_ref().is_some_and(|node| node.pipe.is_some() || node.pty.is_some()) {
+    if released || displaced.as_ref().is_some_and(|node| node.pipe.is_some() || node.pty.is_some() || node.eventfd.is_some()) {
         ostd::scheduler::wake_io_waiters();
     }
     displaced
@@ -232,17 +235,18 @@ fn close_pipe_end(node: &VfsDeviceNode) -> bool {
     true
 }
 
-/// Scheduler exit hook. Only FD-table and pipe locks are allowed here.
+/// Scheduler exit hook. Return whether waiters should be woken under its runqueue lock.
 pub(crate) fn close_process_pipes(owner_slot: u64) -> bool {
+    let mut map = PROCESS_FD_MAP.lock();
+    let Some(table) = map.get_mut(&owner_slot) else { return false; };
+    table.exited = true;
     let mut closed = false;
-    if let Some(table) = PROCESS_FD_MAP.lock().get_mut(&owner_slot) {
-        table.descriptors.retain(|_, node| {
-            let is_pipe = close_pipe_end(node);
-            closed |= is_pipe;
-            !is_pipe
-        });
-    }
-    closed
+    table.descriptors.retain(|_, node| {
+        let is_pipe = close_pipe_end(node);
+        closed |= is_pipe || node.eventfd.is_some();
+        !is_pipe
+    });
+    super::flock::prune_closed_locks(&map) || closed
 }
 
 pub(crate) fn replace_table_fd(table: &mut ProcessFdTable, fd: u64, node: VfsDeviceNode) -> Option<VfsDeviceNode> {
@@ -328,13 +332,13 @@ pub fn remove_process_fd(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
         let mut map = PROCESS_FD_MAP.lock();
         let table = map.get_mut(&slot)?;
         let node = table.descriptors.remove(&fd)?;
-        let wake_pipe = close_pipe_end(&node);
-        (node, wake_pipe)
+        let wake_pipe = close_pipe_end(&node) || node.eventfd.is_some();
+        let released = super::flock::prune_closed_locks(&map);
+        (node, wake_pipe || released)
     };
     if wake_pipe {
         ostd::scheduler::wake_io_waiters();
     }
-    super::flock::release_fd_lock(slot, fd);
     Some(node)
 }
 
@@ -362,8 +366,9 @@ pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
             wake_pipe |= close_pipe_end(node);
         }
     }
+    let released = super::flock::prune_closed_locks(&map);
     drop(map);
-    if wake_pipe {
+    if wake_pipe || released {
         ostd::scheduler::wake_io_waiters();
     }
 }
@@ -392,11 +397,9 @@ pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
             }
         }
     }
+    let released = super::flock::prune_closed_locks(&map);
     drop(map);
-    for node in &closed {
-        super::flock::release_fd_lock(slot, node.fd);
-    }
-    if wake_pipe {
+    if wake_pipe || released || closed.iter().any(|node| node.eventfd.is_some()) {
         ostd::scheduler::wake_io_waiters();
     }
     closed
@@ -423,11 +426,11 @@ pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
                 }
             }
         }
+        wake_pipe |= super::flock::prune_closed_locks(&map);
     }
     if wake_pipe {
         ostd::scheduler::wake_io_waiters();
     }
-    super::flock::release_owner_locks(slot);
     orphans
 }
 
