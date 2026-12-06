@@ -47,7 +47,7 @@ ALPINE_TAR = os.path.join(BUILD_DIR, "alpine-v88.tar")
 SERIAL_LOG = os.path.join(BUILD_DIR, "v881_serial.log")
 QEMU_LOG = os.path.join(BUILD_DIR, "v881_qemu.log")
 QMP_PORT = 4528
-EXPECTED_VERSION = (8, 8, 1)
+MIN_VERSION = (8, 8, 1)
 ALPINE_MAIN_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64"
 
 
@@ -345,11 +345,11 @@ def main() -> int:
 
             boot_log = base.strip_ansi(base.read_serial())
             banner_ver = parse_banner_version(boot_log)
-            assert banner_ver == EXPECTED_VERSION, f"Expected FipSOs banner == {EXPECTED_VERSION}, got {banner_ver}"
+            assert banner_ver >= MIN_VERSION, f"Expected FipSOs banner >= {MIN_VERSION}, got {banner_ver}"
 
             uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
             ver = parse_version_tuple(uname_out)
-            assert ver == EXPECTED_VERSION, f"Expected version == {EXPECTED_VERSION}, got {ver}"
+            assert ver >= MIN_VERSION, f"Expected version >= {MIN_VERSION}, got {ver}"
             print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner v8.8.1)")
 
             # 1. Native POSIX probe + UsedFr delta == +0

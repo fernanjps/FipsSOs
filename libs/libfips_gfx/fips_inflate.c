@@ -44,14 +44,15 @@ static void br_align(bit_reader_t *br) {
     br->bit_cnt -= drop;
 }
 
-static int huff_build(huff_t *h, const uint8_t *lens, int num_syms) {
+static int huff_build(huff_t *h, const uint8_t *lens, int num_syms,
+                      int allow_single, int allow_empty) {
     uint16_t offs[MAX_BITS + 1];
     for (int i = 0; i <= MAX_BITS; i++) h->count[i] = 0;
     for (int i = 0; i < num_syms; i++) {
         if (lens[i] > MAX_BITS) return -1;
         h->count[lens[i]]++;
     }
-    if (h->count[0] == (uint16_t)num_syms) return 0;
+    if (h->count[0] == (uint16_t)num_syms) return allow_empty ? 0 : -1;
 
     int left = 1;
     for (int len = 1; len <= MAX_BITS; len++) {
@@ -59,6 +60,8 @@ static int huff_build(huff_t *h, const uint8_t *lens, int num_syms) {
         left -= (int)h->count[len];
         if (left < 0) return -1;
     }
+    if (left != 0 && !(allow_single && h->count[1] == 1 &&
+                       h->count[0] + 1 == num_syms)) return -1;
 
     offs[1] = 0;
     for (int len = 1; len < MAX_BITS; len++) {
@@ -79,7 +82,7 @@ static int huff_decode(bit_reader_t *br, const huff_t *h, int *out_sym) {
         if (br_bits(br, 1, &bit) != 0) return -1;
         code |= (int)bit;
         int cnt = (int)h->count[len];
-        if (code - cnt < first) {
+        if (code >= first && code - first < cnt) {
             *out_sym = (int)h->symbol[index + (code - first)];
             return 0;
         }
@@ -141,15 +144,15 @@ static int decode_codes(bit_reader_t *br, const huff_t *lit_h, const huff_t *dis
 }
 
 static int decode_fixed(bit_reader_t *br, uint8_t *dst, size_t dst_cap, size_t *out_pos) {
-    uint8_t ll[288], dl[30];
+    uint8_t ll[288], dl[32];
     for (int i = 0; i <= 143; i++) ll[i] = 8;
     for (int i = 144; i <= 255; i++) ll[i] = 9;
     for (int i = 256; i <= 279; i++) ll[i] = 7;
     for (int i = 280; i <= 287; i++) ll[i] = 8;
-    for (int i = 0; i < 30; i++) dl[i] = 5;
+    for (int i = 0; i < 32; i++) dl[i] = 5;
 
     huff_t lit_h, dist_h;
-    if (huff_build(&lit_h, ll, 288) != 0 || huff_build(&dist_h, dl, 30) != 0) {
+    if (huff_build(&lit_h, ll, 288, 0, 0) != 0 || huff_build(&dist_h, dl, 32, 0, 0) != 0) {
         return FIPS_INFLATE_ERR_DATA;
     }
     return decode_codes(br, &lit_h, &dist_h, dst, dst_cap, out_pos);
@@ -177,7 +180,7 @@ static int decode_dynamic(bit_reader_t *br, uint8_t *dst, size_t dst_cap, size_t
     }
 
     huff_t cl_h;
-    if (huff_build(&cl_h, cl_lens, 19) != 0) return FIPS_INFLATE_ERR_DATA;
+    if (huff_build(&cl_h, cl_lens, 19, 0, 0) != 0) return FIPS_INFLATE_ERR_DATA;
 
     uint8_t lens[MAX_LCODES + MAX_DCODES];
     int total = nlit + ndist;
@@ -207,7 +210,8 @@ static int decode_dynamic(bit_reader_t *br, uint8_t *dst, size_t dst_cap, size_t
     }
 
     huff_t lit_h, dist_h;
-    if (huff_build(&lit_h, lens, nlit) != 0 || huff_build(&dist_h, lens + nlit, ndist) != 0) {
+    if (lens[256] == 0 || huff_build(&lit_h, lens, nlit, 1, 0) != 0 ||
+        huff_build(&dist_h, lens + nlit, ndist, 1, 1) != 0) {
         return FIPS_INFLATE_ERR_DATA;
     }
     return decode_codes(br, &lit_h, &dist_h, dst, dst_cap, out_pos);
@@ -241,12 +245,12 @@ int fips_zlib_inflate(const uint8_t *src, size_t src_len,
         }
         if (btype == 0U) {
             br_align(&br);
-            if (br.byte_pos + 4U > br.len) return FIPS_INFLATE_ERR_DATA;
+            if (br.len - br.byte_pos < 4U) return FIPS_INFLATE_ERR_DATA;
             uint16_t len = (uint16_t)br.src[br.byte_pos] | ((uint16_t)br.src[br.byte_pos + 1U] << 8);
             uint16_t nlen = (uint16_t)br.src[br.byte_pos + 2U] | ((uint16_t)br.src[br.byte_pos + 3U] << 8);
             br.byte_pos += 4U;
             if ((uint16_t)(len ^ 0xFFFFU) != nlen) return FIPS_INFLATE_ERR_DATA;
-            if (br.byte_pos + len > br.len) return FIPS_INFLATE_ERR_DATA;
+            if (len > br.len - br.byte_pos) return FIPS_INFLATE_ERR_DATA;
             if (len > dst_cap - out_pos) return FIPS_INFLATE_ERR_OVER;
             for (uint16_t i = 0; i < len; i++) dst[out_pos++] = br.src[br.byte_pos++];
         } else if (btype == 1U) {
@@ -259,6 +263,7 @@ int fips_zlib_inflate(const uint8_t *src, size_t src_len,
             return FIPS_INFLATE_ERR_DATA;
         }
     } while (bfinal == 0U);
+    if (br.byte_pos != br.len) return FIPS_INFLATE_ERR_DATA;
 
     uint32_t expected = ((uint32_t)src[src_len - 4U] << 24) |
                         ((uint32_t)src[src_len - 3U] << 16) |

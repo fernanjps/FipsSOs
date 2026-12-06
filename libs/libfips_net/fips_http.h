@@ -22,7 +22,7 @@ typedef struct {
     const char *ca_path;      /* Optional CA PEM path for https:// */
     int insecure;             /* 0 = verify CA/SAN, 1 = skip verification */
     const char *content_type; /* Optional Content-Type for POST */
-    const char *extra_headers;/* Optional CRLF-terminated extra headers */
+    const char *extra_headers;/* Optional CRLF-terminated fields, excluding framing and routing headers */
     const void *body;         /* Optional request body */
     size_t body_len;          /* Request body length */
     uint32_t timeout_ms;      /* Connect timeout in ms (0 = default 5000) */

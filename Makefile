@@ -76,7 +76,7 @@ CXXFLAGS       := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack
 QEMU           := qemu-system-x86_64
 QEMU_FLAGS     := -M q35 -cpu max -smp 2 -m 512M -serial stdio -no-reboot -no-shutdown -drive id=satadisk,file=$(DISK_IMAGE),format=raw,if=none -device ide-hd,drive=satadisk,bus=ide.0 -netdev user,id=net0 -device e1000e,netdev=net0
 
-.PHONY: all build sdk_libs cpp_user c_user goose_user tcc_user initramfs iso usb run clean remote
+.PHONY: all build sdk_libs sdk_host_san cpp_user c_user goose_user tcc_user initramfs iso usb run clean remote
 
 all: build sdk_libs cpp_user c_user goose_user tcc_user
 
@@ -89,14 +89,24 @@ $(DISK_IMAGE):
 
 sdk_libs:
 	mkdir -p $(BUILD_DIR)/sdk_obj
-	for f in $(LIBFIPS_C_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_c -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
+	set -e; for f in $(LIBFIPS_C_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_c -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
 	ar rcs $(LIBFIPS_C_A) $(BUILD_DIR)/sdk_obj/fips_str.o $(BUILD_DIR)/sdk_obj/fips_sys.o $(BUILD_DIR)/sdk_obj/fips_thread.o
-	for f in $(TLS13_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_tls -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
+	set -e; for f in $(TLS13_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_tls -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
 	ar rcs $(LIBFIPS_TLS_A) $(BUILD_DIR)/sdk_obj/sha256_hkdf.o $(BUILD_DIR)/sdk_obj/chacha20_poly1305.o $(BUILD_DIR)/sdk_obj/x25519.o $(BUILD_DIR)/sdk_obj/rsa_verify.o $(BUILD_DIR)/sdk_obj/x509_verify.o $(BUILD_DIR)/sdk_obj/tls13_record.o $(BUILD_DIR)/sdk_obj/tls13_client.o
-	for f in $(LIBFIPS_NET_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_c -Ilibs/libfips_tls -Ilibs/libfips_net -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
+	set -e; for f in $(LIBFIPS_NET_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_c -Ilibs/libfips_tls -Ilibs/libfips_net -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
 	ar rcs $(LIBFIPS_NET_A) $(BUILD_DIR)/sdk_obj/fips_http.o $(BUILD_DIR)/sdk_obj/fips_json.o
-	for f in $(LIBFIPS_GFX_SRCS); do $(CC) -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -O2 -Wall -Wextra -Werror -Ilibs/libfips_gfx -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
+	set -e; for f in $(LIBFIPS_GFX_SRCS); do $(CC) -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -O2 -Wall -Wextra -Werror -Ilibs/libfips_gfx -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
 	ar rcs $(LIBFIPS_GFX_A) $(BUILD_DIR)/sdk_obj/fips_inflate.o $(BUILD_DIR)/sdk_obj/fips_png.o $(BUILD_DIR)/sdk_obj/fips_surface.o
+
+sdk_host_san:
+	mkdir -p $(BUILD_DIR)
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_gfx \
+		test_v891_sdk_host.c $(LIBFIPS_C_SRCS) $(LIBFIPS_NET_SRCS) $(TLS13_SRCS) $(LIBFIPS_GFX_SRCS) \
+		-Wl,--wrap=fips_mmap_anon -o $(BUILD_DIR)/test_v891_sdk_host
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+		python3 -u test_v891_sdk_host.py $(BUILD_DIR)/test_v891_sdk_host
 
 c_user: sdk_libs
 	mkdir -p $(BUILD_DIR)
@@ -164,7 +174,7 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
-	printf "[MOTD] Bienvenido a FipSOs v8.9 Framekernel (x86_64 SMP | FipSOs SDK: libfips_c, libfips_net, libfips_gfx)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "[MOTD] Bienvenido a FipSOs v8.9.1 Framekernel (x86_64 SMP | FipSOs SDK: libfips_c, libfips_net, libfips_gfx)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf

@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/mman.h>
@@ -104,7 +105,7 @@ int fips_poll_fd(int fd, short events, int timeout_ms) {
 
 int fips_tcp_connect_ipv4(const char *ip_str, uint16_t port, uint32_t timeout_ms) {
     if (!ip_str || port == 0) return -1;
-    struct sockaddr_in sa;
+    struct sockaddr_in sa = {0};
     sa.sin_family = AF_INET;
     sa.sin_port = htons(port);
     if (inet_pton(AF_INET, ip_str, &sa.sin_addr) != 1) {
@@ -120,7 +121,8 @@ int fips_tcp_connect_ipv4(const char *ip_str, uint16_t port, uint32_t timeout_ms
             close(fd);
             return -1;
         }
-        int rev = fips_poll_fd(fd, POLLOUT, timeout_ms > 0 ? (int)timeout_ms : 5000);
+        int timeout = timeout_ms > INT_MAX ? INT_MAX : (int)timeout_ms;
+        int rev = fips_poll_fd(fd, POLLOUT, timeout ? timeout : 5000);
         if (rev <= 0 || (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
             int so_err = 0;
             socklen_t slen = sizeof(so_err);
@@ -142,8 +144,9 @@ int fips_tcp_connect_ipv4(const char *ip_str, uint16_t port, uint32_t timeout_ms
     }
 
     int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) {
-        (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
     }
     return fd;
 }

@@ -387,6 +387,14 @@ de esa sonda y de una sesión interactiva de Alpine.
 - **Sonda SDK, Demo Gráfica y Suite E2E (`c_std_userland/v89_sdk_probe.c`, `cpp_userland/fips_sdk_demo.cpp`, `test_v89_native_sdk.py`):**
   - Creó `/bin/v89_sdk_probe.elf` y `/bin/fips_sdk_demo.elf` (ventana VMO con icono PNG decodificado + sombra + bisel + escalado bilineal), sincronizó `uname -r` (`8.9.0-FipSOs`) y banners a `FipSOs v8.9`, y verificó `test_v89_native_sdk.py` + `test_v86_pthreads_nonblock_tls13.py` en QEMU SMP con `UsedFr delta = +0 frames`.
 
+### v8.9.1 — Auditoría del SDK nativo
+
+- DEFLATE valida las tablas Huffman y los límites de entrada y salida. PNG comprueba los límites de chunks y confina la descompresión al tamaño de imagen esperado. BMP admite altura negativa para imágenes almacenadas de arriba abajo y rechaza offsets, cabeceras y dimensiones fuera de rango. Las superficies recortan antes de recorrer los píxeles y calculan coordenadas, áreas y pasos de interpolación en tipos de ancho suficiente.
+- HTTP valida los campos de la solicitud antes de conectar, comprueba el límite de la respuesta y libera el socket y el estado de la conexión por cada salida. HTTPS conserva la verificación de CA y SAN por defecto. El analizador JSON rechaza entradas cuyo tamaño no cabe en los offsets de sus tokens.
+- El mutex vuelve a comprobar su estado tras cada retorno de futex. La espera del hilo usa el despertar de `clear_child_tid` y `join` libera la pila. El arnés host fuerza un error de `clone` y comprueba que el mapeo se libera. La demo vuelve a incluir un PNG válido y destruye la ventana si falla la superficie o el envío IPC.
+- `uname -r` devuelve `8.9.1-FipSOs`. Los banners, la franja del framebuffer, el escritorio y el Panel Web muestran `v8.9.1`. La suite DHCP compara numéricamente el banner HTML y la versión de la API. La suite de Git acepta versiones a partir de `8.8.1`.
+- El arnés host pasó con ASan, LeakSanitizer y UBSan. En QEMU release con dos CPU, la sonda SDK, la demo con y sin servidor de ventanas, la suite de hilos y TLS, y las rutas DHCP LAN y fallback conservaron 9090 frames en cada tramo (`UsedFr delta = +0 frames`).
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

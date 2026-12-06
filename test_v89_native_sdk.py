@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 FipSOs v8.9 End-to-End Verification Suite (Native SDK: libfips_c, libfips_net, libfips_gfx):
-  1. Verifies uname -r >= (8, 9, 0) and FipSOs v8.9 banners in QEMU SMP (PROFILE=release).
+  1. Verifies uname -r >= (8, 9, 1) and FipSOs v8.9.1 banners in QEMU SMP (PROFILE=release).
   2. Runs /bin/v89_sdk_probe.elf against a real host OpenSSL TLS 1.3 server (10.0.2.2):
-     - libfips_c: 4 SMP CLONE_THREAD workers + futex mutex + monotonic clock
-     - libfips_net: HTTPS GET/POST JSON, Bearer auth, CA/SAN rejection, malformed/deep JSON rejection
+     - libfips_c: 4 SMP CLONE_THREAD workers + spurious futex wake + monotonic clock
+     - libfips_net: HTTPS GET/POST JSON, Bearer auth, CA rejection, malformed/deep JSON rejection
      - libfips_gfx: HTTPS PNG download + decode + alpha/shadow/bevel/bilinear scale + CRC/truncation rejection
      - UsedFr delta == +0 frames
   3. Launches FipSOs desktop (`gui`) + /bin/fips_sdk_demo.elf --auto-exit:
@@ -33,10 +33,11 @@ import test_v86_pthreads_nonblock_tls13 as v86
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 SATA_IMG = os.path.join(BUILD_DIR, "v89_test_sata.img")
-SERIAL_LOG = os.path.join(BUILD_DIR, "v89_e2e_serial.log")
-QEMU_LOG = os.path.join(BUILD_DIR, "v89_e2e_qemu.log")
+LOG_PREFIX = os.path.join(BUILD_DIR, os.environ.get("FIPSOS_V89_LOG_PREFIX", "v89_e2e"))
+SERIAL_LOG = f"{LOG_PREFIX}_serial.log"
+QEMU_LOG = f"{LOG_PREFIX}_qemu.log"
 QMP_PORT = 4529
-MIN_VERSION = (8, 9, 0)
+MIN_VERSION = (8, 9, 1)
 
 
 def make_test_png_16x16() -> bytes:
@@ -134,8 +135,8 @@ def launch_qemu_v89() -> subprocess.Popen:
         "-qmp", f"tcp:127.0.0.1:{QMP_PORT},server,nowait",
         "-display", "none",
     ]
-    log_fh = open(QEMU_LOG, "wb")
-    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
+    with open(QEMU_LOG, "wb") as log_fh:
+        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
     time.sleep(1.5)
     return proc
 
@@ -178,7 +179,7 @@ def main() -> int:
             uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
             ver = v86.parse_version_tuple(uname_out)
             assert ver >= MIN_VERSION, f"Expected version >= {MIN_VERSION}, got {ver}"
-            print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner >= v8.9)")
+            print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner >= v8.9.1)")
 
             # 1. Run /bin/v89_sdk_probe.elf + UsedFr delta == +0
             used_before_probe = v73.parse_used_frames(qmp)
@@ -201,7 +202,13 @@ def main() -> int:
             assert delta_probe == 0, f"Frame leak in v89_sdk_probe! delta={delta_probe}"
             print("[PASS] /bin/v89_sdk_probe.elf passed all SDK checks (UsedFr delta = +0)")
 
-            # 2. Launch desktop (`gui`) + `/bin/fips_sdk_demo.elf --auto-exit`, verify render & close + UsedFr delta == +0
+            used_before_ipc = v73.parse_used_frames(qmp)
+            v73.run_cli_cmd(qmp, "/bin/fips_sdk_demo.elf", "Error conectando con servidor de ventanas")
+            used_after_ipc = v73.parse_used_frames(qmp)
+            assert used_after_ipc == used_before_ipc, (used_before_ipc, used_after_ipc)
+            print(f"[PASS] Demo sin servidor de ventanas, UsedFr delta = +0 frames ({used_before_ipc} -> {used_after_ipc})")
+
+            # Launch the desktop and verify the demo renders and closes without leaking frames.
             used_before_gui = v73.parse_used_frames(qmp)
             qmp.send_text("/bin/fips_sdk_demo.elf --auto-exit ")
             qmp.cmd("send-key", {"keys": [{"type": "qcode", "data": "shift"}, {"type": "qcode", "data": "7"}]})
@@ -225,10 +232,11 @@ def main() -> int:
             delta_gui = used_after_gui - used_before_gui
             print(f"[INFO] UsedFr across gui + fips_sdk_demo: {used_before_gui} -> {used_after_gui} (delta={delta_gui:+d})")
             assert delta_gui == 0, f"Frame leak in gui + fips_sdk_demo! delta={delta_gui}"
-            print("[PASS] ALL FipSOs v8.9 E2E CHECKS PASSED (UsedFr delta = +0 frames)")
+            print("[PASS] ALL FipSOs v8.9.1 E2E CHECKS PASSED (UsedFr delta = +0 frames)")
             return 0
         finally:
             httpd.shutdown()
+            httpd.server_close()
             if qmp is not None:
                 try:
                     qmp.close()
@@ -240,6 +248,7 @@ def main() -> int:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait()
 
 
 if __name__ == "__main__":

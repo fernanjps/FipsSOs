@@ -3,12 +3,13 @@
 #include "fips_sys.h"
 #include "tls13_client.h"
 
-#include <ctype.h>
 #include <errno.h>
-#include <signal.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 typedef struct {
@@ -24,7 +25,7 @@ static ssize_t tr_write(http_tr_t *tr, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t off = 0;
     while (off < len) {
-        ssize_t w = write(tr->fd, p + off, len - off);
+        ssize_t w = send(tr->fd, p + off, len - off, MSG_NOSIGNAL);
         if (w < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -48,7 +49,7 @@ static ssize_t tr_read(http_tr_t *tr, void *buf, size_t len) {
 
 int fips_http_parse_url(const char *url, int *is_https, char *host, size_t host_cap,
                         uint16_t *port, char *path, size_t path_cap) {
-    if (!url || !is_https || !host || !port || !path) return -1;
+    if (!url || !is_https || !host || !port || !path || path_cap < 2U) return -1;
     const char *p = NULL;
     if (strncmp(url, "https://", 8) == 0) {
         *is_https = 1;
@@ -69,6 +70,10 @@ int fips_http_parse_url(const char *url, int *is_https, char *host, size_t host_
     }
     size_t hlen = (size_t)((colon ? colon : host_end) - p);
     if (hlen == 0 || hlen >= host_cap) return -1;
+    for (size_t i = 0; i < hlen; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c <= 0x20u || c == 0x7fu) return -1;
+    }
     memcpy(host, p, hlen);
     host[hlen] = '\0';
 
@@ -92,12 +97,42 @@ int fips_http_parse_url(const char *url, int *is_https, char *host, size_t host_
     return 0;
 }
 
+static int token_char(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') || (c != 0 && strchr("!#$%&'*+-.^_`|~", c) != NULL);
+}
+
+static int field_value_valid(const char *value, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)value[i];
+        if ((c < 0x20u && c != '\t') || c == 0x7fu) return 0;
+    }
+    return 1;
+}
+
+static int extra_headers_valid(const char *line) {
+    while (*line) {
+        const char *colon = line;
+        while (token_char((unsigned char)*colon)) colon++;
+        if (colon == line || *colon != ':') return 0;
+        size_t name_len = (size_t)(colon - line);
+        const char *reserved[] = { "Host", "Content-Length", "Transfer-Encoding", "Connection" };
+        for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
+            if (name_len == strlen(reserved[i]) && strncasecmp(line, reserved[i], name_len) == 0) return 0;
+        }
+        const char *value = colon + 1;
+        const char *end = value + strcspn(value, "\r\n");
+        if (end[0] != '\r' || end[1] != '\n' || !field_value_valid(value, (size_t)(end - value))) return 0;
+        line = end + 2;
+    }
+    return 1;
+}
+
 static int parse_field(char *line, char **value) {
     char *colon = strchr(line, ':');
     if (!colon || colon == line) return -1;
     for (char *p = line; p < colon; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (!isalnum(c) && !strchr("!#$%&'*+-.^_`|~", c)) return -1;
+        if (!token_char((unsigned char)*p)) return -1;
     }
     *colon = '\0';
     char *start = colon + 1;
@@ -105,9 +140,7 @@ static int parse_field(char *line, char **value) {
     char *end = start + strlen(start);
     while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
     *end = '\0';
-    for (const unsigned char *p = (const unsigned char *)start; *p; p++) {
-        if ((*p < 0x20u && *p != '\t') || *p == 0x7fu) return -1;
-    }
+    if (!field_value_valid(start, (size_t)(end - start))) return -1;
     *value = start;
     return 0;
 }
@@ -186,6 +219,10 @@ static int body_line(body_reader_t *r, char *line, size_t cap) {
 }
 
 static int stream_body(body_reader_t *r, size_t remaining, int has_length) {
+    if (has_length && r->max_bytes > 0 && remaining > r->max_bytes - r->total_delivered) {
+        r->overflowed = 1;
+        return -1;
+    }
     while (!has_length || remaining != 0) {
         if (r->pos == r->len) {
             int n = body_fill(r);
@@ -193,7 +230,8 @@ static int stream_body(body_reader_t *r, size_t remaining, int has_length) {
         }
         size_t take = r->len - r->pos;
         if (has_length && take > remaining) take = remaining;
-        if (r->max_bytes > 0 && take > r->max_bytes - r->total_delivered) {
+        if (take > SIZE_MAX - r->total_delivered ||
+            (r->max_bytes > 0 && take > r->max_bytes - r->total_delivered)) {
             r->overflowed = 1;
             return -1;
         }
@@ -235,10 +273,11 @@ static int decode_chunked(body_reader_t *r) {
 
 int fips_http_stream(const fips_http_req_t *req, fips_http_sink_fn sink, void *sink_ctx,
                      int *out_status, int *out_tls_err) {
-    if (!req || !req->url) return FIPS_HTTP_ERR_ARG;
     if (out_status) *out_status = 0;
     if (out_tls_err) *out_tls_err = 0;
-    signal(SIGPIPE, SIG_IGN);
+    if (!req || !req->url || (!req->body && req->body_len != 0) || req->body_len > SSIZE_MAX) {
+        return FIPS_HTTP_ERR_ARG;
+    }
 
     int is_https = 0;
     uint16_t port = 0;
@@ -248,89 +287,97 @@ int fips_http_stream(const fips_http_req_t *req, fips_http_sink_fn sink, void *s
     }
 
     const char *method = (req->method && req->method[0]) ? req->method : "GET";
-    int fd = fips_tcp_connect_ipv4(host, port, req->timeout_ms ? req->timeout_ms : 5000U);
-    if (fd < 0) return FIPS_HTTP_ERR_CONNECT;
-
-    static http_tr_t tr;
-    memset(&tr, 0, sizeof(tr));
-    tr.is_https = is_https;
-    tr.fd = fd;
-
-    if (is_https) {
-        int rc = fips_tls_connect(&tr.tls, fd, host, req->ca_path, req->insecure);
-        if (out_tls_err) *out_tls_err = rc;
-        if (rc != FIPS_TLS_OK) {
-            close(fd);
-            return (rc == FIPS_TLS_ERR_CERT || rc == FIPS_TLS_ERR_VERIFY)
-                ? FIPS_HTTP_ERR_TLS_CERT
-                : FIPS_HTTP_ERR_TLS_IO;
-        }
+    for (const unsigned char *p = (const unsigned char *)method; *p; p++) {
+        if (!token_char(*p)) return FIPS_HTTP_ERR_ARG;
     }
-
     char hdr_req[2048];
-    const char *ua = (req->user_agent && req->user_agent[0]) ? req->user_agent : "libfips_net/8.9";
+    const char *ua = (req->user_agent && req->user_agent[0]) ? req->user_agent : "libfips_net/8.9.1";
+    const char *ct = (req->content_type && req->content_type[0]) ? req->content_type : "application/octet-stream";
+    const char *extra = req->extra_headers ? req->extra_headers : "";
+    if (!field_value_valid(ua, strlen(ua)) || !field_value_valid(ct, strlen(ct)) ||
+        !extra_headers_valid(extra)) return FIPS_HTTP_ERR_ARG;
+
     int n = 0;
-    if (req->body && req->body_len > 0) {
-        const char *ct = (req->content_type && req->content_type[0]) ? req->content_type : "application/octet-stream";
+    if (req->body_len > 0) {
         n = snprintf(hdr_req, sizeof(hdr_req),
                      "%s %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: %s\r\n"
                      "Content-Type: %s\r\nContent-Length: %zu\r\n%sConnection: close\r\n\r\n",
-                     method, path, host, (unsigned)port, ua, ct, req->body_len,
-                     req->extra_headers ? req->extra_headers : "");
+                     method, path, host, (unsigned)port, ua, ct, req->body_len, extra);
     } else {
         n = snprintf(hdr_req, sizeof(hdr_req),
                      "%s %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: %s\r\n%sConnection: close\r\n\r\n",
-                     method, path, host, (unsigned)port, ua,
-                     req->extra_headers ? req->extra_headers : "");
+                     method, path, host, (unsigned)port, ua, extra);
     }
-    if (n <= 0 || (size_t)n >= sizeof(hdr_req) || tr_write(&tr, hdr_req, (size_t)n) != n ||
-        (req->body && req->body_len > 0 && tr_write(&tr, req->body, req->body_len) != (ssize_t)req->body_len)) {
-        if (is_https) fips_tls_close(&tr.tls);
+    if (n <= 0 || (size_t)n >= sizeof(hdr_req)) return FIPS_HTTP_ERR_ARG;
+
+    int fd = fips_tcp_connect_ipv4(host, port, req->timeout_ms);
+    if (fd < 0) return FIPS_HTTP_ERR_CONNECT;
+    /* Keep TLS and I/O buffers per request without growing the caller's stack. */
+    struct {
+        http_tr_t tr;
+        body_reader_t reader;
+    } *state = calloc(1, sizeof(*state));
+    if (!state) {
         close(fd);
         return FIPS_HTTP_ERR_TLS_IO;
     }
+    http_tr_t *tr = &state->tr;
+    body_reader_t *reader = &state->reader;
+    tr->is_https = is_https;
+    tr->fd = fd;
+    int rc = FIPS_HTTP_ERR_TLS_IO;
 
-    static uint8_t hdr_buf[16384];
-    size_t hlen = 0, hdr_end = 0, scan = 0;
-    while (hdr_end == 0 && hlen < sizeof(hdr_buf)) {
-        ssize_t r = tr_read(&tr, hdr_buf + hlen, sizeof(hdr_buf) - hlen);
+    if (is_https) {
+        int tls_rc = fips_tls_connect(&tr->tls, fd, host, req->ca_path, req->insecure);
+        if (out_tls_err) *out_tls_err = tls_rc;
+        if (tls_rc != FIPS_TLS_OK) {
+            if (tls_rc == FIPS_TLS_ERR_CERT || tls_rc == FIPS_TLS_ERR_VERIFY) rc = FIPS_HTTP_ERR_TLS_CERT;
+            goto done;
+        }
+    }
+    if (tr_write(tr, hdr_req, (size_t)n) != n ||
+        (req->body_len > 0 && tr_write(tr, req->body, req->body_len) != (ssize_t)req->body_len)) {
+        goto done;
+    }
+
+    size_t hdr_end = 0, scan = 0;
+    while (hdr_end == 0 && reader->len < sizeof(reader->buf)) {
+        ssize_t r = tr_read(tr, reader->buf + reader->len, sizeof(reader->buf) - reader->len);
         if (r <= 0) break;
-        hlen += (size_t)r;
-        for (; scan + 3u < hlen; scan++) {
-            if (memcmp(hdr_buf + scan, "\r\n\r\n", 4u) == 0) {
+        reader->len += (size_t)r;
+        for (; scan + 3u < reader->len; scan++) {
+            if (memcmp(reader->buf + scan, "\r\n\r\n", 4u) == 0) {
                 hdr_end = scan + 4u;
                 break;
             }
         }
     }
 
-    http_hdr_meta_t meta;
-    memset(&meta, 0, sizeof(meta));
-    int body_rc = -1;
-    int overflowed = 0;
-    if (hdr_end != 0 && !memchr(hdr_buf, '\0', hdr_end)) {
-        hdr_buf[hdr_end - 2u] = '\0';
-        if (parse_headers((char *)hdr_buf, &meta) == 0) {
-            if (out_status) *out_status = meta.status;
-            static body_reader_t reader;
-            memset(&reader, 0, sizeof(reader));
-            reader.tr = &tr;
-            reader.len = hlen - hdr_end;
-            reader.max_bytes = req->max_response_bytes;
-            reader.sink = sink;
-            reader.sink_ctx = sink_ctx;
-            memcpy(reader.buf, hdr_buf + hdr_end, reader.len);
-            if (meta.status == 204 || meta.status == 304) body_rc = 0;
-            else if (meta.chunked) body_rc = decode_chunked(&reader);
-            else body_rc = stream_body(&reader, meta.content_length, meta.has_length);
-            overflowed = reader.overflowed;
-        }
-    }
+    http_hdr_meta_t meta = {0};
+    rc = FIPS_HTTP_ERR_PROTO;
+    if (hdr_end == 0 || memchr(reader->buf, '\0', hdr_end)) goto done;
+    reader->buf[hdr_end - 2u] = '\0';
+    if (parse_headers((char *)reader->buf, &meta) != 0) goto done;
+    if (out_status) *out_status = meta.status;
 
-    if (is_https) fips_tls_close(&tr.tls);
+    reader->tr = tr;
+    reader->pos = hdr_end;
+    reader->max_bytes = req->max_response_bytes;
+    reader->sink = sink;
+    reader->sink_ctx = sink_ctx;
+    int body_rc = 0;
+    if (meta.status != 204 && meta.status != 304 && strcmp(method, "HEAD") != 0) {
+        body_rc = meta.chunked ? decode_chunked(reader) :
+            stream_body(reader, meta.content_length, meta.has_length);
+    }
+    if (body_rc == 0) rc = FIPS_HTTP_OK;
+    else if (reader->overflowed) rc = FIPS_HTTP_ERR_OVERFLOW;
+
+done:
+    if (is_https) fips_tls_close(&tr->tls);
     close(fd);
-    if (overflowed) return FIPS_HTTP_ERR_OVERFLOW;
-    return (body_rc == 0) ? FIPS_HTTP_OK : FIPS_HTTP_ERR_PROTO;
+    free(state);
+    return rc;
 }
 
 typedef struct {

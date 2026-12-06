@@ -50,15 +50,16 @@ int fips_png_decode(const uint8_t *data, size_t len,
     }
 
     size_t pos = 8U;
-    int saw_ihdr = 0, saw_iend = 0;
+    int saw_ihdr = 0, saw_iend = 0, idat_ended = 0;
     uint32_t w = 0, h = 0;
     uint8_t depth = 0, ctype = 0;
     size_t idat_len = 0;
 
-    while (pos + 12U <= len) {
+    while (len - pos >= 12U) {
         uint32_t clen = read_be32(data + pos);
         const uint8_t *ctype_ptr = data + pos + 4U;
-        if ((size_t)clen > len - (pos + 12U)) return -1;
+        if (clen > 0x7FFFFFFFU || (size_t)clen > len - pos - 12U) return -1;
+        if (!saw_ihdr && !tag_eq(ctype_ptr, 'I', 'H', 'D', 'R')) return -1;
         uint32_t expected_crc = read_be32(data + pos + 8U + clen);
         if (crc32_chunk(ctype_ptr, 4U + (size_t)clen) != expected_crc) return -1;
 
@@ -75,13 +76,15 @@ int fips_png_decode(const uint8_t *data, size_t len,
             if (cdata[10] != 0U || cdata[11] != 0U || cdata[12] != 0U) return -1;
             saw_ihdr = 1;
         } else if (tag_eq(ctype_ptr, 'I', 'D', 'A', 'T')) {
-            if (!saw_ihdr || saw_iend) return -1;
+            if (idat_ended) return -1;
             if ((size_t)clen > scratch_cap - idat_len) return -1;
             for (size_t i = 0; i < (size_t)clen; i++) scratch[idat_len++] = cdata[i];
         } else if (tag_eq(ctype_ptr, 'I', 'E', 'N', 'D')) {
-            if (!saw_ihdr || clen != 0U) return -1;
+            if (clen != 0U || len - pos != 12U) return -1;
             saw_iend = 1;
             break;
+        } else if (idat_len != 0U) {
+            idat_ended = 1;
         }
         pos += 12U + (size_t)clen;
     }
@@ -91,11 +94,11 @@ int fips_png_decode(const uint8_t *data, size_t len,
     size_t bpp = (ctype == 6U) ? 4U : 3U;
     size_t row_bytes = (size_t)w * bpp;
     size_t raw_needed = (size_t)h * (row_bytes + 1U);
-    if (idat_len + raw_needed > scratch_cap) return -1;
+    if (raw_needed > scratch_cap - idat_len) return -1;
 
     uint8_t *raw = scratch + idat_len;
     size_t raw_out = 0;
-    if (fips_zlib_inflate(scratch, idat_len, raw, scratch_cap - idat_len, &raw_out) != FIPS_INFLATE_OK) {
+    if (fips_zlib_inflate(scratch, idat_len, raw, raw_needed, &raw_out) != FIPS_INFLATE_OK) {
         return -1;
     }
     if (raw_out != raw_needed) return -1;
@@ -142,7 +145,7 @@ int fips_bmp_decode(const uint8_t *data, size_t len,
     if (data[0] != 'B' || data[1] != 'M') return -1;
     uint32_t pix_off = read_le32(data + 10U);
     uint32_t dib_sz = read_le32(data + 14U);
-    if (dib_sz < 40U || pix_off < 14U + dib_sz || pix_off >= len) return -1;
+    if (dib_sz < 40U || pix_off < 14U || dib_sz > pix_off - 14U || pix_off >= len) return -1;
 
     int32_t raw_w = (int32_t)read_le32(data + 18U);
     int32_t raw_h = (int32_t)read_le32(data + 22U);
@@ -154,7 +157,7 @@ int fips_bmp_decode(const uint8_t *data, size_t len,
 
     int top_down = raw_h < 0;
     uint32_t w = (uint32_t)raw_w;
-    uint32_t h = (uint32_t)(top_down ? -raw_h : raw_h);
+    uint32_t h = (uint32_t)(top_down ? -(int64_t)raw_h : raw_h);
     if (w > FIPS_IMG_MAX_DIM || h > FIPS_IMG_MAX_DIM) return -1;
     if ((size_t)w * (size_t)h > max_pixels || (size_t)w * (size_t)h > FIPS_IMG_MAX_PIXELS) return -1;
 

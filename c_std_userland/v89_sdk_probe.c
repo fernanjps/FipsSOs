@@ -6,9 +6,12 @@
 #include "fips_png.h"
 #include "fips_surface.h"
 
+#include <linux/futex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 static fips_mutex_t g_mtx = FIPS_MUTEX_INIT;
 static volatile long g_counter = 0;
@@ -26,19 +29,35 @@ static int worker_fn(void *arg) {
 static int test_c_threads(void) {
     uint64_t t0 = fips_monotonic_ms();
     fips_thread_t thrs[4];
-    for (int i = 0; i < 4; i++) {
-        if (fips_thread_spawn(&thrs[i], worker_fn, NULL) != 0) {
-            fprintf(stderr, "FAIL fips_thread_spawn %d\n", i);
-            return 1;
+    int started = 0, failed = 0;
+    fips_mutex_lock(&g_mtx);
+    while (started < 4) {
+        if (fips_thread_spawn(&thrs[started], worker_fn, NULL) != 0) {
+            fprintf(stderr, "FAIL fips_thread_spawn %d\n", started);
+            failed = 1;
+            break;
         }
+        started++;
     }
-    for (int i = 0; i < 4; i++) {
+    long woke = 0;
+    for (int i = 0; started == 4 && woke == 0 && i < 100; i++) {
+        woke = syscall(SYS_futex, &g_mtx.state, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+        if (woke == 0) fips_sleep_ms(1);
+    }
+    if (woke != 1 || g_counter != 0) {
+        fprintf(stderr, "FAIL spurious futex wake (%ld)\n", woke);
+        failed = 1;
+    }
+    fips_mutex_unlock(&g_mtx);
+    for (int i = 0; i < started; i++) {
         int rc = 0;
-        if (fips_thread_join(&thrs[i], &rc) != 0 || rc != 42) {
+        if (fips_thread_join(&thrs[i], &rc) != 0 || rc != 42 ||
+            thrs[i].stack_base != NULL || thrs[i].stack_size != 0) {
             fprintf(stderr, "FAIL fips_thread_join %d rc=%d\n", i, rc);
-            return 1;
+            failed = 1;
         }
     }
+    if (failed) return 1;
     uint64_t t1 = fips_monotonic_ms();
     if (g_counter != 8000L || t1 < t0) {
         fprintf(stderr, "FAIL counter=%ld t0=%llu t1=%llu\n",
@@ -93,7 +112,8 @@ static int test_net_json(const char *port, const char *ca_path) {
     char sdk_s[32], lib0_s[32];
     int64_t ver_n = 0;
     int ok_b = 0;
-    if (fips_json_unescape_str((const char *)resp.body, &toks[sdk_idx], sdk_s, sizeof(sdk_s)) != 0 ||
+    if (sdk_idx < 0 || ver_idx < 0 || ok_idx < 0 || lib0 < 0 ||
+        fips_json_unescape_str((const char *)resp.body, &toks[sdk_idx], sdk_s, sizeof(sdk_s)) != 0 ||
         strcmp(sdk_s, "FipSOs") != 0 ||
         fips_json_get_i64((const char *)resp.body, &toks[ver_idx], &ver_n) != 0 || ver_n != 89 ||
         fips_json_get_bool((const char *)resp.body, &toks[ok_idx], &ok_b) != 0 || ok_b != 1 ||
@@ -133,7 +153,8 @@ static int test_net_json(const char *port, const char *ca_path) {
     }
     int echo_idx = fips_json_obj_get((const char *)resp.body, toks, ntok, 0, "echo_action");
     char echo_s[32];
-    if (fips_json_unescape_str((const char *)resp.body, &toks[echo_idx], echo_s, sizeof(echo_s)) != 0 ||
+    if (echo_idx < 0 ||
+        fips_json_unescape_str((const char *)resp.body, &toks[echo_idx], echo_s, sizeof(echo_s)) != 0 ||
         strcmp(echo_s, "ping") != 0) {
         fprintf(stderr, "FAIL POST /api/echo response mismatch\n");
         return 1;

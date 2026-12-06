@@ -29,6 +29,7 @@ void fips_mutex_init(fips_mutex_t *m);
 void fips_mutex_lock(fips_mutex_t *m);
 void fips_mutex_unlock(fips_mutex_t *m);
 
+/* Keep thr alive through join. The callback uses the SDK TLS block, not libc pthread TLS. */
 int fips_thread_spawn(fips_thread_t *thr, int (*fn)(void *), void *arg);
 int fips_thread_join(fips_thread_t *thr, int *out_rc);
 

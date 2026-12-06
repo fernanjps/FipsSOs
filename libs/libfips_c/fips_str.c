@@ -46,7 +46,7 @@ void fips_buf_init(fips_buf_t *b, char *storage, size_t cap) {
 }
 
 int fips_buf_append(fips_buf_t *b, const void *src, size_t len) {
-    if (!b || !b->data || b->cap == 0) return -1;
+    if (!b || !b->data || b->cap == 0 || (!src && len != 0)) return -1;
     if (len == 0) return 0;
     if (b->overflow || len > (b->cap - 1) - b->len) {
         b->overflow = 1;
@@ -130,7 +130,7 @@ int fips_parse_i64(const char *s, size_t len, int64_t *out) {
 
 int fips_parse_hex_u32(const char *s, size_t len, uint32_t *out) {
     uint64_t v = 0;
-    if (fips_parse_u64(s, len, 16U, &v) != 0 || v > UINT32_MAX) return -1;
+    if (!out || fips_parse_u64(s, len, 16U, &v) != 0 || v > UINT32_MAX) return -1;
     *out = (uint32_t)v;
     return 0;
 }

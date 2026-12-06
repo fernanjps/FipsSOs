@@ -3,12 +3,12 @@
 #include "fips_sys.h"
 
 #include <errno.h>
+#include <linux/futex.h>
 #include <string.h>
 #include <sys/syscall.h>
-#include <unistd.h>
 
-#define FIPS_FUTEX_WAIT_PRIVATE 128UL
-#define FIPS_FUTEX_WAKE_PRIVATE 129UL
+#define FIPS_STRINGIFY_IMPL(n) #n
+#define FIPS_STRINGIFY(n) FIPS_STRINGIFY_IMPL(n)
 
 #define FIPS_CLONE_FLAGS (0x00000100UL | 0x00000200UL | 0x00000400UL | 0x00000800UL | \
                           0x00010000UL | 0x00080000UL | 0x00100000UL | 0x00200000UL | 0x01000000UL)
@@ -18,8 +18,19 @@
 extern long __fips_clone_thread(
     unsigned long flags, void *stack_top, int *ptid, int *ctid,
     unsigned long tls, int (*fn)(void *), void *arg);
+extern long __fips_thread_futex(volatile void *word, int op, int val);
 
+/* These entry points return raw syscall results without accessing libc TLS. */
 __asm__(
+".global __fips_thread_futex\n"
+".hidden __fips_thread_futex\n"
+"__fips_thread_futex:\n"
+"    xor %r10d, %r10d\n"
+"    xor %r8d, %r8d\n"
+"    xor %r9d, %r9d\n"
+"    mov $" FIPS_STRINGIFY(SYS_futex) ", %eax\n"
+"    syscall\n"
+"    ret\n"
 ".global __fips_clone_thread\n"
 "__fips_clone_thread:\n"
 "    mov 8(%rsp), %rax\n"
@@ -53,24 +64,14 @@ void fips_mutex_lock(fips_mutex_t *m) {
     if (__atomic_compare_exchange_n(&m->state, &expected, 1U, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         return;
     }
-    for (;;) {
-        uint32_t cur = __atomic_load_n(&m->state, __ATOMIC_RELAXED);
-        if (cur == 2U || __atomic_compare_exchange_n(&m->state, &cur, 2U, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            if (cur != 0U) {
-                (void)syscall(SYS_futex, (long)&m->state, (long)FIPS_FUTEX_WAIT_PRIVATE, 2L, 0L, 0L, 0L);
-            }
-        }
-        expected = 0U;
-        if (__atomic_compare_exchange_n(&m->state, &expected, 2U, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            return;
-        }
+    while (__atomic_exchange_n(&m->state, 2U, __ATOMIC_ACQUIRE) != 0U) {
+        (void)__fips_thread_futex(&m->state, FUTEX_WAIT_PRIVATE, 2);
     }
 }
 
 void fips_mutex_unlock(fips_mutex_t *m) {
-    if (__atomic_fetch_sub(&m->state, 1U, __ATOMIC_RELEASE) != 1U) {
-        __atomic_store_n(&m->state, 0U, __ATOMIC_RELEASE);
-        (void)syscall(SYS_futex, (long)&m->state, (long)FIPS_FUTEX_WAKE_PRIVATE, 1L, 0L, 0L, 0L);
+    if (__atomic_exchange_n(&m->state, 0U, __ATOMIC_RELEASE) == 2U) {
+        (void)__fips_thread_futex(&m->state, FUTEX_WAKE_PRIVATE, 1);
     }
 }
 
@@ -106,7 +107,7 @@ int fips_thread_spawn(fips_thread_t *thr, int (*fn)(void *), void *arg) {
     );
     if (tid <= 0) {
         (void)fips_munmap(stk, FIPS_THREAD_STACK_BYTES);
-        thr->stack_base = NULL;
+        memset(thr, 0, sizeof(*thr));
         return -1;
     }
     return 0;
@@ -117,12 +118,14 @@ int fips_thread_join(fips_thread_t *thr, int *out_rc) {
     for (;;) {
         int cur = __atomic_load_n(&thr->ctid, __ATOMIC_ACQUIRE);
         if (cur == 0) break;
-        (void)syscall(SYS_futex, (long)&thr->ctid, (long)FIPS_FUTEX_WAIT_PRIVATE, (long)cur, 0L, 0L, 0L);
+        /* Linux clear_child_tid wakes FUTEX_WAIT without the PRIVATE flag. */
+        long rc = __fips_thread_futex(&thr->ctid, FUTEX_WAIT, cur);
+        if (rc < 0 && rc != -EINTR && rc != -EAGAIN) return -1;
     }
+    if (fips_munmap(thr->stack_base, thr->stack_size) != 0) return -1;
     if (out_rc) {
         *out_rc = __atomic_load_n(&thr->exit_code, __ATOMIC_ACQUIRE);
     }
-    (void)fips_munmap(thr->stack_base, thr->stack_size);
     thr->stack_base = NULL;
     thr->stack_size = 0;
     return 0;

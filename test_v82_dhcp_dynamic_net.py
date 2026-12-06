@@ -20,7 +20,7 @@ SATA_DISK = f"{LOG_PREFIX}_test_sata.img"
 SERIAL_LOG = f"{LOG_PREFIX}_serial.log"
 QEMU_LOG = f"{LOG_PREFIX}_qemu.log"
 
-VERSION = (8, 2, 1)
+MIN_VERSION = (8, 2, 0)
 DHCP_IP = "192.168.76.50"
 STATIC_IP = "192.168.76.77"
 MASK = "255.255.255.0"
@@ -74,10 +74,10 @@ def query_used_frames(uart: socket.socket, tag: str) -> int:
     return (int(m_tot.group(1)) - int(m_free.group(1))) // 4
 
 
-def parse_version_tuple(text: str) -> tuple[int, int, int]:
-    m = re.search(r"(\d+)\.(\d+)\.(\d+)-FipSOs", text)
+def parse_version_tuple(text: str, pattern: str = r"(\d+)\.(\d+)(?:\.(\d+))?-FipSOs") -> tuple[int, int, int]:
+    m = re.search(pattern, text)
     assert m, f"Could not parse FipSOs version from:\n{text}"
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or "0"))
 
 
 def http_req(
@@ -181,7 +181,7 @@ def assert_panel(port, headers, ip, mode, gateway, dns):
     status, body = http_req(port, "GET", "/api/status", headers)
     assert status == 200, (status, body)
     result = json.loads(body)
-    assert parse_version_tuple(result["version"]) == VERSION, result["version"]
+    assert parse_version_tuple(result["version"]) >= MIN_VERSION, result["version"]
     assert result["net_mode"] == mode, result
     for key, value in {"ip": ip, "netmask": MASK, "gateway": gateway, "dns": dns, "net_mode": mode}.items():
         assert result["drivers"][key] == value, result["drivers"]
@@ -211,7 +211,7 @@ def test_lan():
     )
     with boot_qemu(netdev, uart_port, QEMU_LOG) as uart:
         assert f"DHCPACK confirmado: IP={DHCP_IP}" in read_log()
-        assert parse_version_tuple(run_shell_cmd(uart, "uname -r", "V821_UNAME")) >= VERSION
+        assert parse_version_tuple(run_shell_cmd(uart, "uname -r", "V821_UNAME")) >= MIN_VERSION
         assert_config(uart, "V821_BOOT", DHCP_IP, "dhcp", DHCP_GW, DHCP_DNS)
         print(f"[v8.2.1] DHCP on custom LAN PASS ({DHCP_IP}/{MASK})")
 
@@ -221,7 +221,10 @@ def test_lan():
         print("[v8.2.1] ioctl without CAP_NET PASS (-EACCES for status, DHCP and static)")
         headers = start_panel(uart)
         status, body = http_req(dhcp_port, "GET", "/")
-        assert status == 200 and b"FipSOs v8.2.1" in body, (status, body[:80])
+        assert status == 200, (status, body[:80])
+        assert parse_version_tuple(
+            body.decode("utf-8"), r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))?\b"
+        ) >= MIN_VERSION, body[:500]
         assert_panel(dhcp_port, headers, DHCP_IP, "dhcp", DHCP_GW, DHCP_DNS)
 
         status, _ = post_config(dhcp_port, {}, b"malformed")

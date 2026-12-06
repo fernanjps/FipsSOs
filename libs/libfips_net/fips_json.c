@@ -1,4 +1,5 @@
 #include "fips_json.h"
+#include <limits.h>
 #include <string.h>
 
 typedef struct {
@@ -178,7 +179,7 @@ static int parse_value(jparser_t *p, int parent) {
 }
 
 int fips_json_parse(const char *src, size_t len, fips_json_tok_t *tokens, int tok_cap, int *out_count) {
-    if (!src || !tokens || tok_cap <= 0 || !out_count) return -1;
+    if (!src || !tokens || tok_cap <= 0 || !out_count || len > INT_MAX) return -1;
     jparser_t p = { src, len, 0, tokens, tok_cap, 0, 0 };
     if (parse_value(&p, -1) < 0) return -1;
     skip_ws(&p);
@@ -231,7 +232,8 @@ int fips_json_arr_get(const fips_json_tok_t *tokens, int count, int arr_idx, int
 }
 
 int fips_json_unescape_str(const char *src, const fips_json_tok_t *tok, char *dst, size_t dst_cap) {
-    if (!src || !tok || !dst || dst_cap == 0 || tok->type != FIPS_JSON_STRING) return -1;
+    if (!src || !tok || !dst || dst_cap == 0 || tok->type != FIPS_JSON_STRING ||
+        tok->start < 0 || tok->end < tok->start) return -1;
     fips_buf_t b;
     fips_buf_init(&b, dst, dst_cap);
     for (int i = tok->start; i < tok->end; i++) {
@@ -247,7 +249,7 @@ int fips_json_unescape_str(const char *src, const fips_json_tok_t *tok, char *ds
         } else if (e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
             char mapped = (e == 'b') ? '\b' : (e == 'f') ? '\f' : (e == 'n') ? '\n' : (e == 'r') ? '\r' : '\t';
             if (fips_buf_append_char(&b, mapped) != 0) return -1;
-        } else if (e == 'u' && i + 4 < tok->end) {
+        } else if (e == 'u' && tok->end - i > 4) {
             uint32_t cp = 0;
             if (fips_parse_hex_u32(src + i + 1, 4U, &cp) != 0) return -1;
             i += 4;
@@ -268,7 +270,8 @@ int fips_json_unescape_str(const char *src, const fips_json_tok_t *tok, char *ds
 }
 
 int fips_json_get_i64(const char *src, const fips_json_tok_t *tok, int64_t *out) {
-    if (!src || !tok || !out || tok->type != FIPS_JSON_NUMBER || tok->end <= tok->start) return -1;
+    if (!src || !tok || !out || tok->type != FIPS_JSON_NUMBER ||
+        tok->start < 0 || tok->end <= tok->start) return -1;
     return fips_parse_i64(src + tok->start, (size_t)(tok->end - tok->start), out);
 }
 

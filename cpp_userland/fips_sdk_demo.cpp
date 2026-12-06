@@ -13,15 +13,13 @@ alignas(4) constexpr uint8_t kSdkBadgePng[] = {
     0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08,
     0x08, 0x06, 0x00, 0x00, 0x00, 0xC4, 0x0F, 0xBE,
-    0x8B, 0x00, 0x00, 0x00, 0x2F, 0x49, 0x44, 0x41,
-    0x54, 0x78, 0x9C, 0x63, 0xFC, 0xAA, 0x7A, 0xFE,
-    0x1F, 0x50, 0x01, 0x03, 0x8F, 0xC4, 0xCC, 0xF8,
-    0x4F, 0x50, 0x9D, 0x40, 0x28, 0x3D, 0xC8, 0xE7,
-    0xF5, 0x8D, 0x99, 0x72, 0x0E, 0x29, 0xF1, 0x0C,
-    0xB6, 0x53, 0xA8, 0x86, 0xF5, 0x1C, 0xF4, 0x4E,
-    0x00, 0x00, 0x17, 0xB8, 0x3A, 0x62, 0x13, 0x82,
-    0x88, 0x1B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
-    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
+    0x8B, 0x00, 0x00, 0x00, 0x1C, 0x49, 0x44, 0x41,
+    0x54, 0x78, 0x9C, 0x63, 0xF8, 0x3A, 0x8F, 0xFB,
+    0x3F, 0x3E, 0xCC, 0x40, 0xB4, 0x02, 0x8B, 0xBD,
+    0x3F, 0x50, 0xF0, 0x40, 0x28, 0x20, 0xDB, 0x17,
+    0x00, 0xC5, 0x68, 0xAC, 0x31, 0xF1, 0x87, 0x39,
+    0x94, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
 };
 
 bool str_eq_c(const char* a, const char* b) noexcept {
@@ -40,10 +38,10 @@ extern "C" int demo_main(int argc, char** argv) noexcept {
         if (str_eq_c(argv[i], "--auto-exit")) auto_exit = true;
     }
 
-    FipsWindow* win = fips_win_create(kW, kH, "FipSOs v8.9 SDK Demo", 0x38BDF8U);
+    FipsWindow* win = fips_win_create(kW, kH, "FipSOs v8.9.1 SDK Demo", 0x38BDF8U);
     for (int retry = 0; win == nullptr && auto_exit && retry < 40; ++retry) {
         fipsos::wm::sleep_ms(100);
-        win = fips_win_create(kW, kH, "FipSOs v8.9 SDK Demo", 0x38BDF8U);
+        win = fips_win_create(kW, kH, "FipSOs v8.9.1 SDK Demo", 0x38BDF8U);
     }
     if (win == nullptr) {
         fipsos::wm::log_str("[fips_sdk_demo.elf] Error conectando con servidor de ventanas\n");
@@ -52,6 +50,11 @@ extern "C" int demo_main(int argc, char** argv) noexcept {
 
     uint32_t stride = 0U;
     uint32_t* fb = fips_win_framebuffer(win, &stride);
+    if (fb == nullptr || stride < kW) {
+        fips_win_destroy(win);
+        fipsos::wm::log_str("[fips_sdk_demo.elf] Superficie IPC invalida\n");
+        return 1;
+    }
     fips_surface_t surf{fb, static_cast<uint32_t>(kW), static_cast<uint32_t>(kH), stride};
     fips_surface_clear(&surf, 0xFF0E1017U);
 
@@ -63,17 +66,24 @@ extern "C" int demo_main(int argc, char** argv) noexcept {
     uint32_t icon_px[64]{};
     uint8_t scratch[2048]{};
     fips_img_info_t info{};
-    if (fips_png_decode(kSdkBadgePng, sizeof(kSdkBadgePng), icon_px, 64U, scratch, sizeof(scratch), &info) == 0) {
-        fips_surface_t icon{icon_px, info.width, info.height, info.width};
-        fips_surface_scale_bilinear(&surf, &icon, 40, 76, 64, 64);
+    if (fips_png_decode(kSdkBadgePng, sizeof(kSdkBadgePng), icon_px, 64U, scratch, sizeof(scratch), &info) != 0) {
+        fips_win_destroy(win);
+        fipsos::wm::log_str("[fips_sdk_demo.elf] PNG invalido\n");
+        return 1;
     }
+    fips_surface_t icon{icon_px, info.width, info.height, info.width};
+    fips_surface_scale_bilinear(&surf, &icon, 40, 76, 64, 64);
 
     // Minimal geometric bars representing SDK modules (libfips_c, libfips_net, libfips_gfx)
     fips_surface_rounded_rect(&surf, 124, 78, 152, 14, 4, 0xFFF59E0BU);
     fips_surface_rounded_rect(&surf, 124, 102, 128, 14, 4, 0xFF38BDF8U);
     fips_surface_rounded_rect(&surf, 124, 126, 104, 14, 4, 0xFF22C55EU);
 
-    fips_win_commit(win, 0, 0, kW, kH);
+    if (fips_win_commit(win, 0, 0, kW, kH) < 0) {
+        fips_win_destroy(win);
+        fipsos::wm::log_str("[fips_sdk_demo.elf] Error enviando cuadro al servidor de ventanas\n");
+        return 1;
+    }
     fipsos::wm::log_str("[fips_sdk_demo.elf] SDK_DEMO_RENDER_OK (png=8x8 scaled=64x64)\n");
 
     int ticks = 0;
@@ -83,8 +93,9 @@ extern "C" int demo_main(int argc, char** argv) noexcept {
         while (true) {
             const int rc = fips_win_poll_event(win, &ev);
             if (rc < 0) {
-                running = false;
-                break;
+                fips_win_destroy(win);
+                fipsos::wm::log_str("[fips_sdk_demo.elf] Canal de ventanas desconectado\n");
+                return 1;
             }
             if (rc == 0) break;
             if (ev.kind == FIPS_EV_CLOSE_REQ ||
