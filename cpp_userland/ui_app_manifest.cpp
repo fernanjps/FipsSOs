@@ -32,6 +32,7 @@ int parse_icon_kind(const char* icon) noexcept {
     if (str_eq(icon, "shield"))   return 6;
     if (str_eq(icon, "settings")) return 7;
     if (str_eq(icon, "calc"))     return 8;
+    if (str_eq(icon, "browser"))  return 10;
     return 9;
 }
 

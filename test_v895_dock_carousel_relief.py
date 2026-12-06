@@ -145,7 +145,7 @@ def run_phase_a() -> None:
 
         pos = len(read_log(SERIAL_A))
         qmp.send_text("gui\n")
-        wait_log(SERIAL_A, "[desktop_ui.elf] FipSOs v8.9.5", timeout=25.0, start_pos=pos)
+        wait_log(SERIAL_A, "[desktop_ui.elf] FipSOs v", timeout=25.0, start_pos=pos)
         rdy_end = wait_log(SERIAL_A, "[ui_carousel] ready ", timeout=15.0, start_pos=pos)
         line_end = wait_log(SERIAL_A, "\n", timeout=10.0, start_pos=rdy_end)
         rdy_txt = read_log(SERIAL_A)[pos:line_end]

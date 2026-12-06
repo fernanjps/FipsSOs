@@ -28,6 +28,12 @@ typedef struct {
     uint32_t timeout_ms;      /* Connect timeout in ms (0 = default 5000) */
     size_t max_response_bytes;/* Optional cap (0 = body_cap or unlimited stream) */
     const char *user_agent;   /* Optional User-Agent string */
+    int max_redirects;        /* 0 = default 5, <0 = disable redirects */
+    char *final_url_buf;      /* Optional buffer for final URL after redirects */
+    size_t final_url_cap;
+    char *content_type_buf;   /* Optional buffer for Content-Type */
+    size_t content_type_cap;
+    int *out_redirects;       /* Optional redirect hop count output */
 } fips_http_req_t;
 
 typedef struct {
@@ -36,6 +42,9 @@ typedef struct {
     size_t body_cap;
     uint8_t *body;
     int tls_err;
+    char content_type[64];
+    char final_url[512];
+    int redirects;
 } fips_http_resp_t;
 
 typedef int (*fips_http_sink_fn)(const uint8_t *chunk, size_t len, void *ctx);

@@ -20,7 +20,17 @@ El **FipSOs SDK** agrupa librerías estáticas modulares en C11/C++20 bajo `libs
    - `fips_png.h`: decodificador PNG (RGB/RGBA 8 bpc, verificación CRC32 por chunk, 5 filtros) y BMP 24/32-bit.
    - `fips_surface.h`: superficies ARGB32 con *alpha blending*, rectángulo redondeado suavizado, sombra difusa, bisel 2.5D y escalado bilineal. El `stride` se expresa en píxeles y debe ser al menos igual al ancho. El búfer debe abarcar todas las filas declaradas.
 
-5. **`libfipsos` (`libs/libfipsos/fipsos_wm.hpp`):**
+5. **`libfips_web` (`build/libfips_web.a`, headers en `libs/libfips_web/`):**
+   - `web_url.h`: parser y resolvedor de URLs (`http://`, `https://`, `file://`, `about:`), normalización de rutas relativas y codificación `web_url_encode`.
+   - `web_html.h`: tokenizador y árbol DOM acotado (`WEB_MAX_NODES = 1024`), decodificación de entidades HTML y filtrado de `<script>` / comentarios.
+   - `web_css.h`: parser CSS compacto para `<style>` e inline `style="..."` (etiquetas, `.clase`, `#id`).
+   - `web_layout.h`: motor de flujo vertical/en línea con *display list* (`WEB_MAX_BOXES = 1024`) y altura de scroll.
+
+6. **`libfips_net` DNS y Redirecciones (`fips_dns.h`, `fips_http.h`):**
+   - `fips_dns_resolve`: resolución IPv4 literal, `localhost` -> `127.0.0.1` y consultas DNS UDP/53 (registro A) leyendo `/etc/resolv.conf` o `/sys/fipsos/net` con fallback `10.0.2.3`.
+   - `fips_http_stream` / `fips_http_request`: seguimiento automático de redirecciones HTTP `301`/`302`/`303`/`307`/`308` (hasta 5 saltos) preservando validación TLS CA/SAN.
+
+7. **`libfipsos` (`libs/libfipsos/fipsos_wm.hpp`):**
    - Cliente del servidor de ventanas VMO (`fips_win_create`, `fips_win_framebuffer`, `fips_win_commit`, `fips_win_poll_event`).
 
 ## Ejemplo de Compilación

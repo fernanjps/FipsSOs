@@ -7,7 +7,7 @@ namespace fipsos::ui {
 
 namespace {
 
-constexpr int   kDockSlots        = 7;
+constexpr int   kDockSlots        = 8;
 constexpr int   kAnimSteps        = 7;
 constexpr int   kScratchMaxSz     = 64;
 constexpr uint32_t kSentinelPx    = 0x01020304U;
@@ -157,6 +157,7 @@ int relief_fx_wid_to_kind(int wid) noexcept {
     if (wid == 1) return 5;
     if (wid == 6) return 6;
     if (wid == 7) return 7;
+    if (wid < 0)  return 10;
     return 9;
 }
 
@@ -170,6 +171,15 @@ void relief_fx_draw_icon_by_kind(int kind, int x, int y, int sz) noexcept {
     else if (kind == 6) draw_icon_shield_sized(x, y, sz);
     else if (kind == 7) draw_icon_settings_sized(x, y, sz);
     else if (kind == 8) draw_icon_calc_sized(x, y, sz);
+    else if (kind == 10) {
+        const float cx = static_cast<float>(x) + static_cast<float>(sz) * 0.5f;
+        const float cy = static_cast<float>(y) + static_cast<float>(sz) * 0.5f;
+        const float r  = static_cast<float>(sz) * 0.42f;
+        icon_detail::draw_aa_disc(cx, cy, r, 0x0284C7U, 244U);
+        icon_detail::draw_aa_disc(cx, cy, r * 0.72f, 0x38BDF8U, 180U);
+        icon_detail::draw_aa_segment(cx - r * 0.75f, cy, cx + r * 0.75f, cy, 1.1f, 0xE0F2FEU);
+        icon_detail::draw_aa_segment(cx, cy - r * 0.75f, cx, cy + r * 0.75f, 1.1f, 0xE0F2FEU);
+    }
     else                draw_icon_ext_app_sized(x, y, sz);
 }
 

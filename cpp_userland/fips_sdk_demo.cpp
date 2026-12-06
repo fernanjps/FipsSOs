@@ -38,10 +38,10 @@ extern "C" int demo_main(int argc, char** argv) noexcept {
         if (str_eq_c(argv[i], "--auto-exit")) auto_exit = true;
     }
 
-    FipsWindow* win = fips_win_create(kW, kH, "FipSOs v8.9.5 SDK Demo", 0x38BDF8U);
+    FipsWindow* win = fips_win_create(kW, kH, "FipSOs v9.0 SDK Demo", 0x38BDF8U);
     for (int retry = 0; win == nullptr && auto_exit && retry < 40; ++retry) {
         fipsos::wm::sleep_ms(100);
-        win = fips_win_create(kW, kH, "FipSOs v8.9.5 SDK Demo", 0x38BDF8U);
+        win = fips_win_create(kW, kH, "FipSOs v9.0 SDK Demo", 0x38BDF8U);
     }
     if (win == nullptr) {
         fipsos::wm::log_str("[fips_sdk_demo.elf] Error conectando con servidor de ventanas\n");

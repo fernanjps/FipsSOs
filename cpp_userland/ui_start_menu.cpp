@@ -9,6 +9,7 @@
 #include "ui_ipc_server.hpp"
 #include "ui_wm.hpp"
 #include "ui_quick_carousel.hpp"
+#include "ui_relief_fx.hpp"
 
 namespace fipsos::ui {
 
@@ -59,16 +60,7 @@ bool app_matches_query(int idx) noexcept {
 }
 
 void draw_start_app_icon(int kind, int x, int y, int sz) noexcept {
-    if (kind == 0)      draw_icon_tty_sized(x, y, sz);
-    else if (kind == 1) draw_icon_folder_sized(x, y, sz);
-    else if (kind == 2) draw_icon_pulse_sized(x, y, sz);
-    else if (kind == 3) draw_icon_docker_sized(x, y, sz);
-    else if (kind == 4) draw_icon_editor_sized(x, y, sz);
-    else if (kind == 5) draw_icon_orb3d_sized(x, y, sz);
-    else if (kind == 6) draw_icon_shield_sized(x, y, sz);
-    else if (kind == 7) draw_icon_settings_sized(x, y, sz);
-    else if (kind == 8) draw_icon_calc_sized(x, y, sz);
-    else                draw_icon_ext_app_sized(x, y, sz);
+    relief_fx_draw_icon_by_kind(kind, x, y, sz);
 }
 
 void draw_mini_doc_glyph(int x, int y, const char* name) noexcept {
@@ -322,7 +314,7 @@ void draw_start_menu() noexcept {
     }
 
     blend_rect(sx + 18, sy + sh - 48, sw - 36, 1, pal.is_light ? 0x6E5D88U : 0xFFFFFFU, 34U);
-    draw_text("FipSOs v8.9.5", sx + 18, sy + sh - 30, pal.accent_bright);
+    draw_text("FipSOs v9.0", sx + 18, sy + sh - 30, pal.accent_bright);
     draw_button(sx + 230, sy + sh - 39, 102, 27, "Volver TTY", 0x291A3BU, 0xA855F7U, 0xF8FAFCU);
     draw_button(sx + 338, sy + sh - 39, 96,  27, "Reiniciar",  0x382315U, 0xF59E0BU, 0xFEF3C7U);
     draw_button(sx + 440, sy + sh - 39, 96,  27, "Apagar",     0x401420U, 0xF43F5EU, 0xFFE4E6U);

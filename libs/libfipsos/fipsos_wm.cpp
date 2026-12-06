@@ -225,7 +225,7 @@ int64_t fips_get_pid(void) {
     return fipsos::wm::sys3(fipsos::wm::SYS_GETPID, 0, 0, 0);
 }
 
-void fips_sleep_ms(uint32_t ms) {
+__attribute__((weak)) void fips_sleep_ms(uint32_t ms) {
     fipsos::wm::Timespec ts{ms / 1000U, static_cast<int64_t>(ms % 1000U) * 1000000};
     while (fipsos::wm::sys3(fipsos::wm::SYS_NANOSLEEP, reinterpret_cast<uint64_t>(&ts),
                             reinterpret_cast<uint64_t>(&ts), 0) == -4) {}

@@ -10,15 +10,16 @@
 #include "ui_ipc_server.hpp"
 #include "ui_relief_fx.hpp"
 #include "ui_quick_carousel.hpp"
+#include "ui_app_manifest.hpp"
 
 namespace fipsos::ui {
 
 namespace {
 
-constexpr int kDockCount = 7;
-constexpr int kDockWinMap[kDockCount] = {2, 4, 0, 3, 5, 1, 7};
+constexpr int kDockCount = 8;
+constexpr int kDockWinMap[kDockCount] = {2, 4, 0, 3, 5, 1, 7, -1};
 constexpr const char* kDockLabels[kDockCount] = {
-    "Archivos", "Terminal", "Monitor HW", "Docker", "Editor", "Esfera 3D", "Ajustes"
+    "Archivos", "Terminal", "Monitor HW", "Docker", "Editor", "Esfera 3D", "Ajustes", "Navegador"
 };
 
 struct DockMetrics {
@@ -348,7 +349,7 @@ void draw_taskbar() noexcept {
         const int bx_app = ix0 + i * dm.stride;
         const int by_app = dm.dock_y + (dm.dock_h - dm.slot_h) / 2;
         const int wid = kDockWinMap[i];
-        const bool is_open = g_ui.wins[wid].open && g_ui.wins[wid].workspace == g_ui.current_ws;
+        const bool is_open = (wid >= 0) && g_ui.wins[wid].open && g_ui.wins[wid].workspace == g_ui.current_ws;
         const bool focused = is_open && !g_ui.wins[wid].minimized && top_win == wid;
         const bool hov = (g_ui.hover_dock == i) ||
                          pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, bx_app, by_app, dm.slot_w, dm.slot_h);
@@ -430,6 +431,18 @@ bool split_dock_handle_left_click(int mx, int my) noexcept {
             g_ui.quick_menu_open = false;
             g_ui.tray_open = false;
             const int wid = kDockWinMap[i];
+            if (wid < 0) {
+                uint64_t sflags = 0;
+                if (app_manifest_spawn_flags_for_path("/bin/fips_browser.elf", sflags)) {
+                    if (fipsos::sys_fips_spawn("/bin/fips_browser.elf", nullptr, nullptr, sflags) > 0) {
+                        g_ui.app_launches += 1U;
+                        set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "IPC Spawn: Navegador");
+                    }
+                }
+                compose_all_to_backbuf();
+                flip_full();
+                return true;
+            }
             if (wid == 3) refresh_live_containers();
             if (g_ui.wins[wid].open && g_ui.wins[wid].workspace == g_ui.current_ws &&
                 !g_ui.wins[wid].minimized && g_ui.z_order[CompositorState::kWinCount - 1] == wid) {

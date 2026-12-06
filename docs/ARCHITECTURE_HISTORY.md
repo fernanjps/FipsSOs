@@ -407,6 +407,27 @@ de esa sonda y de una sesión interactiva de Alpine.
 
 ---
 
+## Volumen 9 — Uso Diario: Navegador Web Nativo `FipSBrowser` (`FipSOs v9.0`)
+
+### v9.0 — Motor Compacto `libfips_web`, DNS UDP + HTTP 3xx y Navegador Gráfico Multipestaña `/bin/fips_browser.elf`
+
+- **Resolución DNS y Redirecciones HTTP 3xx (`libs/libfips_net/fips_dns.{h,c}`, `fips_http.{h,c}`):**
+  - Añadió `fips_dns_resolve` en C11 puro: resolución directa para literales IPv4 y `localhost` -> `127.0.0.1` sin tráfico innecesario, y consultas DNS UDP/53 (registro A) leyendo `/etc/resolv.conf` o `/sys/fipsos/net` (fallback `10.0.2.3`) con validación estricta de cabecera/ID y límite de saltos de compresión.
+  - Extendió `fips_http_stream`/`fips_http_request` con seguimiento automático de redirecciones HTTP (`301`/`302`/`303`/`307`/`308`, máximo 5 saltos, resolución relativa/absoluta de `Location`, preservando validación TLS CA/SAN).
+- **Motor HTML/CSS/Layout `libfips_web` (`libs/libfips_web/web_{url,html,css,layout}.{h,c}` -> `build/libfips_web.a`):**
+  - `web_url`: parser y resolvedor de URLs (`http://`, `https://`, `file://`, `about:`) y codificación `web_url_encode`.
+  - `web_html`: árbol DOM acotado (`WEB_MAX_NODES = 1024`), decodificación de entidades HTML y filtrado de `<script>` y comentarios.
+  - `web_css`: parser de hojas `<style>` y atributos `style="..."` (etiquetas, `.clase`, `#id`).
+  - `web_layout`: *display list* plano (`WEB_MAX_BOXES = 1024`) de flujo vertical/en línea con enlaces clicables, imágenes, `<input>` y `<button>`.
+- **Navegador Gráfico `/bin/fips_browser.elf` e Integración Desktop (`cpp_userland/fips_browser*.{cpp,hpp}`):**
+  - Interfaz sobre `libfipsos` con hasta 4 pestañas, barra de navegación (`Atrás`, `Adelante`, `Recargar`, `Inicio`, `Marcador ★`, barra de direcciones editable), página inicial `about:home`, marcadores en `/mnt/fat0/bookmarks.cfg`, carga HTTP/HTTPS TLS 1.3, imágenes PNG/BMP con `libfips_gfx`, formularios `GET` y descargas binarias.
+  - Integrado en el Menú Inicio, Split Dock (`Navegador`) y Carrusel Horizontal 2.5D.
+- **Sonda, Sincronización y Suite E2E (`c_std_userland/v90_web_probe.c`, `test_v90_native_browser.py`):**
+  - Sincronizó `uname -r` (`9.0.0-FipSOs`), banners, framebuffer, escritorio y Panel Web a `FipSOs v9.0`.
+  - Validado en QEMU SMP (`PROFILE=release`) con `/bin/v90_web_probe.elf`, `/bin/fips_browser.elf --auto-test` y `UsedFr delta = +0 frames`.
+
+---
+
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 
 1. **No IOMMU / VT-d DMA Isolation:** `TensorMacBuffer` + `FfiJail::run_tensor_mac` (`ostd/src/ffi_jail.rs`) provides exclusive Rust-borrowed staging buffers and XSAVE64 state save/restore for C FFI calls, but invoked C code and PCIe bus-mastering DMA devices remain inside the Layer 0 Trusted Computing Base (TCB).

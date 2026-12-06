@@ -10,7 +10,7 @@ pub const PANEL_HTML: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FipSOs v8.9.5 Hybrid Node</title>
+<title>FipSOs v9.0 Hybrid Node</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.ico">
 <style>
 :root{--bg:#0e1017;--panel:#171a24;--panel2:#1f2433;--border:#2b3145;--accent:#f59e0b;--accent2:#fb923c;--ok:#22c55e;--err:#ef4444;--txt:#e5e7eb;--muted:#9ca3af;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
@@ -66,7 +66,7 @@ pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:
 <body>
 <div id="loginModal">
   <div class="login-box">
-    <div class="brand" style="margin-bottom:14px"><div class="logo">F</div><span>FipSOs v8.9.5 Hybrid Node</span></div>
+    <div class="brand" style="margin-bottom:14px"><div class="logo">F</div><span>FipSOs v9.0 Hybrid Node</span></div>
     <h2>Autenticacion del Nodo</h2>
     <p>Introduce el token que muestra <code>webpanel status</code> en la consola de FipSOs.</p>
     <form id="loginForm" style="display:flex;flex-direction:column;gap:10px">
@@ -80,7 +80,7 @@ pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:
 <header>
   <div class="brand">
     <div class="logo">F</div>
-    <span>FipSOs v8.9.5 Hybrid Node</span>
+    <span>FipSOs v9.0 Hybrid Node</span>
   </div>
   <div class="hdr-right">
     <span class="pill"><span id="connDot" class="dot"></span><span id="connTxt">Desconectado</span></span>
@@ -137,7 +137,7 @@ pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:
     </div>
     <div class="card">
       <h3>Estado del Framekernel</h3>
-      <div id="summaryNote" class="sub">Esperando telemetria en vivo del nodo FipSOs v8.9.5...</div>
+      <div id="summaryNote" class="sub">Esperando telemetria en vivo del nodo FipSOs v9.0...</div>
     </div>
   </section>
 
