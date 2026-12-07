@@ -434,6 +434,17 @@ de esa sonda y de una sesión interactiva de Alpine.
 - `uname -r` anuncia `9.0.1-FipSOs`. Los banners, el framebuffer, el escritorio y el Panel Web muestran `FipSOs v9.0.1`.
 - Verificado con `cargo check` en debug y release con `-D warnings`, compilación C11/C++20 con `-Werror`, e instrumentación ASan/UBSan en el host. Las suites v9.0, v8.9, v8.9.5 y v8.6 pasaron en QEMU SMP con la imagen release y `UsedFr delta = +0 frames`.
 
+### v9.1 — Internet Real Completo + Gestor de Paquetes HTTPS Verificado (`FipSOs v9.1`)
+
+- **TLS 1.3 Completo (`libs/libfips_tls/{aes_gcm,ecdsa_p256}.{h,c}`, `tls13_record.c`, `tls13_client.c`, `x509_verify.{h,c}`, `assets/certs/ca-bundle.pem`):**
+  - Implementó **AES-128-GCM** (RFC 5116) y **ECDSA P-256** (`secp256r1` + SHA-256) en C11 puro sin heap, negociando `TLS_AES_128_GCM_SHA256` (`0x1301`) y `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), `CertificateVerify` `ecdsa_secp256r1_sha256` (`0x0403`), cadenas X.509 intermedias (`leaf -> intermediate -> root`, hasta 4 certificados) y almacén raíz real `/etc/ssl/certs/ca-bundle.pem` en initramfs (con `/mnt/fat0/ca.pem` adicional).
+- **`Content-Encoding: gzip` y Autocompletado en `FipSBrowser` (`libs/libfips_gfx/fips_inflate.{h,c}`, `libs/libfips_net/fips_http_gzip.{h,c}`, `fips_http.c`, `cpp_userland/fips_browser_net.cpp`):**
+  - Expuso `fips_deflate_inflate` y añadió descompresión `gzip` RFC 1952 con verificación CRC32/ISIZE transparente en `fips_http.c`, autocompletado `https://` en la barra de direcciones, mensajes detallados de error DNS/TCP/TLS y tarjeta de conectividad en `about:home`.
+- **Gestor de Paquetes HTTPS + SHA-256 (`/bin/pkg.elf` + Centro de Aplicaciones `cpp_userland/ui_apps.cpp`, `ui_appcenter_pkg.hpp`):**
+  - Evolucionó `pkg` (`c_std_userland/pkg_https.{h,c}`, `pkg.c`) con `update`, `list`, `install`, `verify` y `remove` sobre HTTPS TLS 1.3, validando `index.json` y rechazando/eliminando binarios con SHA-256 inválido antes de instalar en `/mnt/fat0/apps/` (con fallback `/mnt/ext2/apps/` y `/tmp/apps/`), integrado en el Centro de Aplicaciones.
+- **Sonda, Sincronización y Suite E2E (`c_std_userland/v91_inet_pkg_probe.c`, `test_v91_internet_https_pkg.py`):**
+  - Sincronizó `uname -r` (`9.1.0-FipSOs`), banners, framebuffer, escritorio y Panel Web a `FipSOs v9.1`, validando cadena ECDSA P-256 + AES-128-GCM + gzip, navegador y gestor de paquetes HTTPS/SHA-256 en QEMU SMP (`PROFILE=release`) con `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

@@ -39,6 +39,7 @@ V871_PROBE_ELF := $(BUILD_DIR)/v871_sendfile_probe.elf
 V88_PROBE_ELF  := $(BUILD_DIR)/v88_git_posix_probe.elf
 V89_PROBE_ELF  := $(BUILD_DIR)/v89_sdk_probe.elf
 V90_PROBE_ELF  := $(BUILD_DIR)/v90_web_probe.elf
+V91_PROBE_ELF  := $(BUILD_DIR)/v91_inet_pkg_probe.elf
 FIPS_FETCH_ELF := $(BUILD_DIR)/fips_fetch.elf
 FIPS_BROWSER_ELF := $(BUILD_DIR)/fips_browser.elf
 LIBFIPS_C_A    := $(BUILD_DIR)/libfips_c.a
@@ -47,10 +48,10 @@ LIBFIPS_NET_A  := $(BUILD_DIR)/libfips_net.a
 LIBFIPS_GFX_A  := $(BUILD_DIR)/libfips_gfx.a
 LIBFIPS_WEB_A  := $(BUILD_DIR)/libfips_web.a
 LIBFIPS_C_SRCS := libs/libfips_c/fips_str.c libs/libfips_c/fips_sys.c libs/libfips_c/fips_thread.c
-LIBFIPS_NET_SRCS := libs/libfips_net/fips_dns.c libs/libfips_net/fips_http.c libs/libfips_net/fips_json.c
+LIBFIPS_NET_SRCS := libs/libfips_net/fips_dns.c libs/libfips_net/fips_http.c libs/libfips_net/fips_http_gzip.c libs/libfips_net/fips_json.c
 LIBFIPS_GFX_SRCS := libs/libfips_gfx/fips_inflate.c libs/libfips_gfx/fips_png.c libs/libfips_gfx/fips_surface.c
 LIBFIPS_WEB_SRCS := libs/libfips_web/web_url.c libs/libfips_web/web_html.c libs/libfips_web/web_css.c libs/libfips_web/web_layout.c
-TLS13_SRCS     := libs/libfips_tls/sha256_hkdf.c libs/libfips_tls/chacha20_poly1305.c libs/libfips_tls/x25519.c libs/libfips_tls/rsa_verify.c libs/libfips_tls/x509_verify.c libs/libfips_tls/tls13_record.c libs/libfips_tls/tls13_client.c
+TLS13_SRCS     := libs/libfips_tls/sha256_hkdf.c libs/libfips_tls/chacha20_poly1305.c libs/libfips_tls/aes_gcm.c libs/libfips_tls/x25519.c libs/libfips_tls/rsa_verify.c libs/libfips_tls/ecdsa_p256.c libs/libfips_tls/x509_verify.c libs/libfips_tls/tls13_record.c libs/libfips_tls/tls13_client.c
 PERF_ELF       := $(BUILD_DIR)/perf
 DOCKER_ELF     := $(BUILD_DIR)/docker
 LD_FIPSOS_SO   := $(BUILD_DIR)/ld-fipsos.so
@@ -96,9 +97,9 @@ sdk_libs:
 	set -e; for f in $(LIBFIPS_C_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_c -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
 	ar rcs $(LIBFIPS_C_A) $(BUILD_DIR)/sdk_obj/fips_str.o $(BUILD_DIR)/sdk_obj/fips_sys.o $(BUILD_DIR)/sdk_obj/fips_thread.o
 	set -e; for f in $(TLS13_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_tls -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
-	ar rcs $(LIBFIPS_TLS_A) $(BUILD_DIR)/sdk_obj/sha256_hkdf.o $(BUILD_DIR)/sdk_obj/chacha20_poly1305.o $(BUILD_DIR)/sdk_obj/x25519.o $(BUILD_DIR)/sdk_obj/rsa_verify.o $(BUILD_DIR)/sdk_obj/x509_verify.o $(BUILD_DIR)/sdk_obj/tls13_record.o $(BUILD_DIR)/sdk_obj/tls13_client.o
-	set -e; for f in $(LIBFIPS_NET_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_c -Ilibs/libfips_tls -Ilibs/libfips_net -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
-	ar rcs $(LIBFIPS_NET_A) $(BUILD_DIR)/sdk_obj/fips_dns.o $(BUILD_DIR)/sdk_obj/fips_http.o $(BUILD_DIR)/sdk_obj/fips_json.o
+	ar rcs $(LIBFIPS_TLS_A) $(BUILD_DIR)/sdk_obj/sha256_hkdf.o $(BUILD_DIR)/sdk_obj/chacha20_poly1305.o $(BUILD_DIR)/sdk_obj/aes_gcm.o $(BUILD_DIR)/sdk_obj/x25519.o $(BUILD_DIR)/sdk_obj/rsa_verify.o $(BUILD_DIR)/sdk_obj/ecdsa_p256.o $(BUILD_DIR)/sdk_obj/x509_verify.o $(BUILD_DIR)/sdk_obj/tls13_record.o $(BUILD_DIR)/sdk_obj/tls13_client.o
+	set -e; for f in $(LIBFIPS_NET_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_c -Ilibs/libfips_tls -Ilibs/libfips_gfx -Ilibs/libfips_net -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
+	ar rcs $(LIBFIPS_NET_A) $(BUILD_DIR)/sdk_obj/fips_dns.o $(BUILD_DIR)/sdk_obj/fips_http.o $(BUILD_DIR)/sdk_obj/fips_http_gzip.o $(BUILD_DIR)/sdk_obj/fips_json.o
 	set -e; for f in $(LIBFIPS_GFX_SRCS); do $(CC) -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -O2 -Wall -Wextra -Werror -Ilibs/libfips_gfx -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
 	ar rcs $(LIBFIPS_GFX_A) $(BUILD_DIR)/sdk_obj/fips_inflate.o $(BUILD_DIR)/sdk_obj/fips_png.o $(BUILD_DIR)/sdk_obj/fips_surface.o
 	set -e; for f in $(LIBFIPS_WEB_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_c -Ilibs/libfips_web -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
@@ -118,8 +119,8 @@ web_host_san:
 	mkdir -p $(BUILD_DIR)
 	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie \
 		-fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_web \
-		test_v901_web_host.c $(LIBFIPS_C_SRCS) $(LIBFIPS_NET_SRCS) $(TLS13_SRCS) $(LIBFIPS_WEB_SRCS) \
+		-Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_gfx -Ilibs/libfips_web \
+		test_v901_web_host.c $(LIBFIPS_C_SRCS) $(LIBFIPS_NET_SRCS) $(TLS13_SRCS) $(LIBFIPS_WEB_SRCS) libs/libfips_gfx/fips_inflate.c \
 		-Wl,--wrap=fips_read_file,--wrap=sendto,--wrap=recvfrom,--wrap=__recvfrom_chk,--wrap=calloc \
 		-o $(BUILD_DIR)/test_v901_web_host
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
@@ -128,7 +129,7 @@ web_host_san:
 c_user: sdk_libs
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) c_std_userland/posix_test.c -o $(C_STD_APP_ELF)
-	$(CC) $(CFLAGS) c_std_userland/pkg.c -o $(PKG_ELF)
+	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ic_std_userland c_std_userland/pkg.c c_std_userland/pkg_https.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(PKG_ELF)
 	$(CC) $(CFLAGS) c_std_userland/fipsos_sh.c c_std_userland/sh/sh_readline.c c_std_userland/sh/sh_builtins.c c_std_userland/sh/sh_help.c c_std_userland/sh/sh_webpanel.c c_std_userland/sh/sh_netcfg.c c_std_userland/sh/sh_bootcfg.c c_std_userland/sh/sh_fw.c -o $(FIPSOS_SH_ELF)
 	$(CC) $(CFLAGS) c_std_userland/kilo_editor.c -o $(KILO_ELF)
 	$(CC) $(CFLAGS) -msse2 -Ic_std_userland c_std_userland/fipsos_httpd.c -o $(HTTPD_ELF)
@@ -151,7 +152,8 @@ c_user: sdk_libs
 	$(CC) $(CFLAGS) -Werror c_std_userland/v88_git_posix_probe.c c_std_userland/v88_posix_edges.c -o $(V88_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_gfx c_std_userland/v89_sdk_probe.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(V89_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_gfx -Ilibs/libfips_web c_std_userland/v90_web_probe.c $(LIBFIPS_WEB_A) $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(V90_PROBE_ELF)
-	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fips_fetch.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_C_A) -o $(FIPS_FETCH_ELF)
+	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/v91_inet_pkg_probe.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(V91_PROBE_ELF)
+	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fips_fetch.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_FETCH_ELF)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libfips_dyn.so c_std_userland/dyn/libfips_dyn.c -o $(DYN_LIB_SO)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_dl_start -Wl,-Bsymbolic -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/ld_fipsos.c -o $(LD_FIPSOS_SO)
 	$(CC) -fPIE -pie -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,--dynamic-linker=/lib/ld-fipsos.so -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/dyn_hello.c $(DYN_LIB_SO) -o $(DYN_HELLO_ELF)
@@ -192,9 +194,10 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
-	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
-	printf "[MOTD] Bienvenido a FipSOs v9.0.1 Framekernel (x86_64 SMP | FipSBrowser | libfips_web | SDK)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
+	printf "[MOTD] Bienvenido a FipSOs v9.1 Framekernel (x86_64 SMP | FipSBrowser | libfips_web | SDK)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
+	cp -v assets/certs/ca-bundle.pem $(INITRAMFS_ROOT)/etc/ssl/certs/ca-bundle.pem
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf
 	cp -v $(AVATAR_CPP_ELF) $(INITRAMFS_ROOT)/bin/avatar_cpp.elf
@@ -233,6 +236,7 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	cp -v $(V88_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v88_git_posix_probe.elf
 	cp -v $(V89_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v89_sdk_probe.elf
 	cp -v $(V90_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v90_web_probe.elf
+	cp -v $(V91_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v91_inet_pkg_probe.elf
 	cp -v $(FIPS_FETCH_ELF) $(INITRAMFS_ROOT)/bin/fips_fetch.elf
 	cp -v $(FIPS_BROWSER_ELF) $(INITRAMFS_ROOT)/bin/fips_browser.elf
 	cp -v $(GOOSE_MON) $(INITRAMFS_ROOT)/bin/goose_mon
@@ -244,7 +248,7 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	cp -v c_std_userland/tcc_sysroot/include/sys/*.h $(INITRAMFS_ROOT)/usr/include/sys/
 	cp -v build/tcc_sysroot/lib/crt1.o build/tcc_sysroot/lib/crti.o build/tcc_sysroot/lib/crtn.o build/tcc_sysroot/lib/libc.a build/tcc_sysroot/lib/libtcc1.a $(INITRAMFS_ROOT)/usr/lib/
 	cp -v build/busybox_bin/busybox $(INITRAMFS_ROOT)/bin/busybox
-	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) etc/motd.txt etc/fipsos/apps.conf models/avatar_v1.bin lib/ld-fipsos.so lib/libfips_dyn.so bin/npu_infer.elf bin/avatar_cpp.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_sdk_demo.elf bin/fips_editor.elf bin/fips_c_demo.elf bin/c_std_app.elf bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/sandbox_probe bin/docker bin/dyn_hello.elf bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe bin/perf bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/fips_fetch.elf bin/fips_browser.elf bin/sample_tool.elf bin/benchmark_simd.elf bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
+	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/ca-bundle.pem models/avatar_v1.bin lib/ld-fipsos.so lib/libfips_dyn.so bin/npu_infer.elf bin/avatar_cpp.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_sdk_demo.elf bin/fips_editor.elf bin/fips_c_demo.elf bin/c_std_app.elf bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/sandbox_probe bin/docker bin/dyn_hello.elf bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe bin/perf bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf bin/fips_fetch.elf bin/fips_browser.elf bin/sample_tool.elf bin/benchmark_simd.elf bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
 
 build/busybox_bin/busybox:
 	mkdir -p $(BUILD_DIR)/busybox_bin

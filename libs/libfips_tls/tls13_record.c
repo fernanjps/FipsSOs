@@ -1,4 +1,5 @@
 #include "tls13_record.h"
+#include "aes_gcm.h"
 #include "chacha20_poly1305.h"
 #include "sha256_hkdf.h"
 
@@ -48,7 +49,9 @@ static void build_nonce(const uint8_t iv[12], uint64_t seq, uint8_t nonce[12]) {
 }
 
 int fips_tls_set_traffic_keys(fips_tls_cipher_t *c, const uint8_t secret[32]) {
-    if (fips_hkdf_expand_label(secret, "key", NULL, 0, c->key, 32u) != 0) return -1;
+    size_t key_len = (c->cipher_suite == FIPS_TLS_CS_AES_128_GCM_SHA256) ? 16u : 32u;
+    memset(c->key, 0, sizeof(c->key));
+    if (fips_hkdf_expand_label(secret, "key", NULL, 0, c->key, key_len) != 0) return -1;
     if (fips_hkdf_expand_label(secret, "iv", NULL, 0, c->iv, 12u) != 0) return -1;
     c->seq = 0;
     c->active = 1;
@@ -87,8 +90,13 @@ int fips_tls_send_enc_record(int fd, fips_tls_cipher_t *tx, uint8_t inner_ct,
 
     uint8_t nonce[12];
     build_nonce(tx->iv, tx->seq++, nonce);
-    fips_aead_chacha20_poly1305_seal(tx->key, nonce, record, 5u, body, inner_len,
-                                    body, body + inner_len);
+    if (tx->cipher_suite == FIPS_TLS_CS_AES_128_GCM_SHA256) {
+        fips_aead_aes128_gcm_seal(tx->key, nonce, record, 5u, body, inner_len,
+                                  body, body + inner_len);
+    } else {
+        fips_aead_chacha20_poly1305_seal(tx->key, nonce, record, 5u, body, inner_len,
+                                        body, body + inner_len);
+    }
     fips_zeroize(nonce, sizeof(nonce));
     int rc = write_all(fd, record, 5u + enc_len);
     free(record);
@@ -127,8 +135,12 @@ int fips_tls_recv_record(int fd, fips_tls_cipher_t *rx, uint8_t *out_ct,
         if (read_exact(fd, raw, rlen) == 0) {
             uint8_t nonce[12];
             build_nonce(rx->iv, rx->seq++, nonce);
-            if (fips_aead_chacha20_poly1305_open(rx->key, nonce, hdr, sizeof(hdr),
-                                                raw, inner_len, raw + inner_len, raw) == 0) {
+            int open_rc = (rx->cipher_suite == FIPS_TLS_CS_AES_128_GCM_SHA256)
+                ? fips_aead_aes128_gcm_open(rx->key, nonce, hdr, sizeof(hdr),
+                                            raw, inner_len, raw + inner_len, raw)
+                : fips_aead_chacha20_poly1305_open(rx->key, nonce, hdr, sizeof(hdr),
+                                                   raw, inner_len, raw + inner_len, raw);
+            if (open_rc == 0) {
                 while (inner_len > 0 && raw[inner_len - 1u] == 0) inner_len--;
                 if (inner_len > 0) {
                     ct = raw[--inner_len];

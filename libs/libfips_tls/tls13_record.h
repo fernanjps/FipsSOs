@@ -12,10 +12,14 @@
 #define FIPS_TLS_MAX_PLAINTEXT 16384
 #define FIPS_TLS_MAX_RECORD    (FIPS_TLS_MAX_PLAINTEXT + 256)
 
+#define FIPS_TLS_CS_AES_128_GCM_SHA256       0x1301u
+#define FIPS_TLS_CS_CHACHA20_POLY1305_SHA256 0x1303u
+
 typedef struct {
     uint8_t key[32];
     uint8_t iv[12];
     uint64_t seq;
+    uint16_t cipher_suite;
     int active;
     int allow_ccs;
 } fips_tls_cipher_t;

@@ -1,5 +1,6 @@
 #include "fips_http.h"
 #include "fips_dns.h"
+#include "fips_http_gzip.h"
 #include "fips_str.h"
 #include "fips_sys.h"
 #include "fips_url_path.h"
@@ -155,6 +156,7 @@ typedef struct {
     int status;
     int chunked;
     int has_length;
+    int is_gzip;
     size_t content_length;
     char location[512];
     char content_type[64];
@@ -187,6 +189,12 @@ static int parse_headers(char *header, http_hdr_meta_t *resp) {
                                                  sizeof(resp->location)) >= sizeof(resp->location)) return -1;
         } else if (strcasecmp(line, "content-type") == 0) {
             fips_strlcpy(resp->content_type, value, sizeof(resp->content_type));
+        } else if (strcasecmp(line, "content-encoding") == 0) {
+            if (strcasecmp(value, "gzip") == 0 || strcasecmp(value, "x-gzip") == 0) {
+                resp->is_gzip = 1;
+            } else if (value[0] && strcasecmp(value, "identity") != 0) {
+                return -1;
+            }
         }
     }
     if (resp->has_length && resp->chunked) return -1;
@@ -345,7 +353,7 @@ static int fips_http_stream_once(const fips_http_req_t *req, const char *url,
         if (!token_char(*p)) return FIPS_HTTP_ERR_ARG;
     }
     char hdr_req[2048];
-    const char *ua = (req->user_agent && req->user_agent[0]) ? req->user_agent : "libfips_net/9.0.1";
+    const char *ua = (req->user_agent && req->user_agent[0]) ? req->user_agent : "libfips_net/9.1.0";
     const char *ct = (req->content_type && req->content_type[0]) ? req->content_type : "application/octet-stream";
     if (!field_value_valid(ua, strlen(ua)) || !field_value_valid(ct, strlen(ct)) ||
         !extra_headers_valid(extra)) return FIPS_HTTP_ERR_ARG;
@@ -354,11 +362,12 @@ static int fips_http_stream_once(const fips_http_req_t *req, const char *url,
     if (body_len > 0) {
         n = snprintf(hdr_req, sizeof(hdr_req),
                      "%s %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: %s\r\n"
-                     "Content-Type: %s\r\nContent-Length: %zu\r\n%sConnection: close\r\n\r\n",
+                     "Accept-Encoding: gzip\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%sConnection: close\r\n\r\n",
                      method, path, host, (unsigned)port, ua, ct, body_len, extra);
     } else {
         n = snprintf(hdr_req, sizeof(hdr_req),
-                     "%s %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: %s\r\n%sConnection: close\r\n\r\n",
+                     "%s %s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: %s\r\n"
+                     "Accept-Encoding: gzip\r\n%sConnection: close\r\n\r\n",
                      method, path, host, (unsigned)port, ua, extra);
     }
     if (n <= 0 || (size_t)n >= sizeof(hdr_req)) return FIPS_HTTP_ERR_ARG;
@@ -429,14 +438,26 @@ static int fips_http_stream_once(const fips_http_req_t *req, const char *url,
 
     reader->tr = tr;
     reader->pos = hdr_end;
-    reader->max_bytes = req->max_response_bytes;
-    reader->sink = sink;
-    reader->sink_ctx = sink_ctx;
+    reader->max_bytes = out_meta->is_gzip ? 0 : req->max_response_bytes;
+    fips_http_gzip_ctx_t gz_ctx;
+    if (out_meta->is_gzip) {
+        fips_http_gzip_init(&gz_ctx, req->max_response_bytes, sink, sink_ctx);
+        reader->sink = fips_http_gzip_sink_cb;
+        reader->sink_ctx = &gz_ctx;
+    } else {
+        reader->sink = sink;
+        reader->sink_ctx = sink_ctx;
+    }
     int body_rc = 0;
     if (out_meta->status != 204 && out_meta->status != 304 && strcmp(method, "HEAD") != 0) {
         body_rc = out_meta->chunked ? decode_chunked(reader) :
             stream_body(reader, out_meta->content_length, out_meta->has_length);
+        if (body_rc == 0 && out_meta->is_gzip) {
+            body_rc = fips_http_gzip_finish(&gz_ctx);
+            if (gz_ctx.overflowed) reader->overflowed = 1;
+        }
     }
+    if (out_meta->is_gzip) fips_http_gzip_free(&gz_ctx);
     if (body_rc == 0) rc = FIPS_HTTP_OK;
     else if (reader->overflowed) rc = FIPS_HTTP_ERR_OVERFLOW;
 

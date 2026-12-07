@@ -15,6 +15,9 @@ extern "C" {
 #define FIPS_INFLATE_ERR_OVER   -4
 #define FIPS_INFLATE_ERR_ADLER  -5
 
+int fips_deflate_inflate(const uint8_t *src, size_t src_len,
+                         uint8_t *dst, size_t dst_cap, size_t *out_len);
+
 int fips_zlib_inflate(const uint8_t *src, size_t src_len,
                       uint8_t *dst, size_t dst_cap, size_t *out_len);
 

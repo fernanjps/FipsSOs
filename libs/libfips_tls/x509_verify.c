@@ -75,10 +75,14 @@ static int positive_int(der_cur_t *c, const uint8_t **v, size_t *len) {
 static fips_x509_sig_alg_t parse_sig_alg(const uint8_t *seq, size_t len) {
     static const uint8_t OID_RSA_PKCS1_SHA256[] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0b};
     static const uint8_t OID_RSA_PSS[]          = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x0a};
+    static const uint8_t OID_ECDSA_SHA256[]     = {0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x02};
     der_cur_t c = {seq, len};
     const uint8_t *oid = NULL;
     size_t olen = 0;
     if (der_expect(&c, 0x06u, &oid, &olen) != 0) return FIPS_SIG_UNKNOWN;
+    if (oid_eq(oid, olen, OID_ECDSA_SHA256, sizeof(OID_ECDSA_SHA256)) && c.rem == 0) {
+        return FIPS_SIG_ECDSA_SHA256;
+    }
     if (oid_eq(oid, olen, OID_RSA_PKCS1_SHA256, sizeof(OID_RSA_PKCS1_SHA256))) {
         if (c.rem == 0 || consume_null(&c) == 0) return FIPS_SIG_RSA_PKCS1_SHA256;
     }
@@ -130,8 +134,10 @@ static int64_t parse_asn1_time(uint8_t tag, const uint8_t *p, size_t len) {
     return days * 86400 + hr * 3600 + mn * 60 + sc;
 }
 
-static int parse_spki_rsa(const uint8_t *spki, size_t len, fips_rsa_pub_t *pub) {
-    static const uint8_t OID_RSA_ENC[] = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01};
+static int parse_spki(const uint8_t *spki, size_t len, fips_x509_cert_t *out) {
+    static const uint8_t OID_RSA_ENC[]    = {0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x01,0x01};
+    static const uint8_t OID_EC_PUB[]     = {0x2a,0x86,0x48,0xce,0x3d,0x02,0x01};
+    static const uint8_t OID_PRIME256V1[] = {0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07};
     der_cur_t c = {spki, len};
     const uint8_t *alg_v = NULL, *bs_v = NULL;
     size_t alg_l = 0, bs_l = 0;
@@ -139,20 +145,29 @@ static int parse_spki_rsa(const uint8_t *spki, size_t len, fips_rsa_pub_t *pub) 
     der_cur_t ac = {alg_v, alg_l};
     const uint8_t *oid = NULL; size_t olen = 0;
     if (der_expect(&ac, 0x06u, &oid, &olen) != 0) return -1;
-    if (!oid_eq(oid, olen, OID_RSA_ENC, sizeof(OID_RSA_ENC)) || consume_null(&ac) != 0) return -1;
-
     if (der_expect(&c, 0x03u, &bs_v, &bs_l) != 0 || bs_l < 2u || bs_v[0] != 0 || c.rem != 0) return -1;
+
+    if (oid_eq(oid, olen, OID_EC_PUB, sizeof(OID_EC_PUB))) {
+        const uint8_t *curve = NULL; size_t clen = 0;
+        if (der_expect(&ac, 0x06u, &curve, &clen) != 0 || ac.rem != 0 ||
+            !oid_eq(curve, clen, OID_PRIME256V1, sizeof(OID_PRIME256V1))) return -1;
+        if (fips_ecdsa_p256_parse_point(bs_v + 1, bs_l - 1, &out->ec_pub) != 0) return -1;
+        out->key_type = FIPS_KEY_EC_P256;
+        return 0;
+    }
+    if (!oid_eq(oid, olen, OID_RSA_ENC, sizeof(OID_RSA_ENC)) || consume_null(&ac) != 0) return -1;
     der_cur_t kc = {bs_v + 1, bs_l - 1};
     const uint8_t *rseq = NULL, *nv = NULL, *ev = NULL;
     size_t rseq_l = 0, nl = 0, el = 0;
     if (der_expect(&kc, 0x30u, &rseq, &rseq_l) != 0 || kc.rem != 0) return -1;
     der_cur_t rc = {rseq, rseq_l};
     if (positive_int(&rc, &nv, &nl) != 0 || positive_int(&rc, &ev, &el) != 0 ||
-        rc.rem != 0 || nl < 256u || nl > FIPS_RSA_MAX_BYTES || el > sizeof(pub->e)) return -1;
-    memcpy(pub->n, nv, nl);
-    pub->n_len = nl;
-    memcpy(pub->e, ev, el);
-    pub->e_len = el;
+        rc.rem != 0 || nl < 256u || nl > FIPS_RSA_MAX_BYTES || el > sizeof(out->pub.e)) return -1;
+    memcpy(out->pub.n, nv, nl);
+    out->pub.n_len = nl;
+    memcpy(out->pub.e, ev, el);
+    out->pub.e_len = el;
+    out->key_type = FIPS_KEY_RSA;
     return 0;
 }
 
@@ -330,7 +345,7 @@ int fips_x509_parse(const uint8_t *der, size_t len, fips_x509_cert_t *out) {
 
     /* subjectPublicKeyInfo */
     if (der_expect(&tc, 0x30u, &v, &vl) != 0) return -1;
-    if (parse_spki_rsa(v, vl, &out->pub) != 0) return -1;
+    if (parse_spki(v, vl, out) != 0) return -1;
 
     /* Optional context-specific fields appear once and in ascending order. */
     unsigned last = 0;
@@ -377,11 +392,11 @@ static int pem_decode_one(const char *start, const char *end, uint8_t *out, size
     return (n > 0) ? 0 : -1;
 }
 
-int fips_ca_store_load_pem_file(fips_ca_store_t *store, const char *path) {
-    memset(store, 0, sizeof(*store));
+int fips_ca_store_append_pem_file(fips_ca_store_t *store, const char *path) {
+    if (!store || !path || !path[0]) return -1;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
-    const size_t pem_cap = 32768;
+    const size_t pem_cap = 65536;
     char *pem = malloc(pem_cap);
     if (!pem) { close(fd); return -1; }
     size_t total = 0;
@@ -398,6 +413,7 @@ int fips_ca_store_load_pem_file(fips_ca_store_t *store, const char *path) {
     const char *begin_tag = "-----BEGIN CERTIFICATE-----";
     const char *end_tag = "-----END CERTIFICATE-----";
     const char *cur = pem;
+    size_t added = 0;
     while (store->count < FIPS_X509_MAX_CA_CERTS) {
         const char *b = strstr(cur, begin_tag);
         if (!b) break;
@@ -408,11 +424,18 @@ int fips_ca_store_load_pem_file(fips_ca_store_t *store, const char *path) {
         if (pem_decode_one(b, e, store->der_buf[idx], FIPS_X509_MAX_DER_LEN, &store->der_len[idx]) == 0 &&
             fips_x509_parse(store->der_buf[idx], store->der_len[idx], &store->certs[idx]) == 0) {
             store->count++;
+            added++;
         }
         cur = e + strlen(end_tag);
     }
     free(pem);
-    return (store->count > 0) ? 0 : -1;
+    return (added > 0) ? 0 : -1;
+}
+
+int fips_ca_store_load_pem_file(fips_ca_store_t *store, const char *path) {
+    if (!store) return -1;
+    memset(store, 0, sizeof(*store));
+    return fips_ca_store_append_pem_file(store, path);
 }
 
 int fips_x509_verify_sig(const fips_x509_cert_t *child, const fips_x509_cert_t *issuer) {
@@ -422,10 +445,13 @@ int fips_x509_verify_sig(const fips_x509_cert_t *child, const fips_x509_cert_t *
     }
     uint8_t hash[32];
     fips_sha256(child->tbs_der, child->tbs_len, hash);
-    if (child->sig_alg == FIPS_SIG_RSA_PKCS1_SHA256) {
+    if (child->sig_alg == FIPS_SIG_ECDSA_SHA256 && issuer->key_type == FIPS_KEY_EC_P256) {
+        return fips_ecdsa_p256_verify_der(&issuer->ec_pub, hash, child->sig_bytes, child->sig_len);
+    }
+    if (child->sig_alg == FIPS_SIG_RSA_PKCS1_SHA256 && issuer->key_type == FIPS_KEY_RSA) {
         return fips_rsa_verify_pkcs1_sha256(&issuer->pub, hash, child->sig_bytes, child->sig_len);
     }
-    if (child->sig_alg == FIPS_SIG_RSA_PSS_SHA256) {
+    if (child->sig_alg == FIPS_SIG_RSA_PSS_SHA256 && issuer->key_type == FIPS_KEY_RSA) {
         return fips_rsa_verify_pss_sha256(&issuer->pub, hash, child->sig_bytes, child->sig_len);
     }
     return -1;

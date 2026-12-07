@@ -1,6 +1,7 @@
 #include "fips_browser_net.hpp"
 
 extern "C" {
+#include "fips_dns.h"
 #include "fips_http.h"
 #include "fips_png.h"
 #include "fips_str.h"
@@ -11,6 +12,7 @@ extern "C" {
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 namespace fipsos::browser {
 
@@ -78,7 +80,55 @@ void render_html_into_tab(BrowserTab* tab, const char* html, size_t len, const c
     browser_reload_layout(tab);
 }
 
+void read_net_status(char* ip_out, size_t ip_cap, char* dns_out, size_t dns_cap) noexcept {
+    fips_strlcpy(ip_out, "10.0.2.15", ip_cap);
+    uint8_t nbuf[512];
+    size_t nlen = 0;
+    if (fips_read_file("/sys/fipsos/net", nbuf, sizeof(nbuf) - 1, &nlen) == 0) {
+        nbuf[nlen] = '\0';
+        const char* p = strstr(reinterpret_cast<const char*>(nbuf), "IP=");
+        if (!p) p = strstr(reinterpret_cast<const char*>(nbuf), "ip=");
+        if (p) {
+            p += 3;
+            size_t i = 0;
+            while (p[i] && p[i] != ' ' && p[i] != '\n' && p[i] != '\r' && i + 1 < ip_cap) {
+                ip_out[i] = p[i];
+                ++i;
+            }
+            if (i > 0) ip_out[i] = '\0';
+        }
+    }
+    if (fips_dns_get_nameserver(dns_out, dns_cap) != 0) {
+        fips_strlcpy(dns_out, "10.0.2.3", dns_cap);
+    }
+}
+
+bool normalize_user_url(const char* raw, char* out, size_t cap) noexcept {
+    if (!raw || !out || cap == 0) return false;
+    while (*raw == ' ' || *raw == '\t') ++raw;
+    size_t len = strlen(raw);
+    while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t')) --len;
+    if (len == 0) return false;
+    if (strncasecmp(raw, "http://", 7) == 0 || strncasecmp(raw, "https://", 8) == 0 ||
+        strncasecmp(raw, "file://", 7) == 0 || strncasecmp(raw, "about:", 6) == 0) {
+        if (len >= cap) return false;
+        memcpy(out, raw, len);
+        out[len] = '\0';
+        return true;
+    }
+    bool has_slash = memchr(raw, '/', len) != nullptr;
+    int n = snprintf(out, cap, "https://%.*s%s", static_cast<int>(len), raw, has_slash ? "" : "/");
+    if (n <= 0 || static_cast<size_t>(n) >= cap) return false;
+    log_kv("autocomplete", out);
+    return true;
+}
+
 void load_about_home(BrowserState* st, BrowserTab* tab) noexcept {
+    char ip_str[32], dns_str[32];
+    read_net_status(ip_str, sizeof(ip_str), dns_str, sizeof(dns_str));
+    const char* ca_sys = (access("/etc/ssl/certs/ca-bundle.pem", R_OK) == 0) ? "OK" : "AUSENTE";
+    const char* ca_usr = (access("/mnt/fat0/ca.pem", R_OK) == 0) ? "OK" : "No";
+
     char html[4096];
     fips_buf_t buf;
     fips_buf_init(&buf, html, sizeof(html));
@@ -88,10 +138,19 @@ void load_about_home(BrowserState* st, BrowserTab* tab) noexcept {
            ".card{background-color:#FFFFFF;border:1px solid #CBD5E1;padding:10px;margin:6px;}"
            "h1{color:#1E3A8A;}"
            "</style></head><body>"
-           "<h1>FipSBrowser v9.0.1</h1>"
-           "<p>Navegador Web Ligero Nativo de FipSOs (HTTP/1.1 + TLS 1.3 + DNS + HTML/CSS).</p>"
-           "<div class=\"card\"><h3>Accesos Directos</h3><ul>"
+           "<h1>FipSBrowser v9.1</h1>"
+           "<p>Navegador Web Nativo de FipSOs (TLS 1.3 AES-GCM/ECDSA + gzip + DNS + HTML/CSS).</p>"
+           "<div class=\"card\"><h3>Estado de Conectividad</h3><p>IP: ");
+    append(ip_str);
+    append(" | DNS: ");
+    append(dns_str);
+    append("</p><p>Root CA (/etc/ssl/certs/ca-bundle.pem): ");
+    append(ca_sys);
+    append(" | CA Disco (/mnt/fat0/ca.pem): ");
+    append(ca_usr);
+    append("</p></div><div class=\"card\"><h3>Accesos Directos</h3><ul>"
            "<li><a href=\"http://127.0.0.1:8080/\">Panel Web Local (127.0.0.1:8080)</a></li>"
+           "<li><a href=\"https://10.0.2.2:8443/\">Prueba HTTPS Host (10.0.2.2:8443)</a></li>"
            "<li><a href=\"about:guide\">Guia Rapida de FipSBrowser</a></li>"
            "</ul></div><div class=\"card\"><h3>Marcadores</h3><ul>");
     if (st->bookmark_count == 0) {
@@ -118,7 +177,7 @@ void load_about_home(BrowserState* st, BrowserTab* tab) noexcept {
 void load_about_guide(BrowserTab* tab) noexcept {
     static constexpr const char kGuide[] =
         "<html><head><title>Guia FipSBrowser</title></head><body>"
-        "<h1>Guia de FipSBrowser v9.0.1</h1>"
+        "<h1>Guia de FipSBrowser v9.1</h1>"
         "<p>Atajos: Enter en barra de direcciones navega, Up/Down/PgUp/PgDn desplazan, Esc/Q sale.</p>"
         "<p>Motor: libfips_web (URL, HTML, CSS, Layout) + libfips_net (DNS UDP + HTTP 3xx + TLS 1.3).</p>"
         "<p><a href=\"about:home\">Volver a Inicio</a></p>"
@@ -162,7 +221,7 @@ void fetch_tab_images(BrowserState* st, BrowserTab* tab, const web_url_t* base_u
         fips_http_req_t req{};
         req.method = "GET";
         req.url = img_url;
-        req.ca_path = st->ca_path[0] ? st->ca_path : "/mnt/fat0/ca.pem";
+        req.ca_path = st->ca_path[0] ? st->ca_path : nullptr;
         req.timeout_ms = 4000;
 
         fips_http_resp_t resp{};
@@ -222,7 +281,7 @@ void save_download(BrowserTab* tab, const web_url_t& url,
 BrowserState* browser_state_alloc() noexcept {
     auto* st = static_cast<BrowserState*>(calloc(1, sizeof(BrowserState)));
     if (!st) return nullptr;
-    fips_strlcpy(st->ca_path, "/mnt/fat0/ca.pem", sizeof(st->ca_path));
+    st->ca_path[0] = '\0';
     st->focused_input = -1;
     browser_load_bookmarks(st);
     return st;
@@ -243,7 +302,12 @@ bool browser_load_url(BrowserState* st, int tab_idx, const char* url, bool push_
     BrowserTab* tab = &st->tabs[tab_idx];
     if (!tab->active) return false;
     char requested[kUrlCap];
-    if (fips_strlcpy(requested, url, sizeof(requested)) >= sizeof(requested)) return false;
+    if (!normalize_user_url(url, requested, sizeof(requested))) {
+        load_error_page(tab, "URL invalida", url);
+        if (push_hist) push_history(tab);
+        st->dirty = true;
+        return false;
+    }
     url = requested;
     tab->scroll_y = 0;
     clear_tab_images(tab);
@@ -284,9 +348,9 @@ bool browser_load_url(BrowserState* st, int tab_idx, const char* url, bool push_
         fips_http_req_t req{};
         req.method = "GET";
         req.url = url;
-        req.ca_path = st->ca_path[0] ? st->ca_path : "/mnt/fat0/ca.pem";
+        req.ca_path = st->ca_path[0] ? st->ca_path : nullptr;
         req.timeout_ms = 5000;
-        req.user_agent = "FipSBrowser/9.0.1";
+        req.user_agent = "FipSBrowser/9.1";
         char final_url[1024];
         req.final_url_buf = final_url;
         req.final_url_cap = sizeof(final_url);
@@ -296,11 +360,25 @@ bool browser_load_url(BrowserState* st, int tab_idx, const char* url, bool push_
         resp.body_cap = kMaxHtmlBytes - 1;
         int rc = fips_http_request(&req, &resp);
         if (rc == FIPS_HTTP_ERR_TLS_CERT) {
-            load_error_page(tab, "Error de Certificado TLS",
-                            "La autoridad certificadora (CA) o el SAN del servidor no es confiable.", true);
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "Certificado TLS no confiable o SAN/cadena invalida (codigo HTTP=%d, TLS=%d).",
+                     rc, resp.tls_err);
+            load_error_page(tab, "Error de Certificado TLS", msg, true);
+        } else if (rc == FIPS_HTTP_ERR_CONNECT) {
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "Fallo resolucion DNS o conexion TCP hacia el servidor (codigo=%d).", rc);
+            load_error_page(tab, "Error de Red / DNS", msg);
+        } else if (rc == FIPS_HTTP_ERR_TLS_IO) {
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "Fallo durante el handshake o lectura TLS 1.3 (codigo=%d, TLS=%d).",
+                     rc, resp.tls_err);
+            load_error_page(tab, "Error de Handshake TLS", msg, true);
         } else if (rc != FIPS_HTTP_OK) {
-            char msg[96];
-            snprintf(msg, sizeof(msg), "Error de red HTTP (%d)", rc);
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Error de protocolo/respuesta HTTP (codigo=%d)", rc);
             load_error_page(tab, "Error de Conexion", msg);
         } else if (strlen(final_url) >= sizeof(tab->url) || web_url_parse(final_url, &parsed) != 0) {
             load_error_page(tab, "URL final invalida", final_url);

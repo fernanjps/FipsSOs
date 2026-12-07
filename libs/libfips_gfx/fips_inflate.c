@@ -226,15 +226,10 @@ static uint32_t adler32_calc(const uint8_t *buf, size_t len) {
     return (s2 << 16) | s1;
 }
 
-int fips_zlib_inflate(const uint8_t *src, size_t src_len,
-                      uint8_t *dst, size_t dst_cap, size_t *out_len) {
-    if (!src || !dst || !out_len || src_len < 6U) return FIPS_INFLATE_ERR_ARG;
-    uint8_t cmf = src[0], flg = src[1];
-    if ((cmf & 0x0FU) != 8U || (cmf >> 4) > 7U) return FIPS_INFLATE_ERR_HEADER;
-    if (((uint16_t)cmf * 256U + (uint16_t)flg) % 31U != 0U) return FIPS_INFLATE_ERR_HEADER;
-    if ((flg & 0x20U) != 0U) return FIPS_INFLATE_ERR_HEADER; /* FDICT not supported */
-
-    bit_reader_t br = { src, src_len - 4U, 2U, 0U, 0 };
+int fips_deflate_inflate(const uint8_t *src, size_t src_len,
+                         uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    if (!src || !dst || !out_len || src_len == 0U) return FIPS_INFLATE_ERR_ARG;
+    bit_reader_t br = { src, src_len, 0U, 0U, 0 };
     size_t out_pos = 0;
     uint32_t bfinal = 0;
 
@@ -264,6 +259,21 @@ int fips_zlib_inflate(const uint8_t *src, size_t src_len,
         }
     } while (bfinal == 0U);
     if (br.byte_pos != br.len) return FIPS_INFLATE_ERR_DATA;
+    *out_len = out_pos;
+    return FIPS_INFLATE_OK;
+}
+
+int fips_zlib_inflate(const uint8_t *src, size_t src_len,
+                      uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    if (!src || !dst || !out_len || src_len < 6U) return FIPS_INFLATE_ERR_ARG;
+    uint8_t cmf = src[0], flg = src[1];
+    if ((cmf & 0x0FU) != 8U || (cmf >> 4) > 7U) return FIPS_INFLATE_ERR_HEADER;
+    if (((uint16_t)cmf * 256U + (uint16_t)flg) % 31U != 0U) return FIPS_INFLATE_ERR_HEADER;
+    if ((flg & 0x20U) != 0U) return FIPS_INFLATE_ERR_HEADER; /* FDICT not supported */
+
+    size_t out_pos = 0;
+    int rc = fips_deflate_inflate(src + 2U, src_len - 6U, dst, dst_cap, &out_pos);
+    if (rc != FIPS_INFLATE_OK) return rc;
 
     uint32_t expected = ((uint32_t)src[src_len - 4U] << 24) |
                         ((uint32_t)src[src_len - 3U] << 16) |

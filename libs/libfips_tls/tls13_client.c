@@ -15,10 +15,18 @@
 #define HS_CERTIFICATE_VERIFY  15
 #define HS_FINISHED            20
 
+#define CS_AES_128_GCM_SHA256       0x1301u
 #define CS_CHACHA20_POLY1305_SHA256 0x1303u
 #define GROUP_X25519                0x001du
+#define SIG_ECDSA_SECP256R1_SHA256  0x0403u
 #define SIG_RSA_PSS_RSAE_SHA256     0x0804u
 #define SIG_RSA_PKCS1_SHA256        0x0401u
+
+typedef struct {
+    fips_x509_key_type_t type;
+    fips_rsa_pub_t rsa;
+    fips_ecdsa_p256_pub_t ec;
+} leaf_key_t;
 
 static void put_be16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v >> 8);
@@ -56,7 +64,8 @@ static int send_client_hello(fips_tls_conn_t *conn, const char *hostname,
     if (fips_tls_getrandom(session_id, 32u) != 0) return FIPS_TLS_ERR_CRYPTO;
     memcpy(msg + p, session_id, 32u); p += 32;
 
-    put_be16(msg + p, 2u); p += 2; /* cipher_suites len */
+    put_be16(msg + p, 4u); p += 2; /* cipher_suites len */
+    put_be16(msg + p, CS_AES_128_GCM_SHA256); p += 2;
     put_be16(msg + p, CS_CHACHA20_POLY1305_SHA256); p += 2;
     msg[p++] = 1u; msg[p++] = 0u; /* legacy_compression_methods = {0} */
 
@@ -89,10 +98,11 @@ static int send_client_hello(fips_tls_conn_t *conn, const char *hostname,
     put_be16(msg + p, 2u); p += 2;
     put_be16(msg + p, GROUP_X25519); p += 2;
 
-    /* signature_algorithms (0x000D): RSA-PSS-SHA256, RSA-PKCS1-SHA256 */
+    /* signature_algorithms (0x000D): ECDSA-P256-SHA256, RSA-PSS-SHA256, RSA-PKCS1-SHA256 */
     put_be16(msg + p, 0x000du); p += 2;
+    put_be16(msg + p, 8u); p += 2;
     put_be16(msg + p, 6u); p += 2;
-    put_be16(msg + p, 4u); p += 2;
+    put_be16(msg + p, SIG_ECDSA_SECP256R1_SHA256); p += 2;
     put_be16(msg + p, SIG_RSA_PSS_RSAE_SHA256); p += 2;
     put_be16(msg + p, SIG_RSA_PKCS1_SHA256); p += 2;
 
@@ -153,7 +163,7 @@ static int hs_next_msg(fips_tls_conn_t *conn, hs_stream_t *hs,
 }
 
 static int parse_server_hello(const uint8_t *msg, size_t len, const uint8_t session_id[32],
-                              uint8_t server_pub[32]) {
+                              uint8_t server_pub[32], uint16_t *chosen_cipher) {
     static const uint8_t HRR_MAGIC[32] = {
         0xcf,0x21,0xad,0x74,0xe5,0x9a,0x61,0x11,0xbe,0x1d,0x8c,0x02,0x1e,0x65,0xb8,0x91,
         0xc2,0xa2,0x11,0x16,0x7a,0xbb,0x8c,0x5e,0x07,0x9e,0x09,0xe2,0xc8,0xa8,0x33,0x9c
@@ -170,7 +180,9 @@ static int parse_server_hello(const uint8_t *msg, size_t len, const uint8_t sess
     if (sid_len != 32u || (size_t)(end - p) < sid_len + 5u ||
         memcmp(p, session_id, sid_len) != 0) return FIPS_TLS_ERR_PROTO;
     p += sid_len;
-    if (get_be16(p) != CS_CHACHA20_POLY1305_SHA256) return FIPS_TLS_ERR_PROTO;
+    uint16_t cs = get_be16(p);
+    if (cs != CS_AES_128_GCM_SHA256 && cs != CS_CHACHA20_POLY1305_SHA256) return FIPS_TLS_ERR_PROTO;
+    *chosen_cipher = cs;
     p += 2;
     if (*p++ != 0u) return FIPS_TLS_ERR_PROTO;
     size_t ext_len = get_be16(p); p += 2;
@@ -198,7 +210,7 @@ static int parse_server_hello(const uint8_t *msg, size_t len, const uint8_t sess
 }
 
 static int process_certificate_msg(const uint8_t *msg, size_t len, const char *hostname,
-                                   const char *ca_path, int insecure, fips_rsa_pub_t *leaf_pub) {
+                                   const char *ca_path, int insecure, leaf_key_t *leaf_key) {
     if (len < 8u || msg[0] != HS_CERTIFICATE) return FIPS_TLS_ERR_PROTO;
     const uint8_t *p = msg + 4;
     const uint8_t *end = msg + len;
@@ -226,15 +238,23 @@ static int process_certificate_msg(const uint8_t *msg, size_t len, const char *h
     if (!insecure) {
         fips_ca_store_t *ca_store = malloc(sizeof(*ca_store));
         if (!ca_store) goto done;
-        const char *bundle = (ca_path && ca_path[0]) ? ca_path : "/etc/ssl/certs/ca-bundle.pem";
+        memset(ca_store, 0, sizeof(*ca_store));
+        if (ca_path && ca_path[0]) {
+            (void)fips_ca_store_append_pem_file(ca_store, ca_path);
+        } else {
+            (void)fips_ca_store_append_pem_file(ca_store, "/etc/ssl/certs/ca-bundle.pem");
+            (void)fips_ca_store_append_pem_file(ca_store, "/mnt/fat0/ca.pem");
+        }
         struct timespec now;
-        int verified = clock_gettime(CLOCK_REALTIME, &now) == 0 &&
-            fips_ca_store_load_pem_file(ca_store, bundle) == 0 &&
+        int verified = ca_store->count > 0 &&
+            clock_gettime(CLOCK_REALTIME, &now) == 0 &&
             fips_x509_verify_chain(chain, chain_len, ca_store, hostname, (int64_t)now.tv_sec) == 0;
         free(ca_store);
         if (!verified) goto done;
     }
-    *leaf_pub = chain[0].pub;
+    leaf_key->type = chain[0].key_type;
+    leaf_key->rsa = chain[0].pub;
+    leaf_key->ec = chain[0].ec_pub;
     rc = FIPS_TLS_OK;
 done:
     free(chain);
@@ -242,11 +262,11 @@ done:
 }
 
 static int verify_cert_verify_msg(const uint8_t *msg, size_t len,
-                                  const uint8_t th_cert[32], const fips_rsa_pub_t *leaf_pub) {
+                                  const uint8_t th_cert[32], const leaf_key_t *leaf_key) {
     if (len < 8u || msg[0] != HS_CERTIFICATE_VERIFY) return FIPS_TLS_ERR_PROTO;
     uint16_t scheme = get_be16(msg + 4);
     size_t sig_len = get_be16(msg + 6);
-    if (8u + sig_len != len || scheme != SIG_RSA_PSS_RSAE_SHA256) return FIPS_TLS_ERR_VERIFY;
+    if (8u + sig_len != len) return FIPS_TLS_ERR_VERIFY;
 
     static const char LABEL[] = "TLS 1.3, server CertificateVerify";
     uint8_t content[64 + sizeof(LABEL) + 32];
@@ -256,10 +276,16 @@ static int verify_cert_verify_msg(const uint8_t *msg, size_t len,
 
     uint8_t digest[32];
     fips_sha256(content, sizeof(content), digest);
-    if (fips_rsa_verify_pss_sha256(leaf_pub, digest, msg + 8, sig_len) != 0) {
-        return FIPS_TLS_ERR_VERIFY;
+    if (scheme == SIG_ECDSA_SECP256R1_SHA256 && leaf_key->type == FIPS_KEY_EC_P256) {
+        if (fips_ecdsa_p256_verify_der(&leaf_key->ec, digest, msg + 8, sig_len) == 0) {
+            return FIPS_TLS_OK;
+        }
+    } else if (scheme == SIG_RSA_PSS_RSAE_SHA256 && leaf_key->type == FIPS_KEY_RSA) {
+        if (fips_rsa_verify_pss_sha256(&leaf_key->rsa, digest, msg + 8, sig_len) == 0) {
+            return FIPS_TLS_OK;
+        }
     }
-    return FIPS_TLS_OK;
+    return FIPS_TLS_ERR_VERIFY;
 }
 
 int fips_tls_connect(fips_tls_conn_t *conn, int fd, const char *hostname,
@@ -291,12 +317,15 @@ int fips_tls_connect(fips_tls_conn_t *conn, int fd, const char *hostname,
     uint8_t mtype = 0;
     const uint8_t *msg = NULL;
     size_t mlen = 0;
+    uint16_t chosen_cipher = 0;
     rc = hs_next_msg(conn, hs, &mtype, &msg, &mlen);
     if (rc != FIPS_TLS_OK) goto done;
-    rc = parse_server_hello(msg, mlen, session_id, server_pub);
+    rc = parse_server_hello(msg, mlen, session_id, server_pub, &chosen_cipher);
     if (rc != FIPS_TLS_OK) goto done;
     if (hs->pos != hs->len) { rc = FIPS_TLS_ERR_PROTO; goto done; }
     fips_sha256_update(&conn->transcript, msg, mlen);
+    conn->tx.cipher_suite = chosen_cipher;
+    conn->rx.cipher_suite = chosen_cipher;
 
     if (fips_x25519(keys.shared, keys.client_priv, server_pub) != 0) { rc = FIPS_TLS_ERR_CRYPTO; goto done; }
     fips_zeroize(keys.client_priv, sizeof(keys.client_priv));
@@ -323,8 +352,9 @@ int fips_tls_connect(fips_tls_conn_t *conn, int fd, const char *hostname,
     /* Certificate */
     rc = hs_next_msg(conn, hs, &mtype, &msg, &mlen);
     if (rc != FIPS_TLS_OK || mtype != HS_CERTIFICATE) { rc = FIPS_TLS_ERR_PROTO; goto done; }
-    fips_rsa_pub_t leaf_pub;
-    rc = process_certificate_msg(msg, mlen, hostname, ca_path, insecure, &leaf_pub);
+    leaf_key_t leaf_key;
+    memset(&leaf_key, 0, sizeof(leaf_key));
+    rc = process_certificate_msg(msg, mlen, hostname, ca_path, insecure, &leaf_key);
     if (rc != FIPS_TLS_OK) goto done;
     fips_sha256_update(&conn->transcript, msg, mlen);
 
@@ -333,7 +363,7 @@ int fips_tls_connect(fips_tls_conn_t *conn, int fd, const char *hostname,
     transcript_snapshot(&conn->transcript, th_cert);
     rc = hs_next_msg(conn, hs, &mtype, &msg, &mlen);
     if (rc != FIPS_TLS_OK || mtype != HS_CERTIFICATE_VERIFY) { rc = FIPS_TLS_ERR_PROTO; goto done; }
-    rc = verify_cert_verify_msg(msg, mlen, th_cert, &leaf_pub);
+    rc = verify_cert_verify_msg(msg, mlen, th_cert, &leaf_key);
     if (rc != FIPS_TLS_OK) goto done;
     fips_sha256_update(&conn->transcript, msg, mlen);
 

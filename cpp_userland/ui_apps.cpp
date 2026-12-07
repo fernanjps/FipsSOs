@@ -1,4 +1,5 @@
 #include "ui_apps.hpp"
+#include "ui_appcenter_pkg.hpp"
 #include "ui_settings.hpp"
 #include "ui_live_monitor.hpp"
 #include "ui_wm.hpp"
@@ -6,19 +7,6 @@
 namespace fipsos::ui {
 
 namespace {
-
-struct AppCenterItem {
-    const char* name;
-    const char* desc;
-    const char* url_path;
-    const char* dest_path;
-};
-
-constexpr AppCenterItem kAppCenterItems[3] = {
-    { "sample_tool.elf",    "Diagnostico del sistema y llamadas POSIX", "/sample_tool.elf",    "/disk/bin/sample_tool.elf" },
-    { "benchmark_simd.elf", "Calculo vectorial FP32 SSE2 (128 bits)",   "/benchmark_simd.elf", "/disk/bin/benchmark_simd.elf" },
-    { "editor_kilo.elf",    "Editor de texto modal en consola TTY",    "/editor_kilo.elf",    "/disk/bin/editor_kilo.elf" },
-};
 
 bool str_starts_with(const char* s, const char* prefix) noexcept {
     while (*prefix != '\0') {
@@ -198,131 +186,60 @@ void action_refresh_net() noexcept {
 }
 
 void action_appcenter_cycle() noexcept {
-    g_ui.appcenter_selected = (g_ui.appcenter_selected + 1) % 3;
+    AppCenterPkgState& st = appcenter_pkg_state();
+    if (!st.loaded) appcenter_refresh_catalog();
+    if (st.count > 0) g_ui.appcenter_selected = (g_ui.appcenter_selected + 1) % st.count;
     size_t cp = 0;
     cp = fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, "Seleccionado: ");
-    fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, kAppCenterItems[g_ui.appcenter_selected].name);
+    if (st.count > 0) fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, st.items[g_ui.appcenter_selected].name);
     refresh_kernel_telemetry();
 }
 
 void action_appcenter_install() noexcept {
+    AppCenterPkgState& st = appcenter_pkg_state();
+    if (!st.loaded) appcenter_refresh_catalog();
     const int idx = g_ui.appcenter_selected;
-    if (idx < 0 || idx >= 3) return;
-    const AppCenterItem& app = kAppCenterItems[idx];
-
-    const int64_t sock_fd = fipsos::sys_socket(fipsos::AF_INET, fipsos::SOCK_STREAM, 0);
-    if (sock_fd < 0) {
-        set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Error: socket() fallo");
-        return;
-    }
-
-    fipsos::SockAddrIn server_addr{};
-    server_addr.sin_family = fipsos::AF_INET;
-    server_addr.sin_port = static_cast<uint16_t>(((8080U & 0xFFU) << 8) | ((8080U >> 8) & 0xFFU));
-    const uint8_t ip[4] = {10, 0, 2, 2};
-    for (size_t i = 0; i < 4; ++i) {
-        reinterpret_cast<uint8_t*>(&server_addr.sin_addr.s_addr)[i] = ip[i];
-    }
-
-    if (fipsos::sys_connect(sock_fd, &server_addr, sizeof(server_addr)) < 0) {
-        fipsos::sys_close(static_cast<uint64_t>(sock_fd));
-        set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Error: Host 10.0.2.2:8080 inalcanzable");
-        return;
-    }
-
-    char req_buf[256];
-    size_t req_len = 0;
-    req_len = fmt_str_cap(req_buf, sizeof(req_buf), req_len, "GET ");
-    req_len = fmt_str_cap(req_buf, sizeof(req_buf), req_len, app.url_path);
-    req_len = fmt_str_cap(req_buf, sizeof(req_buf), req_len, " HTTP/1.0\r\nHost: 10.0.2.2:8080\r\nConnection: close\r\n\r\n");
-    fipsos::sys_sendto(sock_fd, req_buf, req_len, 0);
-
-    char recv_buf[1024];
-    size_t hdr_len = 0;
-    size_t body_off = 0;
-    bool found_hdr_end = false;
-    while (hdr_len < sizeof(recv_buf)) {
-        const int64_t n = fipsos::sys_recvfrom(sock_fd, recv_buf + hdr_len, sizeof(recv_buf) - hdr_len, 0);
-        if (n <= 0) {
-            break;
-        }
-        hdr_len += static_cast<size_t>(n);
-        for (size_t i = 0; i + 3 < hdr_len; ++i) {
-            if (recv_buf[i] == '\r' && recv_buf[i + 1] == '\n' && recv_buf[i + 2] == '\r' && recv_buf[i + 3] == '\n') {
-                body_off = i + 4;
-                found_hdr_end = true;
-                break;
-            }
-        }
-        if (found_hdr_end) {
-            break;
-        }
-    }
-    if (hdr_len == 0) {
-        fipsos::sys_close(static_cast<uint64_t>(sock_fd));
-        set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Error: Respuesta HTTP vacia");
-        return;
-    }
-
-    // Verify strict HTTP 200 status (" 200 " or " 200\r"/"\n") and body bounds before truncating dest_path
-    bool status_ok = false;
-    for (size_t i = 0; i + 4 < hdr_len && i < 32; ++i) {
-        if (recv_buf[i] == ' ' && recv_buf[i + 1] == '2' && recv_buf[i + 2] == '0' && recv_buf[i + 3] == '0') {
-            const char after = recv_buf[i + 4];
-            if (after == ' ' || after == '\r' || after == '\n') {
-                status_ok = true;
-                break;
-            }
-        }
-        if (recv_buf[i] == '\r' || recv_buf[i] == '\n') {
-            break;
-        }
-    }
-
-    if (!status_ok || !found_hdr_end || body_off > hdr_len) {
-        fipsos::sys_close(static_cast<uint64_t>(sock_fd));
-        set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Error: HTTP != 200 o cabecera invalida");
-        return;
-    }
-
-    const int64_t disk_fd = fipsos::sys_open(app.dest_path, fipsos::O_CREAT | fipsos::O_TRUNC | fipsos::O_RDWR);
-    if (disk_fd < 0) {
-        fipsos::sys_close(static_cast<uint64_t>(sock_fd));
-        set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Error: No se pudo crear en /disk/bin/");
-        return;
-    }
-
-    size_t total_written = 0;
-    const size_t body_len = hdr_len - body_off;
-    if (body_len > 0) {
-        fipsos::sys_write(static_cast<uint64_t>(disk_fd), recv_buf + body_off, body_len);
-        total_written += body_len;
-    }
-    int64_t n = 0;
-    while ((n = fipsos::sys_recvfrom(sock_fd, recv_buf, sizeof(recv_buf), 0)) > 0) {
-        fipsos::sys_write(static_cast<uint64_t>(disk_fd), recv_buf, static_cast<size_t>(n));
-        total_written += static_cast<size_t>(n);
-    }
-
-    fipsos::sys_close(static_cast<uint64_t>(disk_fd));
-    fipsos::sys_close(static_cast<uint64_t>(sock_fd));
-    g_ui.appcenter_installed[idx] = true;
-
+    if (idx < 0 || idx >= st.count) return;
+    const char* name = st.items[idx].name;
+    const int64_t rc = appcenter_run_pkg("install", name);
     size_t cp = 0;
-    cp = fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, "[TCP OK] ");
-    cp = fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, app.name);
-    cp = fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, " (");
-    cp = fmt_u32(g_ui.appcenter_console, cp, static_cast<uint32_t>(total_written));
-    fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, " B)");
+    if (rc == 0) {
+        g_ui.appcenter_installed[idx % 3] = true;
+        cp = fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, "[HTTPS+SHA256 OK] ");
+        fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, name);
+    } else {
+        cp = fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, "[pkg error] ");
+        fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, name);
+    }
+    refresh_kernel_telemetry();
+}
+
+void action_appcenter_update() noexcept {
+    const int64_t rc = appcenter_run_pkg("update", nullptr);
+    set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console),
+             (rc == 0) ? "[HTTPS] Indice actualizado OK" : "[HTTPS] Error actualizando indice");
+    refresh_kernel_telemetry();
+}
+
+void action_appcenter_verify() noexcept {
+    AppCenterPkgState& st = appcenter_pkg_state();
+    if (!st.loaded) appcenter_refresh_catalog();
+    const int idx = g_ui.appcenter_selected;
+    if (idx < 0 || idx >= st.count) return;
+    const int64_t rc = appcenter_run_pkg("verify", st.items[idx].name);
+    set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console),
+             (rc == 0) ? "[SHA256] VERIFY_OK" : "[SHA256] VERIFY_FAIL");
     refresh_kernel_telemetry();
 }
 
 void action_appcenter_launch() noexcept {
+    AppCenterPkgState& st = appcenter_pkg_state();
+    if (!st.loaded) appcenter_refresh_catalog();
     const int idx = g_ui.appcenter_selected;
-    if (idx < 0 || idx >= 3) return;
-    const AppCenterItem& app = kAppCenterItems[idx];
+    if (idx < 0 || idx >= st.count) return;
+    const AppCenterPkgItem& app = st.items[idx];
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), app.name);
-    action_launch_elf(app.dest_path, app.name);
+    action_launch_elf(app.bin_path, app.name);
     size_t cp = 0;
     cp = fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, "[Ejecutado] ");
     fmt_str_cap(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), cp, app.name);
@@ -350,6 +267,9 @@ void action_launch_elf(const char* elf_path, const char* label) noexcept {
 }
 
 void draw_win_appcenter(const FloatingWindow& w, bool focused) noexcept {
+    AppCenterPkgState& st = appcenter_pkg_state();
+    if (!st.loaded) appcenter_refresh_catalog();
+
     draw_window_chrome(w, focused);
     const int cx     = w.x + 14;
     const int cy     = w.y + 40;
@@ -358,9 +278,13 @@ void draw_win_appcenter(const FloatingWindow& w, bool focused) noexcept {
 
     fill_round_rect(cx, cy, box_w, 24, 5, 0x1D1628);
     stroke_round_rect(cx, cy, box_w, 24, 5, 0x4E3B68);
-    draw_text("Repositorio FipSOs Host: http://10.0.2.2:8080/ [TCP Sockets]", cx + 8, cy + 8, 0xFCD34D, clip_r);
+    size_t rp = 0;
+    rp = fmt_str(g_ui.fmt, rp, "Repo HTTPS + SHA-256: ");
+    fmt_str(g_ui.fmt, rp, st.repo_url);
+    draw_text(g_ui.fmt, cx + 8, cy + 8, 0xFCD34D, clip_r);
 
-    for (int i = 0; i < 3; ++i) {
+    const int show_n = (st.count < 3) ? st.count : 3;
+    for (int i = 0; i < show_n; ++i) {
         const int card_y = cy + 28 + i * 42;
         const bool is_sel = (i == g_ui.appcenter_selected);
         fill_round_rect(cx, card_y, box_w, 38, 6, is_sel ? 0x2C1F3E : 0x15101F);
@@ -369,10 +293,10 @@ void draw_win_appcenter(const FloatingWindow& w, bool focused) noexcept {
 
         const int badge_x = cx + box_w - 110;
         const int text_r  = badge_x - 8;
-        draw_text(kAppCenterItems[i].name, cx + 16, card_y + 6, is_sel ? 0xFBBF24 : 0xF8FAFC, text_r);
-        draw_text(kAppCenterItems[i].desc, cx + 16, card_y + 22, 0xB4A9C8, text_r);
+        draw_text(st.items[i].name, cx + 16, card_y + 6, is_sel ? 0xFBBF24 : 0xF8FAFC, text_r);
+        draw_text(st.items[i].desc, cx + 16, card_y + 22, 0xB4A9C8, text_r);
 
-        const bool inst = g_ui.appcenter_installed[i];
+        const bool inst = st.items[i].installed;
         fill_round_rect(badge_x, card_y + 8, 100, 22, 5, inst ? 0x143328 : 0x362314);
         stroke_round_rect(badge_x, card_y + 8, 100, 22, 5, inst ? 0x34D399 : 0xF59E0B);
         draw_text_centered(inst ? "INSTALADO" : "DISPONIBLE", badge_x, card_y + 8, 100, 22, inst ? 0x34D399 : 0xFBBF24);
@@ -382,9 +306,9 @@ void draw_win_appcenter(const FloatingWindow& w, bool focused) noexcept {
     fill_round_rect(cx, inf_y, w.w - 28, 38, 6, 0x1D1628);
     stroke_round_rect(cx, inf_y, w.w - 28, 38, 6, 0x3A2C4D);
     size_t p = 0;
-    p = fmt_str(g_ui.fmt, p, "SATA /disk/bin/ (");
-    p = fmt_u32(g_ui.fmt, p, static_cast<uint32_t>(g_ui.sys_tel.disk_files_count));
-    p = fmt_str(g_ui.fmt, p, " arch) | \xC3\x9A" "ltima: ");
+    p = fmt_str(g_ui.fmt, p, "Apps: ");
+    p = fmt_str(g_ui.fmt, p, st.apps_root);
+    p = fmt_str(g_ui.fmt, p, " | \xC3\x9A" "ltima: ");
     p = fmt_str(g_ui.fmt, p, g_ui.appcenter_last_exec);
     draw_text(g_ui.fmt, cx + 8, inf_y + 6, 0xF1F5F9, clip_r);
 
@@ -403,14 +327,14 @@ void draw_win_appcenter(const FloatingWindow& w, bool focused) noexcept {
 
     const int by = w.y + w.h - 36;
     const int avail = box_w - 18;
-    constexpr int kWeights[4] = {29, 25, 24, 22};
+    constexpr int kWeights[4] = {28, 24, 24, 24};
     int bx = cx;
     for (int i = 0; i < 4; ++i) {
         const int bw = (i == 3) ? (cx + box_w - bx) : (avail * kWeights[i] / 100);
-        if (i == 0)      draw_button(bx, by, bw, 26, (bw >= 146) ? "Instalar via TCP" : "Instalar TCP", 0x251C36, 0x8B5CF6, 0xF8FAFC);
-        else if (i == 1) draw_button(bx, by, bw, 26, "Lanzar App",  0x192B25, 0x34D399, 0xECFDF5);
-        else if (i == 2) draw_button(bx, by, bw, 26, "Ciclar App",  0x2A1D3D, 0xA855F7, 0xF5F3FF);
-        else             draw_button(bx, by, bw, 26, "Guardar Dsk", 0x332416, 0xF59E0B, 0xFEF3C7);
+        if (i == 0)      draw_button(bx, by, bw, 26, "Instalar HTTPS", 0x251C36, 0x8B5CF6, 0xF8FAFC);
+        else if (i == 1) draw_button(bx, by, bw, 26, "Lanzar App",     0x192B25, 0x34D399, 0xECFDF5);
+        else if (i == 2) draw_button(bx, by, bw, 26, "Verificar",      0x2A1D3D, 0xA855F7, 0xF5F3FF);
+        else             draw_button(bx, by, bw, 26, "Actualizar",     0x332416, 0xF59E0B, 0xFEF3C7);
         bx += bw + 6;
     }
 }
@@ -418,25 +342,28 @@ void draw_win_appcenter(const FloatingWindow& w, bool focused) noexcept {
 bool apps_handle_window_click(int wid, const FloatingWindow& w, int mx, int my) noexcept {
     const int by = w.y + w.h - 36;
     if (wid == 3) {
+        AppCenterPkgState& st = appcenter_pkg_state();
+        if (!st.loaded) appcenter_refresh_catalog();
         const int cx = w.x + 14;
         const int cy = w.y + 40;
         const int box_w = w.w - 28;
-        for (int i = 0; i < 3; ++i) {
+        const int show_n = (st.count < 3) ? st.count : 3;
+        for (int i = 0; i < show_n; ++i) {
             if (pt_in_rect(mx, my, cx, cy + 28 + i * 42, box_w, 38)) {
                 g_ui.appcenter_selected = i;
                 return true;
             }
         }
         const int avail = box_w - 18;
-        constexpr int kWeights[4] = {29, 25, 24, 22};
+        constexpr int kWeights[4] = {28, 24, 24, 24};
         int bx = cx;
         for (int i = 0; i < 4; ++i) {
             const int bw = (i == 3) ? (cx + box_w - bx) : (avail * kWeights[i] / 100);
             if (pt_in_rect(mx, my, bx, by, bw, 26)) {
                 if (i == 0) action_appcenter_install();
                 else if (i == 1) action_appcenter_launch();
-                else if (i == 2) action_appcenter_cycle();
-                else action_save_disk();
+                else if (i == 2) action_appcenter_verify();
+                else action_appcenter_update();
                 return true;
             }
             bx += bw + 6;
