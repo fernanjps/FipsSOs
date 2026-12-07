@@ -28,9 +28,9 @@ static uint16_t get_le16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
-int fips_gzip_decompress(const uint8_t *src, size_t src_len,
-                         uint8_t *dst, size_t dst_cap, size_t *out_len) {
-    if (!src || !dst || !out_len || src_len < 18U) return FIPS_INFLATE_ERR_ARG;
+static int gzip_member(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap,
+                       size_t *out_len, size_t *consumed) {
+    if (src_len < 18U) return FIPS_INFLATE_ERR_DATA;
     if (src[0] != 0x1FU || src[1] != 0x8BU || src[2] != 8U) return FIPS_INFLATE_ERR_HEADER;
     uint8_t flg = src[3];
     if ((flg & 0xE0U) != 0U) return FIPS_INFLATE_ERR_HEADER;
@@ -62,15 +62,32 @@ int fips_gzip_decompress(const uint8_t *src, size_t src_len,
     }
     if (pos >= trailer) return FIPS_INFLATE_ERR_DATA;
 
-    size_t dec_len = 0;
-    int rc = fips_deflate_inflate(src + pos, trailer - pos, dst, dst_cap, &dec_len);
+    size_t dec_len, deflate_len;
+    int rc = fips_deflate_inflate_member(src + pos, trailer - pos, dst, dst_cap, &dec_len, &deflate_len);
     if (rc != FIPS_INFLATE_OK) return rc;
 
+    trailer = pos + deflate_len;
     uint32_t exp_crc = get_le32(src + trailer);
     uint32_t exp_isize = get_le32(src + trailer + 4U);
     if (gzip_crc32(dst, dec_len) != exp_crc) return FIPS_INFLATE_ERR_ADLER;
     if ((uint32_t)(dec_len & 0xFFFFFFFFU) != exp_isize) return FIPS_INFLATE_ERR_DATA;
     *out_len = dec_len;
+    *consumed = trailer + 8U;
+    return FIPS_INFLATE_OK;
+}
+
+int fips_gzip_decompress(const uint8_t *src, size_t src_len,
+                         uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    if (!src || !dst || !out_len || src_len == 0) return FIPS_INFLATE_ERR_ARG;
+    size_t pos = 0, total = 0;
+    while (pos < src_len) {
+        size_t len, consumed;
+        int rc = gzip_member(src + pos, src_len - pos, dst + total, dst_cap - total, &len, &consumed);
+        if (rc != FIPS_INFLATE_OK) return rc;
+        pos += consumed;
+        total += len;
+    }
+    *out_len = total;
     return FIPS_INFLATE_OK;
 }
 
@@ -84,7 +101,7 @@ void fips_http_gzip_init(fips_http_gzip_ctx_t *ctx, size_t max_out_bytes,
 
 int fips_http_gzip_sink_cb(const uint8_t *chunk, size_t len, void *vctx) {
     fips_http_gzip_ctx_t *ctx = (fips_http_gzip_ctx_t *)vctx;
-    if (!ctx) return -1;
+    if (!ctx || ctx->overflowed || (!chunk && len)) return -1;
     if (len == 0) return 0;
     if (len > FIPS_GZIP_MAX_COMP - ctx->comp_len) {
         ctx->overflowed = 1;
@@ -106,15 +123,14 @@ int fips_http_gzip_sink_cb(const uint8_t *chunk, size_t len, void *vctx) {
 }
 
 int fips_http_gzip_finish(fips_http_gzip_ctx_t *ctx) {
-    if (!ctx) return -1;
-    if (ctx->comp_len == 0) return 0;
+    if (!ctx || ctx->overflowed || ctx->comp_len == 0) return -1;
     uint8_t *out = malloc(ctx->max_out_bytes);
     if (!out) return -1;
     size_t out_len = 0;
     int rc = fips_gzip_decompress(ctx->comp_buf, ctx->comp_len, out, ctx->max_out_bytes, &out_len);
     if (rc == 0 && ctx->out_sink && out_len > 0) {
         if (ctx->out_sink(out, out_len, ctx->out_ctx) != 0) rc = -1;
-    } else if (rc == -4) { /* FIPS_INFLATE_ERR_OVER */
+    } else if (rc == FIPS_INFLATE_ERR_OVER) {
         ctx->overflowed = 1;
     }
     free(out);

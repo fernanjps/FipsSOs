@@ -34,6 +34,7 @@ typedef struct {
     char *content_type_buf;   /* Optional buffer for Content-Type */
     size_t content_type_cap;
     int *out_redirects;       /* Optional redirect hop count output */
+    int https_only;           /* Require HTTPS for the initial URL and every redirect */
 } fips_http_req_t;
 
 typedef struct {

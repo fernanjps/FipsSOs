@@ -37,7 +37,7 @@ LOG_PREFIX = os.path.join(BUILD_DIR, os.environ.get("FIPSOS_V91_LOG_PREFIX", "v9
 SERIAL_LOG = f"{LOG_PREFIX}_serial.log"
 QEMU_LOG = f"{LOG_PREFIX}_qemu.log"
 QMP_PORT = 4531
-MIN_VERSION = (9, 1, 0)
+MIN_VERSION = (9, 1, 1)
 
 
 def generate_ecdsa_chain(out_dir: str):
@@ -104,7 +104,7 @@ def generate_ecdsa_chain(out_dir: str):
     return root_crt, chain_crt, leaf_key, bad_crt, bad_key
 
 
-def make_handler(sample_elf_bytes: bytes):
+def make_handler(sample_elf_bytes: bytes, root_pem: bytes):
     sample_sha = hashlib.sha256(sample_elf_bytes).hexdigest()
     bad_sha = "0" * 64
     index_bytes = json.dumps({
@@ -152,6 +152,11 @@ def make_handler(sample_elf_bytes: bytes):
                 self.send_header("Content-Length", str(len(sample_elf_bytes)))
                 self.end_headers()
                 self.wfile.write(sample_elf_bytes)
+            elif self.path == "/fixture-ca.pem":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(root_pem)))
+                self.end_headers()
+                self.wfile.write(root_pem)
             else:
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
@@ -176,8 +181,8 @@ def start_tls_server(cert_file: str, key_file: str, handler_cls):
     return srv
 
 
-def launch_qemu() -> subprocess.Popen:
-    for p in (SERIAL_LOG, QEMU_LOG):
+def launch_qemu(serial_log=SERIAL_LOG, qemu_log=QEMU_LOG, with_disk=True) -> subprocess.Popen:
+    for p in (serial_log, qemu_log):
         if os.path.exists(p):
             os.remove(p)
     cmd = [
@@ -192,16 +197,65 @@ def launch_qemu() -> subprocess.Popen:
         "-cdrom", base.ISO_PATH,
         "-netdev", "user,id=net0",
         "-device", "e1000e,netdev=net0",
-        "-drive", f"id=satadisk,file={SATA_IMG},format=raw,if=none",
-        "-device", "ide-hd,drive=satadisk,bus=ide.0",
-        "-serial", f"file:{SERIAL_LOG}",
+        "-serial", f"file:{serial_log}",
         "-qmp", f"tcp:127.0.0.1:{QMP_PORT},server,nowait",
         "-display", "none",
     ]
-    with open(QEMU_LOG, "wb") as log_fh:
+    if with_disk:
+        cmd.extend(["-drive", f"id=satadisk,file={SATA_IMG},format=raw,if=none",
+                    "-device", "ide-hd,drive=satadisk,bus=ide.0"])
+    with open(qemu_log, "wb") as log_fh:
         proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
     time.sleep(1.5)
     return proc
+
+
+def stop_qemu(proc, qmp):
+    try:
+        if qmp is not None:
+            qmp.close()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def check_diskless_pkg(handler_cls, https_port):
+    serial_log = f"{LOG_PREFIX}_diskless_serial.log"
+    base.SERIAL_LOG = v73.SERIAL_LOG = serial_log
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        proc = launch_qemu(serial_log, f"{LOG_PREFIX}_diskless_qemu.log", with_disk=False)
+        qmp = None
+        try:
+            qmp = base.QmpClient(QMP_PORT)
+            booted, _ = base.wait_for_serial("fipsos:/#", timeout=55.0)
+            assert booted, base.read_serial()[-1500:]
+            before = v73.parse_used_frames(qmp)
+            ca_url = f"http://10.0.2.2:{server.server_address[1]}/fixture-ca.pem"
+            v73.run_cli_cmd(qmp, f"/bin/fips_fetch.elf {ca_url} > /tmp/qa-ca.pem", "salida redirigida")
+            url = f"https://10.0.2.2:{https_port}/index.json"
+            pkg = "/bin/pkg.elf"
+            ca = "--ca /tmp/qa-ca.pem"
+            v73.run_cli_cmd(qmp, f"{pkg} update {url} {ca}", "en /tmp/apps")
+            v73.run_cli_cmd(qmp, f"{pkg} install corrupt.elf {ca}", "SHA256_MISMATCH")
+            v73.run_cli_cmd(qmp, f"{pkg} install sample_tool.elf {ca}", "en /tmp/apps/sample_tool.elf")
+            v73.run_cli_cmd(qmp, f"{pkg} verify sample_tool.elf", "VERIFY_OK")
+            v73.run_cli_cmd(qmp, f"{pkg} remove sample_tool.elf", "Eliminado")
+            listing = v73.run_cli_cmd(qmp, "ls -la /tmp")
+            assert "pkg_" not in listing, listing
+            for path in ("qa-ca.pem", "apps/index.json", "apps/index.cfg", "apps/repo.cfg", "apps/installed.cfg"):
+                v73.run_cli_cmd(qmp, f"rm /tmp/{path}")
+            after = v73.parse_used_frames(qmp)
+            assert after == before, f"Diskless pkg UsedFr leak: {before} -> {after}"
+            print(f"[PASS] Diskless HTTPS pkg and /tmp cleanup, UsedFr delta = +0 frames ({before} -> {after})")
+        finally:
+            stop_qemu(proc, qmp)
+            server.shutdown()
 
 
 def main() -> int:
@@ -218,9 +272,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         root_crt, chain_crt, leaf_key, bad_crt, bad_key = generate_ecdsa_chain(tmp)
         with open(root_crt, "rb") as f:
-            v86.create_fat32_sata_with_ca(SATA_IMG, f.read())
+            root_pem = f.read()
+        v86.create_fat32_sata_with_ca(SATA_IMG, root_pem)
 
-        handler_cls = make_handler(sample_elf_bytes)
+        handler_cls = make_handler(sample_elf_bytes, root_pem)
         good_srv = start_tls_server(chain_crt, leaf_key, handler_cls)
         bad_srv = start_tls_server(bad_crt, bad_key, handler_cls)
         good_port = good_srv.server_address[1]
@@ -235,7 +290,7 @@ def main() -> int:
             assert ok, f"Boot failed:\n{base.read_serial()[-1500:]}"
 
             boot_log = base.strip_ansi(base.read_serial())
-            assert v86.parse_banner_version(boot_log) >= MIN_VERSION, "Banner < 9.1.0"
+            assert v86.parse_banner_version(boot_log) >= MIN_VERSION, f"Banner < {MIN_VERSION}"
             uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
             ver = v86.parse_version_tuple(uname_out)
             assert ver >= MIN_VERSION, f"Expected >= {MIN_VERSION}, got {ver}"
@@ -301,20 +356,13 @@ def main() -> int:
             assert used_pkg_after == used_pkg_before, f"pkg CLI UsedFr leak: {used_pkg_before} -> {used_pkg_after}"
             print(f"[PASS] /bin/pkg.elf CLI lifecycle, UsedFr delta = +0 frames ({used_pkg_before} -> {used_pkg_after})")
 
+            stop_qemu(proc, qmp)
+            qmp = None
+            check_diskless_pkg(handler_cls, good_port)
             print("[ALL PASS] FipSOs v9.1 Internet Real + HTTPS Pkg Suite PASSED")
             return 0
         finally:
-            try:
-                if qmp is not None:
-                    qmp.close()
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
+            stop_qemu(proc, qmp)
             good_srv.shutdown()
             good_srv.server_close()
             bad_srv.shutdown()

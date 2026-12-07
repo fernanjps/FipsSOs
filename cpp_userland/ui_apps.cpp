@@ -200,7 +200,8 @@ void action_appcenter_install() noexcept {
     if (!st.loaded) appcenter_refresh_catalog();
     const int idx = g_ui.appcenter_selected;
     if (idx < 0 || idx >= st.count) return;
-    const char* name = st.items[idx].name;
+    char name[sizeof(st.items[idx].name)];
+    set_cstr(name, sizeof(name), st.items[idx].name);
     const int64_t rc = appcenter_run_pkg("install", name);
     size_t cp = 0;
     if (rc == 0) {

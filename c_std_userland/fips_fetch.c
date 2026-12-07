@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
     req.url = url;
     req.ca_path = ca_path;
     req.insecure = insecure;
-    req.user_agent = "fips_fetch/9.1.0";
+    req.user_agent = "fips_fetch/9.1.1";
 
     int status = 0;
     int tls_err = 0;

@@ -60,7 +60,7 @@ void cmd_webpanel(int argc, char** argv) {
         }
         ctl.token[sizeof(ctl.token) - 1] = '\0';
         printf(
-            "\033[1;32m[webpanel]\033[0m Panel Web Hibrido FipSOs v9.1 ACTIVO en el puerto %u\n"
+            "\033[1;32m[webpanel]\033[0m Panel Web Hibrido FipSOs v9.1.1 ACTIVO en el puerto %u\n"
             "           Token activo: %s\n",
             (unsigned)ctl.port,
             ctl.token

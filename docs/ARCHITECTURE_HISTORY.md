@@ -445,6 +445,14 @@ de esa sonda y de una sesión interactiva de Alpine.
 - **Sonda, Sincronización y Suite E2E (`c_std_userland/v91_inet_pkg_probe.c`, `test_v91_internet_https_pkg.py`):**
   - Sincronizó `uname -r` (`9.1.0-FipSOs`), banners, framebuffer, escritorio y Panel Web a `FipSOs v9.1`, validando cadena ECDSA P-256 + AES-128-GCM + gzip, navegador y gestor de paquetes HTTPS/SHA-256 en QEMU SMP (`PROFILE=release`) con `UsedFr delta = +0 frames`.
 
+### v9.1.1 — Cierre de TLS 1.3, FipSBrowser y Centro de Aplicaciones
+
+- AES-128-GCM calcula la sustitución AES sin índices dependientes de la clave y aplica límites de longitud y de registros por clave. ECDSA P-256 valida las coordenadas y las longitudes DER antes de operar. La verificación X.509 acota las cadenas a cuatro certificados y cuenta las CA no autoemitidas al aplicar `pathLenConstraint`.
+- HTTP valida CRC32 e ISIZE por miembro gzip y aplica el límite a la salida acumulada. FipSBrowser libera las imágenes al cambiar de página, incluso si la nueva URL es inválida, y mantiene el almacenamiento de sesión al arrancar sin disco.
+- `pkg` exige HTTPS en cada redirección, resuelve las rutas relativas contra la URL final del índice y comprueba SHA-256 antes de publicar. Cierra y elimina el temporal de `/tmp` si falla la descarga o la verificación. RAM y ext2 publican el binario mediante `rename`. FAT32 usa una copia posterior a la verificación.
+- `uname -r` devuelve `9.1.1-FipSOs`. El arranque, el framebuffer, el escritorio y el Panel Web muestran `FipSOs v9.1.1`. QA incluye `v911_host_san` con vectores de AES-GCM y ECDSA P-256, validación de cadena X.509, gzip y el ciclo HTTPS de `pkg` con ASan/UBSan.
+- Verificado con `cargo check` en debug y release con `-D warnings`, compilación C11/C++20 con `-Werror` y las suites v9.1, v9.0 y v8.6 en QEMU SMP con la imagen release. El navegador y `pkg` también pasaron sin disco. Todas las mediciones registraron `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

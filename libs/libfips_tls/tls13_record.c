@@ -48,6 +48,12 @@ static void build_nonce(const uint8_t iv[12], uint64_t seq, uint8_t nonce[12]) {
     }
 }
 
+static int traffic_limit_reached(const fips_tls_cipher_t *cipher) {
+    /* RFC 8446 §5.5 limits AES-GCM records per key. This client does not rekey. */
+    return cipher->seq == UINT64_MAX ||
+        (cipher->cipher_suite == FIPS_TLS_CS_AES_128_GCM_SHA256 && cipher->seq >= (UINT64_C(1) << 24));
+}
+
 int fips_tls_set_traffic_keys(fips_tls_cipher_t *c, const uint8_t secret[32]) {
     size_t key_len = (c->cipher_suite == FIPS_TLS_CS_AES_128_GCM_SHA256) ? 16u : 32u;
     memset(c->key, 0, sizeof(c->key));
@@ -74,7 +80,7 @@ int fips_tls_send_plain_record(int fd, uint8_t content_type, uint16_t legacy_ver
 
 int fips_tls_send_enc_record(int fd, fips_tls_cipher_t *tx, uint8_t inner_ct,
                              const uint8_t *data, size_t len) {
-    if (!tx->active || len > FIPS_TLS_MAX_PLAINTEXT || tx->seq == UINT64_MAX) return -1;
+    if (!tx->active || len > FIPS_TLS_MAX_PLAINTEXT || traffic_limit_reached(tx)) return -1;
     size_t inner_len = len + 1u;
     size_t enc_len = inner_len + 16u;
     uint8_t *record = malloc(5u + enc_len);
@@ -91,8 +97,13 @@ int fips_tls_send_enc_record(int fd, fips_tls_cipher_t *tx, uint8_t inner_ct,
     uint8_t nonce[12];
     build_nonce(tx->iv, tx->seq++, nonce);
     if (tx->cipher_suite == FIPS_TLS_CS_AES_128_GCM_SHA256) {
-        fips_aead_aes128_gcm_seal(tx->key, nonce, record, 5u, body, inner_len,
-                                  body, body + inner_len);
+        if (fips_aead_aes128_gcm_seal(tx->key, nonce, record, 5u, body, inner_len,
+                                     body, body + inner_len) != 0) {
+            fips_zeroize(nonce, sizeof(nonce));
+            fips_zeroize(body, inner_len);
+            free(record);
+            return -1;
+        }
     } else {
         fips_aead_chacha20_poly1305_seal(tx->key, nonce, record, 5u, body, inner_len,
                                         body, body + inner_len);
@@ -127,7 +138,7 @@ int fips_tls_recv_record(int fd, fips_tls_cipher_t *rx, uint8_t *out_ct,
         }
 
         if (ct != FIPS_TLS_CT_APPDATA || rlen < 17u || rlen > FIPS_TLS_MAX_RECORD ||
-            rx->seq == UINT64_MAX) return -1;
+            traffic_limit_reached(rx)) return -1;
         uint8_t *raw = malloc(rlen);
         if (!raw) return -1;
         size_t inner_len = rlen - 16u;

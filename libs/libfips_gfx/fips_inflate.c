@@ -226,9 +226,9 @@ static uint32_t adler32_calc(const uint8_t *buf, size_t len) {
     return (s2 << 16) | s1;
 }
 
-int fips_deflate_inflate(const uint8_t *src, size_t src_len,
-                         uint8_t *dst, size_t dst_cap, size_t *out_len) {
-    if (!src || !dst || !out_len || src_len == 0U) return FIPS_INFLATE_ERR_ARG;
+int fips_deflate_inflate_member(const uint8_t *src, size_t src_len,
+                               uint8_t *dst, size_t dst_cap, size_t *out_len, size_t *consumed) {
+    if (!src || !dst || !out_len || !consumed || src_len == 0U) return FIPS_INFLATE_ERR_ARG;
     bit_reader_t br = { src, src_len, 0U, 0U, 0 };
     size_t out_pos = 0;
     uint32_t bfinal = 0;
@@ -258,8 +258,19 @@ int fips_deflate_inflate(const uint8_t *src, size_t src_len,
             return FIPS_INFLATE_ERR_DATA;
         }
     } while (bfinal == 0U);
-    if (br.byte_pos != br.len) return FIPS_INFLATE_ERR_DATA;
+    *consumed = br.byte_pos;
     *out_len = out_pos;
+    return FIPS_INFLATE_OK;
+}
+
+int fips_deflate_inflate(const uint8_t *src, size_t src_len,
+                         uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    if (!out_len) return FIPS_INFLATE_ERR_ARG;
+    size_t decoded, consumed;
+    int rc = fips_deflate_inflate_member(src, src_len, dst, dst_cap, &decoded, &consumed);
+    if (rc != FIPS_INFLATE_OK) return rc;
+    if (consumed != src_len) return FIPS_INFLATE_ERR_DATA;
+    *out_len = decoded;
     return FIPS_INFLATE_OK;
 }
 

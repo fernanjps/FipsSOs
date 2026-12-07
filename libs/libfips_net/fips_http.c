@@ -156,6 +156,7 @@ typedef struct {
     int status;
     int chunked;
     int has_length;
+    int has_encoding;
     int is_gzip;
     size_t content_length;
     char location[512];
@@ -190,6 +191,8 @@ static int parse_headers(char *header, http_hdr_meta_t *resp) {
         } else if (strcasecmp(line, "content-type") == 0) {
             fips_strlcpy(resp->content_type, value, sizeof(resp->content_type));
         } else if (strcasecmp(line, "content-encoding") == 0) {
+            if (resp->has_encoding || !value[0]) return -1;
+            resp->has_encoding = 1;
             if (strcasecmp(value, "gzip") == 0 || strcasecmp(value, "x-gzip") == 0) {
                 resp->is_gzip = 1;
             } else if (value[0] && strcasecmp(value, "identity") != 0) {
@@ -353,7 +356,7 @@ static int fips_http_stream_once(const fips_http_req_t *req, const char *url,
         if (!token_char(*p)) return FIPS_HTTP_ERR_ARG;
     }
     char hdr_req[2048];
-    const char *ua = (req->user_agent && req->user_agent[0]) ? req->user_agent : "libfips_net/9.1.0";
+    const char *ua = (req->user_agent && req->user_agent[0]) ? req->user_agent : "libfips_net/9.1.1";
     const char *ct = (req->content_type && req->content_type[0]) ? req->content_type : "application/octet-stream";
     if (!field_value_valid(ua, strlen(ua)) || !field_value_valid(ct, strlen(ct)) ||
         !extra_headers_valid(extra)) return FIPS_HTTP_ERR_ARG;
@@ -452,10 +455,8 @@ static int fips_http_stream_once(const fips_http_req_t *req, const char *url,
     if (out_meta->status != 204 && out_meta->status != 304 && strcmp(method, "HEAD") != 0) {
         body_rc = out_meta->chunked ? decode_chunked(reader) :
             stream_body(reader, out_meta->content_length, out_meta->has_length);
-        if (body_rc == 0 && out_meta->is_gzip) {
-            body_rc = fips_http_gzip_finish(&gz_ctx);
-            if (gz_ctx.overflowed) reader->overflowed = 1;
-        }
+        if (body_rc == 0 && out_meta->is_gzip) body_rc = fips_http_gzip_finish(&gz_ctx);
+        if (out_meta->is_gzip && gz_ctx.overflowed) reader->overflowed = 1;
     }
     if (out_meta->is_gzip) fips_http_gzip_free(&gz_ctx);
     if (body_rc == 0) rc = FIPS_HTTP_OK;
@@ -487,6 +488,7 @@ int fips_http_stream(const fips_http_req_t *req, fips_http_sink_fn sink, void *s
     const char *methods[MAX_HOPS + 1];
     const char *cur_method = (req->method && req->method[0]) ? req->method : "GET";
     if (normalize_http_url(req->url, 0, visited[0], sizeof(visited[0])) != 0) return FIPS_HTTP_ERR_ARG;
+    if (req->https_only && strncmp(visited[0], "https://", 8u) != 0) return FIPS_HTTP_ERR_ARG;
     const void *cur_body = req->body;
     size_t cur_body_len = req->body_len;
     const char *extra = req->extra_headers ? req->extra_headers : "";
@@ -516,6 +518,7 @@ int fips_http_stream(const fips_http_req_t *req, fips_http_sink_fn sink, void *s
         if (resolve_redirect_url(cur_url, meta.location, next_url, sizeof(visited[0])) != 0) {
             return FIPS_HTTP_ERR_PROTO;
         }
+        if (req->https_only && strncmp(next_url, "https://", 8u) != 0) return FIPS_HTTP_ERR_PROTO;
         size_t origin_len = (size_t)(strchr(strstr(cur_url, "://") + 3, '/') - cur_url);
         size_t next_origin_len = (size_t)(strchr(strstr(next_url, "://") + 3, '/') - next_url);
         if (origin_len != next_origin_len || memcmp(cur_url, next_url, origin_len) != 0) extra = "";

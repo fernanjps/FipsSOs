@@ -500,18 +500,22 @@ static int valid_at(const fips_x509_cert_t *cert, int64_t now) {
 int fips_x509_verify_chain(const fips_x509_cert_t *chain, size_t chain_len,
                            const fips_ca_store_t *ca_store, const char *hostname,
                            int64_t now_epoch) {
-    if (!chain || chain_len == 0 || !ca_store || ca_store->count == 0) return -1;
+    if (!chain || chain_len == 0 || chain_len > FIPS_X509_MAX_CHAIN || !ca_store ||
+        ca_store->count == 0 || ca_store->count > FIPS_X509_MAX_CA_CERTS) return -1;
     if (fips_x509_match_host(&chain[0], hostname) != 0 ||
         (chain[0].has_key_usage && !(chain[0].key_usage & 0x80u)) ||
         (chain[0].has_eku && !chain[0].server_auth)) return -1;
+    size_t ca_depth = 0;
     for (size_t i = 0; i < chain_len; i++) {
         if (!valid_at(&chain[i], now_epoch)) return -1;
+        if (i > 0 && (chain[i].issuer_len != chain[i].subject_len ||
+            memcmp(chain[i].issuer_der, chain[i].subject_der, chain[i].issuer_len) != 0)) ca_depth++;
         for (size_t c = 0; c < ca_store->count; c++) {
             const fips_x509_cert_t *anchor = &ca_store->certs[c];
-            if (issuer_allows(anchor, i) && valid_at(anchor, now_epoch) &&
+            if (issuer_allows(anchor, ca_depth) && valid_at(anchor, now_epoch) &&
                 fips_x509_verify_sig(&chain[i], anchor) == 0) return 0;
         }
-        if (i + 1u >= chain_len || !issuer_allows(&chain[i + 1u], i) ||
+        if (i + 1u >= chain_len || !issuer_allows(&chain[i + 1u], ca_depth) ||
             fips_x509_verify_sig(&chain[i], &chain[i + 1u]) != 0) return -1;
     }
     return -1;

@@ -87,8 +87,7 @@ int fips_write_file(const char *path, const uint8_t *buf, size_t len) {
         }
         done += (size_t)w;
     }
-    close(fd);
-    return 0;
+    return close(fd);
 }
 
 int fips_poll_fd(int fd, short events, int timeout_ms) {

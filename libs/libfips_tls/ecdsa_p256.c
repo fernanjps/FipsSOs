@@ -227,33 +227,36 @@ static void pt_add(jac_pt_t *r, const jac_pt_t *p, const jac_pt_t *q) {
     *r = out;
 }
 
-int fips_ecdsa_p256_parse_point(const uint8_t *sec1, size_t len, fips_ecdsa_p256_pub_t *out) {
-    if (!sec1 || !out || len != 65u || sec1[0] != 0x04u) return -1;
-    u256_t x, y, lhs, rhs, three_x;
-    u256_from_be(&x, sec1 + 1);
-    u256_from_be(&y, sec1 + 33);
-    if (u256_cmp(&x, &P256_P) >= 0 || u256_cmp(&y, &P256_P) >= 0) return -1;
-
+static int point_on_curve(const u256_t *x, const u256_t *y) {
+    if (u256_cmp(x, &P256_P) >= 0 || u256_cmp(y, &P256_P) >= 0) return 0;
+    u256_t lhs, rhs, three_x;
     /* Check y^2 == x^3 - 3*x + b (mod p) */
-    mod_sqr(&lhs, &y, &P256_P);
-    mod_sqr(&rhs, &x, &P256_P);
-    mod_mul(&rhs, &rhs, &x, &P256_P);
-    mod_add(&three_x, &x, &x, &P256_P);
-    mod_add(&three_x, &three_x, &x, &P256_P);
+    mod_sqr(&lhs, y, &P256_P);
+    mod_sqr(&rhs, x, &P256_P);
+    mod_mul(&rhs, &rhs, x, &P256_P);
+    mod_add(&three_x, x, x, &P256_P);
+    mod_add(&three_x, &three_x, x, &P256_P);
     mod_sub(&rhs, &rhs, &three_x, &P256_P);
     mod_add(&rhs, &rhs, &P256_B, &P256_P);
-    if (u256_cmp(&lhs, &rhs) != 0) return -1;
+    return u256_cmp(&lhs, &rhs) == 0;
+}
 
+int fips_ecdsa_p256_parse_point(const uint8_t *sec1, size_t len, fips_ecdsa_p256_pub_t *out) {
+    if (!sec1 || !out || len != 65u || sec1[0] != 0x04u) return -1;
+    u256_t x, y;
+    u256_from_be(&x, sec1 + 1);
+    u256_from_be(&y, sec1 + 33);
+    if (!point_on_curve(&x, &y)) return -1;
     memcpy(out->x, sec1 + 1, 32u);
     memcpy(out->y, sec1 + 33, 32u);
     return 0;
 }
 
 static int parse_der_uint256(const uint8_t **p, const uint8_t *end, u256_t *out) {
-    if (*p + 2 > end || (*p)[0] != 0x02u) return -1;
+    if (end - *p < 2 || (*p)[0] != 0x02u) return -1;
     size_t len = (*p)[1];
     *p += 2;
-    if (len == 0 || len > 33u || *p + len > end) return -1;
+    if (len == 0 || len > 33u || len > (size_t)(end - *p)) return -1;
     const uint8_t *v = *p;
     *p += len;
     if (v[0] & 0x80u) return -1;
@@ -295,6 +298,7 @@ int fips_ecdsa_p256_verify_der(const fips_ecdsa_p256_pub_t *pub,
     jac_pt_t q = {{{0}}, {{0}}, {{1, 0, 0, 0}}, 0};
     u256_from_be(&q.x, pub->x);
     u256_from_be(&q.y, pub->y);
+    if (!point_on_curve(&q.x, &q.y)) return -1;
     jac_pt_t gq;
     pt_add(&gq, &g, &q);
 

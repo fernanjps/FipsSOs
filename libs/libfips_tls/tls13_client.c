@@ -218,7 +218,7 @@ static int process_certificate_msg(const uint8_t *msg, size_t len, const char *h
     size_t list_len = get_be24(p); p += 3;
     if (list_len != (size_t)(end - p) || list_len == 0) return FIPS_TLS_ERR_PROTO;
 
-    const size_t chain_cap = 4;
+    const size_t chain_cap = FIPS_X509_MAX_CHAIN;
     fips_x509_cert_t *chain = calloc(chain_cap, sizeof(*chain));
     if (!chain) return FIPS_TLS_ERR_IO;
     int rc = FIPS_TLS_ERR_CERT;

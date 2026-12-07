@@ -46,7 +46,7 @@ impl FramebufferConsole {
             self.fill_rect(bx + 20, by + 14, 11, 44, COLOR_LOGO_ACCENT);
             self.fill_rect(bx + 20, by + 32, 26, 9, COLOR_LOGO_ACCENT2);
 
-            let title = "FipSOs v9.1";
+            let title = "FipSOs v9.1.1";
             let title_scale = if self.width >= 800 { 3 } else { 2 };
             let title_w = title.len() * 8 * title_scale;
             self.draw_str_at(

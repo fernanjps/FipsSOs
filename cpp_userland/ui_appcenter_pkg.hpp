@@ -15,7 +15,7 @@ struct AppCenterPkgItem {
 struct AppCenterPkgState {
     AppCenterPkgItem items[8];
     int count;
-    char repo_url[192];
+    char repo_url[256];
     char apps_root[64];
     bool loaded;
 };
@@ -28,11 +28,21 @@ inline AppCenterPkgState& appcenter_pkg_state() noexcept {
 inline bool read_file_text(const char* path, char* out, size_t cap, size_t* out_len) noexcept {
     const int64_t fd = fipsos::sys_open(path, fipsos::O_RDONLY);
     if (fd < 0) return false;
-    const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), out, cap - 1);
+    size_t total = 0;
+    bool complete = false;
+    while (total < cap) {
+        const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), out + total, cap - total);
+        if (n == -4) continue;
+        if (n <= 0) {
+            complete = n == 0;
+            break;
+        }
+        total += static_cast<size_t>(n);
+    }
     fipsos::sys_close(static_cast<uint64_t>(fd));
-    if (n <= 0) return false;
-    out[n] = '\0';
-    if (out_len) *out_len = static_cast<size_t>(n);
+    if (!complete || total == 0) return false;
+    out[total] = '\0';
+    if (out_len) *out_len = total;
     return true;
 }
 
@@ -52,7 +62,7 @@ inline void appcenter_refresh_catalog() noexcept {
     set_cstr(st.apps_root, sizeof(st.apps_root), "/mnt/fat0/apps");
 
     static const char* const kRoots[] = { "/mnt/fat0/apps", "/mnt/ext2/apps", "/tmp/apps" };
-    char buf[2048];
+    char buf[8192];
     size_t len = 0;
     bool got_index = false;
     for (int r = 0; r < 3; ++r) {
@@ -125,7 +135,7 @@ inline void appcenter_refresh_catalog() noexcept {
     size_t rp = fmt_str_cap(repo_path, sizeof(repo_path), 0, st.apps_root);
     fmt_str_cap(repo_path, sizeof(repo_path), rp, "/repo.cfg");
 
-    char rbuf[192];
+    char rbuf[256];
     if (read_file_text(repo_path, rbuf, sizeof(rbuf), &len)) {
         while (len > 0 && (rbuf[len - 1] == '\n' || rbuf[len - 1] == '\r')) rbuf[--len] = '\0';
         if (rbuf[0] != '\0') set_cstr(st.repo_url, sizeof(st.repo_url), rbuf);
@@ -151,9 +161,8 @@ inline void appcenter_refresh_catalog() noexcept {
                 }
                 if (c1 && c2 && c3) {
                     for (int k = 0; k < st.count; ++k) {
-                        if (cstr_eq(st.items[k].name, buf + pos)) {
+                        if (cstr_eq(st.items[k].name, buf + pos) && cstr_eq(st.items[k].bin_path, c3)) {
                             st.items[k].installed = true;
-                            set_cstr(st.items[k].bin_path, sizeof(st.items[k].bin_path), c3);
                         }
                     }
                 }
@@ -167,6 +176,7 @@ inline void appcenter_refresh_catalog() noexcept {
 inline int64_t appcenter_run_pkg(const char* subcmd, const char* arg) noexcept {
     const char* argv[4] = { "/bin/pkg.elf", subcmd, arg, nullptr };
     const int64_t rc = exec_child_capturing("/bin/pkg.elf", argv, "/tmp/pkg_ui.log", false, true);
+    fipsos::sys_unlink("/tmp/pkg_ui.log");
     appcenter_refresh_catalog();
     return rc;
 }

@@ -10,6 +10,7 @@
 #define FIPS_X509_MAX_DNS_LEN   254
 #define FIPS_X509_MAX_CA_CERTS  24
 #define FIPS_X509_MAX_DER_LEN   4096
+#define FIPS_X509_MAX_CHAIN     4
 
 typedef enum {
     FIPS_SIG_UNKNOWN = 0,

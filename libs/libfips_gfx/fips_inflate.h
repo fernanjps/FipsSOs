@@ -17,6 +17,8 @@ extern "C" {
 
 int fips_deflate_inflate(const uint8_t *src, size_t src_len,
                          uint8_t *dst, size_t dst_cap, size_t *out_len);
+int fips_deflate_inflate_member(const uint8_t *src, size_t src_len,
+                               uint8_t *dst, size_t dst_cap, size_t *out_len, size_t *consumed);
 
 int fips_zlib_inflate(const uint8_t *src, size_t src_len,
                       uint8_t *dst, size_t dst_cap, size_t *out_len);
