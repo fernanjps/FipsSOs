@@ -4,7 +4,10 @@
 #include "gb_ppu.h"
 
 static uint8_t fetch8(gb_t *gb) {
-    return gb_read8(gb, gb->pc++);
+    uint8_t byte = gb_read8(gb, gb->pc);
+    if (gb->halt_bug) gb->halt_bug = 0U;
+    else gb->pc++;
+    return byte;
 }
 
 static uint16_t fetch16(gb_t *gb) {
@@ -124,8 +127,9 @@ static uint8_t dec8(gb_t *gb, uint8_t v) {
 static void daa_op(gb_t *gb) {
     uint16_t a = gb->a;
     if (!(gb->f & GB_FLAG_N)) {
+        uint8_t carry = (gb->f & GB_FLAG_C) || a > 0x99U;
         if ((gb->f & GB_FLAG_H) || (a & 0x0FU) > 9U) a += 0x06U;
-        if ((gb->f & GB_FLAG_C) || a > 0x9FU) { a += 0x60U; gb->f |= GB_FLAG_C; }
+        if (carry) { a += 0x60U; gb->f |= GB_FLAG_C; }
     } else {
         if (gb->f & GB_FLAG_H) a = (a - 0x06U) & 0xFFU;
         if (gb->f & GB_FLAG_C) a -= 0x60U;
@@ -143,6 +147,8 @@ static uint32_t service_irqs(gb_t *gb) {
         uint8_t bit = (uint8_t)(1U << i);
         if (pending & bit) {
             gb->ime = 0U;
+            gb->ei_delay = 0U;
+            gb->halt_bug = 0U;
             gb->io[0x0F] = (uint8_t)(gb->io[0x0F] & ~bit);
             push16(gb, gb->pc);
             gb->pc = (uint16_t)(0x0040U + i * 8U);
@@ -162,7 +168,10 @@ uint32_t gb_cpu_step(gb_t *gb) {
     uint8_t op = fetch8(gb);
     uint32_t cyc = 4U;
 
-    if (op == 0x76U) { gb->halted = 1U; }
+    if (op == 0x76U) {
+        if (!gb->ime && (gb->ie & gb->io[0x0F] & 0x1FU)) gb->halt_bug = 1U;
+        else gb->halted = 1U;
+    }
     else if ((op & 0xC0U) == 0x40U) {
         uint8_t dst = (uint8_t)((op >> 3) & 7U);
         uint8_t src = op & 7U;
@@ -297,19 +306,18 @@ uint32_t gb_cpu_step(gb_t *gb) {
         default: break;
         }
     }
-    if (enable_ei) gb->ime = 1U;
+    if (enable_ei && op != 0xF3U) gb->ime = 1U;
     return cyc;
 }
 
 void gb_step_frame(gb_t *gb) {
-    uint32_t ran = 0U;
-    while (ran < GB_FRAME_CYCLES) {
+    uint64_t target = (gb->frame_count + 1U) * GB_FRAME_CYCLES;
+    while (gb->total_cycles < target) {
         uint32_t c = gb_cpu_step(gb);
         gb_timer_tick(gb, c);
         gb_ppu_tick(gb, c);
         gb_apu_tick(gb, c);
         gb->total_cycles += c;
-        ran += c;
     }
     gb->frame_count++;
 }

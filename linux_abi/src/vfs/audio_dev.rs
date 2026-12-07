@@ -40,8 +40,7 @@ pub fn hda_hwmon_summary() -> alloc::string::String {
         return alloc::string::String::from("OFF");
     }
     let state = hda_status_label();
-    let vol = ostd::bus::intel_hda::mixer_volume();
-    let muted = ostd::bus::intel_hda::mixer_muted();
+    let (vol, muted) = ostd::bus::intel_hda::mixer_state();
     alloc::format!(
         "{} (48000Hz S16LE 2ch, vol={}%, mute={}, DAC={}, PinOut={}, frames={}, LPIB={})",
         state,
@@ -68,6 +67,7 @@ pub fn read_dsp(dst: &mut [u8]) -> Result<usize, i64> {
 
 /// Transfer directly through a validated process descriptor, including a dup of /dev/dsp.
 pub(crate) fn transfer(addr: u64, len: usize, playback: bool) -> isize {
+    if len > 65536 || len % 4 != 0 { return -22; }
     let mut buf = [0u8; 4096];
     let mut done = 0;
     while done < len {
@@ -105,8 +105,7 @@ pub fn is_dsp_ioctl(request: u64) -> bool {
 /// Handles `/dev/dsp` ioctls (`DSP_IOCTL_*`, `FIPSOS_IOCTL_AUDIO_*`).
 pub fn ioctl_dsp(request: u64, arg: u64) -> Result<u64, i64> {
     if request == FIPSOS_IOCTL_AUDIO_GET_VOL {
-        let vol = ostd::bus::intel_hda::mixer_volume();
-        let muted = ostd::bus::intel_hda::mixer_muted();
+        let (vol, muted) = ostd::bus::intel_hda::mixer_state();
         if arg != 0 {
             let buf = [vol, u8::from(muted), 0, 0];
             ostd::mm::write_user_bytes(arg, &buf).map_err(|_| -14i64)?;
@@ -150,6 +149,7 @@ pub fn ioctl_dsp(request: u64, arg: u64) -> Result<u64, i64> {
             Ok(0)
         }
         DSP_IOCTL_PLAY_TONE => {
+            if arg > u64::from(u32::MAX) { return Err(-22); }
             let freq_hz = (arg & 0xFFFF) as u32;
             let duration_ms = ((arg >> 16) & 0xFFFF) as u32;
             let stats = ostd::bus::intel_hda::play_test_tone(freq_hz, duration_ms)?;

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Self-contained OPNsense-style dark administrative web panel (`FipSOs v9.2 Hybrid Node`).
+//! Self-contained OPNsense-style dark administrative web panel (`FipSOs v9.2.1 Hybrid Node`).
 //! 100% offline: zero external CDNs, fonts, or scripts.
 
 pub const FAVICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="#1b1726"/><path d="M9 7h14v4H13v4h8v4h-8v6H9z" fill="#f59e0b"/></svg>"##;
@@ -10,7 +10,7 @@ pub const PANEL_HTML: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FipSOs v9.2 Hybrid Node</title>
+<title>FipSOs v9.2.1 Hybrid Node</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.ico">
 <style>
 :root{--bg:#0e1017;--panel:#171a24;--panel2:#1f2433;--border:#2b3145;--accent:#f59e0b;--accent2:#fb923c;--ok:#22c55e;--err:#ef4444;--txt:#e5e7eb;--muted:#9ca3af;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
@@ -66,7 +66,7 @@ pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:
 <body>
 <div id="loginModal">
   <div class="login-box">
-    <div class="brand" style="margin-bottom:14px"><div class="logo">F</div><span>FipSOs v9.2 Hybrid Node</span></div>
+    <div class="brand" style="margin-bottom:14px"><div class="logo">F</div><span>FipSOs v9.2.1 Hybrid Node</span></div>
     <h2>Autenticacion del Nodo</h2>
     <p>Introduce el token que muestra <code>webpanel status</code> en la consola de FipSOs.</p>
     <form id="loginForm" style="display:flex;flex-direction:column;gap:10px">
@@ -80,7 +80,7 @@ pre{background:#090b10;border:1px solid var(--border);border-radius:8px;padding:
 <header>
   <div class="brand">
     <div class="logo">F</div>
-    <span>FipSOs v9.2 Hybrid Node</span>
+    <span>FipSOs v9.2.1 Hybrid Node</span>
   </div>
   <div class="hdr-right">
     <span class="pill"><span id="connDot" class="dot"></span><span id="connTxt">Desconectado</span></span>

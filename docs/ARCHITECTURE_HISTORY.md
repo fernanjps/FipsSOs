@@ -466,6 +466,15 @@ de esa sonda y de una sesión interactiva de Alpine.
 - **Sonda, Sincronización y Suite E2E (`c_std_userland/v92_media_emu_probe.c`, `test_v92_media_gamepad_emu.py`):**
   - Sincronizó `uname -r` (`9.2.0-FipSOs`), banners, framebuffer, escritorio y Panel Web a `FipSOs v9.2`, verificando en QEMU SMP (`PROFILE=release`) `/bin/v92_media_emu_probe.elf`, `--auto-test` de las 3 apps multimedia/emulador, `test_v85` y `test_v79` con `UsedFr delta = +0 frames`.
 
+### v9.2.1 — Cierre de multimedia, gamepad USB y Game Boy
+
+- El mezclador Intel HDA toma una lectura coherente de volumen y silencio por bloque DMA. `/dev/dsp` valida tramas estéreo S16LE completas y los `ioctl` de audio y gamepad comprueban el modo de acceso del descriptor. La inyección de prueba en `/dev/js0` exige la capacidad `sys_boot`.
+- xHCI comprueba la colección de aplicación Joystick o Gamepad en el descriptor HID. El decodificador admite los formatos fijos de dos o cuatro ejes sin identificador de informe. La suite de QEMU comprueba el ABI de `/dev/js0` mediante inyección y la enumeración USB mediante teclado y ratón.
+- `libfips_media` valida los tamaños RIFF, el relleno y la alineación de tramas PCM. La ruta acotada del reproductor conserva la fase exacta al remuestrear a 48 kHz. El reproductor, el visor y el emulador rechazan archivos explícitos inválidos y conservan sus demos integradas cuando se abren sin argumentos.
+- `libfips_gb` valida geometría y sumas de comprobación al cargar ROM, aplica los bancos MBC1 y corrige el orden de sprites, la señal STAT y las transiciones de interrupción del SM83. El audio conserva la fracción de reloj al generar muestras a 48 kHz. La PPU sigue operando por líneas y la RAM de cartucho se conserva durante la sesión.
+- `uname -r` devuelve `9.2.1-FipSOs`. El arranque, el framebuffer, el escritorio y el Panel Web muestran `FipSOs v9.2.1`. `v921_host_san` integra en QA pruebas WAV, SM83, MMU, PPU, APU y carga de ROM bajo ASan/UBSan.
+- Verificado con `cargo check` en debug y release con `-D warnings`, compilación C11/C++20 con `-Werror` y las suites v9.2, v8.5 y v7.9 en QEMU SMP con la imagen release. Todas las mediciones dieron `UsedFr delta = +0 frames`, incluido el rechazo de archivos inválidos y el cierre de las tres aplicaciones gráficas sin disco.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

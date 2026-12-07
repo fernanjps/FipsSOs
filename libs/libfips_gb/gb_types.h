@@ -11,6 +11,8 @@ extern "C" {
 #define GB_SCREEN_W      160U
 #define GB_SCREEN_H      144U
 #define GB_FRAME_CYCLES  70224U
+#define GB_CLOCK_HZ      4194304U
+#define GB_MAX_ROM_SIZE  (2U * 1024U * 1024U)
 #define GB_FLAG_Z        0x80U
 #define GB_FLAG_N        0x40U
 #define GB_FLAG_H        0x20U
@@ -56,7 +58,7 @@ typedef struct {
     uint8_t  enabled;
     uint8_t  dac_enabled;
     uint16_t lfsr;
-    uint16_t timer;
+    uint32_t timer;
     uint8_t  length_cnt;
     uint8_t  length_en;
     uint8_t  vol;
@@ -80,16 +82,18 @@ typedef struct {
     uint8_t  ime;
     uint8_t  ei_delay;
     uint8_t  halted;
+    uint8_t  halt_bug;
 
-    /* Cartridge ROM (borrowed pointer, up to 512 KiB MBC1) */
+    /* Cartridge image is borrowed for the lifetime of this emulation state. */
     const uint8_t *rom;
     size_t         rom_size;
     uint8_t        mbc_type;
-    uint8_t        rom_bank;
-    uint8_t        ram_bank;
+    uint8_t        rom_bank_low;
+    uint8_t        bank_high;
     uint8_t        mbc_mode;
     uint8_t        ram_enable;
-    uint8_t        eram[8192];
+    size_t         ram_size;
+    uint8_t        eram[32768];
 
     /* DMG internal memory */
     uint8_t  wram[8192];
@@ -104,6 +108,8 @@ typedef struct {
     uint32_t tima_counter;
     uint32_t ppu_dots;
     uint8_t  ppu_mode;
+    uint8_t  stat_irq_line;
+    uint8_t  window_line;
     uint8_t  palette_id;
     uint64_t total_cycles;
     uint64_t frame_count;
@@ -117,6 +123,7 @@ typedef struct {
     gb_pulse_ch_t ch2;
     gb_noise_ch_t ch4;
     uint32_t apu_frame_acc;
+    uint32_t apu_sample_remainder;
     uint8_t  apu_frame_step;
 
     /* Output 160x144 ARGB32 framebuffer */

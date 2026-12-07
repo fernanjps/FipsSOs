@@ -1,55 +1,45 @@
 //! Intel HDA Output/Input PCM DMA streaming and deterministic sine-wave tone generator.
 
-use core::sync::atomic::{fence, AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicU8, Ordering};
 use crate::mm::dma::DmaBuffer;
 use crate::mm::VirtAddr;
 
-static MIXER_VOLUME: AtomicU8 = AtomicU8::new(100);
-static MIXER_MUTE: AtomicBool = AtomicBool::new(false);
+const MUTE: u8 = 0x80;
+static MIXER: AtomicU8 = AtomicU8::new(100);
 
-pub fn mixer_volume() -> u8 {
-    MIXER_VOLUME.load(Ordering::Relaxed).min(100)
-}
-
-pub fn mixer_muted() -> bool {
-    MIXER_MUTE.load(Ordering::Relaxed)
+pub fn mixer_state() -> (u8, bool) {
+    let state = MIXER.load(Ordering::Relaxed);
+    (state & !MUTE, state & MUTE != 0)
 }
 
 pub fn set_mixer_volume(vol: u8) -> Result<u8, i64> {
     if vol > 100 {
         return Err(-22); // -EINVAL
     }
-    MIXER_VOLUME.store(vol, Ordering::Relaxed);
-    Ok(vol)
+    let mut state = MIXER.load(Ordering::Relaxed);
+    loop {
+        match MIXER.compare_exchange_weak(state, (state & MUTE) | vol, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(vol),
+            Err(current) => state = current,
+        }
+    }
 }
 
 pub fn set_mixer_mute(muted: bool) -> bool {
-    MIXER_MUTE.store(muted, Ordering::Relaxed);
+    if muted {
+        MIXER.fetch_or(MUTE, Ordering::Relaxed);
+    } else {
+        MIXER.fetch_and(!MUTE, Ordering::Relaxed);
+    }
     muted
 }
 
 fn scale_pcm_s16le(src: &[u8], dst: &mut [u8], vol: u8, muted: bool) {
-    let n = src.len().min(dst.len());
-    if muted || vol == 0 {
-        dst[..n].fill(0);
-        return;
-    }
-    if vol >= 100 {
-        dst[..n].copy_from_slice(&src[..n]);
-        return;
-    }
-    let pairs = n / 2;
-    let v = vol as i32;
-    for i in 0..pairs {
-        let off = i * 2;
-        let s = i16::from_le_bytes([src[off], src[off + 1]]) as i32;
-        let scaled = ((s * v) / 100).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let le = scaled.to_le_bytes();
-        dst[off] = le[0];
-        dst[off + 1] = le[1];
-    }
-    if n % 2 != 0 {
-        dst[n - 1] = 0;
+    let gain = if muted { 0 } else { i32::from(vol) };
+    for (sample, out) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
+        let sample = i32::from(i16::from_le_bytes([sample[0], sample[1]]));
+        let scaled = (sample * gain / 100) as i16;
+        out.copy_from_slice(&scaled.to_le_bytes());
     }
 }
 
@@ -178,12 +168,11 @@ fn play_chunk_locked(ctl: &mut HdaController, chunk: &[u8]) -> Result<u32, i64> 
             let zeros = [0u8; 256];
             pcm.write_bytes(copy_len, &zeros[..cbl_len - copy_len]).map_err(|_| -5i64)?;
         }
-        let vol = mixer_volume();
-        let muted = mixer_muted();
-        if !muted && vol >= 100 {
+        let (vol, muted) = mixer_state();
+        if !muted && vol == 100 {
             pcm.write_bytes(0, &chunk[..copy_len]).map_err(|_| -5i64)?;
         } else {
-            let mut scaled = [0u8; 4096];
+            let mut scaled = [0u8; 512];
             let mut off = 0usize;
             while off < copy_len {
                 let blk = (copy_len - off).min(scaled.len());
@@ -212,6 +201,7 @@ fn play_chunk_locked(ctl: &mut HdaController, chunk: &[u8]) -> Result<u32, i64> 
 
 /// Plays raw PCM S16LE 48 kHz stereo samples over Intel HDA output stream (`OSD0`) in bounded DMA chunks.
 pub fn play_pcm_stats(data: &[u8]) -> Result<HdaPlayStats, i64> {
+    if data.len() % 4 != 0 { return Err(-22); }
     let mut ctl = HDA.lock();
     if !ctl.info.present || ctl.info.oss == 0 {
         return Err(-19);
@@ -224,15 +214,9 @@ pub fn play_pcm_stats(data: &[u8]) -> Result<HdaPlayStats, i64> {
             sample_rate_hz: 48_000,
         });
     }
-    let mut offset = 0usize;
     let mut max_lpib = 0u32;
-    while offset < data.len() {
-        let end = (offset + PCM_DMA_BYTES).min(data.len());
-        let lpib = play_chunk_locked(&mut ctl, &data[offset..end])?;
-        if lpib > max_lpib {
-            max_lpib = lpib;
-        }
-        offset = end;
+    for chunk in data.chunks(PCM_DMA_BYTES) {
+        max_lpib = max_lpib.max(play_chunk_locked(&mut ctl, chunk)?);
     }
     Ok(HdaPlayStats {
         bytes_played: data.len(),
@@ -288,6 +272,7 @@ pub fn play_test_tone(freq_hz: u32, duration_ms: u32) -> Result<HdaPlayStats, i6
 
 /// Captures raw PCM samples from the Intel HDA input stream (`ISD0`) BDL DMA engine.
 pub fn read_pcm(dst: &mut [u8]) -> Result<usize, i64> {
+    if dst.len() % 4 != 0 { return Err(-22); }
     let mut ctl = HDA.lock();
     if !ctl.info.present || ctl.info.iss == 0 {
         return Err(-19);

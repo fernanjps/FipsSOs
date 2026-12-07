@@ -26,6 +26,9 @@ constexpr int kFbX  = 20;
 constexpr int kFbY  = 52;
 constexpr int kFbW  = 480; /* 160 * 3 */
 constexpr int kFbH  = 432; /* 144 * 3 */
+constexpr uint32_t kAudioHz = 48000;
+constexpr uint32_t kSamplesNumerator = GB_FRAME_CYCLES * kAudioHz;
+constexpr size_t kMaxSamples = (kSamplesNumerator + GB_CLOCK_HZ - 1U) / GB_CLOCK_HZ;
 
 struct JsState {
     uint16_t buttons_mask;
@@ -52,7 +55,8 @@ struct EmuState {
     uint32_t fps_frames;
     uint32_t fps_val;
     char     rom_name[64];
-    int16_t  audio_buf[800 * 2];
+    uint32_t audio_remainder;
+    int16_t  audio_buf[kMaxSamples * 2];
 };
 
 void draw_glyph(fips_surface_t* s, int gx, int gy, uint32_t cp, uint32_t rgb) noexcept {
@@ -117,7 +121,7 @@ void poll_gamepad(EmuState& st, uint8_t& dpad_out, uint8_t& btns_out) noexcept {
     btns_out = st.kbd_btns;
     if (st.js_fd < 0) return;
     JsState js{};
-    if (read(st.js_fd, &js, sizeof(js)) == static_cast<ssize_t>(sizeof(js))) {
+    if (read(st.js_fd, &js, sizeof(js)) == static_cast<ssize_t>(sizeof(js)) && js.connected) {
         if (js.dpad & 0x01U) dpad_out |= GB_JOY_UP;
         if (js.dpad & 0x02U) dpad_out |= GB_JOY_DOWN;
         if (js.dpad & 0x04U) dpad_out |= GB_JOY_LEFT;
@@ -151,27 +155,19 @@ void apply_key(EmuState& st, uint16_t code, bool down) noexcept {
 }
 
 bool load_rom(EmuState& st, const char* cli_path) noexcept {
-    const char* candidates[3] = {
-        cli_path,
-        "/usr/share/roms/fips_pong.gb",
-        "/mnt/fat0/roms/fips_pong.gb",
-    };
-    for (int i = 0; i < 3; ++i) {
-        if (!candidates[i] || !candidates[i][0]) continue;
-        constexpr size_t kMaxRom = 512U * 1024U;
-        uint8_t* data = static_cast<uint8_t*>(malloc(kMaxRom));
-        size_t sz = 0U;
-        if (data && fips_read_file(candidates[i], data, kMaxRom, &sz) == 0 &&
-            gb_verify_rom_header(data, sz) == 0 && gb_init(&st.gb, data, sz) == 0) {
-            st.rom_buf = data;
-            st.rom_len = sz;
-            const char* slash = strrchr(candidates[i], '/');
-            fips_strlcpy(st.rom_name, slash ? slash + 1 : candidates[i], sizeof(st.rom_name));
-            return true;
-        }
+    const char* path = cli_path ? cli_path : "/usr/share/roms/fips_pong.gb";
+    uint8_t* data = static_cast<uint8_t*>(malloc(GB_MAX_ROM_SIZE + 1U));
+    size_t size = 0;
+    if (!data || fips_read_file(path, data, GB_MAX_ROM_SIZE + 1U, &size) != 0 ||
+        gb_init(&st.gb, data, size) != 0) {
         free(data);
+        return false;
     }
-    return false;
+    st.rom_buf = data;
+    st.rom_len = size;
+    const char* slash = strrchr(path, '/');
+    fips_strlcpy(st.rom_name, slash ? slash + 1 : path, sizeof(st.rom_name));
+    return true;
 }
 
 } // namespace
@@ -245,6 +241,7 @@ int main(int argc, char** argv) {
     st->last_fps_ms = fips_monotonic_ms();
     bool running = true;
     while (running) {
+        const uint64_t frame_start = fips_monotonic_ms();
         FipsEvent ev{};
         while (true) {
             const int rc = fips_win_poll_event(win, &ev);
@@ -271,10 +268,12 @@ int main(int argc, char** argv) {
             st->kbd_btns = 0U;
         }
 
-        if (st->audio_on && st->dsp_fd >= 0) {
-            gb_apu_generate(&st->gb, st->audio_buf, 800U);
-            ssize_t wr = write(st->dsp_fd, st->audio_buf, 800U * 4U);
-            (void)wr;
+        st->audio_remainder += kSamplesNumerator;
+        size_t samples = st->audio_remainder / GB_CLOCK_HZ;
+        st->audio_remainder %= GB_CLOCK_HZ;
+        gb_apu_generate(&st->gb, st->audio_buf, samples);
+        if (st->audio_on && st->dsp_fd >= 0 && write(st->dsp_fd, st->audio_buf, samples * 4U) < 0) {
+            st->audio_on = false;
         }
 
         st->fps_frames++;
@@ -286,7 +285,8 @@ int main(int argc, char** argv) {
         }
         render_emu(&surf, *st);
         (void)fips_win_commit(win, 0, 0, kWinW, kWinH);
-        fips_sleep_ms(16);
+        const uint64_t elapsed = fips_monotonic_ms() - frame_start;
+        if (elapsed < 16U) fips_sleep_ms(static_cast<uint32_t>(16U - elapsed));
     }
 
     fips_win_destroy(win);

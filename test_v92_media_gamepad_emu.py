@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
 FipSOs v9.2 End-to-End Verification Suite:
-  1. Verifies uname -r >= (9, 2, 0), /usr/share/roms/fips_pong.gb, and /dev/js0 in QEMU SMP.
+  1. Verifies uname -r >= (9, 2, 1), /usr/share/roms/fips_pong.gb, and /dev/js0 in QEMU SMP.
   2. Runs /bin/v92_media_emu_probe.elf (Intel HDA mixer ioctls + WAV->48kHz, /dev/js0 caps/inject/read,
      and >=120 frames of real DMG-01 execution on fips_pong.gb) with UsedFr delta == +0 frames.
   3. Launches desktop (`gui`) + --auto-test of /bin/fips_player.elf, /bin/fips_imgview.elf,
      and /bin/fips_emu.elf, verifies PLAYER_AUTOTEST_OK, IMGVIEW_AUTOTEST_OK, EMU_AUTOTEST_OK,
      returns cleanly to TTY, checks `vol=75%` in /sys/fipsos/hwmon, and confirms UsedFr delta == +0.
+  4. Repeats the media app checks without a disk, including invalid inputs and cleanup.
 """
 
 import os
@@ -25,16 +26,13 @@ LOG_PREFIX = os.path.join(BUILD_DIR, os.environ.get("FIPSOS_V92_LOG_PREFIX", "v9
 SERIAL_LOG = f"{LOG_PREFIX}_serial.log"
 QEMU_LOG = f"{LOG_PREFIX}_qemu.log"
 QMP_PORT = 4532
-MIN_VERSION = (9, 2, 0)
+MIN_VERSION = (9, 2, 1)
 
 
-def launch_qemu() -> subprocess.Popen:
-    for p in (SERIAL_LOG, QEMU_LOG):
+def launch_qemu(serial_log=SERIAL_LOG, qemu_log=QEMU_LOG, with_disk=True) -> subprocess.Popen:
+    for p in (serial_log, qemu_log):
         if os.path.exists(p):
             os.remove(p)
-    with open(SATA_IMG, "wb") as f:
-        f.truncate(32 * 1024 * 1024)
-
     cmd = [
         "qemu-system-x86_64",
         "-M", "q35",
@@ -45,8 +43,6 @@ def launch_qemu() -> subprocess.Popen:
         "-no-reboot",
         "-no-shutdown",
         "-cdrom", base.ISO_PATH,
-        "-drive", f"id=satadisk,file={SATA_IMG},format=raw,if=none",
-        "-device", "ide-hd,drive=satadisk,bus=ide.0",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0",
         "-device", "usb-mouse,bus=xhci.0",
@@ -55,11 +51,16 @@ def launch_qemu() -> subprocess.Popen:
         "-device", "hda-duplex,audiodev=aud0",
         "-netdev", "user,id=net0",
         "-device", "e1000e,netdev=net0",
-        "-serial", f"file:{SERIAL_LOG}",
+        "-serial", f"file:{serial_log}",
         "-qmp", f"tcp:127.0.0.1:{QMP_PORT},server,nowait",
     ]
-    qlog = open(QEMU_LOG, "wb")
-    return subprocess.Popen(cmd, stdout=qlog, stderr=subprocess.STDOUT)
+    if with_disk:
+        with open(SATA_IMG, "wb") as disk:
+            disk.truncate(32 * 1024 * 1024)
+        cmd.extend(["-drive", f"id=satadisk,file={SATA_IMG},format=raw,if=none",
+                    "-device", "ide-hd,drive=satadisk,bus=ide.0"])
+    with open(qemu_log, "wb") as qlog:
+        return subprocess.Popen(cmd, stdout=qlog, stderr=subprocess.STDOUT)
 
 
 def stop_qemu(proc: subprocess.Popen, qmp) -> None:
@@ -81,6 +82,50 @@ def send_bg_cmd(qmp, cmd: str) -> None:
     qmp.send_text(cmd + " ")
     qmp.cmd("send-key", {"keys": [{"type": "qcode", "data": "shift"}, {"type": "qcode", "data": "7"}]})
     qmp.send_text("\n")
+
+
+def check_desktop(qmp):
+    for app in ("fips_player", "fips_imgview", "fips_emu"):
+        send_bg_cmd(qmp, f"/bin/{app}.elf --auto-test")
+        time.sleep(0.3)
+    qmp.send_text("gui\n")
+
+    for marker in ("PLAYER_AUTOTEST_OK", "IMGVIEW_AUTOTEST_OK", "EMU_AUTOTEST_OK"):
+        seen, _ = base.wait_for_serial(marker, timeout=35.0)
+        assert seen, f"Missing {marker} in desktop serial:\n{base.read_serial()[-2500:]}"
+
+    time.sleep(0.5)
+    offset = len(base.read_serial())
+    qmp.cmd("send-key", {"keys": [{"type": "qcode", "data": "q"}]})
+    returned, _ = base.wait_for_serial("fipsos:/#", timeout=20.0, offset=offset)
+    assert returned, f"Desktop did not exit cleanly to TTY:\n{base.read_serial()[-1500:]}"
+
+
+def check_diskless():
+    serial_log = f"{LOG_PREFIX}_diskless_serial.log"
+    v73.SERIAL_LOG = base.SERIAL_LOG = serial_log
+    proc = launch_qemu(serial_log, f"{LOG_PREFIX}_diskless_qemu.log", with_disk=False)
+    qmp = None
+    try:
+        qmp = base.QmpClient(QMP_PORT)
+        booted, _ = base.wait_for_serial("fipsos:/#", timeout=55.0)
+        assert booted, base.read_serial()[-1500:]
+        before = v73.parse_used_frames(qmp)
+        invalid = "/tmp/v921_invalid"
+        v73.run_cli_cmd(qmp, f"echo v921 invalid media > {invalid}")
+        for app, message in (("fips_player", "Error cargando WAV"),
+                             ("fips_imgview", "Error decodificando imagen"),
+                             ("fips_emu", "Error cargando ROM Game Boy")):
+            v73.run_cli_cmd(qmp, f"/bin/{app}.elf {invalid}", message)
+        v73.run_cli_cmd(qmp, f"rm {invalid}")
+        after_invalid = v73.parse_used_frames(qmp)
+        assert after_invalid == before, f"Invalid media leaked frames: {before} -> {after_invalid}"
+        check_desktop(qmp)
+        after = v73.parse_used_frames(qmp)
+        assert after == before, f"Diskless GUI leaked frames: {before} -> {after}"
+        print(f"[PASS] Diskless media apps and invalid-file cleanup, UsedFr delta = +0 frames ({before} -> {after})")
+    finally:
+        stop_qemu(proc, qmp)
 
 
 def main() -> int:
@@ -121,23 +166,7 @@ def main() -> int:
 
         # 2. Launch desktop + --auto-test of player, imgview, and emu
         used_gui_before = v73.parse_used_frames(qmp)
-        send_bg_cmd(qmp, "/bin/fips_player.elf --auto-test")
-        time.sleep(0.3)
-        send_bg_cmd(qmp, "/bin/fips_imgview.elf --auto-test")
-        time.sleep(0.3)
-        send_bg_cmd(qmp, "/bin/fips_emu.elf --auto-test")
-        time.sleep(0.3)
-        qmp.send_text("gui\n")
-
-        for marker in ("PLAYER_AUTOTEST_OK", "IMGVIEW_AUTOTEST_OK", "EMU_AUTOTEST_OK"):
-            seen, _ = base.wait_for_serial(marker, timeout=35.0)
-            assert seen, f"Missing {marker} in desktop serial:\n{base.read_serial()[-2500:]}"
-
-        time.sleep(0.5)
-        offset = len(base.read_serial())
-        qmp.cmd("send-key", {"keys": [{"type": "qcode", "data": "q"}]})
-        returned, _ = base.wait_for_serial("fipsos:/#", timeout=20.0, offset=offset)
-        assert returned, f"Desktop did not exit cleanly to TTY:\n{base.read_serial()[-1500:]}"
+        check_desktop(qmp)
 
         hwmon_out = v73.run_cli_cmd(qmp, "cat /sys/fipsos/hwmon", "Intel HDA PCM")
         assert "vol=75%" in hwmon_out and "mute=OFF" in hwmon_out, f"Missing vol=75% in hwmon:\n{hwmon_out}"
@@ -146,11 +175,10 @@ def main() -> int:
         assert used_gui_after == used_gui_before, f"GUI UsedFr leak: {used_gui_before} -> {used_gui_after}"
         print(f"[PASS] Desktop apps --auto-test + hwmon vol=75%, UsedFr delta = +0 frames ({used_gui_before} -> {used_gui_after})")
 
-        stop_qemu(proc, qmp)
-        qmp = None
-        return 0
     finally:
         stop_qemu(proc, qmp)
+    check_diskless()
+    return 0
 
 
 if __name__ == "__main__":

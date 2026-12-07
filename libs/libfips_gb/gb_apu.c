@@ -9,6 +9,10 @@ static const uint8_t kDutyTable[4][8] = {
 
 static const uint8_t kNoiseDivs[8] = {8, 16, 32, 48, 64, 80, 96, 112};
 
+static uint32_t noise_period(const gb_noise_ch_t *ch) {
+    return (uint32_t)kNoiseDivs[ch->divisor_code & 7U] << (ch->shift_amt & 15U);
+}
+
 static void trigger_pulse(gb_pulse_ch_t *ch, int is_ch1) {
     if (ch->length_cnt == 0U) ch->length_cnt = 64U;
     ch->freq_timer = (uint16_t)((2048U - (ch->freq & 0x07FFU)) * 4U);
@@ -87,8 +91,7 @@ void gb_apu_write_reg(gb_t *gb, uint16_t addr, uint8_t val) {
         if (val & 0x80U) {
             if (gb->ch4.length_cnt == 0U) gb->ch4.length_cnt = 64U;
             gb->ch4.lfsr = 0x7FFFU;
-            gb->ch4.timer = (uint16_t)(kNoiseDivs[gb->ch4.divisor_code] << gb->ch4.shift_amt);
-            if (gb->ch4.timer == 0U) gb->ch4.timer = 8U;
+            gb->ch4.timer = noise_period(&gb->ch4);
             gb->ch4.env_timer = gb->ch4.env_period ? gb->ch4.env_period : 8U;
             gb->ch4.vol = gb->ch4.env_init;
             gb->ch4.enabled = gb->ch4.dac_enabled ? 1U : 0U;
@@ -159,7 +162,6 @@ void gb_apu_tick(gb_t *gb, uint32_t cycles) {
 static int32_t sample_pulse(gb_pulse_ch_t *ch, uint32_t cyc) {
     if (!ch->enabled || ch->vol == 0U) return 0;
     uint32_t period = (uint32_t)(2048U - (ch->freq & 0x07FFU)) * 4U;
-    if (period < 8U) period = 8U;
     if (ch->freq_timer <= cyc) {
         uint32_t adv = 1U + (cyc - ch->freq_timer) / period;
         ch->duty_pos = (uint8_t)((ch->duty_pos + adv) & 7U);
@@ -172,35 +174,35 @@ static int32_t sample_pulse(gb_pulse_ch_t *ch, uint32_t cyc) {
 
 static int32_t sample_noise(gb_noise_ch_t *ch, uint32_t cyc) {
     if (!ch->enabled || ch->vol == 0U) return 0;
-    uint32_t period = (uint32_t)kNoiseDivs[ch->divisor_code & 7U] << (ch->shift_amt & 15U);
-    if (period < 8U) period = 8U;
-    if (ch->timer <= cyc) {
+    uint32_t period = noise_period(ch);
+    while (ch->timer <= cyc) {
+        cyc -= ch->timer;
         uint16_t xor_bit = (uint16_t)((ch->lfsr & 1U) ^ ((ch->lfsr >> 1) & 1U));
         ch->lfsr = (uint16_t)((ch->lfsr >> 1) | (xor_bit << 14));
         if (ch->width_mode) {
             ch->lfsr = (uint16_t)((ch->lfsr & ~(1U << 6)) | (xor_bit << 6));
         }
-        ch->timer = (uint16_t)(period > 65535U ? 65535U : period);
-    } else {
-        ch->timer = (uint16_t)(ch->timer - cyc);
+        ch->timer = period;
     }
+    ch->timer -= cyc;
     return ((ch->lfsr & 1U) == 0U) ? (int32_t)ch->vol : -(int32_t)ch->vol;
 }
 
 void gb_apu_generate(gb_t *gb, int16_t *out_stereo, size_t frames) {
-    if (!gb || !out_stereo || frames == 0U) return;
+    if (!gb || !out_stereo || frames > SIZE_MAX / 2U) return;
     const int master_on = (gb->io[0x26] & 0x80U) != 0U;
-    /* ~87.38 CPU T-cycles per 48000 Hz sample (4194304 / 48000) */
-    const uint32_t cyc_per_sample = 87U;
     for (size_t i = 0; i < frames; ++i) {
+        gb->apu_sample_remainder += GB_CLOCK_HZ;
+        uint32_t cycles = gb->apu_sample_remainder / 48000U;
+        gb->apu_sample_remainder %= 48000U;
         if (!master_on) {
             out_stereo[i * 2U + 0U] = 0;
             out_stereo[i * 2U + 1U] = 0;
             continue;
         }
-        int32_t s1 = sample_pulse(&gb->ch1, cyc_per_sample);
-        int32_t s2 = sample_pulse(&gb->ch2, cyc_per_sample);
-        int32_t s4 = sample_noise(&gb->ch4, cyc_per_sample);
+        int32_t s1 = sample_pulse(&gb->ch1, cycles);
+        int32_t s2 = sample_pulse(&gb->ch2, cycles);
+        int32_t s4 = sample_noise(&gb->ch4, cycles);
         int32_t mix = (s1 + s2 + s4) * 240;
         if (mix < -32767) mix = -32767;
         else if (mix > 32767) mix = 32767;

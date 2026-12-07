@@ -28,7 +28,7 @@ struct PlayerState {
     uint8_t*       wav_buf;
     size_t         wav_len;
     fips_wav_info_t info;
-    uint64_t       pos_fp16;
+    uint64_t       phase;
     bool           playing;
     int            dsp_fd;
     int            volume;
@@ -104,7 +104,7 @@ void render_player(fips_surface_t* s, const PlayerState& st) noexcept {
     // Waveform / spectrum box
     const int wx = 28, wy = 74, ww = kWinW - 56, wh = 94;
     fips_surface_rounded_rect(s, wx, wy, ww, wh, 8, 0xFF0F172AU);
-    const uint32_t cur_frame = static_cast<uint32_t>(st.pos_fp16 >> 16);
+    const uint32_t cur_frame = static_cast<uint32_t>(st.phase / FIPS_PCM_RATE);
     const int bars = 36;
     const int bar_w = (ww - 20) / bars;
     for (int i = 0; i < bars; ++i) {
@@ -161,15 +161,21 @@ void render_player(fips_surface_t* s, const PlayerState& st) noexcept {
 
 void step_audio(PlayerState& st) noexcept {
     if (!st.playing || st.dsp_fd < 0) return;
-    size_t frames = fips_wav_resample_s16_48k(st.wav_buf, &st.info, &st.pos_fp16, st.pcm_chunk, 1024U);
+    const uint64_t start = st.phase;
+    size_t frames = fips_wav_resample_s16_48k_bounded(st.wav_buf, st.wav_len, &st.info, &st.phase, st.pcm_chunk, 1024U);
     if (frames == 0U) {
-        st.pos_fp16 = 0ULL;
+        st.phase = 0;
         st.playing = false;
         st.dirty = true;
         return;
     }
     ssize_t wr = write(st.dsp_fd, st.pcm_chunk, frames * 4U);
-    (void)wr;
+    if (wr < 0) {
+        st.phase = start;
+        st.playing = false;
+    } else {
+        st.phase = start + static_cast<uint64_t>(wr / 4) * st.info.sample_rate;
+    }
     st.dirty = true;
 }
 
@@ -180,7 +186,7 @@ void handle_click(PlayerState& st, int mx, int my) noexcept {
             if (mx >= bx && mx < bx + 66) {
                 if (i == 0) st.playing = true;
                 else if (i == 1) st.playing = false;
-                else if (i == 2) { st.playing = false; st.pos_fp16 = 0ULL; }
+                else if (i == 2) { st.playing = false; st.phase = 0; }
                 else { st.muted = !st.muted; sync_mixer_to_dsp(st); }
                 st.dirty = true;
                 return;
@@ -199,20 +205,26 @@ void handle_click(PlayerState& st, int mx, int my) noexcept {
 bool load_audio_source(PlayerState& st, const char* path) noexcept {
     if (path && path[0]) {
         constexpr size_t kMaxWav = 2U * 1024U * 1024U;
-        uint8_t* raw = static_cast<uint8_t*>(malloc(kMaxWav));
+        uint8_t* raw = static_cast<uint8_t*>(malloc(kMaxWav + 1));
         size_t sz = 0U;
-        if (raw && fips_read_file(path, raw, kMaxWav, &sz) == 0 && fips_wav_parse(raw, sz, &st.info) == 0) {
+        if (raw && fips_read_file(path, raw, kMaxWav + 1, &sz) == 0 && sz <= kMaxWav &&
+            fips_wav_parse(raw, sz, &st.info) == 0) {
             st.wav_buf = raw;
             st.wav_len = sz;
             fips_strlcpy(st.title, path, sizeof(st.title));
             return true;
         }
         free(raw);
+        return false;
     }
     st.wav_buf = static_cast<uint8_t*>(malloc(32768U));
     if (!st.wav_buf) return false;
-    if (fips_wav_build_demo(st.wav_buf, 32768U, &st.wav_len) != 0) return false;
-    if (fips_wav_parse(st.wav_buf, st.wav_len, &st.info) != 0) return false;
+    if (fips_wav_build_demo(st.wav_buf, 32768U, &st.wav_len) != 0 ||
+        fips_wav_parse(st.wav_buf, st.wav_len, &st.info) != 0) {
+        free(st.wav_buf);
+        st.wav_buf = nullptr;
+        return false;
+    }
     fips_strlcpy(st.title, "Pista Demo Sintetizada (Arpegio C5-C6)", sizeof(st.title));
     return true;
 }
@@ -269,14 +281,16 @@ int main(int argc, char** argv) {
         step_audio(st);
         render_player(&surf, st);
         (void)fips_win_commit(win, 0, 0, kWinW, kWinH);
-        printf("[fips_player.elf] PLAYER_AUTOTEST_OK (vol=%d mute=%d frames=%u)\n",
-               st.volume, st.muted ? 1 : 0, static_cast<unsigned>(st.pos_fp16 >> 16));
+        const bool passed = st.phase != 0 && st.volume == 75 && !st.muted;
+        printf("[fips_player.elf] %s (vol=%d mute=%d frames=%u)\n",
+               passed ? "PLAYER_AUTOTEST_OK" : "PLAYER_AUTOTEST_FAIL",
+               st.volume, st.muted ? 1 : 0, static_cast<unsigned>(st.phase / FIPS_PCM_RATE));
         fflush(stdout);
         fips_sleep_ms(120);
         fips_win_destroy(win);
         free(st.wav_buf);
         if (st.dsp_fd >= 0) close(st.dsp_fd);
-        return (st.volume == 75 && !st.muted) ? 0 : 1;
+        return passed ? 0 : 1;
     }
 
     bool running = true;

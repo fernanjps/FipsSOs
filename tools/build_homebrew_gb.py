@@ -60,12 +60,16 @@ class Asm:
         return self.org + len(self.buf)
 
     def label(self, name):
+        if name in self.labels:
+            raise ValueError(f"Duplicate label {name}")
         self.labels[name] = self.pc
 
     def emit(self, *bs):
         self.buf.extend(bs)
 
     def emit16(self, val):
+        if not 0 <= val <= 0xFFFF:
+            raise ValueError(f"16-bit value out of range: {val}")
         self.buf.extend((val & 0xFF, (val >> 8) & 0xFF))
 
     def jp(self, lbl):
@@ -93,11 +97,14 @@ class Asm:
         for kind, off, lbl in self.fixups:
             target = self.labels[lbl]
             if kind == "abs16":
+                if not 0 <= target <= 0xFFFF:
+                    raise ValueError(f"Address out of range for {lbl}: {target}")
                 self.buf[off] = target & 0xFF
                 self.buf[off + 1] = (target >> 8) & 0xFF
             elif kind == "rel8":
                 rel = target - (self.org + off + 1)
-                assert -128 <= rel <= 127, f"rel8 overflow for {lbl}: {rel}"
+                if not -128 <= rel <= 127:
+                    raise ValueError(f"rel8 overflow for {lbl}: {rel}")
                 self.buf[off] = rel & 0xFF
         return bytes(self.buf)
 
@@ -130,6 +137,8 @@ def assemble_rom():
     a_vbl.emit(0xF1)             # pop af
     a_vbl.emit(0xD9)             # reti
     vbl_bytes = a_vbl.link()
+    if len(vbl_bytes) > 8:
+        raise ValueError("VBlank handler overlaps the next interrupt vector")
     rom[0x0040:0x0040 + len(vbl_bytes)] = vbl_bytes
 
     # Main code at 0x0150
@@ -346,7 +355,8 @@ def assemble_rom():
         a.emit(b)
 
     code = a.link()
-    assert 0x0150 + len(code) < 0x8000
+    if 0x0150 + len(code) > len(rom):
+        raise ValueError("Program exceeds the cartridge ROM")
     rom[0x0150:0x0150 + len(code)] = code
 
     # Header checksum (0x014D)

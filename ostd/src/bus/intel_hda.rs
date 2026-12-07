@@ -40,7 +40,7 @@ pub(super) const PCM_DMA_BYTES: usize = 16 * 1024;
 pub(super) const FMT_48KHZ_16BIT_2CH: u16 = 0x0011;
 
 pub use super::intel_hda_pcm::{
-    HdaPlayStats, mixer_muted, mixer_volume, play_pcm_stats, play_test_tone, read_pcm,
+    HdaPlayStats, mixer_state, play_pcm_stats, play_test_tone, read_pcm,
     set_mixer_mute, set_mixer_volume,
 };
 

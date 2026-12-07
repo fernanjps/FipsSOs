@@ -193,9 +193,6 @@ impl Driver {
                         if event.code() == COMP_SUCCESS && event.slot() != 0
                             && self.disable.as_ref().is_some_and(|pending| pending.slot == event.slot())
                         {
-                            if dma.slots.iter().any(|slot| slot.slot_id == event.slot() && slot.kind() == Some(HidDeviceKind::Gamepad)) {
-                                super::hid_gamepad::set_connected(false);
-                            }
                             dma.rings.clear_slot(event.slot());
                             dma.slots.retain(|slot| slot.slot_id != event.slot());
                             if dma.msc.as_ref().is_some_and(|msc| msc.slot_id == event.slot()) {
@@ -253,6 +250,9 @@ impl Driver {
                 input.mouse(HidMouseReport::default());
             }
             msc::set_offline();
+            if dma.slots.iter().any(|slot| slot.kind() == Some(HidDeviceKind::Gamepad)) {
+                super::hid_gamepad::set_connected(false);
+            }
             request_halt(op);
             controller.halted = true;
             controller.halting = Some(crate::time::tsc_deadline_ms(HALT_TIMEOUT_MS));
@@ -272,6 +272,11 @@ impl Driver {
                 }
                 if slot.kind() == Some(HidDeviceKind::Mouse) {
                     input.mouse(HidMouseReport::default());
+                }
+                if slot.kind() == Some(HidDeviceKind::Gamepad)
+                    && !dma.slots.iter().any(|other| !other.retiring && other.kind() == Some(HidDeviceKind::Gamepad))
+                {
+                    super::hid_gamepad::set_connected(false);
                 }
                 let trb = dma.rings.queue_disable(slot.slot_id);
                 self.disable = Some(PendingDisable {

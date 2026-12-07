@@ -28,8 +28,9 @@ REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 SATA_DISK = os.path.join(REPO_DIR, "build", "v85_test_sata.img")
 USB_DISK = os.path.join(REPO_DIR, "build", "v85_usb_stick.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v851_e2e_serial.log")
-QEMU_LOG = os.path.join(REPO_DIR, "build", "v851_e2e_qemu.log")
+LOG_PREFIX = os.path.join(REPO_DIR, "build", os.environ.get("FIPSOS_V85_LOG_PREFIX", "v851_e2e"))
+SERIAL_LOG = f"{LOG_PREFIX}_serial.log"
+QEMU_LOG = f"{LOG_PREFIX}_qemu.log"
 MINIMUM_VERSION = (8, 5, 0)
 SEED_TEXT = b"FipSOs v8.5 USB Multi-Volume Explorer Seed OK\n"
 

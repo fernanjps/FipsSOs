@@ -68,7 +68,7 @@ pub fn ioctl_js0(request: u64, arg: u64) -> Result<u64, i64> {
             let buttons_mask = u16::from_le_bytes([raw[0], raw[1]]);
             let dpad = raw[2];
             let connected = raw[3];
-            if connected > 1 || dpad > 0x0F {
+            if connected > 1 || dpad > 0x0F || buttons_mask > 0x0FFF {
                 return Err(-22); // -EINVAL
             }
             let axis_lx = i16::from_le_bytes([raw[4], raw[5]]);

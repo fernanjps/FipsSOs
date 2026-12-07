@@ -102,27 +102,29 @@ void apply_fit_zoom(ImgViewState& st) noexcept {
 }
 
 bool load_image(ImgViewState& st, const char* path) noexcept {
-    st.pixels = static_cast<uint32_t*>(malloc(FIPS_IMG_MAX_PIXELS * sizeof(uint32_t)));
-    if (!st.pixels) return false;
-
     const uint8_t* src = kSamplePng;
     size_t src_len = sizeof(kSamplePng);
     uint8_t* heap_file = nullptr;
     if (path && path[0]) {
         constexpr size_t kMaxImg = 2U * 1024U * 1024U;
-        heap_file = static_cast<uint8_t*>(malloc(kMaxImg));
+        heap_file = static_cast<uint8_t*>(malloc(kMaxImg + 1));
         size_t sz = 0U;
-        if (heap_file && fips_read_file(path, heap_file, kMaxImg, &sz) == 0 && sz > 8U) {
+        if (heap_file && fips_read_file(path, heap_file, kMaxImg + 1, &sz) == 0 && sz > 8U && sz <= kMaxImg) {
             src = heap_file;
             src_len = sz;
             fips_strlcpy(st.path, path, sizeof(st.path));
         } else {
             free(heap_file);
-            heap_file = nullptr;
+            return false;
         }
     }
     if (!heap_file) {
         fips_strlcpy(st.path, "embedded://sample.png", sizeof(st.path));
+    }
+    st.pixels = static_cast<uint32_t*>(malloc(FIPS_IMG_MAX_PIXELS * sizeof(uint32_t)));
+    if (!st.pixels) {
+        free(heap_file);
+        return false;
     }
 
     int rc = -1;
@@ -202,6 +204,15 @@ void change_zoom(ImgViewState& st, int delta_pct) noexcept {
     st.dirty = true;
 }
 
+void pan_image(ImgViewState& st, int dx, int dy) noexcept {
+    const int limit = FIPS_IMG_MAX_DIM * 16;
+    const int x = st.pan_x + dx;
+    const int y = st.pan_y + dy;
+    st.pan_x = x < -limit ? -limit : (x > limit ? limit : x);
+    st.pan_y = y < -limit ? -limit : (y > limit ? limit : y);
+    st.dirty = true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -272,10 +283,10 @@ int main(int argc, char** argv) {
                 else if (ev.code == '-') change_zoom(st, -25);
                 else if (ev.code == '1') { st.zoom_pct = 100; st.pan_x = 0; st.pan_y = 0; st.dirty = true; }
                 else if (ev.code == 'f' || ev.code == 'F') { apply_fit_zoom(st); st.dirty = true; }
-                else if (ev.code == 0x101U) { st.pan_y += 24; st.dirty = true; }
-                else if (ev.code == 0x102U) { st.pan_y -= 24; st.dirty = true; }
-                else if (ev.code == 0x103U) { st.pan_x += 24; st.dirty = true; }
-                else if (ev.code == 0x104U) { st.pan_x -= 24; st.dirty = true; }
+                else if (ev.code == 0x101U) pan_image(st, 0, 24);
+                else if (ev.code == 0x102U) pan_image(st, 0, -24);
+                else if (ev.code == 0x103U) pan_image(st, 24, 0);
+                else if (ev.code == 0x104U) pan_image(st, -24, 0);
             } else if (ev.kind == FIPS_EV_MOUSE_DOWN && (ev.buttons & 1U) != 0U) {
                 if (ev.y < kTopBarH) {
                     for (int i = 0; i < 4; ++i) {
@@ -296,11 +307,9 @@ int main(int argc, char** argv) {
             } else if (ev.kind == FIPS_EV_MOUSE_UP) {
                 st.dragging = false;
             } else if (ev.kind == FIPS_EV_MOUSE_MOVE && st.dragging) {
-                st.pan_x += ev.x - st.drag_last_x;
-                st.pan_y += ev.y - st.drag_last_y;
+                pan_image(st, ev.x - st.drag_last_x, ev.y - st.drag_last_y);
                 st.drag_last_x = ev.x;
                 st.drag_last_y = ev.y;
-                st.dirty = true;
             }
         }
         if (!running) break;

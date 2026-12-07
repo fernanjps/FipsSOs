@@ -69,9 +69,11 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };
         if node.path != gamepad_dev::PATH_JS0 { return -25; }
         let auth = if request == FIPSOS_IOCTL_JS_GET_CAPS {
+            if node.flags & 3 == 1 { return -9; }
             super::sandbox::check_read_fd_sandbox(&node)
         } else {
             if node.flags & 3 == 0 { return -9; }
+            if let Err(e) = super::sandbox::check_cap(ostd::scheduler::CAP_SYS_BOOT) { return e; }
             super::sandbox::check_write_fd_sandbox(&node)
         };
         return auth.and_then(|_| gamepad_dev::ioctl_js0(request, arg)).map_or_else(|e| e, |v| v as i64);
@@ -81,6 +83,7 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };
         if node.path != audio_dev::PATH_DSP { return -25; }
         let auth = if matches!(request, DSP_IOCTL_GET_STATUS | FIPSOS_IOCTL_AUDIO_GET_VOL) {
+            if node.flags & 3 == 1 { return -9; }
             super::sandbox::check_read_fd_sandbox(&node)
         } else {
             if node.flags & 3 == 0 { return -9; }

@@ -361,7 +361,6 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         }
         if node.path == crate::vfs::audio_dev::PATH_DSP {
             if proc_node.is_none() || node.flags & 3 == 0 { return -9; }
-            if len > 65536 || len % 4 != 0 { return -22; }
             return crate::vfs::audio_dev::transfer(user_buf_vaddr, len, true);
         }
     }

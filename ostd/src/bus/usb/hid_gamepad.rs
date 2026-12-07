@@ -35,35 +35,47 @@ static GAMEPAD_EVENTS: AtomicU64 = AtomicU64::new(0);
 pub fn is_gamepad_report_descriptor(desc: &[u8]) -> bool {
     let mut i = 0usize;
     let mut generic_desktop = false;
+    let mut usage = None;
+    let mut depth = 0usize;
+    let mut found = false;
     while i < desc.len() {
         let prefix = desc[i];
         if prefix == 0xFE {
-            if i + 2 >= desc.len() {
-                break;
-            }
-            i += 3 + usize::from(desc[i + 1]);
+            if desc.len() - i < 3 { return false; }
+            let len = 3 + usize::from(desc[i + 1]);
+            if len > desc.len() - i { return false; }
+            i += len;
             continue;
         }
         let size = match prefix & 0x03 {
             3 => 4,
             n => usize::from(n),
         };
-        if i + 1 + size > desc.len() {
-            break;
-        }
+        if size >= desc.len() - i { return false; }
         let tag_type = (prefix >> 2) & 0x3F;
-        if tag_type == 0x01 && size >= 1 {
-            // Usage Page (Global, tag 0, type 1) -> byte 0x05
-            generic_desktop = desc[i + 1] == 0x01;
-        } else if tag_type == 0x02 && size >= 1 && generic_desktop {
-            // Usage (Local, tag 0, type 2) -> byte 0x09
-            if matches!(desc[i + 1], 0x04 | 0x05) {
-                return true;
+        let mut value = [0; 4];
+        value[..size].copy_from_slice(&desc[i + 1..i + 1 + size]);
+        let value = u32::from_le_bytes(value);
+        match tag_type {
+            0x01 if size != 0 => generic_desktop = value == 1,
+            0x02 if size != 0 => usage = Some(if size == 4 { value } else if generic_desktop { value | 0x10000 } else { 0 }),
+            0x21 => return false, // Report IDs are outside the supported fixed layouts.
+            0x28 if size == 1 => {
+                if depth == 0 && value == 1 && matches!(usage, Some(0x10004 | 0x10005)) {
+                    found = true;
+                }
+                depth += 1;
             }
+            0x30 => {
+                if depth == 0 { return false; }
+                depth -= 1;
+            }
+            _ => {}
         }
+        if tag_type & 3 == 0 { usage = None; }
         i += 1 + size;
     }
-    false
+    found && depth == 0
 }
 
 #[inline]
@@ -86,8 +98,9 @@ fn u8_axis_to_i16(v: u8) -> i16 {
     ((i32::from(v) - 128) * 256).clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
 
-/// Parses a standard 6..=16 byte USB HID Gamepad/Joystick interrupt IN report.
-/// Layout: `[lx, ly, rx, ry, hat|btns_lo, btns_hi, ...]` or `[lx, ly, hat, btns_lo, btns_hi, ...]`.
+/// Decodes the supported fixed layouts, without a Report ID prefix.
+/// Four axes: `[lx, ly, rx, ry, buttons_low:hat, buttons_high, ...]`.
+/// Two axes: `[lx, ly, hat, buttons_low, buttons_high?]`.
 pub fn parse_hid_gamepad_report(rep: &[u8]) -> Option<GamepadState> {
     if rep.len() < 4 || rep.len() > 64 {
         return None;
@@ -98,7 +111,7 @@ pub fn parse_hid_gamepad_report(rep: &[u8]) -> Option<GamepadState> {
         let rx = u8_axis_to_i16(rep[2]);
         let ry = u8_axis_to_i16(rep[3]);
         let dpad = hat_to_dpad(rep[4] & 0x0F);
-        let btns = u16::from_le_bytes([rep[5], rep.get(6).copied().unwrap_or(0)]);
+        let btns = (u16::from(rep[5]) << 4) | u16::from(rep[4] >> 4);
         return Some(GamepadState {
             buttons_mask: btns,
             dpad,
@@ -111,7 +124,7 @@ pub fn parse_hid_gamepad_report(rep: &[u8]) -> Option<GamepadState> {
         });
     }
     Some(GamepadState {
-        buttons_mask: u16::from(rep[3]),
+        buttons_mask: u16::from_le_bytes([rep[3], rep.get(4).copied().unwrap_or(0)]) & 0x0FFF,
         dpad: hat_to_dpad(rep[2] & 0x0F),
         connected: 1,
         axis_lx: u8_axis_to_i16(rep[0]),
@@ -156,13 +169,13 @@ pub fn inject_test_state(
     axis_ry: i16,
 ) -> u32 {
     let mut g = GAMEPAD.lock();
-    g.buttons_mask = buttons_mask;
-    g.dpad = dpad & 0x0F;
+    g.buttons_mask = if connected == 0 { 0 } else { buttons_mask };
+    g.dpad = if connected == 0 { 0 } else { dpad };
     g.connected = u8::from(connected != 0);
-    g.axis_lx = axis_lx;
-    g.axis_ly = axis_ly;
-    g.axis_rx = axis_rx;
-    g.axis_ry = axis_ry;
+    g.axis_lx = if connected == 0 { 0 } else { axis_lx };
+    g.axis_ly = if connected == 0 { 0 } else { axis_ly };
+    g.axis_rx = if connected == 0 { 0 } else { axis_rx };
+    g.axis_ry = if connected == 0 { 0 } else { axis_ry };
     g.seq = g.seq.wrapping_add(1);
     GAMEPAD_EVENTS.fetch_add(1, Ordering::Relaxed);
     g.seq

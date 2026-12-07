@@ -18,6 +18,7 @@ import test_v51_layer3_suite as base
 REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 DISK_PATH = os.path.join(REPO_DIR, "build", "v791_test_sata.img")
+LOG_PREFIX = os.path.join(REPO_DIR, "build", os.environ.get("FIPSOS_V79_LOG_PREFIX", "v791"))
 MINIMUM_VERSION = (7, 9, 0)
 
 
@@ -131,8 +132,8 @@ def http_req(
 
 
 def run_phase1_xhci_hid() -> None:
-    serial_log = os.path.join(REPO_DIR, "build", "v791_phase1_xhci_serial.log")
-    qemu_log_path = os.path.join(REPO_DIR, "build", "v791_phase1_xhci_qemu.log")
+    serial_log = f"{LOG_PREFIX}_phase1_xhci_serial.log"
+    qemu_log_path = f"{LOG_PREFIX}_phase1_xhci_qemu.log"
     if os.path.exists(serial_log):
         os.remove(serial_log)
     create_blank_disk(DISK_PATH, 32)
@@ -271,8 +272,8 @@ def run_phase1_xhci_hid() -> None:
 
 
 def run_phase2_rtl8139() -> None:
-    serial_log = os.path.join(REPO_DIR, "build", "v791_phase2_rtl8139_serial.log")
-    qemu_log_path = os.path.join(REPO_DIR, "build", "v791_phase2_rtl8139_qemu.log")
+    serial_log = f"{LOG_PREFIX}_phase2_rtl8139_serial.log"
+    qemu_log_path = f"{LOG_PREFIX}_phase2_rtl8139_qemu.log"
     if os.path.exists(serial_log):
         os.remove(serial_log)
     create_blank_disk(DISK_PATH, 32)

@@ -84,9 +84,9 @@ static int test_audio_mixer_wav(void) {
         return -1;
     }
 
-    uint64_t pos_fp16 = 0ULL;
+    uint64_t phase = 0;
     int16_t pcm_out[1024 * 2];
-    size_t frames = fips_wav_resample_s16_48k(wav, &info, &pos_fp16, pcm_out, 1024U);
+    size_t frames = fips_wav_resample_s16_48k_bounded(wav, wav_len, &info, &phase, pcm_out, 1024U);
     free(wav);
     if (frames != 1024U) {
         printf("[probe] FAIL wav resample frames=%zu\n", frames);
