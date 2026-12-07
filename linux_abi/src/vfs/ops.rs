@@ -207,6 +207,9 @@ impl CapabilityVfs {
         if node.path == super::audio_dev::PATH_DSP {
             return super::audio_dev::read_dsp(dst);
         }
+        if node.path == super::gamepad_dev::PATH_JS0 {
+            return super::gamepad_dev::read_js0(dst);
+        }
         if let Some(target) = super::block_dev::resolve_block_target(&node.path) {
             let n = super::block_dev::read_block_target_bytes(target, node.position() as u64, dst).map_err(|_| -5i64)?;
             node.advance(n);

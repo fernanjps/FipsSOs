@@ -49,6 +49,10 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
             if proc_node.is_none() || node.flags & 3 == 1 { return -9; }
             return crate::vfs::audio_dev::transfer(user_buf_vaddr, len, false);
         }
+        if node.path == crate::vfs::gamepad_dev::PATH_JS0 {
+            if proc_node.is_none() || node.flags & 3 == 1 { return -9; }
+            return crate::vfs::gamepad_dev::transfer_read(user_buf_vaddr, len);
+        }
     }
 
     if len == 0 {

@@ -10,6 +10,7 @@ use crate::sync::SpinLock;
 
 pub mod ehci;
 pub mod hid;
+pub mod hid_gamepad;
 pub mod msc;
 pub mod ohci;
 pub mod xhci;

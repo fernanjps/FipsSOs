@@ -1,8 +1,57 @@
 //! Intel HDA Output/Input PCM DMA streaming and deterministic sine-wave tone generator.
 
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU8, Ordering};
 use crate::mm::dma::DmaBuffer;
 use crate::mm::VirtAddr;
+
+static MIXER_VOLUME: AtomicU8 = AtomicU8::new(100);
+static MIXER_MUTE: AtomicBool = AtomicBool::new(false);
+
+pub fn mixer_volume() -> u8 {
+    MIXER_VOLUME.load(Ordering::Relaxed).min(100)
+}
+
+pub fn mixer_muted() -> bool {
+    MIXER_MUTE.load(Ordering::Relaxed)
+}
+
+pub fn set_mixer_volume(vol: u8) -> Result<u8, i64> {
+    if vol > 100 {
+        return Err(-22); // -EINVAL
+    }
+    MIXER_VOLUME.store(vol, Ordering::Relaxed);
+    Ok(vol)
+}
+
+pub fn set_mixer_mute(muted: bool) -> bool {
+    MIXER_MUTE.store(muted, Ordering::Relaxed);
+    muted
+}
+
+fn scale_pcm_s16le(src: &[u8], dst: &mut [u8], vol: u8, muted: bool) {
+    let n = src.len().min(dst.len());
+    if muted || vol == 0 {
+        dst[..n].fill(0);
+        return;
+    }
+    if vol >= 100 {
+        dst[..n].copy_from_slice(&src[..n]);
+        return;
+    }
+    let pairs = n / 2;
+    let v = vol as i32;
+    for i in 0..pairs {
+        let off = i * 2;
+        let s = i16::from_le_bytes([src[off], src[off + 1]]) as i32;
+        let scaled = ((s * v) / 100).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let le = scaled.to_le_bytes();
+        dst[off] = le[0];
+        dst[off + 1] = le[1];
+    }
+    if n % 2 != 0 {
+        dst[n - 1] = 0;
+    }
+}
 
 use super::intel_hda::{
     BdlEntry, HdaController, FMT_48KHZ_16BIT_2CH, HDA, PCM_DMA_BYTES, SD_OFF_BDLPL, SD_OFF_BDLPU,
@@ -129,7 +178,20 @@ fn play_chunk_locked(ctl: &mut HdaController, chunk: &[u8]) -> Result<u32, i64> 
             let zeros = [0u8; 256];
             pcm.write_bytes(copy_len, &zeros[..cbl_len - copy_len]).map_err(|_| -5i64)?;
         }
-        pcm.write_bytes(0, &chunk[..copy_len]).map_err(|_| -5i64)?;
+        let vol = mixer_volume();
+        let muted = mixer_muted();
+        if !muted && vol >= 100 {
+            pcm.write_bytes(0, &chunk[..copy_len]).map_err(|_| -5i64)?;
+        } else {
+            let mut scaled = [0u8; 4096];
+            let mut off = 0usize;
+            while off < copy_len {
+                let blk = (copy_len - off).min(scaled.len());
+                scale_pcm_s16le(&chunk[off..off + blk], &mut scaled[..blk], vol, muted);
+                pcm.write_bytes(off, &scaled[..blk]).map_err(|_| -5i64)?;
+                off += blk;
+            }
+        }
         pcm.paddr()
     };
     let mmio = ctl.mmio;

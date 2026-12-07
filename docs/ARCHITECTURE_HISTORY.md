@@ -453,6 +453,19 @@ de esa sonda y de una sesión interactiva de Alpine.
 - `uname -r` devuelve `9.1.1-FipSOs`. El arranque, el framebuffer, el escritorio y el Panel Web muestran `FipSOs v9.1.1`. QA incluye `v911_host_san` con vectores de AES-GCM y ECDSA P-256, validación de cadena X.509, gzip y el ciclo HTTPS de `pkg` con ASan/UBSan.
 - Verificado con `cargo check` en debug y release con `-D warnings`, compilación C11/C++20 con `-Werror` y las suites v9.1, v9.0 y v8.6 en QEMU SMP con la imagen release. El navegador y `pkg` también pasaron sin disco. Todas las mediciones registraron `UsedFr delta = +0 frames`.
 
+### v9.2 — Multimedia Nativa, Mezclador Intel HDA, Gamepad USB HID `/dev/js0` y Emulador Game Boy DMG-01 (`FipSOs v9.2`)
+
+- **Mezclador de Audio Intel HDA en `/dev/dsp` (`ostd/src/bus/intel_hda_pcm.rs`, `linux_abi/src/vfs/audio_dev.rs`, `devfs_sysfs.rs`):**
+  - Añadió control de volumen (`0..=100`, defecto `100`) y silencio (*mute*, defecto `false`) vía `FIPSOS_IOCTL_AUDIO_GET_VOL`, `FIPSOS_IOCTL_AUDIO_SET_VOL` y `FIPSOS_IOCTL_AUDIO_SET_MUTE` con escalado entero sin desbordamiento sobre muestras PCM S16LE antes de DMA, manteniendo 100% compatibilidad con `/bin/beep` y `test_v85_desktop_pty_hda.py` y exponiendo `vol=..., mute=...` en `/sys/fipsos/hwmon`.
+- **Gamepad USB HID en `xHCI` + `/dev/js0` (`ostd/src/bus/usb/hid_gamepad.rs`, `xhci_enum.rs`, `xhci.rs`, `linux_abi/src/vfs/gamepad_dev.rs`):**
+  - Extendió la enumeración y despacho `xHCI` HID para reconocer interfaces de mando/joystick no-boot manteniendo intacto el teclado/ratón USB de `test_v79`, exponiendo `/dev/js0` (lectura no bloqueante de 16 bytes + `FIPSOS_IOCTL_JS_GET_CAPS` y `FIPSOS_IOCTL_JS_INJECT_TEST` con validación estricta).
+- **SDK Multimedia + Apps Nativas (`libs/libfips_media/`, `cpp_userland/fips_player.cpp`, `cpp_userland/fips_imgview.cpp`):**
+  - Implementó decodificador WAV RIFF/PCM (8/16-bit, mono/estéreo, remuestreo lineal a 48 kHz estéreo) y pista demo sintetizada en `libfips_media.a`, el reproductor gráfico `/bin/fips_player.elf` y el visor PNG/BMP con zoom y desplazamiento `/bin/fips_imgview.elf`.
+- **Emulador Game Boy DMG-01 + ROM Homebrew (`libs/libfips_gb/`, `tools/build_homebrew_gb.py`, `cpp_userland/fips_emu.cpp`):**
+  - Implementó núcleo DMG-01 completo en C11 puro (CPU Sharp SM83 + prefijo `0xCB`, MMU + MBC1 + Timer + Joypad + DMA OAM, PPU scanline 160×144, APU CH1/CH2/CH4 48 kHz) en `libfips_gb.a`, ROM homebrew jugable `/usr/share/roms/fips_pong.gb` y frontend gráfico `/bin/fips_emu.elf` con soporte `/dev/js0` + teclado, integrados en Split Dock, Carrusel 2.5D y Menú Inicio.
+- **Sonda, Sincronización y Suite E2E (`c_std_userland/v92_media_emu_probe.c`, `test_v92_media_gamepad_emu.py`):**
+  - Sincronizó `uname -r` (`9.2.0-FipSOs`), banners, framebuffer, escritorio y Panel Web a `FipSOs v9.2`, verificando en QEMU SMP (`PROFILE=release`) `/bin/v92_media_emu_probe.elf`, `--auto-test` de las 3 apps multimedia/emulador, `test_v85` y `test_v79` con `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

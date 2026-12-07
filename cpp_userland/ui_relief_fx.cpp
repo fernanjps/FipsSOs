@@ -179,6 +179,25 @@ void relief_fx_draw_icon_by_kind(int kind, int x, int y, int sz) noexcept {
         icon_detail::draw_aa_disc(cx, cy, r * 0.72f, 0x38BDF8U, 180U);
         icon_detail::draw_aa_segment(cx - r * 0.75f, cy, cx + r * 0.75f, cy, 1.1f, 0xE0F2FEU);
         icon_detail::draw_aa_segment(cx, cy - r * 0.75f, cx, cy + r * 0.75f, 1.1f, 0xE0F2FEU);
+    } else if (kind == 11) {
+        const float cx = static_cast<float>(x) + static_cast<float>(sz) * 0.5f;
+        const float cy = static_cast<float>(y) + static_cast<float>(sz) * 0.5f;
+        const float r  = static_cast<float>(sz) * 0.42f;
+        icon_detail::draw_aa_disc(cx, cy, r, 0xD97706U, 244U);
+        icon_detail::draw_aa_disc(cx, cy, r * 0.68f, 0xFBBF24U, 220U);
+        icon_detail::draw_aa_disc(cx, cy, r * 0.20f, 0x1E293BU, 244U);
+    } else if (kind == 12) {
+        const int pad = sz / 6;
+        fill_round_rect(x + pad, y + pad, sz - pad * 2, sz - pad * 2, 4, 0x0EA5E9U);
+        fill_round_rect(x + pad + 2, y + pad + 2, sz - pad * 2 - 4, sz - pad * 2 - 4, 3, 0x0F172AU);
+        icon_detail::draw_aa_disc(static_cast<float>(x + sz / 3), static_cast<float>(y + sz / 3),
+                                  static_cast<float>(sz) * 0.11f, 0xFBBF24U, 240U);
+    } else if (kind == 13) {
+        const int pad = sz / 7;
+        fill_round_rect(x + pad, y + pad, sz - pad * 2, sz - pad * 2, 5, 0x16A34AU);
+        fill_round_rect(x + pad + 4, y + pad + 4, sz - pad * 2 - 8, (sz - pad * 2) / 2, 2, 0x9BBC0FU);
+        icon_detail::draw_aa_disc(static_cast<float>(x + sz * 2 / 3), static_cast<float>(y + sz * 3 / 4),
+                                  static_cast<float>(sz) * 0.08f, 0xF43F5EU, 244U);
     }
     else                draw_icon_ext_app_sized(x, y, sz);
 }

@@ -3,7 +3,7 @@
 
 namespace fipsos::ui {
 
-constexpr int kMaxStartApps = 15;
+constexpr int kMaxStartApps = 20;
 
 struct StartAppEntry {
     char     title[24];

@@ -40,17 +40,26 @@ V88_PROBE_ELF  := $(BUILD_DIR)/v88_git_posix_probe.elf
 V89_PROBE_ELF  := $(BUILD_DIR)/v89_sdk_probe.elf
 V90_PROBE_ELF  := $(BUILD_DIR)/v90_web_probe.elf
 V91_PROBE_ELF  := $(BUILD_DIR)/v91_inet_pkg_probe.elf
+V92_PROBE_ELF  := $(BUILD_DIR)/v92_media_emu_probe.elf
 FIPS_FETCH_ELF := $(BUILD_DIR)/fips_fetch.elf
 FIPS_BROWSER_ELF := $(BUILD_DIR)/fips_browser.elf
+FIPS_PLAYER_ELF  := $(BUILD_DIR)/fips_player.elf
+FIPS_IMGVIEW_ELF := $(BUILD_DIR)/fips_imgview.elf
+FIPS_EMU_ELF     := $(BUILD_DIR)/fips_emu.elf
+FIPS_PONG_GB     := $(BUILD_DIR)/fips_pong.gb
 LIBFIPS_C_A    := $(BUILD_DIR)/libfips_c.a
 LIBFIPS_TLS_A  := $(BUILD_DIR)/libfips_tls.a
 LIBFIPS_NET_A  := $(BUILD_DIR)/libfips_net.a
 LIBFIPS_GFX_A  := $(BUILD_DIR)/libfips_gfx.a
 LIBFIPS_WEB_A  := $(BUILD_DIR)/libfips_web.a
+LIBFIPS_MEDIA_A := $(BUILD_DIR)/libfips_media.a
+LIBFIPS_GB_A   := $(BUILD_DIR)/libfips_gb.a
 LIBFIPS_C_SRCS := libs/libfips_c/fips_str.c libs/libfips_c/fips_sys.c libs/libfips_c/fips_thread.c
 LIBFIPS_NET_SRCS := libs/libfips_net/fips_dns.c libs/libfips_net/fips_http.c libs/libfips_net/fips_http_gzip.c libs/libfips_net/fips_json.c
 LIBFIPS_GFX_SRCS := libs/libfips_gfx/fips_inflate.c libs/libfips_gfx/fips_png.c libs/libfips_gfx/fips_surface.c
 LIBFIPS_WEB_SRCS := libs/libfips_web/web_url.c libs/libfips_web/web_html.c libs/libfips_web/web_css.c libs/libfips_web/web_layout.c
+LIBFIPS_MEDIA_SRCS := libs/libfips_media/wav_pcm.c
+LIBFIPS_GB_SRCS  := libs/libfips_gb/gb_mmu.c libs/libfips_gb/gb_ppu.c libs/libfips_gb/gb_apu.c libs/libfips_gb/gb_cpu_cb.c libs/libfips_gb/gb_cpu.c
 TLS13_SRCS     := libs/libfips_tls/sha256_hkdf.c libs/libfips_tls/chacha20_poly1305.c libs/libfips_tls/aes_gcm.c libs/libfips_tls/x25519.c libs/libfips_tls/rsa_verify.c libs/libfips_tls/ecdsa_p256.c libs/libfips_tls/x509_verify.c libs/libfips_tls/tls13_record.c libs/libfips_tls/tls13_client.c
 PKG_SRCS       := c_std_userland/pkg_https.c c_std_userland/pkg_storage.c
 PERF_ELF       := $(BUILD_DIR)/perf
@@ -105,6 +114,10 @@ sdk_libs:
 	ar rcs $(LIBFIPS_GFX_A) $(BUILD_DIR)/sdk_obj/fips_inflate.o $(BUILD_DIR)/sdk_obj/fips_png.o $(BUILD_DIR)/sdk_obj/fips_surface.o
 	set -e; for f in $(LIBFIPS_WEB_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_c -Ilibs/libfips_web -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
 	ar rcs $(LIBFIPS_WEB_A) $(BUILD_DIR)/sdk_obj/web_url.o $(BUILD_DIR)/sdk_obj/web_html.o $(BUILD_DIR)/sdk_obj/web_css.o $(BUILD_DIR)/sdk_obj/web_layout.o
+	set -e; for f in $(LIBFIPS_MEDIA_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_media -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
+	ar rcs $(LIBFIPS_MEDIA_A) $(BUILD_DIR)/sdk_obj/wav_pcm.o
+	set -e; for f in $(LIBFIPS_GB_SRCS); do $(CC) $(CFLAGS) -Ilibs/libfips_gb -c $$f -o $(BUILD_DIR)/sdk_obj/$$(basename $$f .c).o; done
+	ar rcs $(LIBFIPS_GB_A) $(BUILD_DIR)/sdk_obj/gb_mmu.o $(BUILD_DIR)/sdk_obj/gb_ppu.o $(BUILD_DIR)/sdk_obj/gb_apu.o $(BUILD_DIR)/sdk_obj/gb_cpu_cb.o $(BUILD_DIR)/sdk_obj/gb_cpu.o
 
 sdk_host_san:
 	mkdir -p $(BUILD_DIR)
@@ -164,6 +177,7 @@ c_user: sdk_libs
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_gfx c_std_userland/v89_sdk_probe.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(V89_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_gfx -Ilibs/libfips_web c_std_userland/v90_web_probe.c $(LIBFIPS_WEB_A) $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(V90_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/v91_inet_pkg_probe.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(V91_PROBE_ELF)
+	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_media -Ilibs/libfips_gb c_std_userland/v92_media_emu_probe.c $(LIBFIPS_MEDIA_A) $(LIBFIPS_GB_A) $(LIBFIPS_C_A) -o $(V92_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fips_fetch.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_FETCH_ELF)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libfips_dyn.so c_std_userland/dyn/libfips_dyn.c -o $(DYN_LIB_SO)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_dl_start -Wl,-Bsymbolic -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/ld_fipsos.c -o $(LD_FIPSOS_SO)
@@ -189,6 +203,9 @@ cpp_user: sdk_libs
 	$(CC) -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -no-pie -nostdlib -O2 -Wall -Wextra -Werror -Ilibs/libfipsos -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 c_std_userland/fips_c_demo.c $(LIBFIPSOS_WM_O) -o $(FIPS_C_DEMO_ELF)
 	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -Ilibs/libfips_gfx -T cpp_userland/linker_desktop_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/desktop_ui.cpp cpp_userland/ui_renderer.cpp cpp_userland/ui_wallpaper.cpp cpp_userland/ui_split_dock.cpp cpp_userland/ui_relief_fx.cpp cpp_userland/ui_quick_carousel.cpp cpp_userland/ui_start_menu.cpp cpp_userland/ui_app_manifest.cpp cpp_userland/ui_wm.cpp cpp_userland/ui_explorer.cpp cpp_userland/ui_apps.cpp cpp_userland/ui_live_monitor.cpp cpp_userland/ui_terminal.cpp cpp_userland/ui_pty_term.cpp cpp_userland/ui_login.cpp cpp_userland/ui_security.cpp cpp_userland/ui_ipc_server.cpp cpp_userland/ui_ipc_proto.cpp $(LIBFIPS_GFX_A) -o $(DESKTOP_UI_ELF)
 	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_gfx -Ilibs/libfips_web -Icpp_userland cpp_userland/fips_browser.cpp cpp_userland/fips_browser_net.cpp cpp_userland/fips_browser_storage.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_WEB_A) $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_BROWSER_ELF)
+	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_gfx -Ilibs/libfips_media -Icpp_userland cpp_userland/fips_player.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_MEDIA_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_PLAYER_ELF)
+	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_gfx -Icpp_userland cpp_userland/fips_imgview.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_IMGVIEW_ELF)
+	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_gfx -Ilibs/libfips_gb -Icpp_userland cpp_userland/fips_emu.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_GB_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_EMU_ELF)
 
 goose_userland/%.gen.c: goose_userland/%.goose
 	@if command -v goose >/dev/null 2>&1; then \
@@ -205,8 +222,10 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
-	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib
-	printf "[MOTD] Bienvenido a FipSOs v9.1.1 Framekernel (x86_64 SMP | FipSBrowser | libfips_web | SDK)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms
+	printf "[MOTD] Bienvenido a FipSOs v9.2 Framekernel (x86_64 SMP | Multimedia | /dev/js0 | Game Boy DMG-01)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
+	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
 	cp -v assets/certs/ca-bundle.pem $(INITRAMFS_ROOT)/etc/ssl/certs/ca-bundle.pem
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
@@ -248,8 +267,12 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	cp -v $(V89_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v89_sdk_probe.elf
 	cp -v $(V90_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v90_web_probe.elf
 	cp -v $(V91_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v91_inet_pkg_probe.elf
+	cp -v $(V92_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v92_media_emu_probe.elf
 	cp -v $(FIPS_FETCH_ELF) $(INITRAMFS_ROOT)/bin/fips_fetch.elf
 	cp -v $(FIPS_BROWSER_ELF) $(INITRAMFS_ROOT)/bin/fips_browser.elf
+	cp -v $(FIPS_PLAYER_ELF) $(INITRAMFS_ROOT)/bin/fips_player.elf
+	cp -v $(FIPS_IMGVIEW_ELF) $(INITRAMFS_ROOT)/bin/fips_imgview.elf
+	cp -v $(FIPS_EMU_ELF) $(INITRAMFS_ROOT)/bin/fips_emu.elf
 	cp -v $(GOOSE_MON) $(INITRAMFS_ROOT)/bin/goose_mon
 	cp -v $(GOOSE_AUDIT) $(INITRAMFS_ROOT)/bin/goose_audit
 	cp -v $(FIPS_AI) $(INITRAMFS_ROOT)/bin/fips_ai
@@ -259,7 +282,7 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	cp -v c_std_userland/tcc_sysroot/include/sys/*.h $(INITRAMFS_ROOT)/usr/include/sys/
 	cp -v build/tcc_sysroot/lib/crt1.o build/tcc_sysroot/lib/crti.o build/tcc_sysroot/lib/crtn.o build/tcc_sysroot/lib/libc.a build/tcc_sysroot/lib/libtcc1.a $(INITRAMFS_ROOT)/usr/lib/
 	cp -v build/busybox_bin/busybox $(INITRAMFS_ROOT)/bin/busybox
-	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/ca-bundle.pem models/avatar_v1.bin lib/ld-fipsos.so lib/libfips_dyn.so bin/npu_infer.elf bin/avatar_cpp.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_sdk_demo.elf bin/fips_editor.elf bin/fips_c_demo.elf bin/c_std_app.elf bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/sandbox_probe bin/docker bin/dyn_hello.elf bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe bin/perf bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf bin/fips_fetch.elf bin/fips_browser.elf bin/sample_tool.elf bin/benchmark_simd.elf bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
+	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/ca-bundle.pem models/avatar_v1.bin lib/ld-fipsos.so lib/libfips_dyn.so bin/npu_infer.elf bin/avatar_cpp.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_sdk_demo.elf bin/fips_editor.elf bin/fips_c_demo.elf bin/c_std_app.elf bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/sandbox_probe bin/docker bin/dyn_hello.elf bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe bin/perf bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf bin/v92_media_emu_probe.elf bin/fips_fetch.elf bin/fips_browser.elf bin/fips_player.elf bin/fips_imgview.elf bin/fips_emu.elf bin/sample_tool.elf bin/benchmark_simd.elf bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
 
 build/busybox_bin/busybox:
 	mkdir -p $(BUILD_DIR)/busybox_bin

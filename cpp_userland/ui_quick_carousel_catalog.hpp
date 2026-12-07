@@ -14,7 +14,7 @@ struct CarouselItem {
     uint32_t    accent_rgb;
 };
 
-inline constexpr int kCatalogCount = 12;
+inline constexpr int kCatalogCount = 15;
 inline constexpr CarouselItem kCatalog[kCatalogCount] = {
     {"files",     "Archivos",     "Explorador VFS / ext2", "",                          2, 1, 0xFBBF24U},
     {"terminal",  "Terminal",     "PTY /dev/ptmx POSIX",   "",                          4, 0, 0xF59E0BU},
@@ -25,6 +25,9 @@ inline constexpr CarouselItem kCatalog[kCatalogCount] = {
     {"security",  "Seguridad",    "IA Guard & Procesos",   "",                          6, 6, 0xF43F5EU},
     {"settings",  "Ajustes",      "Temas y Preferencias",  "",                          7, 7, 0xF59E0BU},
     {"browser",   "Navegador",    "Web Nativo HTTP/TLS",   "/bin/fips_browser.elf",    -1, 10, 0x38BDF8U},
+    {"player",    "Reproductor",  "WAV/PCM + Mixer HDA",   "/bin/fips_player.elf",     -1, 11, 0xF59E0BU},
+    {"imgview",   "Visor Imagen", "PNG / BMP + Zoom",      "/bin/fips_imgview.elf",    -1, 12, 0x38BDF8U},
+    {"emu",       "Emulador GB",  "Game Boy DMG-01 + JS0", "/bin/fips_emu.elf",        -1, 13, 0x22C55EU},
     {"calc",      "Calculadora",  "IPC LibFipSOs FP64",    "/bin/fips_calc.elf",       -1, 8, 0xF59E0BU},
     {"sdk_demo",  "SDK Demo",     "PNG + Relieve libgfx",  "/bin/fips_sdk_demo.elf",   -1, 9, 0x38BDF8U},
     {"hello_win", "Hola Ventana", "Cliente IPC Nativo",    "/bin/fips_hello_win.elf",  -1, 9, 0x34D399U},

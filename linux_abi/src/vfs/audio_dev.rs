@@ -14,6 +14,12 @@ pub const DSP_IOCTL_GET_STATUS: u64 = 0xC010_5010;
 pub const DSP_IOCTL_PLAY_TONE: u64 = 0xC010_5011;
 /// Validates requested PCM sample rate (only 48000 Hz S16LE stereo supported).
 pub const DSP_IOCTL_SET_RATE: u64 = 0xC010_5012;
+/// Reads current mixer volume (`0..=100`) and mute (`0|1`) into `[u8; 4]` if `arg != 0`.
+pub const FIPSOS_IOCTL_AUDIO_GET_VOL: u64 = 0xC010_5013;
+/// Sets deterministic PCM mixer volume (`0..=100`).
+pub const FIPSOS_IOCTL_AUDIO_SET_VOL: u64 = 0xC010_5014;
+/// Sets deterministic PCM mixer mute (`0|1`).
+pub const FIPSOS_IOCTL_AUDIO_SET_MUTE: u64 = 0xC010_5015;
 
 /// Returns `"PLAYED"`, `"READY"`, or `"OFF"` reflecting real Intel HDA PCM hardware state.
 pub fn hda_status_label() -> &'static str {
@@ -25,6 +31,27 @@ pub fn hda_status_label() -> &'static str {
     } else {
         "READY"
     }
+}
+
+/// Formats the Intel HDA + mixer summary line for `/sys/fipsos/hwmon`.
+pub fn hda_hwmon_summary() -> alloc::string::String {
+    let info = ostd::bus::intel_hda::info();
+    if !info.present || info.oss == 0 {
+        return alloc::string::String::from("OFF");
+    }
+    let state = hda_status_label();
+    let vol = ostd::bus::intel_hda::mixer_volume();
+    let muted = ostd::bus::intel_hda::mixer_muted();
+    alloc::format!(
+        "{} (48000Hz S16LE 2ch, vol={}%, mute={}, DAC={}, PinOut={}, frames={}, LPIB={})",
+        state,
+        vol,
+        if muted { "ON" } else { "OFF" },
+        info.dac_nid,
+        info.pin_nid,
+        info.frames_played,
+        info.last_lpib
+    )
 }
 
 /// Writes raw PCM S16LE 48 kHz stereo samples to `/dev/dsp`.
@@ -64,11 +91,44 @@ pub(crate) fn transfer(addr: u64, len: usize, playback: bool) -> isize {
 
 /// Returns `true` if `request` is a `/dev/dsp` audio ioctl command.
 pub fn is_dsp_ioctl(request: u64) -> bool {
-    matches!(request, DSP_IOCTL_GET_STATUS | DSP_IOCTL_PLAY_TONE | DSP_IOCTL_SET_RATE)
+    matches!(
+        request,
+        DSP_IOCTL_GET_STATUS
+            | DSP_IOCTL_PLAY_TONE
+            | DSP_IOCTL_SET_RATE
+            | FIPSOS_IOCTL_AUDIO_GET_VOL
+            | FIPSOS_IOCTL_AUDIO_SET_VOL
+            | FIPSOS_IOCTL_AUDIO_SET_MUTE
+    )
 }
 
-/// Handles `/dev/dsp` ioctls (`DSP_IOCTL_GET_STATUS`, `DSP_IOCTL_PLAY_TONE`, `DSP_IOCTL_SET_RATE`).
+/// Handles `/dev/dsp` ioctls (`DSP_IOCTL_*`, `FIPSOS_IOCTL_AUDIO_*`).
 pub fn ioctl_dsp(request: u64, arg: u64) -> Result<u64, i64> {
+    if request == FIPSOS_IOCTL_AUDIO_GET_VOL {
+        let vol = ostd::bus::intel_hda::mixer_volume();
+        let muted = ostd::bus::intel_hda::mixer_muted();
+        if arg != 0 {
+            let buf = [vol, u8::from(muted), 0, 0];
+            ostd::mm::write_user_bytes(arg, &buf).map_err(|_| -14i64)?;
+        }
+        return Ok((u64::from(muted) << 8) | u64::from(vol));
+    }
+    if request == FIPSOS_IOCTL_AUDIO_SET_VOL {
+        if arg > 100 {
+            return Err(-22);
+        }
+        let vol = ostd::bus::intel_hda::set_mixer_volume(arg as u8)?;
+        invalidate_hwmon_cache();
+        return Ok(u64::from(vol));
+    }
+    if request == FIPSOS_IOCTL_AUDIO_SET_MUTE {
+        if arg > 1 {
+            return Err(-22);
+        }
+        let muted = ostd::bus::intel_hda::set_mixer_mute(arg != 0);
+        invalidate_hwmon_cache();
+        return Ok(u64::from(muted));
+    }
     let info = ostd::bus::intel_hda::info();
     if !info.present || info.oss == 0 { return Err(-19); }
     match request {

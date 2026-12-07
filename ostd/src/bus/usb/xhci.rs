@@ -193,6 +193,9 @@ impl Driver {
                         if event.code() == COMP_SUCCESS && event.slot() != 0
                             && self.disable.as_ref().is_some_and(|pending| pending.slot == event.slot())
                         {
+                            if dma.slots.iter().any(|slot| slot.slot_id == event.slot() && slot.kind() == Some(HidDeviceKind::Gamepad)) {
+                                super::hid_gamepad::set_connected(false);
+                            }
                             dma.rings.clear_slot(event.slot());
                             dma.slots.retain(|slot| slot.slot_id != event.slot());
                             if dma.msc.as_ref().is_some_and(|msc| msc.slot_id == event.slot()) {
@@ -221,6 +224,9 @@ impl Driver {
                                 MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed);
                                 input.mouse(mouse);
                             }
+                        }
+                        Some(HidDeviceKind::Gamepad) => {
+                            super::hid_gamepad::on_usb_hid_report(&report[..len]);
                         }
                         _ => {}
                     }
@@ -356,6 +362,9 @@ unsafe fn dispatch_other_event(
                 }
             }
         }
+        Some(HidDeviceKind::Gamepad) => {
+            super::hid_gamepad::on_usb_hid_report(&report[..len]);
+        }
         _ => {}
     }
 }
@@ -423,7 +432,7 @@ pub fn snapshot() -> XhciTelemetry {
             match slot.kind().filter(|_| !slot.retiring) {
                 Some(HidDeviceKind::Keyboard) => kbd += 1,
                 Some(HidDeviceKind::Mouse) => mouse += 1,
-                None => {}
+                Some(HidDeviceKind::Gamepad) | None => {}
             }
         }
     }

@@ -11,6 +11,7 @@ use super::xhci_regs::*;
 pub enum HidDeviceKind {
     Keyboard,
     Mouse,
+    Gamepad,
 }
 
 impl HidDeviceKind {
@@ -18,6 +19,7 @@ impl HidDeviceKind {
         match self {
             Self::Keyboard => 0x06,
             Self::Mouse => 0x02,
+            Self::Gamepad => 0x05,
         }
     }
 
@@ -25,6 +27,7 @@ impl HidDeviceKind {
         match self {
             Self::Keyboard => "Teclado USB HID",
             Self::Mouse => "Raton USB HID",
+            Self::Gamepad => "Gamepad USB HID",
         }
     }
 }
@@ -33,6 +36,7 @@ struct BootEndpoint {
     configuration: u8,
     interface: u8,
     kind: HidDeviceKind,
+    is_boot: bool,
     dci: u8,
     max_packet: u16,
     interval: u8,
@@ -245,7 +249,8 @@ fn parse_boot_endpoint(buf: &[u8]) -> Option<BootEndpoint> {
         return None;
     }
     let mut i = 0;
-    let mut interface = None;
+    let mut interface: Option<(u8, HidDeviceKind, bool)> = None;
+    let mut gamepad_fallback: Option<BootEndpoint> = None;
     while i + 2 <= buf.len() {
         let len = usize::from(buf[i]);
         if len < 2 || i + len > buf.len() {
@@ -254,25 +259,40 @@ fn parse_boot_endpoint(buf: &[u8]) -> Option<BootEndpoint> {
         match buf[i + 1] {
             4 => {
                 interface = None;
-                if len >= 9 && buf[i + 3] == 0 && buf[i + 5] == 3 && buf[i + 6] == 1 {
-                    interface = match buf[i + 7] {
-                        1 => Some((buf[i + 2], HidDeviceKind::Keyboard)),
-                        2 => Some((buf[i + 2], HidDeviceKind::Mouse)),
-                        _ => None,
-                    };
+                if len >= 9 && buf[i + 3] == 0 && buf[i + 5] == 3 {
+                    if buf[i + 6] == 1 {
+                        interface = match buf[i + 7] {
+                            1 => Some((buf[i + 2], HidDeviceKind::Keyboard, true)),
+                            2 => Some((buf[i + 2], HidDeviceKind::Mouse, true)),
+                            _ => None,
+                        };
+                    } else if buf[i + 6] == 0 && buf[i + 7] == 0 {
+                        interface = Some((buf[i + 2], HidDeviceKind::Gamepad, false));
+                    }
                 }
             }
             5 if len >= 7 => {
-                if let Some((iface, kind)) = interface {
+                if let Some((iface, kind, is_boot)) = interface {
                     let address = buf[i + 2];
                     let number = address & 0xf;
                     let max_packet = u16::from_le_bytes([buf[i + 4], buf[i + 5]]) & 0x7ff;
-                    let min = if kind == HidDeviceKind::Keyboard { 8 } else { 3 };
+                    let min = match kind {
+                        HidDeviceKind::Keyboard => 8,
+                        HidDeviceKind::Mouse => 3,
+                        HidDeviceKind::Gamepad => 4,
+                    };
                     if address & 0x80 != 0 && number != 0 && buf[i + 3] & 3 == 3
                         && (min..=64).contains(&max_packet) && buf[i + 6] != 0
                     {
-                        return Some(BootEndpoint { configuration: buf[5], interface: iface, kind,
-                            dci: number * 2 + 1, max_packet, interval: buf[i + 6] });
+                        let ep = BootEndpoint {
+                            configuration: buf[5], interface: iface, kind, is_boot,
+                            dci: number * 2 + 1, max_packet, interval: buf[i + 6],
+                        };
+                        if is_boot {
+                            return Some(ep);
+                        } else if gamepad_fallback.is_none() {
+                            gamepad_fallback = Some(ep);
+                        }
                     }
                 }
             }
@@ -280,7 +300,7 @@ fn parse_boot_endpoint(buf: &[u8]) -> Option<BootEndpoint> {
         }
         i += len;
     }
-    None
+    gamepad_fallback
 }
 
 unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u8) -> Result<Option<MscEndpoints>, &'static str> {
@@ -322,7 +342,12 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
     let descriptor = core::slice::from_raw_parts(slot.data_virt() as *const u8, usize::from(total));
     if let Some(endpoint) = parse_boot_endpoint(descriptor) {
         control(ctx, slot, (u64::from(endpoint.configuration) << 16) | 0x0900, 0)?;
-        control(ctx, slot, (u64::from(endpoint.interface) << 32) | 0x0b21, 0)?;
+        if endpoint.is_boot {
+            control(ctx, slot, (u64::from(endpoint.interface) << 32) | 0x0b21, 0)?;
+        }
+        if endpoint.kind == HidDeviceKind::Gamepad {
+            super::hid_gamepad::set_connected(true);
+        }
 
         core::ptr::write_bytes(input as *mut u8, 0, slot.input.size_bytes());
         core::ptr::write_volatile((input + 4) as *mut u32, 1 | (1 << endpoint.dci));
