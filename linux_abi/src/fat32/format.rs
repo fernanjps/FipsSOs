@@ -180,8 +180,11 @@ pub fn auto_format_nvme_gpt_fat32(part: &BlockPartition) -> Result<(), &'static 
     format_fat32_on_span(BlockDeviceId::Nvme0n1, part.start_lba, part_sectors, b"FIPSOS_NVME")
 }
 
-/// Seeds `/mnt/fat0/{fipsos.txt, hello.lua, seq_model.fnn}` when absent.
+/// Seeds `/mnt/fat0/{fipsos.txt, hello.lua, seq_model.fnn}` when absent (skipped on installed ESP).
 pub fn seed_default_files() {
+    if super::stat_path("/mnt/fat0/fipsos_installed.cfg").is_some() {
+        return;
+    }
     if super::stat_path("/mnt/fat0/fipsos.txt").is_none() {
         let _ = super::write_file("/mnt/fat0/fipsos.txt", b"FipSOs v7.5 FAT32 OK (LBA 2048)\n");
     }

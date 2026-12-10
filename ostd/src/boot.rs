@@ -34,8 +34,34 @@ impl BootTarget {
 static QUIET_BOOT: AtomicBool = AtomicBool::new(false);
 static BOOT_TARGET: AtomicU8 = AtomicU8::new(BootTarget::Shell as u8);
 static CMDLINE_OVERRIDES: AtomicU8 = AtomicU8::new(0);
+static INSTALLED_CMDLINE: AtomicBool = AtomicBool::new(false);
+static INSTALLED_MODE: AtomicBool = AtomicBool::new(false);
 const TARGET_OVERRIDE: u8 = 1;
 const SPLASH_OVERRIDE: u8 = 2;
+
+#[inline]
+pub fn is_installed_cmdline() -> bool {
+    INSTALLED_CMDLINE.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn is_installed_mode() -> bool {
+    INSTALLED_MODE.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_installed_mode(installed: bool) {
+    INSTALLED_MODE.store(installed, Ordering::Release);
+}
+
+#[inline]
+pub fn boot_mode_str() -> &'static str {
+    if is_installed_mode() {
+        "INSTALLED"
+    } else {
+        "LIVE"
+    }
+}
 
 #[inline]
 pub fn is_quiet_boot() -> bool {
@@ -77,6 +103,11 @@ fn parse_boot_cmdline() {
             "quiet" | "verbose" => {
                 set_quiet_boot(token == "quiet");
                 CMDLINE_OVERRIDES.fetch_or(SPLASH_OVERRIDE, Ordering::Release);
+                continue;
+            }
+            "fipsos.root=installed" => {
+                INSTALLED_CMDLINE.store(true, Ordering::Release);
+                INSTALLED_MODE.store(true, Ordering::Release);
                 continue;
             }
             "target=shell" => BootTarget::Shell,
@@ -278,6 +309,20 @@ pub fn initramfs_slice() -> Option<&'static [u8]> {
         return None;
     }
     // SAFETY: Limine maps module memory into Higher-Half HHDM for the lifetime of the kernel.
+    Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+}
+
+/// Returns a safe byte slice of the running kernel ELF executable loaded by Limine,
+/// or `None` if unavailable.
+pub fn kernel_elf_slice() -> Option<&'static [u8]> {
+    let response = EXECUTABLE_FILE_REQUEST.get_response()?;
+    let file = response.file();
+    let ptr = file.addr();
+    let len = file.size() as usize;
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    // SAFETY: Limine keeps ExecutableFile memory mapped in Higher-Half HHDM for the kernel lifetime.
     Some(unsafe { core::slice::from_raw_parts(ptr, len) })
 }
 

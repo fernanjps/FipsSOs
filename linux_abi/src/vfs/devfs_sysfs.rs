@@ -235,7 +235,7 @@ pub fn build_hwmon_text() -> String {
     let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v9.3.1 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v9.4 Hardware Monitor & Sensores (BOOT_MODE={}):\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -261,6 +261,7 @@ pub fn build_hwmon_text() -> String {
            - [CTR]  Motor Contenedores Docker  : Running={}/{} activos\n\
          Recuperacion de Fallos Anillo 3 (#PF/#GP): {} fallos capturados (Kernel intacto)\n\
          Proteccion Ring 0 MSR (#GP Safe): {} traps recuperados\n",
+        ostd::boot::boot_mode_str(),
         topo.brand(),
         topo.family,
         topo.model,
@@ -377,7 +378,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 9.3.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #23 SMP\n",
+        "FipSOs version 9.4.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #24 SMP\n",
     )
 }
 

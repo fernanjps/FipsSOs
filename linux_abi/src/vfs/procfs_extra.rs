@@ -16,6 +16,14 @@ impl super::CapabilityVfs {
         self.open_text_snapshot(PATH_SYS_NET, flags, build_net_sysfs_text)
     }
 
+    pub(super) fn open_disks_sysfs(&mut self, flags: u64) -> Result<u64, i64> {
+        self.open_text_snapshot(
+            super::boot_media::PATH_SYS_DISKS,
+            flags,
+            super::boot_media::build_disks_sysfs_text,
+        )
+    }
+
     fn open_text_snapshot(&mut self, path: &str, flags: u64, snapshot: impl FnOnce() -> String) -> Result<u64, i64> {
         if flags & (3 | 0x200) != 0 {
             return Err(-30); // EROFS
@@ -92,6 +100,8 @@ pub(super) fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
         Ok(Some(build_hwmon_text()))
     } else if path == PATH_SYS_NET {
         Ok(Some(build_net_sysfs_text()))
+    } else if path == super::boot_media::PATH_SYS_DISKS {
+        Ok(Some(super::boot_media::build_disks_sysfs_text()))
     } else if path == PATH_PROC_MEMINFO {
         Ok(Some(build_meminfo_text()))
     } else if path == PATH_PROC_MOUNTS || path == PATH_PROC_SELF_MOUNTS || path == PATH_ETC_MTAB {

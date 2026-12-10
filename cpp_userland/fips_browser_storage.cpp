@@ -15,8 +15,16 @@ extern "C" {
 namespace fipsos::browser {
 namespace {
 
+constexpr const char* kExt2BookmarksPath = "/mnt/ext2/home/user/bookmarks.cfg";
 constexpr const char* kBookmarksPath = "/mnt/fat0/bookmarks.cfg";
 constexpr size_t kBookmarksBytes = kMaxBookmarks * (sizeof(BookmarkEntry) + 1U);
+
+const char* active_bookmarks_path(bool for_write) noexcept {
+    struct stat st{};
+    if (!for_write && stat(kExt2BookmarksPath, &st) == 0) return kExt2BookmarksPath;
+    if (for_write && stat("/mnt/ext2/home/user", &st) == 0 && S_ISDIR(st.st_mode)) return kExt2BookmarksPath;
+    return kBookmarksPath;
+}
 
 bool write_download_file(const char* dir, const char* name, const uint8_t* data, size_t len,
                          char* path, size_t cap) noexcept {
@@ -73,7 +81,7 @@ void browser_load_bookmarks(BrowserState* st) noexcept {
     st->bookmark_count = 0;
     uint8_t buf[kBookmarksBytes];
     size_t len = 0;
-    if (fips_read_file(kBookmarksPath, buf, sizeof(buf) - 1, &len) != 0) return;
+    if (fips_read_file(active_bookmarks_path(false), buf, sizeof(buf) - 1, &len) != 0) return;
     buf[len] = '\0';
     char* p = reinterpret_cast<char*>(buf);
     while (*p && st->bookmark_count < kMaxBookmarks) {
@@ -118,7 +126,11 @@ bool browser_add_bookmark(BrowserState* st, const char* title, const char* url) 
         if (n < 0 || static_cast<size_t>(n) >= sizeof(out) - pos) return false;
         pos += static_cast<size_t>(n);
     }
-    bool saved = fips_write_file(kBookmarksPath, reinterpret_cast<const uint8_t*>(out), pos) == 0;
+    const char* dst_path = active_bookmarks_path(true);
+    bool saved = fips_write_file(dst_path, reinterpret_cast<const uint8_t*>(out), pos) == 0;
+    if (!saved && strcmp(dst_path, kBookmarksPath) != 0) {
+        saved = fips_write_file(kBookmarksPath, reinterpret_cast<const uint8_t*>(out), pos) == 0;
+    }
     printf("[fips_browser] bookmark=%s storage=%s\n", url, saved ? "fat0" : "session");
     fflush(stdout);
     BrowserTab& tab = st->tabs[st->active_tab];

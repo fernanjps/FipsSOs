@@ -47,6 +47,8 @@ FIPS_BROWSER_ELF := $(BUILD_DIR)/fips_browser.elf
 FIPS_PLAYER_ELF  := $(BUILD_DIR)/fips_player.elf
 FIPS_IMGVIEW_ELF := $(BUILD_DIR)/fips_imgview.elf
 FIPS_EMU_ELF     := $(BUILD_DIR)/fips_emu.elf
+FIPS_INSTALL_ELF := $(BUILD_DIR)/fips_install.elf
+FIPS_INSTALLER_UI_ELF := $(BUILD_DIR)/fips_installer_ui.elf
 FIPS_PONG_GB     := $(BUILD_DIR)/fips_pong.gb
 LIBFIPS_C_A    := $(BUILD_DIR)/libfips_c.a
 LIBFIPS_TLS_A  := $(BUILD_DIR)/libfips_tls.a
@@ -63,6 +65,7 @@ LIBFIPS_MEDIA_SRCS := libs/libfips_media/wav_pcm.c
 LIBFIPS_GB_SRCS  := libs/libfips_gb/gb_mmu.c libs/libfips_gb/gb_ppu.c libs/libfips_gb/gb_apu.c libs/libfips_gb/gb_cpu_cb.c libs/libfips_gb/gb_cpu.c
 TLS13_SRCS     := libs/libfips_tls/sha256_hkdf.c libs/libfips_tls/chacha20_poly1305.c libs/libfips_tls/aes_gcm.c libs/libfips_tls/x25519.c libs/libfips_tls/rsa_verify.c libs/libfips_tls/ecdsa_p256.c libs/libfips_tls/x509_verify.c libs/libfips_tls/tls13_record.c libs/libfips_tls/tls13_client.c
 PKG_SRCS       := c_std_userland/pkg_https.c c_std_userland/pkg_storage.c
+INSTALLER_SRCS := c_std_userland/installer/install_main.c c_std_userland/installer/install_gpt.c c_std_userland/installer/install_fat32.c c_std_userland/installer/install_fs.c c_std_userland/installer/install_limine.c
 PERF_ELF       := $(BUILD_DIR)/perf
 DOCKER_ELF     := $(BUILD_DIR)/docker
 LD_FIPSOS_SO   := $(BUILD_DIR)/ld-fipsos.so
@@ -202,6 +205,8 @@ c_user: sdk_libs
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_media -Ilibs/libfips_gb c_std_userland/v92_media_emu_probe.c $(LIBFIPS_MEDIA_A) $(LIBFIPS_GB_A) $(LIBFIPS_C_A) -o $(V92_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fips_fetch.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_FETCH_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/fips_cc.c -o $(FIPS_CC_ELF)
+	$(CC) $(CFLAGS) -Ic_std_userland/installer $(INSTALLER_SRCS) -o $(FIPS_INSTALL_ELF)
+	strip $(FIPS_INSTALL_ELF)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libfips_dyn.so c_std_userland/dyn/libfips_dyn.c -o $(DYN_LIB_SO)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_dl_start -Wl,-Bsymbolic -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/ld_fipsos.c -o $(LD_FIPSOS_SO)
 	$(CC) -fPIE -pie -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,--dynamic-linker=/lib/ld-fipsos.so -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/dyn_hello.c $(DYN_LIB_SO) -o $(DYN_HELLO_ELF)
@@ -229,6 +234,8 @@ cpp_user: sdk_libs
 	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_gfx -Ilibs/libfips_media -Icpp_userland cpp_userland/fips_player.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_MEDIA_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_PLAYER_ELF)
 	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_gfx -Icpp_userland cpp_userland/fips_imgview.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_IMGVIEW_ELF)
 	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_gfx -Ilibs/libfips_gb -Icpp_userland cpp_userland/fips_emu.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_GB_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_EMU_ELF)
+	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_gfx -Icpp_userland cpp_userland/fips_installer_ui.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_INSTALLER_UI_ELF)
+	strip $(FIPS_INSTALLER_UI_ELF)
 
 goose_userland/%.gen.c: goose_userland/%.goose
 	@if command -v goose >/dev/null 2>&1; then \
@@ -243,10 +250,10 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 	$(CC) $(CFLAGS) -Igoose_userland goose_userland/disk_audit.gen.c -o $(GOOSE_AUDIT)
 	$(CC) $(CFLAGS) -msse2 -Igoose_userland -Ic_std_userland goose_userland/ai_infer.gen.c -o $(FIPS_AI)
 
-initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
+initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
-	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples
-	printf "[MOTD] Bienvenido a FipSOs v9.3.1 Framekernel (x86_64 SMP | e1000/e1000e | Gateway IPv4 | fips-cc)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
+	printf "[MOTD] Bienvenido a FipSOs v9.4 Framekernel (x86_64 SMP | GPT/Limine Installer | e1000/e1000e | fips-cc)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -298,6 +305,12 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	cp -v $(FIPS_PLAYER_ELF) $(INITRAMFS_ROOT)/bin/fips_player.elf
 	cp -v $(FIPS_IMGVIEW_ELF) $(INITRAMFS_ROOT)/bin/fips_imgview.elf
 	cp -v $(FIPS_EMU_ELF) $(INITRAMFS_ROOT)/bin/fips_emu.elf
+	cp -v $(FIPS_INSTALL_ELF) $(INITRAMFS_ROOT)/bin/fips_install.elf
+	cp -v $(FIPS_INSTALLER_UI_ELF) $(INITRAMFS_ROOT)/bin/fips_installer_ui.elf
+	cp -v $(LIMINE_DIR)/BOOTX64.EFI $(INITRAMFS_ROOT)/usr/share/boot/BOOTX64.EFI
+	cp -v $(LIMINE_DIR)/limine-bios.sys $(INITRAMFS_ROOT)/usr/share/boot/limine-bios.sys
+	cp -v assets/boot/limine_installed.conf $(INITRAMFS_ROOT)/usr/share/boot/limine.conf
+	python3 tools/extract_limine_hdd.py $(LIMINE_DIR)/limine-bios-hdd.h $(INITRAMFS_ROOT)/usr/share/boot/limine-bios-hdd.bin
 	cp -v $(GOOSE_MON) $(INITRAMFS_ROOT)/bin/goose_mon
 	cp -v $(GOOSE_AUDIT) $(INITRAMFS_ROOT)/bin/goose_audit
 	cp -v $(FIPS_AI) $(INITRAMFS_ROOT)/bin/fips_ai
@@ -309,7 +322,7 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	cp -v assets/examples/hello_sdk.c $(INITRAMFS_ROOT)/usr/share/examples/hello_sdk.c
 	cp -v build/tcc_sysroot/lib/crt1.o build/tcc_sysroot/lib/crti.o build/tcc_sysroot/lib/crtn.o build/tcc_sysroot/lib/libc.a build/tcc_sysroot/lib/libtcc1.a build/tcc_sysroot/lib/libfips_sdk.a $(INITRAMFS_ROOT)/usr/lib/
 	cp -v build/busybox_bin/busybox $(INITRAMFS_ROOT)/bin/busybox
-	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/ca-bundle.pem models/avatar_v1.bin lib/ld-fipsos.so lib/libfips_dyn.so bin/npu_infer.elf bin/avatar_cpp.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_sdk_demo.elf bin/fips_editor.elf bin/fips_c_demo.elf bin/c_std_app.elf bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/sandbox_probe bin/docker bin/dyn_hello.elf bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe bin/perf bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf bin/v92_media_emu_probe.elf bin/fips_fetch.elf bin/fips_cc.elf bin/fips-cc bin/fips_browser.elf bin/fips_player.elf bin/fips_imgview.elf bin/fips_emu.elf bin/sample_tool.elf bin/benchmark_simd.elf bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
+	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/ca-bundle.pem models/avatar_v1.bin lib/ld-fipsos.so lib/libfips_dyn.so bin/npu_infer.elf bin/avatar_cpp.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_sdk_demo.elf bin/fips_editor.elf bin/fips_c_demo.elf bin/c_std_app.elf bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/sandbox_probe bin/docker bin/dyn_hello.elf bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe bin/perf bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf bin/v92_media_emu_probe.elf bin/fips_fetch.elf bin/fips_cc.elf bin/fips-cc bin/fips_browser.elf bin/fips_player.elf bin/fips_imgview.elf bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/sample_tool.elf bin/benchmark_simd.elf bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
 
 build/busybox_bin/busybox:
 	mkdir -p $(BUILD_DIR)/busybox_bin

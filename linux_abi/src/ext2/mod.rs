@@ -260,6 +260,13 @@ pub fn is_mounted() -> bool {
     EXT2_FS.lock().is_some()
 }
 
+pub fn unmount_if_on(dev: BlockDeviceId) {
+    let mut guard = EXT2_FS.lock();
+    if guard.as_ref().is_some_and(|fs| fs.span.dev == dev) {
+        *guard = None;
+    }
+}
+
 pub fn mount_dev_name() -> String {
     if let Some(fs) = EXT2_FS.lock().as_ref() {
         part_dev_path(fs.span.dev, fs.span.part_index)

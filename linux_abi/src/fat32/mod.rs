@@ -261,6 +261,15 @@ pub fn is_usb_mounted() -> bool {
     volume_at(2).is_some()
 }
 
+pub fn unmount_device(dev: BlockDeviceId) {
+    let mut vols = FAT32_VOLUMES.lock();
+    for slot in vols.iter_mut() {
+        if slot.as_ref().is_some_and(|v| v.partition.dev == dev) {
+            *slot = None;
+        }
+    }
+}
+
 /// Detecta y monta automáticamente una partición FAT32 (GPT, MBR o superfloppy raw en LBA 0)
 /// desde USB Mass Storage (`BlockDeviceId::Usb0`) en `/mnt/usb0`.
 pub fn mount_usb_fat32() -> Option<Fat32Volume> {

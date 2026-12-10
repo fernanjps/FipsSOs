@@ -10,6 +10,7 @@ use ostd::mm::{
 
 pub mod audio_dev;
 pub mod block_dev;
+pub mod boot_media;
 pub mod devfs_sysfs;
 pub mod dir;
 pub mod ext2_io;

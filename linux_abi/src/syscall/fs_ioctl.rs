@@ -94,6 +94,7 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if request == crate::vfs::BLKGETSIZE64
         || request == crate::vfs::BLKSSZGET
         || request == crate::vfs::BLKFLSBUF
+        || request == crate::vfs::BLKRRPART
     {
         let slot = ostd::scheduler::active_slot();
         let path_opt = get_process_node(slot, fd)

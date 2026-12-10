@@ -19,6 +19,7 @@ using carousel::kCatalogCount;
 
 constexpr int kMaxPinned  = 16;
 constexpr int kAnimSteps  = 6;
+constexpr const char* kExt2CfgPath     = "/mnt/ext2/home/user/quick_carousel.cfg";
 constexpr const char* kPrimaryCfgPath  = "/mnt/fat0/quick_carousel.cfg";
 constexpr const char* kFallbackCfgPath = "/mnt/usb0/quick_carousel.cfg";
 
@@ -124,8 +125,8 @@ void quick_carousel_save() noexcept {
         }
     }
 
-    const char* paths[2] = {kPrimaryCfgPath, kFallbackCfgPath};
-    for (int i = 0; i < 2; ++i) {
+    const char* paths[3] = {kExt2CfgPath, kPrimaryCfgPath, kFallbackCfgPath};
+    for (int i = 0; i < 3; ++i) {
         const int64_t fd = fipsos::sys_openat(
             fipsos::AT_FDCWD, paths[i],
             fipsos::O_CREAT | fipsos::O_TRUNC | fipsos::O_WRONLY, 0644
@@ -230,9 +231,9 @@ void quick_carousel_init() noexcept {
     s_hover_nav   = 0;
     s_drag_active = false;
 
-    const char* paths[2] = {kPrimaryCfgPath, kFallbackCfgPath};
+    const char* paths[3] = {kExt2CfgPath, kPrimaryCfgPath, kFallbackCfgPath};
     const char* loaded_from = "default";
-    for (int pi = 0; pi < 2; ++pi) {
+    for (int pi = 0; pi < 3; ++pi) {
         const int64_t fd = fipsos::sys_openat(fipsos::AT_FDCWD, paths[pi], fipsos::O_RDONLY, 0);
         if (fd < 0) continue;
         char raw[512]{};

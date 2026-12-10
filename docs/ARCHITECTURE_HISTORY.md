@@ -494,6 +494,19 @@ de esa sonda y de una sesión interactiva de Alpine.
 - `fips-cc` transfiere el proceso a TCC conservando su código de salida. F5 compila el documento del editor, captura la salida y limpia los archivos temporales de la ejecución. En VirtualBox NAT con el 82540EM (`8086:100e`) se verificaron enlace UP, concesión DHCP, incremento de TX/RX, DNS, TCP y la ejecución de `hello_sdk.c` por CLI y F5 sin disco.
 - `uname -r` devuelve `9.3.1-FipSOs`. El arranque, el framebuffer, el escritorio y el Panel Web muestran `FipSOs v9.3.1`. QA incorpora `v931_host_san` para ruteo, DNS y URL. Las suites v9.3, v9.1 y v8.2 pasaron en QEMU SMP con la imagen release y `UsedFr delta = +0 frames`.
 
+### v9.4 — Instalador Real en Disco (GPT + FAT32 ESP + ext2 + Limine Híbrido UEFI/BIOS) y Arranque Propio sin ISO
+
+- **Exportación Read-Only Zero-Copy de Artefactos de Arranque (`ostd/src/boot.rs`, `linux_abi/src/vfs/boot_media.rs`):**
+  - Expuso directamente desde la memoria HHDM de Limine (`ExecutableFileRequest` y `ModuleRequest`) los nodos solo lectura `/sys/fipsos/boot/kernel.elf` y `/sys/fipsos/boot/initramfs.tar` (`Vmo::from_static_slice`, cero duplicación en `initramfs.tar` y cero copias en heap) junto con `/sys/fipsos/disks` e `ioctl(BLKRRPART)` para reescanear particiones GPT tras formateo.
+  - Empaquetó en `/usr/share/boot/` únicamente los binarios compactos de Limine (`BOOTX64.EFI`, `limine-bios.sys`, `limine-bios-hdd.bin` y plantilla `limine.conf`), manteniendo la ISO compacta.
+- **Instalador Real en Disco CLI (`/bin/fips_install.elf`: `c_std_userland/installer/`):**
+  - Implementó detección e inspección (`--list`), simulación segura (`--dry-run`), confirmación obligatoria salvo `--yes`, particionado GPT + Protective MBR con CRC32 exacto (ESP FAT32 de 48 MiB con GUID EFI `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` + partición `ext2` persistente `0FC63DAF-8483-4772-8E79-3D69D8477DE4`), formateo FAT32 ESP LFN/SFN con copia por bloques y verificación CRC32, instalación BIOS híbrida de Limine sobre MBR/GPT (`limine-bios-hdd.bin`) y formateo `ext2` con `/home/user/hello_sdk.c` y `/etc/fipsos-release`.
+- **Modo Disco Instalado Persistente y Asistente Gráfico (`/bin/fips_installer_ui.elf`):**
+  - Detecta `fipsos.root=installed` o marcadores en disco para registrar `BOOT_MODE=INSTALLED` en `/sys/fipsos/hwmon` y el banner de arranque, enlazar `/home` -> `/mnt/ext2/home` y priorizar `/mnt/ext2` para `fipsos.cfg`, marcadores de `FipSBrowser` y carrusel.
+  - Añadió la app gráfica `/bin/fips_installer_ui.elf` (`cpp_userland/fips_installer_ui.cpp`) integrada en `/etc/fipsos/apps.conf` y Carrusel 2.5D con barra de progreso en 5 etapas y `--auto-test`.
+- **Sincronización `9.4.0-FipSOs` y Suite E2E sin ISO (`test_v94_disk_installer.py`):**
+  - Sincronizó `uname -r` (`9.4.0-FipSOs`), banners, framebuffer, escritorio y Panel Web a `FipSOs v9.4`, verificando instalación completa en disco vacío de 128 MiB, arranque en frío **sin ISO** en BIOS y UEFI OVMF, compilación y persistencia con `fips-cc` tras reinicio y `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

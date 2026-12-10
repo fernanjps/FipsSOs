@@ -223,7 +223,7 @@ int pkg_cmd_update(const char *repo_url, const char *ca_path) {
     req.https_only = 1;
     req.ca_path = (ca_path && ca_path[0]) ? ca_path : NULL;
     req.timeout_ms = 5000;
-    req.user_agent = "FipSOs-Pkg/9.3.1";
+    req.user_agent = "FipSOs-Pkg/9.4";
 
     fips_http_resp_t resp = {0};
     resp.body = body;
@@ -414,7 +414,7 @@ int pkg_cmd_install(const char *name, const char *ca_path) {
     req.ca_path = (ca_path && ca_path[0]) ? ca_path : NULL;
     req.timeout_ms = 5000;
     req.max_response_bytes = 2U * 1024U * 1024U;
-    req.user_agent = "FipSOs-Pkg/9.3.1";
+    req.user_agent = "FipSOs-Pkg/9.4";
 
     int status = 0, tls_err = 0;
     int rc = fips_http_stream(&req, dl_sink_cb, &dl, &status, &tls_err);

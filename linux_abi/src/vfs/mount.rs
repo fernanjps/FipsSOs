@@ -275,6 +275,7 @@ impl CapabilityVfs {
                     "/bin/pkg.elf" => &["/bin/pkg"],
                     "/bin/kilo.elf" => &["/bin/edit"],
                     "/bin/fipsos_httpd.elf" => &["/bin/httpd"],
+                    "/bin/fips_install.elf" => &["/bin/fips_install"],
                     _ => &[],
                 };
                 for &alias in aliases {
@@ -375,6 +376,7 @@ impl CapabilityVfs {
             self.directories.insert(String::from("/mnt"));
             self.directories.insert(String::from("/mnt/usb0"));
         }
+        super::boot_media::detect_and_apply_installed_mode(self);
 
         // 1. Mount /proc and /sys nodes lazily (content generated on open/read via dynamic_sysfs_text)
         ostd::early_println!("[VFS] Montando /proc y /sys...");
@@ -407,6 +409,7 @@ impl CapabilityVfs {
         self.register_file(String::from(PATH_PROC_DMESG), kernel_objects::HandleId::null(), 0, false);
         self.record_parent_dirs(PATH_SYS_NET);
         self.register_file(String::from(PATH_SYS_NET), kernel_objects::HandleId::null(), 0, false);
+        super::boot_media::mount_boot_media_nodes(self);
         for &(path, writable, register_dev) in lazy_nodes {
             let vmo = Vmo::new(4096, VmoUsage::InitramfsFile).expect("VMO lazy sysfs/procfs fail");
             let rights = if writable {

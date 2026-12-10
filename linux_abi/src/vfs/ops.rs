@@ -30,6 +30,12 @@ impl CapabilityVfs {
         if path == PATH_SYS_NET && self.registered_files.contains_key(&path) {
             return self.open_net_sysfs(flags);
         }
+        if path == super::boot_media::PATH_SYS_DISKS && self.registered_files.contains_key(&path) {
+            return self.open_disks_sysfs(flags);
+        }
+        if super::boot_media::is_boot_artifact_path(&path) {
+            return super::boot_media::open_boot_media(self, &path, flags);
+        }
 
         if super::ext2_io::is_any_virtual_char_dev(&path) {
             let fd = self.alloc_fd();

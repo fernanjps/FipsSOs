@@ -10,6 +10,7 @@ use ostd::storage::BlockDeviceId;
 pub const BLKGETSIZE64: u64 = 0x8008_1272;
 pub const BLKSSZGET: u64 = 0x1268;
 pub const BLKFLSBUF: u64 = 0x1261;
+pub const BLKRRPART: u64 = 0x125F;
 
 /// Physical block device or bounded GPT partition slice exposed under `/dev/`.
 #[derive(Debug, Clone, Copy)]
@@ -137,6 +138,16 @@ pub fn try_block_ioctl(path: &str, request: u64, arg: u64) -> Option<Result<u64,
                 .map(|_| 0)
                 .map_err(|_| -5i64),
         ),
+        BLKRRPART => {
+            if ostd::storage::flush_device_cache(dev).is_err() {
+                return Some(Err(-5i64));
+            }
+            crate::ext2::unmount_if_on(dev);
+            crate::fat32::unmount_device(dev);
+            let _ = ostd::storage::cache::invalidate_device(dev);
+            ostd::storage::gpt::scan_all_partitions();
+            Some(Ok(0))
+        }
         _ => None,
     }
 }
