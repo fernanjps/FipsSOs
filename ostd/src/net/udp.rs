@@ -135,6 +135,9 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
         data,
         &mut frame,
     );
+    if frame_len == 0 {
+        return Err(-90); // EMSGSIZE
+    }
     if !route.transmit(&frame[..frame_len]) {
         return Err(-5); // -EIO
     }

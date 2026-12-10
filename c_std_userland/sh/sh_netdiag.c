@@ -1,5 +1,5 @@
 /*
- * FipSOs v9.3 - sh_netdiag.c
+ * FipSOs v9.3.1 - sh_netdiag.c
  * Shell built-in `netcfg diag [dominio] [puerto]` step-by-step real network diagnostics.
  */
 
@@ -47,15 +47,20 @@ struct NetPingDiagIoctl {
 static void read_sysfs_field(const char *txt, const char *key, char *out, size_t cap, const char *def) {
     fips_strlcpy(out, def, cap);
     if (!txt) return;
-    const char *p = strstr(txt, key);
-    if (!p) return;
-    p += strlen(key);
-    size_t i = 0;
-    while (p[i] && p[i] != '\n' && p[i] != '\r' && i + 1 < cap) {
-        out[i] = p[i];
-        i++;
+    const size_t key_len = strlen(key);
+    for (const char *p = txt; p && *p; ) {
+        if (strncmp(p, key, key_len) == 0) {
+            p += key_len;
+            size_t len = strcspn(p, "\r\n");
+            if (len != 0 && len < cap) {
+                memcpy(out, p, len);
+                out[len] = '\0';
+            }
+            return;
+        }
+        p = strchr(p, '\n');
+        if (p) ++p;
     }
-    if (i > 0) out[i] = '\0';
 }
 
 static const char *diag_mode_str(uint32_t mode) {
@@ -67,10 +72,17 @@ static const char *diag_mode_str(uint32_t mode) {
 void cmd_netcfg_diag(int argc, char **argv) {
     const char *host = (argc >= 3 && argv[2] && argv[2][0]) ? argv[2] : "example.com";
     uint16_t port = 80U;
+    if (argc > 4) {
+        printf("Uso: netcfg diag [dominio] [puerto]\n");
+        return;
+    }
     if (argc >= 4 && argv[3]) {
         uint64_t p = 0;
         if (fips_parse_u64(argv[3], strlen(argv[3]), 10U, &p) == 0 && p > 0U && p <= 65535U) {
             port = (uint16_t)p;
+        } else {
+            printf("[netcfg diag] Puerto invalido (1..65535).\n");
+            return;
         }
     }
 
@@ -90,19 +102,21 @@ void cmd_netcfg_diag(int argc, char **argv) {
         sys_txt = (const char *)sys_buf;
     }
 
-    char pci[48], tx[24], rx[24], txd[24], rxd[24], state[24], dns2[32];
+    ctl.driver[sizeof(ctl.driver) - 1] = '\0';
+    char pci[48], link[16], tx[24], rx[24], txd[24], rxd[24], state[24], dns2[32];
     read_sysfs_field(sys_txt, "PCI=", pci, sizeof(pci), "N/A");
-    read_sysfs_field(sys_txt, "TX=", tx, sizeof(tx), "0");
-    read_sysfs_field(sys_txt, "RX=", rx, sizeof(rx), "0");
-    read_sysfs_field(sys_txt, "TX_DROPS=", txd, sizeof(txd), "0");
-    read_sysfs_field(sys_txt, "RX_DROPS=", rxd, sizeof(rxd), "0");
+    read_sysfs_field(sys_txt, "LINK=", link, sizeof(link), ctl.link_up ? "UP" : "DOWN");
+    read_sysfs_field(sys_txt, "TX=", tx, sizeof(tx), "N/A");
+    read_sysfs_field(sys_txt, "RX=", rx, sizeof(rx), "N/A");
+    read_sysfs_field(sys_txt, "TX_DROPS=", txd, sizeof(txd), "N/A");
+    read_sysfs_field(sys_txt, "RX_DROPS=", rxd, sizeof(rxd), "N/A");
     read_sysfs_field(sys_txt, "STATE=", state, sizeof(state), diag_mode_str(ctl.mode));
     read_sysfs_field(sys_txt, "DNS2=", dns2, sizeof(dns2), "0.0.0.0");
 
     printf("=== Diagnostico de Red FipSOs (%s:%u) ===\n", host, (unsigned)port);
     printf("[1/5] Interfaz: eth0 (%s) | PCI=%s | Link=%s\n"
            "      MAC=%02x:%02x:%02x:%02x:%02x:%02x | TX=%s RX=%s (drops TX=%s RX=%s)\n",
-           ctl.driver[0] ? ctl.driver : "none", pci, ctl.link_up ? "UP" : "DOWN",
+           ctl.driver[0] ? ctl.driver : "none", pci, link,
            (unsigned)ctl.mac[0], (unsigned)ctl.mac[1], (unsigned)ctl.mac[2],
            (unsigned)ctl.mac[3], (unsigned)ctl.mac[4], (unsigned)ctl.mac[5],
            tx, rx, txd, rxd);
@@ -127,21 +141,25 @@ void cmd_netcfg_diag(int argc, char **argv) {
     snprintf(gw_str, sizeof(gw_str), "%u.%u.%u.%u",
              (unsigned)ctl.gateway[0], (unsigned)ctl.gateway[1],
              (unsigned)ctl.gateway[2], (unsigned)ctl.gateway[3]);
-    uint8_t arp_buf[512];
+    uint8_t arp_buf[1024]; /* Header plus the full 16-entry cache. */
     size_t arp_len = 0;
     char gw_mac[32] = "NO_RESUELTA";
     if (fips_read_file("/proc/net/arp", arp_buf, sizeof(arp_buf) - 1, &arp_len) == 0) {
         arp_buf[arp_len] = '\0';
-        const char *hit = strstr((const char *)arp_buf, gw_str);
-        if (hit) {
-            const char *m = hit + strlen(gw_str);
-            while (*m == ' ') m++;
-            size_t i = 0;
-            while (m[i] && m[i] != ' ' && m[i] != '\n' && i + 1 < sizeof(gw_mac)) {
-                gw_mac[i] = m[i];
-                i++;
+        size_t ip_len = strlen(gw_str);
+        for (const char *p = (const char *)arp_buf; p && *p; ) {
+            if (strncmp(p, gw_str, ip_len) == 0 && p[ip_len] == ' ') {
+                const char *m = p + ip_len;
+                while (*m == ' ') ++m;
+                size_t len = strcspn(m, " \r\n");
+                if (len == 17U) {
+                    memcpy(gw_mac, m, len);
+                    gw_mac[len] = '\0';
+                }
+                break;
             }
-            gw_mac[i] = '\0';
+            p = strchr(p, '\n');
+            if (p) ++p;
         }
     }
     printf("[3/5] Gateway %s: ARP=%s | ICMP=%s",
@@ -178,15 +196,14 @@ void cmd_netcfg_diag(int argc, char **argv) {
     }
     printf("[5/5] TCP %s:%u: CONECTADO", resolved_ip, (unsigned)port);
     if (port == 443U) {
-        fips_tls_conn_t tls;
+        fips_tls_conn_t tls = {0};
         int trc = fips_tls_connect(&tls, fd, host, "/etc/ssl/certs/ca-bundle.pem", 0);
         if (trc == FIPS_TLS_OK) {
             printf(" | TLS 1.3: OK\n");
-            fips_tls_close(&tls);
         } else {
             printf(" | TLS 1.3: FALLO (rc=%d)\n", trc);
-            fips_tls_close(&tls);
         }
+        fips_tls_close(&tls);
     } else {
         printf("\n");
     }

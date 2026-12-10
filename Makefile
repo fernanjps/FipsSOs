@@ -92,7 +92,7 @@ CXXFLAGS       := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack
 QEMU           := qemu-system-x86_64
 QEMU_FLAGS     := -M q35 -cpu max -smp 2 -m 512M -serial stdio -no-reboot -no-shutdown -drive id=satadisk,file=$(DISK_IMAGE),format=raw,if=none -device ide-hd,drive=satadisk,bus=ide.0 -netdev user,id=net0 -device e1000e,netdev=net0
 
-.PHONY: all build sdk_libs sdk_host_san web_host_san v911_host_san v921_host_san cpp_user c_user goose_user tcc_user initramfs iso usb run clean remote
+.PHONY: all build sdk_libs sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san cpp_user c_user goose_user tcc_user initramfs iso usb run clean remote
 
 all: build sdk_libs cpp_user c_user goose_user tcc_user
 
@@ -160,6 +160,17 @@ v921_host_san:
 	python3 tools/build_homebrew_gb.py $(BUILD_DIR)/v921_host.gb
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
 		$(BUILD_DIR)/test_v921_host $(BUILD_DIR)/v921_host.gb
+
+v931_host_san:
+	mkdir -p $(BUILD_DIR)
+	rustc --edition=2021 -D warnings --test test_v931_host.rs -o $(BUILD_DIR)/test_v931_route
+	$(BUILD_DIR)/test_v931_route
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Ilibs/libfips_c -Ilibs/libfips_net test_v931_host.c libs/libfips_c/fips_str.c \
+		libs/libfips_c/fips_sys.c libs/libfips_net/fips_dns.c libs/libfips_net/fips_http_url.c \
+		-Wl,--wrap=fips_read_file,--wrap=sendto,--wrap=recvfrom,--wrap=__recvfrom_chk -o $(BUILD_DIR)/test_v931_host
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v931_host
 
 c_user: sdk_libs
 	mkdir -p $(BUILD_DIR)
@@ -235,7 +246,7 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples
-	printf "[MOTD] Bienvenido a FipSOs v9.3 Framekernel (x86_64 SMP | e1000/e1000e | Gateway IPv4 | fips-cc)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "[MOTD] Bienvenido a FipSOs v9.3.1 Framekernel (x86_64 SMP | e1000/e1000e | Gateway IPv4 | fips-cc)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf

@@ -1,5 +1,5 @@
 /*
- * FipSOs v9.3 - fips_sys_tcc.c
+ * FipSOs v9.3.1 - fips_sys_tcc.c
  * Minimal `fips_sys.h` implementation for native `tcc_sysroot` (`libfips_sdk.a`).
  */
 

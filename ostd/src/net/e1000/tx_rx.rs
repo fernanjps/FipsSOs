@@ -2,13 +2,13 @@
 
 use super::{
     E1000Controller, E1000RxDesc, E1000TxDesc, DESC_STATUS_DD, DESC_STATUS_EOP, PKT_BUF_SIZE,
-    REG_RDT, REG_STATUS, REG_TDH, REG_TDT, RX_RING_LEN, STATUS_LU, TX_CMD_EOP, TX_CMD_IFCS,
+    REG_RDT, REG_TDT, RX_RING_LEN, TX_CMD_EOP, TX_CMD_IFCS,
     TX_CMD_RS, TX_RING_LEN,
 };
 
 impl E1000Controller {
     /// Copies an Ethernet II frame into `TxDesc[tx_tail]`, rings hardware `TDT` (`0x3818`),
-    /// and waits for Bus Master DMA completion (`DESC_STATUS_DD`) with recovery if ring stalls.
+    /// and waits for Bus Master DMA completion (`DESC_STATUS_DD`).
     pub fn transmit_frame(&mut self, frame: &[u8]) -> bool {
         if !self.present || self.mmio_virt == 0 || frame.is_empty() || frame.len() > PKT_BUF_SIZE {
             self.tx_drops = self.tx_drops.wrapping_add(1);
@@ -16,7 +16,7 @@ impl E1000Controller {
         }
         let wire_len = frame.len().max(60);
 
-        let mut idx = self.tx_tail;
+        let idx = self.tx_tail;
         let tx_descs = self.tx_ring_virt as *mut E1000TxDesc;
 
         // Ensure target descriptor is free (`DD != 0`) before overwriting.
@@ -33,16 +33,7 @@ impl E1000Controller {
         }
         if !ready {
             self.tx_drops = self.tx_drops.wrapping_add(1);
-            idx = (self.read_reg(REG_TDH) as usize) % TX_RING_LEN;
-            self.tx_tail = idx;
-            for i in 0..TX_RING_LEN {
-                // SAFETY: Re-arming stalled `TxDesc` slots inside owned 4 KiB DMA ring.
-                unsafe {
-                    let mut d = core::ptr::read_volatile(tx_descs.add(i));
-                    d.status = DESC_STATUS_DD;
-                    core::ptr::write_volatile(tx_descs.add(i), d);
-                }
-            }
+            return false;
         }
 
         let dst_ptr = self.tx_buf_virt[idx] as *mut u8;
@@ -84,16 +75,9 @@ impl E1000Controller {
         if completed {
             self.tx_packets = self.tx_packets.wrapping_add(1);
             self.tx_bytes = self.tx_bytes.wrapping_add(wire_len as u64);
-            self.link_up = (self.read_reg(REG_STATUS) & STATUS_LU) != 0;
             true
         } else {
             self.tx_drops = self.tx_drops.wrapping_add(1);
-            // SAFETY: Mark timed-out descriptor done so the ring does not wedge on next TX.
-            unsafe {
-                let mut d = core::ptr::read_volatile(tx_descs.add(idx));
-                d.status = DESC_STATUS_DD;
-                core::ptr::write_volatile(tx_descs.add(idx), d);
-            }
             false
         }
     }
@@ -115,13 +99,17 @@ impl E1000Controller {
             }
 
             let raw_len = desc.length as usize;
-            let valid = desc.errors == 0
-                && (desc.status & DESC_STATUS_EOP) != 0
+            let end_of_packet = desc.status & DESC_STATUS_EOP != 0;
+            let valid = !self.rx_discard_chain
+                && desc.errors == 0
+                && end_of_packet
                 && raw_len >= 14
-                && raw_len <= PKT_BUF_SIZE;
+                && raw_len <= PKT_BUF_SIZE
+                && raw_len <= out.len();
+            self.rx_discard_chain = !end_of_packet;
 
             let copy_len = if valid {
-                let len = raw_len.min(out.len());
+                let len = raw_len;
                 let src_ptr = self.rx_buf_virt[next_idx] as *const u8;
                 // SAFETY: Reading `len` bytes from owned 2 KiB DMA RX buffer.
                 unsafe {

@@ -41,7 +41,7 @@ fn fipsos_main() {
     ostd::fb_console::update_boot_splash(100, "Iniciando sistema...");
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v9.3 activo (Red Real e1000/e1000e + Ruteo Gateway + fips-cc SDK)."
+        "[FipSOs] Framekernel FipSOs v9.3.1 activo (Red Real e1000/e1000e + Ruteo Gateway + fips-cc SDK)."
     );
 
     boot_checks::run_boot_diagnostics();

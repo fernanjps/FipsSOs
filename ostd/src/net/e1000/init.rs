@@ -6,7 +6,7 @@ use super::{
     PKT_BUF_SIZE, RAH_AV, RCTL_BAM, RCTL_EN, RCTL_SECRC, REG_CTRL, REG_EERD, REG_ICR, REG_IMC,
     REG_IMS, REG_MTA_BASE, REG_RAH0, REG_RAL0, REG_RCTL, REG_RDBAH, REG_RDBAL, REG_RDH, REG_RDLEN,
     REG_RDT, REG_STATUS, REG_TCTL, REG_TDBAH, REG_TDBAL, REG_TDH, REG_TDLEN, REG_TDT, REG_TIPG,
-    REG_TXDCTL, RX_RING_LEN, STATUS_LU, TCTL_COLD_SHIFT, TCTL_CT_SHIFT, TCTL_EN, TCTL_PSP,
+    REG_TXDCTL, RX_RING_LEN, TCTL_COLD_SHIFT, TCTL_CT_SHIFT, TCTL_EN, TCTL_PSP,
     TX_RING_LEN,
 };
 use crate::bus::pcie::probe_e1000_nic;
@@ -54,6 +54,7 @@ impl E1000Controller {
         self.write_reg(REG_IMC, 0xFFFF_FFFF);
         self.write_reg(REG_RCTL, 0);
         self.write_reg(REG_TCTL, 0);
+        let _ = self.read_reg(REG_STATUS); // Flush posted writes before reset.
         let ctrl_before = self.read_reg(REG_CTRL);
         self.write_reg(REG_CTRL, ctrl_before | CTRL_RST);
         let rst_dl = crate::time::tsc_deadline_ms(50);
@@ -62,6 +63,10 @@ impl E1000Controller {
                 break;
             }
             core::hint::spin_loop();
+        }
+        if self.read_reg(REG_CTRL) & CTRL_RST != 0 {
+            crate::early_println!("[ostd::net::e1000] Timeout esperando CTRL.RST.");
+            return;
         }
         let settle_dl = crate::time::tsc_deadline_ms(5);
         while !crate::time::tsc_expired(settle_dl) {
@@ -80,6 +85,7 @@ impl E1000Controller {
         let ctrl = (self.read_reg(REG_CTRL) | CTRL_SLU)
             & !(CTRL_LRST | CTRL_PHY_RST | CTRL_VME | CTRL_ILOS);
         self.write_reg(REG_CTRL, ctrl);
+        let _ = self.read_reg(REG_STATUS); // Flush SLU; STATUS.LU can settle asynchronously.
 
         // 4. Clear Multicast Table Array (`0x5200..0x5400`) and program `RAL0`/`RAH0` (`AV = 1`)
         for i in 0..128usize {
@@ -176,8 +182,6 @@ impl E1000Controller {
             TCTL_EN | TCTL_PSP | (0x0F << TCTL_CT_SHIFT) | (0x40 << TCTL_COLD_SHIFT),
         );
 
-        let status = self.read_reg(REG_STATUS);
-        self.link_up = (status & STATUS_LU) != 0;
         self.present = true;
         E1000_MMIO_VIRT.store(mmio_virt, Ordering::Release);
 
@@ -185,7 +189,7 @@ impl E1000Controller {
         let dest_apic = crate::arch::x86_64::ioapic::bsp_apic_id();
         #[cfg(not(target_arch = "x86_64"))]
         let dest_apic = 0u8;
-        if crate::bus::msi::enable_msi_or_msix(dev, 0x41, dest_apic, false, "e1000e-nic").is_some() {
+        if crate::bus::msi::enable_msi_or_msix(dev, 0x41, dest_apic, false, self.driver_name()).is_some() {
             let _ = self.read_reg(REG_ICR);
             self.write_reg(REG_IMS, (1 << 0) | (1 << 2) | (1 << 7)); // TXDW | LSC | RXT0
         }
@@ -195,14 +199,14 @@ impl E1000Controller {
             dev.bus, dev.device, dev.function, dev.vendor_id, dev.device_id, pci_cmd,
             bar0_phys, mmio_virt,
             self.mac[0], self.mac[1], self.mac[2], self.mac[3], self.mac[4], self.mac[5],
-            if self.link_up { "UP (1Gbps)" } else { "DOWN" },
+            if self.link_up() { "UP" } else { "DOWN (inicial)" },
             self.rx_ring_phys, RX_RING_LEN, self.tx_ring_phys, TX_RING_LEN
         );
         crate::fb_println!(
             "[ostd::net::e1000] NIC {:02x}:{:02x}.{} ({:#06x}:{:#06x}) MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} Link={}",
             dev.bus, dev.device, dev.function, dev.vendor_id, dev.device_id,
             self.mac[0], self.mac[1], self.mac[2], self.mac[3], self.mac[4], self.mac[5],
-            if self.link_up { "UP" } else { "DOWN" }
+            if self.link_up() { "UP" } else { "DOWN (inicial)" }
         );
     }
 

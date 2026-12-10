@@ -180,14 +180,13 @@ pub(super) fn parse_reply(
     if !is_valid_netmask(netmask) || !is_valid_host_in_subnet(ip, netmask) {
         return None;
     }
-    let gateway = match opts.routers {
-        Some(routers) => addresses(routers).find(|&router| {
+    let gateway = opts.routers
+        .and_then(|routers| addresses(routers).find(|&router| {
             router != ip
                 && same_subnet(ip, router, netmask)
                 && is_valid_host_in_subnet(router, netmask)
-        })?,
-        None => [0; 4],
-    };
+        }))
+        .unwrap_or([0; 4]);
     let mut dns = [0u8; 4];
     let mut dns2 = [0u8; 4];
     if let Some(servers) = opts.dns {

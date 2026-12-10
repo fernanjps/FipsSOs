@@ -15,6 +15,7 @@ const ACTIVE_NONE: u8 = 0;
 const ACTIVE_E1000: u8 = 1;
 const ACTIVE_R8169: u8 = 2;
 const ACTIVE_RTL8139: u8 = 3;
+const ACTIVE_E1000E: u8 = 4;
 
 static ACTIVE_KIND: AtomicU8 = AtomicU8::new(ACTIVE_NONE);
 
@@ -43,8 +44,9 @@ impl ActiveNic {
         let mut intel = E1000Controller::uninitialized();
         intel.init_hardware();
         if intel.is_present() {
+            let kind = if intel.driver_name() == "e1000e" { ACTIVE_E1000E } else { ACTIVE_E1000 };
             *self = Self::E1000(intel);
-            ACTIVE_KIND.store(ACTIVE_E1000, Ordering::Release);
+            ACTIVE_KIND.store(kind, Ordering::Release);
             return true;
         }
 
@@ -79,10 +81,10 @@ impl ActiveNic {
     }
 
     #[inline]
-    pub const fn driver_name(&self) -> &'static str {
+    pub fn driver_name(&self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::E1000(_) => "e1000e",
+            Self::E1000(c) => c.driver_name(),
             Self::R8169(_) => "r8169",
             Self::Rtl8139(_) => "rtl8139",
         }
@@ -115,7 +117,7 @@ impl ActiveNic {
     pub fn link_up(&self) -> bool {
         match self {
             Self::None => false,
-            Self::E1000(c) => c.snapshot().link_up,
+            Self::E1000(c) => c.link_up(),
             Self::R8169(c) => c.link_up(),
             Self::Rtl8139(c) => c.link_up(),
         }
@@ -166,10 +168,11 @@ impl ActiveNic {
     }
 }
 
-/// Lock-free active NIC driver name (`"e1000e"`, `"r8169"`, `"rtl8139"`, or `"none"`).
+/// Lock-free active NIC driver name.
 pub fn active_driver_name() -> &'static str {
     match ACTIVE_KIND.load(Ordering::Acquire) {
-        ACTIVE_E1000 => "e1000e",
+        ACTIVE_E1000 => "e1000",
+        ACTIVE_E1000E => "e1000e",
         ACTIVE_R8169 => "r8169",
         ACTIVE_RTL8139 => "rtl8139",
         _ => "none",
@@ -209,7 +212,7 @@ pub fn irq_epoch_ref() -> &'static AtomicU64 {
 #[inline]
 pub fn take_rx_pending() -> bool {
     match ACTIVE_KIND.load(Ordering::Acquire) {
-        ACTIVE_E1000 => e1000::take_rx_pending(),
+        ACTIVE_E1000 | ACTIVE_E1000E => e1000::take_rx_pending(),
         ACTIVE_R8169 => r8169::has_rx_pending(),
         ACTIVE_RTL8139 => rtl8139::has_rx_pending(),
         _ => false,
@@ -219,7 +222,7 @@ pub fn take_rx_pending() -> bool {
 #[inline]
 pub fn msi_irq_count() -> u64 {
     match ACTIVE_KIND.load(Ordering::Acquire) {
-        ACTIVE_E1000 => e1000::msi_irq_count(),
+        ACTIVE_E1000 | ACTIVE_E1000E => e1000::msi_irq_count(),
         _ => 0,
     }
 }

@@ -73,29 +73,6 @@ fn encode_dns_query(hostname: &str, txid: u16) -> Result<Vec<u8>, &'static str> 
     Ok(pkt)
 }
 
-/// Skips a RFC 1035 domain name starting at `off`, supporting `0xC0` compression pointers.
-fn skip_dns_name(pkt: &[u8], mut off: usize) -> Option<usize> {
-    let mut hops = 0usize;
-    while off < pkt.len() {
-        let len = pkt[off];
-        if (len & 0xC0) == 0xC0 {
-            if off + 2 > pkt.len() {
-                return None;
-            }
-            return Some(off + 2);
-        }
-        if len == 0 {
-            return Some(off + 1);
-        }
-        if len > 63 || off + 1 + (len as usize) > pkt.len() || hops > 64 {
-            return None;
-        }
-        off += 1 + (len as usize);
-        hops += 1;
-    }
-    None
-}
-
 /// Decodes an RFC 1035 domain name starting at `off`, following up to 16 `0xC0` pointers.
 fn decode_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize)> {
     let mut out = String::new();
@@ -111,7 +88,7 @@ fn decode_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize)> {
                 next_off = Some(off + 2);
             }
             let ptr = (((len & 0x3F) as usize) << 8) | (pkt[off + 1] as usize);
-            if ptr >= pkt.len() {
+            if ptr < 12 || ptr >= off {
                 return None;
             }
             off = ptr;
@@ -131,7 +108,10 @@ fn decode_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize)> {
             }
             out.push('.');
         }
-        let label = core::str::from_utf8(&pkt[off + 1..off + 1 + (len as usize)]).ok()?;
+        let label = core::str::from_utf8(&pkt[off + 1..off + 1 + usize::from(len)]).ok()?;
+        if !label.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'.') {
+            return None;
+        }
         out.push_str(label);
         off += 1 + (len as usize);
     }
@@ -140,57 +120,69 @@ fn decode_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize)> {
 
 enum DnsAnswer {
     A([u8; 4], u32),
-    Cname(String),
+    Cname(String, u32),
 }
 
-fn parse_dns_reply(pkt: &[u8], expected_txid: u16) -> Option<DnsAnswer> {
-    if pkt.len() < 12 {
+fn parse_dns_reply(pkt: &[u8], query: &[u8]) -> Option<DnsAnswer> {
+    let header = pkt.get(..12)?;
+    let flags = u16::from_be_bytes(header[2..4].try_into().ok()?);
+    if header[..2] != query[..2] || flags & 0xfa0f != 0x8000 || header[4..6] != [0, 1]
+        || !pkt.get(12..query.len())?.eq_ignore_ascii_case(&query[12..])
+    {
         return None;
     }
-    let txid = u16::from_be_bytes([pkt[0], pkt[1]]);
-    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
-    if txid != expected_txid || (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+    let an_count = u16::from_be_bytes(header[6..8].try_into().ok()?);
+    let (mut current, question_end) = decode_dns_name(pkt, 12)?;
+    if question_end + 4 != query.len() {
         return None;
     }
-    let qd_count = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
-    let an_count = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
-    let mut off = 12usize;
-
-    for _ in 0..qd_count {
-        off = skip_dns_name(pkt, off)?;
-        if off + 4 > pkt.len() {
-            return None;
-        }
-        off += 4; // QTYPE + QCLASS
-    }
-
-    let mut first_cname: Option<String> = None;
-    for _ in 0..an_count {
-        off = skip_dns_name(pkt, off)?;
-        if off + 10 > pkt.len() {
-            return None;
-        }
-        let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
-        let rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
-        let ttl = u32::from_be_bytes([pkt[off + 4], pkt[off + 5], pkt[off + 6], pkt[off + 7]]);
-        let rdlen = u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]) as usize;
-        off += 10;
-        if off + rdlen > pkt.len() {
-            return None;
-        }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            return Some(DnsAnswer::A([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]], ttl));
-        }
-        if rtype == 5 && rclass == 1 && first_cname.is_none() {
-            if let Some((cname, _)) = decode_dns_name(pkt, off) {
-                if !cname.is_empty() {
-                    first_cname = Some(cname);
+    let mut chain_ttl = u32::MAX;
+    for hop in 0..=4 {
+        let mut off = query.len();
+        let mut address = None;
+        let mut target: Option<String> = None;
+        for _ in 0..an_count {
+            let (owner, next) = decode_dns_name(pkt, off)?;
+            let rr = pkt.get(next..next + 10)?;
+            let rtype = u16::from_be_bytes(rr[0..2].try_into().ok()?);
+            let ttl = u32::from_be_bytes(rr[4..8].try_into().ok()?);
+            let rdlen = usize::from(u16::from_be_bytes(rr[8..10].try_into().ok()?));
+            let rdata_at = next + 10;
+            off = rdata_at + rdlen;
+            let rdata = pkt.get(rdata_at..off)?;
+            if rr[2..4] != [0, 1] || !owner.eq_ignore_ascii_case(&current) {
+                continue;
+            }
+            match rtype {
+                1 if rdata.len() == 4 && address.is_none() => {
+                    address = Some((rdata.try_into().ok()?, ttl));
                 }
+                5 if !rdata.is_empty() => {
+                    let (alias, end) = decode_dns_name(pkt, rdata_at)?;
+                    if end != off || alias.is_empty()
+                        || target.as_ref().is_some_and(|name| !name.eq_ignore_ascii_case(&alias))
+                    {
+                        return None;
+                    }
+                    target = Some(alias);
+                    chain_ttl = chain_ttl.min(ttl);
+                }
+                5 => return None,
+                _ => {}
             }
         }
-        off += rdlen;
+        if let Some(alias) = target {
+            if address.is_some() || alias.eq_ignore_ascii_case(&current) {
+                return None;
+            }
+            current = alias;
+        } else if let Some((ip, ttl)) = address {
+            return Some(DnsAnswer::A(ip, chain_ttl.min(ttl)));
+        } else {
+            return (hop > 0).then_some(DnsAnswer::Cname(current, chain_ttl));
+        }
     }
-    first_cname.map(DnsAnswer::Cname)
+    None
 }
 
 /// Resolves an IPv4 address for `hostname` using configured DNS servers, with fallback to `1.1.1.1`/`8.8.8.8`.
@@ -252,6 +244,7 @@ fn resolve(hostname: &str, dns_ip: [u8; 4], dns_port: u16, epoch: u64) -> Result
 
     let mut current = String::from(name);
     let mut resolved = None;
+    let mut alias_ttl = u32::MAX;
     for _hop in 0..4 {
         let txid = NEXT_TXID.fetch_add(1, Ordering::Relaxed) ^ ((read_tsc() & 0xFF) as u16);
         let query = encode_dns_query(&current, txid)?;
@@ -269,7 +262,7 @@ fn resolve(hostname: &str, dns_ip: [u8; 4], dns_port: u16, epoch: u64) -> Result
                 break;
             }
             if let Ok((n, _, _)) = udp::recvfrom(sid, &mut rx_buf, false) {
-                if let Some(ans) = parse_dns_reply(&rx_buf[..n], txid) {
+                if let Some(ans) = parse_dns_reply(&rx_buf[..n], &query) {
                     answer = Some(ans);
                     break;
                 }
@@ -279,9 +272,9 @@ fn resolve(hostname: &str, dns_ip: [u8; 4], dns_port: u16, epoch: u64) -> Result
 
         match answer {
             Some(DnsAnswer::A(ip, ttl_sec)) => {
-                let ttl_ticks = (ttl_sec as u64).clamp(5, 300) * 100;
+                let ttl_ticks = u64::from(ttl_sec.min(alias_ttl).min(300)) * 100;
                 let mut cache = DNS_CACHE.lock();
-                if config_epoch() == epoch {
+                if config_epoch() == epoch && ttl_ticks != 0 {
                     cache.insert(
                         String::from(name),
                         DnsCacheEntry {
@@ -295,7 +288,8 @@ fn resolve(hostname: &str, dns_ip: [u8; 4], dns_port: u16, epoch: u64) -> Result
                 resolved = Some(ip);
                 break;
             }
-            Some(DnsAnswer::Cname(next_name)) => {
+            Some(DnsAnswer::Cname(next_name, ttl)) => {
+                alias_ttl = alias_ttl.min(ttl);
                 current = next_name;
             }
             None => break,

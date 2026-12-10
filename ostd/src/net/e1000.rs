@@ -140,9 +140,9 @@ pub struct E1000Controller {
     pub(super) tx_buf_phys: [PhysAddr; TX_RING_LEN],
     pub(super) tx_buf_virt: [VirtAddr; TX_RING_LEN],
     pub(super) rx_tail: usize,
+    pub(super) rx_discard_chain: bool,
     pub(super) tx_tail: usize,
     pub(super) mac: [u8; 6],
-    pub(super) link_up: bool,
     pub tx_packets: u64,
     pub rx_packets: u64,
     pub tx_bytes: u64,
@@ -168,9 +168,9 @@ impl E1000Controller {
             tx_buf_phys: [0; TX_RING_LEN],
             tx_buf_virt: [0; TX_RING_LEN],
             rx_tail: RX_RING_LEN - 1,
+            rx_discard_chain: false,
             tx_tail: 0,
             mac: [0; 6],
-            link_up: false,
             tx_packets: 0,
             rx_packets: 0,
             tx_bytes: 0,
@@ -186,6 +186,18 @@ impl E1000Controller {
 
     pub fn is_present(&self) -> bool {
         self.present
+    }
+
+    pub fn driver_name(&self) -> &'static str {
+        if self.pci_dev.is_some_and(|dev| init::is_e1000e_device(dev.device_id)) {
+            "e1000e"
+        } else {
+            "e1000"
+        }
+    }
+
+    pub fn link_up(&self) -> bool {
+        self.present && self.read_reg(REG_STATUS) & STATUS_LU != 0
     }
 
     pub fn snapshot(&self) -> NicHardwareSnapshot {
@@ -205,7 +217,7 @@ impl E1000Controller {
             rx_ring_phys: self.rx_ring_phys,
             tx_ring_phys: self.tx_ring_phys,
             mac: self.mac,
-            link_up: self.link_up,
+            link_up: self.link_up(),
             tx_packets: self.tx_packets,
             rx_packets: self.rx_packets,
             tx_bytes: self.tx_bytes,

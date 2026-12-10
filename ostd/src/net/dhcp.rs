@@ -14,6 +14,7 @@ use super::{current_config, read_tsc, NetConfig, NetMode, NET_STACK};
 use packet::{Reply, ReplyKind};
 
 const RETRY_MS: [u64; 3] = [400, 800, 1600];
+const LINK_WAIT_MS: u64 = 3000;
 const EXCHANGE_TIMEOUT_MS: u64 = 2 * (RETRY_MS[0] + RETRY_MS[1] + RETRY_MS[2]) + 200;
 static XID_SEQ: AtomicU32 = AtomicU32::new(1);
 const TIMEOUT: &str = "Timeout negociando DHCPv4 (sin respuesta ACK)";
@@ -102,6 +103,7 @@ pub struct Exchange {
     xid: u32,
     selection: Selection,
     attempt: usize,
+    link_deadline: u64,
     deadline: u64,
     exchange_deadline: u64,
 }
@@ -110,8 +112,8 @@ impl Exchange {
     pub fn start() -> Result<Self, &'static str> {
         let mac = {
             let net = NET_STACK.lock();
-            if !net.nic.link_up() {
-                return Err("Enlace de red no disponible");
+            if !net.nic.is_present() {
+                return Err("Controlador de red no disponible");
             }
             net.nic.mac_address()
         };
@@ -133,8 +135,9 @@ impl Exchange {
             xid: next_xid(mac),
             selection: Selection::Offer,
             attempt: 0,
+            link_deadline: tsc_deadline_ms(LINK_WAIT_MS),
             deadline: 0,
-            exchange_deadline: tsc_deadline_ms(EXCHANGE_TIMEOUT_MS),
+            exchange_deadline: 0,
         })
     }
 
@@ -155,17 +158,20 @@ impl Exchange {
         let len = build_udp_payload_frame(
             self.mac, [255; 6], [0; 4], [255; 4], 68, 67, &payload, &mut frame,
         );
-        let sent = NET_STACK.lock().nic.transmit_frame(&frame[..len]);
-        self.deadline = if sent {
-            tsc_deadline_ms(RETRY_MS[self.attempt - 1])
-        } else {
-            0
-        };
+        let _ = NET_STACK.lock().nic.transmit_frame(&frame[..len]);
+        self.deadline = tsc_deadline_ms(RETRY_MS[self.attempt - 1]);
     }
 
     pub fn poll(&mut self) -> Poll<Result<NetConfig, &'static str>> {
         if config_epoch() != self.epoch {
             return Poll::Ready(Err("La configuracion de red cambio durante DHCPv4"));
+        }
+        if self.exchange_deadline == 0 {
+            if !NET_STACK.lock().nic.link_up() && !tsc_expired(self.link_deadline) {
+                return Poll::Pending;
+            }
+            // Try DORA even if the NIC still reports link down after the wait.
+            self.exchange_deadline = tsc_deadline_ms(EXCHANGE_TIMEOUT_MS);
         }
         if tsc_expired(self.exchange_deadline) {
             return Poll::Ready(Err(TIMEOUT));
@@ -249,12 +255,12 @@ pub fn renew_dhcp() -> Result<NetConfig, &'static str> {
         if let Poll::Ready(result) = exchange.poll() {
             return result;
         }
-        if exchange.deadline != 0 {
-            super::rx_dispatch::wait_net_irq_brief(
-                irq,
-                exchange.deadline.min(exchange.exchange_deadline),
-            );
-        }
+        let deadline = if exchange.exchange_deadline == 0 {
+            exchange.link_deadline
+        } else {
+            exchange.deadline.min(exchange.exchange_deadline)
+        };
+        super::rx_dispatch::wait_net_irq_brief(irq, deadline);
     }
 }
 

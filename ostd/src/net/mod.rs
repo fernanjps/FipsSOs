@@ -9,6 +9,7 @@ pub mod e1000;
 pub mod firewall;
 pub mod hal;
 pub mod icmp;
+mod ipv4;
 pub mod loopback;
 pub mod r8169;
 pub mod r8169_regs;
@@ -150,21 +151,20 @@ impl NetPingResult {
     }
 }
 
-/// Initializes the active PCIe NIC driver and runs RFC 2131 DHCPv4 when link is up.
+/// Initializes the active PCIe NIC driver and runs bounded RFC 2131 DHCPv4.
 pub fn init() {
-    let linked = {
+    let present = {
         let mut guard = NET_STACK.lock();
-        guard.nic.init_hardware();
-        guard.nic.is_present() && guard.nic.snapshot().link_up
+        guard.nic.init_hardware()
     };
-    if linked {
+    if present {
         dhcp::discover_and_configure();
     } else {
         config::apply_config(NetConfig::fallback());
     }
 }
 
-/// Returns the active NIC driver name (`"e1000e"`, `"rtl8139"`, or `"none"`).
+/// Returns the active NIC driver name.
 pub fn active_driver_name() -> &'static str {
     hal::active_driver_name()
 }

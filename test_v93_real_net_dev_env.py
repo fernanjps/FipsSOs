@@ -21,9 +21,9 @@ def create_blank_disk(path: str, mb: int = 32):
     with open(path, "wb") as f:
         f.truncate(mb * 1024 * 1024)
 
-USB_IMG = "build/fipsos-baremetal-usb.img"
-SATA_DISK = "build/v93_disk.img"
-MIN_VERSION = (9, 3, 0)
+LOG_PREFIX = os.path.join("build", os.environ.get("FIPSOS_V93_LOG_PREFIX", "v931_v93"))
+SATA_DISK = f"{LOG_PREFIX}_disk.img"
+MIN_VERSION = (9, 3, 1)
 
 GW_MAC = bytes.fromhex("02aabbcc8802")
 DNS_MAC = bytes.fromhex("02aabbcc8803")
@@ -309,7 +309,7 @@ def run_phase_a_e1000_routed():
     create_blank_disk(SATA_DISK, 32)
     sock_port = 4581
     qmp_port = 4582
-    serial_log = "build/v93_phase_a_serial.log"
+    serial_log = f"{LOG_PREFIX}_phase_a_serial.log"
     base.SERIAL_LOG = v73.SERIAL_LOG = serial_log
     if os.path.exists(serial_log):
         os.remove(serial_log)
@@ -327,15 +327,17 @@ def run_phase_a_e1000_routed():
         "-qmp", f"tcp:127.0.0.1:{qmp_port},server,nowait",
         "-display", "none", "-no-reboot", "-no-shutdown",
     ]
-    with open("build/v93_phase_a_qemu.log", "wb") as qlog:
+    with open(f"{LOG_PREFIX}_phase_a_qemu.log", "wb") as qlog:
         proc = subprocess.Popen(cmd, stdout=qlog, stderr=subprocess.STDOUT)
     time.sleep(1.5)
     try:
         qmp = base.QmpClient(qmp_port)
         booted, _ = base.wait_for_serial("fipsos:/#", timeout=35.0)
         assert booted, base.read_serial()[-1200:]
-        uname_out = v73.run_cli_cmd(qmp, "uname -r", "9.3.0-FipSOs")
+        uname_out = v73.run_cli_cmd(qmp, "uname -r", "9.3.1-FipSOs")
         assert parse_version(uname_out) >= MIN_VERSION
+        status = v73.run_cli_cmd(qmp, "netcfg status", "Link=UP")
+        assert "NIC=e1000 |" in status and re.search(r"LEASE=[1-9]\d*s", status), status
 
         before = v73.parse_used_frames(qmp)
         sys_net = v73.run_cli_cmd(qmp, "cat /sys/fipsos/net", "STATE=DHCP_OK")
@@ -348,6 +350,8 @@ def run_phase_a_e1000_routed():
         assert router.ext_via_gw_seen, "La trama hacia IP externa 203.0.113.10 no uso MAC del gateway"
 
         diag_out = v73.run_cli_cmd(qmp, "netcfg diag www.fipsos.test 80", "CONECTADO")
+        assert "eth0 (e1000)" in diag_out and "Link=UP" in diag_out, diag_out
+        assert re.search(r"\bTX=[1-9]\d* RX=[1-9]\d*\b", diag_out), diag_out
         assert "CNAME cdn.fipsos.test -> A 203.0.113.10" in diag_out, diag_out
         assert "TCP 203.0.113.10:80: CONECTADO" in diag_out, diag_out
 
@@ -357,7 +361,7 @@ def run_phase_a_e1000_routed():
         v73.run_cli_cmd(qmp, "netcfg diag www.fipsos.test 80", "CONECTADO")
         after = v73.parse_used_frames(qmp)
         assert after - before2 == 0, f"Phase A UsedFr delta={after - before2} != 0 (raw={after - before})"
-        print("[v9.3] Fase A OK (e1000 RX burst >50, external ping via GW, CNAME->A, UsedFr delta=+0)")
+        print("[v9.3.1] Fase A OK (e1000 Link=UP, DHCP, TX/RX, ruteo y DNS), UsedFr delta = +0 frames")
     finally:
         router.stop()
         proc.terminate()
@@ -368,7 +372,7 @@ def run_phase_b_e1000e_and_fips_cc():
     print("[v9.3] === Fase B: e1000e + HTTPS Externo + FipSBrowser + fips-cc Nativo ===")
     create_blank_disk(SATA_DISK, 32)
     ext_ip = detect_host_ext_ip()
-    serial_log = "build/v93_phase_b_serial.log"
+    serial_log = f"{LOG_PREFIX}_phase_b_serial.log"
     base.SERIAL_LOG = v73.SERIAL_LOG = serial_log
     if os.path.exists(serial_log):
         os.remove(serial_log)
@@ -391,7 +395,7 @@ def run_phase_b_e1000e_and_fips_cc():
             "-qmp", "tcp:127.0.0.1:4583,server,nowait",
             "-display", "none", "-no-reboot", "-no-shutdown",
         ]
-        with open("build/v93_phase_b_qemu.log", "wb") as qlog:
+        with open(f"{LOG_PREFIX}_phase_b_qemu.log", "wb") as qlog:
             proc = subprocess.Popen(cmd, stdout=qlog, stderr=subprocess.STDOUT)
         time.sleep(1.5)
         try:
@@ -399,7 +403,7 @@ def run_phase_b_e1000e_and_fips_cc():
             booted, _ = base.wait_for_serial("fipsos:/#", timeout=35.0)
             assert booted, base.read_serial()[-1200:]
             sys_net = v73.run_cli_cmd(qmp, "cat /sys/fipsos/net", "STATE=DHCP_OK")
-            assert "IP=192.168.88.15" in sys_net
+            assert "IP=192.168.88.15" in sys_net and "NIC=e1000e" in sys_net
 
             # Stage CA pem in /tmp/v93-ca.pem
             for line in ca_pem.strip().splitlines():
@@ -456,7 +460,7 @@ def run_phase_b_e1000e_and_fips_cc():
 
             after = v73.parse_used_frames(qmp)
             assert after - before == 0, f"Phase B UsedFr delta={after - before} != 0"
-            print("[v9.3] Fase B OK (e1000e DHCP, external HTTPS fetch & FipSBrowser, fips-cc, UsedFr delta=+0)")
+            print("[v9.3.1] Fase B OK (e1000e DHCP, HTTPS, FipSBrowser y fips-cc), UsedFr delta = +0 frames")
         finally:
             srv.shutdown()
             proc.terminate()

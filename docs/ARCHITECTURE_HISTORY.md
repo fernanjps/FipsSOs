@@ -487,6 +487,13 @@ de esa sonda y de una sesión interactiva de Alpine.
 - **Sincronización y Suite E2E (`test_v93_real_net_dev_env.py`):**
   - Sincronizó `uname -r` (`9.3.0-FipSOs`) y todas las vistas a `FipSOs v9.3`, validando `e1000` con router L2 virtual (`CNAME -> A` hacia IP externa + ráfaga 60+ tramas), `e1000e` con HTTPS externo y compilación nativa `fips-cc` con `UsedFr delta = +0 frames`.
 
+### v9.3.1 — Cierre de red y entorno nativo
+
+- El HAL distingue `e1000` de `e1000e` por ID PCI. Tras `CTRL.RST`, el driver activa `CTRL.SLU` y consulta `STATUS.LU` en vivo. DHCPv4 espera hasta tres segundos por el enlace y dispone después de su propio plazo de reintentos DORA antes de aplicar el fallback.
+- `/sys/fipsos/net` captura los contadores DMA al abrirse. `netcfg diag` muestra esa instantánea y distingue contadores ausentes de valores cero. El enrutador valida los destinos directos, el broadcast y el gateway. Los resolutores DNS siguen la cadena de propietarios `CNAME → A` y descartan registros ajenos al nombre consultado.
+- `fips-cc` transfiere el proceso a TCC conservando su código de salida. F5 compila el documento del editor, captura la salida y limpia los archivos temporales de la ejecución. En VirtualBox NAT con el 82540EM (`8086:100e`) se verificaron enlace UP, concesión DHCP, incremento de TX/RX, DNS, TCP y la ejecución de `hello_sdk.c` por CLI y F5 sin disco.
+- `uname -r` devuelve `9.3.1-FipSOs`. El arranque, el framebuffer, el escritorio y el Panel Web muestran `FipSOs v9.3.1`. QA incorpora `v931_host_san` para ruteo, DNS y URL. Las suites v9.3, v9.1 y v8.2 pasaron en QEMU SMP con la imagen release y `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

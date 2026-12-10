@@ -29,7 +29,8 @@ int fips_http_parse_url(const char *url, int *is_https, char *host, size_t host_
     if (hlen == 0 || hlen >= host_cap) return -1;
     for (size_t i = 0; i < hlen; i++) {
         unsigned char c = (unsigned char)p[i];
-        if (c <= 0x20u || c == 0x7fu || c == '@') return -1;
+        if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
+            !(c >= '0' && c <= '9') && c != '-' && c != '.' && c != '_') return -1;
         host[i] = (char)tolower(c);
     }
     host[hlen] = '\0';
@@ -45,7 +46,7 @@ int fips_http_parse_url(const char *url, int *is_https, char *host, size_t host_
     const char *query = host_end + strcspn(host_end, "?#");
     const char *end = query + strcspn(query, "#");
     for (const unsigned char *c = (const unsigned char *)host_end; c < (const unsigned char *)end; c++) {
-        if (*c <= 0x20u || *c == 0x7fu) return -1;
+        if (*c <= 0x20u || *c == 0x7fu || *c == '\\') return -1;
     }
     if (host_end == query) {
         fips_strlcpy(path, "/", path_cap);
@@ -62,6 +63,7 @@ int fips_http_parse_url(const char *url, int *is_https, char *host, size_t host_
 
 int fips_http_format_url(int is_https, const char *host, uint16_t port,
                          const char *path, char *out, size_t cap) {
+    if (!host || !path || !out || cap == 0) return -1;
     const char *scheme = is_https ? "https" : "http";
     int n = port == (is_https ? 443 : 80) ?
         snprintf(out, cap, "%s://%s%s", scheme, host, path) :
@@ -82,13 +84,13 @@ int fips_http_resolve_redirect(const char *base, const char *loc, char *out, siz
     int is_https = 0;
     uint16_t port = 0;
     char host[256], path[512], merged[1024];
-    if (fips_http_parse_url(base, &is_https, host, sizeof(host), &port, path, sizeof(path)) != 0) return -1;
+    if (!loc || fips_http_parse_url(base, &is_https, host, sizeof(host), &port, path, sizeof(path)) != 0) return -1;
     if (loc[strcspn(loc, ":/?#")] == ':') return fips_http_normalize_url(loc, is_https, out, cap);
     if (strncmp(loc, "//", 2) == 0) {
         int n = snprintf(merged, sizeof(merged), "%s:%s", is_https ? "https" : "http", loc);
         if (n <= 0 || (size_t)n >= sizeof(merged)) return -1;
     } else {
-        if (loc[0] == '#') return fips_http_format_url(is_https, host, port, path, out, cap);
+        if (loc[0] == '#' || loc[0] == '\0') return fips_http_format_url(is_https, host, port, path, out, cap);
         size_t keep = strcspn(path, "?");
         if (loc[0] == '/') keep = 0;
         else if (loc[0] != '?') {

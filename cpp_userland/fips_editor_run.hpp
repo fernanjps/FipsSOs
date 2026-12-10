@@ -17,11 +17,11 @@ inline int64_t ed_exec_to_log(const char* bin, const char* const* argv, const ch
         const int64_t fd = fipsos::sys_openat(
             fipsos::AT_FDCWD, log_path,
             fipsos::O_WRONLY | fipsos::O_CREAT | fipsos::O_TRUNC, 0644);
-        if (fd >= 0) {
-            fipsos::sys_dup2(static_cast<uint64_t>(fd), fipsos::FD_STDOUT);
-            fipsos::sys_dup2(static_cast<uint64_t>(fd), fipsos::FD_STDERR);
-            if (fd > 2) fipsos::sys_close(static_cast<uint64_t>(fd));
-        }
+        if (fd < 0) fipsos::sys_exit(126);
+        const int64_t out = fipsos::sys_dup2(static_cast<uint64_t>(fd), fipsos::FD_STDOUT);
+        const int64_t err = fipsos::sys_dup2(static_cast<uint64_t>(fd), fipsos::FD_STDERR);
+        if (fd > 2) fipsos::sys_close(static_cast<uint64_t>(fd));
+        if (out < 0 || err < 0) fipsos::sys_exit(126);
         fipsos::sys_execve_args(bin, argv);
         fipsos::sys_exit(127);
     }
@@ -62,10 +62,25 @@ inline void run_c_file(const char* src_path, RunResult* res) noexcept {
     res->ok = false;
     res->text[0] = '\0';
 
-    const char* cc_argv[5] = {"/bin/fips-cc", src_path, "-o", "/tmp/ed_out.elf", nullptr};
-    const int64_t cc_rc = ed_exec_to_log("/bin/fips-cc", cc_argv, "/tmp/ed_build.log");
+    char output[48] = "/tmp/ed-";
+    size_t end = 8;
+    uint64_t pid = static_cast<uint64_t>(fipsos::sys_getpid());
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        output[end++] = "0123456789abcdef"[(pid >> shift) & 15U];
+    }
+    char log[sizeof(output)]{};
+    for (size_t i = 0; i < end; ++i) log[i] = output[i];
+    constexpr char elf_suffix[] = ".elf";
+    constexpr char log_suffix[] = ".log";
+    for (size_t i = 0; i < sizeof(elf_suffix); ++i) output[end + i] = elf_suffix[i];
+    for (size_t i = 0; i < sizeof(log_suffix); ++i) log[end + i] = log_suffix[i];
+
+    const char* cc_argv[] = {"/bin/fips-cc", src_path, "-o", output, nullptr};
+    const int64_t cc_rc = ed_exec_to_log("/bin/fips-cc", cc_argv, log);
     if (cc_rc != 0) {
-        ed_read_log("/tmp/ed_build.log", res->text, sizeof(res->text));
+        ed_read_log(log, res->text, sizeof(res->text));
+        fipsos::sys_unlink(log);
+        fipsos::sys_unlink(output);
         if (res->text[0] == '\0') {
             const char* err = "Error compilando con /bin/fips-cc";
             size_t i = 0;
@@ -75,12 +90,14 @@ inline void run_c_file(const char* src_path, RunResult* res) noexcept {
         return;
     }
 
-    const char* run_argv[2] = {"/tmp/ed_out.elf", nullptr};
-    const int64_t run_rc = ed_exec_to_log("/tmp/ed_out.elf", run_argv, "/tmp/ed_run.log");
-    ed_read_log("/tmp/ed_run.log", res->text, sizeof(res->text));
+    const char* run_argv[] = {output, nullptr};
+    const int64_t run_rc = ed_exec_to_log(output, run_argv, log);
+    ed_read_log(log, res->text, sizeof(res->text));
+    fipsos::sys_unlink(log);
+    fipsos::sys_unlink(output);
     res->ok = (run_rc == 0);
     if (res->text[0] == '\0') {
-        const char* ok_msg = res->ok ? "Ejecutado OK (sin salida)" : "Fallo al ejecutar /tmp/ed_out.elf";
+        const char* ok_msg = res->ok ? "Ejecutado OK (sin salida)" : "Fallo al ejecutar el programa";
         size_t i = 0;
         while (ok_msg[i] && i + 1 < sizeof(res->text)) { res->text[i] = ok_msg[i]; ++i; }
         res->text[i] = '\0';

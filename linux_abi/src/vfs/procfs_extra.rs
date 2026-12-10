@@ -9,15 +9,23 @@ use super::devfs_sysfs::*;
 impl super::CapabilityVfs {
     /// Each open descriptor retains a single log snapshot, even across ring wraps.
     pub(super) fn open_dmesg(&mut self, flags: u64) -> Result<u64, i64> {
+        self.open_text_snapshot(PATH_PROC_DMESG, flags, ostd::dmesg::snapshot_text)
+    }
+
+    pub(super) fn open_net_sysfs(&mut self, flags: u64) -> Result<u64, i64> {
+        self.open_text_snapshot(PATH_SYS_NET, flags, build_net_sysfs_text)
+    }
+
+    fn open_text_snapshot(&mut self, path: &str, flags: u64, snapshot: impl FnOnce() -> String) -> Result<u64, i64> {
         if flags & (3 | 0x200) != 0 {
             return Err(-30); // EROFS
         }
-        let text = ostd::dmesg::snapshot_text();
+        let text = snapshot();
         let vmo = Vmo::new(text.len(), VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
         vmo.write(0, text.as_bytes()).map_err(|_| -5i64)?;
         let handle = self.handle_table.insert(vmo as Arc<dyn KernelObject>, Rights::READ | Rights::TRANSFER);
         let fd = self.alloc_fd();
-        let mut node = super::VfsDeviceNode::new_vmo(fd, String::from(PATH_PROC_DMESG), handle, text.len(), false);
+        let mut node = super::VfsDeviceNode::new_vmo(fd, String::from(path), handle, text.len(), false);
         node.flags = flags;
         self.devices.insert(fd, node);
         Ok(fd)

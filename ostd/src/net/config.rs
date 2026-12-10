@@ -4,6 +4,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
 
+pub use super::ipv4::{is_valid_host_in_subnet, is_valid_netmask, is_valid_unicast_ip, same_subnet};
+
 /// Deterministic fallback IPv4 parameters used only when no DHCP server answers or link is down.
 pub const FALLBACK_IPV4: [u8; 4] = [10, 0, 2, 15];
 pub const FALLBACK_NETMASK: [u8; 4] = [255, 255, 255, 0];
@@ -173,44 +175,6 @@ pub(super) fn apply_config_if_current(cfg: NetConfig, expected_epoch: Option<u64
     true
 }
 
-/// Validates that `mask` is a contiguous IPv4 subnet mask (excluding `0.0.0.0` and `255.255.255.255`).
-pub const fn is_valid_netmask(mask: [u8; 4]) -> bool {
-    let m = u32::from_be_bytes(mask);
-    if m == 0 || m == u32::MAX {
-        return false;
-    }
-    let inv = !m;
-    (inv & inv.wrapping_add(1)) == 0
-}
-
-/// Validates that `ip` is a usable unicast IPv4 host address (not zero, loopback, multicast, or broadcast).
-pub const fn is_valid_unicast_ip(ip: [u8; 4]) -> bool {
-    let v = u32::from_be_bytes(ip);
-    if v == 0 || v == u32::MAX {
-        return false;
-    }
-    if ip[0] == 0 || ip[0] == 127 || ip[0] >= 224 {
-        return false;
-    }
-    true
-}
-
-/// Validates that `ip` is neither the network address nor the directed broadcast of `mask`.
-pub const fn is_valid_host_in_subnet(ip: [u8; 4], mask: [u8; 4]) -> bool {
-    if !is_valid_unicast_ip(ip) || !is_valid_netmask(mask) {
-        return false;
-    }
-    let v = u32::from_be_bytes(ip);
-    let m = u32::from_be_bytes(mask);
-    let host_bits = v & !m;
-    let inv = !m;
-    // Allow /31 point-to-point (inv == 1), reject network/broadcast for /30 and wider.
-    if inv > 1 && (host_bits == 0 || host_bits == inv) {
-        return false;
-    }
-    true
-}
-
 /// Validates and applies a static IPv4 configuration.
 pub fn validate_static_config(
     ip: [u8; 4],
@@ -258,15 +222,6 @@ pub fn apply_static_config(
     Ok(cfg)
 }
 
-/// Returns `true` if `a` and `b` share the same IPv4 subnet under `mask`.
-#[inline]
-pub const fn same_subnet(a: [u8; 4], b: [u8; 4], mask: [u8; 4]) -> bool {
-    let av = u32::from_be_bytes(a);
-    let bv = u32::from_be_bytes(b);
-    let mv = u32::from_be_bytes(mask);
-    (av & mv) == (bv & mv)
-}
-
 /// Returns `true` if `dst_ip` is the limited broadcast (`255.255.255.255`) or subnet directed broadcast.
 #[inline]
 pub fn is_broadcast_ipv4(dst_ip: [u8; 4]) -> bool {
@@ -274,20 +229,7 @@ pub fn is_broadcast_ipv4(dst_ip: [u8; 4]) -> bool {
 }
 
 pub(super) fn broadcast_in_config(cfg: NetConfig, dst_ip: [u8; 4]) -> bool {
-    if dst_ip == [255, 255, 255, 255] {
-        return true;
-    }
-    if cfg.ip == [0; 4] {
-        return false;
-    }
-    let m = u32::from_be_bytes(cfg.netmask);
-    let inv = !m;
-    if inv <= 1 {
-        return false;
-    }
-    let d = u32::from_be_bytes(dst_ip);
-    let l = u32::from_be_bytes(cfg.ip);
-    (d & m) == (l & m) && (d & inv) == inv
+    super::ipv4::is_broadcast(cfg.ip, cfg.netmask, dst_ip)
 }
 
 /// Real subnet-mask next-hop routing decision:

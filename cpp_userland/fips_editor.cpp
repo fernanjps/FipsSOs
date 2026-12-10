@@ -158,10 +158,10 @@ bool ed_open_file(const char* path) noexcept {
     return false;
 }
 
-void ed_save_file() noexcept {
+bool ed_save_file() noexcept {
     if (g_ed.path[0] == '\0') {
         set_str(g_ed.status, sizeof(g_ed.status), "No hay una ruta para guardar");
-        return;
+        return false;
     }
     size_t total = 0;
     for (int r = 0; r < g_ed.line_count; ++r) {
@@ -174,7 +174,7 @@ void ed_save_file() noexcept {
                                           fipsos::O_WRONLY | fipsos::O_CREAT | fipsos::O_TRUNC, 0644);
     if (fd < 0) {
         set_str(g_ed.status, sizeof(g_ed.status), "Error al guardar");
-        return;
+        return false;
     }
     size_t written = 0;
     while (written < total) {
@@ -187,7 +187,7 @@ void ed_save_file() noexcept {
     const int64_t closed = fipsos::sys_close(fd);
     if (written != total || closed < 0) {
         set_str(g_ed.status, sizeof(g_ed.status), "Error de escritura");
-        return;
+        return false;
     }
     g_ed.dirty = false;
     size_t p = cat_str(g_ed.status, sizeof(g_ed.status), 0, "Guardado OK (");
@@ -199,10 +199,18 @@ void ed_save_file() noexcept {
     fips_log_str(" bytes=");
     fips_log_u64(written);
     fips_log_str("\n");
+    return true;
+}
+
+const char* ed_default_directory() noexcept {
+    const int64_t fd = fipsos::sys_open("/mnt/fat0", fipsos::O_RDONLY);
+    if (fd < 0) return "/tmp";
+    fipsos::sys_close(fd);
+    return "/mnt/fat0";
 }
 
 void ed_new_file(const char* dir) noexcept {
-    const char* base = (dir && dir[0]) ? dir : "/mnt/fat0";
+    const char* base = (dir && dir[0]) ? dir : ed_default_directory();
     char cand[sizeof(g_ed.path)]{};
     const size_t bl = slen(base);
     constexpr char filename[] = "nota_v76.txt";
@@ -215,7 +223,7 @@ void ed_new_file(const char* dir) noexcept {
     if (needs_slash) p = cat_str(cand, sizeof(cand), p, "/");
     cat_str(cand, sizeof(cand), p, filename);
     if (!ed_open_file(cand)) return;
-    set_str(g_ed.lines[0], kMaxCols, "FipSOs v9.3 Editor Externo");
+    set_str(g_ed.lines[0], kMaxCols, "FipSOs v9.3.1 Editor Externo");
     g_ed.cur_col = static_cast<int>(slen(g_ed.lines[0]));
     g_ed.scroll_row = 0;
     g_ed.dirty = true;
@@ -257,11 +265,12 @@ void ed_paste_clip() noexcept {
 }
 
 void ed_compile_and_run() noexcept {
+    g_run = {};
     if (g_ed.path[0] == '\0') {
         set_str(g_ed.path, sizeof(g_ed.path), "/tmp/user_app.c");
+        g_ed.dirty = true;
     }
-    ed_save_file();
-    if (g_ed.dirty) return;
+    if (g_ed.dirty && !ed_save_file()) return;
     fipsos::edrun::run_c_file(g_ed.path, &g_run);
     set_str(g_ed.status, sizeof(g_ed.status), g_run.ok ? "F5 OK" : "F5 Error");
     clamp_scroll();
@@ -411,7 +420,7 @@ void ed_handle_click(int mx, int my) noexcept {
     const int bw = max_i(42, (cw - 30) / 7);
     for (int i = 0; i < 7; ++i) {
         if (pt_in_rect(mx, my, pad + i * (bw + 5), by, bw, 24)) {
-            if (i == 0)      ed_new_file("/mnt/fat0");
+            if (i == 0)      ed_new_file(nullptr);
             else if (i == 1) ed_save_file();
             else if (i == 2) ed_compile_and_run();
             else if (i == 3) ed_copy_line();
@@ -449,7 +458,7 @@ extern "C" int editor_main(int argc, char** argv) noexcept {
     } else if (argc > 1 && argv[1][0] != '\0') {
         ed_open_file(argv[1]);
     } else {
-        ed_open_file("/mnt/fat0/nota.txt");
+        ed_open_file(seq(ed_default_directory(), "/tmp") ? "/tmp/nota.txt" : "/mnt/fat0/nota.txt");
     }
 
     ed_render();

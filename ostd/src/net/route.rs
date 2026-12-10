@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use super::arp_ipv4::build_arp_frame;
 use super::config::{
     arp_cache_lookup, broadcast_in_config, config_epoch, config_snapshot, current_config,
-    current_gateway_ipv4, is_valid_host_in_subnet, same_subnet, NetConfig,
+    current_gateway_ipv4, NetConfig,
 };
 use super::hal::irq_epoch;
 use super::rx_dispatch::{drain_nic_frames, wait_net_irq_brief};
@@ -32,11 +32,7 @@ pub fn resolve_next_hop(dst_ip: [u8; 4]) -> [u8; 4] {
 
 #[inline]
 pub(super) fn resolve_next_hop_for(cfg: NetConfig, dst_ip: [u8; 4]) -> [u8; 4] {
-    if same_subnet(dst_ip, cfg.ip, cfg.netmask) {
-        dst_ip
-    } else {
-        cfg.gateway
-    }
+    super::ipv4::next_hop(cfg.ip, cfg.netmask, cfg.gateway, dst_ip)
 }
 
 pub(super) struct Route {
@@ -85,7 +81,7 @@ pub(super) fn resolve_route_at(
         return Some(route([255; 6]));
     }
     let hop = resolve_next_hop_for(cfg, dst_ip);
-    if !is_valid_host_in_subnet(hop, cfg.netmask) {
+    if hop == [0; 4] {
         return None;
     }
     if let Some(mac) = arp_cache_lookup(hop, epoch) {
@@ -98,8 +94,7 @@ pub(super) fn resolve_route_at(
             return None;
         }
         if !route([255; 6]).transmit(&arp_req) {
-            ARP_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
-            return None;
+            continue;
         }
         let deadline = crate::time::tsc_deadline_ms(300);
         while config_epoch() == epoch && !crate::time::tsc_expired(deadline) {

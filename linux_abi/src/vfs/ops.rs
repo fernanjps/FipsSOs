@@ -27,6 +27,9 @@ impl CapabilityVfs {
         if path == PATH_PROC_DMESG && self.registered_files.contains_key(&path) {
             return self.open_dmesg(flags);
         }
+        if path == PATH_SYS_NET && self.registered_files.contains_key(&path) {
+            return self.open_net_sysfs(flags);
+        }
 
         if super::ext2_io::is_any_virtual_char_dev(&path) {
             let fd = self.alloc_fd();

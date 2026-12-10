@@ -32,7 +32,7 @@ pub(super) fn inspect_and_answer_arp(nic: &mut ActiveNic, frame: &[u8], our_mac:
             let reply = build_arp_frame(our_mac, my_ip, sha, sha, spa, 2);
             let _ = nic.transmit_frame(&reply);
         }
-        2 if frame[..6] == our_mac => {
+        2 if frame[..6] == our_mac && frame[32..38] == our_mac => {
             super::config::arp_cache_insert(spa, sha);
         }
         _ => {}
@@ -112,6 +112,11 @@ pub fn build_udp_payload_frame(
     payload: &[u8],
     out: &mut [u8],
 ) -> usize {
+    if payload.len() > usize::from(u16::MAX) - 28
+        || out.len() < 42 + payload.len()
+    {
+        return 0;
+    }
     let udp_len = 8 + payload.len();
     let ip_total_len = 20 + udp_len;
     let total_len = 14 + ip_total_len;
