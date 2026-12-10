@@ -86,7 +86,7 @@ pub const ACCEL_IOCTL_RUN_INFERENCE: u64 = 0xC010_4102;
 pub const FBIOGET_VSCREENINFO: u64 = 0x4600;
 pub const FB_IOCTL_GET_VSCREENINFO: u64 = 0xC010_4600;
 pub const FB_IOCTL_PRESENT_RECT: u64 = 0xC010_4601;
-pub const FB_IOCTL_GET_INFO: u64 = 0x4600;
+pub const FB_IOCTL_GET_INFO: u64 = FB_IOCTL_GET_VSCREENINFO;
 pub const FB_IOCTL_POLL_KEY: u64 = 0xC010_4602;
 pub const FB_IOCTL_SET_DESKTOP_MODE: u64 = 0xC010_4603;
 pub const FB_IOCTL_FLIP_BUFFER: u64 = 0xC010_4604;
@@ -235,7 +235,7 @@ pub fn build_hwmon_text() -> String {
     let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v9.5 Hardware Monitor & Sensores (BOOT_MODE={}):\n\
+        "[HWMON] FipSOs v9.5.1 Hardware Monitor & Sensores (BOOT_MODE={}):\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -378,7 +378,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 9.5.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #24 SMP\n",
+        "FipSOs version 9.5.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #24 SMP\n",
     )
 }
 

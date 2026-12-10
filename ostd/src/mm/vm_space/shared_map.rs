@@ -87,28 +87,47 @@ pub fn map_cap_dma(dma: &DmaBuffer, offset: usize, len: usize, writable: bool) -
     map_cap_pages((0..len / PAGE_SIZE).map(|i| start + (i * PAGE_SIZE) as u64), writable)
 }
 
-/// Maps contiguous physical MMIO framebuffer memory (`phys_base..phys_base+byte_len`) into Ring 3.
-pub fn map_fb_mmio_to_user(phys_base: PhysAddr, byte_len: usize, writable: bool) -> Result<VirtAddr, &'static str> {
-    if phys_base == 0 || byte_len == 0 || (phys_base as usize % PAGE_SIZE) != 0 {
-        return Err("Direccion MMIO de framebuffer invalida");
-    }
+pub enum FbMapError {
+    Unavailable,
+    InvalidRange,
+    NoMemory,
+}
+
+/// Maps pages of the boot framebuffer, with the same cache policy as the kernel alias.
+pub fn map_fb_mmio_to_user(
+    offset: usize, byte_len: usize, writable: bool, may_write: bool,
+) -> Result<VirtAddr, FbMapError> {
+    let (phys_base, fb_len) = crate::fb_console::framebuffer_phys_and_size()
+        .ok_or(FbMapError::Unavailable)?;
     let pages = byte_len.div_ceil(PAGE_SIZE);
-    let frames = (0..pages).map(|i| phys_base + (i * PAGE_SIZE) as u64);
-    map_cap_pages_with_flags(frames, writable, super::PTE_MMIO)
+    let offset_pages = offset / PAGE_SIZE;
+    if byte_len == 0 || offset % PAGE_SIZE != 0 || (writable && !may_write)
+        || offset_pages.checked_add(pages).is_none_or(|end| end > fb_len.div_ceil(PAGE_SIZE))
+    {
+        return Err(FbMapError::InvalidRange);
+    }
+    let frames = (0..pages).map(|i| phys_base + offset as u64 + (i * PAGE_SIZE) as u64);
+    let cache = super::mmio::kernel_alias_cache_flags(phys_base + offset as u64)
+        .ok_or(FbMapError::Unavailable)?;
+    if !frames.clone().skip(1).all(|phys| super::mmio::kernel_alias_cache_flags(phys) == Some(cache)) {
+        return Err(FbMapError::Unavailable);
+    }
+    let flags = super::PTE_MMIO | PTE_CAP_NX | cache | if may_write { 0 } else { PTE_CAP_RO };
+    map_cap_pages_with_flags(frames, writable, flags).map_err(|_| FbMapError::NoMemory)
 }
 
 // Capability maps have independent lifetimes, including repeated maps of one DMA buffer.
 fn map_cap_pages(frames: impl ExactSizeIterator<Item = PhysAddr>, writable: bool) -> Result<VirtAddr, &'static str> {
-    map_cap_pages_with_flags(frames, writable, 0)
+    let flags = PTE_CAP_NX | if writable { 0 } else { PTE_CAP_RO };
+    map_cap_pages_with_flags(frames, writable, flags)
 }
 
 fn map_cap_pages_with_flags(
     frames: impl ExactSizeIterator<Item = PhysAddr>,
     writable: bool,
-    extra_flags: u64,
+    flags: u64,
 ) -> Result<VirtAddr, &'static str> {
     let size = frames.len().checked_mul(PAGE_SIZE).filter(|n| *n != 0).ok_or("Rango VMO invalido")?;
-    let flags = extra_flags | PTE_CAP_NX | if writable { 0 } else { PTE_CAP_RO };
     let (base, installed) = with_active_vm_space(|space| {
         let mut base = space.next_mmap_vaddr;
         loop {

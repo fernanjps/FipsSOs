@@ -118,6 +118,9 @@ pub fn handle_hid_kbd_report(
     if keys.iter().any(|key| matches!(key, 1..=3)) {
         // ErrorRollOver/POSTFail/ErrorUndefined are not key transitions. Keep the
         // last good key set, accept modifier releases and suppress ambiguous taps.
+        crate::arch::x86_64::input_events::push_usb_hid_report(
+            slot.prev_kbd_mod, &slot.prev_kbd_keys, *modifier, &slot.prev_kbd_keys,
+        );
         slot.prev_kbd_mod = *modifier;
         slot.super_combo_used = true;
         return;

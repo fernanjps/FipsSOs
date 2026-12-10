@@ -138,7 +138,7 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     format!(
-        "{{\"version\":\"{}\",\"banner\":\"FipSOs v9.5 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
+        "{{\"version\":\"{}\",\"banner\":\"FipSOs v9.5.1 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
          \"thermal\":{{\"available\":{},\"celsius\":{},\"tj_max\":{},\"label\":\"{}\"}},\

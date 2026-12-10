@@ -516,7 +516,7 @@ de esa sonda y de una sesión interactiva de Alpine.
 - El asistente valida la selección, borra la confirmación al cambiar de disco y muestra las cinco etapas leyendo el progreso sin bloquear. El cierre cancela la simulación y espera el resultado si ya hay una escritura en curso.
 - Los banners, el framebuffer, el escritorio, el Panel Web, Limine y uname se sincronizaron a FipSOs v9.4.1. La suite de host v941_host_san pasó ASan, UBSan y e2fsck. En QEMU SMP, la imagen release instaló en discos de 128 MiB y 3 GiB y arrancó ambos sin ISO por BIOS y UEFI OVMF. El instalador y la regresión de splash, persistencia e ICMP registraron UsedFr delta = +0 frames en todas sus mediciones.
 
-### v9.5 — Cierre del Volumen 9: Identidad Visual Unificada de Escritorio, Portapapeles IPC Real (16 KiB) y Puente Estándar Linux `/dev/fb0` + `/dev/input/event0..1`
+### v9.5 — Identidad visual unificada, portapapeles IPC de 16 KiB y puente Linux `/dev/fb0` y `/dev/input/event0..1`
 
 - **Identidad Visual Unificada, Lanzador con Búsqueda en Vivo y Explorador de Escritorio (`cpp_userland/ui_theme.hpp`, `ui_launcher_search.{hpp,cpp}`, `ui_explorer_sidebar.{hpp,cpp}`):**
   - Introdujo la guía de diseño compartida `ui_theme.hpp` (jerarquía oscura coherente, radios uniformes, estados *hover*/activo y tipografía uniforme) aplicada de forma consistente en ventanas (`ui_wm.cpp`), lanzador y explorador.
@@ -528,8 +528,17 @@ de esa sonda y de una sesión interactiva de Alpine.
 - **Puente Estándar Linux `/dev/fb0` y `/dev/input/event0..1` para el Volumen 10 (`ostd`, `linux_abi/src/vfs/{fb_dev,input_dev}.rs`):**
   - Expuso `/dev/fb0` con `FBIOGET_VSCREENINFO` (`160 B`), `FBIOGET_FSCREENINFO` (`80 B`, `id="FipSOs-FB"`), `read`/`write`/`lseek` acotados y `mmap(MAP_SHARED)` directo sobre la VRAM física etiquetado con `PTE_MMIO` (`1 << 53`) en `ostd/src/mm/vm_space/`, garantizando `UsedFr delta = +0 frames` al hacer `munmap` o cerrar procesos, mientras el compositor usa `FB_IOCTL_MAP_BACKBUF`.
   - Implementó `ostd/src/arch/x86_64/input_events.rs` y `/dev/input/event0` (teclado) + `/dev/input/event1` (ratón) con anillos estáticos de 256 eventos `struct input_event` (`24 B`) sin heap, traducción completa de PS/2 Set 1 y USB HID a códigos Linux `KEY_*` con pulsación (`1`), repetición (`2`) y liberación real (`0`), `EV_SYN/SYN_REPORT`, `O_NONBLOCK` (`-EAGAIN`), `poll`/`epoll` (`POLLIN`) e ioctls `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME` y `EVIOCGBIT`.
-- **Sonda `/bin/v95_linux_bridge_probe.elf`, Sincronización `9.5.0-FipSOs` y Validación E2E:**
-  - Sincronizó `uname -r` (`9.5.0-FipSOs`), banners, framebuffer, escritorio, Panel Web, instalador y `limine.conf` a `FipSOs v9.5`, validado con `test_v95_ui_clipboard_linux_bridge.py`, las regresiones `test_v85_desktop_pty_hda.py` y `test_v895_dock_carousel_relief.py`, `make sdk_host_san ... v941_host_san`, compilación `release` (`-D warnings` / `-Werror`) y `UsedFr delta = +0 frames`, cerrando formalmente el **Volumen 9**.
+- La sonda `/bin/v95_linux_bridge_probe.elf` amplió la cobertura de QEMU SMP a los nuevos nodos de dispositivo. La versión de implementación `9.5.0-FipSOs` pasó la prueba del puente Linux y del escritorio, junto con las regresiones de PTY, HDA y Split Dock, con `UsedFr delta = +0 frames`.
+
+### v9.5.1 — Cierre oficial del Volumen 9
+
+- El puente de framebuffer conserva la propiedad de las páginas de VRAM durante `fork`, `mprotect`, `munmap` y la salida del proceso. Evdev incorpora seguimiento por apertura, señalización de pérdida de eventos y comprobaciones de ABI y disponibilidad para `poll` y `epoll`.
+- El mapeo de VRAM admite `MAP_SHARED` sin dirección fija. Con `PROT_NONE`, el gestor de memoria virtual actual deja la página legible.
+- El portapapeles conserva su capacidad de 16 KiB. El lanzador permite recorrer todos los resultados con teclado y abrir archivos recientes mediante las asociaciones del explorador. Las ubicaciones del initramfs siguen disponibles sin disco.
+- `uname -r` devuelve `9.5.1-FipSOs`. Los banners, el framebuffer, el escritorio, el Panel Web, el instalador y ambos menús de Limine muestran la versión de cierre.
+- `v951_host_san` se integra en `tools/run_qa.sh` y cubre los tamaños y offsets de ABI, el filtrado y la navegación del lanzador, las utilidades de tema y formato y los límites del portapapeles.
+- Pasaron `cargo check` en debug y release con `-D warnings`, la imagen release con C11/C++20 bajo `-Werror` y las siete suites de host con ASan/UBSan, incluida la verificación de ext2 con `e2fsck`.
+- En QEMU SMP, el puente Linux y el escritorio sin disco, la regresión de PTY/HDA y las dos fases de Split Dock registraron `UsedFr delta = +0 frames`. La sonda del puente intercambió los 16 KiB completos por un canal IPC.
 
 ---
 

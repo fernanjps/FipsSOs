@@ -135,7 +135,6 @@ impl KeyboardState {
     }
 
     fn handle_scancode(&mut self, scancode: u8) -> Option<Waker> {
-        super::input_events::push_ps2_scancode(scancode);
         if scancode == 0xE0 {
             self.extended = true;
             return None;
@@ -402,30 +401,29 @@ pub fn init() {
 
 /// Invoked from `__rust_keyboard_irq_handler` (`IRQ1`, Vector `0x21`) when a key event arrives.
 pub(crate) fn on_irq1() {
-    // SAFETY: Reading PS/2 status (0x64) and data port (0x60) during IRQ1 service routine.
-    unsafe {
-        let status = inb(PS2_STATUS_PORT);
-        if (status & 0x01) == 0 {
-            return;
-        }
-        let byte = inb(PS2_DATA_PORT);
-        if (status & 0x20) != 0 {
-            super::mouse::process_packet_byte(byte);
-            return;
-        }
-        process_scancode_from_aux_poll(byte);
-    }
+    drain_ps2(1);
 }
 
-/// Processes a keyboard scancode read from port `0x60` when `status & 0x20 == 0`.
-pub(crate) fn process_scancode_from_aux_poll(scancode: u8) {
-    let waker = if let Some(mut guard) = KEYBOARD.try_lock() {
-        guard.handle_scancode(scancode)
-    } else {
-        None
-    };
-    if let Some(w) = waker {
-        w.wake();
+/// Serializes the shared 8042 status/data ports across IRQ and polling paths on all CPUs.
+pub(crate) fn drain_ps2(limit: usize) {
+    static DRAIN: SpinLock<()> = SpinLock::new(());
+    let _drain = DRAIN.lock();
+    for _ in 0..limit {
+        // SAFETY: Both ports belong to the 8042, and DRAIN guards the status/data pair.
+        let status = unsafe { inb(PS2_STATUS_PORT) };
+        if status & 1 == 0 {
+            break;
+        }
+        let byte = unsafe { inb(PS2_DATA_PORT) };
+        if status & 0x20 != 0 {
+            super::mouse::process_packet_byte(byte);
+        } else {
+            super::input_events::push_ps2_scancode(byte);
+            let waker = KEYBOARD.lock().handle_scancode(byte);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
     }
 }
 
@@ -464,28 +462,7 @@ pub fn try_pop_key_nonblocking() -> Option<u8> {
         return Some(ch);
     }
 
-    // Drain up to 4 pending hardware PS/2 bytes with interrupts masked so IRQ1/IRQ12 cannot race 0x64/0x60
-    crate::arch::without_interrupts(|| {
-        // SAFETY: Reading PS/2 status port (0x64) and data port (0x60) in Ring 0.
-        unsafe {
-            for _ in 0..4 {
-                let status = inb(PS2_STATUS_PORT);
-                if (status & 0x01) != 0 {
-                    let data = inb(PS2_DATA_PORT);
-                    if (status & 0x20) != 0 {
-                        super::mouse::process_packet_byte(data);
-                    } else {
-                        let waker = KEYBOARD.lock().handle_scancode(data);
-                        if let Some(w) = waker {
-                            w.wake();
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-    });
+    drain_ps2(4);
 
     if let Some(ch) = KEYBOARD.lock().pop_byte() {
         return Some(ch);

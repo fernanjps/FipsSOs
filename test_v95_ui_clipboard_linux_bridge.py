@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-FipSOs v9.5 E2E Verification Suite (PROFILE=release, QEMU SMP):
-  1. uname -r >= (9, 5, 0) (-FipSOs) & existence of /dev/fb0, /dev/input/event0..1
+FipSOs v9.5.1 E2E Verification Suite (PROFILE=release, QEMU SMP):
+  1. uname -r >= (9, 5, 1) (-FipSOs) & existence of /dev/fb0, /dev/input/event0..1
   2. /bin/v95_linux_bridge_probe.elf: FBIOGET_*, mmap(MAP_SHARED), munmap, OOB reject,
-     O_NONBLOCK -EAGAIN, EVIOCG*, real QMP send-key down/up + EV_SYN, UsedFr delta = +0
+     O_NONBLOCK -EAGAIN, EVIOCG*, real QMP send-key down/up + EV_SYN,
+     16 KiB clipboard IPC channel round trip and UsedFr delta = +0
   3. Desktop session: Unified live-search launcher ([ui_launcher] filter=edi),
      Terminal PTY Ctrl+Shift+C ([ui_clipboard] set len=...), Explorer sidebar navigation
      ([ui_explorer] sidebar=/usr/share/examples) & association open_assoc=fips_editor,
@@ -20,9 +21,10 @@ import test_v51_layer3_suite as base
 
 REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v95_e2e_serial.log")
-QEMU_LOG = os.path.join(REPO_DIR, "build", "v95_e2e_qemu.log")
-MIN_VERSION = (9, 5, 0)
+LOG_PREFIX = os.environ.get("FIPSOS_V95_LOG_PREFIX", "v951_v95")
+SERIAL_LOG = os.path.join(REPO_DIR, "build", f"{LOG_PREFIX}_serial.log")
+QEMU_LOG = os.path.join(REPO_DIR, "build", f"{LOG_PREFIX}_qemu.log")
+MIN_VERSION = (9, 5, 1)
 
 
 def pick_free_port() -> int:
@@ -89,7 +91,7 @@ def run_suite() -> None:
         "-qmp", f"tcp:127.0.0.1:{qmp_port},server,nowait",
     ]
 
-    print(f"[v9.5 E2E] Launching QEMU SMP (QMP={qmp_port})...")
+    print(f"[v9.5.1 E2E] Launching QEMU SMP (QMP={qmp_port})...")
     with open(QEMU_LOG, "wb") as qlog:
         proc = subprocess.Popen(qemu_cmd, stdout=qlog, stderr=subprocess.STDOUT)
 
@@ -97,7 +99,7 @@ def run_suite() -> None:
         qmp = base.QmpClient(qmp_port, timeout=25.0)
         wait_log(SERIAL_LOG, "fipsos:/#", timeout=55.0)
 
-        # 1. Verify uname -r >= (9, 5, 0)
+        # 1. Verify the audited kernel release.
         pos = len(read_log(SERIAL_LOG))
         qmp.send_text("uname -r\n")
         end_pos = wait_log(SERIAL_LOG, "fipsos:/#", timeout=20.0, start_pos=pos)
@@ -106,7 +108,8 @@ def run_suite() -> None:
         assert m, f"Missing uname release in:\n{uname_out}"
         ver = tuple(int(g) for g in m.groups())
         assert ver >= MIN_VERSION, f"Expected >= {MIN_VERSION}, got {ver}"
-        print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs")
+        release = ".".join(map(str, ver))
+        print(f"[PASS] uname -r = {release}-FipSOs")
 
         # 2. Verify /dev/fb0 and /dev/input/event0..1 exist
         pos = len(read_log(SERIAL_LOG))
@@ -134,6 +137,7 @@ def run_suite() -> None:
         time.sleep(0.2)
         qmp.send_key("backspace")
         wait_log(SERIAL_LOG, "[v95_probe] EVDEV OK", timeout=20.0, start_pos=pos)
+        wait_log(SERIAL_LOG, "[v95_probe] CLIPBOARD IPC OK len=16384", timeout=15.0, start_pos=pos)
         wait_log(SERIAL_LOG, "[v95_probe] PASS", timeout=15.0, start_pos=pos)
         p_end = wait_log(SERIAL_LOG, "fipsos:/#", timeout=15.0, start_pos=pos)
         qmp.send_key("ret")
@@ -149,9 +153,7 @@ def run_suite() -> None:
         used_before_gui = query_used_frames(qmp, SERIAL_LOG, "V95_BEFORE_GUI")
         pos = len(read_log(SERIAL_LOG))
         qmp.send_text("gui\n")
-        end_b = wait_log(SERIAL_LOG, "[desktop_ui.elf] FipSOs v", timeout=25.0, start_pos=pos)
-        banner = read_log(SERIAL_LOG)[pos:end_b + 32]
-        assert "FipSOs v9.5" in banner, f"Expected v9.5 banner in: {banner}"
+        wait_log(SERIAL_LOG, f"[desktop_ui.elf] FipSOs v{release} Split Dock", timeout=25.0, start_pos=pos)
         time.sleep(0.6)
 
         # 4a. Unified launcher open + live filter
@@ -215,7 +217,7 @@ def run_suite() -> None:
 
         qmp.cmd("quit")
         proc.wait(timeout=15.0)
-        print("[SUCCESS] ALL FipSOs v9.5 E2E CHECKS PASSED")
+        print(f"[SUCCESS] ALL FipSOs v{release} E2E CHECKS PASSED")
     finally:
         if proc.poll() is None:
             proc.terminate()

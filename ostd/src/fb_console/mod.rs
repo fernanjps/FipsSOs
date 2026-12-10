@@ -26,6 +26,7 @@ static FB_GREEN_SHIFT: AtomicUsize = AtomicUsize::new(8);
 static FB_GREEN_SIZE: AtomicUsize = AtomicUsize::new(8);
 static FB_BLUE_SHIFT: AtomicUsize = AtomicUsize::new(0);
 static FB_BLUE_SIZE: AtomicUsize = AtomicUsize::new(8);
+static FB_PHYS_BASE: AtomicUsize = AtomicUsize::new(0);
 
 pub struct FramebufferConsole {
     fb_addr: usize,
@@ -243,10 +244,10 @@ pub(crate) static FB_CONSOLE: SpinLock<FramebufferConsole> = SpinLock::new(Frame
 /// Initializes the global visual Framebuffer console on the Limine linear framebuffer.
 pub fn init(fb_ptr: *mut u8, width: usize, height: usize, pitch: usize, bpp: usize) {
     if bpp == 32 {
-        LOCKFREE_FB_ADDR.store(fb_ptr as usize, Ordering::Release);
         LOCKFREE_FB_WIDTH.store(width, Ordering::Release);
         LOCKFREE_FB_HEIGHT.store(height, Ordering::Release);
         LOCKFREE_FB_PITCH_PIXELS.store(pitch / 4, Ordering::Release);
+        LOCKFREE_FB_ADDR.store(fb_ptr as usize, Ordering::Release);
     }
     FB_CONSOLE.lock().init(fb_ptr, width, height, pitch, bpp);
 }
@@ -356,39 +357,63 @@ pub fn init_color_masks(
 }
 
 /// Returns the linear framebuffer geometry and RGB channel bitfields.
-pub fn framebuffer_geometry() -> FbGeometry {
-    let (width, height, pitch_bytes, bpp) = framebuffer_info();
-    FbGeometry {
+pub fn framebuffer_geometry() -> Option<FbGeometry> {
+    let base = LOCKFREE_FB_ADDR.load(Ordering::Acquire);
+    let width = LOCKFREE_FB_WIDTH.load(Ordering::Acquire);
+    let height = LOCKFREE_FB_HEIGHT.load(Ordering::Acquire);
+    let pitch_bytes = LOCKFREE_FB_PITCH_PIXELS.load(Ordering::Acquire).checked_mul(4)?;
+    let smem_len = pitch_bytes.checked_mul(height)?;
+    if base == 0 || smem_len == 0 || width == 0 || width.checked_mul(4)? > pitch_bytes {
+        return None;
+    }
+    base.checked_add(smem_len)?;
+    Some(FbGeometry {
         width,
         height,
         pitch_bytes,
-        bpp,
-        smem_len: pitch_bytes.saturating_mul(height),
+        bpp: 32,
+        smem_len,
         red_offset: FB_RED_SHIFT.load(Ordering::Acquire) as u8,
         red_len: FB_RED_SIZE.load(Ordering::Acquire) as u8,
         green_offset: FB_GREEN_SHIFT.load(Ordering::Acquire) as u8,
         green_len: FB_GREEN_SIZE.load(Ordering::Acquire) as u8,
         blue_offset: FB_BLUE_SHIFT.load(Ordering::Acquire) as u8,
         blue_len: FB_BLUE_SIZE.load(Ordering::Acquire) as u8,
+    })
+}
+
+/// Records the bootloader-owned pages eligible for direct user mappings.
+pub(crate) fn init_physical_range(memory_map: &[&limine::memory_map::Entry]) {
+    use crate::mm::{virt_to_phys, PAGE_SIZE};
+    use limine::memory_map::EntryType;
+
+    let Some(geom) = framebuffer_geometry() else { return; };
+    let vaddr = LOCKFREE_FB_ADDR.load(Ordering::Acquire) as u64;
+    let Some(phys) = virt_to_phys(vaddr) else { return; };
+    let pages = geom.smem_len.div_ceil(PAGE_SIZE);
+    let Some(span) = pages.checked_mul(PAGE_SIZE) else { return; };
+    let Some(end) = phys.checked_add(span as u64) else { return; };
+    if phys == 0 || phys % PAGE_SIZE as u64 != 0 {
+        return;
+    }
+    if memory_map.iter().any(|entry| entry.entry_type == EntryType::FRAMEBUFFER
+        && entry.base <= phys && entry.base.checked_add(entry.length).is_some_and(|limit| end <= limit))
+    {
+        FB_PHYS_BASE.store(phys as usize, Ordering::Release);
     }
 }
 
-/// Returns the physical base address and byte span of the linear framebuffer.
-pub fn framebuffer_phys_and_size() -> Option<(usize, usize)> {
-    let vaddr = LOCKFREE_FB_ADDR.load(Ordering::Acquire);
-    let geom = framebuffer_geometry();
-    if vaddr == 0 || geom.smem_len == 0 {
-        return None;
-    }
-    let hhdm = crate::mm::hhdm_offset() as usize;
-    let phys = if vaddr >= hhdm { vaddr - hhdm } else { vaddr };
-    Some((phys, geom.smem_len))
+/// Returns the validated physical base and visible byte span of the linear framebuffer.
+pub fn framebuffer_phys_and_size() -> Option<(crate::mm::PhysAddr, usize)> {
+    let phys = FB_PHYS_BASE.load(Ordering::Acquire) as u64;
+    (phys != 0).then_some((phys, framebuffer_geometry()?.smem_len))
 }
 
 /// Safely reads bytes from the linear framebuffer at `offset` into `dst`.
 pub fn read_fb_bytes(offset: usize, dst: &mut [u8]) -> usize {
     let base = LOCKFREE_FB_ADDR.load(Ordering::Acquire);
-    let total = framebuffer_geometry().smem_len;
+    let Some(geom) = framebuffer_geometry() else { return 0; };
+    let total = geom.smem_len;
     if base == 0 || offset >= total || dst.is_empty() {
         return 0;
     }
@@ -413,7 +438,8 @@ pub fn read_fb_bytes(offset: usize, dst: &mut [u8]) -> usize {
 /// Safely writes bytes from `src` into the linear framebuffer at `offset`.
 pub fn write_fb_bytes(offset: usize, src: &[u8]) -> usize {
     let base = LOCKFREE_FB_ADDR.load(Ordering::Acquire);
-    let total = framebuffer_geometry().smem_len;
+    let Some(geom) = framebuffer_geometry() else { return 0; };
+    let total = geom.smem_len;
     if base == 0 || offset >= total || src.is_empty() {
         return 0;
     }

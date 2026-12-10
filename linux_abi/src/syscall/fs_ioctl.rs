@@ -40,14 +40,11 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     }
     if crate::vfs::input_dev::is_evdev_ioctl(request) {
         let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };
-        let Some(dev_idx) = crate::vfs::input_dev::device_index(&node.path) else { return -25; };
-        if (node.flags & 3) == 1 {
-            return -9;
-        }
+        let Some(input) = &node.input_file else { return -25; };
         if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
             return e;
         }
-        return crate::vfs::input_dev::ioctl_evdev(dev_idx, request, arg).map_or_else(|e| e, |v| v as i64);
+        return input.ioctl(request, arg).map_or_else(|e| e, |v| v as i64);
     }
 
     if request == crate::vfs::FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY {

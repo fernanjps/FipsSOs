@@ -60,7 +60,7 @@ def check_version(uname_out):
     m = re.search(r"^(\d+)\.(\d+)(?:\.(\d+))?-FipSOs$", uname_out.strip(), re.MULTILINE)
     assert m, f"Unexpected uname -r: {uname_out!r}"
     ver = tuple(int(g or 0) for g in m.groups())
-    assert ver == VERSION, f"Version {ver} != {VERSION}"
+    assert ver >= VERSION, f"Version {ver} < {VERSION}"
     return ver
 
 
@@ -192,7 +192,8 @@ def phase2_cold_boot_without_iso(disk_img, mib):
         assert "BOOT_MODE=INSTALLED" in hwmon, hwmon
 
         rel = shell(uart, serial, "cat /mnt/ext2/etc/fipsos-release")
-        assert "BOOT_MODE=INSTALLED" in rel and "9.4.1-FipSOs" in rel, rel
+        release = ".".join(map(str, ver))
+        assert "BOOT_MODE=INSTALLED" in rel and f'VERSION="{release}-FipSOs"' in rel, rel
         cfg = shell(uart, serial, "cat /mnt/fat0/fipsos_installed.cfg")
         assert "mode=installed" in cfg, cfg
         sdk_home = shell(uart, serial, "cat /home/user/hello_sdk.c")

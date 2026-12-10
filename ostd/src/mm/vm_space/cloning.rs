@@ -276,7 +276,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
                         let parent_leaf_frame = parent_pt_e & PTE_ADDR_MASK;
                         let leaf_flags = parent_pt_e & !PTE_ADDR_MASK;
 
-                        if parent_leaf_frame != 0 && (leaf_flags & PTE_SHARED) != 0 {
+                        if parent_leaf_frame != 0 && (leaf_flags & (PTE_SHARED | super::PTE_MMIO)) != 0 {
                             if (leaf_flags & super::PTE_MMIO) == 0 {
                                 let _ = inc_frame_ref(parent_leaf_frame);
                             }

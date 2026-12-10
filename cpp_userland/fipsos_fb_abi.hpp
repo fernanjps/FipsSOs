@@ -3,10 +3,10 @@
 
 namespace fipsos {
 
-constexpr uint64_t FB_IOCTL_GET_INFO           = 0x4600ULL;
 constexpr uint64_t FBIOGET_VSCREENINFO         = 0x4600ULL;
 constexpr uint64_t FBIOGET_FSCREENINFO         = 0x4602ULL;
 constexpr uint64_t FB_IOCTL_GET_VSCREENINFO    = 0xC0104600ULL;
+constexpr uint64_t FB_IOCTL_GET_INFO           = FB_IOCTL_GET_VSCREENINFO;
 constexpr uint64_t FB_IOCTL_PRESENT_RECT       = 0xC0104601ULL;
 constexpr uint64_t FB_IOCTL_POLL_KEY           = 0xC0104602ULL;
 constexpr uint64_t FB_IOCTL_SET_DESKTOP_MODE   = 0xC0104603ULL;

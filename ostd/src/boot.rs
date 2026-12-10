@@ -267,6 +267,7 @@ pub fn init() {
         .expect("Limine no devolvio respuesta para MemoryMapRequest.");
 
     crate::mm::init(hhdm_response.offset(), memmap_response.entries());
+    crate::fb_console::init_physical_range(memmap_response.entries());
     crate::fb_console::init_ram_backbuffer();
     crate::fb_console::update_boot_splash(35, "Activando SMP y arquitectura x86_64...");
     #[cfg(target_arch = "x86_64")]

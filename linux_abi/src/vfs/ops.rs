@@ -80,6 +80,9 @@ impl CapabilityVfs {
 
             let mut node = VfsDeviceNode::new_vmo(fd, path.clone(), meta.handle, meta.file_size, meta.is_device);
             node.flags = flags;
+            if let Some(device) = super::input_dev::device_index(&path) {
+                node.input_file = Some(Arc::new(super::input_dev::InputFile::new(device, flags)));
+            }
             node.seek_to(if (flags & O_APPEND) != 0 { meta.file_size } else { 0 });
 
             let text = if snapshot.is_some() { snapshot } else { dynamic_sysfs_text(&path)? };

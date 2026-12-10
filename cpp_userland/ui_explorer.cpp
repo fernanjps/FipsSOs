@@ -122,6 +122,7 @@ void explorer_load_directory(const char* path) noexcept {
     g_ui.exp_selected = -1;
     g_ui.exp_scroll = 0;
     g_ui.exp_preview_line_count = 0;
+    clear_image_preview();
     set_cstr(g_ui.exp_preview_title, sizeof(g_ui.exp_preview_title), "(Sin archivo seleccionado)");
 
     const int64_t dfd = fipsos::sys_openat(fipsos::AT_FDCWD, g_ui.exp_dir, fipsos::O_RDONLY, 0);
@@ -134,9 +135,11 @@ void explorer_load_directory(const char* path) noexcept {
     }
 
     uint8_t dbuf[1024];
+    bool read_ok = true;
     while (g_ui.exp_count < CompositorState::kMaxDirEntries) {
         const int64_t nbytes = fipsos::sys_getdents64(static_cast<uint64_t>(dfd), dbuf, sizeof(dbuf));
-        if (nbytes <= 0) break;
+        if (nbytes == 0) break;
+        if (nbytes < 0 || static_cast<uint64_t>(nbytes) > sizeof(dbuf)) { read_ok = false; break; }
         size_t pos = 0;
         while (pos + 20 <= static_cast<size_t>(nbytes) && g_ui.exp_count < CompositorState::kMaxDirEntries) {
             const uint16_t reclen = static_cast<uint16_t>(dbuf[pos + 16]) |
@@ -164,6 +167,13 @@ void explorer_load_directory(const char* path) noexcept {
         }
     }
     fipsos::sys_close(static_cast<uint64_t>(dfd));
+    if (!read_ok && g_ui.exp_count == 0) {
+        set_cstr(g_ui.exp_status, sizeof(g_ui.exp_status), "No se pudo leer el directorio");
+        write_stdout_str("[ui_explorer] dir=");
+        write_stdout_str(g_ui.exp_dir);
+        write_stdout_str(" (unreadable)\n");
+        return;
+    }
 
     char nbuf[16];
     fmt_u32(nbuf, 0, static_cast<uint32_t>(g_ui.exp_count), sizeof(nbuf));

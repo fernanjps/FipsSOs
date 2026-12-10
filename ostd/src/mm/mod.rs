@@ -24,7 +24,7 @@ pub use vm_space::{
     protect_user_segment, read_user_bytes, reset_user_brk, resolve_user_phys_addr,
     switch_to_vm_space, tlb_quarantine_stats, tlb_shootdown_count, try_handle_user_page_fault,
     unmap_user_pages, unmap_user_pages_checked, unmap_user_pages_with_dirty, validate_user_buffer, vm_fault_stats,
-    write_user_bytes, VmFaultStats, VmSpaceToken,
+    write_user_bytes, FbMapError, VmFaultStats, VmSpaceToken,
     USER_HEAP_BASE_VADDR, USER_HEAP_MAX_VADDR, USER_MMAP_BASE_VADDR, USER_SPACE_LOW_BASE,
     USER_STACK_DEFAULT_BASE, USER_STACK_MIN_VADDR, USER_STACK_TOP_VADDR,
 };

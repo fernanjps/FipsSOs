@@ -10,7 +10,6 @@ pub const PS2_STATUS_CMD_PORT: u16 = 0x64;
 /// PS/2 status register flags (`0x64`).
 const STATUS_OUTPUT_FULL: u8 = 1 << 0; // Bit 0: Output buffer has data ready on 0x60
 const STATUS_INPUT_BUSY: u8 = 1 << 1; // Bit 1: Input buffer busy (wait until 0 before write)
-const STATUS_AUX_DATA: u8 = 1 << 5; // Bit 5: Byte in 0x60 originated from PS/2 Mouse (AUX)
 
 /// Default framebuffer coordinate bounds (`1280x800`) and center position (`640, 400`).
 pub const DEFAULT_SCREEN_WIDTH: i32 = 1280;
@@ -102,8 +101,8 @@ impl MouseState {
     }
 
     /// Processes a single byte from the 3-byte PS/2 mouse packet stream `[flags, dx, dy]`.
-    /// Returns `Some((x, y, buttons, dx, dy, prev_buttons))` whenever a complete 3-byte packet commits.
-    fn feed_byte(&mut self, byte: u8) -> Option<(usize, usize, u8, i32, i32, u8)> {
+    /// Returns the position, buttons and relative motion when a complete packet commits.
+    fn feed_byte(&mut self, byte: u8) -> Option<(usize, usize, u8, i32, i32)> {
         match self.cycle {
             0 => {
                 // Bit 3 (0x08) must be 1 in a valid PS/2 byte-0 header; ignore X/Y overflow packets (0xC0)
@@ -134,7 +133,6 @@ impl MouseState {
                 self.x = (self.x + dx).clamp(0, self.max_x);
                 self.y = (self.y - dy_ps2).clamp(0, self.max_y);
 
-                let prev_buttons = self.buttons;
                 let new_buttons = flags & 0x07;
                 if (new_buttons & !self.buttons) != 0 {
                     self.click_count = self.click_count.wrapping_add(1);
@@ -142,16 +140,15 @@ impl MouseState {
                 self.buttons = new_buttons;
                 self.event_seq = self.event_seq.wrapping_add(1);
 
-                Some((self.x as usize, self.y as usize, self.buttons, dx, -dy_ps2, prev_buttons))
+                Some((self.x as usize, self.y as usize, self.buttons, dx, -dy_ps2))
             }
         }
     }
 
-    fn apply_delta(&mut self, dx: i32, dy: i32, buttons: u8) -> (usize, usize, u8, u8, MouseSnapshot) {
+    fn apply_delta(&mut self, dx: i32, dy: i32, buttons: u8) -> (usize, usize, u8, MouseSnapshot) {
         self.x = (self.x + dx).clamp(0, self.max_x);
         self.y = (self.y + dy).clamp(0, self.max_y);
 
-        let prev_buttons = self.buttons;
         let clean_buttons = buttons & 0x07;
         if (clean_buttons & !self.buttons) != 0 {
             self.click_count = self.click_count.wrapping_add(1);
@@ -160,7 +157,7 @@ impl MouseState {
         self.event_seq = self.event_seq.wrapping_add(1);
 
         let snap = self.snapshot();
-        (self.x as usize, self.y as usize, self.buttons, prev_buttons, snap)
+        (self.x as usize, self.y as usize, self.buttons, snap)
     }
 }
 
@@ -236,14 +233,13 @@ pub fn init() {
 /// Feeds a raw auxiliary PS/2 byte into the 3-byte mouse state machine and updates coordinates.
 /// In text TTY console mode, does not repaint pixel overlays on VRAM to prevent bus contention with typing.
 pub(crate) fn process_packet_byte(byte: u8) {
-    let committed = if let Some(mut guard) = MOUSE.try_lock() {
-        guard.feed_byte(byte)
-    } else {
-        None
-    };
-
-    if let Some((x, y, buttons, dx, dy, prev_btn)) = committed {
-        super::input_events::push_mouse_event(dx, dy, prev_btn, buttons);
+    let mut mouse = MOUSE.lock();
+    if let Some((x, y, buttons, dx, dy)) = mouse.feed_byte(byte) {
+        let changed = super::input_events::push_mouse_event(dx, dy, 0, buttons);
+        drop(mouse);
+        if changed {
+            crate::scheduler::wake_io_waiters();
+        }
         if crate::fb_console::is_desktop_mode() {
             crate::fb_console::draw_mouse_cursor_overlay(x, y, buttons);
         }
@@ -252,19 +248,7 @@ pub(crate) fn process_packet_byte(byte: u8) {
 
 /// Invoked from `__rust_mouse_irq_handler` (`IRQ12`, Vector `44` / `0x2C`).
 pub(crate) fn on_irq12() {
-    // SAFETY: Reading 8042 status (`0x64`) and auxiliary data (`0x60`) inside `IRQ12` ISR.
-    unsafe {
-        for _ in 0..6 {
-            let status = inb(PS2_STATUS_CMD_PORT);
-            if (status & (STATUS_OUTPUT_FULL | STATUS_AUX_DATA))
-                != (STATUS_OUTPUT_FULL | STATUS_AUX_DATA)
-            {
-                break;
-            }
-            let data = inb(PS2_DATA_PORT);
-            process_packet_byte(data);
-        }
-    }
+    super::keyboard::drain_ps2(6);
 }
 
 /// Drains any pending auxiliary PS/2 bytes and USB xHCI HID mouse events, returning the latest `MouseSnapshot`.
@@ -272,30 +256,13 @@ pub fn poll_state() -> MouseSnapshot {
     // Poll USB xHCI HID event ring first (safe: does not hold MOUSE lock).
     crate::bus::usb::xhci::poll_xhci_events();
 
-    // Mask local interrupts while reading 0x64/0x60 so IRQ12 cannot race the packet parser.
-    crate::arch::without_interrupts(|| {
-        // SAFETY: Checking PS/2 controller status (`0x64`) for pending auxiliary bytes (`bit 5 | bit 0`).
-        unsafe {
-            for _ in 0..24 {
-                let status = inb(PS2_STATUS_CMD_PORT);
-                if (status & (STATUS_OUTPUT_FULL | STATUS_AUX_DATA))
-                    == (STATUS_OUTPUT_FULL | STATUS_AUX_DATA)
-                {
-                    let data = inb(PS2_DATA_PORT);
-                    process_packet_byte(data);
-                } else {
-                    break;
-                }
-            }
-        }
-    });
+    super::keyboard::drain_ps2(24);
     MOUSE.lock().snapshot()
 }
 
 /// Injects a decoded USB HID Boot Mouse report (`buttons`, `dx`, `dy`, `wheel`) into the global pointer queue.
-pub fn inject_usb_hid_report(buttons: u8, dx: i8, dy: i8, _wheel: i8) -> MouseSnapshot {
-    let (x, y, btn, prev_btn, snap) = MOUSE.lock().apply_delta(dx as i32, dy as i32, buttons);
-    super::input_events::push_mouse_event(dx as i32, dy as i32, prev_btn, btn);
+pub fn inject_usb_hid_report(buttons: u8, dx: i8, dy: i8, wheel: i8) -> MouseSnapshot {
+    let (x, y, btn, snap) = inject_relative(dx as i32, dy as i32, wheel, buttons);
     if crate::fb_console::is_desktop_mode() {
         crate::fb_console::draw_mouse_cursor_overlay(x, y, btn);
     }
@@ -305,10 +272,20 @@ pub fn inject_usb_hid_report(buttons: u8, dx: i8, dy: i8, _wheel: i8) -> MouseSn
 /// Injects a synthetic relative pointer movement `(dx, dy)` and button mask (`left=1, right=2, middle=4`)
 /// so pointer events and clicks can also be tested from keyboard/console without host mouse grab.
 pub fn inject_synthetic_mouse_step(dx: i16, dy: i16, buttons: u8) -> MouseSnapshot {
-    let (x, y, btn, prev_btn, snap) = MOUSE.lock().apply_delta(dx as i32, dy as i32, buttons);
-    super::input_events::push_mouse_event(dx as i32, dy as i32, prev_btn, btn);
+    let (x, y, btn, snap) = inject_relative(dx as i32, dy as i32, 0, buttons);
     crate::fb_console::draw_mouse_cursor_overlay(x, y, btn);
     snap
+}
+
+fn inject_relative(dx: i32, dy: i32, wheel: i8, buttons: u8) -> (usize, usize, u8, MouseSnapshot) {
+    let mut mouse = MOUSE.lock();
+    let result = mouse.apply_delta(dx, dy, buttons);
+    let changed = super::input_events::push_mouse_event(dx, dy, wheel, result.2);
+    drop(mouse);
+    if changed {
+        crate::scheduler::wake_io_waiters();
+    }
+    result
 }
 
 #[inline]

@@ -177,6 +177,15 @@ void disconnect_window(FipsWindow* win) noexcept {
     win->vmo_handle = 0;
     win->fb_ptr = nullptr;
     win->fb_bytes = 0;
+    if (g_active_win == win) {
+        g_active_win = nullptr;
+        for (auto& candidate : g_win_pool) {
+            if (candidate.in_use != 0U && candidate.chan_handle != 0U) {
+                g_active_win = &candidate;
+                break;
+            }
+        }
+    }
 }
 
 bool alloc_surface_vmo(uint16_t w, uint16_t h, int64_t& out_vmo, int64_t& out_mapped,
@@ -467,8 +476,10 @@ int fips_clipboard_set(FipsWindow* win, const char* text, uint32_t len) {
     if (len > 0U) {
         copy_mem(clip_pay + sizeof(ch), text, len);
     }
-    return send_pkt(win->chan_handle, FIPS_WM_OP_CLIPBOARD_SET, win->win_id,
-                    clip_pay, static_cast<uint32_t>(sizeof(ch)) + len);
+    const int sent = send_pkt(win->chan_handle, FIPS_WM_OP_CLIPBOARD_SET, win->win_id,
+                              clip_pay, static_cast<uint32_t>(sizeof(ch)) + len);
+    if (sent == -32) disconnect_window(win);
+    return sent;
 }
 
 int fips_clipboard_get(FipsWindow* win, char* out_buf, uint32_t cap) {
@@ -520,15 +531,6 @@ void fips_win_destroy(FipsWindow* win) {
     }
     disconnect_window(win);
     zero_mem(win, sizeof(FipsWindow));
-    if (g_active_win == win) {
-        g_active_win = nullptr;
-        for (size_t i = 0; i < kMaxClientWindows; ++i) {
-            if (g_win_pool[i].in_use != 0U) {
-                g_active_win = &g_win_pool[i];
-                break;
-            }
-        }
-    }
 }
 
 } // extern "C"

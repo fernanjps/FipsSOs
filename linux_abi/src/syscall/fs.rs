@@ -42,6 +42,10 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         if let Some(event) = &node.eventfd {
             return event.read(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
         }
+        if let Some(input) = &node.input_file {
+            if proc_node.is_none() { return -9; }
+            return input.read(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
+        }
         if len == 0 {
             return 0;
         }
@@ -55,11 +59,7 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         }
         if node.path == crate::vfs::fb_dev::PATH_FB0 {
             if let Err(e) = super::sandbox::check_raw_fb_sandbox() { return e as isize; }
-            return crate::vfs::fb_dev::handle_fd_rw(slot, fd, proc_node, &node, user_buf_vaddr, len, false);
-        }
-        if let Some(dev_idx) = crate::vfs::input_dev::device_index(&node.path) {
-            if proc_node.is_none() || (node.flags & 3) == 1 { return -9; }
-            return crate::vfs::input_dev::transfer_read(dev_idx, user_buf_vaddr, len, (node.status_flags() & 0x800) != 0);
+            return crate::vfs::fb_dev::handle_fd_rw(&node, proc_node.is_some(), user_buf_vaddr, len, false);
         }
     }
 
@@ -364,6 +364,9 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         if let Some(event) = &node.eventfd {
             return event.write(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
         }
+        if node.input_file.is_some() {
+            return if proc_node.is_none() || node.flags & 3 == 0 { -9 } else { -95 };
+        }
         if len == 0 {
             return 0;
         }
@@ -373,7 +376,7 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         }
         if node.path == crate::vfs::fb_dev::PATH_FB0 {
             if let Err(e) = super::sandbox::check_raw_fb_sandbox() { return e as isize; }
-            return crate::vfs::fb_dev::handle_fd_rw(slot, fd, proc_node, &node, user_buf_vaddr, len, true);
+            return crate::vfs::fb_dev::handle_fd_rw(&node, proc_node.is_some(), user_buf_vaddr, len, true);
         }
     }
 
@@ -536,14 +539,14 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     }
     if let Some(pnode) = proc_node.clone() {
         if pnode.path == crate::vfs::fb_dev::PATH_FB0 {
+            let _io = crate::vfs::fb_dev::lock_file_io();
             let next = crate::vfs::fb_dev::lseek_fb0(pnode.position(), offset, whence);
             if next >= 0 {
                 pnode.seek_to(next as usize);
-                update_process_node(slot, fd, pnode);
             }
             return next;
         }
-        if crate::vfs::input_dev::device_index(&pnode.path).is_some() {
+        if pnode.input_file.is_some() {
             return -29;
         }
     }

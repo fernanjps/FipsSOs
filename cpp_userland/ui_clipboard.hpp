@@ -22,10 +22,10 @@ inline void log_clipboard_op(const char* verb, size_t len) noexcept {
     char msg[64];
     constexpr char pfx[] = "[ui_clipboard] ";
     size_t pos = 0;
-    for (size_t i = 0; pfx[i] != '\0' && pos + 1 < sizeof(msg); ++i) msg[pos++] = pfx[i];
-    for (size_t i = 0; verb != nullptr && verb[i] != '\0' && pos + 1 < sizeof(msg); ++i) msg[pos++] = verb[i];
+    for (size_t i = 0; pfx[i] != '\0'; ++i) msg[pos++] = pfx[i];
+    for (size_t i = 0; verb != nullptr && verb[i] != '\0' && pos + 2 < sizeof(msg); ++i) msg[pos++] = verb[i];
     constexpr char mid[] = " len=";
-    for (size_t i = 0; mid[i] != '\0' && pos + 1 < sizeof(msg); ++i) msg[pos++] = mid[i];
+    for (size_t i = 0; mid[i] != '\0' && pos + 2 < sizeof(msg); ++i) msg[pos++] = mid[i];
     char digits[24];
     size_t dc = 0;
     size_t v = len;

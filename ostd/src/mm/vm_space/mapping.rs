@@ -2,7 +2,7 @@
 
 use super::super::{
     frame::{allocate_frame, deallocate_frame, frame_refcount},
-    phys_to_virt, DmaBuffer, PhysAddr, VirtAddr, PAGE_SIZE,
+    phys_to_virt, DmaBuffer, VirtAddr, PAGE_SIZE,
 };
 use super::{
     active_cr3, register_user_region, tlb, with_active_vm_space, MappedVmoCacheEntry,
@@ -135,8 +135,12 @@ fn map_user_pages_with_preserve(
             let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
             let _pages = super::COW_PAGE_LOCK.lock();
             // Reuse existing anonymous frame ONLY when refcount == 1 (preserve prior PT_LOAD tail when requested).
-            let frame_paddr = match unsafe { lookup_existing_user_4k_frame(page_vaddr) } {
-                Some(existing_paddr) => {
+            let frame_paddr = match unsafe { lookup_existing_user_4k_leaf(page_vaddr) } {
+                Some(leaf) => {
+                    if leaf & super::PTE_MMIO != 0 {
+                        return Err("El mapeo MMIO requiere desmapeo explicito");
+                    }
+                    let existing_paddr = leaf & super::PTE_ADDR_MASK;
                     changed_existing = true;
                     if frame_refcount(existing_paddr) == 1 {
                         if !preserve_existing {
@@ -367,44 +371,12 @@ pub fn unmap_user_pages(vaddr: VirtAddr, len: usize) -> Result<(), &'static str>
     unmap_user_pages_checked(vaddr, len).map(|_| ())
 }
 
-/// Returns the physical frame backing `user_vaddr` if an anonymous 4 KiB `PTE_USER` leaf entry
-/// is already present in `CR3`.
-unsafe fn lookup_existing_user_4k_frame(user_vaddr: VirtAddr) -> Option<PhysAddr> {
-    const PTE_PRESENT: u64 = 1 << 0;
-    const PTE_USER: u64 = 1 << 2;
-    const PTE_HUGE: u64 = 1 << 7;
-    const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-
-    let cr3: u64;
-    // SAFETY: Reading CR3 in Ring 0.
-    unsafe {
-        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-    }
-
-    let mut table_ptr = phys_to_virt(cr3 & PTE_ADDR_MASK) as *const u64;
-    let indices = [
-        ((user_vaddr >> 39) & 0x1FF) as usize,
-        ((user_vaddr >> 30) & 0x1FF) as usize,
-        ((user_vaddr >> 21) & 0x1FF) as usize,
-    ];
-
-    for &idx in &indices {
-        // SAFETY: Reading valid page-table entry via HHDM.
-        let entry = unsafe { core::ptr::read_volatile(table_ptr.add(idx)) };
-        if (entry & PTE_PRESENT) == 0 || (entry & PTE_HUGE) != 0 {
-            return None;
-        }
-        table_ptr = phys_to_virt(entry & PTE_ADDR_MASK) as *const u64;
-    }
-
-    let pt_idx = ((user_vaddr >> 12) & 0x1FF) as usize;
-    // SAFETY: Reading leaf PTE in PT.
-    let leaf = unsafe { core::ptr::read_volatile(table_ptr.add(pt_idx)) };
-    if (leaf & (PTE_PRESENT | PTE_USER)) == (PTE_PRESENT | PTE_USER) {
-        Some(leaf & PTE_ADDR_MASK)
-    } else {
-        None
-    }
+/// Reads the current 4 KiB leaf while the caller holds `COW_PAGE_LOCK`.
+unsafe fn lookup_existing_user_4k_leaf(user_vaddr: VirtAddr) -> Option<u64> {
+    const REQUIRED: u64 = super::PTE_PRESENT | (1 << 2);
+    let ptr = unsafe { super::cow_fault::lookup_user_leaf_pte_mut(active_cr3(), user_vaddr) }?;
+    let leaf = unsafe { core::ptr::read_volatile(ptr) };
+    (leaf & REQUIRED == REQUIRED).then_some(leaf)
 }
 
 /// Applies final strict `W^X` (`Write XOR Execute`) hardware page protections to a mapped
@@ -441,12 +413,17 @@ pub fn protect_user_segment(
         super::cow_fault::ensure_writable_user_range(page_aligned_start, total_aligned_bytes)?;
     }
 
-    for i in 0..num_pages {
-        let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
+    let cr3 = active_cr3();
+    {
         let _pages = super::COW_PAGE_LOCK.lock();
-        // SAFETY: Updating PTE flags and flushing TLB for a mapped Lower-Half user page.
-        unsafe {
-            protect_user_4k_page(page_vaddr, writable, executable)?;
+        let addresses = (0..num_pages).map(|i| page_aligned_start + (i * PAGE_SIZE) as u64);
+        // Check the entire range before making any changes to its permissions.
+        for addr in addresses.clone() {
+            unsafe { super::page_table::check_user_page_protection(cr3, addr, writable, executable)?; }
+        }
+        for addr in addresses {
+            // SAFETY: The preceding pass verified all leaves under the same page lock.
+            unsafe { super::page_table::protect_user_4k_page(cr3, addr, writable, executable); }
         }
     }
 
@@ -457,4 +434,4 @@ pub fn protect_user_segment(
     Ok(())
 }
 
-pub(crate) use super::page_table::{map_user_4k_page_with_flags, protect_user_4k_page};
+pub(crate) use super::page_table::map_user_4k_page_with_flags;

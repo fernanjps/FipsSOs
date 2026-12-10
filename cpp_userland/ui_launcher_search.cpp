@@ -5,6 +5,7 @@
 #include "ui_relief_fx.hpp"
 #include "ui_wm.hpp"
 #include "ui_explorer.hpp"
+#include "ui_explorer_sidebar.hpp"
 #include "ui_split_dock.hpp"
 #include "ui_apps.hpp"
 #include "ui_live_monitor.hpp"
@@ -17,6 +18,7 @@ namespace {
 constexpr int kCatCount = 5;
 constexpr const char* kCatNames[kCatCount] = {"Todos", "Sistema", "Dev", "Red", "Media"};
 constexpr int kMaxShowItems = 10;
+constexpr int kMaxMatches = kMaxStartApps + CompositorState::kMaxRecents;
 
 int s_active_cat = 0;
 int s_selected_idx = 0;
@@ -58,11 +60,13 @@ int app_category(const StartAppEntry& e) noexcept {
 
 bool matches_app(int app_idx) noexcept {
     const StartAppEntry& e = app_manifest_get(app_idx);
-    if (s_active_cat != 0 && app_category(e) != s_active_cat) return false;
+    const int category = app_category(e);
+    if (s_active_cat != 0 && category != s_active_cat) return false;
     if (g_ui.start_query_len == 0) return true;
     return contains_ci(e.title, g_ui.start_query) ||
            contains_ci(e.keywords, g_ui.start_query) ||
-           contains_ci(kCatNames[app_category(e)], g_ui.start_query);
+           contains_ci(e.exec_path, g_ui.start_query) ||
+           contains_ci(kCatNames[category], g_ui.start_query);
 }
 
 int collect_matches(MatchItem* out, int cap) noexcept {
@@ -71,7 +75,7 @@ int collect_matches(MatchItem* out, int cap) noexcept {
     for (int i = 0; i < app_cnt && n < cap; ++i) {
         if (matches_app(i)) out[n++] = MatchItem{false, i};
     }
-    if (s_active_cat == 0 || g_ui.start_query_len > 0) {
+    if (s_active_cat == 0) {
         for (int i = 0; i < g_ui.recent_count && n < cap; ++i) {
             if (g_ui.start_query_len == 0 || contains_ci(g_ui.recents[i].name, g_ui.start_query) ||
                 contains_ci(g_ui.recents[i].path, g_ui.start_query)) {
@@ -104,12 +108,12 @@ void launch_app_entry(int app_idx) noexcept {
         uint64_t sflags = 0;
         if (!app_manifest_spawn_flags_for_path(e.exec_path, sflags)) {
             set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Perfil de capacidades invalido");
-            return;
-        }
-        if (fipsos::sys_fips_spawn(e.exec_path, nullptr, nullptr, sflags) > 0) {
+        } else if (fipsos::sys_fips_spawn(e.exec_path, nullptr, nullptr, sflags) > 0) {
             g_ui.app_launches += 1U;
             size_t p = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), 0, "IPC Spawn: ");
             fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), p, e.title);
+        } else {
+            set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "No se pudo iniciar la aplicacion");
         }
         compose_all_to_backbuf();
         flip_full();
@@ -128,10 +132,14 @@ void launch_match(const MatchItem& m) noexcept {
     if (m.idx < 0 || m.idx >= g_ui.recent_count) return;
     char path_copy[72];
     set_cstr(path_copy, sizeof(path_copy), g_ui.recents[m.idx].path);
+    const char* name = path_copy;
+    for (const char* p = path_copy; *p != '\0'; ++p) {
+        if (*p == '/') name = p + 1;
+    }
     g_ui.start_open = false;
     g_ui.start_query[0] = '\0';
     g_ui.start_query_len = 0;
-    ipc_server_spawn_editor(path_copy, false);
+    if (!explorer_open_associated(path_copy, name)) ipc_server_spawn_editor(path_copy, false);
     compose_all_to_backbuf();
     flip_full();
 }
@@ -140,6 +148,12 @@ void repaint_launcher() noexcept {
     int sx = 0, sy = 0, sw = 0, sh = 0;
     launcher_rect(sx, sy, sw, sh);
     repaint_and_flip(Rect{sx - 6, sy - 6, sw + 14, sh + 16});
+}
+
+int first_visible_match(int count) noexcept {
+    if (count == 0) return 0;
+    s_selected_idx = clamp_i(s_selected_idx, 0, count - 1);
+    return (s_selected_idx / kMaxShowItems) * kMaxShowItems;
 }
 
 } // namespace
@@ -176,16 +190,17 @@ void launcher_draw() noexcept {
         draw_unified_pill(cx, sy + 54, cat_w, 24, kCatNames[c], s_active_cat == c, hov, t);
     }
 
-    MatchItem items[kMaxShowItems];
-    const int n = collect_matches(items, kMaxShowItems);
-    s_selected_idx = (n > 0) ? clamp_i(s_selected_idx, 0, n - 1) : 0;
+    MatchItem items[kMaxMatches];
+    const int n = collect_matches(items, kMaxMatches);
+    const int first = first_visible_match(n);
+    const int last = min_i(n, first + kMaxShowItems);
 
     const int grid_y = sy + 88;
     const int col_w = (sw - 40) / 2;
     const int row_h = 52;
-    for (int i = 0; i < n; ++i) {
-        const int col = i % 2;
-        const int row = i / 2;
+    for (int i = first; i < last; ++i) {
+        const int col = (i - first) % 2;
+        const int row = (i - first) / 2;
         const int rx = sx + 16 + col * (col_w + 8);
         const int ry = grid_y + row * (row_h + 6);
         const bool sel = (i == s_selected_idx);
@@ -214,7 +229,14 @@ void launcher_draw() noexcept {
     }
 
     fill_rect(sx + 16, sy + sh - 48, sw - 32, 1, t.divider);
-    draw_text("FipSOs v9.5", sx + 18, sy + sh - 30, t.accent_text);
+    draw_text("FipSOs v9.5.1", sx + 18, sy + sh - 30, t.accent_text);
+    if (n > kMaxShowItems) {
+        const int py = sy + sh - 39;
+        const bool hover_prev = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx + 146, py, 34, 27);
+        const bool hover_next = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx + 184, py, 34, 27);
+        if (first > 0) draw_unified_pill(sx + 146, py, 34, 27, "<", false, hover_prev, t);
+        if (last < n) draw_unified_pill(sx + 184, py, 34, 27, ">", false, hover_next, t);
+    }
     draw_button(sx + 234, sy + sh - 39, 102, 27, "Volver TTY", t.bg_card, t.border_subtle, t.text_primary);
     draw_button(sx + 342, sy + sh - 39, 96,  27, "Reiniciar",  0x332418U, 0xF59E0BU, 0xFEF3C7U);
     draw_button(sx + 444, sy + sh - 39, 98,  27, "Apagar",     0x3A1722U, 0xF43F5EU, 0xFFE4E6U);
@@ -222,54 +244,44 @@ void launcher_draw() noexcept {
 
 bool launcher_handle_key(uint8_t key) noexcept {
     if (!g_ui.start_open) return false;
-    MatchItem items[kMaxShowItems];
-    const int n = collect_matches(items, kMaxShowItems);
+    MatchItem items[kMaxMatches];
     if (key == '\n' || key == '\r') {
-        if (n > 0) {
-            launch_match(items[clamp_i(s_selected_idx, 0, n - 1)]);
-        } else {
-            g_ui.start_open = false;
-            compose_all_to_backbuf();
-            flip_full();
-        }
+        const int n = collect_matches(items, kMaxMatches);
+        if (n > 0) launch_match(items[clamp_i(s_selected_idx, 0, n - 1)]);
         return true;
     }
     if (key == 0x08U || key == 0x7FU) {
         if (g_ui.start_query_len > 0) g_ui.start_query[--g_ui.start_query_len] = '\0';
     } else if (key == '\t') {
         s_active_cat = (s_active_cat + 1) % kCatCount;
-    } else if (key >= 0x20U && key <= 0x7EU && g_ui.start_query_len + 1 < 32) {
+    } else if (key >= 0x20U && key <= 0x7EU) {
+        if (g_ui.start_query_len + 1 >= static_cast<int>(sizeof(g_ui.start_query))) return true;
         g_ui.start_query[g_ui.start_query_len++] = static_cast<char>(key);
         g_ui.start_query[g_ui.start_query_len] = '\0';
     } else {
         return false;
     }
     s_selected_idx = 0;
-    const int next_n = collect_matches(items, kMaxShowItems);
+    g_ui.hover_start_tile = -1;
+    const int next_n = collect_matches(items, kMaxMatches);
     log_filter_trace(next_n);
     repaint_launcher();
     return true;
 }
 
 bool launcher_handle_arrow(char dir) noexcept {
-    if (!g_ui.start_open) return false;
-    MatchItem items[kMaxShowItems];
-    const int n = collect_matches(items, kMaxShowItems);
-    if (n <= 0) {
-        if (dir == 'C' || dir == 'D') {
-            s_active_cat = (s_active_cat + (dir == 'C' ? 1 : kCatCount - 1)) % kCatCount;
-            log_filter_trace(collect_matches(items, kMaxShowItems));
-            repaint_launcher();
-        }
-        return true;
-    }
-    int next = s_selected_idx;
-    if (dir == 'A') next = (next >= 2) ? (next - 2) : (n - 1);
-    else if (dir == 'B') next = (next + 2 < n) ? (next + 2) : (next % 2);
-    else if (dir == 'D') next = (next + n - 1) % n;
-    else if (dir == 'C') next = (next + 1) % n;
-    else return false;
-    s_selected_idx = clamp_i(next, 0, n - 1);
+    if (!g_ui.start_open || dir < 'A' || dir > 'D') return false;
+    MatchItem items[kMaxMatches];
+    const int n = collect_matches(items, kMaxMatches);
+    if (n == 0) return true;
+    const int prev = clamp_i(s_selected_idx, 0, n - 1);
+    const int col = prev % 2;
+    const int last_in_col = n - 1 - ((n - 1 - col) % 2);
+    if (dir == 'A') s_selected_idx = (prev >= 2) ? (prev - 2) : last_in_col;
+    else if (dir == 'B') s_selected_idx = (prev + 2 < n) ? (prev + 2) : col;
+    else if (dir == 'D') s_selected_idx = (prev + n - 1) % n;
+    else s_selected_idx = (prev + 1) % n;
+    g_ui.hover_start_tile = -1;
     repaint_launcher();
     return true;
 }
@@ -298,19 +310,31 @@ bool launcher_handle_left_click(int mx, int my) noexcept {
         if (pt_in_rect(mx, my, sx + 16 + c * (cat_w + 6), sy + 54, cat_w, 24)) {
             s_active_cat = c;
             s_selected_idx = 0;
-            MatchItem items[kMaxShowItems];
-            log_filter_trace(collect_matches(items, kMaxShowItems));
+            g_ui.hover_start_tile = -1;
+            MatchItem items[kMaxMatches];
+            log_filter_trace(collect_matches(items, kMaxMatches));
             repaint_launcher();
             return true;
         }
     }
-    MatchItem items[kMaxShowItems];
-    const int n = collect_matches(items, kMaxShowItems);
+    MatchItem items[kMaxMatches];
+    const int n = collect_matches(items, kMaxMatches);
+    const int first = first_visible_match(n);
+    const int last = min_i(n, first + kMaxShowItems);
+    int page = first;
+    if (first > 0 && pt_in_rect(mx, my, sx + 146, sy + sh - 39, 34, 27)) page -= kMaxShowItems;
+    if (last < n && pt_in_rect(mx, my, sx + 184, sy + sh - 39, 34, 27)) page += kMaxShowItems;
+    if (page != first) {
+        s_selected_idx = page;
+        g_ui.hover_start_tile = -1;
+        repaint_launcher();
+        return true;
+    }
     const int grid_y = sy + 88;
     const int col_w = (sw - 40) / 2;
-    for (int i = 0; i < n; ++i) {
-        const int rx = sx + 16 + (i % 2) * (col_w + 8);
-        const int ry = grid_y + (i / 2) * 58;
+    for (int i = first; i < last; ++i) {
+        const int rx = sx + 16 + ((i - first) % 2) * (col_w + 8);
+        const int ry = grid_y + ((i - first) / 2) * 58;
         if (pt_in_rect(mx, my, rx, ry, col_w, 52)) {
             launch_match(items[i]);
             return true;
@@ -320,15 +344,18 @@ bool launcher_handle_left_click(int mx, int my) noexcept {
 }
 
 void launcher_update_hover(int mx, int my) noexcept {
+    if (!g_ui.start_open) return;
     int sx = 0, sy = 0, sw = 0, sh = 0;
     launcher_rect(sx, sy, sw, sh);
-    MatchItem items[kMaxShowItems];
-    const int n = collect_matches(items, kMaxShowItems);
+    MatchItem items[kMaxMatches];
+    const int n = collect_matches(items, kMaxMatches);
+    const int first = first_visible_match(n);
+    const int last = min_i(n, first + kMaxShowItems);
     int nt = -1;
     const int col_w = (sw - 40) / 2;
-    for (int i = 0; i < n; ++i) {
-        const int rx = sx + 16 + (i % 2) * (col_w + 8);
-        const int ry = sy + 88 + (i / 2) * 58;
+    for (int i = first; i < last; ++i) {
+        const int rx = sx + 16 + ((i - first) % 2) * (col_w + 8);
+        const int ry = sy + 88 + ((i - first) / 2) * 58;
         if (pt_in_rect(mx, my, rx, ry, col_w, 52)) { nt = i; break; }
     }
     if (nt != g_ui.hover_start_tile) {

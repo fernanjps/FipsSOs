@@ -1,4 +1,4 @@
-# FipSOs Native SDK (`v9.5`)
+# FipSOs Native SDK (`v9.5.1`)
 
 El **FipSOs SDK** agrupa librerías estáticas modulares en C11/C++20 bajo `libs/` compiladas con `-Wall -Wextra -Werror`:
 
@@ -35,7 +35,7 @@ El **FipSOs SDK** agrupa librerías estáticas modulares en C11/C++20 bajo `libs
    - Portapapeles IPC global acotado a **16 KiB** (`FIPS_WM_CLIP_MAX = 16384U`, opcodes `FIPS_IPC_CLIPBOARD_SET` / `FIPS_IPC_CLIPBOARD_GET`) con API C (`fips_clipboard_set(win, text, len)` / `fips_clipboard_get(win, buf, cap)`) y sobrecarga C++20 directa (`fips_clipboard_set(text, len)` / `fips_clipboard_get(out, cap)`), compartida entre Editor (`Ctrl+C`/`V`), Terminal PTY (`Ctrl+Shift+C`/`V`, manteniendo `Ctrl+C`=`SIGINT`) y `FipSBrowser` (`Ctrl+C`/`V`).
 
 8. **Puente Gráfico y Entrada Estándar Linux (`/dev/fb0` + `/dev/input/event0..1`, `v9.5`):**
-   - `/dev/fb0`: `FBIOGET_VSCREENINFO` (`0x4600`, `160 B`), `FBIOGET_FSCREENINFO` (`0x4602`, `80 B`, `id="FipSOs-FB"`), `read`/`write`/`lseek` acotados y `mmap(MAP_SHARED)` directo sobre VRAM MMIO marcado `PTE_MMIO` (`UsedFr delta = +0 frames` en `munmap` / exit). Los compositores internos reservan su VMO de doble búfer mediante `FB_IOCTL_MAP_BACKBUF`.
+   - `/dev/fb0`: `FBIOGET_VSCREENINFO` (`0x4600`, `160 B`), `FBIOGET_FSCREENINFO` (`0x4602`, `80 B`, `id="FipSOs-FB"`), `read`/`write`/`lseek` acotados y `mmap(MAP_SHARED)` directo sobre VRAM MMIO marcado `PTE_MMIO` (`UsedFr delta = +0 frames` en `munmap` / exit). Los compositores internos reservan su VMO de doble búfer mediante `FB_IOCTL_MAP_BACKBUF`. Los clientes FipSOs que usaban `FB_IOCTL_GET_INFO` con un búfer de `64 B` deben recompilar con el SDK actualizado para usar `0xC0104600`.
    - `/dev/input/event0` (teclado) y `/dev/input/event1` (ratón): cola circular *heap-free* con códigos Linux `KEY_*` reales en pulsación (`value=1`), repetición (`value=2`) y liberación (`value=0`) + `EV_SYN/SYN_REPORT`, `EV_REL`/`BTN_*`, registros exactos `struct input_event` (`24 B`), `O_NONBLOCK` (`-EAGAIN`), `poll`/`epoll` (`POLLIN`) e ioctls `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME` y `EVIOCGBIT`.
 
 ## Ejemplo de Compilación

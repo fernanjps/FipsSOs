@@ -14,6 +14,8 @@ use ostd::arch::syscall::{read_user_bytes, write_user_bytes, SyscallAction, Trap
 use ostd::mm::validate_user_buffer;
 use ostd::sync::SpinLock;
 
+use crate::vfs::eventfd::EventFd;
+use crate::vfs::input_dev::InputFile;
 use crate::vfs::{get_process_node, insert_process_fd, FD_STDERR, FD_STDIN, FD_STDOUT};
 use super::GLOBAL_VFS;
 
@@ -37,6 +39,29 @@ enum WatchSource {
     Descriptor,
     Socket(u64),
     EventFd(usize),
+    Input(usize),
+}
+
+#[derive(Clone)]
+enum WatchFile {
+    EventFd(Weak<EventFd>),
+    Input(Weak<InputFile>),
+}
+
+impl WatchFile {
+    fn is_open(&self) -> bool {
+        match self {
+            Self::EventFd(file) => file.strong_count() != 0,
+            Self::Input(file) => file.strong_count() != 0,
+        }
+    }
+
+    fn readiness(&self) -> Option<(u32, [u64; 2])> {
+        match self {
+            Self::EventFd(file) => Some(file.upgrade()?.readiness()),
+            Self::Input(file) => Some(file.upgrade()?.readiness()),
+        }
+    }
 }
 
 type WatchKey = (i32, WatchSource);
@@ -48,7 +73,7 @@ struct EpollEntry {
     armed: bool,
     last_ready: u32,
     event_epochs: [u64; 2],
-    eventfd: Option<Weak<crate::vfs::eventfd::EventFd>>,
+    file: Option<WatchFile>,
 }
 
 struct EpollInstance {
@@ -107,7 +132,9 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
         return 0;
     }
     let fd_u = fd as u64;
-    let node_opt = get_process_node(slot, fd_u).or_else(|| GLOBAL_VFS.lock().get_node(fd_u).cloned());
+    let process_node = get_process_node(slot, fd_u);
+    let owned = process_node.is_some();
+    let node_opt = process_node.or_else(|| GLOBAL_VFS.lock().get_node(fd_u).cloned());
     let Some(node) = node_opt else {
         return if fd_u <= FD_STDERR {
             if fd_u == FD_STDIN {
@@ -128,6 +155,13 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
     }
     if let Some(event) = &node.eventfd {
         return event.readiness().0;
+    }
+    if let Some(input) = &node.input_file {
+        if !owned {
+            return POLLNVAL;
+        }
+        ostd::arch::x86_64::input_events::poll_hardware();
+        return input.readiness().0;
     }
     if let Some(ref pipe) = node.pipe {
         let p = pipe.lock();
@@ -160,16 +194,19 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
             .get(&eid)
             .map(|inst| {
                 inst.entries.iter().filter(|(_, entry)| entry.armed).map(|(&key, entry)| {
-                    (key, (entry.events & 0x0FFF_FFFF) | POLLERR | POLLHUP, entry.eventfd.clone())
+                    (key, (entry.events & 0x0FFF_FFFF) | POLLERR | POLLHUP, entry.file.clone())
                 }).collect()
             })
             .unwrap_or_default();
-        for ((wfd, source), mask, eventfd) in watched {
+        for ((wfd, source), mask, file) in watched {
+            if matches!(source, WatchSource::Input(_)) {
+                ostd::arch::x86_64::input_events::poll_hardware();
+            }
             let ready = match source {
                 WatchSource::Descriptor => poll_fd_inner(slot, wfd, depth + 1),
                 WatchSource::Socket(sid) => ostd::net::socket_poll_events(sid),
-                WatchSource::EventFd(_) => eventfd.and_then(|event| event.upgrade())
-                    .map_or(0, |event| event.readiness().0),
+                WatchSource::EventFd(_) | WatchSource::Input(_) => file
+                    .and_then(|file| file.readiness()).map_or(0, |(mask, _)| mask),
             };
             if ready & mask != 0 {
                 return POLLIN;
@@ -179,10 +216,6 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
     }
     if fd_u == FD_STDIN && node.is_device {
         return if ostd::arch::x86_64::keyboard::has_pending_key() { POLLIN } else { 0 };
-    }
-    if let Some(dev_idx) = crate::vfs::input_dev::device_index(&node.path) {
-        ostd::arch::x86_64::input_events::poll_hardware();
-        return if ostd::arch::x86_64::input_events::has_pending(dev_idx) { POLLIN } else { 0 };
     }
     if fd_u == FD_STDOUT || fd_u == FD_STDERR {
         return POLLOUT;
@@ -270,8 +303,9 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
         (0, 0)
     };
 
-    let node = get_process_node(slot, fd as u64)
-        .or_else(|| GLOBAL_VFS.lock().get_node(fd as u64).cloned());
+    let process_node = get_process_node(slot, fd as u64);
+    let owned = process_node.is_some();
+    let node = process_node.or_else(|| GLOBAL_VFS.lock().get_node(fd as u64).cloned());
     if node.is_none() && fd as u64 > FD_STDERR {
         return -9;
     }
@@ -280,17 +314,23 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
         return -9;
     }
     let eventfd = node.as_ref().and_then(|node| node.eventfd.as_ref());
-    let source = if let Some(event) = eventfd {
-        WatchSource::EventFd(Arc::as_ptr(event) as usize)
+    let input_file = node.as_ref().and_then(|node| node.input_file.as_ref());
+    let (source, watch) = if let Some(event) = eventfd {
+        (WatchSource::EventFd(Arc::as_ptr(event) as usize), Some(WatchFile::EventFd(Arc::downgrade(event))))
+    } else if let Some(input) = input_file {
+        if !owned {
+            return -9;
+        }
+        (WatchSource::Input(Arc::as_ptr(input) as usize), Some(WatchFile::Input(Arc::downgrade(input))))
     } else {
-        socket.map_or(WatchSource::Descriptor, WatchSource::Socket)
+        (socket.map_or(WatchSource::Descriptor, WatchSource::Socket), None)
     };
     let key = (fd, source);
     let mut instances = EPOLL_INSTANCES.lock();
     let Some(inst) = instances.get_mut(&eid) else {
         return -9;
     };
-    inst.entries.retain(|_, entry| entry.eventfd.as_ref().is_none_or(|event| event.strong_count() != 0));
+    inst.entries.retain(|_, entry| entry.file.as_ref().is_none_or(WatchFile::is_open));
     match op {
         EPOLL_CTL_ADD => {
             if inst.entries.contains_key(&key) {
@@ -305,7 +345,7 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
                     armed: true,
                     last_ready: 0,
                     event_epochs: [0; 2],
-                    eventfd: eventfd.map(Arc::downgrade),
+                    file: watch,
                 },
             );
             0
@@ -362,7 +402,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
         let Some(inst) = instances.get_mut(&eid) else {
             return -9;
         };
-        inst.entries.retain(|_, entry| entry.eventfd.as_ref().is_none_or(|event| event.strong_count() != 0));
+        inst.entries.retain(|_, entry| entry.file.as_ref().is_none_or(WatchFile::is_open));
         inst.entries.iter().filter(|(_, entry)| entry.armed)
             .map(|(&key, entry)| (key, entry.revision)).collect()
     };
@@ -373,13 +413,17 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
             WatchSource::Descriptor => poll_fd_inner(slot, fd, 0),
             WatchSource::Socket(sid) => ostd::net::socket_poll_events(sid),
             WatchSource::EventFd(_) => 0,
+            WatchSource::Input(_) => {
+                ostd::arch::x86_64::input_events::poll_hardware();
+                0
+            }
         };
         let mut instances = EPOLL_INSTANCES.lock();
         let Some(entry) = instances.get_mut(&eid).and_then(|inst| inst.entries.get_mut(&key)) else { continue; };
         if !entry.armed || entry.revision != revision { continue; }
-        let (raw, epochs) = if let Some(event) = &entry.eventfd {
-            let Some(event) = event.upgrade() else { continue; };
-            event.readiness()
+        let (raw, epochs) = if let Some(file) = &entry.file {
+            let Some(readiness) = file.readiness() else { continue; };
+            readiness
         } else {
             (raw, [0; 2])
         };

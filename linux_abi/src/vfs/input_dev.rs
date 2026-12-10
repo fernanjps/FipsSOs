@@ -1,8 +1,16 @@
 #![forbid(unsafe_code)]
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use ostd::arch::syscall::write_user_bytes;
-use ostd::arch::x86_64::input_events::{self, RawInputEvent, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_KEY, EV_REL, EV_SYN, REL_X, REL_Y};
-use ostd::mm::validate_user_buffer;
+use ostd::arch::x86_64::input_events::{
+    self, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_KEY, EV_REL, EV_SYN, INPUT_EVENT_BYTES, REL_WHEEL,
+    REL_X, REL_Y,
+};
+use ostd::sync::IoMutex;
+
+use crate::syscall::epoll::{POLLERR, POLLIN};
+use crate::syscall::fs::PIPE_RETRY_SENTINEL;
 
 pub const PATH_EVENT0: &str = "/dev/input/event0";
 pub const PATH_EVENT1: &str = "/dev/input/event1";
@@ -10,8 +18,9 @@ pub const PATH_EVENT1: &str = "/dev/input/event1";
 const EV_VERSION: u32 = 0x0001_0001;
 const BUS_I8042: u16 = 0x11;
 const BUS_USB: u16 = 0x03;
+const KEY_BITMAP_BYTES: usize = 96; // KEY_MAX = 0x2ff in the Linux UAPI
+const MAX_READ_EVENTS: usize = 32;
 
-/// Returns `Some(0)` for keyboard (`event0`), `Some(1)` for mouse (`event1`), or `None`.
 pub fn device_index(path: &str) -> Option<usize> {
     match path {
         PATH_EVENT0 => Some(0),
@@ -20,132 +29,170 @@ pub fn device_index(path: &str) -> Option<usize> {
     }
 }
 
-/// Returns `true` when `request` targets the Linux `<linux/input.h>` `evdev` ioctl class (`'E'`).
-pub fn is_evdev_ioctl(request: u64) -> bool {
-    let req = (request & 0xFFFF_FFFF) as u32;
-    let dir = (req >> 30) & 0x3;
-    let magic = (req >> 8) & 0xFF;
-    dir == 2 && magic == 0x45
+/// Every open gets its own cursor. dup and fork hold the same open description.
+pub struct InputFile {
+    device: usize,
+    readable: bool,
+    cursor: AtomicU64,
+    reader: IoMutex<()>,
 }
 
-#[inline]
-fn set_bit(buf: &mut [u8], bit: usize) {
-    let byte = bit >> 3;
-    if byte < buf.len() {
-        buf[byte] |= 1u8 << (bit & 7);
-    }
-}
-
-/// Dispatches Linux `evdev` query ioctls (`EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME`, `EVIOCGBIT`).
-pub fn ioctl_evdev(dev_idx: usize, request: u64, arg: u64) -> Result<u64, i64> {
-    if arg == 0 {
-        return Err(-14); // -EFAULT
-    }
-    let req = (request & 0xFFFF_FFFF) as u32;
-    let nr = req & 0xFF;
-    let size = ((req >> 16) & 0x3FFF) as usize;
-
-    match nr {
-        0x01 => {
-            if size < 4 {
-                return Err(-22);
-            }
-            write_user_bytes(arg, &EV_VERSION.to_le_bytes()).map_err(|_| -14i64)?;
-            Ok(0)
+impl InputFile {
+    pub fn new(device: usize, flags: u64) -> Self {
+        Self {
+            device,
+            readable: flags & 3 != 1,
+            cursor: AtomicU64::new(input_events::current_seq(device)),
+            reader: IoMutex::new(()),
         }
-        0x02 => {
-            if size < 8 {
-                return Err(-22);
-            }
-            let bus = if dev_idx == 0 { BUS_I8042 } else { BUS_USB };
-            let mut id = [0u8; 8];
-            id[0..2].copy_from_slice(&bus.to_le_bytes());
-            id[2..4].copy_from_slice(&0x1D6Bu16.to_le_bytes());
-            id[4..6].copy_from_slice(&(1u16 + dev_idx as u16).to_le_bytes());
-            id[6..8].copy_from_slice(&0x0100u16.to_le_bytes());
-            write_user_bytes(arg, &id).map_err(|_| -14i64)?;
-            Ok(0)
+    }
+
+    pub fn readiness(&self) -> (u32, [u64; 2]) {
+        if !self.readable {
+            return (0, [0; 2]);
         }
-        0x06 | 0x07 | 0x08 => {
-            let text: &[u8] = match (nr, dev_idx) {
-                (0x06, 0) => b"FipSOs Keyboard\0",
-                (0x06, _) => b"FipSOs Mouse\0",
-                (0x07, 0) => b"isa0060/serio0/input0\0",
-                (0x07, _) => b"isa0060/serio1/input0\0",
-                _ => b"\0",
+        let path = if self.device == 0 { PATH_EVENT0 } else { PATH_EVENT1 };
+        if crate::syscall::sandbox::check_read_path_sandbox(path).is_err() {
+            return (POLLERR, [0; 2]);
+        }
+        let cursor = self.cursor.load(Ordering::Acquire);
+        let seq = input_events::current_seq(self.device);
+        (if cursor != seq { POLLIN } else { 0 }, [seq, 0])
+    }
+
+    pub fn read(&self, addr: u64, len: usize, nonblock: bool) -> isize {
+        if !self.readable {
+            return -9;
+        }
+        if len == 0 {
+            return 0;
+        }
+        if len < INPUT_EVENT_BYTES {
+            return -22;
+        }
+        input_events::poll_hardware();
+        let _reader = self.reader.lock();
+        let mut cursor = self.cursor.load(Ordering::Relaxed);
+        let mut done = 0;
+        for _ in 0..(len / INPUT_EVENT_BYTES).min(MAX_READ_EVENTS) {
+            let Some((next, event)) = input_events::read_event(self.device, cursor) else {
+                break;
             };
-            let n = text.len().min(size);
-            if n > 0 {
-                write_user_bytes(arg, &text[..n]).map_err(|_| -14i64)?;
+            let written = addr.checked_add(done as u64)
+                .is_some_and(|dst| write_user_bytes(dst, &event.to_bytes()).is_ok());
+            if !written {
+                return if done == 0 { -14 } else { done as isize };
             }
-            Ok(n as u64)
+            cursor = next;
+            self.cursor.store(cursor, Ordering::Release);
+            done += INPUT_EVENT_BYTES;
         }
-        0x18..=0x1A => {
-            let buf = [0u8; 128];
-            let n = size.min(buf.len());
-            if n > 0 {
-                write_user_bytes(arg, &buf[..n]).map_err(|_| -14i64)?;
+        match done {
+            0 if nonblock => -11,
+            0 => PIPE_RETRY_SENTINEL,
+            _ => done as isize,
+        }
+    }
+
+    pub fn ioctl(&self, request: u64, arg: u64) -> Result<u64, i64> {
+        if !self.readable {
+            return Err(-9);
+        }
+        let req = request as u32;
+        let nr = req & 0xFF;
+        let size = ((req >> 16) & 0x3FFF) as usize;
+
+        match nr {
+            0x01 if size == 4 => {
+                copy_query(arg, &EV_VERSION.to_le_bytes(), size)?;
+                Ok(0)
             }
-            Ok(n as u64)
+            0x02 if size == 8 => {
+                let bus = if self.device == 0 { BUS_I8042 } else { BUS_USB };
+                let mut id = [0u8; 8];
+                id[0..2].copy_from_slice(&bus.to_le_bytes());
+                id[2..4].copy_from_slice(&0x1D6Bu16.to_le_bytes());
+                id[4..6].copy_from_slice(&(1u16 + self.device as u16).to_le_bytes());
+                id[6..8].copy_from_slice(&0x0100u16.to_le_bytes());
+                copy_query(arg, &id, size)?;
+                Ok(0)
+            }
+            0x06 | 0x07 => {
+                let text: &[u8] = match (nr, self.device) {
+                    (0x06, 0) => b"FipSOs Keyboard\0",
+                    (0x06, _) => b"FipSOs Mouse\0",
+                    (0x07, 0) => b"isa0060/serio0/input0\0",
+                    _ => b"isa0060/serio1/input0\0",
+                };
+                copy_query(arg, text, size)
+            }
+            0x08 => Err(-2), // EVIOCGUNIQ: the virtual devices have no serial number
+            0x09 | 0x19..=0x1B => copy_query(arg, &[0; 8], size),
+            0x18 => {
+                input_events::poll_hardware();
+                let mut bits = [0; KEY_BITMAP_BYTES];
+                input_events::copy_pressed(self.device, &mut bits);
+                copy_query(arg, &bits, size)
+            }
+            0x20..=0x3F => self.event_bits((nr - 0x20) as u16, size, arg),
+            _ => Err(-25),
         }
-        0x20..=0x3F => {
-            let ev = (nr - 0x20) as u16;
-            let mut bits = [0u8; 128];
-            let n = size.min(bits.len());
-            if ev == EV_SYN {
-                set_bit(&mut bits[..n], EV_SYN as usize);
-                set_bit(&mut bits[..n], EV_KEY as usize);
-                if dev_idx == 1 {
-                    set_bit(&mut bits[..n], EV_REL as usize);
+    }
+
+    fn event_bits(&self, event: u16, size: usize, arg: u64) -> Result<u64, i64> {
+        let mut bits = [0u8; KEY_BITMAP_BYTES];
+        let bitmap_bytes = match event {
+            EV_SYN => {
+                set_bit(&mut bits, EV_SYN);
+                set_bit(&mut bits, EV_KEY);
+                if self.device == 1 {
+                    set_bit(&mut bits, EV_REL);
                 }
-            } else if ev == EV_KEY {
-                if dev_idx == 0 {
-                    for code in 1usize..=127usize {
-                        set_bit(&mut bits[..n], code);
+                8
+            }
+            EV_KEY => {
+                if self.device == 0 {
+                    for code in input_events::keyboard_codes() {
+                        set_bit(&mut bits, code);
                     }
                 } else {
-                    set_bit(&mut bits[..n], BTN_LEFT as usize);
-                    set_bit(&mut bits[..n], BTN_RIGHT as usize);
-                    set_bit(&mut bits[..n], BTN_MIDDLE as usize);
+                    for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+                        set_bit(&mut bits, code);
+                    }
                 }
-            } else if ev == EV_REL && dev_idx == 1 {
-                set_bit(&mut bits[..n], REL_X as usize);
-                set_bit(&mut bits[..n], REL_Y as usize);
+                KEY_BITMAP_BYTES
             }
-            if n > 0 {
-                write_user_bytes(arg, &bits[..n]).map_err(|_| -14i64)?;
+            EV_REL => {
+                if self.device == 1 {
+                    for code in [REL_X, REL_Y, REL_WHEEL] {
+                        set_bit(&mut bits, code);
+                    }
+                }
+                8
             }
-            Ok(n as u64)
-        }
-        _ => Err(-25),
+            0x03..=0x05 | 0x11..=0x12 => 8, // ABS, MSC, SW, LED, SND have empty bitmaps
+            0x15 => 16, // FF_MAX = 0x7f
+            _ => return Err(-22),
+        };
+        copy_query(arg, &bits[..bitmap_bytes], size)
     }
 }
 
-/// Reads complete 24-byte `struct input_event` records from `/dev/input/event{dev_idx}`.
-pub fn transfer_read(dev_idx: usize, user_buf_vaddr: u64, len: usize, nonblock: bool) -> isize {
-    if len < 24 {
-        return -22; // -EINVAL
+/// Linux encodes evdev query requests as read-only ioctls with type 'E'.
+pub fn is_evdev_ioctl(request: u64) -> bool {
+    let req = request as u32;
+    req >> 30 == 2 && (req >> 8) & 0xFF == 0x45
+}
+
+fn set_bit(buf: &mut [u8], bit: u16) {
+    let bit = usize::from(bit);
+    buf[bit / 8] |= 1u8 << (bit % 8);
+}
+
+fn copy_query(dst: u64, data: &[u8], size: usize) -> Result<u64, i64> {
+    let bytes = data.len().min(size);
+    if bytes != 0 {
+        write_user_bytes(dst, &data[..bytes]).map_err(|_| -14i64)?;
     }
-    let max_events = (len / 24).min(32);
-    let max_bytes = max_events * 24;
-    if validate_user_buffer(user_buf_vaddr, max_bytes, true).is_err() {
-        return -14; // -EFAULT
-    }
-    let mut batch = [RawInputEvent::default(); 32];
-    let count = input_events::read_events(dev_idx, &mut batch[..max_events]);
-    if count == 0 {
-        return if nonblock { -11 } else { crate::syscall::fs::PIPE_RETRY_SENTINEL };
-    }
-    for (i, ev) in batch[..count].iter().enumerate() {
-        let mut wire = [0u8; 24];
-        wire[0..8].copy_from_slice(&ev.tv_sec.to_le_bytes());
-        wire[8..16].copy_from_slice(&ev.tv_usec.to_le_bytes());
-        wire[16..18].copy_from_slice(&ev.ev_type.to_le_bytes());
-        wire[18..20].copy_from_slice(&ev.code.to_le_bytes());
-        wire[20..24].copy_from_slice(&ev.value.to_le_bytes());
-        if write_user_bytes(user_buf_vaddr + (i * 24) as u64, &wire).is_err() {
-            return if i > 0 { (i * 24) as isize } else { -14 };
-        }
-    }
-    (count * 24) as isize
+    Ok(bytes as u64)
 }

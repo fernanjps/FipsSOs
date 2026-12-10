@@ -237,9 +237,16 @@ fn cmd_chan_msg_send(owner: u64, ch_raw: u64, desc_ptr: u64) -> i64 {
     if dlen > MAX_IPC_MSG_DATA || hcnt > 4 {
         return -22; // -EINVAL
     }
-    let mut data = vec![0u8; dlen];
+    let mut data = Vec::new();
     if dlen > 0 {
-        if desc.data_ptr == 0 || read_user_bytes(desc.data_ptr, &mut data).is_err() {
+        if desc.data_ptr == 0 {
+            return -14; // -EFAULT
+        }
+        if data.try_reserve_exact(dlen).is_err() {
+            return -12; // -ENOMEM
+        }
+        data.resize(dlen, 0);
+        if read_user_bytes(desc.data_ptr, &mut data).is_err() {
             return -14; // -EFAULT
         }
     }

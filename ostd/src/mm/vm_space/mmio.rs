@@ -8,6 +8,34 @@ use crate::sync::SpinLock;
 
 static MMIO_MAP_LOCK: SpinLock<()> = SpinLock::new(());
 
+/// Reads the cache selector of an existing HHDM alias as bits for a 4 KiB PTE.
+pub(super) fn kernel_alias_cache_flags(phys: PhysAddr) -> Option<u64> {
+    const CACHE_FLAGS: u64 = (1 << 3) | (1 << 4);
+    const PAGE_SIZE_OR_PAT: u64 = 1 << 7;
+    const LARGE_PAT: u64 = 1 << 12;
+    let vaddr = super::super::hhdm_offset().checked_add(phys)?;
+    let _guard = MMIO_MAP_LOCK.lock();
+    let mut table_phys = super::active_cr3() & super::PTE_ADDR_MASK;
+    for shift in [39, 30, 21, 12] {
+        let table = phys_to_virt(table_phys) as *const u64;
+        let index = ((vaddr >> shift) & 511) as usize;
+        // SAFETY: Each present, non-leaf entry identifies the next HHDM page table.
+        let entry = unsafe { core::ptr::read_volatile(table.add(index)) };
+        if entry & super::PTE_PRESENT == 0 {
+            return None;
+        }
+        let large = matches!(shift, 30 | 21) && entry & PAGE_SIZE_OR_PAT != 0;
+        if large || shift == 12 {
+            let offset_mask = (1 << shift) - 1;
+            let mapped = (entry & super::PTE_ADDR_MASK & !offset_mask) | (vaddr & offset_mask);
+            let pat = if large { (entry & LARGE_PAT) >> 5 } else { entry & PAGE_SIZE_OR_PAT };
+            return (mapped == phys).then_some((entry & CACHE_FLAGS) | pat);
+        }
+        table_phys = entry & super::PTE_ADDR_MASK;
+    }
+    None
+}
+
 /// Maps a PCIe device MMIO physical aperture `[phys_addr, phys_addr + size_bytes)` into the
 /// Higher-Half Direct Map (`phys_to_virt(phys_addr)`) of the active `CR3` page table with
 /// `PTE_PRESENT | PTE_WRITABLE | PTE_PWT | PTE_PCD (NO_CACHE) | PTE_NX_BIT`.

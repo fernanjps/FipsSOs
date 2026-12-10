@@ -73,7 +73,9 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
     unsafe {
         let pte_ptr = lookup_user_leaf_pte_mut(cr3, page_vaddr)?;
         let leaf = core::ptr::read_volatile(pte_ptr);
-        if (leaf & (PTE_PRESENT | PTE_USER | PTE_COW)) != (PTE_PRESENT | PTE_USER | PTE_COW) {
+        if leaf & super::PTE_MMIO != 0
+            || (leaf & (PTE_PRESENT | PTE_USER | PTE_COW)) != (PTE_PRESENT | PTE_USER | PTE_COW)
+        {
             return Some(CowChange::Unchanged);
         }
         let old_frame = leaf & PTE_ADDR_MASK;

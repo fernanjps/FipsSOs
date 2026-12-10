@@ -59,6 +59,7 @@ static_assert(sizeof(FipsWmClipHeader) == 8, "FipsWmClipHeader ABI mismatch");
 static_assert(sizeof(FipsWmHeader) + sizeof(FipsWmClipHeader) + FIPS_WM_CLIP_MAX <= FIPS_WM_MSG_MAX);
 
 inline bool valid_clip_text(const char* text, uint32_t len) noexcept {
+    if (len > FIPS_WM_CLIP_MAX || (text == nullptr && len > 0U)) return false;
     for (uint32_t i = 0; i < len; ++i) {
         if (text[i] == '\0') return false;
     }

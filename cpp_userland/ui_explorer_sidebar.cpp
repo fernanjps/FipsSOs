@@ -69,21 +69,23 @@ const char* type_badge_and_color(const VfsEntry& e, uint32_t& out_col) noexcept 
     return "FIL";
 }
 
-bool spawn_app_with_file(const char* app_path, const char* label, const char* file_path) noexcept {
+void spawn_app_with_file(const char* app_path, const char* label, const char* file_path) noexcept {
     uint64_t sflags = 0;
     if (!app_manifest_spawn_flags_for_path(app_path, sflags)) {
         set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "App sin perfil de capacidades valido");
-        return false;
+        return;
     }
     const char* argv[3] = {app_path, file_path, nullptr};
     const int64_t pid = fipsos::sys_fips_spawn(app_path, argv, nullptr, sflags);
-    if (pid <= 0) return false;
+    if (pid <= 0) {
+        set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "No se pudo abrir el archivo con la aplicacion asociada");
+        return;
+    }
     g_ui.app_launches += 1U;
     log_explorer_tag("[ui_explorer] open_assoc=", label, " path=", file_path);
     size_t p = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), 0, label);
     p = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), p, ": ");
     fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), p, file_path);
-    return true;
 }
 
 struct BreadcrumbSeg {
@@ -101,25 +103,17 @@ int parse_breadcrumbs(BreadcrumbSeg* out, int cap, int start_x, int max_w) noexc
     x += 28;
     cnt = 1;
 
-    char accum[64] = {};
-    int ap = 0;
     const char* dir = g_ui.exp_dir;
     int i = (dir[0] == '/') ? 1 : 0;
     while (dir[i] != '\0' && cnt < cap) {
-        int s = 0;
-        BreadcrumbSeg seg{};
-        while (dir[i] != '\0' && dir[i] != '/' && s + 1 < static_cast<int>(sizeof(seg.label))) {
-            seg.label[s++] = dir[i++];
-        }
-        seg.label[s] = '\0';
         while (dir[i] == '/') ++i;
-        if (s == 0) continue;
-        if (ap + 1 + s < static_cast<int>(sizeof(accum))) {
-            accum[ap++] = '/';
-            for (int k = 0; k < s; ++k) accum[ap++] = seg.label[k];
-            accum[ap] = '\0';
-        }
-        set_cstr(seg.target, sizeof(seg.target), accum);
+        if (dir[i] == '\0') break;
+        const int start = i;
+        while (dir[i] != '\0' && dir[i] != '/') ++i;
+        BreadcrumbSeg seg{};
+        const int s = min_i(i - start, static_cast<int>(sizeof(seg.label) - 1));
+        for (int k = 0; k < s; ++k) seg.label[k] = dir[start + k];
+        for (int k = 0; k < i; ++k) seg.target[k] = dir[k];
         seg.w = clamp_i(s * 8 + 14, 34, 118);
         if (x + seg.w > start_x + max_w) break;
         seg.x = x;
@@ -183,6 +177,9 @@ void explorer_sidebar_draw(const FloatingWindow& w, int cx, int cy, int cw, int 
     draw_text("Tipo", tx + 10, py + 7, t.text_muted);
     draw_text("Nombre", tx + 52, py + 7, t.text_muted);
     draw_text("Tamano", tx + tw - 76, py + 7, t.text_muted);
+    if (g_ui.exp_count == 0) {
+        draw_text(g_ui.exp_status, tx + 10, py + 34, t.text_secondary, tx + tw - 8);
+    }
 
     for (int r = 0; r < kTableRows; ++r) {
         const int idx = g_ui.exp_scroll + r;
@@ -216,8 +213,12 @@ void explorer_sidebar_draw(const FloatingWindow& w, int cx, int cy, int cw, int 
         fill_round_rect(tx, pvy, tw, pvh, theme_metrics::kRadiusCard, t.bg_input);
         stroke_round_rect(tx, pvy, tw, pvh, theme_metrics::kRadiusCard, t.border_subtle);
         draw_text(g_ui.exp_preview_title, tx + 10, pvy + 7, t.accent_text, tx + tw - 10);
-        if (g_ui.exp_preview_line_count > 0 && pvh >= 50) {
-            draw_mono_text(g_ui.exp_preview_lines[0], tx + 10, pvy + 24, t.text_secondary, tx + tw - 10);
+        if (g_img_prev.active) {
+            draw_image_preview(tx + 8, pvy + 20, tw - 16, pvh - 24);
+        } else {
+            for (int i = 0; i < g_ui.exp_preview_line_count && 24 + i * 16 + 8 <= pvh; ++i) {
+                draw_mono_text(g_ui.exp_preview_lines[i], tx + 10, pvy + 24 + i * 16, t.text_secondary, tx + tw - 10);
+            }
         }
     }
 }
@@ -274,22 +275,19 @@ bool explorer_sidebar_handle_click(const FloatingWindow& w, int mx, int my) noex
 bool explorer_open_associated(const char* full_path, const char* name) noexcept {
     if (full_path == nullptr || name == nullptr) return false;
     if (ends_ci(name, ".png") || ends_ci(name, ".bmp")) {
-        return spawn_app_with_file("/bin/fips_imgview.elf", "fips_imgview", full_path);
+        spawn_app_with_file("/bin/fips_imgview.elf", "fips_imgview", full_path);
+    } else if (ends_ci(name, ".wav")) {
+        spawn_app_with_file("/bin/fips_player.elf", "fips_player", full_path);
+    } else if (ends_ci(name, ".gb")) {
+        spawn_app_with_file("/bin/fips_emu.elf", "fips_emu", full_path);
+    } else if (ends_ci(name, ".c") || ends_ci(name, ".h") || ends_ci(name, ".cpp") || ends_ci(name, ".hpp") ||
+               ends_ci(name, ".txt") || ends_ci(name, ".cfg") || ends_ci(name, ".conf") || ends_ci(name, ".md") ||
+               ends_ci(name, ".log")) {
+        spawn_app_with_file("/bin/fips_editor.elf", "fips_editor", full_path);
+    } else {
+        return false;
     }
-    if (ends_ci(name, ".wav")) {
-        return spawn_app_with_file("/bin/fips_player.elf", "fips_player", full_path);
-    }
-    if (ends_ci(name, ".gb")) {
-        return spawn_app_with_file("/bin/fips_emu.elf", "fips_emu", full_path);
-    }
-    if (ends_ci(name, ".c") || ends_ci(name, ".h") || ends_ci(name, ".cpp") || ends_ci(name, ".hpp") ||
-        ends_ci(name, ".txt") || ends_ci(name, ".cfg") || ends_ci(name, ".conf") || ends_ci(name, ".md") ||
-        ends_ci(name, ".log")) {
-        ipc_server_spawn_editor(full_path, false);
-        log_explorer_tag("[ui_explorer] open_assoc=fips_editor path=", full_path);
-        return true;
-    }
-    return false;
+    return true;
 }
 
 } // namespace fipsos::ui

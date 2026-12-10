@@ -1,66 +1,56 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/input.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-#define FBIOGET_VSCREENINFO 0x4600UL
-#define FBIOGET_FSCREENINFO 0x4602UL
+_Static_assert(sizeof(struct fb_var_screeninfo) == 160, "fb_var ABI mismatch");
+_Static_assert(sizeof(struct fb_fix_screeninfo) == 80, "fb_fix ABI mismatch");
+_Static_assert(sizeof(struct input_event) == 24, "input_event ABI mismatch");
 
-#define EVIOCGVERSION       0x80044501UL
-#define EVIOCGID            0x80084502UL
-#define EVIOCGNAME64        0x80404506UL
-#define EVIOCGBIT0_8        0x80084520UL
-#define EVIOCGBIT_KEY_96    0x80604521UL
-#define EVIOCGBIT_REL_8     0x80084522UL
+int v95_clipboard_probe(void);
 
-#define EV_SYN              0U
-#define EV_KEY              1U
-#define EV_REL              2U
-#define SYN_REPORT          0U
+static int test_fb0_lifetime(void *mapping, int fd, size_t bytes) {
+    const size_t page = 4096;
+    if (bytes < 3 * page) return -1;
+    int rdonly = open("/dev/fb0", O_RDONLY);
+    if (rdonly < 0) return -1;
+    void *read_map = mmap(NULL, page, PROT_READ, MAP_SHARED, rdonly, 0);
+    close(rdonly);
+    if (read_map == MAP_FAILED) return -1;
+    int denied = mprotect(read_map, page, PROT_READ | PROT_WRITE) < 0 && errno == EACCES;
+    if (munmap(read_map, page) != 0 || !denied ||
+        mprotect(mapping, page, PROT_READ) != 0 ||
+        mprotect(mapping, page, PROT_READ | PROT_WRITE) != 0) return -1;
 
-struct linux_fb_bitfield {
-    uint32_t offset;
-    uint32_t length;
-    uint32_t msb_right;
-};
-
-struct linux_fb_var_screeninfo {
-    uint32_t xres, yres, xres_virtual, yres_virtual;
-    uint32_t xoffset, yoffset, bits_per_pixel, grayscale;
-    struct linux_fb_bitfield red, green, blue, transp;
-    uint32_t nonstd, activate, height, width, accel_flags, pixclock;
-    uint32_t left_margin, right_margin, upper_margin, lower_margin;
-    uint32_t hsync_len, vsync_len, sync, vmode, rotate, colorspace;
-    uint32_t reserved[4];
-};
-_Static_assert(sizeof(struct linux_fb_var_screeninfo) == 160, "fb_var ABI mismatch");
-
-struct linux_fb_fix_screeninfo {
-    char     id[16];
-    uint64_t smem_start;
-    uint32_t smem_len;
-    uint32_t type, type_aux, visual;
-    uint16_t xpanstep, ypanstep, ywrapstep, pad;
-    uint32_t line_length, pad2;
-    uint64_t mmio_start;
-    uint32_t mmio_len, accel;
-    uint16_t capabilities, reserved[2], pad3;
-};
-_Static_assert(sizeof(struct linux_fb_fix_screeninfo) == 80, "fb_fix ABI mismatch");
-
-struct linux_input_event {
-    int64_t  tv_sec;
-    int64_t  tv_usec;
-    uint16_t type;
-    uint16_t code;
-    int32_t  value;
-};
-_Static_assert(sizeof(struct linux_input_event) == 24, "input_event ABI mismatch");
+    volatile uint32_t *first_pixel = mapping;
+    uint32_t saved_pixel = *first_pixel;
+    uint32_t child_pixel = saved_pixel ^ 0x00204080U;
+    pid_t child = fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        if (close(fd) != 0 || munmap((char *)mapping + page, page) != 0) _exit(1);
+        *first_pixel = child_pixel;
+        _exit(0); /* The kernel must detach both mappings around the hole. */
+    }
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    int shared = *first_pixel == child_pixel;
+    *first_pixel = saved_pixel;
+    if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || !shared) return -1;
+    return munmap((char *)mapping + page, page);
+}
 
 static int test_fb0_bridge(void) {
     int fd = open("/dev/fb0", O_RDWR);
@@ -69,8 +59,8 @@ static int test_fb0_bridge(void) {
         return -1;
     }
 
-    struct linux_fb_var_screeninfo var;
-    struct linux_fb_fix_screeninfo fix;
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
     memset(&var, 0, sizeof(var));
     memset(&fix, 0, sizeof(fix));
 
@@ -125,14 +115,48 @@ static int test_fb0_bridge(void) {
 
     fb[0] = saved[0];
     fb[1] = saved[1];
+    if (test_fb0_lifetime(map_ptr, fd, fix.smem_len) != 0) {
+        printf("[v95_probe] FAIL fb fork, partial munmap or mprotect errno=%d\n", errno);
+        munmap(map_ptr, fix.smem_len);
+        close(fd);
+        return -1;
+    }
     if (munmap(map_ptr, fix.smem_len) != 0) {
         printf("[v95_probe] FAIL fb munmap errno=%d\n", errno);
         close(fd);
         return -1;
     }
     close(fd);
-    printf("[v95_probe] FB0 OK res=%ux%u bpp=%u id=%s smem=%u mmap_rw=OK oob_reject=OK\n",
+    printf("[v95_probe] FB0 OK res=%ux%u bpp=%u id=%s smem=%u mmap_rw=OK oob_reject=OK lifetime=OK\n",
            var.xres, var.yres, var.bits_per_pixel, fix.id, fix.smem_len);
+    return 0;
+}
+
+static int test_evdev_overflow(int event_fd) {
+    const unsigned long step_cmd = 0xC0104D02UL; /* FipSOs synthetic pointer step */
+    int mouse_fd = open("/dev/input/mouse0", O_RDWR);
+    if (mouse_fd < 0) return -1;
+    for (unsigned i = 0; i < 88; ++i) {
+        unsigned long step = i % 2 == 0 ? 0x00010001UL : 0xFFFFFFFFUL;
+        if (ioctl(mouse_fd, step_cmd, step) < 0) {
+            close(mouse_fd);
+            return -1;
+        }
+    }
+    close(mouse_fd);
+
+    struct input_event ev;
+    if (read(event_fd, &ev, sizeof(ev)) != (ssize_t)sizeof(ev) ||
+        ev.type != EV_SYN || ev.code != SYN_DROPPED) return -1;
+    const uint16_t types[] = {EV_REL, EV_REL, EV_SYN};
+    const uint16_t codes[] = {REL_X, REL_Y, SYN_REPORT};
+    unsigned remaining = 0;
+    while (read(event_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+        unsigned part = remaining++ % 3;
+        if (ev.type != types[part] || ev.code != codes[part]) return -1;
+    }
+    if (errno != EAGAIN || remaining != 255) return -1;
+    printf("[v95_probe] EVDEV ring wrapped, SYN_DROPPED and %u complete records\n", remaining);
     return 0;
 }
 
@@ -147,12 +171,20 @@ static int test_evdev_bridge(void) {
     }
 
     uint32_t ver = 0;
+    struct input_id id = {0};
+    char short_name[] = {0, 'Z'};
     char name0[64] = {0}, name1[64] = {0};
     uint8_t evbits0[8] = {0}, evbits1[8] = {0}, keybits[96] = {0}, relbits[8] = {0};
     if (ioctl(ev0, EVIOCGVERSION, &ver) < 0 || ver != 0x00010001U ||
-        ioctl(ev0, EVIOCGNAME64, name0) < 0 || ioctl(ev1, EVIOCGNAME64, name1) < 0 ||
-        ioctl(ev0, EVIOCGBIT0_8, evbits0) < 0 || ioctl(ev1, EVIOCGBIT0_8, evbits1) < 0 ||
-        ioctl(ev0, EVIOCGBIT_KEY_96, keybits) < 0 || ioctl(ev1, EVIOCGBIT_REL_8, relbits) < 0) {
+        ioctl(ev0, EVIOCGID, &id) != 0 || id.bustype != BUS_I8042 ||
+        ioctl(ev0, EVIOCGNAME(sizeof(name0)), name0) != (int)sizeof("FipSOs Keyboard") ||
+        ioctl(ev1, EVIOCGNAME(sizeof(name1)), name1) != (int)sizeof("FipSOs Mouse") ||
+        ioctl(ev0, EVIOCGNAME(1), short_name) != 1 || short_name[0] != 'F' || short_name[1] != 'Z' ||
+        ioctl(ev0, EVIOCGNAME(0), (void *)0) != 0 ||
+        ioctl(ev0, EVIOCGBIT(0, sizeof(evbits0)), evbits0) != (int)sizeof(evbits0) ||
+        ioctl(ev1, EVIOCGBIT(0, sizeof(evbits1)), evbits1) != (int)sizeof(evbits1) ||
+        ioctl(ev0, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) != (int)sizeof(keybits) ||
+        ioctl(ev1, EVIOCGBIT(EV_REL, 1), relbits) != 1) {
         printf("[v95_probe] FAIL evdev ioctl errno=%d\n", errno);
         close(ev0);
         close(ev1);
@@ -165,8 +197,22 @@ static int test_evdev_bridge(void) {
         close(ev1);
         return -1;
     }
+    if (test_evdev_overflow(ev1) != 0) {
+        printf("[v95_probe] FAIL evdev ring overflow errno=%d\n", errno);
+        close(ev0);
+        close(ev1);
+        return -1;
+    }
 
-    struct linux_input_event ev;
+    struct input_event ev;
+    errno = 0;
+    if (ioctl(ev0, _IOC(_IOC_READ, 'E', 1, 3), &ver) != -1 || errno != ENOTTY ||
+        read(ev0, &ev, sizeof(ev) - 1) != -1 || errno != EINVAL) {
+        printf("[v95_probe] FAIL evdev short fixed command or read errno=%d\n", errno);
+        close(ev0);
+        close(ev1);
+        return -1;
+    }
     while (read(ev0, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
     errno = 0;
     if (read(ev0, &ev, sizeof(ev)) >= 0 || errno != EAGAIN) {
@@ -176,43 +222,65 @@ static int test_evdev_bridge(void) {
         return -1;
     }
 
+    int mirror = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+    int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event watch = {.events = EPOLLIN | EPOLLET, .data.u64 = 95};
+    if (mirror < 0 || epoll_fd < 0 || epoll_ctl(epoll_fd, EPOLL_CTL_ADD, ev0, &watch) != 0 ||
+        epoll_wait(epoll_fd, &watch, 1, 0) != 0) {
+        printf("[v95_probe] FAIL evdev epoll setup errno=%d\n", errno);
+        if (epoll_fd >= 0) close(epoll_fd);
+        if (mirror >= 0) close(mirror);
+        close(ev0);
+        close(ev1);
+        return -1;
+    }
     printf("[v95_probe] EVDEV_READY wait_keys\n");
     fflush(stdout);
 
-    int saw_down = 0, saw_up = 0, syn_cnt = 0;
-    uint16_t down_code = 0, up_code = 0;
-    struct pollfd pfd = { .fd = ev0, .events = POLLIN, .revents = 0 };
-    for (int iter = 0; iter < 60 && !(saw_down && saw_up && syn_cnt >= 2); ++iter) {
-        pfd.revents = 0;
-        (void)poll(&pfd, 1, 150);
-        ssize_t n;
-        while ((n = read(ev0, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
-            if (ev.type == EV_KEY && ev.value == 1) {
-                if (!saw_down) down_code = ev.code;
-                saw_down = 1;
-            } else if (ev.type == EV_KEY && ev.value == 0) {
-                up_code = ev.code;
-                if (saw_down) saw_up = 1;
-            } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && ev.value == 0) {
-                syn_cnt++;
+    unsigned down[2] = {0}, up[2] = {0}, syn[2] = {0}, edges = 0;
+    int poll_seen = 0;
+    int fds[] = {ev0, mirror};
+    struct pollfd pfd = {.fd = mirror, .events = POLLIN};
+    for (unsigned iter = 0; iter < 60 && (up[0] != 3 || up[1] != 3); ++iter) {
+        int ready = epoll_wait(epoll_fd, &watch, 1, 150);
+        if (ready < 0 || (ready == 1 && (!(watch.events & EPOLLIN) || watch.data.u64 != 95))) break;
+        if (ready == 1) ++edges;
+        int polled = poll(&pfd, 1, 0);
+        if (polled < 0) break;
+        if (polled == 1 && (pfd.revents & POLLIN)) poll_seen = 1;
+        for (unsigned j = 0; j < 2; ++j) {
+            unsigned char raw[sizeof(ev) + 1];
+            ssize_t count;
+            while ((count = read(fds[j], raw, sizeof(raw))) == (ssize_t)sizeof(ev)) {
+                memcpy(&ev, raw, sizeof(ev));
+                if (ev.type == EV_SYN && ev.code == SYN_REPORT) ++syn[j];
+                if (ev.type != EV_KEY || (ev.code != KEY_A && ev.code != KEY_BACKSPACE)) continue;
+                unsigned bit = ev.code == KEY_A ? 1U : 2U;
+                if (ev.value == 1) down[j] |= bit;
+                if (ev.value == 0) up[j] |= bit;
             }
         }
     }
 
+    close(epoll_fd);
+    close(mirror);
     close(ev0);
     close(ev1);
-    if (!saw_down || !saw_up || syn_cnt < 2) {
-        printf("[v95_probe] FAIL missing key press/release down=%d up=%d syn=%d\n", saw_down, saw_up, syn_cnt);
+    if (down[0] != 3 || up[0] != 3 || down[1] != 3 || up[1] != 3 ||
+        syn[0] < 4 || syn[1] < 4 || edges < 2 || !poll_seen) {
+        printf("[v95_probe] FAIL evdev presses=%u/%u releases=%u/%u syn=%u/%u edges=%u\n",
+               down[0], down[1], up[0], up[1], syn[0], syn[1], edges);
         return -1;
     }
-    printf("[v95_probe] EVDEV OK name0=%s name1=%s key_down=%u key_up=%u syn=%d nonblock_eagain=OK\n",
-           name0, name1, down_code, up_code, syn_cnt);
+    printf("[v95_probe] EVDEV OK name0=%s name1=%s syn=%u epoll_edges=%u independent_open=OK\n",
+           name0, name1, syn[0], edges);
     return 0;
 }
 
 int main(void) {
     if (test_fb0_bridge() != 0) return 1;
     if (test_evdev_bridge() != 0) return 1;
+    if (v95_clipboard_probe() != 0) return 1;
     printf("[v95_probe] PASS\n");
     fflush(stdout);
     return 0;

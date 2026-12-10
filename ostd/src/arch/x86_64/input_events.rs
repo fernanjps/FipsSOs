@@ -1,5 +1,3 @@
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
 use crate::sync::SpinLock;
 
 /// Linux `<linux/input.h>` event types and axis/button codes.
@@ -7,13 +5,17 @@ pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
 pub const SYN_REPORT: u16 = 0;
+pub const SYN_DROPPED: u16 = 3;
 pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
+pub const REL_WHEEL: u16 = 8;
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
 
 const RING_CAP: usize = 256;
+const PS2_PAUSE_TAIL: [u8; 5] = [0x1D, 0x45, 0xE1, 0x9D, 0xC5];
+pub const INPUT_EVENT_BYTES: usize = 24;
 
 /// Exact 24-byte Linux x86_64 `struct input_event` ABI layout.
 #[repr(C)]
@@ -26,13 +28,34 @@ pub struct RawInputEvent {
     pub value: i32,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<RawInputEvent>() == INPUT_EVENT_BYTES);
+    assert!(core::mem::offset_of!(RawInputEvent, tv_sec) == 0);
+    assert!(core::mem::offset_of!(RawInputEvent, tv_usec) == 8);
+    assert!(core::mem::offset_of!(RawInputEvent, ev_type) == 16);
+    assert!(core::mem::offset_of!(RawInputEvent, code) == 18);
+    assert!(core::mem::offset_of!(RawInputEvent, value) == 20);
+};
+
+impl RawInputEvent {
+    pub fn to_bytes(self) -> [u8; INPUT_EVENT_BYTES] {
+        let mut wire = [0; INPUT_EVENT_BYTES];
+        wire[0..8].copy_from_slice(&self.tv_sec.to_le_bytes());
+        wire[8..16].copy_from_slice(&self.tv_usec.to_le_bytes());
+        wire[16..18].copy_from_slice(&self.ev_type.to_le_bytes());
+        wire[18..20].copy_from_slice(&self.code.to_le_bytes());
+        wire[20..24].copy_from_slice(&self.value.to_le_bytes());
+        wire
+    }
+}
+
 struct EvRing {
     buf: [RawInputEvent; RING_CAP],
-    head: usize,
-    tail: usize,
-    len: usize,
+    oldest: u64,
+    next: u64,
     e0_pending: bool,
-    pressed: [u8; 32],
+    pause_remaining: usize,
+    pressed: [u8; BTN_MIDDLE as usize / 8 + 1],
 }
 
 impl EvRing {
@@ -46,39 +69,48 @@ impl EvRing {
         };
         Self {
             buf: [empty; RING_CAP],
-            head: 0,
-            tail: 0,
-            len: 0,
+            oldest: 0,
+            next: 0,
             e0_pending: false,
-            pressed: [0; 32],
+            pause_remaining: 0,
+            pressed: [0; BTN_MIDDLE as usize / 8 + 1],
         }
     }
 
     fn push(&mut self, ev: RawInputEvent) {
-        if self.len == RING_CAP {
-            self.head = (self.head + 1) % RING_CAP;
-            self.len -= 1;
+        if self.next.wrapping_sub(self.oldest) == RING_CAP as u64 {
+            // Discard the entire oldest report so the retained history starts at a packet boundary.
+            loop {
+                let old = self.at(self.oldest);
+                self.oldest = self.oldest.wrapping_add(1);
+                if old.ev_type == EV_SYN && old.code == SYN_REPORT {
+                    break;
+                }
+            }
         }
-        self.buf[self.tail] = ev;
-        self.tail = (self.tail + 1) % RING_CAP;
-        self.len += 1;
+        self.buf[self.next as usize % RING_CAP] = ev;
+        self.next = self.next.wrapping_add(1);
     }
 
-    fn pop(&mut self) -> Option<RawInputEvent> {
-        if self.len == 0 {
+    fn at(&self, seq: u64) -> RawInputEvent {
+        self.buf[seq as usize % RING_CAP]
+    }
+
+    fn read(&self, cursor: u64) -> Option<(u64, RawInputEvent)> {
+        let pending = self.next.wrapping_sub(cursor);
+        if pending == 0 {
             return None;
         }
-        let ev = self.buf[self.head];
-        self.head = (self.head + 1) % RING_CAP;
-        self.len -= 1;
-        Some(ev)
+        if pending > self.next.wrapping_sub(self.oldest) {
+            let first = self.at(self.oldest);
+            let dropped = make_ev((first.tv_sec, first.tv_usec), EV_SYN, SYN_DROPPED, 0);
+            return Some((self.oldest, dropped));
+        }
+        Some((cursor.wrapping_add(1), self.at(cursor)))
     }
 
     fn update_pressed(&mut self, code: u16, down: bool) -> bool {
         let idx = code as usize;
-        if idx >= 256 {
-            return false;
-        }
         let byte = idx >> 3;
         let bit = 1u8 << (idx & 7);
         let was = (self.pressed[byte] & bit) != 0;
@@ -93,10 +125,6 @@ impl EvRing {
 
 static KBD_RING: SpinLock<EvRing> = SpinLock::new(EvRing::new());
 static MOUSE_RING: SpinLock<EvRing> = SpinLock::new(EvRing::new());
-static KBD_NONEMPTY: AtomicBool = AtomicBool::new(false);
-static MOUSE_NONEMPTY: AtomicBool = AtomicBool::new(false);
-static KBD_SEQ: AtomicU64 = AtomicU64::new(0);
-static MOUSE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// USB HID Boot Keyboard usage codes `0x00..=0x52` mapped to Linux `KEY_*` codes.
 static USB_HID_TO_LINUX: [u16; 83] = [
@@ -187,11 +215,28 @@ fn make_ev(ts: (i64, i64), ev_type: u16, code: u16, value: i32) -> RawInputEvent
 
 /// Records a raw PS/2 Set 1 scancode (make, break `0x80`, or `0xE0` extended) into `event0`.
 pub(crate) fn push_ps2_scancode(scancode: u8) {
+    let mut ring = KBD_RING.lock();
+    if ring.pause_remaining != 0 {
+        if scancode == PS2_PAUSE_TAIL[PS2_PAUSE_TAIL.len() - ring.pause_remaining] {
+            ring.pause_remaining -= 1;
+            if ring.pause_remaining == 0 {
+                let ts = current_timeval();
+                ring.push(make_ev(ts, EV_KEY, 119, 1));
+                ring.push(make_ev(ts, EV_SYN, SYN_REPORT, 0));
+                ring.push(make_ev(ts, EV_KEY, 119, 0));
+                ring.push(make_ev(ts, EV_SYN, SYN_REPORT, 0));
+                drop(ring);
+                crate::scheduler::wake_io_waiters();
+            }
+            return;
+        }
+        ring.pause_remaining = 0;
+    }
     if scancode == 0xE1 {
+        ring.e0_pending = false;
+        ring.pause_remaining = PS2_PAUSE_TAIL.len();
         return;
     }
-    let ts = current_timeval();
-    let mut ring = KBD_RING.lock();
     if scancode == 0xE0 {
         ring.e0_pending = true;
         return;
@@ -211,10 +256,11 @@ pub(crate) fn push_ps2_scancode(scancode: u8) {
     } else {
         1
     };
+    let ts = current_timeval();
     ring.push(make_ev(ts, EV_KEY, code, val));
     ring.push(make_ev(ts, EV_SYN, SYN_REPORT, 0));
-    KBD_NONEMPTY.store(true, Ordering::Release);
-    KBD_SEQ.fetch_add(1, Ordering::Release);
+    drop(ring);
+    crate::scheduler::wake_io_waiters();
 }
 
 /// Diffs a USB HID boot keyboard report against the prior state and pushes `EV_KEY` transitions into `event0`.
@@ -232,8 +278,8 @@ pub(crate) fn push_usb_hid_report(prev_mod: u8, prev_keys: &[u8], cur_mod: u8, c
             changed = true;
         }
     }
-    for &pk in prev_keys {
-        if pk != 0 && !(0xE0..=0xE7).contains(&pk) && !cur_keys.contains(&pk) {
+    for (i, &pk) in prev_keys.iter().enumerate() {
+        if pk != 0 && !prev_keys[..i].contains(&pk) && !cur_keys.contains(&pk) {
             let code = usb_hid_to_linux(pk);
             if code != 0 {
                 ring.update_pressed(code, false);
@@ -243,7 +289,7 @@ pub(crate) fn push_usb_hid_report(prev_mod: u8, prev_keys: &[u8], cur_mod: u8, c
         }
     }
     for (i, &ck) in cur_keys.iter().enumerate() {
-        if ck != 0 && !(0xE0..=0xE7).contains(&ck) && !cur_keys[..i].contains(&ck) && !prev_keys.contains(&ck) {
+        if ck != 0 && !cur_keys[..i].contains(&ck) && !prev_keys.contains(&ck) {
             let code = usb_hid_to_linux(ck);
             if code != 0 {
                 ring.update_pressed(code, true);
@@ -254,86 +300,76 @@ pub(crate) fn push_usb_hid_report(prev_mod: u8, prev_keys: &[u8], cur_mod: u8, c
     }
     if changed {
         ring.push(make_ev(ts, EV_SYN, SYN_REPORT, 0));
-        KBD_NONEMPTY.store(true, Ordering::Release);
-        KBD_SEQ.fetch_add(1, Ordering::Release);
+        drop(ring);
+        crate::scheduler::wake_io_waiters();
     }
 }
 
 /// Records relative pointer motion and button state transitions into `event1`.
-pub(crate) fn push_mouse_event(dx: i32, dy: i32, prev_buttons: u8, buttons: u8) {
-    if dx == 0 && dy == 0 && prev_buttons == buttons {
-        return;
-    }
+pub(crate) fn push_mouse_event(dx: i32, dy: i32, wheel: i8, buttons: u8) -> bool {
     let ts = current_timeval();
     let mut ring = MOUSE_RING.lock();
+    let previous = ring.next;
     if dx != 0 {
         ring.push(make_ev(ts, EV_REL, REL_X, dx));
     }
     if dy != 0 {
         ring.push(make_ev(ts, EV_REL, REL_Y, dy));
     }
-    let btns = [(0u8, BTN_LEFT), (1u8, BTN_RIGHT), (2u8, BTN_MIDDLE)];
-    for (bit, code) in btns {
-        let was = (prev_buttons & (1 << bit)) != 0;
+    if wheel != 0 {
+        ring.push(make_ev(ts, EV_REL, REL_WHEEL, i32::from(wheel)));
+    }
+    for (bit, code) in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE].into_iter().enumerate() {
         let now = (buttons & (1 << bit)) != 0;
+        let was = ring.update_pressed(code, now);
         if was != now {
             ring.push(make_ev(ts, EV_KEY, code, if now { 1 } else { 0 }));
         }
     }
+    if ring.next == previous {
+        return false;
+    }
     ring.push(make_ev(ts, EV_SYN, SYN_REPORT, 0));
-    MOUSE_NONEMPTY.store(true, Ordering::Release);
-    MOUSE_SEQ.fetch_add(1, Ordering::Release);
+    true
 }
 
 /// Drains hardware USB HID / PS/2 queues into the evdev rings without stealing TTY bytes.
 pub fn poll_hardware() {
     crate::bus::usb::xhci::poll_xhci_events();
-    crate::arch::without_interrupts(|| {
-        for _ in 0..8 {
-            super::keyboard::on_irq1();
-        }
-    });
+    super::keyboard::drain_ps2(8);
 }
 
-/// Returns `true` when unread events await in `/dev/input/event{dev_idx}`.
-pub fn has_pending(dev_idx: usize) -> bool {
+fn device_ring(dev_idx: usize) -> Option<&'static SpinLock<EvRing>> {
     match dev_idx {
-        0 => KBD_NONEMPTY.load(Ordering::Acquire),
-        1 => MOUSE_NONEMPTY.load(Ordering::Acquire),
-        _ => false,
+        0 => Some(&KBD_RING),
+        1 => Some(&MOUSE_RING),
+        _ => None,
     }
 }
 
-/// Returns a monotonic event sequence counter for `/dev/input/event{dev_idx}`.
+/// The cursor for a new open file, or the readiness generation for an existing file.
 pub fn current_seq(dev_idx: usize) -> u64 {
-    match dev_idx {
-        0 => KBD_SEQ.load(Ordering::Acquire),
-        1 => MOUSE_SEQ.load(Ordering::Acquire),
-        _ => 0,
+    device_ring(dev_idx).map_or(0, |ring| ring.lock().next)
+}
+
+/// Returns the event at a client's cursor and the proposed cursor after a successful copy.
+pub fn read_event(dev_idx: usize, cursor: u64) -> Option<(u64, RawInputEvent)> {
+    device_ring(dev_idx)?.lock().read(cursor)
+}
+
+/// Returns the current key/button state for `EVIOCGKEY`, including after `SYN_DROPPED`.
+pub fn copy_pressed(dev_idx: usize, bits: &mut [u8]) {
+    if let Some(ring) = device_ring(dev_idx) {
+        let ring = ring.lock();
+        let count = bits.len().min(ring.pressed.len());
+        bits[..count].copy_from_slice(&ring.pressed[..count]);
     }
 }
 
-/// Pops up to `out.len()` pending Linux `input_event` structures from `dev_idx` (`0`=kbd, `1`=mouse).
-pub fn read_events(dev_idx: usize, out: &mut [RawInputEvent]) -> usize {
-    if out.is_empty() {
-        return 0;
-    }
-    poll_hardware();
-    let (ring_lock, flag) = match dev_idx {
-        0 => (&KBD_RING, &KBD_NONEMPTY),
-        1 => (&MOUSE_RING, &MOUSE_NONEMPTY),
-        _ => return 0,
-    };
-    let mut ring = ring_lock.lock();
-    let mut count = 0;
-    while count < out.len() {
-        if let Some(ev) = ring.pop() {
-            out[count] = ev;
-            count += 1;
-        } else {
-            break;
-        }
-    }
-    flag.store(ring.len > 0, Ordering::Release);
-    count
+/// Reports the actual translated Linux key codes rather than advertising every code in a range.
+pub fn keyboard_codes() -> impl Iterator<Item = u16> {
+    (1..=0x7f).flat_map(|scan| [ps2_set1_to_linux(false, scan), ps2_set1_to_linux(true, scan)])
+        .chain((0..=0x65).map(usb_hid_to_linux))
+        .chain(USB_MOD_TO_LINUX)
+        .filter(|&code| code != 0)
 }
