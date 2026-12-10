@@ -21,7 +21,7 @@ pub const PATH_SYS_DISKS: &str = "/sys/fipsos/disks";
 pub fn is_boot_media_path(path: &str) -> bool {
     matches!(
         path,
-        PATH_SYS_BOOT_KERNEL | PATH_SYS_BOOT_INITRAMFS | PATH_SYS_DISKS
+        PATH_SYS_BOOT_DIR | PATH_SYS_BOOT_KERNEL | PATH_SYS_BOOT_INITRAMFS | PATH_SYS_DISKS
     )
 }
 
@@ -107,22 +107,8 @@ pub fn open_boot_media(vfs: &mut CapabilityVfs, path: &str, flags: u64) -> Resul
     Ok(fd)
 }
 
-/// Detects whether FipSOs booted in installed-disk mode (`fipsos.root=installed` or disk markers)
-/// and links `/home` -> `/mnt/ext2/home` when persistent ext2 `/home` exists.
-pub fn detect_and_apply_installed_mode(vfs: &mut CapabilityVfs) {
-    let by_cmdline = ostd::boot::is_installed_cmdline();
-    let by_markers = crate::ext2::stat_path("/mnt/ext2/etc/fipsos-release").is_ok()
-        && crate::fat32::stat_path("/mnt/fat0/fipsos_installed.cfg").is_some();
-
-    if by_cmdline || by_markers {
-        ostd::boot::set_installed_mode(true);
-        ostd::early_println!(
-            "[FipSOs::boot] BOOT_MODE=INSTALLED detectado (cmdline={}, markers={})",
-            by_cmdline,
-            by_markers
-        );
-    }
-
+/// Links /home to persistent storage when the mounted ext2 filesystem provides it.
+pub fn link_persistent_home(vfs: &mut CapabilityVfs) {
     if crate::ext2::is_mounted() && crate::ext2::is_dir("/mnt/ext2/home") {
         let _ = super::links::vfs_symlink(vfs, "/mnt/ext2/home", "/home");
     }

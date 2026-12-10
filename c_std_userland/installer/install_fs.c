@@ -1,11 +1,7 @@
 #include "installer.h"
 
-#include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #define EXT2_BS             4096U
 #define EXT2_INODE_SIZE     256U
@@ -76,36 +72,31 @@ static int write_ext2_block(int disk_fd, uint64_t part_start_byte, uint32_t blk_
                            part_start_byte + (uint64_t)blk_no * (uint64_t)EXT2_BS);
 }
 
-static int load_small_file(const char *path, uint8_t *dst, uint32_t cap, uint32_t *out_len) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    uint32_t total = 0;
-    while (total < cap) {
-        ssize_t n = read(fd, dst + total, cap - total);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) { close(fd); return -1; }
-        if (n == 0) break;
-        total += (uint32_t)n;
+static bool has_superblock(uint32_t group) {
+    if (group <= 1U) return true;
+    static const uint32_t bases[] = {3U, 5U, 7U};
+    for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+        uint32_t n = group;
+        while (n % bases[i] == 0U) n /= bases[i];
+        if (n == 1U) return true;
     }
-    close(fd);
-    *out_len = total;
-    return 0;
+    return false;
 }
 
-int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay) {
-    if (!lay || lay->ext2_sectors < 2048ULL) return -1;
+int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay,
+                                  const uint8_t *hello_buf, uint32_t hello_len) {
+    if (!lay || lay->ext2_sectors < INSTALL_EXT2_MIN_SECTORS ||
+        lay->ext2_sectors > INSTALL_EXT2_MAX_SECTORS || lay->ext2_start_lba % 8U != 0 ||
+        lay->ext2_sectors % 8U != 0 || !hello_buf ||
+        hello_len == 0 || hello_len > INSTALL_EXAMPLE_MAX_BYTES) return -1;
+
     uint64_t part_start_byte = lay->ext2_start_lba * 512ULL;
     uint64_t raw_blocks = lay->ext2_sectors / (EXT2_BS / 512ULL);
-    if (raw_blocks < 256ULL) return -1;
-
     uint32_t groups = (uint32_t)((raw_blocks + EXT2_BPG - 1ULL) / EXT2_BPG);
-    if (groups > EXT2_MAX_GROUPS) {
-        groups = EXT2_MAX_GROUPS;
-        raw_blocks = (uint64_t)groups * EXT2_BPG;
-    }
+    if (groups > EXT2_MAX_GROUPS) return -1;
     if (groups > 1U) {
         uint64_t last_start = (uint64_t)(groups - 1U) * EXT2_BPG;
-        if (raw_blocks - last_start < (uint64_t)(2U + EXT2_ITABLE_BLOCKS + 4U)) {
+        if (raw_blocks - last_start < 4U + EXT2_ITABLE_BLOCKS) {
             groups--;
             raw_blocks = (uint64_t)groups * EXT2_BPG;
         }
@@ -114,19 +105,9 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay) {
     uint32_t total_inodes = groups * EXT2_IPG;
 
     static const char kReleaseText[] =
-        "NAME=\"FipSOs\"\nVERSION=\"9.4.0-FipSOs\"\nID=fipsos\nBOOT_MODE=INSTALLED\n";
-    uint8_t hello_buf[12U * EXT2_BS];
-    uint32_t hello_len = 0;
-    if (load_small_file(PATH_EXAMPLE_HELLO, hello_buf, sizeof(hello_buf), &hello_len) != 0) {
-        static const char kFallbackHello[] = "#include <stdio.h>\nint main(void){printf(\"FipSOs SDK\\n\");return 0;}\n";
-        hello_len = (uint32_t)strlen(kFallbackHello);
-        memcpy(hello_buf, kFallbackHello, hello_len);
-    }
-
+        "NAME=\"FipSOs\"\nVERSION=\"9.4.1-FipSOs\"\nID=fipsos\nBOOT_MODE=INSTALLED\n";
     uint32_t rel_blocks = ((uint32_t)sizeof(kReleaseText) - 1U + EXT2_BS - 1U) / EXT2_BS;
     uint32_t hello_blocks = (hello_len + EXT2_BS - 1U) / EXT2_BS;
-    if (rel_blocks == 0U) rel_blocks = 1U;
-    if (hello_blocks == 0U) hello_blocks = 1U;
 
     uint32_t g0_itable = 4U;
     uint32_t next_blk = g0_itable + EXT2_ITABLE_BLOCKS; /* 132 */
@@ -160,11 +141,12 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay) {
         uint32_t g_start = g * EXT2_BPG;
         uint32_t g_end = (g_start + EXT2_BPG < total_blocks) ? (g_start + EXT2_BPG) : total_blocks;
         uint32_t g_blocks = g_end - g_start;
-        uint32_t first_meta = (g == 0U) ? 2U : g_start;
+        uint32_t super_blocks = has_superblock(g) ? 2U : 0U;
+        uint32_t first_meta = g_start + super_blocks;
         uint32_t bmap_blk = first_meta;
         uint32_t imap_blk = first_meta + 1U;
         uint32_t itable_blk = first_meta + 2U;
-        uint32_t used_blks = (g == 0U) ? g0_used_blocks : (2U + EXT2_ITABLE_BLOCKS);
+        uint32_t used_blks = (g == 0U) ? g0_used_blocks : (super_blocks + 2U + EXT2_ITABLE_BLOCKS);
         uint32_t used_inos = (g == 0U) ? 18U : 0U;
         uint16_t used_dirs = (g == 0U) ? 7U : 0U;
         uint16_t free_blks = (uint16_t)(g_blocks - used_blks);
@@ -273,7 +255,8 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay) {
     inst_put_le32(sb + 32, EXT2_BPG);
     inst_put_le32(sb + 36, EXT2_BPG);
     inst_put_le32(sb + 40, EXT2_IPG);
-    inst_put_le16(sb + 50, 0xFFFFU);
+    inst_put_le32(sb + 48, 1760000000U); /* s_wtime */
+    inst_put_le16(sb + 54, 0xFFFFU); /* s_max_mnt_count */
     inst_put_le16(sb + 56, EXT2_MAGIC_VAL);
     inst_put_le16(sb + 58, 1U);
     inst_put_le16(sb + 60, 1U);
@@ -281,10 +264,20 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay) {
     inst_put_le32(sb + 84, 11U);
     inst_put_le16(sb + 88, EXT2_INODE_SIZE);
     inst_put_le32(sb + 96, 2U); /* INCOMPAT_FILETYPE */
+    inst_put_le32(sb + 100, 1U); /* RO_COMPAT_SPARSE_SUPER */
     memcpy(sb + 120, "FIPSOS_EXT2", 11);
 
-    if (write_ext2_block(disk_fd, part_start_byte, 0U, sb_blk) != 0) goto fail;
-    if (write_ext2_block(disk_fd, part_start_byte, 1U, gdt) != 0) goto fail;
+    for (uint32_t g = 1; g < groups; g++) {
+        if (!has_superblock(g)) continue;
+        inst_put_le16(sb + 90, (uint16_t)g);
+        if (write_ext2_block(disk_fd, part_start_byte, g * EXT2_BPG + 1U, gdt) != 0 ||
+            inst_pwrite_all(disk_fd, sb, 1024U, part_start_byte + (uint64_t)g * EXT2_BPG * EXT2_BS) != 0) {
+            goto fail;
+        }
+    }
+    inst_put_le16(sb + 90, 0);
+    if (write_ext2_block(disk_fd, part_start_byte, 1U, gdt) != 0 ||
+        write_ext2_block(disk_fd, part_start_byte, 0U, sb_blk) != 0) goto fail;
 
     free(zero_blk); free(bmap); free(imap);
     return 0;

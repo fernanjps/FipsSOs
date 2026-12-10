@@ -358,17 +358,20 @@ impl CapabilityVfs {
         ostd::early_println!("[VFS] Montando FAT32...");
         ostd::fb_println!("[VFS] Montando FAT32...");
         ostd::fb_console::flush_console();
-        if crate::fat32::mount_or_init().is_some() {
+        let boot_disk = ostd::boot::installed_disk();
+        if crate::fat32::mount_or_init(boot_disk).is_some() {
             self.directories.insert(String::from("/mnt"));
             self.directories.insert(String::from("/mnt/fat0"));
             crate::fat32::format::seed_default_files();
         }
-        if crate::fat32::mount_or_init_nvme_gpt().is_some() {
+        if boot_disk != Some(ostd::storage::BlockDeviceId::Nvme0n1) &&
+            crate::fat32::mount_or_init_nvme_gpt().is_some()
+        {
             self.directories.insert(String::from("/mnt"));
             self.directories.insert(String::from("/mnt/nvme0"));
             crate::fat32::format::seed_nvme_default_files();
         }
-        if crate::ext2::init_ext2_mount() {
+        if crate::ext2::init_ext2_mount(boot_disk) {
             self.directories.insert(String::from("/mnt"));
             self.directories.insert(String::from("/mnt/ext2"));
         }
@@ -376,7 +379,7 @@ impl CapabilityVfs {
             self.directories.insert(String::from("/mnt"));
             self.directories.insert(String::from("/mnt/usb0"));
         }
-        super::boot_media::detect_and_apply_installed_mode(self);
+        super::boot_media::link_persistent_home(self);
 
         // 1. Mount /proc and /sys nodes lazily (content generated on open/read via dynamic_sysfs_text)
         ostd::early_println!("[VFS] Montando /proc y /sys...");

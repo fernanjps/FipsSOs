@@ -1,7 +1,7 @@
 //! Intel ICH9 / Standard SATA AHCI (`00:1f.2`, `Class 0x01:0x06`) Hardware Driver
 //! with Contiguous Physical DMA Command List, Received FIS, and PRDT Table (`ostd::storage::ahci`).
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 
 use crate::bus::pcie::{probe_ahci_controller, PciDevice};
 use crate::mm::dma::{DmaBuffer, VmFrame};
@@ -72,6 +72,7 @@ const AHCI_SIG_ATA: u32 = 0x0000_0101;
 const AHCI_SIG_ATAPI: u32 = 0xEB14_0101;
 const PORT_IS_TFES: u32 = 1 << 30;
 const AHCI_CMD_TIMEOUT_MS: u64 = 1_500;
+const AHCI_TRANSFER_TIMEOUT_MS: u64 = 10_000;
 
 static AHCI_READY: AtomicBool = AtomicBool::new(false);
 static SECTORS_READ: AtomicU64 = AtomicU64::new(0);
@@ -334,6 +335,14 @@ fn transfer_sectors_dma(
         return Err("SATA AHCI: LBA fuera de rango (>= total_sectors)");
     }
 
+    // SAFETY: h.port_mmio is the active AHCI port. A timed-out request can still own slot 0.
+    let slot_busy = unsafe {
+        core::ptr::read_volatile((h.port_mmio + PORT_REG_CI as u64) as *const u32) & 1 != 0
+    };
+    if slot_busy {
+        return Err("SATA AHCI: El comando anterior sigue activo");
+    }
+
     let mut current_lba = lba;
     let mut offset = 0usize;
     let mut remaining = sector_count;
@@ -341,12 +350,12 @@ fn transfer_sectors_dma(
         let chunk_sectors = remaining.min(AHCI_MAX_CHUNK_SECTORS);
         let chunk_bytes = chunk_sectors * 512;
         if let Some(src) = write_src {
-            // SAFETY: `_io` serializes exclusive ownership of `h.bounce_vaddr` (`AHCI_DMA_BUF_SIZE` bytes).
+            // SAFETY: _io owns the bounce buffer and chunk_bytes fits within it.
             unsafe {
                 core::ptr::copy_nonoverlapping(src[offset..].as_ptr(), h.bounce_vaddr as *mut u8, chunk_bytes);
             }
         }
-        // SAFETY: Executing ATA DMA_EXT with interrupts enabled via `BlockIoGuard`.
+        // SAFETY: _io serializes DMA requests and owns the command table and bounce buffer.
         unsafe {
             execute_slot0_command(
                 h.port_mmio,
@@ -466,7 +475,7 @@ unsafe fn identify_ata_device(
 }
 
 /// Executes an ATA command (`IDENTIFY DEVICE` `0xEC`, `READ_DMA_EXT` `0x25`, `WRITE_DMA_EXT` `0x35`)
-/// on slot 0 of the active AHCI port with MSI IRQ wakeups and real 1500 ms TSC timeouts.
+/// on slot 0 of the active AHCI port with MSI IRQ wakeups and TSC timeouts.
 #[allow(clippy::too_many_arguments)]
 unsafe fn execute_slot0_command(
     port_mmio: VirtAddr,
@@ -542,9 +551,16 @@ unsafe fn execute_slot0_command(
 
     let prev_epoch = AHCI_IRQ_EPOCH.load(Ordering::Acquire);
     let ci_ptr = (port_mmio + PORT_REG_CI as u64) as *mut u32;
+    // Publish the command table and write buffer before the HBA can fetch them.
+    fence(Ordering::SeqCst);
     core::ptr::write_volatile(ci_ptr, 1u32 << 0);
 
-    let cmd_deadline = crate::time::tsc_deadline_ms(AHCI_CMD_TIMEOUT_MS);
+    let timeout_ms = if cmd_code == ATA_CMD_IDENTIFY_DEVICE {
+        AHCI_CMD_TIMEOUT_MS
+    } else {
+        AHCI_TRANSFER_TIMEOUT_MS
+    };
+    let cmd_deadline = crate::time::tsc_deadline_ms(timeout_ms);
     let (done, woke_by_irq) = super::block::wait_irq_epoch(&AHCI_IRQ_EPOCH, prev_epoch, cmd_deadline, || {
         (core::ptr::read_volatile(ci_ptr) & 1) == 0
             || (core::ptr::read_volatile(is_ptr) & PORT_IS_TFES) != 0
@@ -557,11 +573,17 @@ unsafe fn execute_slot0_command(
         return Err("SATA AHCI: Error en descriptor de tarea (PxIS.TFES)");
     }
     if !done {
-        return Err("SATA AHCI: Timeout real (1500 ms) en operacion SATA");
+        return Err("SATA AHCI: Timeout esperando completar operacion SATA");
     }
     let tfd = core::ptr::read_volatile(tfd_ptr);
     if (tfd & (ATA_DEV_ERR | ATA_DEV_DF)) != 0 {
         return Err("SATA AHCI: Error de disco en PxTFD (ERR/DF)");
+    }
+
+    // Order DMA completion before consuming the command header or the read buffer.
+    fence(Ordering::SeqCst);
+    if core::ptr::read_volatile(cmd_header_ptr.add(1)) != transfer_bytes {
+        return Err("SATA AHCI: Transferencia DMA incompleta");
     }
 
     Ok(())

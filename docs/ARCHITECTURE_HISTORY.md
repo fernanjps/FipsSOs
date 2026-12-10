@@ -507,6 +507,15 @@ de esa sonda y de una sesión interactiva de Alpine.
 - **Sincronización `9.4.0-FipSOs` y Suite E2E sin ISO (`test_v94_disk_installer.py`):**
   - Sincronizó `uname -r` (`9.4.0-FipSOs`), banners, framebuffer, escritorio y Panel Web a `FipSOs v9.4`, verificando instalación completa en disco vacío de 128 MiB, arranque en frío **sin ISO** en BIOS y UEFI OVMF, compilación y persistencia con `fips-cc` tras reinicio y `UsedFr delta = +0 frames`.
 
+
+### v9.4.1 — Auditoría del instalador y del arranque desde disco
+
+- El instalador comprueba los artefactos antes de escribir. Calcula el tamaño de la ESP con el redondeo por clúster, las dos tablas FAT32, los directorios y 2 MiB de espacio libre. La ESP parte de 64 MiB para discos de 128 MiB o más y crece según los artefactos disponibles. Los discos menores conservan el mínimo de 48 MiB para la ESP cuando el plan completo cabe.
+- GPT conserva las 128 entradas en ambas copias con CRC32 y usa identificadores únicos por instalación. Limine escribe la segunda etapa BIOS en el espacio reservado entre la tabla GPT primaria y la ESP. El ext2 persistente empieza alineado a 1 MiB y contiene copias dispersas del superbloque. Por el límite actual del controlador ext2, los discos con más de 16 GiB disponibles para datos dejan el excedente sin particionar.
+- La ISO conserva el modo LIVE aunque haya un disco instalado conectado. El menú instalado declara el modo INSTALLED y, cuando Limine aporta el UUID GPT, se montan la ESP y el ext2 de ese disco. BLKRRPART comprueba el descriptor del disco completo y actualiza su registro de particiones tras sincronizar e invalidar la caché. AHCI verifica la cantidad transferida y conserva el búfer DMA mientras un comando tardío siga activo.
+- El asistente valida la selección, borra la confirmación al cambiar de disco y muestra las cinco etapas leyendo el progreso sin bloquear. El cierre cancela la simulación y espera el resultado si ya hay una escritura en curso.
+- Los banners, el framebuffer, el escritorio, el Panel Web, Limine y uname se sincronizaron a FipSOs v9.4.1. La suite de host v941_host_san pasó ASan, UBSan y e2fsck. En QEMU SMP, la imagen release instaló en discos de 128 MiB y 3 GiB y arrancó ambos sin ISO por BIOS y UEFI OVMF. El instalador y la regresión de splash, persistencia e ICMP registraron UsedFr delta = +0 frames en todas sus mediciones.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

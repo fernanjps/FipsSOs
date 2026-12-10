@@ -1,8 +1,6 @@
 #include "installer.h"
 
 #include <ctype.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +9,10 @@
 #define FAT_EOF         0x0FFFFFFFU
 #define FAT_SECTORS_RES 32U
 #define FAT_NUM_FATS    2U
-#define FAT_SPC         1U /* 512 B clusters => 96,736 clusters on 48 MiB (> 65525 FAT32 min) */
+#define FAT_MIN_CLUSTERS 65525U
+#define FAT_MAX_CLUSTERS 0x0FFFFFEFU
+#define ESP_DIRECTORIES 5U /* Root, EFI, EFI/BOOT, boot and boot/limine each fit in one cluster. */
+#define ESP_FREE_SECTORS (2U * INSTALL_MIB_SECTORS)
 #define IO_CHUNK_BYTES  16384U
 
 typedef struct {
@@ -23,18 +24,31 @@ typedef struct {
     uint32_t total_clusters;
     uint32_t next_cluster;
     uint32_t *fat;
-    uint32_t fat_entries;
 } fat_ctx_t;
 
 typedef struct {
-    uint8_t  buf[4096];
+    uint8_t  buf[512];
     uint32_t count;
     uint32_t first_cluster;
 } fat_dir_t;
 
+static uint64_t fat_sectors_for(uint64_t clusters) {
+    return (clusters + 2U + 127U) / 128U;
+}
+
+uint64_t inst_esp_min_sectors(const esp_source_t sources[ESP_SOURCE_COUNT]) {
+    uint64_t clusters = ESP_DIRECTORIES + 1U + ESP_FREE_SECTORS; /* Plus the installation marker. */
+    for (size_t i = 0; i < ESP_SOURCE_COUNT; i++) {
+        if (sources[i].size == 0) return 0;
+        clusters += ((uint64_t)sources[i].size + 511U) / 512U;
+    }
+    if (clusters < FAT_MIN_CLUSTERS) clusters = FAT_MIN_CLUSTERS;
+    return FAT_SECTORS_RES + FAT_NUM_FATS * fat_sectors_for(clusters) + clusters;
+}
+
 static uint64_t cluster_byte_off(const fat_ctx_t *ctx, uint32_t clus) {
     uint64_t rel_lba = (uint64_t)ctx->cluster_begin_rel +
-                       (uint64_t)(clus - 2U) * (uint64_t)FAT_SPC;
+                       (uint64_t)(clus - 2U);
     return ctx->part_start_byte + rel_lba * 512ULL;
 }
 
@@ -106,21 +120,23 @@ static void make_sfn(const char *name, uint8_t sfn[11], bool need_lfn) {
 }
 
 static void dir_append_raw(fat_dir_t *d, const uint8_t ent[32]) {
-    if ((size_t)(d->count + 1U) * 32U <= sizeof(d->buf)) {
-        memcpy(d->buf + (size_t)d->count * 32U, ent, 32);
-        d->count++;
-    }
+    memcpy(d->buf + (size_t)d->count++ * 32U, ent, 32);
 }
 
-static void dir_append_entry(fat_dir_t *d, const char *name, uint8_t attr,
+static int dir_append_entry(fat_dir_t *d, const char *name, uint8_t attr,
                              uint32_t clus, uint32_t size) {
     bool need_lfn = !is_pure_83_upper(name);
     uint8_t sfn[11];
     make_sfn(name, sfn, need_lfn);
 
+    size_t nlen = strlen(name);
+    size_t num_lfn = need_lfn ? (nlen + 12U) / 13U : 0;
+    if (d->count + num_lfn + 1U > sizeof(d->buf) / 32U) return -1;
+    for (uint32_t i = 0; i < d->count; i++) {
+        const uint8_t *entry = d->buf + i * 32U;
+        if (entry[11] != 0x0F && memcmp(entry, sfn, 11) == 0) return -1;
+    }
     if (need_lfn) {
-        size_t nlen = strlen(name);
-        size_t num_lfn = (nlen + 12U) / 13U;
         uint8_t csum = lfn_checksum(sfn);
         for (size_t seq = num_lfn; seq >= 1; seq--) {
             uint8_t ent[32];
@@ -155,6 +171,7 @@ static void dir_append_entry(fat_dir_t *d, const char *name, uint8_t attr,
     inst_put_le16(ent + 26, (uint16_t)(clus & 0xFFFFU));
     inst_put_le32(ent + 28, size);
     dir_append_raw(d, ent);
+    return 0;
 }
 
 static void dir_init(fat_ctx_t *ctx, fat_dir_t *d, uint32_t parent_clus) {
@@ -185,122 +202,67 @@ static void dir_init(fat_ctx_t *ctx, fat_dir_t *d, uint32_t parent_clus) {
 }
 
 static int dir_flush(fat_ctx_t *ctx, const fat_dir_t *d) {
-    uint32_t total_bytes = d->count * 32U;
-    uint32_t clus_bytes = FAT_SPC * 512U;
-    uint32_t needed = (total_bytes + clus_bytes - 1U) / clus_bytes;
-    if (needed == 0U) needed = 1U;
-
-    uint32_t cur = d->first_cluster;
-    for (uint32_t i = 0; i < needed; i++) {
-        if (i > 0) {
-            uint32_t nxt = alloc_cluster(ctx);
-            if (nxt == 0) return -1;
-            ctx->fat[cur] = nxt;
-            cur = nxt;
-        }
-        uint8_t sec[512];
-        memset(sec, 0, sizeof(sec));
-        uint32_t src_off = i * clus_bytes;
-        uint32_t take = (total_bytes > src_off) ? (total_bytes - src_off) : 0U;
-        if (take > clus_bytes) take = clus_bytes;
-        if (take > 0U) {
-            memcpy(sec, d->buf + src_off, take);
-        }
-        if (inst_pwrite_all(ctx->disk_fd, sec, clus_bytes, cluster_byte_off(ctx, cur)) != 0) {
-            return -1;
-        }
-    }
-    return 0;
+    return inst_pwrite_all(ctx->disk_fd, d->buf, sizeof(d->buf),
+                           cluster_byte_off(ctx, d->first_cluster));
 }
 
-static int write_stream_file(fat_ctx_t *ctx, const char *src_path,
-                             const uint8_t *mem_buf, uint32_t mem_len,
-                             esp_file_verify_t *out) {
-    int src_fd = -1;
-    if (src_path) {
-        src_fd = open(src_path, O_RDONLY);
-        if (src_fd < 0) return -1;
-    }
+static int write_stream_file(fat_ctx_t *ctx, esp_source_t src,
+                             const uint8_t *mem_buf, esp_file_verify_t *out) {
+    uint8_t *chunk = malloc(IO_CHUNK_BYTES);
+    if (!chunk) return -1;
 
-    uint8_t *chunk = (uint8_t *)malloc(IO_CHUNK_BYTES);
-    if (!chunk) {
-        if (src_fd >= 0) close(src_fd);
-        return -1;
-    }
-
-    uint32_t first_clus = 0;
-    uint32_t prev_clus = 0;
-    uint32_t total_bytes = 0;
+    uint32_t first_clus = ctx->next_cluster;
     uint32_t crc = inst_crc32_init();
-    uint32_t mem_off = 0;
+    uint32_t off = 0;
     int rc = 0;
-
-    for (;;) {
-        size_t got = 0;
-        if (src_fd >= 0) {
-            while (got < IO_CHUNK_BYTES) {
-                ssize_t n = read(src_fd, chunk + got, IO_CHUNK_BYTES - got);
-                if (n < 0 && errno == EINTR) continue;
-                if (n < 0) { rc = -1; break; }
-                if (n == 0) break;
-                got += (size_t)n;
-            }
-        } else if (mem_off < mem_len) {
-            uint32_t rem = mem_len - mem_off;
-            got = rem > IO_CHUNK_BYTES ? IO_CHUNK_BYTES : rem;
-            memcpy(chunk, mem_buf + mem_off, got);
-            mem_off += (uint32_t)got;
-        }
-        if (rc != 0 || got == 0) break;
-
-        crc = inst_crc32_update(crc, chunk, (uint64_t)got);
-        total_bytes += (uint32_t)got;
-
-        size_t pad_len = (got + 511U) & ~511ULL;
-        if (pad_len > got) {
-            memset(chunk + got, 0, pad_len - got);
-        }
-        uint32_t secs = (uint32_t)(pad_len / 512U);
-        uint32_t run_start = 0;
-        for (uint32_t s = 0; s < secs; s++) {
-            uint32_t c = alloc_cluster(ctx);
-            if (c == 0) { rc = -1; break; }
-            if (first_clus == 0) first_clus = c;
-            if (prev_clus != 0) ctx->fat[prev_clus] = c;
-            prev_clus = c;
-            if (s == 0) run_start = c;
-        }
-        if (rc != 0) break;
-
-        if (inst_pwrite_all(ctx->disk_fd, chunk, pad_len,
-                            cluster_byte_off(ctx, run_start)) != 0) {
+    while (off < src.size) {
+        uint32_t take = src.size - off;
+        if (take > IO_CHUNK_BYTES) take = IO_CHUNK_BYTES;
+        if (mem_buf) {
+            memcpy(chunk, mem_buf + off, take);
+        } else if (inst_pread_all(src.fd, chunk, take, off) != 0) {
             rc = -1;
             break;
         }
-    }
+        crc = inst_crc32_update(crc, chunk, take);
 
-    if (rc == 0 && first_clus == 0) {
-        first_clus = alloc_cluster(ctx);
-        if (first_clus == 0) rc = -1;
+        uint32_t sectors = (take + 511U) / 512U;
+        uint32_t run_start = ctx->next_cluster;
+        if (sectors > ctx->total_clusters - (run_start - 2U)) {
+            rc = -1;
+            break;
+        }
+        for (uint32_t i = 0; i < sectors; i++) {
+            uint32_t c = alloc_cluster(ctx);
+            if (c != first_clus) ctx->fat[c - 1U] = c;
+        }
+        uint32_t padded = sectors * 512U;
+        memset(chunk + take, 0, padded - take);
+        if (inst_pwrite_all(ctx->disk_fd, chunk, padded, cluster_byte_off(ctx, run_start)) != 0) {
+            rc = -1;
+            break;
+        }
+        off += take;
     }
-
     free(chunk);
-    if (src_fd >= 0) close(src_fd);
     if (rc != 0) return -1;
-
-    out->first_cluster = first_clus;
-    out->size_bytes = total_bytes;
-    out->crc32 = inst_crc32_final(crc);
+    *out = (esp_file_verify_t){ first_clus, src.size, inst_crc32_final(crc) };
     return 0;
+}
+
+static int populate_file(fat_ctx_t *ctx, fat_dir_t *dir, const char *name,
+                         esp_source_t src, esp_file_verify_t *verify) {
+    if (write_stream_file(ctx, src, NULL, verify) != 0) return -1;
+    return dir_append_entry(dir, name, 0x20, verify->first_cluster, verify->size_bytes);
 }
 
 static int write_bpb_fsinfo_fats(fat_ctx_t *ctx, uint64_t start_lba) {
     uint8_t vbr[512];
     memset(vbr, 0, sizeof(vbr));
     vbr[0] = 0xEB; vbr[1] = 0x58; vbr[2] = 0x90;
-    memcpy(vbr + 3, "FIPSOS94", 8);
+    memcpy(vbr + 3, "FIPSO941", 8);
     inst_put_le16(vbr + 11, 512U);
-    vbr[13] = FAT_SPC;
+    vbr[13] = 1;
     inst_put_le16(vbr + 14, FAT_SECTORS_RES);
     vbr[16] = FAT_NUM_FATS;
     vbr[21] = 0xF8;
@@ -314,7 +276,7 @@ static int write_bpb_fsinfo_fats(fat_ctx_t *ctx, uint64_t start_lba) {
     inst_put_le16(vbr + 50, 6U);
     vbr[64] = 0x80;
     vbr[66] = 0x29;
-    inst_put_le32(vbr + 67, 0x20260904U);
+    inst_put_le32(vbr + 67, 0x20260941U);
     memcpy(vbr + 71, "FIPSOS_ESP ", 11);
     memcpy(vbr + 82, "FAT32   ", 8);
     vbr[510] = 0x55;
@@ -354,21 +316,29 @@ static int write_bpb_fsinfo_fats(fat_ctx_t *ctx, uint64_t start_lba) {
 }
 
 int inst_format_and_populate_esp(int disk_fd, const install_layout_t *lay,
+                                 const esp_source_t sources[ESP_SOURCE_COUNT],
                                  const char *target_dev, esp_summary_t *summary) {
-    if (!lay || !summary || lay->esp_sectors < 66000ULL) return -1;
+    uint64_t min_sectors = inst_esp_min_sectors(sources);
+    if (!lay || !summary || !min_sectors || lay->esp_sectors < min_sectors ||
+        lay->esp_sectors > FAT_MAX_CLUSTERS) return -1;
+
+    char marker[256];
+    int mlen = snprintf(marker, sizeof(marker),
+                        "version=9.4.1-FipSOs\ntarget=%s\nmode=installed\nboot_target=shell\n",
+                        target_dev);
+    if (mlen < 0 || (size_t)mlen >= sizeof(marker)) return -1;
 
     fat_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.disk_fd = disk_fd;
     ctx.part_start_byte = lay->esp_start_lba * 512ULL;
     ctx.part_sectors = (uint32_t)lay->esp_sectors;
-    uint32_t max_clus = (ctx.part_sectors - FAT_SECTORS_RES) / FAT_SPC;
-    ctx.fat_sz32 = ((max_clus + 2U) * 4U + 511U) / 512U;
+    /* Smallest FAT that can address the data area after both copies of the FAT. */
+    ctx.fat_sz32 = (uint32_t)(((uint64_t)ctx.part_sectors - FAT_SECTORS_RES + 2U + 129U) / 130U);
     ctx.cluster_begin_rel = FAT_SECTORS_RES + FAT_NUM_FATS * ctx.fat_sz32;
-    ctx.total_clusters = (ctx.part_sectors - ctx.cluster_begin_rel) / FAT_SPC;
+    ctx.total_clusters = ctx.part_sectors - ctx.cluster_begin_rel;
     ctx.next_cluster = 2U;
-    ctx.fat_entries = ctx.fat_sz32 * 128U;
-    ctx.fat = (uint32_t *)calloc(ctx.fat_entries, sizeof(uint32_t));
+    ctx.fat = calloc((size_t)ctx.fat_sz32 * 128U, sizeof(uint32_t));
     if (!ctx.fat) return -1;
 
     ctx.fat[0] = 0x0FFFFFF8U;
@@ -387,34 +357,21 @@ int inst_format_and_populate_esp(int disk_fd, const install_layout_t *lay,
     dir_init(&ctx, &boot_dir, root_dir.first_cluster);
     dir_init(&ctx, &limine_dir, boot_dir.first_cluster);
 
-    dir_append_entry(&root_dir, "EFI", 0x10, efi_dir.first_cluster, 0);
-    dir_append_entry(&efi_dir, "BOOT", 0x10, efi_boot_dir.first_cluster, 0);
-    dir_append_entry(&root_dir, "boot", 0x10, boot_dir.first_cluster, 0);
-    dir_append_entry(&boot_dir, "limine", 0x10, limine_dir.first_cluster, 0);
-
     esp_file_verify_t tmp_v;
-    int rc = write_stream_file(&ctx, PATH_SHARE_BOOTX64, NULL, 0, &tmp_v);
-    if (rc == 0) dir_append_entry(&efi_boot_dir, "BOOTX64.EFI", 0x20, tmp_v.first_cluster, tmp_v.size_bytes);
-
-    if (rc == 0) rc = write_stream_file(&ctx, PATH_SHARE_LIMINE_CONF, NULL, 0, &tmp_v);
-    if (rc == 0) dir_append_entry(&limine_dir, "limine.conf", 0x20, tmp_v.first_cluster, tmp_v.size_bytes);
-
-    if (rc == 0) rc = write_stream_file(&ctx, PATH_SHARE_LIMINE_SYS, NULL, 0, &tmp_v);
-    if (rc == 0) dir_append_entry(&limine_dir, "limine-bios.sys", 0x20, tmp_v.first_cluster, tmp_v.size_bytes);
-
-    if (rc == 0) rc = write_stream_file(&ctx, PATH_BOOT_KERNEL, NULL, 0, &summary->kernel);
-    if (rc == 0) dir_append_entry(&boot_dir, "fipsos.elf", 0x20, summary->kernel.first_cluster, summary->kernel.size_bytes);
-
-    if (rc == 0) rc = write_stream_file(&ctx, PATH_BOOT_INITRAMFS, NULL, 0, &summary->initramfs);
-    if (rc == 0) dir_append_entry(&boot_dir, "initramfs.tar", 0x20, summary->initramfs.first_cluster, summary->initramfs.size_bytes);
-
-    char marker[256];
-    int mlen = snprintf(marker, sizeof(marker),
-                        "version=9.4.0-FipSOs\ntarget=%s\nmode=installed\nboot_target=shell\n",
-                        target_dev ? target_dev : "/dev/sda");
-    if (mlen < 0 || (size_t)mlen >= sizeof(marker)) rc = -1;
-    if (rc == 0) rc = write_stream_file(&ctx, NULL, (const uint8_t *)marker, (uint32_t)mlen, &tmp_v);
-    if (rc == 0) dir_append_entry(&root_dir, "fipsos_installed.cfg", 0x20, tmp_v.first_cluster, tmp_v.size_bytes);
+    int rc = -1;
+    if (dir_append_entry(&root_dir, "EFI", 0x10, efi_dir.first_cluster, 0) == 0 &&
+        dir_append_entry(&efi_dir, "BOOT", 0x10, efi_boot_dir.first_cluster, 0) == 0 &&
+        dir_append_entry(&root_dir, "boot", 0x10, boot_dir.first_cluster, 0) == 0 &&
+        dir_append_entry(&boot_dir, "limine", 0x10, limine_dir.first_cluster, 0) == 0 &&
+        populate_file(&ctx, &efi_boot_dir, "BOOTX64.EFI", sources[ESP_EFI], &tmp_v) == 0 &&
+        populate_file(&ctx, &limine_dir, "limine.conf", sources[ESP_CONF], &tmp_v) == 0 &&
+        populate_file(&ctx, &limine_dir, "limine-bios.sys", sources[ESP_BIOS_SYS], &tmp_v) == 0 &&
+        populate_file(&ctx, &boot_dir, "fipsos.elf", sources[ESP_KERNEL], &summary->kernel) == 0 &&
+        populate_file(&ctx, &boot_dir, "initramfs.tar", sources[ESP_INITRAMFS], &summary->initramfs) == 0 &&
+        write_stream_file(&ctx, (esp_source_t){-1, (uint32_t)mlen},
+                          (const uint8_t *)marker, &tmp_v) == 0) {
+        rc = dir_append_entry(&root_dir, "fipsos_installed.cfg", 0x20, tmp_v.first_cluster, tmp_v.size_bytes);
+    }
 
     if (rc == 0) rc = dir_flush(&ctx, &root_dir);
     if (rc == 0) rc = dir_flush(&ctx, &efi_dir);
@@ -425,8 +382,62 @@ int inst_format_and_populate_esp(int disk_fd, const install_layout_t *lay,
 
     summary->fat_sz32 = ctx.fat_sz32;
     summary->cluster_begin_rel = ctx.cluster_begin_rel;
-    summary->spc = FAT_SPC;
+    summary->spc = 1;
 
+    free(ctx.fat);
+    return rc;
+}
+
+static int verify_esp_chain_crc(int fd, const fat_ctx_t *ctx, const esp_file_verify_t *file) {
+    uint8_t *buf = malloc(IO_CHUNK_BYTES);
+    if (!buf) return -1;
+    uint32_t crc = inst_crc32_init();
+    uint32_t remaining = file->size_bytes;
+    uint32_t cur = file->first_cluster;
+    while (remaining && cur >= 2U && cur - 2U < ctx->total_clusters) {
+        uint32_t start = cur;
+        uint32_t bytes = 0;
+        do {
+            uint32_t next = ctx->fat[cur] & 0x0FFFFFFFU;
+            bytes += 512U;
+            cur = next;
+        } while (bytes < IO_CHUNK_BYTES && bytes < remaining &&
+                 cur == start + bytes / 512U && cur - 2U < ctx->total_clusters);
+        uint32_t take = remaining < bytes ? remaining : bytes;
+        if (inst_pread_all(fd, buf, take, cluster_byte_off(ctx, start)) != 0) break;
+        crc = inst_crc32_update(crc, buf, take);
+        remaining -= take;
+    }
+    free(buf);
+    return remaining == 0 && cur >= 0x0FFFFFF8U && inst_crc32_final(crc) == file->crc32 ? 0 : -1;
+}
+
+int inst_verify_esp_artifacts(int disk_fd, const install_layout_t *lay,
+                              const esp_summary_t *summary) {
+    uint64_t start = lay->esp_start_lba * 512ULL;
+    uint8_t bpb[512];
+    if (summary->spc != 1U || summary->fat_sz32 == 0 ||
+        summary->cluster_begin_rel != FAT_SECTORS_RES + FAT_NUM_FATS * (uint64_t)summary->fat_sz32 ||
+        summary->cluster_begin_rel >= lay->esp_sectors ||
+        (lay->esp_sectors - summary->cluster_begin_rel + 2U) > (uint64_t)summary->fat_sz32 * 128U ||
+        inst_pread_all(disk_fd, bpb, sizeof(bpb), start) != 0 ||
+        bpb[510] != 0x55 || bpb[511] != 0xAA || bpb[13] != 1U ||
+        inst_get_le16(bpb + 11) != 512U || inst_get_le16(bpb + 14) != FAT_SECTORS_RES ||
+        bpb[16] != FAT_NUM_FATS || inst_get_le32(bpb + 36) != summary->fat_sz32 ||
+        inst_get_le32(bpb + 32) != lay->esp_sectors) {
+        return -1;
+    }
+    size_t fat_bytes = (size_t)summary->fat_sz32 * 512U;
+    fat_ctx_t ctx = {
+        .part_start_byte = start,
+        .cluster_begin_rel = summary->cluster_begin_rel,
+        .total_clusters = (uint32_t)(lay->esp_sectors - summary->cluster_begin_rel),
+        .fat = malloc(fat_bytes),
+    };
+    if (!ctx.fat) return -1;
+    int rc = inst_pread_all(disk_fd, ctx.fat, fat_bytes, start + FAT_SECTORS_RES * 512ULL);
+    if (rc == 0) rc = verify_esp_chain_crc(disk_fd, &ctx, &summary->kernel);
+    if (rc == 0) rc = verify_esp_chain_crc(disk_fd, &ctx, &summary->initramfs);
     free(ctx.fat);
     return rc;
 }

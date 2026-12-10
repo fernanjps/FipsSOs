@@ -139,13 +139,18 @@ pub fn try_block_ioctl(path: &str, request: u64, arg: u64) -> Option<Result<u64,
                 .map_err(|_| -5i64),
         ),
         BLKRRPART => {
+            if !matches!(target, BlockTarget::Whole(_)) {
+                return Some(Err(-22i64));
+            }
             if ostd::storage::flush_device_cache(dev).is_err() {
                 return Some(Err(-5i64));
             }
             crate::ext2::unmount_if_on(dev);
             crate::fat32::unmount_device(dev);
-            let _ = ostd::storage::cache::invalidate_device(dev);
-            ostd::storage::gpt::scan_all_partitions();
+            if ostd::storage::cache::invalidate_device(dev).is_err() {
+                return Some(Err(-5i64));
+            }
+            ostd::storage::gpt::rescan_device(dev);
             Some(Ok(0))
         }
         _ => None,

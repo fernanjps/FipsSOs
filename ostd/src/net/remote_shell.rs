@@ -200,7 +200,7 @@ pub(super) fn feed_remote_console(segment: &TcpSegment<'_>, my_mac: [u8; 6], sen
         // Check if welcome banner has not been transmitted yet (sent on 3-way ACK or first payload)
         if !state.welcome_sent && ((flags & TCP_FLAG_ACK) != 0 || payload_len > 0) {
             state.welcome_sent = true;
-            let welcome = b"\r\n=== Conectado a FipSOs v9.4 Remote Shell (TCP :2222) ===\r\nfipsos:/# ";
+            let welcome = b"\r\n=== Conectado a FipSOs v9.4.1 Remote Shell (TCP :2222) ===\r\nfipsos:/# ";
             let mut banner_frame = alloc::vec![0u8; 14 + 20 + 20 + welcome.len()];
             let flen = build_tcp_frame(
                 my_mac,

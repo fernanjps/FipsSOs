@@ -165,7 +165,7 @@ void load_about_home(BrowserState* st, BrowserTab* tab) noexcept {
            ".card{background-color:#FFFFFF;border:1px solid #CBD5E1;padding:10px;margin:6px;}"
            "h1{color:#1E3A8A;}"
            "</style></head><body>"
-           "<h1>FipSBrowser v9.4</h1>"
+           "<h1>FipSBrowser v9.4.1</h1>"
            "<p>Navegador Web Nativo de FipSOs (TLS 1.3 AES-GCM/ECDSA + gzip + DNS CNAME + HTML/CSS).</p>"
            "<div class=\"card\"><h3>Estado de Conectividad</h3><p>NIC: ");
     append(net.nic);
@@ -216,7 +216,7 @@ void load_about_home(BrowserState* st, BrowserTab* tab) noexcept {
 void load_about_guide(BrowserTab* tab) noexcept {
     static constexpr const char kGuide[] =
         "<html><head><title>Guia FipSBrowser</title></head><body>"
-        "<h1>Guia de FipSBrowser v9.4</h1>"
+        "<h1>Guia de FipSBrowser v9.4.1</h1>"
         "<p>Atajos: Enter en barra de direcciones navega, Up/Down/PgUp/PgDn desplazan, Esc/Q sale.</p>"
         "<p>Motor: libfips_web (URL, HTML, CSS, Layout) + libfips_net (DNS UDP + HTTP 3xx + TLS 1.3).</p>"
         "<p><a href=\"about:home\">Volver a Inicio</a></p>"

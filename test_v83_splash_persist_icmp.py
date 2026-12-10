@@ -17,6 +17,7 @@ import test_v51_layer3_suite as base
 import test_v80_usb_storage_r8169 as v80
 
 BUILD = os.path.join(base.REPO_DIR, "build")
+LOG_PREFIX = os.environ.get("FIPSOS_V83_LOG_PREFIX", "v831")
 SATA_DISK = os.path.join(BUILD, "v831_test_sata.img")
 USB_DISK = os.path.join(BUILD, "v831_persist_usb.img")
 MIN_VERSION = (8, 3, 0)
@@ -108,7 +109,7 @@ def iso_for_target(target):
         )
         with open(os.path.join(stage, "boot", "limine", "limine.conf"), "w", encoding="ascii") as f:
             f.write(config)
-        with open(os.path.join(BUILD, f"v831_iso_{target}.log"), "w") as log:
+        with open(os.path.join(BUILD, f"{LOG_PREFIX}_iso_{target}.log"), "w") as log:
             subprocess.run([
                 "xorriso", "-as", "mkisofs", "-b", "boot/limine/limine-bios-cd.bin",
                 "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table",
@@ -122,8 +123,8 @@ def iso_for_target(target):
 
 @contextmanager
 def boot(label, iso, with_com=True, disks=(SATA_DISK, USB_DISK)):
-    serial = os.path.join(BUILD, f"v831_{label}_serial.log")
-    output = os.path.join(BUILD, f"v831_{label}_qemu.log")
+    serial = os.path.join(BUILD, f"{LOG_PREFIX}_{label}_serial.log")
+    output = os.path.join(BUILD, f"{LOG_PREFIX}_{label}_qemu.log")
     ports = set()
     while len(ports) < 3:
         ports.add(v80.pick_free_port())

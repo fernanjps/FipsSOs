@@ -25,7 +25,7 @@ impl super::CapabilityVfs {
     }
 
     fn open_text_snapshot(&mut self, path: &str, flags: u64, snapshot: impl FnOnce() -> String) -> Result<u64, i64> {
-        if flags & (3 | 0x200) != 0 {
+        if flags & (3 | 0x40 | 0x200) != 0 {
             return Err(-30); // EROFS
         }
         let text = snapshot();

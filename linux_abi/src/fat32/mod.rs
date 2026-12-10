@@ -138,13 +138,20 @@ fn try_volume_at(idx: usize) -> Result<Fat32Volume, &'static str> {
 }
 
 /// Detecta y monta automáticamente la partición FAT32 primaria en `/mnt/fat0`.
-pub fn mount_fat32() -> Option<Fat32Volume> {
-    partition::invalidate_sector_cache().ok()?;
+fn mount_fat32(boot_disk: Option<BlockDeviceId>) -> Option<Fat32Volume> {
+    match boot_disk {
+        Some(dev) => partition::invalidate_device_sector_cache(dev),
+        None => partition::invalidate_sector_cache(),
+    }.ok()?;
     if !ostd::storage::is_storage_ready() {
         ostd::early_println!("[FAT32] Sin disco SATA/NVMe grabable presente, omitiendo montaje /mnt/fat0.");
         return None;
     }
-    let Some(part) = partition::detect_fat32_partition() else {
+    let part = match boot_disk {
+        Some(dev) => partition::detect_fat32_partition_on(dev),
+        None => partition::detect_fat32_partition(),
+    };
+    let Some(part) = part else {
         ostd::early_println!("[FAT32] Sin particion FAT32 valida en disco, omitiendo /mnt/fat0.");
         return None;
     };
@@ -180,15 +187,15 @@ pub fn mount_fat32() -> Option<Fat32Volume> {
 }
 
 /// Monta `/mnt/fat0` o auto-formatea LBA 2048 en discos compatibles.
-pub fn mount_or_init() -> Option<Fat32Volume> {
-    if let Some(vol) = mount_fat32() {
+pub fn mount_or_init(boot_disk: Option<BlockDeviceId>) -> Option<Fat32Volume> {
+    if let Some(vol) = mount_fat32(boot_disk) {
         return Some(vol);
     }
-    if !ostd::storage::is_storage_ready() || crate::diskfs::is_protected_mode() {
+    if boot_disk.is_some() || !ostd::storage::is_storage_ready() || crate::diskfs::is_protected_mode() {
         return None;
     }
     match format::auto_format_fat32_at_lba2048() {
-        Ok(()) => mount_fat32(),
+        Ok(()) => mount_fat32(None),
         Err(reason) => {
             ostd::early_println!("[FAT32] Auto-inicializacion omitida: {}", reason);
             None

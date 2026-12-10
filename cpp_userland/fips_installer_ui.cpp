@@ -9,6 +9,7 @@ extern "C" {
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +21,7 @@ namespace {
 
 constexpr int kWinW = 640;
 constexpr int kWinH = 460;
-constexpr int kMaxDisks = 4;
+constexpr int kMaxDisks = 3;
 
 struct DiskEntry {
     char     dev[48];
@@ -34,14 +35,30 @@ struct InstallerUiState {
     DiskEntry disks[kMaxDisks];
     int       disk_count;
     int       selected;
+    bool      disks_read;
     bool      confirmed;
-    bool      running_job;
+    bool      closing;
+    bool      complete;
     int       stage;
     int       pct;
     char      boot_mode[16];
     char      logs[3][84];
     bool      dirty;
 };
+
+struct InstallerJob {
+    pid_t pid = -1;
+    int pipe_fd = -1;
+    bool dry_run = false;
+    bool saw_success = false;
+    int result = -1;
+    char line[512]{};
+    size_t line_len = 0;
+};
+
+bool has_target(const InstallerUiState& st) noexcept {
+    return st.selected >= 0 && st.selected < st.disk_count && st.disks[st.selected].eligible;
+}
 
 void draw_glyph(fips_surface_t* s, int gx, int gy, uint32_t cp, uint32_t rgb, int clip_y0, int clip_y1) noexcept {
     const size_t idx = fipsos::ui::font_aa::sans_glyph_index(cp);
@@ -108,12 +125,17 @@ void load_boot_mode(InstallerUiState& st) noexcept {
 
 void load_disks(InstallerUiState& st) noexcept {
     st.disk_count = 0;
+    st.disks_read = false;
+    st.selected = -1;
+    st.confirmed = false;
+    st.dirty = true;
     char buf[1024]{};
     size_t len = 0U;
     if (fips_read_file("/sys/fipsos/disks", reinterpret_cast<uint8_t*>(buf), sizeof(buf) - 1U, &len) != 0) {
         push_log(st, "No se pudo leer /sys/fipsos/disks");
         return;
     }
+    st.disks_read = true;
     buf[len] = '\0';
     char* line = buf;
     while (*line && st.disk_count < kMaxDisks) {
@@ -136,20 +158,22 @@ void load_disks(InstallerUiState& st) noexcept {
             tok = saved ? end + 1 : end;
         }
         if (d.dev[0] != '\0') {
-            d.eligible = d.size_mib >= 64ULL;
+            const bool supported = strcmp(d.dev, "/dev/sda") == 0 ||
+                                   strcmp(d.dev, "/dev/nvme0n1") == 0;
+            d.eligible = supported && d.size_mib >= 64ULL;
+            if (d.eligible && st.selected < 0) st.selected = st.disk_count;
             st.disks[st.disk_count++] = d;
         }
         if (!eol) break;
         line = eol + 1;
     }
-    if (st.selected >= st.disk_count) st.selected = 0;
-    st.dirty = true;
+
 }
 
-void render_ui(fips_surface_t* s, const InstallerUiState& st) noexcept {
+void render_ui(fips_surface_t* s, const InstallerUiState& st, const InstallerJob& job) noexcept {
     fips_surface_clear(s, 0xFF0F172AU);
     fips_surface_fill_rect(s, 0, 0, kWinW, 46, 0xFF1E293BU);
-    draw_text(s, "Instalador de Disco Real FipSOs v9.4", 16, 14, 0xF8FAFCU, 460);
+    draw_text(s, "Instalador de Disco Real FipSOs v9.4.1", 16, 14, 0xF8FAFCU, 460);
 
     const uint32_t badge_bg = (strcmp(st.boot_mode, "INSTALLED") == 0) ? 0xFF166534U : 0xFF92400EU;
     fips_surface_rounded_rect(s, 476, 10, 148, 26, 6, badge_bg);
@@ -160,7 +184,8 @@ void render_ui(fips_surface_t* s, const InstallerUiState& st) noexcept {
     draw_text(s, "Discos detectados (/sys/fipsos/disks):", 16, 54, 0x94A3B8U, kWinW - 16);
     fips_surface_rounded_rect(s, 16, 74, kWinW - 32, 86, 8, 0xFF1E293BU);
     if (st.disk_count == 0) {
-        draw_text(s, "Ningun disco de bloque detectado.", 28, 106, 0xF87171U, kWinW - 28);
+        draw_text(s, st.disks_read ? "Ningun disco de bloque detectado." : "No se pudieron enumerar los discos.",
+                  28, 106, 0xF87171U, kWinW - 28);
     } else {
         for (int i = 0; i < st.disk_count && i < 3; ++i) {
             const int ry = 80 + i * 26;
@@ -170,36 +195,40 @@ void render_ui(fips_surface_t* s, const InstallerUiState& st) noexcept {
             snprintf(row, sizeof(row), "%s %-13s | %-4s | %llu MiB | %s",
                      sel ? ">" : " ", st.disks[i].dev, st.disks[i].bus,
                      static_cast<unsigned long long>(st.disks[i].size_mib),
-                     st.disks[i].eligible ? "LISTO" : "<64 MiB");
+                     st.disks[i].eligible ? "DISPONIBLE" : "NO ELEGIBLE");
             draw_text(s, row, 28, ry + 4, st.disks[i].eligible ? 0xF8FAFCU : 0xF87171U, kWinW - 28);
         }
     }
 
     fips_surface_rounded_rect(s, 16, 168, kWinW - 32, 70, 8, 0xFF172554U);
     draw_text(s, "Plan GPT + Limine Hibrido UEFI/BIOS:", 28, 174, 0x93C5FDU, kWinW - 28);
-    draw_text(s, "1. ESP FAT32 (48 MiB): BOOTX64.EFI + Limine + fipsos.elf + initramfs", 28, 194, 0xE2E8F0U, kWinW - 28);
-    draw_text(s, "2. Sistema ext2 (resto): /home/user, /etc, /apps, /roms, /var", 28, 214, 0xE2E8F0U, kWinW - 28);
+    draw_text(s, "1. ESP FAT32: tamano calculado en la simulacion", 28, 194, 0xE2E8F0U, kWinW - 28);
+    draw_text(s, "2. ext2 persistente: /home/user, /etc, /apps, /roms, /var", 28, 214, 0xE2E8F0U, kWinW - 28);
 
     fips_surface_rounded_rect(s, 16, 248, 20, 20, 4, st.confirmed ? 0xFFF59E0BU : 0xFF334155U);
     if (st.confirmed) draw_text(s, "X", 21, 250, 0x0F172AU, 36);
     draw_text(s, "Confirmo formatear el disco seleccionado (accion irreversible)", 44, 250, 0xFBBF24U, kWinW - 16);
 
-    const bool has_elig = st.disk_count > 0 && st.selected >= 0 && st.selected < st.disk_count && st.disks[st.selected].eligible;
+    const bool idle = job.pid < 0;
+    const bool has_elig = idle && has_target(st);
     fips_surface_rounded_rect(s, 16, 278, 108, 32, 6, 0xFF334155U);
-    draw_text(s, "Refrescar", 32, 286, 0xF8FAFCU, 120);
+    draw_text(s, "Refrescar", 32, 286, idle ? 0xF8FAFCU : 0x64748BU, 120);
 
     fips_surface_rounded_rect(s, 134, 278, 170, 32, 6, has_elig ? 0xFF0284C7U : 0xFF1E293BU);
     draw_text(s, "Simular (--dry-run)", 148, 286, has_elig ? 0xFFFFFFU : 0x64748BU, 300);
 
-    const bool can_inst = has_elig && st.confirmed && !st.running_job;
+    const bool can_inst = has_elig && st.confirmed;
     fips_surface_rounded_rect(s, 314, 278, 160, 32, 6, can_inst ? 0xFFD97706U : 0xFF1E293BU);
     draw_text(s, "Instalar ahora", 340, 286, can_inst ? 0x0F172AU : 0x64748BU, 470);
+
+    fips_surface_rounded_rect(s, 484, 278, 140, 32, 6, 0xFF334155U);
+    draw_text(s, !idle && job.dry_run ? "Cancelar" : "Cerrar", 504, 286, 0xF8FAFCU, 620);
 
     static const char* kStages[5] = {"1.GPT", "2.FAT32", "3.Limine", "4.ext2", "5.Sync"};
     for (int i = 0; i < 5; ++i) {
         const int sx = 16 + i * 122;
-        const uint32_t bg = (st.stage > i + 1) ? 0xFF16A34AU : ((st.stage == i + 1) ? 0xFFF59E0BU : 0xFF1E293BU);
-        const uint32_t fg = (st.stage == i + 1) ? 0x0F172AU : 0xE2E8F0U;
+        const uint32_t bg = (st.complete || st.stage > i + 1) ? 0xFF16A34AU : ((st.stage == i + 1) ? 0xFFF59E0BU : 0xFF1E293BU);
+        const uint32_t fg = (!st.complete && st.stage == i + 1) ? 0x0F172AU : 0xE2E8F0U;
         fips_surface_rounded_rect(s, sx, 322, 114, 22, 5, bg);
         draw_text(s, kStages[i], sx + 12, 325, fg, sx + 110);
     }
@@ -226,114 +255,122 @@ void parse_installer_line(InstallerUiState& st, const char* line) noexcept {
     push_log(st, line);
 }
 
-bool run_installer_job(InstallerUiState& st, fips_surface_t* surf, FipsWindow* win,
-                       bool dry_run, bool* saw_dry_run_ok) noexcept {
-    if (st.disk_count == 0 || st.selected < 0 || st.selected >= st.disk_count) return false;
-    const char* target = st.disks[st.selected].dev;
+bool start_job(InstallerUiState& st, InstallerJob& job, bool dry_run) noexcept {
+    if (!has_target(st) || job.pid >= 0) return false;
+    int pipefd[2];
+    if (pipe2(pipefd, O_CLOEXEC) != 0) {
+        push_log(st, "No se pudo abrir el canal de progreso.");
+        return false;
+    }
+    if (fcntl(pipefd[0], F_SETFL, O_NONBLOCK) < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        push_log(st, "No se pudo configurar el canal de progreso.");
+        return false;
+    }
 
-    int pipefd[2]{-1, -1};
-    if (pipe(pipefd) != 0) return false;
-
-    st.running_job = true;
-    st.stage = 0;
-    st.pct = 0;
-    push_log(st, dry_run ? "Ejecutando simulacion --dry-run..." : "Iniciando instalacion en disco...");
-    render_ui(surf, st);
-    (void)fips_win_commit(win, 0, 0, kWinW, kWinH);
-
-    pid_t pid = fork();
+    const pid_t pid = fork();
     if (pid == 0) {
         close(pipefd[0]);
-        dup2(pipefd[1], STDOUT_FILENO);
-        dup2(pipefd[1], STDERR_FILENO);
+        if (dup2(pipefd[1], STDOUT_FILENO) < 0 || dup2(pipefd[1], STDERR_FILENO) < 0) _exit(126);
         close(pipefd[1]);
-        char* const dry_argv[] = {
+        char* const argv[] = {
             const_cast<char*>("/bin/fips_install.elf"),
-            const_cast<char*>("--target"),
-            const_cast<char*>(target),
-            const_cast<char*>("--dry-run"),
-            nullptr
-        };
-        char* const real_argv[] = {
-            const_cast<char*>("/bin/fips_install.elf"),
-            const_cast<char*>("--target"),
-            const_cast<char*>(target),
-            const_cast<char*>("--yes"),
-            nullptr
+            const_cast<char*>("--target"), st.disks[st.selected].dev,
+            const_cast<char*>(dry_run ? "--dry-run" : "--yes"), nullptr,
         };
         char* const envp[] = {nullptr};
-        execve("/bin/fips_install.elf", dry_run ? dry_argv : real_argv, envp);
+        execve(argv[0], argv, envp);
         _exit(127);
     }
 
     close(pipefd[1]);
     if (pid < 0) {
         close(pipefd[0]);
-        st.running_job = false;
+        push_log(st, "No se pudo iniciar el instalador.");
         return false;
     }
 
-    char acc[512]{};
-    size_t acc_len = 0U;
-    char tmp[128];
-    for (;;) {
-        ssize_t n = read(pipefd[0], tmp, sizeof(tmp));
+    job = InstallerJob{};
+    job.pid = pid;
+    job.pipe_fd = pipefd[0];
+    job.dry_run = dry_run;
+    st.confirmed = false;
+    st.complete = false;
+    st.stage = 0;
+    st.pct = 0;
+    push_log(st, dry_run ? "Simulando el plan de instalacion..." : "Instalando en el disco seleccionado...");
+    return true;
+}
+
+void finish_line(InstallerUiState& st, InstallerJob& job) noexcept {
+    job.line[job.line_len] = '\0';
+    const char* expected = job.dry_run ? "[fips_install] DRY_RUN_OK " : "[fips_install] INSTALL_OK ";
+    if (strncmp(job.line, expected, strlen(expected)) == 0) job.saw_success = true;
+    parse_installer_line(st, job.line);
+    job.line_len = 0;
+}
+
+void poll_job(InstallerUiState& st, InstallerJob& job) noexcept {
+    if (job.pid < 0) return;
+    // Limit work per frame even if the child continuously produces output.
+    for (int i = 0; job.pipe_fd >= 0 && i < 8; ++i) {
+        char buf[256];
+        ssize_t n = read(job.pipe_fd, buf, sizeof(buf));
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        for (ssize_t i = 0; i < n; ++i) {
-            char c = tmp[i];
-            if (c == '\n' || acc_len + 1U >= sizeof(acc)) {
-                acc[acc_len] = '\0';
-                if (strstr(acc, "DRY_RUN_OK") != nullptr && saw_dry_run_ok) {
-                    *saw_dry_run_ok = true;
-                }
-                parse_installer_line(st, acc);
-                acc_len = 0U;
-                render_ui(surf, st);
-                (void)fips_win_commit(win, 0, 0, kWinW, kWinH);
-            } else if (c != '\r') {
-                acc[acc_len++] = c;
-            }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n <= 0) {
+            close(job.pipe_fd);
+            job.pipe_fd = -1;
+            if (job.line_len) finish_line(st, job);
+            break;
+        }
+        for (ssize_t j = 0; j < n; ++j) {
+            const char c = buf[j];
+            if (c == '\n') finish_line(st, job);
+            else if (c != '\r' && job.line_len + 1 < sizeof(job.line)) job.line[job.line_len++] = c;
         }
     }
-    if (acc_len > 0U) {
-        acc[acc_len] = '\0';
-        if (strstr(acc, "DRY_RUN_OK") != nullptr && saw_dry_run_ok) {
-            *saw_dry_run_ok = true;
-        }
-        parse_installer_line(st, acc);
-    }
-    close(pipefd[0]);
+    if (job.pipe_fd >= 0) return;
 
     int status = 0;
-    (void)waitpid(pid, &status, 0);
-    st.running_job = false;
-    st.dirty = true;
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    pid_t result = waitpid(job.pid, &status, WNOHANG);
+    if (result == 0 || (result < 0 && errno == EINTR)) return;
+    job.pid = -1;
+    st.complete = result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && job.saw_success;
+    job.result = st.complete ? 0 : 1;
+    if (st.complete) st.pct = 100;
+    if (st.complete) push_log(st, job.dry_run ? "Simulacion completada." : "Instalacion completada. Reinicia desde el disco.");
+    else if (!st.closing) push_log(st, job.dry_run ? "La simulacion no se completo." : "La instalacion no se completo.");
+}
+
+void request_close(InstallerUiState& st, InstallerJob& job) noexcept {
+    if (st.closing) return;
+    st.closing = true;
+    st.confirmed = false;
+    if (job.pid >= 0) {
+        if (job.dry_run) (void)kill(job.pid, SIGTERM);
+        else push_log(st, "La ventana se cerrara al terminar la escritura y verificacion.");
+    }
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    bool auto_test = false;
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--auto-test") == 0) auto_test = true;
-    }
-
+    bool auto_test = argc == 2 && strcmp(argv[1], "--auto-test") == 0;
     InstallerUiState st{};
-    st.dirty = true;
+    InstallerJob job{};
     load_boot_mode(st);
     load_disks(st);
-    push_log(st, "Listo. Selecciona disco destino y confirma antes de instalar.");
 
-    FipsWindow* win = fips_win_create(kWinW, kWinH, "Instalador FipSOs v9.4", 0xF59E0BU);
+    FipsWindow* win = fips_win_create(kWinW, kWinH, "Instalador FipSOs v9.4.1", 0xF59E0BU);
     for (int r = 0; !win && auto_test && r < 40; ++r) {
         fips_sleep_ms(100);
-        win = fips_win_create(kWinW, kWinH, "Instalador FipSOs v9.4", 0xF59E0BU);
+        win = fips_win_create(kWinW, kWinH, "Instalador FipSOs v9.4.1", 0xF59E0BU);
     }
     if (!win) return 1;
 
-    uint32_t stride = 0U;
+    uint32_t stride = 0;
     uint32_t* fb = fips_win_framebuffer(win, &stride);
     if (!fb || stride < static_cast<uint32_t>(kWinW)) {
         fips_win_destroy(win);
@@ -341,63 +378,73 @@ int main(int argc, char** argv) {
     }
     fips_surface_t surf{fb, static_cast<uint32_t>(kWinW), static_cast<uint32_t>(kWinH), stride};
 
+    bool no_disks = st.disks_read && st.disk_count == 0;
     if (auto_test) {
         printf("[fips_installer_ui] DISKS_LISTED count=%d mode=%s\n", st.disk_count, st.boot_mode);
         fflush(stdout);
-        bool dry_ok = false;
-        bool job_ok = (st.disk_count > 0 && st.disks[0].eligible) &&
-                      run_installer_job(st, &surf, win, true, &dry_ok);
-        render_ui(&surf, st);
-        (void)fips_win_commit(win, 0, 0, kWinW, kWinH);
-        if (job_ok && dry_ok) {
-            printf("[fips_installer_ui] DRY_RUN_OK target=%s\n", st.disks[0].dev);
-            printf("[fips_installer_ui] INSTALLER_UI_AUTOTEST_PASS\n");
-            fflush(stdout);
-        }
-        fips_sleep_ms(120);
-        fips_win_destroy(win);
-        return (job_ok && dry_ok) ? 0 : 1;
+        if (!no_disks && !start_job(st, job, true)) st.closing = true;
     }
 
-    bool running = true;
-    while (running) {
+    bool connected = true;
+    while (!st.closing || job.pid >= 0) {
         FipsEvent ev{};
-        while (true) {
+        while (connected) {
             const int rc = fips_win_poll_event(win, &ev);
-            if (rc < 0) { running = false; break; }
             if (rc == 0) break;
-            if (ev.kind == FIPS_EV_CLOSE_REQ) { running = false; break; }
-            if (ev.kind == FIPS_EV_KEY_DOWN) {
-                if (ev.code == 0x1BU || ev.code == 'q' || ev.code == 'Q') { running = false; break; }
-            } else if (ev.kind == FIPS_EV_MOUSE_DOWN && (ev.buttons & 1U) != 0U) {
-                if (ev.y >= 80 && ev.y < 158) {
-                    int idx = (ev.y - 80) / 26;
-                    if (idx >= 0 && idx < st.disk_count) { st.selected = idx; st.dirty = true; }
-                } else if (ev.x >= 16 && ev.x < 40 && ev.y >= 248 && ev.y < 268) {
-                    st.confirmed = !st.confirmed;
+            if (rc < 0) connected = false;
+            if (rc < 0 || ev.kind == FIPS_EV_CLOSE_REQ ||
+                (ev.kind == FIPS_EV_KEY_DOWN &&
+                 (ev.code == 0x1BU || ev.code == 'q' || ev.code == 'Q'))) {
+                request_close(st, job);
+                break;
+            }
+            if (st.closing || ev.kind != FIPS_EV_MOUSE_DOWN || (ev.buttons & 1U) == 0U) continue;
+            if (ev.y >= 278 && ev.y < 310 && ev.x >= 484 && ev.x < 624) {
+                request_close(st, job);
+                break;
+            }
+            if (job.pid >= 0 || auto_test) continue;
+            if (ev.x >= 16 && ev.x < 624 && ev.y >= 80 && ev.y < 158) {
+                int idx = (ev.y - 80) / 26;
+                if (idx < st.disk_count && idx != st.selected) {
+                    st.selected = idx;
+                    st.confirmed = false;
                     st.dirty = true;
-                } else if (ev.y >= 278 && ev.y < 310) {
-                    if (ev.x >= 16 && ev.x < 124) {
-                        load_boot_mode(st);
-                        load_disks(st);
-                    } else if (ev.x >= 134 && ev.x < 304) {
-                        bool dry_ok = false;
-                        (void)run_installer_job(st, &surf, win, true, &dry_ok);
-                    } else if (ev.x >= 314 && ev.x < 474 && st.confirmed) {
-                        (void)run_installer_job(st, &surf, win, false, nullptr);
-                    }
+                }
+            } else if (has_target(st) && ev.x >= 16 && ev.x < 40 && ev.y >= 248 && ev.y < 268) {
+                st.confirmed = !st.confirmed;
+                st.dirty = true;
+            } else if (ev.y >= 278 && ev.y < 310) {
+                if (ev.x >= 16 && ev.x < 124) {
+                    load_boot_mode(st);
+                    load_disks(st);
+                } else if (ev.x >= 134 && ev.x < 304) {
+                    (void)start_job(st, job, true);
+                } else if (ev.x >= 314 && ev.x < 474 && st.confirmed) {
+                    (void)start_job(st, job, false);
                 }
             }
         }
-        if (!running) break;
-        if (st.dirty) {
-            render_ui(&surf, st);
+        poll_job(st, job);
+        if (connected && st.dirty) {
+            render_ui(&surf, st, job);
             (void)fips_win_commit(win, 0, 0, kWinW, kWinH);
             st.dirty = false;
         }
-        fips_sleep_ms(20);
+        if (auto_test && job.pid < 0) break;
+        if (!st.closing || job.pid >= 0) fips_sleep_ms(20);
     }
 
     fips_win_destroy(win);
-    return 0;
+    if (auto_test && no_disks) {
+        puts("[fips_installer_ui] NO_DISKS_OK");
+        fflush(stdout);
+        return 0;
+    }
+    if (auto_test && job.result == 0) {
+        printf("[fips_installer_ui] DRY_RUN_OK target=%s\n", st.disks[st.selected].dev);
+        puts("[fips_installer_ui] INSTALLER_UI_AUTOTEST_PASS");
+        fflush(stdout);
+    }
+    return auto_test && job.result != 0 ? 1 : 0;
 }

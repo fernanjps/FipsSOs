@@ -91,10 +91,17 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         };
         return auth.and_then(|_| audio_dev::ioctl_dsp(request, arg)).map_or_else(|e| e, |v| v as i64);
     }
+    if request == crate::vfs::BLKRRPART {
+        let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };
+        if node.flags & 3 == 0 { return -9; }
+        if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) { return e; }
+        return crate::vfs::try_block_ioctl(&node.path, request, arg)
+            .unwrap_or(Err(-25))
+            .map_or_else(|e| e, |v| v as i64);
+    }
     if request == crate::vfs::BLKGETSIZE64
         || request == crate::vfs::BLKSSZGET
         || request == crate::vfs::BLKFLSBUF
-        || request == crate::vfs::BLKRRPART
     {
         let slot = ostd::scheduler::active_slot();
         let path_opt = get_process_node(slot, fd)

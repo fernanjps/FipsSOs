@@ -19,8 +19,12 @@ def main() -> int:
         print(f"error: binary_limine_hdd_bin_data not found in {src}", file=sys.stderr)
         return 1
 
-    payload = bytes(int(tok, 16) for tok in re.findall(r"0x[0-9a-fA-F]{2}", match.group(1)))
-    if len(payload) <= 512 or len(payload) > 65536:
+    tokens = [token.strip() for token in match.group(1).strip().removesuffix(",").split(",")]
+    if any(re.fullmatch(r"0x[0-9a-fA-F]{2}", token) is None for token in tokens):
+        print(f"error: invalid byte in Limine HDD array in {src}", file=sys.stderr)
+        return 1
+    payload = bytes(int(token, 16) for token in tokens)
+    if not 1025 <= len(payload) <= 65536:
         print(f"error: unexpected payload size {len(payload)}", file=sys.stderr)
         return 1
     if payload[510] != 0x55 or payload[511] != 0xAA:

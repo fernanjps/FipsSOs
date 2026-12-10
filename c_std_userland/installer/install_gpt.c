@@ -1,8 +1,9 @@
 #include "installer.h"
 
 #include <errno.h>
-#include <stdio.h>
+#include <limits.h>
 #include <string.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 uint32_t inst_crc32_init(void) {
@@ -64,7 +65,8 @@ uint64_t inst_get_le64(const uint8_t *p) {
 }
 
 int inst_pread_all(int fd, void *buf, uint64_t len, uint64_t offset) {
-    if (lseek(fd, (off_t)offset, SEEK_SET) < 0) {
+    if (offset > INT64_MAX || len > (uint64_t)INT64_MAX - offset ||
+        lseek(fd, (off_t)offset, SEEK_SET) < 0) {
         return -1;
     }
     uint8_t *dst = (uint8_t *)buf;
@@ -84,7 +86,8 @@ int inst_pread_all(int fd, void *buf, uint64_t len, uint64_t offset) {
 }
 
 int inst_pwrite_all(int fd, const void *buf, uint64_t len, uint64_t offset) {
-    if (lseek(fd, (off_t)offset, SEEK_SET) < 0) {
+    if (offset > INT64_MAX || len > (uint64_t)INT64_MAX - offset ||
+        lseek(fd, (off_t)offset, SEEK_SET) < 0) {
         return -1;
     }
     const uint8_t *src = (const uint8_t *)buf;
@@ -103,21 +106,40 @@ int inst_pwrite_all(int fd, const void *buf, uint64_t len, uint64_t offset) {
     return 0;
 }
 
-int inst_compute_layout(uint64_t total_sectors, install_layout_t *out) {
-    if (!out || total_sectors < INSTALL_MIN_SECTORS) {
+bool inst_supported_disk(const char *path) {
+    return strcmp(path, "/dev/sda") == 0 || strcmp(path, "/dev/sata0") == 0 ||
+           strcmp(path, "/dev/nvme0n1") == 0;
+}
+
+int inst_compute_layout(uint64_t total_sectors, uint64_t min_esp_sectors, install_layout_t *out) {
+    if (!out || total_sectors < INSTALL_MIN_SECTORS ||
+        total_sectors > (uint64_t)INT64_MAX / INSTALL_SECTOR_SIZE ||
+        min_esp_sectors > UINT32_MAX) {
         return -1;
     }
-    uint64_t last_usable = total_sectors - 34ULL;
-    if (last_usable <= INSTALL_EXT2_START_LBA + 16384ULL) {
+    uint64_t preferred_mib = total_sectors >= 128ULL * INSTALL_MIB_SECTORS
+                             ? INSTALL_ESP_LARGE_MIB : INSTALL_ESP_SMALL_MIB;
+    uint64_t esp_sectors = preferred_mib * INSTALL_MIB_SECTORS;
+    if (min_esp_sectors > esp_sectors) {
+        esp_sectors = (min_esp_sectors + INSTALL_MIB_SECTORS - 1) &
+                      ~(INSTALL_MIB_SECTORS - 1);
+    }
+    uint64_t ext2_start = INSTALL_ESP_START_LBA + esp_sectors;
+    uint64_t backup_entries = total_sectors - INSTALL_GPT_ENTRY_SECTORS - 1U;
+    if (esp_sectors > UINT32_MAX || ext2_start + INSTALL_EXT2_MIN_SECTORS > backup_entries) {
         return -1;
     }
-    out->total_sectors = total_sectors;
-    out->esp_start_lba = INSTALL_ESP_START_LBA;
-    out->esp_sectors = INSTALL_ESP_SECTORS;
-    out->ext2_start_lba = INSTALL_EXT2_START_LBA;
-    out->ext2_sectors = last_usable - INSTALL_EXT2_START_LBA + 1ULL;
-    out->backup_entries_lba = total_sectors - 33ULL;
-    out->backup_hdr_lba = total_sectors - 1ULL;
+    uint64_t ext2_sectors = (backup_entries - ext2_start) & ~7ULL;
+    if (ext2_sectors > INSTALL_EXT2_MAX_SECTORS) ext2_sectors = INSTALL_EXT2_MAX_SECTORS;
+    *out = (install_layout_t){
+        .total_sectors = total_sectors,
+        .esp_start_lba = INSTALL_ESP_START_LBA,
+        .esp_sectors = esp_sectors,
+        .ext2_start_lba = ext2_start,
+        .ext2_sectors = ext2_sectors,
+        .backup_entries_lba = backup_entries,
+        .backup_hdr_lba = total_sectors - 1U,
+    };
     return 0;
 }
 
@@ -165,18 +187,16 @@ int inst_write_gpt(int disk_fd, const install_layout_t *lay) {
         0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47,
         0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4
     };
-    static const uint8_t kDiskGuid[16] = {
-        0x46, 0x49, 0x50, 0x53, 0x39, 0x34, 0x44, 0x4B,
-        0x80, 0x94, 0x47, 0x50, 0x54, 0x44, 0x53, 0x4B
-    };
-    static const uint8_t kPart1Guid[16] = {
-        0x46, 0x49, 0x50, 0x53, 0x45, 0x53, 0x50, 0x01,
-        0x80, 0x94, 0x46, 0x41, 0x54, 0x33, 0x32, 0x01
-    };
-    static const uint8_t kPart2Guid[16] = {
-        0x46, 0x49, 0x50, 0x53, 0x52, 0x4F, 0x4F, 0x02,
-        0x80, 0x94, 0x45, 0x58, 0x54, 0x32, 0x46, 0x02
-    };
+    uint8_t guids[3][16];
+    ssize_t n;
+    do {
+        n = getrandom(guids, sizeof(guids), 0);
+    } while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof(guids)) return -1;
+    for (size_t i = 0; i < sizeof(guids) / sizeof(guids[0]); i++) {
+        guids[i][7] = (guids[i][7] & 0x0FU) | 0x40U;
+        guids[i][8] = (guids[i][8] & 0x3FU) | 0x80U;
+    }
 
     uint8_t pmbr[512];
     memset(pmbr, 0, sizeof(pmbr));
@@ -196,28 +216,75 @@ int inst_write_gpt(int disk_fd, const install_layout_t *lay) {
 
     uint8_t entries[128U * 128U];
     memset(entries, 0, sizeof(entries));
-    set_gpt_entry(entries, 0, kGuidEfiSystem, kPart1Guid,
+    set_gpt_entry(entries, 0, kGuidEfiSystem, guids[1],
                   lay->esp_start_lba, lay->esp_start_lba + lay->esp_sectors - 1ULL,
                   "FIPSOS_ESP");
-    set_gpt_entry(entries, 1, kGuidLinuxFs, kPart2Guid,
+    set_gpt_entry(entries, 1, kGuidLinuxFs, guids[2],
                   lay->ext2_start_lba, lay->ext2_start_lba + lay->ext2_sectors - 1ULL,
                   "FIPSOS_ROOT");
 
     uint32_t entries_crc = inst_crc32(entries, sizeof(entries));
-    uint64_t first_usable = 34ULL;
+    /* The gap after the primary entries holds Limine BIOS stage 2. */
+    uint64_t first_usable = lay->esp_start_lba;
     uint64_t last_usable = lay->total_sectors - 34ULL;
 
     uint8_t primary_hdr[512];
     uint8_t backup_hdr[512];
     build_gpt_hdr(primary_hdr, 1ULL, lay->backup_hdr_lba, first_usable, last_usable,
-                  kDiskGuid, 2ULL, entries_crc);
+                  guids[0], 2ULL, entries_crc);
     build_gpt_hdr(backup_hdr, lay->backup_hdr_lba, 1ULL, first_usable, last_usable,
-                  kDiskGuid, lay->backup_entries_lba, entries_crc);
+                  guids[0], lay->backup_entries_lba, entries_crc);
 
-    if (inst_pwrite_all(disk_fd, pmbr, 512, 0ULL) != 0) return -1;
-    if (inst_pwrite_all(disk_fd, primary_hdr, 512, 512ULL) != 0) return -1;
-    if (inst_pwrite_all(disk_fd, entries, sizeof(entries), 2ULL * 512ULL) != 0) return -1;
-    if (inst_pwrite_all(disk_fd, entries, sizeof(entries), lay->backup_entries_lba * 512ULL) != 0) return -1;
-    if (inst_pwrite_all(disk_fd, backup_hdr, 512, lay->backup_hdr_lba * 512ULL) != 0) return -1;
+    if (inst_pwrite_all(disk_fd, entries, sizeof(entries), INSTALL_GPT_ENTRY_LBA * 512ULL) != 0 ||
+        inst_pwrite_all(disk_fd, entries, sizeof(entries), lay->backup_entries_lba * 512ULL) != 0 ||
+        inst_pwrite_all(disk_fd, backup_hdr, 512, lay->backup_hdr_lba * 512ULL) != 0 ||
+        inst_pwrite_all(disk_fd, primary_hdr, 512, 512ULL) != 0) {
+        return -1;
+    }
+    return inst_pwrite_all(disk_fd, pmbr, sizeof(pmbr), 0);
+}
+
+static int verify_gpt_copy(int fd, const install_layout_t *lay, uint64_t header_lba,
+                           uint64_t other_lba, uint64_t entries_lba) {
+    uint8_t hdr[512], entries[128U * 128U];
+    if (inst_pread_all(fd, hdr, sizeof(hdr), header_lba * 512ULL) != 0 ||
+        memcmp(hdr, "EFI PART", 8) != 0 ||
+        inst_get_le32(hdr + 12) != 92U ||
+        inst_get_le64(hdr + 24) != header_lba || inst_get_le64(hdr + 32) != other_lba ||
+        inst_get_le64(hdr + 40) != lay->esp_start_lba ||
+        inst_get_le64(hdr + 48) != lay->backup_entries_lba - 1U ||
+        inst_get_le64(hdr + 72) != entries_lba ||
+        inst_get_le32(hdr + 80) != 128U || inst_get_le32(hdr + 84) != 128U) {
+        return -1;
+    }
+    uint32_t expected = inst_get_le32(hdr + 16);
+    inst_put_le32(hdr + 16, 0);
+    if (inst_crc32(hdr, 92) != expected ||
+        inst_pread_all(fd, entries, sizeof(entries), entries_lba * 512ULL) != 0 ||
+        inst_crc32(entries, sizeof(entries)) != inst_get_le32(hdr + 88) ||
+        inst_get_le64(entries + 32) != lay->esp_start_lba ||
+        inst_get_le64(entries + 40) != lay->ext2_start_lba - 1U ||
+        inst_get_le64(entries + 128U + 32U) != lay->ext2_start_lba ||
+        inst_get_le64(entries + 128U + 40U) != lay->ext2_start_lba + lay->ext2_sectors - 1U) {
+        return -1;
+    }
     return 0;
+}
+
+int inst_verify_gpt(int disk_fd, const install_layout_t *lay) {
+    uint8_t mbr[512];
+    if (inst_pread_all(disk_fd, mbr, sizeof(mbr), 0) != 0 ||
+        mbr[510] != 0x55 || mbr[511] != 0xAA || mbr[450] != 0xEE ||
+        verify_gpt_copy(disk_fd, lay, 1, lay->backup_hdr_lba, INSTALL_GPT_ENTRY_LBA) != 0) {
+        return -1;
+    }
+    return verify_gpt_copy(disk_fd, lay, lay->backup_hdr_lba, 1, lay->backup_entries_lba);
+}
+
+int inst_invalidate_gpt(int disk_fd, const install_layout_t *lay) {
+    uint8_t zero[512] = {0};
+    int mbr = inst_pwrite_all(disk_fd, zero, sizeof(zero), 0);
+    int primary = inst_pwrite_all(disk_fd, zero, sizeof(zero), 512);
+    int backup = inst_pwrite_all(disk_fd, zero, sizeof(zero), lay->backup_hdr_lba * 512ULL);
+    return (mbr == 0 && primary == 0 && backup == 0) ? 0 : -1;
 }

@@ -236,7 +236,7 @@ fn ensure_slot_and_insert(
         cache.slots.len() >= BLOCK_CACHE_SLOTS && cache.dirty_count >= (BLOCK_CACHE_SLOTS * 3) / 4
     };
     if need_pre_flush {
-        let _ = flush_filter(None, Some(128));
+        flush_filter(None, Some(128))?;
     }
     for _ in 0..8 {
         let claim_res = {

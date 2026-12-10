@@ -34,24 +34,13 @@ impl BootTarget {
 static QUIET_BOOT: AtomicBool = AtomicBool::new(false);
 static BOOT_TARGET: AtomicU8 = AtomicU8::new(BootTarget::Shell as u8);
 static CMDLINE_OVERRIDES: AtomicU8 = AtomicU8::new(0);
-static INSTALLED_CMDLINE: AtomicBool = AtomicBool::new(false);
 static INSTALLED_MODE: AtomicBool = AtomicBool::new(false);
 const TARGET_OVERRIDE: u8 = 1;
 const SPLASH_OVERRIDE: u8 = 2;
 
 #[inline]
-pub fn is_installed_cmdline() -> bool {
-    INSTALLED_CMDLINE.load(Ordering::Acquire)
-}
-
-#[inline]
 pub fn is_installed_mode() -> bool {
     INSTALLED_MODE.load(Ordering::Acquire)
-}
-
-#[inline]
-pub fn set_installed_mode(installed: bool) {
-    INSTALLED_MODE.store(installed, Ordering::Release);
 }
 
 #[inline]
@@ -106,7 +95,6 @@ fn parse_boot_cmdline() {
                 continue;
             }
             "fipsos.root=installed" => {
-                INSTALLED_CMDLINE.store(true, Ordering::Release);
                 INSTALLED_MODE.store(true, Ordering::Release);
                 continue;
             }
@@ -304,8 +292,8 @@ pub fn initramfs_slice() -> Option<&'static [u8]> {
     let response = MODULE_REQUEST.get_response()?;
     let module = response.modules().first()?;
     let ptr = module.addr();
-    let len = module.size() as usize;
-    if ptr.is_null() || len == 0 {
+    let len = usize::try_from(module.size()).ok()?;
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
     // SAFETY: Limine maps module memory into Higher-Half HHDM for the lifetime of the kernel.
@@ -318,12 +306,26 @@ pub fn kernel_elf_slice() -> Option<&'static [u8]> {
     let response = EXECUTABLE_FILE_REQUEST.get_response()?;
     let file = response.file();
     let ptr = file.addr();
-    let len = file.size() as usize;
-    if ptr.is_null() || len == 0 {
+    let len = usize::try_from(file.size()).ok()?;
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
     // SAFETY: Limine keeps ExecutableFile memory mapped in Higher-Half HHDM for the kernel lifetime.
     Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+}
+
+/// Finds the installed boot disk by matching Limine's GPT disk identifier.
+pub fn installed_disk() -> Option<crate::storage::BlockDeviceId> {
+    if !is_installed_mode() {
+        return None;
+    }
+    let uuid = EXECUTABLE_FILE_REQUEST.get_response()?.file().gpt_disk_id()?;
+    let mut guid = [0u8; 16];
+    guid[..4].copy_from_slice(&uuid.a.to_le_bytes());
+    guid[4..6].copy_from_slice(&uuid.b.to_le_bytes());
+    guid[6..8].copy_from_slice(&uuid.c.to_le_bytes());
+    guid[8..].copy_from_slice(&uuid.d);
+    crate::storage::gpt::find_disk_by_guid(&guid)
 }
 
 /// Returns the Limine MP / SMP response if present.

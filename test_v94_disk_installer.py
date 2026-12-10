@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""FipSOs v9.4 E2E Suite: Real Disk Installer (GPT+FAT32+ext2+Limine) & Cold Boot WITHOUT ISO."""
+"""FipSOs v9.4.1 E2E Suite: Real Disk Installer (GPT+FAT32+ext2+Limine) & Cold Boot WITHOUT ISO."""
 
 import os
 import re
 import socket
 import subprocess
+import tempfile
 import time
 from contextlib import contextmanager
 
@@ -12,9 +13,9 @@ import test_v51_layer3_suite as base
 import test_v80_usb_storage_r8169 as v80
 
 BUILD = os.path.join(base.REPO_DIR, "build")
-DISK_IMG = os.path.join(BUILD, "v94_installed_disk.img")
-OVMF_FD = "/usr/share/ovmf/OVMF.fd"
-MIN_VERSION = (9, 4, 0)
+LOG_PREFIX = os.environ.get("FIPSOS_V94_LOG_PREFIX", "v941_v94")
+OVMF_FD = os.environ.get("OVMF_FD", "/usr/share/ovmf/OVMF.fd")
+VERSION = (9, 4, 1)
 
 
 def read_log(path):
@@ -52,14 +53,14 @@ def used_frames(uart, serial):
 
 def assert_delta(before, after, label):
     assert before == after, f"{label}: UsedFr delta = {after - before:+d} frames ({before} -> {after})"
-    print(f"[v9.4] {label}: UsedFr delta = +0 frames ({before} -> {after})")
+    print(f"[v9.4.1] {label}: UsedFr delta = +0 frames ({before} -> {after})")
 
 
 def check_version(uname_out):
     m = re.search(r"^(\d+)\.(\d+)(?:\.(\d+))?-FipSOs$", uname_out.strip(), re.MULTILINE)
     assert m, f"Unexpected uname -r: {uname_out!r}"
     ver = tuple(int(g or 0) for g in m.groups())
-    assert ver >= MIN_VERSION, f"Version {ver} < {MIN_VERSION}"
+    assert ver == VERSION, f"Version {ver} != {VERSION}"
     return ver
 
 
@@ -70,9 +71,9 @@ def create_zero_disk(path, mib=128):
 
 
 @contextmanager
-def boot_qemu(label, iso=None, uefi=False):
-    serial = os.path.join(BUILD, f"v94_{label}_serial.log")
-    qlog = os.path.join(BUILD, f"v94_{label}_qemu.log")
+def boot_qemu(disk_img, label, iso=None, uefi=False):
+    serial = os.path.join(BUILD, f"{LOG_PREFIX}_{label}_serial.log")
+    qlog = os.path.join(BUILD, f"{LOG_PREFIX}_{label}_qemu.log")
     if os.path.exists(serial):
         os.remove(serial)
     ports = set()
@@ -82,8 +83,6 @@ def boot_qemu(label, iso=None, uefi=False):
 
     cmd = [
         "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-smp", "2", "-m", "512M",
-        "-drive", f"id=satadisk,file={DISK_IMG},format=raw,if=none",
-        "-device", "ide-hd,drive=satadisk,bus=ide.0",
         "-netdev", "user,id=net0,net=192.168.76.0/24,dhcpstart=192.168.76.50",
         "-device", "e1000e,netdev=net0",
         "-qmp", f"tcp:127.0.0.1:{qmp_port},server,nowait",
@@ -91,6 +90,11 @@ def boot_qemu(label, iso=None, uefi=False):
         "-serial", "chardev:uart",
         "-display", "none", "-no-reboot",
     ]
+    if disk_img:
+        cmd += [
+            "-drive", f"id=satadisk,file={disk_img},format=raw,if=none",
+            "-device", "ide-hd,drive=satadisk,bus=ide.0",
+        ]
     if iso is not None:
         cmd += ["-cdrom", iso, "-boot", "d"]
     else:
@@ -120,13 +124,13 @@ def boot_qemu(label, iso=None, uefi=False):
             qmp.sock.close()
 
 
-def phase1_install_from_live_iso():
-    print("[v9.4] === Fase 1: Instalacion Live ISO -> Disco SATA vacio 128 MiB ===")
-    create_zero_disk(DISK_IMG, 128)
-    with boot_qemu("phase1_install", iso=base.ISO_PATH) as (proc, _, uart, serial):
+def phase1_install_from_live_iso(disk_img, mib):
+    print(f"[v9.4.1] === Fase 1: Instalacion Live ISO -> Disco SATA vacio {mib} MiB ===")
+    create_zero_disk(disk_img, mib)
+    with boot_qemu(disk_img, f"{mib}_phase1_install", iso=base.ISO_PATH) as (proc, _, uart, serial):
         wait_log(serial, "fipsos:/#", timeout=40)
         ver = check_version(shell(uart, serial, "uname -r"))
-        print(f"[v9.4] Live ISO uname={ver}")
+        print(f"[v9.4.1] Live ISO uname={ver}")
 
         hwmon = shell(uart, serial, "cat /sys/fipsos/hwmon")
         assert "BOOT_MODE=LIVE" in hwmon, hwmon
@@ -135,7 +139,11 @@ def phase1_install_from_live_iso():
         assert "kernel.elf" in boot_ls and "initramfs.tar" in boot_ls, boot_ls
 
         disks_out = shell(uart, serial, "/bin/fips_install.elf --list")
-        assert "/dev/sda" in disks_out and "128 MiB" in disks_out and "ELIGIBLE" in disks_out, disks_out
+        assert "/dev/sda" in disks_out and f"{mib} MiB" in disks_out and "ELIGIBLE" in disks_out, disks_out
+
+        for path in ("kernel.elf", "initramfs.tar"):
+            denied = shell(uart, serial, f"echo forbidden > /sys/fipsos/boot/{path}")
+            assert re.search(r"error|solo lectura|read.only", denied, re.IGNORECASE), denied
 
         # Safety checks: invalid target & interactive confirmation refusal
         bad_out = shell(uart, serial, "/bin/fips_install.elf --target /dev/nope --yes")
@@ -156,23 +164,26 @@ def phase1_install_from_live_iso():
 
         dry_out = shell(uart, serial, "/bin/fips_install.elf --target /dev/sda --dry-run")
         assert "DRY_RUN_OK" in dry_out and "target=/dev/sda" in dry_out, dry_out
+        assert "64 MiB ESP" in dry_out, dry_out
 
         inst_out = shell(uart, serial, "/bin/fips_install.elf --target /dev/sda --yes", timeout=90)
         for stage in ("STAGE 1", "STAGE 2", "STAGE 3", "STAGE 4", "STAGE 5", "INSTALL_OK", "crc_ok=1"):
             assert stage in inst_out, f"Missing {stage} in:\n{inst_out}"
 
+        parts = shell(uart, serial, "cat /proc/partitions")
+        assert re.search(r"\b65536\s+sda1\b", parts) and "sda2" in parts, parts
         after = used_frames(uart, serial)
         assert_delta(before, after, "Phase 1 Dry-Run + Install")
 
         uart.sendall(b"poweroff\r")
         assert proc.wait(timeout=30) == 0
-        print("[v9.4] Fase 1 OK (Instalacion GPT + FAT32 ESP + Limine + ext2 + UsedFr delta = +0)")
+        print("[v9.4.1] Fase 1 OK (Instalacion GPT + FAT32 ESP + Limine + ext2 + UsedFr delta = +0)")
 
 
-def phase2_cold_boot_without_iso():
-    print("[v9.4] === Fase 2: Arranque en Frio SIN ISO (BIOS + UEFI OVMF) ===")
+def phase2_cold_boot_without_iso(disk_img, mib):
+    print("[v9.4.1] === Fase 2: Arranque en Frio SIN ISO (BIOS + UEFI OVMF) ===")
     # 2A: Pure BIOS boot from installed disk ONLY (no -cdrom, no ISO)
-    with boot_qemu("phase2_bios_no_iso", iso=None, uefi=False) as (proc, _, uart, serial):
+    with boot_qemu(disk_img, f"{mib}_phase2_bios_no_iso", iso=None, uefi=False) as (proc, _, uart, serial):
         wait_log(serial, "fipsos:/#", timeout=45)
         ver = check_version(shell(uart, serial, "uname -r"))
         log_all = read_log(serial)
@@ -181,7 +192,7 @@ def phase2_cold_boot_without_iso():
         assert "BOOT_MODE=INSTALLED" in hwmon, hwmon
 
         rel = shell(uart, serial, "cat /mnt/ext2/etc/fipsos-release")
-        assert "BOOT_MODE=INSTALLED" in rel and "9.4.0-FipSOs" in rel, rel
+        assert "BOOT_MODE=INSTALLED" in rel and "9.4.1-FipSOs" in rel, rel
         cfg = shell(uart, serial, "cat /mnt/fat0/fipsos_installed.cfg")
         assert "mode=installed" in cfg, cfg
         sdk_home = shell(uart, serial, "cat /home/user/hello_sdk.c")
@@ -200,27 +211,27 @@ def phase2_cold_boot_without_iso():
 
         uart.sendall(b"poweroff\r")
         assert proc.wait(timeout=30) == 0
-        print(f"[v9.4] Fase 2A OK (BIOS sin ISO uname={ver}, BOOT_MODE=INSTALLED, fips-cc + sync PASS)")
+        print(f"[v9.4.1] Fase 2A OK (BIOS sin ISO uname={ver}, BOOT_MODE=INSTALLED, fips-cc + sync PASS)")
 
     # 2B: Pure UEFI OVMF boot from the exact same installed disk (no -cdrom, no ISO)
-    if os.path.isfile(OVMF_FD):
-        with boot_qemu("phase2_uefi_no_iso", iso=None, uefi=True) as (proc, _, uart, serial):
-            wait_log(serial, "fipsos:/#", timeout=55)
-            ver = check_version(shell(uart, serial, "uname -r"))
-            hwmon = shell(uart, serial, "cat /sys/fipsos/hwmon")
-            assert "BOOT_MODE=INSTALLED" in hwmon, hwmon
-            pers = shell(uart, serial, "cat /mnt/ext2/home/user/persist_test.txt")
-            assert "PERSIST_V94_OK" in pers, pers
-            uart.sendall(b"poweroff\r")
-            assert proc.wait(timeout=30) == 0
-            print(f"[v9.4] Fase 2B OK (UEFI OVMF sin ISO uname={ver}, BOOT_MODE=INSTALLED, persistencia OK)")
-    else:
-        print("[v9.4] Fase 2B omitida (OVMF.fd no presente)")
+    with boot_qemu(disk_img, f"{mib}_phase2_uefi_no_iso", iso=None, uefi=True) as (proc, _, uart, serial):
+        wait_log(serial, "fipsos:/#", timeout=55)
+        ver = check_version(shell(uart, serial, "uname -r"))
+        hwmon = shell(uart, serial, "cat /sys/fipsos/hwmon")
+        assert "BOOT_MODE=INSTALLED" in hwmon, hwmon
+        before = used_frames(uart, serial)
+        pers = shell(uart, serial, "cat /mnt/ext2/home/user/persist_test.txt")
+        assert "PERSIST_V94_OK" in pers, pers
+        after = used_frames(uart, serial)
+        assert_delta(before, after, "Phase 2 UEFI Persistent Read")
+        uart.sendall(b"poweroff\r")
+        assert proc.wait(timeout=30) == 0
+        print(f"[v9.4.1] Fase 2B OK (UEFI OVMF sin ISO uname={ver}, BOOT_MODE=INSTALLED, persistencia OK)")
 
 
-def phase3_second_cold_boot_and_gui():
-    print("[v9.4] === Fase 3: Segundo Arranque en Frio SIN ISO + GUI Installer Auto-Test ===")
-    with boot_qemu("phase3_gui_no_iso", iso=None, uefi=False) as (proc, qmp, uart, serial):
+def phase3_second_cold_boot_and_gui(disk_img):
+    print("[v9.4.1] === Fase 3: Segundo Arranque en Frio SIN ISO + GUI Installer Auto-Test ===")
+    with boot_qemu(disk_img, "128_phase3_gui_no_iso", iso=None, uefi=False) as (proc, qmp, uart, serial):
         wait_log(serial, "fipsos:/#", timeout=45)
         pers = shell(uart, serial, "cat /mnt/ext2/home/user/persist_test.txt")
         assert "PERSIST_V94_OK" in pers, pers
@@ -243,15 +254,56 @@ def phase3_second_cold_boot_and_gui():
 
         uart.sendall(b"poweroff\r")
         assert proc.wait(timeout=30) == 0
-        print("[v9.4] Fase 3 OK (Persistencia tras 2do arranque sin ISO + GUI --auto-test + UsedFr delta = +0)")
+        print("[v9.4.1] Fase 3 OK (Persistencia tras 2do arranque sin ISO + GUI --auto-test + UsedFr delta = +0)")
+
+
+def check_gui_without_disks():
+    with boot_qemu(None, "live_no_disks", iso=base.ISO_PATH) as (proc, qmp, uart, serial):
+        wait_log(serial, "fipsos:/#", timeout=45)
+        out = shell(uart, serial, "/bin/fips_install.elf --list")
+        assert "No se detectaron discos" in out, out
+        before = used_frames(uart, serial)
+        start = len(read_log(serial))
+        uart.sendall(b"/bin/fips_installer_ui.elf --auto-test &\r")
+        time.sleep(0.3)
+        uart.sendall(b"gui\r")
+        wait_log(serial, "DISKS_LISTED count=0 mode=LIVE", start, timeout=35)
+        wait_log(serial, "NO_DISKS_OK", start, timeout=15)
+        back = len(read_log(serial))
+        qmp.send_key("q")
+        wait_log(serial, "fipsos:/#", back, timeout=20)
+        assert_delta(before, used_frames(uart, serial), "GUI without disks")
+        uart.sendall(b"poweroff\r")
+        assert proc.wait(timeout=30) == 0
+
+
+def check_live_with_installed_disk(disk_img):
+    with boot_qemu(disk_img, "live_with_installed_disk", iso=base.ISO_PATH) as (proc, _, uart, serial):
+        wait_log(serial, "fipsos:/#", timeout=45)
+        hwmon = shell(uart, serial, "cat /sys/fipsos/hwmon")
+        assert "BOOT_MODE=LIVE" in hwmon, hwmon
+        marker = shell(uart, serial, "cat /mnt/fat0/fipsos_installed.cfg")
+        assert "mode=installed" in marker, marker
+        uart.sendall(b"poweroff\r")
+        assert proc.wait(timeout=30) == 0
+        print("[v9.4.1] ISO con disco instalado conectado mantiene BOOT_MODE=LIVE")
 
 
 def main():
     assert os.path.isfile(base.ISO_PATH), f"Missing ISO: {base.ISO_PATH}"
-    phase1_install_from_live_iso()
-    phase2_cold_boot_without_iso()
-    phase3_second_cold_boot_and_gui()
-    print("[v9.4] ALL INSTALLER & NO-ISO COLD BOOT TESTS PASSED!")
+    assert os.path.isfile(OVMF_FD), f"Missing OVMF firmware: {OVMF_FD}"
+    check_gui_without_disks()
+    # Use the host's temporary filesystem for sparse disks, including when
+    # the repo is on a Windows mount under WSL.
+    with tempfile.TemporaryDirectory(prefix="fipsos-v941-") as disk_dir:
+        for mib in (128, 3072):
+            disk_img = os.path.join(disk_dir, f"{mib}_installed.img")
+            phase1_install_from_live_iso(disk_img, mib)
+            phase2_cold_boot_without_iso(disk_img, mib)
+            if mib == 128:
+                phase3_second_cold_boot_and_gui(disk_img)
+                check_live_with_installed_disk(disk_img)
+    print("[v9.4.1] ALL INSTALLER & NO-ISO COLD BOOT TESTS PASSED!")
 
 
 if __name__ == "__main__":

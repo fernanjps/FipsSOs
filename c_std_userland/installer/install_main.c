@@ -9,15 +9,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static int disk_size(int fd, uint64_t *sectors_out) {
+    uint64_t bytes = 0;
+    int rc = ioctl(fd, FIPS_BLKGETSIZE64, &bytes);
+    int sector_size = 0;
+    if (rc == 0) rc = ioctl(fd, FIPS_BLKSSZGET, &sector_size);
+    if (rc != 0 || sector_size != INSTALL_SECTOR_SIZE ||
+        bytes < INSTALL_SECTOR_SIZE || bytes % INSTALL_SECTOR_SIZE != 0) return -1;
+    *sectors_out = bytes / 512ULL;
+    return 0;
+}
+
 static int query_disk_size(const char *path, uint64_t *sectors_out) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
-    uint64_t bytes = 0;
-    int rc = ioctl(fd, FIPS_BLKGETSIZE64, &bytes);
+    int rc = disk_size(fd, sectors_out);
     close(fd);
-    if (rc != 0 || bytes < 512ULL) return -1;
-    *sectors_out = bytes / 512ULL;
-    return 0;
+    return rc;
 }
 
 static size_t collect_disks(disk_info_t *out, size_t max_disks) {
@@ -45,7 +53,7 @@ static size_t collect_disks(disk_info_t *out, size_t max_disks) {
                 tok = saved ? end + 1 : end;
             }
             if (d.dev_path[0] != '\0') {
-                d.eligible = d.total_sectors >= INSTALL_MIN_SECTORS;
+                d.eligible = inst_supported_disk(d.dev_path) && d.total_sectors >= INSTALL_MIN_SECTORS;
                 out[count++] = d;
             }
         }
@@ -84,40 +92,66 @@ static int cmd_list_disks(void) {
                disks[i].dev_path, disks[i].bus, disks[i].model,
                (unsigned long long)disks[i].size_mib,
                (unsigned long long)disks[i].total_sectors,
-               disks[i].eligible ? "ELIGIBLE" : "TOO_SMALL (<64 MiB)");
+               disks[i].eligible ? "ELIGIBLE" :
+               (inst_supported_disk(disks[i].dev_path) ? "TOO_SMALL (<64 MiB)" : "UNSUPPORTED"));
     }
     return 0;
 }
 
-static bool is_valid_whole_disk(const char *target) {
-    return strcmp(target, "/dev/sda") == 0 || strcmp(target, "/dev/sata0") == 0 ||
-           strcmp(target, "/dev/nvme0n1") == 0;
-}
+typedef struct {
+    esp_source_t esp[ESP_SOURCE_COUNT];
+    uint8_t bios[INSTALL_LIMINE_MAX_BYTES];
+    uint8_t example[INSTALL_EXAMPLE_MAX_BYTES];
+    uint32_t bios_size;
+    uint32_t example_size;
+} install_sources_t;
 
-static int check_required_sources(uint64_t *kernel_sz, uint64_t *initramfs_sz) {
-    static const char *kReq[6] = {
-        PATH_BOOT_KERNEL, PATH_BOOT_INITRAMFS,
-        PATH_SHARE_BOOTX64, PATH_SHARE_LIMINE_SYS,
-        PATH_SHARE_LIMINE_HDD, PATH_SHARE_LIMINE_CONF
-    };
+static int open_source(const char *path, uint32_t max_size, esp_source_t *src) {
     struct stat st;
-    for (size_t i = 0; i < 6; i++) {
-        if (stat(kReq[i], &st) != 0 || st.st_size <= 0) {
-            fprintf(stderr, "[fips_install] Artefacto requerido ausente: %s\n", kReq[i]);
-            return -1;
-        }
-        if (i == 0) *kernel_sz = (uint64_t)st.st_size;
-        if (i == 1) *initramfs_sz = (uint64_t)st.st_size;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size > 0 && (uint64_t)st.st_size <= max_size) {
+        *src = (esp_source_t){fd, (uint32_t)st.st_size};
+        return 0;
     }
-    return 0;
+    if (fd >= 0) close(fd);
+    fprintf(stderr, "[fips_install] Artefacto ausente o de tamano invalido: %s\n", path);
+    return -1;
+}
+
+static int load_source(const char *path, uint8_t *buf, uint32_t cap, uint32_t *size) {
+    esp_source_t src;
+    if (open_source(path, cap, &src) != 0) return -1;
+    int rc = inst_pread_all(src.fd, buf, src.size, 0);
+    close(src.fd);
+    if (rc == 0) *size = src.size;
+    return rc;
+}
+
+static int prepare_sources(install_sources_t *src) {
+    static const char *const paths[ESP_SOURCE_COUNT] = {
+        [ESP_EFI] = PATH_SHARE_BOOTX64, [ESP_CONF] = PATH_SHARE_LIMINE_CONF,
+        [ESP_BIOS_SYS] = PATH_SHARE_LIMINE_SYS, [ESP_KERNEL] = PATH_BOOT_KERNEL,
+        [ESP_INITRAMFS] = PATH_BOOT_INITRAMFS,
+    };
+    for (size_t i = 0; i < ESP_SOURCE_COUNT; i++) {
+        if (open_source(paths[i], UINT32_MAX, &src->esp[i]) != 0) return -1;
+    }
+    if (load_source(PATH_SHARE_LIMINE_HDD, src->bios, sizeof(src->bios), &src->bios_size) != 0 ||
+        !inst_valid_limine_bios(src->bios, src->bios_size)) {
+        fprintf(stderr, "[fips_install] Artefacto Limine BIOS HDD invalido\n");
+        return -1;
+    }
+    return load_source(PATH_EXAMPLE_HELLO, src->example, sizeof(src->example), &src->example_size);
 }
 
 static int ask_confirmation(const char *target, const install_layout_t *lay) {
     printf("ATENCION: Se borrara por completo el disco %s (%llu MiB).\n",
            target, (unsigned long long)(lay->total_sectors / 2048ULL));
-    printf("Plan: ESP FAT32 (%llu..%llu, 48 MiB) + ext2 (%llu..%llu)\n",
+    printf("Plan: ESP FAT32 (%llu..%llu, %llu MiB) + ext2 (%llu..%llu)\n",
            (unsigned long long)lay->esp_start_lba,
            (unsigned long long)(lay->esp_start_lba + lay->esp_sectors - 1ULL),
+           (unsigned long long)(lay->esp_sectors / INSTALL_MIB_SECTORS),
            (unsigned long long)lay->ext2_start_lba,
            (unsigned long long)(lay->ext2_start_lba + lay->ext2_sectors - 1ULL));
     printf("Escribe SI para continuar: ");
@@ -143,7 +177,65 @@ static void print_usage(void) {
     printf("Uso: fips_install [--list] [--target <dev>] [--dry-run] [--yes]\n");
 }
 
+static int run_install(const char *target, const install_layout_t *lay,
+                       const install_sources_t *src) {
+    int disk_fd = open(target, O_RDWR | O_CLOEXEC);
+    if (disk_fd < 0) {
+        fprintf(stderr, "[fips_install] Error abriendo %s en R/W (errno=%d)\n", target, errno);
+        return 1;
+    }
+    uint64_t sectors;
+    if (disk_size(disk_fd, &sectors) != 0 || sectors != lay->total_sectors ||
+        ioctl(disk_fd, FIPS_BLKRRPART, 0) != 0) {
+        fprintf(stderr, "[fips_install] No se pudo preparar el disco destino\n");
+        close(disk_fd);
+        return 1;
+    }
+
+    const char *failure = "tabla GPT";
+    esp_summary_t sum;
+    printf("STAGE 1 0 Escribiendo tabla GPT + Protective MBR en %s...\n", target);
+    if (inst_write_gpt(disk_fd, lay) != 0) goto fail;
+
+    failure = "ESP FAT32 o copia de artefactos";
+    printf("STAGE 2 15 Formateando ESP FAT32 (%llu MiB) y copiando artefactos...\n",
+           (unsigned long long)(lay->esp_sectors / INSTALL_MIB_SECTORS));
+    if (inst_format_and_populate_esp(disk_fd, lay, src->esp, target, &sum) != 0) goto fail;
+
+    failure = "cargador BIOS Limine";
+    puts("STAGE 3 60 Instalando cargador BIOS Limine...");
+    if (inst_install_limine_bios_gpt(disk_fd, lay, src->bios, src->bios_size) != 0) goto fail;
+
+    failure = "particion ext2";
+    puts("STAGE 4 70 Formateando ext2 persistente y creando /home...");
+    if (inst_format_and_populate_ext2(disk_fd, lay, src->example, src->example_size) != 0) goto fail;
+
+    failure = "sincronizacion de disco y relectura de particiones";
+    puts("STAGE 5 90 Sincronizando el disco y verificando los artefactos...");
+    if (fsync(disk_fd) != 0 || ioctl(disk_fd, FIPS_BLKRRPART, 0) != 0) goto fail;
+    failure = "verificacion de ambas copias GPT";
+    if (inst_verify_gpt(disk_fd, lay) != 0) goto fail;
+    failure = "verificacion de datos y cadenas FAT32";
+    if (inst_verify_esp_artifacts(disk_fd, lay, &sum) != 0) goto fail;
+
+    close(disk_fd);
+    printf("[fips_install] INSTALL_OK target=%s kernel=%u initramfs=%u crc_ok=1\n",
+           target, sum.kernel.size_bytes, sum.initramfs.size_bytes);
+    return 0;
+
+fail:
+    fprintf(stderr, "[fips_install] Fallo de instalacion: %s\n", failure);
+    int invalidated = inst_invalidate_gpt(disk_fd, lay);
+    int reread = ioctl(disk_fd, FIPS_BLKRRPART, 0);
+    if (invalidated != 0 || reread != 0) {
+        fprintf(stderr, "[fips_install] No se pudo retirar la tabla GPT parcial de %s\n", target);
+    }
+    close(disk_fd);
+    return 1;
+}
+
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     bool list_only = false;
     bool dry_run = false;
     bool assume_yes = false;
@@ -165,7 +257,7 @@ int main(int argc, char **argv) {
     }
 
     if (list_only) return cmd_list_disks();
-    if (!target || !is_valid_whole_disk(target)) {
+    if (!target || !inst_supported_disk(target)) {
         fprintf(stderr, "[fips_install] Destino invalido o ausente: %s\n", target ? target : "(none)");
         return 1;
     }
@@ -176,83 +268,47 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    install_layout_t lay;
-    if (inst_compute_layout(total_sectors, &lay) != 0) {
-        fprintf(stderr, "[fips_install] Disco %s demasiado pequeno (%llu MiB < 64 MiB)\n",
-                target, (unsigned long long)(total_sectors / 2048ULL));
-        return 1;
-    }
+    install_sources_t *src = calloc(1, sizeof(*src));
+    if (!src) return 1;
+    for (size_t i = 0; i < ESP_SOURCE_COUNT; i++) src->esp[i].fd = -1;
 
-    uint64_t kernel_sz = 0, initramfs_sz = 0;
-    if (check_required_sources(&kernel_sz, &initramfs_sz) != 0) return 1;
+    int rc = 1;
+    install_layout_t lay;
+    if (prepare_sources(src) != 0) goto done;
+    uint64_t esp_min = inst_esp_min_sectors(src->esp);
+    if (inst_compute_layout(total_sectors, esp_min, &lay) != 0) {
+        fprintf(stderr, "[fips_install] Disco %s sin capacidad para GPT, ESP y ext2 "
+                        "(disco=%llu MiB, ESP requiere al menos %llu MiB, ext2 >= 8 MiB)\n",
+                target, (unsigned long long)(total_sectors / INSTALL_MIB_SECTORS),
+                (unsigned long long)((esp_min + INSTALL_MIB_SECTORS - 1U) / INSTALL_MIB_SECTORS));
+        goto done;
+    }
 
     if (dry_run) {
-        printf("STAGE 1 20 [DRY-RUN] GPT 48 MiB ESP (%llu..%llu) + ext2 (%llu..%llu) en %s\n",
+        printf("STAGE 1 20 [DRY-RUN] GPT %llu MiB ESP (%llu..%llu) + ext2 (%llu..%llu) en %s\n",
+               (unsigned long long)(lay.esp_sectors / INSTALL_MIB_SECTORS),
                (unsigned long long)lay.esp_start_lba,
-               (unsigned long long)(lay.esp_start_lba + lay.esp_sectors - 1ULL),
+               (unsigned long long)(lay.ext2_start_lba - 1U),
                (unsigned long long)lay.ext2_start_lba,
-               (unsigned long long)(lay.ext2_start_lba + lay.ext2_sectors - 1ULL), target);
-        printf("STAGE 2 45 [DRY-RUN] ESP FAT32 + Limine UEFI/BIOS\n");
-        printf("STAGE 3 70 [DRY-RUN] Copiar kernel=%llu B + initramfs=%llu B\n",
-               (unsigned long long)kernel_sz, (unsigned long long)initramfs_sz);
-        printf("STAGE 4 85 [DRY-RUN] Formatear ext2 persistente + /home/user/hello_sdk.c\n");
-        printf("STAGE 5 100 [DRY-RUN] Verificar checksums y sincronizar\n");
+               (unsigned long long)(lay.ext2_start_lba + lay.ext2_sectors - 1U), target);
+        printf("STAGE 2 45 [DRY-RUN] ESP FAT32 + kernel=%u B + initramfs=%u B\n",
+               src->esp[ESP_KERNEL].size, src->esp[ESP_INITRAMFS].size);
+        puts("STAGE 3 70 [DRY-RUN] Instalar cargador BIOS Limine");
+        puts("STAGE 4 85 [DRY-RUN] Formatear ext2 persistente + /home/user/hello_sdk.c");
+        puts("STAGE 5 100 [DRY-RUN] Verificar checksums y sincronizar");
         printf("[fips_install] DRY_RUN_OK target=%s size_mib=%llu\n",
-               target, (unsigned long long)(total_sectors / 2048ULL));
-        return 0;
+               target, (unsigned long long)(total_sectors / INSTALL_MIB_SECTORS));
+        rc = 0;
+    } else if (!assume_yes && ask_confirmation(target, &lay) != 0) {
+        rc = 2;
+    } else {
+        rc = run_install(target, &lay, src);
     }
 
-    if (!assume_yes && ask_confirmation(target, &lay) != 0) return 2;
-
-    int disk_fd = open(target, O_RDWR);
-    if (disk_fd < 0) {
-        fprintf(stderr, "[fips_install] Error abriendo %s en R/W (errno=%d)\n", target, errno);
-        return 1;
+done:
+    for (size_t i = 0; i < ESP_SOURCE_COUNT; i++) {
+        if (src->esp[i].fd >= 0) close(src->esp[i].fd);
     }
-
-    printf("STAGE 1 15 Escribiendo tabla GPT + Protective MBR en %s...\n", target);
-    fflush(stdout);
-    if (inst_write_gpt(disk_fd, &lay) != 0) {
-        fprintf(stderr, "[fips_install] Error escribiendo tabla GPT\n");
-        close(disk_fd);
-        return 1;
-    }
-
-    printf("STAGE 2 45 Formateando ESP FAT32 y copiando kernel/initramfs/Limine...\n");
-    fflush(stdout);
-    esp_summary_t sum;
-    if (inst_format_and_populate_esp(disk_fd, &lay, target, &sum) != 0) {
-        fprintf(stderr, "[fips_install] Error formateando o poblando ESP FAT32\n");
-        close(disk_fd);
-        return 1;
-    }
-
-    printf("STAGE 3 65 Instalando cargador BIOS Limine en MBR + GPT...\n");
-    fflush(stdout);
-    if (inst_install_limine_bios_gpt(disk_fd, &lay) != 0) {
-        fprintf(stderr, "[fips_install] Error instalando Limine BIOS en disco GPT\n");
-        close(disk_fd);
-        return 1;
-    }
-
-    printf("STAGE 4 85 Formateando particion ext2 persistente y creando /home...\n");
-    fflush(stdout);
-    if (inst_format_and_populate_ext2(disk_fd, &lay) != 0) {
-        fprintf(stderr, "[fips_install] Error formateando particion ext2\n");
-        close(disk_fd);
-        return 1;
-    }
-
-    printf("STAGE 5 100 Verificando integridad y sincronizando caches...\n");
-    fflush(stdout);
-    if (inst_verify_esp_artifacts(disk_fd, &lay, &sum) != 0) {
-        fprintf(stderr, "[fips_install] Fallo en verificacion final de integridad\n");
-        close(disk_fd);
-        return 1;
-    }
-
-    close(disk_fd);
-    printf("[fips_install] INSTALL_OK target=%s kernel=%u initramfs=%u crc_ok=1\n",
-           target, sum.kernel.size_bytes, sum.initramfs.size_bytes);
-    return 0;
+    free(src);
+    return rc;
 }

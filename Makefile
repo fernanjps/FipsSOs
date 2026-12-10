@@ -65,7 +65,7 @@ LIBFIPS_MEDIA_SRCS := libs/libfips_media/wav_pcm.c
 LIBFIPS_GB_SRCS  := libs/libfips_gb/gb_mmu.c libs/libfips_gb/gb_ppu.c libs/libfips_gb/gb_apu.c libs/libfips_gb/gb_cpu_cb.c libs/libfips_gb/gb_cpu.c
 TLS13_SRCS     := libs/libfips_tls/sha256_hkdf.c libs/libfips_tls/chacha20_poly1305.c libs/libfips_tls/aes_gcm.c libs/libfips_tls/x25519.c libs/libfips_tls/rsa_verify.c libs/libfips_tls/ecdsa_p256.c libs/libfips_tls/x509_verify.c libs/libfips_tls/tls13_record.c libs/libfips_tls/tls13_client.c
 PKG_SRCS       := c_std_userland/pkg_https.c c_std_userland/pkg_storage.c
-INSTALLER_SRCS := c_std_userland/installer/install_main.c c_std_userland/installer/install_gpt.c c_std_userland/installer/install_fat32.c c_std_userland/installer/install_fs.c c_std_userland/installer/install_limine.c
+INSTALLER_SRCS := c_std_userland/installer/install_gpt.c c_std_userland/installer/install_fat32.c c_std_userland/installer/install_fs.c c_std_userland/installer/install_limine.c
 PERF_ELF       := $(BUILD_DIR)/perf
 DOCKER_ELF     := $(BUILD_DIR)/docker
 LD_FIPSOS_SO   := $(BUILD_DIR)/ld-fipsos.so
@@ -95,7 +95,7 @@ CXXFLAGS       := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack
 QEMU           := qemu-system-x86_64
 QEMU_FLAGS     := -M q35 -cpu max -smp 2 -m 512M -serial stdio -no-reboot -no-shutdown -drive id=satadisk,file=$(DISK_IMAGE),format=raw,if=none -device ide-hd,drive=satadisk,bus=ide.0 -netdev user,id=net0 -device e1000e,netdev=net0
 
-.PHONY: all build sdk_libs sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san cpp_user c_user goose_user tcc_user initramfs iso usb run clean remote
+.PHONY: all build sdk_libs sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san cpp_user c_user goose_user tcc_user initramfs iso usb run clean remote
 
 all: build sdk_libs cpp_user c_user goose_user tcc_user
 
@@ -175,6 +175,16 @@ v931_host_san:
 		-Wl,--wrap=fips_read_file,--wrap=sendto,--wrap=recvfrom,--wrap=__recvfrom_chk -o $(BUILD_DIR)/test_v931_host
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v931_host
 
+v941_host_san:
+	mkdir -p $(BUILD_DIR)
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie \
+		-fsanitize=address,undefined -fno-omit-frame-pointer -Ic_std_userland/installer \
+		test_v941_host.c $(INSTALLER_SRCS) -Wl,--wrap=write -o $(BUILD_DIR)/test_v941_host
+	set -e; ext2=$$(mktemp $(BUILD_DIR)/v941_ext2.XXXXXX); trap 'rm -f "$$ext2"' EXIT; \
+		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+			$(BUILD_DIR)/test_v941_host "$$ext2"; \
+		e2fsck -fn "$$ext2"
+
 c_user: sdk_libs
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) c_std_userland/posix_test.c -o $(C_STD_APP_ELF)
@@ -205,7 +215,7 @@ c_user: sdk_libs
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_media -Ilibs/libfips_gb c_std_userland/v92_media_emu_probe.c $(LIBFIPS_MEDIA_A) $(LIBFIPS_GB_A) $(LIBFIPS_C_A) -o $(V92_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fips_fetch.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_FETCH_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/fips_cc.c -o $(FIPS_CC_ELF)
-	$(CC) $(CFLAGS) -Ic_std_userland/installer $(INSTALLER_SRCS) -o $(FIPS_INSTALL_ELF)
+	$(CC) $(CFLAGS) -Ic_std_userland/installer c_std_userland/installer/install_main.c $(INSTALLER_SRCS) -o $(FIPS_INSTALL_ELF)
 	strip $(FIPS_INSTALL_ELF)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libfips_dyn.so c_std_userland/dyn/libfips_dyn.c -o $(DYN_LIB_SO)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_dl_start -Wl,-Bsymbolic -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/ld_fipsos.c -o $(LD_FIPSOS_SO)
@@ -253,7 +263,7 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "[MOTD] Bienvenido a FipSOs v9.4 Framekernel (x86_64 SMP | GPT/Limine Installer | e1000/e1000e | fips-cc)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "[MOTD] Bienvenido a FipSOs v9.4.1 Framekernel (x86_64 SMP | GPT/Limine Installer | e1000/e1000e | fips-cc)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf

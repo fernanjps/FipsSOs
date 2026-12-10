@@ -132,10 +132,13 @@ void quick_carousel_save() noexcept {
             fipsos::O_CREAT | fipsos::O_TRUNC | fipsos::O_WRONLY, 0644
         );
         if (fd >= 0) {
-            fipsos::sys_write(static_cast<uint64_t>(fd), buf, p);
-            fipsos::sys_close(static_cast<uint64_t>(fd));
-            log_line("[ui_carousel] saved=", paths[i]);
-            return;
+            const int64_t written = fipsos::sys_write(static_cast<uint64_t>(fd), buf, p);
+            const int64_t closed = fipsos::sys_close(static_cast<uint64_t>(fd));
+            if (written == static_cast<int64_t>(p) && closed == 0) {
+                log_line("[ui_carousel] saved=", paths[i]);
+                return;
+            }
+            break;
         }
     }
     log_line("[ui_carousel] saved=", "memory");

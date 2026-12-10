@@ -11,8 +11,10 @@ make -j4 web_host_san > build/v931_web_host_san.log 2>&1
 make -j4 v911_host_san > build/v931_v911_host_san.log 2>&1
 make -j4 v921_host_san > build/v931_v921_host_san.log 2>&1
 make -j4 v931_host_san > build/v931_host_san.log 2>&1
+make -j4 v941_host_san > build/v941_host_san.log 2>&1
 
-make -j4 PROFILE=release usb > build/v931_usb_release.log 2>&1
+make -j4 PROFILE=release usb > build/v941_usb_release.log 2>&1
+FIPSOS_V94_LOG_PREFIX=v941_v94 python3 -u test_v94_disk_installer.py > build/v941_qemu_v94.log 2>&1
 FIPSOS_V93_LOG_PREFIX=v931_v93 python3 -u test_v93_real_net_dev_env.py > build/v931_qemu_v93.log 2>&1
 FIPSOS_V92_LOG_PREFIX=v921_v92 python3 -u test_v92_media_gamepad_emu.py > build/v921_qemu_v92.log 2>&1
 FIPSOS_V91_LOG_PREFIX=v931_v91 python3 -u test_v91_internet_https_pkg.py > build/v931_qemu_v91.log 2>&1
@@ -25,7 +27,7 @@ FIPSOS_V86_LOG_PREFIX=v911_v86 python3 -u test_v86_pthreads_nonblock_tls13.py > 
 FIPSOS_V85_LOG_PREFIX=v921_v85 python3 -u test_v85_desktop_pty_hda.py > build/v921_qemu_v85.log 2>&1
 FIPSOS_V79_LOG_PREFIX=v921_v79 python3 -u test_v79_xhci_hid_multi_nic.py > build/v921_qemu_v79.log 2>&1
 python3 -u test_v84_pty_termios_interactive.py | tee build/qa_v84.log
-python3 -u test_v83_splash_persist_icmp.py     | tee build/qa_v83.log
+FIPSOS_V83_LOG_PREFIX=v941_v83 python3 -u test_v83_splash_persist_icmp.py > build/v941_qemu_v83.log 2>&1
 FIPSOS_V821_LOG_PREFIX=v931_v82 python3 -u test_v82_dhcp_dynamic_net.py > build/v931_qemu_v82.log 2>&1
 python3 -u test_v81_release_acpi_baremetal.py  | tee build/qa_v81.log
 

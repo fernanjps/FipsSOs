@@ -128,10 +128,8 @@ bool browser_add_bookmark(BrowserState* st, const char* title, const char* url) 
     }
     const char* dst_path = active_bookmarks_path(true);
     bool saved = fips_write_file(dst_path, reinterpret_cast<const uint8_t*>(out), pos) == 0;
-    if (!saved && strcmp(dst_path, kBookmarksPath) != 0) {
-        saved = fips_write_file(kBookmarksPath, reinterpret_cast<const uint8_t*>(out), pos) == 0;
-    }
-    printf("[fips_browser] bookmark=%s storage=%s\n", url, saved ? "fat0" : "session");
+    const char* storage = saved ? (dst_path == kExt2BookmarksPath ? "ext2" : "fat0") : "session";
+    printf("[fips_browser] bookmark=%s storage=%s\n", url, storage);
     fflush(stdout);
     BrowserTab& tab = st->tabs[st->active_tab];
     fips_strlcpy(tab.status, saved ? "Marcador guardado: " : "Marcador de sesion: ", sizeof(tab.status));

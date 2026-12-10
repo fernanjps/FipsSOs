@@ -162,13 +162,13 @@ fn try_mount_or_format_part(part: ostd::storage::gpt::BlockPartition, allow_mkfs
 }
 
 /// Initializes/mounts a Linux `ext2` partition (GPT or MBR) from PCIe NVMe or SATA AHCI at `/mnt/ext2`.
-pub fn init_ext2_mount() -> bool {
+pub fn init_ext2_mount(boot_disk: Option<BlockDeviceId>) -> bool {
     let all_parts = ostd::storage::gpt::list_partitions();
     let mut mounted: Option<Ext2Fs> = None;
 
     // 1. Prefer existing or blank Linux FS partitions (NVMe first, then SATA AHCI GPT/MBR).
     'outer: for dev in [BlockDeviceId::Nvme0n1, BlockDeviceId::Sata0] {
-        if !ostd::storage::is_device_ready(dev) {
+        if boot_disk.is_some_and(|boot| boot != dev) || !ostd::storage::is_device_ready(dev) {
             continue;
         }
         for part in all_parts
@@ -176,7 +176,7 @@ pub fn init_ext2_mount() -> bool {
             .copied()
             .filter(|p| p.dev == dev && p.type_guid == ostd::storage::gpt::GUID_LINUX_FS)
         {
-            if let Some(fs) = try_mount_or_format_part(part, true) {
+            if let Some(fs) = try_mount_or_format_part(part, boot_disk.is_none()) {
                 mounted = Some(fs);
                 break 'outer;
             }
@@ -184,7 +184,7 @@ pub fn init_ext2_mount() -> bool {
     }
 
     // 2. Fallback: probe any other GPT/MBR partition that already holds an ext2 superblock (0xEF53).
-    if mounted.is_none() {
+    if mounted.is_none() && boot_disk.is_none() {
         'probe: for dev in [BlockDeviceId::Nvme0n1, BlockDeviceId::Sata0] {
             if !ostd::storage::is_device_ready(dev) {
                 continue;
@@ -203,7 +203,7 @@ pub fn init_ext2_mount() -> bool {
     }
 
     // 3. Last resort: append a new GPT Linux FS partition if unallocated GPT space exists (>= 16 MiB).
-    if mounted.is_none() {
+    if mounted.is_none() && boot_disk.is_none() {
         for dev in [BlockDeviceId::Nvme0n1, BlockDeviceId::Sata0] {
             if !ostd::storage::is_device_ready(dev) {
                 continue;

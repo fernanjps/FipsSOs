@@ -495,14 +495,37 @@ pub fn parse_mbr_partitions(dev: BlockDeviceId) -> Vec<BlockPartition> {
 pub fn scan_all_partitions() {
     let mut all = Vec::new();
     for dev in [BlockDeviceId::Sata0, BlockDeviceId::Nvme0n1, BlockDeviceId::Usb0] {
-        let gpt_parts = parse_gpt_partitions(dev);
-        if !gpt_parts.is_empty() {
-            all.extend(gpt_parts);
-        } else {
-            all.extend(parse_mbr_partitions(dev));
-        }
+        all.extend(scan_device_partitions(dev));
     }
     *GPT_PARTITIONS.lock() = all;
+}
+
+fn scan_device_partitions(dev: BlockDeviceId) -> Vec<BlockPartition> {
+    let parts = parse_gpt_partitions(dev);
+    if parts.is_empty() {
+        parse_mbr_partitions(dev)
+    } else {
+        parts
+    }
+}
+
+/// Replaces the partition registry for one device after a successful cache flush.
+pub fn rescan_device(dev: BlockDeviceId) {
+    let parts = scan_device_partitions(dev);
+    let mut all = GPT_PARTITIONS.lock();
+    all.retain(|part| part.dev != dev);
+    all.extend(parts);
+}
+
+/// Matches a GPT disk UUID against the CRC-validated primary headers.
+pub fn find_disk_by_guid(guid: &[u8; 16]) -> Option<BlockDeviceId> {
+    [BlockDeviceId::Sata0, BlockDeviceId::Nvme0n1].into_iter().find(|&dev| {
+        let mut header = [0; BLOCK_SECTOR_SIZE];
+        is_device_ready(dev)
+            && read_device_sectors_cached(dev, 1, 1, &mut header).is_ok()
+            && verify_gpt_header_crc(&header).is_some()
+            && &header[56..72] == guid
+    })
 }
 
 /// Returns all currently discovered GPT partitions.
