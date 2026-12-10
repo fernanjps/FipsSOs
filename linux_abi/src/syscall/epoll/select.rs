@@ -5,6 +5,7 @@ use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use ostd::mm::validate_user_buffer;
 
 fn wait_loop_step() {
+    ostd::arch::x86_64::input_events::poll_hardware();
     let _ = ostd::net::rx_dispatch::drain_nic_frames(4);
     let step_dl = ostd::time::tsc_deadline_ms(2);
     ostd::storage::wait_brief_event(step_dl);
@@ -93,6 +94,9 @@ fn do_select(nfds: u64, readfds: u64, writefds: u64, exceptfds: u64, timeout_ms:
             }
             return total_ready;
         }
+        if ostd::scheduler::has_pending_caught_signal() {
+            return -4; // -EINTR
+        }
         wait_loop_step();
     }
 }
@@ -111,7 +115,9 @@ pub fn sys_select(nfds: u64, readfds: u64, writefds: u64, exceptfds: u64, timeou
         if sec < 0 || usec < 0 {
             return -22;
         }
-        sec.saturating_mul(1000).saturating_add((usec + 999) / 1000)
+        let norm_sec = sec.saturating_add(usec / 1_000_000);
+        let norm_usec = usec % 1_000_000;
+        norm_sec.saturating_mul(1000).saturating_add((norm_usec + 999) / 1000)
     };
     do_select(nfds, readfds, writefds, exceptfds, timeout_ms)
 }

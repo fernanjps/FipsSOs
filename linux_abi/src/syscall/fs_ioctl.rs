@@ -13,10 +13,42 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             return e;
         }
     }
+    if (request & 0xFFFF_FFFF) == 0x5421 {
+        // FIONBIO: toggle O_NONBLOCK (0x800) on the target descriptor.
+        let mut raw = [0u8; 4];
+        if ostd::arch::syscall::read_user_bytes(arg, &mut raw).is_err() {
+            return -14;
+        }
+        let nonblock = i32::from_le_bytes(raw) != 0;
+        let slot = ostd::scheduler::active_slot();
+        if let Some(node) = get_process_node(slot, fd) {
+            let mut flags = node.status_flags();
+            if nonblock { flags |= 0x800; } else { flags &= !0x800; }
+            node.set_status_flags(flags);
+            if let Some(g) = GLOBAL_VFS.lock().get_node_mut(fd) {
+                if g.handle == node.handle {
+                    g.set_status_flags(flags);
+                }
+            }
+            return 0;
+        }
+        let mut vfs = GLOBAL_VFS.lock();
+        let Some(g) = vfs.get_node_mut(fd) else { return -9; };
+        let mut flags = g.status_flags();
+        if nonblock { flags |= 0x800; } else { flags &= !0x800; }
+        g.set_status_flags(flags);
+        return 0;
+    }
     if crate::vfs::fb_dev::is_standard_fb_ioctl(request) {
         let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
         if node.path != crate::vfs::fb_dev::PATH_FB0 {
             return -25;
+        }
+        let req32 = request & 0xFFFF_FFFF;
+        if matches!(req32, crate::vfs::fb_dev::FBIOPUT_VSCREENINFO | crate::vfs::fb_dev::FBIOPAN_DISPLAY)
+            && (node.status_flags() & 3) == 0
+        {
+            return -9;
         }
         if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
             return e;

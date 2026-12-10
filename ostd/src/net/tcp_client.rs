@@ -228,11 +228,23 @@ pub fn recv(socket_id: u64, out: &mut [u8]) -> Result<usize, i64> {
 }
 
 pub fn recv_with_mode(socket_id: u64, out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+    recv_inner(socket_id, out, nonblock, false)
+}
+
+pub fn peek_with_mode(socket_id: u64, out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+    recv_inner(socket_id, out, nonblock, true)
+}
+
+fn recv_inner(socket_id: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Result<usize, i64> {
     if out.is_empty() {
         return Ok(0);
     }
     if super::loopback::is_loopback_socket(socket_id) {
-        return super::loopback::tcp_recv(socket_id, out, nonblock);
+        return if peek {
+            super::loopback::tcp_peek(socket_id, out, nonblock)
+        } else {
+            super::loopback::tcp_recv(socket_id, out, nonblock)
+        };
     }
 
     let timeout_ms = {
@@ -247,19 +259,25 @@ pub fn recv_with_mode(socket_id: u64, out: &mut [u8], nonblock: bool) -> Result<
             let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
             if !conn.rx_buffer.is_empty() {
                 let to_copy = core::cmp::min(out.len(), conn.rx_buffer.len());
-                for slot in out.iter_mut().take(to_copy) {
-                    *slot = conn.rx_buffer.pop_front().unwrap();
-                }
-                let win = advertised_window(conn.rx_buffer.len());
-                if conn.window_closed && win > 0 && conn.state == TcpState::Established {
-                    conn.window_closed = false;
-                    let mut ack = [0u8; 64];
-                    let len = build_tcp_frame(
-                        conn.local_mac, conn.remote_mac, conn.local_ip, conn.remote_ip,
-                        conn.local_port, conn.remote_port, conn.snd_nxt, conn.rcv_nxt,
-                        TCP_FLAG_ACK, win, &[], &mut ack,
-                    );
-                    let _ = NET_STACK.lock().nic.transmit_frame(&ack[..len]);
+                if peek {
+                    for (slot, b) in out.iter_mut().zip(conn.rx_buffer.iter().copied()).take(to_copy) {
+                        *slot = b;
+                    }
+                } else {
+                    for slot in out.iter_mut().take(to_copy) {
+                        *slot = conn.rx_buffer.pop_front().unwrap();
+                    }
+                    let win = advertised_window(conn.rx_buffer.len());
+                    if conn.window_closed && win > 0 && conn.state == TcpState::Established {
+                        conn.window_closed = false;
+                        let mut ack = [0u8; 64];
+                        let len = build_tcp_frame(
+                            conn.local_mac, conn.remote_mac, conn.local_ip, conn.remote_ip,
+                            conn.local_port, conn.remote_port, conn.snd_nxt, conn.rcv_nxt,
+                            TCP_FLAG_ACK, win, &[], &mut ack,
+                        );
+                        let _ = NET_STACK.lock().nic.transmit_frame(&ack[..len]);
+                    }
                 }
                 Some(Ok(to_copy))
             } else if conn.state == TcpState::SynSent && nonblock {

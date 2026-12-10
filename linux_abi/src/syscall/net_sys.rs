@@ -54,7 +54,9 @@ pub fn sys_socket(domain: u64, type_: u64, protocol: u64) -> i64 {
     let nonblock = (type_ & 0x800) != 0;
     let cloexec = (type_ & 0x80000) != 0;
     if domain != AF_INET && domain != AF_UNSPEC {
-        ostd::early_println!("[linux_abi::sys_socket] Dominio no soportado: {}", domain);
+        if domain != 10 {
+            ostd::early_println!("[linux_abi::sys_socket] Dominio no soportado: {}", domain);
+        }
         return -97; // -EAFNOSUPPORT
     }
     if base_type != SOCK_STREAM && base_type != SOCK_DGRAM {
@@ -205,13 +207,19 @@ pub fn sys_recvfrom(
     let mut kernel_buf = alloc::vec![0u8; max_len];
     let (bytes_read, peer_opt) = if let Some(sock_id) = active_socket_id(fd) {
         let nonblock = (flags & 0x40) != 0 || node_is_nonblock(fd);
+        let peek = (flags & 0x02) != 0;
         if ostd::net::udp::is_udp_socket(sock_id) {
             match ostd::net::udp::recvfrom(sock_id, &mut kernel_buf, nonblock) {
                 Ok((n, sip, sport)) => (n, Some((sip, sport))),
                 Err(e) => return e,
             }
         } else {
-            match ostd::net::tcp::recv_with_mode(sock_id, &mut kernel_buf, nonblock) {
+            let rx_res = if peek {
+                ostd::net::tcp::peek_with_mode(sock_id, &mut kernel_buf, nonblock)
+            } else {
+                ostd::net::tcp::recv_with_mode(sock_id, &mut kernel_buf, nonblock)
+            };
+            match rx_res {
                 Ok(n) => {
                     let p = ostd::net::socket_peer_addr(sock_id);
                     (n, Some((p.0, p.1)))
@@ -278,12 +286,10 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
         }
         return 0;
     }
-    ostd::early_println!(
-        "[linux_abi::sys_setsockopt] setsockopt(fd={}, lvl={}, opt={}) -> 0",
-        fd,
-        level,
-        optname
-    );
+    if (level == 1 && matches!(optname, 2 | 9 | 21)) || (level == 6 && optname == 1) {
+        // SOL_SOCKET SO_REUSEADDR(2)/SO_KEEPALIVE(9)/SO_SNDTIMEO(21), IPPROTO_TCP TCP_NODELAY(1)
+        return 0;
+    }
     0
 }
 
@@ -307,11 +313,14 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen_ptr
                 return -14; // -EFAULT
             }
             let sid_opt = active_socket_id(fd);
-            if level == 1 && cap >= 4 && matches!(optname, 3 | 4 | 7 | 8) {
-                let val: i32 = match optname {
-                    3 => sid_opt.map(ostd::net::socket_type).unwrap_or(1), // SO_TYPE
-                    4 => sid_opt.map(ostd::net::socket_take_error).unwrap_or(0), // SO_ERROR
-                    _ => 65536, // SO_SNDBUF / SO_RCVBUF
+            if ((level == 1 && matches!(optname, 2 | 3 | 4 | 7 | 8 | 9)) || (level == 6 && optname == 1))
+                && cap >= 4
+            {
+                let val: i32 = match (level, optname) {
+                    (1, 3) => sid_opt.map(ostd::net::socket_type).unwrap_or(1), // SO_TYPE
+                    (1, 4) => sid_opt.map(ostd::net::socket_take_error).unwrap_or(0), // SO_ERROR
+                    (1, 7 | 8) => 65536, // SO_SNDBUF / SO_RCVBUF
+                    _ => 0,
                 };
                 if write_user_bytes(optval, &val.to_le_bytes()).is_err() {
                     return -14;
@@ -326,12 +335,6 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen_ptr
             let _ = write_user_bytes(optlen_ptr, &(zeros.len() as u32).to_le_bytes());
         }
     }
-    ostd::early_println!(
-        "[linux_abi::sys_getsockopt] getsockopt(fd={}, lvl={}, opt={}) -> 0",
-        fd,
-        level,
-        optname
-    );
     0
 }
 
@@ -381,11 +384,14 @@ pub fn sys_getsockname(fd: u64, addr_user_vaddr: u64, addr_len_user: u64) -> i64
     write_ipv4_sockaddr(addr_user_vaddr, addr_len_user, port, ip)
 }
 
-/// Linux `sys_getpeername` (syscall 52): returns remote peer address safely.
+/// Linux `sys_getpeername` (syscall 52): returns connected peer address or `-ENOTCONN` / `-ENOTSOCK`.
 pub fn sys_getpeername(fd: u64, addr_user_vaddr: u64, addr_len_user: u64) -> i64 {
-    let (ip, port) = active_socket_id(fd)
-        .map(ostd::net::socket_peer_addr)
-        .unwrap_or((ostd::net::current_gateway_ipv4(), 8080));
+    let Some(sock_id) = active_socket_id(fd) else {
+        return -88; // -ENOTSOCK
+    };
+    let Some((ip, port)) = ostd::net::socket_connected_peer(sock_id) else {
+        return -107; // -ENOTCONN
+    };
     write_ipv4_sockaddr(addr_user_vaddr, addr_len_user, port, ip)
 }
 

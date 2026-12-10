@@ -494,11 +494,17 @@ pub fn is_desktop_mode() -> bool {
 /// with zero heap allocations and race-free hardware PS/2 cursor restoration.
 
 pub fn _print(args: fmt::Arguments<'_>) {
-    if DESKTOP_MODE.load(Ordering::Acquire) || splash::is_splash_active() {
+    if DESKTOP_MODE.load(Ordering::Acquire)
+        || dma::is_vt_graphics_mode()
+        || splash::is_splash_active()
+    {
         return;
     }
     let mut guard = FB_CONSOLE.lock();
-    if !DESKTOP_MODE.load(Ordering::Acquire) && !splash::is_splash_active() {
+    if !DESKTOP_MODE.load(Ordering::Acquire)
+        && !dma::is_vt_graphics_mode()
+        && !splash::is_splash_active()
+    {
         let _ = guard.write_fmt(args);
     }
     core::sync::atomic::fence(Ordering::SeqCst);
@@ -506,7 +512,7 @@ pub fn _print(args: fmt::Arguments<'_>) {
 
 /// Flushes the console view immediately when in boot/text console mode (`!DESKTOP_MODE`).
 pub fn flush_console() {
-    if DESKTOP_MODE.load(Ordering::Acquire) {
+    if DESKTOP_MODE.load(Ordering::Acquire) || dma::is_vt_graphics_mode() {
         return;
     }
     if let Some(mut guard) = FB_CONSOLE.try_lock() {

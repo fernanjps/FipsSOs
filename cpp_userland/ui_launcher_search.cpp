@@ -10,6 +10,7 @@
 #include "ui_apps.hpp"
 #include "ui_live_monitor.hpp"
 #include "ui_ipc_server.hpp"
+#include "ui_fb_handover.hpp"
 
 namespace fipsos::ui {
 
@@ -108,6 +109,9 @@ void launch_app_entry(int app_idx) noexcept {
         uint64_t sflags = 0;
         if (!app_manifest_spawn_flags_for_path(e.exec_path, sflags)) {
             set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Perfil de capacidades invalido");
+        } else if ((e.cap_mask & fipsos::CAP_RAW_FB) != 0) {
+            (void)fb_handover_run(e.title, e.exec_path, sflags);
+            return;
         } else if (fipsos::sys_fips_spawn(e.exec_path, nullptr, nullptr, sflags) > 0) {
             g_ui.app_launches += 1U;
             size_t p = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), 0, "IPC Spawn: ");
@@ -229,7 +233,7 @@ void launcher_draw() noexcept {
     }
 
     fill_rect(sx + 16, sy + sh - 48, sw - 32, 1, t.divider);
-    draw_text("FipSOs v9.5.1", sx + 18, sy + sh - 30, t.accent_text);
+    draw_text("FipSOs v9.6.0", sx + 18, sy + sh - 30, t.accent_text);
     if (n > kMaxShowItems) {
         const int py = sy + sh - 39;
         const bool hover_prev = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx + 146, py, 34, 27);

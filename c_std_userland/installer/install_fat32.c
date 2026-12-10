@@ -324,7 +324,7 @@ int inst_format_and_populate_esp(int disk_fd, const install_layout_t *lay,
 
     char marker[256];
     int mlen = snprintf(marker, sizeof(marker),
-                        "version=9.5.1-FipSOs\ntarget=%s\nmode=installed\nboot_target=shell\n",
+                        "version=9.6.0-FipSOs\ntarget=%s\nmode=installed\nboot_target=shell\n",
                         target_dev);
     if (mlen < 0 || (size_t)mlen >= sizeof(marker)) return -1;
 

@@ -540,6 +540,23 @@ de esa sonda y de una sesión interactiva de Alpine.
 - Pasaron `cargo check` en debug y release con `-D warnings`, la imagen release con C11/C++20 bajo `-Werror` y las siete suites de host con ASan/UBSan, incluida la verificación de ext2 con `e2fsck`.
 - En QEMU SMP, el puente Linux y el escritorio sin disco, la regresión de PTY/HDA y las dos fases de Split Dock registraron `UsedFr delta = +0 frames`. La sonda del puente intercambió los 16 KiB completos por un canal IPC.
 
+### v9.6 — Navegador Gráfico Real de Alpine (`netsurf-framebuffer`) sobre `/dev/fb0`, `/dev/input` y OpenSSL 3
+
+- **Endurecimiento del ABI gráfico, VT, entrada y red Linux (`ostd/`, `linux_abi/`):**
+  - Extendió `/dev/fb0` con `FBIOPUT_VSCREENINFO` (`0x4601`, validando resolución/bpp compatibles y ajustando sin romper VRAM) y `FBIOPAN_DISPLAY` (`0x4606`), más `FIONBIO` (`0x5421`) sobre descriptores abiertos en `fs_ioctl.rs`.
+  - Añadió gestión de modo gráfico VT en consola (`VT_GRAPHICS_MODE`/`VT_GRAPHICS_OWNER` en `ostd/src/fb_console/dma.rs`, inhibición del cursor/pulso de texto en modo gráfico y liberación automática en `reclaim_dead_process_fds`) junto a `KDSETMODE` (`0x4B3A`, validado con `CAP_RAW_FB`), `KDGETMODE` (`0x4B3B`), `KDGKBMODE` (`0x4B44`), `KDSKBMODE` (`0x4B45`) y `VT_GETSTATE` (`0x5603`) en `tty_sys.rs` sobre `/dev/tty`, `/dev/tty0` y `/dev/tty1`.
+  - Expuso `/dev/input/mice` (`MiceRing` PS/2 de 3 bytes con signo Y invertido en `ostd/src/arch/x86_64/input_events.rs` + `InputFile` en `linux_abi/src/vfs/input_dev.rs`), con soporte completo para `O_NONBLOCK` (`-EAGAIN`), sondas de escritura PS/2 y readiness `poll`/`epoll` (`POLLIN`).
+  - Añadió acceso controlado `--fb` (`allow_fb_devices` en `container.rs` / `container_runtime.rs`, remapeo en `links.rs`) para exponer `/dev/fb0` y `/dev/input/*` dentro de contenedores autorizados con `CAP_RAW_FB`, manteniendo intacto el aislamiento por defecto; actualizó `sync_container_resolv_conf` para reflejar el DNS activo del host.
+  - Endureció red y compatibilidad `musl`/`libcurl`/OpenSSL 3 con `MSG_PEEK` (`0x02`) en TCP Wire y loopback, `TCP_NODELAY`/`SO_KEEPALIVE`/`SO_REUSEADDR`/`SO_ERROR` sin ruido en serial, `-ENOTCONN`/`-ENOTSOCK` en `getpeername`, `select` normalizado con `-EINTR` y sondeo hardware, y relojes POSIX `0..=7` en `clock_gettime`.
+- **Empaquetado reproducible fuera de Git y puente SDL 1.2 (`tools/stage_alpine_netsurf.py`, `c_std_userland/sdl12_fbdev.c`):**
+  - `tools/stage_alpine_netsurf.py` descarga y cachea en `build/cache/alpine_netsurf/` (fuera de Git) Alpine `3.24.4` minirootfs y el cierre oficial de 23 paquetes de `netsurf-framebuffer` + `ca-certificates-bundle`, generando la imagen GPT + ext2 `build/v96_netsurf_disk.img` (verificada con `e2fsck -fn`) vía `make netsurf_disk`.
+  - Como el paquete upstream de Alpine compila `libnsfb` con `ram`, `sdl` y `wld` (y `sdl2` de Alpine no incluye soporte `/dev/fb0`), `c_std_userland/sdl12_fbdev.c` provee una librería compartida `libSDL-1.2.so.0` sin dependencias (`-nostdlib -Werror`, instalada únicamente dentro del rootfs en `/opt/fipsos/lib/`) implementando las 14 primitivas SDL 1.2 importadas por `/usr/bin/netsurf-fb` directamente sobre `/dev/fb0`, `/dev/tty0`, `/dev/input/event0` y `/dev/input/mice`.
+- **Traspaso limpio Escritorio <-> `/dev/fb0` y Lanzador `/bin/fips_netsurf.elf`:**
+  - `cpp_userland/ui_fb_handover.hpp` suspende el compositor durante la ejecución de clientes fullscreen con `CAP_RAW_FB`, espera su terminación por `sys_wait4`, drena teclas residuales, resincroniza el puntero y fuerza un `compose_all_to_backbuf()` + `flip_full()`.
+  - `c_std_userland/netsurf_launcher.c` (`/bin/fips_netsurf.elf`) localiza `/mnt/ext2/containers/alpine_netsurf-rootfs` (o `/mnt/usb0/...`), sincroniza DNS, CA y geometría de `/dev/fb0`, registra **NetSurf (Linux)** en `etc/fipsos/apps.conf` (categoría `Red`) y muestra guía limpia si falta el disco.
+- **Sincronización `9.6.0-FipSOs` y suite E2E `test_v96_alpine_netsurf.py`:**
+  - Actualizada toda la identidad activa a `9.6.0-FipSOs` / `FipSOs v9.6.0`. En QEMU SMP (`PROFILE=release`) contra servidor HTTPS ECDSA P-384 con HTML5/CSS y PNG reales, NetSurf sin modificar (`Mozilla/5.0 (FipSOs) NetSurf/3.11`) renderizó contenido completo sobre `/dev/fb0` tanto desde TTY como mediante traspaso desde Split Dock, restaurando el escritorio intacto y validando salida sin disco con `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

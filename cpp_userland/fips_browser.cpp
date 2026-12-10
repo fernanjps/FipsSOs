@@ -236,10 +236,10 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--auto-test") == 0) auto_test = true;
     }
 
-    FipsWindow* win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.5.1", 0x38BDF8U);
+    FipsWindow* win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.6.0", 0x38BDF8U);
     for (int r = 0; !win && (auto_exit || auto_test) && r < 40; ++r) {
         fipsos::wm::sleep_ms(100);
-        win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.5.1", 0x38BDF8U);
+        win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.6.0", 0x38BDF8U);
     }
     if (!win) {
         printf("[fips_browser] Error conectando con servidor de ventanas\n");

@@ -232,7 +232,7 @@ pub fn try_open_pty_node(path: &str, flags: u64) -> Option<Result<VfsDeviceNode,
     } else if strip_container_prefix(path).starts_with("/dev/pts/") {
         let Some(id) = parse_pts_index(path) else { return Some(Err(-5)); };
         open_slave(&mut PTY_TABLE.lock()[id as usize], id)
-    } else if super::ext2_io::is_virtual_tty(path) {
+    } else if super::ext2_io::is_virtual_dev(path, super::devfs_sysfs::PATH_DEV_TTY) {
         let sid = ostd::scheduler::get_active_sid();
         let mut table = PTY_TABLE.lock();
         let (id, slot) = table.iter_mut().enumerate().find(|(_, s)| sid != 0 && s.session_id == sid)?;

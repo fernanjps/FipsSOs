@@ -123,6 +123,7 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
                 stopping: false,
                 kill_pending: false,
                 detached: false,
+                allow_fb_devices: false,
                 mem_limit_pages: (mem_mb as u64) * 256,
                 used_pages: 0,
                 peak_pages: 0,

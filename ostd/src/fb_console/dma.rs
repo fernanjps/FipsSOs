@@ -1,5 +1,5 @@
 use super::FB_CONSOLE;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::SpinLock;
 use crate::mm::DmaBuffer;
 use super::render::*;
@@ -9,9 +9,35 @@ pub fn init_ram_backbuffer() {
     // Backbuffer is ready and available
 }
 
+static VT_GRAPHICS_MODE: AtomicBool = AtomicBool::new(false);
+static VT_GRAPHICS_OWNER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` while a Linux VT console application holds `/dev/tty` in `KD_GRAPHICS` mode.
+#[inline]
+pub fn is_vt_graphics_mode() -> bool {
+    VT_GRAPHICS_MODE.load(Ordering::Acquire)
+}
+
+/// Switches Linux VT console mode (`KD_GRAPHICS` vs `KD_TEXT`), suppressing kernel console/HUD draws.
+pub fn set_vt_graphics_mode(active: bool, owner_slot: u64) {
+    let prev = VT_GRAPHICS_MODE.swap(active, Ordering::AcqRel);
+    VT_GRAPHICS_OWNER.store(if active { owner_slot } else { 0 }, Ordering::Release);
+    MOUSE_OVERLAY.lock().has_prev = false;
+    if prev && !active && !DESKTOP_MODE.load(Ordering::Acquire) {
+        FB_CONSOLE.lock().redraw_view();
+    }
+}
+
+/// Automatically exits `KD_GRAPHICS` mode if the owning process slot terminated without restoring `KD_TEXT`.
+pub fn release_vt_graphics_for_slot(slot: u64) {
+    if slot != 0 && VT_GRAPHICS_OWNER.load(Ordering::Acquire) == slot {
+        set_vt_graphics_mode(false, 0);
+    }
+}
+
 /// Lock-free IRQ0 visual heartbeat pulse for `npu-telemetryd` rendered in the top-right header bar.
 pub fn draw_scheduler_telemetry_pulse(ticks: u64, preemptions: u64) {
-    if DESKTOP_MODE.load(Ordering::Acquire) {
+    if DESKTOP_MODE.load(Ordering::Acquire) || VT_GRAPHICS_MODE.load(Ordering::Acquire) {
         return;
     }
     let fb_addr = LOCKFREE_FB_ADDR.load(Ordering::Acquire);
@@ -94,6 +120,9 @@ pub(crate) static MOUSE_OVERLAY: SpinLock<MouseCursorOverlay> = SpinLock::new(Mo
 /// 2. Draws a 12x12 neon arrow cursor at `(x, y)` colored according to `buttons`.
 /// 3. Renders `Mouse(XXXX,YYYY) B:X` in the top-right FipSOs header bar.
 pub fn draw_mouse_cursor_overlay(x: usize, y: usize, buttons: u8) {
+    if VT_GRAPHICS_MODE.load(Ordering::Acquire) {
+        return;
+    }
     let fb_addr = LOCKFREE_FB_ADDR.load(Ordering::Acquire);
     let width = LOCKFREE_FB_WIDTH.load(Ordering::Acquire);
     let height = LOCKFREE_FB_HEIGHT.load(Ordering::Acquire);
@@ -335,7 +364,7 @@ pub fn flip_dma_double_buffer(dma_buf: &DmaBuffer, x: usize, y: usize, w: usize,
 
 /// Blits an RGB32 (`u32`) widget directly from a Zero-Copy `DmaBuffer` without allocating on the Kernel Heap.
 pub fn present_dma_widget_rect(dma_buf: &DmaBuffer, x: usize, y: usize, width: usize, height: usize) {
-    if DESKTOP_MODE.load(Ordering::Acquire) {
+    if DESKTOP_MODE.load(Ordering::Acquire) || VT_GRAPHICS_MODE.load(Ordering::Acquire) {
         return;
     }
     let byte_len = width.saturating_mul(height).saturating_mul(4);
@@ -350,7 +379,7 @@ pub fn present_dma_widget_rect(dma_buf: &DmaBuffer, x: usize, y: usize, width: u
 /// Blits an RGB32 (`u32`) pixel rectangle from a Zero-Copy `Vmo` slice directly onto
 /// the hardware linear framebuffer at `(x, y)` without erasing the text console.
 pub fn present_vmo_rect(src_bytes: &[u8], x: usize, y: usize, width: usize, height: usize) {
-    if DESKTOP_MODE.load(Ordering::Acquire) {
+    if DESKTOP_MODE.load(Ordering::Acquire) || VT_GRAPHICS_MODE.load(Ordering::Acquire) {
         return;
     }
     FB_CONSOLE

@@ -99,7 +99,15 @@ pub fn resolve_path_follow(
     let has_trailing_slash = raw_path.ends_with('/') && raw_path != "/";
     let cid = crate::vfs::get_process_container_id(ostd::scheduler::active_slot());
     let binds = crate::container_runtime::container_binds(cid, root_dir);
-    let map_bind = |virt: &str| crate::container_runtime::remap_container_bind(&binds, virt);
+    let allow_fb = crate::container_runtime::container_allows_fb(cid, root_dir);
+    let map_bind = |virt: &str| {
+        if allow_fb {
+            if let Some(dev) = crate::container_runtime::remap_container_fb_device(virt) {
+                return Some(dev);
+            }
+        }
+        crate::container_runtime::remap_container_bind(&binds, virt)
+    };
     let mut parts: Vec<String> = Vec::new();
     if !raw_path.starts_with('/') {
         let bound_cwd = crate::container_runtime::reverse_map_container_bind(&binds, cwd_phys);

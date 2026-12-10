@@ -46,6 +46,8 @@ pub fn is_virtual_urandom(path: &str) -> bool {
 #[inline]
 pub fn is_virtual_tty(path: &str) -> bool {
     is_virtual_dev(path, PATH_DEV_TTY)
+        || is_virtual_dev(path, "/dev/tty0")
+        || is_virtual_dev(path, "/dev/tty1")
 }
 
 #[inline]

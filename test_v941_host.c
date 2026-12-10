@@ -164,7 +164,7 @@ static void check_fat(int fd, const install_layout_t *lay) {
     read_exact(fd, dir, sizeof(dir), data_base);
     const uint8_t *marker = find_entry(dir, "FIPSOS~1CFG", "fipsos_installed.cfg");
     read_exact(fd, sec, sizeof(sec), data_base + (cluster(marker) - 2) * 512ULL);
-    assert(strstr((const char *)sec, "version=9.5.1-FipSOs\n") != NULL);
+    assert(strstr((const char *)sec, "version=9.6.0-FipSOs\n") != NULL);
     assert(strstr((const char *)sec, "mode=installed\n") != NULL);
     uint32_t efi = cluster(find_entry(dir, "EFI        ", NULL));
     uint32_t boot = cluster(find_entry(dir, "BOOT       ", "boot"));

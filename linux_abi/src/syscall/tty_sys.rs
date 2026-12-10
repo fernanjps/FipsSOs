@@ -25,6 +25,11 @@ pub const TIOCSWINSZ: u64 = 0x5414;
 pub const FIONREAD: u64 = 0x541B;
 pub const TIOCGPTN: u64 = 0x8004_5430;
 pub const TIOCSPTLCK: u64 = 0x4004_5431;
+pub const KDSETMODE: u64 = 0x4B3A;
+pub const KDGETMODE: u64 = 0x4B3B;
+pub const KDGKBMODE: u64 = 0x4B44;
+pub const KDSKBMODE: u64 = 0x4B45;
+pub const VT_GETSTATE: u64 = 0x5603;
 
 const SIGWINCH: usize = 28;
 const O_NONBLOCK: u64 = 0x800;
@@ -46,6 +51,7 @@ const fn console_default_termios() -> [u8; 36] {
 
 static CONSOLE_TERMIOS: SpinLock<[u8; 36]> = SpinLock::new(console_default_termios());
 static CONSOLE_PGRP: AtomicU64 = AtomicU64::new(0);
+static CONSOLE_KB_MODE: AtomicU64 = AtomicU64::new(3); // K_UNICODE
 
 pub fn console_termios_snapshot() -> [u8; 36] {
     *CONSOLE_TERMIOS.lock()
@@ -123,21 +129,24 @@ pub fn try_pty_write(proc_node: &Option<VfsDeviceNode>, user_buf_vaddr: u64, len
 
 /// Dispatches Linux x86_64 TTY/PTY ioctls for both PTY descriptors and the host console TTY.
 pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
-    let is_tty_req = matches!(
-        request,
-        TCGETS
-            | TCSETS
-            | TCSETSW
-            | TCSETSF
-            | TIOCSCTTY
-            | TIOCGPGRP
-            | TIOCSPGRP
-            | TIOCGWINSZ
-            | TIOCSWINSZ
-            | FIONREAD
-            | TIOCGPTN
-            | TIOCSPTLCK
-    );
+    let req = request & 0xFFFF_FFFF;
+    let is_vt_req = matches!(req, KDSETMODE | KDGETMODE | KDGKBMODE | KDSKBMODE | VT_GETSTATE);
+    let is_tty_req = is_vt_req
+        || matches!(
+            request,
+            TCGETS
+                | TCSETS
+                | TCSETSW
+                | TCSETSF
+                | TIOCSCTTY
+                | TIOCGPGRP
+                | TIOCSPGRP
+                | TIOCGWINSZ
+                | TIOCSWINSZ
+                | FIONREAD
+                | TIOCGPTN
+                | TIOCSPTLCK
+        );
     if !is_tty_req {
         return None;
     }
@@ -147,6 +156,15 @@ pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
     let Some(node) = node_opt else {
         return Some(-9); // -EBADF
     };
+
+    if is_vt_req {
+        let is_tty_fd = node.pty.is_some()
+            || (node.is_device
+                && node.pipe.is_none()
+                && !crate::vfs::ext2_io::is_virtual_byte_dev(&node.path)
+                && (fd <= 2 || crate::vfs::ext2_io::is_virtual_tty(&node.path)));
+        return Some(if is_tty_fd { dispatch_vt_ioctl(req, arg) } else { -25 });
+    }
 
     if let Some(ep) = node.pty {
         return Some(dispatch_pty_ioctl(ep, request, arg));
@@ -304,6 +322,46 @@ fn dispatch_console_ioctl(request: u64, arg: u64) -> i64 {
             if arg == 0 { return -14; }
             let avail: i32 = if ostd::arch::x86_64::keyboard::has_pending_key() { 1 } else { 0 };
             if write_user_bytes(arg, &avail.to_le_bytes()).is_err() { -14 } else { 0 }
+        }
+        _ => -25,
+    }
+}
+
+fn dispatch_vt_ioctl(req: u64, arg: u64) -> i64 {
+    match req {
+        KDSETMODE => {
+            if !matches!(arg, 0 | 1) {
+                return -22; // -EINVAL
+            }
+            if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
+                return e;
+            }
+            ostd::fb_console::set_vt_graphics_mode(arg == 1, ostd::scheduler::active_slot());
+            0
+        }
+        KDGETMODE => {
+            if arg == 0 { return -14; }
+            let mode: i32 = if ostd::fb_console::is_vt_graphics_mode() { 1 } else { 0 };
+            if write_user_bytes(arg, &mode.to_le_bytes()).is_err() { -14 } else { 0 }
+        }
+        KDGKBMODE => {
+            if arg == 0 { return -14; }
+            let kb = CONSOLE_KB_MODE.load(Ordering::Acquire) as i32;
+            if write_user_bytes(arg, &kb.to_le_bytes()).is_err() { -14 } else { 0 }
+        }
+        KDSKBMODE => {
+            if arg > 4 {
+                return -22;
+            }
+            CONSOLE_KB_MODE.store(arg, Ordering::Release);
+            0
+        }
+        VT_GETSTATE => {
+            if arg == 0 { return -14; }
+            let mut st = [0u8; 6];
+            st[0..2].copy_from_slice(&1u16.to_le_bytes()); // v_active = tty1
+            st[4..6].copy_from_slice(&2u16.to_le_bytes()); // v_state = bit 1 active
+            if write_user_bytes(arg, &st).is_err() { -14 } else { 0 }
         }
         _ => -25,
     }

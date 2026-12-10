@@ -119,6 +119,27 @@ pub(crate) fn remap_container_bind(binds: &[BindMount], virt: &str) -> Option<St
     Some(format!("{}{}", mount.0.host_path, mount.1))
 }
 
+/// Returns `true` when the active container `cid` opted into `/dev/fb0` and `/dev/input/*` access (`--fb`).
+pub(crate) fn container_allows_fb(cid: u32, root: &str) -> bool {
+    if cid == 0 {
+        return false;
+    }
+    CONTAINERS.lock().slots.iter()
+        .any(|c| c.active && c.id == cid && c.allow_fb_devices && c.root_path == root)
+}
+
+/// Maps explicit host framebuffer and input device paths inside containers started with `--fb`.
+pub(crate) fn remap_container_fb_device(virt: &str) -> Option<String> {
+    match virt {
+        "/dev/fb0"
+        | "/dev/input"
+        | "/dev/input/event0"
+        | "/dev/input/event1"
+        | "/dev/input/mice" => Some(String::from(virt)),
+        _ => None,
+    }
+}
+
 pub(crate) fn reverse_map_container_bind(binds: &[BindMount], physical: &str) -> Option<String> {
     let mount = binds.iter()
         .filter_map(|b| path_suffix(physical, &b.host_path).map(|tail| (b, tail)))
@@ -323,10 +344,17 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             ) else {
                 return -22;
             };
-            if !valid_env_blob(env_blob) || param > 1
+            let detached = (param & 1) != 0;
+            let allow_fb = (param & 2) != 0;
+            if !valid_env_blob(env_blob) || param > 3
                 || (!log_path.is_empty() && crate::vfs::links::reject_symlink_ancestors(log_path).is_err())
             {
                 return -22;
+            }
+            if allow_fb {
+                if let Err(e) = crate::syscall::sandbox::check_raw_fb_sandbox() {
+                    return e;
+                }
             }
             let mut reg = CONTAINERS.lock();
             let Some(c) = reg.slots.iter_mut().find(|s| s.active && s.id == id) else {
@@ -335,15 +363,16 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             if c.status != CTR_STATUS_CREATED {
                 return -16;
             }
-            if (param == 1 && !crate::container_log::matches_id(log_path, &c.short_id))
-                || (param == 0 && !log_path.is_empty())
+            if (detached && !crate::container_log::matches_id(log_path, &c.short_id))
+                || (!detached && !log_path.is_empty())
             {
                 return -22;
             }
             c.cmd = String::from(cmd);
             c.log_path = String::from(log_path);
             c.env_blob = String::from(env_blob);
-            c.detached = (param & 1) != 0;
+            c.detached = detached;
+            c.allow_fb_devices = allow_fb;
             0
         }
         CTR_OP_STOP => {

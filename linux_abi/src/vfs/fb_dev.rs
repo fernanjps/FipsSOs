@@ -10,7 +10,9 @@ pub const PATH_FB0: &str = "/dev/fb0";
 
 /// Standard Linux `<linux/fb.h>` `ioctl` commands for `/dev/fb0`.
 pub const FBIOGET_VSCREENINFO: u64 = 0x4600;
+pub const FBIOPUT_VSCREENINFO: u64 = 0x4601;
 pub const FBIOGET_FSCREENINFO: u64 = 0x4602;
+pub const FBIOPAN_DISPLAY: u64 = 0x4606;
 /// Compositor backbuffer VMO mapping helper (`arg = desired byte size`, returns mapped `vaddr`).
 pub const FB_IOCTL_MAP_BACKBUF: u64 = 0xC010_4605;
 
@@ -31,7 +33,26 @@ pub(crate) fn lock_file_io() -> SpinLockGuard<'static, (), false> {
 
 /// Returns `true` when `request` is a standard Linux 32-bit `<linux/fb.h>` geometry ioctl.
 pub fn is_standard_fb_ioctl(request: u64) -> bool {
-    matches!(request & 0xFFFF_FFFF, FBIOGET_VSCREENINFO | FBIOGET_FSCREENINFO)
+    matches!(
+        request & 0xFFFF_FFFF,
+        FBIOGET_VSCREENINFO | FBIOPUT_VSCREENINFO | FBIOGET_FSCREENINFO | FBIOPAN_DISPLAY
+    )
+}
+
+fn fill_vscreeninfo(geom: ostd::fb_console::FbGeometry) -> [u8; 160] {
+    let mut var = [0u8; 160];
+    let xvirt = (geom.pitch_bytes / 4).max(geom.width) as u32;
+    var[0..4].copy_from_slice(&(geom.width as u32).to_le_bytes());
+    var[4..8].copy_from_slice(&(geom.height as u32).to_le_bytes());
+    var[8..12].copy_from_slice(&xvirt.to_le_bytes());
+    var[12..16].copy_from_slice(&(geom.height as u32).to_le_bytes());
+    var[24..28].copy_from_slice(&(geom.bpp as u32).to_le_bytes());
+    write_bitfield(&mut var, 32, geom.red_offset, geom.red_len);
+    write_bitfield(&mut var, 44, geom.green_offset, geom.green_len);
+    write_bitfield(&mut var, 56, geom.blue_offset, geom.blue_len);
+    var[96..100].copy_from_slice(&u32::MAX.to_le_bytes());
+    var[100..104].copy_from_slice(&u32::MAX.to_le_bytes());
+    var
 }
 
 #[inline]
@@ -41,7 +62,7 @@ fn write_bitfield(buf: &mut [u8], base: usize, offset: u8, len: u8) {
     buf[base + 8..base + 12].copy_from_slice(&0u32.to_le_bytes());
 }
 
-/// Handles `FBIOGET_VSCREENINFO` (`160 B`) and `FBIOGET_FSCREENINFO` (`80 B`) matching Linux x86_64 ABI.
+/// Handles `FBIOGET_VSCREENINFO`, `FBIOPUT_VSCREENINFO`, `FBIOGET_FSCREENINFO`, and `FBIOPAN_DISPLAY`.
 pub fn ioctl_fb0(request: u64, arg: u64) -> Result<u64, i64> {
     if arg == 0 {
         return Err(-14); // -EFAULT
@@ -50,19 +71,35 @@ pub fn ioctl_fb0(request: u64, arg: u64) -> Result<u64, i64> {
     let req = request & 0xFFFF_FFFF;
 
     if req == FBIOGET_VSCREENINFO {
-        let mut var = [0u8; 160];
-        let xvirt = (geom.pitch_bytes / 4).max(geom.width) as u32;
-        var[0..4].copy_from_slice(&(geom.width as u32).to_le_bytes());
-        var[4..8].copy_from_slice(&(geom.height as u32).to_le_bytes());
-        var[8..12].copy_from_slice(&xvirt.to_le_bytes());
-        var[12..16].copy_from_slice(&(geom.height as u32).to_le_bytes());
-        var[24..28].copy_from_slice(&(geom.bpp as u32).to_le_bytes());
-        write_bitfield(&mut var, 32, geom.red_offset, geom.red_len);
-        write_bitfield(&mut var, 44, geom.green_offset, geom.green_len);
-        write_bitfield(&mut var, 56, geom.blue_offset, geom.blue_len);
-        var[96..100].copy_from_slice(&u32::MAX.to_le_bytes());
-        var[100..104].copy_from_slice(&u32::MAX.to_le_bytes());
+        let var = fill_vscreeninfo(geom);
         write_user_bytes(arg, &var).map_err(|_| -14i64)?;
+        return Ok(0);
+    }
+
+    if req == FBIOPUT_VSCREENINFO {
+        let mut requested = [0u8; 160];
+        read_user_bytes(arg, &mut requested).map_err(|_| -14i64)?;
+        let xres = u32::from_le_bytes(requested[0..4].try_into().unwrap());
+        let yres = u32::from_le_bytes(requested[4..8].try_into().unwrap());
+        let bpp = u32::from_le_bytes(requested[24..28].try_into().unwrap());
+        if xres > geom.width as u32 || yres > geom.height as u32 || (bpp != 0 && bpp != geom.bpp as u32) {
+            return Err(-22); // -EINVAL
+        }
+        // Adjust to active hardware geometry without breaking linear framebuffer pitch/VRAM.
+        let adjusted = fill_vscreeninfo(geom);
+        write_user_bytes(arg, &adjusted).map_err(|_| -14i64)?;
+        return Ok(0);
+    }
+
+    if req == FBIOPAN_DISPLAY {
+        let mut requested = [0u8; 160];
+        read_user_bytes(arg, &mut requested).map_err(|_| -14i64)?;
+        let xoff = u32::from_le_bytes(requested[16..20].try_into().unwrap()) as usize;
+        let yoff = u32::from_le_bytes(requested[20..24].try_into().unwrap()) as usize;
+        let xvirt = (geom.pitch_bytes / 4).max(geom.width);
+        if xoff.saturating_add(geom.width) > xvirt || yoff != 0 {
+            return Err(-22); // -EINVAL
+        }
         return Ok(0);
     }
 

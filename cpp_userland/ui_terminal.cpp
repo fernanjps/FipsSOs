@@ -144,7 +144,7 @@ void terminal_init() noexcept {
     g_ui.term_input_len  = 0;
     g_ui.term_line_count = 0;
     g_ui.term_scroll     = 0;
-    terminal_append_line("FipSOs v9.5.1 Terminal Integrada (PTY /dev/ptmx | fips-cc | /mnt/fat0 | /mnt/ext2)");
+    terminal_append_line("FipSOs v9.6.0 Terminal Integrada (PTY /dev/ptmx | fips-cc | /mnt/fat0 | /mnt/ext2)");
     terminal_append_line("Escribe 'help' para comandos o 'lua'/'tcc'/'ls'/'theme'.");
 }
 

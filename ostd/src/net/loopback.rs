@@ -130,8 +130,8 @@ pub fn tcp_send(sid: u64, data: &[u8]) -> Result<usize, i64> {
     Ok(data.len())
 }
 
-/// Reads bytes from a loopback TCP endpoint, yielding/sleeping cleanly if no bytes are queued yet.
-pub(super) fn tcp_recv(sid: u64, out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+/// Reads or peeks bytes from a loopback TCP endpoint without advancing peer consumption on `peek`.
+fn tcp_recv_inner(sid: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Result<usize, i64> {
     if out.is_empty() {
         return Ok(0);
     }
@@ -143,12 +143,18 @@ pub(super) fn tcp_recv(sid: u64, out: &mut [u8], nonblock: bool) -> Result<usize
             let end = streams.get_mut(&sid).ok_or(-107i64)?;
             if !end.rx_buf.is_empty() {
                 let take = out.len().min(end.rx_buf.len());
-                for slot in out.iter_mut().take(take) {
-                    *slot = end.rx_buf.pop_front().unwrap();
-                }
-                let peer_sid = end.peer_sid;
-                if let Some(peer) = streams.get_mut(&peer_sid) {
-                    peer.tx_consumed = peer.tx_consumed.wrapping_add(take as u32);
+                if peek {
+                    for (slot, b) in out.iter_mut().zip(end.rx_buf.iter().copied()).take(take) {
+                        *slot = b;
+                    }
+                } else {
+                    for slot in out.iter_mut().take(take) {
+                        *slot = end.rx_buf.pop_front().unwrap();
+                    }
+                    let peer_sid = end.peer_sid;
+                    if let Some(peer) = streams.get_mut(&peer_sid) {
+                        peer.tx_consumed = peer.tx_consumed.wrapping_add(take as u32);
+                    }
                 }
                 return Ok(take);
             }
@@ -165,6 +171,14 @@ pub(super) fn tcp_recv(sid: u64, out: &mut [u8], nonblock: bool) -> Result<usize
         });
     }
     Ok(0)
+}
+
+pub(super) fn tcp_recv(sid: u64, out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+    tcp_recv_inner(sid, out, nonblock, false)
+}
+
+pub(super) fn tcp_peek(sid: u64, out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+    tcp_recv_inner(sid, out, nonblock, true)
 }
 
 /// Returns the number of bytes read by the peer, modulo 2^32.

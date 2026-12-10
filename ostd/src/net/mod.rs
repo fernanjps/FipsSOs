@@ -394,12 +394,17 @@ pub fn socket_local_addr(sid: u64) -> ([u8; 4], u16) {
 }
 
 pub fn socket_peer_addr(sid: u64) -> ([u8; 4], u16) {
-    if udp::is_udp_socket(sid) {
-        return udp::peer_addr(sid).unwrap_or((current_gateway_ipv4(), 0));
-    }
-    tcp_client::socket_addrs(sid)
-        .map(|(_, p)| p)
-        .unwrap_or((current_gateway_ipv4(), 8080))
+    socket_connected_peer(sid).unwrap_or((current_gateway_ipv4(), 8080))
+}
+
+/// Returns the connected peer IPv4 endpoint, or `None` if unconnected.
+pub fn socket_connected_peer(sid: u64) -> Option<([u8; 4], u16)> {
+    let ep = if udp::is_udp_socket(sid) {
+        udp::peer_addr(sid)
+    } else {
+        tcp_client::socket_addrs(sid).map(|(_, p)| p)
+    };
+    ep.filter(|(ip, port)| *port != 0 && *ip != [0, 0, 0, 0])
 }
 
 /// Returns unified Linux `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP` readiness bitmask for socket `sid`.

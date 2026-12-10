@@ -43,8 +43,6 @@ ssize_t read_host_resolv_conf(char *buf, size_t capacity) {
 
 void sync_container_resolv_conf(const char *buf, size_t len) {
     const char *path = "/etc/resolv.conf";
-    struct stat st;
-    if (stat(path, &st) == 0 && st.st_size > 0) return;
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
     if (fd >= 0) {
         ssize_t written = write(fd, buf, len);

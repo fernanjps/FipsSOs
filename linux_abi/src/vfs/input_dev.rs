@@ -14,17 +14,20 @@ use crate::syscall::fs::PIPE_RETRY_SENTINEL;
 
 pub const PATH_EVENT0: &str = "/dev/input/event0";
 pub const PATH_EVENT1: &str = "/dev/input/event1";
+pub const PATH_MICE: &str = "/dev/input/mice";
 
 const EV_VERSION: u32 = 0x0001_0001;
 const BUS_I8042: u16 = 0x11;
 const BUS_USB: u16 = 0x03;
 const KEY_BITMAP_BYTES: usize = 96; // KEY_MAX = 0x2ff in the Linux UAPI
 const MAX_READ_EVENTS: usize = 32;
+const PS2_PACKET_BYTES: usize = 3;
 
 pub fn device_index(path: &str) -> Option<usize> {
     match path {
         PATH_EVENT0 => Some(0),
         PATH_EVENT1 => Some(1),
+        PATH_MICE => Some(2),
         _ => None,
     }
 }
@@ -33,6 +36,7 @@ pub fn device_index(path: &str) -> Option<usize> {
 pub struct InputFile {
     device: usize,
     readable: bool,
+    writable: bool,
     cursor: AtomicU64,
     reader: IoMutex<()>,
 }
@@ -42,6 +46,7 @@ impl InputFile {
         Self {
             device,
             readable: flags & 3 != 1,
+            writable: flags & 3 != 0,
             cursor: AtomicU64::new(input_events::current_seq(device)),
             reader: IoMutex::new(()),
         }
@@ -51,7 +56,11 @@ impl InputFile {
         if !self.readable {
             return (0, [0; 2]);
         }
-        let path = if self.device == 0 { PATH_EVENT0 } else { PATH_EVENT1 };
+        let path = match self.device {
+            0 => PATH_EVENT0,
+            1 => PATH_EVENT1,
+            _ => PATH_MICE,
+        };
         if crate::syscall::sandbox::check_read_path_sandbox(path).is_err() {
             return (POLLERR, [0; 2]);
         }
@@ -66,6 +75,9 @@ impl InputFile {
         }
         if len == 0 {
             return 0;
+        }
+        if self.device == 2 {
+            return self.read_mice(addr, len, nonblock);
         }
         if len < INPUT_EVENT_BYTES {
             return -22;
@@ -94,9 +106,50 @@ impl InputFile {
         }
     }
 
+    fn read_mice(&self, addr: u64, len: usize, nonblock: bool) -> isize {
+        if len < PS2_PACKET_BYTES {
+            return -22;
+        }
+        input_events::poll_hardware();
+        let _reader = self.reader.lock();
+        let mut cursor = self.cursor.load(Ordering::Relaxed);
+        let mut done = 0;
+        for _ in 0..(len / PS2_PACKET_BYTES).min(MAX_READ_EVENTS) {
+            let Some((next, pkt)) = input_events::read_mice_packet(cursor) else {
+                break;
+            };
+            let written = addr.checked_add(done as u64)
+                .is_some_and(|dst| write_user_bytes(dst, &pkt).is_ok());
+            if !written {
+                return if done == 0 { -14 } else { done as isize };
+            }
+            cursor = next;
+            self.cursor.store(cursor, Ordering::Release);
+            done += PS2_PACKET_BYTES;
+        }
+        match done {
+            0 if nonblock => -11,
+            0 => PIPE_RETRY_SENTINEL,
+            _ => done as isize,
+        }
+    }
+
+    pub fn write(&self, len: usize) -> isize {
+        if !self.writable {
+            return -9;
+        }
+        if self.device == 2 {
+            return len as isize;
+        }
+        -95
+    }
+
     pub fn ioctl(&self, request: u64, arg: u64) -> Result<u64, i64> {
         if !self.readable {
             return Err(-9);
+        }
+        if self.device == 2 {
+            return Err(-25);
         }
         let req = request as u32;
         let nr = req & 0xFF;

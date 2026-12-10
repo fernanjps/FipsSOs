@@ -126,6 +126,64 @@ impl EvRing {
 static KBD_RING: SpinLock<EvRing> = SpinLock::new(EvRing::new());
 static MOUSE_RING: SpinLock<EvRing> = SpinLock::new(EvRing::new());
 
+const MICE_RING_CAP: usize = 256;
+
+struct MiceRing {
+    buf: [[u8; 3]; MICE_RING_CAP],
+    oldest: u64,
+    next: u64,
+    last_buttons: u8,
+}
+
+impl MiceRing {
+    const fn new() -> Self {
+        Self {
+            buf: [[0; 3]; MICE_RING_CAP],
+            oldest: 0,
+            next: 0,
+            last_buttons: 0,
+        }
+    }
+
+    fn push_delta(&mut self, dx: i32, dy: i32, buttons: u8) {
+        let btns = buttons & 0x07;
+        if dx == 0 && dy == 0 && btns == self.last_buttons {
+            return;
+        }
+        self.last_buttons = btns;
+        let dx_i = dx.clamp(-127, 127) as i8;
+        // Linux /dev/input/mice uses PS/2 +Y up; invert FipSOs screen +Y down.
+        let dy_ps2 = (-dy).clamp(-127, 127) as i8;
+        let mut b0 = 0x08u8 | btns;
+        if dx_i < 0 {
+            b0 |= 0x10;
+        }
+        if dy_ps2 < 0 {
+            b0 |= 0x20;
+        }
+        if self.next.wrapping_sub(self.oldest) == MICE_RING_CAP as u64 {
+            self.oldest = self.oldest.wrapping_add(1);
+        }
+        self.buf[self.next as usize % MICE_RING_CAP] = [b0, dx_i as u8, dy_ps2 as u8];
+        self.next = self.next.wrapping_add(1);
+    }
+
+    fn read(&self, cursor: u64) -> Option<(u64, [u8; 3])> {
+        let pending = self.next.wrapping_sub(cursor);
+        if pending == 0 {
+            return None;
+        }
+        let idx = if pending > self.next.wrapping_sub(self.oldest) {
+            self.oldest
+        } else {
+            cursor
+        };
+        Some((idx.wrapping_add(1), self.buf[idx as usize % MICE_RING_CAP]))
+    }
+}
+
+static MICE_RING: SpinLock<MiceRing> = SpinLock::new(MiceRing::new());
+
 /// USB HID Boot Keyboard usage codes `0x00..=0x52` mapped to Linux `KEY_*` codes.
 static USB_HID_TO_LINUX: [u16; 83] = [
     0, 0, 0, 0,
@@ -330,6 +388,8 @@ pub(crate) fn push_mouse_event(dx: i32, dy: i32, wheel: i8, buttons: u8) -> bool
         return false;
     }
     ring.push(make_ev(ts, EV_SYN, SYN_REPORT, 0));
+    drop(ring);
+    MICE_RING.lock().push_delta(dx, dy, buttons);
     true
 }
 
@@ -349,12 +409,20 @@ fn device_ring(dev_idx: usize) -> Option<&'static SpinLock<EvRing>> {
 
 /// The cursor for a new open file, or the readiness generation for an existing file.
 pub fn current_seq(dev_idx: usize) -> u64 {
+    if dev_idx == 2 {
+        return MICE_RING.lock().next;
+    }
     device_ring(dev_idx).map_or(0, |ring| ring.lock().next)
 }
 
 /// Returns the event at a client's cursor and the proposed cursor after a successful copy.
 pub fn read_event(dev_idx: usize, cursor: u64) -> Option<(u64, RawInputEvent)> {
     device_ring(dev_idx)?.lock().read(cursor)
+}
+
+/// Returns the next 3-byte PS/2 packet from `/dev/input/mice` and the advanced cursor.
+pub fn read_mice_packet(cursor: u64) -> Option<(u64, [u8; 3])> {
+    MICE_RING.lock().read(cursor)
 }
 
 /// Returns the current key/button state for `EVIOCGKEY`, including after `SYN_DROPPED`.

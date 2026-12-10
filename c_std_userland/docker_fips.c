@@ -60,7 +60,7 @@ static int valid_field(const char *value, size_t capacity) {
 static int cmd_run(int argc, char **argv) {
     const char *name = NULL, *hostname = NULL;
     uint32_t mem_mb = 0;
-    int tty_mode = 0, detached = 0;
+    int tty_mode = 0, detached = 0, fb_mode = 0;
     struct container_bind_req binds[DOCKER_MAX_BINDS];
     int bind_cnt = 0;
     const char *cli_envs[12];
@@ -94,6 +94,8 @@ static int cmd_run(int argc, char **argv) {
             tty_mode = 1;
         } else if (!strcmp(argv[idx], "-i") || !strcmp(argv[idx], "--interactive")) {
             /* interactive stdin */
+        } else if (!strcmp(argv[idx], "--fb")) {
+            fb_mode = 1;
         } else {
             fprintf(stderr, "docker run: opcion desconocida '%s'\n", argv[idx]);
             return 1;
@@ -101,7 +103,7 @@ static int cmd_run(int argc, char **argv) {
         idx++;
     }
     if (idx >= argc) {
-        fprintf(stderr, "Uso: docker run [-d] [-t] [--name N] [--mem MB] [-v H:C] [-e K=V] <imagen> [cmd...]\n");
+        fprintf(stderr, "Uso: docker run [-d] [-t] [--fb] [--name N] [--mem MB] [-v H:C] [-e K=V] <imagen> [cmd...]\n");
         return 1;
     }
 
@@ -211,7 +213,7 @@ static int cmd_run(int argc, char **argv) {
 
     struct container_ctl_req mreq;
     memset(&mreq, 0, sizeof(mreq));
-    mreq.mem_mb = detached ? 1U : 0U;
+    mreq.mem_mb = (detached ? 1U : 0U) | (fb_mode ? 2U : 0U);
     mreq.data_ptr = (uint64_t)(uintptr_t)&meta;
     long meta_rc = ctl_call(&mreq, CTR_OP_SET_META, (uint32_t)cid);
     if (meta_rc < 0) {
@@ -311,7 +313,7 @@ static int cmd_run(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("FipSOs v9.5.1 Container Engine (/bin/docker)\n"
+        printf("FipSOs v9.6.0 Container Engine (/bin/docker)\n"
                "Uso: docker <images | import TAR IMG | build -t IMG PATH | run [OPTS] IMG [CMD]\n"
                "             | ps [-a] | logs ID | exec ID CMD... | stop ID | rm [-f] ID | inspect ID>\n");
         return 1;

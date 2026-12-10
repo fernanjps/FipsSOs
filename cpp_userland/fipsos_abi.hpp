@@ -20,6 +20,7 @@ constexpr uint64_t SYS_DUP2        = 33;
 constexpr uint64_t SYS_NANOSLEEP   = 35;
 constexpr uint64_t SYS_EXECVE      = 59;
 constexpr uint64_t SYS_EXIT        = 60;
+constexpr uint64_t SYS_WAIT4       = 61;
 constexpr uint64_t SYS_KILL        = 62;
 constexpr uint64_t SYS_MKDIR       = 83;
 constexpr uint64_t SYS_UNLINK      = 87;
@@ -436,6 +437,23 @@ inline int64_t sys_getpid() noexcept {
 
 inline int64_t sys_kill(uint64_t pid, uint64_t sig) noexcept {
     return syscall3(SYS_KILL, pid, sig, 0);
+}
+
+inline int64_t sys_wait4(
+    int64_t pid,
+    int32_t* wstatus = nullptr,
+    int32_t options = 0,
+    void* rusage = nullptr
+) noexcept {
+    return syscall6(
+        SYS_WAIT4,
+        static_cast<uint64_t>(pid),
+        reinterpret_cast<uint64_t>(wstatus),
+        static_cast<uint64_t>(options),
+        reinterpret_cast<uint64_t>(rusage),
+        0,
+        0
+    );
 }
 
 inline int64_t sys_unlink(const char* path_cstr) noexcept {
