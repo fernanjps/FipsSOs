@@ -4,12 +4,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
 use super::arp_ipv4::{
-    build_arp_frame, inspect_and_answer_arp, l4_pseudo_checksum, parse_ipv4_packet, parse_tcp_segment, Ipv4Packet,
+    inspect_and_answer_arp, l4_pseudo_checksum, parse_ipv4_packet, parse_tcp_segment, Ipv4Packet,
     ETHERTYPE_ARP, ETHERTYPE_IPV4, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
 };
 use super::e1000::PKT_BUF_SIZE;
 use super::hal::{irq_epoch, irq_epoch_ref};
-use super::config::{self, config_epoch, config_snapshot};
+use super::config;
 use super::{current_ipv4, NET_STACK};
 
 pub(super) static RX_DISPATCH: SpinLock<()> = SpinLock::new(());
@@ -141,74 +141,5 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
     }
 }
 
-pub(super) struct Route {
-    pub epoch: u64,
-    pub src_ip: [u8; 4],
-    pub src_mac: [u8; 6],
-    pub dst_mac: [u8; 6],
-}
-
-impl Route {
-    /// Serialize transmission with configuration changes after resolving ARP.
-    pub fn transmit(&self, frame: &[u8]) -> bool {
-        let mut net = NET_STACK.lock();
-        config_epoch() == self.epoch && net.nic.transmit_frame(frame)
-    }
-}
-
-/// Resolves the current next hop. No NIC or configuration lock is held during the wait.
-pub(super) fn resolve_route(dst_ip: [u8; 4]) -> Option<Route> {
-    let (cfg, epoch) = config_snapshot();
-    resolve_route_at(dst_ip, cfg, epoch)
-}
-
-pub(super) fn resolve_route_at(dst_ip: [u8; 4], cfg: config::NetConfig, epoch: u64) -> Option<Route> {
-    let src_mac = {
-        let net = NET_STACK.lock();
-        if !net.nic.is_present() || config_epoch() != epoch {
-            return None;
-        }
-        net.nic.mac_address()
-    };
-    let route = |dst_mac| Route { epoch, src_ip: cfg.ip, src_mac, dst_mac };
-    if cfg.ip == [0; 4] || dst_ip == [0; 4] {
-        return None;
-    }
-    if config::broadcast_in_config(cfg, dst_ip) {
-        return Some(route([255; 6]));
-    }
-    let hop = config::next_hop_for(cfg, dst_ip);
-    if !config::is_valid_host_in_subnet(hop, cfg.netmask) {
-        return None;
-    }
-    if let Some(mac) = config::arp_cache_lookup(hop, epoch) {
-        return Some(route(mac));
-    }
-
-    let arp_req = build_arp_frame(src_mac, cfg.ip, [255; 6], [0; 6], hop, 1);
-    if !route([255; 6]).transmit(&arp_req) {
-        return None;
-    }
-    let deadline = crate::time::tsc_deadline_ms(150);
-    while config_epoch() == epoch && !crate::time::tsc_expired(deadline) {
-        let irq = irq_epoch();
-        drain_nic_frames(8);
-        if let Some(mac) = config::arp_cache_lookup(hop, epoch) {
-            return Some(route(mac));
-        }
-        wait_net_irq_brief(irq, deadline);
-    }
-    None
-}
-
-/// Returns `(resolved, local_mac, next_hop_mac)` for diagnostic callers.
-pub fn resolve_next_hop_mac(dst_ip: [u8; 4]) -> (bool, [u8; 6], [u8; 6]) {
-    resolve_route(dst_ip).map_or_else(
-        || (false, NET_STACK.lock().nic.mac_address(), [0; 6]),
-        |route| (true, route.src_mac, route.dst_mac),
-    )
-}
-
-pub fn resolve_gateway_mac() -> (bool, [u8; 6], [u8; 6]) {
-    resolve_next_hop_mac(config::current_gateway_ipv4())
-}
+pub(super) use super::route::{resolve_route, resolve_route_at, Route};
+pub use super::route::{resolve_gateway_mac, resolve_next_hop_mac};

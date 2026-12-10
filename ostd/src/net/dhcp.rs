@@ -13,7 +13,7 @@ use super::config::{apply_config, apply_config_if_current, config_epoch};
 use super::{current_config, read_tsc, NetConfig, NetMode, NET_STACK};
 use packet::{Reply, ReplyKind};
 
-const RETRY_MS: [u64; 3] = [350, 700, 1400];
+const RETRY_MS: [u64; 3] = [400, 800, 1600];
 const EXCHANGE_TIMEOUT_MS: u64 = 2 * (RETRY_MS[0] + RETRY_MS[1] + RETRY_MS[2]) + 200;
 static XID_SEQ: AtomicU32 = AtomicU32::new(1);
 const TIMEOUT: &str = "Timeout negociando DHCPv4 (sin respuesta ACK)";
@@ -149,7 +149,8 @@ impl Exchange {
                 reply: None,
             });
         }
-        let payload = packet::request(self.xid, self.mac, selection);
+        let secs = ((self.attempt.saturating_sub(1)) * 2) as u16;
+        let payload = packet::request(self.xid, self.mac, secs, selection);
         let mut frame = [0u8; 342];
         let len = build_udp_payload_frame(
             self.mac, [255; 6], [0; 4], [255; 4], 68, 67, &payload, &mut frame,
@@ -190,12 +191,14 @@ impl Exchange {
                     return Poll::Ready(Err("La configuracion de red cambio durante DHCPv4"));
                 }
                 crate::early_println!(
-                    "[ostd::net::dhcp] DHCPACK confirmado: IP={} MASK={} GW={} DNS={} Lease={}s",
+                    "[ostd::net::dhcp] DHCP_OK confirmado: IP={} MASK={} GW={} DNS={} DNS2={} Lease={}s (DHCPACK confirmado: IP={})",
                     core::net::Ipv4Addr::from(config.ip),
                     core::net::Ipv4Addr::from(config.netmask),
                     core::net::Ipv4Addr::from(config.gateway),
                     core::net::Ipv4Addr::from(config.dns),
-                    config.lease_secs
+                    core::net::Ipv4Addr::from(config.dns2),
+                    config.lease_secs,
+                    core::net::Ipv4Addr::from(config.ip)
                 );
                 return Poll::Ready(Ok(config));
             }
@@ -242,7 +245,7 @@ pub fn renew_dhcp() -> Result<NetConfig, &'static str> {
     let mut exchange = Exchange::start()?;
     loop {
         let irq = super::hal::irq_epoch();
-        super::rx_dispatch::drain_nic_frames(16);
+        super::rx_dispatch::drain_nic_frames(64);
         if let Poll::Ready(result) = exchange.poll() {
             return result;
         }
@@ -260,10 +263,15 @@ pub fn discover_and_configure() {
     if let Err(reason) = renew_dhcp() {
         let fallback = NetConfig::fallback();
         apply_config(fallback);
+        let snap = super::snapshot();
         crate::early_println!(
-            "[ostd::net::dhcp] {} -> fallback IP={}/24",
+            "[ostd::net::dhcp] {} -> FALLBACK_STATIC (fallback IP={}/24) GW={} DNS={} TX={} RX={}",
             reason,
-            core::net::Ipv4Addr::from(fallback.ip)
+            core::net::Ipv4Addr::from(fallback.ip),
+            core::net::Ipv4Addr::from(fallback.gateway),
+            core::net::Ipv4Addr::from(fallback.dns),
+            snap.tx_packets,
+            snap.rx_packets
         );
     }
 }

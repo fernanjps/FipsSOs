@@ -6,16 +6,16 @@ use kernel_objects::Rights;
 
 use super::{CapabilityVfs, VfsDeviceNode};
 
-// The longest hosts text is 40 bytes, including both newlines.
+// Holds /etc/resolv.conf (up to 2 nameservers) or /etc/hosts.
 pub(super) struct NetFileText {
-    pub(super) bytes: [u8; 48],
+    pub(super) bytes: [u8; 96],
     pub(super) len: usize,
 }
 
 impl NetFileText {
     const fn new() -> Self {
         Self {
-            bytes: [0; 48],
+            bytes: [0; 96],
             len: 0,
         }
     }
@@ -36,6 +36,10 @@ pub(super) fn network_file_text(cfg: ostd::net::NetConfig) -> (NetFileText, NetF
     let mut hosts = NetFileText::new();
     if cfg.dns != [0; 4] {
         writeln!(resolv, "nameserver {}", Ipv4Addr::from(cfg.dns))
+            .expect("resolv.conf excede buffer");
+    }
+    if cfg.dns2 != [0; 4] && cfg.dns2 != cfg.dns {
+        writeln!(resolv, "nameserver {}", Ipv4Addr::from(cfg.dns2))
             .expect("resolv.conf excede buffer");
     }
     writeln!(hosts, "127.0.0.1 localhost").expect("hosts excede buffer");

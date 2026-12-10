@@ -388,6 +388,8 @@ impl Rtl8139Controller {
             rx_packets: self.rx_packets,
             tx_bytes: self.tx_bytes,
             rx_bytes: self.rx_bytes,
+            tx_drops: 0,
+            rx_drops: 0,
         }
     }
 }

@@ -157,6 +157,7 @@ impl ActiveNic {
                 present: false, pci_bus: 0, pci_dev: 0, pci_fn: 0, vendor_id: 0, device_id: 0,
                 pci_cmd: 0, mmio_phys: 0, rx_ring_phys: 0, tx_ring_phys: 0, mac: [0; 6],
                 link_up: false, tx_packets: 0, rx_packets: 0, tx_bytes: 0, rx_bytes: 0,
+                tx_drops: 0, rx_drops: 0,
             },
             Self::E1000(c) => c.snapshot(),
             Self::R8169(c) => c.snapshot(),

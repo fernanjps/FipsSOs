@@ -367,6 +367,10 @@ impl KeyboardState {
                     ch = 0x81 + (ch - b'1');
                 }
 
+                if code == 0x3F && !shift && !self.left_ctrl && !self.right_ctrl {
+                    ch = 0x85; // F5
+                }
+
                 if ch != 0 {
                     crate::fb_console::reset_scroll();
                     self.push_byte(ch)

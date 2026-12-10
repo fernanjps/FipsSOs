@@ -71,6 +71,8 @@ pub struct R8169Controller {
     pub rx_packets: u64,
     pub tx_bytes: u64,
     pub rx_bytes: u64,
+    pub tx_drops: u64,
+    pub rx_drops: u64,
 }
 
 impl R8169Controller {
@@ -96,6 +98,8 @@ impl R8169Controller {
             rx_packets: 0,
             tx_bytes: 0,
             rx_bytes: 0,
+            tx_drops: 0,
+            rx_drops: 0,
         }
     }
 
@@ -272,6 +276,7 @@ impl R8169Controller {
         let desc_ptr = unsafe { (tx_ring.vaddr() as *mut R8169Desc).add(slot) };
         let cur_opts = unsafe { core::ptr::read_volatile(&(*desc_ptr).opts1) };
         if (cur_opts & DESC_OWN) != 0 {
+            self.tx_drops = self.tx_drops.wrapping_add(1);
             return false;
         }
 
@@ -302,42 +307,46 @@ impl R8169Controller {
             return None;
         }
         let (rx_ring, rx_bufs) = (self.rx_ring.as_ref()?, self.rx_bufs.as_ref()?);
-        let slot = self.rx_cur;
-        let desc_ptr = unsafe { (rx_ring.vaddr() as *mut R8169Desc).add(slot) };
-        let desc = unsafe { core::ptr::read_volatile(desc_ptr) };
-        if (desc.opts1 & DESC_OWN) != 0 {
-            return None;
-        }
-        fence(Ordering::Acquire);
+        for _ in 0..RING_LEN {
+            let slot = self.rx_cur;
+            let desc_ptr = unsafe { (rx_ring.vaddr() as *mut R8169Desc).add(slot) };
+            let desc = unsafe { core::ptr::read_volatile(desc_ptr) };
+            if (desc.opts1 & DESC_OWN) != 0 {
+                return None;
+            }
+            fence(Ordering::Acquire);
 
-        let raw_len = (desc.opts1 & DESC_LEN_MASK) as usize;
-        let src_v = rx_bufs.vaddr() + (slot * PKT_STRIDE) as u64;
-        let src_p = rx_bufs.paddr() + (slot * PKT_STRIDE) as u64;
-        let payload_len = if (18..=1536).contains(&raw_len) {
-            let n = (raw_len - 4).min(out_buf.len());
-            unsafe { core::ptr::copy_nonoverlapping(src_v as *const u8, out_buf.as_mut_ptr(), n); }
-            Some(n)
-        } else {
-            None
-        };
-
-        unsafe {
-            publish_desc(desc_ptr, R8169Desc::pack_rx(src_p, PKT_STRIDE as u16, slot == RING_LEN - 1));
-            if self.regs.isr_32bit {
-                let isr = self.r32(self.regs.isr);
-                if isr != 0 { self.w32(self.regs.isr, isr); }
+            let raw_len = (desc.opts1 & DESC_LEN_MASK) as usize;
+            let src_v = rx_bufs.vaddr() + (slot * PKT_STRIDE) as u64;
+            let src_p = rx_bufs.paddr() + (slot * PKT_STRIDE) as u64;
+            let payload_len = if (18..=1536).contains(&raw_len) {
+                let n = (raw_len - 4).min(out_buf.len());
+                unsafe { core::ptr::copy_nonoverlapping(src_v as *const u8, out_buf.as_mut_ptr(), n); }
+                Some(n)
             } else {
-                let isr = self.r16(self.regs.isr);
-                if isr != 0 { self.w16(self.regs.isr, isr); }
+                self.rx_drops = self.rx_drops.wrapping_add(1);
+                None
+            };
+
+            unsafe {
+                publish_desc(desc_ptr, R8169Desc::pack_rx(src_p, PKT_STRIDE as u16, slot == RING_LEN - 1));
+                if self.regs.isr_32bit {
+                    let isr = self.r32(self.regs.isr);
+                    if isr != 0 { self.w32(self.regs.isr, isr); }
+                } else {
+                    let isr = self.r16(self.regs.isr);
+                    if isr != 0 { self.w16(self.regs.isr, isr); }
+                }
+            }
+            self.rx_cur = (slot + 1) % RING_LEN;
+            if let Some(n) = payload_len {
+                self.rx_packets = self.rx_packets.wrapping_add(1);
+                self.rx_bytes = self.rx_bytes.wrapping_add(n as u64);
+                R8169_POLL_EPOCH.fetch_add(1, Ordering::Release);
+                return Some(n);
             }
         }
-        self.rx_cur = (slot + 1) % RING_LEN;
-        if let Some(n) = payload_len {
-            self.rx_packets = self.rx_packets.wrapping_add(1);
-            self.rx_bytes = self.rx_bytes.wrapping_add(n as u64);
-            R8169_POLL_EPOCH.fetch_add(1, Ordering::Release);
-        }
-        payload_len
+        None
     }
 
     pub fn snapshot(&self) -> NicHardwareSnapshot {
@@ -353,6 +362,7 @@ impl R8169Controller {
             tx_ring_phys: self.tx_ring.as_ref().map_or(0, VmFrame::paddr),
             mac: self.mac, link_up: self.link_up, tx_packets: self.tx_packets,
             rx_packets: self.rx_packets, tx_bytes: self.tx_bytes, rx_bytes: self.rx_bytes,
+            tx_drops: self.tx_drops, rx_drops: self.rx_drops,
         }
     }
 }

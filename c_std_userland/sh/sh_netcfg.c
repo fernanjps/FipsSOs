@@ -90,7 +90,7 @@ static int is_zero_or_broadcast(const uint8_t ip[4]) {
 }
 
 static void print_netcfg_usage(void) {
-    printf("Uso: netcfg <status | dhcp | static <ip> <mask> <gw> [dns] | save>\n");
+    printf("Uso: netcfg <status | dhcp | static <ip> <mask> <gw> [dns] | diag [dominio] [puerto] | save>\n");
 }
 
 static void print_netcfg_state(const struct NetCfgIoctl *c) {
@@ -182,6 +182,11 @@ void cmd_netcfg(int argc, char **argv) {
         }
         printf("\033[1;32m[netcfg]\033[0m Configuracion estatica aplicada correctamente.\n");
         print_netcfg_state(&ctl);
+        return;
+    }
+
+    if (strcmp(argv[1], "diag") == 0) {
+        cmd_netcfg_diag(argc, argv);
         return;
     }
 

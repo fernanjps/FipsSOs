@@ -6,6 +6,7 @@ void cmd_help(void);
 void print_banner(void);
 void cmd_webpanel(int argc, char** argv);
 void cmd_netcfg(int argc, char** argv);
+void cmd_netcfg_diag(int argc, char** argv);
 void cmd_ping(int argc, char** argv);
 void cmd_arp(void);
 void cmd_bootcfg(int argc, char** argv);

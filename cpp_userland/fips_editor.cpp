@@ -1,6 +1,7 @@
 #include "fipsos_wm.hpp"
 #include "fipsos_abi.hpp"
 #include "fips_editor_ui.hpp"
+#include "fips_editor_run.hpp"
 
 namespace {
 
@@ -24,6 +25,7 @@ struct EditorApp {
 };
 
 EditorApp g_ed{};
+fipsos::edrun::RunResult g_run{};
 char      g_io_buf[kMaxLines * (kMaxCols + 1)]{};
 char      g_clip_buf[FIPS_WM_CLIP_MAX + 1U]{};
 
@@ -69,7 +71,8 @@ size_t cat_u32(char* dst, size_t cap, size_t pos, uint32_t v) noexcept {
 }
 
 int visible_rows() noexcept {
-    const int vp_h = max_i(40, static_cast<int>(g_ed.win->height) - 96);
+    const int extra = g_run.has_output ? 26 : 0;
+    const int vp_h = max_i(40, static_cast<int>(g_ed.win->height) - 96 - extra);
     return max_i(2, (vp_h - 12) / 16);
 }
 
@@ -212,7 +215,7 @@ void ed_new_file(const char* dir) noexcept {
     if (needs_slash) p = cat_str(cand, sizeof(cand), p, "/");
     cat_str(cand, sizeof(cand), p, filename);
     if (!ed_open_file(cand)) return;
-    set_str(g_ed.lines[0], kMaxCols, "FipSOs v9.2.1 Editor Externo");
+    set_str(g_ed.lines[0], kMaxCols, "FipSOs v9.3 Editor Externo");
     g_ed.cur_col = static_cast<int>(slen(g_ed.lines[0]));
     g_ed.scroll_row = 0;
     g_ed.dirty = true;
@@ -253,7 +256,19 @@ void ed_paste_clip() noexcept {
     fips_log_str("\n");
 }
 
+void ed_compile_and_run() noexcept {
+    if (g_ed.path[0] == '\0') {
+        set_str(g_ed.path, sizeof(g_ed.path), "/tmp/user_app.c");
+    }
+    ed_save_file();
+    if (g_ed.dirty) return;
+    fipsos::edrun::run_c_file(g_ed.path, &g_run);
+    set_str(g_ed.status, sizeof(g_ed.status), g_run.ok ? "F5 OK" : "F5 Error");
+    clamp_scroll();
+}
+
 void ed_handle_key(uint8_t key) noexcept {
+    if (key == 0x85U) { ed_compile_and_run(); return; }
     if (key == 0x03U) { ed_copy_line(); return; }
     if (key == 0x16U) { ed_paste_clip(); return; }
     if (key == 0x13U) { ed_save_file(); return; }
@@ -346,7 +361,8 @@ void ed_render() noexcept {
 
     // Text viewport
     const int vp_y = 36;
-    const int vp_h = max_i(40, c.h - 76);
+    const int out_h = g_run.has_output ? 26 : 0;
+    const int vp_h = max_i(40, c.h - 76 - out_h);
     fill_rect(c, pad, vp_y, cw, vp_h, 0x0F0A17U);
     stroke_rect(c, pad, vp_y, cw, vp_h, 0x3A2C4DU);
 
@@ -370,13 +386,20 @@ void ed_render() noexcept {
         }
     }
 
+    if (g_run.has_output) {
+        const int oy = vp_y + vp_h + 4;
+        fill_rect(c, pad, oy, cw, 20, g_run.ok ? 0x10281EU : 0x2D131AU);
+        stroke_rect(c, pad, oy, cw, 20, g_run.ok ? 0x34D399U : 0xF87171U);
+        draw_text(c, g_run.text, pad + 6, oy + 6, g_run.ok ? 0xA7F3D0U : 0xFECACAU, pad + cw - 6);
+    }
+
     // Bottom toolbar (adaptive width)
     const int by = c.h - 32;
-    const int bw = max_i(48, (cw - 25) / 6);
-    const char* labels[6] = {"Nuevo", "Guardar", "Copiar", "Pegar", "Subir", "Bajar"};
-    const uint32_t bgs[6]  = {0x251C36U, 0x192B25U, 0x291E3BU, 0x291E3BU, 0x251C36U, 0x251C36U};
-    const uint32_t brds[6] = {0x6E5690U, 0x34D399U, 0xF59E0BU, 0x38BDF8U, 0x5B4575U, 0x5B4575U};
-    for (int i = 0; i < 6; ++i) {
+    const int bw = max_i(42, (cw - 30) / 7);
+    const char* labels[7] = {"Nuevo", "Guardar", "Run F5", "Copiar", "Pegar", "Subir", "Bajar"};
+    const uint32_t bgs[7]  = {0x251C36U, 0x192B25U, 0x1D2B44U, 0x291E3BU, 0x291E3BU, 0x251C36U, 0x251C36U};
+    const uint32_t brds[7] = {0x6E5690U, 0x34D399U, 0x38BDF8U, 0xF59E0BU, 0x38BDF8U, 0x5B4575U, 0x5B4575U};
+    for (int i = 0; i < 7; ++i) {
         draw_button(c, pad + i * (bw + 5), by, bw, 24, labels[i], bgs[i], brds[i], 0xF8FAFCU);
     }
 }
@@ -385,20 +408,22 @@ void ed_handle_click(int mx, int my) noexcept {
     const int pad = 10;
     const int cw = max_i(40, static_cast<int>(g_ed.win->width) - pad * 2);
     const int by = static_cast<int>(g_ed.win->height) - 32;
-    const int bw = max_i(48, (cw - 25) / 6);
-    for (int i = 0; i < 6; ++i) {
+    const int bw = max_i(42, (cw - 30) / 7);
+    for (int i = 0; i < 7; ++i) {
         if (pt_in_rect(mx, my, pad + i * (bw + 5), by, bw, 24)) {
             if (i == 0)      ed_new_file("/mnt/fat0");
             else if (i == 1) ed_save_file();
-            else if (i == 2) ed_copy_line();
-            else if (i == 3) ed_paste_clip();
-            else if (i == 4) { g_ed.scroll_row = max_i(0, g_ed.scroll_row - 4); }
+            else if (i == 2) ed_compile_and_run();
+            else if (i == 3) ed_copy_line();
+            else if (i == 4) ed_paste_clip();
+            else if (i == 5) { g_ed.scroll_row = max_i(0, g_ed.scroll_row - 4); }
             else             { g_ed.scroll_row = min_i(max_i(0, g_ed.line_count - 1), g_ed.scroll_row + 4); }
             return;
         }
     }
     const int vp_y = 36;
-    const int vp_h = max_i(40, static_cast<int>(g_ed.win->height) - 76);
+    const int out_h = g_run.has_output ? 26 : 0;
+    const int vp_h = max_i(40, static_cast<int>(g_ed.win->height) - 76 - out_h);
     if (pt_in_rect(mx, my, pad, vp_y, cw, vp_h)) {
         const int idx = g_ed.scroll_row + (my - (vp_y + 6)) / 16;
         if (idx >= 0 && idx < g_ed.line_count) {

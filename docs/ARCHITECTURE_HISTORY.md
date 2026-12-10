@@ -475,6 +475,18 @@ de esa sonda y de una sesión interactiva de Alpine.
 - `uname -r` devuelve `9.2.1-FipSOs`. El arranque, el framebuffer, el escritorio y el Panel Web muestran `FipSOs v9.2.1`. `v921_host_san` integra en QA pruebas WAV, SM83, MMU, PPU, APU y carga de ROM bajo ASan/UBSan.
 - Verificado con `cargo check` en debug y release con `-D warnings`, compilación C11/C++20 con `-Werror` y las suites v9.2, v8.5 y v7.9 en QEMU SMP con la imagen release. Todas las mediciones dieron `UsedFr delta = +0 frames`, incluido el rechazo de archivos inválidos y el cierre de las tres aplicaciones gráficas sin disco.
 
+### v9.3 — Conectividad Real VirtualBox/Bare-Metal, Ruteo IPv4 Externo y Entorno Nativo `fips-cc` (`FipSOs v9.3`)
+
+- **Driver `e1000`/`e1000e` Endurecido y Modular (`ostd/src/net/e1000.rs`, `e1000/init.rs`, `e1000/tx_rx.rs`):**
+  - Modularizó la inicialización PCI/DMA y el anillo TX/RX (`64` RX / `32` TX), añadiendo reset limpio (`CTRL.RST`), verificación `PCI BusMaster + MemorySpace`, lectura de MAC en `RAL0/RAH0`/EEPROM, `RCTL` sin modo promiscuo (`EN | BAM | SECRC`), `TXDCTL` writeback inmediato en `e1000e`, recuperación de descriptores `DD` atascados y drenaje RX resistente a ráfagas de 500+ tramas con contadores `tx_drops`/`rx_drops`.
+- **Ruteo IPv4 Unificado por Gateway, DHCPv4 RFC 2131 y DNS `CNAME -> A` (`ostd/src/net/route.rs`, `dhcp/`, `dns.rs`, `libs/libfips_net/`):**
+  - Extrajo `resolve_next_hop` y `resolve_route` con 3 reintentos ARP y drenaje activo de 64 tramas; añadió soporte multi-DNS (`dns2`) en `NetConfig`, `/etc/resolv.conf` y `/sys/fipsos/net`; implementó seguimiento `CNAME -> A` en kernel y `libfips_net` (`fips_dns_resolve_ex`), fallback a `1.1.1.1`/`8.8.8.8` cuando hay gateway operativo, y códigos diferenciados `FIPS_HTTP_ERR_NET_ROUTE`, `FIPS_HTTP_ERR_DNS_TIMEOUT` y `FIPS_HTTP_ERR_DNS_NXDOMAIN` en `FipSBrowser`.
+- **Diagnóstico `netcfg diag` y Entorno Nativo `fips-cc` (`c_std_userland/sh/sh_netdiag.c`, `fips_cc.c`, `tcc_sysroot/`, `cpp_userland/fips_editor_run.hpp`):**
+  - Añadió `netcfg diag [dominio] [puerto]` (interfaz, IP/GW/DNS, ARP+ICMP al gateway, DNS `CNAME -> A`, TCP/TLS) y tarjeta detallada en `about:home`.
+  - Instaló headers `/usr/include/fipsos/*.h`, `libfips_sdk.a`, `/usr/share/examples/hello_sdk.c`, `/bin/fips-cc` y atajo/botón `Run F5` en `fips_editor.elf`.
+- **Sincronización y Suite E2E (`test_v93_real_net_dev_env.py`):**
+  - Sincronizó `uname -r` (`9.3.0-FipSOs`) y todas las vistas a `FipSOs v9.3`, validando `e1000` con router L2 virtual (`CNAME -> A` hacia IP externa + ráfaga 60+ tramas), `e1000e` con HTTPS externo y compilación nativa `fips-cc` con `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

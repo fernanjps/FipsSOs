@@ -43,6 +43,7 @@ pub struct NetConfig {
     pub netmask: [u8; 4],
     pub gateway: [u8; 4],
     pub dns: [u8; 4],
+    pub dns2: [u8; 4],
     pub dhcp_server: [u8; 4],
     pub lease_secs: u32,
     pub mode: NetMode,
@@ -55,6 +56,7 @@ impl NetConfig {
             netmask: FALLBACK_NETMASK,
             gateway: FALLBACK_GATEWAY,
             dns: FALLBACK_DNS,
+            dns2: [0, 0, 0, 0],
             dhcp_server: [0, 0, 0, 0],
             lease_secs: 0,
             mode: NetMode::Fallback,
@@ -90,7 +92,7 @@ struct Interface {
 
 static INTERFACE: SpinLock<Interface> = SpinLock::new(Interface {
     config: NetConfig { ip: [0; 4], netmask: [0; 4], gateway: [0; 4], dns: [0; 4],
-        dhcp_server: [0; 4], lease_secs: 0, mode: NetMode::Fallback },
+        dns2: [0; 4], dhcp_server: [0; 4], lease_secs: 0, mode: NetMode::Fallback },
     arp: [ArpEntry::empty(); ARP_CACHE_LEN],
     arp_replace: 0,
 });
@@ -237,6 +239,7 @@ pub fn validate_static_config(
         netmask,
         gateway,
         dns: effective_dns,
+        dns2: [0, 0, 0, 0],
         dhcp_server: [0, 0, 0, 0],
         lease_secs: 0,
         mode: NetMode::Static,
@@ -292,15 +295,7 @@ pub(super) fn broadcast_in_config(cfg: NetConfig, dst_ip: [u8; 4]) -> bool {
 /// - External subnet -> route via `gateway`.
 #[inline]
 pub fn next_hop_ipv4(dst_ip: [u8; 4]) -> [u8; 4] {
-    next_hop_for(current_config(), dst_ip)
-}
-
-pub(super) fn next_hop_for(cfg: NetConfig, dst_ip: [u8; 4]) -> [u8; 4] {
-    if same_subnet(dst_ip, cfg.ip, cfg.netmask) {
-        dst_ip
-    } else {
-        cfg.gateway
-    }
+    super::route::resolve_next_hop_for(current_config(), dst_ip)
 }
 
 /// Looks up an ARP entry only while the caller's routing snapshot is current.

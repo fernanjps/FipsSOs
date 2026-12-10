@@ -43,10 +43,47 @@ pub fn build_arp_text() -> String {
     out
 }
 
+/// Formats `/sys/fipsos/net` with live NIC, IPv4, DHCP, and TX/RX/ARP telemetry.
+pub fn build_net_sysfs_text() -> String {
+    let cfg = ostd::net::current_config();
+    let snap = ostd::net::snapshot();
+    let drv = ostd::net::active_driver_name();
+    let (arp_ok, arp_fail) = ostd::net::arp_stats();
+    let state = match cfg.mode {
+        ostd::net::NetMode::Dhcp => "DHCP_OK",
+        ostd::net::NetMode::Static => "STATIC",
+        ostd::net::NetMode::Fallback => "FALLBACK_STATIC",
+    };
+    alloc::format!(
+        "STATE={}\nNIC={}\nPCI={:02x}:{:02x}.{} ({:#06x}:{:#06x})\nLINK={}\nMAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n\
+         IP={}.{}.{}.{}\nMASK={}.{}.{}.{}\nGW={}.{}.{}.{}\nDNS={}.{}.{}.{}\nDNS2={}.{}.{}.{}\nLEASE={}\n\
+         TX={}\nRX={}\nTX_DROPS={}\nRX_DROPS={}\nARP_OK={}\nARP_FAIL={}\n",
+        state,
+        drv,
+        snap.pci_bus, snap.pci_dev, snap.pci_fn, snap.vendor_id, snap.device_id,
+        if snap.link_up { "UP" } else { "DOWN" },
+        snap.mac[0], snap.mac[1], snap.mac[2], snap.mac[3], snap.mac[4], snap.mac[5],
+        cfg.ip[0], cfg.ip[1], cfg.ip[2], cfg.ip[3],
+        cfg.netmask[0], cfg.netmask[1], cfg.netmask[2], cfg.netmask[3],
+        cfg.gateway[0], cfg.gateway[1], cfg.gateway[2], cfg.gateway[3],
+        cfg.dns[0], cfg.dns[1], cfg.dns[2], cfg.dns[3],
+        cfg.dns2[0], cfg.dns2[1], cfg.dns2[2], cfg.dns2[3],
+        cfg.lease_secs,
+        snap.tx_packets,
+        snap.rx_packets,
+        snap.tx_drops,
+        snap.rx_drops,
+        arp_ok,
+        arp_fail
+    )
+}
+
 /// Dispatches dynamic `/proc/*` and `/sys/*` virtual file text generation.
 pub(super) fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
     if path == PATH_SYS_HWMON {
         Ok(Some(build_hwmon_text()))
+    } else if path == PATH_SYS_NET {
+        Ok(Some(build_net_sysfs_text()))
     } else if path == PATH_PROC_MEMINFO {
         Ok(Some(build_meminfo_text()))
     } else if path == PATH_PROC_MOUNTS || path == PATH_PROC_SELF_MOUNTS || path == PATH_ETC_MTAB {

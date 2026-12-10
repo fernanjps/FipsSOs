@@ -29,4 +29,13 @@ typedef unsigned long long uintmax_t;
 #define UINT64_MAX 18446744073709551615ULL
 #define SIZE_MAX 18446744073709551615UL
 
+#define INT8_C(c)   c
+#define INT16_C(c)  c
+#define INT32_C(c)  c
+#define INT64_C(c)  c ## LL
+#define UINT8_C(c)  c ## U
+#define UINT16_C(c) c ## U
+#define UINT32_C(c) c ## U
+#define UINT64_C(c) c ## ULL
+
 #endif

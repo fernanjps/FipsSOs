@@ -40,6 +40,7 @@ pub const PATH_BIN_C_STD_APP: &str = "/bin/c_std_app.elf";
 pub const PATH_BOOT_LOG: &str = crate::diskfs::PATH_BOOT_LOG;
 pub const PATH_PERSISTENT_NOTE: &str = crate::diskfs::PATH_PERSISTENT_NOTE;
 pub const PATH_SYS_HWMON: &str = "/sys/fipsos/hwmon";
+pub const PATH_SYS_NET: &str = "/sys/fipsos/net";
 pub const PATH_SYS_CAPS: &str = "/sys/fipsos/caps";
 pub const PATH_BAT0_CAPACITY: &str = "/sys/class/power_supply/BAT0/capacity";
 pub const PATH_BAT0_STATUS: &str = "/sys/class/power_supply/BAT0/status";
@@ -234,7 +235,7 @@ pub fn build_hwmon_text() -> String {
     let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v9.2.1 Hardware Monitor & Sensores:\n\
+        "[HWMON] FipSOs v9.3 Hardware Monitor & Sensores:\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -376,7 +377,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 9.2.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #23 SMP\n",
+        "FipSOs version 9.3.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #23 SMP\n",
     )
 }
 

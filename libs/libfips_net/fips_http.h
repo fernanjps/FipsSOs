@@ -15,6 +15,9 @@ extern "C" {
 #define FIPS_HTTP_ERR_TLS_IO   -4
 #define FIPS_HTTP_ERR_PROTO    -5
 #define FIPS_HTTP_ERR_OVERFLOW -6
+#define FIPS_HTTP_ERR_DNS_TIMEOUT  -7
+#define FIPS_HTTP_ERR_DNS_NXDOMAIN -8
+#define FIPS_HTTP_ERR_NET_ROUTE    -9
 
 typedef struct {
     const char *method;       /* "GET" (default if NULL) or "POST" */

@@ -80,27 +80,54 @@ void render_html_into_tab(BrowserTab* tab, const char* html, size_t len, const c
     browser_reload_layout(tab);
 }
 
-void read_net_status(char* ip_out, size_t ip_cap, char* dns_out, size_t dns_cap) noexcept {
-    fips_strlcpy(ip_out, "10.0.2.15", ip_cap);
-    uint8_t nbuf[512];
+struct NetStatusInfo {
+    char state[24];
+    char nic[24];
+    char link[12];
+    char ip[32];
+    char gw[32];
+    char dns[32];
+    char tx[24];
+    char rx[24];
+};
+
+void extract_kv_token(const char* text, const char* key, char* out, size_t cap) noexcept {
+    const char* p = strstr(text, key);
+    if (!p) return;
+    p += strlen(key);
+    size_t i = 0;
+    while (p[i] && p[i] != '\n' && p[i] != '\r' && p[i] != ' ' && i + 1 < cap) {
+        out[i] = p[i];
+        ++i;
+    }
+    if (i > 0) out[i] = '\0';
+}
+
+void read_net_status(NetStatusInfo* out) noexcept {
+    fips_strlcpy(out->state, "FALLBACK", sizeof(out->state));
+    fips_strlcpy(out->nic, "eth0", sizeof(out->nic));
+    fips_strlcpy(out->link, "DOWN", sizeof(out->link));
+    fips_strlcpy(out->ip, "10.0.2.15", sizeof(out->ip));
+    fips_strlcpy(out->gw, "10.0.2.2", sizeof(out->gw));
+    fips_strlcpy(out->dns, "10.0.2.3", sizeof(out->dns));
+    fips_strlcpy(out->tx, "0", sizeof(out->tx));
+    fips_strlcpy(out->rx, "0", sizeof(out->rx));
+
+    uint8_t nbuf[1024];
     size_t nlen = 0;
     if (fips_read_file("/sys/fipsos/net", nbuf, sizeof(nbuf) - 1, &nlen) == 0) {
         nbuf[nlen] = '\0';
-        const char* p = strstr(reinterpret_cast<const char*>(nbuf), "IP=");
-        if (!p) p = strstr(reinterpret_cast<const char*>(nbuf), "ip=");
-        if (p) {
-            p += 3;
-            size_t i = 0;
-            while (p[i] && p[i] != ' ' && p[i] != '\n' && p[i] != '\r' && i + 1 < ip_cap) {
-                ip_out[i] = p[i];
-                ++i;
-            }
-                ip_out[i] = '\0';
-                if (i == 0) fips_strlcpy(ip_out, "10.0.2.15", ip_cap);
-        }
-    }
-    if (fips_dns_get_nameserver(dns_out, dns_cap) != 0) {
-        fips_strlcpy(dns_out, "10.0.2.3", dns_cap);
+        const char* txt = reinterpret_cast<const char*>(nbuf);
+        extract_kv_token(txt, "STATE=", out->state, sizeof(out->state));
+        extract_kv_token(txt, "NIC=", out->nic, sizeof(out->nic));
+        extract_kv_token(txt, "LINK=", out->link, sizeof(out->link));
+        extract_kv_token(txt, "IP=", out->ip, sizeof(out->ip));
+        extract_kv_token(txt, "GW=", out->gw, sizeof(out->gw));
+        extract_kv_token(txt, "DNS=", out->dns, sizeof(out->dns));
+        extract_kv_token(txt, "TX=", out->tx, sizeof(out->tx));
+        extract_kv_token(txt, "RX=", out->rx, sizeof(out->rx));
+    } else if (fips_dns_get_nameserver(out->dns, sizeof(out->dns)) != 0) {
+        fips_strlcpy(out->dns, "10.0.2.3", sizeof(out->dns));
     }
 }
 
@@ -124,8 +151,8 @@ bool normalize_user_url(const char* raw, char* out, size_t cap) noexcept {
 }
 
 void load_about_home(BrowserState* st, BrowserTab* tab) noexcept {
-    char ip_str[32], dns_str[32];
-    read_net_status(ip_str, sizeof(ip_str), dns_str, sizeof(dns_str));
+    NetStatusInfo net{};
+    read_net_status(&net);
     const char* ca_sys = (access("/etc/ssl/certs/ca-bundle.pem", R_OK) == 0) ? "OK" : "AUSENTE";
     const char* ca_usr = (access("/mnt/fat0/ca.pem", R_OK) == 0) ? "OK" : "No";
 
@@ -138,12 +165,24 @@ void load_about_home(BrowserState* st, BrowserTab* tab) noexcept {
            ".card{background-color:#FFFFFF;border:1px solid #CBD5E1;padding:10px;margin:6px;}"
            "h1{color:#1E3A8A;}"
            "</style></head><body>"
-           "<h1>FipSBrowser v9.2.1</h1>"
-           "<p>Navegador Web Nativo de FipSOs (TLS 1.3 AES-GCM/ECDSA + gzip + DNS + HTML/CSS).</p>"
-           "<div class=\"card\"><h3>Estado de Conectividad</h3><p>IP: ");
-    append(ip_str);
+           "<h1>FipSBrowser v9.3</h1>"
+           "<p>Navegador Web Nativo de FipSOs (TLS 1.3 AES-GCM/ECDSA + gzip + DNS CNAME + HTML/CSS).</p>"
+           "<div class=\"card\"><h3>Estado de Conectividad</h3><p>NIC: ");
+    append(net.nic);
+    append(" (");
+    append(net.link);
+    append(") | Estado: ");
+    append(net.state);
+    append(" | TX: ");
+    append(net.tx);
+    append(" RX: ");
+    append(net.rx);
+    append("</p><p>IP: ");
+    append(net.ip);
+    append(" | GW: ");
+    append(net.gw);
     append(" | DNS: ");
-    append(dns_str);
+    append(net.dns);
     append("</p><p>Root CA (/etc/ssl/certs/ca-bundle.pem): ");
     append(ca_sys);
     append(" | CA Disco (/mnt/fat0/ca.pem): ");
@@ -177,7 +216,7 @@ void load_about_home(BrowserState* st, BrowserTab* tab) noexcept {
 void load_about_guide(BrowserTab* tab) noexcept {
     static constexpr const char kGuide[] =
         "<html><head><title>Guia FipSBrowser</title></head><body>"
-        "<h1>Guia de FipSBrowser v9.2.1</h1>"
+        "<h1>Guia de FipSBrowser v9.3</h1>"
         "<p>Atajos: Enter en barra de direcciones navega, Up/Down/PgUp/PgDn desplazan, Esc/Q sale.</p>"
         "<p>Motor: libfips_web (URL, HTML, CSS, Layout) + libfips_net (DNS UDP + HTTP 3xx + TLS 1.3).</p>"
         "<p><a href=\"about:home\">Volver a Inicio</a></p>"
@@ -350,7 +389,7 @@ bool browser_load_url(BrowserState* st, int tab_idx, const char* url, bool push_
         req.url = url;
         req.ca_path = st->ca_path[0] ? st->ca_path : nullptr;
         req.timeout_ms = 5000;
-        req.user_agent = "FipSBrowser/9.2.1";
+        req.user_agent = "FipSBrowser/9.3";
         char final_url[1024];
         req.final_url_buf = final_url;
         req.final_url_cap = sizeof(final_url);
@@ -365,11 +404,26 @@ bool browser_load_url(BrowserState* st, int tab_idx, const char* url, bool push_
                      "Certificado TLS no confiable o SAN/cadena invalida (codigo HTTP=%d, TLS=%d).",
                      rc, resp.tls_err);
             load_error_page(tab, "Error de Certificado TLS", msg, true);
+        } else if (rc == FIPS_HTTP_ERR_NET_ROUTE) {
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "Fallo de ARP / Gateway o interfaz sin enlace (codigo=%d).", rc);
+            load_error_page(tab, "Error de ARP / Gateway", msg);
+        } else if (rc == FIPS_HTTP_ERR_DNS_TIMEOUT) {
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "Timeout consultando servidor DNS UDP/53 (codigo=%d).", rc);
+            load_error_page(tab, "Error de DNS (Timeout)", msg);
+        } else if (rc == FIPS_HTTP_ERR_DNS_NXDOMAIN) {
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "El dominio no existe (DNS NXDOMAIN, codigo=%d).", rc);
+            load_error_page(tab, "Error de DNS (NXDOMAIN)", msg);
         } else if (rc == FIPS_HTTP_ERR_CONNECT) {
             char msg[192];
             snprintf(msg, sizeof(msg),
-                     "Fallo resolucion DNS o conexion TCP hacia el servidor (codigo=%d).", rc);
-            load_error_page(tab, "Error de Red / DNS", msg);
+                     "Fallo estableciendo conexion TCP hacia el servidor (codigo=%d).", rc);
+            load_error_page(tab, "Error de Conexion TCP", msg);
         } else if (rc == FIPS_HTTP_ERR_TLS_IO) {
             char msg[192];
             snprintf(msg, sizeof(msg),

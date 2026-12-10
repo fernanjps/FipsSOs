@@ -96,7 +96,54 @@ fn skip_dns_name(pkt: &[u8], mut off: usize) -> Option<usize> {
     None
 }
 
-fn parse_dns_a_reply(pkt: &[u8], expected_txid: u16) -> Option<([u8; 4], u32)> {
+/// Decodes an RFC 1035 domain name starting at `off`, following up to 16 `0xC0` pointers.
+fn decode_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut next_off = None;
+    let mut jumps = 0usize;
+    while off < pkt.len() {
+        let len = pkt[off];
+        if (len & 0xC0) == 0xC0 {
+            if off + 2 > pkt.len() || jumps >= 16 {
+                return None;
+            }
+            if next_off.is_none() {
+                next_off = Some(off + 2);
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (pkt[off + 1] as usize);
+            if ptr >= pkt.len() {
+                return None;
+            }
+            off = ptr;
+            jumps += 1;
+            continue;
+        }
+        if len == 0 {
+            let end = next_off.unwrap_or(off + 1);
+            return Some((out, end));
+        }
+        if len > 63 || off + 1 + (len as usize) > pkt.len() {
+            return None;
+        }
+        if !out.is_empty() {
+            if out.len() + 1 + (len as usize) > 253 {
+                return None;
+            }
+            out.push('.');
+        }
+        let label = core::str::from_utf8(&pkt[off + 1..off + 1 + (len as usize)]).ok()?;
+        out.push_str(label);
+        off += 1 + (len as usize);
+    }
+    None
+}
+
+enum DnsAnswer {
+    A([u8; 4], u32),
+    Cname(String),
+}
+
+fn parse_dns_reply(pkt: &[u8], expected_txid: u16) -> Option<DnsAnswer> {
     if pkt.len() < 12 {
         return None;
     }
@@ -117,6 +164,7 @@ fn parse_dns_a_reply(pkt: &[u8], expected_txid: u16) -> Option<([u8; 4], u32)> {
         off += 4; // QTYPE + QCLASS
     }
 
+    let mut first_cname: Option<String> = None;
     for _ in 0..an_count {
         off = skip_dns_name(pkt, off)?;
         if off + 10 > pkt.len() {
@@ -131,17 +179,45 @@ fn parse_dns_a_reply(pkt: &[u8], expected_txid: u16) -> Option<([u8; 4], u32)> {
             return None;
         }
         if rtype == 1 && rclass == 1 && rdlen == 4 {
-            return Some(([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]], ttl));
+            return Some(DnsAnswer::A([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]], ttl));
+        }
+        if rtype == 5 && rclass == 1 && first_cname.is_none() {
+            if let Some((cname, _)) = decode_dns_name(pkt, off) {
+                if !cname.is_empty() {
+                    first_cname = Some(cname);
+                }
+            }
         }
         off += rdlen;
     }
-    None
+    first_cname.map(DnsAnswer::Cname)
 }
 
-/// Resolves an IPv4 address for `hostname` using the DHCP-assigned/configured DNS server (`UDP :53`).
+/// Resolves an IPv4 address for `hostname` using configured DNS servers, with fallback to `1.1.1.1`/`8.8.8.8`.
 pub fn resolve_a(hostname: &str) -> Result<[u8; 4], &'static str> {
     let (cfg, epoch) = config_snapshot();
-    resolve(hostname, cfg.dns, 53, epoch)
+    let mut servers = [[0u8; 4]; 4];
+    let mut count = 0usize;
+    for cand in [cfg.dns, cfg.dns2] {
+        if cand != [0; 4] && !servers[..count].contains(&cand) {
+            servers[count] = cand;
+            count += 1;
+        }
+    }
+    if cfg.gateway != [0; 4] {
+        for pub_dns in [[1, 1, 1, 1], [8, 8, 8, 8]] {
+            if !servers[..count].contains(&pub_dns) && count < servers.len() {
+                servers[count] = pub_dns;
+                count += 1;
+            }
+        }
+    }
+    for &srv in &servers[..count] {
+        if let Ok(ip) = resolve(hostname, srv, 53, epoch) {
+            return Ok(ip);
+        }
+    }
+    Err("Timeout o fallo resolviendo registro A/CNAME en DNS")
 }
 
 /// Resolves an IPv4 address for `hostname` by sending an RFC 1035 UDP query to `dns_ip:dns_port`.
@@ -174,43 +250,56 @@ fn resolve(hostname: &str, dns_ip: [u8; 4], dns_port: u16, epoch: u64) -> Result
         }
     }
 
-    let txid = NEXT_TXID.fetch_add(1, Ordering::Relaxed) ^ ((read_tsc() & 0xFF) as u16);
-    let query = encode_dns_query(name, txid)?;
-    let sid = udp::create_socket().map_err(|_| "Sin socket UDP para consulta DNS")?;
-    if udp::connect(sid, dns_ip, dns_port).is_err() {
-        let _ = udp::close(sid);
-        return Err("No se pudo asociar el socket DNS");
-    }
-    DNS_QUERIES.fetch_add(1, Ordering::Relaxed);
-
-    let mut rx_buf = [0u8; 512];
+    let mut current = String::from(name);
     let mut resolved = None;
-    for _attempt in 0..2 {
-        if config_epoch() != epoch || udp::sendto(sid, &query, None).is_err() {
-            break;
+    for _hop in 0..4 {
+        let txid = NEXT_TXID.fetch_add(1, Ordering::Relaxed) ^ ((read_tsc() & 0xFF) as u16);
+        let query = encode_dns_query(&current, txid)?;
+        let sid = udp::create_socket().map_err(|_| "Sin socket UDP para consulta DNS")?;
+        if udp::connect(sid, dns_ip, dns_port).is_err() {
+            let _ = udp::close(sid);
+            return Err("No se pudo asociar el socket DNS");
         }
-        if let Ok((n, _, _)) = udp::recvfrom(sid, &mut rx_buf, false) {
-            if let Some((ip, ttl_sec)) = parse_dns_a_reply(&rx_buf[..n], txid) {
-                let ttl_ticks = (ttl_sec as u64).clamp(5, 300) * 100;
-                let mut cache = DNS_CACHE.lock();
-                if config_epoch() != epoch {
+        DNS_QUERIES.fetch_add(1, Ordering::Relaxed);
+
+        let mut rx_buf = [0u8; 512];
+        let mut answer = None;
+        for _attempt in 0..2 {
+            if config_epoch() != epoch || udp::sendto(sid, &query, None).is_err() {
+                break;
+            }
+            if let Ok((n, _, _)) = udp::recvfrom(sid, &mut rx_buf, false) {
+                if let Some(ans) = parse_dns_reply(&rx_buf[..n], txid) {
+                    answer = Some(ans);
                     break;
                 }
-                cache.insert(
-                    String::from(name),
-                    DnsCacheEntry {
-                        ip,
-                        expire_tick: now_tick.saturating_add(ttl_ticks),
-                        epoch,
-                        resolver: (dns_ip, dns_port),
-                    },
-                );
+            }
+        }
+        let _ = udp::close(sid);
+
+        match answer {
+            Some(DnsAnswer::A(ip, ttl_sec)) => {
+                let ttl_ticks = (ttl_sec as u64).clamp(5, 300) * 100;
+                let mut cache = DNS_CACHE.lock();
+                if config_epoch() == epoch {
+                    cache.insert(
+                        String::from(name),
+                        DnsCacheEntry {
+                            ip,
+                            expire_tick: now_tick.saturating_add(ttl_ticks),
+                            epoch,
+                            resolver: (dns_ip, dns_port),
+                        },
+                    );
+                }
                 resolved = Some(ip);
                 break;
             }
+            Some(DnsAnswer::Cname(next_name)) => {
+                current = next_name;
+            }
+            None => break,
         }
     }
-
-    let _ = udp::close(sid);
     resolved.ok_or("Timeout o fallo resolviendo registro A en DNS")
 }

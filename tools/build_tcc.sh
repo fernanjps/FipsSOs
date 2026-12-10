@@ -42,3 +42,16 @@ gcc -c -Os -nostdinc -I"$SYS_SRC/include" -fno-stack-protector -ffreestanding -f
 gcc -c -Os -nostdinc -I"$SYS_SRC/include" -fno-stack-protector -ffreestanding -fno-builtin -Wall -Wextra -Werror "$SYS_SRC/src/libc_io.c" -o "$SYS_OUT/libc_io.o"
 rm -f "$SYS_OUT/libc.a"
 ar rcs "$SYS_OUT/libc.a" "$SYS_OUT/libc_mem.o" "$SYS_OUT/libc_io.o"
+
+SDK_TCC_CFLAGS="-Os -nostdinc -I$SYS_SRC/include -I$ROOT_DIR/libs/libfips_c -I$ROOT_DIR/libs/libfips_net -I$ROOT_DIR/libs/libfips_gfx -fno-stack-protector -ffreestanding -fno-builtin -Wall -Wextra -Werror"
+gcc -c $SDK_TCC_CFLAGS "$ROOT_DIR/libs/libfips_c/fips_str.c" -o "$SYS_OUT/fips_str.o"
+gcc -c $SDK_TCC_CFLAGS "$ROOT_DIR/libs/libfips_net/fips_json.c" -o "$SYS_OUT/fips_json.o"
+gcc -c $SDK_TCC_CFLAGS "$ROOT_DIR/libs/libfips_gfx/fips_surface.c" -o "$SYS_OUT/fips_surface.o"
+gcc -c $SDK_TCC_CFLAGS "$ROOT_DIR/libs/libfips_gfx/fips_inflate.c" -o "$SYS_OUT/fips_inflate.o"
+gcc -c $SDK_TCC_CFLAGS "$ROOT_DIR/libs/libfips_gfx/fips_png.c" -o "$SYS_OUT/fips_png.o"
+gcc -c $SDK_TCC_CFLAGS "$SYS_SRC/src/fips_sys_tcc.c" -o "$SYS_OUT/fips_sys_tcc.o"
+rm -f "$SYS_OUT/libfips_sdk.a"
+ar rcs "$SYS_OUT/libfips_sdk.a" \
+    "$SYS_OUT/fips_str.o" "$SYS_OUT/fips_json.o" \
+    "$SYS_OUT/fips_surface.o" "$SYS_OUT/fips_inflate.o" \
+    "$SYS_OUT/fips_png.o" "$SYS_OUT/fips_sys_tcc.o"

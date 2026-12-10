@@ -35,10 +35,11 @@ pub(super) struct Reply {
     pub config: NetConfig,
 }
 
-pub(super) fn request(xid: u32, mac: [u8; 6], selection: Selection) -> [u8; 300] {
+pub(super) fn request(xid: u32, mac: [u8; 6], secs: u16, selection: Selection) -> [u8; 300] {
     let mut out = [0u8; 300];
     out[..3].copy_from_slice(&[1, 1, 6]);
     out[4..8].copy_from_slice(&xid.to_be_bytes());
+    out[8..10].copy_from_slice(&secs.to_be_bytes());
     out[10] = 0x80; // Broadcast replies until the address is assigned.
     out[28..34].copy_from_slice(&mac);
     out[236..HEADER_LEN].copy_from_slice(&COOKIE);
@@ -107,7 +108,7 @@ impl<'a> Options<'a> {
                 _ => {}
             }
         }
-        None // The field must be terminated by an End option.
+        self.kind.map(|_| ())
     }
 }
 
@@ -145,7 +146,11 @@ pub(super) fn parse_reply(
         opts.read(&header[44..108], false)?;
     }
 
-    let server = opts.server.filter(|&server| is_valid_unicast_ip(server))?;
+    let siaddr: [u8; 4] = header[20..24].try_into().ok()?;
+    let server = opts
+        .server
+        .or_else(|| is_valid_unicast_ip(siaddr).then_some(siaddr))
+        .filter(|&server| is_valid_unicast_ip(server))?;
     let (kind, default_mask) = match (opts.kind?, selection) {
         (kind, Selection::Offer) if kind == ReplyKind::Offer as u8 => {
             // In the absence of option 1, use the default mask for the address class.
@@ -183,11 +188,21 @@ pub(super) fn parse_reply(
         })?,
         None => [0; 4],
     };
-    let dns = match opts.dns {
-        Some(servers) => addresses(servers).find(|&dns| is_valid_unicast_ip(dns))?,
-        None => [0; 4],
-    };
-    let lease_secs = opts.lease.filter(|&lease| lease > 0)?;
+    let mut dns = [0u8; 4];
+    let mut dns2 = [0u8; 4];
+    if let Some(servers) = opts.dns {
+        for addr in addresses(servers) {
+            if is_valid_unicast_ip(addr) {
+                if dns == [0; 4] {
+                    dns = addr;
+                } else if dns2 == [0; 4] && addr != dns {
+                    dns2 = addr;
+                    break;
+                }
+            }
+        }
+    }
+    let lease_secs = opts.lease.filter(|&lease| lease > 0).unwrap_or(3600);
     Some(Reply {
         kind,
         config: NetConfig {
@@ -195,6 +210,7 @@ pub(super) fn parse_reply(
             netmask,
             gateway,
             dns,
+            dns2,
             dhcp_server: server,
             lease_secs,
             mode: NetMode::Dhcp,

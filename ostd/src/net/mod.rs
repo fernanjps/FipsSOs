@@ -13,6 +13,7 @@ pub mod loopback;
 pub mod r8169;
 pub mod r8169_regs;
 pub mod remote_shell;
+pub mod route;
 pub mod rtl8139;
 pub mod rx_dispatch;
 pub mod tcp_client;
@@ -28,6 +29,7 @@ pub use config::{
     current_gateway_ipv4, current_ipv4, current_netmask_ipv4, next_hop_ipv4,
     validate_static_config, NetConfig, NetMode,
 };
+pub use route::{arp_stats, resolve_next_hop};
 pub use remote_shell::*;
 pub use tcp_client::*;
 
@@ -59,7 +61,7 @@ pub fn poll_network_and_remote_console() {
     // HID input is delivered before entering the NIC and background-service lock paths.
     crate::bus::usb::xhci::poll_xhci_events();
     if hal::take_rx_pending() {
-        let _ = rx_dispatch::drain_nic_frames(16);
+        let _ = rx_dispatch::drain_nic_frames(64);
     }
     remote_shell::poll_remote_console_tcp();
     let hook = BG_NET_POLL_HOOK.try_lock().and_then(|g| *g);
@@ -122,6 +124,8 @@ impl NetPingResult {
                 rx_packets: 0,
                 tx_bytes: 0,
                 rx_bytes: 0,
+                tx_drops: 0,
+                rx_drops: 0,
             },
             local_ip: [0; 4],
             gateway_ip: [0; 4],
