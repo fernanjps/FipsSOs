@@ -50,6 +50,7 @@ constexpr size_t   kMaxClientWindows = 4;
 constexpr uint32_t kRpcPollMs = 5;
 struct Timespec { int64_t sec; int64_t nsec; };
 FipsWindow g_win_pool[kMaxClientWindows]{};
+FipsWindow* g_active_win = nullptr;
 uint8_t    g_tx_buf[FIPS_WM_MSG_MAX]{};
 uint8_t    g_rx_buf[FIPS_WM_MSG_MAX]{};
 
@@ -364,6 +365,7 @@ FipsWindow* fips_win_create(uint16_t width, uint16_t height, const char* title, 
     win->commit_seq  = 0U;
     win->resize_seq  = 0U;
     win->clip_seq    = 0U;
+    g_active_win     = win;
     return win;
 }
 
@@ -500,6 +502,16 @@ int fips_clipboard_get(FipsWindow* win, char* out_buf, uint32_t cap) {
     return static_cast<int>(copy_n);
 }
 
+int fips_clipboard_set_default(const char* text, uint32_t len) {
+    using namespace fipsos::wm;
+    return fips_clipboard_set(g_active_win, text, len);
+}
+
+int fips_clipboard_get_default(char* out_buf, uint32_t cap) {
+    using namespace fipsos::wm;
+    return fips_clipboard_get(g_active_win, out_buf, cap);
+}
+
 void fips_win_destroy(FipsWindow* win) {
     using namespace fipsos::wm;
     if (win == nullptr || win->in_use == 0U) return;
@@ -508,6 +520,15 @@ void fips_win_destroy(FipsWindow* win) {
     }
     disconnect_window(win);
     zero_mem(win, sizeof(FipsWindow));
+    if (g_active_win == win) {
+        g_active_win = nullptr;
+        for (size_t i = 0; i < kMaxClientWindows; ++i) {
+            if (g_win_pool[i].in_use != 0U) {
+                g_active_win = &g_win_pool[i];
+                break;
+            }
+        }
+    }
 }
 
 } // extern "C"

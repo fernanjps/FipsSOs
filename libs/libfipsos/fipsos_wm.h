@@ -18,8 +18,11 @@
 #define FIPS_WM_MAX_W            960U
 #define FIPS_WM_MIN_H            48U
 #define FIPS_WM_MAX_H            640U
-#define FIPS_WM_MSG_MAX           4096U
-#define FIPS_WM_CLIP_MAX         4064U
+#define FIPS_WM_MSG_MAX           16448U
+#define FIPS_WM_CLIP_MAX         16384U
+
+#define FIPS_IPC_CLIPBOARD_SET    FIPS_WM_OP_CLIPBOARD_SET
+#define FIPS_IPC_CLIPBOARD_GET    FIPS_WM_OP_CLIPBOARD_GET
 
 #define FIPS_WM_EV_RING_CAP      16U
 
@@ -212,10 +215,12 @@ int fips_win_resize(FipsWindow* win, uint16_t new_w, uint16_t new_h);
 
 /* Length excludes the terminating NUL. The wire carries only the text bytes. */
 int fips_clipboard_set(FipsWindow* win, const char* text, uint32_t len);
+int fips_clipboard_set_default(const char* text, uint32_t len);
 
 /* With cap == 0, returns the text length. Otherwise copies at most cap - 1 bytes and adds NUL.
  * A timeout or invalid reply closes the connection. Destroy the window to free its slot. */
 int fips_clipboard_get(FipsWindow* win, char* out_buf, uint32_t cap);
+int fips_clipboard_get_default(char* out_buf, uint32_t cap);
 
 void fips_win_destroy(FipsWindow* win);
 

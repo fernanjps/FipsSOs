@@ -87,10 +87,28 @@ pub fn map_cap_dma(dma: &DmaBuffer, offset: usize, len: usize, writable: bool) -
     map_cap_pages((0..len / PAGE_SIZE).map(|i| start + (i * PAGE_SIZE) as u64), writable)
 }
 
+/// Maps contiguous physical MMIO framebuffer memory (`phys_base..phys_base+byte_len`) into Ring 3.
+pub fn map_fb_mmio_to_user(phys_base: PhysAddr, byte_len: usize, writable: bool) -> Result<VirtAddr, &'static str> {
+    if phys_base == 0 || byte_len == 0 || (phys_base as usize % PAGE_SIZE) != 0 {
+        return Err("Direccion MMIO de framebuffer invalida");
+    }
+    let pages = byte_len.div_ceil(PAGE_SIZE);
+    let frames = (0..pages).map(|i| phys_base + (i * PAGE_SIZE) as u64);
+    map_cap_pages_with_flags(frames, writable, super::PTE_MMIO)
+}
+
 // Capability maps have independent lifetimes, including repeated maps of one DMA buffer.
 fn map_cap_pages(frames: impl ExactSizeIterator<Item = PhysAddr>, writable: bool) -> Result<VirtAddr, &'static str> {
+    map_cap_pages_with_flags(frames, writable, 0)
+}
+
+fn map_cap_pages_with_flags(
+    frames: impl ExactSizeIterator<Item = PhysAddr>,
+    writable: bool,
+    extra_flags: u64,
+) -> Result<VirtAddr, &'static str> {
     let size = frames.len().checked_mul(PAGE_SIZE).filter(|n| *n != 0).ok_or("Rango VMO invalido")?;
-    let flags = PTE_CAP_NX | if writable { 0 } else { PTE_CAP_RO };
+    let flags = extra_flags | PTE_CAP_NX | if writable { 0 } else { PTE_CAP_RO };
     let (base, installed) = with_active_vm_space(|space| {
         let mut base = space.next_mmap_vaddr;
         loop {
@@ -119,13 +137,16 @@ pub(super) fn install_shared_pages(
     base: VirtAddr, frames: impl Iterator<Item = PhysAddr>, writable: bool, executable: bool, flags: u64,
 ) -> usize {
     let _pages = COW_PAGE_LOCK.lock();
+    let is_mmio = (flags & super::PTE_MMIO) != 0;
     let mut installed = 0;
     for frame in frames {
         let va = base + installed as u64;
         if unsafe { map_user_4k_page_with_flags(va, frame, writable, executable, PTE_SHARED | flags) }.is_err() {
             break;
         }
-        inc_frame_ref(frame);
+        if !is_mmio {
+            inc_frame_ref(frame);
+        }
         installed += PAGE_SIZE;
     }
     installed

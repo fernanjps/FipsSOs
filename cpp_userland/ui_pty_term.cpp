@@ -468,6 +468,33 @@ void pty_term_send_str(const char* s) noexcept {
     fipsos::sys_write(static_cast<uint64_t>(s_pty.master_fd), s, str_len(s));
 }
 
+size_t pty_term_copy_last_line(char* out, size_t cap) noexcept {
+    if (!s_pty.active || out == nullptr || cap == 0) return 0;
+    out[0] = '\0';
+    const int hi = min_i(s_pty.line_count - 1, kPtyMaxLines - 1);
+    int fallback_row = -1;
+    size_t fallback_end = 0;
+    for (int r = hi; r >= 0; --r) {
+        int end = s_pty.cols;
+        while (end > 0 && (s_pty.lines[r][end - 1] == ' ' || s_pty.lines[r][end - 1] == '\0')) --end;
+        if (end == 0) continue;
+        if (fallback_row < 0) { fallback_row = r; fallback_end = static_cast<size_t>(end); }
+        const char last_ch = s_pty.lines[r][end - 1];
+        if ((last_ch == '$' || last_ch == '#') && end <= 24 && r > 0) continue;
+        const size_t n = (static_cast<size_t>(end) < cap - 1) ? static_cast<size_t>(end) : (cap - 1);
+        for (size_t i = 0; i < n; ++i) out[i] = s_pty.lines[r][i];
+        out[n] = '\0';
+        return n;
+    }
+    if (fallback_row >= 0) {
+        const size_t n = (fallback_end < cap - 1) ? fallback_end : (cap - 1);
+        for (size_t i = 0; i < n; ++i) out[i] = s_pty.lines[fallback_row][i];
+        out[n] = '\0';
+        return n;
+    }
+    return 0;
+}
+
 void pty_term_update_winsize(int win_w, int win_h) noexcept {
     int cols = 78, rows = 18;
     compute_dims(win_w, win_h, cols, rows);

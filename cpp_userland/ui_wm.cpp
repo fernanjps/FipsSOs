@@ -1,4 +1,5 @@
 #include "ui_wm.hpp"
+#include "ui_theme.hpp"
 #include "ui_split_dock.hpp"
 #include "ui_tray_popup.hpp"
 #include "ui_settings.hpp"
@@ -66,16 +67,17 @@ void wm_toggle_show_desktop() noexcept {
 
 void draw_window_chrome(const FloatingWindow& w, bool focused) noexcept {
     const UiThemePalette& pal = current_theme();
-    draw_soft_shadow(w.x, w.y, w.w, w.h, 10);
-    blend_round_rect(w.x, w.y, w.w, w.h, 10, pal.win_bg, 246);
+    const UnifiedThemeTokens t = unified_theme();
+    draw_soft_shadow(w.x, w.y, w.w, w.h, theme_metrics::kRadiusWindow);
+    blend_round_rect(w.x, w.y, w.w, w.h, theme_metrics::kRadiusWindow, pal.win_bg, 246);
 
     const uint32_t title_bg = focused ? pal.title_focused : pal.title_unfocused;
-    fill_round_rect(w.x + 1, w.y + 1, w.w - 2, 32, 9, title_bg);
+    fill_round_rect(w.x + 1, w.y + 1, w.w - 2, 32, theme_metrics::kRadiusWindow - 1, title_bg);
     fill_rect(w.x + 1, w.y + 24, w.w - 2, 9, title_bg);
     blend_rect(w.x + 10, w.y + 1, w.w - 20, 1, 0xFFFFFF, focused ? 38U : 20U);
-    fill_rect(w.x + 1, w.y + 33, w.w - 2, 1, focused ? pal.title_sep_focused : pal.title_sep_unfocused);
+    fill_rect(w.x + 1, w.y + 33, w.w - 2, 1, focused ? t.accent : t.divider);
 
-    stroke_round_rect(w.x, w.y, w.w, w.h, 10, focused ? pal.win_border_focused : pal.win_border_unfocused);
+    stroke_round_rect(w.x, w.y, w.w, w.h, theme_metrics::kRadiusWindow, focused ? t.border_focus : t.border_subtle);
 
     fill_round_rect(w.x + 12, w.y + 11, 10, 10, 3, focused ? w.accent_rgb : pal.text_secondary);
     draw_text(w.title, w.x + 28, w.y + 13, focused ? pal.text_primary : pal.text_secondary, w.x + w.w - 68);
@@ -83,8 +85,8 @@ void draw_window_chrome(const FloatingWindow& w, bool focused) noexcept {
     const int min_x = w.x + w.w - 58;
     const int btn_y = w.y + 6;
     const bool hov_min = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, min_x, btn_y, 24, 20);
-    fill_round_rect(min_x, btn_y, 24, 20, 5, hov_min ? pal.hover_fill : pal.card_bg);
-    stroke_round_rect(min_x, btn_y, 24, 20, 5, hov_min ? pal.accent_bright : pal.card_border);
+    fill_round_rect(min_x, btn_y, 24, 20, 5, hov_min ? t.bg_hover : t.bg_card);
+    stroke_round_rect(min_x, btn_y, 24, 20, 5, hov_min ? t.accent : t.border_subtle);
     fill_rect(min_x + 7, btn_y + 10, 10, 2, pal.text_primary);
 
     const int cls_x = w.x + w.w - 30;
@@ -463,6 +465,61 @@ int64_t exec_child_capturing(const char* prog, const char* const* argv, const ch
         sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 1ULL);
     }
     return rc;
+}
+
+void init_compositor_windows() noexcept {
+    const int margin_x = 24;
+    const int margin_y = 24;
+    const int half_w = (g_ui.screen_w - (margin_x * 2 + 16)) / 2;
+    const int half_h = (g_ui.taskbar_y - (margin_y * 2 + 16)) / 2;
+
+    g_ui.current_ws = 0;
+    g_ui.wins[0] = FloatingWindow{0, margin_x, margin_y, 684, 448, false, false, 0xF59E0B, "Monitor Kernel en Vivo (SMP | ext2 | PageCache | perf)", 0};
+    g_ui.wins[1] = FloatingWindow{1, margin_x + half_w + 16, margin_y, half_w, half_h, false, false, 0xA855F7, "Visor 3D Phong - FP32 SSE2", 0};
+    set_cstr(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), "Explorador (/home/user)");
+    g_ui.wins[2] = FloatingWindow{2, margin_x, margin_y + half_h + 16, half_w, half_h, false, false, 0xFBBF24, g_ui.exp_win_title, 0};
+    g_ui.wins[3] = FloatingWindow{3, margin_x + half_w + 16, margin_y + half_h + 16, half_w, half_h, false, false, 0xFB923C, "Centro de Aplicaciones & Red TCP", 0};
+    g_ui.wins[4] = FloatingWindow{4, 180, 96, 684, 410, false, false, 0xF59E0B, "Terminal FipSOs (PTY /dev/ptmx)", 0};
+    g_ui.wins[5] = FloatingWindow{5, 160, 82, 610, 386, false, false, 0xFBBF24, "Editor de C\xC3\xB3" "digo FipSOs (.c / .lua / .txt)", 0};
+    g_ui.wins[6] = FloatingWindow{6, 170, 88, 636, 404, false, false, 0xF43F5E, "Centro de Seguridad IA & Procesos", 0};
+    g_ui.wins[7] = FloatingWindow{7, max_i(32, (g_ui.screen_w - 576) / 2), max_i(28, (g_ui.taskbar_y - 420) / 2), 576, 420, false, false, 0xF59E0B, "Ajustes del Sistema & Personalizaci\xC3\xB3" "n", 0};
+    for (int i = CompositorState::kNativeWinCount; i < CompositorState::kWinCount; ++i) {
+        g_ui.wins[i] = FloatingWindow{i, 180, 90, 280, 220, false, false, 0xF59E0B, "", 0};
+        g_ui.z_order[i - CompositorState::kNativeWinCount] = i;
+    }
+    g_ui.z_order[8]  = 7;
+    g_ui.z_order[9]  = 6;
+    g_ui.z_order[10] = 5;
+    g_ui.z_order[11] = 4;
+    g_ui.z_order[12] = 0;
+    g_ui.z_order[13] = 1;
+    g_ui.z_order[14] = 3;
+    g_ui.z_order[15] = 2;
+
+    g_ui.yaw_rad      = 0.42f;
+    g_ui.pitch_rad    = -0.24f;
+    g_ui.light_dir[0] = -0.42f;
+    g_ui.light_dir[1] = -0.48f;
+    g_ui.light_dir[2] = 0.77f;
+    g_ui.palette_mode = 0U;
+
+    for (int i = 0; i < 24; ++i) {
+        g_ui.sparkline[i] = static_cast<uint8_t>(10 + ((i * 7) % 22));
+    }
+    g_ui.spark_head = 0U;
+    g_ui.appcenter_selected = 0;
+    for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
+    set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
+    set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v9.5 (Super=Inicio | 1-8 | Q TTY)");
+    g_ui.bat_capacity_pct = 0U;
+    g_ui.bat_present      = false;
+    g_ui.bat_ac_online    = true;
+    g_ui.bat_low          = false;
+    set_cstr(g_ui.bat_status, sizeof(g_ui.bat_status), "NotPresent");
+    set_cstr(g_ui.bat_profile, sizeof(g_ui.bat_profile), "balanced");
+    g_ui.ai_guard_raw[0]  = '\0';
+    g_ui.ai_guard_len     = 0;
 }
 
 } // namespace fipsos::ui

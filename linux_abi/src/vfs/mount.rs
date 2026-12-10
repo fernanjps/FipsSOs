@@ -195,6 +195,8 @@ impl CapabilityVfs {
             PATH_DEV_PTMX,
             super::audio_dev::PATH_DSP,
             super::gamepad_dev::PATH_JS0,
+            super::input_dev::PATH_EVENT0,
+            super::input_dev::PATH_EVENT1,
         ] {
             self.record_parent_dirs(dev_path);
             self.register_file(String::from(dev_path), kernel_objects::HandleId::null(), 0, true);

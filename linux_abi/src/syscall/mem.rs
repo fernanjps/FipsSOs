@@ -90,6 +90,20 @@ pub fn sys_mmap(
         Some(node)
     };
     if let Some(ref node) = file_node {
+        if node.path == crate::vfs::fb_dev::PATH_FB0 {
+            if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
+                return e;
+            }
+            if let Some(res) = crate::vfs::fb_dev::try_mmap_fb0(node, addr, len, prot, flags, offset) {
+                return match res {
+                    Ok(vaddr) => {
+                        crate::container::refresh_current_container_pages();
+                        vaddr as i64
+                    }
+                    Err(e) => e,
+                };
+            }
+        }
         if let Some(res) = super::file_mmap::try_mmap_regular_file(node, addr, len, prot, flags, offset) {
             return match res {
                 Ok(vaddr) => {

@@ -77,7 +77,7 @@ impl CapabilityVfs {
             );
             return Ok(note_text.len() as u64);
         }
-        if request == FB_IOCTL_GET_INFO || request == FBIOGET_VSCREENINFO || request == FB_IOCTL_GET_VSCREENINFO {
+        if request == FB_IOCTL_GET_VSCREENINFO {
             let (fb_w, fb_h, fb_pitch, fb_bpp) = ostd::fb_console::framebuffer_info();
             if arg != 0 {
                 let mut buf = [0u8; 64];

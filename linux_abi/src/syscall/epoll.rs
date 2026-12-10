@@ -180,6 +180,10 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
     if fd_u == FD_STDIN && node.is_device {
         return if ostd::arch::x86_64::keyboard::has_pending_key() { POLLIN } else { 0 };
     }
+    if let Some(dev_idx) = crate::vfs::input_dev::device_index(&node.path) {
+        ostd::arch::x86_64::input_events::poll_hardware();
+        return if ostd::arch::x86_64::input_events::has_pending(dev_idx) { POLLIN } else { 0 };
+    }
     if fd_u == FD_STDOUT || fd_u == FD_STDERR {
         return POLLOUT;
     }

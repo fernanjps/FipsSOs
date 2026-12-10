@@ -31,7 +31,7 @@ pub const FIPS_CAP_VMO_INFO: u64 = 18;
 
 const PROT_WRITE: u64 = 0x2;
 const PROT_EXEC: u64 = 0x4;
-const MAX_IPC_MSG_DATA: usize = 4096;
+const MAX_IPC_MSG_DATA: usize = 20480;
 const CHAN_MSG_DESC_BYTES: usize = 48;
 
 #[derive(Clone, Copy)]

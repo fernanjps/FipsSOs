@@ -57,6 +57,10 @@ pub(crate) const PTE_COW: u64 = 1 << 9;
 /// Shared Page Cache `MAP_SHARED` software PTE flag stored in x86_64 available bit 10.
 /// Preserved writable across `fork()` without downgrading to `PTE_COW`.
 pub(crate) const PTE_SHARED: u64 = 1 << 10;
+/// MMIO / physical framebuffer software PTE flag stored in x86_64 available bit 53.
+/// Never allocated from or returned to `frame::deallocate_frame`.
+pub(crate) const PTE_MMIO: u64 = 1 << 53;
+pub use shared_map::map_fb_mmio_to_user;
 
 /// Canonical Lower-Half User Space dynamic Heap base for `sys_brk` (`0x0200_0000`).
 pub const USER_HEAP_BASE_VADDR: VirtAddr = 0x0000_0000_0200_0000;

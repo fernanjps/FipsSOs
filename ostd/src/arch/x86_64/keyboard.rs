@@ -10,6 +10,8 @@ pub const PS2_STATUS_PORT: u16 = 0x64;
 /// without injecting control bytes into normal TTY streams.
 pub const GUI_EV_SUPER_TAP: u16 = 0x1001;
 pub const GUI_EV_SUPER_COMBO_BASE: u16 = 0x1100;
+pub const GUI_EV_CTRL_SHIFT_C: u16 = 0x1203;
+pub const GUI_EV_CTRL_SHIFT_V: u16 = 0x1216;
 
 const KEY_RING_CAPACITY: usize = 256;
 const GUI_EV_CAPACITY: usize = 64;
@@ -133,6 +135,7 @@ impl KeyboardState {
     }
 
     fn handle_scancode(&mut self, scancode: u8) -> Option<Waker> {
+        super::input_events::push_ps2_scancode(scancode);
         if scancode == 0xE0 {
             self.extended = true;
             return None;
@@ -147,20 +150,10 @@ impl KeyboardState {
                     self.right_alt = false;
                 } else if make == 0x1D {
                     self.right_ctrl = false;
-                } else if make == 0x5B {
-                    self.left_super = false;
-                    if !self.right_super {
-                        if !self.super_combo_used {
-                            self.push_gui_ev(GUI_EV_SUPER_TAP);
-                        }
-                        self.super_combo_used = false;
-                    }
-                } else if make == 0x5C {
-                    self.right_super = false;
-                    if !self.left_super {
-                        if !self.super_combo_used {
-                            self.push_gui_ev(GUI_EV_SUPER_TAP);
-                        }
+                } else if make == 0x5B || make == 0x5C {
+                    if make == 0x5B { self.left_super = false; } else { self.right_super = false; }
+                    if !self.left_super && !self.right_super {
+                        if !self.super_combo_used { self.push_gui_ev(GUI_EV_SUPER_TAP); }
                         self.super_combo_used = false;
                     }
                 }
@@ -361,10 +354,19 @@ impl KeyboardState {
                     }
                 }
 
-                if (self.left_ctrl || self.right_ctrl) && ch.is_ascii_alphabetic() {
-                    ch = (ch.to_ascii_lowercase() - b'a') + 1;
-                } else if (self.left_ctrl || self.right_ctrl) && matches!(ch, b'1'..=b'4') {
-                    ch = 0x81 + (ch - b'1');
+                if self.left_ctrl || self.right_ctrl {
+                    if (self.left_shift || self.right_shift) && matches!(ch, b'c' | b'C' | b'v' | b'V') {
+                        self.push_gui_ev(if matches!(ch, b'c' | b'C') {
+                            GUI_EV_CTRL_SHIFT_C
+                        } else {
+                            GUI_EV_CTRL_SHIFT_V
+                        });
+                        return None;
+                    } else if ch.is_ascii_alphabetic() {
+                        ch = (ch.to_ascii_lowercase() - b'a') + 1;
+                    } else if matches!(ch, b'1'..=b'4') {
+                        ch = 0x81 + (ch - b'1');
+                    }
                 }
 
                 if code == 0x3F && !shift && !self.left_ctrl && !self.right_ctrl {

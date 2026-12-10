@@ -184,7 +184,13 @@ void open_explorer_at(const char* preferred_dir) noexcept {
         fipsos::sys_close(static_cast<uint64_t>(dfd));
         set_cstr(g_ui.exp_dir, sizeof(g_ui.exp_dir), preferred_dir);
     } else {
-        set_cstr(g_ui.exp_dir, sizeof(g_ui.exp_dir), "/mnt/fat0");
+        const int64_t fat = fipsos::sys_openat(fipsos::AT_FDCWD, "/mnt/fat0", fipsos::O_RDONLY, 0);
+        if (fat >= 0) {
+            fipsos::sys_close(static_cast<uint64_t>(fat));
+            set_cstr(g_ui.exp_dir, sizeof(g_ui.exp_dir), "/mnt/fat0");
+        } else {
+            set_cstr(g_ui.exp_dir, sizeof(g_ui.exp_dir), "/home/user");
+        }
     }
     explorer_load_directory(g_ui.exp_dir);
     open_window_instant(2);

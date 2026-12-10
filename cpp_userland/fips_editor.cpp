@@ -223,7 +223,7 @@ void ed_new_file(const char* dir) noexcept {
     if (needs_slash) p = cat_str(cand, sizeof(cand), p, "/");
     cat_str(cand, sizeof(cand), p, filename);
     if (!ed_open_file(cand)) return;
-    set_str(g_ed.lines[0], kMaxCols, "FipSOs v9.4.1 Editor Externo");
+    set_str(g_ed.lines[0], kMaxCols, "FipSOs v9.5 Editor Externo");
     g_ed.cur_col = static_cast<int>(slen(g_ed.lines[0]));
     g_ed.scroll_row = 0;
     g_ed.dirty = true;
@@ -232,8 +232,8 @@ void ed_new_file(const char* dir) noexcept {
 
 void ed_copy_line() noexcept {
     const char* ln = g_ed.lines[g_ed.cur_row];
-    const uint32_t n = static_cast<uint32_t>(slen(ln));
-    if (fips_clipboard_set(g_ed.win, ln, n) == 0) {
+    const size_t n = slen(ln);
+    if (fips_clipboard_set(ln, n) == 0) {
         set_str(g_ed.status, sizeof(g_ed.status), "Copiado via IPC");
         fips_log_str("[fips_editor.elf] CLIP_SET text=");
         fips_log_str(ln);
@@ -242,7 +242,7 @@ void ed_copy_line() noexcept {
 }
 
 void ed_paste_clip() noexcept {
-    const int n = fips_clipboard_get(g_ed.win, g_clip_buf, sizeof(g_clip_buf));
+    const int n = fips_clipboard_get(g_clip_buf, sizeof(g_clip_buf));
     if (n < 0) return;
     char* ln = g_ed.lines[g_ed.cur_row];
     const int cur_len = static_cast<int>(slen(ln));

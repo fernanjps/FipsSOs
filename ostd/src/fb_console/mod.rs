@@ -20,6 +20,12 @@ pub(crate) static LOCKFREE_FB_WIDTH: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static LOCKFREE_FB_HEIGHT: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static LOCKFREE_FB_PITCH_PIXELS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static DESKTOP_MODE: AtomicBool = AtomicBool::new(false);
+static FB_RED_SHIFT: AtomicUsize = AtomicUsize::new(16);
+static FB_RED_SIZE: AtomicUsize = AtomicUsize::new(8);
+static FB_GREEN_SHIFT: AtomicUsize = AtomicUsize::new(8);
+static FB_GREEN_SIZE: AtomicUsize = AtomicUsize::new(8);
+static FB_BLUE_SHIFT: AtomicUsize = AtomicUsize::new(0);
+static FB_BLUE_SIZE: AtomicUsize = AtomicUsize::new(8);
 
 pub struct FramebufferConsole {
     fb_addr: usize,
@@ -308,6 +314,125 @@ pub fn framebuffer_info() -> (usize, usize, usize, usize) {
     } else {
         (1280, 800, 5120, 32)
     }
+}
+
+/// Extended linear framebuffer geometry and RGB bitfield masks.
+#[derive(Clone, Copy, Debug)]
+pub struct FbGeometry {
+    pub width: usize,
+    pub height: usize,
+    pub pitch_bytes: usize,
+    pub bpp: usize,
+    pub smem_len: usize,
+    pub red_offset: u8,
+    pub red_len: u8,
+    pub green_offset: u8,
+    pub green_len: u8,
+    pub blue_offset: u8,
+    pub blue_len: u8,
+}
+
+/// Records hardware pixel channel masks reported by Limine during boot.
+pub fn init_color_masks(
+    red_shift: u8,
+    red_size: u8,
+    green_shift: u8,
+    green_size: u8,
+    blue_shift: u8,
+    blue_size: u8,
+) {
+    if red_size > 0 {
+        FB_RED_SHIFT.store(red_shift as usize, Ordering::Release);
+        FB_RED_SIZE.store(red_size as usize, Ordering::Release);
+    }
+    if green_size > 0 {
+        FB_GREEN_SHIFT.store(green_shift as usize, Ordering::Release);
+        FB_GREEN_SIZE.store(green_size as usize, Ordering::Release);
+    }
+    if blue_size > 0 {
+        FB_BLUE_SHIFT.store(blue_shift as usize, Ordering::Release);
+        FB_BLUE_SIZE.store(blue_size as usize, Ordering::Release);
+    }
+}
+
+/// Returns the linear framebuffer geometry and RGB channel bitfields.
+pub fn framebuffer_geometry() -> FbGeometry {
+    let (width, height, pitch_bytes, bpp) = framebuffer_info();
+    FbGeometry {
+        width,
+        height,
+        pitch_bytes,
+        bpp,
+        smem_len: pitch_bytes.saturating_mul(height),
+        red_offset: FB_RED_SHIFT.load(Ordering::Acquire) as u8,
+        red_len: FB_RED_SIZE.load(Ordering::Acquire) as u8,
+        green_offset: FB_GREEN_SHIFT.load(Ordering::Acquire) as u8,
+        green_len: FB_GREEN_SIZE.load(Ordering::Acquire) as u8,
+        blue_offset: FB_BLUE_SHIFT.load(Ordering::Acquire) as u8,
+        blue_len: FB_BLUE_SIZE.load(Ordering::Acquire) as u8,
+    }
+}
+
+/// Returns the physical base address and byte span of the linear framebuffer.
+pub fn framebuffer_phys_and_size() -> Option<(usize, usize)> {
+    let vaddr = LOCKFREE_FB_ADDR.load(Ordering::Acquire);
+    let geom = framebuffer_geometry();
+    if vaddr == 0 || geom.smem_len == 0 {
+        return None;
+    }
+    let hhdm = crate::mm::hhdm_offset() as usize;
+    let phys = if vaddr >= hhdm { vaddr - hhdm } else { vaddr };
+    Some((phys, geom.smem_len))
+}
+
+/// Safely reads bytes from the linear framebuffer at `offset` into `dst`.
+pub fn read_fb_bytes(offset: usize, dst: &mut [u8]) -> usize {
+    let base = LOCKFREE_FB_ADDR.load(Ordering::Acquire);
+    let total = framebuffer_geometry().smem_len;
+    if base == 0 || offset >= total || dst.is_empty() {
+        return 0;
+    }
+    let n = dst.len().min(total - offset);
+    let mut done = 0;
+    while done < n {
+        let addr = base + offset + done;
+        if (addr & 3) == 0 && done + 4 <= n {
+            // SAFETY: `addr` is 4-byte aligned inside `[base, base + total)`.
+            let word = unsafe { core::ptr::read_volatile(addr as *const u32) };
+            dst[done..done + 4].copy_from_slice(&word.to_le_bytes());
+            done += 4;
+        } else {
+            // SAFETY: `addr` lies inside `[base, base + total)`.
+            dst[done] = unsafe { core::ptr::read_volatile(addr as *const u8) };
+            done += 1;
+        }
+    }
+    n
+}
+
+/// Safely writes bytes from `src` into the linear framebuffer at `offset`.
+pub fn write_fb_bytes(offset: usize, src: &[u8]) -> usize {
+    let base = LOCKFREE_FB_ADDR.load(Ordering::Acquire);
+    let total = framebuffer_geometry().smem_len;
+    if base == 0 || offset >= total || src.is_empty() {
+        return 0;
+    }
+    let n = src.len().min(total - offset);
+    let mut done = 0;
+    while done < n {
+        let addr = base + offset + done;
+        if (addr & 3) == 0 && done + 4 <= n {
+            let word = u32::from_le_bytes([src[done], src[done + 1], src[done + 2], src[done + 3]]);
+            // SAFETY: `addr` is 4-byte aligned inside `[base, base + total)`.
+            unsafe { core::ptr::write_volatile(addr as *mut u32, word) };
+            done += 4;
+        } else {
+            // SAFETY: `addr` lies inside `[base, base + total)`.
+            unsafe { core::ptr::write_volatile(addr as *mut u8, src[done]) };
+            done += 1;
+        }
+    }
+    n
 }
 
 

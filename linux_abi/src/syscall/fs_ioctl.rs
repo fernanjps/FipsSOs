@@ -13,6 +13,42 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             return e;
         }
     }
+    if crate::vfs::fb_dev::is_standard_fb_ioctl(request) {
+        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        if node.path != crate::vfs::fb_dev::PATH_FB0 {
+            return -25;
+        }
+        if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
+            return e;
+        }
+        return crate::vfs::fb_dev::ioctl_fb0(request, arg).map_or_else(|e| e, |v| v as i64);
+    }
+    if request == crate::vfs::FB_IOCTL_MAP_BACKBUF {
+        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        if node.path != crate::vfs::fb_dev::PATH_FB0 {
+            return -25;
+        }
+        if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
+            return e;
+        }
+        let (fb_w, fb_h, fb_pitch, _) = ostd::fb_console::framebuffer_info();
+        let full = fb_h.saturating_mul(fb_pitch).max(fb_w.saturating_mul(fb_h).saturating_mul(4));
+        let req_bytes = if arg > 0 && (arg as usize) <= full { arg as usize } else { full };
+        let aligned = req_bytes.div_ceil(4096) * 4096;
+        return crate::vfs::CapabilityVfs::mmap(0, aligned, 0x3, crate::vfs::MAP_SHARED, FD_FB0, 0)
+            .map_or_else(|e| e, |v| v as i64);
+    }
+    if crate::vfs::input_dev::is_evdev_ioctl(request) {
+        let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };
+        let Some(dev_idx) = crate::vfs::input_dev::device_index(&node.path) else { return -25; };
+        if (node.flags & 3) == 1 {
+            return -9;
+        }
+        if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
+            return e;
+        }
+        return crate::vfs::input_dev::ioctl_evdev(dev_idx, request, arg).map_or_else(|e| e, |v| v as i64);
+    }
 
     if request == crate::vfs::FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY {
         reclaim_dead_process_fds();

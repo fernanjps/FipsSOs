@@ -144,7 +144,7 @@ void terminal_init() noexcept {
     g_ui.term_input_len  = 0;
     g_ui.term_line_count = 0;
     g_ui.term_scroll     = 0;
-    terminal_append_line("FipSOs v9.4.1 Terminal Integrada (PTY /dev/ptmx | fips-cc | /mnt/fat0 | /mnt/ext2)");
+    terminal_append_line("FipSOs v9.5 Terminal Integrada (PTY /dev/ptmx | fips-cc | /mnt/fat0 | /mnt/ext2)");
     terminal_append_line("Escribe 'help' para comandos o 'lua'/'tcc'/'ls'/'theme'.");
 }
 
@@ -310,34 +310,65 @@ void terminal_exec_command(const char* cmdline) noexcept {
     refresh_kernel_telemetry();
 }
 
+void terminal_clipboard_copy() noexcept {
+    if (pty_term_is_active()) {
+        char buf[128]{};
+        const size_t n = pty_term_copy_last_line(buf, sizeof(buf));
+        clipboard_set(buf, n);
+    } else if (g_ui.term_input_len > 0) {
+        clipboard_set_cstr(g_ui.term_input);
+    } else if (g_ui.term_line_count > 0) {
+        clipboard_set_cstr(g_ui.term_lines[g_ui.term_line_count - 1]);
+    } else {
+        clipboard_clear();
+    }
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Terminal: copiado (Ctrl+Shift+C)");
+}
+
+void terminal_clipboard_paste() noexcept {
+    size_t clen = 0;
+    const char* clip = clipboard_get_logged(&clen);
+    if (clip == nullptr || clen == 0) return;
+    static char paste_buf[1024];
+    size_t plen = 0;
+    for (size_t i = 0; i < clen && plen + 1 < sizeof(paste_buf); ++i) {
+        const uint8_t ch = static_cast<uint8_t>(clip[i]);
+        if (ch >= 0x20U && ch < 0x7FU) {
+            paste_buf[plen++] = static_cast<char>(ch);
+        } else if (ch == '\t' || ch == '\n') {
+            paste_buf[plen++] = (ch == '\n' && !pty_term_is_active()) ? ' ' : static_cast<char>(ch);
+        }
+    }
+    paste_buf[plen] = '\0';
+    if (plen == 0) return;
+    if (pty_term_is_active()) {
+        pty_term_send_str(paste_buf);
+    } else {
+        for (size_t i = 0; i < plen; ++i) {
+            if (g_ui.term_input_len + 1 < static_cast<int>(sizeof(g_ui.term_input))) {
+                g_ui.term_input[g_ui.term_input_len++] = paste_buf[i];
+                g_ui.term_input[g_ui.term_input_len] = '\0';
+            }
+        }
+    }
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Terminal: pegado (Ctrl+Shift+V)");
+}
+
 void terminal_handle_key(uint8_t key) noexcept {
     if (pty_term_is_active()) {
         if (key == 0x16U) { // Ctrl+V: pegar en el PTY
-            pty_term_send_str(clipboard_get());
+            terminal_clipboard_paste();
             return;
         }
         pty_term_send_key(key);
         return;
     }
-    if (key == 0x03U) { // Ctrl+C: copiar entrada actual o ultima linea
-        if (g_ui.term_input_len > 0) {
-            clipboard_set_cstr(g_ui.term_input);
-        } else if (g_ui.term_line_count > 0) {
-            clipboard_set_cstr(g_ui.term_lines[g_ui.term_line_count - 1]);
-        }
+    if (key == 0x03U) { // Ctrl+C (fallback sin PTY): copiar entrada/linea
+        terminal_clipboard_copy();
         return;
     }
     if (key == 0x16U) { // Ctrl+V: pegar en la entrada
-        const char* clip = clipboard_get();
-        const size_t clen = clipboard_len();
-        for (size_t i = 0; i < clen; ++i) {
-            const uint8_t ch = static_cast<uint8_t>(clip[i]);
-            if (ch >= 0x20U && ch < 0x7FU &&
-                g_ui.term_input_len + 1 < static_cast<int>(sizeof(g_ui.term_input))) {
-                g_ui.term_input[g_ui.term_input_len++] = static_cast<char>(ch);
-                g_ui.term_input[g_ui.term_input_len] = '\0';
-            }
-        }
+        terminal_clipboard_paste();
         return;
     }
     if (key == '\n' || key == '\r') {

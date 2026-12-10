@@ -102,8 +102,8 @@ impl MouseState {
     }
 
     /// Processes a single byte from the 3-byte PS/2 mouse packet stream `[flags, dx, dy]`.
-    /// Returns `Some((x, y, buttons))` whenever a complete 3-byte packet commits.
-    fn feed_byte(&mut self, byte: u8) -> Option<(usize, usize, u8)> {
+    /// Returns `Some((x, y, buttons, dx, dy, prev_buttons))` whenever a complete 3-byte packet commits.
+    fn feed_byte(&mut self, byte: u8) -> Option<(usize, usize, u8, i32, i32, u8)> {
         match self.cycle {
             0 => {
                 // Bit 3 (0x08) must be 1 in a valid PS/2 byte-0 header; ignore X/Y overflow packets (0xC0)
@@ -134,6 +134,7 @@ impl MouseState {
                 self.x = (self.x + dx).clamp(0, self.max_x);
                 self.y = (self.y - dy_ps2).clamp(0, self.max_y);
 
+                let prev_buttons = self.buttons;
                 let new_buttons = flags & 0x07;
                 if (new_buttons & !self.buttons) != 0 {
                     self.click_count = self.click_count.wrapping_add(1);
@@ -141,15 +142,16 @@ impl MouseState {
                 self.buttons = new_buttons;
                 self.event_seq = self.event_seq.wrapping_add(1);
 
-                Some((self.x as usize, self.y as usize, self.buttons))
+                Some((self.x as usize, self.y as usize, self.buttons, dx, -dy_ps2, prev_buttons))
             }
         }
     }
 
-    fn apply_delta(&mut self, dx: i32, dy: i32, buttons: u8) -> (usize, usize, u8, MouseSnapshot) {
+    fn apply_delta(&mut self, dx: i32, dy: i32, buttons: u8) -> (usize, usize, u8, u8, MouseSnapshot) {
         self.x = (self.x + dx).clamp(0, self.max_x);
         self.y = (self.y + dy).clamp(0, self.max_y);
 
+        let prev_buttons = self.buttons;
         let clean_buttons = buttons & 0x07;
         if (clean_buttons & !self.buttons) != 0 {
             self.click_count = self.click_count.wrapping_add(1);
@@ -158,7 +160,7 @@ impl MouseState {
         self.event_seq = self.event_seq.wrapping_add(1);
 
         let snap = self.snapshot();
-        (self.x as usize, self.y as usize, self.buttons, snap)
+        (self.x as usize, self.y as usize, self.buttons, prev_buttons, snap)
     }
 }
 
@@ -240,7 +242,8 @@ pub(crate) fn process_packet_byte(byte: u8) {
         None
     };
 
-    if let Some((x, y, buttons)) = committed {
+    if let Some((x, y, buttons, dx, dy, prev_btn)) = committed {
+        super::input_events::push_mouse_event(dx, dy, prev_btn, buttons);
         if crate::fb_console::is_desktop_mode() {
             crate::fb_console::draw_mouse_cursor_overlay(x, y, buttons);
         }
@@ -291,7 +294,8 @@ pub fn poll_state() -> MouseSnapshot {
 
 /// Injects a decoded USB HID Boot Mouse report (`buttons`, `dx`, `dy`, `wheel`) into the global pointer queue.
 pub fn inject_usb_hid_report(buttons: u8, dx: i8, dy: i8, _wheel: i8) -> MouseSnapshot {
-    let (x, y, btn, snap) = MOUSE.lock().apply_delta(dx as i32, dy as i32, buttons);
+    let (x, y, btn, prev_btn, snap) = MOUSE.lock().apply_delta(dx as i32, dy as i32, buttons);
+    super::input_events::push_mouse_event(dx as i32, dy as i32, prev_btn, btn);
     if crate::fb_console::is_desktop_mode() {
         crate::fb_console::draw_mouse_cursor_overlay(x, y, btn);
     }
@@ -301,7 +305,8 @@ pub fn inject_usb_hid_report(buttons: u8, dx: i8, dy: i8, _wheel: i8) -> MouseSn
 /// Injects a synthetic relative pointer movement `(dx, dy)` and button mask (`left=1, right=2, middle=4`)
 /// so pointer events and clicks can also be tested from keyboard/console without host mouse grab.
 pub fn inject_synthetic_mouse_step(dx: i16, dy: i16, buttons: u8) -> MouseSnapshot {
-    let (x, y, btn, snap) = MOUSE.lock().apply_delta(dx as i32, dy as i32, buttons);
+    let (x, y, btn, prev_btn, snap) = MOUSE.lock().apply_delta(dx as i32, dy as i32, buttons);
+    super::input_events::push_mouse_event(dx as i32, dy as i32, prev_btn, btn);
     crate::fb_console::draw_mouse_cursor_overlay(x, y, btn);
     snap
 }

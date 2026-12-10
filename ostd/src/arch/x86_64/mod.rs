@@ -6,6 +6,7 @@ pub mod fpu;
 pub mod gdt;
 pub mod idt;
 pub mod ioapic;
+pub mod input_events;
 pub mod irq;
 pub mod keyboard;
 pub mod mouse;

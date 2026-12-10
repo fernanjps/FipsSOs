@@ -110,7 +110,7 @@ fn destroy_registered_space(pml4_phys: PhysAddr, token: Option<super::VmSpaceTok
                         continue;
                     }
                     let leaf_frame = pt_entry & PTE_ADDR_MASK;
-                    if leaf_frame != 0 {
+                    if leaf_frame != 0 && (pt_entry & super::PTE_MMIO) == 0 {
                         deallocate_frame(leaf_frame);
                     }
                 }
@@ -277,7 +277,9 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
                         let leaf_flags = parent_pt_e & !PTE_ADDR_MASK;
 
                         if parent_leaf_frame != 0 && (leaf_flags & PTE_SHARED) != 0 {
-                            let _ = inc_frame_ref(parent_leaf_frame);
+                            if (leaf_flags & super::PTE_MMIO) == 0 {
+                                let _ = inc_frame_ref(parent_leaf_frame);
+                            }
                             unsafe {
                                 core::ptr::write_volatile(
                                     child_pt_ptr.add(pt_idx),

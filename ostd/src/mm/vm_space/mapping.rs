@@ -339,7 +339,7 @@ fn unmap_user_pages_inner(
                 unsafe {
                     core::arch::asm!("invlpg [{}]", in(reg) page_vaddr, options(nostack, preserves_flags));
                 }
-                if leaf_frame != 0 {
+                if leaf_frame != 0 && (pt_entry & super::PTE_MMIO) == 0 {
                     frames_to_free.push(leaf_frame);
                 }
             }

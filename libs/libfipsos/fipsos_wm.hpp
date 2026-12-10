@@ -74,3 +74,13 @@ void    log_u64(uint64_t v) noexcept;
 void    log_i64(int64_t v) noexcept;
 
 } // namespace fipsos::wm
+
+inline int fips_clipboard_set(const char* text, size_t len) noexcept {
+    const uint32_t clamped = (len > FIPS_WM_CLIP_MAX) ? FIPS_WM_CLIP_MAX : static_cast<uint32_t>(len);
+    return fips_clipboard_set_default(text, clamped);
+}
+
+inline int fips_clipboard_get(char* out, size_t cap) noexcept {
+    const uint32_t clamped = (cap > 0xFFFFFFFFU) ? 0xFFFFFFFFU : static_cast<uint32_t>(cap);
+    return fips_clipboard_get_default(out, clamped);
+}

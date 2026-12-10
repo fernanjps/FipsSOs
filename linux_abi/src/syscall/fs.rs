@@ -53,6 +53,14 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
             if proc_node.is_none() || node.flags & 3 == 1 { return -9; }
             return crate::vfs::gamepad_dev::transfer_read(user_buf_vaddr, len);
         }
+        if node.path == crate::vfs::fb_dev::PATH_FB0 {
+            if let Err(e) = super::sandbox::check_raw_fb_sandbox() { return e as isize; }
+            return crate::vfs::fb_dev::handle_fd_rw(slot, fd, proc_node, &node, user_buf_vaddr, len, false);
+        }
+        if let Some(dev_idx) = crate::vfs::input_dev::device_index(&node.path) {
+            if proc_node.is_none() || (node.flags & 3) == 1 { return -9; }
+            return crate::vfs::input_dev::transfer_read(dev_idx, user_buf_vaddr, len, (node.status_flags() & 0x800) != 0);
+        }
     }
 
     if len == 0 {
@@ -363,6 +371,10 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
             if proc_node.is_none() || node.flags & 3 == 0 { return -9; }
             return crate::vfs::audio_dev::transfer(user_buf_vaddr, len, true);
         }
+        if node.path == crate::vfs::fb_dev::PATH_FB0 {
+            if let Err(e) = super::sandbox::check_raw_fb_sandbox() { return e as isize; }
+            return crate::vfs::fb_dev::handle_fd_rw(slot, fd, proc_node, &node, user_buf_vaddr, len, true);
+        }
     }
 
     if len == 0 {
@@ -521,6 +533,19 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     let proc_node = get_process_node(slot, fd);
     if proc_node.as_ref().is_some_and(|node| node.eventfd.is_some()) {
         return -29;
+    }
+    if let Some(pnode) = proc_node.clone() {
+        if pnode.path == crate::vfs::fb_dev::PATH_FB0 {
+            let next = crate::vfs::fb_dev::lseek_fb0(pnode.position(), offset, whence);
+            if next >= 0 {
+                pnode.seek_to(next as usize);
+                update_process_node(slot, fd, pnode);
+            }
+            return next;
+        }
+        if crate::vfs::input_dev::device_index(&pnode.path).is_some() {
+            return -29;
+        }
     }
     if let Some(pnode) = process_only_regular_node(slot, fd, &proc_node) {
         let vfs = GLOBAL_VFS.lock();

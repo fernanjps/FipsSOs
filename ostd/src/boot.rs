@@ -228,6 +228,14 @@ pub fn init() {
     if quiet {
         crate::fb_console::splash::SPLASH_ACTIVE.store(true, Ordering::Release);
     }
+    crate::fb_console::init_color_masks(
+        framebuffer.red_mask_shift(),
+        framebuffer.red_mask_size(),
+        framebuffer.green_mask_shift(),
+        framebuffer.green_mask_size(),
+        framebuffer.blue_mask_shift(),
+        framebuffer.blue_mask_size(),
+    );
     crate::fb_console::init(fb_ptr, width, height, pitch, bpp);
     if quiet {
         crate::fb_console::begin_boot_splash(12, "Inicializando memoria y MMU...");

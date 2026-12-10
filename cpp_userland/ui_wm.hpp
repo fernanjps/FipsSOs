@@ -8,6 +8,7 @@ void focus_window(int wid) noexcept;
 void open_window_instant(int wid) noexcept;
 int64_t exec_child_capturing(const char* prog, const char* const* argv, const char* log_path, bool append, bool detach_stdin = true) noexcept;
 void switch_workspace(int ws) noexcept;
+void init_compositor_windows() noexcept;
 
 void draw_window_chrome(const FloatingWindow& w, bool focused) noexcept;
 void draw_win_sphere(const FloatingWindow& w, bool focused) noexcept;

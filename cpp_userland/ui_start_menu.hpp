@@ -12,6 +12,7 @@ void draw_start_menu() noexcept;
 void draw_quick_menu() noexcept;
 
 bool start_menu_handle_key(uint8_t key) noexcept;
+bool start_menu_handle_arrow(char dir) noexcept;
 bool start_menu_handle_left_click(int mx, int my) noexcept;
 bool quick_menu_handle_left_click(int mx, int my) noexcept;
 void start_menu_update_hover(int mx, int my) noexcept;

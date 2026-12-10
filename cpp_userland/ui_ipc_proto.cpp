@@ -192,8 +192,9 @@ void handle_clipboard_set(int idx, const uint8_t* payload, uint32_t psz) noexcep
 void handle_clipboard_get(int idx) noexcept {
     const ExtClientSlot& s = g_ext[idx];
     const uint32_t wid = static_cast<uint32_t>(CompositorState::kNativeWinCount + idx);
-    const char* txt = clipboard_get();
-    const uint32_t len = static_cast<uint32_t>(clipboard_len());
+    size_t clip_n = 0;
+    const char* txt = clipboard_get_logged(&clip_n);
+    const uint32_t len = static_cast<uint32_t>(clip_n);
     const fipsos::wm::FipsWmClipHeader ch{len, clipboard_seq()};
     copy_bytes(g_clip_tx, &ch, sizeof(ch));
     if (len > 0U) {

@@ -6,6 +6,7 @@ namespace fipsos::ui {
 // VFS Real File Explorer (/mnt/fat0, /disk, /bin, /usr/include)
 void explorer_load_directory(const char* path) noexcept;
 void explorer_switch_dir_tab(int tab_idx) noexcept;
+void explorer_go_up() noexcept;
 void explorer_select_entry(int idx) noexcept;
 void explorer_cycle_file() noexcept;
 void explorer_step(int delta) noexcept;

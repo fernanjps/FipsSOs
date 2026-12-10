@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "fipsos_fb_abi.hpp"
 
 namespace fipsos {
 
@@ -26,6 +27,7 @@ constexpr uint64_t SYS_REBOOT      = 169;
 constexpr uint64_t SYS_GETDENTS64  = 217;
 constexpr uint64_t SYS_CLOCK_GETTIME = 228;
 constexpr uint64_t SYS_OPENAT      = 257;
+constexpr uint64_t SYS_NEWFSTATAT  = 262;
 constexpr uint64_t SYS_SOCKET       = 41;
 constexpr uint64_t SYS_CONNECT      = 42;
 constexpr uint64_t SYS_SENDTO       = 44;
@@ -68,24 +70,10 @@ constexpr uint64_t MAP_ANONYMOUS   = 0x20;
 
 constexpr uint32_t GUI_EV_SUPER_TAP        = 0x1001U;
 constexpr uint32_t GUI_EV_SUPER_COMBO_BASE = 0x1100U;
+constexpr uint32_t GUI_EV_CTRL_SHIFT_C     = 0x1203U;
+constexpr uint32_t GUI_EV_CTRL_SHIFT_V     = 0x1216U;
 
-constexpr uint64_t FB_IOCTL_GET_INFO           = 0x4600ULL;
-constexpr uint64_t FBIOGET_VSCREENINFO         = 0x4600ULL;
-constexpr uint64_t FB_IOCTL_GET_VSCREENINFO    = 0xC0104600ULL;
-
-struct fb_info {
-    uint32_t width;
-    uint32_t height;
-    uint32_t pitch;
-    uint32_t bpp;
-    uint32_t reserved[12]; // GET_INFO returns the full 64-byte geometry record.
-};
-static_assert(sizeof(fb_info) == 64);
 constexpr uint64_t ACCEL_IOCTL_RUN_INFERENCE  = 0xC0104102ULL;
-constexpr uint64_t FB_IOCTL_PRESENT_RECT      = 0xC0104601ULL;
-constexpr uint64_t FB_IOCTL_POLL_KEY          = 0xC0104602ULL;
-constexpr uint64_t FB_IOCTL_SET_DESKTOP_MODE  = 0xC0104603ULL;
-constexpr uint64_t FB_IOCTL_FLIP_BUFFER       = 0xC0104604ULL;
 constexpr uint64_t MOUSE_IOCTL_POLL_STATE     = 0xC0104D01ULL;
 constexpr uint64_t MOUSE_IOCTL_STEP_SYNTHETIC = 0xC0104D02ULL;
 constexpr uint64_t NET_IOCTL_PING_GATEWAY     = 0xC0104E01ULL;
@@ -374,6 +362,21 @@ inline int64_t sys_openat(int64_t dirfd, const char* path_cstr, uint64_t flags, 
 
 inline int64_t sys_getdents64(uint64_t fd, void* dirp, size_t count) noexcept {
     return syscall3(SYS_GETDENTS64, fd, reinterpret_cast<uint64_t>(dirp), static_cast<uint64_t>(count));
+}
+
+inline bool sys_stat_size(const char* path_cstr, uint32_t* out_size) noexcept {
+    if (path_cstr == nullptr || out_size == nullptr) return false;
+    uint8_t st[144]{};
+    if (syscall6(SYS_NEWFSTATAT, static_cast<uint64_t>(AT_FDCWD), reinterpret_cast<uint64_t>(path_cstr),
+                 reinterpret_cast<uint64_t>(st), 0, 0, 0) < 0) {
+        return false;
+    }
+    uint64_t sz = 0;
+    for (int i = 0; i < 8; ++i) {
+        sz |= static_cast<uint64_t>(st[48 + i]) << (i * 8);
+    }
+    *out_size = (sz > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : static_cast<uint32_t>(sz);
+    return true;
 }
 
 inline int64_t sys_close(uint64_t fd) noexcept {

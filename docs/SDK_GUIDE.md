@@ -1,4 +1,4 @@
-# FipSOs Native SDK (`v8.9.1`)
+# FipSOs Native SDK (`v9.5`)
 
 El **FipSOs SDK** agrupa librerías estáticas modulares en C11/C++20 bajo `libs/` compiladas con `-Wall -Wextra -Werror`:
 
@@ -30,8 +30,13 @@ El **FipSOs SDK** agrupa librerías estáticas modulares en C11/C++20 bajo `libs
    - `fips_dns_resolve`: resolución IPv4 literal, `localhost` -> `127.0.0.1` y consultas DNS UDP/53 (registro A) leyendo `/etc/resolv.conf` o `/sys/fipsos/net` con fallback `10.0.2.3`.
    - `fips_http_stream` / `fips_http_request`: seguimiento automático de redirecciones HTTP `301`/`302`/`303`/`307`/`308` (hasta 5 saltos) preservando validación TLS CA/SAN.
 
-7. **`libfipsos` (`libs/libfipsos/fipsos_wm.hpp`):**
-   - Cliente del servidor de ventanas VMO (`fips_win_create`, `fips_win_framebuffer`, `fips_win_commit`, `fips_win_poll_event`).
+7. **`libfipsos` (`libs/libfipsos/fipsos_wm.h`, `fipsos_wm.hpp`):**
+   - Cliente del servidor de ventanas VMO (`fips_win_create`, `fips_win_framebuffer`, `fips_win_commit`, `fips_win_poll_event`, `fips_win_resize`).
+   - Portapapeles IPC global acotado a **16 KiB** (`FIPS_WM_CLIP_MAX = 16384U`, opcodes `FIPS_IPC_CLIPBOARD_SET` / `FIPS_IPC_CLIPBOARD_GET`) con API C (`fips_clipboard_set(win, text, len)` / `fips_clipboard_get(win, buf, cap)`) y sobrecarga C++20 directa (`fips_clipboard_set(text, len)` / `fips_clipboard_get(out, cap)`), compartida entre Editor (`Ctrl+C`/`V`), Terminal PTY (`Ctrl+Shift+C`/`V`, manteniendo `Ctrl+C`=`SIGINT`) y `FipSBrowser` (`Ctrl+C`/`V`).
+
+8. **Puente Gráfico y Entrada Estándar Linux (`/dev/fb0` + `/dev/input/event0..1`, `v9.5`):**
+   - `/dev/fb0`: `FBIOGET_VSCREENINFO` (`0x4600`, `160 B`), `FBIOGET_FSCREENINFO` (`0x4602`, `80 B`, `id="FipSOs-FB"`), `read`/`write`/`lseek` acotados y `mmap(MAP_SHARED)` directo sobre VRAM MMIO marcado `PTE_MMIO` (`UsedFr delta = +0 frames` en `munmap` / exit). Los compositores internos reservan su VMO de doble búfer mediante `FB_IOCTL_MAP_BACKBUF`.
+   - `/dev/input/event0` (teclado) y `/dev/input/event1` (ratón): cola circular *heap-free* con códigos Linux `KEY_*` reales en pulsación (`value=1`), repetición (`value=2`) y liberación (`value=0`) + `EV_SYN/SYN_REPORT`, `EV_REL`/`BTN_*`, registros exactos `struct input_event` (`24 B`), `O_NONBLOCK` (`-EAGAIN`), `poll`/`epoll` (`POLLIN`) e ioctls `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGNAME` y `EVIOCGBIT`.
 
 ## Ejemplo de Compilación
 

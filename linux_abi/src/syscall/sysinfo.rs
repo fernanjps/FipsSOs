@@ -3,7 +3,7 @@
 use ostd::arch::syscall::write_user_bytes;
 use ostd::mm::validate_user_buffer;
 
-pub(super) const KERNEL_RELEASE: &str = "9.4.1-FipSOs";
+pub(super) const KERNEL_RELEASE: &str = "9.5.0-FipSOs";
 
 /// Linux `sys_uname` (syscall 63): returns system identification in `struct utsname` (390 bytes).
 pub fn sys_uname(buf_addr: u64) -> i64 {

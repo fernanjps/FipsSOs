@@ -167,8 +167,8 @@ extern "C" void avatar_main() noexcept {
 
     if (fb_fd >= 0) {
         constexpr size_t kByteLen = AvatarEngine3D::kWidth * AvatarEngine3D::kHeight * 4;
-        const int64_t mapped = sys_mmap(
-            0, kByteLen, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<uint64_t>(fb_fd), 0
+        const int64_t mapped = sys_ioctl(
+            static_cast<uint64_t>(fb_fd), FB_IOCTL_MAP_BACKBUF, kByteLen
         );
         if (mapped > 0) {
             fb_vmo = reinterpret_cast<volatile uint32_t*>(mapped);

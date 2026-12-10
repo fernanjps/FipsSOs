@@ -71,6 +71,13 @@ pub(super) fn hid_keycode_to_ascii(modifier: u8, keycode: u8) -> Option<u8> {
 
 /// Translates a USB HID Boot Keyboard usage code into TTY bytes or GUI Super events.
 pub fn decode_hid_boot_keycode(modifier: u8, keycode: u8) {
+    let has_ctrl = (modifier & 0x11) != 0;
+    let has_shift = (modifier & 0x22) != 0;
+    if has_ctrl && has_shift && (keycode == 0x06 || keycode == 0x19) {
+        use crate::arch::x86_64::keyboard::{GUI_EV_CTRL_SHIFT_C, GUI_EV_CTRL_SHIFT_V, push_gui_event};
+        push_gui_event(if keycode == 0x06 { GUI_EV_CTRL_SHIFT_C } else { GUI_EV_CTRL_SHIFT_V });
+        return;
+    }
     match keycode {
         0x4A => super::push_hid_bytes(b"\x1b[H"),  // Home
         0x4B => super::push_hid_bytes(b"\x1b[5~"), // PageUp
@@ -148,6 +155,12 @@ pub fn handle_hid_kbd_report(
         }
         slot.super_combo_used = false;
     }
+    crate::arch::x86_64::input_events::push_usb_hid_report(
+        slot.prev_kbd_mod,
+        &slot.prev_kbd_keys,
+        *modifier,
+        keys,
+    );
     slot.prev_kbd_mod = *modifier;
     slot.prev_kbd_keys.copy_from_slice(keys);
 }

@@ -24,6 +24,37 @@ void scroll_tab(BrowserState* st, int delta) noexcept {
 void handle_key(BrowserState* st, const FipsEvent& ev, bool& running) noexcept {
     const uint16_t k = ev.code;
     if (k == 0x1BU) { running = false; return; }
+    if (k == 0x03U) {
+        BrowserTab* tab = &st->tabs[st->active_tab];
+        const char* src = (st->url_focused && st->url_len > 0) ? st->url_bar : tab->url;
+        const size_t n = strlen(src);
+        if (fips_clipboard_set(src, n) == 0) {
+            fips_strlcpy(tab->status, "URL copiada al portapapeles IPC", sizeof(tab->status));
+        } else {
+            fips_strlcpy(tab->status, "Error al copiar al portapapeles", sizeof(tab->status));
+        }
+        st->dirty = true;
+        return;
+    }
+    if (k == 0x16U) {
+        static char clip_buf[kUrlCap]{};
+        const int n = fips_clipboard_get(clip_buf, sizeof(clip_buf));
+        BrowserTab* tab = &st->tabs[st->active_tab];
+        if (n >= 0) {
+            size_t out = 0;
+            for (int i = 0; i < n && out + 1 < sizeof(st->url_bar); ++i) {
+                const uint8_t ch = static_cast<uint8_t>(clip_buf[i]);
+                if (ch < 0x20U || ch >= 0x7FU) break;
+                st->url_bar[out++] = static_cast<char>(ch);
+            }
+            st->url_bar[out] = '\0';
+            st->url_len = out;
+            st->url_focused = true;
+            fips_strlcpy(tab->status, "URL pegada desde portapapeles IPC", sizeof(tab->status));
+            st->dirty = true;
+        }
+        return;
+    }
     if (!st->url_focused && st->focused_input < 0 && (k == 'q' || k == 'Q')) {
         running = false;
         return;
@@ -205,10 +236,10 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--auto-test") == 0) auto_test = true;
     }
 
-    FipsWindow* win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.4.1", 0x38BDF8U);
+    FipsWindow* win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.5", 0x38BDF8U);
     for (int r = 0; !win && (auto_exit || auto_test) && r < 40; ++r) {
         fipsos::wm::sleep_ms(100);
-        win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.4.1", 0x38BDF8U);
+        win = fips_win_create(kWinW, kWinH, "FipSBrowser v9.5", 0x38BDF8U);
     }
     if (!win) {
         printf("[fips_browser] Error conectando con servidor de ventanas\n");
