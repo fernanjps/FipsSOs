@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 FipSOs v9.6 End-to-End Verification Suite (Unmodified Alpine Linux netsurf-framebuffer):
-  1. Verifies uname -r >= (9, 6, 0)-FipSOs, /dev/input/mice, and v9.6.0 banners in QEMU SMP.
+  1. Verifies uname -r >= (9, 6, 1)-FipSOs, /dev/input/mice, and version banners in QEMU SMP.
   2. Serves HTTPS (ECDSA P-384 + SAN IP:10.0.2.2) with HTML5/CSS + real PNG from the host.
   3. Phase 1 (TTY -> NetSurf -> TTY): runs /bin/fips_netsurf.elf mounting build/v96_netsurf_disk.img,
      verifies User-Agent NetSurf/3.11 fetched both /index.html and /logo.png over HTTPS,
@@ -29,12 +29,14 @@ import time
 import zlib
 
 import test_v51_layer3_suite as base
+from test_v73_alpine_musl_container import send_text_ext
 
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 ISO_PATH = os.path.join(BUILD_DIR, "fipsos-baremetal-usb.img")
 NETSURF_DISK = os.path.join(BUILD_DIR, "v96_netsurf_disk.img")
-MIN_VERSION = (9, 6, 0)
+LOG_PREFIX = os.environ.get("FIPSOS_V96_LOG_PREFIX", "v961_v96")
+MIN_VERSION = (9, 6, 1)
 
 
 def pick_free_port() -> int:
@@ -230,6 +232,25 @@ def inspect_ppm(ppm_path: str) -> tuple[int, int, set[tuple[int, int, int]], byt
     return w, h, sampled, pixels
 
 
+def wait_for_netsurf_render(
+    qmp: base.QmpClient, ppm_path: str, timeout: float = 20.0
+) -> tuple[int, int, set[tuple[int, int, int]], bytes]:
+    deadline = time.monotonic() + timeout
+    while True:
+        qmp.cmd("screendump", {"filename": ppm_path})
+        w, h, colors, pixels = inspect_ppm(ppm_path)
+        has_cyan = any(g > 180 and b > 180 and r < 80 for r, g, b in colors)
+        has_orange = any(r > 180 and 40 <= g <= 130 and b < 60 for r, g, b in colors)
+        has_navy = any(r < 40 and 20 <= g <= 70 and 40 <= b <= 110 for r, g, b in colors)
+        if len(colors) >= 8 and has_navy and (has_cyan or has_orange):
+            return w, h, colors, pixels
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"Expected rendered HTML5/CSS/PNG colors on {w}x{h} fb0; sample={sorted(colors)[:15]}"
+            )
+        time.sleep(0.5)
+
+
 def wait_for_https_requests(log_list: list[tuple[str, str]], start_len: int, timeout: float = 45.0) -> list[tuple[str, str]]:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -298,26 +319,37 @@ def run_suite() -> None:
         httpd, port, req_log = start_https_server(srv_crt, srv_key)
         print(f"[v9.6 E2E] Host ECDSA-P384 HTTPS server listening on 127.0.0.1:{port} (guest https://10.0.2.2:{port}/index.html)")
 
-        serial_log = os.path.join(BUILD_DIR, "v96_serial.log")
-        qemu_log = os.path.join(BUILD_DIR, "v96_qemu.log")
+        serial_log = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
+        qemu_log = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_qemu.log")
         qmp_port = pick_free_port()
         proc = launch_qemu(serial_log, qemu_log, qmp_port, with_disk=True)
         try:
             qmp = base.QmpClient(qmp_port)
             wait_log(serial_log, "fipsos:/#", timeout=60.0)
             boot_txt = read_log(serial_log)
-            assert "FipSOs v9.6.0" in boot_txt, f"Missing v9.6.0 banner in:\n{boot_txt[:2000]}"
-
-            # Check uname -r >= (9, 6, 0) & /dev/input/mice
+            # Check uname and the boot banner against the same release.
             pos = len(read_log(serial_log))
             qmp.send_text("uname -r\n")
             wait_log(serial_log, "-FipSOs", timeout=15.0, start_pos=pos)
             ver = parse_version_tuple(read_log(serial_log)[pos:])
             assert ver >= MIN_VERSION, f"Expected >= {MIN_VERSION}, got {ver}"
+            version = ".".join(str(part) for part in ver)
+            assert f"FipSOs v{version}" in boot_txt, f"Missing v{version} banner in:\n{boot_txt[:2000]}"
             pos2 = len(read_log(serial_log))
             qmp.send_text("ls /dev/input\n")
             wait_log(serial_log, "mice", timeout=15.0, start_pos=pos2)
             print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs and /dev/input/mice present")
+
+            rootfs = "/mnt/ext2/containers/alpine_netsurf-rootfs"
+            for option, checks, marker in (
+                ("", "test ! -e /dev/fb0 && test ! -e /dev/input/mice", "V961_FB_HIDDEN"),
+                ("--fb ", "test -r /dev/fb0 && test -r /dev/input/mice", "V961_FB_VISIBLE"),
+            ):
+                pos = len(read_log(serial_log))
+                send_text_ext(qmp, f'docker run {option}{rootfs} /bin/sh -c "{checks} && echo {marker}"\n')
+                wait_log(serial_log, f"\n{marker}\n", timeout=25.0, start_pos=pos)
+                wait_log(serial_log, "fipsos:/#", timeout=15.0, start_pos=pos)
+            print("[PASS] Container hides framebuffer and mouse by default and exposes them with --fb")
 
             cpos = len(read_log(serial_log))
             qmp.send_text(f"/bin/fips_fetch.elf http://10.0.2.2:{ca_port}/ca.pem > /tmp/v96_ca.pem\n", delay=0.04)
@@ -335,19 +367,8 @@ def run_suite() -> None:
                 assert "NetSurf/3.11" in ua, f"Unexpected User-Agent for {req_path}: {ua!r}"
             print(f"[PASS] Phase 1 HTTPS requests received with real NetSurf UA: {recent}")
 
-            time.sleep(2.5)
             ppm1 = os.path.join(BUILD_DIR, "v96_phase1_netsurf.ppm")
-            qmp.cmd("screendump", {"filename": ppm1})
-            time.sleep(0.3)
-            w, h, colors1, _ = inspect_ppm(ppm1)
-            assert len(colors1) >= 8, f"Expected rich rendered framebuffer, got only {len(colors1)} colors"
-            # Verify vivid colors from our CSS/PNG rendered onto /dev/fb0
-            has_cyan = any(g > 180 and b > 180 and r < 80 for (r, g, b) in colors1)
-            has_orange = any(r > 180 and 40 <= g <= 130 and b < 60 for (r, g, b) in colors1)
-            has_navy = any(r < 40 and 20 <= g <= 70 and 40 <= b <= 110 for (r, g, b) in colors1)
-            assert has_navy and (has_cyan or has_orange), (
-                f"Expected rendered HTML5/CSS/PNG colors on {w}x{h} fb0; sample={sorted(colors1)[:15]}"
-            )
+            w, h, colors1, _ = wait_for_netsurf_render(qmp, ppm1)
             print(f"[PASS] Phase 1 /dev/fb0 screendump verified ({w}x{h}, {len(colors1)} sampled colors)")
 
             # Exercise /dev/input/mice movement and exit NetSurf via F10
@@ -358,14 +379,14 @@ def run_suite() -> None:
             time.sleep(0.4)
             used_tty_after = query_used_frames(qmp, serial_log, "V96_TTY_AFTER")
             assert used_tty_after == used_tty_before, f"Phase 1 frame leak: {used_tty_before} -> {used_tty_after}"
-            print(f"[PASS] Phase 1 clean exit -> TTY with UsedFr delta = +0 ({used_tty_before})")
+            print(f"[PASS] Phase 1 clean exit -> TTY with UsedFr delta = +0 frames ({used_tty_before})")
 
             # Phase 2: Desktop <-> /dev/fb0 handover
             write_guest_file_lines(qmp, serial_log, "/tmp/fips_netsurf.conf", f"url={url}\nca=/tmp/v96_ca.pem\n", "V96_CONF_OK")
             used_gui_before = query_used_frames(qmp, serial_log, "V96_GUI_BEFORE")
             gpos = len(read_log(serial_log))
             qmp.send_text("gui\n")
-            wait_log(serial_log, "[desktop_ui.elf] FipSOs v9.6.0 Split Dock", timeout=25.0, start_pos=gpos)
+            wait_log(serial_log, f"[desktop_ui.elf] FipSOs v{version} Split Dock", timeout=25.0, start_pos=gpos)
             time.sleep(0.6)
 
             ppm_desk = os.path.join(BUILD_DIR, "v96_phase2_desktop.ppm")
@@ -382,13 +403,9 @@ def run_suite() -> None:
             wait_log(serial_log, "[ui_fb_handover] Pausing compositor for /bin/fips_netsurf.elf", timeout=20.0, start_pos=hpos)
             recent2 = wait_for_https_requests(req_log, req_start2, timeout=50.0)
             assert all("NetSurf/3.11" in ua for _, ua in recent2), f"Unexpected Phase 2 UA: {recent2}"
-            time.sleep(2.5)
-
             ppm_ns2 = os.path.join(BUILD_DIR, "v96_phase2_netsurf.ppm")
-            qmp.cmd("screendump", {"filename": ppm_ns2})
-            time.sleep(0.2)
-            _, _, colors2, ns2_bytes = inspect_ppm(ppm_ns2)
-            assert ns2_bytes != desk_bytes and len(colors2) >= 8, "Phase 2 NetSurf framebuffer did not update over desktop!"
+            _, _, _, ns2_bytes = wait_for_netsurf_render(qmp, ppm_ns2)
+            assert ns2_bytes != desk_bytes, "Phase 2 NetSurf framebuffer did not update over desktop!"
             print("[PASS] Phase 2 Desktop paused cleanly and NetSurf rendered over /dev/fb0")
 
             # Send mouse move + F10 to return to desktop
@@ -410,7 +427,7 @@ def run_suite() -> None:
             wait_log(serial_log, "fipsos:/#", timeout=20.0, start_pos=xpos)
             used_gui_after = query_used_frames(qmp, serial_log, "V96_GUI_AFTER")
             assert used_gui_after == used_gui_before, f"Phase 2 frame leak: {used_gui_before} -> {used_gui_after}"
-            print(f"[PASS] Phase 2 Desktop restored cleanly + UsedFr delta = +0 ({used_gui_before})")
+            print(f"[PASS] Phase 2 Desktop restored cleanly + UsedFr delta = +0 frames ({used_gui_before})")
 
             qmp.cmd("quit")
             proc.wait(timeout=15.0)
@@ -420,8 +437,8 @@ def run_suite() -> None:
                 proc.wait(timeout=5.0)
 
         # Phase 2b: Missing NetSurf ext2 disk error message & UsedFr delta = +0
-        nodisk_serial = os.path.join(BUILD_DIR, "v96_nodisk_serial.log")
-        nodisk_qemu = os.path.join(BUILD_DIR, "v96_nodisk_qemu.log")
+        nodisk_serial = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_nodisk_serial.log")
+        nodisk_qemu = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_nodisk_qemu.log")
         qmp_port2 = pick_free_port()
         proc2 = launch_qemu(nodisk_serial, nodisk_qemu, qmp_port2, with_disk=False)
         try:
@@ -435,7 +452,7 @@ def run_suite() -> None:
             wait_log(nodisk_serial, "fipsos:/#", timeout=20.0, start_pos=npos)
             nd_after = query_used_frames(qmp2, nodisk_serial, "V96_ND_AFTER")
             assert nd_after == nd_before, f"No-disk frame leak: {nd_before} -> {nd_after}"
-            print(f"[PASS] No-disk missing rootfs guidance + UsedFr delta = +0 ({nd_before})")
+            print(f"[PASS] No-disk missing rootfs guidance + UsedFr delta = +0 frames ({nd_before})")
             qmp2.cmd("quit")
             proc2.wait(timeout=15.0)
         finally:
@@ -444,7 +461,7 @@ def run_suite() -> None:
                 proc2.wait(timeout=5.0)
         httpd.shutdown()
         ca_srv.shutdown()
-    print("[SUCCESS] ALL FipSOs v9.6.0 ALPINE NETSURF E2E CHECKS PASSED")
+    print(f"[SUCCESS] ALL FipSOs v{version} ALPINE NETSURF E2E CHECKS PASSED")
 
 
 if __name__ == "__main__":

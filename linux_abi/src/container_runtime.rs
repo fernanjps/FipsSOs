@@ -91,6 +91,9 @@ fn find_target(reg: &crate::container::ContainerRegistry, id: u32, key: &str) ->
 pub fn validate_bind_pair(host_raw: &str, ctr_raw: &str) -> Result<(String, String), i64> {
     let host = checked_absolute_path(host_raw)?;
     let guest = checked_absolute_path(ctr_raw)?;
+    if host == "/dev" || is_fb_device_path(&host) {
+        return Err(-13);
+    }
     crate::vfs::links::reject_symlink_ancestors(&host)?;
     if !GLOBAL_VFS.lock().is_directory(&host) {
         return Err(-2);
@@ -128,16 +131,21 @@ pub(crate) fn container_allows_fb(cid: u32, root: &str) -> bool {
         .any(|c| c.active && c.id == cid && c.allow_fb_devices && c.root_path == root)
 }
 
-/// Maps explicit host framebuffer and input device paths inside containers started with `--fb`.
-pub(crate) fn remap_container_fb_device(virt: &str) -> Option<String> {
-    match virt {
-        "/dev/fb0"
-        | "/dev/input"
-        | "/dev/input/event0"
-        | "/dev/input/event1"
-        | "/dev/input/mice" => Some(String::from(virt)),
-        _ => None,
+pub(crate) fn is_fb_device_path(path: &str) -> bool {
+    path == crate::vfs::fb_dev::PATH_FB0 || path == "/dev/input" || path.starts_with("/dev/input/")
+}
+
+/// Called under the VM operations lock before assigning a container namespace.
+pub(crate) fn check_attach_resources(slot: u64, allow_fb: bool) -> Result<(), i64> {
+    if ostd::scheduler::exec_resources_shared(slot, ostd::mm::active_vm_space_token()) {
+        return Err(-16); // A peer could retain its host namespace while sharing this address space.
     }
+    if (!allow_fb || crate::syscall::sandbox::check_cap(kernel_objects::CAP_RAW_FB).is_err())
+        && ostd::mm::vm_space::active_user_has_mmio()
+    {
+        return Err(-13);
+    }
+    Ok(())
 }
 
 pub(crate) fn reverse_map_container_bind(binds: &[BindMount], physical: &str) -> Option<String> {
@@ -430,12 +438,16 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
         }
         CTR_OP_ATTACH_EXEC => {
             let slot = ostd::scheduler::active_slot();
+            let _vm = crate::vfs::page_cache::lock_vm_operations();
             let mut reg = CONTAINERS.lock();
             let Some(c) = reg.slots.iter_mut().find(|s| s.active && s.id == id) else {
                 return -2;
             };
             if c.status != CTR_STATUS_RUNNING || c.stopping {
                 return -19;
+            }
+            if let Err(e) = check_attach_resources(slot, c.allow_fb_devices) {
+                return e;
             }
             set_process_container_id(slot, id);
             c.pid_count = c.pid_count.saturating_add(1);

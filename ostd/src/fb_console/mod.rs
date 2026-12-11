@@ -254,17 +254,26 @@ pub fn init(fb_ptr: *mut u8, width: usize, height: usize, pitch: usize, bpp: usi
 
 /// Scrolls the framebuffer console view backward (towards past history) by `lines` rows.
 pub fn scroll_history_backward(lines: usize) {
-    FB_CONSOLE.lock().scroll_history_backward(lines);
+    let mut console = FB_CONSOLE.lock();
+    if !is_vt_graphics_mode() {
+        console.scroll_history_backward(lines);
+    }
 }
 
 /// Scrolls the framebuffer console view forward (towards active live output) by `lines` rows.
 pub fn scroll_history_forward(lines: usize) {
-    FB_CONSOLE.lock().scroll_history_forward(lines);
+    let mut console = FB_CONSOLE.lock();
+    if !is_vt_graphics_mode() {
+        console.scroll_history_forward(lines);
+    }
 }
 
 /// Resets console scroll offset to 0 (live view) and redraws the active terminal screen.
 pub fn reset_scroll() {
-    FB_CONSOLE.lock().reset_scroll();
+    let mut console = FB_CONSOLE.lock();
+    if !is_vt_graphics_mode() {
+        console.reset_scroll();
+    }
 }
 
 /// Executes closure `f` with exclusive access to the global `FramebufferConsole`.
@@ -463,16 +472,19 @@ pub fn write_fb_bytes(offset: usize, src: &[u8]) -> usize {
 
 
 pub fn set_desktop_mode(active: bool) {
+    let mut console = FB_CONSOLE.lock();
+    let mut overlay = MOUSE_OVERLAY.lock();
     let prev = DESKTOP_MODE.swap(active, Ordering::AcqRel);
-    {
-        let mut overlay = MOUSE_OVERLAY.lock();
+    if prev != active {
         overlay.has_prev = false;
     }
-    if !active && prev {
-        FB_CONSOLE.lock().reset_console_surface();
+    if !active && prev && !is_vt_graphics_mode() {
+        console.reset_console_surface();
+        drop(overlay);
+        drop(console);
         #[cfg(target_arch = "x86_64")]
         {
-            let snap = crate::arch::mouse::poll_state();
+            let snap = crate::arch::mouse::snapshot();
             draw_mouse_cursor_overlay(snap.x as usize, snap.y as usize, snap.buttons);
         }
     }
@@ -534,6 +546,7 @@ pub fn flush() {
 pub fn emergency_force_unlock() {
     splash::SPLASH_ACTIVE.store(false, Ordering::Release);
     DESKTOP_MODE.store(false, Ordering::Release);
+    dma::clear_vt_graphics_in_panic();
     // SAFETY: Emergency panic/exception path forces release of stuck lock before diagnostic rendering.
     unsafe {
         FB_CONSOLE.force_unlock();

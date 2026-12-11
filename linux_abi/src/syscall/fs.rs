@@ -321,7 +321,6 @@ pub fn reclaim_dead_process_fds() {
             let cid = crate::vfs::get_process_container_id(slot);
             finish_orphan_nodes(crate::vfs::cleanup_process_fds(slot));
             let _ = super::cap_sys::on_exit_slot(slot);
-            ostd::fb_console::release_vt_graphics_for_slot(slot);
             if cid != 0 {
                 let status = ostd::scheduler::reclaimed_slot_wait_status(slot);
                 let signal = status & 0x7f;
@@ -366,7 +365,7 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
             return event.write(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
         }
         if let Some(input) = &node.input_file {
-            return if proc_node.is_none() { -9 } else { input.write(len) };
+            return if proc_node.is_none() { -9 } else { input.write(user_buf_vaddr, len) };
         }
         if len == 0 {
             return 0;

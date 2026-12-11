@@ -372,6 +372,14 @@ pub fn socket_recv(sid: u64, dst: &mut [u8], nonblock: bool) -> Result<usize, i6
     }
 }
 
+pub fn socket_peek(sid: u64, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+    if udp::is_udp_socket(sid) {
+        udp::peek_from(sid, dst, nonblock).map(|(n, _, _)| n)
+    } else {
+        tcp_client::peek_with_mode(sid, dst, nonblock)
+    }
+}
+
 pub fn socket_write(sid: u64, src: &[u8]) -> Result<usize, i64> {
     socket_send(sid, src, false)
 }
@@ -399,12 +407,11 @@ pub fn socket_peer_addr(sid: u64) -> ([u8; 4], u16) {
 
 /// Returns the connected peer IPv4 endpoint, or `None` if unconnected.
 pub fn socket_connected_peer(sid: u64) -> Option<([u8; 4], u16)> {
-    let ep = if udp::is_udp_socket(sid) {
+    if udp::is_udp_socket(sid) {
         udp::peer_addr(sid)
     } else {
-        tcp_client::socket_addrs(sid).map(|(_, p)| p)
-    };
-    ep.filter(|(ip, port)| *port != 0 && *ip != [0, 0, 0, 0])
+        tcp_client::connected_peer(sid)
+    }
 }
 
 /// Returns unified Linux `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP` readiness bitmask for socket `sid`.

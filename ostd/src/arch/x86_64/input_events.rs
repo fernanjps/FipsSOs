@@ -153,7 +153,7 @@ impl MiceRing {
         self.last_buttons = btns;
         let dx_i = dx.clamp(-127, 127) as i8;
         // Linux /dev/input/mice uses PS/2 +Y up; invert FipSOs screen +Y down.
-        let dy_ps2 = (-dy).clamp(-127, 127) as i8;
+        let dy_ps2 = -dy.clamp(-127, 127) as i8;
         let mut b0 = 0x08u8 | btns;
         if dx_i < 0 {
             b0 |= 0x10;
@@ -388,7 +388,6 @@ pub(crate) fn push_mouse_event(dx: i32, dy: i32, wheel: i8, buttons: u8) -> bool
         return false;
     }
     ring.push(make_ev(ts, EV_SYN, SYN_REPORT, 0));
-    drop(ring);
     MICE_RING.lock().push_delta(dx, dy, buttons);
     true
 }

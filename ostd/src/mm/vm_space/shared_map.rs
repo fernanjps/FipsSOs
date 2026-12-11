@@ -93,6 +93,27 @@ pub enum FbMapError {
     NoMemory,
 }
 
+/// Returns whether the current address space contains resident user MMIO pages.
+pub fn active_user_has_mmio() -> bool {
+    let cr3 = super::active_cr3();
+    let spaces = super::PROCESS_VM_SPACES.lock();
+    let Some(space) = spaces.iter().find(|space| space.pml4_phys == cr3) else {
+        return false;
+    };
+    let _pages = COW_PAGE_LOCK.lock();
+    let required = PTE_PRESENT | super::PTE_MMIO;
+    space.regions.iter().any(|region| {
+        let end = region.start_vaddr + region.size_bytes as u64;
+        (region.start_vaddr..end).step_by(PAGE_SIZE).any(|vaddr| {
+            // SAFETY: the registered root and its page tables remain live under both locks.
+            unsafe { lookup_user_leaf_pte_mut(cr3, vaddr) }.is_some_and(|ptr| {
+                let entry = unsafe { core::sync::atomic::AtomicU64::from_ptr(ptr) };
+                entry.load(core::sync::atomic::Ordering::Relaxed) & required == required
+            })
+        })
+    })
+}
+
 /// Maps pages of the boot framebuffer, with the same cache policy as the kernel alias.
 pub fn map_fb_mmio_to_user(
     offset: usize, byte_len: usize, writable: bool, may_write: bool,

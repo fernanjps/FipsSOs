@@ -293,6 +293,8 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
     match syscall_num {
         SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => epoll::sys_epoll_wait(frame),
         SYS_POLL => epoll::sys_poll(frame, arg2 as i32 as i64),
+        SYS_SELECT => epoll::sys_select(frame),
+        SYS_PSELECT6 => epoll::sys_pselect6(frame),
         SYS_PPOLL => epoll::sys_ppoll(frame),
         SYS_READ => pipe_io(|fd, buf, len| sys_read(fd, buf, len as usize) as i64),
         SYS_WRITE => pipe_io(|fd, buf, len| sys_write(fd, buf, len as usize) as i64),

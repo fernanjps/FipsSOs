@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ostd::arch::syscall::write_user_bytes;
 use ostd::arch::x86_64::input_events::{
@@ -23,6 +23,11 @@ const KEY_BITMAP_BYTES: usize = 96; // KEY_MAX = 0x2ff in the Linux UAPI
 const MAX_READ_EVENTS: usize = 32;
 const PS2_PACKET_BYTES: usize = 3;
 
+struct MicePacket {
+    bytes: [u8; PS2_PACKET_BYTES],
+    offset: usize,
+}
+
 pub fn device_index(path: &str) -> Option<usize> {
     match path {
         PATH_EVENT0 => Some(0),
@@ -38,7 +43,8 @@ pub struct InputFile {
     readable: bool,
     writable: bool,
     cursor: AtomicU64,
-    reader: IoMutex<()>,
+    reader: IoMutex<MicePacket>,
+    mice_partial: AtomicBool,
 }
 
 impl InputFile {
@@ -48,7 +54,8 @@ impl InputFile {
             readable: flags & 3 != 1,
             writable: flags & 3 != 0,
             cursor: AtomicU64::new(input_events::current_seq(device)),
-            reader: IoMutex::new(()),
+            reader: IoMutex::new(MicePacket { bytes: [0; PS2_PACKET_BYTES], offset: PS2_PACKET_BYTES }),
+            mice_partial: AtomicBool::new(false),
         }
     }
 
@@ -66,7 +73,8 @@ impl InputFile {
         }
         let cursor = self.cursor.load(Ordering::Acquire);
         let seq = input_events::current_seq(self.device);
-        (if cursor != seq { POLLIN } else { 0 }, [seq, 0])
+        let ready = cursor != seq || self.mice_partial.load(Ordering::Acquire);
+        (if ready { POLLIN } else { 0 }, [seq, 0])
     }
 
     pub fn read(&self, addr: u64, len: usize, nonblock: bool) -> isize {
@@ -107,25 +115,32 @@ impl InputFile {
     }
 
     fn read_mice(&self, addr: u64, len: usize, nonblock: bool) -> isize {
-        if len < PS2_PACKET_BYTES {
-            return -22;
-        }
         input_events::poll_hardware();
-        let _reader = self.reader.lock();
+        let mut reader = self.reader.lock();
         let mut cursor = self.cursor.load(Ordering::Relaxed);
+        let limit = len.min(MAX_READ_EVENTS * PS2_PACKET_BYTES);
         let mut done = 0;
-        for _ in 0..(len / PS2_PACKET_BYTES).min(MAX_READ_EVENTS) {
-            let Some((next, pkt)) = input_events::read_mice_packet(cursor) else {
-                break;
+        while done < limit {
+            let (next, packet, offset) = if reader.offset < PS2_PACKET_BYTES {
+                (cursor, reader.bytes, reader.offset)
+            } else {
+                let Some((next, packet)) = input_events::read_mice_packet(cursor) else {
+                    break;
+                };
+                (next, packet, 0)
             };
+            let count = (PS2_PACKET_BYTES - offset).min(limit - done);
             let written = addr.checked_add(done as u64)
-                .is_some_and(|dst| write_user_bytes(dst, &pkt).is_ok());
+                .is_some_and(|dst| write_user_bytes(dst, &packet[offset..offset + count]).is_ok());
             if !written {
                 return if done == 0 { -14 } else { done as isize };
             }
+            reader.bytes = packet;
+            reader.offset = offset + count;
+            self.mice_partial.store(reader.offset < PS2_PACKET_BYTES, Ordering::Release);
             cursor = next;
             self.cursor.store(cursor, Ordering::Release);
-            done += PS2_PACKET_BYTES;
+            done += count;
         }
         match done {
             0 if nonblock => -11,
@@ -134,12 +149,13 @@ impl InputFile {
         }
     }
 
-    pub fn write(&self, len: usize) -> isize {
+    pub fn write(&self, addr: u64, len: usize) -> isize {
         if !self.writable {
             return -9;
         }
         if self.device == 2 {
-            return len as isize;
+            let Ok(count) = isize::try_from(len) else { return -22; };
+            return if ostd::mm::validate_user_buffer(addr, len, false).is_ok() { count } else { -14 };
         }
         -95
     }

@@ -4,9 +4,11 @@
  * spawns /usr/bin/netsurf-fb inside an isolated --fb container slot.
  */
 #include "docker_build.h"
+#include "netsurf_config.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,7 +19,6 @@
 #include <unistd.h>
 
 #define FBIOGET_VSCREENINFO 0x4600UL
-#define DEFAULT_URL "https://www.netsurf-browser.org/"
 #define DEFAULT_CA  "/etc/ssl/certs/ca-certificates.crt"
 #define STAGE_CA    "/tmp/fips_test_ca.pem"
 
@@ -53,17 +54,16 @@ static void query_fb_dims(uint32_t *w, uint32_t *h) {
     close(fd);
 }
 
-static void read_conf_file(char *url_buf, size_t url_cap, char *ca_buf, size_t ca_cap) {
-    FILE *f = fopen("/tmp/fips_netsurf.conf", "r");
-    if (!f) return;
-    char line[320];
-    while (fgets(line, sizeof(line), f)) {
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-        if (!strncmp(line, "url=", 4) && line[4] && !url_buf[0]) copy_field(url_buf, url_cap, line + 4);
-        else if (!strncmp(line, "ca=", 3) && line[3] && !ca_buf[0]) copy_field(ca_buf, ca_cap, line + 3);
+static int read_conf_file(struct netsurf_config *config) {
+    int fd = open("/tmp/fips_netsurf.conf", O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return errno == ENOENT;
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return 0;
     }
-    fclose(f);
+    int ok = netsurf_config_read(config, f);
+    return fclose(f) == 0 && ok;
 }
 
 static ssize_t read_file_cap(const char *path, char *buf, size_t cap) {
@@ -71,13 +71,19 @@ static ssize_t read_file_cap(const char *path, char *buf, size_t cap) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
     size_t total = 0;
+    ssize_t n = 0;
     while (total < cap) {
-        ssize_t n = read(fd, buf + total, cap - total);
+        n = read(fd, buf + total, cap - total);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         total += (size_t)n;
     }
+    if (total == cap) {
+        char extra;
+        do { n = read(fd, &extra, 1); } while (n < 0 && errno == EINTR);
+    }
     close(fd);
-    return total > 0 ? (ssize_t)total : -1;
+    return n == 0 && total > 0 ? (ssize_t)total : -1;
 }
 
 static int write_exact_nofollow(const char *path, const char *buf, size_t len) {
@@ -86,34 +92,47 @@ static int write_exact_nofollow(const char *path, const char *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
         ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) { close(fd); return -1; }
         off += (size_t)w;
     }
-    close(fd);
-    return 0;
+    return close(fd);
+}
+
+static int release_slot(uint32_t cid, int exit_code) {
+    struct container_ctl_req req = { .exit_code = exit_code };
+    (void)ctl_call(&req, CTR_OP_FINISH, cid);
+    long rc = ctl_call(&req, CTR_OP_REMOVE, cid);
+    if (rc == -EBUSY) {
+        req.mem_mb = 1; /* Kill any members that survived the initial child. */
+        rc = ctl_call(&req, CTR_OP_REMOVE, cid);
+        req.mem_mb = 0;
+        for (unsigned attempt = 0; rc == -EBUSY && attempt < 20; attempt++) {
+            usleep(50000);
+            rc = ctl_call(&req, CTR_OP_REMOVE, cid);
+        }
+    }
+    if (rc >= 0 || rc == -ENOENT) return exit_code;
+    fprintf(stderr, "[fips_netsurf.elf] CTR_OP_REMOVE fallo (%ld)\n", -rc);
+    return exit_code ? exit_code : 125;
+}
+
+static volatile sig_atomic_t launch_signal;
+
+static void handle_launch_signal(int signum) {
+    launch_signal = signum;
 }
 
 int main(int argc, char **argv) {
-    char url[256] = "";
-    char ca_host[192] = "";
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--ca") && i + 1 < argc) {
-            copy_field(ca_host, sizeof(ca_host), argv[++i]);
-        } else if (!strncmp(argv[i], "--ca=", 5)) {
-            copy_field(ca_host, sizeof(ca_host), argv[i] + 5);
-        } else if (!url[0]) {
-            copy_field(url, sizeof(url), argv[i]);
-        }
+    struct netsurf_config config = {0};
+    if (!netsurf_config_args(&config, argc, argv)) {
+        fprintf(stderr, "Uso: /bin/fips_netsurf.elf [--ca RUTA] [URL]\n");
+        return 1;
     }
-
-    read_conf_file(url, sizeof(url), ca_host, sizeof(ca_host));
-    if (!url[0]) {
-        const char *env_u = getenv("FIPS_NETSURF_URL");
-        snprintf(url, sizeof(url), "%s", (env_u && *env_u) ? env_u : DEFAULT_URL);
-    }
-    if (!ca_host[0]) {
-        const char *env_c = getenv("SSL_CERT_FILE");
-        if (env_c && *env_c) snprintf(ca_host, sizeof(ca_host), "%s", env_c);
+    if (!read_conf_file(&config) ||
+        !netsurf_config_env(&config, getenv("FIPS_NETSURF_URL"), getenv("SSL_CERT_FILE"))) {
+        fprintf(stderr, "[fips_netsurf.elf] No se pudo cargar la configuracion de NetSurf\n");
+        return 1;
     }
 
     const char *rootfs = find_rootfs();
@@ -132,11 +151,15 @@ int main(int argc, char **argv) {
     char resolv[256];
     ssize_t resolv_len = read_host_resolv_conf(resolv, sizeof(resolv));
     static char custom_ca[32768];
-    ssize_t ca_len = ca_host[0] ? read_file_cap(ca_host, custom_ca, sizeof(custom_ca)) : -1;
-    if (ca_host[0] && ca_len < 0) {
-        fprintf(stderr, "[fips_netsurf.elf] No se pudo leer CA '%s'\n", ca_host);
+    ssize_t ca_len = config.ca_host[0] ? read_file_cap(config.ca_host, custom_ca, sizeof(custom_ca)) : -1;
+    if (config.ca_host[0] && ca_len < 0) {
+        fprintf(stderr, "[fips_netsurf.elf] CA no legible o demasiado grande '%s'\n", config.ca_host);
         return 1;
     }
+
+    struct sigaction sa = { .sa_handler = handle_launch_signal };
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGINT, &sa, NULL) < 0 || sigaction(SIGTERM, &sa, NULL) < 0) return 125;
 
     struct container_ctl_req req;
     memset(&req, 0, sizeof(req));
@@ -160,16 +183,18 @@ int main(int argc, char **argv) {
     long mrc = ctl_call(&mreq, CTR_OP_SET_META, (uint32_t)cid);
     if (mrc < 0) {
         fprintf(stderr, "[fips_netsurf.elf] CTR_OP_SET_META --fb rechazado (%ld)\n", -mrc);
-        ctl_call(&req, CTR_OP_REMOVE, (uint32_t)cid);
-        return 1;
+        return release_slot((uint32_t)cid, 1);
     }
+    if (launch_signal) return release_slot((uint32_t)cid, 128 + launch_signal);
 
     pid_t pid = fork();
     if (pid < 0) {
-        ctl_call(&req, CTR_OP_REMOVE, (uint32_t)cid);
-        return 1;
+        return release_slot((uint32_t)cid, 125);
     }
     if (pid == 0) {
+        sa.sa_handler = SIG_DFL;
+        if (sigaction(SIGINT, &sa, NULL) < 0 || sigaction(SIGTERM, &sa, NULL) < 0) _exit(125);
+        if (launch_signal) _exit(128 + launch_signal);
         struct container_ctl_req sub;
         memset(&sub, 0, sizeof(sub));
         if (ctl_call(&sub, CTR_OP_ATTACH_SELF, (uint32_t)cid) < 0) _exit(125);
@@ -186,8 +211,9 @@ int main(int argc, char **argv) {
         mkdir("/root", 0755);
         mkdir("/root/.netsurf", 0755);
         char choices[512];
-        int clen = snprintf(choices, sizeof(choices), "ca_bundle:%s\nhomepage_url:%s\n", ca_in, url);
-        if (clen > 0) (void)write_exact_nofollow("/root/.netsurf/Choices", choices, (size_t)clen);
+        int clen = snprintf(choices, sizeof(choices), "ca_bundle:%s\nhomepage_url:%s\n", ca_in, config.url);
+        if (clen < 0 || (size_t)clen >= sizeof(choices) ||
+            write_exact_nofollow("/root/.netsurf/Choices", choices, (size_t)clen) < 0) _exit(124);
 
         char w_str[16], h_str[16], ssl_env[224], curl_env[224];
         snprintf(w_str, sizeof(w_str), "%u", fb_w);
@@ -196,7 +222,7 @@ int main(int argc, char **argv) {
         snprintf(curl_env, sizeof(curl_env), "CURL_CA_BUNDLE=%s", ca_in);
 
         char *const argv_ns[] = {
-            "/usr/bin/netsurf-fb", "-f", "sdl", "-w", w_str, "-h", h_str, "-b", "32", url, NULL
+            "/usr/bin/netsurf-fb", "-f", "sdl", "-w", w_str, "-h", h_str, "-b", "32", config.url, NULL
         };
         char *const envp_ns[] = {
             "PATH=/usr/local/bin:/usr/bin:/bin",
@@ -215,10 +241,14 @@ int main(int argc, char **argv) {
 
     int wstatus = 0;
     pid_t waited;
-    do { waited = waitpid(pid, &wstatus, 0); } while (waited < 0 && errno == EINTR);
-    int exit_code = waited < 0 ? 125 : WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : (WIFSIGNALED(wstatus) ? (128 + WTERMSIG(wstatus)) : 1);
-    req.exit_code = exit_code;
-    ctl_call(&req, CTR_OP_FINISH, (uint32_t)cid);
-    ctl_call(&req, CTR_OP_REMOVE, (uint32_t)cid);
-    return exit_code;
+    do {
+        if (launch_signal) (void)kill(pid, SIGKILL);
+        waited = waitpid(pid, &wstatus, WNOHANG);
+        if (waited == 0) usleep(25000);
+    } while (waited == 0 || (waited < 0 && errno == EINTR));
+    int exit_code = 125;
+    if (launch_signal) exit_code = 128 + launch_signal;
+    else if (waited >= 0 && WIFEXITED(wstatus)) exit_code = WEXITSTATUS(wstatus);
+    else if (waited >= 0 && WIFSIGNALED(wstatus)) exit_code = 128 + WTERMSIG(wstatus);
+    return release_slot((uint32_t)cid, exit_code);
 }

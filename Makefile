@@ -74,6 +74,8 @@ LD_FIPSOS_SO   := $(BUILD_DIR)/ld-fipsos.so
 DYN_LIB_SO     := $(BUILD_DIR)/libfips_dyn.so
 DYN_HELLO_ELF  := $(BUILD_DIR)/dyn_hello.elf
 SDL12_FBDEV_SO := $(BUILD_DIR)/libSDL-1.2.so.0
+SDL12_FBDEV_HELPERS := c_std_userland/sdl12_fbdev_pixels.c c_std_userland/sdl12_fbdev_input.c
+NETSURF_CONFIG := c_std_userland/netsurf_config.c
 NETSURF_DISK   := $(BUILD_DIR)/v96_netsurf_disk.img
 GOOSE_MON      := $(BUILD_DIR)/goose_mon
 GOOSE_AUDIT    := $(BUILD_DIR)/goose_audit
@@ -99,7 +101,7 @@ CXXFLAGS       := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack
 QEMU           := qemu-system-x86_64
 QEMU_FLAGS     := -M q35 -cpu max -smp 2 -m 512M -serial stdio -no-reboot -no-shutdown -drive id=satadisk,file=$(DISK_IMAGE),format=raw,if=none -device ide-hd,drive=satadisk,bus=ide.0 -netdev user,id=net0 -device e1000e,netdev=net0
 
-.PHONY: all build sdk_libs sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san cpp_user c_user goose_user tcc_user initramfs iso usb run clean remote
+.PHONY: all build sdk_libs sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san cpp_user c_user goose_user tcc_user initramfs iso usb run netsurf_disk clean remote
 
 all: build sdk_libs cpp_user c_user goose_user tcc_user
 
@@ -201,7 +203,14 @@ v951_host_san:
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v951_host_c
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v951_host_cpp
 
-c_user: sdk_libs
+v961_host_san:
+	mkdir -p $(BUILD_DIR)
+	$(CC) -std=c11 -g -O1 -Wall -Wextra -Werror -no-pie \
+		-fsanitize=address,undefined -fno-omit-frame-pointer -Ic_std_userland \
+		test_v961_host.c $(SDL12_FBDEV_HELPERS) $(NETSURF_CONFIG) -o $(BUILD_DIR)/test_v961_host
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v961_host
+
+c_user: sdk_libs $(SDL12_FBDEV_SO)
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) c_std_userland/posix_test.c -o $(C_STD_APP_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ic_std_userland c_std_userland/pkg.c $(PKG_SRCS) $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(PKG_ELF)
@@ -212,7 +221,7 @@ c_user: sdk_libs
 	$(CC) $(CFLAGS) c_std_userland/iwctl_fips.c -o $(IWCTL_ELF)
 	$(CC) $(CFLAGS) c_std_userland/sandbox_probe.c -o $(SANDBOX_PROBE)
 	$(CC) $(CFLAGS) -Werror c_std_userland/docker_fips.c c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(DOCKER_ELF)
-	$(CC) $(CFLAGS) -Werror c_std_userland/netsurf_launcher.c c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(FIPS_NETSURF_ELF)
+	$(CC) $(CFLAGS) c_std_userland/netsurf_launcher.c $(NETSURF_CONFIG) c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(FIPS_NETSURF_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/vm_cow_probe.c -o $(VM_COW_PROBE)
 	$(CC) $(CFLAGS) -Werror c_std_userland/smp_thread_probe.c -o $(SMP_TH_PROBE)
 	$(CC) $(CFLAGS) -Werror c_std_userland/io_net_probe.c -o $(IO_NET_PROBE)
@@ -236,7 +245,6 @@ c_user: sdk_libs
 	$(CC) $(CFLAGS) -Ic_std_userland/installer c_std_userland/installer/install_main.c $(INSTALLER_SRCS) -o $(FIPS_INSTALL_ELF)
 	strip $(FIPS_INSTALL_ELF)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libfips_dyn.so c_std_userland/dyn/libfips_dyn.c -o $(DYN_LIB_SO)
-	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libSDL-1.2.so.0 c_std_userland/sdl12_fbdev.c -o $(SDL12_FBDEV_SO)
 	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_dl_start -Wl,-Bsymbolic -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/ld_fipsos.c -o $(LD_FIPSOS_SO)
 	$(CC) -fPIE -pie -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,--dynamic-linker=/lib/ld-fipsos.so -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/dyn_hello.c $(DYN_LIB_SO) -o $(DYN_HELLO_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -nostdlib c_std_userland/sample_tool.c -o $(SAMPLE_ELF)
@@ -282,8 +290,8 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v9.6.0\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v9.6.0 Framekernel (x86_64 SMP | GPT/Limine Installer | e1000/e1000e | fips-cc)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v9.6.1\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v9.6.1 Framekernel (x86_64 SMP | GPT/Limine Installer | e1000/e1000e | fips-cc)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -397,9 +405,9 @@ usb: iso
 run: iso $(DISK_IMAGE)
 	$(QEMU) $(QEMU_FLAGS) -cdrom $(ISO_IMAGE)
 
-$(SDL12_FBDEV_SO): c_std_userland/sdl12_fbdev.c
+$(SDL12_FBDEV_SO): c_std_userland/sdl12_fbdev.c $(SDL12_FBDEV_HELPERS) c_std_userland/sdl12_fbdev.h
 	mkdir -p $(BUILD_DIR)
-	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libSDL-1.2.so.0 c_std_userland/sdl12_fbdev.c -o $(SDL12_FBDEV_SO)
+	$(CC) -std=c11 -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libSDL-1.2.so.0 $(filter %.c,$^) -o $@
 
 netsurf_disk: $(SDL12_FBDEV_SO)
 	python3 -u tools/stage_alpine_netsurf.py --sdl $(SDL12_FBDEV_SO) --out $(NETSURF_DISK)

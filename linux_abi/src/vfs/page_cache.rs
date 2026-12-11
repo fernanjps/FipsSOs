@@ -245,9 +245,8 @@ fn trim_mappings_for_range(mappings: &mut Vec<SharedMapping>, cr3: VmSpaceToken,
     *mappings = updated;
 }
 
-/// Clones the page tables and the corresponding shared file ranges as one operation.
-pub(crate) fn clone_vm_for_fork(parent_cr3: VmSpaceToken) -> Result<VmSpaceToken, &'static str> {
-    let _vm = lock_vm_operations();
+/// Clones the page tables and shared file ranges while the caller holds the VM operations lock.
+pub(crate) fn clone_vm_for_fork_locked(parent_cr3: VmSpaceToken) -> Result<VmSpaceToken, &'static str> {
     let child_cr3 = ostd::mm::clone_user_vm_space(parent_cr3)?;
     let mut st = PAGE_CACHE.lock();
     let mut cloned = Vec::new();

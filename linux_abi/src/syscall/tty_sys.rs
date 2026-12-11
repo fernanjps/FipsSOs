@@ -157,17 +157,13 @@ pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
         return Some(-9); // -EBADF
     };
 
-    if is_vt_req {
-        let is_tty_fd = node.pty.is_some()
-            || (node.is_device
-                && node.pipe.is_none()
-                && !crate::vfs::ext2_io::is_virtual_byte_dev(&node.path)
-                && (fd <= 2 || crate::vfs::ext2_io::is_virtual_tty(&node.path)));
-        return Some(if is_tty_fd { dispatch_vt_ioctl(req, arg) } else { -25 });
-    }
-
     if let Some(ep) = node.pty {
-        return Some(dispatch_pty_ioctl(ep, request, arg));
+        return Some(if is_vt_req { -25 } else { dispatch_pty_ioctl(ep, request, arg) });
+    }
+    if is_vt_req {
+        let is_console = node.is_device && node.pipe.is_none()
+            && (super::sandbox::is_console_fd(&node) || crate::vfs::ext2_io::is_virtual_tty(&node.path));
+        return Some(if is_console { dispatch_vt_ioctl(req, arg) } else { -25 });
     }
 
     let is_console_tty = node.is_device
@@ -336,8 +332,11 @@ fn dispatch_vt_ioctl(req: u64, arg: u64) -> i64 {
             if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
                 return e;
             }
-            ostd::fb_console::set_vt_graphics_mode(arg == 1, ostd::scheduler::active_slot());
-            0
+            if ostd::fb_console::set_vt_graphics_mode(arg == 1, ostd::scheduler::active_slot()) {
+                0
+            } else {
+                -16 // -EBUSY
+            }
         }
         KDGETMODE => {
             if arg == 0 { return -14; }
@@ -352,6 +351,9 @@ fn dispatch_vt_ioctl(req: u64, arg: u64) -> i64 {
         KDSKBMODE => {
             if arg > 4 {
                 return -22;
+            }
+            if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
+                return e;
             }
             CONSOLE_KB_MODE.store(arg, Ordering::Release);
             0

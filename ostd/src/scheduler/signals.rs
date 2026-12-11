@@ -116,6 +116,11 @@ pub(crate) fn fatal_signal(slot: u64) -> u8 {
     FATAL_SIGNALS[slot as usize].load(Ordering::Acquire)
 }
 
+/// Whether the active task must return to the syscall dispatcher for fatal-signal teardown.
+pub fn has_pending_fatal_signal() -> bool {
+    fatal_signal(super::active_slot()) != 0
+}
+
 pub(crate) fn exit_if_fatal(rip: u64) {
     let sig = fatal_signal(super::active_slot());
     if sig != 0 {

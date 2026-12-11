@@ -2,7 +2,9 @@
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <linux/kd.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -17,6 +19,94 @@ _Static_assert(sizeof(struct fb_fix_screeninfo) == 80, "fb_fix ABI mismatch");
 _Static_assert(sizeof(struct input_event) == 24, "input_event ABI mismatch");
 
 int v95_clipboard_probe(void);
+
+static int vt_mode(int tty, int expected) {
+    int mode = -1;
+    return ioctl(tty, KDGETMODE, &mode) == 0 && mode == expected;
+}
+
+static int wait_for(pid_t child, int expected_signal) {
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != child) return 0;
+    return expected_signal ? WIFSIGNALED(status) && WTERMSIG(status) == expected_signal
+                           : WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+enum vt_end { VT_EXIT, VT_KILL, VT_FAULT, VT_EXEC };
+
+static int test_vt_lifetime(int tty, enum vt_end action) {
+    int ready[2] = {-1, -1};
+    if (action == VT_KILL && pipe(ready) != 0) return 0;
+    pid_t child = fork();
+    if (child == 0) {
+        if (ioctl(tty, KDSETMODE, KD_GRAPHICS) != 0 || !vt_mode(tty, KD_GRAPHICS)) _exit(1);
+        switch (action) {
+        case VT_EXIT:
+            _exit(0);
+        case VT_KILL:
+            close(ready[0]);
+            if (write(ready[1], "!", 1) != 1) _exit(1);
+            sleep(5);
+            _exit(1);
+        case VT_FAULT:
+            __builtin_trap();
+        case VT_EXEC:
+            execl("/bin/v95_linux_bridge_probe.elf", "v95_linux_bridge_probe.elf", "--vt-text", (char *)0);
+            _exit(1);
+        }
+        _exit(1);
+    }
+    int signal = action == VT_FAULT ? SIGILL : 0;
+    int observed = 1;
+    if (action == VT_KILL) {
+        signal = SIGKILL;
+        close(ready[1]);
+        char byte;
+        observed = child > 0 && read(ready[0], &byte, 1) == 1 && vt_mode(tty, KD_GRAPHICS) &&
+                   ioctl(tty, KDSETMODE, KD_TEXT) == -1 && errno == EBUSY;
+        close(ready[0]);
+        if (child > 0 && kill(child, signal) != 0) observed = 0;
+    }
+    return child > 0 && wait_for(child, signal) && observed && vt_mode(tty, KD_TEXT);
+}
+
+static int test_graphics_ioctls(int fd, struct fb_var_screeninfo var) {
+    enum { SYS_FIPS_SANDBOX = 450, CAP_RAW_FB = 1 << 4 };
+    int tty = open("/dev/tty0", O_RDWR);
+    if (tty < 0) return 0;
+    int modes_ok = ioctl(fd, FBIOPUT_VSCREENINFO, &var) == 0 && ioctl(fd, FBIOPAN_DISPLAY, &var) == 0;
+    var.yoffset = 1;
+    int pan_denied = ioctl(fd, FBIOPAN_DISPLAY, &var) == -1 && errno == EINVAL;
+    var.yoffset = 0;
+    int on = 1, off = 0;
+    int nonblock_ok = ioctl(fd, FIONBIO, &on) == 0 && (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0 &&
+                       ioctl(fd, FIONBIO, &off) == 0 && (fcntl(fd, F_GETFL) & O_NONBLOCK) == 0;
+
+    pid_t child = fork();
+    if (child == 0) {
+        long caps = syscall(SYS_FIPS_SANDBOX, ~(unsigned long)CAP_RAW_FB, 0UL);
+        int denied = caps >= 0 && (caps & CAP_RAW_FB) == 0 &&
+                     ioctl(tty, KDSETMODE, KD_GRAPHICS) == -1 && errno == EACCES &&
+                     ioctl(fd, FBIOPUT_VSCREENINFO, &var) == -1 && errno == EACCES &&
+                     ioctl(fd, FBIOPAN_DISPLAY, &var) == -1 && errno == EACCES;
+        _exit(denied ? 0 : 1);
+    }
+    int caps_ok = child > 0 && wait_for(child, 0);
+    int vt_ok = test_vt_lifetime(tty, VT_EXIT) && test_vt_lifetime(tty, VT_KILL) &&
+                test_vt_lifetime(tty, VT_FAULT) && test_vt_lifetime(tty, VT_EXEC);
+    close(tty);
+    if (!modes_ok || !pan_denied || !nonblock_ok || !caps_ok || !vt_ok) {
+        printf("[v95_probe] FAIL VT/FB controls modes=%d pan=%d nonblock=%d caps=%d lifetime=%d\n",
+               modes_ok, pan_denied, nonblock_ok, caps_ok, vt_ok);
+        return 0;
+    }
+    printf("[v95_probe] VT ownership, CAP_RAW_FB, FB pan and FIONBIO OK\n");
+    return 1;
+}
 
 static int test_fb0_lifetime(void *mapping, int fd, size_t bytes) {
     const size_t page = 4096;
@@ -126,7 +216,9 @@ static int test_fb0_bridge(void) {
         close(fd);
         return -1;
     }
+    int graphics_ok = test_graphics_ioctls(fd, var);
     close(fd);
+    if (!graphics_ok) return -1;
     printf("[v95_probe] FB0 OK res=%ux%u bpp=%u id=%s smem=%u mmap_rw=OK oob_reject=OK lifetime=OK\n",
            var.xres, var.yres, var.bits_per_pixel, fix.id, fix.smem_len);
     return 0;
@@ -158,6 +250,30 @@ static int test_evdev_overflow(int event_fd) {
     if (errno != EAGAIN || remaining != 255) return -1;
     printf("[v95_probe] EVDEV ring wrapped, SYN_DROPPED and %u complete records\n", remaining);
     return 0;
+}
+
+static int test_mice_reads(void) {
+    int mice = open("/dev/input/mice", O_RDONLY | O_NONBLOCK);
+    if (mice < 0) return 0;
+    int mouse = open("/dev/input/mouse0", O_RDWR);
+    if (mouse < 0) {
+        close(mice);
+        return 0;
+    }
+    const unsigned long synth = 0xC0104D02UL;
+    const unsigned long step = 0x0005FFFCUL; /* dx=-4 and dy=+5 on screen. */
+    struct pollfd watch = {.fd = mice, .events = POLLIN};
+    uint8_t packet[3];
+    int ok = ioctl(mouse, synth, step) >= 0 && poll(&watch, 1, 0) == 1 &&
+             (watch.revents & POLLIN) != 0 && read(mice, packet, 1) == 1 &&
+             poll(&watch, 1, 0) == 1 && (watch.revents & POLLIN) != 0 &&
+             read(mice, packet + 1, 2) == 2 && packet[0] == 0x38 &&
+             packet[1] == 0xFC && packet[2] == 0xFB && read(mice, packet, 1) == -1 && errno == EAGAIN;
+    close(mouse);
+    close(mice);
+    if (ok) printf("[v95_probe] Mice partial reads, sign and poll OK\n");
+    else printf("[v95_probe] FAIL /dev/input/mice partial read errno=%d\n", errno);
+    return ok;
 }
 
 static int test_evdev_bridge(void) {
@@ -277,8 +393,13 @@ static int test_evdev_bridge(void) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--vt-text") == 0) {
+        int tty = open("/dev/tty0", O_RDWR);
+        return tty < 0 || !vt_mode(tty, KD_TEXT);
+    }
     if (test_fb0_bridge() != 0) return 1;
+    if (!test_mice_reads()) return 1;
     if (test_evdev_bridge() != 0) return 1;
     if (v95_clipboard_probe() != 0) return 1;
     printf("[v95_probe] PASS\n");

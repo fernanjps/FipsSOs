@@ -1,42 +1,28 @@
 #![forbid(unsafe_code)]
 
 use super::{fs::reclaim_dead_process_fds, GLOBAL_VFS};
-use crate::vfs::{get_process_node, FD_FB0};
+use crate::vfs::{get_process_node, FD_FB0, FD_MOUSE0, PATH_MOUSE0};
+use crate::vfs::devfs_sysfs::{
+    FB_IOCTL_FLIP_BUFFER, FB_IOCTL_GET_VSCREENINFO, FB_IOCTL_POLL_KEY, FB_IOCTL_PRESENT_RECT,
+    FB_IOCTL_SET_DESKTOP_MODE, MOUSE_IOCTL_POLL_STATE, MOUSE_IOCTL_STEP_SYNTHETIC,
+};
 
 /// inquiries (`TCGETS` 0x5401 and `TIOCGWINSZ` 0x5413) and capability devices.
 pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if let Some(rc) = super::tty_sys::try_tty_ioctl(fd, request, arg) {
         return rc;
     }
-    if fd == FD_FB0 {
-        if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
+    if (request & 0xFFFF_FFFF) == 0x5421 {
+        // FIONBIO updates the shared open file description, including dup/fork aliases.
+        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        if let Err(e) = super::sandbox::check_fb_device_path_sandbox(&node.path) {
             return e;
         }
-    }
-    if (request & 0xFFFF_FFFF) == 0x5421 {
-        // FIONBIO: toggle O_NONBLOCK (0x800) on the target descriptor.
         let mut raw = [0u8; 4];
         if ostd::arch::syscall::read_user_bytes(arg, &mut raw).is_err() {
             return -14;
         }
-        let nonblock = i32::from_le_bytes(raw) != 0;
-        let slot = ostd::scheduler::active_slot();
-        if let Some(node) = get_process_node(slot, fd) {
-            let mut flags = node.status_flags();
-            if nonblock { flags |= 0x800; } else { flags &= !0x800; }
-            node.set_status_flags(flags);
-            if let Some(g) = GLOBAL_VFS.lock().get_node_mut(fd) {
-                if g.handle == node.handle {
-                    g.set_status_flags(flags);
-                }
-            }
-            return 0;
-        }
-        let mut vfs = GLOBAL_VFS.lock();
-        let Some(g) = vfs.get_node_mut(fd) else { return -9; };
-        let mut flags = g.status_flags();
-        if nonblock { flags |= 0x800; } else { flags &= !0x800; }
-        g.set_status_flags(flags);
+        node.set_nonblocking(i32::from_le_bytes(raw) != 0);
         return 0;
     }
     if crate::vfs::fb_dev::is_standard_fb_ioctl(request) {
@@ -44,16 +30,28 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         if node.path != crate::vfs::fb_dev::PATH_FB0 {
             return -25;
         }
-        let req32 = request & 0xFFFF_FFFF;
-        if matches!(req32, crate::vfs::fb_dev::FBIOPUT_VSCREENINFO | crate::vfs::fb_dev::FBIOPAN_DISPLAY)
-            && (node.status_flags() & 3) == 0
+        if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
+            return e;
+        }
+        let req = request & 0xFFFF_FFFF;
+        if matches!(req, crate::vfs::fb_dev::FBIOPUT_VSCREENINFO | crate::vfs::fb_dev::FBIOPAN_DISPLAY)
+            && node.status_flags() & 3 == 0
         {
             return -9;
+        }
+        return crate::vfs::fb_dev::ioctl_fb0(request, arg).map_or_else(|e| e, |v| v as i64);
+    }
+    if matches!(request, FB_IOCTL_GET_VSCREENINFO | FB_IOCTL_PRESENT_RECT | FB_IOCTL_POLL_KEY
+        | FB_IOCTL_SET_DESKTOP_MODE | FB_IOCTL_FLIP_BUFFER)
+    {
+        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        if node.path != crate::vfs::fb_dev::PATH_FB0 {
+            return -25;
         }
         if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
             return e;
         }
-        return crate::vfs::fb_dev::ioctl_fb0(request, arg).map_or_else(|e| e, |v| v as i64);
+        return GLOBAL_VFS.lock().ioctl(FD_FB0, request, arg).map_or_else(|e| e, |v| v as i64);
     }
     if request == crate::vfs::FB_IOCTL_MAP_BACKBUF {
         let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
@@ -69,6 +67,16 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         let aligned = req_bytes.div_ceil(4096) * 4096;
         return crate::vfs::CapabilityVfs::mmap(0, aligned, 0x3, crate::vfs::MAP_SHARED, FD_FB0, 0)
             .map_or_else(|e| e, |v| v as i64);
+    }
+    if matches!(request, MOUSE_IOCTL_POLL_STATE | MOUSE_IOCTL_STEP_SYNTHETIC) {
+        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        if node.path != PATH_MOUSE0 {
+            return -25;
+        }
+        if let Err(e) = super::sandbox::check_fb_device_path_sandbox(&node.path) {
+            return e;
+        }
+        return GLOBAL_VFS.lock().ioctl(FD_MOUSE0, request, arg).map_or_else(|e| e, |v| v as i64);
     }
     if crate::vfs::input_dev::is_evdev_ioctl(request) {
         let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };

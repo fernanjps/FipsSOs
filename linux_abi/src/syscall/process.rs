@@ -21,7 +21,9 @@ fn spawn_async_cow_child(
     let parent_slot = ostd::scheduler::active_slot();
     let (parent_pid, _) = ostd::scheduler::active_pid_and_tid();
 
-    let child_cr3 = match crate::vfs::page_cache::clone_vm_for_fork(parent_cr3) {
+    // Keep the copied MMIO mappings and the inherited capability mask from the same state.
+    let vm = crate::vfs::page_cache::lock_vm_operations();
+    let child_cr3 = match crate::vfs::page_cache::clone_vm_for_fork_locked(parent_cr3) {
         Ok(cr3) => cr3,
         Err(e) => {
             ostd::early_println!("[linux_abi::fork] Error al clonar espacio VM: {}", e);
@@ -32,7 +34,7 @@ fn spawn_async_cow_child(
     fpu.save();
     let parent_fs_base = ostd::arch::syscall::get_user_fs_base();
 
-    let Some((child_slot, child_pid)) = ostd::scheduler::spawn_smp_clone_task(
+    let spawned = ostd::scheduler::spawn_smp_clone_task(
         ostd::scheduler::CloneTaskParams {
             parent_slot,
             parent_pid,
@@ -60,7 +62,9 @@ fn spawn_async_cow_child(
                 switch_to_vm_space(&parent_cr3);
             }
         },
-    ) else {
+    );
+    drop(vm);
+    let Some((child_slot, child_pid)) = spawned else {
         crate::vfs::page_cache::cleanup_process_mappings(child_cr3);
         let _ = destroy_process_vm_space_token(child_cr3);
         ostd::early_println!("[linux_abi::fork] Tabla de procesos llena (32 procesos)");

@@ -1,21 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.cargo/bin:/sbin:/usr/sbin:$PATH"
 
 RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-unknown-none
 RUSTFLAGS="-D warnings" cargo check --release --workspace --target x86_64-unknown-none
 
 mkdir -p build
-make -j4 sdk_host_san > build/v951_sdk_host_san.log 2>&1
-make -j4 web_host_san > build/v951_web_host_san.log 2>&1
-make -j4 v911_host_san > build/v951_v911_host_san.log 2>&1
-make -j4 v921_host_san > build/v951_v921_host_san.log 2>&1
-make -j4 v931_host_san > build/v951_v931_host_san.log 2>&1
-make -j4 v941_host_san > build/v951_v941_host_san.log 2>&1
-make -j4 v951_host_san > build/v951_host_san.log 2>&1
+for suite in sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san; do
+    make -j4 "$suite" > "build/v961_${suite}.log" 2>&1
+done
 
-make -j4 PROFILE=release usb > build/v951_usb_release.log 2>&1
-FIPSOS_V95_LOG_PREFIX=v951_v95 python3 -u test_v95_ui_clipboard_linux_bridge.py > build/v951_qemu_v95.log 2>&1
+make -j4 PROFILE=release usb > build/v961_usb_release.log 2>&1
+make netsurf_disk > build/v961_netsurf_disk.log 2>&1
+FIPSOS_V96_LOG_PREFIX=v961_v96 python3 -u test_v96_alpine_netsurf.py > build/v961_qemu_v96.log 2>&1
+FIPSOS_V95_LOG_PREFIX=v961_v95 python3 -u test_v95_ui_clipboard_linux_bridge.py > build/v961_qemu_v95.log 2>&1
 FIPSOS_V94_LOG_PREFIX=v941_v94 python3 -u test_v94_disk_installer.py > build/v941_qemu_v94.log 2>&1
 FIPSOS_V93_LOG_PREFIX=v931_v93 python3 -u test_v93_real_net_dev_env.py > build/v931_qemu_v93.log 2>&1
 FIPSOS_V92_LOG_PREFIX=v921_v92 python3 -u test_v92_media_gamepad_emu.py > build/v921_qemu_v92.log 2>&1
@@ -23,7 +21,7 @@ FIPSOS_V91_LOG_PREFIX=v931_v91 python3 -u test_v91_internet_https_pkg.py > build
 FIPSOS_V90_LOG_PREFIX=v911_v90 python3 -u test_v90_native_browser.py > build/v911_qemu_v90.log 2>&1
 FIPSOS_V895_LOG_PREFIX=v951_v895 python3 -u test_v895_dock_carousel_relief.py > build/v951_qemu_v895.log 2>&1
 FIPSOS_V89_LOG_PREFIX=v901_v89 python3 -u test_v89_native_sdk.py > build/v901_qemu_v89.log 2>&1
-python3 -u test_v88_git_posix_compat.py        | tee build/qa_v88.log
+FIPSOS_V88_LOG_PREFIX=v961_v88 python3 -u test_v88_git_posix_compat.py > build/v961_qemu_v88.log 2>&1
 python3 -u test_v87_docker_firewall_panel.py   | tee build/qa_v87.log
 FIPSOS_V86_LOG_PREFIX=v911_v86 python3 -u test_v86_pthreads_nonblock_tls13.py > build/v911_qemu_v86.log 2>&1
 FIPSOS_V85_LOG_PREFIX=v951_v85 python3 -u test_v85_desktop_pty_hda.py > build/v951_qemu_v85.log 2>&1

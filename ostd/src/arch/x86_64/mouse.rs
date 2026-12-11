@@ -240,7 +240,7 @@ pub(crate) fn process_packet_byte(byte: u8) {
         if changed {
             crate::scheduler::wake_io_waiters();
         }
-        if crate::fb_console::is_desktop_mode() && !crate::fb_console::is_vt_graphics_mode() {
+        if crate::fb_console::is_desktop_mode() {
             crate::fb_console::draw_mouse_cursor_overlay(x, y, buttons);
         }
     }
@@ -257,13 +257,18 @@ pub fn poll_state() -> MouseSnapshot {
     crate::bus::usb::xhci::poll_xhci_events();
 
     super::keyboard::drain_ps2(24);
+    snapshot()
+}
+
+/// Reads the decoded pointer state without polling input or waking the scheduler.
+pub(crate) fn snapshot() -> MouseSnapshot {
     MOUSE.lock().snapshot()
 }
 
 /// Injects a decoded USB HID Boot Mouse report (`buttons`, `dx`, `dy`, `wheel`) into the global pointer queue.
 pub fn inject_usb_hid_report(buttons: u8, dx: i8, dy: i8, wheel: i8) -> MouseSnapshot {
     let (x, y, btn, snap) = inject_relative(dx as i32, dy as i32, wheel, buttons);
-    if crate::fb_console::is_desktop_mode() && !crate::fb_console::is_vt_graphics_mode() {
+    if crate::fb_console::is_desktop_mode() {
         crate::fb_console::draw_mouse_cursor_overlay(x, y, btn);
     }
     snap
@@ -273,9 +278,7 @@ pub fn inject_usb_hid_report(buttons: u8, dx: i8, dy: i8, wheel: i8) -> MouseSna
 /// so pointer events and clicks can also be tested from keyboard/console without host mouse grab.
 pub fn inject_synthetic_mouse_step(dx: i16, dy: i16, buttons: u8) -> MouseSnapshot {
     let (x, y, btn, snap) = inject_relative(dx as i32, dy as i32, 0, buttons);
-    if !crate::fb_console::is_vt_graphics_mode() {
-        crate::fb_console::draw_mouse_cursor_overlay(x, y, btn);
-    }
+    crate::fb_console::draw_mouse_cursor_overlay(x, y, btn);
     snap
 }
 

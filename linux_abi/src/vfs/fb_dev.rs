@@ -41,17 +41,16 @@ pub fn is_standard_fb_ioctl(request: u64) -> bool {
 
 fn fill_vscreeninfo(geom: ostd::fb_console::FbGeometry) -> [u8; 160] {
     let mut var = [0u8; 160];
-    let xvirt = (geom.pitch_bytes / 4).max(geom.width) as u32;
     var[0..4].copy_from_slice(&(geom.width as u32).to_le_bytes());
     var[4..8].copy_from_slice(&(geom.height as u32).to_le_bytes());
-    var[8..12].copy_from_slice(&xvirt.to_le_bytes());
+    var[8..12].copy_from_slice(&(geom.width as u32).to_le_bytes());
     var[12..16].copy_from_slice(&(geom.height as u32).to_le_bytes());
     var[24..28].copy_from_slice(&(geom.bpp as u32).to_le_bytes());
     write_bitfield(&mut var, 32, geom.red_offset, geom.red_len);
     write_bitfield(&mut var, 44, geom.green_offset, geom.green_len);
     write_bitfield(&mut var, 56, geom.blue_offset, geom.blue_len);
-    var[96..100].copy_from_slice(&u32::MAX.to_le_bytes());
-    var[100..104].copy_from_slice(&u32::MAX.to_le_bytes());
+    var[88..92].copy_from_slice(&u32::MAX.to_le_bytes());
+    var[92..96].copy_from_slice(&u32::MAX.to_le_bytes());
     var
 }
 
@@ -76,9 +75,16 @@ pub fn ioctl_fb0(request: u64, arg: u64) -> Result<u64, i64> {
         return Ok(0);
     }
 
-    if req == FBIOPUT_VSCREENINFO {
+    if matches!(req, FBIOPUT_VSCREENINFO | FBIOPAN_DISPLAY) {
         let mut requested = [0u8; 160];
         read_user_bytes(arg, &mut requested).map_err(|_| -14i64)?;
+        // Limine exposes a fixed scanout. Pitch padding cannot be displayed by panning.
+        if requested[16..24] != [0; 8] {
+            return Err(-22);
+        }
+        if req == FBIOPAN_DISPLAY {
+            return Ok(0);
+        }
         let xres = u32::from_le_bytes(requested[0..4].try_into().unwrap());
         let yres = u32::from_le_bytes(requested[4..8].try_into().unwrap());
         let bpp = u32::from_le_bytes(requested[24..28].try_into().unwrap());
@@ -88,18 +94,6 @@ pub fn ioctl_fb0(request: u64, arg: u64) -> Result<u64, i64> {
         // Adjust to active hardware geometry without breaking linear framebuffer pitch/VRAM.
         let adjusted = fill_vscreeninfo(geom);
         write_user_bytes(arg, &adjusted).map_err(|_| -14i64)?;
-        return Ok(0);
-    }
-
-    if req == FBIOPAN_DISPLAY {
-        let mut requested = [0u8; 160];
-        read_user_bytes(arg, &mut requested).map_err(|_| -14i64)?;
-        let xoff = u32::from_le_bytes(requested[16..20].try_into().unwrap()) as usize;
-        let yoff = u32::from_le_bytes(requested[20..24].try_into().unwrap()) as usize;
-        let xvirt = (geom.pitch_bytes / 4).max(geom.width);
-        if xoff.saturating_add(geom.width) > xvirt || yoff != 0 {
-            return Err(-22); // -EINVAL
-        }
         return Ok(0);
     }
 

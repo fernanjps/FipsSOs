@@ -44,8 +44,9 @@ CACHE_DIR = os.path.join(BUILD_DIR, "cache", "alpine_v324")
 SATA_IMG = os.path.join(BUILD_DIR, "test_v88_sata.img")
 NVME_IMG = os.path.join(BUILD_DIR, "test_v88_nvme.img")
 ALPINE_TAR = os.path.join(BUILD_DIR, "alpine-v88.tar")
-SERIAL_LOG = os.path.join(BUILD_DIR, "v881_serial.log")
-QEMU_LOG = os.path.join(BUILD_DIR, "v881_qemu.log")
+LOG_PREFIX = os.environ.get("FIPSOS_V88_LOG_PREFIX", "v881")
+SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
+QEMU_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_qemu.log")
 QMP_PORT = 4528
 MIN_VERSION = (8, 8, 1)
 ALPINE_MAIN_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64"
@@ -350,7 +351,7 @@ def main() -> int:
             uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
             ver = parse_version_tuple(uname_out)
             assert ver >= MIN_VERSION, f"Expected version >= {MIN_VERSION}, got {ver}"
-            print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner v8.8.1)")
+            print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner v{'.'.join(map(str, banner_ver))})")
 
             # 1. Native POSIX probe + UsedFr delta == +0
             used_before_probe = v73.parse_used_frames(qmp)
@@ -363,6 +364,7 @@ def main() -> int:
                 "V881_MMAP_LIFECYCLE_OK",
                 "V881_EVENTFD_OK",
                 "V881_EXT2_FLOCK_OK",
+                "V961_SOCKET_SELECT_OK",
                 "V88_GIT_POSIX_PROBE_ALL_PASS",
             ):
                 assert marker in probe_out, f"Missing {marker} in:\n{probe_out}"

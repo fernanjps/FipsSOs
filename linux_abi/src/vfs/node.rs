@@ -76,6 +76,19 @@ impl VfsDeviceNode {
         self.status.store(flags & 0xc00, Ordering::Relaxed);
     }
 
+    pub fn set_nonblocking(&self, enabled: bool) {
+        const O_NONBLOCK: u64 = 0x800;
+        let mut status = self.status.load(Ordering::Relaxed);
+        loop {
+            let flags = if status == u64::MAX { self.flags & 0xc00 } else { status };
+            let next = (flags & !O_NONBLOCK) | if enabled { O_NONBLOCK } else { 0 };
+            match self.status.compare_exchange_weak(status, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(observed) => status = observed,
+            }
+        }
+    }
+
     pub(super) fn description_id(&self) -> usize {
         Arc::as_ptr(&self.cursor) as usize
     }

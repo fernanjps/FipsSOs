@@ -4,10 +4,10 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
 import io
 import os
+import posixpath
 import re
 import shutil
 import struct
@@ -37,16 +37,19 @@ ROOT_PACKAGES = ["netsurf-framebuffer", "ca-certificates-bundle"]
 
 
 def fetch_cached(url: str, dest: str, alt_name: str | None = None) -> str:
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    cache_dir = os.path.dirname(dest)
+    os.makedirs(cache_dir, exist_ok=True)
     if os.path.exists(dest) and os.path.getsize(dest) > 0:
         return dest
-    if alt_name:
-        alt_path = os.path.join(ALT_CACHE_DIR, alt_name)
-        if os.path.exists(alt_path) and os.path.getsize(alt_path) > 0:
-            shutil.copy2(alt_path, dest)
-            return dest
-    print(f"[stage_alpine_netsurf] Downloading {os.path.basename(dest)} ...")
-    urllib.request.urlretrieve(url, dest)
+    alt_path = os.path.join(ALT_CACHE_DIR, alt_name) if alt_name else None
+    with tempfile.TemporaryDirectory(dir=cache_dir) as temp_dir:
+        temp_path = os.path.join(temp_dir, os.path.basename(dest))
+        if alt_path and os.path.isfile(alt_path) and os.path.getsize(alt_path) > 0:
+            shutil.copyfile(alt_path, temp_path)
+        else:
+            print(f"[stage_alpine_netsurf] Downloading {os.path.basename(dest)} ...")
+            urllib.request.urlretrieve(url, temp_path)
+        os.replace(temp_path, dest)
     return dest
 
 
@@ -101,58 +104,33 @@ def resolve_closure(root_pkgs: list[str]) -> list[tuple[str, str, str]]:
     return resolved
 
 
+def rootfs_filter(member: tarfile.TarInfo, rootfs: str) -> tarfile.TarInfo:
+    if member.name.startswith("/") or ".." in member.name.split("/"):
+        raise tarfile.FilterError(f"Invalid rootfs member path: {member.name!r}")
+    if member.issym() and member.linkname.startswith("/"):
+        # Rebase absolute guest links so that host tools resolve them within the staging tree.
+        target = posixpath.normpath("/" + member.linkname.lstrip("/")).lstrip("/") or "."
+        parent = posixpath.dirname(member.name) or "."
+        member = member.replace(linkname=posixpath.relpath(target, parent))
+    return tarfile.data_filter(member, rootfs)
+
+
 def extract_apk_into(apk_path: str, rootfs_dir: str) -> None:
     with open(apk_path, "rb") as f:
         data = f.read()
     pos = 0
-    hardlinks: list[tuple[str, str]] = []
     while pos < len(data):
-        if data[pos:pos + 2] != b"\x1f\x8b":
-            pos += 1
-            continue
         dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        try:
-            tar_bytes = dec.decompress(data[pos:]) + dec.flush()
-        except zlib.error:
-            pos += 1
-            continue
-        consumed = len(data[pos:]) - len(dec.unused_data)
-        pos += max(consumed, 1)
+        tar_bytes = dec.decompress(data[pos:]) + dec.flush()
+        if not dec.eof:
+            raise ValueError(f"Truncated gzip stream in {apk_path}")
+        pos = len(data) - len(dec.unused_data)
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
             names = tf.getnames()
             if any(n.startswith(".SIGN.") or n == ".PKGINFO" for n in names):
                 continue
-            for member in tf.getmembers():
-                if member.name.startswith("."):
-                    continue
-                rel = member.name.lstrip("/")
-                if not rel:
-                    continue
-                dst = os.path.join(rootfs_dir, rel)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                if member.isdir():
-                    os.makedirs(dst, exist_ok=True)
-                elif member.issym():
-                    if os.path.lexists(dst) and not os.path.isdir(dst):
-                        os.unlink(dst)
-                    if not os.path.lexists(dst):
-                        os.symlink(member.linkname, dst)
-                elif member.islnk():
-                    hardlinks.append((member.linkname.lstrip("/"), dst))
-                elif member.isfile():
-                    if os.path.lexists(dst):
-                        os.unlink(dst)
-                    src_f = tf.extractfile(member)
-                    assert src_f is not None
-                    with src_f, open(dst, "wb") as out_f:
-                        shutil.copyfileobj(src_f, out_f)
-                    os.chmod(dst, member.mode & 0o777)
-    for target_rel, dst in hardlinks:
-        src = os.path.join(rootfs_dir, target_rel)
-        if os.path.lexists(dst):
-            os.unlink(dst)
-        if os.path.exists(src):
-            os.link(src, dst)
+            members = (member for member in tf.getmembers() if not member.name.startswith("."))
+            tf.extractall(rootfs_dir, members=members, filter=rootfs_filter)
 
 
 def stage_rootfs(sdl_so_path: str | None) -> str:
@@ -177,7 +155,7 @@ def stage_rootfs(sdl_so_path: str | None) -> str:
         shutil.rmtree(ROOTFS_DIR)
     os.makedirs(ROOTFS_DIR, exist_ok=True)
     with tarfile.open(mini_gz, "r:gz") as tf:
-        tf.extractall(ROOTFS_DIR, filter="tar")
+        tf.extractall(ROOTFS_DIR, filter=rootfs_filter)
     for apk in apk_paths:
         extract_apk_into(apk, ROOTFS_DIR)
 
@@ -250,19 +228,22 @@ def pack_gpt_ext2_disk(rootfs_dir: str, out_img: str, ext2_mib: int = 64, fat_mi
             struct.pack_into("<16s16sQQQ72s", entries, 0, esp_guid, uuid.uuid4().bytes_le, p1_start, p1_end, 0, "FAT32".encode("utf-16le"))
             struct.pack_into("<16s16sQQQ72s", entries, 128, linux_guid, uuid.uuid4().bytes_le, p2_start, p2_start + p2_sectors - 1, 0, "EXT2".encode("utf-16le"))
             entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
-
-            hdr = bytearray(92)
-            struct.pack_into(
-                "<8sIIIIQQQQ16sQIII", hdr, 0,
-                b"EFI PART", 0x00010000, 92, 0, 0,
-                1, total_sectors - 1, 34, total_sectors - 34,
-                uuid.uuid4().bytes_le, 2, 128, 128, entries_crc,
-            )
-            struct.pack_into("<I", hdr, 16, zlib.crc32(hdr) & 0xFFFFFFFF)
-            disk.seek(512)
-            disk.write(hdr)
-            disk.seek(1024)
-            disk.write(entries)
+            disk_guid = uuid.uuid4().bytes_le
+            backup_lba = total_sectors - 1
+            backup_entries_lba = backup_lba - len(entries) // 512
+            for header_lba, other_lba, entries_lba in ((1, backup_lba, 2), (backup_lba, 1, backup_entries_lba)):
+                hdr = bytearray(92)
+                struct.pack_into(
+                    "<8sIIIIQQQQ16sQIII", hdr, 0,
+                    b"EFI PART", 0x00010000, len(hdr), 0, 0,
+                    header_lba, other_lba, 34, backup_entries_lba - 1,
+                    disk_guid, entries_lba, 128, 128, entries_crc,
+                )
+                struct.pack_into("<I", hdr, 16, zlib.crc32(hdr) & 0xFFFFFFFF)
+                disk.seek(header_lba * 512)
+                disk.write(hdr)
+                disk.seek(entries_lba * 512)
+                disk.write(entries)
             disk.seek(p2_start * 512)
             with open(ext2_part, "rb") as ef:
                 shutil.copyfileobj(ef, disk)

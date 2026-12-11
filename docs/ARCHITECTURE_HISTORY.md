@@ -557,6 +557,15 @@ de esa sonda y de una sesión interactiva de Alpine.
 - **Sincronización `9.6.0-FipSOs` y suite E2E `test_v96_alpine_netsurf.py`:**
   - Actualizada toda la identidad activa a `9.6.0-FipSOs` / `FipSOs v9.6.0`. En QEMU SMP (`PROFILE=release`) contra servidor HTTPS ECDSA P-384 con HTML5/CSS y PNG reales, NetSurf sin modificar (`Mozilla/5.0 (FipSOs) NetSurf/3.11`) renderizó contenido completo sobre `/dev/fb0` tanto desde TTY como mediante traspaso desde Split Dock, restaurando el escritorio intacto y validando salida sin disco con `UsedFr delta = +0 frames`.
 
+### v9.6.1 — Auditoría del puente gráfico y de red para Alpine NetSurf
+
+- La consola serializa el cambio a modo gráfico y la restauración del texto y del cursor al terminar el propietario del VT o sustituir su ejecutable. El traspaso del escritorio actualiza el estado de la entrada y recompone el framebuffer al recuperar el control. Los ioctls de cambio de modo y de ventana de framebuffer exigen `CAP_RAW_FB`.
+- `/dev/input/mice` admite lecturas parciales sin perder la alineación de paquetes, mantiene la disponibilidad hasta agotar los bytes pendientes y satura los desplazamientos con signo. La ABI de red conserva los datos al usar `MSG_PEEK`, valida los tamaños de las opciones y direcciones de socket y devuelve `EINTR` al interrumpir `select`.
+- Los contenedores exponen el framebuffer y los dispositivos de entrada al solicitar `--fb` con `CAP_RAW_FB`. El proceso debe liberar los mapeos activos de VRAM y tener un espacio de direcciones exclusivo antes de retirar la capacidad dentro de un contenedor. El puente SDL 1.2 comparte con `v961_host_san` las rutinas de conversión, recorte y entrada. La suite también prueba el analizador de opciones del lanzador NetSurf y se ejecuta desde `tools/run_qa.sh`.
+- La preparación del rootfs confina la extracción de los archivos Alpine al árbol de trabajo y escribe las copias primaria y de respaldo de GPT. La imagen, la caché y los paquetes descargados permanecen bajo `build/`.
+- `uname -r` devuelve `9.6.1-FipSOs`. Los banners de arranque, la franja del framebuffer, el escritorio, el Panel Web, el instalador y ambos menús de Limine muestran la versión de cierre.
+- Pasaron `cargo check` en debug y release con `-D warnings`, la compilación del USB release con C11/C++20 bajo `-Werror` y las ocho suites host con ASan/UBSan. `e2fsck -fn` verificó el ext2 del disco NetSurf. Las regresiones v96, v95 y v88 registraron `UsedFr delta = +0 frames` en QEMU SMP.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

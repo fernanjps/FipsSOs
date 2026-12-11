@@ -25,21 +25,26 @@ inline bool fb_handover_run(const char* title, const char* exec_path, uint64_t s
         return false;
     }
 
+    constexpr int64_t kInterrupted = -4;
     int32_t wstatus = 0;
-    for (;;) {
-        const int64_t wrc = fipsos::sys_wait4(pid, &wstatus, 0, nullptr);
-        if (wrc != -4) {
-            break;
-        }
-    }
+    int64_t waited = 0;
+    do {
+        waited = fipsos::sys_wait4(pid, &wstatus, 0, nullptr);
+    } while (waited == kInterrupted);
 
     if (g_ui.fb_fd >= 0) {
-        for (int i = 0; i < 64; ++i) {
+        // Cover the PS/2, USB and GUI queues while bounding the drain under continuous input.
+        constexpr int kMaxPendingKeys = 1024;
+        for (int i = 0; i < kMaxPendingKeys; ++i) {
             if (fipsos::sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), fipsos::FB_IOCTL_POLL_KEY, 0ULL) <= 0) {
                 break;
             }
         }
     }
+    g_ui.dragging_win = -1;
+    g_ui.resizing_win = -1;
+    g_ui.resize_preview_w = 0;
+    g_ui.resize_preview_h = 0;
     if (g_ui.mouse_fd >= 0) {
         const int64_t mraw = fipsos::sys_ioctl(
             static_cast<uint64_t>(g_ui.mouse_fd),
@@ -57,14 +62,16 @@ inline bool fb_handover_run(const char* title, const char* exec_path, uint64_t s
     }
 
     g_ui.app_launches += 1U;
-    size_t ap = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), 0, "Retorno FB: ");
+    const bool exited_cleanly = waited == pid && wstatus == 0;
+    const char* action = exited_cleanly ? "Retorno FB: " : "Error en aplicacion FB: ";
+    size_t ap = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), 0, action);
     fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), ap, title ? title : "Linux FB");
     compose_all_to_backbuf();
     flip_full();
 
     static constexpr char kRestored[] = "[ui_fb_handover] Restored compositor\n";
     fipsos::sys_write(fipsos::FD_STDOUT, kRestored, sizeof(kRestored) - 1U);
-    return true;
+    return exited_cleanly;
 }
 
 } // namespace fipsos::ui

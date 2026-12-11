@@ -233,7 +233,7 @@ void launcher_draw() noexcept {
     }
 
     fill_rect(sx + 16, sy + sh - 48, sw - 32, 1, t.divider);
-    draw_text("FipSOs v9.6.0", sx + 18, sy + sh - 30, t.accent_text);
+    draw_text("FipSOs v9.6.1", sx + 18, sy + sh - 30, t.accent_text);
     if (n > kMaxShowItems) {
         const int py = sy + sh - 39;
         const bool hover_prev = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx + 146, py, 34, 27);

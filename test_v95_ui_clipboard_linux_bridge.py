@@ -131,6 +131,10 @@ def run_suite() -> None:
         pos = len(read_log(SERIAL_LOG))
         qmp.send_text("/bin/v95_linux_bridge_probe.elf\n")
         wait_log(SERIAL_LOG, "[v95_probe] FB0 OK", timeout=20.0, start_pos=pos)
+        if ver >= (9, 6, 1):
+            wait_log(SERIAL_LOG, "[v95_probe] VT ownership, CAP_RAW_FB, FB pan and FIONBIO OK", start_pos=pos)
+            wait_log(SERIAL_LOG, "[v95_probe] Mice partial reads, sign and poll OK", start_pos=pos)
+            print("[PASS] VT released after exit, SIGKILL, CPU fault and exec. Framebuffer capability gates verified")
         wait_log(SERIAL_LOG, "[v95_probe] EVDEV_READY wait_keys", timeout=20.0, start_pos=pos)
         time.sleep(0.2)
         qmp.send_key("a")

@@ -15,14 +15,28 @@ pub const SYS_FIPS_SANDBOX: u64 = 450;
 /// Linux `sys_fips_sandbox(mask, flags)` (syscall 450):
 /// Irreversibly narrows the active process slot's capability mask and optional
 /// write-path restriction (`SANDBOX_RESTRICT_FAT0`) or background `SANDBOX_AUTO_REAP`.
+/// A container must have exclusive resources and no framebuffer mappings before dropping raw framebuffer access.
 pub fn sys_fips_sandbox(mask: u64, flags: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
     let pid = ostd::scheduler::active_pid();
-    if (flags & SANDBOX_AUTO_REAP) != 0 {
-        ostd::scheduler::set_slot_auto_reap(slot, true);
+    let (new_mask, new_flags) = {
+        let _vm = crate::vfs::page_cache::lock_vm_operations();
+        if mask & CAP_RAW_FB == 0
+            && crate::vfs::get_process_container_id(slot) != 0
+            && check_cap(CAP_RAW_FB).is_ok()
+            && (ostd::scheduler::exec_resources_shared(slot, ostd::mm::active_vm_space_token())
+                || ostd::mm::vm_space::active_user_has_mmio())
+        {
+            return -16;
+        }
+        if (flags & SANDBOX_AUTO_REAP) != 0 {
+            ostd::scheduler::set_slot_auto_reap(slot, true);
+        }
+        ostd::scheduler::narrow_slot_capabilities(slot, mask, flags & SANDBOX_RESTRICT_FAT0)
+    };
+    if new_mask & CAP_RAW_FB == 0 {
+        ostd::fb_console::release_vt_graphics_for_slot(slot);
     }
-    let (new_mask, new_flags) =
-        ostd::scheduler::narrow_slot_capabilities(slot, mask, flags & SANDBOX_RESTRICT_FAT0);
     if new_mask & CAP_ALL != CAP_ALL || (new_flags & SANDBOX_RESTRICT_FAT0) != 0 {
         ostd::early_println!(
             "[sandbox] PID={} (slot={}) caps={:#x} flags={:#x}",
@@ -61,7 +75,23 @@ pub fn check_spawn_sandbox() -> Result<(), i64> {
 /// Verifies raw framebuffer access capability (`CAP_RAW_FB`).
 #[inline]
 pub fn check_raw_fb_sandbox() -> Result<(), i64> {
-    check_cap(CAP_RAW_FB)
+    let slot = ostd::scheduler::active_slot();
+    let cid = crate::vfs::get_process_container_id(slot);
+    check_cap(CAP_RAW_FB)?;
+    if cid != 0 && !crate::container_runtime::container_allows_fb(cid, &crate::vfs::get_process_root(slot)) {
+        return Err(-13);
+    }
+    Ok(())
+}
+
+pub(super) fn check_fb_device_path_sandbox(path: &str) -> Result<(), i64> {
+    if path == crate::vfs::fb_dev::PATH_FB0
+        || (crate::container_runtime::is_fb_device_path(path)
+            && crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0)
+    {
+        check_raw_fb_sandbox()?;
+    }
+    Ok(())
 }
 
 /// Verifies graphical compositor IPC capability (`CAP_GUI`) for `fipsos.wm.v1`.
@@ -72,9 +102,7 @@ pub fn check_gui_sandbox() -> Result<(), i64> {
 
 /// Enforces `CAP_FS_READ`, `CAP_FS_WRITE`, `CAP_RAW_FB`, and `SANDBOX_RESTRICT_FAT0` on `open`/`openat`.
 pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
-    if resolved == "/dev/fb0" {
-        check_raw_fb_sandbox()?;
-    }
+    check_fb_device_path_sandbox(resolved)?;
     let acc = flags & 3;
     let creates_or_truncates = flags & (0x40 | 0x200) != 0;
     if creates_or_truncates || (matches!(acc, 1 | 2)
@@ -89,8 +117,9 @@ pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
 }
 
 pub fn check_read_path_sandbox(path: &str) -> Result<(), i64> {
-    if path == "/dev/fb0" {
-        return check_raw_fb_sandbox();
+    check_fb_device_path_sandbox(path)?;
+    if path == crate::vfs::fb_dev::PATH_FB0 {
+        return Ok(());
     }
     if crate::vfs::ext2_io::is_any_virtual_char_dev(path) {
         return Ok(());
@@ -117,13 +146,11 @@ pub fn check_write_fd_sandbox(node: &crate::vfs::VfsDeviceNode) -> Result<(), i6
     {
         return Ok(());
     }
-    if node.path == "/dev/fb0" {
-        check_raw_fb_sandbox()?;
-    }
+    check_fb_device_path_sandbox(&node.path)?;
     check_write_path_sandbox(&node.path)
 }
 
-fn is_console_fd(node: &crate::vfs::VfsDeviceNode) -> bool {
+pub(super) fn is_console_fd(node: &crate::vfs::VfsDeviceNode) -> bool {
     node.is_device && matches!(
         node.path.as_str(), "stdin" | "stdout" | "stderr" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
     )

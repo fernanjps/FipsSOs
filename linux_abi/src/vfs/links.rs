@@ -99,14 +99,21 @@ pub fn resolve_path_follow(
     let has_trailing_slash = raw_path.ends_with('/') && raw_path != "/";
     let cid = crate::vfs::get_process_container_id(ostd::scheduler::active_slot());
     let binds = crate::container_runtime::container_binds(cid, root_dir);
-    let allow_fb = crate::container_runtime::container_allows_fb(cid, root_dir);
-    let map_bind = |virt: &str| {
-        if allow_fb {
-            if let Some(dev) = crate::container_runtime::remap_container_fb_device(virt) {
-                return Some(dev);
+    let allow_fb = crate::container_runtime::container_allows_fb(cid, root_dir)
+        && crate::syscall::sandbox::check_cap(kernel_objects::CAP_RAW_FB).is_ok();
+    let map_bind = |virt: &str| -> Result<Option<String>, i64> {
+        if cid != 0 && crate::container_runtime::is_fb_device_path(virt) {
+            if !allow_fb {
+                return Err(-13);
             }
+            if !matches!(virt, "/dev/input" | super::fb_dev::PATH_FB0)
+                && super::input_dev::device_index(virt).is_none()
+            {
+                return Err(-2);
+            }
+            return Ok(Some(String::from(virt)));
         }
-        crate::container_runtime::remap_container_bind(&binds, virt)
+        Ok(crate::container_runtime::remap_container_bind(&binds, virt))
     };
     let mut parts: Vec<String> = Vec::new();
     if !raw_path.starts_with('/') {
@@ -114,7 +121,9 @@ pub fn resolve_path_follow(
         let cwd = if let Some(guest) = bound_cwd {
             reject_symlink_ancestors(cwd_phys)?;
             guest
-        } else if crate::container::inside_root(root_dir, cwd_phys) {
+        } else if (allow_fb && cwd_phys == "/dev/input")
+            || crate::container::inside_root(root_dir, cwd_phys)
+        {
             crate::container::virtual_cwd(root_dir, cwd_phys)
         } else {
             return Err(-13);
@@ -143,7 +152,7 @@ pub fn resolve_path_follow(
         }
         parts.push(seg);
         let virt = virtual_path(&parts);
-        if let Some(bound) = map_bind(&virt) {
+        if let Some(bound) = map_bind(&virt)? {
             reject_symlink_ancestors(&bound)?;
             continue;
         }
@@ -165,7 +174,7 @@ pub fn resolve_path_follow(
     }
 
     let virt = virtual_path(&parts);
-    if let Some(bound) = map_bind(&virt) {
+    if let Some(bound) = map_bind(&virt)? {
         reject_symlink_ancestors(&bound)?;
         return Ok(bound);
     }

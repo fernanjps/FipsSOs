@@ -142,12 +142,16 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
         CTR_OP_ATTACH_SELF => {
             let slot = ostd::scheduler::active_slot();
             let pid = ostd::scheduler::active_pid();
+            let _vm = crate::vfs::page_cache::lock_vm_operations();
             let mut reg = CONTAINERS.lock();
             let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == id) else {
                 return -2;
             };
             if c.status != CTR_STATUS_CREATED {
                 return -16;
+            }
+            if let Err(e) = crate::container_runtime::check_attach_resources(slot, c.allow_fb_devices) {
+                return e;
             }
             set_process_container_id(slot, id);
             let detached = c.detached;

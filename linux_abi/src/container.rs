@@ -120,6 +120,9 @@ pub fn virtual_cwd(root_dir: &str, cwd_phys: &str) -> String {
         return normalize_path(cwd_phys);
     }
     let cid = get_process_container_id(ostd::scheduler::active_slot());
+    if cwd_phys == "/dev/input" && crate::container_runtime::container_allows_fb(cid, root_dir) {
+        return String::from(cwd_phys);
+    }
     let binds = crate::container_runtime::container_binds(cid, root_dir);
     if let Some(virt) = crate::container_runtime::reverse_map_container_bind(&binds, cwd_phys) {
         return virt;

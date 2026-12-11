@@ -173,7 +173,7 @@ void load_disks(InstallerUiState& st) noexcept {
 void render_ui(fips_surface_t* s, const InstallerUiState& st, const InstallerJob& job) noexcept {
     fips_surface_clear(s, 0xFF0F172AU);
     fips_surface_fill_rect(s, 0, 0, kWinW, 46, 0xFF1E293BU);
-    draw_text(s, "Instalador de Disco Real FipSOs v9.6.0", 16, 14, 0xF8FAFCU, 460);
+    draw_text(s, "Instalador de Disco Real FipSOs v9.6.1", 16, 14, 0xF8FAFCU, 460);
 
     const uint32_t badge_bg = (strcmp(st.boot_mode, "INSTALLED") == 0) ? 0xFF166534U : 0xFF92400EU;
     fips_surface_rounded_rect(s, 476, 10, 148, 26, 6, badge_bg);
@@ -363,10 +363,10 @@ int main(int argc, char** argv) {
     load_boot_mode(st);
     load_disks(st);
 
-    FipsWindow* win = fips_win_create(kWinW, kWinH, "Instalador FipSOs v9.6.0", 0xF59E0BU);
+    FipsWindow* win = fips_win_create(kWinW, kWinH, "Instalador FipSOs v9.6.1", 0xF59E0BU);
     for (int r = 0; !win && auto_test && r < 40; ++r) {
         fips_sleep_ms(100);
-        win = fips_win_create(kWinW, kWinH, "Instalador FipSOs v9.6.0", 0xF59E0BU);
+        win = fips_win_create(kWinW, kWinH, "Instalador FipSOs v9.6.1", 0xF59E0BU);
     }
     if (!win) return 1;
 

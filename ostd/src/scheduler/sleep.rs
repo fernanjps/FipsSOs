@@ -25,6 +25,7 @@ pub enum SleepKind {
     RetryIo {
         epoch: u64,
         poll_deadline: Option<u64>,
+        select_timeval: u64,
     },
 }
 
@@ -58,6 +59,7 @@ impl Sleep {
             kind: SleepKind::RetryIo {
                 epoch,
                 poll_deadline: None,
+                select_timeval: 0,
             },
         }
     }
@@ -68,6 +70,18 @@ impl Sleep {
             kind: SleepKind::RetryIo {
                 epoch,
                 poll_deadline: Some(expires_tick),
+                select_timeval: 0,
+            },
+        }
+    }
+
+    pub const fn retry_select(deadline: u64, epoch: u64, expires_tsc: u64, timeval: u64) -> Self {
+        Self {
+            deadline,
+            kind: SleepKind::RetryIo {
+                epoch,
+                poll_deadline: Some(expires_tsc),
+                select_timeval: timeval,
             },
         }
     }
@@ -81,6 +95,20 @@ static POLL_RETRIES: SpinLock<[Option<(PollCall, u64)>; MAX_PROCESSES]> =
 
 pub fn io_wake_epoch() -> u64 {
     IO_EPOCH.load(Ordering::Acquire)
+}
+
+/// Updates the remaining time for Linux select, including a signal wakeup before the syscall replays.
+pub fn write_select_timeval(addr: u64, deadline_tsc: u64) {
+    if addr == 0 {
+        return;
+    }
+    let remaining = u128::from(deadline_tsc.saturating_sub(crate::time::read_tsc()));
+    let usec = remaining * 1_000_000 / u128::from(crate::time::tsc_hz());
+    let mut tv = [0u8; 16];
+    tv[..8].copy_from_slice(&((usec / 1_000_000) as i64).to_le_bytes());
+    tv[8..].copy_from_slice(&((usec % 1_000_000) as i64).to_le_bytes());
+    // Linux keeps the select result if the original timeval cannot be updated.
+    let _ = crate::arch::syscall::write_user_bytes(addr, &tv);
 }
 
 /// Carries the original absolute timeout through a replay of this exact syscall.
@@ -177,6 +205,9 @@ pub(super) fn finish(sleep: Option<Sleep>, ctx: &mut UserCpuContext) {
                     return;
                 }
                 // A signal handler must save the post-syscall RIP and the EINTR result.
+                if let SleepKind::RetryIo { poll_deadline: Some(deadline), select_timeval, .. } = sleep.kind {
+                    write_select_timeval(select_timeval, deadline);
+                }
                 ctx.tf.rax = (-4i64) as u64;
             }
         }

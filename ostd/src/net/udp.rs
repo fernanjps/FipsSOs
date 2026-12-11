@@ -181,14 +181,33 @@ pub(super) fn deliver_udp_packet(
 }
 
 pub fn recvfrom(sid: u64, out: &mut [u8], nonblock: bool) -> Result<(usize, [u8; 4], u16), i64> {
+    recvfrom_inner(sid, out, nonblock, false)
+}
+
+pub fn peek_from(sid: u64, out: &mut [u8], nonblock: bool) -> Result<(usize, [u8; 4], u16), i64> {
+    recvfrom_inner(sid, out, nonblock, true)
+}
+
+fn copy_datagram(s: &mut UdpSocket, out: &mut [u8], peek: bool) -> Option<(usize, [u8; 4], u16)> {
+    if s.read_shutdown {
+        return Some((0, [0; 4], 0));
+    }
+    let (sip, sport, dgram) = s.rx_queue.front()?;
+    let count = out.len().min(dgram.len());
+    out[..count].copy_from_slice(&dgram[..count]);
+    let result = (count, *sip, *sport);
+    if !peek {
+        s.rx_queue.pop_front();
+    }
+    Some(result)
+}
+
+fn recvfrom_inner(sid: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Result<(usize, [u8; 4], u16), i64> {
     let timeout_ms = {
         let mut map = UDP_SOCKETS.lock();
         let s = map.get_mut(&sid).ok_or(-88i64)?;
-        if s.read_shutdown { return Ok((0, [0; 4], 0)); }
-        if let Some((sip, sport, dgram)) = s.rx_queue.pop_front() {
-            let copy_len = out.len().min(dgram.len());
-            out[..copy_len].copy_from_slice(&dgram[..copy_len]);
-            return Ok((copy_len, sip, sport));
+        if let Some(result) = copy_datagram(s, out, peek) {
+            return Ok(result);
         }
         s.rcv_timeout_ms
     };
@@ -197,13 +216,7 @@ pub fn recvfrom(sid: u64, out: &mut [u8], nonblock: bool) -> Result<(usize, [u8;
         let _ = super::rx_dispatch::drain_nic_frames(8);
         let mut map = UDP_SOCKETS.lock();
         let s = map.get_mut(&sid).ok_or(-88i64)?;
-        if s.read_shutdown { return Ok((0, [0; 4], 0)); }
-        if let Some((sip, sport, dgram)) = s.rx_queue.pop_front() {
-            let copy_len = out.len().min(dgram.len());
-            out[..copy_len].copy_from_slice(&dgram[..copy_len]);
-            return Ok((copy_len, sip, sport));
-        }
-        return Err(-11); // -EAGAIN
+        return copy_datagram(s, out, peek).ok_or(-11); // -EAGAIN
     }
 
     let deadline = crate::time::tsc_deadline_ms(timeout_ms);
@@ -214,11 +227,8 @@ pub fn recvfrom(sid: u64, out: &mut [u8], nonblock: bool) -> Result<(usize, [u8;
         {
             let mut map = UDP_SOCKETS.lock();
             let s = map.get_mut(&sid).ok_or(-88i64)?;
-            if s.read_shutdown { return Ok((0, [0; 4], 0)); }
-            if let Some((sip, sport, dgram)) = s.rx_queue.pop_front() {
-                let copy_len = out.len().min(dgram.len());
-                out[..copy_len].copy_from_slice(&dgram[..copy_len]);
-                return Ok((copy_len, sip, sport));
+            if let Some(result) = copy_datagram(s, out, peek) {
+                return Ok(result);
             }
         }
         crate::scheduler::on_sys_sched_yield(0, 0);

@@ -1,4 +1,4 @@
-# FipSOs Native SDK (`v9.6.0`)
+# FipSOs Native SDK (`v9.6.1`)
 
 El **FipSOs SDK** agrupa librerías estáticas modulares en C11/C++20 bajo `libs/` compiladas con `-Wall -Wextra -Werror`:
 

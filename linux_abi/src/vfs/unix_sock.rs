@@ -161,6 +161,14 @@ pub fn write(id: u64, data: &[u8], nonblock_override: bool) -> Result<usize, i64
 
 /// Reads bytes or one datagram from this endpoint's receive queue.
 pub fn read(id: u64, dst: &mut [u8], nonblock_override: bool) -> Result<usize, i64> {
+    read_inner(id, dst, nonblock_override, false)
+}
+
+pub fn peek(id: u64, dst: &mut [u8], nonblock_override: bool) -> Result<usize, i64> {
+    read_inner(id, dst, nonblock_override, true)
+}
+
+fn read_inner(id: u64, dst: &mut [u8], nonblock_override: bool, peek: bool) -> Result<usize, i64> {
     let ep = UNIX_SOCKETS.lock().get(&id).cloned().ok_or(-9i64)?;
     if dst.is_empty() {
         return Ok(0);
@@ -172,15 +180,21 @@ pub fn read(id: u64, dst: &mut [u8], nonblock_override: bool) -> Result<usize, i
             let is_dgram = guard.is_dgram;
             let (me, peer) = guard.split_mut(ep.is_side_b);
             if is_dgram {
-                if let Some(pkt) = me.rx_dgrams.pop_front() {
+                if let Some(pkt) = me.rx_dgrams.front() {
                     let n = pkt.len().min(dst.len());
                     dst[..n].copy_from_slice(&pkt[..n]);
+                    if !peek {
+                        me.rx_dgrams.pop_front();
+                    }
                     return Ok(n);
                 }
             } else if !me.rx_buf.is_empty() {
                 let n = dst.len().min(me.rx_buf.len());
-                for byte in dst[..n].iter_mut() {
-                    *byte = me.rx_buf.pop_front().unwrap_or(0);
+                for (byte, queued) in dst[..n].iter_mut().zip(&me.rx_buf) {
+                    *byte = *queued;
+                }
+                if !peek {
+                    me.rx_buf.drain(..n);
                 }
                 return Ok(n);
             }

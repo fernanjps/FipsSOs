@@ -286,6 +286,8 @@ fn recv_inner(socket_id: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Res
                 Some(Err(-i64::from(core::mem::take(&mut conn.last_error))))
             } else if conn.is_eof || conn.read_shutdown {
                 Some(Ok(0))
+            } else if conn.state == TcpState::Closed {
+                Some(Err(-107)) // -ENOTCONN
             } else {
                 None
             }
@@ -370,6 +372,16 @@ pub fn socket_addrs(socket_id: u64) -> Option<(([u8; 4], u16), ([u8; 4], u16))> 
     let registry = TCP_REGISTRY.lock();
     let conn = registry.get(&socket_id)?;
     Some(((conn.local_ip, conn.local_port), (conn.remote_ip, conn.remote_port)))
+}
+
+pub(super) fn connected_peer(socket_id: u64) -> Option<([u8; 4], u16)> {
+    if let Some((_, peer)) = super::loopback::tcp_addrs(socket_id) {
+        return Some(peer);
+    }
+    let registry = TCP_REGISTRY.lock();
+    let conn = registry.get(&socket_id)?;
+    matches!(conn.state, TcpState::Established | TcpState::CloseWait)
+        .then_some((conn.remote_ip, conn.remote_port))
 }
 
 /// Returns `true` if the TCP socket has buffered bytes or EOF ready to read.

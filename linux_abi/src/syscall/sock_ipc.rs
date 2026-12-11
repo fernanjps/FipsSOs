@@ -10,7 +10,8 @@ use ostd::mm::validate_user_buffer;
 use super::GLOBAL_VFS;
 use crate::vfs::{get_process_node, insert_process_fd, unix_sock};
 
-const MSG_DONTWAIT: u64 = 0x40;
+pub(super) const MSG_DONTWAIT: u64 = 0x40;
+pub(super) const MSG_PEEK: u64 = 0x02;
 const MSGHDR_SIZE: usize = 56;
 const IOVEC_SIZE: usize = 16;
 const MAX_IOVECS: usize = 64;
@@ -24,12 +25,13 @@ struct ParsedMsgHdr {
 }
 
 #[derive(Clone, Copy)]
-enum SocketBackend {
+pub(super) enum SocketBackend {
     Unix(u64),
     Inet(u64),
 }
 
-fn resolve_socket_backend(slot: u64, fd: u64) -> Result<SocketBackend, i64> {
+pub(super) fn resolve_socket_backend(fd: u64) -> Result<SocketBackend, i64> {
+    let slot = ostd::scheduler::active_slot();
     if let Some(node) = get_process_node(slot, fd) {
         if let Some(uid) = node.unix_sock_id {
             return Ok(SocketBackend::Unix(uid));
@@ -43,11 +45,9 @@ fn resolve_socket_backend(slot: u64, fd: u64) -> Result<SocketBackend, i64> {
     let Some(node) = vfs.get_node(fd) else {
         return Err(-9); // -EBADF
     };
-    if let Some(uid) = node.unix_sock_id {
-        return Ok(SocketBackend::Unix(uid));
-    }
-    if let Some(sid) = node.socket_id {
-        return Ok(SocketBackend::Inet(sid));
+    // Global socket entries are used for node reclamation, not as process descriptors.
+    if node.unix_sock_id.is_some() || node.socket_id.is_some() {
+        return Err(-9); // -EBADF
     }
     Err(-88) // -ENOTSOCK
 }
@@ -165,8 +165,7 @@ pub fn sys_shutdown(fd: u64, how: u64) -> i64 {
     if how > unix_sock::SHUT_RDWR {
         return -22; // -EINVAL
     }
-    let slot = ostd::scheduler::active_slot();
-    match resolve_socket_backend(slot, fd) {
+    match resolve_socket_backend(fd) {
         Ok(SocketBackend::Unix(uid)) => unix_sock::shutdown(uid, how).map_or_else(|e| e, |()| 0),
         Ok(SocketBackend::Inet(sid)) => ostd::net::shutdown_any_socket(
             sid, how != unix_sock::SHUT_WR, how != unix_sock::SHUT_RD,
@@ -182,7 +181,7 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         Err(e) => return e,
     };
     let slot = ostd::scheduler::active_slot();
-    let backend = match resolve_socket_backend(slot, fd) {
+    let backend = match resolve_socket_backend(fd) {
         Ok(b) => b,
         Err(e) => return e,
     };
@@ -222,7 +221,7 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         Err(e) => return e,
     };
     let slot = ostd::scheduler::active_slot();
-    let backend = match resolve_socket_backend(slot, fd) {
+    let backend = match resolve_socket_backend(fd) {
         Ok(b) => b,
         Err(e) => return e,
     };
@@ -253,15 +252,16 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
     let mut kbuf = vec![0u8; total_cap];
     let node_nb = get_process_node(slot, fd).map(|n| (n.status_flags() & 0x800) != 0).unwrap_or(false);
     let nonblock = (flags & MSG_DONTWAIT) != 0 || node_nb;
-    let recvd = match backend {
-        SocketBackend::Unix(uid) => match unix_sock::read(uid, &mut kbuf, nonblock) {
-            Ok(n) => n,
-            Err(e) => return e,
-        },
-        SocketBackend::Inet(sid) => match ostd::net::socket_recv(sid, &mut kbuf, nonblock) {
-            Ok(n) => n,
-            Err(e) => return e,
-        },
+    let peek = flags & MSG_PEEK != 0;
+    let result = match backend {
+        SocketBackend::Unix(uid) if peek => unix_sock::peek(uid, &mut kbuf, nonblock),
+        SocketBackend::Unix(uid) => unix_sock::read(uid, &mut kbuf, nonblock),
+        SocketBackend::Inet(sid) if peek => ostd::net::socket_peek(sid, &mut kbuf, nonblock),
+        SocketBackend::Inet(sid) => ostd::net::socket_recv(sid, &mut kbuf, nonblock),
+    };
+    let recvd = match result {
+        Ok(n) => n,
+        Err(e) => return e,
     };
     let mut copied = 0usize;
     for (base, len) in iovs {

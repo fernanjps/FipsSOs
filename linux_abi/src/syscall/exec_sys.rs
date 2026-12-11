@@ -317,6 +317,8 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
             }
         };
 
+    // The new image is ready. A failed exec must leave the caller's VT ownership intact.
+    ostd::fb_console::release_vt_graphics_for_slot(pre_exec_slot);
     if is_inplace_exec {
         super::fs::finish_orphan_nodes(close_cloexec_fds(pre_exec_slot));
         ostd::scheduler::set_slot_vm_space(pre_exec_slot, child_token);

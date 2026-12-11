@@ -105,7 +105,7 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay,
     uint32_t total_inodes = groups * EXT2_IPG;
 
     static const char kReleaseText[] =
-        "NAME=\"FipSOs\"\nVERSION=\"9.6.0-FipSOs\"\nID=fipsos\nBOOT_MODE=INSTALLED\n";
+        "NAME=\"FipSOs\"\nVERSION=\"9.6.1-FipSOs\"\nID=fipsos\nBOOT_MODE=INSTALLED\n";
     uint32_t rel_blocks = ((uint32_t)sizeof(kReleaseText) - 1U + EXT2_BS - 1U) / EXT2_BS;
     uint32_t hello_blocks = (hello_len + EXT2_BS - 1U) / EXT2_BS;
 

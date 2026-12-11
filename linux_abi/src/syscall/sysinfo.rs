@@ -3,7 +3,7 @@
 use ostd::arch::syscall::write_user_bytes;
 use ostd::mm::validate_user_buffer;
 
-pub(super) const KERNEL_RELEASE: &str = "9.6.0-FipSOs";
+pub(super) const KERNEL_RELEASE: &str = "9.6.1-FipSOs";
 
 /// Linux `sys_uname` (syscall 63): returns system identification in `struct utsname` (390 bytes).
 pub fn sys_uname(buf_addr: u64) -> i64 {
@@ -56,12 +56,7 @@ pub fn sys_clock_gettime(clk_id: u64, tp_user_addr: u64) -> i64 {
             let nsec = ((ticks % 100) * 10_000_000) as i64;
             (sec, nsec)
         }
-        _ => {
-            let ticks = ostd::arch::idt::timer_ticks();
-            let sec = (ticks / 100) as i64;
-            let nsec = ((ticks % 100) * 10_000_000) as i64;
-            (sec, nsec)
-        }
+        _ => return -22, // -EINVAL: unsupported clock ID
     };
 
     let mut buf = [0u8; 16];

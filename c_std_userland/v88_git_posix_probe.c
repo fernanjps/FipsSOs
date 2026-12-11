@@ -9,14 +9,19 @@
  */
 
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -321,6 +326,91 @@ static int test_truncate_flock_pipe2_statx(void) {
     return 0;
 }
 
+static int test_socket_peek(void) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    int accepted = -1;
+    int rc = 1;
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(46396),
+                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    unsigned char short_value[2] = { 0, 0xa5 };
+    socklen_t len = 1;
+    if (listener < 0 || client < 0) goto out;
+    if (getpeername(client, (struct sockaddr *)&addr, &len) != -1 || errno != ENOTCONN) goto out;
+    if (setsockopt(client, SOL_SOCKET, SO_KEEPALIVE, short_value, 1) != -1 || errno != EINVAL) goto out;
+    if (getsockopt(client, SOL_SOCKET, SO_TYPE, short_value, &len) != 0 ||
+        len != 1 || short_value[0] != SOCK_STREAM || short_value[1] != 0xa5) goto out;
+    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(listener, 1) != 0 ||
+        connect(client, (struct sockaddr *)&addr, sizeof(addr)) != 0) goto out;
+    accepted = accept(listener, NULL, NULL);
+    if (accepted < 0) goto out;
+    if (getpeername(client, (struct sockaddr *)short_value, &len) != 0 ||
+        len != sizeof(addr) || short_value[0] != AF_INET || short_value[1] != 0xa5) goto out;
+    if (send(client, "peek", 4, 0) != 4) goto out;
+    char data[4];
+    struct iovec iov[] = { { data, 1 }, { data + 1, 2 } };
+    struct msghdr msg = { .msg_iov = iov, .msg_iovlen = 2 };
+    if (recv(accepted, data, 2, MSG_PEEK | MSG_DONTWAIT) != 2 || memcmp(data, "pe", 2) != 0 ||
+        recvmsg(accepted, &msg, MSG_PEEK | MSG_DONTWAIT) != 3 || memcmp(data, "pee", 3) != 0 ||
+        recv(accepted, data, sizeof(data), MSG_DONTWAIT) != 4 || memcmp(data, "peek", 4) != 0 ||
+        recv(accepted, data, sizeof(data), MSG_DONTWAIT) != -1 || errno != EAGAIN) goto out;
+    rc = 0;
+out:
+    if (accepted >= 0) close(accepted);
+    if (client >= 0) close(client);
+    if (listener >= 0) close(listener);
+    if (rc != 0) fprintf(stderr, "[v88_probe] Socket option/peek check failed (errno=%d)\n", errno);
+    return rc;
+}
+
+static volatile sig_atomic_t select_signal;
+
+static void select_handler(int signo) {
+    select_signal = signo;
+}
+
+static int test_select_eintr(void) {
+    struct sigaction action = { .sa_handler = select_handler };
+    sigemptyset(&action.sa_mask);
+    int fds[2];
+    if (sigaction(SIGUSR1, &action, NULL) != 0 || pipe(fds) != 0) return 1;
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (child == 0) {
+        usleep(150000);
+        _exit(kill(parent, SIGUSR1) == 0 ? 0 : 1);
+    }
+    int interrupted = 0;
+    long result = -2;
+    int saved_errno = 0;
+    int still_set = 0;
+    struct timeval timeout = { .tv_sec = 2 };
+    if (child > 0 && fds[0] < FD_SETSIZE) {
+        fd_set readset;
+        FD_ZERO(&readset);
+        FD_SET(fds[0], &readset);
+        result = syscall(SYS_select, fds[0] + 1, &readset, NULL, NULL, &timeout);
+        saved_errno = errno;
+        still_set = FD_ISSET(fds[0], &readset);
+        interrupted = result == -1 && saved_errno == EINTR && select_signal == SIGUSR1 &&
+                      still_set && timeout.tv_sec < 2 &&
+                      (timeout.tv_sec > 0 || timeout.tv_usec > 0);
+    }
+    close(fds[0]);
+    close(fds[1]);
+    int status = 0;
+    pid_t waited = child > 0 ? waitpid(child, &status, 0) : -1;
+    if (waited != child || child <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || !interrupted) {
+        fprintf(stderr, "[v88_probe] select EINTR check failed: rc=%ld errno=%d signal=%d fdset=%d "
+                        "remaining=%lld.%06lld child=%lld waited=%lld status=%x\n",
+                result, saved_errno, (int)select_signal, still_set,
+                (long long)timeout.tv_sec, (long long)timeout.tv_usec,
+                (long long)child, (long long)waited, status);
+        return 1;
+    }
+    return 0;
+}
+
 int test_v881_posix_edges(void);
 
 int main(int argc, char *argv[]) {
@@ -333,6 +423,8 @@ int main(int argc, char *argv[]) {
     if (test_link_and_atomic_rename() != 0) return 1;
     if (test_truncate_flock_pipe2_statx() != 0) return 1;
     if (test_v881_posix_edges() != 0) return 1;
+    if (test_socket_peek() != 0 || test_select_eintr() != 0) return 1;
+    printf("[v88_probe] V961_SOCKET_SELECT_OK\n");
     printf("[v88_probe] V88_GIT_POSIX_PROBE_ALL_PASS\n");
     return 0;
 }

@@ -472,8 +472,9 @@ pub(crate) fn finish_smp_task_exit(slot: u64, vm: crate::mm::VmSpaceToken, wait_
     let _ = mark_slot_exit_wait_status(slot, pid, wait_status);
 }
 
-/// Releases the slot's VM reference after its CPU has switched to another root.
+/// Releases exit-owned resources after the CPU has switched to another address space.
 pub(crate) fn detach_exiting_vm(slot: u64, vm: crate::mm::VmSpaceToken) -> u64 {
+    crate::fb_console::release_vt_graphics_for_slot(slot);
     let (pid, last_user) = {
         let mut table = SCHEDULER_LOCK.lock();
         let root = vm.phys_addr();

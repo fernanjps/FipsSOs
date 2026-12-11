@@ -1,5 +1,6 @@
 use super::FB_CONSOLE;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
+use crate::boot::BOOT_FB_COLOR_RGB;
 use crate::sync::SpinLock;
 use crate::mm::DmaBuffer;
 use super::render::*;
@@ -9,35 +10,60 @@ pub fn init_ram_backbuffer() {
     // Backbuffer is ready and available
 }
 
-static VT_GRAPHICS_MODE: AtomicBool = AtomicBool::new(false);
+// Zero denotes KD_TEXT. Slot zero is valid, so encode a KD_GRAPHICS owner as slot + 1.
 static VT_GRAPHICS_OWNER: AtomicU64 = AtomicU64::new(0);
 
 /// Returns `true` while a Linux VT console application holds `/dev/tty` in `KD_GRAPHICS` mode.
 #[inline]
 pub fn is_vt_graphics_mode() -> bool {
-    VT_GRAPHICS_MODE.load(Ordering::Acquire)
+    VT_GRAPHICS_OWNER.load(Ordering::Acquire) != 0
 }
 
-/// Switches Linux VT console mode (`KD_GRAPHICS` vs `KD_TEXT`), suppressing kernel console/HUD draws.
-pub fn set_vt_graphics_mode(active: bool, owner_slot: u64) {
-    let prev = VT_GRAPHICS_MODE.swap(active, Ordering::AcqRel);
-    VT_GRAPHICS_OWNER.store(if active { owner_slot } else { 0 }, Ordering::Release);
-    MOUSE_OVERLAY.lock().has_prev = false;
-    if prev && !active && !DESKTOP_MODE.load(Ordering::Acquire) {
-        FB_CONSOLE.lock().redraw_view();
+/// Switches Linux VT console mode. Only the slot that acquired graphics may restore text mode.
+pub fn set_vt_graphics_mode(active: bool, owner_slot: u64) -> bool {
+    let mut console = FB_CONSOLE.lock();
+    let owner = VT_GRAPHICS_OWNER.load(Ordering::Acquire);
+    let caller = owner_slot + 1;
+    if owner != 0 && owner != caller {
+        return false;
     }
+    if active && owner == 0 {
+        let mut overlay = MOUSE_OVERLAY.lock();
+        overlay.restore_patch(console.fb_addr, console.width, console.height, console.pitch_pixels);
+        VT_GRAPHICS_OWNER.store(caller, Ordering::Release);
+    } else if !active && owner != 0 {
+        let restore_text = !DESKTOP_MODE.load(Ordering::Acquire);
+        if restore_text && console.fb_addr != 0 {
+            console.fill_rect(0, 0, console.width, console.height, BOOT_FB_COLOR_RGB);
+            console.draw_header_banner();
+            console.redraw_view();
+        }
+        VT_GRAPHICS_OWNER.store(0, Ordering::Release);
+        drop(console);
+        #[cfg(target_arch = "x86_64")]
+        if restore_text {
+            let snap = crate::arch::mouse::snapshot();
+            draw_mouse_cursor_overlay(snap.x as usize, snap.y as usize, snap.buttons);
+        }
+    }
+    true
 }
 
-/// Automatically exits `KD_GRAPHICS` mode if the owning process slot terminated without restoring `KD_TEXT`.
+/// Releases the VT before an owner slot exits or replaces its process image.
 pub fn release_vt_graphics_for_slot(slot: u64) {
-    if slot != 0 && VT_GRAPHICS_OWNER.load(Ordering::Acquire) == slot {
-        set_vt_graphics_mode(false, 0);
+    if VT_GRAPHICS_OWNER.load(Ordering::Acquire) == slot + 1 {
+        set_vt_graphics_mode(false, slot);
     }
 }
 
-/// Lock-free IRQ0 visual heartbeat pulse for `npu-telemetryd` rendered in the top-right header bar.
+pub(super) fn clear_vt_graphics_in_panic() {
+    VT_GRAPHICS_OWNER.store(0, Ordering::Release);
+}
+
+/// Visual heartbeat pulse for `npu-telemetryd` rendered in the top-right header bar.
 pub fn draw_scheduler_telemetry_pulse(ticks: u64, preemptions: u64) {
-    if DESKTOP_MODE.load(Ordering::Acquire) || VT_GRAPHICS_MODE.load(Ordering::Acquire) {
+    let Some(_overlay) = MOUSE_OVERLAY.try_lock() else { return; };
+    if DESKTOP_MODE.load(Ordering::Acquire) || is_vt_graphics_mode() {
         return;
     }
     let fb_addr = LOCKFREE_FB_ADDR.load(Ordering::Acquire);
@@ -111,6 +137,25 @@ impl MouseCursorOverlay {
             saved_patch: [0; CURSOR_SIZE * CURSOR_SIZE],
         }
     }
+
+    fn restore_patch(&mut self, fb_addr: usize, width: usize, height: usize, pitch: usize) {
+        if !self.has_prev {
+            return;
+        }
+        self.has_prev = false;
+        if fb_addr == 0 {
+            return;
+        }
+        let base = fb_addr as *mut u32;
+        for dy in 0..CURSOR_SIZE.min(height.saturating_sub(self.prev_y)) {
+            let row = (self.prev_y + dy) * pitch;
+            for dx in 0..CURSOR_SIZE.min(width.saturating_sub(self.prev_x)) {
+                let saved = self.saved_patch[dy * CURSOR_SIZE + dx];
+                // SAFETY: The saved pixel is inside the initialized framebuffer.
+                unsafe { core::ptr::write_volatile(base.add(row + self.prev_x + dx), saved) };
+            }
+        }
+    }
 }
 
 pub(crate) static MOUSE_OVERLAY: SpinLock<MouseCursorOverlay> = SpinLock::new(MouseCursorOverlay::new());
@@ -120,7 +165,7 @@ pub(crate) static MOUSE_OVERLAY: SpinLock<MouseCursorOverlay> = SpinLock::new(Mo
 /// 2. Draws a 12x12 neon arrow cursor at `(x, y)` colored according to `buttons`.
 /// 3. Renders `Mouse(XXXX,YYYY) B:X` in the top-right FipSOs header bar.
 pub fn draw_mouse_cursor_overlay(x: usize, y: usize, buttons: u8) {
-    if VT_GRAPHICS_MODE.load(Ordering::Acquire) {
+    if is_vt_graphics_mode() {
         return;
     }
     let fb_addr = LOCKFREE_FB_ADDR.load(Ordering::Acquire);
@@ -135,33 +180,14 @@ pub fn draw_mouse_cursor_overlay(x: usize, y: usize, buttons: u8) {
         return;
     };
 
-    if super::splash::is_splash_active() {
+    if is_vt_graphics_mode() || super::splash::is_splash_active() {
         return;
     }
 
     let base_ptr = fb_addr as *mut u32;
 
     // 1. Restore previous 12x12 background patch so moving the cursor never leaves trails
-    if overlay.has_prev {
-        for dy in 0..CURSOR_SIZE {
-            let py = overlay.prev_y + dy;
-            if py >= height {
-                break;
-            }
-            let row_base = py * pitch_pixels;
-            for dx in 0..CURSOR_SIZE {
-                let px = overlay.prev_x + dx;
-                if px >= width {
-                    break;
-                }
-                let saved = overlay.saved_patch[dy * CURSOR_SIZE + dx];
-                // SAFETY: `(px, py)` is bounds-checked within `(width, height)` in HHDM framebuffer.
-                unsafe {
-                    core::ptr::write_volatile(base_ptr.add(row_base + px), saved);
-                }
-            }
-        }
-    }
+    overlay.restore_patch(fb_addr, width, height, pitch_pixels);
 
     let clamped_x = x.min(width.saturating_sub(1));
     let clamped_y = y.min(height.saturating_sub(1));
@@ -273,31 +299,14 @@ pub fn flip_dma_double_buffer(dma_buf: &DmaBuffer, x: usize, y: usize, w: usize,
     }
 
     let mut overlay = MOUSE_OVERLAY.lock();
+    if is_vt_graphics_mode() {
+        return 0;
+    }
     let dst_base = fb_addr as *mut u32;
     let src_base = dma_buf.vaddr() as *const u32;
 
     // 1. Erase previous cursor patch before blitting so moving cursors outside dirty_rect never leave trails
-    if overlay.has_prev {
-        for dy in 0..CURSOR_SIZE {
-            let py = overlay.prev_y + dy;
-            if py >= height {
-                break;
-            }
-            let row_base = py * pitch_pixels;
-            for dx in 0..CURSOR_SIZE {
-                let px = overlay.prev_x + dx;
-                if px >= width {
-                    break;
-                }
-                let saved = overlay.saved_patch[dy * CURSOR_SIZE + dx];
-                // SAFETY: `(px, py)` is bounds-checked within `(width, height)`.
-                unsafe {
-                    core::ptr::write_volatile(dst_base.add(row_base + px), saved);
-                }
-            }
-        }
-        overlay.has_prev = false;
-    }
+    overlay.restore_patch(fb_addr, width, height, pitch_pixels);
 
     // 2. High-bandwidth scanline burst transfer from Zero-Copy Backbuffer VMO to Hardware Frontbuffer
     for row in 0..copy_h {
@@ -318,7 +327,7 @@ pub fn flip_dma_double_buffer(dma_buf: &DmaBuffer, x: usize, y: usize, w: usize,
     // 3. Atomically composite the hardware PS/2 cursor on top of the freshly flipped Frontbuffer
     #[cfg(target_arch = "x86_64")]
     {
-        let snap = crate::arch::mouse::poll_state();
+        let snap = crate::arch::mouse::snapshot();
         let clamped_x = (snap.x as usize).min(width.saturating_sub(1));
         let clamped_y = (snap.y as usize).min(height.saturating_sub(1));
         let fill_color = if (snap.buttons & 0x01) != 0 {
@@ -364,25 +373,20 @@ pub fn flip_dma_double_buffer(dma_buf: &DmaBuffer, x: usize, y: usize, w: usize,
 
 /// Blits an RGB32 (`u32`) widget directly from a Zero-Copy `DmaBuffer` without allocating on the Kernel Heap.
 pub fn present_dma_widget_rect(dma_buf: &DmaBuffer, x: usize, y: usize, width: usize, height: usize) {
-    if DESKTOP_MODE.load(Ordering::Acquire) || VT_GRAPHICS_MODE.load(Ordering::Acquire) {
-        return;
-    }
     let byte_len = width.saturating_mul(height).saturating_mul(4);
     if byte_len == 0 || byte_len > dma_buf.size_bytes() {
         return;
     }
     // SAFETY: `dma_buf.vaddr()` maps `dma_buf.size_bytes()` bytes in HHDM.
     let slice = unsafe { core::slice::from_raw_parts(dma_buf.vaddr() as *const u8, byte_len) };
-    FB_CONSOLE.lock().present_rect(slice, x, y, width, height);
+    present_vmo_rect(slice, x, y, width, height);
 }
 
 /// Blits an RGB32 (`u32`) pixel rectangle from a Zero-Copy `Vmo` slice directly onto
 /// the hardware linear framebuffer at `(x, y)` without erasing the text console.
 pub fn present_vmo_rect(src_bytes: &[u8], x: usize, y: usize, width: usize, height: usize) {
-    if DESKTOP_MODE.load(Ordering::Acquire) || VT_GRAPHICS_MODE.load(Ordering::Acquire) {
-        return;
+    let console = FB_CONSOLE.lock();
+    if !DESKTOP_MODE.load(Ordering::Acquire) && !is_vt_graphics_mode() {
+        console.present_rect(src_bytes, x, y, width, height);
     }
-    FB_CONSOLE
-        .lock()
-        .present_rect(src_bytes, x, y, width, height);
 }
