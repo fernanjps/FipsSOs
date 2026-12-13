@@ -108,13 +108,6 @@ fn serialize_live_telemetry(
 }
 
 impl CapabilityVfs {
-    fn is_valid_telemetry_fd(&self, fd: u64) -> bool {
-        fd <= super::FD_STDERR
-            || fd == super::FD_FB0
-            || self.devices.contains_key(&fd)
-            || super::fd_table::get_process_node(ostd::scheduler::active_slot(), fd).is_some()
-    }
-
     /// Dispatches live telemetry (`0xC010_5304`), RAM R/W probe (`0xC010_5305`), and MSR `#GP` self-test (`0xC010_5306`).
     pub fn dispatch_live_telemetry_ioctl(
         &self,
@@ -130,8 +123,19 @@ impl CapabilityVfs {
         {
             return None;
         }
-        if !self.is_valid_telemetry_fd(fd) {
+        let Some(node) = super::fd_table::get_process_node(ostd::scheduler::active_slot(), fd) else {
             return Some(Err(-9i64)); // -EBADF
+        };
+        if node.path != super::devfs_sysfs::PATH_FIPSOS_CTL {
+            return Some(Err(-25i64)); // -ENOTTY
+        }
+        let req_caps = if is_perf || request == FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY {
+            kernel_objects::CAP_FS_READ
+        } else {
+            kernel_objects::CAP_FS_READ | kernel_objects::CAP_FS_WRITE
+        };
+        if let Err(e) = crate::syscall::sandbox::check_host_admin(req_caps) {
+            return Some(Err(e));
         }
         if is_perf {
             return Some(crate::syscall::perf_sys::handle_perf_ioctl(arg));

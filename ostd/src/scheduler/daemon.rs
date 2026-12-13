@@ -173,7 +173,7 @@ pub fn switch_to_daemon_once() {
     // SAFETY: Saving the active thread's `FpuState` (`XSAVE64`), restoring `DAEMON_FPU_STATE`,
     // switching stacks via `switch.s`, and restoring the active thread's `FpuState` (`XRSTOR64`)
     // upon return so Ring 3 C++20 `XMM0..XMM15` registers are never clobbered.
-    unsafe {
+    crate::arch::without_interrupts(|| unsafe {
         let active_fpu_ptr = &raw mut ACTIVE_FPU_STATE;
         let daemon_fpu_ptr = &raw const DAEMON_FPU_STATE;
         (*active_fpu_ptr).save();
@@ -185,7 +185,7 @@ pub fn switch_to_daemon_once() {
 
         let active_fpu_restore = &raw const ACTIVE_FPU_STATE;
         (*active_fpu_restore).restore();
-    }
+    });
 
     DAEMON_IN_SWITCH.store(false, Ordering::Release);
 }

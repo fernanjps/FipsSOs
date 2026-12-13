@@ -1,0 +1,237 @@
+//! Deferred Reaping, Safe User-Return Exit/Signal Delivery & SMP Teardown (`ostd::scheduler::reap`).
+
+use core::sync::atomic::{AtomicBool, Ordering};
+use crate::arch::idt::{timer_ticks, RESCHED_IPI_VECTOR};
+use crate::arch::sigframe::{IrqTrapFrame, UserCpuContext};
+use crate::arch::smp::send_ipi_all_excluding_self;
+use crate::arch::syscall::{read_fs_base_raw, write_fs_base_raw};
+use crate::sync::SpinLock;
+use super::preempt::{pick_ready_index, AP_RING3_TASKS_RUN, SLOT_CONTEXTS, SMP_RING3_SWITCHES};
+use super::slots::{
+    mark_slot_exit_wait_status, MAX_PROCESSES, SCHEDULER_LOCK, SLOT_DAEMON, TaskSlotState,
+};
+use super::smp_idle::MAX_CPUS;
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct AlignedApCtx(UserCpuContext);
+
+static mut AP_ENTRY_CTXS: [AlignedApCtx; MAX_CPUS] =
+    [const { AlignedApCtx(UserCpuContext::new_entry(0, 0)) }; MAX_CPUS];
+
+static DEFERRED_REAP_PENDING: AtomicBool = AtomicBool::new(false);
+static DEFERRED_REAP_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
+
+/// Registers an optional Layer 1-2 hook drained outside spinlocks/ISRs (e.g. `ext2::drain_deferred_open_inodes`).
+pub fn register_deferred_reap_hook(hook: fn()) {
+    *DEFERRED_REAP_HOOK.lock() = Some(hook);
+}
+
+/// Marks whether external deferred reap work (e.g. unlinked ext2 inodes) awaits draining.
+#[inline]
+pub fn set_deferred_reap_pending(pending: bool) {
+    DEFERRED_REAP_PENDING.store(pending, Ordering::Release);
+}
+
+/// Lock-free ISR-safe check for deferred futex or external reap work.
+#[inline]
+pub(crate) fn has_deferred_work() -> bool {
+    super::futex::has_deferred_futex_frames() || DEFERRED_REAP_PENDING.load(Ordering::Acquire)
+}
+
+/// Lock-safe ISR check for whether `slot` needs user-return teardown, sleep completion, or signal delivery.
+#[inline]
+pub(crate) fn needs_user_exit_work(slot: u64) -> bool {
+    if super::signals::fatal_signal(slot) != 0 || has_deferred_work() {
+        return true;
+    }
+    let Some(table) = SCHEDULER_LOCK.try_lock() else {
+        return false;
+    };
+    table.iter().any(|e| {
+        e.slot == slot
+            && e.state != TaskSlotState::Free
+            && (e.sleep.is_some() || super::signals::caught_signal(e).is_some())
+    })
+}
+
+/// Drains deferred futex frame releases and external reap hooks outside ISRs and spinlocks.
+pub fn drain_deferred_work() {
+    if crate::sync::current_cpu_irq_depth() != 0 || crate::sync::current_cpu_spinlock_depth() != 0 {
+        return;
+    }
+    super::futex::drain_deferred_futex_frames();
+    if DEFERRED_REAP_PENDING.swap(false, Ordering::AcqRel) {
+        let hook = *DEFERRED_REAP_HOOK.lock();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+}
+
+/// Safe Ring 3 return trampoline invoked by IRQ/IPI ASM stubs with `IF=1` after EOI.
+/// Performs deferred reaping, fatal signal exit, sleep finalization, and signal frame setup.
+#[no_mangle]
+pub extern "C" fn __rust_finish_return_to_user(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
+    if (tf.cs & 0b11) != 3 {
+        return;
+    }
+    drain_deferred_work();
+    super::signals::exit_if_fatal(tf.rip);
+    if let Some(sleep) = super::sleep::take_active_sleep() {
+        let cur_fs = read_fs_base_raw();
+        let mut ctx = UserCpuContext::capture_from_irq(tf, fpu_bytes as *const u8, cur_fs);
+        super::sleep::finish(Some(sleep), &mut ctx);
+        ctx.write_to_irq(tf, fpu_bytes);
+    } else {
+        crate::arch::x86_64::sigframe::deliver_signal_on_user_return(tf, fpu_bytes);
+    }
+    super::signals::exit_if_fatal(tf.rip);
+}
+
+/// Picks the next `Ready` runnable task on `cpu_id` after the active slot exits.
+pub fn schedule_next_on_exit(cpu_id: usize) -> Option<(u64, UserCpuContext)> {
+    loop {
+        drain_deferred_work();
+        let next = select_ready_after_exit(cpu_id)?;
+        if !crate::arch::syscall::finish_pending_smp_signal() {
+            return Some(next);
+        }
+    }
+}
+
+fn select_ready_after_exit(cpu_id: usize) -> Option<(u64, UserCpuContext)> {
+    let mut table = SCHEDULER_LOCK.lock();
+    let ni = pick_ready_index(&table, cpu_id, None)?;
+    let ctxs = SLOT_CONTEXTS.lock();
+    table[ni].state = TaskSlotState::Running;
+    table[ni].is_running = true;
+    table[ni].assigned_cpu = cpu_id as u32;
+    let next_slot = table[ni].slot;
+    let next_cr3 = table[ni].cr3_phys;
+    let mut next_ctx = ctxs[ni];
+    let sleep = table[ni].sleep.take();
+    drop(ctxs);
+    if next_cr3 != 0 && next_cr3 != crate::mm::active_cr3() {
+        crate::mm::vm_space::switch_cr3_irq_safe(next_cr3);
+    }
+    super::set_active_slot_on(cpu_id, next_slot);
+    drop(table);
+    super::sleep::finish(sleep, &mut next_ctx);
+    SMP_RING3_SWITCHES.fetch_add(1, Ordering::Relaxed);
+    crate::arch::perf::inc_context_switch();
+    Some((next_cr3, next_ctx))
+}
+
+/// Detaches an SMP task from its address space before publishing its POSIX wait status.
+pub(crate) fn finish_smp_task_exit(slot: u64, vm: crate::mm::VmSpaceToken, wait_status: i32) {
+    super::futex::remove_waiters_for_slot(slot);
+    let pid = detach_exiting_vm(slot, vm);
+    let _ = mark_slot_exit_wait_status(slot, pid, wait_status);
+    drain_deferred_work();
+}
+
+/// Releases exit-owned resources after the CPU has switched to another address space.
+pub(crate) fn detach_exiting_vm(slot: u64, vm: crate::mm::VmSpaceToken) -> u64 {
+    crate::fb_console::release_vt_graphics_for_slot(slot);
+    let (pid, last_user) = {
+        let mut table = SCHEDULER_LOCK.lock();
+        let root = vm.phys_addr();
+        let entry = &mut table[slot as usize];
+        let detached = root != 0 && entry.cr3_phys == root;
+        if detached {
+            entry.cr3_phys = 0;
+        }
+        let pid = entry.pid;
+        (pid, detached && !table.iter().any(|e| e.cr3_phys == root))
+    };
+    if last_user {
+        super::terminal_exit::cleanup_vm(vm);
+        let _ = crate::mm::destroy_process_vm_space_token(vm);
+    }
+    pid
+}
+
+/// Marks the group for exit. Each CPU releases its own task's resources at the Ring 3 boundary.
+pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64, wait_status: i32) {
+    if tgid == 0 {
+        return;
+    }
+    let mut peers = [(0, 0); MAX_PROCESSES];
+    let mut count = 0;
+    {
+        let mut table = SCHEDULER_LOCK.lock();
+        let group_status = table[except_slot as usize].group_exit_status.unwrap_or(wait_status);
+        for entry in table.iter_mut().filter(|e| {
+            e.pid == tgid
+                && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+        }) {
+            entry.group_exit_status = Some(group_status);
+            if entry.slot == except_slot {
+                continue;
+            }
+            super::signals::set_fatal_signal(entry.slot, 9);
+            entry.pending_signals |= 1 << 9;
+            if let Some(sleep) = entry.sleep.as_mut() {
+                sleep.deadline = 0;
+            }
+            peers[count] = (entry.slot, entry.tid);
+            count += 1;
+        }
+    }
+    for &(slot, tid) in &peers[..count] {
+        super::futex::cancel_waiters_for_signal(slot, tid);
+    }
+    if count != 0 {
+        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+    }
+}
+
+/// Called from `ap_worker_loop` on Application Processors (`cpu_id > 0`) to pick up and execute
+/// any `Ready` SMP Ring 3 threads or background processes on that core.
+pub fn run_ready_task_on_ap(cpu_id: usize) -> bool {
+    let Some((next_cr3, next_ctx)) = schedule_next_on_exit(cpu_id) else {
+        return false;
+    };
+
+    if next_cr3 != 0 && next_cr3 != crate::mm::active_cr3() {
+        crate::mm::vm_space::switch_cr3_irq_safe(next_cr3);
+    }
+    crate::arch::x86_64::exec_stack::record_slot_fs_base(
+        super::active_slot_on(cpu_id),
+        next_ctx.fs_base,
+    );
+    // SAFETY: Setting incoming Ring 3 thread's TLS base on this AP core.
+    unsafe {
+        write_fs_base_raw(next_ctx.fs_base);
+        AP_ENTRY_CTXS[cpu_id.min(MAX_CPUS - 1)].0 = next_ctx;
+    }
+    AP_RING3_TASKS_RUN.fetch_add(1, Ordering::Relaxed);
+    let _ = crate::arch::x86_64::syscall::enter_ap_ring3(unsafe {
+        &raw const AP_ENTRY_CTXS[cpu_id.min(MAX_CPUS - 1)].0
+    });
+
+    let master_cr3 = crate::mm::master_kernel_cr3();
+    if crate::mm::active_cr3() != master_cr3 {
+        crate::mm::vm_space::switch_cr3(master_cr3);
+    }
+    super::set_active_slot_on(cpu_id, SLOT_DAEMON);
+    drain_deferred_work();
+    true
+}
+
+/// Suspends BSP (`cpu 0`) cleanly with interrupts enabled until another `Ready` task becomes runnable.
+pub fn wait_for_bsp_runnable_context() -> (u64, UserCpuContext) {
+    loop {
+        drain_deferred_work();
+        if let Some(next) = schedule_next_on_exit(0) {
+            return next;
+        }
+        super::futex::wake_expired_waiters(timer_ticks());
+        drain_deferred_work();
+        if let Some(next) = schedule_next_on_exit(0) {
+            return next;
+        }
+        super::smp_idle::bsp_idle_hlt();
+    }
+}

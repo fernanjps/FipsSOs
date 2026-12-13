@@ -70,19 +70,19 @@ void refresh_hwmon_file() noexcept {
 }
 
 void refresh_kernel_telemetry() noexcept {
-    if (g_ui.fb_fd >= 0) {
+    if (g_ui.ctl_fd >= 0) {
         fipsos::sys_ioctl(
-            static_cast<uint64_t>(g_ui.fb_fd),
+            static_cast<uint64_t>(g_ui.ctl_fd),
             fipsos::VFS_IOCTL_SYS_TELEMETRY,
             reinterpret_cast<uint64_t>(&g_ui.sys_tel)
         );
         fipsos::sys_ioctl(
-            static_cast<uint64_t>(g_ui.fb_fd),
+            static_cast<uint64_t>(g_ui.ctl_fd),
             fipsos::VFS_IOCTL_BG_HTTPD_INFO,
             reinterpret_cast<uint64_t>(&g_ui.bg_httpd)
         );
         fipsos::sys_ioctl(
-            static_cast<uint64_t>(g_ui.fb_fd),
+            static_cast<uint64_t>(g_ui.ctl_fd),
             fipsos::FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY,
             reinterpret_cast<uint64_t>(&g_ui.live_tel)
         );
@@ -127,9 +127,9 @@ void action_run_npu() noexcept {
 }
 
 void action_save_disk() noexcept {
-    if (g_ui.fb_fd >= 0) {
+    if (g_ui.ctl_fd >= 0) {
         const int64_t bytes = fipsos::sys_ioctl(
-            static_cast<uint64_t>(g_ui.fb_fd),
+            static_cast<uint64_t>(g_ui.ctl_fd),
             fipsos::DISK_IOCTL_SAVE_NOTE,
             0ULL
         );
@@ -167,9 +167,9 @@ void action_kill_task() noexcept {
             set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Error deteniendo Web :8080");
         }
         push_spark_sample(20);
-    } else if (g_ui.fb_fd >= 0) {
+    } else if (g_ui.ctl_fd >= 0) {
         const uint64_t cmd = (g_ui.sys_tel.bg_task_state == 1) ? 2ULL : 3ULL;
-        fipsos::sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), fipsos::VFS_IOCTL_TASK_CONTROL, cmd);
+        fipsos::sys_ioctl(static_cast<uint64_t>(g_ui.ctl_fd), fipsos::VFS_IOCTL_TASK_CONTROL, cmd);
         set_cstr(g_ui.last_action, sizeof(g_ui.last_action),
                  (cmd == 2ULL) ? "bg_downloader terminado" : "simd-worker terminado");
         push_spark_sample(20);

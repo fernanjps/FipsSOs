@@ -62,7 +62,7 @@ int bootcfg_save_config(void) {
     struct BootCfgIoctl ctl;
     memset(&ctl, 0, sizeof(ctl));
     ctl.op = BOOTCFG_OP_SAVE;
-    if (ioctl(1, FIPSOS_IOCTL_BOOTCFG_CTL, &ctl) < 0) {
+    if (sh_ctl_ioctl(FIPSOS_IOCTL_BOOTCFG_CTL, &ctl) < 0) {
         return -1;
     }
     ctl.cfg_path[sizeof(ctl.cfg_path) - 1] = '\0';
@@ -75,7 +75,7 @@ int bootcfg_set_webpanel_autostart(int enabled) {
     memset(&ctl, 0, sizeof(ctl));
     ctl.op = BOOTCFG_OP_SET_WP_AUTOSTART;
     ctl.webpanel_autostart = enabled ? 1U : 0U;
-    return ioctl(1, FIPSOS_IOCTL_BOOTCFG_CTL, &ctl);
+    return sh_ctl_ioctl(FIPSOS_IOCTL_BOOTCFG_CTL, &ctl);
 }
 
 void cmd_bootcfg(int argc, char **argv) {
@@ -88,7 +88,7 @@ void cmd_bootcfg(int argc, char **argv) {
 
     if (strcmp(argv[1], "status") == 0) {
         ctl.op = BOOTCFG_OP_STATUS;
-        if (ioctl(1, FIPSOS_IOCTL_BOOTCFG_CTL, &ctl) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_BOOTCFG_CTL, &ctl) < 0) {
             printf("\033[1;31m[bootcfg]\033[0m Error consultando configuracion de arranque.\n");
             return;
         }
@@ -108,7 +108,7 @@ void cmd_bootcfg(int argc, char **argv) {
             printf("\033[1;31m[bootcfg]\033[0m Target invalido (usa: shell | desktop | appliance).\n");
             return;
         }
-        if (ioctl(1, FIPSOS_IOCTL_BOOTCFG_CTL, &ctl) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_BOOTCFG_CTL, &ctl) < 0) {
             printf("\033[1;31m[bootcfg]\033[0m Error aplicando boot target.\n");
             return;
         }
@@ -126,7 +126,7 @@ void cmd_bootcfg(int argc, char **argv) {
             printf("\033[1;31m[bootcfg]\033[0m Valor splash invalido (usa: on | off).\n");
             return;
         }
-        if (ioctl(1, FIPSOS_IOCTL_BOOTCFG_CTL, &ctl) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_BOOTCFG_CTL, &ctl) < 0) {
             printf("\033[1;31m[bootcfg]\033[0m Error configurando boot splash.\n");
             return;
         }

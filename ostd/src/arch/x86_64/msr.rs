@@ -140,7 +140,7 @@ pub fn rdmsr_safe(msr: u32) -> Option<u64> {
 
 /// Writes a 64-bit Model-Specific Register safely in Ring 0.
 /// Returns `false` if the CPU or hypervisor raises `#GP`.
-pub fn wrmsr_safe(msr: u32, val: u64) -> bool {
+pub(crate) fn wrmsr_safe(msr: u32, val: u64) -> bool {
     super::without_interrupts(|| {
         let slot = current_cpu_slot();
         let before = MSR_GP_PER_CPU[slot].load(Ordering::Acquire);

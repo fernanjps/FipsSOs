@@ -89,7 +89,7 @@ void cmd_netcfg_diag(int argc, char **argv) {
     struct NetCfgDiagIoctl ctl;
     memset(&ctl, 0, sizeof(ctl));
     ctl.op = 1U;
-    if (ioctl(1, FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
+    if (sh_ctl_ioctl(FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
         printf("\033[1;31m[netcfg diag]\033[0m Error consultando controlador de red.\n");
         return;
     }
@@ -135,7 +135,7 @@ void cmd_netcfg_diag(int argc, char **argv) {
     memcpy(ping.ip, ctl.gateway, 4);
     ping.seq = 1U;
     ping.timeout_ms = 600U;
-    int gw_ok = (ioctl(1, FIPSOS_IOCTL_NET_PING, &ping) == 0 && ping.received);
+    int gw_ok = (sh_ctl_ioctl(FIPSOS_IOCTL_NET_PING, &ping) == 0 && ping.received);
 
     char gw_str[24];
     snprintf(gw_str, sizeof(gw_str), "%u.%u.%u.%u",

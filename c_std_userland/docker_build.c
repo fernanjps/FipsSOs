@@ -17,7 +17,14 @@
 long ctl_call(struct container_ctl_req *req, uint32_t op, uint32_t id) {
     req->op = op;
     req->id = id;
-    long result = syscall(SYS_IOCTL_NR, 1L, (long)FIPSOS_IOCTL_CONTAINER_CTL, (long)(uintptr_t)req);
+    int ctl_fd = open("/dev/fipsos_ctl", O_RDONLY);
+    if (ctl_fd < 0) {
+        return -errno;
+    }
+    long result = syscall(SYS_IOCTL_NR, (long)ctl_fd, (long)FIPSOS_IOCTL_CONTAINER_CTL, (long)(uintptr_t)req);
+    int saved_err = errno;
+    close(ctl_fd);
+    errno = saved_err;
     return result == -1 ? -errno : result;
 }
 

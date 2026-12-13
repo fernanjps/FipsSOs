@@ -14,4 +14,4 @@ name = "npu_infer"
 path = "src/main.rs"
 
 [dependencies]
-ostd = { path = "../ostd" }
+ostd = { path = "../ostd", features = ["userland"] }

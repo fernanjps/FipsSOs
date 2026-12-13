@@ -464,7 +464,7 @@ pub fn write_file_with_mode(
 }
 
 mod open_inode;
-pub use open_inode::OpenInode;
+pub use open_inode::{drain_deferred_open_inodes, OpenInode};
 
 /// Returns `(total_blocks, free_blocks, total_inodes, free_inodes)` from live `ext2` superblock.
 pub fn statfs_info() -> Option<(u64, u64, u64, u64)> {

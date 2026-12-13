@@ -1,15 +1,9 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::arch::fpu::FpuState;
-use crate::mm::{
-    vm_space::{
-        map_user_segment, read_user_bytes as vm_read_user_bytes,
-        write_user_bytes as vm_write_user_bytes, USER_SPACE_LOW_BASE, USER_STACK_DEFAULT_BASE,
-    },
-    PAGE_SIZE,
-};
+use crate::mm::{vm_space::map_user_segment, PAGE_SIZE};
 use crate::sync::SpinLock;
 
 pub use crate::mm::vm_space::protect_user_segment;
@@ -19,113 +13,20 @@ pub use super::exec_stack::{
     USER_CHILD_STACK_PAGES,
 };
 pub use super::sigframe::{IrqTrapFrame, UserCpuContext};
-
-/// x86_64 Architectural MSRs for `syscall` / `sysretq`, `swapgs`, and Thread-Local Storage (TLS).
-pub const MSR_IA32_EFER: u32 = 0xC000_0080;
-pub const MSR_IA32_STAR: u32 = 0xC000_0081;
-pub const MSR_IA32_LSTAR: u32 = 0xC000_0082;
-pub const MSR_IA32_FMASK: u32 = 0xC000_0084;
-pub const MSR_IA32_FS_BASE: u32 = 0xC000_0100;
-pub const MSR_IA32_GS_BASE: u32 = 0xC000_0101;
-pub const MSR_IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
-
-const EFER_SCE: u64 = 1 << 0;
-const EFER_NXE: u64 = 1 << 11;
-const SYSCALL_RFLAGS_MASK: u64 = 0x0004_0300;
-
-/// Canonical Lower-Half User Space virtual addresses used for Ring 3 execution.
-pub const USER_CODE_BASE_VADDR: u64 = USER_SPACE_LOW_BASE;
-pub const USER_STACK_BASE_VADDR: u64 = USER_STACK_DEFAULT_BASE;
-pub const USER_STACK_PAGES: usize = 4;
-
-const SYSCALL_KERNEL_STACK_SIZE: usize = 128 * 1024;
-
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct SyscallStack([u8; SYSCALL_KERNEL_STACK_SIZE]);
-
-static mut SYSCALL_STACKS: [SyscallStack; crate::scheduler::MAX_CPUS] =
-    [const { SyscallStack([0; SYSCALL_KERNEL_STACK_SIZE]) }; crate::scheduler::MAX_CPUS];
-
-static PERCPU_GS_READY: AtomicBool = AtomicBool::new(false);
-
-/// Returns `true` after BSP `CpuLocal` and `GS.base` are configured by `init_core(0)`.
-#[inline]
-pub fn is_percpu_gs_ready() -> bool {
-    PERCPU_GS_READY.load(Ordering::Acquire)
-}
-
-/// Per-CPU state structure accessed via `GS` in Ring 0 after `swapgs`.
-///
-/// Field offsets are ABI-fixed and matched by `ostd/src/arch/x86_64/trap.s`:
-/// - `0x00`: `kernel_syscall_rsp`
-/// - `0x08`: `user_rsp_scratch`
-/// - `0x10`: `saved_kernel_rsp`
-/// - `0x18`: `user_exit_code`
-/// - `0x20`: `cpu_id`
-/// - `0x28`: `next_ctx_ptr`
-#[repr(C, align(64))]
-pub struct CpuLocal {
-    pub kernel_syscall_rsp: u64,
-    pub user_rsp_scratch: u64,
-    pub saved_kernel_rsp: u64,
-    pub user_exit_code: i64,
-    pub cpu_id: u64,
-    pub next_ctx_ptr: u64,
-}
-
-impl CpuLocal {
-    pub const fn new() -> Self {
-        Self {
-            kernel_syscall_rsp: 0,
-            user_rsp_scratch: 0,
-            saved_kernel_rsp: 0,
-            user_exit_code: 0,
-            cpu_id: 0,
-            next_ctx_ptr: 0,
-        }
-    }
-}
-
-static mut CPU_LOCALS: [CpuLocal; crate::scheduler::MAX_CPUS] =
-    [const { CpuLocal::new() }; crate::scheduler::MAX_CPUS];
-
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-struct AlignedNextCtx(UserCpuContext);
-
-static mut NEXT_USER_CTXS: [AlignedNextCtx; crate::scheduler::MAX_CPUS] =
-    [const { AlignedNextCtx(UserCpuContext::new_entry(0, 0)) }; crate::scheduler::MAX_CPUS];
-
-#[inline]
-unsafe fn current_cpu_local_ptr() -> *mut CpuLocal {
-    let idx = super::current_cpu_index().min(crate::scheduler::MAX_CPUS - 1);
-    &raw mut CPU_LOCALS[idx]
-}
-
-core::arch::global_asm!(include_str!("trap.s"));
-
-extern "C" {
-    fn __fipsos_syscall_entry();
-    fn __fipsos_enter_ring3(user_rip: u64, user_rsp: u64) -> i32;
-    fn __fipsos_enter_ap_ring3(ctx: *const UserCpuContext) -> i32;
-    fn __fipsos_iretq_cpu_context() -> !;
-    fn __fipsos_resume_from_fault(tf: *const TrapFrame) -> !;
-    fn __fipsos_usermode_exit() -> !;
-}
-
-pub(crate) fn enter_ap_ring3(ctx: *const UserCpuContext) -> i32 {
-    // SAFETY: Caller switched CR3/FS_BASE and initialized 16-byte aligned `UserCpuContext` on AP.
-    unsafe { __fipsos_enter_ap_ring3(ctx) }
-}
-
-pub(crate) fn exit_ap_usermode() -> ! {
-    // SAFETY: Leaves Ring 3 IRQ/syscall state back to `ap_worker_loop` via `CpuLocal.saved_kernel_rsp`.
-    unsafe {
-        (*current_cpu_local_ptr()).user_exit_code = 0;
-        __fipsos_usermode_exit();
-    }
-}
+pub(crate) use super::user_ctx::{
+    enter_ap_ring3, exit_ap_usermode, read_fs_base_raw, set_user_fs_base, write_fs_base_raw,
+};
+pub use super::user_ctx::{
+    enter_ring3_at, enter_ring3_sysv, get_user_fs_base, init, init_core, is_percpu_gs_ready,
+    read_user_bytes, set_user_fs_base_checked, write_user_bytes, CpuLocal, MSR_IA32_EFER,
+    MSR_IA32_FMASK, MSR_IA32_FS_BASE, MSR_IA32_GS_BASE, MSR_IA32_KERNEL_GS_BASE, MSR_IA32_LSTAR,
+    MSR_IA32_STAR, USER_CODE_BASE_VADDR, USER_STACK_BASE_VADDR, USER_STACK_PAGES,
+};
+use super::user_ctx::{
+    read_saved_kernel_rsp, set_next_user_ctx, set_user_exit_code,
+    write_saved_kernel_rsp, __fipsos_iretq_cpu_context, __fipsos_resume_from_fault,
+    __fipsos_usermode_exit,
+};
 
 static USER_FAULTS_RECOVERED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -154,9 +55,8 @@ fn prepare_iretq_context(cpu_idx: usize, cr3_phys: u64, ctx: UserCpuContext) -> 
     // SAFETY: Updating MSR_IA32_FS_BASE and per-CPU static `NEXT_USER_CTXS[cpu_idx]`.
     unsafe {
         write_fs_base_raw(ctx.fs_base);
-        NEXT_USER_CTXS[cpu_idx].0 = ctx;
-        (*current_cpu_local_ptr()).next_ctx_ptr = (&raw const NEXT_USER_CTXS[cpu_idx].0) as u64;
     }
+    set_next_user_ctx(cpu_idx, ctx);
     2
 }
 
@@ -185,17 +85,28 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
     let vm = crate::mm::active_vm_space_token();
     let wait_status = crate::scheduler::group_exit_status(cur_slot)
         .unwrap_or_else(|| resume::signal_num_from_fault_code(signal_exit_code));
-    let exit_code = if wait_status & 0x7f == 0 { wait_status >> 8 } else { 128 + (wait_status & 0x7f) };
+    let exit_code = if wait_status & 0x7f == 0 {
+        wait_status >> 8
+    } else {
+        128 + (wait_status & 0x7f)
+    };
     handle_clear_child_tid(cur_slot);
 
     if crate::scheduler::is_slot_smp_task(cur_slot) {
         if !crate::scheduler::is_active_slot_thread() {
-            crate::scheduler::terminate_thread_group_peers(crate::scheduler::active_pid(), cur_slot, wait_status);
+            crate::scheduler::terminate_thread_group_peers(
+                crate::scheduler::active_pid(),
+                cur_slot,
+                wait_status,
+            );
         }
         finish_current_smp_task(cur_slot, vm, wait_status);
         if let Some((next_cr3, next_ctx)) = crate::scheduler::preempt::schedule_next_on_exit(cpu) {
             prepare_iretq_context(cpu, next_cr3, next_ctx);
-            unsafe { __fipsos_iretq_cpu_context(); }
+            // SAFETY: Entering pre-validated `UserCpuContext` on `CpuLocal.next_ctx_ptr`.
+            unsafe {
+                __fipsos_iretq_cpu_context();
+            }
         }
         if cpu > 0 {
             crate::scheduler::set_active_slot_on(cpu, crate::scheduler::SLOT_DAEMON);
@@ -203,10 +114,17 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
         }
         let (next_cr3, next_ctx) = crate::scheduler::preempt::wait_for_bsp_runnable_context();
         prepare_iretq_context(0, next_cr3, next_ctx);
-        unsafe { __fipsos_iretq_cpu_context(); }
+        // SAFETY: Entering pre-validated `UserCpuContext` on BSP `CpuLocal.next_ctx_ptr`.
+        unsafe {
+            __fipsos_iretq_cpu_context();
+        }
     }
 
-    crate::scheduler::terminate_thread_group_peers(crate::scheduler::active_pid(), cur_slot, wait_status);
+    crate::scheduler::terminate_thread_group_peers(
+        crate::scheduler::active_pid(),
+        cur_slot,
+        wait_status,
+    );
 
     let parent_opt = PARENT_CONTEXT_STACKS[cpu].lock().pop();
     if let Some(parent_ctx) = parent_opt {
@@ -217,8 +135,9 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
         crate::scheduler::set_slot_blocked(parent_ctx.parent_slot, false);
         parent_ctx.fpu_state.restore();
         set_user_fs_base(parent_ctx.user_fs_base);
+        // SAFETY: Resuming saved Ring 3 parent `TrapFrame` after restoring its kernel stack pointer.
         unsafe {
-            core::ptr::write_volatile(&raw mut (*current_cpu_local_ptr()).saved_kernel_rsp, parent_ctx.saved_kernel_rsp);
+            write_saved_kernel_rsp(parent_ctx.saved_kernel_rsp);
             let mut tf = parent_ctx.trap_frame;
             tf.rax = (exit_code as i64) as u64;
             __fipsos_resume_from_fault(&tf);
@@ -227,8 +146,9 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
         crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
         let pid = crate::scheduler::preempt::detach_exiting_vm(cur_slot, vm);
         crate::scheduler::mark_slot_exit_wait_status(cur_slot, pid, wait_status);
+        // SAFETY: Exits Ring 3 session back to kernel caller via `CpuLocal.saved_kernel_rsp`.
         unsafe {
-            (*current_cpu_local_ptr()).user_exit_code = signal_exit_code as i64;
+            set_user_exit_code(signal_exit_code as i64);
             __fipsos_usermode_exit();
         }
     }
@@ -321,8 +241,14 @@ pub fn register_dispatcher(dispatcher: SyscallDispatcherFn) {
     SYSCALL_DISPATCHER.store(dispatcher as *mut (), Ordering::Release);
 }
 
+/// Handles non-canonical `sysretq` targets from `trap.s` without triggering Ring 0 `#GP`.
 #[no_mangle]
-extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
+pub extern "C" fn __ostd_invalid_sysret(frame: &TrapFrame) -> ! {
+    recover_from_user_fault(frame.user_rip, 0, -11)
+}
+
+#[no_mangle]
+pub extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
     super::perf::inc_syscall();
     let ptr = SYSCALL_DISPATCHER.load(Ordering::Acquire);
     if ptr.is_null() {
@@ -334,7 +260,9 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
     let dispatcher: SyscallDispatcherFn = unsafe { core::mem::transmute(ptr) };
     let cpu = super::current_cpu_index();
     crate::scheduler::signals::exit_if_fatal(frame.user_rip);
-    match dispatcher(frame) {
+    let action = dispatcher(frame);
+    crate::scheduler::reap::drain_deferred_work();
+    match action {
         SyscallAction::Continue(ret_val) => {
             crate::scheduler::signals::exit_if_fatal(frame.user_rip);
             frame.rax = ret_val;
@@ -364,8 +292,8 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
         }
         SyscallAction::RestoreContext(ctx) => prepare_iretq_context(cpu, crate::mm::active_cr3(), *ctx),
         SyscallAction::SpawnChild { entry_rip, user_rsp, parent } => {
-            let parent_kernel_rsp =
-                unsafe { core::ptr::read_volatile(&raw const (*current_cpu_local_ptr()).saved_kernel_rsp) };
+            // SAFETY: Reading `CpuLocal.saved_kernel_rsp` on the executing CPU.
+            let parent_kernel_rsp = unsafe { read_saved_kernel_rsp() };
             let parent_fs_base = get_user_fs_base();
             let parent_slot = crate::scheduler::stacked_parent_slot();
             let mut parent_ctx = Box::new(SavedParentContext {
@@ -398,7 +326,11 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             if let Some(parent_ctx) = parent_opt {
                 crate::mm::vm_space::switch_cr3(parent_ctx.parent_cr3);
                 crate::scheduler::preempt::detach_exiting_vm(exiting_slot, vm);
-                crate::scheduler::finish_foreground_exit(exit_code, frame.user_rip, (exit_code & 0xff) << 8);
+                crate::scheduler::finish_foreground_exit(
+                    exit_code,
+                    frame.user_rip,
+                    (exit_code & 0xff) << 8,
+                );
                 crate::scheduler::set_active_slot(parent_ctx.parent_slot);
                 crate::scheduler::set_slot_blocked(parent_ctx.parent_slot, false);
                 *frame = parent_ctx.trap_frame;
@@ -406,135 +338,21 @@ extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 parent_ctx.fpu_state.restore();
                 set_user_fs_base(parent_ctx.user_fs_base);
                 super::perf::inc_context_switch();
+                // SAFETY: Restoring parent's `saved_kernel_rsp` before returning to Ring 3.
                 unsafe {
-                    core::ptr::write_volatile(&raw mut (*current_cpu_local_ptr()).saved_kernel_rsp, parent_ctx.saved_kernel_rsp);
+                    write_saved_kernel_rsp(parent_ctx.saved_kernel_rsp);
                 }
                 0
             } else {
                 crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
                 let pid = crate::scheduler::preempt::detach_exiting_vm(exiting_slot, vm);
                 crate::scheduler::mark_slot_exit(exiting_slot, pid, exit_code);
-                unsafe { (*current_cpu_local_ptr()).user_exit_code = exit_code as i64; }
+                // SAFETY: Exits Ring 3 foreground session with `exit_code`.
+                unsafe {
+                    set_user_exit_code(exit_code as i64);
+                }
                 1
             }
         }
     }
-}
-
-/// Initializes `PerCpuData` (`GS.base`/`KERNEL_GS_BASE`) and `syscall`/`sysretq` MSRs on `cpu_id`.
-pub unsafe fn init_core(cpu_id: usize) {
-    let idx = cpu_id.min(crate::scheduler::MAX_CPUS - 1);
-    let stack_top = (&raw const SYSCALL_STACKS[idx])
-        .cast::<u8>()
-        .add(SYSCALL_KERNEL_STACK_SIZE) as u64;
-
-    let cpu_local = &raw mut CPU_LOCALS[idx];
-    (*cpu_local).kernel_syscall_rsp = stack_top;
-    (*cpu_local).user_rsp_scratch = 0;
-    (*cpu_local).saved_kernel_rsp = 0;
-    (*cpu_local).user_exit_code = 0;
-    (*cpu_local).cpu_id = idx as u64;
-    (*cpu_local).next_ctx_ptr = 0;
-
-    wrmsr(MSR_IA32_GS_BASE, 0);
-    wrmsr(MSR_IA32_KERNEL_GS_BASE, cpu_local as u64);
-    core::arch::asm!("swapgs", options(nomem, nostack, preserves_flags));
-
-    let efer = rdmsr(MSR_IA32_EFER);
-    wrmsr(MSR_IA32_EFER, efer | EFER_SCE | EFER_NXE);
-    wrmsr(MSR_IA32_STAR, ((0x0010u64 | 3) << 48) | (0x0008u64 << 32));
-    wrmsr(MSR_IA32_LSTAR, __fipsos_syscall_entry as *const () as u64);
-    wrmsr(MSR_IA32_FMASK, SYSCALL_RFLAGS_MASK);
-
-    if idx == 0 {
-        PERCPU_GS_READY.store(true, Ordering::Release);
-    }
-}
-
-pub fn init() {
-    // SAFETY: Writing architectural x86_64 syscall and GS base MSRs on BSP (CPU 0).
-    unsafe {
-        init_core(0);
-        crate::early_println!(
-            "[ostd::arch::syscall] MSRs + swapgs PerCpuCpuLocal@{:#x} + EFER.NXE (W^X) activos (STAR={:#x}, LSTAR={:#x})",
-            (&raw const CPU_LOCALS[0]) as u64,
-            rdmsr(MSR_IA32_STAR),
-            rdmsr(MSR_IA32_LSTAR)
-        );
-    }
-}
-
-pub fn read_user_bytes(user_vaddr: u64, dst: &mut [u8]) -> Result<(), &'static str> {
-    vm_read_user_bytes(user_vaddr, dst)
-}
-
-pub fn write_user_bytes(user_vaddr: u64, src: &[u8]) -> Result<(), &'static str> {
-    vm_write_user_bytes(user_vaddr, src)
-}
-
-pub fn enter_ring3_at(entry_rip: u64) -> Result<i32, &'static str> {
-    let stack_size = USER_STACK_PAGES * PAGE_SIZE;
-    map_user_segment(USER_STACK_BASE_VADDR, stack_size, true, false)?;
-    let user_rsp = USER_STACK_BASE_VADDR + (stack_size as u64) - 16;
-    let exit_code = unsafe { __fipsos_enter_ring3(entry_rip, user_rsp) };
-    Ok(exit_code)
-}
-
-pub fn enter_ring3_sysv(entry_rip: u64, user_rsp: u64) -> Result<i32, &'static str> {
-    let exit_code = unsafe { __fipsos_enter_ring3(entry_rip, user_rsp) };
-    Ok(exit_code)
-}
-
-#[inline]
-unsafe fn rdmsr(msr: u32) -> u64 {
-    let low: u32;
-    let high: u32;
-    unsafe {
-        core::arch::asm!(
-            "rdmsr", in("ecx") msr, out("eax") low, out("edx") high,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    ((high as u64) << 32) | (low as u64)
-}
-
-#[inline]
-unsafe fn wrmsr(msr: u32, value: u64) {
-    let low = value as u32;
-    let high = (value >> 32) as u32;
-    unsafe {
-        core::arch::asm!(
-            "wrmsr", in("ecx") msr, in("eax") low, in("edx") high,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-}
-
-#[inline]
-pub(crate) fn read_fs_base_raw() -> u64 {
-    // SAFETY: Reading MSR_IA32_FS_BASE in Ring 0.
-    unsafe { rdmsr(MSR_IA32_FS_BASE) }
-}
-
-#[inline]
-pub(crate) unsafe fn write_fs_base_raw(addr: u64) {
-    wrmsr(MSR_IA32_FS_BASE, addr);
-}
-
-pub fn get_user_fs_base() -> u64 {
-    read_fs_base_raw()
-}
-
-pub fn set_user_fs_base(addr: u64) {
-    super::exec_stack::record_slot_fs_base(crate::scheduler::active_slot(), addr);
-    // SAFETY: Writing architectural MSR_IA32_FS_BASE in Ring 0.
-    unsafe { wrmsr(MSR_IA32_FS_BASE, addr) };
-}
-
-pub fn set_user_fs_base_checked(addr: u64) -> bool {
-    if !super::exec_stack::is_canonical_user_addr(addr) {
-        return false;
-    }
-    set_user_fs_base(addr);
-    true
 }

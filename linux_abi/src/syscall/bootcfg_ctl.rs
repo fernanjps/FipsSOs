@@ -283,6 +283,7 @@ pub fn status_summary_text() -> String {
 
 /// Dispatches `FIPSOS_IOCTL_BOOTCFG_CTL`.
 pub fn handle_bootcfg_ioctl(user_arg: u64) -> Result<u64, i64> {
+    sandbox::check_host_admin(kernel_objects::CAP_FS_READ)?;
     if user_arg == 0 {
         return Err(-14); // -EFAULT
     }

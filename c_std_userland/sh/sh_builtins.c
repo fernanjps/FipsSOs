@@ -4,6 +4,7 @@
  */
 
 #include "sh_builtins.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -261,40 +262,43 @@ static void cmd_uname(int release_only) {
         printf("%s %s %s %s %s\n", un.sysname, un.nodename, un.release, un.version, un.machine);
 }
 
+int sh_ctl_ioctl(unsigned long req, void *arg) {
+    int fd = open("/dev/fipsos_ctl", O_RDONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    int rc = ioctl(fd, req, arg);
+    int saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    return rc;
+}
+
 static void cmd_ps(void) {
-    int fb_fd = open("/dev/fb0", O_RDWR);
-    if (fb_fd >= 0) {
-        ioctl(fb_fd, VFS_IOCTL_LIST_PROCESSES, 0);
-        close(fb_fd);
-    } else {
+    if (sh_ctl_ioctl(VFS_IOCTL_LIST_PROCESSES, 0) < 0) {
         printf("ps: no se puede consultar el planificador de procesos\n");
     }
 }
 
 static void cmd_msr_test(void) {
-    int fb_fd = open("/dev/fb0", O_RDWR);
-    if (fb_fd >= 0) {
-        uint64_t out[4] = {0, 0, 0, 0};
-        long rc = ioctl(fb_fd, FIPSOS_IOCTL_MSR_GP_TEST, (unsigned long)out);
-        close(fb_fd);
+    uint64_t out[4] = {0, 0, 0, 0};
+    long rc = sh_ctl_ioctl(FIPSOS_IOCTL_MSR_GP_TEST, out);
+    if (rc >= 0) {
         printf("[MSR #GP SAFE TEST] rc=%ld before=%llu after=%llu (hwcr_ok=%llu therm_ok=%llu)\n",
                rc, (unsigned long long)out[0], (unsigned long long)out[1],
                (unsigned long long)out[2], (unsigned long long)out[3]);
     } else {
-        printf("msrtest: no se puede abrir /dev/fb0\n");
+        printf("msrtest: no se puede abrir /dev/fipsos_ctl\n");
     }
 }
 
 static void cmd_sensors(void) {
-    int fb_fd = open("/dev/fb0", O_RDWR);
-    if (fb_fd >= 0) {
-        char report[4096];
-        memset(report, 0, sizeof(report));
-        ioctl(fb_fd, VFS_IOCTL_HWMON_REPORT, (unsigned long)report);
+    char report[4096];
+    memset(report, 0, sizeof(report));
+    if (sh_ctl_ioctl(VFS_IOCTL_HWMON_REPORT, report) >= 0) {
         printf("%s\n", report);
-        close(fb_fd);
     } else {
-        printf("sensors: no se puede consultar /dev/fb0\n");
+        printf("sensors: no se puede consultar /dev/fipsos_ctl\n");
     }
 }
 
@@ -326,14 +330,11 @@ static void cmd_wget(const char* url) {
 }
 
 static void cmd_curl(const char* url) {
-    int fb_fd = open("/dev/fb0", O_RDWR);
-    if (fb_fd >= 0) {
-        (void)url;
-        ioctl(fb_fd, NET_IOCTL_BROWSER_FETCH_SAVE, 1);
-        close(fb_fd);
+    (void)url;
+    if (sh_ctl_ioctl(NET_IOCTL_BROWSER_FETCH_SAVE, (void *)1UL) >= 0) {
         printf("curl: Descargado y guardado en SATA AHCI /disk/index.html\n");
     } else {
-        printf("curl: no se puede abrir /dev/fb0\n");
+        printf("curl: no se puede abrir /dev/fipsos_ctl\n");
     }
 }
 
@@ -342,10 +343,7 @@ static void cmd_sync(void) {
         perror("sync");
         return;
     }
-    int fb_fd = open("/dev/fb0", O_RDWR);
-    if (fb_fd >= 0) {
-        ioctl(fb_fd, DISK_IOCTL_SAVE_NOTE, 1);
-        close(fb_fd);
+    if (sh_ctl_ioctl(DISK_IOCTL_SAVE_NOTE, (void *)1UL) >= 0) {
         printf("sync: Cache de bloques LRU volcada y nota persistente guardada en disco.\n");
     } else {
         printf("sync: cache de bloques volcada a hardware.\n");

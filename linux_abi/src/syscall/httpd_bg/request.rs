@@ -105,6 +105,37 @@ pub(super) fn response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8>
     out
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn has_traversal_or_ctrl(path: &str) -> bool {
+    path.contains("..") || path.contains('\\') || path.contains('\0')
+}
+
 pub(super) fn dispatch(
     raw: &[u8],
     framing: Framing,
@@ -117,11 +148,19 @@ pub(super) fn dispatch(
     let Some((method, target, _)) = headers.split("\r\n").next().and_then(request_line) else {
         return response("400 Bad Request", "text/plain", b"Bad Request\n");
     };
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (raw_path, query) = target.split_once('?').unwrap_or((target, ""));
+    let decoded_path = percent_decode(raw_path);
+    if has_traversal_or_ctrl(raw_path) || has_traversal_or_ctrl(&decoded_path) {
+        return response(
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            b"Path traversal rejected\n",
+        );
+    }
     let body = &raw[framing.header_end..framing.total_len];
 
     // Classify the API namespace before static files and path-specific dispatch.
-    let mut components = path.split('/').filter(|part| !matches!(*part, "" | "."));
+    let mut components = decoded_path.split('/').filter(|part| !matches!(*part, "" | "."));
     if components.next() == Some("api") {
         let mut route = String::from("/api");
         for part in components {
@@ -139,20 +178,20 @@ pub(super) fn dispatch(
         );
         return response(status, content_type, &data);
     }
-    if path.contains("..") {
-        return response(
-            "403 Forbidden",
-            "text/plain; charset=utf-8",
-            b"Path traversal rejected\n",
-        );
-    }
-    match (method, path) {
+    match (method, decoded_path.as_str()) {
         ("GET", "/" | "/index.html") => {
             response("200 OK", "text/html; charset=utf-8", PANEL_HTML.as_bytes())
         }
         ("GET", "/favicon.ico") => response("200 OK", "image/svg+xml", FAVICON_SVG),
-        ("GET", _) => {
-            let path = format!("/mnt/fat0/{}", path.trim_start_matches('/'));
+        ("GET", rel) => {
+            if !web_panel_api::is_authorized(headers) {
+                return response(
+                    "401 Unauthorized",
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"unauthorized\"}\n",
+                );
+            }
+            let path = format!("/mnt/fat0/{}", rel.trim_start_matches('/'));
             match crate::fat32::try_read_http_file(&path) {
                 Ok(data) => response("200 OK", "text/plain; charset=utf-8", &data),
                 Err(crate::fat32::BOOTCFG_RESERVED) => reserved_file_response(),
@@ -162,7 +201,16 @@ pub(super) fn dispatch(
                 Err(_) => response("404 Not Found", "text/plain", b"Not Found\n"),
             }
         }
-        ("POST", "/upload") => upload(query, body),
+        ("POST", "/upload") => {
+            if !web_panel_api::is_authorized(headers) {
+                return response(
+                    "401 Unauthorized",
+                    "application/json; charset=utf-8",
+                    b"{\"error\":\"unauthorized\"}\n",
+                );
+            }
+            upload(query, body)
+        }
         _ => response(
             "405 Method Not Allowed",
             "text/plain",
@@ -172,23 +220,35 @@ pub(super) fn dispatch(
 }
 
 fn upload(query: &str, body: &[u8]) -> Vec<u8> {
-    let name = query
+    let raw_name = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("file="))
         .unwrap_or_default();
-    if name.is_empty() || name.contains("..") || name.contains('/') {
+    let decoded_name = percent_decode(raw_name);
+    if raw_name.is_empty() || decoded_name.is_empty() {
         return response(
             "400 Bad Request",
             "text/plain",
             b"Invalid upload filename\n",
         );
     }
-    let path = format!("/mnt/fat0/{}", name);
+    if has_traversal_or_ctrl(raw_name)
+        || has_traversal_or_ctrl(&decoded_name)
+        || raw_name.contains('/')
+        || decoded_name.contains('/')
+    {
+        return response(
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            b"Path traversal rejected\n",
+        );
+    }
+    let path = format!("/mnt/fat0/{}", decoded_name);
     match crate::fat32::try_write_http_file(&path, body) {
         Ok(()) => {
             let msg = format!(
                 "{{\"ok\":true,\"file\":\"{}\",\"bytes\":{}}}\n",
-                web_panel_api::json_escape(name),
+                web_panel_api::json_escape(&decoded_name),
                 body.len(),
             );
             response("200 OK", "application/json", msg.as_bytes())

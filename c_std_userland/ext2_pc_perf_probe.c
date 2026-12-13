@@ -35,13 +35,15 @@ _Static_assert(sizeof(struct live_tel_hdr) == 768, "live_tel size mismatch");
 static uint64_t read_free_frames(void) {
     struct live_tel_hdr tel;
     memset(&tel, 0, sizeof(tel));
-    int fb = open("/dev/fb0", O_RDONLY);
-    int fd = (fb >= 0) ? fb : 0;
-    if (ioctl(fd, FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY, &tel) != 0) {
-        if (fb >= 0) close(fb);
+    int ctl = open("/dev/fipsos_ctl", O_RDONLY);
+    if (ctl < 0) {
         return 0;
     }
-    if (fb >= 0) close(fb);
+    if (ioctl(ctl, FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY, &tel) != 0) {
+        close(ctl);
+        return 0;
+    }
+    close(ctl);
     return tel.free_frames;
 }
 

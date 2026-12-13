@@ -345,6 +345,15 @@ impl Vmo {
         }
     }
 
+    /// Clones an owning `Arc<DmaBuffer>` handle if this `Vmo` uses contiguous physical frames.
+    #[inline]
+    pub fn try_dma_buffer_arc(&self) -> Option<Arc<DmaBuffer>> {
+        match &self.backing {
+            VmoBacking::Contiguous(buf) => Some(Arc::clone(buf)),
+            _ => None,
+        }
+    }
+
     /// Reference to the underlying contiguous `DmaBuffer`.
     #[inline]
     pub fn dma_buffer(&self) -> &DmaBuffer {

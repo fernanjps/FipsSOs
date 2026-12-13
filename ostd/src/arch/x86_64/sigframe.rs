@@ -221,13 +221,13 @@ pub fn deliver_signal_on_syscall(frame: &TrapFrame) -> Option<UserCpuContext> {
     next
 }
 
-/// Builds a `FipsosRtSigFrame` directly on a timer IRQ Ring 3 frame when an unblocked signal is pending.
-pub fn deliver_signal_on_irq_frame(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
+/// Builds a `FipsosRtSigFrame` when returning to Ring 3 outside interrupt context (`IF=1`).
+pub(crate) fn deliver_signal_on_user_return(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
     if (tf.cs & 0b11) != 3 {
         return;
     }
     let slot = crate::scheduler::active_slot();
-    let Some((sig, spec, old_mask)) = crate::scheduler::try_pop_pending_sigaction_for_slot(slot) else {
+    let Some((sig, spec, old_mask)) = crate::scheduler::pop_pending_sigaction_for_slot(slot) else {
         return;
     };
     let cur_fs = read_fs_base_raw();

@@ -67,13 +67,13 @@ void draw_fixed_proc_name(const char* raw, int x, int y, uint32_t fg, int max_x)
 } // namespace
 
 void refresh_live_containers() noexcept {
-    if (g_ui.fb_fd < 0) return;
+    if (g_ui.ctl_fd < 0) return;
     fipsos::ContainerInfo list[8]{};
     fipsos::ContainerCtlReq req{};
     req.op = 4U; // CTR_OP_LIST
     req.data_ptr = reinterpret_cast<uint64_t>(list);
     const int64_t cnt = fipsos::sys_ioctl(
-        static_cast<uint64_t>(g_ui.fb_fd),
+        static_cast<uint64_t>(g_ui.ctl_fd),
         fipsos::FIPSOS_IOCTL_CONTAINER_CTL,
         reinterpret_cast<uint64_t>(&req)
     );
@@ -83,14 +83,15 @@ void refresh_live_containers() noexcept {
 }
 
 void refresh_live_kernel_telemetry() noexcept {
-    if (g_ui.fb_fd < 0) return;
+    if (g_ui.ctl_fd < 0) return;
     fipsos::sys_ioctl(
-        static_cast<uint64_t>(g_ui.fb_fd),
+        static_cast<uint64_t>(g_ui.ctl_fd),
         fipsos::FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY,
         reinterpret_cast<uint64_t>(&g_ui.live_tel)
     );
+    g_ui.perf_snap = {};
     fipsos::sys_ioctl(
-        static_cast<uint64_t>(g_ui.fb_fd),
+        static_cast<uint64_t>(g_ui.ctl_fd),
         fipsos::FIPSOS_IOCTL_PERF_SNAPSHOT,
         reinterpret_cast<uint64_t>(&g_ui.perf_snap)
     );
@@ -98,12 +99,12 @@ void refresh_live_kernel_telemetry() noexcept {
 }
 
 void live_monitor_run_ram_probe(uint64_t num_pages) noexcept {
-    if (g_ui.fb_fd < 0) return;
+    if (g_ui.ctl_fd < 0) return;
     fipsos::RamProbeRequest req{};
     req.num_pages = (num_pages == 0ULL) ? 256ULL : num_pages;
 
     const int64_t rc = fipsos::sys_ioctl(
-        static_cast<uint64_t>(g_ui.fb_fd),
+        static_cast<uint64_t>(g_ui.ctl_fd),
         fipsos::FIPSOS_IOCTL_RAM_RW_PROBE,
         reinterpret_cast<uint64_t>(&req)
     );

@@ -39,10 +39,10 @@ _Static_assert(sizeof(struct perf_snapshot) == 120, "perf_snapshot ABI must be 1
 
 static int read_perf_snapshot(struct perf_snapshot *out) {
     memset(out, 0, sizeof(*out));
-    int fd = open("/dev/fb0", O_RDONLY);
-    int use_fd = (fd >= 0) ? fd : 0;
-    int rc = ioctl(use_fd, FIPSOS_IOCTL_PERF_SNAPSHOT, out);
-    if (fd >= 0) close(fd);
+    int fd = open("/dev/fipsos_ctl", O_RDONLY);
+    if (fd < 0) return -1;
+    int rc = ioctl(fd, FIPSOS_IOCTL_PERF_SNAPSHOT, out);
+    close(fd);
     return rc;
 }
 

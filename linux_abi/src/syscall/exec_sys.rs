@@ -324,7 +324,7 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
         ostd::scheduler::set_slot_vm_space(pre_exec_slot, child_token);
         ostd::scheduler::set_slot_name(pre_exec_slot, path_str);
         ostd::scheduler::reset_sigactions_for_exec(pre_exec_slot);
-        ostd::arch::syscall::set_user_fs_base(0);
+        let _ = ostd::arch::syscall::set_user_fs_base_checked(0);
         let _ = ostd::scheduler::set_active_clear_tid(0);
         if parent_cr3 != ostd::mm::master_kernel_cr3()
             && !ostd::scheduler::is_vm_space_referenced(parent_token)

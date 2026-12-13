@@ -54,13 +54,13 @@ void cmd_webpanel(int argc, char** argv) {
             }
         }
         ctl.port = (uint16_t)port;
-        if (ioctl(1, FIPSOS_IOCTL_WEBPANEL_CTL, &ctl) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_WEBPANEL_CTL, &ctl) < 0) {
             printf("\033[1;31m[webpanel]\033[0m Error iniciando el panel web en puerto %d.\n", port);
             return;
         }
         ctl.token[sizeof(ctl.token) - 1] = '\0';
         printf(
-            "\033[1;32m[webpanel]\033[0m Panel Web Hibrido FipSOs v9.6.1 ACTIVO en el puerto %u\n"
+            "\033[1;32m[webpanel]\033[0m Panel Web Hibrido FipSOs v9.7.0 ACTIVO en el puerto %u\n"
             "           Token activo: %s\n",
             (unsigned)ctl.port,
             ctl.token
@@ -70,7 +70,7 @@ void cmd_webpanel(int argc, char** argv) {
 
     if (strcmp(argv[1], "stop") == 0) {
         ctl.op = 2;
-        if (ioctl(1, FIPSOS_IOCTL_WEBPANEL_CTL, &ctl) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_WEBPANEL_CTL, &ctl) < 0) {
             printf("\033[1;31m[webpanel]\033[0m Error deteniendo el panel web.\n");
             return;
         }
@@ -80,7 +80,7 @@ void cmd_webpanel(int argc, char** argv) {
 
     if (strcmp(argv[1], "status") == 0) {
         ctl.op = 3;
-        if (ioctl(1, FIPSOS_IOCTL_WEBPANEL_CTL, &ctl) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_WEBPANEL_CTL, &ctl) < 0) {
             printf("\033[1;31m[webpanel]\033[0m Error consultando estado.\n");
             return;
         }
@@ -109,7 +109,7 @@ void cmd_webpanel(int argc, char** argv) {
         }
         ctl.op = 4;
         memcpy(ctl.token, token, len);
-        if (ioctl(1, FIPSOS_IOCTL_WEBPANEL_CTL, &ctl) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_WEBPANEL_CTL, &ctl) < 0) {
             printf("\033[1;31m[webpanel]\033[0m Error rotando token.\n");
             return;
         }

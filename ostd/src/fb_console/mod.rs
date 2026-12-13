@@ -277,21 +277,12 @@ pub fn reset_scroll() {
 }
 
 /// Executes closure `f` with exclusive access to the global `FramebufferConsole`.
-/// If the lock is held during an emergency panic, it is forcibly released to ensure diagnostics display.
 pub fn with_console<F, R>(f: F) -> Option<R>
 where
     F: FnOnce(&mut FramebufferConsole) -> R,
 {
-    if let Some(mut guard) = FB_CONSOLE.try_lock() {
-        Some(f(&mut *guard))
-    } else {
-        // SAFETY: Only used during emergency exception/panic when lock cannot be acquired normally.
-        unsafe {
-            FB_CONSOLE.force_unlock();
-        }
-        let mut guard = FB_CONSOLE.lock();
-        Some(f(&mut *guard))
-    }
+    let mut guard = FB_CONSOLE.lock();
+    Some(f(&mut *guard))
 }
 
 /// Initializes or prepares the high-speed console backbuffer.
@@ -549,7 +540,7 @@ pub fn emergency_force_unlock() {
     dma::clear_vt_graphics_in_panic();
     // SAFETY: Emergency panic/exception path forces release of stuck lock before diagnostic rendering.
     unsafe {
-        FB_CONSOLE.force_unlock();
+        FB_CONSOLE.force_unlock_in_panic();
     }
 }
 

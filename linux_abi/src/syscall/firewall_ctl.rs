@@ -18,7 +18,7 @@ const FW_OP_RESET: u32 = 4;
 
 /// Dispatches `FIPSOS_IOCTL_FIREWALL_CTL` (`0xC010_530C`).
 pub fn handle_firewall_ioctl(user_arg: u64) -> Result<u64, i64> {
-    super::sandbox::check_cap(kernel_objects::CAP_NET)?;
+    super::sandbox::check_host_admin(kernel_objects::CAP_NET)?;
     if user_arg == 0 {
         return Err(-14); // -EFAULT
     }

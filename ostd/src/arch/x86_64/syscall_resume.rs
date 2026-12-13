@@ -20,8 +20,9 @@ pub(super) fn resume_runnable_or_idle(cpu: usize) -> u64 {
     crate::mm::vm_space::switch_cr3(crate::mm::master_kernel_cr3());
     crate::scheduler::set_active_slot_on(cpu, crate::scheduler::SLOT_DAEMON);
     if cpu > 0 {
+        // SAFETY: Sets AP user exit code to 0 on exit back to `ap_worker_loop`.
         unsafe {
-            (*current_cpu_local_ptr()).user_exit_code = 0;
+            crate::arch::x86_64::user_ctx::set_user_exit_code(0);
         }
         return 1;
     }

@@ -1,6 +1,6 @@
 //! Kernel Futex Wait Queues, Requeue, and Deadline Expiration (`ostd::scheduler::futex`).
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::arch::idt::RESCHED_IPI_VECTOR;
 use crate::arch::sigframe::UserCpuContext;
 use crate::arch::smp::send_ipi_all_excluding_self;
@@ -22,6 +22,40 @@ pub const FUTEX_WAKE_BITSET: u64 = 10;
 pub const FUTEX_BITSET_MATCH_ANY: u32 = 0xFFFF_FFFF;
 
 const MAX_FUTEX_WAITERS: usize = 64;
+const MAX_DEFERRED_FUTEX: usize = 128;
+
+static DEFERRED_FUTEX_FRAMES: [AtomicU64; MAX_DEFERRED_FUTEX] =
+    [const { AtomicU64::new(0) }; MAX_DEFERRED_FUTEX];
+static DEFERRED_FUTEX_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn defer_futex_frame(frame: u64) {
+    if frame == 0 {
+        return;
+    }
+    for slot in &DEFERRED_FUTEX_FRAMES {
+        if slot.compare_exchange(0, frame, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            DEFERRED_FUTEX_PENDING.store(true, Ordering::Release);
+            return;
+        }
+    }
+    crate::early_println!("[futex] deferred frame queue full; skipping drop of {:#x}", frame);
+}
+
+pub(crate) fn has_deferred_futex_frames() -> bool {
+    DEFERRED_FUTEX_PENDING.load(Ordering::Acquire)
+}
+
+pub(crate) fn drain_deferred_futex_frames() {
+    if !DEFERRED_FUTEX_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    for slot in &DEFERRED_FUTEX_FRAMES {
+        let frame = slot.swap(0, Ordering::AcqRel);
+        if frame != 0 {
+            deallocate_frame(frame);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FutexKey {
@@ -75,6 +109,12 @@ impl FutexWord {
 
     fn frame(&self) -> u64 {
         self.phys_addr & PTE_ADDR_MASK
+    }
+
+    fn into_raw_frame(self) -> u64 {
+        let frame = self.frame();
+        core::mem::forget(self);
+        frame
     }
 
     fn atomic(&self) -> &AtomicU32 {
@@ -141,61 +181,65 @@ pub fn futex_prepare_wait(
     caller_slot: u64,
     save_ctx: &UserCpuContext,
 ) -> Result<(), i64> {
+    drain_deferred_futex_frames();
     if bitset == 0 {
         return Err(-22); // -EINVAL
     }
     FUTEX_WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
 
-    let mut waiters = FUTEX_WAITERS.lock();
     let word = FutexWord::lookup(addr, private)?;
-    let current_val = word.atomic().load(Ordering::Relaxed);
-    if current_val != expected_val {
-        return Err(-11); // -EAGAIN / -EWOULDBLOCK
-    }
-
-    if deadline_tick.is_some_and(|deadline| crate::arch::idt::timer_ticks() >= deadline) {
-        return Err(-110); // -ETIMEDOUT after checking the futex value
-    }
-    let mut table = SCHEDULER_LOCK.lock();
-    let idx = table
-        .iter()
-        .position(|e| e.slot == caller_slot && e.state != TaskSlotState::Free)
-        .ok_or(-3i64)?;
-
-    if (table[idx].pending_signals & !table[idx].blocked_signals) != 0 {
-        return Err(-4); // -EINTR
-    }
-
-    let empty_w = waiters
-        .iter_mut()
-        .find(|w| w.word.is_none())
-        .ok_or(-12i64)?; // -ENOMEM
-
-    {
-        let mut ctxs = SLOT_CONTEXTS.lock();
-        let mut ctx = *save_ctx;
-        ctx.tf.rax = 0; // Return 0 on successful wakeup
-        ctxs[idx] = ctx;
-    }
-
-    table[idx].state = TaskSlotState::Blocked;
-    table[idx].is_running = false;
-    *empty_w = FutexWaiter {
-        word: Some(word),
-        slot: caller_slot,
-        bitset,
-        deadline_tick,
+    let res = {
+        let mut waiters = FUTEX_WAITERS.lock();
+        let current_val = word.atomic().load(Ordering::Relaxed);
+        if current_val != expected_val {
+            Err(-11) // -EAGAIN / -EWOULDBLOCK
+        } else if deadline_tick.is_some_and(|deadline| crate::arch::idt::timer_ticks() >= deadline) {
+            Err(-110) // -ETIMEDOUT after checking the futex value
+        } else {
+            let mut table = SCHEDULER_LOCK.lock();
+            if let Some(idx) = table
+                .iter()
+                .position(|e| e.slot == caller_slot && e.state != TaskSlotState::Free)
+            {
+                if (table[idx].pending_signals & !table[idx].blocked_signals) != 0 {
+                    Err(-4) // -EINTR
+                } else if let Some(empty_w) = waiters.iter_mut().find(|w| w.word.is_none()) {
+                    {
+                        let mut ctxs = SLOT_CONTEXTS.lock();
+                        let mut ctx = *save_ctx;
+                        ctx.tf.rax = 0; // Return 0 on successful wakeup
+                        ctxs[idx] = ctx;
+                    }
+                    table[idx].state = TaskSlotState::Blocked;
+                    table[idx].is_running = false;
+                    *empty_w = FutexWaiter {
+                        word: Some(word),
+                        slot: caller_slot,
+                        bitset,
+                        deadline_tick,
+                    };
+                    return Ok(());
+                } else {
+                    Err(-12) // -ENOMEM
+                }
+            } else {
+                Err(-3)
+            }
+        }
     };
-    Ok(())
+    res
 }
 
-/// Wakes up to `max_wake` threads blocked on `phys_key` matching `bitset`.
+/// Wakes up to `max_wake` threads blocked on `word` matching `bitset`.
 pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> usize {
+    drain_deferred_futex_frames();
     if bitset == 0 {
         return 0;
     }
     FUTEX_WAKE_CALLS.fetch_add(1, Ordering::Relaxed);
 
+    let mut dropped: [Option<FutexWord>; MAX_FUTEX_WAITERS] = [const { None }; MAX_FUTEX_WAITERS];
+    let mut dropped_len = 0usize;
     let woken = if max_wake == 0 {
         0
     } else {
@@ -208,7 +252,8 @@ pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> usize {
             }
             if w.matches(word) && (w.bitset & bitset) != 0 {
                 let slot = w.slot;
-                w.word = None;
+                dropped[dropped_len] = w.word.take();
+                dropped_len += 1;
                 if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
                     if entry.state == TaskSlotState::Blocked {
                         entry.state = TaskSlotState::Ready;
@@ -220,6 +265,7 @@ pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> usize {
         }
         woken_cnt
     };
+    drop(dropped);
 
     if woken > 0 {
         FUTEX_WOKEN_THREADS.fetch_add(woken as u64, Ordering::Relaxed);
@@ -228,7 +274,7 @@ pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> usize {
     woken
 }
 
-/// Wakes up to `max_wake` waiters on `phys_key1` and requeues up to `max_requeue` onto `phys_key2`.
+/// Wakes up to `max_wake` waiters on `from_addr` and requeues up to `max_requeue` onto `to_addr`.
 pub fn futex_requeue(
     from_addr: u64,
     max_wake: u32,
@@ -237,18 +283,23 @@ pub fn futex_requeue(
     cmp_val: Option<u32>,
     private: bool,
 ) -> Result<usize, i64> {
+    drain_deferred_futex_frames();
     FUTEX_WAKE_CALLS.fetch_add(1, Ordering::Relaxed);
 
+    let from = FutexWord::lookup(from_addr, private)?;
+    let to = FutexWord::lookup(to_addr, private)?;
+    if from.key == to.key {
+        return Err(-22);
+    }
+
+    let mut dropped: [Option<FutexWord>; MAX_FUTEX_WAITERS] = [const { None }; MAX_FUTEX_WAITERS];
+    let mut dropped_len = 0usize;
     let (woken, total) = {
         let mut waiters = FUTEX_WAITERS.lock();
-        let from = FutexWord::lookup(from_addr, private)?;
-        let to = FutexWord::lookup(to_addr, private)?;
-        if from.key == to.key {
-            return Err(-22);
-        }
         if let Some(expected) = cmp_val {
             let cur = from.atomic().load(Ordering::Relaxed);
             if cur != expected {
+                drop(waiters);
                 return Err(-11); // -EAGAIN
             }
         }
@@ -261,7 +312,8 @@ pub fn futex_requeue(
             }
             if woken_cnt < max_wake as usize {
                 let slot = w.slot;
-                w.word = None;
+                dropped[dropped_len] = w.word.take();
+                dropped_len += 1;
                 if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
                     if entry.state == TaskSlotState::Blocked {
                         entry.state = TaskSlotState::Ready;
@@ -270,7 +322,8 @@ pub fn futex_requeue(
                     }
                 }
             } else if req_cnt < max_requeue as usize {
-                w.word = Some(to.clone());
+                dropped[dropped_len] = w.word.replace(to.clone());
+                dropped_len += 1;
                 req_cnt += 1;
             } else {
                 break;
@@ -278,6 +331,9 @@ pub fn futex_requeue(
         }
         (woken_cnt, woken_cnt + req_cnt)
     };
+    drop(dropped);
+    drop(from);
+    drop(to);
 
     if woken > 0 {
         FUTEX_WOKEN_THREADS.fetch_add(woken as u64, Ordering::Relaxed);
@@ -286,7 +342,8 @@ pub fn futex_requeue(
     Ok(total)
 }
 
-/// Wakes expired `FUTEX_WAIT` sleepers from the hardware timer tick (strictly lock-safe via `try_lock`).
+/// Wakes expired `FUTEX_WAIT` sleepers from the hardware timer tick (strictly lock-safe via `try_lock`,
+/// deferring `FutexWord` frame release outside the ISR).
 pub fn wake_expired_waiters(now_tick: u64) {
     let Some(mut waiters) = FUTEX_WAITERS.try_lock() else {
         return;
@@ -304,11 +361,16 @@ pub fn wake_expired_waiters(now_tick: u64) {
         return;
     };
 
+    let mut deferred = [0u64; MAX_FUTEX_WAITERS];
+    let mut deferred_len = 0usize;
     let mut woken = 0usize;
     for w in waiters.iter_mut() {
         if w.word.is_some() && w.deadline_tick.is_some_and(|dl| now_tick >= dl) {
             let slot = w.slot;
-            w.word = None;
+            if let Some(word) = w.word.take() {
+                deferred[deferred_len] = word.into_raw_frame();
+                deferred_len += 1;
+            }
             if let Some(idx) = table.iter().position(|e| e.slot == slot && e.state == TaskSlotState::Blocked) {
                 ctxs[idx].tf.rax = (-110i64) as u64; // -ETIMEDOUT
                 table[idx].state = TaskSlotState::Ready;
@@ -321,6 +383,9 @@ pub fn wake_expired_waiters(now_tick: u64) {
     drop(table);
     drop(waiters);
 
+    for &frame in &deferred[..deferred_len] {
+        defer_futex_frame(frame);
+    }
     if woken > 0 {
         FUTEX_WOKEN_THREADS.fetch_add(woken as u64, Ordering::Relaxed);
         let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
@@ -330,6 +395,8 @@ pub fn wake_expired_waiters(now_tick: u64) {
 /// Interrupts a futex wait on `slot` with `-EINTR` when an unblocked signal is delivered.
 pub(super) fn cancel_waiters_for_signal(slot: u64, tid: u64) {
     let mut woken = false;
+    let mut dropped: [Option<FutexWord>; MAX_FUTEX_WAITERS] = [const { None }; MAX_FUTEX_WAITERS];
+    let mut dropped_len = 0usize;
     {
         let mut waiters = FUTEX_WAITERS.lock();
         let mut table = SCHEDULER_LOCK.lock();
@@ -337,7 +404,8 @@ pub(super) fn cancel_waiters_for_signal(slot: u64, tid: u64) {
         let mut ctxs = SLOT_CONTEXTS.lock();
         for w in waiters.iter_mut() {
             if w.word.is_some() && w.slot == slot {
-                w.word = None;
+                dropped[dropped_len] = w.word.take();
+                dropped_len += 1;
                 if let Some(idx) = table.iter().position(|e| e.slot == slot && e.state == TaskSlotState::Blocked) {
                     ctxs[idx].tf.rax = (-4i64) as u64; // -EINTR
                     table[idx].state = TaskSlotState::Ready;
@@ -347,17 +415,24 @@ pub(super) fn cancel_waiters_for_signal(slot: u64, tid: u64) {
             }
         }
     }
+    drop(dropped);
     if woken {
         let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
     }
 }
 
-/// Drops any stale futex waiters referencing a terminating slot.
+/// Drops any stale futex waiters referencing a terminating slot outside `FUTEX_WAITERS`.
 pub fn remove_waiters_for_slot(slot: u64) {
-    let mut waiters = FUTEX_WAITERS.lock();
-    for w in waiters.iter_mut() {
-        if w.word.is_some() && w.slot == slot {
-            w.word = None;
+    let mut dropped: [Option<FutexWord>; MAX_FUTEX_WAITERS] = [const { None }; MAX_FUTEX_WAITERS];
+    let mut dropped_len = 0usize;
+    {
+        let mut waiters = FUTEX_WAITERS.lock();
+        for w in waiters.iter_mut() {
+            if w.word.is_some() && w.slot == slot {
+                dropped[dropped_len] = w.word.take();
+                dropped_len += 1;
+            }
         }
     }
+    drop(dropped);
 }

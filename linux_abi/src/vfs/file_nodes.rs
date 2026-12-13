@@ -25,6 +25,9 @@ impl CapabilityVfs {
         let mut data = match read_res {
             Ok(bytes) => {
                 if (flags & O_TRUNC) != 0 {
+                    if (flags & 3) == 0 {
+                        return Err(-13i64);
+                    }
                     if is_ext2 {
                         crate::ext2::write_file(path, 0, &[], true, true)?;
                     } else {

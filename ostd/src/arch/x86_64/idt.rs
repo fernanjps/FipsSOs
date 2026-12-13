@@ -106,6 +106,7 @@ core::arch::global_asm!(
 
     ".global __isr_common_exception",
     "__isr_common_exception:",
+    "    cld",
     "    push r15",
     "    push r14",
     "    push r13",

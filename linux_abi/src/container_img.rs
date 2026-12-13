@@ -151,11 +151,21 @@ fn is_allowed_container_root(p: &str) -> bool {
         || (p.starts_with("/mnt/ext2/containers/") && p.len() > "/mnt/ext2/containers/".len())
 }
 
+fn valid_image_tag(tag: &str) -> bool {
+    !tag.is_empty() && !tag.contains("..") && !tag.chars().any(|c| c.is_control() || c == '\\')
+}
+
 fn clone_vfs_rootfs_zerocopy(src_raw: &str, dst_raw: &str) -> i64 {
     let src_root = normalize_path(src_raw);
     let dst_root = normalize_path(dst_raw);
-    if !is_allowed_container_root(&dst_root) {
+    if !is_allowed_container_root(&src_root) || !is_allowed_container_root(&dst_root) {
         return -22; // -EINVAL
+    }
+    if let Err(e) = crate::vfs::links::reject_symlink_ancestors(&src_root) {
+        return e;
+    }
+    if let Err(e) = crate::vfs::links::reject_symlink_ancestors(&dst_root) {
+        return e;
     }
     let mut vfs = GLOBAL_VFS.lock();
     if !vfs.is_directory(&src_root) {
@@ -183,7 +193,17 @@ fn clone_vfs_rootfs_zerocopy(src_raw: &str, dst_raw: &str) -> i64 {
     for (p, meta) in files {
         let rel = p.strip_prefix(&src_root).unwrap_or("");
         let target = format!("{}{}", dst_root, rel);
-        vfs.register_file(target, meta.handle, meta.file_size, meta.is_device);
+        let handle = if !meta.is_device
+            && (rel.starts_with("/bin/")
+                || rel.starts_with("/lib/")
+                || rel.starts_with("/usr/")
+                || rel.starts_with("/models/"))
+        {
+            vfs.duplicate_handle_readonly(meta.handle).unwrap_or(meta.handle)
+        } else {
+            meta.handle
+        };
+        vfs.register_file(target, handle, meta.file_size, meta.is_device);
     }
     0
 }
@@ -202,8 +222,11 @@ pub fn dispatch_image_op(op: u32, data_ptr: u64, src_hint: &str, dst_root: &str)
             let mem_mb = u32::from_le_bytes(raw[4..8].try_into().unwrap());
             let repo_tag = read_cstr(&raw[8..56]);
             let root_path = normalize_path(&read_cstr(&raw[56..120]));
-            if repo_tag.is_empty() || !is_allowed_container_root(&root_path) {
+            if !valid_image_tag(&repo_tag) || !is_allowed_container_root(&root_path) {
                 return -22;
+            }
+            if let Err(e) = crate::vfs::links::reject_symlink_ancestors(&root_path) {
+                return e;
             }
             if !GLOBAL_VFS.lock().is_directory(&root_path) {
                 return -2;
@@ -239,7 +262,10 @@ pub fn dispatch_image_op(op: u32, data_ptr: u64, src_hint: &str, dst_root: &str)
                 reg.slots.iter().filter(|i| i.active).map(encode_image).collect()
             };
             for (i, raw) in items.iter().enumerate() {
-                if write_user_bytes(data_ptr + (i * CTR_IMAGE_INFO_BYTES) as u64, raw).is_err() {
+                let Some(ptr) = data_ptr.checked_add((i * CTR_IMAGE_INFO_BYTES) as u64) else {
+                    return -14;
+                };
+                if write_user_bytes(ptr, raw).is_err() {
                     return -14;
                 }
             }

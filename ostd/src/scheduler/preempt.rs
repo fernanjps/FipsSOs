@@ -1,35 +1,28 @@
-//! Preemptive SMP Ring 3 Scheduler Runqueue & Context Management (`ostd::scheduler::preempt`).
+//! Preemptive SMP Ring 3 Scheduler Runqueue & Non-Blocking Timer Switch (`ostd::scheduler::preempt`).
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::fpu::FpuState;
-use crate::arch::idt::{timer_ticks, RESCHED_IPI_VECTOR};
+use crate::arch::idt::RESCHED_IPI_VECTOR;
 use crate::arch::sigframe::{IrqTrapFrame, UserCpuContext};
 use crate::arch::smp::send_ipi_all_excluding_self;
-use crate::arch::syscall::{
-    read_fs_base_raw, write_fs_base_raw, TrapFrame,
-};
+use crate::arch::syscall::{read_fs_base_raw, write_fs_base_raw, TrapFrame};
 use crate::sync::SpinLock;
 use super::slots::{
-    free_reaped_cr3s, mark_slot_exit_wait_status, reap_orphan_and_bg_zombies,
-    FD_OWNER_SLOTS, IS_THREAD_FLAGS, MAX_PROCESSES, NEXT_DYNAMIC_PID, SCHEDULER_LOCK,
-    SLOT_BG_DOWNLOADER, SLOT_CLEAR_TID, SLOT_DAEMON, SMP_TASK_FLAGS, TaskSlotState,
+    free_reaped_cr3s, reap_orphan_and_bg_zombies, FD_OWNER_SLOTS, IS_THREAD_FLAGS, MAX_PROCESSES,
+    NEXT_DYNAMIC_PID, SCHEDULER_LOCK, SLOT_BG_DOWNLOADER, SLOT_CLEAR_TID, SLOT_DAEMON,
+    SMP_TASK_FLAGS, TaskSlotState,
 };
 use super::smp_idle::{CPU_CONTROLS, MAX_CPUS};
 use super::telemetry::free_child_index;
+
+pub use super::reap::*;
 
 /// Preemptive Ring 3 round-robin quantum in timer interrupts (~20 ms).
 pub const PREEMPT_QUANTUM_TICKS: u64 = 2;
 
 pub(crate) static SLOT_CONTEXTS: SpinLock<[UserCpuContext; MAX_PROCESSES]> =
     SpinLock::new([const { UserCpuContext::new_entry(0, 0) }; MAX_PROCESSES]);
-
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-struct AlignedApCtx(UserCpuContext);
-
-static mut AP_ENTRY_CTXS: [AlignedApCtx; MAX_CPUS] =
-    [const { AlignedApCtx(UserCpuContext::new_entry(0, 0)) }; MAX_CPUS];
 
 static CPU_QUANTUM_COUNTER: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static RR_CURSOR: AtomicU64 = AtomicU64::new(0);
@@ -69,7 +62,9 @@ fn slot_runnable_on_cpu(e: &super::slots::ProcessSlotDescriptor, cpu_id: usize) 
     if e.state != TaskSlotState::Ready || e.pid == 0 || e.cr3_phys == 0 {
         return false;
     }
-    if e.slot == SLOT_DAEMON || e.slot == SLOT_BG_DOWNLOADER || !super::sleep::due(e)
+    if e.slot == SLOT_DAEMON
+        || e.slot == SLOT_BG_DOWNLOADER
+        || !super::sleep::due(e)
         || (e.assigned_cpu as usize != cpu_id && super::active_slot_on(e.assigned_cpu as usize) == e.slot)
     {
         return false;
@@ -81,7 +76,7 @@ fn slot_runnable_on_cpu(e: &super::slots::ProcessSlotDescriptor, cpu_id: usize) 
     }
 }
 
-fn pick_ready_index(
+pub(super) fn pick_ready_index(
     table: &[super::slots::ProcessSlotDescriptor; MAX_PROCESSES],
     cpu_id: usize,
     exclude_idx: Option<usize>,
@@ -121,9 +116,13 @@ pub fn spawn_smp_clone_task(
         let slot = table[free_idx].slot;
 
         let (p_leader_slot, p_ppid, p_pgid, p_sid, p_actions, p_blocked, p_caps, p_sb, p_name, p_len) =
-            if let Some(parent) = table.iter().find(|e| e.slot == p.parent_slot && e.pid == p.parent_pid
-                && e.state == TaskSlotState::Running && e.group_exit_status.is_none()
-                && super::signals::fatal_signal(e.slot) == 0) {
+            if let Some(parent) = table.iter().find(|e| {
+                e.slot == p.parent_slot
+                    && e.pid == p.parent_pid
+                    && e.state == TaskSlotState::Running
+                    && e.group_exit_status.is_none()
+                    && super::signals::fatal_signal(e.slot) == 0
+            }) {
                 (
                     parent.leader_slot,
                     parent.ppid,
@@ -143,17 +142,9 @@ pub fn spawn_smp_clone_task(
             };
 
         let (pid, ppid, leader_slot) = if p.is_thread {
-            (
-                p.parent_pid,
-                p_ppid,
-                if p.share_files { p_leader_slot } else { slot },
-            )
+            (p.parent_pid, p_ppid, if p.share_files { p_leader_slot } else { slot })
         } else {
-            (
-                new_tid,
-                p.parent_pid,
-                if p.share_files { p_leader_slot } else { slot },
-            )
+            (new_tid, p.parent_pid, if p.share_files { p_leader_slot } else { slot })
         };
 
         FD_OWNER_SLOTS[slot as usize].store(leader_slot, Ordering::Release);
@@ -210,8 +201,9 @@ pub fn spawn_smp_clone_task(
     prepare_child(slot, tid);
     {
         let mut table = SCHEDULER_LOCK.lock();
-        let child = table.iter_mut()
-            .find(|entry| entry.slot == slot && entry.tid == tid && entry.state == TaskSlotState::Starting)?;
+        let child = table.iter_mut().find(|entry| {
+            entry.slot == slot && entry.tid == tid && entry.state == TaskSlotState::Starting
+        })?;
         child.state = TaskSlotState::Ready;
     }
     let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
@@ -236,8 +228,9 @@ pub fn spawn_smp_exec_task(
 
         let new_pid = NEXT_DYNAMIC_PID.fetch_add(1, Ordering::Relaxed);
         let slot = table[free_idx].slot;
-        let Some(parent) = table.iter().find(|e| e.slot == p.parent_slot && e.pid == p.parent_pid
-            && e.state != TaskSlotState::Free) else {
+        let Some(parent) = table.iter().find(|e| {
+            e.slot == p.parent_slot && e.pid == p.parent_pid && e.state != TaskSlotState::Free
+        }) else {
             drop(table);
             free_reaped_cr3s(freed_cr3s);
             return None;
@@ -249,8 +242,9 @@ pub fn spawn_smp_exec_task(
             parent.cap_mask,
             parent.sandbox_flags,
         );
-        // A new ELF has no handler or restorer code from the parent's address space.
-        let p_actions = parent.sig_actions.map(|action| if action.handler == 1 { action } else { Default::default() });
+        let p_actions = parent
+            .sig_actions
+            .map(|action| if action.handler == 1 { action } else { Default::default() });
 
         FD_OWNER_SLOTS[slot as usize].store(slot, Ordering::Release);
         SMP_TASK_FLAGS[slot as usize].store(true, Ordering::Release);
@@ -296,36 +290,45 @@ pub fn spawn_smp_exec_task(
     prepare_child(slot, pid);
     {
         let mut table = SCHEDULER_LOCK.lock();
-        let child = table.iter_mut()
-            .find(|entry| entry.slot == slot && entry.pid == pid && entry.state == TaskSlotState::Starting)?;
+        let child = table.iter_mut().find(|entry| {
+            entry.slot == slot && entry.pid == pid && entry.state == TaskSlotState::Starting
+        })?;
         child.state = TaskSlotState::Ready;
     }
     let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
     Some((slot, pid, caps))
 }
 
-/// Performs non-blocking preemptive Ring 3 context switching inside hardware timer ISRs (`0x20`/`0x40`).
-/// Always uses `try_lock()` so an ISR never spins on a cross-core lock holder.
-pub(super) fn on_timer_preempt_ring3(cpu_id: usize, tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) -> bool {
+/// Pure non-blocking preemptive Ring 3 switch inside timer ISRs (`0x20`/`0x40`).
+/// Returns `(switched, needs_user_exit_work)`. Never calls blocking `.lock()` or `shootdown_tlb`.
+pub(super) fn on_timer_preempt_ring3(
+    cpu_id: usize,
+    tf: &mut IrqTrapFrame,
+    fpu_bytes: *mut u8,
+) -> (bool, bool) {
     let cur_slot = super::active_slot_on(cpu_id);
-
-    super::signals::exit_if_fatal(tf.rip);
+    if super::signals::fatal_signal(cur_slot) != 0 {
+        return (false, true);
+    }
 
     let q = CPU_QUANTUM_COUNTER[cpu_id].fetch_add(1, Ordering::Relaxed) + 1;
     if q < PREEMPT_QUANTUM_TICKS {
-        return false;
+        return (false, super::reap::needs_user_exit_work(cur_slot));
     }
     CPU_QUANTUM_COUNTER[cpu_id].store(0, Ordering::Relaxed);
 
     let Some(mut table) = SCHEDULER_LOCK.try_lock() else {
-        return false;
+        return (false, super::reap::has_deferred_work());
     };
     let cur_idx = table.iter().position(|e| e.slot == cur_slot);
     let Some(next_idx) = pick_ready_index(&table, cpu_id, cur_idx) else {
-        return false;
+        let cur_needs = cur_idx.is_some_and(|ci| {
+            table[ci].sleep.is_some() || super::signals::caught_signal(&table[ci]).is_some()
+        }) || super::reap::has_deferred_work();
+        return (false, cur_needs);
     };
     let Some(mut ctxs) = SLOT_CONTEXTS.try_lock() else {
-        return false;
+        return (false, super::reap::has_deferred_work());
     };
 
     if let Some(ci) = cur_idx {
@@ -348,16 +351,18 @@ pub(super) fn on_timer_preempt_ring3(cpu_id: usize, tf: &mut IrqTrapFrame, fpu_b
     table[next_idx].assigned_cpu = cpu_id as u32;
     let next_slot = table[next_idx].slot;
     let next_cr3 = table[next_idx].cr3_phys;
-    let mut next_ctx = ctxs[next_idx];
-    let sleep = table[next_idx].sleep.take();
+    let next_ctx = ctxs[next_idx];
+    let next_needs = table[next_idx].sleep.is_some()
+        || super::signals::fatal_signal(next_slot) != 0
+        || super::signals::caught_signal(&table[next_idx]).is_some()
+        || super::reap::has_deferred_work();
     drop(ctxs);
     if next_cr3 != 0 && next_cr3 != crate::mm::active_cr3() {
-        crate::mm::vm_space::switch_cr3(next_cr3);
+        crate::mm::vm_space::switch_cr3_irq_safe(next_cr3);
     }
     super::set_active_slot_on(cpu_id, next_slot);
     drop(table);
-    super::signals::exit_if_fatal(next_ctx.tf.rip);
-    super::sleep::finish(sleep, &mut next_ctx);
+
     crate::arch::x86_64::exec_stack::record_slot_fs_base(next_slot, next_ctx.fs_base);
     // SAFETY: Restoring incoming Ring 3 thread's MSR_IA32_FS_BASE in Ring 0.
     unsafe { write_fs_base_raw(next_ctx.fs_base) };
@@ -367,7 +372,7 @@ pub(super) fn on_timer_preempt_ring3(cpu_id: usize, tf: &mut IrqTrapFrame, fpu_b
     crate::arch::perf::inc_context_switch();
     super::TOTAL_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
     CPU_CONTROLS[cpu_id].total_switches.fetch_add(1, Ordering::Relaxed);
-    true
+    (true, next_needs)
 }
 
 /// Switches to the next `Ready` task runnable on `cpu_id` when yielding or blocking on futex.
@@ -424,148 +429,10 @@ pub fn schedule_yield_or_block(
     Some((next_cr3, next_ctx))
 }
 
-/// Picks the next `Ready` runnable task on `cpu_id` after the active slot exits.
-pub fn schedule_next_on_exit(cpu_id: usize) -> Option<(u64, UserCpuContext)> {
-    loop {
-        let next = select_ready_after_exit(cpu_id)?;
-        if !crate::arch::syscall::finish_pending_smp_signal() {
-            return Some(next);
-        }
-    }
-}
-
-fn select_ready_after_exit(cpu_id: usize) -> Option<(u64, UserCpuContext)> {
-    let mut table = SCHEDULER_LOCK.lock();
-    let ni = pick_ready_index(&table, cpu_id, None)?;
-    let ctxs = SLOT_CONTEXTS.lock();
-    table[ni].state = TaskSlotState::Running;
-    table[ni].is_running = true;
-    table[ni].assigned_cpu = cpu_id as u32;
-    let next_slot = table[ni].slot;
-    let next_cr3 = table[ni].cr3_phys;
-    let mut next_ctx = ctxs[ni];
-    let sleep = table[ni].sleep.take();
-    drop(ctxs);
-    if next_cr3 != 0 && next_cr3 != crate::mm::active_cr3() {
-        crate::mm::vm_space::switch_cr3(next_cr3);
-    }
-    super::set_active_slot_on(cpu_id, next_slot);
-    drop(table);
-    super::sleep::finish(sleep, &mut next_ctx);
-    SMP_RING3_SWITCHES.fetch_add(1, Ordering::Relaxed);
-    crate::arch::perf::inc_context_switch();
-    Some((next_cr3, next_ctx))
-}
-
 /// Returns `true` if another `Ready` task is waiting to run on `cpu_id`.
 pub fn has_ready_tasks_for_cpu(cpu_id: usize) -> bool {
     let cur_slot = super::active_slot_on(cpu_id);
     let table = SCHEDULER_LOCK.lock();
     let cur_idx = table.iter().position(|e| e.slot == cur_slot);
     pick_ready_index(&table, cpu_id, cur_idx).is_some()
-}
-
-/// Detaches an SMP task from its address space before publishing its POSIX wait status.
-pub(crate) fn finish_smp_task_exit(slot: u64, vm: crate::mm::VmSpaceToken, wait_status: i32) {
-    super::futex::remove_waiters_for_slot(slot);
-    let pid = detach_exiting_vm(slot, vm);
-    let _ = mark_slot_exit_wait_status(slot, pid, wait_status);
-}
-
-/// Releases exit-owned resources after the CPU has switched to another address space.
-pub(crate) fn detach_exiting_vm(slot: u64, vm: crate::mm::VmSpaceToken) -> u64 {
-    crate::fb_console::release_vt_graphics_for_slot(slot);
-    let (pid, last_user) = {
-        let mut table = SCHEDULER_LOCK.lock();
-        let root = vm.phys_addr();
-        let entry = &mut table[slot as usize];
-        let detached = root != 0 && entry.cr3_phys == root;
-        if detached {
-            entry.cr3_phys = 0;
-        }
-        let pid = entry.pid;
-        (pid, detached && !table.iter().any(|e| e.cr3_phys == root))
-    };
-    if last_user {
-        super::terminal_exit::cleanup_vm(vm);
-        let _ = crate::mm::destroy_process_vm_space_token(vm);
-    }
-    pid
-}
-
-/// Marks the group for exit. Each CPU releases its own task's resources at the Ring 3 boundary.
-pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64, wait_status: i32) {
-    if tgid == 0 {
-        return;
-    }
-    let mut peers = [(0, 0); MAX_PROCESSES];
-    let mut count = 0;
-    {
-        let mut table = SCHEDULER_LOCK.lock();
-        let group_status = table[except_slot as usize].group_exit_status.unwrap_or(wait_status);
-        for entry in table.iter_mut().filter(|e| e.pid == tgid
-            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie))
-        {
-            entry.group_exit_status = Some(group_status);
-            if entry.slot == except_slot {
-                continue;
-            }
-            super::signals::set_fatal_signal(entry.slot, 9);
-            entry.pending_signals |= 1 << 9;
-            if let Some(sleep) = entry.sleep.as_mut() {
-                sleep.deadline = 0;
-            }
-            peers[count] = (entry.slot, entry.tid);
-            count += 1;
-        }
-    }
-    for &(slot, tid) in &peers[..count] {
-        super::futex::cancel_waiters_for_signal(slot, tid);
-    }
-    if count != 0 {
-        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
-    }
-}
-
-/// Called from `ap_worker_loop` on Application Processors (`cpu_id > 0`) to pick up and execute
-/// any `Ready` SMP Ring 3 threads or background processes on that core.
-pub fn run_ready_task_on_ap(cpu_id: usize) -> bool {
-    let Some((next_cr3, next_ctx)) = schedule_next_on_exit(cpu_id) else {
-        return false;
-    };
-
-    if next_cr3 != 0 && next_cr3 != crate::mm::active_cr3() {
-        crate::mm::vm_space::switch_cr3(next_cr3);
-    }
-    crate::arch::x86_64::exec_stack::record_slot_fs_base(super::active_slot_on(cpu_id), next_ctx.fs_base);
-    // SAFETY: Setting incoming Ring 3 thread's TLS base on this AP core.
-    unsafe {
-        write_fs_base_raw(next_ctx.fs_base);
-        AP_ENTRY_CTXS[cpu_id.min(MAX_CPUS - 1)].0 = next_ctx;
-    }
-    AP_RING3_TASKS_RUN.fetch_add(1, Ordering::Relaxed);
-    let _ = crate::arch::x86_64::syscall::enter_ap_ring3(unsafe {
-        &raw const AP_ENTRY_CTXS[cpu_id.min(MAX_CPUS - 1)].0
-    });
-
-    let master_cr3 = crate::mm::master_kernel_cr3();
-    if crate::mm::active_cr3() != master_cr3 {
-        crate::mm::vm_space::switch_cr3(master_cr3);
-    }
-    super::set_active_slot_on(cpu_id, SLOT_DAEMON);
-    true
-}
-
-/// Suspends BSP (`cpu 0`) cleanly with interrupts enabled until another `Ready` task becomes runnable.
-pub fn wait_for_bsp_runnable_context() -> (u64, UserCpuContext) {
-    loop {
-        if let Some(next) = schedule_next_on_exit(0) {
-            return next;
-        }
-        super::futex::wake_expired_waiters(timer_ticks());
-        if let Some(next) = schedule_next_on_exit(0) {
-            return next;
-        }
-        super::smp_idle::bsp_idle_hlt();
-    }
 }

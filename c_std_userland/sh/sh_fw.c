@@ -153,7 +153,7 @@ static void fw_status(void) {
     req.op = FW_OP_STATUS;
     req.data_ptr = (uint64_t)(uintptr_t)&resp;
     req.data_len = (uint64_t)sizeof(resp);
-    if (ioctl(0, FIPSOS_IOCTL_FIREWALL_CTL, &req) < 0) {
+    if (sh_ctl_ioctl(FIPSOS_IOCTL_FIREWALL_CTL, &req) < 0) {
         fprintf(stderr, "fw status: error (errno=%d)\n", errno);
         return;
     }
@@ -222,7 +222,7 @@ void cmd_fw(int argc, char **argv) {
             fprintf(stderr, "fw add: icmp no admite puerto destino\n");
             return;
         }
-        int rc = ioctl(0, FIPSOS_IOCTL_FIREWALL_CTL, &req);
+        int rc = sh_ctl_ioctl(FIPSOS_IOCTL_FIREWALL_CTL, &req);
         if (rc < 0) {
             fprintf(stderr, "fw add: fallo (errno=%d)\n", errno);
             return;
@@ -246,7 +246,7 @@ void cmd_fw(int argc, char **argv) {
         memset(&req, 0, sizeof(req));
         req.op = FW_OP_DEL;
         req.id = (uint32_t)id;
-        if (ioctl(0, FIPSOS_IOCTL_FIREWALL_CTL, &req) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_FIREWALL_CTL, &req) < 0) {
             fprintf(stderr, "fw del: fallo eliminando #%lu (errno=%d)\n", id, errno);
             return;
         }
@@ -257,7 +257,7 @@ void cmd_fw(int argc, char **argv) {
         struct FwCtlReq req;
         memset(&req, 0, sizeof(req));
         req.op = FW_OP_RESET;
-        if (ioctl(0, FIPSOS_IOCTL_FIREWALL_CTL, &req) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_FIREWALL_CTL, &req) < 0) {
             fprintf(stderr, "fw reset: fallo (errno=%d)\n", errno);
             return;
         }

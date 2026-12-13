@@ -519,10 +519,19 @@ pub fn wait_for_input_event() -> u8 {
 
         // Idle Power Governor: record idle tick on Core 0 while sleeping in HLT
         crate::scheduler::record_idle_tick(0);
-        // SAFETY: Enabling interrupts and halting the CPU core until the next hardware IRQ
-        // (`IRQ1` keyboard or `IRQ0` timer) wakes the processor.
+        let rflags: u64;
+        // SAFETY: Reading RFLAGS in Ring 0.
         unsafe {
-            core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+            core::arch::asm!("pushfq", "pop {}", out(reg) rflags, options(nomem, preserves_flags));
+        }
+        let orig_if = (rflags & (1 << 9)) != 0;
+        // SAFETY: Enabling interrupts and halting the CPU core until the next hardware IRQ
+        // (`IRQ1` keyboard or `IRQ0` timer) wakes the processor, preserving caller IF state.
+        unsafe {
+            core::arch::asm!("sti", "hlt", options(nomem, nostack));
+            if !orig_if {
+                core::arch::asm!("cli", options(nomem, nostack));
+            }
         }
     }
 }

@@ -19,7 +19,9 @@ mod firewall;
 mod flat_json;
 mod netcfg;
 
-pub(super) use auth::{copy_token, prepare_token, restore_token, set_runtime_token};
+pub(super) use auth::{
+    copy_token, is_authorized, prepare_token, restore_token, set_runtime_token,
+};
 pub(super) use netcfg::{poll_dhcp, NetCfgAction};
 use exec::{extract_exec_cmd, run_diagnostic_command};
 
@@ -138,13 +140,13 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     format!(
-        "{{\"version\":\"{}\",\"banner\":\"FipSOs v9.6.1 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
+        "{{\"version\":\"{}\",\"banner\":\"FipSOs v9.7.0 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
          \"thermal\":{{\"available\":{},\"celsius\":{},\"tj_max\":{},\"label\":\"{}\"}},\
          \"audio\":{{\"present\":{},\"state\":\"{}\",\"sample_rate\":48000,\"frames_played\":{},\"last_lpib\":{}}},\
          \"network\":{{\"ip\":\"{}.{}.{}.{}\",\"netmask\":\"{}.{}.{}.{}\",\"gateway\":\"{}.{}.{}.{}\",\"dns\":\"{}.{}.{}.{}\",\"net_mode\":\"{}\",\"lease_secs\":{}}},\
-         \"firewall\":{{\"policy\":\"ALLOW\",\"rule_count\":{},\"rx_allowed\":{},\"rx_dropped\":{}}},\
+         \"firewall\":{{\"policy\":\"{}\",\"rule_count\":{},\"rx_allowed\":{},\"rx_dropped\":{}}},\
          \"containers\":{{\"total\":{},\"running\":{}}},\
          \"drivers\":{{\"nic_driver\":\"{}\",\"nic_link\":{},\"e1000e\":{},\"r8169\":{},\"rtl8139\":{},\"pending_nic\":\"{}\",\
          \"r8169_self_test\":{{\"passed\":{},\"checks\":{},\"total\":{}}},\
@@ -178,6 +180,7 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
         dns[0], dns[1], dns[2], dns[3],
         net_mode,
         lease_secs,
+        if fw.default_allow { "ALLOW" } else { "DENY" },
         fw.rule_count,
         fw.rx_allowed,
         fw.rx_dropped,

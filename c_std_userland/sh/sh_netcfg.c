@@ -125,7 +125,7 @@ void cmd_netcfg(int argc, char **argv) {
 
     if (strcmp(argv[1], "status") == 0) {
         ctl.op = NETCFG_OP_STATUS;
-        if (ioctl(1, FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
             printf("\033[1;31m[netcfg]\033[0m Error consultando configuracion de red.\n");
             return;
         }
@@ -135,7 +135,7 @@ void cmd_netcfg(int argc, char **argv) {
 
     if (strcmp(argv[1], "dhcp") == 0) {
         ctl.op = NETCFG_OP_DHCP;
-        if (ioctl(1, FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
             printf("\033[1;31m[netcfg]\033[0m Error renovando DHCPv4 (sin respuesta o sin enlace).\n");
             return;
         }
@@ -176,7 +176,7 @@ void cmd_netcfg(int argc, char **argv) {
         memcpy(ctl.gateway, gw, sizeof(gw));
         memcpy(ctl.dns, dns, sizeof(dns));
 
-        if (ioctl(1, FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
             printf("\033[1;31m[netcfg]\033[0m Error: configuracion estatica rechazada por el kernel.\n");
             return;
         }
@@ -239,7 +239,7 @@ void cmd_ping(int argc, char **argv) {
         memcpy(req.ip, ip, sizeof(ip));
         req.seq = (uint16_t)seq;
         req.timeout_ms = 600U;
-        if (ioctl(1, FIPSOS_IOCTL_NET_PING, &req) < 0) {
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_NET_PING, &req) < 0) {
             printf("\033[1;31m[ping]\033[0m Error ejecutando ping ICMP (CAP_NET requerido).\n");
             return;
         }

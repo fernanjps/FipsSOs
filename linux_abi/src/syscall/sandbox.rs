@@ -60,6 +60,17 @@ pub fn check_cap(required: u64) -> Result<(), i64> {
     }
 }
 
+/// Verifies that the caller runs in the host namespace (`container_id == 0`, root `/`)
+/// and holds all capability bits in `required`.
+#[inline]
+pub fn check_host_admin(required: u64) -> Result<(), i64> {
+    let slot = ostd::scheduler::active_slot();
+    if crate::vfs::get_process_container_id(slot) != 0 || crate::vfs::get_process_root(slot) != "/" {
+        return Err(-1); // -EPERM
+    }
+    check_cap(required)
+}
+
 /// Verifies network capability (`CAP_NET`) before socket/connect/bind operations.
 #[inline]
 pub fn check_net_sandbox() -> Result<(), i64> {
@@ -84,7 +95,7 @@ pub fn check_raw_fb_sandbox() -> Result<(), i64> {
     Ok(())
 }
 
-pub(super) fn check_fb_device_path_sandbox(path: &str) -> Result<(), i64> {
+pub fn check_fb_device_path_sandbox(path: &str) -> Result<(), i64> {
     if path == crate::vfs::fb_dev::PATH_FB0
         || (crate::container_runtime::is_fb_device_path(path)
             && crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0)
@@ -102,6 +113,9 @@ pub fn check_gui_sandbox() -> Result<(), i64> {
 
 /// Enforces `CAP_FS_READ`, `CAP_FS_WRITE`, `CAP_RAW_FB`, and `SANDBOX_RESTRICT_FAT0` on `open`/`openat`.
 pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
+    if resolved == crate::vfs::devfs_sysfs::PATH_FIPSOS_CTL {
+        check_host_admin(CAP_FS_READ)?;
+    }
     check_fb_device_path_sandbox(resolved)?;
     let acc = flags & 3;
     let creates_or_truncates = flags & (0x40 | 0x200) != 0;
@@ -117,6 +131,9 @@ pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
 }
 
 pub fn check_read_path_sandbox(path: &str) -> Result<(), i64> {
+    if path == crate::vfs::devfs_sysfs::PATH_FIPSOS_CTL {
+        return check_host_admin(CAP_FS_READ);
+    }
     check_fb_device_path_sandbox(path)?;
     if path == crate::vfs::fb_dev::PATH_FB0 {
         return Ok(());

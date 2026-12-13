@@ -4,6 +4,7 @@
 __fipsos_syscall_entry:
     /* Swap User GS with Kernel GS (IA32_KERNEL_GS_BASE -> CpuLocal) */
     swapgs
+    cld
 
     /* Save Ring 3 user RSP to CpuLocal.user_rsp_scratch (gs:[0x08])
        and load Ring 0 kernel stack from CpuLocal.kernel_syscall_rsp (gs:[0x00]) */
@@ -34,9 +35,15 @@ __fipsos_syscall_entry:
     mov es, ax
     mov ss, ax
 
+    /* Enable interrupts during Ring 0 syscall handling on the kernel stack */
+    sti
+
     /* Pass &mut TrapFrame in RDI to Rust dispatcher */
     mov rdi, rsp
     call __ostd_syscall_dispatch
+
+    /* Disable interrupts before branching on return path or restoring Ring 3 frame */
+    cli
 
     /* 1 = exit to kernel caller (__fipsos_usermode_exit),
        2 = iretq context switch to CpuLocal.next_ctx_ptr (gs:[0x28]),
@@ -45,6 +52,17 @@ __fipsos_syscall_entry:
     je __fipsos_usermode_exit
     cmp rax, 2
     je __fipsos_iretq_cpu_context
+
+    /* Validate canonical lower-half user RIP ((rcx >> 47) == 0) before sysretq */
+    mov rcx, [rsp + 104]
+    shr rcx, 47
+    jnz .Lsysret_bad_rip
+
+    /* Sanitize user RFLAGS (preserve safe user flags, force IF=1 and bit 1, clear IOPL/NT/VM) */
+    mov r11, [rsp + 112]
+    and r11, 0x00240cd5
+    or  r11, 0x202
+    mov [rsp + 112], r11
 
     /* Restore TrapFrame and return to Ring 3 via swapgs + sysretq */
     mov ax, 0x1b
@@ -66,11 +84,16 @@ __fipsos_syscall_entry:
     pop r15
     pop rcx
     pop r11
-    cli
     pop rsp
 
     swapgs
     sysretq
+
+.Lsysret_bad_rip:
+    mov rdi, rsp
+    and rsp, -16
+    sti
+    call __ostd_invalid_sysret
 
 .global __fipsos_iretq_cpu_context
 __fipsos_iretq_cpu_context:
@@ -131,7 +154,8 @@ __fipsos_restore_user_ctx_common:
     push 0x1b                   /* SS = 0x18 | RPL 3 */
     push qword ptr [rdi + 976]  /* tf.rsp */
     mov rax, [rdi + 968]        /* tf.rflags */
-    or rax, 0x202               /* Ensure IF=1 and reserved bit 1 */
+    and rax, 0x00240cd5         /* Sanitize IOPL/NT/VM/reserved flags */
+    or  rax, 0x202              /* Ensure IF=1 and reserved bit 1 */
     push rax
     push 0x23                   /* CS = 0x20 | RPL 3 */
     push qword ptr [rdi + 952]  /* tf.rip */
@@ -230,7 +254,10 @@ __fipsos_resume_from_fault:
     /* Build iretq stack frame */
     push 0x1b                   /* SS = 0x18 | RPL 3 */
     push qword ptr [rdi + 120]  /* user_rsp */
-    push qword ptr [rdi + 112]  /* user_rflags */
+    mov rax, [rdi + 112]        /* user_rflags */
+    and rax, 0x00240cd5
+    or  rax, 0x202
+    push rax
     push 0x23                   /* CS = 0x20 | RPL 3 */
     push qword ptr [rdi + 104]  /* user_rip */
 
@@ -247,6 +274,8 @@ __fipsos_resume_from_fault:
     mov r13, [rdi + 80]
     mov r14, [rdi + 88]
     mov r15, [rdi + 96]
+    xor ecx, ecx                /* Prevent kernel pointer leak in RCX/R11 */
+    xor r11d, r11d
     mov rdi, [rdi + 8]          /* restore rdi last */
 
     /* Swap kernel GS out so user GS is active */

@@ -209,6 +209,7 @@ pub(crate) fn try_resolve_path(path: &str) -> Result<alloc::string::String, i64>
 /// Initializes the capability VFS and registers the Linux `x86_64` syscall dispatcher with `ostd`.
 pub fn init() {
     GLOBAL_VFS.lock().mount_default_nodes();
+    ostd::scheduler::reap::register_deferred_reap_hook(crate::ext2::drain_deferred_open_inodes);
     ostd::scheduler::register_terminal_exit_hooks(ostd::scheduler::TerminalExitHooks {
         close_fds: crate::vfs::fd_table::close_process_pipes,
         detach_session: crate::vfs::pty::detach_session,

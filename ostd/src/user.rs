@@ -48,8 +48,11 @@ pub fn is_ring3_cpl() -> bool {
 /// Invokes a 3-argument `x86_64` Linux `syscall` (`rax=num`, `rdi=a0`, `rsi=a1`, `rdx=a2`).
 #[inline(always)]
 fn raw_syscall3(num: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+    if !is_ring3_cpl() {
+        return -1;
+    }
     let ret: i64;
-    // SAFETY: Executes the architectural `syscall` instruction in Ring 3 following the
+    // SAFETY: Executes the architectural `syscall` instruction only in Ring 3 following the
     // System V AMD64 / Linux x86_64 ABI (clobbers `rcx` and `r11`).
     unsafe {
         core::arch::asm!(
@@ -69,8 +72,11 @@ fn raw_syscall3(num: u64, a0: u64, a1: u64, a2: u64) -> i64 {
 /// Invokes a 6-argument `x86_64` Linux `syscall` (`rax=num`, `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`).
 #[inline(always)]
 fn raw_syscall6(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    if !is_ring3_cpl() {
+        return -1;
+    }
     let ret: i64;
-    // SAFETY: Executes the architectural `syscall` instruction in Ring 3.
+    // SAFETY: Executes the architectural `syscall` instruction only in Ring 3.
     unsafe {
         core::arch::asm!(
             "syscall",
@@ -99,8 +105,11 @@ pub fn sys_read(fd: u64, buf: &mut [u8]) -> isize {
     raw_syscall3(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64) as isize
 }
 
-/// Ring 3 `sys_open` (syscall 2): opens a null-terminated path `path_cstr` with `flags`.
+/// Ring 3 `sys_open` (syscall 2): opens a NUL-terminated path `path_cstr` with `flags`.
 pub fn sys_open(path_cstr: &[u8], flags: u64) -> i64 {
+    if !path_cstr.contains(&0) {
+        return -22;
+    }
     raw_syscall3(SYS_OPEN, path_cstr.as_ptr() as u64, flags, 0)
 }
 
@@ -133,46 +142,81 @@ pub fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64, fd: u64, offset: u
     )
 }
 
-/// Ring 3 `sys_execve` (syscall 59): executes a child ELF64 binary at `path_cstr` and returns its exit code.
+/// Ring 3 `sys_execve` (syscall 59): executes a child ELF64 binary at NUL-terminated `path_cstr`.
 pub fn sys_execve(path_cstr: &[u8]) -> i64 {
+    if !path_cstr.contains(&0) {
+        return -22;
+    }
     raw_syscall3(SYS_EXECVE, path_cstr.as_ptr() as u64, 0, 0)
 }
 
 /// Ring 3 `sys_exit` (syscall 60): terminates the active Ring 3 process with `status`.
 pub fn sys_exit(status: i32) -> ! {
+    if !is_ring3_cpl() {
+        crate::halt_loop();
+    }
     let _ = raw_syscall3(SYS_EXIT, status as u64, 0, 0);
     loop {
         core::hint::spin_loop();
     }
 }
 
-/// Safely renders an RGB32 Zero-Copy neural/graphics widget pattern into a user `mmap` buffer
-/// mapped in the Lower-Half `0x1000_0000..0x4000_0000` range.
+/// Owned Ring 3 mapping returned by `sys_mmap` and safely convertible to a `&mut [u32]` pixel slice.
+pub struct UserMmap {
+    ptr: *mut u32,
+    words: usize,
+}
+
+impl UserMmap {
+    /// Maps `len` bytes (`len` > 0 and multiple of 4) from `fd` in Ring 3 user space.
+    pub fn map(len: usize, prot: u64, flags: u64, fd: u64, offset: usize) -> Result<Self, i64> {
+        if !is_ring3_cpl() {
+            return Err(-1);
+        }
+        if len == 0 || (len % 4) != 0 {
+            return Err(-22);
+        }
+        let addr = sys_mmap(0, len, prot, flags, fd, offset);
+        if addr <= 0 {
+            return Err(if addr < 0 { addr } else { -12 });
+        }
+        let uaddr = addr as u64;
+        if uaddr < 0x0040_0000
+            || (uaddr & 0x3) != 0
+            || uaddr.checked_add(len as u64).is_none_or(|end| end >= 0x0000_8000_0000_0000)
+        {
+            return Err(-14);
+        }
+        Ok(Self {
+            ptr: uaddr as *mut u32,
+            words: len / 4,
+        })
+    }
+
+    /// Returns a safe mutable RGB32 pixel slice over the mapped Ring 3 buffer.
+    pub fn as_u32_slice_mut(&mut self) -> &mut [u32] {
+        // SAFETY: `ptr` was returned by `sys_mmap` in Ring 3, is non-null, 4-byte aligned,
+        // and covers `words * 4` bytes within Lower-Half User Space.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.words) }
+    }
+}
+
+/// Safely renders an RGB32 Zero-Copy neural/graphics widget pattern into a `&mut [u32]` slice.
 pub fn render_zero_copy_rgb32_widget(
-    user_mmap_vaddr: u64,
+    pixels: &mut [u32],
     width: usize,
     height: usize,
     color_seed: u32,
     grid_stride: u32,
 ) -> Result<usize, &'static str> {
-    let total_pixels = width.saturating_mul(height);
-    let total_bytes = total_pixels.saturating_mul(4);
-    if total_pixels == 0
-        || user_mmap_vaddr < 0x1000_0000
-        || user_mmap_vaddr.saturating_add(total_bytes as u64) > 0x4000_0000
-        || (user_mmap_vaddr & 0x3) != 0
-    {
-        return Err("Rango mmap de Anillo 3 invalido para render_zero_copy_rgb32_widget");
-    }
+    let total_pixels = width
+        .checked_mul(height)
+        .filter(|&n| n > 0 && n <= pixels.len())
+        .ok_or("Rango mmap de Anillo 3 invalido para render_zero_copy_rgb32_widget")?;
 
-    let base_ptr = user_mmap_vaddr as *mut u32;
-    for i in 0..total_pixels {
+    for (i, slot) in pixels[..total_pixels].iter_mut().enumerate() {
         let rev_idx = (total_pixels - i) as u32;
-        let pixel = (rev_idx.wrapping_mul(grid_stride) ^ color_seed) & 0x00FF_FFFF;
-        // SAFETY: `user_mmap_vaddr` is a validated 4-byte-aligned Lower-Half `sys_mmap` VMO region.
-        unsafe {
-            core::ptr::write_volatile(base_ptr.add(i), pixel);
-        }
+        *slot = (rev_idx.wrapping_mul(grid_stride) ^ color_seed) & 0x00FF_FFFF;
     }
     Ok(total_pixels)
 }

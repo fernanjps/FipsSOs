@@ -45,6 +45,7 @@ core::arch::global_asm!(
     ".macro IRQ_STUB name, rust_fn",
     ".global \\name",
     "\\name:",
+    "    cld",
     "    push rax",
     "    push rcx",
     "    push rdx",
@@ -100,6 +101,7 @@ core::arch::global_asm!(
     ".macro TIMER_IRQ_STUB name, rust_fn",
     ".global \\name",
     "\\name:",
+    "    cld",
     "    push r15",
     "    push r14",
     "    push r13",
@@ -135,6 +137,16 @@ core::arch::global_asm!(
     "    mov rdi, r12",
     "    mov rsi, rsp",
     "    call \\rust_fn",
+    "    test rax, rax",
+    "    jz 3f",
+    "    test byte ptr [r12 + 128], 3",
+    "    jz 3f",
+    "    sti",
+    "    mov rdi, r12",
+    "    mov rsi, rsp",
+    "    call __rust_finish_return_to_user",
+    "    cli",
+    "3:",
     "    mov rdi, rsp",
     "    call __fipsos_restore_fpu",
     "    mov rsp, r12",
@@ -171,7 +183,7 @@ core::arch::global_asm!(
     "IRQ_STUB __isr_nvme_msi, __rust_nvme_msi_handler",
     "IRQ_STUB __isr_xhci_msi, __rust_xhci_msi_handler",
     "IRQ_STUB __isr_tlb_shootdown_ipi, __rust_tlb_shootdown_handler",
-    "IRQ_STUB __isr_resched_ipi, __rust_resched_ipi_handler",
+    "TIMER_IRQ_STUB __isr_resched_ipi, __rust_resched_ipi_handler",
     "IRQ_STUB __isr_spurious_irq, __rust_spurious_irq_handler",
 );
 
@@ -215,14 +227,16 @@ fn send_eoi_isa(is_slave_pic: bool) {
 }
 
 #[no_mangle]
-extern "C" fn __rust_timer_irq_handler(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
+extern "C" fn __rust_timer_irq_handler(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) -> u64 {
+    let _irq = crate::sync::IrqDepthGuard::enter();
     let ticks = TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     send_eoi_isa(false);
-    crate::scheduler::on_bsp_timer_tick(tf, fpu_bytes, ticks);
+    u64::from(crate::scheduler::on_bsp_timer_tick(tf, fpu_bytes, ticks))
 }
 
 #[no_mangle]
 extern "C" fn __rust_keyboard_irq_handler(_frame: &InterruptStackFrame) {
+    let _irq = crate::sync::IrqDepthGuard::enter();
     KB_IRQS.fetch_add(1, Ordering::Relaxed);
     super::keyboard::on_irq1();
     send_eoi_isa(false);
@@ -230,6 +244,7 @@ extern "C" fn __rust_keyboard_irq_handler(_frame: &InterruptStackFrame) {
 
 #[no_mangle]
 extern "C" fn __rust_mouse_irq_handler(_frame: &InterruptStackFrame) {
+    let _irq = crate::sync::IrqDepthGuard::enter();
     MOUSE_IRQS.fetch_add(1, Ordering::Relaxed);
     super::mouse::on_irq12();
     send_eoi_isa(true);
@@ -237,6 +252,7 @@ extern "C" fn __rust_mouse_irq_handler(_frame: &InterruptStackFrame) {
 
 #[no_mangle]
 extern "C" fn __rust_e1000_msi_handler(_frame: &InterruptStackFrame) {
+    let _irq = crate::sync::IrqDepthGuard::enter();
     E1000_MSI_IRQS.fetch_add(1, Ordering::Relaxed);
     crate::net::e1000::on_msi_irq();
     super::smp::acknowledge_lapic_eoi();
@@ -244,6 +260,7 @@ extern "C" fn __rust_e1000_msi_handler(_frame: &InterruptStackFrame) {
 
 #[no_mangle]
 extern "C" fn __rust_ahci_msi_handler(_frame: &InterruptStackFrame) {
+    let _irq = crate::sync::IrqDepthGuard::enter();
     AHCI_MSI_IRQS.fetch_add(1, Ordering::Relaxed);
     crate::storage::ahci::on_msi_irq();
     super::smp::acknowledge_lapic_eoi();
@@ -251,6 +268,7 @@ extern "C" fn __rust_ahci_msi_handler(_frame: &InterruptStackFrame) {
 
 #[no_mangle]
 extern "C" fn __rust_nvme_msi_handler(_frame: &InterruptStackFrame) {
+    let _irq = crate::sync::IrqDepthGuard::enter();
     NVME_MSI_IRQS.fetch_add(1, Ordering::Relaxed);
     crate::storage::nvme::on_msi_irq();
     super::smp::acknowledge_lapic_eoi();
@@ -258,6 +276,7 @@ extern "C" fn __rust_nvme_msi_handler(_frame: &InterruptStackFrame) {
 
 #[no_mangle]
 extern "C" fn __rust_xhci_msi_handler(_frame: &InterruptStackFrame) {
+    let _irq = crate::sync::IrqDepthGuard::enter();
     XHCI_MSI_IRQS.fetch_add(1, Ordering::Relaxed);
     crate::bus::usb::xhci::on_msi_irq();
     super::smp::acknowledge_lapic_eoi();
@@ -265,23 +284,28 @@ extern "C" fn __rust_xhci_msi_handler(_frame: &InterruptStackFrame) {
 
 #[no_mangle]
 extern "C" fn __rust_tlb_shootdown_handler(_frame: &InterruptStackFrame) {
+    let _irq = crate::sync::IrqDepthGuard::enter();
     TLB_IPI_IRQS.fetch_add(1, Ordering::Relaxed);
     crate::mm::vm_space::tlb::on_tlb_shootdown_ipi();
     super::smp::acknowledge_lapic_eoi();
 }
 
 #[no_mangle]
-extern "C" fn __rust_resched_ipi_handler(frame: &InterruptStackFrame) {
+extern "C" fn __rust_resched_ipi_handler(tf: &mut IrqTrapFrame, _fpu_bytes: *mut u8) -> u64 {
+    let _irq = crate::sync::IrqDepthGuard::enter();
     RESCHED_IPI_IRQS.fetch_add(1, Ordering::Relaxed);
     super::smp::acknowledge_lapic_eoi();
-    if (frame.code_segment & 0b11) == 3 {
-        crate::scheduler::signals::exit_if_fatal(frame.instruction_pointer);
+    if (tf.cs & 0b11) == 3 {
+        let cur_slot = crate::scheduler::active_slot_on(super::current_cpu_index());
+        return u64::from(crate::scheduler::reap::needs_user_exit_work(cur_slot));
     }
+    0
 }
 
 #[no_mangle]
 extern "C" fn __rust_spurious_irq_handler(_frame: &InterruptStackFrame) {
     // Per Intel SDM Vol. 3A Section 10.9: Spurious interrupts MUST NOT send EOI.
+    let _irq = crate::sync::IrqDepthGuard::enter();
     SPURIOUS_IRQS.fetch_add(1, Ordering::Relaxed);
 }
 

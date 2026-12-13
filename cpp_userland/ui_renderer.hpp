@@ -96,6 +96,7 @@ struct CompositorState {
     int       taskbar_h;
     int       taskbar_y;
     int64_t   fb_fd;
+    int64_t   ctl_fd;
     int64_t   mouse_fd;
     int64_t   net_fd;
     int64_t   accel_fd;

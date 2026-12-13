@@ -370,21 +370,23 @@ static int check_net_file(int fd, const char *expected) {
 }
 
 static int run_netcfg_files(void) {
+    int ctl_fd = open("/dev/fipsos_ctl", O_RDONLY);
     int resolv = open("/etc/resolv.conf", O_RDONLY);
     int hosts = open("/etc/hosts", O_RDONLY);
-    if (resolv < 0 || hosts < 0) return 1;
+    if (ctl_fd < 0 || resolv < 0 || hosts < 0) return 1;
     const char *dhcp_dns = "nameserver 192.168.76.3\n";
     const char *dhcp_hosts = "127.0.0.1 localhost\n192.168.76.2 host\n";
-    if (!check_net_file(resolv, dhcp_dns) || !check_net_file(hosts, dhcp_hosts)) return 1;
+    if (!check_net_file(resolv, dhcp_dns) || !check_net_file(hosts, dhcp_hosts)) { close(ctl_fd); return 1; }
 
     uint8_t packet[76] = {3};
     const uint8_t cfg[] = {192, 168, 76, 77, 255, 255, 255, 0, 192, 168, 76, 254, 192, 168, 76, 123};
     memcpy(packet + 16, cfg, sizeof(cfg));
-    if (raw_sc6(SYS_ioctl, STDOUT_FILENO, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0) != 0) return 1;
+    if (raw_sc6(SYS_ioctl, ctl_fd, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0) != 0) { close(ctl_fd); return 1; }
     int static_ok = check_net_file(resolv, "nameserver 192.168.76.123\n")
         && check_net_file(hosts, "127.0.0.1 localhost\n192.168.76.254 host\n");
     packet[0] = 2;
-    if (raw_sc6(SYS_ioctl, STDOUT_FILENO, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0) != 0) return 1;
+    if (raw_sc6(SYS_ioctl, ctl_fd, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0) != 0) { close(ctl_fd); return 1; }
+    close(ctl_fd);
     if (!static_ok || !check_net_file(resolv, dhcp_dns) || !check_net_file(hosts, dhcp_hosts)) {
         printf("[v821_probe] FAIL open resolver/hosts across static and DHCP transitions\n");
         return 1;
@@ -396,82 +398,98 @@ static int run_netcfg_files(void) {
 }
 
 static int run_netcfg_caps(void) {
+    int ctl_fd = open("/dev/fipsos_ctl", O_RDONLY);
+    if (ctl_fd < 0) return 1;
     uint32_t packet[19] = {1};
-    if (raw_sc6(SYS_ioctl, STDOUT_FILENO, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0) != 0) {
+    if (raw_sc6(SYS_ioctl, ctl_fd, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0) != 0) {
         printf("[v821_probe] FAIL netcfg status with CAP_NET\n");
+        close(ctl_fd);
         return 1;
     }
-    if (raw_sc6(SYS_FIPS_SANDBOX, CAP_FS_RO, 0, 0, 0, 0, 0) != CAP_FS_RO) return 1;
+    if (raw_sc6(SYS_FIPS_SANDBOX, CAP_FS_RO, 0, 0, 0, 0, 0) != CAP_FS_RO) { close(ctl_fd); return 1; }
     for (uint32_t op = 1; op <= 3; ++op) {
         packet[0] = op;
-        const long rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0);
+        const long rc = raw_sc6(SYS_ioctl, ctl_fd, FIPSOS_IOCTL_NETCFG_CTL, (long)packet, 0, 0, 0);
         if (rc != EACCES_NEG) {
             printf("[v821_probe] FAIL netcfg op=%u rc=%ld\n", op, rc);
+            close(ctl_fd);
             return 1;
         }
     }
+    close(ctl_fd);
     printf("[v821_probe] NETCFG_CAPS_OK rc=-13\n");
     return 0;
 }
 
 static int run_fw_caps(void) {
+    int ctl_fd = open("/dev/fipsos_ctl", O_RDONLY);
+    if (ctl_fd < 0) return 1;
     const long fw_ioctl = 0xC010530CUL;
     uint8_t status_buf[800];
     uint64_t req[5] = {0};
     req[0] = 1ULL; /* FW_OP_STATUS */
     req[3] = (uint64_t)(uintptr_t)status_buf;
     req[4] = sizeof(status_buf);
-    if (raw_sc6(SYS_ioctl, STDOUT_FILENO, fw_ioctl, (long)req, 0, 0, 0) < 0) {
+    if (raw_sc6(SYS_ioctl, ctl_fd, fw_ioctl, (long)req, 0, 0, 0) < 0) {
         printf("[v87_probe] FAIL fw status with CAP_NET\n");
+        close(ctl_fd);
         return 1;
     }
-    if (raw_sc6(SYS_FIPS_SANDBOX, CAP_FS_RO, 0, 0, 0, 0, 0) != CAP_FS_RO) return 1;
+    if (raw_sc6(SYS_FIPS_SANDBOX, CAP_FS_RO, 0, 0, 0, 0, 0) != CAP_FS_RO) { close(ctl_fd); return 1; }
     for (uint32_t op = 1; op <= 4; ++op) {
         req[0] = (uint64_t)op;
-        const long rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, fw_ioctl, (long)req, 0, 0, 0);
+        const long rc = raw_sc6(SYS_ioctl, ctl_fd, fw_ioctl, (long)req, 0, 0, 0);
         if (rc != EACCES_NEG) {
             printf("[v87_probe] FAIL fw op=%u rc=%ld\n", op, rc);
+            close(ctl_fd);
             return 1;
         }
     }
+    close(ctl_fd);
     printf("[v87_probe] FW_CAPS_OK rc=-13\n");
     return 0;
 }
 
 static int run_v831_caps(int keep_net) {
+    int ctl_fd = open("/dev/fipsos_ctl", O_RDONLY);
+    if (ctl_fd < 0) return 1;
     const long bootcfg = 0xC010530AUL;
     const long ping_ioctl = 0xC010530BUL;
     uint32_t boot[24] = {1};
     uint8_t ping[20] = {127, 0, 0, 1, 1};
-    if (raw_sc6(SYS_ioctl, STDOUT_FILENO, bootcfg, (long)boot, 0, 0, 0) != 0 ||
-        raw_sc6(SYS_ioctl, STDOUT_FILENO, ping_ioctl, (long)ping, 0, 0, 0) != 1) {
+    if (raw_sc6(SYS_ioctl, ctl_fd, bootcfg, (long)boot, 0, 0, 0) != 0 ||
+        raw_sc6(SYS_ioctl, ctl_fd, ping_ioctl, (long)ping, 0, 0, 0) != 1) {
         printf("[v831_probe] FAIL privileged ioctl control\n");
+        close(ctl_fd);
         return 1;
     }
     const long mask = CAP_FS_RO | (keep_net ? (1L << 2) : CAP_FS_RW);
-    if (raw_sc6(SYS_FIPS_SANDBOX, mask, 0, 0, 0, 0, 0) != mask) return 1;
+    if (raw_sc6(SYS_FIPS_SANDBOX, mask, 0, 0, 0, 0, 0) != mask) { close(ctl_fd); return 1; }
     if (keep_net) {
         for (uint32_t op = 2; op <= 6; ++op) {
             boot[0] = op;
-            const long rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, bootcfg, (long)boot, 0, 0, 0);
+            const long rc = raw_sc6(SYS_ioctl, ctl_fd, bootcfg, (long)boot, 0, 0, 0);
             if (rc != EACCES_NEG) {
                 printf("[v831_probe] FAIL bootcfg op=%u rc=%ld\n", op, rc);
+                close(ctl_fd);
                 return 1;
             }
         }
         printf("[v831_probe] BOOTCFG_CAPS_OK rc=-13\n");
     } else {
-        const long ping_rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, ping_ioctl, (long)ping, 0, 0, 0);
+        const long ping_rc = raw_sc6(SYS_ioctl, ctl_fd, ping_ioctl, (long)ping, 0, 0, 0);
         boot[0] = 5;
-        const long load_rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, bootcfg, (long)boot, 0, 0, 0);
+        const long load_rc = raw_sc6(SYS_ioctl, ctl_fd, bootcfg, (long)boot, 0, 0, 0);
         boot[0] = 6;
-        const long auto_rc = raw_sc6(SYS_ioctl, STDOUT_FILENO, bootcfg, (long)boot, 0, 0, 0);
+        const long auto_rc = raw_sc6(SYS_ioctl, ctl_fd, bootcfg, (long)boot, 0, 0, 0);
         if (ping_rc != EACCES_NEG || load_rc != EACCES_NEG || auto_rc != EACCES_NEG) {
             printf("[v831_probe] FAIL no CAP_NET: ping=%ld load=%ld autostart=%ld\n", ping_rc, load_rc, auto_rc);
+            close(ctl_fd);
             return 1;
         }
         printf("[v831_probe] PING_CAPS_OK rc=-13\n");
     }
+    close(ctl_fd);
     return 0;
 }
 

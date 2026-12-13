@@ -37,8 +37,9 @@ fn fill_status_buf(buf: &mut [u8; NETCFG_IOCTL_SIZE], op: u32) {
     buf[44..44 + drv_len].copy_from_slice(&drv[..drv_len]);
 }
 
-/// Dispatches `FIPSOS_IOCTL_NETCFG_CTL` (protected by `CAP_NET` in `sys_ioctl`).
+/// Dispatches `FIPSOS_IOCTL_NETCFG_CTL` (protected by host `CAP_NET`).
 pub fn handle_netcfg_ioctl(user_arg: u64) -> Result<u64, i64> {
+    super::sandbox::check_host_admin(kernel_objects::CAP_NET)?;
     if user_arg == 0 {
         return Err(-14); // -EFAULT
     }
@@ -77,6 +78,7 @@ pub fn handle_netcfg_ioctl(user_arg: u64) -> Result<u64, i64> {
 /// Dispatches `FIPSOS_IOCTL_NET_PING` (20-byte packet: ip[4], seq:u16, timeout_ms:u16,
 /// received:u32, ttl:u32, rtt_us:u32), protected by `CAP_NET` in `sys_ioctl`.
 pub fn handle_net_ping_ioctl(user_arg: u64) -> Result<u64, i64> {
+    super::sandbox::check_host_admin(kernel_objects::CAP_NET)?;
     const PING_IOCTL_SIZE: usize = 20;
     if user_arg == 0 {
         return Err(-14); // -EFAULT

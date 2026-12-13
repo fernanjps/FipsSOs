@@ -237,16 +237,30 @@ fn close_pipe_end(node: &VfsDeviceNode) -> bool {
 
 /// Scheduler exit hook. Return whether waiters should be woken under its runqueue lock.
 pub(crate) fn close_process_pipes(owner_slot: u64) -> bool {
-    let mut map = PROCESS_FD_MAP.lock();
-    let Some(table) = map.get_mut(&owner_slot) else { return false; };
-    table.exited = true;
-    let mut closed = false;
-    table.descriptors.retain(|_, node| {
-        let is_pipe = close_pipe_end(node);
-        closed |= is_pipe || node.eventfd.is_some();
-        !is_pipe
-    });
-    super::flock::prune_closed_locks(&map) || closed
+    let mut dropped = alloc::vec::Vec::new();
+    let wake = {
+        let mut map = PROCESS_FD_MAP.lock();
+        let Some(table) = map.get_mut(&owner_slot) else { return false; };
+        table.exited = true;
+        let mut closed = false;
+        let pipe_fds: alloc::vec::Vec<u64> = table
+            .descriptors
+            .iter()
+            .filter_map(|(&fd, node)| {
+                let is_pipe = close_pipe_end(node);
+                closed |= is_pipe || node.eventfd.is_some();
+                is_pipe.then_some(fd)
+            })
+            .collect();
+        for fd in pipe_fds {
+            if let Some(node) = table.descriptors.remove(&fd) {
+                dropped.push(node);
+            }
+        }
+        super::flock::prune_closed_locks(&map) || closed
+    };
+    drop(dropped);
+    wake
 }
 
 pub(crate) fn replace_table_fd(table: &mut ProcessFdTable, fd: u64, node: VfsDeviceNode) -> Option<VfsDeviceNode> {
@@ -361,13 +375,14 @@ pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
     }
     let replaced = map.insert(child_slot, parent_table);
     let mut wake_pipe = false;
-    if let Some(table) = replaced {
+    if let Some(ref table) = replaced {
         for node in table.descriptors.values() {
             wake_pipe |= close_pipe_end(node);
         }
     }
     let released = super::flock::prune_closed_locks(&map);
     drop(map);
+    drop(replaced);
     if wake_pipe || released {
         ostd::scheduler::wake_io_waiters();
     }
@@ -377,6 +392,7 @@ pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
 pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
     let slot = owner(slot);
     let mut closed = alloc::vec::Vec::new();
+    let mut dropped_pipes = alloc::vec::Vec::new();
     let mut map = PROCESS_FD_MAP.lock();
     let Some(table) = map.get_mut(&slot) else {
         return closed;
@@ -392,6 +408,7 @@ pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
         if let Some(node) = table.descriptors.remove(&fd) {
             if close_pipe_end(&node) {
                 wake_pipe = true;
+                dropped_pipes.push(node);
             } else {
                 closed.push(node);
             }
@@ -399,6 +416,7 @@ pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
     }
     let released = super::flock::prune_closed_locks(&map);
     drop(map);
+    drop(dropped_pipes);
     if wake_pipe || released || closed.iter().any(|node| node.eventfd.is_some()) {
         ostd::scheduler::wake_io_waiters();
     }
@@ -409,6 +427,7 @@ pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
 /// returning closed regular file nodes so their VMO handles/dirty state can be flushed.
 pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
     let mut orphans = alloc::vec::Vec::new();
+    let mut dropped = alloc::vec::Vec::new();
     let mut wake_pipe = false;
     {
         let mut map = PROCESS_FD_MAP.lock();
@@ -416,6 +435,7 @@ pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
             for (_, node) in core::mem::take(&mut table.descriptors) {
                 if close_pipe_end(&node) {
                     wake_pipe = true;
+                    dropped.push(node);
                 } else if node.socket_id.is_some()
                     || node.unix_sock_id.is_some()
                     || node.epoll_id.is_some()
@@ -423,11 +443,15 @@ pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
                     || (!node.is_device && !node.is_dir)
                 {
                     orphans.push(node);
+                } else {
+                    dropped.push(node);
                 }
             }
         }
         wake_pipe |= super::flock::prune_closed_locks(&map);
     }
+    drop(dropped);
+    crate::ext2::drain_deferred_open_inodes();
     if wake_pipe {
         ostd::scheduler::wake_io_waiters();
     }

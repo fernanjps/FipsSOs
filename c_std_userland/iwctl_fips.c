@@ -32,9 +32,9 @@ static int cmd_status(void) {
 }
 
 static int cmd_load_fw(const char* fw_name) {
-    int fd = open("/dev/net/eth0", O_RDONLY);
+    int fd = open("/dev/fipsos_ctl", O_RDONLY);
     if (fd < 0) {
-        printf("[iwctl_fips] ERROR: /dev/net/eth0 open failed (errno=%d)\n", errno);
+        printf("[iwctl_fips] ERROR: /dev/fipsos_ctl open failed (errno=%d)\n", errno);
         return 1;
     }
     int rc = ioctl(fd, WIFI_IOCTL_LOAD_FW, fw_name);
@@ -50,9 +50,9 @@ static int cmd_load_fw(const char* fw_name) {
 }
 
 static int cmd_wpa2_test(void) {
-    int fd = open("/dev/net/eth0", O_RDONLY);
+    int fd = open("/dev/fipsos_ctl", O_RDONLY);
     if (fd < 0) {
-        printf("[iwctl_fips] ERROR: /dev/net/eth0 open failed (errno=%d)\n", errno);
+        printf("[iwctl_fips] ERROR: /dev/fipsos_ctl open failed (errno=%d)\n", errno);
         return 1;
     }
     char out[128] = {0};

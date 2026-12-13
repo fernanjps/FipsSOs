@@ -13,20 +13,29 @@ pub(crate) static BSP_IDLE_HLT: AtomicBool = AtomicBool::new(false);
 /// Suspends Core 0 (BSP) cleanly in `hlt` while marking BSP as idle for live core accounting.
 pub fn bsp_idle_hlt() {
     BSP_IDLE_HLT.store(true, Ordering::Release);
-    // SAFETY: Brief interrupt window around `hlt` wakes on IRQ0/IRQ1/IRQ12, then restores CLI.
+    let rflags: u64;
+    // SAFETY: Reading RFLAGS in Ring 0.
     unsafe {
-        core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack));
+        core::arch::asm!("pushfq", "pop {}", out(reg) rflags, options(nomem, preserves_flags));
+    }
+    let orig_if = (rflags & (1 << 9)) != 0;
+    // SAFETY: Brief interrupt window around `hlt` wakes on IRQ0/IRQ1/IRQ12, preserving caller IF.
+    unsafe {
+        core::arch::asm!("sti", "hlt", options(nomem, nostack));
+        if !orig_if {
+            core::arch::asm!("cli", options(nomem, nostack));
+        }
     }
     BSP_IDLE_HLT.store(false, Ordering::Release);
 }
 
 /// Records a hardware LAPIC periodic timer IRQ on an Application Processor (`AP`),
-/// driving preemptive SMP Ring 3 scheduling and Ring 3 signal delivery when `CS & 3 == 3`.
+/// driving pure non-blocking SMP Ring 3 scheduling when `CS & 3 == 3`.
 pub fn on_ap_timer_irq(
     lapic_id: u32,
     tf: &mut crate::arch::sigframe::IrqTrapFrame,
     fpu_bytes: *mut u8,
-) {
+) -> bool {
     let mut cpu_idx: usize = 1;
     for (idx, c) in CPU_CONTROLS.iter().enumerate().skip(1) {
         if c.online.load(Ordering::Acquire) && c.lapic_id.load(Ordering::Acquire) as u32 == lapic_id {
@@ -41,10 +50,10 @@ pub fn on_ap_timer_irq(
         blk.compute_ticks.fetch_add(1, Ordering::Relaxed);
         super::RING3_TICKS.fetch_add(1, Ordering::Relaxed);
         super::telemetry::bump_slot_tick(blk.active_proc_slot.load(Ordering::Relaxed));
-        if !super::preempt::on_timer_preempt_ring3(cpu_idx, tf, fpu_bytes) {
-            crate::arch::x86_64::sigframe::deliver_signal_on_irq_frame(tf, fpu_bytes);
-        }
+        let (_, needs_user_exit) = super::preempt::on_timer_preempt_ring3(cpu_idx, tf, fpu_bytes);
+        return needs_user_exit;
     }
+    false
 }
 
 /// Signals that BSP initialization and VFS mounting are complete so APs can enable interrupts.
@@ -170,7 +179,8 @@ pub fn ap_worker_loop(cpu_id: u32) -> ! {
     loop {
         let mut did_work = false;
 
-        // 0. Run any Ready SMP Ring 3 thread or background process on this AP core
+        // 0. Drain any deferred futex/ext2 reap work and run any Ready SMP Ring 3 task on this AP core
+        super::reap::drain_deferred_work();
         if super::preempt::run_ready_task_on_ap(idx) {
             did_work = true;
         }

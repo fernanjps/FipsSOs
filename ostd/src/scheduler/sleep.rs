@@ -162,6 +162,16 @@ pub(super) fn due(entry: &super::ProcessSlotDescriptor) -> bool {
     })
 }
 
+/// Atomically takes any pending sleep descriptor for the active slot outside interrupt context.
+pub(crate) fn take_active_sleep() -> Option<Sleep> {
+    let slot = super::active_slot();
+    let mut table = SCHEDULER_LOCK.lock();
+    table
+        .iter_mut()
+        .find(|e| e.slot == slot && e.state != TaskSlotState::Free)
+        .and_then(|e| e.sleep.take())
+}
+
 /// Called in the incoming address space, outside the runqueue and context locks.
 pub(super) fn finish(sleep: Option<Sleep>, ctx: &mut UserCpuContext) {
     if super::signals::fatal_signal(super::active_slot()) != 0 {

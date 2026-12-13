@@ -102,7 +102,6 @@ pub(crate) struct MappedVmoCacheEntry {
 pub(crate) struct ProcessVmSpace {
     pub(crate) pml4_phys: PhysAddr,
     generation: u64,
-    pub(crate) touched_cpus: u64,
     pub regions: Vec<UserVmRegion>,
     pub(crate) vmo_cache: Vec<MappedVmoCacheEntry>,
     pub current_brk: VirtAddr,
@@ -115,7 +114,6 @@ impl ProcessVmSpace {
         Self {
             pml4_phys,
             generation: NEXT_VM_GENERATION.fetch_add(1, Ordering::Relaxed),
-            touched_cpus: 0,
             regions: Vec::new(),
             vmo_cache: Vec::new(),
             current_brk: USER_HEAP_BASE_VADDR,
@@ -263,8 +261,16 @@ pub(crate) fn init_ap_cr3() {
 }
 
 fn install_cpu_root(target: PhysAddr) {
+    CPU_VM_ROOTS[crate::arch::current_cpu_index()].store(target, Ordering::SeqCst);
     load_cr3(target);
-    CPU_VM_ROOTS[crate::arch::current_cpu_index()].store(target, Ordering::Release);
+}
+
+/// Lock-free CR3 switch used inside timer ISRs (`L0-13`) with `SeqCst` CPU root visibility.
+pub(crate) fn switch_cr3_irq_safe(target: PhysAddr) {
+    if target == 0 {
+        return;
+    }
+    install_cpu_root(target);
 }
 
 pub(crate) fn switch_cr3(target: PhysAddr) {
@@ -272,45 +278,42 @@ pub(crate) fn switch_cr3(target: PhysAddr) {
         install_cpu_root(target);
         return;
     }
-    let cpu_bit = 1u64 << crate::arch::current_cpu_index();
-    let mut spaces = PROCESS_VM_SPACES.lock();
-    let space = spaces
-        .iter_mut()
-        .find(|space| space.pml4_phys == target)
-        .expect("CR3 no registrado");
-    space.touched_cpus |= cpu_bit;
+    {
+        let spaces = PROCESS_VM_SPACES.lock();
+        assert!(
+            spaces.iter().any(|space| space.pml4_phys == target),
+            "CR3 no registrado"
+        );
+    }
     install_cpu_root(target);
 }
 
 /// Switches to a live address-space generation issued by OSTD.
 pub fn switch_to_vm_space(token: &VmSpaceToken) {
-    let cpu_bit = 1u64 << crate::arch::current_cpu_index();
-    let mut spaces = PROCESS_VM_SPACES.lock();
-    let space = spaces
-        .iter_mut()
-        .find(|space| token.matches(space))
-        .expect("switch_to_vm_space: token VM vencido");
-    space.touched_cpus |= cpu_bit;
+    {
+        let spaces = PROCESS_VM_SPACES.lock();
+        assert!(
+            spaces.iter().any(|space| token.matches(space)),
+            "switch_to_vm_space: token VM vencido"
+        );
+    }
     install_cpu_root(token.pml4_phys);
 }
 
-/// Snapshots CPUs currently running the target user root under the same lock used to load it.
-/// If a CPU enters after the snapshot, the lock's Release/Acquire pair publishes the updated PTEs
-/// before its serializing CR3 write. User PTEs are non-global, so switching away flushes them too.
+/// Snapshots CPUs currently running `target_cr3` via `SeqCst` `CPU_VM_ROOTS` visibility.
 pub(crate) fn remote_cpus_for_cr3(target_cr3: PhysAddr, self_cpu: usize) -> Option<u64> {
     if target_cr3 == 0 || target_cr3 == master_kernel_cr3() {
         return None;
     }
-    let spaces = PROCESS_VM_SPACES.lock();
-    let space = spaces.iter().find(|s| s.pml4_phys == target_cr3)?;
-    Some((0..CPU_VM_ROOTS.len())
-        .filter(|&cpu| cpu != self_cpu && space.touched_cpus & (1 << cpu) != 0
-            && cpu_has_vm_root(cpu, target_cr3))
-        .fold(0u64, |mask, cpu| mask | (1 << cpu)))
+    Some(
+        (0..CPU_VM_ROOTS.len())
+            .filter(|&cpu| cpu != self_cpu && cpu_has_vm_root(cpu, target_cr3))
+            .fold(0u64, |mask, cpu| mask | (1 << cpu)),
+    )
 }
 
 pub(super) fn cpu_has_vm_root(cpu: usize, root: PhysAddr) -> bool {
-    CPU_VM_ROOTS[cpu].load(Ordering::Acquire) == root
+    CPU_VM_ROOTS[cpu].load(Ordering::SeqCst) == root
 }
 
 fn is_loaded_on_cpu(root: PhysAddr) -> bool {
@@ -363,7 +366,7 @@ pub(crate) fn with_active_vm_space<R>(f: impl FnOnce(&mut ProcessVmSpace) -> R) 
 }
 
 /// Registers or updates a Lower-Half User Space virtual memory range in the active `CR3` `ProcessVmSpace`.
-pub fn register_user_region(
+pub(crate) fn register_user_region(
     start_vaddr: VirtAddr,
     size_bytes: usize,
     writable: bool,

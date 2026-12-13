@@ -20,6 +20,7 @@ pub const PATH_FB0: &str = "/dev/fb0";
 pub const PATH_MOUSE0: &str = "/dev/input/mouse0";
 pub const PATH_NET0: &str = "/dev/net/eth0";
 pub const PATH_AUDIO: &str = "/dev/audio";
+pub const PATH_FIPSOS_CTL: &str = "/dev/fipsos_ctl";
 pub const PATH_DEV_NULL: &str = "/dev/null";
 pub const PATH_DEV_ZERO: &str = "/dev/zero";
 pub const PATH_DEV_URANDOM: &str = "/dev/urandom";
@@ -235,7 +236,7 @@ pub fn build_hwmon_text() -> String {
     let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v9.6.1 Hardware Monitor & Sensores (BOOT_MODE={}):\n\
+        "[HWMON] FipSOs v9.7.0 Hardware Monitor & Sensores (BOOT_MODE={}):\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -378,7 +379,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 9.6.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #24 SMP\n",
+        "FipSOs version 9.7.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #24 SMP\n",
     )
 }
 

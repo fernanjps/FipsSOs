@@ -4,8 +4,10 @@
 //! via Submission Queue (SQ) and Completion Queue (CQ) structures mapped in
 //! shared Virtual Memory Objects (VMOs).
 
-use core::sync::atomic::{AtomicU32, Ordering};
-use crate::mm::{PhysAddr, VirtAddr};
+use alloc::sync::Arc;
+use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::mm::{DmaBuffer, PhysAddr};
 use crate::sync::SpinLock;
 
 /// Magic identifier for Zero-Syscall VMO I/O Rings (`'VMOR'`).
@@ -21,6 +23,13 @@ pub const VMO_RING_OP_ECHO: u32 = 1;
 pub const VMO_RING_OP_3D_TRANSFORM: u32 = 2;
 pub const VMO_RING_OP_NET_POLL: u32 = 3;
 pub const VMO_RING_OP_MEM_CRC: u32 = 4;
+
+const RING_DATA_OFFSET: usize = 2048;
+const SQ_ENTRIES_OFFSET: usize = 64;
+const CQ_ENTRIES_OFFSET: usize = SQ_ENTRIES_OFFSET + VMO_RING_QUEUE_DEPTH * size_of::<VmoSqEntry>();
+const HDR_SQ_HEAD_OFF: usize = 16;
+const HDR_SQ_TAIL_OFF: usize = 20;
+const HDR_CQ_TAIL_OFF: usize = 28;
 
 /// Submission Queue Entry (SQE) produced by Ring 3 userland, consumed by Ring 0 kernel.
 #[repr(C)]
@@ -43,118 +52,191 @@ pub struct VmoCqEntry {
     pub flags: u32,
 }
 
-/// Fixed header layout residing at byte 0 of the Shared Ring VMO.
-#[repr(C)]
-pub struct VmoRingHeaderRaw {
-    pub magic: u32,
-    pub version: u32,
-    pub queue_depth: u32,
-    pub flags: u32,
-    pub sq_head: AtomicU32,
-    pub sq_tail: AtomicU32,
-    pub cq_head: AtomicU32,
-    pub cq_tail: AtomicU32,
-    pub sq_dropped: AtomicU32,
-    pub cq_overflow: AtomicU32,
-    pub reserved: [u32; 6],
-}
+static REGISTERED_RINGS: SpinLock<[Option<Arc<DmaBuffer>>; 4]> =
+    SpinLock::new([const { None }; 4]);
+static POLL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-struct RegisteredRing {
-    phys: PhysAddr,
-    virt: VirtAddr,
-    active: bool,
-}
+struct PollGuard;
 
-static REGISTERED_RINGS: SpinLock<[RegisteredRing; 4]> = SpinLock::new([
-    RegisteredRing { phys: 0, virt: 0, active: false },
-    RegisteredRing { phys: 0, virt: 0, active: false },
-    RegisteredRing { phys: 0, virt: 0, active: false },
-    RegisteredRing { phys: 0, virt: 0, active: false },
-]);
-
-/// Registers an active shared VMO ring buffer located at `phys` (and HHDM `virt`).
-pub fn register_shared_ring(phys: PhysAddr, virt: VirtAddr) {
-    let mut rings = REGISTERED_RINGS.lock();
-    for ring in rings.iter_mut() {
-        if !ring.active || ring.phys == phys {
-            ring.phys = phys;
-            ring.virt = virt;
-            ring.active = true;
-            return;
-        }
+impl Drop for PollGuard {
+    fn drop(&mut self) {
+        POLL_ACTIVE.store(false, Ordering::Release);
     }
 }
 
-/// Polls and processes all pending Submission Queue entries across registered rings.
-///
-/// Returns the number of requests processed.
-pub fn poll_active_rings() -> usize {
-    let rings = REGISTERED_RINGS.lock();
-    let mut total_processed = 0usize;
+/// Registers an owning shared VMO ring `Arc<DmaBuffer>` (minimum 2048 bytes).
+pub fn register_shared_ring(buf: Arc<DmaBuffer>) -> bool {
+    if buf.size_bytes() < RING_DATA_OFFSET {
+        return false;
+    }
+    let phys = buf.paddr();
+    let mut rings = REGISTERED_RINGS.lock();
+    for slot in rings.iter_mut() {
+        if slot.as_ref().is_some_and(|existing| existing.paddr() == phys) {
+            *slot = Some(buf);
+            return true;
+        }
+    }
+    for slot in rings.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(buf);
+            return true;
+        }
+    }
+    false
+}
 
-    for ring in rings.iter() {
-        if !ring.active || ring.virt == 0 {
+/// Unregisters a previously registered shared VMO ring by its base physical address.
+pub fn unregister_shared_ring(phys: PhysAddr) -> bool {
+    let mut rings = REGISTERED_RINGS.lock();
+    let mut removed = false;
+    for slot in rings.iter_mut() {
+        if slot.as_ref().is_some_and(|existing| existing.paddr() == phys) {
+            *slot = None;
+            removed = true;
+        }
+    }
+    removed
+}
+
+#[inline]
+fn checked_data_range(ring_len: usize, buf_offset: u64, byte_len: usize) -> Option<usize> {
+    let off = usize::try_from(buf_offset).ok()?;
+    let start = RING_DATA_OFFSET.checked_add(off)?;
+    let end = start.checked_add(byte_len)?;
+    (end <= ring_len).then_some(start)
+}
+
+/// Software IEEE-754 single-precision multiply by `1.05` using integer arithmetic (no FPU/SSE in Ring 0).
+fn f32_mul_1_05(bits: u32) -> u32 {
+    let sign = bits & 0x8000_0000;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        return if frac != 0 { bits | 0x0040_0000 } else { bits };
+    }
+    if exp == 0 && frac == 0 {
+        return bits;
+    }
+    let (sig, mut out_exp) = if exp == 0 {
+        let lz = (frac.leading_zeros() - 8) as i32;
+        ((frac as u64) << (lz as u32), 1 - lz)
+    } else {
+        ((1u64 << 23) | (frac as u64), exp)
+    };
+    let prod = sig * 0x0086_6666u64;
+    let shift = if prod >= (1u64 << 47) {
+        out_exp += 1;
+        24u32
+    } else {
+        23u32
+    };
+    let rem = prod & ((1u64 << shift) - 1);
+    let half = 1u64 << (shift - 1);
+    let mut mant = prod >> shift;
+    if rem > half || (rem == half && (mant & 1) != 0) {
+        mant += 1;
+        if mant >= (1u64 << 24) {
+            mant >>= 1;
+            out_exp += 1;
+        }
+    }
+    if out_exp >= 0xFF {
+        return sign | 0x7F80_0000;
+    }
+    if out_exp <= 0 {
+        let sub_shift = (1 - out_exp) as u32;
+        return if sub_shift >= 24 { sign } else { sign | ((mant >> sub_shift) as u32) };
+    }
+    sign | ((out_exp as u32) << 23) | ((mant as u32) & 0x007F_FFFF)
+}
+
+/// Polls and processes up to `VMO_RING_QUEUE_DEPTH` pending SQ entries per registered ring.
+///
+/// Drops `REGISTERED_RINGS` before processing entries or inspecting `net::snapshot()`.
+pub fn poll_active_rings() -> usize {
+    if POLL_ACTIVE
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return 0;
+    }
+    let _guard = PollGuard;
+
+    let snapshot: [Option<Arc<DmaBuffer>>; 4] = {
+        let rings = REGISTERED_RINGS.lock();
+        [
+            rings[0].clone(),
+            rings[1].clone(),
+            rings[2].clone(),
+            rings[3].clone(),
+        ]
+    };
+
+    let mut total_processed = 0usize;
+    for ring in snapshot.iter().flatten() {
+        let ring_len = ring.size_bytes();
+        if ring_len < RING_DATA_OFFSET {
             continue;
         }
-
-        let base_ptr = ring.virt as *mut u8;
-        // SAFETY: `ring.virt` points to the Higher-Half Direct Map (HHDM) of an allocated contiguous VMO.
+        let base_ptr = ring.vaddr() as *mut u8;
+        // SAFETY: `ring` is an owned, page-aligned `Arc<DmaBuffer>` of `ring_len` bytes in HHDM.
+        // Shared counters use `AtomicU32::from_ptr`; shared payload/descriptors use volatile/unaligned accesses
+        // without forming `&T` or `&[u8]` references over Ring 3-mutable memory.
         unsafe {
-            let header = &*(base_ptr as *const VmoRingHeaderRaw);
-            if header.magic != VMO_RING_MAGIC {
+            let magic = core::ptr::read_volatile(base_ptr as *const u32);
+            if magic != VMO_RING_MAGIC {
                 continue;
             }
 
-            let sq_tail = header.sq_tail.load(Ordering::Acquire);
-            let mut sq_head = header.sq_head.load(Ordering::Relaxed);
+            let sq_head_atom = AtomicU32::from_ptr(base_ptr.add(HDR_SQ_HEAD_OFF) as *mut u32);
+            let sq_tail_atom = AtomicU32::from_ptr(base_ptr.add(HDR_SQ_TAIL_OFF) as *mut u32);
+            let cq_tail_atom = AtomicU32::from_ptr(base_ptr.add(HDR_CQ_TAIL_OFF) as *mut u32);
 
+            let sq_tail = sq_tail_atom.load(Ordering::Acquire);
+            let mut sq_head = sq_head_atom.load(Ordering::Relaxed);
             if sq_head == sq_tail {
                 continue;
             }
 
-            let sq_entries = (base_ptr.add(64)) as *mut VmoSqEntry;
-            let cq_entries = (base_ptr.add(64 + 32 * core::mem::size_of::<VmoSqEntry>())) as *mut VmoCqEntry;
-            let data_base = base_ptr.add(2048);
+            let sq_entries = base_ptr.add(SQ_ENTRIES_OFFSET) as *const VmoSqEntry;
+            let cq_entries = base_ptr.add(CQ_ENTRIES_OFFSET) as *mut VmoCqEntry;
 
-            while sq_head != sq_tail {
+            let mut ring_processed = 0usize;
+            while sq_head != sq_tail && ring_processed < VMO_RING_QUEUE_DEPTH {
                 let sq_idx = (sq_head as usize) % VMO_RING_QUEUE_DEPTH;
-                let sqe = *sq_entries.add(sq_idx);
+                let sqe = core::ptr::read_volatile(sq_entries.add(sq_idx));
 
                 let result = match sqe.opcode {
                     VMO_RING_OP_NOP => 0,
-                    VMO_RING_OP_ECHO => {
-                        // Echo operation: verify and return payload length
-                        sqe.len as i32
-                    }
+                    VMO_RING_OP_ECHO => sqe.len as i32,
                     VMO_RING_OP_3D_TRANSFORM => {
-                        // High-throughput 3D vertex scaling/transform
-                        if sqe.buffer_offset < 60 * 1024 && sqe.len >= 12 {
-                            let vertex_ptr = data_base.add(sqe.buffer_offset as usize) as *mut f32;
-                            let count = (sqe.len as usize / 12).min(256);
+                        let count = (sqe.len as usize / 12).min(256);
+                        let req_bytes = count.saturating_mul(12).max(12);
+                        if let Some(start) = checked_data_range(ring_len, sqe.buffer_offset, req_bytes) {
+                            let vertex_ptr = base_ptr.add(start);
                             for v in 0..count {
-                                let x = *vertex_ptr.add(v * 3);
-                                let y = *vertex_ptr.add(v * 3 + 1);
-                                let z = *vertex_ptr.add(v * 3 + 2);
-                                *vertex_ptr.add(v * 3) = x * 1.05;
-                                *vertex_ptr.add(v * 3 + 1) = y * 1.05;
-                                *vertex_ptr.add(v * 3 + 2) = z * 1.05;
+                                for c in 0..3 {
+                                    let p = vertex_ptr.add((v * 3 + c) * 4) as *mut u32;
+                                    let bits = core::ptr::read_unaligned(p);
+                                    core::ptr::write_unaligned(p, f32_mul_1_05(bits));
+                                }
                             }
+                            sqe.len as i32
+                        } else {
+                            -22 // -EINVAL
                         }
-                        sqe.len as i32
                     }
                     VMO_RING_OP_NET_POLL => {
                         if crate::net::snapshot().link_up { 1 } else { 0 }
                     }
                     VMO_RING_OP_MEM_CRC => {
-                        // Computes a fast CRC/checksum over the payload
-                        if sqe.buffer_offset < 60 * 1024 {
-                            let slice_len = (sqe.len as usize).min(4096);
-                            let slice = core::slice::from_raw_parts(
-                                data_base.add(sqe.buffer_offset as usize),
-                                slice_len,
-                            );
+                        let slice_len = (sqe.len as usize).min(4096);
+                        if let Some(start) = checked_data_range(ring_len, sqe.buffer_offset, slice_len) {
+                            let src = base_ptr.add(start);
                             let mut crc = 0u32;
-                            for &b in slice {
+                            for i in 0..slice_len {
+                                let b = core::ptr::read_volatile(src.add(i));
                                 crc = crc.wrapping_mul(31).wrapping_add(b as u32);
                             }
                             (crc & 0x7FFF_FFFF) as i32
@@ -165,17 +247,21 @@ pub fn poll_active_rings() -> usize {
                     _ => -38, // -ENOSYS
                 };
 
-                let cq_tail = header.cq_tail.load(Ordering::Relaxed);
+                let cq_tail = cq_tail_atom.load(Ordering::Relaxed);
                 let cq_idx = (cq_tail as usize) % VMO_RING_QUEUE_DEPTH;
-                *cq_entries.add(cq_idx) = VmoCqEntry {
-                    user_data: sqe.user_data,
-                    result,
-                    flags: 0,
-                };
-                header.cq_tail.store(cq_tail.wrapping_add(1), Ordering::Release);
+                core::ptr::write_volatile(
+                    cq_entries.add(cq_idx),
+                    VmoCqEntry {
+                        user_data: sqe.user_data,
+                        result,
+                        flags: 0,
+                    },
+                );
+                cq_tail_atom.store(cq_tail.wrapping_add(1), Ordering::Release);
 
                 sq_head = sq_head.wrapping_add(1);
-                header.sq_head.store(sq_head, Ordering::Release);
+                sq_head_atom.store(sq_head, Ordering::Release);
+                ring_processed += 1;
                 total_processed += 1;
             }
         }

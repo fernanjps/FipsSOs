@@ -273,6 +273,11 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen: u6
         return -14; // -EFAULT
     }
     if (level, optname) == (1, 0x4648) {
+        if let Err(e) = super::sandbox::check_host_admin(
+            kernel_objects::CAP_NET | kernel_objects::CAP_FS_READ,
+        ) {
+            return e;
+        }
         let port = u16::from_le_bytes(raw[..2].try_into().unwrap());
         return super::httpd_bg::start_bg_httpd(sock_id, port);
     }

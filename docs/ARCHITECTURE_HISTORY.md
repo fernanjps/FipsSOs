@@ -566,6 +566,23 @@ de esa sonda y de una sesión interactiva de Alpine.
 - `uname -r` devuelve `9.6.1-FipSOs`. Los banners de arranque, la franja del framebuffer, el escritorio, el Panel Web, el instalador y ambos menús de Limine muestran la versión de cierre.
 - Pasaron `cargo check` en debug y release con `-D warnings`, la compilación del USB release con C11/C++20 bajo `-Werror` y las ocho suites host con ASan/UBSan. `e2fsck -fn` verificó el ext2 del disco NetSurf. Las regresiones v96, v95 y v88 registraron `UsedFr delta = +0 frames` en QEMU SMP.
 
+### v9.7 — Saneamiento de Cimientos Bloque 1: Frontera Ring 0/3, ISRs No Bloqueantes y Seguridad de Capas 1–2
+
+- **Frontera Ring 3 <-> Ring 0, Alineación AP y Soundness `ostd` (`L0-11`, `L0-12`, `L0-14`, `L0-29`, `L0-30`, `L0-31`):**
+  - Añadidos `DF` (`0x0400`) y `NT` (`0x4000`) a `SYSCALL_RFLAGS_MASK` (`0x0004_4700`) e insertado `cld` en `__fipsos_syscall_entry`, `__isr_common_exception` y todos los stubs IRQ/IPI (`trap.s`, `idt.rs`, `irq.rs`). `trap.s` valida `(user_rip >> 47) == 0` antes de `sysretq` (desviando targets no canónicos a `__ostd_invalid_sysret`), sanea `user_rflags` y habilita `sti`/`cli` alrededor de `__ostd_syscall_dispatch`.
+  - Corregido `ap_entry` en `smp.rs` eliminando el `push 0` desalineador (`RSP % 16 == 8`), y corregido el vector 13 (`#GP`) en `ostd/c_src/panic_decoder.c` de `-13` (`SIGPIPE`) a `-11` (`SIGSEGV`).
+  - Endurecido `ostd::ipc` con `Arc<DmaBuffer>` propietario, acotamiento de drenaje a `VMO_RING_QUEUE_DEPTH` (32), comprobación `checked_add(2048 + off + len <= ring_len)`, accesos volátiles/atómicos sin referencias `&T`/`&[u8]` ni aritmética x87/SSE sobre anillos compartidos y liberación de `REGISTERED_RINGS` antes de `net::snapshot()`. Restringidos `wrmsr_safe`, `register_user_region`, `set_user_fs_base` a `pub(crate)` y compuerta `userland` + validación CPL/NUL en `ostd::user`.
+- **ISRs No Bloqueantes, `SpinLock` por CPU y `OpenInode::drop` Seguro (`L0-13`, `L0-15`, `L12-12`):**
+  - `SpinLock` (`ostd/src/sync.rs` + `CpuLocal` en `user_ctx.rs`) guarda y restaura `IF` únicamente en transiciones por CPU `0 -> 1` y `1 -> 0`; `force_unlock_in_panic` se limita a ruta terminal de pánico y `IoMutex` valida contexto fuera de IRQ.
+  - Dividido `scheduler/preempt.rs` en `preempt.rs` + `reap.rs` (y `syscall.rs` en `syscall.rs` + `user_ctx.rs`): `on_timer_preempt_ring3`, `wake_expired_waiters` y `__rust_resched_ipi_handler` operan libres de locks bloqueantes y `tlb::shootdown_tlb`, conmutando `CR3` con `switch_cr3_irq_safe` y difiriendo señales, `sleep::finish`, liberación de frames `FutexWord` y teardown fatal a `__rust_finish_return_to_user` (`IF=1`) / `drain_deferred_work`.
+  - En `linux_abi/src/vfs/fd_table.rs` y `ext2/open_inode.rs`, los `VfsDeviceNode` se destruyen fuera de `PROCESS_FD_MAP.lock()` y `OpenInode::drop` difiere el unlink cuando la profundidad `SpinLock`/IRQ es distinta de cero, drenado por hook en `drain_deferred_work`.
+- **Blindaje de Capas 1–2 (`L12-23`, `L12-02`, `L12-25`, `L12-15`, `L12-31` parcial):**
+  - `httpd_bg/request.rs` y `web_panel_api/auth.rs` exigen `is_authorized(headers)` (`401 Unauthorized`) para `POST /upload` y `GET /<archivo>` (solo `/`, `/index.html` y `/favicon.ico` públicos), decodifican percent-encoding antes de validar `".."` / traversal y reportan la política viva `fw.default_allow`.
+  - Dividido `vfs/ioctl.rs` en `ioctl.rs` + `ioctl_host.rs` + `ioctl_media.rs` y `vfs/ops.rs` en `ops_open.rs` + `ops_io.rs`; eliminados los fallbacks a `GLOBAL_VFS.devices` en `vfs/ioctl.rs`, `fs_ioctl.rs` y `epoll.rs`; retorno `-ENOTTY (-25)` por defecto ante ioctls desconocidos; restringidos ioctls administrativos a `/dev/fipsos_ctl` con `check_host_admin(...)` (actualizando utilidades host C/C++ y `bootcfg_ctl`, `netcfg_ctl`, `firewall_ctl`, `setsockopt(0x4648)`, `container_ctl`, `container_img`).
+  - Rechazado `O_TRUNC` sin modo escritura ni `Rights::WRITE`, usando handles duplicados solo-lectura en `seed_container_images` y `clone_vfs_rootfs_zerocopy`.
+- **Verificación y Sonda `/bin/v97_hardening_probe.elf`:**
+  - Actualizada toda la identidad activa a `9.7.0-FipSOs` (`uname -r`, Limine, Panel Web, escritorio) y añadida la suite QEMU SMP `test_v97_security_ring0_hardening.py` validando `DF=1`, `#GP -> SIGSEGV (11)`, `-ENOTTY`, `ext2` unlink-while-open, auth de `httpd_bg` y aislamiento de contenedores Alpine/base con `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

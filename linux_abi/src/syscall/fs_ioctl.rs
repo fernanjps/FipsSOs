@@ -1,20 +1,21 @@
 #![forbid(unsafe_code)]
 
 use super::{fs::reclaim_dead_process_fds, GLOBAL_VFS};
-use crate::vfs::{get_process_node, FD_FB0, FD_MOUSE0, PATH_MOUSE0};
+use crate::vfs::{get_process_node, PATH_MOUSE0};
 use crate::vfs::devfs_sysfs::{
     FB_IOCTL_FLIP_BUFFER, FB_IOCTL_GET_VSCREENINFO, FB_IOCTL_POLL_KEY, FB_IOCTL_PRESENT_RECT,
-    FB_IOCTL_SET_DESKTOP_MODE, MOUSE_IOCTL_POLL_STATE, MOUSE_IOCTL_STEP_SYNTHETIC,
+    FB_IOCTL_SET_DESKTOP_MODE, MOUSE_IOCTL_POLL_STATE, MOUSE_IOCTL_STEP_SYNTHETIC, PATH_FIPSOS_CTL,
 };
 
-/// inquiries (`TCGETS` 0x5401 and `TIOCGWINSZ` 0x5413) and capability devices.
+/// Dispatches `ioctl` strictly against descriptors owned by the active process.
 pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if let Some(rc) = super::tty_sys::try_tty_ioctl(fd, request, arg) {
         return rc;
     }
+    let slot = ostd::scheduler::active_slot();
     if (request & 0xFFFF_FFFF) == 0x5421 {
         // FIONBIO updates the shared open file description, including dup/fork aliases.
-        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        let Some(node) = get_process_node(slot, fd) else { return -9; };
         if let Err(e) = super::sandbox::check_fb_device_path_sandbox(&node.path) {
             return e;
         }
@@ -26,7 +27,7 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         return 0;
     }
     if crate::vfs::fb_dev::is_standard_fb_ioctl(request) {
-        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        let Some(node) = get_process_node(slot, fd) else { return -9; };
         if node.path != crate::vfs::fb_dev::PATH_FB0 {
             return -25;
         }
@@ -44,17 +45,17 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if matches!(request, FB_IOCTL_GET_VSCREENINFO | FB_IOCTL_PRESENT_RECT | FB_IOCTL_POLL_KEY
         | FB_IOCTL_SET_DESKTOP_MODE | FB_IOCTL_FLIP_BUFFER)
     {
-        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        let Some(node) = get_process_node(slot, fd) else { return -9; };
         if node.path != crate::vfs::fb_dev::PATH_FB0 {
             return -25;
         }
         if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
             return e;
         }
-        return GLOBAL_VFS.lock().ioctl(FD_FB0, request, arg).map_or_else(|e| e, |v| v as i64);
+        return GLOBAL_VFS.lock().ioctl(fd, request, arg).map_or_else(|e| e, |v| v as i64);
     }
     if request == crate::vfs::FB_IOCTL_MAP_BACKBUF {
-        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        let Some(node) = get_process_node(slot, fd) else { return -9; };
         if node.path != crate::vfs::fb_dev::PATH_FB0 {
             return -25;
         }
@@ -65,21 +66,21 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         let full = fb_h.saturating_mul(fb_pitch).max(fb_w.saturating_mul(fb_h).saturating_mul(4));
         let req_bytes = if arg > 0 && (arg as usize) <= full { arg as usize } else { full };
         let aligned = req_bytes.div_ceil(4096) * 4096;
-        return crate::vfs::CapabilityVfs::mmap(0, aligned, 0x3, crate::vfs::MAP_SHARED, FD_FB0, 0)
+        return crate::vfs::CapabilityVfs::mmap(0, aligned, 0x3, crate::vfs::MAP_SHARED, fd, 0)
             .map_or_else(|e| e, |v| v as i64);
     }
     if matches!(request, MOUSE_IOCTL_POLL_STATE | MOUSE_IOCTL_STEP_SYNTHETIC) {
-        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        let Some(node) = get_process_node(slot, fd) else { return -9; };
         if node.path != PATH_MOUSE0 {
             return -25;
         }
         if let Err(e) = super::sandbox::check_fb_device_path_sandbox(&node.path) {
             return e;
         }
-        return GLOBAL_VFS.lock().ioctl(FD_MOUSE0, request, arg).map_or_else(|e| e, |v| v as i64);
+        return GLOBAL_VFS.lock().ioctl(fd, request, arg).map_or_else(|e| e, |v| v as i64);
     }
     if crate::vfs::input_dev::is_evdev_ioctl(request) {
-        let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };
+        let Some(node) = get_process_node(slot, fd) else { return -9; };
         let Some(input) = &node.input_file else { return -25; };
         if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
             return e;
@@ -90,52 +91,25 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if request == crate::vfs::FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY {
         reclaim_dead_process_fds();
     }
-    if request == crate::vfs::FIPSOS_IOCTL_CONTAINER_CTL {
-        if let Err(e) = super::sandbox::check_cap(kernel_objects::CAP_FS_READ | kernel_objects::CAP_SPAWN) {
-            return e;
+    if matches!(
+        request,
+        crate::vfs::FIPSOS_IOCTL_CONTAINER_CTL
+            | crate::vfs::FIPSOS_IOCTL_WEBPANEL_CTL
+            | crate::vfs::FIPSOS_IOCTL_NETCFG_CTL
+            | crate::vfs::FIPSOS_IOCTL_BOOTCFG_CTL
+            | crate::vfs::FIPSOS_IOCTL_NET_PING
+            | crate::vfs::FIPSOS_IOCTL_FIREWALL_CTL
+    ) {
+        let Some(node) = get_process_node(slot, fd) else { return -9; };
+        if node.path != PATH_FIPSOS_CTL {
+            return -25; // -ENOTTY
         }
-        return crate::container::dispatch_container_ioctl(arg);
+        return dispatch_fipsos_ctl_ioctl(request, arg);
     }
-    if request == crate::vfs::FIPSOS_IOCTL_WEBPANEL_CTL {
-        if let Err(e) = super::sandbox::check_cap(kernel_objects::CAP_NET | kernel_objects::CAP_FS_READ) {
-            return e;
-        }
-        return match super::httpd_bg::handle_webpanel_ioctl(arg) {
-            Ok(v) => v as i64,
-            Err(e) => e,
-        };
-    }
-    if request == crate::vfs::FIPSOS_IOCTL_NETCFG_CTL {
+    if request == crate::vfs::NET_IOCTL_PING_GATEWAY {
         if let Err(e) = super::sandbox::check_cap(kernel_objects::CAP_NET) {
             return e;
         }
-        return match super::netcfg_ctl::handle_netcfg_ioctl(arg) {
-            Ok(v) => v as i64,
-            Err(e) => e,
-        };
-    }
-    if request == crate::vfs::FIPSOS_IOCTL_BOOTCFG_CTL {
-        return match super::bootcfg_ctl::handle_bootcfg_ioctl(arg) {
-            Ok(v) => v as i64,
-            Err(e) => e,
-        };
-    }
-    if matches!(request, crate::vfs::FIPSOS_IOCTL_NET_PING | crate::vfs::NET_IOCTL_PING_GATEWAY) {
-        if let Err(e) = super::sandbox::check_cap(kernel_objects::CAP_NET) {
-            return e;
-        }
-    }
-    if request == crate::vfs::FIPSOS_IOCTL_NET_PING {
-        return match super::netcfg_ctl::handle_net_ping_ioctl(arg) {
-            Ok(v) => v as i64,
-            Err(e) => e,
-        };
-    }
-    if request == crate::vfs::FIPSOS_IOCTL_FIREWALL_CTL {
-        return match super::firewall_ctl::handle_firewall_ioctl(arg) {
-            Ok(v) => v as i64,
-            Err(e) => e,
-        };
     }
     use crate::vfs::gamepad_dev::{self, FIPSOS_IOCTL_JS_GET_CAPS};
     if gamepad_dev::is_js_ioctl(request) {
@@ -177,11 +151,8 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         || request == crate::vfs::BLKFLSBUF
     {
         let slot = ostd::scheduler::active_slot();
-        let path_opt = get_process_node(slot, fd)
-            .map(|n| n.path)
-            .or_else(|| GLOBAL_VFS.lock().get_node(fd).map(|n| n.path.clone()));
-        if let Some(p) = path_opt {
-            if let Some(res) = crate::vfs::try_block_ioctl(&p, request, arg) {
+        if let Some(pnode) = get_process_node(slot, fd) {
+            if let Some(res) = crate::vfs::try_block_ioctl(&pnode.path, request, arg) {
                 return res.map_or_else(|e| e, |v| v as i64);
             }
         }
@@ -190,5 +161,64 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     match GLOBAL_VFS.lock().ioctl(fd, request, arg) {
         Ok(val) => val as i64,
         Err(errno) => errno,
+    }
+}
+
+fn dispatch_fipsos_ctl_ioctl(request: u64, arg: u64) -> i64 {
+    match request {
+        crate::vfs::FIPSOS_IOCTL_CONTAINER_CTL => {
+            if let Err(e) = super::sandbox::check_host_admin(
+                kernel_objects::CAP_FS_READ | kernel_objects::CAP_SPAWN,
+            ) {
+                return e;
+            }
+            crate::container::dispatch_container_ioctl(arg)
+        }
+        crate::vfs::FIPSOS_IOCTL_WEBPANEL_CTL => {
+            if arg == 0 {
+                return -14;
+            }
+            let mut op_bytes = [0u8; 4];
+            if ostd::arch::syscall::read_user_bytes(arg, &mut op_bytes).is_err() {
+                return -14;
+            }
+            if u32::from_le_bytes(op_bytes) == 0 {
+                if let Err(e) = super::sandbox::check_host_admin(kernel_objects::CAP_FS_READ) {
+                    return e;
+                }
+                return super::perf_sys::handle_perf_ioctl(arg).map_or_else(|e| e, |v| v as i64);
+            }
+            if let Err(e) = super::sandbox::check_host_admin(
+                kernel_objects::CAP_NET | kernel_objects::CAP_FS_READ,
+            ) {
+                return e;
+            }
+            super::httpd_bg::handle_webpanel_ioctl(arg).map_or_else(|e| e, |v| v as i64)
+        }
+        crate::vfs::FIPSOS_IOCTL_NETCFG_CTL => {
+            if let Err(e) = super::sandbox::check_host_admin(kernel_objects::CAP_NET) {
+                return e;
+            }
+            super::netcfg_ctl::handle_netcfg_ioctl(arg).map_or_else(|e| e, |v| v as i64)
+        }
+        crate::vfs::FIPSOS_IOCTL_BOOTCFG_CTL => {
+            if let Err(e) = super::sandbox::check_host_admin(kernel_objects::CAP_FS_READ) {
+                return e;
+            }
+            super::bootcfg_ctl::handle_bootcfg_ioctl(arg).map_or_else(|e| e, |v| v as i64)
+        }
+        crate::vfs::FIPSOS_IOCTL_NET_PING => {
+            if let Err(e) = super::sandbox::check_host_admin(kernel_objects::CAP_NET) {
+                return e;
+            }
+            super::netcfg_ctl::handle_net_ping_ioctl(arg).map_or_else(|e| e, |v| v as i64)
+        }
+        crate::vfs::FIPSOS_IOCTL_FIREWALL_CTL => {
+            if let Err(e) = super::sandbox::check_host_admin(kernel_objects::CAP_NET) {
+                return e;
+            }
+            super::firewall_ctl::handle_firewall_ioctl(arg).map_or_else(|e| e, |v| v as i64)
+        }
+        _ => -25,
     }
 }

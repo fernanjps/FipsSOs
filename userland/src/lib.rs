@@ -9,8 +9,8 @@
 
 pub use ostd::user::{
     render_zero_copy_rgb32_widget, sys_execve, sys_exit, sys_getpid, sys_ioctl, sys_mmap,
-    sys_open, sys_read, sys_sched_yield, sys_write, SYS_EXECVE, SYS_EXIT, SYS_GETPID, SYS_IOCTL,
-    SYS_MMAP, SYS_OPEN, SYS_READ, SYS_SCHED_YIELD, SYS_WRITE, USER_EXEC_BASE_VADDR,
+    sys_open, sys_read, sys_sched_yield, sys_write, UserMmap, SYS_EXECVE, SYS_EXIT, SYS_GETPID,
+    SYS_IOCTL, SYS_MMAP, SYS_OPEN, SYS_READ, SYS_SCHED_YIELD, SYS_WRITE, USER_EXEC_BASE_VADDR,
 };
 
 /// Standard POSIX file descriptors available in Ring 3.

@@ -194,6 +194,7 @@ impl CapabilityVfs {
             PATH_DEV_TTY,
             "/dev/tty0",
             PATH_DEV_PTMX,
+            PATH_FIPSOS_CTL,
             super::audio_dev::PATH_DSP,
             super::gamepad_dev::PATH_JS0,
             super::input_dev::PATH_EVENT0,
@@ -210,7 +211,11 @@ impl CapabilityVfs {
             .expect("Fallo al reservar VMO Zero-Syscall para /dev/shm/io_ring");
         let initial_header = kernel_objects::VmoRingHeader::new();
         let _ = ring_vmo.write(0, &initial_header.to_bytes());
-        ostd::ipc::register_shared_ring(ring_vmo.phys_addr(), ring_vmo.virt_addr());
+        ostd::ipc::register_shared_ring(
+            ring_vmo
+                .try_dma_buffer_arc()
+                .expect("Ring VMO debe estar respaldado por DmaBuffer contiguo"),
+        );
         let ring_handle = self.handle_table.insert(
             Arc::clone(&ring_vmo) as Arc<dyn KernelObject>,
             Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
@@ -299,7 +304,7 @@ impl CapabilityVfs {
                 }
                 let file_handle = self.handle_table.insert(
                     Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
-                    Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+                    Rights::READ | Rights::MAP | Rights::TRANSFER,
                 );
                 let fd = self.next_fd;
                 self.next_fd += 1;
@@ -338,7 +343,7 @@ impl CapabilityVfs {
                 }
                 let file_handle = self.handle_table.insert(
                     Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
-                    Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+                    Rights::READ | Rights::MAP | Rights::TRANSFER,
                 );
                 let fd = self.next_fd;
                 self.next_fd += 1;

@@ -46,6 +46,10 @@ impl Token {
 
 // Cache the credential so VFS contention cannot change which token HTTP accepts.
 static TOKEN: SpinLock<Option<Token>> = SpinLock::new(None);
+// Consecutive failed HTTP authentication tracker: (failures, lockout_until_tick).
+static AUTH_LIMITER: SpinLock<(u32, u64)> = SpinLock::new((0, 0));
+const MAX_AUTH_FAILURES: u32 = 12;
+const AUTH_LOCKOUT_TICKS: u64 = 200; // 2s a 100 Hz
 
 pub(in crate::syscall) fn prepare_token() -> Result<(), i64> {
     if TOKEN.lock().is_some() {
@@ -53,7 +57,7 @@ pub(in crate::syscall) fn prepare_token() -> Result<(), i64> {
     }
     let configured = {
         let vfs = GLOBAL_VFS.lock();
-        TOKEN_PATHS.iter().find_map(|path| {
+        TOKEN_PATHS.iter().rev().find_map(|path| {
             if vfs.get_file_size_by_path(path)? > MAX_TOKEN_LEN + 2 {
                 return None;
             }
@@ -91,6 +95,7 @@ pub(in crate::syscall) fn prepare_token() -> Result<(), i64> {
 pub(in crate::syscall) fn restore_token(text: &str) -> Result<(), i64> {
     let token = Token::new(text.as_bytes()).ok_or(-22i64)?;
     *TOKEN.lock() = Some(token);
+    *AUTH_LIMITER.lock() = (0, 0);
     Ok(())
 }
 
@@ -102,6 +107,7 @@ pub(in crate::syscall) fn set_runtime_token(text: &str) -> Result<(), i64> {
     line[text.len()] = b'\n';
     let _ = vfs.create_or_update_disk_file(TOKEN_PATHS[2], &line[..=text.len()]);
     *TOKEN.lock() = Some(token);
+    *AUTH_LIMITER.lock() = (0, 0);
     Ok(())
 }
 
@@ -113,35 +119,61 @@ pub(in crate::syscall) fn copy_token(out: &mut [u8]) {
     }
 }
 
-pub(super) fn is_authorized(headers: &str) -> bool {
-    let guard = TOKEN.lock();
-    let Some(token) = guard.as_ref() else {
-        return false;
-    };
-    let mut custom = false;
-    let mut authorization = false;
-    for line in headers.split("\r\n").skip(1) {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim_matches([' ', '\t']);
-        if name.eq_ignore_ascii_case("x-fipsos-token") {
-            if custom || !token.matches(value.as_bytes()) {
-                return false;
-            }
-            custom = true;
-        } else if name.eq_ignore_ascii_case("authorization") {
-            let Some((scheme, credentials)) = value.split_once(' ') else {
-                return false;
-            };
-            if authorization
-                || !scheme.eq_ignore_ascii_case("bearer")
-                || !token.matches(credentials.trim_start_matches(' ').as_bytes())
-            {
-                return false;
-            }
-            authorization = true;
+pub(in crate::syscall) fn is_authorized(headers: &str) -> bool {
+    let now = ostd::arch::x86_64::idt::timer_ticks();
+    {
+        let limiter = AUTH_LIMITER.lock();
+        if limiter.0 >= MAX_AUTH_FAILURES && now < limiter.1 {
+            return false;
         }
     }
-    custom || authorization
+    let matched = {
+        let guard = TOKEN.lock();
+        let Some(token) = guard.as_ref() else {
+            return false;
+        };
+        let mut custom = false;
+        let mut authorization = false;
+        let mut bad = false;
+        for line in headers.split("\r\n").skip(1) {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim_matches([' ', '\t']);
+            if name.eq_ignore_ascii_case("x-fipsos-token") {
+                if custom || !token.matches(value.as_bytes()) {
+                    bad = true;
+                    break;
+                }
+                custom = true;
+            } else if name.eq_ignore_ascii_case("authorization") {
+                let Some((scheme, credentials)) = value.split_once(' ') else {
+                    bad = true;
+                    break;
+                };
+                if authorization
+                    || !scheme.eq_ignore_ascii_case("bearer")
+                    || !token.matches(credentials.trim_start_matches(' ').as_bytes())
+                {
+                    bad = true;
+                    break;
+                }
+                authorization = true;
+            }
+        }
+        !bad && (custom || authorization)
+    };
+    let mut limiter = AUTH_LIMITER.lock();
+    if matched {
+        *limiter = (0, 0);
+    } else {
+        let fails = limiter.0.saturating_add(1);
+        let until = if fails >= MAX_AUTH_FAILURES {
+            now.saturating_add(AUTH_LOCKOUT_TICKS)
+        } else {
+            limiter.1
+        };
+        *limiter = (fails, until);
+    }
+    matched
 }

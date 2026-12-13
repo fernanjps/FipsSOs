@@ -22,11 +22,14 @@ pub mod gamepad_dev;
 pub mod input_dev;
 pub mod eventfd;
 pub mod ioctl;
+mod ioctl_host;
+mod ioctl_media;
 pub mod links;
 pub mod mount;
 mod network_files;
 mod node;
-pub mod ops;
+pub mod ops_io;
+pub mod ops_open;
 pub mod page_cache;
 pub mod pipe;
 pub mod procfs_extra;
@@ -88,6 +91,16 @@ impl CapabilityVfs {
         rights: Rights,
     ) -> HandleId {
         self.handle_table.insert(obj, rights)
+    }
+
+    /// Clona una capacidad VMO manteniendo únicamente permisos de lectura/mapeo/transferencia.
+    pub fn duplicate_handle_readonly(&mut self, handle: HandleId) -> Option<HandleId> {
+        if handle == HandleId::null() {
+            return Some(HandleId::null());
+        }
+        let entry = self.handle_table.get(handle, Rights::READ).ok()?;
+        let obj = alloc::sync::Arc::clone(entry.object());
+        Some(self.handle_table.insert(obj, Rights::READ | Rights::MAP | Rights::TRANSFER))
     }
 
     /// Removes and returns a global device/file table entry for orphan reclamation.

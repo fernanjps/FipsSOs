@@ -15,6 +15,7 @@ pub mod scheduler;
 pub mod storage;
 pub mod sync;
 pub mod time;
+#[cfg(feature = "userland")]
 pub mod user;
 pub use bus::usb;
 
@@ -87,6 +88,7 @@ pub fn halt_loop() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    #[cfg(feature = "userland")]
     if user::is_ring3_cpl() {
         let _ = user::sys_write(2, b"[userland PANIC] Abortando proceso de Anillo 3.\n");
         user::sys_exit(101);

@@ -20,6 +20,7 @@ pub mod sigframe;
 pub mod smp;
 pub mod syscall;
 pub mod topology;
+pub mod user_ctx;
 
 /// Initializes x86_64 architectural tables (FPU/SSE2, GDT, TSS, IDT, PIC/PIT, Syscall MSRs, and SMP).
 pub fn init() {

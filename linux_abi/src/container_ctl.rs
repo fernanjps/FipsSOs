@@ -14,7 +14,7 @@ use crate::container::{
 };
 use crate::container_config::{checked_absolute_path, read_fixed, valid_name};
 use crate::syscall::GLOBAL_VFS;
-use crate::vfs::{get_process_container_id, normalize_path, set_process_container_id, CapabilityVfs, FIPSOS_IOCTL_CONTAINER_CTL};
+use crate::vfs::{normalize_path, set_process_container_id, CapabilityVfs, FIPSOS_IOCTL_CONTAINER_CTL};
 
 pub const CTR_OP_CREATE: u32 = 1;
 pub const CTR_OP_ATTACH_SELF: u32 = 2;
@@ -56,11 +56,15 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
     if arg == 0 || read_user_bytes(arg, &mut req).is_err() {
         return -14; // -EFAULT
     }
-    let caller = ostd::scheduler::active_slot();
-    if crate::vfs::get_process_root(caller) != "/" || get_process_container_id(caller) != 0 {
-        return -1;
-    }
     let op = u32::from_le_bytes(req[0..4].try_into().unwrap());
+    let req_caps = if matches!(op, CTR_OP_LIST | CTR_OP_INSPECT | 8 | 13 | 14 | 15) {
+        kernel_objects::CAP_FS_READ | kernel_objects::CAP_SPAWN
+    } else {
+        kernel_objects::CAP_FS_READ | kernel_objects::CAP_SPAWN | kernel_objects::CAP_FS_WRITE
+    };
+    if let Err(e) = crate::syscall::sandbox::check_host_admin(req_caps) {
+        return e;
+    }
     let id = u32::from_le_bytes(req[4..8].try_into().unwrap());
     let mem_mb = u32::from_le_bytes(req[8..12].try_into().unwrap());
     let exit_code = i32::from_le_bytes(req[12..16].try_into().unwrap());
@@ -224,7 +228,12 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
 
 fn share_vfs_file(vfs: &mut CapabilityVfs, src: &str, dst: &str) {
     if let Some(meta) = vfs.registered_files.get(src).cloned() {
-        vfs.register_file(String::from(dst), meta.handle, meta.file_size, meta.is_device);
+        let handle = if !meta.is_device {
+            vfs.duplicate_handle_readonly(meta.handle).unwrap_or(meta.handle)
+        } else {
+            meta.handle
+        };
+        vfs.register_file(String::from(dst), handle, meta.file_size, meta.is_device);
     }
 }
 
@@ -266,6 +275,7 @@ pub fn seed_container_images(vfs: &mut CapabilityVfs) {
             "/bin/c_std_app.elf",
             "/bin/sample_tool.elf",
             "/bin/dyn_hello.elf",
+            "/bin/v97_hardening_probe.elf",
         ] {
             if let Some(fname) = bin.rsplit('/').next() {
                 share_vfs_file(vfs, bin, &format!("{}/bin/{}", root, fname));

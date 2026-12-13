@@ -111,9 +111,7 @@ pub(super) fn close_epoll_node(fd: u64, eid: u64) {
 }
 
 fn active_epoll_id(slot: u64, epfd: u64) -> Option<u64> {
-    get_process_node(slot, epfd)
-        .and_then(|n| n.epoll_id)
-        .or_else(|| GLOBAL_VFS.lock().get_node(epfd).and_then(|n| n.epoll_id))
+    get_process_node(slot, epfd).and_then(|n| n.epoll_id)
 }
 
 fn fd_exists(slot: u64, fd: i32) -> bool {
@@ -124,7 +122,7 @@ fn fd_exists(slot: u64, fd: i32) -> bool {
     if fd_u <= FD_STDERR {
         return true;
     }
-    get_process_node(slot, fd_u).is_some() || GLOBAL_VFS.lock().get_node(fd_u).is_some()
+    get_process_node(slot, fd_u).is_some()
 }
 
 fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
@@ -132,10 +130,7 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
         return 0;
     }
     let fd_u = fd as u64;
-    let process_node = get_process_node(slot, fd_u);
-    let owned = process_node.is_some();
-    let node_opt = process_node.or_else(|| GLOBAL_VFS.lock().get_node(fd_u).cloned());
-    let Some(node) = node_opt else {
+    let Some(node) = get_process_node(slot, fd_u) else {
         return if fd_u <= FD_STDERR {
             if fd_u == FD_STDIN {
                 if ostd::arch::x86_64::keyboard::has_pending_key() { POLLIN } else { 0 }
@@ -157,9 +152,6 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
         return event.readiness().0;
     }
     if let Some(input) = &node.input_file {
-        if !owned {
-            return POLLNVAL;
-        }
         ostd::arch::x86_64::input_events::poll_hardware();
         return input.readiness().0;
     }
@@ -242,7 +234,7 @@ pub fn sys_epoll_create1(flags: u64) -> i64 {
     let res = {
         let mut vfs = GLOBAL_VFS.lock();
         match vfs.register_epoll_id(eid) {
-            Ok(fd) => Ok((fd, vfs.get_node(fd).cloned())),
+            Ok(fd) => Ok((fd, vfs.remove_device_node(fd))),
             Err(e) => Err(e),
         }
     };
@@ -303,9 +295,7 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
         (0, 0)
     };
 
-    let process_node = get_process_node(slot, fd as u64);
-    let owned = process_node.is_some();
-    let node = process_node.or_else(|| GLOBAL_VFS.lock().get_node(fd as u64).cloned());
+    let node = get_process_node(slot, fd as u64);
     if node.is_none() && fd as u64 > FD_STDERR {
         return -9;
     }
@@ -318,9 +308,6 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
     let (source, watch) = if let Some(event) = eventfd {
         (WatchSource::EventFd(Arc::as_ptr(event) as usize), Some(WatchFile::EventFd(Arc::downgrade(event))))
     } else if let Some(input) = input_file {
-        if !owned {
-            return -9;
-        }
         (WatchSource::Input(Arc::as_ptr(input) as usize), Some(WatchFile::Input(Arc::downgrade(input))))
     } else {
         (socket.map_or(WatchSource::Descriptor, WatchSource::Socket), None)

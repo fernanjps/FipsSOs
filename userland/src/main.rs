@@ -3,8 +3,8 @@
 #![no_main]
 
 use libfipsos::{
-    print, render_zero_copy_rgb32_widget, sys_exit, sys_getpid, sys_ioctl, sys_mmap, sys_open,
-    sys_sched_yield, ACCEL_IOCTL_RUN_INFERENCE, CSTR_PATH_ACCEL0, CSTR_PATH_FB0,
+    print, render_zero_copy_rgb32_widget, sys_exit, sys_getpid, sys_ioctl, sys_open,
+    sys_sched_yield, UserMmap, ACCEL_IOCTL_RUN_INFERENCE, CSTR_PATH_ACCEL0, CSTR_PATH_FB0,
     CSTR_PATH_MODEL_AVATAR, FB_IOCTL_PRESENT_RECT, FB_WIDGET_H, FB_WIDGET_W, MAP_SHARED, O_RDONLY,
     O_RDWR, PROT_READ, PROT_WRITE,
 };
@@ -55,18 +55,16 @@ fn npu_infer_main() -> i32 {
     let fb_fd = sys_open(CSTR_PATH_FB0, O_RDWR);
     if fb_fd >= 0 {
         let byte_len = FB_WIDGET_W * FB_WIDGET_H * 4;
-        let mapped_vaddr = sys_mmap(
-            0,
+        if let Ok(mut mapped) = UserMmap::map(
             byte_len,
             PROT_READ | PROT_WRITE,
             MAP_SHARED,
             fb_fd as u64,
             0,
-        );
-        if mapped_vaddr > 0 {
+        ) {
             let color_seed = (score as u32) ^ (pid as u32) ^ 0x00FF_7A20;
             let _ = render_zero_copy_rgb32_widget(
-                mapped_vaddr as u64,
+                mapped.as_u32_slice_mut(),
                 FB_WIDGET_W,
                 FB_WIDGET_H,
                 color_seed,

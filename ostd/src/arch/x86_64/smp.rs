@@ -136,10 +136,10 @@ pub unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
         .cast::<u8>()
         .add(AP_STACK_SIZE) as u64;
 
-    // Switch stack to our dedicated 32 KiB AP stack and jump to ap_startup_continue
+    // Switch stack to our dedicated 32 KiB AP stack (RSP % 16 == 0 before call -> RSP % 16 == 8 on entry)
     core::arch::asm!(
         "mov rsp, {stack}",
-        "push 0",
+        "xor ebp, ebp",
         "call {entry}",
         stack = in(reg) stack_top,
         entry = sym ap_startup_continue,
@@ -340,6 +340,7 @@ unsafe fn init_ap_lapic_timer() {
 core::arch::global_asm!(
     ".global __isr_ap_timer_irq",
     "__isr_ap_timer_irq:",
+    "    cld",
     "    push r15",
     "    push r14",
     "    push r13",
@@ -375,6 +376,16 @@ core::arch::global_asm!(
     "    mov rdi, r12",
     "    mov rsi, rsp",
     "    call __rust_ap_timer_irq_handler",
+    "    test rax, rax",
+    "    jz 3f",
+    "    test byte ptr [r12 + 128], 3",
+    "    jz 3f",
+    "    sti",
+    "    mov rdi, r12",
+    "    mov rsi, rsp",
+    "    call __rust_finish_return_to_user",
+    "    cli",
+    "3:",
     "    mov rdi, rsp",
     "    call __fipsos_restore_fpu",
     "    mov rsp, r12",
@@ -407,8 +418,9 @@ core::arch::global_asm!(
 extern "C" fn __rust_ap_timer_irq_handler(
     tf: &mut super::sigframe::IrqTrapFrame,
     fpu_bytes: *mut u8,
-) {
+) -> u64 {
+    let _irq = crate::sync::IrqDepthGuard::enter();
     let lapic = current_lapic_id();
     acknowledge_lapic_eoi();
-    crate::scheduler::on_ap_timer_tick(lapic, tf, fpu_bytes);
+    u64::from(crate::scheduler::on_ap_timer_tick(lapic, tf, fpu_bytes))
 }

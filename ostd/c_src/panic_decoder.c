@@ -28,7 +28,7 @@ static const c_exception_entry_t EXCEPTION_TABLE[32] = {
     {10, "#TS",  "Invalid TSS",                         -11}, /* SIGSEGV */
     {11, "#NP",  "Segment Not Present",                 -7},  /* SIGBUS */
     {12, "#SS",  "Stack-Segment Fault",                 -11}, /* SIGSEGV */
-    {13, "#GP",  "General Protection Fault",            -13}, /* SIGSEGV */
+    {13, "#GP",  "General Protection Fault",            -11}, /* SIGSEGV */
     {14, "#PF",  "Page Fault",                          -11}, /* SIGSEGV */
     {15, "#RES", "Reserved Exception 15",               -11}, /* SIGSEGV */
     {16, "#MF",  "x87 FPU Floating-Point Error",        -8},  /* SIGFPE */

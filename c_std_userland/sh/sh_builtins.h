@@ -14,5 +14,6 @@ void cmd_fw(int argc, char** argv);
 void cmd_dmesg(void);
 int bootcfg_save_config(void);
 int bootcfg_set_webpanel_autostart(int enabled);
+int sh_ctl_ioctl(unsigned long req, void *arg);
 
 #endif /* FIPSOS_SH_BUILTINS_H */
