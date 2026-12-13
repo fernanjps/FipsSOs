@@ -36,7 +36,7 @@ pub fn set_deferred_reap_pending(pending: bool) {
 /// Lock-free ISR-safe check for deferred futex or external reap work.
 #[inline]
 pub(crate) fn has_deferred_work() -> bool {
-    super::futex::has_deferred_futex_frames() || DEFERRED_REAP_PENDING.load(Ordering::Acquire)
+    crate::arch::keyboard::ps2_pending() || super::futex::has_deferred_futex_frames() || DEFERRED_REAP_PENDING.load(Ordering::Acquire)
 }
 
 /// Lock-safe ISR check for whether `slot` needs user-return teardown, sleep completion, or signal delivery.
@@ -60,11 +60,14 @@ pub fn drain_deferred_work() {
     if crate::sync::current_cpu_irq_depth() != 0 || crate::sync::current_cpu_spinlock_depth() != 0 {
         return;
     }
+    crate::arch::keyboard::drain_pending_ps2();
     super::futex::drain_deferred_futex_frames();
     if DEFERRED_REAP_PENDING.swap(false, Ordering::AcqRel) {
         let hook = *DEFERRED_REAP_HOOK.lock();
         if let Some(f) = hook {
             f();
+        } else {
+            set_deferred_reap_pending(true);
         }
     }
 }

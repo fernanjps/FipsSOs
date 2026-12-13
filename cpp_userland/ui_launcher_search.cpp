@@ -109,6 +109,8 @@ void launch_app_entry(int app_idx) noexcept {
         uint64_t sflags = 0;
         if (!app_manifest_spawn_flags_for_path(e.exec_path, sflags)) {
             set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Perfil de capacidades invalido");
+            constexpr char rejected[] = "[ui_start_menu] Perfil de capacidades invalido\n";
+            fipsos::sys_write(fipsos::FD_STDOUT, rejected, sizeof(rejected) - 1);
         } else if ((e.cap_mask & fipsos::CAP_RAW_FB) != 0) {
             (void)fb_handover_run(e.title, e.exec_path, sflags);
             return;
@@ -233,7 +235,7 @@ void launcher_draw() noexcept {
     }
 
     fill_rect(sx + 16, sy + sh - 48, sw - 32, 1, t.divider);
-    draw_text("FipSOs v9.7.0", sx + 18, sy + sh - 30, t.accent_text);
+    draw_text("FipSOs v9.7.1", sx + 18, sy + sh - 30, t.accent_text);
     if (n > kMaxShowItems) {
         const int py = sy + sh - 39;
         const bool hover_prev = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx + 146, py, 34, 27);

@@ -119,6 +119,9 @@ pub fn sys_clone(
     }
     super::fs::reclaim_dead_process_fds();
 
+    if !ostd::arch::x86_64::exec_stack::is_canonical_user_addr(newsp) {
+        return SyscallAction::Continue((-22i64) as u64);
+    }
     let tls_opt = if (flags & CLONE_SETTLS) != 0 {
         if !ostd::arch::x86_64::exec_stack::is_canonical_user_addr(tls) {
             return SyscallAction::Continue((-22i64) as u64); // -EINVAL

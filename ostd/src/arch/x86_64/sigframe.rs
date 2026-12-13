@@ -81,7 +81,7 @@ impl UserCpuContext {
     }
 
     pub fn from_syscall_trap(tf: &TrapFrame, fpu: &FpuState, fs_base: u64) -> Self {
-        let rflags = tf.user_rflags | 0x202;
+        let rflags = (tf.user_rflags & 0x0024_0cd5) | 0x202;
         Self {
             fpu: *fpu,
             tf: IrqTrapFrame {
@@ -111,7 +111,7 @@ impl UserCpuContext {
         *tf = self.tf;
         tf.cs = 0x23;
         tf.ss = 0x1b;
-        tf.rflags |= 0x202;
+        tf.rflags = (tf.rflags & 0x0024_0cd5) | 0x202;
         if !fpu_bytes.is_null() {
             // SAFETY: `fpu_bytes` points to the 832-byte XRSTOR64 area on the IRQ stack.
             let src = (&self.fpu as *const FpuState) as *const u8;
@@ -269,7 +269,7 @@ pub fn restore_rt_sigframe(user_rsp: u64) -> Result<Box<UserCpuContext>, i64> {
     if !is_canonical_user_addr(sigframe.saved_ctx.fs_base) {
         return Err(-22);
     }
-    sigframe.saved_ctx.tf.rflags = (sigframe.saved_ctx.tf.rflags & 0x0025_0dd5) | 0x202;
+    sigframe.saved_ctx.tf.rflags = (sigframe.saved_ctx.tf.rflags & 0x0024_0cd5) | 0x202;
     let slot = crate::scheduler::active_slot();
     crate::scheduler::restore_sigprocmask_for_slot(slot, sigframe.saved_sigmask);
     Ok(Box::new(sigframe.saved_ctx))

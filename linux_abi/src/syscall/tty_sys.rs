@@ -11,7 +11,6 @@ use crate::vfs::fd_table::{get_process_node, VfsDeviceNode};
 use crate::vfs::pty;
 use crate::vfs::pty_ldisc::{Termios, Winsize};
 use super::fs::PIPE_RETRY_SENTINEL;
-use super::GLOBAL_VFS;
 
 pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;
@@ -152,8 +151,7 @@ pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
     }
 
     let slot = ostd::scheduler::active_slot();
-    let node_opt = get_process_node(slot, fd).or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned());
-    let Some(node) = node_opt else {
+    let Some(node) = get_process_node(slot, fd) else {
         return Some(-9); // -EBADF
     };
 
@@ -169,7 +167,7 @@ pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
     let is_console_tty = node.is_device
         && node.pipe.is_none()
         && !crate::vfs::ext2_io::is_virtual_byte_dev(&node.path)
-        && (fd <= 2 || crate::vfs::ext2_io::is_virtual_tty(&node.path));
+        && (super::sandbox::is_console_fd(&node) || crate::vfs::ext2_io::is_virtual_tty(&node.path));
     if !is_console_tty {
         return Some(-25); // -ENOTTY
     }

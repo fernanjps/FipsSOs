@@ -176,6 +176,10 @@ pub fn ap_worker_loop(cpu_id: u32) -> ! {
         core::hint::spin_loop();
     }
 
+    // Service IPIs during deferred work, including disk I/O and VM cleanup.
+    // The boot barrier above guarantees the AP IDT and GS are ready.
+    unsafe { core::arch::asm!("sti", options(nostack)) };
+    crate::sync::check_irq_lock_nesting();
     loop {
         let mut did_work = false;
 
@@ -212,22 +216,16 @@ pub fn ap_worker_loop(cpu_id: u32) -> ! {
             let hlt_cycles = crate::arch::x86_64::power_battery::idle_hlt_cycles();
             // SAFETY: Low-power CPU pause and interrupt suspension sequence in Ring 0
             unsafe {
-                core::arch::asm!("sti", options(nomem, nostack));
                 for _ in 0..pause_iters {
                     core::arch::x86_64::_mm_pause();
                 }
                 for _ in 0..hlt_cycles {
                     core::arch::asm!("hlt", options(nomem, nostack));
                 }
-                core::arch::asm!("cli", options(nomem, nostack));
             }
         } else {
             for _ in 0..32 {
                 core::arch::x86_64::_mm_pause();
-            }
-            // SAFETY: Brief interrupt window when AP is busy so IPIs (TLB shootdown / resched) are serviced promptly.
-            unsafe {
-                core::arch::asm!("sti", "pause", "cli", options(nomem, nostack));
             }
         }
     }

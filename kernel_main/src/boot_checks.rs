@@ -16,6 +16,7 @@ use ostd::sync::SpinLock;
 pub fn run_boot_diagnostics() {
     #[cfg(target_arch = "x86_64")]
     {
+        ostd::sync::check_irq_lock_nesting();
         let msr_rep = ostd::arch::msr::probe_msr_gp_recovery_selftest();
         dual_println!(
             "[ostd::arch::msr] #GP Trap Recovery active | HWCR={} THERM={} X2APIC={} WRMSR_GP={} | Recovered #GP={}",

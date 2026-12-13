@@ -115,6 +115,11 @@ pub fn sys_open(path_cstr: &[u8], flags: u64) -> i64 {
 
 /// Ring 3 `sys_ioctl` (syscall 16): sends a control command `request` with `arg` to `fd`.
 pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
+    // Only scalar commands are safe here. Pointer-based ioctls need a
+    // typed wrapper borrowing the input/output buffer for the whole call.
+    if !matches!(request, 0xC010_4102 | 0xC010_4601 | 0xC010_5001) {
+        return -25;
+    }
     raw_syscall3(SYS_IOCTL, fd, request, arg)
 }
 
@@ -131,6 +136,10 @@ pub fn sys_getpid() -> i64 {
 
 /// Ring 3 `sys_mmap` (syscall 9): maps `len` bytes of capability device/file `fd` into Lower-Half User Space.
 pub fn sys_mmap(addr: u64, len: usize, prot: u64, flags: u64, fd: u64, offset: usize) -> i64 {
+    // MAP_FIXED could replace memory covered by live Rust references.
+    if flags & 0x10 != 0 {
+        return -22;
+    }
     raw_syscall6(
         SYS_MMAP,
         addr,
@@ -161,7 +170,7 @@ pub fn sys_exit(status: i32) -> ! {
     }
 }
 
-/// Owned Ring 3 mapping returned by `sys_mmap` and safely convertible to a `&mut [u32]` pixel slice.
+/// Writable Ring 3 mapping. Other processes or the compositor can alias its pixels.
 pub struct UserMmap {
     ptr: *mut u32,
     words: usize,
@@ -173,7 +182,7 @@ impl UserMmap {
         if !is_ring3_cpl() {
             return Err(-1);
         }
-        if len == 0 || (len % 4) != 0 {
+        if len == 0 || len > isize::MAX as usize || (len % 4) != 0 || prot & 2 == 0 {
             return Err(-22);
         }
         let addr = sys_mmap(0, len, prot, flags, fd, offset);
@@ -193,17 +202,17 @@ impl UserMmap {
         })
     }
 
-    /// Returns a safe mutable RGB32 pixel slice over the mapped Ring 3 buffer.
-    pub fn as_u32_slice_mut(&mut self) -> &mut [u32] {
-        // SAFETY: `ptr` was returned by `sys_mmap` in Ring 3, is non-null, 4-byte aligned,
-        // and covers `words * 4` bytes within Lower-Half User Space.
-        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.words) }
+    // Never manufacture an exclusive Rust slice over shared device memory.
+    fn store_pixel(&mut self, index: usize, value: u32) {
+        assert!(index < self.words);
+        // SAFETY: map checked the alignment, write permission and range.
+        unsafe { core::ptr::write_volatile(self.ptr.add(index), value) };
     }
 }
 
-/// Safely renders an RGB32 Zero-Copy neural/graphics widget pattern into a `&mut [u32]` slice.
+/// Renders RGB32 pixels directly into a shared mapping.
 pub fn render_zero_copy_rgb32_widget(
-    pixels: &mut [u32],
+    pixels: &mut UserMmap,
     width: usize,
     height: usize,
     color_seed: u32,
@@ -211,12 +220,12 @@ pub fn render_zero_copy_rgb32_widget(
 ) -> Result<usize, &'static str> {
     let total_pixels = width
         .checked_mul(height)
-        .filter(|&n| n > 0 && n <= pixels.len())
+        .filter(|&n| n > 0 && n <= pixels.words)
         .ok_or("Rango mmap de Anillo 3 invalido para render_zero_copy_rgb32_widget")?;
 
-    for (i, slot) in pixels[..total_pixels].iter_mut().enumerate() {
+    for i in 0..total_pixels {
         let rev_idx = (total_pixels - i) as u32;
-        *slot = (rev_idx.wrapping_mul(grid_stride) ^ color_seed) & 0x00FF_FFFF;
+        pixels.store_pixel(i, (rev_idx.wrapping_mul(grid_stride) ^ color_seed) & 0x00FF_FFFF);
     }
     Ok(total_pixels)
 }

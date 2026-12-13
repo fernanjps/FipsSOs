@@ -118,6 +118,9 @@ pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
     }
     check_fb_device_path_sandbox(resolved)?;
     let acc = flags & 3;
+    if acc == 3 || (acc == 0 && flags & 0x200 != 0) {
+        return Err(-13);
+    }
     let creates_or_truncates = flags & (0x40 | 0x200) != 0;
     if creates_or_truncates || (matches!(acc, 1 | 2)
         && !matches!(resolved, "/dev/null" | "/dev/tty" | "/dev/console"))

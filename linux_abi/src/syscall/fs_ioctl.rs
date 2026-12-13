@@ -16,6 +16,9 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if (request & 0xFFFF_FFFF) == 0x5421 {
         // FIONBIO updates the shared open file description, including dup/fork aliases.
         let Some(node) = get_process_node(slot, fd) else { return -9; };
+        if node.path == PATH_FIPSOS_CTL {
+            return -25;
+        }
         if let Err(e) = super::sandbox::check_fb_device_path_sandbox(&node.path) {
             return e;
         }
@@ -89,6 +92,13 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     }
 
     if request == crate::vfs::FIPSOS_IOCTL_LIVE_KERNEL_TELEMETRY {
+        let Some(node) = get_process_node(slot, fd) else { return -9; };
+        if node.path != PATH_FIPSOS_CTL {
+            return -25;
+        }
+        if let Err(e) = super::sandbox::check_host_admin(kernel_objects::CAP_FS_READ) {
+            return e;
+        }
         reclaim_dead_process_fds();
     }
     if matches!(

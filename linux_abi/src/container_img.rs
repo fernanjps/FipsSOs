@@ -199,7 +199,10 @@ fn clone_vfs_rootfs_zerocopy(src_raw: &str, dst_raw: &str) -> i64 {
                 || rel.starts_with("/usr/")
                 || rel.starts_with("/models/"))
         {
-            vfs.duplicate_handle_readonly(meta.handle).unwrap_or(meta.handle)
+            let Some(readonly) = vfs.duplicate_handle_readonly(meta.handle) else {
+                return -13;
+            };
+            readonly
         } else {
             meta.handle
         };

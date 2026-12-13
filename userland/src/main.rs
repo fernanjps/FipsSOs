@@ -64,7 +64,7 @@ fn npu_infer_main() -> i32 {
         ) {
             let color_seed = (score as u32) ^ (pid as u32) ^ 0x00FF_7A20;
             let _ = render_zero_copy_rgb32_widget(
-                mapped.as_u32_slice_mut(),
+                &mut mapped,
                 FB_WIDGET_W,
                 FB_WIDGET_H,
                 color_seed,

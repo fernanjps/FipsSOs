@@ -118,11 +118,7 @@ fn fd_exists(slot: u64, fd: i32) -> bool {
     if fd < 0 {
         return false;
     }
-    let fd_u = fd as u64;
-    if fd_u <= FD_STDERR {
-        return true;
-    }
-    get_process_node(slot, fd_u).is_some()
+    get_process_node(slot, fd as u64).is_some()
 }
 
 fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
@@ -131,15 +127,7 @@ fn poll_fd_inner(slot: u64, fd: i32, depth: u8) -> u32 {
     }
     let fd_u = fd as u64;
     let Some(node) = get_process_node(slot, fd_u) else {
-        return if fd_u <= FD_STDERR {
-            if fd_u == FD_STDIN {
-                if ostd::arch::x86_64::keyboard::has_pending_key() { POLLIN } else { 0 }
-            } else {
-                POLLOUT
-            }
-        } else {
-            POLLNVAL
-        };
+        return POLLNVAL;
     };
 
     if let Some(sid) = node.socket_id {
@@ -296,8 +284,11 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
     };
 
     let node = get_process_node(slot, fd as u64);
-    if node.is_none() && fd as u64 > FD_STDERR {
+    if node.is_none() {
         return -9;
+    }
+    if node.as_ref().and_then(|n| n.epoll_id) == Some(eid) {
+        return -22; // dup of the same epoll instance
     }
     let socket = node.as_ref().and_then(|node| node.socket_id);
     if socket.is_some_and(|sid| !crate::vfs::any_process_holds_socket(sid)) {

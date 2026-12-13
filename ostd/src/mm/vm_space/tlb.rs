@@ -56,6 +56,7 @@ pub fn flush_local_range(start_vaddr: VirtAddr, num_pages: usize) {
 /// Broadcasts vector `0x45` and waits for CPUs that could still hold the affected translations.
 /// On timeout, callers keep affected frames quarantined.
 pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pages: usize) -> bool {
+    debug_assert_eq!(crate::sync::current_cpu_irq_depth(), 0, "TLB shootdown in IRQ");
     if target_cr3 == 0 || active_cr3() == target_cr3 {
         flush_local_range(start_vaddr, num_pages);
     }

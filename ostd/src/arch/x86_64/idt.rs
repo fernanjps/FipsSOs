@@ -138,7 +138,14 @@ core::arch::global_asm!(
 
     "    mov rbp, rsp",
     "    and rsp, -16",
+    // CR2 is captured and kernel GS is active. Permit IPIs while resolving
+    // user faults, but preserve the interrupt gate semantics for kernel faults.
+    "    test byte ptr [rbp + 144], 3",
+    "    jz .Lexc_dispatch",
+    "    sti",
+    ".Lexc_dispatch:",
     "    call __rust_exception_dispatcher",
+    "    cli",
     "    mov rsp, rbp",
 
     "    test byte ptr [rsp + 144], 3",

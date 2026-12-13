@@ -272,7 +272,7 @@ static int check_host_admin_reject_and_ipc(void) {
     sqes[i0].opcode = VMO_RING_OP_3D_XFORM;
     sqes[i0].flags = 0;
     sqes[i0].user_data = 0x9702ULL;
-    sqes[i0].buffer_offset = 0xFFFFFF00ULL;
+    sqes[i0].buffer_offset = UINT64_MAX;
     sqes[i0].len = 24U;
     tail++;
 
@@ -280,33 +280,59 @@ static int check_host_admin_reject_and_ipc(void) {
     sqes[i1].opcode = VMO_RING_OP_MEM_CRC;
     sqes[i1].flags = 0;
     sqes[i1].user_data = 0x9704ULL;
-    sqes[i1].buffer_offset = 0xFFFFFF00ULL;
+    sqes[i1].buffer_offset = 65536 - 2048 - 255;
     sqes[i1].len = 256U;
     tail++;
 
+    // Exactly ending at the mapping limit, including subnormals and NaNs.
+    const uint32_t inputs[] = {0, 0x80000000U, 1, 11, 0x807fffffU, 0x00800000U,
+        0x3f800000U, 0x7f7fffffU, 0xff800000U, 0x7fa00001U, 0x7fc00002U, 0x00400000U};
+    const size_t start = 65536 - sizeof(inputs);
+    memcpy((char *)mem + start, inputs, sizeof(inputs));
+    sqes[tail++ % VMO_RING_QUEUE_DEPTH] = (struct VmoSqEntry){
+        VMO_RING_OP_3D_XFORM, 0, 0x9710, start - 2048, sizeof(inputs), 0};
+    sqes[tail++ % VMO_RING_QUEUE_DEPTH] = (struct VmoSqEntry){
+        VMO_RING_OP_3D_XFORM, 0, 0x9711, 0, 13, 0};
     __atomic_store_n(&hdr->sq_tail, tail, __ATOMIC_RELEASE);
 
-    int seen_oob = 0;
+    unsigned seen = 0;
     struct timespec ts = {0, 2000000L};
-    for (int iter = 0; iter < 500 && seen_oob < 2; ++iter) {
+    for (int iter = 0; iter < 500 && seen != 15; ++iter) {
         uint32_t cq_tail = __atomic_load_n(&hdr->cq_tail, __ATOMIC_ACQUIRE);
         while (cq_head != cq_tail) {
             uint32_t cidx = cq_head % VMO_RING_QUEUE_DEPTH;
             uint64_t ud = cqes[cidx].user_data;
             int32_t res = cqes[cidx].result;
-            if ((ud == 0x9702ULL || ud == 0x9704ULL)) {
+            if (ud == 0x9710 && res == (int32_t)sizeof(inputs)) {
+                seen |= 8;
+            } else if (ud == 0x9702 || ud == 0x9704 || ud == 0x9711) {
                 if (res != -22) {
                     munmap(mem, 65536);
                     close(rfd);
                     return fail("io_ring OOB entry was not rejected with -EINVAL");
                 }
-                ++seen_oob;
+                seen |= ud == 0x9702 ? 1U : ud == 0x9704 ? 2U : 4U;
             }
             cq_head++;
         }
         __atomic_store_n(&hdr->cq_head, cq_head, __ATOMIC_RELEASE);
-        if (seen_oob < 2) {
+        if (seen != 15) {
             nanosleep(&ts, NULL);
+        }
+    }
+
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(*inputs); i++) {
+        uint32_t got, expected;
+        float value;
+        memcpy(&got, (char *)mem + start + 4*i, 4);
+        memcpy(&value, &inputs[i], 4);
+        value *= 1.05f;
+        memcpy(&expected, &value, 4);
+        if (got != expected) {
+            printf("[v97_probe] transform %zu: got %x expected %x\n", i, got, expected);
+            munmap(mem, 65536);
+            close(rfd);
+            return 1;
         }
     }
 
@@ -332,7 +358,7 @@ static int check_host_admin_reject_and_ipc(void) {
     munmap(mem, 65536);
     close(rfd);
 
-    if (seen_oob != 2 || final_sq_head != burst_tail) {
+    if (seen != 15 || final_sq_head != burst_tail) {
         return fail("io_ring bounded drain or OOB verification timed out");
     }
     printf("[v97_probe] PASS 5/5 admin_fd0_enotty + ipc_oob_bounded\n");
@@ -411,8 +437,20 @@ static int check_container_isolation(int is_alpine) {
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
+    int alias = dup(ep);
+    if (alias < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, alias, &ev) != -1 || errno != EINVAL) {
+        if (alias >= 0) close(alias);
+        close(ep);
+        return fail("epoll accepted alias of itself");
+    }
+    close(alias);
     int foreign_fds[2] = {5, 99};
     for (size_t i = 0; i < 2; ++i) {
+        errno = 0;
+        if (ioctl(foreign_fds[i], TCGETS, dummy) != -1 || errno != EBADF) {
+            close(ep);
+            return fail("TTY ioctl did not reject foreign fd");
+        }
         errno = 0;
         int rc = epoll_ctl(ep, EPOLL_CTL_ADD, foreign_fds[i], &ev);
         if (rc != -1 || errno != EBADF) {
@@ -447,8 +485,8 @@ static int cmd_stat_check(const char *path) {
     return 0;
 }
 
-static int cmd_stage_copy(const char *dst_path) {
-    int in_fd = open("/bin/v97_hardening_probe.elf", O_RDONLY);
+static int cmd_stage_copy(const char *src_path, const char *dst_path) {
+    int in_fd = open(src_path, O_RDONLY);
     if (in_fd < 0) {
         return fail("open self probe failed");
     }
@@ -473,8 +511,9 @@ static int cmd_stage_copy(const char *dst_path) {
     }
     close(in_fd);
     close(out_fd);
+    if (n < 0) return fail("read self probe failed");
     printf("[v97_stage] dst=%s ok=1\n", dst_path);
-    return (n < 0) ? fail("read self probe failed") : 0;
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -482,7 +521,7 @@ int main(int argc, char **argv) {
         return cmd_stat_check(argv[2]);
     }
     if (argc >= 3 && strcmp(argv[1], "--stage") == 0) {
-        return cmd_stage_copy(argv[2]);
+        return cmd_stage_copy("/bin/v97_hardening_probe.elf", argv[2]);
     }
     if (argc >= 2 && strcmp(argv[1], "--container-probe") == 0) {
         return check_container_isolation(0);

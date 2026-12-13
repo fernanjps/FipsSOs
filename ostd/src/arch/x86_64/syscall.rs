@@ -140,6 +140,7 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
             write_saved_kernel_rsp(parent_ctx.saved_kernel_rsp);
             let mut tf = parent_ctx.trap_frame;
             tf.rax = (exit_code as i64) as u64;
+            drop(parent_ctx);
             __fipsos_resume_from_fault(&tf);
         }
     } else {
@@ -249,6 +250,13 @@ pub extern "C" fn __ostd_invalid_sysret(frame: &TrapFrame) -> ! {
 
 #[no_mangle]
 pub extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
+    // A syscall may save the frame for fork, sleep or a later IRET instead
+    // of taking the fast SYSRET path. Validate before publishing it.
+    if !super::exec_stack::is_canonical_user_addr(frame.user_rip)
+        || !super::exec_stack::is_canonical_user_addr(frame.user_rsp)
+    {
+        __ostd_invalid_sysret(frame);
+    }
     super::perf::inc_syscall();
     let ptr = SYSCALL_DISPATCHER.load(Ordering::Acquire);
     if ptr.is_null() {

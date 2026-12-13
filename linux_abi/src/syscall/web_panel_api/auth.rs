@@ -122,9 +122,14 @@ pub(in crate::syscall) fn copy_token(out: &mut [u8]) {
 pub(in crate::syscall) fn is_authorized(headers: &str) -> bool {
     let now = ostd::arch::x86_64::idt::timer_ticks();
     {
-        let limiter = AUTH_LIMITER.lock();
-        if limiter.0 >= MAX_AUTH_FAILURES && now < limiter.1 {
-            return false;
+        let mut limiter = AUTH_LIMITER.lock();
+        if limiter.0 >= MAX_AUTH_FAILURES {
+            if now < limiter.1 {
+                return false;
+            }
+            // Start a fresh window. One stale credential must not immediately
+            // renew the lockout for every session after it expires.
+            *limiter = (0, 0);
         }
     }
     let matched = {

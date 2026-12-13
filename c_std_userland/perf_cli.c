@@ -42,7 +42,9 @@ static int read_perf_snapshot(struct perf_snapshot *out) {
     int fd = open("/dev/fipsos_ctl", O_RDONLY);
     if (fd < 0) return -1;
     int rc = ioctl(fd, FIPSOS_IOCTL_PERF_SNAPSHOT, out);
+    int saved = errno;
     close(fd);
+    errno = saved;
     return rc;
 }
 
@@ -52,7 +54,7 @@ static int run_perf_top(void) {
         fprintf(stderr, "perf top: FIPSOS_IOCTL_PERF_SNAPSHOT failed (errno=%d)\n", errno);
         return 1;
     }
-    printf("FipSOs v7.5 perf top (PMU v%u, fixed=%u)\n", s.pmu_version, s.pmu_fixed_ctrs);
+    printf("FipSOs v9.7.1 perf top (PMU v%u, fixed=%u)\n", s.pmu_version, s.pmu_fixed_ctrs);
     printf("  syscalls:          %llu\n", (unsigned long long)s.syscalls);
     printf("  context_switches:  %llu\n", (unsigned long long)s.context_switches);
     printf("  page_faults:       %llu\n", (unsigned long long)s.page_faults);

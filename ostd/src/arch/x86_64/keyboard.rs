@@ -401,18 +401,39 @@ pub fn init() {
 
 /// Invoked from `__rust_keyboard_irq_handler` (`IRQ1`, Vector `0x21`) when a key event arrives.
 pub(crate) fn on_irq1() {
-    drain_ps2(1);
+    defer_ps2();
+}
+
+// Leave the byte in the controller until the polling path can safely take
+// input, scheduler and framebuffer locks. IRQ1 and IRQ12 share the same port.
+static PS2_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn defer_ps2() {
+    PS2_PENDING.store(true, core::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn ps2_pending() -> bool {
+    PS2_PENDING.load(core::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn drain_pending_ps2() {
+    if PS2_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
+        drain_ps2(24);
+    }
 }
 
 /// Serializes the shared 8042 status/data ports across IRQ and polling paths on all CPUs.
 pub(crate) fn drain_ps2(limit: usize) {
     static DRAIN: SpinLock<()> = SpinLock::new(());
-    let _drain = DRAIN.lock();
+    let Some(_drain) = DRAIN.try_lock() else {
+        defer_ps2();
+        return;
+    };
     for _ in 0..limit {
         // SAFETY: Both ports belong to the 8042, and DRAIN guards the status/data pair.
         let status = unsafe { inb(PS2_STATUS_PORT) };
         if status & 1 == 0 {
-            break;
+            return;
         }
         let byte = unsafe { inb(PS2_DATA_PORT) };
         if status & 0x20 != 0 {
@@ -425,6 +446,7 @@ pub(crate) fn drain_ps2(limit: usize) {
             }
         }
     }
+    defer_ps2();
 }
 
 /// Registers a `Waker` to be notified on the next keystroke.

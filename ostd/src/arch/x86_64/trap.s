@@ -58,6 +58,9 @@ __fipsos_syscall_entry:
     shr rcx, 47
     jnz .Lsysret_bad_rip
 
+    mov rcx, [rsp + 120]
+    shr rcx, 47
+    jnz .Lsysret_bad_rip
     /* Sanitize user RFLAGS (preserve safe user flags, force IF=1 and bit 1, clear IOPL/NT/VM) */
     mov r11, [rsp + 112]
     and r11, 0x00240cd5
@@ -105,6 +108,7 @@ __fipsos_iretq_cpu_context:
 .global __fipsos_enter_ap_ring3
 __fipsos_enter_ap_ring3:
     /* rdi = *const UserCpuContext */
+    pushfq                     /* caller IF, restored on the saved kernel stack */
     cli
     push rbp
     push rbx
@@ -182,6 +186,7 @@ __fipsos_restore_user_ctx_common:
 .global __fipsos_enter_ring3
 __fipsos_enter_ring3:
     /* rdi = user_rip, rsi = user_rsp */
+    pushfq                     /* caller IF, restored on the saved kernel stack */
     cli
     push rbp
     push rbx
@@ -241,6 +246,7 @@ __fipsos_usermode_exit:
     pop r12
     pop rbx
     pop rbp
+    popfq
     ret
 
 .global __fipsos_resume_from_fault

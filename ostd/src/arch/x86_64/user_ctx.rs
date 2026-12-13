@@ -264,14 +264,21 @@ pub fn write_user_bytes(user_vaddr: u64, src: &[u8]) -> Result<(), &'static str>
 }
 
 pub fn enter_ring3_at(entry_rip: u64) -> Result<i32, &'static str> {
+    if !super::exec_stack::is_canonical_user_addr(entry_rip) {
+        return Err("Invalid Ring 3 instruction pointer");
+    }
     let stack_size = USER_STACK_PAGES * PAGE_SIZE;
     map_user_segment(USER_STACK_BASE_VADDR, stack_size, true, false)?;
     let user_rsp = USER_STACK_BASE_VADDR + (stack_size as u64) - 16;
-    let exit_code = unsafe { __fipsos_enter_ring3(entry_rip, user_rsp) };
-    Ok(exit_code)
+    enter_ring3_sysv(entry_rip, user_rsp)
 }
 
 pub fn enter_ring3_sysv(entry_rip: u64, user_rsp: u64) -> Result<i32, &'static str> {
+    if !super::exec_stack::is_canonical_user_addr(entry_rip)
+        || !super::exec_stack::is_canonical_user_addr(user_rsp)
+    {
+        return Err("Invalid Ring 3 entry frame");
+    }
     let exit_code = unsafe { __fipsos_enter_ring3(entry_rip, user_rsp) };
     Ok(exit_code)
 }

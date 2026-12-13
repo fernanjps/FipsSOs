@@ -29,7 +29,8 @@ REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 DISK_PATH = os.path.join(REPO_DIR, "build", "v77_test_sata.img")
 NVME_PATH = os.path.join(REPO_DIR, "build", "v77_test_nvme.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v811_v77_serial_256.log")
+LOG_PREFIX = os.environ.get("FIPSOS_V77_LOG_PREFIX", "v811_v77")
+SERIAL_LOG = os.path.join(REPO_DIR, "build", f"{LOG_PREFIX}_serial_256.log")
 QMP_PORT = 4510
 ARTIFACT_DIR = os.path.join(REPO_DIR, "build")
 
@@ -173,7 +174,7 @@ def parse_spawn_caps(log_slice: str, prog_substr: str) -> tuple[int, int]:
 
 
 def verify_legacy():
-    v73.SERIAL_LOG = os.path.join(REPO_DIR, "build", "v811_v77_serial_128.log")
+    v73.SERIAL_LOG = os.path.join(REPO_DIR, "build", f"{LOG_PREFIX}_serial_128.log")
     v73.create_raw_disk(DISK_PATH, 16)
     fixture = build_nvme_ext2(NVME_PATH, 128)
     proc = v73.launch_qemu()
@@ -281,9 +282,12 @@ def main() -> int:
         # Spawn /bin/fips_calc.elf from apps.conf (profile: gui -> 0x20)
         off_calc = len(base.read_serial())
         qmp.send_key("meta_l")
-        assert base.wait_for_serial("[ui_start_menu] Manifiesto cargado: 4 apps externas", timeout=10.0, offset=off_calc)[0], (
-            f"Manifest not loaded:\n{base.read_serial()[off_calc:]}"
-        )
+        # The compositor loads the manifest at startup, before the first Super tap.
+        with open(os.path.join(REPO_DIR, "etc", "fipsos", "apps.conf"), encoding="utf-8") as manifest:
+            expected = sum(1 for row in manifest if row.strip() and not row.lstrip().startswith("#"))
+        assert expected >= 4
+        marker = f"[ui_start_menu] Manifiesto cargado: {expected} apps externas"
+        assert marker in base.read_serial()[off_gui:], f"Missing {marker}"
         time.sleep(0.35)
         v73.send_text_ext(qmp, "calc\n")
         assert base.wait_for_serial(" ventana externa lista", timeout=15.0, offset=off_calc)[0], (

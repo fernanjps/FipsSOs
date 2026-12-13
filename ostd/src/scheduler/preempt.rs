@@ -215,6 +215,11 @@ pub fn spawn_smp_exec_task(
     p: SpawnExecParams<'_>,
     prepare_child: impl FnOnce(u64, u64),
 ) -> Option<(u64, u64, u64)> {
+    if !crate::arch::x86_64::exec_stack::is_canonical_user_addr(p.entry_rip)
+        || !crate::arch::x86_64::exec_stack::is_canonical_user_addr(p.user_rsp)
+    {
+        return None;
+    }
     let root = p.vm_space.registered_phys()?;
     let mut freed_cr3s = Vec::new();
     let res = {

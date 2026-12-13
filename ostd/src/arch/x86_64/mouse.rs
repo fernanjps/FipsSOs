@@ -248,7 +248,7 @@ pub(crate) fn process_packet_byte(byte: u8) {
 
 /// Invoked from `__rust_mouse_irq_handler` (`IRQ12`, Vector `44` / `0x2C`).
 pub(crate) fn on_irq12() {
-    super::keyboard::drain_ps2(6);
+    super::keyboard::defer_ps2();
 }
 
 /// Drains any pending auxiliary PS/2 bytes and USB xHCI HID mouse events, returning the latest `MouseSnapshot`.

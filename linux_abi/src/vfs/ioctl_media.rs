@@ -89,6 +89,9 @@ impl CapabilityVfs {
             if node.path != PATH_NET0 && node.path != PATH_FIPSOS_CTL {
                 return Err(-25);
             }
+            if node.path == PATH_FIPSOS_CTL {
+                crate::syscall::sandbox::check_host_admin(kernel_objects::CAP_FS_READ)?;
+            }
             check_net_sandbox()?;
             let obj = self.open_device_obj(node, Some(PATH_NET0))?;
             let vmo = obj.as_vmo().ok_or(-19i64)?;

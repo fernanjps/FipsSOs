@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v9.0.1)
+# FipSOs Architecture & Phase History (v0.1 – v9.7.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v7.9.1)
+## 3. Phase History (v6.0 – v9.7.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -582,6 +582,15 @@ de esa sonda y de una sesión interactiva de Alpine.
   - Rechazado `O_TRUNC` sin modo escritura ni `Rights::WRITE`, usando handles duplicados solo-lectura en `seed_container_images` y `clone_vfs_rootfs_zerocopy`.
 - **Verificación y Sonda `/bin/v97_hardening_probe.elf`:**
   - Actualizada toda la identidad activa a `9.7.0-FipSOs` (`uname -r`, Limine, Panel Web, escritorio) y añadida la suite QEMU SMP `test_v97_security_ring0_hardening.py` validando `DF=1`, `#GP -> SIGSEGV (11)`, `-ENOTTY`, `ext2` unlink-while-open, auth de `httpd_bg` y aislamiento de contenedores Alpine/base con `UsedFr delta = +0 frames`.
+
+### v9.7.1 — Cierre del saneamiento de cimientos, bloque 1
+
+- **Retorno a Ring 3.** El despachador valida RIP y RSP antes de guardar un contexto para fork o espera. Los retornos desde señales y cambios de tarea usan la misma máscara de RFLAGS que SYSRET. La recuperación de un fallo libera el contexto del padre antes del salto sin retorno. Al volver al llamador del kernel se restaura su IF. El diagnóstico de arranque comprueba la liberación de dos bloqueos fuera de orden en el BSP y en los AP.
+- **Interrupciones y memoria.** IRQ1 e IRQ12 avisan al consumidor PS/2 mediante una marca atómica. Si se llena la cola de futex, el hilo conserva la referencia al marco hasta que se pueda procesar. El último cierre de un inodo ext2 marca su contador a cero y el drenaje diferido completa el unlink bajo el bloqueo del sistema de archivos.
+- **IPC y aplicaciones.** El procesamiento de vértices rechaza longitudes incompletas o excesivas y redondea los subnormales una sola vez. El cliente Rust escribe los píxeles compartidos sin construir una referencia exclusiva al framebuffer.
+- **Aislamiento.** El Panel Web rechaza codificación inválida, controles y rutas con doble codificación. El contador de fallos se reinicia al vencer el bloqueo. La clonación de archivos protegidos exige una copia de solo lectura del handle. Epoll comprueba la tabla local incluso para descriptores estándar y rechaza alias de la propia instancia.
+- **Verificación.** `v971_host_san` comprueba los 32 vectores de excepción, incluido `#GP → -11`, los límites del diagnóstico, la copia de la sonda y el cliente de control de `perf`. La sonda SMP cubre el último byte del anillo y compara el cálculo entero con resultados binarios de precisión simple.
+- **Resultados del cierre.** Pasaron los dos perfiles de `cargo check` con `-D warnings`, la compilación USB release y las nueve suites host con ASan/UBSan. En QEMU SMP, v9.7, v9.6, v8.7, v8.5, v8.3 y v7.7 registraron `UsedFr delta = +0 frames`. En el arranque sin COM1 se mide una vez registrada la shell. La prueba del escritorio lee el número de aplicaciones del manifiesto y comprueba el rechazo de perfiles inválidos por serie.
 
 ---
 

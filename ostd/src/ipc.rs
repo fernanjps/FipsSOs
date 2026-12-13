@@ -6,7 +6,7 @@
 
 use alloc::sync::Arc;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use crate::mm::{DmaBuffer, PhysAddr};
 use crate::sync::SpinLock;
 
@@ -51,6 +51,8 @@ pub struct VmoCqEntry {
     pub result: i32,
     pub flags: u32,
 }
+
+const _: () = assert!(CQ_ENTRIES_OFFSET + VMO_RING_QUEUE_DEPTH * size_of::<VmoCqEntry>() <= RING_DATA_OFFSET);
 
 static REGISTERED_RINGS: SpinLock<[Option<Arc<DmaBuffer>>; 4]> =
     SpinLock::new([const { None }; 4]);
@@ -118,12 +120,10 @@ fn f32_mul_1_05(bits: u32) -> u32 {
     if exp == 0 && frac == 0 {
         return bits;
     }
-    let (sig, mut out_exp) = if exp == 0 {
-        let lz = (frac.leading_zeros() - 8) as i32;
-        ((frac as u64) << (lz as u32), 1 - lz)
-    } else {
-        ((1u64 << 23) | (frac as u64), exp)
-    };
+    // Subnormals share exponent 1 with the smallest normal, without its
+    // hidden bit. Round the exact product once in units of the output ULP.
+    let mut out_exp = exp.max(1);
+    let sig = u64::from(if exp == 0 { frac } else { frac | (1 << 23) });
     let prod = sig * 0x0086_6666u64;
     let shift = if prod >= (1u64 << 47) {
         out_exp += 1;
@@ -144,9 +144,8 @@ fn f32_mul_1_05(bits: u32) -> u32 {
     if out_exp >= 0xFF {
         return sign | 0x7F80_0000;
     }
-    if out_exp <= 0 {
-        let sub_shift = (1 - out_exp) as u32;
-        return if sub_shift >= 24 { sign } else { sign | ((mant >> sub_shift) as u32) };
+    if mant < (1 << 23) {
+        return sign | mant as u32;
     }
     sign | ((out_exp as u32) << 23) | ((mant as u32) & 0x007F_FFFF)
 }
@@ -181,7 +180,7 @@ pub fn poll_active_rings() -> usize {
         }
         let base_ptr = ring.vaddr() as *mut u8;
         // SAFETY: `ring` is an owned, page-aligned `Arc<DmaBuffer>` of `ring_len` bytes in HHDM.
-        // Shared counters use `AtomicU32::from_ptr`; shared payload/descriptors use volatile/unaligned accesses
+        // Shared counters use `AtomicU32::from_ptr`; unaligned payload uses atomic bytes, descriptors are copied
         // without forming `&T` or `&[u8]` references over Ring 3-mutable memory.
         unsafe {
             let magic = core::ptr::read_volatile(base_ptr as *const u32);
@@ -210,16 +209,21 @@ pub fn poll_active_rings() -> usize {
                 let result = match sqe.opcode {
                     VMO_RING_OP_NOP => 0,
                     VMO_RING_OP_ECHO => sqe.len as i32,
-                    VMO_RING_OP_3D_TRANSFORM => {
-                        let count = (sqe.len as usize / 12).min(256);
-                        let req_bytes = count.saturating_mul(12).max(12);
+                    VMO_RING_OP_3D_TRANSFORM if (12..=3072).contains(&sqe.len) && sqe.len % 12 == 0 => {
+                        let req_bytes = sqe.len as usize;
+                        let count = req_bytes / 12;
                         if let Some(start) = checked_data_range(ring_len, sqe.buffer_offset, req_bytes) {
                             let vertex_ptr = base_ptr.add(start);
                             for v in 0..count {
                                 for c in 0..3 {
-                                    let p = vertex_ptr.add((v * 3 + c) * 4) as *mut u32;
-                                    let bits = core::ptr::read_unaligned(p);
-                                    core::ptr::write_unaligned(p, f32_mul_1_05(bits));
+                                    let p = vertex_ptr.add((v * 3 + c) * 4);
+                                    let bytes = core::array::from_fn(|i| {
+                                        AtomicU8::from_ptr(p.add(i)).load(Ordering::Relaxed)
+                                    });
+                                    let result = f32_mul_1_05(u32::from_le_bytes(bytes));
+                                    for (i, byte) in result.to_le_bytes().iter().enumerate() {
+                                        AtomicU8::from_ptr(p.add(i)).store(*byte, Ordering::Relaxed);
+                                    }
                                 }
                             }
                             sqe.len as i32
@@ -230,13 +234,13 @@ pub fn poll_active_rings() -> usize {
                     VMO_RING_OP_NET_POLL => {
                         if crate::net::snapshot().link_up { 1 } else { 0 }
                     }
-                    VMO_RING_OP_MEM_CRC => {
-                        let slice_len = (sqe.len as usize).min(4096);
+                    VMO_RING_OP_MEM_CRC if sqe.len <= 4096 => {
+                        let slice_len = sqe.len as usize;
                         if let Some(start) = checked_data_range(ring_len, sqe.buffer_offset, slice_len) {
                             let src = base_ptr.add(start);
                             let mut crc = 0u32;
                             for i in 0..slice_len {
-                                let b = core::ptr::read_volatile(src.add(i));
+                                let b = AtomicU8::from_ptr(src.add(i)).load(Ordering::Relaxed);
                                 crc = crc.wrapping_mul(31).wrapping_add(b as u32);
                             }
                             (crc & 0x7FFF_FFFF) as i32
@@ -244,6 +248,7 @@ pub fn poll_active_rings() -> usize {
                             -22 // -EINVAL
                         }
                     }
+                    VMO_RING_OP_MEM_CRC | VMO_RING_OP_3D_TRANSFORM => -22,
                     _ => -38, // -ENOSYS
                 };
 

@@ -138,6 +138,8 @@ pub unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
 
     // Switch stack to our dedicated 32 KiB AP stack (RSP % 16 == 0 before call -> RSP % 16 == 8 on entry)
     core::arch::asm!(
+        "cli",
+        "cld",
         "mov rsp, {stack}",
         "xor ebp, ebp",
         "call {entry}",
@@ -149,7 +151,7 @@ pub unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
     );
 }
 
-/// Second stage AP initialization executing on the dedicated 16 KiB `AP_STACK`.
+/// Second stage AP initialization executing on the dedicated 32 KiB `AP_STACK`.
 unsafe extern "C" fn ap_startup_continue(cpu_id: usize, lapic_id: u64) -> ! {
     // 1. Carga la tabla de paginas del kernel (MASTER_KERNEL_PML4)
     crate::mm::vm_space::init_ap_cr3();

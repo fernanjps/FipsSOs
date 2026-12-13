@@ -231,14 +231,15 @@ def test_appliance(iso):
             ("GET", "/FIPSOS~1.CFG"),
             ("POST", "/upload?file=FIPSOS.CFG"),
         ):
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            try:
-                conn.request(method, route, body=b"" if method == "POST" else None)
-                response = conn.getresponse()
-                assert response.status == 403, (method, route, response.status)
-                response.read()
-            finally:
-                conn.close()
+            for headers, expected in (({}, 401), ({"Authorization": f"Bearer {TOKEN}"}, 403)):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(method, route, body=b"" if method == "POST" else None, headers=headers)
+                    response = conn.getresponse()
+                    assert response.status == expected, (method, route, expected, response.status)
+                    response.read()
+                finally:
+                    conn.close()
         st = web_status(port)
         assert supported_version(st["version"]) and st["drivers"]["ip"] == IP
         cfg = shell(uart, serial, "bootcfg status")
@@ -261,6 +262,19 @@ def test_no_com(iso):
         start = time.monotonic()
         status = web_status(port)
         assert supported_version(status["version"])
+        # The AP can serve /api/status before the BSP has loaded the initial
+        # ELF. Wait for its registered process, as the UART test waits for PS1.
+        deadline = time.monotonic() + 20
+        while True:
+            tasks = web_exec(port, "ps")["output"]
+            shell_row = re.search(r"(?m)^(\d+)\s*\|\s*fipsos_sh\s*\|", tasks)
+            # slots.rs seeds slot zero with 1033 until register_primary_process.
+            if shell_row and int(shell_row[1]) != 1033:
+                break
+            assert time.monotonic() < deadline, f"Initial shell never registered: {tasks}"
+            time.sleep(0.1)
+        time.sleep(0.5)  # allow the shell to initialize its libc heap
+        status = web_status(port)
         elapsed = time.monotonic() - start
         assert "COM1=absent" in web_exec(port, "bootcfg status")["output"]
         dmesg = web_exec(port, "dmesg")["output"]

@@ -101,6 +101,28 @@ pub fn current_cpu_spinlock_depth() -> u32 {
 }
 
 /// Safe mutual exclusion spinlock primitive provided by `ostd` for `#![forbid(unsafe_code)]` crates.
+/// Boot diagnostic for nesting, failed try_lock and out-of-order release.
+#[cfg(target_arch = "x86_64")]
+pub fn check_irq_lock_nesting() {
+    fn enabled() -> bool {
+        let flags: u64;
+        // SAFETY: Read the hardware flag on the current kernel stack.
+        unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
+        flags & (1 << 9) != 0
+    }
+    let initial = enabled();
+    let first = SpinLock::new(());
+    let second = SpinLock::new(());
+    let outer = first.lock();
+    let inner = second.try_lock().expect("new lock");
+    assert!(first.try_lock().is_none());
+    assert!(!enabled() && current_cpu_spinlock_depth() == 2);
+    drop(outer);
+    assert!(!enabled() && current_cpu_spinlock_depth() == 1);
+    drop(inner);
+    assert!(enabled() == initial && current_cpu_spinlock_depth() == 0);
+}
+
 pub type SpinLock<T> = KernelMutex<T, true>;
 
 /// Exclusive task-context access with interrupt service available during DMA.
@@ -127,7 +149,7 @@ fn save_flags_and_disable_irq() -> bool {
                 "pop {}",
                 "cli",
                 out(reg) rflags,
-                options(nomem, nostack, preserves_flags)
+                options(preserves_flags)
             );
         }
         (rflags & (1 << 9)) != 0
@@ -144,7 +166,7 @@ fn restore_irq(was_enabled: bool) {
     if was_enabled {
         // SAFETY: Restoring IF=1 via `sti` only on outermost `SPINLOCK_DEPTH: 1 -> 0` transition.
         unsafe {
-            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+            core::arch::asm!("sti", options(preserves_flags));
         }
     }
 }
@@ -160,16 +182,13 @@ impl<T, const IRQ: bool> KernelMutex<T, IRQ> {
 
     /// Acquires the lock, saving per-CPU `IF` on `0 -> 1` when `IRQ == true`.
     pub fn lock(&self) -> SpinLockGuard<'_, T, IRQ> {
+        debug_assert_eq!(current_cpu_irq_depth(), 0, "blocking lock in IRQ");
         let holder_cpu = if IRQ {
             let was_enabled = save_flags_and_disable_irq();
             let cpu = crate::arch::current_cpu_index().min(crate::scheduler::MAX_CPUS - 1);
             enter_irq_spinlock(cpu, was_enabled);
             cpu as u8
         } else {
-            debug_assert!(
-                current_cpu_irq_depth() == 0,
-                "IoMutex::lock() must not be acquired inside an IRQ handler"
-            );
             crate::arch::current_cpu_index().min(crate::scheduler::MAX_CPUS - 1) as u8
         };
         while self

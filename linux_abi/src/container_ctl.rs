@@ -229,7 +229,11 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
 fn share_vfs_file(vfs: &mut CapabilityVfs, src: &str, dst: &str) {
     if let Some(meta) = vfs.registered_files.get(src).cloned() {
         let handle = if !meta.is_device {
-            vfs.duplicate_handle_readonly(meta.handle).unwrap_or(meta.handle)
+            let Some(readonly) = vfs.duplicate_handle_readonly(meta.handle) else {
+                ostd::early_println!("[container] cannot share {} read-only", src);
+                return;
+            };
+            readonly
         } else {
             meta.handle
         };

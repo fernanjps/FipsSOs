@@ -114,26 +114,33 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode(raw: &str) -> String {
+fn percent_decode(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes.len() - i < 3 { return None; }
             if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
+            return None;
         }
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 fn has_traversal_or_ctrl(path: &str) -> bool {
-    path.contains("..") || path.contains('\\') || path.contains('\0')
+    // Inspect the decoded value once. Reject residual escape sequences
+    // without treating every valid percent-encoded path as traversal.
+    path.contains("..") || path.contains('\\') || path.chars().any(char::is_control)
+        || path.as_bytes().windows(3).any(|w| {
+            w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit()
+        })
 }
 
 pub(super) fn dispatch(
@@ -149,8 +156,10 @@ pub(super) fn dispatch(
         return response("400 Bad Request", "text/plain", b"Bad Request\n");
     };
     let (raw_path, query) = target.split_once('?').unwrap_or((target, ""));
-    let decoded_path = percent_decode(raw_path);
-    if has_traversal_or_ctrl(raw_path) || has_traversal_or_ctrl(&decoded_path) {
+    let Some(decoded_path) = percent_decode(raw_path) else {
+        return response("400 Bad Request", "text/plain", b"Invalid path\n");
+    };
+    if has_traversal_or_ctrl(&decoded_path) {
         return response(
             "403 Forbidden",
             "text/plain; charset=utf-8",
@@ -224,7 +233,9 @@ fn upload(query: &str, body: &[u8]) -> Vec<u8> {
         .split('&')
         .find_map(|kv| kv.strip_prefix("file="))
         .unwrap_or_default();
-    let decoded_name = percent_decode(raw_name);
+    let Some(decoded_name) = percent_decode(raw_name) else {
+        return response("400 Bad Request", "text/plain", b"Invalid filename\n");
+    };
     if raw_name.is_empty() || decoded_name.is_empty() {
         return response(
             "400 Bad Request",
@@ -232,11 +243,7 @@ fn upload(query: &str, body: &[u8]) -> Vec<u8> {
             b"Invalid upload filename\n",
         );
     }
-    if has_traversal_or_ctrl(raw_name)
-        || has_traversal_or_ctrl(&decoded_name)
-        || raw_name.contains('/')
-        || decoded_name.contains('/')
-    {
+    if has_traversal_or_ctrl(&decoded_name) || decoded_name.contains('/') {
         return response(
             "403 Forbidden",
             "text/plain; charset=utf-8",

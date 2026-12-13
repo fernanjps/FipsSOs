@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 FipSOs v9.7 End-to-End Verification Suite (Ring 0/3 Hardening & Layer 1-2 Security):
-  1. Verifies uname -r >= (9, 7, 0)-FipSOs and FipSOs v9.7.0 banners in QEMU SMP (PROFILE=release).
+  1. Verifies uname -r >= (9, 7, 1)-FipSOs and FipSOs v9.7.1 banners in QEMU SMP (PROFILE=release).
   2. Executes /bin/v97_hardening_probe.elf validating DF=1 syscalls, #GP -> SIGSEGV (11),
      default -ENOTTY (-25), ext2 unlink-while-open without SpinLock deadlock, fd=0 admin
      rejection, and /dev/shm/io_ring OOB + bounded drain with UsedFr delta == +0 frames.
@@ -35,10 +35,11 @@ SATA_IMG = os.path.join(BUILD_DIR, "test_v97_sata.img")
 NVME_IMG = os.path.join(BUILD_DIR, "test_v97_nvme.img")
 USB_IMG = os.path.join(BUILD_DIR, "test_v97_usb.img")
 ALPINE_TAR = os.path.join(BUILD_DIR, "alpine-v97.tar")
-SERIAL_LOG = os.path.join(BUILD_DIR, "v97_serial.log")
-QEMU_LOG = os.path.join(BUILD_DIR, "v97_qemu.log")
+LOG_PREFIX = os.environ.get("FIPSOS_V97_LOG_PREFIX", "v97")
+SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
+QEMU_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_qemu.log")
 QMP_PORT = 4597
-MIN_VERSION = (9, 7, 0)
+MIN_VERSION = (9, 7, 1)
 
 
 def launch_qemu_v97(web_port: int) -> subprocess.Popen:
@@ -106,7 +107,7 @@ def main() -> int:
         uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
         ver = v87.parse_version_tuple(uname_out)
         assert ver >= MIN_VERSION, f"Expected uname -r >= {MIN_VERSION}, got {ver}"
-        print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner >= v9.7.0)")
+        print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner >= v9.7.1)")
 
         # 1. Host Ring 0/3 hardening & ext2 unlink-while-open probe
         used_base = v73.parse_used_frames(qmp)
@@ -147,6 +148,28 @@ def main() -> int:
 
         st, _ = v87.http_req(web_port, "GET", "/%2e%2e%2fetc%2fmotd.txt", tok_hdr)
         assert st == 403, f"Expected 403 on percent-encoded GET traversal, got {st}"
+
+        for route in ("/%252e%252e%252fsecret", "/bad%0dname", "/bad%5cname"):
+            assert v87.http_req(web_port, "GET", route, tok_hdr)[0] == 403
+        for route in ("/bad%0", "/bad%zz", "/%ff"):
+            assert v87.http_req(web_port, "GET", route, tok_hdr)[0] == 400
+        route = "//./%61pi/status"
+        st, _ = v87.http_req(web_port, "GET", route)
+        assert st == 401, (route, st)
+        st, _ = v87.http_req(web_port, "GET", route, tok_hdr)
+        assert st == 200, (route, st)
+        assert v87.http_req(web_port, "GET", "/api/status", {
+            **tok_hdr, "Authorization": "Bearer invalid"
+        })[0] == 401
+        bearer = {"Authorization": f"Bearer {token}"}
+        assert v87.http_req(web_port, "GET", "/api/status", bearer)[0] == 200
+        for _ in range(12):
+            assert v87.http_req(web_port, "GET", "/api/status")[0] == 401
+        assert v87.http_req(web_port, "GET", "/api/status", bearer)[0] == 401
+        time.sleep(2.5)
+        assert v87.http_req(web_port, "GET", "/api/status")[0] == 401
+        assert v87.http_req(web_port, "GET", "/api/status", bearer)[0] == 200
+        print("[PASS] Malformed paths, conflicting credentials and auth cooldown recovery")
 
         v73.run_cli_cmd(qmp, "webpanel stop", "detenido", timeout=15.0)
         time.sleep(0.3)

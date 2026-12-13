@@ -2,6 +2,7 @@
 
 use alloc::{collections::BTreeMap, sync::Arc};
 use ostd::sync::SpinLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{inode_stat, split_ext2_path, walk_ino, Ext2Stat, EXT2_FS};
 use super::alloc::free_inode;
@@ -11,9 +12,9 @@ use super::inode::{
 use super::superblock::Ext2Fs;
 
 // Always take EXT2_FS before PINS, including during the final close.
-static PINS: SpinLock<BTreeMap<u32, usize>> = SpinLock::new(BTreeMap::new());
+static PINS: SpinLock<BTreeMap<u32, Arc<AtomicUsize>>> = SpinLock::new(BTreeMap::new());
 
-pub struct OpenInode(u32);
+pub struct OpenInode(u32, Arc<AtomicUsize>);
 
 impl OpenInode {
     pub fn open(path: &str) -> Result<Arc<Self>, i64> {
@@ -21,8 +22,9 @@ impl OpenInode {
         let guard = EXT2_FS.lock();
         let fs = guard.as_ref().ok_or(-19i64)?;
         let ino = walk_ino(fs, rel)?;
-        *PINS.lock().entry(ino).or_default() += 1;
-        Ok(Arc::new(Self(ino)))
+        let count = PINS.lock().entry(ino).or_default().clone();
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(Self(ino, count)))
     }
 
     pub fn number(&self) -> u32 {
@@ -75,90 +77,41 @@ impl OpenInode {
     }
 }
 
-struct DeferredUnlinkQueue {
-    slots: [u32; 128],
-    len: usize,
-    overflow: alloc::vec::Vec<u32>,
-}
-
-impl DeferredUnlinkQueue {
-    const fn new() -> Self {
-        Self {
-            slots: [0; 128],
-            len: 0,
-            overflow: alloc::vec::Vec::new(),
-        }
+// A zero count in PINS is the deferred unlink record. It is allocated on
+// open, so final close never spins, allocates, or takes a filesystem lock.
+// EXT2_FS serializes opening the same inode with removing its last pin.
+pub fn drain_deferred_open_inodes() {
+    if ostd::sync::current_cpu_spinlock_depth() != 0 || ostd::sync::current_cpu_irq_depth() != 0 {
+        return;
     }
-
-    fn push(&mut self, ino: u32) {
-        if self.len < self.slots.len() {
-            self.slots[self.len] = ino;
-            self.len += 1;
-        } else {
-            self.overflow.push(ino);
-        }
-    }
-}
-
-static DEFERRED_UNLINKS: ostd::sync::SpinLock<DeferredUnlinkQueue> =
-    ostd::sync::SpinLock::new(DeferredUnlinkQueue::new());
-
-fn release_open_inode(ino: u32) {
     let mut guard = EXT2_FS.lock();
-    let mut pins = PINS.lock();
-    let Some(count) = pins.get_mut(&ino) else {
-        return;
-    };
-    *count -= 1;
-    if *count != 0 {
-        return;
-    }
-    pins.remove(&ino);
-    drop(pins);
-    if let Some(fs) = guard.as_mut() {
-        if let Ok(mut node) = read_inode(fs, ino) {
-            if node.i_links_count == 0 {
-                let _ = remove_unlinked_inode(fs, ino, &mut node);
+    let Some(fs) = guard.as_mut() else { return };
+    let mut cursor = 0;
+    loop {
+        let pending = PINS.lock().range(cursor..)
+            .find(|(_, count)| count.load(Ordering::Acquire) == 0)
+            .map(|(&ino, _)| ino);
+        let Some(ino) = pending else { break };
+        let Ok(mut node) = read_inode(fs, ino) else {
+            ostd::scheduler::reap::set_deferred_reap_pending(true);
+            break;
+        };
+        PINS.lock().remove(&ino);
+        if node.i_links_count == 0 {
+            if let Err(e) = remove_unlinked_inode(fs, ino, &mut node) {
+                ostd::early_println!("[ext2] final unlink failed ino={} errno={}", ino, e);
             }
         }
-    }
-}
-
-/// Completa el teardown de inodos `OpenInode` cuyo `Drop` ocurrió bajo un `SpinLock` o en contexto ISR.
-pub fn drain_deferred_open_inodes() {
-    if ostd::sync::current_cpu_spinlock_depth() > 0 || ostd::sync::current_cpu_irq_depth() > 0 {
-        return;
-    }
-    loop {
-        let (local_slots, local_len, overflow) = {
-            let mut q = DEFERRED_UNLINKS.lock();
-            let len = q.len;
-            let mut buf = [0u32; 128];
-            buf[..len].copy_from_slice(&q.slots[..len]);
-            q.len = 0;
-            let ov = core::mem::take(&mut q.overflow);
-            (buf, len, ov)
-        };
-        if local_len == 0 && overflow.is_empty() {
-            break;
-        }
-        for &ino in &local_slots[..local_len] {
-            release_open_inode(ino);
-        }
-        for ino in overflow {
-            release_open_inode(ino);
-        }
+        let Some(next) = ino.checked_add(1) else { break };
+        cursor = next;
     }
 }
 
 impl Drop for OpenInode {
     fn drop(&mut self) {
-        if ostd::sync::current_cpu_spinlock_depth() > 0 || ostd::sync::current_cpu_irq_depth() > 0 {
-            DEFERRED_UNLINKS.lock().push(self.0);
+        if self.1.fetch_sub(1, Ordering::Release) == 1 {
             ostd::scheduler::reap::set_deferred_reap_pending(true);
-            return;
         }
-        release_open_inode(self.0);
     }
 }
 

@@ -28,17 +28,19 @@ static DEFERRED_FUTEX_FRAMES: [AtomicU64; MAX_DEFERRED_FUTEX] =
     [const { AtomicU64::new(0) }; MAX_DEFERRED_FUTEX];
 static DEFERRED_FUTEX_PENDING: AtomicBool = AtomicBool::new(false);
 
-fn defer_futex_frame(frame: u64) {
-    if frame == 0 {
-        return;
-    }
+// Transfer the pin only after reserving space. On saturation the waiter
+// retains its reference until the next tick or an ordinary wake.
+fn defer_futex_frame(word: FutexWord) -> Result<(), FutexWord> {
+    let frame = word.frame();
+    debug_assert_ne!(frame, 0);
     for slot in &DEFERRED_FUTEX_FRAMES {
         if slot.compare_exchange(0, frame, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            core::mem::forget(word);
             DEFERRED_FUTEX_PENDING.store(true, Ordering::Release);
-            return;
+            return Ok(());
         }
     }
-    crate::early_println!("[futex] deferred frame queue full; skipping drop of {:#x}", frame);
+    Err(word)
 }
 
 pub(crate) fn has_deferred_futex_frames() -> bool {
@@ -109,12 +111,6 @@ impl FutexWord {
 
     fn frame(&self) -> u64 {
         self.phys_addr & PTE_ADDR_MASK
-    }
-
-    fn into_raw_frame(self) -> u64 {
-        let frame = self.frame();
-        core::mem::forget(self);
-        frame
     }
 
     fn atomic(&self) -> &AtomicU32 {
@@ -361,15 +357,15 @@ pub fn wake_expired_waiters(now_tick: u64) {
         return;
     };
 
-    let mut deferred = [0u64; MAX_FUTEX_WAITERS];
-    let mut deferred_len = 0usize;
     let mut woken = 0usize;
     for w in waiters.iter_mut() {
         if w.word.is_some() && w.deadline_tick.is_some_and(|dl| now_tick >= dl) {
             let slot = w.slot;
             if let Some(word) = w.word.take() {
-                deferred[deferred_len] = word.into_raw_frame();
-                deferred_len += 1;
+                if let Err(word) = defer_futex_frame(word) {
+                    w.word = Some(word);
+                    break;
+                }
             }
             if let Some(idx) = table.iter().position(|e| e.slot == slot && e.state == TaskSlotState::Blocked) {
                 ctxs[idx].tf.rax = (-110i64) as u64; // -ETIMEDOUT
@@ -383,9 +379,6 @@ pub fn wake_expired_waiters(now_tick: u64) {
     drop(table);
     drop(waiters);
 
-    for &frame in &deferred[..deferred_len] {
-        defer_futex_frame(frame);
-    }
     if woken > 0 {
         FUTEX_WOKEN_THREADS.fetch_add(woken as u64, Ordering::Relaxed);
         let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
