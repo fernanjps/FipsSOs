@@ -220,6 +220,7 @@ def main() -> int:
 
         time.sleep(0.4)
         used_final = v73.parse_used_frames(qmp)
+        v73.assert_empty_quarantine(qmp)
         delta_total = used_final - used_base
         print(f"[INFO] UsedFr across full v9.7 suite: {used_base} -> {used_final} (delta={delta_total:+d})")
         assert delta_total == 0, f"Memory leak detected across v9.7 suite! delta={delta_total}"

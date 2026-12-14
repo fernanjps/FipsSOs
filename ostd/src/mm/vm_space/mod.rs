@@ -315,8 +315,14 @@ pub(crate) fn init_ap_cr3() {
 }
 
 pub(super) fn install_cpu_root(target: PhysAddr) {
-    CPU_VM_ROOTS[crate::arch::current_cpu_index()].store(target, Ordering::SeqCst);
-    load_cr3(target);
+    crate::arch::without_interrupts(|| {
+        let cpu = crate::arch::current_cpu_index();
+        // Cover both the retiring and incoming root until MOV CR3 has flushed
+        // the old translations. Never let the reaper free the active tree.
+        CPU_VM_ROOTS[cpu].store(u64::MAX, Ordering::SeqCst);
+        load_cr3(target);
+        CPU_VM_ROOTS[cpu].store(target, Ordering::SeqCst);
+    });
 }
 
 /// Lock-free CR3 switch used inside timer ISRs (`L0-13`) with `SeqCst` CPU root visibility.
@@ -339,8 +345,8 @@ pub(crate) fn switch_cr3(target: PhysAddr) {
             spaces.iter().any(|space| space.pml4_phys == target),
             "CR3 no registrado"
         );
+        install_cpu_root(target);
     }
-    install_cpu_root(target);
     cloning::drain_deferred_vm_destroys();
 }
 
@@ -352,8 +358,8 @@ pub fn switch_to_vm_space(token: &VmSpaceToken) {
             spaces.iter().any(|space| token.matches(space)),
             "switch_to_vm_space: token VM vencido"
         );
+        install_cpu_root(token.pml4_phys);
     }
-    install_cpu_root(token.pml4_phys);
     cloning::drain_deferred_vm_destroys();
 }
 
@@ -370,11 +376,12 @@ pub(crate) fn remote_cpus_for_cr3(target_cr3: PhysAddr, self_cpu: usize) -> Opti
 }
 
 pub(super) fn cpu_has_vm_root(cpu: usize, root: PhysAddr) -> bool {
-    CPU_VM_ROOTS[cpu].load(Ordering::SeqCst) == root
+    let active = CPU_VM_ROOTS[cpu].load(Ordering::SeqCst);
+    active == root || active == u64::MAX
 }
 
 pub(super) fn is_loaded_on_cpu(root: PhysAddr) -> bool {
-    CPU_VM_ROOTS.iter().any(|active| active.load(Ordering::Acquire) == root)
+    (0..CPU_VM_ROOTS.len()).any(|cpu| cpu_has_vm_root(cpu, root))
 }
 
 /// Allocates an isolated Ring 3 `PML4` and wraps it in an opaque verified `VmSpaceToken`.
@@ -399,6 +406,7 @@ pub(crate) fn create_process_pml4() -> Result<PhysAddr, &'static str> {
 
     // Copy Higher-Half kernel entries (256..512) under `PROCESS_VM_SPACES` so concurrent
     // `mmio::map_kernel_range` Higher-Half PML4 propagations cannot miss the newly created space.
+    let _mmio = mmio::MMIO_MAP_LOCK.lock();
     let mut spaces = PROCESS_VM_SPACES.lock();
     // SAFETY: `master_pml4_ptr` points to the live master kernel PML4 in HHDM.
     unsafe {

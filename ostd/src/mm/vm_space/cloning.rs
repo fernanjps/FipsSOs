@@ -130,7 +130,7 @@ fn reclaim_pml4_tree(pml4_phys: PhysAddr) {
                 continue;
             }
             if (pdpt_entry & PTE_HUGE) != 0 {
-                let frame = pdpt_entry & PTE_ADDR_MASK;
+                let frame = pdpt_entry & PTE_ADDR_MASK & !((1 << 30) - 1);
                 if frame != 0 && (pdpt_entry & PTE_MMIO) == 0 {
                     deallocate_contiguous_frames(frame, 512 * 512);
                 }
@@ -146,7 +146,7 @@ fn reclaim_pml4_tree(pml4_phys: PhysAddr) {
                     continue;
                 }
                 if (pd_entry & PTE_HUGE) != 0 {
-                    let frame = pd_entry & PTE_ADDR_MASK;
+                    let frame = pd_entry & PTE_ADDR_MASK & !((1 << 21) - 1);
                     if frame != 0 && (pd_entry & PTE_MMIO) == 0 {
                         deallocate_contiguous_frames(frame, 512);
                     }
@@ -359,6 +359,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
     let master_pml4_ptr = phys_to_virt(master) as *const u64;
     let generation = super::NEXT_VM_GENERATION.fetch_add(1, Ordering::Relaxed);
     {
+        let _mmio = super::mmio::MMIO_MAP_LOCK.lock();
         let mut spaces = PROCESS_VM_SPACES.lock();
         // SAFETY: Copies live Higher-Half kernel PML4 entries synchronized with `mmio.rs`.
         unsafe {

@@ -259,8 +259,8 @@ fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 
         ostd::scheduler::wake_io_waiters();
     }
     if let Some(prev) = displaced {
-        super::epoll::on_fd_closed(owner, newfd, prev.open_desc_id());
         if prev.pipe.is_some() || prev.pty.is_some() {
+            super::epoll::on_desc_possibly_closed(prev.open_desc_id());
             ostd::scheduler::wake_io_waiters();
         } else {
             if prev.eventfd.is_some() {

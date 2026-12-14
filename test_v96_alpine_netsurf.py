@@ -78,6 +78,9 @@ def query_used_frames(qmp: base.QmpClient, serial_log: str, tag: str) -> int:
     snippet = read_log(serial_log)[pos:end_pos]
     m_tot = re.search(r"MemTotal:\s+(\d+)\s+kB", snippet)
     m_free = re.search(r"MemFree:\s+(\d+)\s+kB", snippet)
+    quarantine = re.search(r"QuarantinedFr:\s+(\d+)", snippet)
+    assert quarantine and int(quarantine.group(1)) == 0, f"Invalid quarantine for {tag}:\n{snippet}"
+    print(f"[PASS] {tag} QuarantinedFr = 0")
     assert m_tot and m_free, f"Missing MemTotal/MemFree for {tag}:\n{snippet}"
     return (int(m_tot.group(1)) - int(m_free.group(1))) // 4
 

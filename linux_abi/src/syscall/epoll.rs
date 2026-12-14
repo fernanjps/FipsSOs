@@ -41,7 +41,6 @@ pub const EPOLL_CTL_DEL: u64 = 2;
 pub const EPOLL_CTL_MOD: u64 = 3;
 
 struct EpollEntry {
-    owner_slot: u64,
     revision: u64,
     events: u32,
     data: u64,
@@ -72,20 +71,8 @@ pub(super) fn remove_socket_watches(sid: u64) {
     }
 }
 
-/// Removes `epoll` watches bound to `(owner_slot, fd, desc_id)` on `close`/`dup2`/`execve`/exit
-/// so recycled FD numbers are never monitored under stale watches (`L12-01`).
-pub(crate) fn on_fd_closed(owner_slot: u64, fd: u64, desc_id: u64) {
-    let fd_i32 = fd as i32;
-    let mut instances = EPOLL_INSTANCES.lock();
-    for inst in instances.values_mut() {
-        inst.entries.retain(|&(wfd, wdesc, _), entry| {
-            !(entry.owner_slot == owner_slot && wfd == fd_i32 && wdesc == desc_id)
-        });
-    }
-}
-
 /// Removes any remaining watches for `desc_id` across all `epoll` instances once no process holds it.
-pub(super) fn on_desc_possibly_closed(desc_id: u64) {
+pub(crate) fn on_desc_possibly_closed(desc_id: u64) {
     if crate::vfs::any_process_holds_desc_id(desc_id) {
         return;
     }
@@ -194,6 +181,14 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
     } else {
         (socket.map_or(WatchSource::Descriptor, WatchSource::Socket), None)
     };
+    // Serialize registration with close/dup2. Never take the FD map under epoll.
+    let tables = crate::vfs::PROCESS_FD_MAP.lock();
+    let Some(table) = tables.get(&owner_slot) else { return -9; };
+    if table.get(fd as u64).is_none_or(|n| n.open_desc_id() != desc_id)
+        || table.get(epfd).and_then(|n| n.epoll_id) != Some(eid)
+    {
+        return -9;
+    }
     let key = (fd, desc_id, source);
     let mut instances = EPOLL_INSTANCES.lock();
     let Some(inst) = instances.get_mut(&eid) else {
@@ -209,7 +204,6 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
             inst.entries.insert(
                 key,
                 EpollEntry {
-                    owner_slot,
                     revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
                     events: ev_bits,
                     data: data_val,

@@ -1,7 +1,6 @@
 //! Shared Page Cache Frame Mapping & Direct Physical Page R/W Helpers (`ostd::mm::vm_space::shared_map`).
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::{
@@ -10,7 +9,7 @@ use super::super::{
 };
 use super::{
     active_cr3, cow_fault::lookup_user_leaf_pte_mut, mapping::map_user_4k_page_with_flags,
-    mapping::unmap_user_pages_checked, tlb, with_active_vm_space, COW_PAGE_LOCK, PTE_ADDR_MASK,
+    mapping::unmap_user_pages_checked, tlb, with_active_vm_space, COW_PAGE_LOCK,
     PTE_DIRTY, PTE_MMIO, PTE_PRESENT, PTE_PROT_NONE, PTE_SHARED, USER_SPACE_LOW_BASE,
     USER_SPACE_MAX_VADDR,
 };
@@ -73,7 +72,7 @@ pub fn map_shared_frames_to_user(
         (installed, replaced)
     });
     let acked = tlb::shootdown_tlb(cr3, user_base, num_pages);
-    retire_replaced_frames(replaced, acked);
+    replaced.retire(acked);
     if installed != aligned_size {
         let _ = unmap_user_pages_checked(user_base, installed);
         with_active_vm_space(|space| space.unmap_regions(user_base, aligned_size));
@@ -194,9 +193,9 @@ fn map_cap_pages_with_flags(
         }
         Ok((base, installed, replaced))
     })?;
-    if !replaced.is_empty() {
+    if replaced.needs_flush() {
         let acked = tlb::shootdown_tlb(cr3, base, num_pages);
-        retire_replaced_frames(replaced, acked);
+        replaced.retire(acked);
     }
     if installed != size {
         let _ = unmap_user_pages_checked(base, installed);
@@ -205,59 +204,35 @@ fn map_cap_pages_with_flags(
     Ok(base)
 }
 
-pub(super) fn retire_replaced_frames(frames: Vec<PhysAddr>, acked: bool) {
-    for frame in frames {
-        if acked {
-            deallocate_frame(frame);
-        } else {
-            tlb::quarantine_frame(frame);
-        }
-    }
-}
-
-/// Installs shared leaf PTEs and returns `(installed_bytes, replaced_old_frames)`.
-/// Any previously mapped non-MMIO leaf is collected so the caller shoots down TLB and decrements
-/// its refcount without leaking physical frames (`L0-07`).
+/// Install all shared leaves or restore the previous tree before unlocking.
 pub(super) fn install_shared_pages(
     base: VirtAddr,
     frames: impl Iterator<Item = PhysAddr>,
     writable: bool,
     executable: bool,
     flags: u64,
-) -> (usize, Vec<PhysAddr>) {
-    let _pages = COW_PAGE_LOCK.lock();
-    let cr3 = active_cr3();
-    let is_mmio = (flags & PTE_MMIO) != 0;
-    let mut installed = 0usize;
-    let mut replaced = Vec::new();
-    for frame in frames {
-        let va = base + installed as u64;
-        let prev_frame = unsafe { lookup_user_leaf_pte_mut(cr3, va) }.and_then(|ptr| {
-            let old = unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire);
-            if (old & (PTE_PRESENT | PTE_PROT_NONE)) != 0 && (old & PTE_MMIO) == 0 {
-                let f = old & PTE_ADDR_MASK;
-                (f != 0).then_some(f)
-            } else {
-                None
+) -> (usize, super::page_table::RetiredPages) {
+    let (result, retired) = super::page_table::edit_pages(|edits| {
+        let is_mmio = (flags & PTE_MMIO) != 0;
+        let mut installed = 0usize;
+        for frame in frames {
+            let va = base + installed as u64;
+            if !is_mmio && inc_frame_ref(frame) == 0 {
+                return Err("No se pudo retener el marco compartido");
             }
-        });
-        if !is_mmio && inc_frame_ref(frame) == 0 {
-            break;
-        }
-        if unsafe { map_user_4k_page_with_flags(va, frame, writable, executable, PTE_SHARED | flags) }
-            .is_err()
-        {
-            if !is_mmio {
-                deallocate_frame(frame);
+            if let Err(err) = unsafe {
+                map_user_4k_page_with_flags(edits, va, frame, writable, executable, PTE_SHARED | flags)
+            } {
+                if !is_mmio {
+                    deallocate_frame(frame);
+                }
+                return Err(err);
             }
-            break;
+            installed += PAGE_SIZE;
         }
-        if let Some(old_frame) = prev_frame {
-            replaced.push(old_frame);
-        }
-        installed += PAGE_SIZE;
-    }
-    (installed, replaced)
+        Ok(installed)
+    });
+    (result.unwrap_or(0), retired)
 }
 
 /// Inspects and clears hardware `PTE_DIRTY` (`1 << 6`) on the leaf PTE of `token` at `user_vaddr`.

@@ -73,6 +73,13 @@ impl PageCacheState {
 }
 
 static PAGE_CACHE: IoMutex<PageCacheState> = IoMutex::new(PageCacheState::new());
+// A rename changes two path identities. Use one FAT lock so opposite renames
+// cannot take two shards in opposite orders. No filesystem I/O under PAGE_CACHE.
+static FAT_IO: IoMutex<()> = IoMutex::new(());
+pub(crate) fn lock_fat_io() -> SpinLockGuard<'static, (), false> {
+    FAT_IO.lock()
+}
+
 static VM_OPERATIONS: IoMutex<()> = IoMutex::new(());
 
 /// Sharded per-inode I/O coherence locks serializing `writeback::flush_keys` against
@@ -85,6 +92,9 @@ static DEFERRED_PC_PENDING: AtomicBool = AtomicBool::new(false);
 /// Acquires the coherence lock for `(dev_id, inode_id)` (lock order: `GLOBAL_VFS`/`VM_OPERATIONS`
 /// -> `IO_COHERENCE_LOCKS` -> `PAGE_CACHE`/`EXT2_FS`).
 pub fn lock_io_coherence(dev_id: u32, inode_id: u64) -> SpinLockGuard<'static, (), false> {
+    if dev_id != DEV_EXT2 {
+        return lock_fat_io();
+    }
     let bucket = ((dev_id as u64).wrapping_mul(31) ^ inode_id) as usize % IO_COHERENCE_LOCKS.len();
     IO_COHERENCE_LOCKS[bucket].lock()
 }
@@ -112,7 +122,7 @@ pub struct PageCacheStats {
 fn fnv1a_path_ino(path: &str) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64;
     for &b in path.as_bytes() {
-        h ^= b as u64;
+        h ^= b.to_ascii_lowercase() as u64;
         h = h.wrapping_mul(0x0100_0000_01B3u64);
     }
     h.max(1)
@@ -160,26 +170,9 @@ pub fn invalidate_fat_path(path: &str) {
     }
 }
 
-/// Flushes dirty FAT32 cached pages for `path` to disk (used before `rename`).
-pub fn flush_fat_path(path: &str) {
-    if ostd::sync::current_cpu_irq_depth() != 0 {
-        return;
-    }
-    let Some((dev_id, inode_id)) = fat_raw_identity(path) else {
-        return;
-    };
-    let keys: alloc::collections::BTreeSet<PageCacheKey> = {
-        let st = PAGE_CACHE.lock();
-        let gen = st.fat_generation(dev_id, inode_id);
-        st.entries
-            .keys()
-            .copied()
-            .filter(|k| k.dev_id == dev_id && k.inode_id == inode_id && k.generation == gen)
-            .collect()
-    };
-    if !keys.is_empty() {
-        let _ = writeback::flush_keys(Some(&keys));
-    }
+pub(super) fn fat_path_generation(path: &str) -> Option<u64> {
+    let (dev, ino) = fat_raw_identity(path)?;
+    Some(PAGE_CACHE.lock().fat_generation(dev, ino))
 }
 
 #[derive(Clone)]
@@ -219,6 +212,11 @@ impl BackingFile {
 }
 
 fn get_or_load_page(key: PageCacheKey, backing: &BackingFile) -> Result<Arc<VmFrame>, i64> {
+    // Serialize the miss, disk read and insertion with direct I/O and writeback.
+    let _io = lock_io_coherence(key.dev_id, key.inode_id);
+    if key.dev_id != DEV_EXT2 && PAGE_CACHE.lock().fat_generation(key.dev_id, key.inode_id) != key.generation {
+        return Err(-116); // ESTALE
+    }
     if let Some(entry) = PAGE_CACHE.lock().entries.get(&key) {
         PC_HITS.fetch_add(1, Ordering::Relaxed);
         return Ok(Arc::clone(&entry.frame));
@@ -260,6 +258,9 @@ pub fn map_file_shared(
     } else {
         let (dev, ino) = fat_raw_identity(&node.path)?;
         let gen = PAGE_CACHE.lock().fat_generation(dev, ino);
+        if !node.matches_fat_generation(gen) {
+            return Some(Err(-116));
+        }
         ((dev, ino, gen), BackingFile::Fat(node.path.clone()))
     };
     let result = (|| {

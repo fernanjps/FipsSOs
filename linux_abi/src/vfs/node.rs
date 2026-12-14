@@ -20,6 +20,7 @@ fn next_desc_id() -> u64 {
 pub struct VfsDeviceNode {
     pub fd: u64,
     desc_id: u64,
+    pub(super) fat_generation: Option<Arc<AtomicU64>>,
     pub path: String,
     pub handle: HandleId,
     pub file_size: usize,
@@ -63,6 +64,15 @@ impl core::fmt::Debug for VfsDeviceNode {
 }
 
 impl VfsDeviceNode {
+    pub(super) fn matches_fat_generation(&self, generation: u64) -> bool {
+        self.fat_generation.as_ref().is_none_or(|g| g.load(Ordering::Acquire) == generation)
+    }
+
+    pub(super) fn stale_fat_path(&self) -> bool {
+        self.fat_generation.is_some() && super::page_cache::fat_path_generation(&self.path)
+            .is_none_or(|g| !self.matches_fat_generation(g))
+    }
+
     pub fn position(&self) -> usize { self.cursor.load(Ordering::Relaxed) }
     pub fn seek_to(&self, offset: usize) { self.cursor.store(offset, Ordering::Relaxed); }
     pub fn advance(&self, bytes: usize) { self.cursor.fetch_add(bytes, Ordering::Relaxed); }
@@ -122,6 +132,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
+            fat_generation: None,
             path,
             handle,
             file_size,
@@ -148,6 +159,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
+            fat_generation: None,
             path,
             handle: HandleId::null(),
             file_size: 0,
@@ -174,6 +186,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
+            fat_generation: None,
             path: alloc::format!("socket:[{}]", socket_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -200,6 +213,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
+            fat_generation: None,
             path: alloc::format!("anon_inode:[eventpoll:{}]", epoll_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -226,6 +240,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
+            fat_generation: None,
             path: alloc::format!("anon_inode:[perf_event:{}]", perf_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -252,6 +267,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
+            fat_generation: None,
             path: alloc::format!("unix:[{}]", unix_sock_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -278,6 +294,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
+            fat_generation: None,
             path,
             handle: HandleId::null(),
             file_size: 0,
@@ -304,6 +321,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
+            fat_generation: None,
             path: String::from(name),
             handle: HandleId::null(),
             file_size: 0,
@@ -330,6 +348,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
+            fat_generation: None,
             path: alloc::format!("pipe:[{}]", fd),
             handle: HandleId::null(),
             file_size: 0,

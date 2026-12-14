@@ -27,7 +27,8 @@ BUILD_DIR = os.path.join(REPO_DIR, "build")
 SATA_IMG = os.path.join(BUILD_DIR, "test_v84_sata.img")
 NVME_IMG = os.path.join(BUILD_DIR, "test_v84_nvme.img")
 ALPINE_TAR = os.path.join(BUILD_DIR, "alpine-v84.tar")
-SERIAL_LOG = os.path.join(BUILD_DIR, "v841_serial.log")
+LOG_PREFIX = os.environ.get("FIPSOS_V84_LOG_PREFIX", "v841")
+SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
 QMP_PORT = 4524
 MIN_VERSION = (8, 4, 0)
 
@@ -106,6 +107,7 @@ def main() -> int:
         ):
             assert marker in alp_out, f"Missing {marker} in:\n{alp_out}"
         used_after_alp = v73.parse_used_frames(qmp)
+        v73.assert_empty_quarantine(qmp)
         delta2 = used_after_alp - used_before_alp
         print(f"[INFO] UsedFr across interactive Alpine PTY session: {used_before_alp} -> {used_after_alp} (delta={delta2:+d})")
         assert delta2 == 0, f"Frame leak in Alpine PTY session! delta={delta2}"

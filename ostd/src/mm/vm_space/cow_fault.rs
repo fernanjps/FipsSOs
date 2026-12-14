@@ -91,7 +91,7 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
         let pte_ptr = lookup_user_leaf_pte_mut(cr3, page_vaddr)?;
         let atom = AtomicU64::from_ptr(pte_ptr);
         let leaf = atom.load(Ordering::Acquire);
-        if (leaf & (PTE_MMIO | PTE_PROT_NONE)) != 0 {
+        if (leaf & PTE_PROT_NONE) != 0 {
             return Some(CowChange::Unchanged);
         }
         // L0-01: Another CPU/thread in the same CR3 already resolved this CoW fault.
@@ -105,7 +105,7 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
         if (leaf & (PTE_PRESENT | PTE_USER | PTE_COW)) != (PTE_PRESENT | PTE_USER | PTE_COW) {
             return Some(CowChange::Unchanged);
         }
-        if (leaf & shared_map::PTE_CAP_RO) != 0 {
+        if (leaf & (shared_map::PTE_CAP_RO | PTE_MMIO)) != 0 {
             return Some(CowChange::Unchanged);
         }
         let old_frame = leaf & PTE_ADDR_MASK;
@@ -160,7 +160,7 @@ pub(super) fn break_private_cow_for_mprotect_locked(
         }
         if frame_refcount(old_frame) <= 1 {
             if (leaf & PTE_COW) != 0 {
-                atom.fetch_and(!PTE_COW, Ordering::AcqRel);
+                // Keep the grant until the full range passes the allocation phase.
                 COW_PROMOTIONS.fetch_add(1, Ordering::Relaxed);
                 return Some(CowChange::Promoted);
             }
@@ -172,7 +172,7 @@ pub(super) fn break_private_cow_for_mprotect_locked(
             phys_to_virt(new_frame) as *mut u8,
             PAGE_SIZE,
         );
-        let flags = (leaf & !PTE_ADDR_MASK) & !PTE_COW;
+        let flags = leaf & !PTE_ADDR_MASK;
         atom.store(new_frame | flags, Ordering::Release);
         COW_COPIES.fetch_add(1, Ordering::Relaxed);
         Some(CowChange::Replaced(old_frame))
@@ -315,6 +315,7 @@ pub fn ensure_writable_user_range(user_vaddr: VirtAddr, len: usize) -> Result<()
     let start_page = user_vaddr & !((PAGE_SIZE as u64) - 1);
     let end = user_vaddr
         .checked_add(len as u64)
+        .filter(|&end| user_vaddr >= USER_SPACE_LOW_BASE && end <= USER_SPACE_MAX_VADDR)
         .ok_or("Overflow en ensure_writable_user_range")?;
     let end_page = (end + (PAGE_SIZE as u64) - 1) & !((PAGE_SIZE as u64) - 1);
     let cr3 = active_cr3();
@@ -334,8 +335,8 @@ pub fn ensure_writable_user_range(user_vaddr: VirtAddr, len: usize) -> Result<()
                     touched_start.get_or_insert(p);
                     replaced.push(frame);
                 }
-                Some(CowChange::AlreadyWritable) | Some(CowChange::Unchanged) => {}
-                None => {
+                Some(CowChange::AlreadyWritable) => {}
+                Some(CowChange::Unchanged) | None => {
                     failed = true;
                     break;
                 }

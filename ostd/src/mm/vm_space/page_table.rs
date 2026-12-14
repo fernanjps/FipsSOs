@@ -1,11 +1,62 @@
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mm::{frame::allocate_frame, phys_to_virt, PhysAddr, VirtAddr};
 use super::{PTE_COW, PTE_PRESENT, PTE_PROT_NONE};
 
+struct Edit {
+    slot: *mut u64,
+    previous: u64,
+    on_abort: PhysAddr,
+    on_commit: PhysAddr,
+}
+
+/// Records intermediate tables and leaves in publication order. Only the
+/// transaction closure sees live slots, under COW_PAGE_LOCK.
+pub(super) struct PageEdits(Vec<Edit>);
+
+pub(super) struct RetiredPages {
+    edits: PageEdits,
+    aborted: bool,
+}
+
+impl RetiredPages {
+    pub(super) fn needs_flush(&self) -> bool {
+        self.aborted && !self.edits.0.is_empty()
+            || self.edits.0.iter().any(|e| e.on_commit != 0)
+    }
+
+    pub(super) fn retire(self, acked: bool) {
+        for edit in self.edits.0 {
+            let frame = if self.aborted { edit.on_abort } else { edit.on_commit };
+            if frame != 0 {
+                super::cow_fault::retire_cow_frame(frame, acked);
+            }
+        }
+    }
+}
+
+pub(super) fn edit_pages<T>(
+    apply: impl FnOnce(&mut PageEdits) -> Result<T, &'static str>,
+) -> (Result<T, &'static str>, RetiredPages) {
+    let _pages = super::COW_PAGE_LOCK.lock();
+    let mut edits = PageEdits(Vec::new());
+    let result = apply(&mut edits);
+    let aborted = result.is_err();
+    if aborted {
+        for edit in edits.0.iter().rev() {
+            // SAFETY: Children are restored before their parent is detached.
+            // All page-table frames remain owned through the subsequent ACK.
+            unsafe { AtomicU64::from_ptr(edit.slot) }.store(edit.previous, Ordering::Release);
+        }
+    }
+    (result, RetiredPages { edits, aborted })
+}
+
 /// Maps a single 4 KiB physical frame at `user_vaddr` in the active `CR3` 4-level page table
 /// with `PRESENT | USER` and strict `W^X` (`WRITABLE` vs `PTE_NX_BIT`) flags.
-pub(crate) unsafe fn map_user_4k_page_with_flags(
+pub(super) unsafe fn map_user_4k_page_with_flags(
+    edits: &mut PageEdits,
     user_vaddr: VirtAddr,
     frame_paddr: PhysAddr,
     writable: bool,
@@ -34,13 +85,24 @@ pub(crate) unsafe fn map_user_4k_page_with_flags(
         ((user_vaddr >> 21) & 0x1FF) as usize,
     ];
 
+    // At most three new tables and one leaf. No allocation during rollback.
+    edits.0.try_reserve(4).map_err(|_| "Sin memoria para registrar mapeo")?;
     let mut table_ptr = pml4_ptr;
     for &idx in &indices {
         // SAFETY: `table_ptr` points to a valid 4 KiB page table mapped via HHDM.
         let entry = unsafe { core::ptr::read_volatile(table_ptr.add(idx)) };
-        let next_table_paddr = if (entry & PTE_PRESENT) == 0 || (entry & PTE_HUGE) != 0 {
+        if entry & (PTE_PRESENT | PTE_HUGE) == PTE_PRESENT | PTE_HUGE {
+            return Err("No se puede reemplazar una pagina grande con una tabla");
+        }
+        let next_table_paddr = if (entry & PTE_PRESENT) == 0 {
             let new_table = allocate_frame()
                 .ok_or("Sin marco fisico para tabla de paginas")?;
+            edits.0.push(Edit {
+                slot: unsafe { table_ptr.add(idx) },
+                previous: entry,
+                on_abort: new_table,
+                on_commit: 0,
+            });
             // SAFETY: Writing intermediate PTE.
             unsafe {
                 core::ptr::write_volatile(table_ptr.add(idx), new_table | INTERMEDIATE_FLAGS);
@@ -69,6 +131,21 @@ pub(crate) unsafe fn map_user_4k_page_with_flags(
     if !executable {
         leaf_flags |= PTE_NX_BIT;
     }
+
+    let previous_frame = if old & (PTE_PRESENT | PTE_PROT_NONE) != 0 {
+        old & PTE_ADDR_MASK
+    } else {
+        0
+    };
+    // A preserved ELF boundary page keeps its original reference. Shared
+    // mappings have acquired a new reference even when both PFNs coincide.
+    let reused = extra_flags & super::PTE_SHARED == 0 && previous_frame == frame_paddr;
+    edits.0.push(Edit {
+        slot: unsafe { table_ptr.add(pt_idx) },
+        previous: old,
+        on_abort: if reused || extra_flags & super::PTE_MMIO != 0 { 0 } else { frame_paddr },
+        on_commit: if reused { 0 } else { previous_frame },
+    });
 
     // SAFETY: Writing leaf PTE and invalidating TLB entry.
     unsafe {
@@ -126,7 +203,7 @@ pub(super) unsafe fn protect_user_4k_page(
     let (set_bits, clear_bits) = if is_prot_none {
         (
             PTE_USER | PTE_PROT_NONE | PTE_NX_BIT,
-            PTE_PRESENT | PTE_WRITABLE,
+            PTE_PRESENT | PTE_WRITABLE | PTE_COW,
         )
     } else {
         (
@@ -137,7 +214,7 @@ pub(super) unsafe fn protect_user_4k_page(
             PTE_PROT_NONE
                 | PTE_WRITABLE
                 | PTE_NX_BIT
-                | if writable { PTE_COW } else { 0 },
+                | PTE_COW, // Explicit mprotect revokes the implicit CoW write grant.
         )
     };
 

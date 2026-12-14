@@ -273,15 +273,14 @@ impl FrameAllocator {
     /// Defensively rejects reserved/kernel frames (`refcount == 0`) or already-free frames without corrupting the bitmap.
     pub fn deallocate_contiguous(&mut self, base_paddr: PhysAddr, count: usize) {
         let start_frame = (base_paddr as usize) / PAGE_SIZE;
+        if base_paddr as usize % PAGE_SIZE != 0 || start_frame < MIN_ALLOCATABLE_FRAME
+            || start_frame.checked_add(count).is_none_or(|end| end > self.max_frames)
+        {
+            crate::early_println!("[ostd::mm::frame] ERROR: rango invalido {:#x} x {}", base_paddr, count);
+            return;
+        }
         let mut freed_any = false;
-        for idx in start_frame..start_frame.saturating_add(count) {
-            if idx < MIN_ALLOCATABLE_FRAME || idx >= self.max_frames {
-                crate::early_println!(
-                    "[ostd::mm::frame] ERROR: deallocate fuera de rango paddr={:#x}",
-                    (idx as u64).saturating_mul(PAGE_SIZE as u64)
-                );
-                continue;
-            }
+        for idx in start_frame..start_frame + count {
             if !self.is_frame_allocated(idx) {
                 crate::early_println!(
                     "[ostd::mm::frame] ERROR: double-free ignorado en marco libre paddr={:#x}",

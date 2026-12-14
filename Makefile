@@ -103,7 +103,7 @@ CXXFLAGS       := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack
 QEMU           := qemu-system-x86_64
 QEMU_FLAGS     := -M q35 -cpu max -smp 2 -m 512M -serial stdio -no-reboot -no-shutdown -drive id=satadisk,file=$(DISK_IMAGE),format=raw,if=none -device ide-hd,drive=satadisk,bus=ide.0 -netdev user,id=net0 -device e1000e,netdev=net0
 
-.PHONY: all build sdk_libs sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san cpp_user c_user goose_user tcc_user initramfs iso usb run netsurf_disk clean remote
+.PHONY: all build sdk_libs sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san cpp_user c_user goose_user tcc_user initramfs iso usb run netsurf_disk clean remote
 
 all: build sdk_libs cpp_user c_user goose_user tcc_user
 
@@ -219,6 +219,13 @@ v971_host_san:
 		test_v971_host.c ostd/c_src/panic_decoder.c -o $(BUILD_DIR)/test_v971_host
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v971_host
 
+v981_host_san:
+	mkdir -p $(BUILD_DIR)
+	$(CC) -std=c11 -g -O1 -Wall -Wextra -Werror -no-pie \
+		-fsanitize=address,undefined -fno-omit-frame-pointer \
+		test_v981_host.c c_std_userland/v98_fd_pc_checks.c -o $(BUILD_DIR)/test_v981_host
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v981_host
+
 c_user: sdk_libs $(SDL12_FBDEV_SO)
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) c_std_userland/posix_test.c -o $(C_STD_APP_ELF)
@@ -301,8 +308,8 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v9.8.0\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v9.8.0 Framekernel (x86_64 SMP | GPT/Limine Installer | e1000/e1000e | fips-cc)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v9.8.1\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v9.8.1 Framekernel (x86_64 SMP | GPT/Limine Installer | e1000/e1000e | fips-cc)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf

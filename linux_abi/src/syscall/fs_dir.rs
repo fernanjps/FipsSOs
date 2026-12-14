@@ -196,6 +196,7 @@ fn unlink_resolved(resolved: &str) -> i64 {
 
     // If file is on /mnt/fat0/, /mnt/nvme0/, or /disk/, delete from backing storage
     if crate::fat32::is_fat32_path(resolved) && resolved != "/mnt/fat0" && resolved != "/mnt/nvme0" && resolved != "/mnt/usb0" {
+        let _io = crate::vfs::page_cache::lock_fat_io();
         if let Err(e) = crate::fat32::unlink(resolved) {
             if e.contains("Es un directorio") {
                 return -21i64; // -EISDIR

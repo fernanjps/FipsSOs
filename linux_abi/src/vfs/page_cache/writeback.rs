@@ -68,6 +68,16 @@ pub(super) fn flush_keys(filter: Option<&BTreeSet<PageCacheKey>>) -> Result<u64,
         let mut page = [0; PAGE_SIZE];
         let backing = {
             let mut state = PAGE_CACHE.lock();
+            // A PTE can become dirty again after unlink, rename or truncate.
+            // Old mappings remain readable but must never write into a reused path.
+            if key.dev_id != super::DEV_EXT2
+                && state.fat_generation(key.dev_id, key.inode_id) != key.generation
+            {
+                if let Some(entry) = state.entries.get_mut(&key) {
+                    entry.dirty = false;
+                }
+                continue;
+            }
             let Some(entry) = state.entries.get_mut(&key) else {
                 continue;
             };

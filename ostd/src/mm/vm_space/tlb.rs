@@ -1,5 +1,6 @@
 //! Local TLB Invalidations, Monotonic SMP IPI Shootdown Engine & Drainable Frame Quarantine (`ostd::mm::vm_space::tlb`).
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use super::{active_cr3, reload_active_cr3};
 use crate::{mm::PhysAddr, mm::VirtAddr, mm::PAGE_SIZE, sync::SpinLock};
@@ -18,6 +19,7 @@ struct QuarantinedEntry {
 struct QuarantineQueue {
     entries: [QuarantinedEntry; QUARANTINE_CAPACITY],
     len: usize,
+    overflow: Vec<QuarantinedEntry>,
 }
 
 impl QuarantineQueue {
@@ -25,6 +27,7 @@ impl QuarantineQueue {
         Self {
             entries: [QuarantinedEntry { frame: 0, min_gen: 0 }; QUARANTINE_CAPACITY],
             len: 0,
+            overflow: Vec::new(),
         }
     }
 }
@@ -48,7 +51,6 @@ impl Drop for RequestGuard {
 }
 
 static TOTAL_SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
-static QUARANTINED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static SHOOTDOWN_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -128,7 +130,15 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
     }
     let generation = {
         let _request = RequestGuard;
-        let writing = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        // Never reuse an ACK value. Only REQUEST_BUSY's owner advances the sequence.
+        let writing = GENERATION.load(Ordering::SeqCst).checked_add(1)
+            .filter(|&g| g < u64::MAX).expect("TLB generation exhausted");
+        GENERATION.store(writing, Ordering::SeqCst);
+        // A frame may have been queued while waiting for REQUEST_BUSY. The local
+        // flush for this generation must happen after publication of the odd value.
+        if eff_target_cr3 == 0 && eff_num_pages == 0 {
+            flush_local_range(0, 0);
+        }
         TARGET_CR3.store(eff_target_cr3, Ordering::SeqCst);
         START_VADDR.store(start_vaddr, Ordering::SeqCst);
         PAGE_COUNT.store(eff_num_pages as u64, Ordering::SeqCst);
@@ -171,38 +181,23 @@ fn shootdown_failed() -> bool {
     false
 }
 
-/// Places a physical frame into the bounded drainable quarantine queue until a strictly subsequent
-/// all-CPU TLB shootdown succeeds across every online CPU.
+/// Keep the first 256 references allocation-free. Spill bursts into the same
+/// generation protocol, never losing ownership or releasing a frame on timeout.
 pub(crate) fn quarantine_frame(frame: PhysAddr) {
     if frame == 0 {
         return;
     }
-    let raw_gen = GENERATION.load(Ordering::SeqCst);
-    // If a shootdown is currently mid-publication (odd generation), require a generation strictly
-    // after that in-flight shootdown (`raw_gen + 1`) before freeing `frame`.
-    let min_gen = if (raw_gen & 1) != 0 { raw_gen + 1 } else { raw_gen };
-
-    let queued = {
-        let mut q = QUARANTINE_QUEUE.lock();
-        if q.len < QUARANTINE_CAPACITY {
-            let idx = q.len;
-            q.entries[idx] = QuarantinedEntry { frame, min_gen };
-            q.len += 1;
-            QUARANTINE_PENDING.store(q.len, Ordering::Release);
-            true
-        } else {
-            false
-        }
-    };
-    let live = QUARANTINED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    if !queued {
-        crate::early_println!(
-            "[ostd::tlb] WARN: cola de cuarentena llena ({}) al retener marco {:#x} (total={})",
-            QUARANTINE_CAPACITY,
-            frame,
-            live
-        );
+    let mut q = QUARANTINE_QUEUE.lock();
+    let raw = GENERATION.load(Ordering::SeqCst);
+    let entry = QuarantinedEntry { frame, min_gen: raw + (raw & 1) };
+    let idx = q.len;
+    if idx < QUARANTINE_CAPACITY {
+        q.entries[idx] = entry;
+        q.len += 1;
+    } else {
+        q.overflow.push(entry);
     }
+    QUARANTINE_PENDING.store(q.len + q.overflow.len(), Ordering::Release);
 }
 
 /// Lock-free check whether any quarantined frames are awaiting a safe all-CPU shootdown drain.
@@ -243,7 +238,15 @@ fn drain_quarantined_up_to(safe_gen: u64) {
                 }
             }
             q.len = write_idx;
-            QUARANTINE_PENDING.store(q.len, Ordering::Release);
+            // Enqueues sample GENERATION under the queue lock, so the spill
+            // is ordered. Retain the suffix belonging to later shootdowns.
+            let take = q.overflow.iter().take(batch.len() - count)
+                .take_while(|entry| entry.min_gen < safe_gen).count();
+            for entry in q.overflow.drain(..take) {
+                batch[count] = entry.frame;
+                count += 1;
+            }
+            QUARANTINE_PENDING.store(q.len + q.overflow.len(), Ordering::Release);
         }
         if count == 0 {
             break;
@@ -251,16 +254,13 @@ fn drain_quarantined_up_to(safe_gen: u64) {
         for &frame in &batch[..count] {
             crate::mm::frame::deallocate_frame(frame);
         }
-        let _ = QUARANTINED_FRAMES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            Some(cur.saturating_sub(count as u64))
-        });
     }
 }
 
 #[inline]
 pub fn tlb_quarantine_stats() -> (u64, u64) {
     (
-        QUARANTINED_FRAMES.load(Ordering::Relaxed),
+        QUARANTINE_PENDING.load(Ordering::Acquire) as u64,
         SHOOTDOWN_TIMEOUTS.load(Ordering::Relaxed),
     )
 }

@@ -2,7 +2,7 @@
 """
 FipSOs v9.8 End-to-End Verification Suite (Memory Coherence, PROT_NONE, CoW SMP,
 Drainable TLB Quarantine, ext2 page_cache Coherence & Per-Process POSIX FD Recycling):
-  1. Verifies boot banner and uname -r >= (9, 8, 0)-FipSOs in QEMU SMP (PROFILE=release).
+  1. Verifies boot banner and uname -r >= (9, 8, 1)-FipSOs in QEMU SMP (PROFILE=release).
   2. Executes /bin/v98_mm_fd_probe.elf on a mounted NVMe GPT ext2 filesystem validating:
        - mprotect(PROT_NONE): child read dies with SIGSEGV (11); parent restores RW intact + munmap
        - Multithreaded SMP CoW stress: fork() + 4 concurrent writer threads + RO->fork->RW isolation
@@ -35,7 +35,7 @@ LOG_PREFIX = os.environ.get("FIPSOS_V98_LOG_PREFIX", "v98")
 SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
 QEMU_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_qemu.log")
 QMP_PORT = 4598
-MIN_VERSION = (9, 8, 0)
+MIN_VERSION = (9, 8, 1)
 
 
 def build_nvme_ext2_disk(nvme_path: str) -> None:
@@ -142,7 +142,7 @@ def main() -> int:
         uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
         ver = v87.parse_version_tuple(uname_out)
         assert ver >= MIN_VERSION, f"Expected uname -r >= {MIN_VERSION}, got {ver}"
-        print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner >= v9.8.0)")
+        print(f"[PASS] uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner >= v9.8.1)")
 
         # Verify /mnt/ext2 mounted cleanly
         seed_out = v73.run_cli_cmd(qmp, "cat /mnt/ext2/v98_seed.txt", "FIPSOS_V98_EXT2_SEED_OK")

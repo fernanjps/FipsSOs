@@ -13,13 +13,6 @@ use super::{
     USER_SPACE_MAX_VADDR,
 };
 
-struct MappedStep {
-    page_vaddr: VirtAddr,
-    prev_pte: Option<u64>,
-    new_frame: PhysAddr,
-    reused_exclusive: bool,
-}
-
 /// Maps frames owned by a DMA buffer into the current space. Every installed
 /// PTE retains its own frame reference, independent of the buffer's lifetime.
 pub fn map_vmo_to_user_at(
@@ -87,7 +80,7 @@ pub fn map_vmo_to_user_at(
     let (installed, replaced) =
         super::shared_map::install_shared_pages(user_base, frames, writable, executable, 0);
     let acked = tlb::shootdown_tlb(active_cr3(), user_base, num_pages);
-    super::shared_map::retire_replaced_frames(replaced, acked);
+    replaced.retire(acked);
     if installed != aligned_size {
         let _ = unmap_user_pages_checked(user_base, installed);
         with_active_vm_space(|space| space.unmap_regions(user_base, aligned_size));
@@ -146,14 +139,13 @@ fn map_user_pages_with_preserve(
     let num_pages = total_aligned_bytes / PAGE_SIZE;
 
     let cr3 = active_cr3();
-    let mut steps: Vec<MappedStep> = Vec::new();
     let mut changed_existing = false;
 
-    let map_result: Result<(), &'static str> = (|| {
+    // Exclude fork and CoW faults through rollback, including previously mapped leaves.
+    let (map_result, retired) = super::page_table::edit_pages(|edits| {
         for i in 0..num_pages {
             let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
-            let _pages = super::COW_PAGE_LOCK.lock();
-            let (prev_pte, frame_paddr, reused_exclusive) =
+            let (frame_paddr, reused_exclusive) =
                 match unsafe { lookup_existing_user_4k_leaf(page_vaddr) } {
                     Some(leaf) => {
                         if (leaf & PTE_MMIO) != 0 {
@@ -161,17 +153,8 @@ fn map_user_pages_with_preserve(
                         }
                         let existing_paddr = leaf & PTE_ADDR_MASK;
                         changed_existing = true;
-                        if frame_refcount(existing_paddr) == 1 {
-                            if !preserve_existing {
-                                unsafe {
-                                    core::ptr::write_bytes(
-                                        phys_to_virt(existing_paddr) as *mut u8,
-                                        0,
-                                        PAGE_SIZE,
-                                    );
-                                }
-                            }
-                            (Some(leaf), existing_paddr, true)
+                        if preserve_existing && frame_refcount(existing_paddr) == 1 {
+                            (existing_paddr, true)
                         } else {
                             let p = allocate_frame()
                                 .ok_or("Sin marcos fisicos para mapear segmento de usuario")?;
@@ -184,82 +167,37 @@ fn map_user_pages_with_preserve(
                                     );
                                 }
                             }
-                            (Some(leaf), p, false)
+                            (p, false)
                         }
                     }
                     None => {
                         let p = allocate_frame()
                             .ok_or("Sin marcos fisicos para mapear segmento de usuario")?;
-                        (None, p, false)
+                        (p, false)
                     }
                 };
 
             if let Err(err) = unsafe {
-                map_user_4k_page_with_flags(page_vaddr, frame_paddr, writable, executable, 0)
+                map_user_4k_page_with_flags(edits, page_vaddr, frame_paddr, writable, executable, 0)
             } {
                 if !reused_exclusive {
                     deallocate_frame(frame_paddr);
                 }
                 return Err(err);
             }
-            steps.push(MappedStep {
-                page_vaddr,
-                prev_pte,
-                new_frame: frame_paddr,
-                reused_exclusive,
-            });
         }
         Ok(())
-    })();
+    });
 
-    // L0-07: Complete rollback of pages `0..k` on partial OOM/error without leaking frames.
-    if let Err(err) = map_result {
-        if !steps.is_empty() {
-            {
-                let _pages = super::COW_PAGE_LOCK.lock();
-                for step in steps.iter().rev() {
-                    if let Some(pte_ptr) =
-                        unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, step.page_vaddr) }
-                    {
-                        let atom = unsafe { AtomicU64::from_ptr(pte_ptr) };
-                        atom.store(step.prev_pte.unwrap_or(0), Ordering::Release);
-                        tlb::flush_local_page(step.page_vaddr);
-                    }
-                }
-            }
-            let acked = tlb::shootdown_tlb(cr3, page_aligned_start, steps.len());
-            for step in steps {
-                if !step.reused_exclusive {
-                    if acked {
-                        deallocate_frame(step.new_frame);
-                    } else {
-                        tlb::quarantine_frame(step.new_frame);
-                    }
-                }
-            }
-        }
-        return Err(err);
-    }
-
-    if changed_existing {
-        let acked = tlb::shootdown_tlb(cr3, page_aligned_start, num_pages);
-        for step in steps {
-            if !step.reused_exclusive {
-                if let Some(old_leaf) = step.prev_pte {
-                    let old_frame = old_leaf & PTE_ADDR_MASK;
-                    if old_frame != 0 && (old_leaf & PTE_MMIO) == 0 {
-                        if acked {
-                            deallocate_frame(old_frame);
-                        } else {
-                            tlb::quarantine_frame(old_frame);
-                        }
-                    }
-                }
-            }
-        }
-        if !acked {
-            return Err("Sin ACK SMP al remapear segmento");
-        }
+    let acked = if changed_existing || retired.needs_flush() {
+        tlb::shootdown_tlb(cr3, page_aligned_start, num_pages)
+    } else {
+        true
+    };
+    retired.retire(acked);
+    map_result?;
+    if !acked {
+        return Err("Sin ACK SMP al remapear segmento");
     }
 
     Ok((page_aligned_start, total_aligned_bytes))
@@ -307,7 +245,8 @@ pub fn map_anonymous_user_memory_at(
     if writable && executable {
         return Err("Violacion W^X en map_anonymous_user_memory_at");
     }
-    let aligned_size = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    let aligned_size = len.div_ceil(PAGE_SIZE).checked_mul(PAGE_SIZE)
+        .ok_or("Longitud anonima fuera de rango")?;
 
     let base_vaddr = if target_vaddr != 0 {
         if (target_vaddr as usize) % PAGE_SIZE != 0
@@ -557,4 +496,4 @@ pub fn protect_user_segment(
     Ok(())
 }
 
-pub(crate) use super::page_table::map_user_4k_page_with_flags;
+pub(super) use super::page_table::map_user_4k_page_with_flags;

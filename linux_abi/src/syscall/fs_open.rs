@@ -25,10 +25,18 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
     let slot = ostd::scheduler::active_slot();
     if let Some(res) = crate::vfs::pty::try_open_pty_node(resolved, flags) {
         return match res {
-            Ok(node) => match install_lowest_process_fd(slot, node) {
-                Ok(fd) => fd as i64,
-                Err(e) => e,
-            },
+            Ok(node) => {
+                let endpoint = node.pty;
+                match install_lowest_process_fd(slot, node) {
+                    Ok(fd) => fd as i64,
+                    Err(e) => {
+                        if let Some(ep) = endpoint {
+                            crate::vfs::pty::dec_ref(ep);
+                        }
+                        e
+                    }
+                }
+            }
             Err(e) => e,
         };
     }
@@ -49,9 +57,10 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
             // Detach staging node from `GLOBAL_VFS.devices` so per-process FDs never collide globally.
             let maybe_node = vfs.remove_device_node(tmp_id);
             drop(vfs);
-            let Some(node) = maybe_node else {
+            let Some(mut node) = maybe_node else {
                 return -9;
             };
+            node.flags = (node.flags & !0x80000) | (flags & 0x80000);
             match install_lowest_process_fd(slot, node.clone()) {
                 Ok(proc_fd) => proc_fd as i64,
                 Err(e) => {

@@ -8,7 +8,7 @@ use super::super::{
 };
 use crate::sync::SpinLock;
 
-static MMIO_MAP_LOCK: SpinLock<()> = SpinLock::new(());
+pub(super) static MMIO_MAP_LOCK: SpinLock<()> = SpinLock::new(());
 
 /// Reads the cache selector of an existing HHDM alias in `MASTER_KERNEL_PML4` as bits for a 4 KiB PTE.
 pub(super) fn kernel_alias_cache_flags(phys: PhysAddr) -> Option<u64> {
@@ -82,6 +82,7 @@ fn map_kernel_range(phys_addr: PhysAddr, size_bytes: usize, firmware: bool) -> O
     let num_pages = page_offset.saturating_add(size_bytes).div_ceil(PAGE_SIZE).max(1);
 
     let mut need_shootdown = false;
+    let mut retired = Vec::new();
     let map_ok = {
         let _mmio_guard = MMIO_MAP_LOCK.lock();
         let master_cr3 = super::master_kernel_cr3();
@@ -239,7 +240,7 @@ fn map_kernel_range(phys_addr: PhysAddr, size_bytes: usize, firmware: bool) -> O
                 }
                 for &(slot, prev, table_frame) in alloc_tables.iter().rev() {
                     core::ptr::write_volatile(slot, prev);
-                    deallocate_frame(table_frame);
+                    retired.push(table_frame);
                 }
             }
             super::tlb::flush_local_range(phys_to_virt(phys_page_start), num_pages);
@@ -254,6 +255,14 @@ fn map_kernel_range(phys_addr: PhysAddr, size_bytes: usize, firmware: bool) -> O
     };
 
     if !map_ok {
+        let acked = super::tlb::shootdown_tlb(0, 0, 0);
+        for frame in retired {
+            if acked {
+                deallocate_frame(frame);
+            } else {
+                super::tlb::quarantine_frame(frame);
+            }
+        }
         return None;
     }
 

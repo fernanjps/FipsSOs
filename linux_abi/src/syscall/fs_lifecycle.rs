@@ -36,9 +36,7 @@ pub(super) fn release_closed_fd_node(node: VfsDeviceNode) -> Result<(), i64> {
 /// invalidates stale `epoll` watches, and releases the underlying description if unreferenced.
 pub fn sys_close(fd: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
-    let owner = ostd::scheduler::slot_fd_owner(slot);
     if let Some(node) = remove_process_fd(slot, fd) {
-        super::epoll::on_fd_closed(owner, fd, node.open_desc_id());
         return match release_closed_fd_node(node) {
             Ok(()) => 0,
             Err(e) => e,

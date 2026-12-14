@@ -418,6 +418,7 @@ def main() -> int:
 
             v73.run_cli_cmd(qmp, "sync", "fipsos:/#", timeout=15.0)
             used_after_git = v73.parse_used_frames(qmp)
+            v73.assert_empty_quarantine(qmp)
             delta_git = used_after_git - used_before_git
             print(f"[INFO] UsedFr across real Alpine git session: {used_before_git} -> {used_after_git} (delta={delta_git:+d})")
             assert delta_git == 0, f"Frame leak across real Alpine git session! delta={delta_git}"

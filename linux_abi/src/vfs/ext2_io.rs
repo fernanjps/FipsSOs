@@ -129,7 +129,6 @@ pub fn open_ext2_direct(
                 return Err(-17); // -EEXIST
             }
             if (flags & O_TRUNC) != 0 && (flags & O_ACCMODE) != 0 {
-                crate::ext2::write_file_with_mode(path, 0, &[], false, true, mode as u16)?;
                 0usize
             } else {
                 st.size as usize
@@ -153,7 +152,7 @@ pub fn open_ext2_direct(
     node.flags = flags;
     node.seek_to(if (flags & O_APPEND) != 0 { file_size } else { 0 });
     if flags & O_TRUNC != 0 && flags & O_ACCMODE != 0 {
-        super::page_cache::resize_ext2(node.ext2_inode.as_ref().ok_or(-9i64)?, 0);
+        truncate_ext2_inode(path, node.ext2_inode.as_ref().ok_or(-9i64)?, 0)?;
     }
     vfs.devices_insert(fd, node);
     Ok(fd)

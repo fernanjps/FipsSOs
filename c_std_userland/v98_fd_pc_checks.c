@@ -16,7 +16,33 @@
 
 int v98_fail(const char *msg);
 
+/* Also linked into the ASan/UBSan host suite as a Linux reference check. */
+int check_dup_lifetime(void) {
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) != 0) return v98_fail("pipe2 CLOEXEC");
+    int alias = dup(p[0]);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = 981};
+    if (alias < 0 || ep < 0 || fcntl(p[0], F_GETFD) != FD_CLOEXEC ||
+        fcntl(alias, F_GETFD) != 0 || fcntl(alias, F_SETFD, FD_CLOEXEC) != 0 ||
+        dup2(p[0], alias) != alias || fcntl(alias, F_GETFD) != 0 ||
+        dup2(p[0], p[0]) != p[0] || fcntl(p[0], F_GETFD) != FD_CLOEXEC)
+        return v98_fail("dup2 CLOEXEC per descriptor");
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev) || close(p[0]) ||
+        dup2(p[1], p[0]) != p[0] || write(p[1], "X", 1) != 1)
+        return v98_fail("recycle watched descriptor");
+    struct epoll_event out = {0};
+    if (epoll_wait(ep, &out, 1, 0) != 1 || out.data.u64 != 981 ||
+        close(alias) || epoll_wait(ep, &out, 1, 0) != 0)
+        return v98_fail("epoll lifetime across dup/last close");
+    close(p[0]);
+    close(p[1]);
+    close(ep);
+    return 0;
+}
+
 int test_posix_fd_recycling(void) {
+    if (check_dup_lifetime()) return 1;
     /* 3a: close(1); dup(pipe_wr) MUST return 1 */
     int saved_out = dup(1);
     if (saved_out < 3) return v98_fail("dup(1) returned invalid saved fd");
@@ -61,6 +87,16 @@ int test_posix_fd_recycling(void) {
     }
     char a[8] = {0}, b[8] = {0}, full[16] = {0};
     ssize_t ra = read(f1, a, 8);
+    pid_t reader = fork();
+    if (reader == 0) {
+        char byte;
+        _exit(read(f2, &byte, 1) == 1 ? 0 : 1);
+    }
+    int status;
+    if (reader < 0 || waitpid(reader, &status, 0) != reader ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        lseek(f1, 0, SEEK_CUR) != 9 || lseek(f1, 8, SEEK_SET) != 8)
+        return v98_fail("fork did not share offset");
     ssize_t rb = read(f2, b, 8);
     close(f1);
     close(f2);

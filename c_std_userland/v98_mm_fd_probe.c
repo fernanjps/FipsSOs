@@ -86,6 +86,15 @@ static int test_prot_none(void) {
         return v98_fail("mprotect(PROT_NONE) failed");
     }
 
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return v98_fail("pipe for uaccess");
+    if (write(pipefd[1], page, 1) != -1 || errno != EFAULT ||
+        write(pipefd[1], "x", 1) != 1 ||
+        read(pipefd[0], page, 1) != -1 || errno != EFAULT)
+        return v98_fail("PROT_NONE uaccess must return EFAULT");
+    close(pipefd[0]);
+    close(pipefd[1]);
+
     fflush(stdout);
     pid_t pid = fork();
     if (pid < 0) {
@@ -93,7 +102,7 @@ static int test_prot_none(void) {
         return v98_fail("fork for PROT_NONE child failed");
     }
     if (pid == 0) {
-        volatile uint8_t v = page[0];
+        volatile uint8_t v = *(volatile uint8_t *)page;
         (void)v;
         _exit(99);
     }
@@ -122,6 +131,16 @@ static int test_prot_none(void) {
         munmap(page, 4096);
         return v98_fail("restored page not writable");
     }
+    // fork creates a CoW write grant. An explicit read-only mprotect must revoke it.
+    pid = fork();
+    if (pid == 0) {
+        if (mprotect(page, 4096, PROT_READ) != 0) _exit(97);
+        *(volatile uint8_t *)page = 1;
+        _exit(98);
+    }
+    if (pid < 0 || waitpid(pid, &status, 0) != pid ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != 11)
+        return v98_fail("read-only child retained CoW write access");
     if (munmap(page, 4096) != 0) return v98_fail("munmap after PROT_NONE restore failed");
 
     void *direct_none = mmap(NULL, 8192, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

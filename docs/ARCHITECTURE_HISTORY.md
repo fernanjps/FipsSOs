@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v9.8)
+# FipSOs Architecture & Phase History (v0.1 – v9.8.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v9.8)
+## 3. Phase History (v6.0 – v9.8.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -609,12 +609,36 @@ de esa sonda y de una sesión interactiva de Alpine.
 - **Sonda `/bin/v98_mm_fd_probe.elf`, Identidad `9.8.0-FipSOs` y Verificación E2E:**
   - Actualizada la identidad activa a `9.8.0-FipSOs` (`uname -r`, banners, franja del framebuffer, escritorio, Panel Web, `limine.conf`, `limine_installed.conf`, `test_v941_host.c`) y añadida la suite QEMU SMP `test_v98_mm_fd_hardening.py` validando `PROT_NONE`, estrés CoW SMP multihilo, reciclaje POSIX de FDs (`close(1); dup`, 2 000 ciclos, `select()`, `epoll`, aislamiento `dup2(0, 1024)`), coherencia `page_cache` en `ext2` y reutilización de huecos `mmap`/`MAP_FIXED` con `UsedFr delta = +0 frames`.
 
+### v9.8.1 — Cierre del saneamiento de cimientos, bloque 2
+
+- **Memoria física y heap.** Se rechazan rangos de liberación desalineados o fuera del mapa antes de tocar el bitmap. Se conserva el rechazo de referencias nulas y saturadas. Al liberar, el heap comprueba los límites de `AllocHeader`, los fragmentos absorbidos y la ausencia de solapamiento antes de fusionar ambos vecinos.
+- **TLB y VM.** La cuarentena conserva las primeras 256 referencias en almacenamiento fijo y admite excedentes en el heap. El drenaje exige un ACK global posterior a la inserción. El cambio de CR3 mantiene protegida la raíz saliente hasta completar la carga. La copia del Higher-Half se coordina con el mapeo MMIO y las tablas retiradas al revertir un error esperan la invalidación SMP.
+- **CoW y permisos.** Si falta memoria, el kernel restaura las hojas y desconecta las tablas intermedias nuevas en orden inverso, bajo el mismo bloqueo que los fallos CoW. La liberación espera el ACK del TLB. Un `mprotect` explícito retira la autorización implícita de escritura CoW, incluso al pasar a `PROT_NONE` (bit 54). La sonda verifica `EFAULT` en lectura y escritura de búferes protegidos y `SIGSEGV` al escribir en una página de solo lectura tras `fork`.
+- **FD y epoll.** `O_CLOEXEC` pertenece al descriptor. El cursor y `open_desc_id` se comparten entre duplicados y tras `fork`. Una suscripción sobrevive mientras siga abierta la descripción original y no se redirige a otro archivo al reciclar el número de FD.
+- **Caché.** Los fallos de caché ext2 y el truncado al abrir usan el mismo bloqueo por inodo que la E/S y la escritura diferida. FAT32 serializa los cambios de ruta con la escritura diferida y vuelve a comprobar la generación antes de escribir. Se conserva el prefijo modificado por `MAP_SHARED` al truncar.
+- **Verificación.** `v981_host_san` combina modelos aritméticos de alineación y generaciones con la prueba de duplicación y epoll que también ejecuta el invitado. `tools/run_qa.sh` incorpora esta suite y la sonda SMP de v9.8. La identidad publicada es `9.8.1-FipSOs`.
+
+En las rutas auditadas, `VM_OPERATIONS` precede a `GLOBAL_VFS` cuando hacen falta ambos. La E/S directa y la escritura diferida adquieren el bloqueo de coherencia antes de acceder a la caché o al sistema de archivos. El writeback copia la página y conserva su referencia antes de soltar `PAGE_CACHE` para escribir en disco. La tabla de FD se libera antes de finalizar los cierres en VFS. La validación de `epoll_ctl` adquiere `PROCESS_FD_MAP` antes de la tabla de instancias. El sondeo suelta la tabla de instancias antes de buscar descriptores.
+
+El cierre pasó ambos perfiles de `cargo check` con `-D warnings`, la imagen USB release con `-Werror` y las diez suites host ASan/UBSan. En QEMU SMP de dos CPU, las seis suites terminaron con `UsedFr delta = +0 frames` y `QuarantinedFr = 0`.
+
+| Suite | Medición de marcos usados en la imagen release |
+| --- | --- |
+| v9.8, memoria y FD | Dos ejecuciones independientes con delta +0 |
+| v9.7, Ring 0 | 9 221 → 9 221 |
+| v9.6, NetSurf | 9 214 → 9 214 en TTY y escritorio, 9 209 → 9 209 sin disco |
+| v8.8, Git POSIX | 9 209 → 9 209 |
+| v8.5, escritorio y HDA | 9 234 → 9 234 |
+| v8.4, PTY interactiva | 13 705 → 13 705 |
+
+La inyección de OOM y el drenaje de 513 referencias se comprobaron por separado en host con tablas y confirmaciones simuladas. Las pruebas SMP no fuerzan la pérdida física de una IPI. FAT32 identifica las generaciones por ruta y no conserva una identidad de inodo a través de un cambio de nombre.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 
 1. **No IOMMU / VT-d DMA Isolation:** `TensorMacBuffer` + `FfiJail::run_tensor_mac` (`ostd/src/ffi_jail.rs`) provides exclusive Rust-borrowed staging buffers and XSAVE64 state save/restore for C FFI calls, but invoked C code and PCIe bus-mastering DMA devices remain inside the Layer 0 Trusted Computing Base (TCB).
 2. **Non-Preemptible SpinLocks in Ring 0:** Kernel subsystems synchronize with IRQ-safe spinlocks (`SpinLockIrqSave`) rather than adaptive sleep mutexes or epoch RCU; lock acquisition never crosses blocking I/O or scheduler yield boundaries.
-3. **No Disk Swap or OOM Eviction:** Pages whose SMP TLB shootdown ACK times out are held in a bounded drainable quarantine queue (`QuarantinedFr` in `/proc/meminfo`) and reclaimed automatically after the next successful all-CPU shootdown (`v9.8`); disk swap-out is not implemented.
+3. **No Disk Swap or OOM Eviction.** Pages awaiting a global TLB acknowledgement appear as `QuarantinedFr` in `/proc/meminfo`. The first 256 slots are preallocated. Larger bursts require kernel heap space. Disk swap-out is unavailable.
 4. **`SCM_RIGHTS` Over POSIX `sendmsg`:** `sys_sendmsg` validates `msghdr`/`iovec` scatter-gather buffers honestly and returns `-EOPNOTSUPP` (`-95`) when non-zero ancillary `msg_controllen` is passed; capability object transfer across tasks uses `SYS_FIPS_CAP = 501` (`Channel::send_transferred`/`recv_transferred`).
 5. **`aarch64` Multi-Arch Parity:** `ostd/src/arch/aarch64` provides structural compilation parity stubs (`serial`, `syscall`, `topology`, `perf`, `entropy`), while active hardware execution (`MM`, `SMP`, `XSAVE64`, `PCIe/MSI`) targets `x86_64`.

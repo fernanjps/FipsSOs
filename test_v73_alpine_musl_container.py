@@ -269,6 +269,13 @@ def run_cli_cmd(qmp: base.QmpClient, cmd: str, expected: str | None = None, time
     return out
 
 
+def assert_empty_quarantine(qmp: base.QmpClient) -> None:
+    text = run_cli_cmd(qmp, "cat /proc/meminfo", "QuarantinedFr:", timeout=15.0)
+    match = re.search(r"QuarantinedFr:\s+(\d+)", text)
+    assert match and int(match.group(1)) == 0, f"Invalid quarantine:\n{text}"
+    print("[PASS] QuarantinedFr = 0")
+
+
 def parse_used_frames(qmp: base.QmpClient) -> int:
     txt = run_cli_cmd(qmp, "cat /sys/fipsos/hwmon", "Memoria Fisica:", timeout=10.0)
     m = re.search(r"KiB Usados \((\d+) frames\)", txt)

@@ -363,6 +363,9 @@ pub(crate) fn close_process_pipes(owner_slot: u64) -> bool {
         }
         super::flock::prune_closed_locks(&map) || closed
     };
+    for node in &dropped {
+        crate::syscall::epoll::on_desc_possibly_closed(node.open_desc_id());
+    }
     drop(dropped);
     wake
 }
@@ -518,10 +521,7 @@ pub fn close_cloexec_fds(slot: u64) -> Vec<VfsDeviceNode> {
     let released = super::flock::prune_closed_locks(&map);
     drop(map);
     for node in &dropped_pipes {
-        crate::syscall::epoll::on_fd_closed(slot, node.fd, node.open_desc_id());
-    }
-    for node in &closed {
-        crate::syscall::epoll::on_fd_closed(slot, node.fd, node.open_desc_id());
+        crate::syscall::epoll::on_desc_possibly_closed(node.open_desc_id());
     }
     drop(dropped_pipes);
     if wake_pipe || released || closed.iter().any(|node| node.eventfd.is_some()) {
@@ -558,10 +558,7 @@ pub fn cleanup_process_fds(slot: u64) -> Vec<VfsDeviceNode> {
         wake_pipe |= super::flock::prune_closed_locks(&map);
     }
     for node in &dropped {
-        crate::syscall::epoll::on_fd_closed(slot, node.fd, node.open_desc_id());
-    }
-    for node in &orphans {
-        crate::syscall::epoll::on_fd_closed(slot, node.fd, node.open_desc_id());
+        crate::syscall::epoll::on_desc_possibly_closed(node.open_desc_id());
     }
     drop(dropped);
     crate::ext2::drain_deferred_open_inodes();

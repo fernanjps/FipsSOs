@@ -68,18 +68,20 @@ pub(super) fn poll_fd_checked(
     if fd < 0 {
         return Some(0);
     }
-    let Some(node) = get_process_node(slot, fd as u64) else {
-        return if expected_desc_id.is_some() {
-            None
-        } else {
-            Some(POLLNVAL)
-        };
+    let current = get_process_node(slot, fd as u64);
+    let node = if let Some(id) = expected_desc_id {
+        // A watch survives close of the registered number while dup/fork still
+        // owns this description. Never poll the replacement at a recycled fd.
+        current.filter(|n| n.open_desc_id() == id).or_else(|| {
+            crate::vfs::PROCESS_FD_MAP.lock().values()
+                .flat_map(|table| table.values())
+                .find(|n| n.open_desc_id() == id).cloned()
+        })?
+    } else if let Some(node) = current {
+        node
+    } else {
+        return Some(POLLNVAL);
     };
-    if let Some(want_desc) = expected_desc_id {
-        if node.open_desc_id() != want_desc {
-            return None;
-        }
-    }
 
     if let Some(sid) = node.socket_id {
         return Some(ostd::net::socket_poll_events(sid));

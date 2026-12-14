@@ -234,8 +234,7 @@ pub fn ensure_user_exec_trampoline(tramp_vaddr: VirtAddr, code: &[u8]) -> Result
         core::ptr::copy_nonoverlapping(code.as_ptr(), frame_virt, code.len());
     }
 
-    let install_res = {
-        let _guard = COW_PAGE_LOCK.lock();
+    let (install_res, retired) = super::page_table::edit_pages(|edits| {
         if let Some(leaf_ptr) = unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, tramp_vaddr) } {
             let leaf = unsafe { AtomicU64::from_ptr(leaf_ptr) }.load(Ordering::Acquire);
             if (leaf & (PTE_PRESENT | PTE_USER)) == (PTE_PRESENT | PTE_USER)
@@ -243,14 +242,19 @@ pub fn ensure_user_exec_trampoline(tramp_vaddr: VirtAddr, code: &[u8]) -> Result
                 && (leaf & PTE_NX_BIT) == 0
             {
                 Ok(false)
+            } else if leaf & (PTE_PRESENT | super::PTE_PROT_NONE) != 0 {
+                Err("Trampolin de senales ocupado")
             } else {
-                unsafe { map_user_4k_page_with_flags(tramp_vaddr, frame, false, true, 0) }
+                unsafe { map_user_4k_page_with_flags(edits, tramp_vaddr, frame, false, true, 0) }
                     .map(|()| true)
             }
         } else {
-            unsafe { map_user_4k_page_with_flags(tramp_vaddr, frame, false, true, 0) }.map(|()| true)
+            unsafe { map_user_4k_page_with_flags(edits, tramp_vaddr, frame, false, true, 0) }.map(|()| true)
         }
-    };
+    });
+    if retired.needs_flush() {
+        retired.retire(tlb::shootdown_tlb(cr3, tramp_vaddr, 1));
+    }
 
     match install_res {
         Ok(true) => {

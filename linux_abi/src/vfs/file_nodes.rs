@@ -17,6 +17,7 @@ impl CapabilityVfs {
             return Err(-2i64);
         }
 
+        let _io = (!is_ext2).then(super::page_cache::lock_fat_io);
         let read_res = if is_ext2 {
             crate::ext2::read_file_all(path)
         } else {
@@ -32,6 +33,7 @@ impl CapabilityVfs {
                         crate::ext2::write_file(path, 0, &[], true, true)?;
                     } else {
                         crate::fat32::write_file(path, &[]).map_err(|_| -5i64)?;
+                        super::page_cache::invalidate_fat_path(path);
                     }
                     alloc::vec::Vec::new()
                 } else {
@@ -68,6 +70,8 @@ impl CapabilityVfs {
         let fd = self.alloc_fd();
         let mut node = VfsDeviceNode::new_vmo(fd, alloc::string::String::from(path), file_handle, file_size, false);
         node.flags = flags;
+        node.fat_generation = super::page_cache::fat_path_generation(path)
+            .map(|gen| Arc::new(core::sync::atomic::AtomicU64::new(gen)));
         node.seek_to(if (flags & O_APPEND) != 0 { file_size } else { 0 });
         self.devices.insert(fd, node);
         Ok(fd)
@@ -183,6 +187,10 @@ impl CapabilityVfs {
         }
         let entry = self.handle_table.get(node.handle, Rights::READ).map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
+        let _io = is_fat.then(super::page_cache::lock_fat_io);
+        if node.stale_fat_path() {
+            return Ok(());
+        }
         let mut buf = alloc::vec![0u8; node.file_size];
         if node.file_size > 0 {
             vmo.read(0, &mut buf).map_err(|_| -22i64)?;
@@ -210,7 +218,7 @@ impl CapabilityVfs {
             .unwrap_or((node.file_size, node.dirty));
         if node.dirty || shared_dirty {
             let mut eff = node.clone();
-            eff.file_size = shared_sz.max(node.file_size);
+            eff.file_size = shared_sz;
             self.flush_backing_node(&eff)?;
             self.shared_vmo_state.insert(node.handle.raw(), (eff.file_size, false));
             node.file_size = eff.file_size;
@@ -257,6 +265,18 @@ impl CapabilityVfs {
         if new_len > vmo.size_bytes() {
             return Err(-27i64); // -EFBIG
         }
+        let _io = node.fat_generation.as_ref().map(|_| super::page_cache::lock_fat_io());
+        if node.stale_fat_path() {
+            return Err(-116);
+        }
+        if node.fat_generation.is_some() {
+            let mut data = alloc::vec![0u8; new_len];
+            let keep = new_len.min(old_len);
+            vmo.read(0, &mut data[..keep]).map_err(|_| -22i64)?;
+            super::page_cache::overlay_read(&node_path, 0, &mut data[..keep]);
+            crate::fat32::write_file(&node_path, &data).map_err(|_| -5i64)?;
+            vmo.write(0, &data).map_err(|_| -22i64)?;
+        }
         if new_len > old_len {
             let zeros = alloc::vec![0u8; new_len - old_len];
             vmo.write(old_len, &zeros).map_err(|_| -22i64)?;
@@ -277,6 +297,9 @@ impl CapabilityVfs {
         }
         if crate::fat32::is_fat32_path(&node_path) {
             super::page_cache::invalidate_fat_path(&node_path);
+            if let (Some(gen), Some(current)) = (&node.fat_generation, super::page_cache::fat_path_generation(&node_path)) {
+                gen.store(current, core::sync::atomic::Ordering::Release);
+            }
         }
         Ok(())
     }
@@ -314,8 +337,9 @@ impl CapabilityVfs {
             return super::ext2_io::truncate_ext2_inode(&norm, &inode, new_len);
         }
         if is_fat {
-            super::page_cache::flush_fat_path(&norm);
+            let _io = super::page_cache::lock_fat_io();
             let mut data = crate::fat32::read_file(&norm).map_err(|_| -2i64)?;
+            super::page_cache::overlay_read(&norm, 0, &mut data);
             data.resize(new_len, 0);
             crate::fat32::write_file(&norm, &data).map_err(|_| -5i64)?;
             super::page_cache::invalidate_fat_path(&norm);
@@ -420,7 +444,10 @@ impl CapabilityVfs {
         }
         let write_start = node.position();
         vmo.write(write_start, &src[..to_write]).map_err(|_| -22i64)?;
-        super::page_cache::overlay_write(&node.path, write_start, &src[..to_write]);
+        let _io = node.fat_generation.as_ref().map(|_| super::page_cache::lock_fat_io());
+        if !node.stale_fat_path() {
+            super::page_cache::overlay_write(&node.path, write_start, &src[..to_write]);
+        }
         node.advance(to_write);
         node.file_size = base_size.max(node.position());
         node.dirty = true;
@@ -472,7 +499,10 @@ impl CapabilityVfs {
         let to_read = dst.len().min(total_sz - start_off);
         if to_read > 0 {
             vmo.read(start_off, &mut dst[..to_read]).map_err(|_| -22i64)?;
-            super::page_cache::overlay_read(&node.path, start_off, &mut dst[..to_read]);
+            let _io = node.fat_generation.as_ref().map(|_| super::page_cache::lock_fat_io());
+            if !node.stale_fat_path() {
+                super::page_cache::overlay_read(&node.path, start_off, &mut dst[..to_read]);
+            }
             node.advance(to_read);
         }
         Ok(to_read)
@@ -504,7 +534,7 @@ impl CapabilityVfs {
             .remove(&node.handle.raw())
             .unwrap_or((node.file_size, node.dirty));
         let mut effective = node.clone();
-        effective.file_size = shared_sz.max(node.file_size);
+        effective.file_size = shared_sz;
         effective.dirty = node.dirty || shared_dirty;
         let flush_res = if effective.dirty {
             self.flush_backing_node(&effective)

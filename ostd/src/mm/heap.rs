@@ -159,13 +159,22 @@ impl FreeListHeap {
         null_mut()
     }
 
-    pub unsafe fn deallocate(&mut self, ptr: *mut u8, _layout: Layout) {
+    /// # Safety
+    /// A non-null pointer must refer to a live allocation with its original layout.
+    pub unsafe fn deallocate(&mut self, ptr: *mut u8, layout: Layout) {
         if ptr.is_null() {
             return;
         }
         let header_ptr = (ptr as usize - HEADER_SIZE) as *const AllocHeader;
         // SAFETY: Every pointer returned by `allocate` is preceded by an aligned `AllocHeader`.
         let (block_addr, size) = unsafe { ((*header_ptr).chunk_start, (*header_ptr).chunk_size) };
+        let header = header_ptr as usize;
+        let end = block_addr.checked_add(size).expect("Invalid heap chunk");
+        let payload_end = (ptr as usize).checked_add(align_up(layout.size().max(1), BLOCK_ALIGN))
+            .expect("Invalid heap layout");
+        assert!(block_addr % BLOCK_ALIGN == 0 && size % BLOCK_ALIGN == 0
+            && block_addr <= header && header - block_addr < MIN_BLOCK_SIZE
+            && payload_end <= end && end - payload_end < MIN_BLOCK_SIZE);
         // SAFETY: Reclaims the full chunk including absorbed front/back tails for full coalescing.
         unsafe {
             self.insert_free_block(block_addr, size);
@@ -188,6 +197,9 @@ impl FreeListHeap {
             current = unsafe { (*current).next };
         }
 
+        // Reject overlapping chunks before overwriting any free-list links.
+        assert!(current.is_null() || block_addr + size <= current as usize);
+        assert!(prev.is_null() || prev as usize + unsafe { (*prev).size } <= block_addr);
         // SAFETY: `new_block` points to the freed chunk of at least `MIN_BLOCK_SIZE` bytes.
         unsafe {
             (*new_block).size = size;
