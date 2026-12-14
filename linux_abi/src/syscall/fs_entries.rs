@@ -115,7 +115,8 @@ fn write_dirent64(
     name: &str,
 ) -> Result<Option<usize>, i64> {
     let raw_bytes = name.as_bytes();
-    let name_len = raw_bytes.len().min(NAME_MAX);
+    let name_len = raw_bytes.len();
+    if name_len > NAME_MAX { return Err(-36); }
     let reclen = ((19 + name_len + 1 + 7) & !7) as u16;
     if written + (reclen as usize) > count {
         return if written == 0 { Err(-22) } else { Ok(None) };
@@ -138,10 +139,8 @@ fn write_dirent64(
 /// Uses real on-disk byte offsets on `ext2` and an immutable per-FD snapshot on RAM/FAT32/pts/diskfs
 /// so concurrent `unlink` during iteration (`rm -rf`) deletes 100% of entries in a single pass.
 pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
-    if count == 0 {
-        return 0;
-    }
-    if validate_user_buffer(dirp_addr, count.min(65536), true).is_err() {
+    if count == 0 { return -22; }
+    if dirp_addr.checked_add(count as u64).is_none() || validate_user_buffer(dirp_addr, count.min(65536), true).is_err() {
         return -14; // -EFAULT
     }
     let slot = ostd::scheduler::active_slot();

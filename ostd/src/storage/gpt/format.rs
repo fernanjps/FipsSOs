@@ -164,6 +164,11 @@ pub fn init_gpt_single_partition_if_blank(dev: BlockDeviceId) -> Result<Option<B
         return Ok(None);
     }
 
+    // A missing primary is not evidence that the disk is blank.
+    let mut last = [0u8; BLOCK_SECTOR_SIZE];
+    read_device_sectors_cached(dev, total_sectors - 1, 1, &mut last)?;
+    if last.iter().any(|&b| b != 0) { return Ok(None); }
+
     let mut pmbr = [0u8; BLOCK_SECTOR_SIZE];
     let pmbr_len = total_sectors.saturating_sub(1).min(0xFFFF_FFFF) as u32;
     pmbr[446 + 1..446 + 4].copy_from_slice(&[0x00, 0x02, 0x00]);

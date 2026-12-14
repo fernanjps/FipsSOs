@@ -87,6 +87,8 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay,
     if (!lay || lay->ext2_sectors < INSTALL_EXT2_MIN_SECTORS ||
         lay->ext2_sectors > INSTALL_EXT2_MAX_SECTORS || lay->ext2_start_lba % 8U != 0 ||
         lay->ext2_sectors % 8U != 0 || !hello_buf ||
+        lay->ext2_start_lba > (uint64_t)INT64_MAX / 512U - lay->ext2_sectors ||
+        (lay->total_sectors && lay->ext2_start_lba + lay->ext2_sectors > lay->total_sectors) ||
         hello_len == 0 || hello_len > INSTALL_EXAMPLE_MAX_BYTES) return -1;
 
     uint64_t part_start_byte = lay->ext2_start_lba * 512ULL;
@@ -111,7 +113,7 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay,
     uint32_t total_inodes = groups * ipg;
 
     static const char kReleaseText[] =
-        "NAME=\"FipSOs\"\nVERSION=\"9.9.0-FipSOs\"\nID=fipsos\nBOOT_MODE=INSTALLED\n";
+        "NAME=\"FipSOs\"\nVERSION=\"9.9.1-FipSOs\"\nID=fipsos\nBOOT_MODE=INSTALLED\n";
     uint32_t rel_blocks = ((uint32_t)sizeof(kReleaseText) - 1U + EXT2_BS - 1U) / EXT2_BS;
     uint32_t hello_blocks = (hello_len + EXT2_BS - 1U) / EXT2_BS;
 

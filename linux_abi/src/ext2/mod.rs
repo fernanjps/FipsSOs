@@ -4,7 +4,6 @@
 //! (`linux_abi::ext2`).
 
 use ::alloc::string::String;
-use ::alloc::vec;
 use ::alloc::vec::Vec;
 use ostd::storage::BlockDeviceId;
 use ostd::sync::IoMutex;
@@ -17,6 +16,7 @@ pub mod inode_raw;
 pub mod mount;
 pub mod ops_dir;
 pub mod superblock;
+mod truncate;
 
 pub use self::mount::init_ext2_mount;
 pub use self::ops_dir::*;
@@ -202,7 +202,9 @@ pub fn read_file_all(vfs_path: &str) -> Result<Vec<u8>, i64> {
         return Err(-21);
     }
     let sz = usize::try_from(node.full_size()).map_err(|_| -27i64)?;
-    let mut out = vec![0u8; sz];
+    let mut out = Vec::new();
+    out.try_reserve_exact(sz).map_err(|_| -12i64)?;
+    out.resize(sz, 0);
     let n = read_inode_data(fs, &node, 0, &mut out)?;
     out.truncate(n);
     Ok(out)

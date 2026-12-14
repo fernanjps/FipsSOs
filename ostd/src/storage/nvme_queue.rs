@@ -302,58 +302,45 @@ pub(crate) unsafe fn identify_controller_and_ns(
     bounce_bytes: usize,
     cid: &mut u16,
     timeout_ms: u64,
-) -> (u32, u8, u64, usize) {
-    let mut max_xfer = bounce_bytes;
-    let _ = bounce.write_bytes(0, &[0u8; 256]);
-    let c_ctrl = next_command_id(cid);
-    if submit_cmd(mmio_base, dstrd, admin_q, c_ctrl, ADMIN_OPC_IDENTIFY, 0, bounce.paddr(), 0, 0x01, 0, 0, timeout_ms).is_ok() {
-        let mut ctrl = [0u8; 80];
-        if bounce.read_bytes(0, &mut ctrl).is_ok() {
-            let mdts = ctrl[77];
-            if mdts != 0 {
-                let hw_max = crate::mm::PAGE_SIZE.checked_shl((mdts as u32).min(16)).unwrap_or(bounce_bytes);
-                max_xfer = max_xfer.min(hw_max).max(crate::mm::PAGE_SIZE);
-            }
+) -> Result<(u32, u8, u64, usize), &'static str> {
+    // CAP.MPSMIN == 0 was checked before enabling CC.EN.
+    let mut identify = |nsid, cns| {
+        let id = next_command_id(cid);
+        let mut cur = admin_q.as_cursors();
+        let res = submit_cmd_raw(mmio_base, dstrd, &mut cur, id, ADMIN_OPC_IDENTIFY,
+            nsid, bounce.paddr(), 0, cns, 0, 0, timeout_ms);
+        admin_q.sync_cursors(&cur);
+        res
+    };
+    identify(0, 1).map_err(NvmeCmdError::as_str)?;
+    let mut ctrl = [0u8; 80];
+    bounce.read_bytes(0, &mut ctrl).map_err(|_| "Identify Controller DMA")?;
+    let mdts = ctrl[77];
+    let max_xfer = if mdts == 0 { bounce_bytes } else {
+        bounce_bytes.min(crate::mm::PAGE_SIZE << mdts.min(16))
+    };
+    let nsid = match identify(0, 2) {
+        Ok(_) => {
+            let mut id = [0u8; 4];
+            bounce.read_bytes(0, &mut id).map_err(|_| "Identify NS list DMA")?;
+            u32::from_le_bytes(id)
         }
+        // Older controllers may reject CNS=02. Never reuse DMA on timeout.
+        Err(NvmeCmdError::Status(code)) if code & 0x7ff == 2 => 1,
+        Err(e) => return Err(e.as_str()),
+    };
+    if nsid == 0 || nsid == u32::MAX { return Err("NSID NVMe invalido"); }
+    identify(nsid, 0).map_err(NvmeCmdError::as_str)?;
+    let mut ns = [0u8; 384];
+    bounce.read_bytes(0, &mut ns).map_err(|_| "Identify Namespace DMA")?;
+    let nsze = u64::from_le_bytes(ns[..8].try_into().map_err(|_| "NSZE")?);
+    let index = usize::from((ns[26] & 15) | ((ns[26] & 0x60) >> 1));
+    let fmt = &ns[128 + index * 4..];
+    let shift = fmt[2];
+    if index > usize::from(ns[25]) || fmt[..2] != [0, 0] || !(9..=13).contains(&shift)
+        || (1usize << shift) > max_xfer || nsze == 0 {
+        return Err("Formato LBA NVMe no soportado");
     }
-
-    let mut active_nsid = 1u32;
-    let _ = bounce.write_bytes(0, &[0u8; 64]);
-    let c_list = next_command_id(cid);
-    if submit_cmd(mmio_base, dstrd, admin_q, c_list, ADMIN_OPC_IDENTIFY, 0, bounce.paddr(), 0, 0x02, 0, 0, timeout_ms).is_ok() {
-        let mut ns_list = [0u8; 64];
-        if bounce.read_bytes(0, &mut ns_list).is_ok() {
-            for chunk in ns_list.chunks_exact(4) {
-                let id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                if id != 0 {
-                    active_nsid = id;
-                    break;
-                }
-            }
-        }
-    }
-
-    let mut lba_shift = 9u8;
-    let mut total_sectors = 0u64;
-    let _ = bounce.write_bytes(0, &[0u8; 256]);
-    let c_ns = next_command_id(cid);
-    if submit_cmd(mmio_base, dstrd, admin_q, c_ns, ADMIN_OPC_IDENTIFY, active_nsid, bounce.paddr(), 0, 0x00, 0, 0, timeout_ms).is_ok() {
-        let mut id_buf = [0u8; 256];
-        if bounce.read_bytes(0, &mut id_buf).is_ok() {
-            let nsze = u64::from_le_bytes([
-                id_buf[0], id_buf[1], id_buf[2], id_buf[3],
-                id_buf[4], id_buf[5], id_buf[6], id_buf[7],
-            ]);
-            let flbas = (id_buf[26] & 0x0F) as usize;
-            // NVMe Identify Namespace LBA Format Table: 16 entries of 4 bytes each at offset 128..192.
-            let lbads = id_buf[128 + flbas * 4 + 2];
-            if (9..=13).contains(&lbads) {
-                lba_shift = lbads;
-            }
-            let mult = 1u64 << (lba_shift - 9);
-            total_sectors = nsze.saturating_mul(mult);
-        }
-    }
-    let native_bytes = 1usize << lba_shift;
-    (active_nsid, lba_shift, total_sectors, max_xfer.max(native_bytes).min(bounce_bytes))
+    let sectors = nsze.checked_mul(1 << (shift - 9)).ok_or("NSZE NVMe excesivo")?;
+    Ok((nsid, shift, sectors, max_xfer))
 }

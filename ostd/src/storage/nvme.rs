@@ -133,6 +133,10 @@ pub fn init() {
     let ver_minor = ((vs >> 8) & 0xFF) as u8;
     let ver_tert = (vs & 0xFF) as u8;
 
+    if mqes < 2 || (cap >> 48) & 15 != 0 || 0x1000 + 3 * (4usize << dstrd) + 4 > NVME_MMIO_SIZE {
+        crate::early_println!("[NVMe] CAP incompatible con colas, paginas o doorbells");
+        return;
+    }
     let admin_depth = ADMIN_QUEUE_DEPTH.min(mqes).max(2);
     let io_depth = IO_QUEUE_DEPTH.min(mqes).max(2);
 
@@ -153,6 +157,7 @@ pub fn init() {
     }
 
     // 2. Allocate Admin, I/O (QID=1), and 8 KiB (2-page) contiguous DMA bounce buffer
+    if unsafe { mmio_read32(mmio_base, REG_CSTS) } & 1 != 0 { return; }
     let Some(mut admin_q) = NvmeQueue::new(0, admin_depth) else {
         crate::early_println!("[ostd::storage::nvme] Error: sin memoria fisica DMA para ASQ/ACQ.");
         return;
@@ -217,20 +222,13 @@ pub fn init() {
         // SAFETY: Controller is RDY=1 and DMA rings/buffers are valid.
         unsafe {
             if create_io_queues(mmio_base, dstrd, &mut admin_q, &io_q, irq_on, &mut cid, cmd_timeout_ms) {
-                io_queues_ready = true;
-                let (nsid, shift, secs, max_xf) = identify_controller_and_ns(
-                    mmio_base,
-                    dstrd,
-                    &mut admin_q,
-                    &bounce_buf,
-                    NVME_BOUNCE_BYTES,
-                    &mut cid,
-                    cmd_timeout_ms,
-                );
-                active_nsid = nsid;
-                lba_shift = shift;
-                total_sectors = secs;
-                max_xfer_bytes = max_xf;
+                if let Ok((nsid, shift, secs, max_xf)) = identify_controller_and_ns(
+                    mmio_base, dstrd, &mut admin_q, &bounce_buf,
+                    NVME_BOUNCE_BYTES, &mut cid, cmd_timeout_ms,
+                ) {
+                    (active_nsid, lba_shift, total_sectors, max_xfer_bytes) = (nsid, shift, secs, max_xf);
+                    io_queues_ready = true;
+                }
             }
         }
     }
@@ -255,7 +253,7 @@ pub fn init() {
         let _ = read_sectors(0, 1, &mut boot_sec);
     }
 
-    let cap_mib = (total_sectors * 512) / (1024 * 1024);
+    let cap_mib = total_sectors / 2048;
     crate::early_println!(
         "[ostd::storage::nvme] NVMe v{}.{}.{} | CSTS.RDY={} IO_QUEUES={} NSID={} LBA={}B Cap={} MiB ({} sect) (MQES={}, Q={}, TO={}ms)",
         ver_major, ver_minor, ver_tert, rdy as u8, io_queues_ready as u8, active_nsid,
@@ -291,20 +289,26 @@ pub fn is_nvme_ready() -> bool { NVME_READY.load(Ordering::Acquire) }
 
 /// Resets I/O Queue Pair 1 via Admin Delete/Create after a command timeout so no stale CQE remains.
 fn reset_io_queue_after_timeout() {
-    let mut guard = NVME_STATE.lock();
-    let Some(state) = guard.as_mut() else { return; };
+    // NVME_IO_BUSY remains held. Do not poll admin commands under the state spinlock.
+    NVME_READY.store(false, Ordering::Release);
+    let Some(mut state) = NVME_STATE.lock().take() else { return; };
     let mmio = state.mmio_base;
     let dstrd = state.dstrd;
     let tmo = state.cmd_timeout_ms;
     // SAFETY: Caller holds NVME_IO_BUSY so no concurrent I/O queue command is in flight.
     unsafe {
-        let c1 = next_command_id(&mut state.next_cid);
-        let _ = submit_cmd(mmio, dstrd, &mut state.admin_q, c1, ADMIN_OPC_DELETE_IOSQ, 0, 0, 0, 1, 0, 0, tmo);
-        let c2 = next_command_id(&mut state.next_cid);
-        let _ = submit_cmd(mmio, dstrd, &mut state.admin_q, c2, ADMIN_OPC_DELETE_IOCQ, 0, 0, 0, 1, 0, 0, tmo);
+        state.telemetry.io_queues_ready = false;
+        for op in [ADMIN_OPC_DELETE_IOSQ, ADMIN_OPC_DELETE_IOCQ] {
+            let cid = next_command_id(&mut state.next_cid);
+            if submit_cmd(mmio, dstrd, &mut state.admin_q, cid, op, 0, 0, 0, 1, 0, 0, tmo).is_err() {
+                *NVME_STATE.lock() = Some(state); // retain DMA while ownership is uncertain
+                return;
+            }
+        }
         state.io_q.reset_rings();
         let ok = create_io_queues(mmio, dstrd, &mut state.admin_q, &state.io_q, state.irq_on, &mut state.next_cid, tmo);
         state.telemetry.io_queues_ready = ok;
+        *NVME_STATE.lock() = Some(state);
         NVME_READY.store(ok, Ordering::Release);
     }
 }

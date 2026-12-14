@@ -45,6 +45,9 @@ def shell(uart, serial, command, timeout=25):
 
 def used_frames(uart, serial):
     out = shell(uart, serial, "cat /proc/meminfo")
+    quarantine = re.search(r"QuarantinedFr:\s+(\d+)", out)
+    assert quarantine and int(quarantine[1]) == 0, out
+    print("[PASS] QuarantinedFr = 0")
     total = re.search(r"MemTotal:\s+(\d+) kB", out)
     free = re.search(r"MemFree:\s+(\d+) kB", out)
     assert total and free, out

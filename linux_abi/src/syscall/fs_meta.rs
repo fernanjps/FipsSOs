@@ -52,7 +52,9 @@ pub fn sys_fsync(fd: u64) -> i64 {
         return e;
     }
     let p = &node_path;
-    let _ = crate::vfs::page_cache::sync_range(ostd::mm::active_vm_space_token(), 0, 0, false);
+    if let Err(e) = crate::vfs::page_cache::sync_range(ostd::mm::active_vm_space_token(), 0, 0, false) {
+        return e;
+    }
     if crate::ext2::split_ext2_path(p).is_some() {
         let ext2_dev = crate::ext2::mounted_block_device().unwrap_or(ostd::storage::BlockDeviceId::Nvme0n1);
         if ostd::storage::flush_device_cache(ext2_dev).is_err() {

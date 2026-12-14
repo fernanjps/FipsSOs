@@ -556,10 +556,13 @@ static int run_nvme_4kn_test(void) {
     return 0;
 }
 
+int v991_storage_edges(void);
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--nvme4kn") == 0) {
         return run_nvme_4kn_test();
     }
+    if (v991_storage_edges() != 0) return 1;
     if (test_1_rm_rf_and_inodes() != 0) return 1;
     if (test_2_dynamic_tmpfs_200() != 0) return 1;
     if (test_3_posix_open_lseek_pathmax_rename() != 0) return 1;

@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v9.9.0)
+# FipSOs Architecture & Phase History (v0.1 – v9.9.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v9.9.0)
+## 3. Phase History (v6.0 – v9.9.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -650,6 +650,15 @@ La inyección de OOM y el drenaje de 513 referencias se comprobaron por separado
   - `PATH_MAX = 4096` con lectura por bloques en `read_user_cstr_path`; eliminación del tope de 16 MiB en `truncate`/`ftruncate`; `pread64`/`pwrite64` en chunks acotados (32 KiB); corte en escritura parcial con aritmética comprobada en `sys_writev`/`sys_readv`; y `sys_lseek` consultando el tipo real del nodo en `fd <= 2`.
 - **Sonda `/bin/v99_storage_vfs_probe.elf`, Identidad `9.9.0-FipSOs` y Suite E2E `test_v99_storage_vfs_posix.py`:**
   - Sonda condicionada a `WITH_PROBES=1` (preservando `usb-slim` limpio), sincronización completa de versión a `9.9.0-FipSOs`, y validación QEMU SMP (`PROFILE=release`) en dos fases: **Fase A** sobre SATA `ext2` multigrupo de 256 MiB con verificación host `e2fsck -fn` y **Fase B** sobre disco NVMe 4Kn real (`logical_block_size=4096,physical_block_size=4096`) validando escrituras alineadas 8 KiB (`PRP1+PRP2`), RMW no alineadas de 512 B/1 536 B y `NVM FLUSH` con `UsedFr delta = +0 frames` y `QuarantinedFr = 0`.
+
+### FipSOs v9.9.1 — Cierre del saneamiento de cimientos, bloque 3
+
+- **Almacenamiento.** NVMe valida la página mínima, la profundidad de cola y el formato de LBA activo antes de publicar la capacidad. Si expira una orden, conserva los búferes DMA y solo reinicia los anillos cuando el controlador confirma la eliminación de ambas colas. AHCI espera la cesión de la BIOS, detiene los motores de comandos y FIS en orden y exige enlace y dispositivo listo tras COMRESET.
+- **Caché y GPT.** La tabla conserva 4 096 sectores y 8 192 cubetas. La eliminación desplaza las entradas de la cadena de sondeo y la invalidación por dispositivo reconstruye el índice. La desconexión de USB con datos pendientes se comunica al sincronizar. El GPT de respaldo requiere CRC de cabecera y de entradas, además de una referencia al primario.
+- **ext2.** La escritura conserva el registro de asignaciones hasta actualizar inodo y contadores. El truncado guarda los mapas de bits afectados y los bloques modificados para poder revertir errores de E/S. Si falla la restauración, el volumen pasa a solo lectura. Esta recuperación en memoria no cubre pérdidas de alimentación.
+- **VFS.** Los descriptores RAM conservan su identidad tras renombrar o desvincular archivos. El tamaño se propaga por identificador de objeto. Se verifican entradas de 255 bytes, rebobinado de directorios, E/S posicional en los tres descriptores estándar redirigidos y la vida de una copia privada de memoria tras truncar y cerrar el archivo.
+- **Validación.** `make qa-fast` incluye `v991_host_san`. El instalador genera imágenes dispersas de 1, 2 y 129 grupos para `e2fsck -fn`. Las pruebas Rust ejercitan el formateador y el recorrido triple con fallos inyectados. `bash tools/run_qa.sh --v991` construye ambas variantes USB y ejecuta las siete regresiones SMP en release. El sistema se identifica como `9.9.1-FipSOs`.
+- **Resultado del cierre.** Pasaron las 11 suites ASan/UBSan, 7 pruebas Rust de host y las regresiones SMP v9.9, v9.8, v9.7, v9.6, v9.4, v8.8 y v8.5. Todas registraron «UsedFr delta = +0 frames» y «QuarantinedFr = 0». La variante USB ligera omitió las 26 entradas opcionales. La prueba SATA recuperó la partición tras invalidar el CRC primario y la prueba NVMe 4Kn verificó los datos y los bloques de guarda desde el host.
 
 ---
 

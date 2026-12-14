@@ -220,6 +220,10 @@ def main() -> int:
 
         time.sleep(0.4)
         used_final = v73.parse_used_frames(qmp)
+        meminfo = v73.run_cli_cmd(qmp, "cat /proc/meminfo", "QuarantinedFr:", timeout=15.0)
+        quarantine = re.search(r"QuarantinedFr:\s+(\d+)", meminfo)
+        assert quarantine and int(quarantine[1]) == 0, meminfo
+        print("[PASS] QuarantinedFr = 0")
         v73.assert_empty_quarantine(qmp)
         delta_total = used_final - used_base
         print(f"[INFO] UsedFr across full v9.7 suite: {used_base} -> {used_final} (delta={delta_total:+d})")

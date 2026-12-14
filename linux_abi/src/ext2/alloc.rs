@@ -18,7 +18,10 @@ pub fn alloc_block(fs: &mut Ext2Fs) -> Result<u32, i64> {
 /// Reserves one free data block and syncs metadata immediately.
 pub fn alloc_block_raw(fs: &mut Ext2Fs, zero_fill: bool) -> Result<u32, i64> {
     let blk = alloc_block_deferred(fs, zero_fill)?;
-    fs.sync_meta().map_err(|_| -5i64)?;
+    if fs.sync_meta().is_err() {
+        if free_block_deferred(fs, blk).is_err() || fs.sync_meta().is_err() { fs.read_only = true; }
+        return Err(-5);
+    }
     Ok(blk)
 }
 
@@ -57,16 +60,16 @@ pub fn alloc_block_deferred(fs: &mut Ext2Fs, zero_fill: bool) -> Result<u32, i64
             }
             if (bmap[byte_idx] & mask) == 0 {
                 let phys_blk = group_start + bit;
-                bmap[byte_idx] |= mask;
-                write_block(&fs.span, gd.bg_block_bitmap, bs, &bmap).map_err(|_| -5i64)?;
 
                 if zero_fill {
                     let zero = vec![0u8; bs];
-                    if write_block(&fs.span, phys_blk, bs, &zero).is_err() {
-                        bmap[byte_idx] &= !mask;
-                        let _ = write_block(&fs.span, gd.bg_block_bitmap, bs, &bmap);
-                        return Err(-5);
-                    }
+                    write_block(&fs.span, phys_blk, bs, &zero).map_err(|_| -5i64)?;
+                }
+                bmap[byte_idx] |= mask;
+                if write_block(&fs.span, gd.bg_block_bitmap, bs, &bmap).is_err() {
+                    bmap[byte_idx] &= !mask;
+                    if write_block(&fs.span, gd.bg_block_bitmap, bs, &bmap).is_err() { fs.read_only = true; }
+                    return Err(-5);
                 }
 
                 NEXT_BLK_HINT.store(bit.saturating_add(1), Ordering::Relaxed);
@@ -172,7 +175,10 @@ pub fn alloc_inode(fs: &mut Ext2Fs, is_dir: bool) -> Result<u32, i64> {
                     gd.bg_used_dirs_count = gd.bg_used_dirs_count.saturating_add(1);
                 }
                 fs.sb.s_free_inodes_count = fs.sb.s_free_inodes_count.saturating_sub(1);
-                fs.sync_meta().map_err(|_| -5i64)?;
+                if fs.sync_meta().is_err() {
+                    if free_inode(fs, ino, is_dir).is_err() { fs.read_only = true; }
+                    return Err(-5);
+                }
                 return Ok(ino);
             }
         }
@@ -205,14 +211,15 @@ pub fn free_inode(fs: &mut Ext2Fs, ino: u32, is_dir: bool) -> Result<(), i64> {
     let mask = 1u8 << (bit % 8);
     if byte_idx < bs && (imap[byte_idx] & mask) != 0 {
         // Stamp non-zero deletion time (i_dtime) so e2fsck recognizes cleanly freed inodes.
-        if let Ok(mut raw) = super::inode_raw::read_inode(fs, ino) {
+        {
+            let mut raw = super::inode_raw::read_inode(fs, ino)?;
             raw.i_links_count = 0;
             raw.i_dtime = super::superblock::ext2_now_secs().max(1);
             raw.i_size = 0;
             raw.i_size_high = 0;
             raw.i_blocks = 0;
             raw.i_block = [0u32; 15];
-            let _ = super::inode_raw::write_inode(fs, ino, &raw);
+            super::inode_raw::write_inode(fs, ino, &raw)?;
         }
         imap[byte_idx] &= !mask;
         write_block(&fs.span, imap_blk, bs, &imap).map_err(|_| -5i64)?;

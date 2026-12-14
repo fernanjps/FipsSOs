@@ -52,8 +52,9 @@ pub(super) fn try_mount_span(span: Ext2PartSpan) -> Result<Ext2Fs, &'static str>
     for (i, gd) in groups.iter().enumerate() {
         let start = u64::from(sb.s_first_data_block) + i as u64 * u64::from(sb.s_blocks_per_group);
         let end = (start + u64::from(sb.s_blocks_per_group)).min(u64::from(sb.s_blocks_count));
-        let first_metadata = if i == 0 {
-            u64::from(gdt_blk) + gdt_blocks as u64
+        let sparse = sb.s_feature_ro_compat & super::superblock::EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER != 0;
+        let first_metadata = if super::superblock::has_superblock_backup(i as u32, sparse) {
+            start + 1 + gdt_blocks as u64
         } else {
             start
         };

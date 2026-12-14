@@ -491,7 +491,9 @@ impl Vmo {
         if min_len <= cur_len {
             return Ok(());
         }
-        let target = min_len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        // Amortize sequential 4 KiB writes without exceeding the RAM-file cap.
+        let target = (min_len.div_ceil(PAGE_SIZE) * PAGE_SIZE)
+            .max(cur_len.saturating_mul(2).min(MAX_GROW_BYTES));
         let mut grown = Vec::new();
         grown
             .try_reserve_exact(target)
@@ -514,8 +516,9 @@ impl Vmo {
         let VmoBacking::Paged(v) = &self.backing else {
             return;
         };
-        let target = min_len.max(PAGE_SIZE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
         let cur_len = v.lock().len();
+        if min_len >= cur_len { return; }
+        let target = min_len.max(PAGE_SIZE).div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
         if cur_len <= target.saturating_mul(2) {
             return;
         }
@@ -526,7 +529,7 @@ impl Vmo {
         shrunk.resize(target, 0);
         let old = {
             let mut g = v.lock();
-            if g.len() <= target {
+            if g.len() != cur_len {
                 return;
             }
             let copy = target.min(g.len());

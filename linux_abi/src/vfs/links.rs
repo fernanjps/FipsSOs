@@ -70,6 +70,14 @@ pub fn path_inode(path: &str) -> u64 {
 }
 
 /// Removes a path's inode entry when unlinked/removed (reclaiming map memory).
+pub(crate) fn open_link_count(ino: u64, path: &str, is_dir: bool) -> u64 {
+    let tbl = RAM_LINKS.lock();
+    if let Some(paths) = tbl.inode_paths.get(&ino) { return paths.len() as u64; }
+    if path == "/" || tbl.path_inodes.get(path) == Some(&ino) {
+        if is_dir { 2 } else { 1 }
+    } else { 0 }
+}
+
 pub fn remove_path_inode(path: &str) {
     let norm = normalize_path(path);
     RAM_LINKS.lock().path_inodes.remove(&norm);
@@ -232,8 +240,10 @@ pub fn resolve_path_follow(
         {
             return Err(-20);
         }
+        if seg.len() > 255 { return Err(-36); }
         parts.push(seg);
         let virt = virtual_path(&parts);
+        if virt.len() >= crate::syscall::fs_entries::PATH_MAX { return Err(-36); }
         if let Some(bound) = map_bind(&virt)? {
             reject_symlink_ancestors(&bound)?;
             continue;

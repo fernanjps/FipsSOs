@@ -147,7 +147,8 @@ impl CapabilityVfs {
         }
 
         let src = &src[..crate::container_log::bounded_write(&node.path, node.position(), src.len())?];
-        let write_end = node.position().saturating_add(src.len());
+        if src.is_empty() { return Ok(0); }
+        let write_end = node.position().checked_add(src.len()).ok_or(-27i64)?;
         if write_end > vmo.size_bytes() {
             let _ = vmo.ensure_paged_len(write_end);
         }
@@ -179,10 +180,6 @@ impl CapabilityVfs {
         node.dirty = true;
         let shared_handle = node.handle;
         let updated_size = node.file_size;
-        let node_path = node.path.clone();
-        if let Some(meta) = self.registered_files.get_mut(&node_path) {
-            meta.file_size = updated_size;
-        }
         self.shared_vmo_state.insert(shared_handle.raw(), (updated_size, true));
         super::links::sync_shared_handle_size(self, shared_handle, updated_size);
 

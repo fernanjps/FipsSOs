@@ -418,6 +418,10 @@ def main() -> int:
 
             v73.run_cli_cmd(qmp, "sync", "fipsos:/#", timeout=15.0)
             used_after_git = v73.parse_used_frames(qmp)
+            meminfo = v73.run_cli_cmd(qmp, "cat /proc/meminfo", "QuarantinedFr:", timeout=15.0)
+            quarantine = re.search(r"QuarantinedFr:\s+(\d+)", meminfo)
+            assert quarantine and int(quarantine[1]) == 0, meminfo
+            print("[PASS] QuarantinedFr = 0")
             v73.assert_empty_quarantine(qmp)
             delta_git = used_after_git - used_before_git
             print(f"[INFO] UsedFr across real Alpine git session: {used_before_git} -> {used_after_git} (delta={delta_git:+d})")

@@ -10,11 +10,12 @@ use super::block::BlockDeviceId;
 use crate::sync::{IoMutex, SpinLock, SpinLockGuard};
 
 pub mod flush;
+mod io;
 pub mod store;
 
 pub(crate) use flush::discard_usb_cache;
 pub use flush::{flush_all, flush_device, invalidate_device};
-pub use store::{read_cached_sectors_batch, write_cached_sectors_batch};
+pub use io::{read_cached_sectors_batch, write_cached_sectors_batch};
 
 pub const BLOCK_CACHE_SLOTS: usize = 4096; // 2 MiB max resident block cache
 pub(super) const HASH_BUCKETS: usize = 8192; // Power-of-two, load factor <= 0.5

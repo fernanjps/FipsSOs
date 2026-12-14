@@ -4,6 +4,7 @@
 //! Escritura con Rollback ante `-ENOSPC`/`-EIO` y Truncado Disperso (`linux_abi::ext2::block_map`).
 
 use alloc::vec;
+pub use super::truncate::{truncate_inode_blocks, truncate_inode_to_len};
 
 use super::alloc::{alloc_block_deferred, free_block_deferred};
 use super::inode_raw::{write_inode, Ext2Inode};
@@ -20,32 +21,36 @@ struct StepAlloc {
 
 #[derive(Default)]
 struct StepJournal {
-    entries: [StepAlloc; 4],
-    len: usize,
+    entries: alloc::vec::Vec<StepAlloc>,
 }
 
 impl StepJournal {
     fn push(&mut self, parent: Option<(u32, usize)>, blk: u32) {
-        if self.len < self.entries.len() {
-            self.entries[self.len] = StepAlloc { parent, blk };
-            self.len += 1;
-        }
+        self.entries.push(StepAlloc { parent, blk });
     }
 
-    fn rollback(&self, fs: &mut Ext2Fs, inode: &mut Ext2Inode, saved: &Ext2Inode) {
+    // Undo in reverse order. Never free a child still reachable through a
+    // parent whose pointer could not be restored.
+    fn rollback(&mut self, fs: &mut Ext2Fs, checkpoint: usize) -> Result<(), i64> {
+        if self.entries.len() == checkpoint { return Ok(()); }
         let bs = fs.block_size();
         let mut buf = vec![0u8; bs];
-        for i in (0..self.len).rev() {
-            let e = self.entries[i];
+        for e in self.entries.drain(checkpoint..).rev() {
             if let Some((pblk, off)) = e.parent {
-                if read_block(&fs.span, pblk, bs, &mut buf).is_ok() {
-                    put_le32(&mut buf, off, 0);
-                    let _ = write_block(&fs.span, pblk, bs, &buf);
-                }
+                read_block(&fs.span, pblk, bs, &mut buf).map_err(|_| -5i64)?;
+                put_le32(&mut buf, off, 0);
+                write_block(&fs.span, pblk, bs, &buf).map_err(|_| -5i64)?;
             }
-            let _ = free_block_deferred(fs, e.blk);
+            free_block_deferred(fs, e.blk)?;
         }
-        *inode = *saved;
+        Ok(())
+    }
+
+    fn revert(&mut self, fs: &mut Ext2Fs, checkpoint: usize) -> Result<(), i64> {
+        self.rollback(fs, checkpoint).map_err(|e| {
+            fs.read_only = true;
+            e
+        })
     }
 }
 
@@ -133,11 +138,8 @@ fn ensure_indirect_entry(
     }
     let child = alloc_block_deferred(fs, zero_fill)?;
     put_le32(&mut buf, off, child);
-    if write_block(&fs.span, parent_blk, bs, &buf).is_err() {
-        let _ = free_block_deferred(fs, child);
-        return Err(-5);
-    }
     journal.push(Some((parent_blk, off)), child);
+    write_block(&fs.span, parent_blk, bs, &buf).map_err(|_| -5i64)?;
     inode.i_blocks = inode.i_blocks.saturating_add(sectors_per_blk);
     Ok(child)
 }
@@ -224,13 +226,17 @@ pub fn get_or_alloc_data_block(
     let mut journal = StepJournal::default();
     match get_or_alloc_tracked(fs, inode, lblk, true, &mut journal) {
         Ok(pblk) => {
-            if journal.len > 0 {
-                fs.sync_meta().map_err(|_| -5i64)?;
+            if !journal.entries.is_empty() && fs.sync_meta().is_err() {
+                *inode = saved;
+                journal.revert(fs, 0)?;
+                if fs.sync_meta().is_err() { fs.read_only = true; }
+                return Err(-5);
             }
             Ok(pblk)
         }
         Err(e) => {
-            journal.rollback(fs, inode, &saved);
+            *inode = saved;
+            journal.revert(fs, 0)?;
             Err(e)
         }
     }
@@ -284,7 +290,9 @@ pub fn write_inode_data(
     let bs = fs.block_size();
     let mut blk = vec![0u8; bs];
     let mut done = 0usize;
-    let mut allocated_any = false;
+    let saved = *inode;
+    let features = fs.sb.s_feature_ro_compat;
+    let mut journal = StepJournal::default();
     let mut write_err: Option<i64> = None;
 
     while done < src.len() {
@@ -300,11 +308,16 @@ pub fn write_inode_data(
         let put = (src.len() - done).min(bs - in_blk);
 
         let saved_step = *inode;
-        let mut journal = StepJournal::default();
+        let checkpoint = journal.entries.len();
+        if journal.entries.try_reserve(4).is_err() {
+            write_err = Some(-12);
+            break;
+        }
         let pblk = match get_or_alloc_tracked(fs, inode, lblk, in_blk != 0 || put < bs, &mut journal) {
             Ok(b) => b,
             Err(e) => {
-                journal.rollback(fs, inode, &saved_step);
+                *inode = saved_step;
+                journal.revert(fs, checkpoint)?;
                 write_err = Some(e);
                 break;
             }
@@ -319,12 +332,10 @@ pub fn write_inode_data(
         })();
 
         if let Err(e) = io_res {
-            journal.rollback(fs, inode, &saved_step);
+            *inode = saved_step;
+            journal.revert(fs, checkpoint)?;
             write_err = Some(e);
             break;
-        }
-        if journal.len > 0 {
-            allocated_any = true;
         }
         done += put;
     }
@@ -333,234 +344,28 @@ pub fn write_inode_data(
         let end_size = (offset as u64).saturating_add(done as u64);
         if end_size > inode.full_size() {
             inode.set_size(end_size);
-            if end_size > u64::from(u32::MAX) && inode.is_reg() {
+            if end_size > i32::MAX as u64 && inode.is_reg() {
                 fs.sb.s_feature_ro_compat |= EXT2_FEATURE_RO_COMPAT_LARGE_FILE;
-                allocated_any = true;
             }
         }
         let now = ext2_now_secs();
         inode.i_mtime = now;
         inode.i_ctime = now;
-        write_inode(fs, ino, inode)?;
-        if allocated_any {
-            fs.sync_meta().map_err(|_| -5i64)?;
+        let sync = !journal.entries.is_empty() || features != fs.sb.s_feature_ro_compat;
+        if write_inode(fs, ino, inode).is_err() || (sync && fs.sync_meta().is_err()) {
+            *inode = saved;
+            fs.sb.s_feature_ro_compat = features;
+            if write_inode(fs, ino, &saved).is_err() || journal.revert(fs, 0).is_err()
+                || (sync && fs.sync_meta().is_err()) {
+                fs.read_only = true;
+            }
+            return Err(-5);
         }
         return Ok(done);
     }
 
-    if allocated_any {
-        let _ = fs.sync_meta();
-    }
     match write_err {
         Some(e) => Err(e),
         None => Ok(0),
     }
-}
-
-fn free_indirect_tree(fs: &mut Ext2Fs, blk_no: u32, depth: u8) -> Result<(), i64> {
-    if blk_no == 0 {
-        return Ok(());
-    }
-    let bs = fs.block_size();
-    let mut blk = vec![0u8; bs];
-    if read_block(&fs.span, blk_no, bs, &mut blk).is_ok() {
-        for idx in 0..(bs / 4) {
-            let child = le32(&blk, idx * 4);
-            if child != 0 {
-                if depth > 1 {
-                    free_indirect_tree(fs, child, depth - 1)?;
-                } else {
-                    free_block_deferred(fs, child)?;
-                }
-            }
-        }
-    }
-    free_block_deferred(fs, blk_no)
-}
-
-/// Frees all blocks of an inode including triple-indirect (`i_block[14]`) with batched `sync_meta()`.
-pub fn truncate_inode_blocks(
-    fs: &mut Ext2Fs,
-    ino: u32,
-    inode: &mut Ext2Inode,
-) -> Result<(), i64> {
-    if fs.read_only {
-        return Err(-30);
-    }
-    if inode.is_symlink() && inode.i_blocks == 0 {
-        inode.set_size(0);
-        inode.i_block = [0u32; 15];
-        return write_inode(fs, ino, inode);
-    }
-
-    for slot in 0..12 {
-        let b = inode.i_block[slot];
-        if b != 0 {
-            free_block_deferred(fs, b)?;
-            inode.i_block[slot] = 0;
-        }
-    }
-    for (slot, depth) in [(12usize, 1u8), (13usize, 2u8), (14usize, 3u8)] {
-        let b = inode.i_block[slot];
-        if b != 0 {
-            free_indirect_tree(fs, b, depth)?;
-            inode.i_block[slot] = 0;
-        }
-    }
-
-    inode.set_size(0);
-    inode.i_blocks = 0;
-    let now = ext2_now_secs();
-    inode.i_mtime = now;
-    inode.i_ctime = now;
-    write_inode(fs, ino, inode)?;
-    fs.sync_meta().map_err(|_| -5i64)
-}
-
-/// Prunes all data blocks with logical index `>= first_drop` in an indirect subtree.
-/// Returns `Ok(true)` if the entire subtree became empty and was freed.
-fn prune_indirect_tree(
-    fs: &mut Ext2Fs,
-    blk_no: u32,
-    depth: u8,
-    base_lblk: u64,
-    first_drop: u64,
-    freed_blocks: &mut u32,
-) -> Result<bool, i64> {
-    let bs = fs.block_size();
-    let p = (bs / 4) as u64;
-    let span = match depth {
-        1 => p,
-        2 => p * p,
-        _ => p * p * p,
-    };
-    let child_span = span / p;
-    if base_lblk + span <= first_drop {
-        return Ok(false);
-    }
-    let mut blk = vec![0u8; bs];
-    read_block(&fs.span, blk_no, bs, &mut blk).map_err(|_| -5i64)?;
-    let mut modified = false;
-    let mut any_live = false;
-
-    for idx in 0..(bs / 4) {
-        let child = le32(&blk, idx * 4);
-        if child == 0 {
-            continue;
-        }
-        let child_base = base_lblk + (idx as u64) * child_span;
-        if child_base + child_span <= first_drop {
-            any_live = true;
-            continue;
-        }
-        if depth == 1 {
-            free_block_deferred(fs, child)?;
-            *freed_blocks = freed_blocks.saturating_add(1);
-            put_le32(&mut blk, idx * 4, 0);
-            modified = true;
-        } else if prune_indirect_tree(fs, child, depth - 1, child_base, first_drop, freed_blocks)? {
-            put_le32(&mut blk, idx * 4, 0);
-            modified = true;
-        } else {
-            any_live = true;
-        }
-    }
-
-    if !any_live {
-        free_block_deferred(fs, blk_no)?;
-        *freed_blocks = freed_blocks.saturating_add(1);
-        Ok(true)
-    } else {
-        if modified {
-            write_block(&fs.span, blk_no, bs, &blk).map_err(|_| -5i64)?;
-        }
-        Ok(false)
-    }
-}
-
-/// Resizes an inode to `new_len` without large heap buffers (sparse extension / block pruning).
-pub fn truncate_inode_to_len(
-    fs: &mut Ext2Fs,
-    ino: u32,
-    inode: &mut Ext2Inode,
-    new_len: u64,
-) -> Result<(), i64> {
-    if fs.read_only {
-        return Err(-30);
-    }
-    if new_len == 0 {
-        return truncate_inode_blocks(fs, ino, inode);
-    }
-    let bs = fs.block_size();
-    let cur_size = inode.full_size();
-
-    if new_len >= cur_size {
-        // Zero any stale bytes past old EOF inside the existing last block, then sparse-extend i_size.
-        let tail_in_blk = (cur_size % bs as u64) as usize;
-        if tail_in_blk != 0 {
-            let last_lblk = u32::try_from(cur_size / bs as u64).map_err(|_| -27i64)?;
-            if let Some(pblk) = map_data_block(fs, inode, last_lblk)? {
-                let mut blk = vec![0u8; bs];
-                read_block(&fs.span, pblk, bs, &mut blk).map_err(|_| -5i64)?;
-                blk[tail_in_blk..].fill(0);
-                write_block(&fs.span, pblk, bs, &blk).map_err(|_| -5i64)?;
-            }
-        }
-        inode.set_size(new_len);
-        let mut sync_sb = false;
-        if new_len > u64::from(u32::MAX) && inode.is_reg() {
-            fs.sb.s_feature_ro_compat |= EXT2_FEATURE_RO_COMPAT_LARGE_FILE;
-            sync_sb = true;
-        }
-        let now = ext2_now_secs();
-        inode.i_mtime = now;
-        inode.i_ctime = now;
-        write_inode(fs, ino, inode)?;
-        if sync_sb {
-            fs.sync_meta().map_err(|_| -5i64)?;
-        }
-        return Ok(());
-    }
-
-    // Shrinking: zero tail of the new last block (if partial & allocated), then prune trailing blocks.
-    let new_tail = (new_len % bs as u64) as usize;
-    if new_tail != 0 {
-        let keep_lblk = u32::try_from(new_len / bs as u64).map_err(|_| -27i64)?;
-        if let Some(pblk) = map_data_block(fs, inode, keep_lblk)? {
-            let mut blk = vec![0u8; bs];
-            read_block(&fs.span, pblk, bs, &mut blk).map_err(|_| -5i64)?;
-            blk[new_tail..].fill(0);
-            write_block(&fs.span, pblk, bs, &blk).map_err(|_| -5i64)?;
-        }
-    }
-
-    let first_drop = new_len.div_ceil(bs as u64);
-    let mut freed_blocks = 0u32;
-    for slot in 0..12usize {
-        if (slot as u64) >= first_drop && inode.i_block[slot] != 0 {
-            free_block_deferred(fs, inode.i_block[slot])?;
-            inode.i_block[slot] = 0;
-            freed_blocks = freed_blocks.saturating_add(1);
-        }
-    }
-    let p = (bs / 4) as u64;
-    let bases = [(12usize, 1u8, 12u64), (13usize, 2u8, 12 + p), (14usize, 3u8, 12 + p + p * p)];
-    for (slot, depth, base) in bases {
-        let blk_no = inode.i_block[slot];
-        if blk_no != 0 && prune_indirect_tree(fs, blk_no, depth, base, first_drop, &mut freed_blocks)? {
-            inode.i_block[slot] = 0;
-        }
-    }
-
-    let freed_sectors = freed_blocks.saturating_mul((bs / 512) as u32);
-    inode.i_blocks = inode.i_blocks.saturating_sub(freed_sectors);
-    inode.set_size(new_len);
-    let now = ext2_now_secs();
-    inode.i_mtime = now;
-    inode.i_ctime = now;
-    write_inode(fs, ino, inode)?;
-    if freed_blocks > 0 {
-        fs.sync_meta().map_err(|_| -5i64)?;
-    }
-    Ok(())
 }

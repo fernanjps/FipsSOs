@@ -5,7 +5,7 @@ PROFILE        ?= debug
 WITH_PROBES    ?= 1
 CARGO_FLAGS    := $(if $(filter release,$(PROFILE)),--release,)
 QA_PATH        := $(HOME)/.cargo/bin:/sbin:/usr/sbin:$(PATH)
-HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san
+HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san
 KERNEL_ELF     := target/$(TARGET)/$(PROFILE)/fipsos-kernel
 NPU_INFER_ELF  := target/$(TARGET)/$(PROFILE)/npu_infer
 
@@ -230,6 +230,20 @@ v981_host_san:
 		test_v981_host.c c_std_userland/v98_fd_pc_checks.c -o $(BUILD_DIR)/test_v981_host
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v981_host
 
+v991_host_san:
+	mkdir -p $(BUILD_DIR)
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie \
+		-fsanitize=address,undefined -fno-omit-frame-pointer -Ic_std_userland/installer \
+		test_v991_host.c $(INSTALLER_SRCS) -Wl,--wrap=write -o $(BUILD_DIR)/test_v991_host
+	set -e; img=$$(mktemp); trap 'rm -f "$$img"' EXIT; \
+		for blocks in 32769 49152 4195328; do \
+			ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+			$(BUILD_DIR)/test_v991_host "$$img" "$$blocks"; \
+			e2fsck -fn "$$img"; \
+		done
+	rustc --edition=2021 -D warnings --test test_v991_host.rs -o $(BUILD_DIR)/test_v991_ext2
+	$(BUILD_DIR)/test_v991_ext2 --test-threads=1
+
 c_user: sdk_libs $(SDL12_FBDEV_SO)
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ic_std_userland c_std_userland/pkg.c $(PKG_SRCS) $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(PKG_ELF)
@@ -273,7 +287,7 @@ ifeq ($(WITH_PROBES),1)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfipsos c_std_userland/v95_linux_bridge_probe.c c_std_userland/v95_clipboard_probe.c -o $(V95_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v97_hardening_probe.c -o $(V97_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v98_mm_fd_probe.c c_std_userland/v98_fd_pc_checks.c -o $(V98_PROBE_ELF)
-	$(CC) $(CFLAGS) -Werror c_std_userland/v99_storage_vfs_probe.c -o $(V99_PROBE_ELF)
+	$(CC) $(CFLAGS) -Werror c_std_userland/v99_storage_vfs_probe.c c_std_userland/v991_storage_edges.c -o $(V99_PROBE_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -nostdlib c_std_userland/sample_tool.c -o $(SAMPLE_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -msse2 -nostdlib c_std_userland/benchmark_simd.c -o $(BENCHMARK_ELF)
 endif
@@ -335,8 +349,8 @@ INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v9.9.0\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v9.9.0 Framekernel (x86_64 SMP | NVMe 4Kn | Multi-Group ext2 | POSIX VFS)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v9.9.1\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v9.9.1 Framekernel (x86_64 SMP | NVMe 4Kn | Multi-Group ext2 | POSIX VFS)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -468,13 +482,13 @@ qa-fast:
 	PATH="$(QA_PATH)" RUSTFLAGS="-D warnings" cargo check --release --workspace --target $(TARGET)
 	@echo "=== [qa-fast 3/4] static audit (<600 lines & #![forbid(unsafe_code)]) ==="
 	python3 tools/static_audit.py
-	@echo "=== [qa-fast 4/4] host ASan/UBSan suites (10/10) ==="
+	@echo "=== [qa-fast 4/4] host ASan/UBSan suites (11/11) ==="
 	@mkdir -p $(BUILD_DIR)
 	@set -e; for suite in $(HOST_SAN_SUITES); do \
 		echo "--- [qa-fast] $$suite ---"; \
 		PATH="$(QA_PATH)" $(MAKE) --no-print-directory "$$suite"; \
 	done
-	@echo "=== [qa-fast] ALL CHECKS PASSED (debug + release + static audit + 10 ASan/UBSan suites) ==="
+	@echo "=== [qa-fast] ALL CHECKS PASSED (debug + release + static audit + 11 ASan/UBSan suites) ==="
 
 run: iso $(DISK_IMAGE)
 	$(QEMU) $(QEMU_FLAGS) -cdrom $(ISO_IMAGE)

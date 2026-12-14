@@ -97,6 +97,7 @@ fn read_gpt_at(dev: BlockDeviceId, hdr_lba: u64, total_sectors: u64, is_backup: 
     let expected_entries_crc = u32::from_le_bytes(hdr[88..92].try_into().ok()?);
 
     if my_lba != hdr_lba
+        || (is_backup && alt_lba != 1)
         || num_entries == 0
         || num_entries > GPT_MAX_ENTRIES
         || entry_size < GPT_ENTRY_SIZE
@@ -114,7 +115,7 @@ fn read_gpt_at(dev: BlockDeviceId, hdr_lba: u64, total_sectors: u64, is_backup: 
     let table_bytes = num_entries.checked_mul(entry_size)?;
     let sectors_to_scan = table_bytes.div_ceil(BLOCK_SECTOR_SIZE);
     let entry_end = entry_lba.checked_add(sectors_to_scan as u64)?;
-    if entry_end > total_sectors {
+    if entry_end > total_sectors || first_usable < 2 + sectors_to_scan as u64 {
         return None;
     }
     if !is_backup {

@@ -24,13 +24,46 @@ fn relocate_prefix(path: &str, old_p: &str, new_p: &str) -> Option<String> {
     if path == old_p {
         return Some(String::from(new_p));
     }
-    let old_prefix = format!("{}/", old_p.trim_end_matches('/'));
-    path.strip_prefix(&old_prefix)
-        .map(|rest| format!("{}/{}", new_p.trim_end_matches('/'), rest))
+    path.strip_prefix(old_p).filter(|rest| rest.starts_with('/'))
+        .map(|rest| format!("{}{}", new_p, rest))
 }
 
 /// Renames a regular file, symlink, or directory on `ext2`, `FAT32`, `DiskFS`, or RAM VFS.
 pub fn vfs_rename(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Result<(), i64> {
+    let old = normalize_path(old_phys);
+    let new = normalize_path(new_phys);
+    if old == "/" || new == "/" { return Err(-16); }
+    if crate::syscall::stat_sys::dev_id_for_path(&old) != crate::syscall::stat_sys::dev_id_for_path(&new) {
+        return Err(-18);
+    }
+    if let (Some(a), Some(b)) = (vfs.registered_files.get(&old), vfs.registered_files.get(&new)) {
+        if a.handle == b.handle && !a.is_device { return Ok(()); }
+    }
+    let is_ram = crate::ext2::split_ext2_path(&old).is_none() && !crate::fat32::is_fat32_path(&old);
+    if is_ram && new.len() > old.len() && vfs.directories.contains(&old) {
+        let prefix = format!("{}/", old);
+        let links = RAM_LINKS.lock();
+        if vfs.directories.iter().chain(vfs.registered_files.keys()).chain(links.symlinks.keys())
+            .any(|p| p.starts_with(&prefix) && p.len() - old.len() + new.len() >= crate::syscall::fs_entries::PATH_MAX) {
+            return Err(-36);
+        }
+    }
+    rename_entry(vfs, &old, &new)?;
+    if is_ram && old != new {
+        let mut tables = super::fd_table::PROCESS_FD_MAP.lock();
+        for table in tables.values_mut() {
+            if let Some(path) = relocate_prefix(&table.cwd, &old, &new) { table.cwd = path; }
+            for node in table.values_mut() {
+                if let Some(path) = relocate_prefix(&node.path, &old, &new) {
+                    node.path = path;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rename_entry(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Result<(), i64> {
     let old_p = normalize_path(old_phys);
     let new_p = normalize_path(new_phys);
 

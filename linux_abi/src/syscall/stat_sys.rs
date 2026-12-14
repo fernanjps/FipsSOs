@@ -129,10 +129,10 @@ pub(super) fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, _fd: u64) -> St
         );
     }
     if node.eventfd.is_some() {
-        return StatMeta::basic(DEV_DEVFS, 0o600, 0, node.open_desc_id() + 2000, 0, 1);
+        return StatMeta::basic(DEV_DEVFS, 0o600, 0, node.open_desc_id() | (1 << 63), 0, 1);
     }
     if node.pipe.is_some() {
-        return StatMeta::basic(DEV_DEVFS, 0o010600, 0, node.open_desc_id() + 2000, 0, 1);
+        return StatMeta::basic(DEV_DEVFS, 0o010600, 0, node.open_desc_id() | (1 << 63), 0, 1);
     }
     if node.is_device {
         let rdev = if node.fd <= 2 { 0x8801 } else { 0x0109 };
@@ -175,8 +175,8 @@ pub(super) fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, _fd: u64) -> St
             .get(&node.handle.raw())
             .map_or(node.file_size, |(sz, _)| *sz) as i64
     };
-    let ino = crate::vfs::links::path_inode(&node.path);
-    let nlink = if node.is_dir { 2 } else { crate::vfs::links::ram_nlink(&node.path) };
+    let ino = node.ram_ino.unwrap_or_else(|| crate::vfs::links::path_inode(&node.path));
+    let nlink = crate::vfs::links::open_link_count(ino, &node.path, node.is_dir);
     StatMeta::basic(dev, mode, size, ino, 0, nlink)
 }
 

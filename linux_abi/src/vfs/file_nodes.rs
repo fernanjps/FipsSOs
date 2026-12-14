@@ -209,6 +209,9 @@ impl CapabilityVfs {
         }
         super::page_cache::overlay_read(&node.path, 0, &mut buf);
         if is_disk {
+            if !self.registered_files.get(&node.path).is_some_and(|m| m.handle == node.handle) {
+                return Ok(());
+            }
             crate::diskfs::save_file(&node.path, &buf).map_err(|_| -5i64)?;
         } else if is_fat {
             crate::fat32::write_file(&node.path, &buf).map_err(|_| -5i64)?;
@@ -291,7 +294,7 @@ impl CapabilityVfs {
         }
         if new_len > old_len {
             let mut off = old_len;
-            let zero_chunk = [0u8; 4096];
+            let zero_chunk = [0u8; 512];
             while off < new_len {
                 let take = (new_len - off).min(zero_chunk.len());
                 vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
@@ -299,7 +302,7 @@ impl CapabilityVfs {
             }
         } else if new_len < old_len {
             let mut off = new_len;
-            let zero_chunk = [0u8; 4096];
+            let zero_chunk = [0u8; 512];
             while off < old_len {
                 let take = (old_len - off).min(zero_chunk.len());
                 vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
@@ -315,9 +318,7 @@ impl CapabilityVfs {
                 other.dirty = true;
             }
         }
-        if let Some(meta) = self.registered_files.get_mut(&node_path) {
-            meta.file_size = new_len;
-        }
+        super::links::sync_shared_handle_size(self, handle_raw, new_len);
         if crate::fat32::is_fat32_path(&node_path) {
             super::page_cache::invalidate_fat_path(&node_path);
             if let (Some(gen), Some(current)) = (&node.fat_generation, super::page_cache::fat_path_generation(&node_path)) {
@@ -393,7 +394,7 @@ impl CapabilityVfs {
             if new_len > vmo.size_bytes() {
                 vmo.ensure_paged_len(new_len).map_err(|_| -27i64)?;
             }
-            let zero_chunk = [0u8; 4096];
+            let zero_chunk = [0u8; 512];
             if new_len > meta.file_size {
                 let mut off = meta.file_size;
                 while off < new_len {
@@ -461,7 +462,8 @@ impl CapabilityVfs {
             node.seek_to(base_size);
         }
         let src = &src[..crate::container_log::bounded_write(&node.path, node.position(), src.len())?];
-        let write_end = node.position().saturating_add(src.len());
+        if src.is_empty() { return Ok(0); }
+        let write_end = node.position().checked_add(src.len()).ok_or(-27i64)?;
         if write_end > vmo.size_bytes() {
             let _ = vmo.ensure_paged_len(write_end);
         }
@@ -477,7 +479,7 @@ impl CapabilityVfs {
         if node.position() > base_size {
             let gap_end = node.position().min(vmo.size_bytes());
             let mut off = base_size;
-            let zero_chunk = [0u8; 4096];
+            let zero_chunk = [0u8; 512];
             while off < gap_end {
                 let take = (gap_end - off).min(zero_chunk.len());
                 vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
@@ -494,9 +496,6 @@ impl CapabilityVfs {
         node.file_size = base_size.max(node.position());
         node.dirty = true;
         super::links::sync_shared_handle_size(self, node.handle, node.file_size);
-        if let Some(meta) = self.registered_files.get_mut(&node.path) {
-            meta.file_size = node.file_size;
-        }
         self.shared_vmo_state.insert(node.handle.raw(), (node.file_size, true));
         Ok(to_write)
     }

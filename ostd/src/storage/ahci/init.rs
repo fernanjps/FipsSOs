@@ -19,34 +19,24 @@ use super::{
 };
 
 /// Performs the AHCI 1.3+ BIOS/OS Handoff protocol when `CAP2.BOH` is advertised.
-unsafe fn perform_bios_handoff(abar_mmio: VirtAddr) -> bool {
+unsafe fn perform_bios_handoff(abar_mmio: VirtAddr) -> Option<bool> {
     let cap2 = core::ptr::read_volatile((abar_mmio + REG_CAP2 as u64) as *const u32);
     if (cap2 & CAP2_BOH) == 0 {
-        return false;
+        return Some(false);
     }
     let bohc_ptr = (abar_mmio + REG_BOHC as u64) as *mut u32;
     let bohc = core::ptr::read_volatile(bohc_ptr);
     core::ptr::write_volatile(bohc_ptr, bohc | BOHC_OOS);
 
-    let short_dl = crate::time::tsc_deadline_ms(25);
-    while !crate::time::tsc_expired(short_dl) {
-        if (core::ptr::read_volatile(bohc_ptr) & BOHC_BOS) == 0 {
-            return true;
+    let deadline = crate::time::tsc_deadline_ms(2_025);
+    while !crate::time::tsc_expired(deadline) {
+        let cur = core::ptr::read_volatile(bohc_ptr);
+        if cur & (BOHC_BOS | BOHC_BB | BOHC_OOS) == BOHC_OOS {
+            return Some(true);
         }
         core::hint::spin_loop();
     }
-
-    if (core::ptr::read_volatile(bohc_ptr) & BOHC_BB) != 0 {
-        let long_dl = crate::time::tsc_deadline_ms(2_000);
-        while !crate::time::tsc_expired(long_dl) {
-            let cur = core::ptr::read_volatile(bohc_ptr);
-            if (cur & (BOHC_BOS | BOHC_BB)) == 0 {
-                return true;
-            }
-            core::hint::spin_loop();
-        }
-    }
-    true
+    None
 }
 
 /// Probes and initializes the Intel ICH9 / standard PCIe SATA AHCI controller.
@@ -62,7 +52,10 @@ pub fn init() {
     // SAFETY: Accessing mapped ABAR MMIO registers in Ring 0.
     unsafe {
         // 1. Perform BIOS/OS Handoff (BOHC) if supported before touching GHC/ports.
-        let bohc_done = perform_bios_handoff(abar_mmio);
+        let Some(bohc_done) = perform_bios_handoff(abar_mmio) else {
+            crate::early_println!("[AHCI] Timeout BOHC");
+            return;
+        };
 
         // 2. Enable AHCI mode in GHC and inspect CAP.S64A + PI.
         let ghc_ptr = (abar_mmio + REG_GHC as u64) as *mut u32;
@@ -109,7 +102,7 @@ pub fn init() {
                 continue;
             }
 
-            stop_port(port_mmio);
+            if stop_port(port_mmio).is_err() { continue; }
             program_port_dma(port_mmio, frame_vaddr, frame_paddr);
             start_port(port_mmio);
 
@@ -130,7 +123,12 @@ pub fn init() {
                 }
             }
             // Stop candidate port cleanly before probing subsequent ports with the shared CLB/FB.
-            stop_port(port_mmio);
+            if stop_port(port_mmio).is_err() {
+                // Hardware may still own both allocations. Keep them pinned.
+                *super::STALLED_DMA.lock() = Some((dma_structs_frame, bounce_buffer));
+                crate::early_println!("[AHCI] Timeout al detener DMA en P{}", p);
+                return;
+            }
         }
 
         let Some(primary) = discovered.first().copied() else {

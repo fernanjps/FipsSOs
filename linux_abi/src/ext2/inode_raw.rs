@@ -229,6 +229,7 @@ pub fn read_symlink_target(fs: &Ext2Fs, inode: &Ext2Inode) -> Result<String, i64
         return Err(-22); // -EINVAL
     }
     let len = inode.i_size as usize;
+    if len >= crate::syscall::fs_entries::PATH_MAX { return Err(-36); }
     if len == 0 {
         return Ok(String::new());
     }
@@ -256,7 +257,9 @@ pub fn write_symlink_target(
         write_inode(fs, ino, inode)
     } else {
         inode.i_size = 0;
-        write_inode_data(fs, ino, inode, 0, target)?;
+        if write_inode_data(fs, ino, inode, 0, target)? != target.len() {
+            return Err(-28);
+        }
         Ok(())
     }
 }

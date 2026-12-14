@@ -22,6 +22,7 @@ pub struct VfsDeviceNode {
     desc_id: u64,
     pub(super) fat_generation: Option<Arc<AtomicU64>>,
     pub path: String,
+    pub ram_ino: Option<u64>,
     pub handle: HandleId,
     pub file_size: usize,
     pub is_device: bool,
@@ -158,6 +159,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            ram_ino: None,
             dir_snapshot: None,
         }
     }
@@ -186,6 +188,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            ram_ino: None,
             dir_snapshot: Some(Arc::new(SpinLock::new(None))),
         }
     }
@@ -214,6 +217,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            ram_ino: None,
             dir_snapshot: None,
         }
     }
@@ -242,6 +246,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            ram_ino: None,
             dir_snapshot: None,
         }
     }
@@ -270,6 +275,7 @@ impl VfsDeviceNode {
             perf_id: Some(perf_id),
             unix_sock_id: None,
             pty: None,
+            ram_ino: None,
             dir_snapshot: None,
         }
     }
@@ -298,6 +304,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: Some(unix_sock_id),
             pty: None,
+            ram_ino: None,
             dir_snapshot: None,
         }
     }
@@ -326,6 +333,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: Some(pty),
+            ram_ino: None,
             dir_snapshot: None,
         }
     }
@@ -354,6 +362,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            ram_ino: None,
             dir_snapshot: None,
         }
     }
@@ -382,6 +391,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            ram_ino: None,
             dir_snapshot: None,
         }
     }

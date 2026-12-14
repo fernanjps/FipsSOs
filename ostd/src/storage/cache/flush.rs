@@ -2,7 +2,11 @@
 //! and `CACHE_IO`-Synchronized Device Discard (`ostd::storage::cache::flush`).
 
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+// Disconnect callbacks may run before sync reaches Usb0. Report lost data once,
+// even if the slots have already been invalidated for a new device.
+static USB_DIRTY_LOST: AtomicBool = AtomicBool::new(false);
 
 use super::super::block::{raw_write_device_sectors, BlockDeviceId, BLOCK_SECTOR_SIZE};
 use super::{
@@ -19,15 +23,16 @@ const ALL_DEVICES: [BlockDeviceId; 3] = [
 /// Flushes dirty sectors belonging exclusively to one device `dev`.
 fn flush_single_device(dev: BlockDeviceId, max_sectors: Option<usize>) -> Result<usize, &'static str> {
     if dev == BlockDeviceId::Usb0 && !crate::bus::usb::msc::is_msc_ready() {
-        let lost_dirty = discard_cached_device_locked(BlockDeviceId::Usb0);
-        return if lost_dirty > 0 {
+        discard_cached_device_locked(BlockDeviceId::Usb0);
+        return if USB_DIRTY_LOST.load(Ordering::Acquire) {
             Err("USB Mass Storage desconectado con sectores sucios")
         } else {
             Ok(0)
         };
     }
+    if BLOCK_CACHE.lock().dirty_count == 0 { return Ok(0); }
     let mut flushed_total = 0usize;
-    let mut batch: Vec<(u64, [u8; BLOCK_SECTOR_SIZE], u64)> = Vec::new();
+    let mut batch: Vec<(u64, [u8; BLOCK_SECTOR_SIZE], u64)> = Vec::with_capacity(FLUSH_BATCH_LEN);
     loop {
         if let Some(lim) = max_sectors {
             if flushed_total >= lim {
@@ -54,11 +59,16 @@ fn flush_single_device(dev: BlockDeviceId, max_sectors: Option<usize>) -> Result
                 }
             }
             if batch.is_empty() {
+                // CACHE_IO serializes writers. A dirty slot that is still marked
+                // flushing here cannot make progress by waiting on our own lock.
+                if cache.slots.iter().any(|s| s.valid && s.dirty && s.dev == dev) {
+                    return Err("Sector sucio con escritura pendiente");
+                }
                 return Ok(flushed_total);
             }
         }
 
-        batch.sort_by_key(|&(lba, _, _)| lba);
+        batch.sort_unstable_by_key(|&(lba, _, _)| lba);
 
         let mut idx = 0usize;
         while idx < batch.len() {
@@ -104,56 +114,32 @@ fn flush_single_device(dev: BlockDeviceId, max_sectors: Option<usize>) -> Result
     }
 }
 
-/// Flushes dirty sectors filtered by device, strictly isolating errors per device so a
-/// disconnected `Usb0` never aborts or blocks flushes for `Sata0` or `Nvme0n1`.
-pub(super) fn flush_filter(target: Option<BlockDeviceId>, max_sectors: Option<usize>) -> Result<usize, &'static str> {
-    if let Some(dev) = target {
-        return flush_single_device(dev, max_sectors);
-    }
-    let mut total = 0usize;
-    let mut first_err: Option<&'static str> = None;
-    for dev in ALL_DEVICES {
-        let rem = max_sectors.map(|lim| lim.saturating_sub(total));
-        if rem == Some(0) {
-            break;
-        }
-        match flush_single_device(dev, rem) {
-            Ok(n) => total += n,
-            Err(e) => {
-                first_err.get_or_insert(e);
-            }
-        }
-    }
-    if total > 0 || first_err.is_none() {
-        Ok(total)
-    } else {
-        Err(first_err.unwrap())
-    }
-}
-
 /// Eviction pre-flush for `requesting_dev`: flushes `requesting_dev` first, then other ready
 /// devices while isolating failures from unrelated devices (e.g., unplugged `Usb0`).
 pub(super) fn flush_for_eviction(requesting_dev: BlockDeviceId, budget: usize) -> Result<usize, &'static str> {
-    let mut total = 0usize;
-    let req_res = flush_single_device(requesting_dev, Some(budget));
-    match req_res {
-        Ok(n) => total += n,
-        Err(e) => return Err(e),
-    }
+    let n = flush_single_device(requesting_dev, Some(budget))?;
+    if n != 0 { return Ok(n); }
+    let mut failure = None;
     for dev in ALL_DEVICES {
-        if dev == requesting_dev || total >= budget {
-            continue;
+        if dev == requesting_dev { continue; }
+        match flush_single_device(dev, Some(budget)) {
+            Ok(0) => {}
+            Ok(n) => return Ok(n),
+            Err(e) => { failure.get_or_insert(e); }
         }
-        let rem = budget - total;
-        if let Ok(n) = flush_single_device(dev, Some(rem)) {
-            total += n;
-        }
+        // A partial flush or a disconnected USB can also free a victim.
+        if BLOCK_CACHE.lock().dirty_count < super::BLOCK_CACHE_SLOTS { return Ok(0); }
     }
-    Ok(total)
+    failure.map_or(Ok(0), Err)
 }
 
 fn flush_to_media(dev: BlockDeviceId) -> Result<usize, &'static str> {
-    let flushed = flush_filter(Some(dev), None)?;
+    // Eviction of another device must not consume this notification.
+    let result = flush_single_device(dev, None);
+    if dev == BlockDeviceId::Usb0 && USB_DIRTY_LOST.swap(false, Ordering::AcqRel) {
+        return Err("USB Mass Storage desconectado con sectores sucios");
+    }
+    let flushed = result?;
     match dev {
         BlockDeviceId::Sata0 if super::super::ahci::is_ahci_ready() => {
             super::super::ahci::flush()?;
@@ -194,7 +180,7 @@ pub fn flush_all() -> Result<usize, &'static str> {
 /// Flushes dirty sectors for `dev` and invalidates its resident cache entries.
 pub fn invalidate_device(dev: BlockDeviceId) -> Result<(), &'static str> {
     let _io = CacheIoGuard::lock();
-    flush_filter(Some(dev), None)?;
+    flush_to_media(dev)?;
     discard_cached_device_locked(dev);
     Ok(())
 }
@@ -232,6 +218,9 @@ pub(super) fn discard_cached_device_locked(dev: BlockDeviceId) -> usize {
             slot.dirty = false;
             slot.flushing = false;
         }
+    }
+    if dirty != 0 && dev == BlockDeviceId::Usb0 {
+        USB_DIRTY_LOST.store(true, Ordering::Release);
     }
     cache.dirty_count = cache.dirty_count.saturating_sub(dirty);
     cache.rebuild_buckets();

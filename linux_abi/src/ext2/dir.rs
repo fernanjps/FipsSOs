@@ -8,7 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::inode::{
-    get_or_alloc_data_block, map_data_block, read_inode, write_inode, Ext2Inode,
+    write_inode_data, map_data_block, read_inode, write_inode, Ext2Inode,
 };
 use super::superblock::{
     ext2_now_secs, le16, le32, put_le16, put_le32, read_block, write_block, Ext2Fs,
@@ -155,6 +155,24 @@ pub fn dir_is_empty(fs: &Ext2Fs, dir_ino: u32) -> Result<bool, i64> {
     Ok(items.iter().all(|e| e.name == "." || e.name == ".."))
 }
 
+// Update timestamps before publishing the directory entry. A caller may
+// release the child inode immediately if this operation returns an error.
+fn commit_dir_block(
+    fs: &mut Ext2Fs, ino: u32, dir: &mut Ext2Inode, pblk: u32, old: &[u8], new: &[u8],
+) -> Result<(), i64> {
+    let now = ext2_now_secs();
+    dir.i_mtime = now;
+    dir.i_ctime = now;
+    write_inode(fs, ino, dir)?;
+    if write_block(&fs.span, pblk, new.len(), new).is_err() {
+        if write_block(&fs.span, pblk, old.len(), old).is_err() {
+            fs.read_only = true;
+        }
+        return Err(-5);
+    }
+    Ok(())
+}
+
 pub fn dir_add_entry(
     fs: &mut Ext2Fs,
     dir_ino: u32,
@@ -196,6 +214,7 @@ pub fn dir_add_entry(
             let actual_len = if ino == 0 { 0 } else { align4(8 + nlen) };
             let slack = rec_len.saturating_sub(actual_len);
             if slack >= needed {
+                let old = blk.clone();
                 let new_off = off + actual_len;
                 let new_rec_len = rec_len - actual_len;
                 if ino != 0 {
@@ -206,31 +225,22 @@ pub fn dir_add_entry(
                 blk[new_off + 6] = name_bytes.len() as u8;
                 blk[new_off + 7] = file_type;
                 blk[new_off + 8..new_off + 8 + name_bytes.len()].copy_from_slice(name_bytes);
-                write_block(&fs.span, pblk, bs, &blk).map_err(|_| -5i64)?;
-                let now = ext2_now_secs();
-                dir_inode.i_mtime = now;
-                dir_inode.i_ctime = now;
-                return write_inode(fs, dir_ino, &dir_inode);
+                return commit_dir_block(fs, dir_ino, &mut dir_inode, pblk, &old, &blk);
             }
             off += rec_len;
         }
     }
 
     let new_lblk = num_blks;
-    let new_pblk = get_or_alloc_data_block(fs, &mut dir_inode, new_lblk)?;
     blk.fill(0);
     put_le32(&mut blk, 0, child_ino);
     put_le16(&mut blk, 4, bs as u16);
     blk[6] = name_bytes.len() as u8;
     blk[7] = file_type;
     blk[8..8 + name_bytes.len()].copy_from_slice(name_bytes);
-    write_block(&fs.span, new_pblk, bs, &blk).map_err(|_| -5i64)?;
-
-    let now = ext2_now_secs();
-    dir_inode.i_size = (new_lblk + 1) * (bs as u32);
-    dir_inode.i_mtime = now;
-    dir_inode.i_ctime = now;
-    write_inode(fs, dir_ino, &dir_inode)
+    let offset = (new_lblk as usize).checked_mul(bs).ok_or(-27i64)?;
+    if offset + bs > u32::MAX as usize { return Err(-27); }
+    write_inode_data(fs, dir_ino, &mut dir_inode, offset, &blk).map(|_| ())
 }
 
 pub fn dir_remove_entry(fs: &mut Ext2Fs, dir_ino: u32, name: &str) -> Result<u32, i64> {
@@ -260,19 +270,16 @@ pub fn dir_remove_entry(fs: &mut Ext2Fs, dir_ino: u32, name: &str) -> Result<u32
             if rec_len < 8 || off + rec_len > bs {
                 break;
             }
-            if ino != 0 && off + 8 + nlen <= bs && &blk[off + 8..off + 8 + nlen] == name.as_bytes()
+            if ino != 0 && 8 + nlen <= rec_len && &blk[off + 8..off + 8 + nlen] == name.as_bytes()
             {
+                let old = blk.clone();
                 if let Some(p_off) = prev_off {
                     let prev_len = le16(&blk, p_off + 4) as usize;
                     put_le16(&mut blk, p_off + 4, (prev_len + rec_len) as u16);
                 } else {
                     put_le32(&mut blk, off, 0);
                 }
-                write_block(&fs.span, pblk, bs, &blk).map_err(|_| -5i64)?;
-                let now = ext2_now_secs();
-                dir_inode.i_mtime = now;
-                dir_inode.i_ctime = now;
-                write_inode(fs, dir_ino, &dir_inode)?;
+                commit_dir_block(fs, dir_ino, &mut dir_inode, pblk, &old, &blk)?;
                 return Ok(ino);
             }
             prev_off = Some(off);
@@ -289,7 +296,6 @@ pub fn init_empty_dir_block(
     parent_ino: u32,
 ) -> Result<(), i64> {
     let bs = fs.block_size();
-    let pblk = get_or_alloc_data_block(fs, dir_inode, 0)?;
     let mut blk = vec![0u8; bs];
     put_le32(&mut blk, 0, dir_ino);
     put_le16(&mut blk, 4, 12);
@@ -304,17 +310,15 @@ pub fn init_empty_dir_block(
     blk[20] = b'.';
     blk[21] = b'.';
 
-    write_block(&fs.span, pblk, bs, &blk).map_err(|_| -5i64)?;
-    dir_inode.i_size = bs as u32;
-    write_inode(fs, dir_ino, dir_inode)
+    write_inode_data(fs, dir_ino, dir_inode, 0, &blk).map(|_| ())
 }
 
-pub fn dir_update_dotdot(fs: &Ext2Fs, dir_ino: u32, new_parent_ino: u32) -> Result<(), i64> {
+pub fn dir_update_dotdot(fs: &mut Ext2Fs, dir_ino: u32, new_parent_ino: u32) -> Result<(), i64> {
     dir_replace_entry(fs, dir_ino, "..", new_parent_ino, EXT2_FT_DIR)
 }
 
 pub fn dir_replace_entry(
-    fs: &Ext2Fs,
+    fs: &mut Ext2Fs,
     dir_ino: u32,
     name: &str,
     child_ino: u32,
@@ -345,13 +349,10 @@ pub fn dir_replace_entry(
                 && 8 + name_len <= rec_len
                 && &blk[off + 8..off + 8 + name_len] == name.as_bytes()
             {
+                let old = blk.clone();
                 put_le32(&mut blk, off, child_ino);
                 blk[off + 7] = disk_file_type(fs, file_type);
-                write_block(&fs.span, pblk, bs, &blk).map_err(|_| -5i64)?;
-                let now = ext2_now_secs();
-                dir.i_mtime = now;
-                dir.i_ctime = now;
-                return write_inode(fs, dir_ino, &dir);
+                return commit_dir_block(fs, dir_ino, &mut dir, pblk, &old, &blk);
             }
             off += rec_len;
         }

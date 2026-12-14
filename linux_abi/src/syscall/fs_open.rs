@@ -51,10 +51,13 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
         Ok(tmp_id) => {
             // Detach staging node from `GLOBAL_VFS.devices` so per-process FDs never collide globally.
             let maybe_node = vfs.remove_device_node(tmp_id);
-            drop(vfs);
             let Some(mut node) = maybe_node else {
                 return -9;
             };
+            if node.ext2_inode.is_none() && !node.is_device && !crate::fat32::is_fat32_path(resolved) {
+                node.ram_ino = Some(crate::vfs::links::path_inode(&node.path));
+            }
+            drop(vfs);
             node.flags = (node.flags & !0x80000) | (flags & 0x80000);
             match install_lowest_process_fd(slot, node.clone()) {
                 Ok(proc_fd) => proc_fd as i64,

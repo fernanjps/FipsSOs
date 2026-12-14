@@ -134,6 +134,7 @@ pub(super) struct AhciDriverState {
     pub bounce_buffer: DmaBuffer,
 }
 
+pub(super) static STALLED_DMA: SpinLock<Option<(VmFrame, DmaBuffer)>> = SpinLock::new(None);
 pub(super) static AHCI_STATE: SpinLock<Option<AhciDriverState>> = SpinLock::new(None);
 
 #[derive(Clone, Copy)]
@@ -147,6 +148,7 @@ pub(super) struct AhciIoHandles {
 }
 
 pub(super) fn acquire_io_handles() -> Result<AhciIoHandles, &'static str> {
+    if !is_ahci_ready() { return Err("AHCI: puerto inactivo"); }
     let guard = AHCI_STATE.lock();
     let s = guard.as_ref().ok_or("Controlador SATA AHCI no disponible")?;
     Ok(AhciIoHandles {

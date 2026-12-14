@@ -291,8 +291,12 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     if let Some(target) = crate::vfs::resolve_block_target(&node.path) {
         let new_offset = match whence {
             SEEK_SET => offset,
-            SEEK_CUR => (node.position() as i64).saturating_add(offset),
-            SEEK_END => (target.size_bytes() as i64).saturating_add(offset),
+            SEEK_CUR => match (node.position() as i64).checked_add(offset) {
+                Some(pos) => pos, None => return -75,
+            },
+            SEEK_END => match (target.size_bytes() as i64).checked_add(offset) {
+                Some(pos) => pos, None => return -75,
+            },
             _ => return -22,
         };
         if new_offset < 0 {
@@ -317,8 +321,12 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
         .unwrap_or(node.file_size);
     let new_offset = match whence {
         SEEK_SET => offset,
-        SEEK_CUR => (node.position() as i64).saturating_add(offset),
-        SEEK_END => (end_size as i64).saturating_add(offset),
+        SEEK_CUR => match (node.position() as i64).checked_add(offset) {
+                Some(pos) => pos, None => return -75,
+            },
+        SEEK_END => match (end_size as i64).checked_add(offset) {
+            Some(pos) => pos, None => return -75,
+        },
         _ => return -22,
     };
     if new_offset < 0 {

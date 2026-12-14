@@ -6,7 +6,7 @@ FipSOs v9.9 End-to-End Verification Suite (Bare-Metal NVMe 4Kn, Multi-Group ext2
   Phase A (SATA AHCI + 256 MiB Multi-Group ext2):
     - Creates a 256 MiB GPT SATA disk with an empty Linux FS partition (~255 MiB > 128 MiB).
     - Boots QEMU SMP (PROFILE=release) so FipSOs's own multi-group mkfs_ext2 formats /mnt/ext2.
-    - Verifies banner & uname -r >= (9, 9, 0)-FipSOs and confirms multi-group ext2 mount (>1 group).
+    - Verifies banner & uname -r >= (9, 9, 1)-FipSOs and confirms multi-group ext2 mount (>1 group).
     - Runs /bin/v99_storage_vfs_probe.elf validating:
         1) 300-file single-pass rm -rf (getdents64 + concurrent unlink) + unique (st_dev, st_ino)
         2) 200-file dynamic /tmp footprint + concurrent /proc snapshots
@@ -38,7 +38,7 @@ import test_v87_docker_firewall_panel as v87
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 LOG_PREFIX = os.environ.get("FIPSOS_V99_LOG_PREFIX", "v99")
-MIN_VERSION = (9, 9, 0)
+MIN_VERSION = (9, 9, 1)
 
 # Phase A constants
 SATA_256_IMG = os.path.join(BUILD_DIR, "test_v99_sata256.img")
@@ -81,6 +81,13 @@ def build_sata_256m_gpt_disk(path: str) -> None:
         check=True,
         stdout=subprocess.DEVNULL,
     )
+    # Corrupt only the primary header checksum on this disposable SATA image.
+    # The partition can now be discovered only via the backup and its entry CRC.
+    with open(path, "r+b") as disk:
+        disk.seek(512 + 16)
+        original = disk.read(1)
+        disk.seek(512 + 16)
+        disk.write(bytes([original[0] ^ 1]))
     print(f"[PASS] Phase A: 256 MiB GPT SATA disk staged (blank Linux FS LBA {P1_START_LBA}..{P1_END_LBA})")
 
 
@@ -182,6 +189,8 @@ def run_phase_a() -> None:
         boot_log = base.strip_ansi(base.read_serial())
         banner_ver = v87.parse_banner_version(boot_log)
         assert banner_ver >= MIN_VERSION, f"Expected banner >= {MIN_VERSION}, got {banner_ver}"
+        assert "[GPT] Fallback a Backup GPT valido" in boot_log, "Missing backup GPT fallback"
+        print("[PASS] Phase A: backup GPT after primary CRC failure")
         assert "[ext2]" in boot_log and "/mnt/ext2" in boot_log, (
             f"Expected ext2 auto-format/mount in boot log:\n{boot_log[-2500:]}"
         )
@@ -189,7 +198,7 @@ def run_phase_a() -> None:
         uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs")
         ver = v87.parse_version_tuple(uname_out)
         assert ver >= MIN_VERSION, f"Expected uname -r >= {MIN_VERSION}, got {ver}"
-        print(f"[PASS] Phase A: uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner >= v9.9.0)")
+        print(f"[PASS] Phase A: uname -r = {ver[0]}.{ver[1]}.{ver[2]}-FipSOs (banner >= v9.9.1)")
 
         # Establish clean baseline UsedFr (warm up once)
         _ = v73.parse_used_frames(qmp)
@@ -205,6 +214,7 @@ def run_phase_a() -> None:
             "[v99_probe] PASS 1/4 rm_rf_300_and_unique_ino",
             "[v99_probe] PASS 2/4 dynamic_tmpfs_200",
             "[v99_probe] PASS 3/4 posix_open_lseek_pathmax_rename",
+            "[v991] PASS dirent255, stdio, mmap, unlink, triple",
             "[v99_probe] PASS 4/4 ext2_multigroup_2500_and_ftruncate_gt16m",
             "[v99_probe] ALL_PASS",
         ):
