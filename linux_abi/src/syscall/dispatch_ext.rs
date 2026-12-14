@@ -59,7 +59,10 @@ pub fn dispatch_ext_syscall(
         SYS_EPOLL_CTL => SyscallAction::Continue(sys_epoll_ctl(arg0, arg1, arg2 as i32, arg3) as u64),
         SYS_SYNC => SyscallAction::Continue(sys_sync() as u64),
         SYS_SOCKET => SyscallAction::Continue(sys_socket(arg0, arg1, arg2) as u64),
-        SYS_CONNECT => SyscallAction::Continue(sys_connect(arg0, arg1, arg2) as u64),
+        SYS_CONNECT => {
+            let epoch = ostd::scheduler::io_wake_epoch();
+            pipe_retry_action(sys_connect(arg0, arg1, arg2), epoch, None)
+        }
         SYS_ACCEPT => {
             let epoch = ostd::scheduler::io_wake_epoch();
             pipe_retry_action(sys_accept(arg0, arg1, arg2), epoch, None)

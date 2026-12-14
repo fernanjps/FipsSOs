@@ -34,6 +34,8 @@ pub fn stats() -> (u64, u64, u64) {
 
 struct LoopbackTcpEnd {
     peer_sid: u64,
+    local_ip: [u8; 4],
+    remote_ip: [u8; 4],
     local_port: u16,
     remote_port: u16,
     rx_buf: VecDeque<u8>,
@@ -47,7 +49,7 @@ struct LoopbackTcpEnd {
     tx_epoch: AtomicU64,
 }
 
-static LOOPBACK_PENDING: SpinLock<BTreeMap<u16, VecDeque<u64>>> = SpinLock::new(BTreeMap::new());
+static LOOPBACK_PENDING: SpinLock<BTreeMap<u64, VecDeque<u64>>> = SpinLock::new(BTreeMap::new());
 static LOOPBACK_STREAMS: SpinLock<BTreeMap<u64, LoopbackTcpEnd>> = SpinLock::new(BTreeMap::new());
 
 /// Returns `true` if `sid` is an active loopback TCP socket endpoint.
@@ -56,9 +58,12 @@ pub fn is_loopback_socket(sid: u64) -> bool {
 }
 
 /// Connects `client_sid` to a listening loopback TCP port (`127.0.0.1:dst_port`).
-pub(super) fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16, backlog: usize) -> Result<(), i64> {
+pub(super) fn tcp_connect(
+    client_sid: u64, listener: u64, (local_ip, local_port): ([u8; 4], u16),
+    (dst_ip, dst_port): ([u8; 4], u16), backlog: usize, timeout: u64,
+) -> Result<(), i64> {
     let mut pending = LOOPBACK_PENDING.lock();
-    let queue = pending.entry(dst_port).or_default();
+    let queue = pending.entry(listener).or_default();
     if queue.len() >= backlog {
         return Err(-111);
     }
@@ -69,6 +74,8 @@ pub(super) fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16, backl
             client_sid,
             LoopbackTcpEnd {
                 peer_sid: server_sid,
+                local_ip,
+                remote_ip: dst_ip,
                 local_port,
                 remote_port: dst_port,
                 rx_buf: VecDeque::with_capacity(4096),
@@ -76,7 +83,7 @@ pub(super) fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16, backl
                 peer_closed: false,
                 read_shutdown: false,
                 write_shutdown: false,
-                rcv_timeout_ms: 3_000,
+                rcv_timeout_ms: timeout,
                 last_error: 0,
                 rx_epoch: AtomicU64::new(0),
                 tx_epoch: AtomicU64::new(0),
@@ -86,6 +93,8 @@ pub(super) fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16, backl
             server_sid,
             LoopbackTcpEnd {
                 peer_sid: client_sid,
+                local_ip: dst_ip,
+                remote_ip: local_ip,
                 local_port: dst_port,
                 remote_port: local_port,
                 rx_buf: VecDeque::with_capacity(4096),
@@ -106,19 +115,19 @@ pub(super) fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16, backl
 }
 
 /// Pops a pending loopback server socket waiting to be `accept`ed on `port`.
-pub fn tcp_try_accept(port: u16) -> Option<u64> {
+pub fn tcp_try_accept(listener: u64) -> Option<u64> {
     let mut pend = LOOPBACK_PENDING.lock();
-    let queue = pend.get_mut(&port)?;
+    let queue = pend.get_mut(&listener)?;
     let sid = queue.pop_front();
     if queue.is_empty() {
-        pend.remove(&port);
+        pend.remove(&listener);
     }
     sid
 }
 
 /// Drops server endpoints that were still waiting for this listener.
-pub(super) fn tcp_close_pending(port: u16) {
-    let queue = LOOPBACK_PENDING.lock().remove(&port);
+pub(super) fn tcp_close_pending(listener: u64) {
+    let queue = LOOPBACK_PENDING.lock().remove(&listener);
     for sid in queue.into_iter().flatten() {
         tcp_close(sid);
     }
@@ -135,16 +144,19 @@ pub fn tcp_send(sid: u64, data: &[u8]) -> Result<usize, i64> {
         return Err(-32); // -EPIPE
     }
     let peer = streams.get_mut(&peer_sid).ok_or(-32i64)?;
+    let mut sent = data.len();
     if !peer.read_shutdown {
-        peer.rx_buf.extend(data.iter().copied());
-        if !data.is_empty() {
-            peer.rx_epoch.fetch_add(1, Ordering::Release);
-        }
+        let room = super::tcp_proto::TCP_RX_BUF_CAP_SCALED.saturating_sub(peer.rx_buf.len());
+        sent = sent.min(room);
+        if sent == 0 { return Ok(0); }
+        peer.rx_buf.try_reserve(sent).map_err(|_| -12i64)?;
+        peer.rx_buf.extend(data[..sent].iter().copied());
+        peer.rx_epoch.fetch_add(1, Ordering::Release);
     }
     drop(streams);
-    record_loopback_packet(data.len());
+    record_loopback_packet(sent);
     crate::scheduler::wake_io_waiters();
-    Ok(data.len())
+    Ok(sent)
 }
 
 /// Reads or peeks bytes from a loopback TCP endpoint without advancing peer consumption on `peek`.
@@ -264,7 +276,7 @@ pub fn tcp_close(sid: u64) {
 pub fn tcp_addrs(sid: u64) -> Option<(([u8; 4], u16), ([u8; 4], u16))> {
     let streams = LOOPBACK_STREAMS.lock();
     let end = streams.get(&sid)?;
-    Some((([127, 0, 0, 1], end.local_port), ([127, 0, 0, 1], end.remote_port)))
+    Some(((end.local_ip, end.local_port), (end.remote_ip, end.remote_port)))
 }
 
 /// Returns `true` if `sid` has buffered data or EOF ready to read.
@@ -277,10 +289,10 @@ pub fn tcp_has_readable(sid: u64) -> bool {
 }
 
 /// Returns `true` if at least one loopback client connection is queued for `accept` on `port`.
-pub fn tcp_has_pending_accept(port: u16) -> bool {
+pub fn tcp_has_pending_accept(listener: u64) -> bool {
     LOOPBACK_PENDING
         .lock()
-        .get(&port)
+        .get(&listener)
         .map(|q| !q.is_empty())
         .unwrap_or(false)
 }
@@ -295,7 +307,8 @@ pub fn tcp_poll_readiness(sid: u64) -> (u32, [u64; 2]) {
     if !end.rx_buf.is_empty() || end.peer_closed || end.read_shutdown {
         ev |= 0x0001; // POLLIN
     }
-    if !end.peer_closed && !end.write_shutdown {
+    if !end.peer_closed && !end.write_shutdown && streams.get(&end.peer_sid)
+        .is_some_and(|p| p.read_shutdown || p.rx_buf.len() < super::tcp_proto::TCP_RX_BUF_CAP_SCALED) {
         ev |= 0x0004; // POLLOUT
     } else if end.peer_closed {
         ev |= 0x0010; // POLLHUP

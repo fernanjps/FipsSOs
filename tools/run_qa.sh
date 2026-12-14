@@ -3,20 +3,49 @@ set -euo pipefail
 export PATH="$HOME/.cargo/bin:/sbin:/usr/sbin:$PATH"
 
 mkdir -p build
-make qa-fast > build/v991_qa_fast.log 2>&1
-if [[ "${1:-}" == "--fast" ]]; then
-    tail -n 25 build/v991_qa_fast.log
+
+run_v9101_matrix() {
+    local test id log rc=0
+    for test in v910_net_tcp_posix v99_storage_vfs_posix v98_mm_fd_hardening \
+                v96_alpine_netsurf v88_git_posix_compat v87_docker_firewall_panel \
+                v84_pty_termios_interactive; do
+        id=${test%%_*}
+        log="build/v9101_qemu_$id.log"
+        if env PROFILE=release "FIPSOS_${id^^}_LOG_PREFIX=v9101_$id" python3 -u "test_$test.py" > "$log" 2>&1; then
+            echo "[PASS] $test"
+        else
+            tail -n 25 "$log"
+            rc=1
+        fi
+    done
+    return "$rc"
+}
+
+if [[ "${1:-}" == "--v9101-matrix" ]]; then
+    run_v9101_matrix
     exit 0
 fi
 
-make -j4 PROFILE=release usb-slim > build/v991_usb_slim.log 2>&1
-tar tf build/initramfs.tar > build/v991_slim_entries.log
-if grep -E 'probe|sample_tool|avatar_cpp|fips_sdk_demo|c_std_app|benchmark_simd' build/v991_slim_entries.log; then exit 1; fi
-make -j4 PROFILE=release usb > build/v991_usb_release.log 2>&1
-tar tf build/initramfs.tar > build/v991_full_entries.log
-grep -qx bin/v99_storage_vfs_probe.elf build/v991_full_entries.log
-make netsurf_disk > build/v991_netsurf_disk.log 2>&1
+make qa-fast > build/v9101_qa_fast.log 2>&1
+if [[ "${1:-}" == "--fast" ]]; then
+    tail -n 25 build/v9101_qa_fast.log
+    exit 0
+fi
+
+make -j4 PROFILE=release usb-slim > build/v9101_usb_slim.log 2>&1
+tar tf build/initramfs.tar > build/v9101_slim_entries.log
+if grep -E 'probe|sample_tool|avatar_cpp|fips_sdk_demo|c_std_app|benchmark_simd' build/v9101_slim_entries.log; then exit 1; fi
+make -j4 PROFILE=release usb > build/v9101_usb_release.log 2>&1
+tar tf build/initramfs.tar > build/v9101_full_entries.log
+grep -qx bin/v99_storage_vfs_probe.elf build/v9101_full_entries.log
+make netsurf_disk > build/v9101_netsurf_disk.log 2>&1
 export PROFILE=release
+grep -qx bin/v910_net_posix_probe.elf build/v9101_full_entries.log
+if [[ "${1:-}" == "--v9101" ]]; then
+    run_v9101_matrix
+    echo "[PASS] v9.10.1 release matrix (7/7)"
+    exit 0
+fi
 FIPSOS_V99_LOG_PREFIX=v991_v99 python3 -u test_v99_storage_vfs_posix.py > build/v991_qemu_v99.log 2>&1
 FIPSOS_V98_LOG_PREFIX=v991_v98 python3 -u test_v98_mm_fd_hardening.py > build/v991_qemu_v98.log 2>&1
 FIPSOS_V97_LOG_PREFIX=v991_v97 python3 -u test_v97_security_ring0_hardening.py > build/v991_qemu_v97.log 2>&1

@@ -66,6 +66,7 @@ pub struct ProcessSlotDescriptor {
     pub(crate) sleep: Option<super::Sleep>,
     pub pending_signals: u64,
     pub blocked_signals: u64,
+    pub(super) saved_poll_mask: Option<u64>,
     pub sig_actions: [SigActionSpec; 32],
     pub clear_child_tid: u64,
     pub cap_mask: u64,
@@ -134,6 +135,7 @@ const fn make_default_slot(slot: u64) -> ProcessSlotDescriptor {
         sleep: None,
         pending_signals: 0,
         blocked_signals: 0,
+        saved_poll_mask: None,
         sig_actions: [EMPTY_SIG_ACTION; 32],
         clear_child_tid: 0,
         cap_mask: INITIAL_CAP_MASK,
@@ -265,6 +267,7 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     super::signals::set_fatal_signal(slot, 0);
     entry.pending_signals = 0;
     entry.blocked_signals = 0;
+    entry.saved_poll_mask = None;
     entry.sig_actions = [EMPTY_SIG_ACTION; 32];
     entry.clear_child_tid = 0;
     entry.cap_mask = INITIAL_CAP_MASK;
@@ -428,7 +431,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
             table[idx].is_running = false;
             for parent in table.iter_mut().filter(|e| e.pid == ppid) {
                 if !parent.is_thread {
-                    parent.pending_signals |= 1 << 17; // SIGCHLD
+                    parent.pending_signals |= 1 << 16; // SIGCHLD
                 }
                 if let Some(sleep) = parent.sleep.as_mut().filter(|s| s.kind == super::SleepKind::WaitChild) {
                     sleep.deadline = 0;

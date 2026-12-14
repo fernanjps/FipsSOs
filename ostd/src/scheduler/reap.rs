@@ -181,7 +181,7 @@ pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64, wait_status: i3
                 continue;
             }
             super::signals::set_fatal_signal(entry.slot, 9);
-            entry.pending_signals |= 1 << 9;
+            entry.pending_signals |= 1 << 8;
             if let Some(sleep) = entry.sleep.as_mut() {
                 sleep.deadline = 0;
             }

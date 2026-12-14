@@ -86,7 +86,7 @@ fn receive_segment(conn: &mut TcpConnection, segment: &TcpSegment<'_>, now_ms: u
     }
 
     if conn.state == TcpState::TimeWait {
-        if fin {
+        if fin && !rst && hdr.seq_num.wrapping_add(payload.len() as u32 + 1) == conn.rcv_nxt {
             conn.close_deadline_ms = now_ms.saturating_add(TIME_WAIT_MS);
             return RxOutcome { send_ack: true, fast_retx: false, woke: false };
         }
@@ -147,7 +147,7 @@ fn receive_segment(conn: &mut TcpConnection, segment: &TcpSegment<'_>, now_ms: u
         hdr.ack_num,
         conn.snd_una,
         conn.snd_nxt,
-        !payload.is_empty() || fin,
+        !payload.is_empty() || fin || (u32::from(hdr.window) << conn.snd_wscale) != conn.peer_wnd,
         now_ms,
     );
     match ack_action {
@@ -177,8 +177,8 @@ fn receive_segment(conn: &mut TcpConnection, segment: &TcpSegment<'_>, now_ms: u
     }
 
     let (last_seq, last_ack) = conn.window_update;
-    if seq_gt(hdr.seq_num, last_seq)
-        || (hdr.seq_num == last_seq && seq_ge(hdr.ack_num, last_ack))
+    if seq_ge(hdr.ack_num, conn.snd_una) && (seq_gt(hdr.seq_num, last_seq)
+        || (hdr.seq_num == last_seq && seq_ge(hdr.ack_num, last_ack)))
     {
         conn.peer_wnd = u32::from(hdr.window) << conn.snd_wscale;
         conn.window_update = (hdr.seq_num, hdr.ack_num);
@@ -194,56 +194,16 @@ fn receive_segment(conn: &mut TcpConnection, segment: &TcpSegment<'_>, now_ms: u
     ) {
         let drop_data = conn.read_shutdown || conn.user_closed;
         let rx_cap = conn.rx_capacity();
-        let mut fin_reached = false;
-
-        if !payload.is_empty() {
-            if hdr.seq_num == conn.rcv_nxt && conn.ooo.segment_count() == 0 {
-                let mut accepted = payload.len().min(window as usize);
-                if !drop_data && accepted > 0 {
-                    if conn.rx_buffer.try_reserve(accepted).is_ok() {
-                        conn.rx_buffer.extend(&payload[..accepted]);
-                    } else {
-                        accepted = 0;
-                    }
-                }
-                if accepted > 0 {
-                    conn.rcv_nxt = conn.rcv_nxt.wrapping_add(accepted as u32);
-                    if !drop_data {
-                        conn.bump_rx_epoch();
-                        woke = true;
-                    }
-                }
-            } else if conn.ooo.insert_segment(conn.rcv_nxt, window, hdr.seq_num, payload) {
-                let (drained, ooo_fin) =
-                    conn.ooo
-                        .drain_contiguous(&mut conn.rcv_nxt, &mut conn.rx_buffer, rx_cap, drop_data);
-                if drained > 0 && !drop_data {
-                    conn.bump_rx_epoch();
-                    woke = true;
-                }
-                fin_reached |= ooo_fin;
-            }
-        }
-
         if fin {
-            let fin_seq = hdr.seq_num.wrapping_add(payload.len() as u32);
-            let cur_win = conn.rcv_window_bytes();
-            if fin_seq == conn.rcv_nxt && conn.ooo.segment_count() == 0 {
-                conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-                fin_reached = true;
-            } else {
-                conn.ooo.record_fin(fin_seq, conn.rcv_nxt, cur_win);
-                let (drained, ooo_fin) =
-                    conn.ooo
-                        .drain_contiguous(&mut conn.rcv_nxt, &mut conn.rx_buffer, rx_cap, drop_data);
-                if drained > 0 && !drop_data {
-                    conn.bump_rx_epoch();
-                    woke = true;
-                }
-                fin_reached |= ooo_fin;
-            }
+            conn.ooo.record_fin(hdr.seq_num.wrapping_add(payload.len() as u32), conn.rcv_nxt, window);
         }
-
+        let (drained, fin_reached) = conn.ooo.receive(
+            &mut conn.rcv_nxt, window, hdr.seq_num, payload, &mut conn.rx_buffer, rx_cap, drop_data,
+        );
+        if drained > 0 && !drop_data {
+            conn.bump_rx_epoch();
+            woke = true;
+        }
         if fin_reached {
             conn.is_eof = true;
             conn.bump_rx_epoch();

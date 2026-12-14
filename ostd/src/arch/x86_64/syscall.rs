@@ -277,6 +277,9 @@ pub extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             if let Some(sig_ctx) = super::sigframe::deliver_signal_on_syscall(frame) {
                 return prepare_iretq_context(cpu, crate::mm::active_cr3(), sig_ctx);
             }
+            if ret_val as i64 == -4 {
+                crate::scheduler::restore_temp_sigmask();
+            }
             0
         }
         SyscallAction::YieldOrBlock { mark_blocked } => {

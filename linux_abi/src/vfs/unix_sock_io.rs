@@ -43,6 +43,7 @@ pub fn write(id: u64, data: &[u8], nonblock_override: bool) -> Result<usize, i64
                     return Err(-12); // -ENOMEM
                 }
                 pkt.extend_from_slice(data);
+                peer.rx_dgrams.try_reserve(1).map_err(|_| -12i64)?;
                 peer.rx_dgrams.push_back(pkt);
                 peer.rx_epoch.fetch_add(1, Ordering::Release);
                 Ok(data.len())
@@ -53,6 +54,7 @@ pub fn write(id: u64, data: &[u8], nonblock_override: bool) -> Result<usize, i64
             let avail = UNIX_STREAM_BUF_CAP.saturating_sub(peer.rx_buf.len());
             if avail > 0 {
                 let n = data.len().min(avail);
+                peer.rx_buf.try_reserve(n).map_err(|_| -12i64)?;
                 peer.rx_buf.extend(data[..n].iter().copied());
                 peer.rx_epoch.fetch_add(1, Ordering::Release);
                 Ok(n)

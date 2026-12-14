@@ -59,6 +59,9 @@ fn read_msghdr(msg_ptr: u64) -> Result<ParsedMsgHdr, i64> {
     read_user_bytes(msg_ptr, &mut raw).map_err(|_| -14i64)?;
     let name_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
     let namelen = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+    if namelen > i32::MAX as u32 {
+        return Err(-22);
+    }
     let iov_ptr = u64::from_le_bytes(raw[16..24].try_into().unwrap());
     let iovlen_u64 = u64::from_le_bytes(raw[24..32].try_into().unwrap());
     let controllen = u64::from_le_bytes(raw[40..48].try_into().unwrap());
@@ -94,21 +97,6 @@ fn read_iovecs(iov_ptr: u64, iovlen: usize) -> Result<Vec<(u64, usize)>, i64> {
         out.push((base, len));
     }
     Ok(out)
-}
-
-fn write_msg_name_in(msg_ptr: u64, hdr: ParsedMsgHdr, ip: [u8; 4], port: u16) -> Result<(), i64> {
-    if hdr.name_ptr == 0 {
-        return Ok(());
-    }
-    let mut sin = [0u8; 16];
-    sin[0..2].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
-    sin[2..4].copy_from_slice(&port.to_be_bytes());
-    sin[4..8].copy_from_slice(&ip);
-    let copy_len = (hdr.namelen as usize).min(sin.len());
-    if copy_len > 0 {
-        write_user_bytes(hdr.name_ptr, &sin[..copy_len]).map_err(|_| -14i64)?;
-    }
-    write_user_bytes(msg_ptr + 8, &(sin.len() as u32).to_le_bytes()).map_err(|_| -14i64)
 }
 
 /// Closes an `AF_UNIX` endpoint when no descriptor holds it.
@@ -190,6 +178,18 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
             return e;
         }
     }
+    let dest = if hdr.namelen == 0 {
+        None
+    } else if hdr.name_ptr == 0 {
+        return -14;
+    } else if matches!(backend, SocketBackend::Inet(_)) {
+        match read_ipv4_sockaddr(hdr.name_ptr, u64::from(hdr.namelen)) {
+            Ok(addr) => Some(addr),
+            Err(e) => return e,
+        }
+    } else {
+        return -106; // Connected Unix socketpair
+    };
     if hdr.controllen != 0 {
         return -95; // -EOPNOTSUPP
     }
@@ -229,14 +229,6 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
             unix_sock::write(uid, &payload, nonblock).map_or_else(|e| e, |n| n as i64)
         }
         SocketBackend::Inet(sid) if ostd::net::udp::is_udp_socket(sid) => {
-            let dest = if hdr.name_ptr != 0 && hdr.namelen > 0 {
-                match read_ipv4_sockaddr(hdr.name_ptr, u64::from(hdr.namelen)) {
-                    Ok(v) => Some(v),
-                    Err(e) => return e,
-                }
-            } else {
-                None
-            };
             ostd::net::udp::sendto(sid, &payload, dest).map_or_else(|e| e, |n| n as i64)
         }
         SocketBackend::Inet(sid) => {
@@ -274,17 +266,19 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
             total_cap = total_cap.saturating_add(len).min(MAX_MSG_TOTAL);
         }
     }
-    if hdr.name_ptr != 0 && hdr.namelen > 0 {
-        let cap = (hdr.namelen as usize).min(128);
-        if validate_user_buffer(hdr.name_ptr, cap, true).is_err() {
-            return -14;
-        }
-    }
-    if write_user_bytes(msg_ptr + 40, &[0u8; 8]).is_err()
-        || write_user_bytes(msg_ptr + 48, &[0u8; 4]).is_err()
-    {
+    // Validate every output before consuming bytes. Preserve the header across RetryIo.
+    if validate_user_buffer(msg_ptr, MSGHDR_SIZE, true).is_err() {
         return -14;
     }
+    let name = if hdr.name_ptr != 0 {
+        let size = if matches!(backend, SocketBackend::Unix(_)) { 110 } else { 16 };
+        match super::sockopt::SocketOutput::new(hdr.name_ptr, msg_ptr + 8, size) {
+            Ok(out) => Some(out),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
     let is_udp = matches!(backend, SocketBackend::Inet(sid) if ostd::net::udp::is_udp_socket(sid));
     if total_cap == 0 && !is_udp {
         return 0;
@@ -371,12 +365,19 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         copied += n;
     }
 
-    if let Some((ip, port)) = udp_src {
-        if let Err(e) = write_msg_name_in(msg_ptr, hdr, ip, port) {
-            return e;
-        }
-    } else if hdr.name_ptr != 0 {
-        let _ = write_user_bytes(msg_ptr + 8, &0u32.to_le_bytes());
+    if let Some(out) = name {
+        let result = match (backend, udp_src) {
+            (_, Some((ip, port))) => out.write_sockaddr_in(ip, port),
+            (SocketBackend::Unix(uid), _) => match unix_sock::peer_addr(uid) {
+                Some(peer) => out.write_sockaddr_un(Some(&peer)),
+                None => out.write(&[], 0),
+            },
+            _ => out.write(&[], 0),
+        };
+        if let Err(e) = result { return e; }
+    }
+    if write_user_bytes(msg_ptr + 40, &[0u8; 12]).is_err() {
+        return -14;
     }
     copied as i64
 }

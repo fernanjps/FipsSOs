@@ -251,12 +251,28 @@ pub fn sys_epoll_pwait(frame: &TrapFrame) -> SyscallAction {
 }
 
 fn run_epoll_wait(frame: &TrapFrame, has_sigmask: bool) -> SyscallAction {
-    let mut applied_mask = false;
+    finish_masked_wait(frame, || epoll_once(frame, has_sigmask))
+}
+
+// A replay can fail before even reading the mask. Always finalize on return.
+// EINTR must first select the signal under the temporary mask. Its signal frame
+// then owns the original mask until rt_sigreturn.
+fn finish_masked_wait(frame: &TrapFrame, run: impl FnOnce() -> SyscallAction) -> SyscallAction {
+    let action = run();
+    if let SyscallAction::Continue(rc) = &action {
+        let _ = ostd::scheduler::take_poll_deadline(frame);
+        if *rc as i64 != -4 {
+            ostd::scheduler::restore_temp_sigmask();
+        }
+    }
+    action
+}
+
+fn epoll_once(frame: &TrapFrame, has_sigmask: bool) -> SyscallAction {
     if has_sigmask && frame.r8 != 0 {
         match select::read_user_sigmask(frame.r8, frame.r9) {
             Ok(mask) => {
                 ostd::scheduler::enter_temp_sigmask(mask);
-                applied_mask = true;
             }
             Err(errno) => return SyscallAction::Continue(errno as u64),
         }
@@ -270,9 +286,6 @@ fn run_epoll_wait(frame: &TrapFrame, has_sigmask: bool) -> SyscallAction {
     } else {
         finish_poll(rc as u64, timeout, deadline, epoch)
     };
-    if applied_mask && matches!(action, SyscallAction::Continue(_)) {
-        ostd::scheduler::restore_temp_sigmask();
-    }
     action
 }
 
@@ -322,7 +335,8 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
 
     let mut ready: Vec<(i32, u32, u64)> = Vec::new();
     let mut stale_keys: Vec<WatchKey> = Vec::new();
-    for (key @ (fd, desc_id, source), revision) in snapshot {
+    let mut next_cursor = start_cursor;
+    for (index, (key @ (fd, desc_id, source), revision)) in snapshot.into_iter().enumerate() {
         let probed_opt = match source {
             WatchSource::Descriptor => poll_fd_checked(slot, fd, Some(desc_id), 0),
             WatchSource::Socket(sid) => Some(ostd::net::socket_poll_readiness(sid)),
@@ -371,6 +385,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
             matched
         };
         if report != 0 && ready.len() < maxevents as usize {
+            next_cursor = (start_cursor + index + 1) % snap_len;
             ready.push((fd, matched, entry.data));
             entry.armed = entry.events & EPOLLONESHOT == 0;
             entry.last_ready = matched;
@@ -386,7 +401,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
                 inst.entries.remove(&key);
             }
             if !ready.is_empty() && snap_len > 1 {
-                inst.rr_cursor = (start_cursor + ready.len()) % snap_len;
+                inst.rr_cursor = next_cursor;
             }
         }
     }

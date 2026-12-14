@@ -13,7 +13,7 @@ use super::tcp_proto::RtoAction;
 
 const MAX_ORPHAN_SOCKETS: usize = 64;
 
-fn prepare_fin(conn: &mut TcpConnection, now_ms: u64) -> ([u8; 64], usize) {
+fn prepare_fin(conn: &mut TcpConnection, now_ms: u64) -> Option<([u8; 64], usize)> {
     let mut frame = [0u8; 64];
     let seq = conn.snd_nxt;
     let len = build_tcp_frame(
@@ -30,7 +30,9 @@ fn prepare_fin(conn: &mut TcpConnection, now_ms: u64) -> ([u8; 64], usize) {
         &[],
         &mut frame,
     );
-    let _ = conn.tx.enqueue(seq, &[], true, now_ms);
+    if !conn.tx.enqueue(seq, &[], true, now_ms) {
+        return None;
+    }
     conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
     conn.write_shutdown = true;
     conn.close_deadline_ms = now_ms.saturating_add(CLOSING_TIMEOUT_MS);
@@ -40,7 +42,7 @@ fn prepare_fin(conn: &mut TcpConnection, now_ms: u64) -> ([u8; 64], usize) {
         other => other,
     };
     conn.bump_tx_epoch();
-    (frame, len)
+    Some((frame, len))
 }
 
 pub(super) fn shutdown(socket_id: u64, read: bool, write: bool) -> Result<(), i64> {
@@ -57,7 +59,7 @@ pub(super) fn shutdown(socket_id: u64, read: bool, write: bool) -> Result<(), i6
             return Err(-107);
         }
         let pkt = if write && !conn.write_shutdown {
-            Some(prepare_fin(conn, tcp_now_ms()))
+            Some(prepare_fin(conn, tcp_now_ms()).ok_or(-12i64)?)
         } else {
             None
         };
@@ -70,9 +72,7 @@ pub(super) fn shutdown(socket_id: u64, read: bool, write: bool) -> Result<(), i6
         pkt
     };
     if let Some((frame, len)) = fin_pkt {
-        if !transmit_raw_frame(&frame[..len]) {
-            return Err(-5);
-        }
+        let _ = transmit_raw_frame(&frame[..len]); // queued for RTO
     }
     crate::scheduler::wake_io_waiters();
     Ok(())
@@ -99,7 +99,11 @@ pub(super) fn close_transport(socket_id: u64) {
                     None
                 }
                 TcpState::Established | TcpState::CloseWait if !conn.write_shutdown => {
-                    Some(prepare_fin(conn, now_ms))
+                    let pkt = prepare_fin(conn, now_ms);
+                    if pkt.is_none() {
+                        registry.remove(&socket_id);
+                    }
+                    pkt
                 }
                 TcpState::FinWait1 | TcpState::FinWait2 | TcpState::Closing | TcpState::LastAck => {
                     if conn.close_deadline_ms == 0 {
@@ -220,7 +224,9 @@ pub fn service_tcp_timers() {
                                 &mut frame,
                             );
                             frame.truncate(len);
-                            retx_frames.push(frame);
+                            if retx_frames.try_reserve(1).is_ok() {
+                                retx_frames.push(frame);
+                            }
                         }
                     }
                 }

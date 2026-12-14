@@ -47,9 +47,9 @@ pub fn parse_tcp_options(opts: &[u8]) -> TcpOptions {
                 if len < 2 || i.saturating_add(len) > opts.len() {
                     break;
                 }
-                if kind == 2 && len == 4 {
+                if kind == 2 && len == 4 && parsed.mss.is_none() && opts[i + 2..i + 4] != [0, 0] {
                     parsed.mss = Some(u16::from_be_bytes([opts[i + 2], opts[i + 3]]));
-                } else if kind == 3 && len == 3 {
+                } else if kind == 3 && len == 3 && parsed.window_scale.is_none() {
                     parsed.window_scale = Some(opts[i + 2].min(14));
                 }
                 i += len;
@@ -170,9 +170,9 @@ impl OooBuffer {
         self.fin_seq
     }
 
-    /// Records a peer `FIN` sequence number if it falls inside `[rcv_nxt, rcv_nxt + rcv_wnd]`.
+    /// Records a peer `FIN` sequence number if it falls inside `[rcv_nxt, rcv_nxt + rcv_wnd)`.
     pub fn record_fin(&mut self, fin_seq: u32, rcv_nxt: u32, rcv_wnd: u32) {
-        if fin_seq.wrapping_sub(rcv_nxt) <= rcv_wnd {
+        if fin_seq.wrapping_sub(rcv_nxt) < rcv_wnd && self.fin_seq.is_none() {
             self.fin_seq = Some(fin_seq);
         }
     }
@@ -196,7 +196,8 @@ impl OooBuffer {
             return false;
         }
         let new_off = rel_u32 as usize;
-        let max_len = (rcv_wnd - rel_u32) as usize;
+        let end = self.fin_seq.map_or(rcv_wnd, |f| f.wrapping_sub(rcv_nxt).min(rcv_wnd));
+        let max_len = end.saturating_sub(rel_u32) as usize;
         let slice = &slice[..slice.len().min(max_len)];
         if slice.is_empty() {
             return false;
@@ -223,6 +224,9 @@ impl OooBuffer {
                 break;
             }
             if first_overlap.is_none() {
+                if seg_off <= new_off && seg_end >= new_end {
+                    return true; // Already queued. Keep the first copy without allocating.
+                }
                 first_overlap = Some(idx);
             }
             last_overlap = idx;
@@ -244,13 +248,13 @@ impl OooBuffer {
         merged.resize(merged_len, 0);
 
         if let Some(first) = first_overlap {
+            let dst_new = new_off - min_off;
+            merged[dst_new..dst_new + slice.len()].copy_from_slice(slice);
             for seg in &self.segments[first..=last_overlap] {
                 let seg_off = seg.seq.wrapping_sub(rcv_nxt) as usize;
                 let dst = seg_off - min_off;
                 merged[dst..dst + seg.data.len()].copy_from_slice(&seg.data);
             }
-            let dst_new = new_off - min_off;
-            merged[dst_new..dst_new + slice.len()].copy_from_slice(slice);
             let new_seg = OooSegment {
                 seq: rcv_nxt.wrapping_add(min_off as u32),
                 data: merged,
@@ -271,6 +275,43 @@ impl OooBuffer {
         }
         self.total_bytes = next_total;
         true
+    }
+
+    /// Deliver missing bytes directly even when both OOO budgets are exhausted.
+    /// Already queued bytes win on overlap. FIN bounds both paths.
+    pub fn receive(
+        &mut self, nxt: &mut u32, wnd: u32, seq: u32, data: &[u8],
+        rx: &mut VecDeque<u8>, cap: usize, discard: bool,
+    ) -> (usize, bool) {
+        if seq_gt(seq, *nxt) {
+            self.insert_segment(*nxt, wnd, seq, data);
+            return (0, false);
+        }
+        let start = *nxt;
+        loop {
+            let (_, fin) = self.drain_contiguous(nxt, rx, cap, discard);
+            let advanced = nxt.wrapping_sub(start) as usize;
+            if fin {
+                return (advanced.saturating_sub(1), true);
+            }
+            let skip = nxt.wrapping_sub(seq) as usize;
+            let gap = self.segments.first().map_or(wnd, |s| s.seq.wrapping_sub(*nxt));
+            let before_fin = self.fin_seq.map_or(wnd, |f| f.wrapping_sub(*nxt));
+            let take = data.len().saturating_sub(skip)
+                .min((wnd as usize).saturating_sub(advanced))
+                .min(gap.min(before_fin) as usize)
+                .min(if discard { usize::MAX } else { cap.saturating_sub(rx.len()) });
+            if take == 0 {
+                return (advanced, false);
+            }
+            if !discard {
+                if rx.try_reserve(take).is_err() {
+                    return (advanced, false);
+                }
+                rx.extend(&data[skip..skip + take]);
+            }
+            *nxt = nxt.wrapping_add(take as u32);
+        }
     }
 
     /// Drains contiguous bytes starting at `*rcv_nxt` into `rx_buf`, returning `(drained_bytes, fin_reached)`.
@@ -298,7 +339,8 @@ impl OooBuffer {
             } else {
                 max_rx_cap.saturating_sub(rx_buf.len())
             };
-            let take = avail.len().min(space);
+            let before_fin = self.fin_seq.map_or(usize::MAX, |f| f.wrapping_sub(*rcv_nxt) as usize);
+            let take = avail.len().min(space).min(before_fin);
             if take == 0 {
                 break;
             }
@@ -323,7 +365,7 @@ impl OooBuffer {
         }
 
         let fin_reached = if self.fin_seq == Some(*rcv_nxt) {
-            self.fin_seq = None;
+            self.clear();
             *rcv_nxt = rcv_nxt.wrapping_add(1);
             true
         } else {

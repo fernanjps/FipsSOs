@@ -158,7 +158,7 @@ pub(super) fn advertised_window(rx_len: usize) -> u16 {
 
 #[inline]
 pub(super) fn tcp_now_ms() -> u64 {
-    crate::time::read_tsc() / crate::time::tsc_cycles_per_ms().max(1)
+    crate::time::monotonic_ns() / 1_000_000
 }
 
 /// Generates an RFC 6528 style unpredictable ISN from kernel CSPRNG/RDRAND + TSC + 4-tuple.
@@ -167,10 +167,10 @@ pub(super) fn generate_isn(
     local_port: u16,
     remote_ip: [u8; 4],
     remote_port: u16,
-) -> u32 {
+) -> Option<u32> {
     let mut secret = [0u8; 8];
     #[cfg(target_arch = "x86_64")]
-    let _ = crate::arch::x86_64::entropy::fill_bytes(&mut secret);
+    crate::arch::x86_64::entropy::fill_bytes(&mut secret).ok()?;
     let tsc = crate::time::read_tsc();
     let tsc_bytes = tsc.to_le_bytes();
     for (s, t) in secret.iter_mut().zip(tsc_bytes.iter()) {
@@ -178,7 +178,7 @@ pub(super) fn generate_isn(
     }
     let ticks_per_4us = (crate::time::tsc_hz() / 250_000).max(1);
     let clock_4us = (tsc / ticks_per_4us) as u32;
-    mix_isn(local_ip, local_port, remote_ip, remote_port, clock_4us, secret)
+    Some(mix_isn(local_ip, local_port, remote_ip, remote_port, clock_4us, secret))
 }
 
 pub(super) static TCP_REGISTRY: SpinLock<BTreeMap<u64, TcpConnection>> =

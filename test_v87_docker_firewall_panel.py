@@ -252,6 +252,7 @@ def main() -> int:
         assert "eliminado" in rm_out, f"docker rm failed:\n{rm_out}"
 
         used_after_ctr = v73.parse_used_frames(qmp)
+        v73.assert_empty_quarantine(qmp)
         delta_ctr = used_after_ctr - used_before_ctr
         print(f"[INFO] UsedFr across Docker lifecycle: {used_before_ctr} -> {used_after_ctr} (delta={delta_ctr:+d})")
         assert delta_ctr == 0, f"Frame leak in Docker lifecycle! delta={delta_ctr}"
@@ -418,6 +419,7 @@ def main() -> int:
 
         time.sleep(0.5)
         used_after_web = v73.parse_used_frames(qmp)
+        v73.assert_empty_quarantine(qmp)
         delta_web = used_after_web - used_before_web
         print(f"[INFO] UsedFr across Web Panel API operations: {used_before_web} -> {used_after_web} (delta={delta_web:+d})")
         assert delta_web == 0, f"Frame leak in Web Panel container/firewall API! delta={delta_web}"

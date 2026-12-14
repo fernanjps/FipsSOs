@@ -59,6 +59,10 @@ pub fn sys_poll(frame: &TrapFrame, timeout_ms: i64) -> SyscallAction {
 
 /// Linux `ppoll(2)`: converts timespec timeout and applies/restores temporary `sigmask` (`r10`/`r8`).
 pub fn sys_ppoll(frame: &TrapFrame) -> SyscallAction {
+    super::finish_masked_wait(frame, || ppoll_once(frame))
+}
+
+fn ppoll_once(frame: &TrapFrame) -> SyscallAction {
     let timeout_ms = if frame.rdx == 0 {
         -1
     } else {
@@ -75,21 +79,16 @@ pub fn sys_ppoll(frame: &TrapFrame) -> SyscallAction {
             .saturating_add((nsec + 999_999) / 1_000_000)
     };
 
-    let mut applied_mask = false;
     if frame.r10 != 0 {
         match read_user_sigmask(frame.r10, frame.r8) {
             Ok(mask) => {
                 ostd::scheduler::enter_temp_sigmask(mask);
-                applied_mask = true;
             }
             Err(errno) => return SyscallAction::Continue(errno as u64),
         }
     }
 
     let action = sys_poll(frame, timeout_ms);
-    if applied_mask && matches!(action, SyscallAction::Continue(_)) {
-        ostd::scheduler::restore_temp_sigmask();
-    }
     action
 }
 
@@ -189,7 +188,6 @@ fn select_deadline(frame: &TrapFrame, timespec: bool) -> Result<u64, i64> {
 }
 
 fn run_select(frame: &TrapFrame, timespec: bool) -> SyscallAction {
-    let mut applied_mask = false;
     if timespec && frame.r9 != 0 {
         let mut sig_arg = [0u8; 16];
         if read_user_bytes(frame.r9, &mut sig_arg).is_err() {
@@ -201,7 +199,6 @@ fn run_select(frame: &TrapFrame, timespec: bool) -> SyscallAction {
             match read_user_sigmask(ss_ptr, ss_len) {
                 Ok(mask) => {
                     ostd::scheduler::enter_temp_sigmask(mask);
-                    applied_mask = true;
                 }
                 Err(errno) => return SyscallAction::Continue(errno as u64),
             }
@@ -211,9 +208,6 @@ fn run_select(frame: &TrapFrame, timespec: bool) -> SyscallAction {
     let deadline = match select_deadline(frame, timespec) {
         Ok(deadline) => deadline,
         Err(errno) => {
-            if applied_mask {
-                ostd::scheduler::restore_temp_sigmask();
-            }
             return SyscallAction::Continue(errno as u64);
         }
     };
@@ -240,9 +234,6 @@ fn run_select(frame: &TrapFrame, timespec: bool) -> SyscallAction {
             SyscallAction::Continue(errno as u64)
         }
     };
-    if applied_mask && matches!(action, SyscallAction::Continue(_)) {
-        ostd::scheduler::restore_temp_sigmask();
-    }
     action
 }
 
@@ -253,5 +244,5 @@ pub fn sys_select(frame: &TrapFrame) -> SyscallAction {
 
 /// Linux `pselect6(2)` waits for descriptors with a timespec timeout and optional `sigmask`.
 pub fn sys_pselect6(frame: &TrapFrame) -> SyscallAction {
-    run_select(frame, true)
+    super::finish_masked_wait(frame, || run_select(frame, true))
 }

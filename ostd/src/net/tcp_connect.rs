@@ -105,13 +105,17 @@ pub fn connect_with_mode(
             Some(port) => port,
             None => return check_connect_state(socket_id),
         };
+        let bound = super::tcp_server::bound_address(socket_id);
+        if bound.is_some_and(|(ip, _)| ip != [0; 4] && ip != local_ip) {
+            return Err(-99);
+        }
         let mut assigned = None;
         for _ in EPHEMERAL_START..=EPHEMERAL_END {
-            if !super::tcp_server::is_bound_port(candidate) {
+            if bound.is_some() || !super::tcp_server::is_bound_port(candidate) {
                 let mut registry = TCP_REGISTRY.lock();
                 if !registry.values().any(|c| {
                     c.socket_id != socket_id
-                        && !matches!(c.state, TcpState::Closed | TcpState::TimeWait)
+                        && c.state != TcpState::Closed
                         && c.local_port == candidate
                 }) {
                     if super::config_epoch() != route.epoch {
@@ -130,7 +134,7 @@ pub fn connect_with_mode(
                     if conn.state != TcpState::Closed {
                         return Err(-106);
                     }
-                    let isn = generate_isn(local_ip, candidate, remote_ip, remote_port);
+                    let isn = generate_isn(local_ip, candidate, remote_ip, remote_port).ok_or(-11i64)?;
                     conn.local_port = candidate;
                     conn.local_ip = local_ip;
                     conn.remote_ip = remote_ip;
@@ -155,6 +159,7 @@ pub fn connect_with_mode(
                     break;
                 }
             }
+            if bound.is_some() { return Err(-98); }
             candidate = next_ephemeral_port();
         }
         assigned.ok_or(-99i64)? // -EADDRNOTAVAIL

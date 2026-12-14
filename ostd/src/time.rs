@@ -109,14 +109,15 @@ pub fn init_wall_clock() {
     WALL_CLOCK_READY.store(true, Ordering::Release);
 }
 
-/// Returns strictly monotonic nanoseconds since boot with TSC sub-tick interpolation (`L12-09`).
+/// Returns nondecreasing nanoseconds since boot with TSC sub-tick interpolation (`L12-09`).
 pub fn monotonic_ns() -> u64 {
     if !WALL_CLOCK_READY.load(Ordering::Acquire) {
         init_wall_clock();
     }
     let delta_tsc = read_tsc().saturating_sub(BOOT_TSC.load(Ordering::Acquire));
     let hz = tsc_hz().max(1);
-    let tsc_ns = ((u128::from(delta_tsc) * 1_000_000_000u128) / u128::from(hz)) as u64;
+    let tsc_ns = ((u128::from(delta_tsc) * 1_000_000_000) / u128::from(hz))
+        .min(u128::from(u64::MAX)) as u64;
     let base = BOOT_MONO_BASE_NS.load(Ordering::Acquire);
     let pit_ns = crate::arch::idt::timer_ticks().saturating_mul(10_000_000);
     let candidate = base.saturating_add(tsc_ns).max(pit_ns);
@@ -131,7 +132,7 @@ pub fn monotonic_ns() -> u64 {
     }
 }
 
-/// Returns strictly monotonic Unix wall-clock nanoseconds (`BOOT_REALTIME_OFFSET_NS + monotonic_ns`).
+/// Returns nondecreasing Unix wall-clock nanoseconds (`BOOT_REALTIME_OFFSET_NS + monotonic_ns`).
 pub fn realtime_ns() -> u64 {
     let mono = monotonic_ns();
     BOOT_REALTIME_OFFSET_NS.load(Ordering::Acquire).saturating_add(mono)

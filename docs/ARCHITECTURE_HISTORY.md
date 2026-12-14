@@ -675,6 +675,14 @@ La inyección de OOM y el drenaje de 513 referencias se comprobaron por separado
 - **Sonda, Pruebas Host y Suite E2E (`9.10.0-FipSOs`):**
   - Añadidas pruebas unitarias Rust en host `test_v910_host.rs` sobre `tcp_proto.rs`, sonda `/bin/v910_net_posix_probe.elf` (condicionada a `WITH_PROBES=1`, excluida de `usb-slim`) y suite E2E `test_v910_net_tcp_posix.py` en QEMU SMP (`PROFILE=release`) validando transferencia TCP real > 64 KiB sobre `10.0.2.2` con cierre ordenado `FIN` sin `RST`, `UsedFr delta = +0 frames` y `QuarantinedFr = 0`.
 
+### FipSOs v9.10.1 — Cierre del Bloque 4 y auditoría de Ring 0
+
+- **TCP y Ethernet.** El receptor entrega los bytes que cierran un hueco aun con la cola OOO llena, conserva la primera copia en los solapamientos y deja de entregar datos al alcanzar el FIN. La cola TX reserva espacio para el FIN y distingue los cambios de ventana de los ACK duplicados. Los temporizadores usan el reloj monotónico. En x86_64, si falla el generador de entropía se cancela la apertura. El anillo e1000 conserva un descriptor libre y comprueba DD antes de reutilizar los buffers DMA.
+- **Sockets y archivos.** Las conexiones locales pendientes se separan por socket de escucha. Se limita la cola de recepción de loopback, se respeta la IP enlazada y se valida la longitud de las direcciones IPv4. Los sockets UNIX esperan de forma cooperativa cuando se llena el backlog. El borrado de un nombre de socket termina antes de tocar un archivo homónimo. La recepción valida las zonas de escritura de recvmsg antes de consumir los datos.
+- **Eventos, señales y tiempo.** El cursor de epoll avanza hasta la entrada posterior a la última que se entregó. Cada hilo guarda su máscara temporal bajo el bloqueo del planificador. La entrega de señales usa el bit Linux correspondiente y rt_sigreturn recupera la máscara previa. La conversión del TSC limita el cociente de 128 bits antes de convertirlo a 64 bits.
+- **Control de versión.** El arranque, el entorno gráfico, el Panel Web y el instalador identifican la versión 9.10.1. El comando `uname -r` devuelve `9.10.1-FipSOs`. La suite `v9101_host_san` comparte pruebas POSIX con la sonda de Ring 3. Los tests Rust ejercitan las colas, el cierre TCP con reloj controlado y las épocas de los pipes. La matriz de siete regresiones se ejecuta con `bash tools/run_qa.sh --v9101`.
+- **Validación de cierre.** Pasaron las 12 suites ASan/UBSan, las pruebas Rust de host y la auditoría estática. Las imágenes release se construyeron con y sin sondas. En QEMU x86_64 con dos CPU pasaron red, almacenamiento, memoria, NetSurf, Git, Docker con Panel Web y PTY. Las siete suites registraron `UsedFr delta = +0 frames` y `QuarantinedFr = 0`. La prueba con e1000e recibió 98 304 bytes con hash verificado y cierre FIN sin RST. La revisión de r8169 fue estática.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

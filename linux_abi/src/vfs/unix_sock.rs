@@ -113,6 +113,7 @@ pub(super) static UNIX_BOUND: SpinLock<BTreeMap<UnixAddrKey, u64>> = SpinLock::n
 static NEXT_UNIX_ID: AtomicU64 = AtomicU64::new(1);
 
 fn parse_sock_type(sock_type: u64) -> Result<(bool, bool), i64> {
+    if sock_type & !(0xf | SOCK_NONBLOCK | 0x80000) != 0 { return Err(-22); }
     let base_type = sock_type & 0xF;
     let is_dgram = match base_type {
         SOCK_STREAM => false,
@@ -234,6 +235,7 @@ pub fn listen(id: u64, backlog: usize) -> Result<(), i64> {
 
 /// Connects an `AF_UNIX` stream socket to a listening peer bound at `target`.
 pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
+    let mut tbl = UNIX_SOCKETS.lock();
     let listener_id = {
         let bound = UNIX_BOUND.lock();
         match bound.get(&target).copied() {
@@ -250,8 +252,7 @@ pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
         return Err(-22);
     }
 
-    let mut tbl = UNIX_SOCKETS.lock();
-    let (client_is_dgram, client_bound) = {
+    let (client_is_dgram, client_bound, nonblock) = {
         let client = tbl.get(&id).ok_or(-9i64)?;
         if matches!(client.role, UnixRole::Connected { .. }) {
             return Err(-106); // -EISCONN
@@ -259,7 +260,7 @@ pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
         if matches!(client.role, UnixRole::Listening { .. }) {
             return Err(-22); // -EINVAL
         }
-        (client.is_dgram, client.bound_addr.clone())
+        (client.is_dgram, client.bound_addr.clone(), client.nonblock)
     };
     if client_is_dgram {
         if let Some(client) = tbl.get_mut(&id) {
@@ -276,7 +277,7 @@ pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
         match &listener.role {
             UnixRole::Listening { backlog, pending, .. } => {
                 if pending.len() >= *backlog {
-                    return Err(-11); // -EAGAIN
+                    return Err(if nonblock { -11 } else { UNIX_RETRY_ERR });
                 }
             }
             _ => return Err(-111), // -ECONNREFUSED
@@ -335,6 +336,8 @@ pub fn accept(id: u64, nonblock_override: bool) -> Result<(u64, Option<UnixAddrK
         return Err(-22); // -EINVAL
     };
     if let Some(item) = pending.pop_front() {
+        drop(tbl);
+        ostd::scheduler::wake_io_waiters();
         return Ok(item);
     }
     Err(if is_nb { -11 } else { UNIX_RETRY_ERR })

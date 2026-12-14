@@ -4,7 +4,7 @@ FipSOs v9.10 End-to-End Verification Suite (Real TCP Stack with Retransmission/O
 Async e1000e TX, Named & Cooperative AF_UNIX, Complete POSIX Sockets, EPOLLET & Monotonic Clock):
 
   1. Boots QEMU SMP (PROFILE=release) with Intel e1000e NIC.
-  2. Verifies `uname -r >= (9, 10, 0)` (`9.10.0-FipSOs`).
+  2. Verifies `uname -r >= (9, 10, 1)` (`9.10.1-FipSOs`).
   3. Runs `/bin/v910_net_posix_probe.elf` validating:
        - AF_UNIX blocking socketpair + O_NONBLOCK + named VFS/abstract sockets (`accept4`)
        - `sendfile()` to TCP loopback, `bind(127.0.0.1)`, UDP `sendmsg`/`recvmsg` (`msg_name`),
@@ -37,7 +37,7 @@ import test_v87_docker_firewall_panel as v87
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 LOG_PREFIX = os.environ.get("FIPSOS_V910_LOG_PREFIX", "v910")
-MIN_VERSION = (9, 10, 0)
+MIN_VERSION = (9, 10, 1)
 
 DISK_IMG = os.path.join(BUILD_DIR, "test_v910_sata.img")
 SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
@@ -205,7 +205,7 @@ def main() -> int:
         assert banner_ver >= MIN_VERSION, f"Expected banner >= {MIN_VERSION}, got {banner_ver}"
         print(f"[PASS] QEMU SMP booted cleanly to shell prompt (banner >= {banner_ver})")
 
-        # 1. Verify uname -r >= (9, 10, 0)
+        # 1. Verify uname -r >= (9, 10, 1)
         uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs", timeout=15.0)
         ver = parse_version_tuple(uname_out)
         assert ver >= MIN_VERSION, f"uname version {ver} < {MIN_VERSION}: {uname_out}"

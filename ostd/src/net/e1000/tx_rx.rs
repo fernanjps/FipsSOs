@@ -26,11 +26,16 @@ impl E1000Controller {
         // fail immediately without blocking interrupts so upper layers can retry or rely on TCP RTO.
         // SAFETY: Reading volatile `TxDesc[idx].status` updated by PCIe Bus Master DMA.
         let status = unsafe { core::ptr::read_volatile(&raw const (*tx_descs.add(idx)).status) };
-        if (status & DESC_STATUS_DD) == 0 {
+        // Leave one descriptor free so TDT cannot catch TDH on wrap.
+        let next = (idx + 1) % TX_RING_LEN;
+        // SAFETY: next is within the initialized DMA ring.
+        let spare = unsafe { core::ptr::read_volatile(&raw const (*tx_descs.add(next)).status) };
+        if status & spare & DESC_STATUS_DD == 0 {
             self.tx_drops = self.tx_drops.wrapping_add(1);
             return false;
         }
 
+        fence(Ordering::Acquire);
         let dst_ptr = self.tx_buf_virt[idx] as *mut u8;
         // SAFETY: Copying frame bytes into owned 2 KiB DMA TX buffer and publishing `TxDesc[idx]`.
         unsafe {
@@ -53,7 +58,7 @@ impl E1000Controller {
             fence(Ordering::Release);
         }
 
-        self.tx_tail = (idx + 1) % TX_RING_LEN;
+        self.tx_tail = next;
         self.write_reg(REG_TDT, self.tx_tail as u32);
         self.tx_packets = self.tx_packets.wrapping_add(1);
         self.tx_bytes = self.tx_bytes.wrapping_add(wire_len as u64);

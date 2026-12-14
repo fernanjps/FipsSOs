@@ -16,6 +16,7 @@ const MAX_RX_DGRAMS: usize = 64;
 
 struct UdpSocket {
     local_ip: [u8; 4],
+    bound: bool,
     local_port: u16,
     remote_ip: Option<[u8; 4]>,
     remote_port: u16,
@@ -68,6 +69,7 @@ pub fn create_socket() -> Result<u64, i64> {
     let port = chosen.ok_or(-99i64)?; // -EADDRNOTAVAIL
     let sock = UdpSocket {
         local_ip: [0; 4],
+        bound: false,
         local_port: port,
         remote_ip: None,
         remote_port: 0,
@@ -83,7 +85,13 @@ pub fn create_socket() -> Result<u64, i64> {
 }
 
 pub fn bind(sid: u64, ip: [u8; 4], port: u16) -> Result<(), i64> {
+    if ip != [0; 4] && !super::loopback::is_loopback_ip(ip) && ip != current_ipv4() {
+        return Err(-99);
+    }
     let mut map = UDP_SOCKETS.lock();
+    if map.get(&sid).ok_or(-9i64)?.bound {
+        return Err(-22);
+    }
     if port != 0
         && map
             .iter()
@@ -92,6 +100,7 @@ pub fn bind(sid: u64, ip: [u8; 4], port: u16) -> Result<(), i64> {
         return Err(-98); // -EADDRINUSE
     }
     let s = map.get_mut(&sid).ok_or(-88i64)?;
+    s.bound = true;
     s.local_ip = ip;
     if port != 0 {
         s.local_port = port;

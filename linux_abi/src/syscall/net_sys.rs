@@ -18,11 +18,11 @@ use crate::vfs::{
 pub use super::sock_io::{sys_recvfrom, sys_sendto};
 
 pub(super) fn read_ipv4_sockaddr(addr_user_vaddr: u64, addr_len: u64) -> Result<([u8; 4], u16), i64> {
-    if !(8..=128).contains(&addr_len) {
+    if !(16..=128).contains(&addr_len) {
         return Err(-22); // -EINVAL
     }
-    let inspect_len = (addr_len as usize).min(16);
-    if validate_user_buffer(addr_user_vaddr, inspect_len, false).is_err() {
+    let inspect_len = 16;
+    if validate_user_buffer(addr_user_vaddr, addr_len as usize, false).is_err() {
         return Err(-14); // -EFAULT
     }
     let mut buf = [0u8; 16];
@@ -88,6 +88,7 @@ pub fn sys_socket(domain: u64, type_: u64, protocol: u64) -> i64 {
     const SOCK_STREAM: u64 = 1;
     const SOCK_DGRAM: u64 = 2;
 
+    if type_ & !(0xf | 0x800 | 0x80000) != 0 { return -22; }
     let base_type = type_ & 0x0F;
     let nonblock = (type_ & 0x800) != 0;
     let cloexec = (type_ & 0x80000) != 0;
@@ -326,6 +327,7 @@ pub fn sys_accept4(fd: u64, addr_user_vaddr: u64, addr_len_ptr: u64, flags: u64)
             new_fd as i64
         }
         SocketBackend::Inet(sock_id) => {
+            if let Err(e) = super::sandbox::check_net_sandbox() { return e; }
             let client_sock = match ostd::net::tcp::accept_with_mode(sock_id, listen_nb) {
                 Ok(id) => id,
                 Err(e) => return e,

@@ -58,13 +58,16 @@ pub fn get_sigaction(pid: u64, signum: usize) -> u64 {
     get_sigaction_spec(pid, signum).handler
 }
 
+// Linux sigset_t numbers signal N at bit N-1.
+pub(super) const UNMASKABLE: u64 = (1 << 8) | (1 << 18);
+
 /// Updates the blocked signal mask for the active thread slot (or PID match).
 /// `how`: 0 = SIG_BLOCK, 1 = SIG_UNBLOCK, 2 = SIG_SETMASK.
 pub fn set_sigprocmask_for_slot(slot: u64, pid: u64, how: i32, set: u64) -> Result<u64, i32> {
     let mut table = SCHEDULER_LOCK.lock();
     let entry = table
         .iter_mut()
-        .find(|e| (e.slot == slot || (e.pid == pid && !e.is_thread)) && e.state != TaskSlotState::Free)
+        .find(|e| e.slot == slot && e.pid == pid && e.state != TaskSlotState::Free)
         .ok_or(-3i32)?;
     let old = entry.blocked_signals;
     let mut new_mask = match how {
@@ -73,7 +76,7 @@ pub fn set_sigprocmask_for_slot(slot: u64, pid: u64, how: i32, set: u64) -> Resu
         2 => set,
         _ => return Err(-22),
     };
-    new_mask &= !((1 << 9) | (1 << 19));
+    new_mask &= !UNMASKABLE;
     entry.blocked_signals = new_mask;
     Ok(old)
 }
@@ -82,7 +85,7 @@ pub fn get_sigprocmask_for_slot(slot: u64, pid: u64) -> u64 {
     let table = SCHEDULER_LOCK.lock();
     table
         .iter()
-        .find(|e| (e.slot == slot || (e.pid == pid && !e.is_thread)) && e.state != TaskSlotState::Free)
+        .find(|e| e.slot == slot && e.pid == pid && e.state != TaskSlotState::Free)
         .map(|e| e.blocked_signals)
         .unwrap_or(0)
 }
@@ -99,7 +102,7 @@ pub fn get_sigprocmask(pid: u64) -> u64 {
 pub fn restore_sigprocmask_for_slot(slot: u64, mask: u64) {
     let mut table = SCHEDULER_LOCK.lock();
     if let Some(entry) = table.iter_mut().find(|e| e.slot == slot && e.state != TaskSlotState::Free) {
-        entry.blocked_signals = mask & !((1 << 9) | (1 << 19));
+        entry.blocked_signals = mask & !UNMASKABLE;
     }
 }
 
@@ -147,12 +150,12 @@ fn deliver_to_table_index(
         if fatal {
             set_fatal_signal(target_slot, sig as u8);
         }
-        table[i].pending_signals |= 1 << sig;
+        table[i].pending_signals |= 1 << (sig - 1);
         return Ok(());
     }
     if fatal {
         set_fatal_signal(target_slot, sig as u8);
-        table[i].pending_signals |= 1 << sig;
+        table[i].pending_signals |= 1 << (sig - 1);
         if let Some(ref mut sl) = table[i].sleep {
             sl.deadline = 0;
         }
@@ -166,8 +169,8 @@ fn deliver_to_table_index(
         return Ok(());
     }
 
-    table[i].pending_signals |= 1 << sig;
-    let unblocked = (blocked & (1 << sig)) == 0;
+    table[i].pending_signals |= 1 << (sig - 1);
+    let unblocked = (blocked & (1 << (sig - 1))) == 0;
     let was_sleeping = table[i].sleep.is_some();
     if unblocked {
         if let Some(ref mut sl) = table[i].sleep {
@@ -228,7 +231,7 @@ pub fn send_signal_tid(tgid: Option<u64>, tid: u64, sig: usize) -> Result<(), i6
 pub(super) fn caught_signal(entry: &super::ProcessSlotDescriptor) -> Option<usize> {
     let pending = entry.pending_signals & !entry.blocked_signals;
     if pending == 0 { return None; }
-    (1..32).find(|&sig| pending & (1 << sig) != 0 && entry.sig_actions[sig].handler > 1)
+    (1..32).find(|&sig| pending & (1 << (sig - 1)) != 0 && entry.sig_actions[sig].handler > 1)
 }
 
 pub(super) fn caught_signal_present(entry: &super::ProcessSlotDescriptor) -> bool {
@@ -237,15 +240,14 @@ pub(super) fn caught_signal_present(entry: &super::ProcessSlotDescriptor) -> boo
 
 fn pop_sig_from_entry(
     entry: &mut super::slots::ProcessSlotDescriptor,
-    restore_mask: Option<u64>,
 ) -> Option<(usize, SigActionSpec, u64)> {
     let sig = caught_signal(entry)?;
     let spec = entry.sig_actions[sig];
-    entry.pending_signals &= !(1 << sig);
-    let old_mask = restore_mask.unwrap_or(entry.blocked_signals);
+    entry.pending_signals &= !(1 << (sig - 1));
+    let old_mask = entry.saved_poll_mask.take().unwrap_or(entry.blocked_signals);
     let nodefer = (spec.flags & SA_NODEFER) != 0;
-    let extra = if nodefer { spec.mask } else { spec.mask | (1 << sig) };
-    entry.blocked_signals = (old_mask | extra) & !((1 << 9) | (1 << 19));
+    let extra = if nodefer { spec.mask } else { spec.mask | (1 << (sig - 1)) };
+    entry.blocked_signals = (entry.blocked_signals | extra) & !UNMASKABLE;
     Some((sig, spec, old_mask))
 }
 
@@ -253,21 +255,14 @@ fn pop_sig_from_entry(
 pub fn try_pop_pending_sigaction_for_slot(slot: u64) -> Option<(usize, SigActionSpec, u64)> {
     let mut table = SCHEDULER_LOCK.try_lock()?;
     let entry = table.iter_mut().find(|e| e.slot == slot && e.state != TaskSlotState::Free)?;
-    pop_sig_from_entry(entry, None)
+    pop_sig_from_entry(entry)
 }
 
 /// Pops lowest pending unblocked signal for `slot` (safe for syscall exit path).
 pub fn pop_pending_sigaction_for_slot(slot: u64) -> Option<(usize, SigActionSpec, u64)> {
-    let saved = super::sleep::peek_saved_sigmask(slot);
-    let popped = {
-        let mut table = SCHEDULER_LOCK.lock();
-        let entry = table.iter_mut().find(|e| e.slot == slot && e.state != TaskSlotState::Free)?;
-        pop_sig_from_entry(entry, saved)
-    };
-    if popped.is_some() && saved.is_some() {
-        super::sleep::clear_saved_sigmask(slot);
-    }
-    popped
+    let mut table = SCHEDULER_LOCK.lock();
+    let entry = table.iter_mut().find(|e| e.slot == slot && e.state != TaskSlotState::Free)?;
+    pop_sig_from_entry(entry)
 }
 
 /// Dispatches signal via `kill` syscall on a PID or kernel daemon.

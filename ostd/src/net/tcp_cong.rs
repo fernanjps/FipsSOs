@@ -114,7 +114,7 @@ impl TcpTxEngine {
 
     /// Returns the number of new bytes allowed on the wire right now.
     pub fn effective_send_window(&self, snd_una: u32, snd_nxt: u32, peer_wnd: u32) -> usize {
-        if self.segments.len() >= MAX_RETX_SEGMENTS {
+        if self.segments.len() >= MAX_RETX_SEGMENTS - 1 {
             return 0;
         }
         let in_flight = snd_nxt.wrapping_sub(snd_una) as usize;
@@ -125,7 +125,9 @@ impl TcpTxEngine {
 
     /// Queues a freshly transmitted segment (or FIN) for retransmission tracking.
     pub fn enqueue(&mut self, seq: u32, payload: &[u8], has_fin: bool, now_ms: u64) -> bool {
-        if self.segments.len() >= MAX_RETX_SEGMENTS
+        // Reserve a slot in advance for the final FIN.
+        if self.segments.len() >= MAX_RETX_SEGMENTS - usize::from(!has_fin)
+            || (payload.is_empty() && !has_fin)
             || self.queued_bytes.saturating_add(payload.len()) > MAX_RETX_BYTES
         {
             return false;
@@ -137,7 +139,7 @@ impl TcpTxEngine {
             }
             data.extend_from_slice(payload);
         }
-        if self.segments.try_reserve(1).is_err() {
+        if self.segments.try_reserve(if has_fin { 1 } else { 2 }).is_err() {
             return false;
         }
         self.queued_bytes += data.len();
@@ -163,7 +165,7 @@ impl TcpTxEngine {
 
     /// Updates RFC 6298 SRTT, RTTVAR, and RTO from a non-retransmitted RTT sample (Karn's algorithm).
     fn update_rtt(&mut self, sample_ms: u64) {
-        let r = sample_ms.max(1);
+        let r = sample_ms.clamp(1, MAX_RTO_MS);
         match self.srtt_ms {
             None => {
                 self.srtt_ms = Some(r);
@@ -191,6 +193,7 @@ impl TcpTxEngine {
     ) -> AckAction {
         if seq_gt(ack_num, snd_una) && seq_le(ack_num, snd_nxt) {
             let acked = ack_num.wrapping_sub(snd_una) as usize;
+            let recovering = self.dup_acks >= 3;
             self.dup_acks = 0;
 
             let mut rtt_sample = None;
@@ -218,7 +221,9 @@ impl TcpTxEngine {
             }
 
             let max_cwnd = MAX_RETX_BYTES * 4;
-            if self.cwnd < self.ssthresh {
+            if recovering {
+                self.cwnd = self.ssthresh;
+            } else if self.cwnd < self.ssthresh {
                 self.cwnd = self.cwnd.saturating_add(acked.min(self.mss * 2)).min(max_cwnd);
             } else {
                 let inc = ((self.mss * self.mss) / self.cwnd.max(1)).max(1);
@@ -235,7 +240,7 @@ impl TcpTxEngine {
 
         if ack_num == snd_una && !self.segments.is_empty() && !has_payload_or_fin {
             self.dup_acks = self.dup_acks.saturating_add(1);
-            if self.dup_acks == 3 {
+            if self.dup_acks == 3 && self.segments[0].retransmits < MAX_RETX_ATTEMPTS {
                 let flight = snd_nxt.wrapping_sub(snd_una) as usize;
                 self.ssthresh = (flight / 2).max(2 * self.mss);
                 self.cwnd = self.ssthresh.saturating_add(3 * self.mss);

@@ -92,46 +92,26 @@ static IO_EPOCH: AtomicU64 = AtomicU64::new(0);
 type PollCall = [u64; 6];
 static POLL_RETRIES: SpinLock<[Option<(PollCall, u64)>; MAX_PROCESSES]> =
     SpinLock::new([None; MAX_PROCESSES]);
-static SAVED_POLL_SIGMASKS: SpinLock<[Option<u64>; MAX_PROCESSES]> =
-    SpinLock::new([None; MAX_PROCESSES]);
 
-/// Temporarily replaces the calling thread's signal mask for `ppoll`/`pselect6`/`epoll_pwait`.
-pub fn enter_temp_sigmask(new_mask: u64) {
-    let slot = super::active_slot();
-    let idx = slot as usize;
-    if idx >= MAX_PROCESSES {
-        return;
-    }
-    if SAVED_POLL_SIGMASKS.lock()[idx].is_some() {
-        return; // Replay after RetryIo sleep: keep original saved mask intact.
-    }
-    let pid = super::active_pid();
-    if let Ok(old_mask) = super::signals::set_sigprocmask_for_slot(slot, pid, 2, new_mask) {
-        SAVED_POLL_SIGMASKS.lock()[idx] = Some(old_mask);
+/// Save and replace only the calling thread's mask in one scheduler critical section.
+pub fn enter_temp_sigmask(mask: u64) {
+    let slot = super::active_slot() as usize;
+    let mut table = SCHEDULER_LOCK.lock();
+    if let Some(entry) = table.get_mut(slot) {
+        if entry.saved_poll_mask.is_none() {
+            entry.saved_poll_mask = Some(entry.blocked_signals);
+            entry.blocked_signals = mask & !super::signals::UNMASKABLE;
+        }
     }
 }
 
-/// Restores the thread's original signal mask saved by `enter_temp_sigmask()`.
 pub fn restore_temp_sigmask() {
-    let slot = super::active_slot();
-    let idx = slot as usize;
-    if idx >= MAX_PROCESSES {
-        return;
-    }
-    if let Some(old_mask) = SAVED_POLL_SIGMASKS.lock()[idx].take() {
-        super::signals::restore_sigprocmask_for_slot(slot, old_mask);
-    }
-}
-
-pub(super) fn peek_saved_sigmask(slot: u64) -> Option<u64> {
-    let idx = slot as usize;
-    (idx < MAX_PROCESSES).then(|| SAVED_POLL_SIGMASKS.lock()[idx]).flatten()
-}
-
-pub(super) fn clear_saved_sigmask(slot: u64) {
-    let idx = slot as usize;
-    if idx < MAX_PROCESSES {
-        SAVED_POLL_SIGMASKS.lock()[idx] = None;
+    let slot = super::active_slot() as usize;
+    let mut table = SCHEDULER_LOCK.lock();
+    if let Some(entry) = table.get_mut(slot) {
+        if let Some(old) = entry.saved_poll_mask.take() {
+            entry.blocked_signals = old;
+        }
     }
 }
 
@@ -173,7 +153,6 @@ pub(super) fn clear_poll_retry(slot: u64) {
     let idx = slot as usize;
     if idx < MAX_PROCESSES {
         POLL_RETRIES.lock()[idx] = None;
-        SAVED_POLL_SIGMASKS.lock()[idx] = None;
     }
 }
 

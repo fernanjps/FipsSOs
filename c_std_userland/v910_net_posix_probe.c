@@ -562,10 +562,13 @@ static int run_tcp_wire_test(const char *ip_str, int port) {
     return 0;
 }
 
+int v9101_net_edges(void);
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--tcp-wire") == 0) {
         return run_tcp_wire_test(argv[2], atoi(argv[3]));
     }
+    if (v9101_net_edges() != 0) return fail("v9101 edges");
     if (test_1_af_unix() != 0) return 1;
     if (test_2_posix_sockets_and_sendfile() != 0) return 1;
     if (test_3_pipe_pollout_and_epollet() != 0) return 1;

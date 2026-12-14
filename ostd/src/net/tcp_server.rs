@@ -120,7 +120,7 @@ pub fn unbind(socket_id: u64) {
             return;
         };
         let removed = listeners.remove(&key);
-        super::loopback::tcp_close_pending(key.1);
+        super::loopback::tcp_close_pending(socket_id);
         removed
     };
     if let Some(listener) = removed {
@@ -140,6 +140,10 @@ pub fn listen(socket_id: u64) -> Result<(), i64> {
     Ok(())
 }
 
+pub(super) fn bound_address(id: u64) -> Option<BindKey> {
+    LISTENERS.lock().iter().find_map(|(&key, l)| (l.socket_id == id).then_some(key))
+}
+
 pub(super) fn is_bound_port(port: u16) -> bool {
     LISTENERS.lock().keys().any(|&(_, p)| p == port)
 }
@@ -149,10 +153,7 @@ pub fn is_listening_for(dst_ip: [u8; 4], port: u16) -> bool {
     listeners.iter().any(|(&(bind_ip, p), l)| {
         p == port
             && l.listening
-            && (bind_ip == [0; 4]
-                || bind_ip == dst_ip
-                || (super::loopback::is_loopback_ip(dst_ip)
-                    && super::loopback::is_loopback_ip(bind_ip)))
+            && (bind_ip == [0; 4] || bind_ip == dst_ip)
     })
 }
 
@@ -168,7 +169,7 @@ pub fn listener_port(socket_id: u64) -> Option<u16> {
 }
 
 pub fn is_listener_socket(socket_id: u64) -> bool {
-    LISTENERS.lock().values().any(|l| l.socket_id == socket_id)
+    listener_port(socket_id).is_some()
 }
 
 pub(super) fn connect_loopback(socket_id: u64, dst_ip: [u8; 4], port: u16) -> Result<(), i64> {
@@ -187,18 +188,19 @@ pub(super) fn connect_loopback(socket_id: u64, dst_ip: [u8; 4], port: u16) -> Re
         TcpState::Closed => {}
         _ => return Err(-106),
     }
+    let src_ip = listeners.values().find(|l| l.socket_id == socket_id)
+        .map(|l| l.bind_ip).filter(|ip| *ip != [0; 4])
+        .unwrap_or(if super::loopback::is_loopback_ip(dst_ip) { [127, 0, 0, 1] } else { dst_ip });
     let Some(listener) = listeners.iter_mut().find_map(|(&(bind_ip, p), l)| {
         (p == port
             && l.listening
-            && (bind_ip == [0; 4]
-                || bind_ip == dst_ip
-                || (super::loopback::is_loopback_ip(dst_ip)
-                    && super::loopback::is_loopback_ip(bind_ip))))
+            && (bind_ip == [0; 4] || bind_ip == dst_ip))
             .then_some(l)
     }) else {
         return Err(-111);
     };
-    super::loopback::tcp_connect(socket_id, conn.local_port, port, MAX_ACCEPTED)?;
+    super::loopback::tcp_connect(socket_id, listener.socket_id, (src_ip, conn.local_port),
+        (dst_ip, port), MAX_ACCEPTED, conn.rcv_timeout_ms)?;
     listener.accept_epoch = listener.accept_epoch.wrapping_add(1);
     registry.remove(&socket_id);
     drop(registry);
@@ -211,9 +213,9 @@ pub fn listener_readiness(socket_id: u64) -> (u32, [u64; 2]) {
     const POLLIN: u32 = 0x0001;
     let _ = super::rx_dispatch::drain_nic_frames(8);
     let listeners = LISTENERS.lock();
-    for (&(_, port), l) in listeners.iter() {
+    for l in listeners.values() {
         if l.socket_id == socket_id && l.listening {
-            let ready = !l.accepted.is_empty() || super::loopback::tcp_has_pending_accept(port);
+            let ready = !l.accepted.is_empty() || super::loopback::tcp_has_pending_accept(socket_id);
             return (if ready { POLLIN } else { 0 }, [l.accept_epoch, 0]);
         }
     }
@@ -303,25 +305,29 @@ pub(super) fn feed_listener_segment(
                 None => (0, 0),
             };
             let new_syn = || {
-                let isn = generate_isn(local_ip, port, segment.src_ip, segment.src_port);
-                PendingSyn {
+                let isn = generate_isn(local_ip, port, segment.src_ip, segment.src_port)?;
+                Some(PendingSyn {
                     snd_nxt: isn.wrapping_add(1),
                     rcv_nxt,
                     peer_mss,
                     snd_wscale: snd_ws,
                     rcv_wscale: rcv_ws,
                     deadline: crate::time::tsc_deadline_ms(HANDSHAKE_TIMEOUT_MS),
-                }
+                })
             };
             let pending = match listener.pending.entry(peer) {
                 Entry::Occupied(entry) => {
                     let pending = entry.into_mut();
                     if crate::time::tsc_expired(pending.deadline) {
-                        *pending = new_syn();
+                        let Some(syn) = new_syn() else { return };
+                        *pending = syn;
                     }
                     pending
                 }
-                Entry::Vacant(entry) if has_room => entry.insert(new_syn()),
+                Entry::Vacant(entry) if has_room => {
+                    let Some(syn) = new_syn() else { return };
+                    entry.insert(syn)
+                }
                 Entry::Vacant(_) => return,
             };
             if pending.rcv_nxt == rcv_nxt {
@@ -400,7 +406,7 @@ pub(super) fn feed_listener_segment(
 
 fn take_accepted(socket_id: u64) -> Result<Option<u64>, i64> {
     let mut listeners = LISTENERS.lock();
-    let (&(_, port), listener) = listeners
+    let (_, listener) = listeners
         .iter_mut()
         .find(|(_, l)| l.socket_id == socket_id && l.listening)
         .ok_or(-22i64)?;
@@ -410,7 +416,7 @@ fn take_accepted(socket_id: u64) -> Result<Option<u64>, i64> {
         }
         super::tcp_client::close_transport(sid);
     }
-    Ok(super::loopback::tcp_try_accept(port))
+    Ok(super::loopback::tcp_try_accept(socket_id))
 }
 
 pub fn try_accept_nonblocking(listener_sock_id: u64) -> Option<u64> {
