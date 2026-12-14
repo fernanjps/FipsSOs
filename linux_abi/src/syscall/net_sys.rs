@@ -55,13 +55,15 @@ pub fn sys_socket(domain: u64, type_: u64, protocol: u64) -> i64 {
     let nonblock = (type_ & 0x800) != 0;
     let cloexec = (type_ & 0x80000) != 0;
     if domain != AF_INET && domain != AF_UNSPEC {
-        if domain != 10 {
+        if domain != 10 && super::SYSCALL_TRACE_VERBOSE {
             ostd::early_println!("[linux_abi::sys_socket] Dominio no soportado: {}", domain);
         }
         return -97; // -EAFNOSUPPORT
     }
     if base_type != SOCK_STREAM && base_type != SOCK_DGRAM {
-        ostd::early_println!("[linux_abi::sys_socket] Tipo de socket no soportado: {}", base_type);
+        if super::SYSCALL_TRACE_VERBOSE {
+            ostd::early_println!("[linux_abi::sys_socket] Tipo de socket no soportado: {}", base_type);
+        }
         return -93; // -EPROTONOSUPPORT
     }
 
@@ -84,13 +86,15 @@ pub fn sys_socket(domain: u64, type_: u64, protocol: u64) -> i64 {
     }
     match install_lowest_process_fd(slot, node) {
         Ok(fd) => {
-            ostd::early_println!(
-                "[linux_abi::sys_socket] socket(AF_INET, type={}, proto={}) -> fd={} (sid={})",
-                base_type,
-                protocol,
-                fd,
-                sock_id
-            );
+            if super::SYSCALL_TRACE_VERBOSE {
+                ostd::early_println!(
+                    "[linux_abi::sys_socket] socket(AF_INET, type={}, proto={}) -> fd={} (sid={})",
+                    base_type,
+                    protocol,
+                    fd,
+                    sock_id
+                );
+            }
             fd as i64
         }
         Err(e) => {

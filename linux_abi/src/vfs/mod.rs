@@ -173,10 +173,12 @@ impl CapabilityVfs {
                     return Err(-12i64);
                 }
             }
-            ostd::early_println!(
-                "[linux_abi::vfs] sys_mmap(MAP_ANONYMOUS, addr={:#x}, len={}, prot={:#x}, flags={:#x}) -> UserVirt={:#x}",
-                addr, len, prot, flags, mapped_addr
-            );
+            if crate::syscall::SYSCALL_TRACE_VERBOSE {
+                ostd::early_println!(
+                    "[linux_abi::vfs] sys_mmap(MAP_ANONYMOUS, addr={:#x}, len={}, prot={:#x}, flags={:#x}) -> UserVirt={:#x}",
+                    addr, len, prot, flags, mapped_addr
+                );
+            }
             return Ok(mapped_addr);
         }
 
@@ -249,17 +251,19 @@ impl CapabilityVfs {
         let user_vaddr = map_vmo_to_user_at(target_vaddr, buffer, offset, len, writable, executable)
             .map_err(|_| -12i64)?;
 
-        ostd::early_println!(
-            "[linux_abi::vfs] sys_mmap(fd={} \"{}\", len={} B, prot={:#x}, flags={:#x}) -> Zero-Copy VMO {} mapeado en Anillo 3 UserVirt={:#x} (Phys={:#x})",
-            fd,
-            node.path,
-            len,
-            prot,
-            flags,
-            vmo.koid(),
-            user_vaddr,
-            target_phys
-        );
+        if crate::syscall::SYSCALL_TRACE_VERBOSE {
+            ostd::early_println!(
+                "[linux_abi::vfs] sys_mmap(fd={} \"{}\", len={} B, prot={:#x}, flags={:#x}) -> Zero-Copy VMO {} mapeado en Anillo 3 UserVirt={:#x} (Phys={:#x})",
+                fd,
+                node.path,
+                len,
+                prot,
+                flags,
+                vmo.koid(),
+                user_vaddr,
+                target_phys
+            );
+        }
 
         Ok(user_vaddr)
     }

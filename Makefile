@@ -2,7 +2,10 @@
 
 TARGET         := x86_64-unknown-none
 PROFILE        ?= debug
+WITH_PROBES    ?= 1
 CARGO_FLAGS    := $(if $(filter release,$(PROFILE)),--release,)
+QA_PATH        := $(HOME)/.cargo/bin:/sbin:/usr/sbin:$(PATH)
+HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san
 KERNEL_ELF     := target/$(TARGET)/$(PROFILE)/fipsos-kernel
 NPU_INFER_ELF  := target/$(TARGET)/$(PROFILE)/npu_infer
 
@@ -103,7 +106,7 @@ CXXFLAGS       := -std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-stack
 QEMU           := qemu-system-x86_64
 QEMU_FLAGS     := -M q35 -cpu max -smp 2 -m 512M -serial stdio -no-reboot -no-shutdown -drive id=satadisk,file=$(DISK_IMAGE),format=raw,if=none -device ide-hd,drive=satadisk,bus=ide.0 -netdev user,id=net0 -device e1000e,netdev=net0
 
-.PHONY: all build sdk_libs sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san cpp_user c_user goose_user tcc_user initramfs iso usb run netsurf_disk clean remote
+.PHONY: all build sdk_libs static_audit qa-fast $(HOST_SAN_SUITES) cpp_user c_user goose_user tcc_user initramfs iso usb usb-slim run netsurf_disk clean remote
 
 all: build sdk_libs cpp_user c_user goose_user tcc_user
 
@@ -228,21 +231,32 @@ v981_host_san:
 
 c_user: sdk_libs $(SDL12_FBDEV_SO)
 	mkdir -p $(BUILD_DIR)
-	$(CC) $(CFLAGS) c_std_userland/posix_test.c -o $(C_STD_APP_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ic_std_userland c_std_userland/pkg.c $(PKG_SRCS) $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(PKG_ELF)
 	$(CC) $(CFLAGS) -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fipsos_sh.c c_std_userland/sh/sh_readline.c c_std_userland/sh/sh_builtins.c c_std_userland/sh/sh_help.c c_std_userland/sh/sh_webpanel.c c_std_userland/sh/sh_netcfg.c c_std_userland/sh/sh_netdiag.c c_std_userland/sh/sh_bootcfg.c c_std_userland/sh/sh_fw.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPSOS_SH_ELF)
 	$(CC) $(CFLAGS) c_std_userland/kilo_editor.c -o $(KILO_ELF)
 	$(CC) $(CFLAGS) -msse2 -Ic_std_userland c_std_userland/fipsos_httpd.c -o $(HTTPD_ELF)
 	$(CC) $(CFLAGS) c_std_userland/beep.c -o $(BEEP_ELF)
 	$(CC) $(CFLAGS) c_std_userland/iwctl_fips.c -o $(IWCTL_ELF)
-	$(CC) $(CFLAGS) c_std_userland/sandbox_probe.c -o $(SANDBOX_PROBE)
 	$(CC) $(CFLAGS) -Werror c_std_userland/docker_fips.c c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(DOCKER_ELF)
 	$(CC) $(CFLAGS) c_std_userland/netsurf_launcher.c $(NETSURF_CONFIG) c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(FIPS_NETSURF_ELF)
+	$(CC) $(CFLAGS) -Werror c_std_userland/perf_cli.c -o $(PERF_ELF)
+	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fips_fetch.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_FETCH_ELF)
+	$(CC) $(CFLAGS) -Werror c_std_userland/fips_cc.c -o $(FIPS_CC_ELF)
+	$(CC) $(CFLAGS) -Ic_std_userland/installer c_std_userland/installer/install_main.c $(INSTALLER_SRCS) -o $(FIPS_INSTALL_ELF)
+	strip $(FIPS_INSTALL_ELF)
+	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libfips_dyn.so c_std_userland/dyn/libfips_dyn.c -o $(DYN_LIB_SO)
+	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_dl_start -Wl,-Bsymbolic -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/ld_fipsos.c -o $(LD_FIPSOS_SO)
+	$(CC) -fPIE -pie -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,--dynamic-linker=/lib/ld-fipsos.so -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/dyn_hello.c $(DYN_LIB_SO) -o $(DYN_HELLO_ELF)
+	$(CC) $(CFLAGS) -Werror c_std_userland/lua/*.c -o $(LUA_ELF) -lm
+	strip $(LUA_ELF)
+	cp -f $(KILO_ELF) $(BUILD_DIR)/editor_kilo.elf
+ifeq ($(WITH_PROBES),1)
+	$(CC) $(CFLAGS) c_std_userland/posix_test.c -o $(C_STD_APP_ELF)
+	$(CC) $(CFLAGS) c_std_userland/sandbox_probe.c -o $(SANDBOX_PROBE)
 	$(CC) $(CFLAGS) -Werror c_std_userland/vm_cow_probe.c -o $(VM_COW_PROBE)
 	$(CC) $(CFLAGS) -Werror c_std_userland/smp_thread_probe.c -o $(SMP_TH_PROBE)
 	$(CC) $(CFLAGS) -Werror c_std_userland/io_net_probe.c -o $(IO_NET_PROBE)
 	$(CC) $(CFLAGS) -Werror c_std_userland/cache_gpt_epoll_probe.c -o $(CACHE_GPT_PRB)
-	$(CC) $(CFLAGS) -Werror c_std_userland/perf_cli.c -o $(PERF_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/ext2_pc_perf_probe.c -o $(V70_PROBE_ELF)
 	$(CC) $(CFLAGS) -mavx2 -Werror c_std_userland/avx_smp_probe.c -o $(AVX_SMP_PROBE)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v71_soundness_probe.c -o $(V71_PROBE_ELF)
@@ -258,18 +272,9 @@ c_user: sdk_libs $(SDL12_FBDEV_SO)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfipsos c_std_userland/v95_linux_bridge_probe.c c_std_userland/v95_clipboard_probe.c -o $(V95_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v97_hardening_probe.c -o $(V97_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v98_mm_fd_probe.c c_std_userland/v98_fd_pc_checks.c -o $(V98_PROBE_ELF)
-	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fips_fetch.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_FETCH_ELF)
-	$(CC) $(CFLAGS) -Werror c_std_userland/fips_cc.c -o $(FIPS_CC_ELF)
-	$(CC) $(CFLAGS) -Ic_std_userland/installer c_std_userland/installer/install_main.c $(INSTALLER_SRCS) -o $(FIPS_INSTALL_ELF)
-	strip $(FIPS_INSTALL_ELF)
-	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=0x1000,-z,separate-code -Wl,-soname,libfips_dyn.so c_std_userland/dyn/libfips_dyn.c -o $(DYN_LIB_SO)
-	$(CC) -shared -fPIC -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,-e,_dl_start -Wl,-Bsymbolic -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/ld_fipsos.c -o $(LD_FIPSOS_SO)
-	$(CC) -fPIE -pie -nostdlib -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror -Wl,--dynamic-linker=/lib/ld-fipsos.so -Wl,-z,max-page-size=0x1000,-z,separate-code c_std_userland/dyn/dyn_hello.c $(DYN_LIB_SO) -o $(DYN_HELLO_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -nostdlib c_std_userland/sample_tool.c -o $(SAMPLE_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -msse2 -nostdlib c_std_userland/benchmark_simd.c -o $(BENCHMARK_ELF)
-	$(CC) $(CFLAGS) -Werror c_std_userland/lua/*.c -o $(LUA_ELF) -lm
-	strip $(LUA_ELF)
-	cp -f $(KILO_ELF) $(BUILD_DIR)/editor_kilo.elf
+endif
 
 tcc_user:
 	sed -i 's/\r$$//' tools/build_tcc.sh
@@ -278,10 +283,8 @@ tcc_user:
 cpp_user: sdk_libs
 	mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c libs/libfipsos/fipsos_wm.cpp -o $(LIBFIPSOS_WM_O)
-	$(CXX) $(CXXFLAGS) -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/avatar_cpp.cpp -o $(AVATAR_CPP_ELF)
 	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/fips_calc.cpp $(LIBFIPSOS_WM_O) -o $(FIPS_CALC_ELF)
 	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/fips_hello_win.cpp $(LIBFIPSOS_WM_O) -o $(FIPS_HELLO_ELF)
-	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -Ilibs/libfips_gfx -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/fips_sdk_demo.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_GFX_A) -o $(FIPS_SDK_DEMO_ELF)
 	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -Icpp_userland -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/fips_editor.cpp $(LIBFIPSOS_WM_O) -o $(FIPS_EDITOR_ELF)
 	$(CC) -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -no-pie -nostdlib -O2 -Wall -Wextra -Werror -Ilibs/libfipsos -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 c_std_userland/fips_c_demo.c $(LIBFIPSOS_WM_O) -o $(FIPS_C_DEMO_ELF)
 	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -Ilibs/libfips_gfx -T cpp_userland/linker_desktop_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/desktop_ui.cpp cpp_userland/ui_renderer.cpp cpp_userland/ui_wallpaper.cpp cpp_userland/ui_split_dock.cpp cpp_userland/ui_relief_fx.cpp cpp_userland/ui_quick_carousel.cpp cpp_userland/ui_start_menu.cpp cpp_userland/ui_launcher_search.cpp cpp_userland/ui_app_manifest.cpp cpp_userland/ui_wm.cpp cpp_userland/ui_explorer.cpp cpp_userland/ui_explorer_sidebar.cpp cpp_userland/ui_apps.cpp cpp_userland/ui_live_monitor.cpp cpp_userland/ui_terminal.cpp cpp_userland/ui_pty_term.cpp cpp_userland/ui_login.cpp cpp_userland/ui_security.cpp cpp_userland/ui_ipc_server.cpp cpp_userland/ui_ipc_proto.cpp $(LIBFIPS_GFX_A) -o $(DESKTOP_UI_ELF)
@@ -291,6 +294,10 @@ cpp_user: sdk_libs
 	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_gfx -Ilibs/libfips_gb -Icpp_userland cpp_userland/fips_emu.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_GB_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_EMU_ELF)
 	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_gfx -Icpp_userland cpp_userland/fips_installer_ui.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_INSTALLER_UI_ELF)
 	strip $(FIPS_INSTALLER_UI_ELF)
+ifeq ($(WITH_PROBES),1)
+	$(CXX) $(CXXFLAGS) -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/avatar_cpp.cpp -o $(AVATAR_CPP_ELF)
+	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -Ilibs/libfips_gfx -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/fips_sdk_demo.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_GFX_A) -o $(FIPS_SDK_DEMO_ELF)
+endif
 
 goose_userland/%.gen.c: goose_userland/%.goose
 	@if command -v goose >/dev/null 2>&1; then \
@@ -305,6 +312,24 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 	$(CC) $(CFLAGS) -Igoose_userland goose_userland/disk_audit.gen.c -o $(GOOSE_AUDIT)
 	$(CC) $(CFLAGS) -msse2 -Igoose_userland -Ic_std_userland goose_userland/ai_infer.gen.c -o $(FIPS_AI)
 
+INITRAMFS_CORE_ENTRIES := home etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/ca-bundle.pem models/avatar_v1.bin \
+	lib/ld-fipsos.so lib/libfips_dyn.so \
+	bin/npu_infer.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_editor.elf bin/fips_c_demo.elf \
+	bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/docker bin/dyn_hello.elf \
+	bin/perf bin/fips_fetch.elf bin/fips_cc.elf bin/fips-cc bin/fips_browser.elf bin/fips_player.elf bin/fips_imgview.elf \
+	bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/fips_netsurf.elf \
+	bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
+
+INITRAMFS_PROBE_ENTRIES := bin/avatar_cpp.elf bin/fips_sdk_demo.elf bin/c_std_app.elf bin/sandbox_probe \
+	bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe \
+	bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe \
+	bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf \
+	bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf \
+	bin/v92_media_emu_probe.elf bin/v95_linux_bridge_probe.elf bin/v97_hardening_probe.elf bin/v98_mm_fd_probe.elf \
+	bin/sample_tool.elf bin/benchmark_simd.elf
+
+INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES)),$(INITRAMFS_PROBE_ENTRIES),)
+
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
@@ -316,32 +341,41 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $
 	cp -v assets/certs/ca-bundle.pem $(INITRAMFS_ROOT)/etc/ssl/certs/ca-bundle.pem
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf
-	cp -v $(AVATAR_CPP_ELF) $(INITRAMFS_ROOT)/bin/avatar_cpp.elf
 	cp -v $(DESKTOP_UI_ELF) $(INITRAMFS_ROOT)/bin/desktop_ui.elf
 	cp -v $(FIPS_CALC_ELF) $(INITRAMFS_ROOT)/bin/fips_calc.elf
 	cp -v $(FIPS_HELLO_ELF) $(INITRAMFS_ROOT)/bin/fips_hello_win.elf
-	cp -v $(FIPS_SDK_DEMO_ELF) $(INITRAMFS_ROOT)/bin/fips_sdk_demo.elf
 	cp -v $(FIPS_EDITOR_ELF) $(INITRAMFS_ROOT)/bin/fips_editor.elf
 	cp -v $(FIPS_C_DEMO_ELF) $(INITRAMFS_ROOT)/bin/fips_c_demo.elf
-	cp -v $(C_STD_APP_ELF) $(INITRAMFS_ROOT)/bin/c_std_app.elf
 	cp -v $(PKG_ELF) $(INITRAMFS_ROOT)/bin/pkg.elf
 	cp -v $(FIPSOS_SH_ELF) $(INITRAMFS_ROOT)/bin/fipsos_sh.elf
 	cp -v $(KILO_ELF) $(INITRAMFS_ROOT)/bin/kilo.elf
 	cp -v $(HTTPD_ELF) $(INITRAMFS_ROOT)/bin/fipsos_httpd.elf
 	cp -v $(BEEP_ELF) $(INITRAMFS_ROOT)/bin/beep
 	cp -v $(IWCTL_ELF) $(INITRAMFS_ROOT)/bin/iwctl_fips
-	cp -v $(SANDBOX_PROBE) $(INITRAMFS_ROOT)/bin/sandbox_probe
-	cp -v $(SAMPLE_ELF) $(INITRAMFS_ROOT)/bin/sample_tool.elf
-	cp -v $(BENCHMARK_ELF) $(INITRAMFS_ROOT)/bin/benchmark_simd.elf
 	cp -v $(DOCKER_ELF) $(INITRAMFS_ROOT)/bin/docker
 	cp -v $(DYN_HELLO_ELF) $(INITRAMFS_ROOT)/bin/dyn_hello.elf
 	cp -v $(LD_FIPSOS_SO) $(INITRAMFS_ROOT)/lib/ld-fipsos.so
 	cp -v $(DYN_LIB_SO) $(INITRAMFS_ROOT)/lib/libfips_dyn.so
+	cp -v $(PERF_ELF) $(INITRAMFS_ROOT)/bin/perf
+	cp -v $(FIPS_FETCH_ELF) $(INITRAMFS_ROOT)/bin/fips_fetch.elf
+	cp -v $(FIPS_CC_ELF) $(INITRAMFS_ROOT)/bin/fips_cc.elf
+	cp -v $(FIPS_CC_ELF) $(INITRAMFS_ROOT)/bin/fips-cc
+	cp -v $(FIPS_BROWSER_ELF) $(INITRAMFS_ROOT)/bin/fips_browser.elf
+	cp -v $(FIPS_PLAYER_ELF) $(INITRAMFS_ROOT)/bin/fips_player.elf
+	cp -v $(FIPS_IMGVIEW_ELF) $(INITRAMFS_ROOT)/bin/fips_imgview.elf
+	cp -v $(FIPS_EMU_ELF) $(INITRAMFS_ROOT)/bin/fips_emu.elf
+	cp -v $(FIPS_INSTALL_ELF) $(INITRAMFS_ROOT)/bin/fips_install.elf
+	cp -v $(FIPS_INSTALLER_UI_ELF) $(INITRAMFS_ROOT)/bin/fips_installer_ui.elf
+	cp -v $(FIPS_NETSURF_ELF) $(INITRAMFS_ROOT)/bin/fips_netsurf.elf
+ifeq ($(WITH_PROBES),1)
+	cp -v $(AVATAR_CPP_ELF) $(INITRAMFS_ROOT)/bin/avatar_cpp.elf
+	cp -v $(FIPS_SDK_DEMO_ELF) $(INITRAMFS_ROOT)/bin/fips_sdk_demo.elf
+	cp -v $(C_STD_APP_ELF) $(INITRAMFS_ROOT)/bin/c_std_app.elf
+	cp -v $(SANDBOX_PROBE) $(INITRAMFS_ROOT)/bin/sandbox_probe
 	cp -v $(VM_COW_PROBE) $(INITRAMFS_ROOT)/bin/vm_cow_probe
 	cp -v $(SMP_TH_PROBE) $(INITRAMFS_ROOT)/bin/smp_thread_probe
 	cp -v $(IO_NET_PROBE) $(INITRAMFS_ROOT)/bin/io_net_probe
 	cp -v $(CACHE_GPT_PRB) $(INITRAMFS_ROOT)/bin/cache_gpt_epoll_probe
-	cp -v $(PERF_ELF) $(INITRAMFS_ROOT)/bin/perf
 	cp -v $(V70_PROBE_ELF) $(INITRAMFS_ROOT)/bin/ext2_pc_perf_probe
 	cp -v $(AVX_SMP_PROBE) $(INITRAMFS_ROOT)/bin/avx_smp_probe
 	cp -v $(V71_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v71_soundness_probe
@@ -357,16 +391,9 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $
 	cp -v $(V95_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v95_linux_bridge_probe.elf
 	cp -v $(V97_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v97_hardening_probe.elf
 	cp -v $(V98_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v98_mm_fd_probe.elf
-	cp -v $(FIPS_FETCH_ELF) $(INITRAMFS_ROOT)/bin/fips_fetch.elf
-	cp -v $(FIPS_CC_ELF) $(INITRAMFS_ROOT)/bin/fips_cc.elf
-	cp -v $(FIPS_CC_ELF) $(INITRAMFS_ROOT)/bin/fips-cc
-	cp -v $(FIPS_BROWSER_ELF) $(INITRAMFS_ROOT)/bin/fips_browser.elf
-	cp -v $(FIPS_PLAYER_ELF) $(INITRAMFS_ROOT)/bin/fips_player.elf
-	cp -v $(FIPS_IMGVIEW_ELF) $(INITRAMFS_ROOT)/bin/fips_imgview.elf
-	cp -v $(FIPS_EMU_ELF) $(INITRAMFS_ROOT)/bin/fips_emu.elf
-	cp -v $(FIPS_INSTALL_ELF) $(INITRAMFS_ROOT)/bin/fips_install.elf
-	cp -v $(FIPS_INSTALLER_UI_ELF) $(INITRAMFS_ROOT)/bin/fips_installer_ui.elf
-	cp -v $(FIPS_NETSURF_ELF) $(INITRAMFS_ROOT)/bin/fips_netsurf.elf
+	cp -v $(SAMPLE_ELF) $(INITRAMFS_ROOT)/bin/sample_tool.elf
+	cp -v $(BENCHMARK_ELF) $(INITRAMFS_ROOT)/bin/benchmark_simd.elf
+endif
 	cp -v $(LIMINE_DIR)/BOOTX64.EFI $(INITRAMFS_ROOT)/usr/share/boot/BOOTX64.EFI
 	cp -v $(LIMINE_DIR)/limine-bios.sys $(INITRAMFS_ROOT)/usr/share/boot/limine-bios.sys
 	cp -v assets/boot/limine_installed.conf $(INITRAMFS_ROOT)/usr/share/boot/limine.conf
@@ -382,7 +409,8 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $
 	cp -v assets/examples/hello_sdk.c $(INITRAMFS_ROOT)/usr/share/examples/hello_sdk.c
 	cp -v build/tcc_sysroot/lib/crt1.o build/tcc_sysroot/lib/crti.o build/tcc_sysroot/lib/crtn.o build/tcc_sysroot/lib/libc.a build/tcc_sysroot/lib/libtcc1.a build/tcc_sysroot/lib/libfips_sdk.a $(INITRAMFS_ROOT)/usr/lib/
 	cp -v build/busybox_bin/busybox $(INITRAMFS_ROOT)/bin/busybox
-	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) home etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/ca-bundle.pem models/avatar_v1.bin lib/ld-fipsos.so lib/libfips_dyn.so bin/npu_infer.elf bin/avatar_cpp.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_sdk_demo.elf bin/fips_editor.elf bin/fips_c_demo.elf bin/c_std_app.elf bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/sandbox_probe bin/docker bin/dyn_hello.elf bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe bin/perf bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf bin/v92_media_emu_probe.elf bin/v95_linux_bridge_probe.elf bin/v97_hardening_probe.elf bin/v98_mm_fd_probe.elf bin/fips_fetch.elf bin/fips_cc.elf bin/fips-cc bin/fips_browser.elf bin/fips_player.elf bin/fips_imgview.elf bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/fips_netsurf.elf bin/sample_tool.elf bin/benchmark_simd.elf bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
+	tar --format=ustar -cf $(INITRAMFS_TAR) -C $(INITRAMFS_ROOT) $(INITRAMFS_TAR_ENTRIES)
+	@echo "[initramfs] WITH_PROBES=$(WITH_PROBES) | $(INITRAMFS_TAR) = $$(stat -c '%s' $(INITRAMFS_TAR)) bytes"
 
 build/busybox_bin/busybox:
 	mkdir -p $(BUILD_DIR)/busybox_bin
@@ -417,10 +445,33 @@ usb: iso
 	cp -v $(ISO_IMAGE) $(USB_IMAGE)
 	@echo "======================================================================"
 	@echo "  FipSOs Bare-Metal Hybrid USB Image Created: $(USB_IMAGE)"
+	@echo "  Profile: $(PROFILE) | WITH_PROBES=$(WITH_PROBES)"
+	@echo "  Sizes: initramfs.tar=$$(stat -c '%s' $(INITRAMFS_TAR)) B | iso=$$(stat -c '%s' $(ISO_IMAGE)) B"
 	@echo "  Limine BIOS (MBR) + UEFI (GPT/ESP) Boot Stages Embedded"
 	@echo "  To write to a real USB flash drive:"
 	@echo "    sudo dd if=$(USB_IMAGE) of=/dev/sdX bs=4M status=progress conv=fdatasync"
 	@echo "======================================================================"
+
+usb-slim:
+	$(MAKE) TARGET=$(TARGET) PROFILE=$(PROFILE) WITH_PROBES=0 usb
+
+static_audit:
+	python3 tools/static_audit.py
+
+qa-fast:
+	@echo "=== [qa-fast 1/4] cargo check (debug, -D warnings) ==="
+	PATH="$(QA_PATH)" RUSTFLAGS="-D warnings" cargo check --workspace --target $(TARGET)
+	@echo "=== [qa-fast 2/4] cargo check (--release, -D warnings) ==="
+	PATH="$(QA_PATH)" RUSTFLAGS="-D warnings" cargo check --release --workspace --target $(TARGET)
+	@echo "=== [qa-fast 3/4] static audit (<600 lines & #![forbid(unsafe_code)]) ==="
+	python3 tools/static_audit.py
+	@echo "=== [qa-fast 4/4] host ASan/UBSan suites (10/10) ==="
+	@mkdir -p $(BUILD_DIR)
+	@set -e; for suite in $(HOST_SAN_SUITES); do \
+		echo "--- [qa-fast] $$suite ---"; \
+		PATH="$(QA_PATH)" $(MAKE) --no-print-directory "$$suite"; \
+	done
+	@echo "=== [qa-fast] ALL CHECKS PASSED (debug + release + static audit + 10 ASan/UBSan suites) ==="
 
 run: iso $(DISK_IMAGE)
 	$(QEMU) $(QEMU_FLAGS) -cdrom $(ISO_IMAGE)

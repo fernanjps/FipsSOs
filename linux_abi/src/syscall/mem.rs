@@ -45,11 +45,13 @@ pub fn sys_brk(new_addr: u64) -> i64 {
     let updated_brk = expand_user_brk(new_addr);
     if new_addr != 0 {
         crate::container::refresh_current_container_pages();
-        ostd::early_println!(
-            "[linux_abi::syscall] sys_brk(new_addr={:#x}) -> UserHeap break={:#x} (W^X R+W+NX)",
-            new_addr,
-            updated_brk
-        );
+        if super::SYSCALL_TRACE_VERBOSE {
+            ostd::early_println!(
+                "[linux_abi::syscall] sys_brk(new_addr={:#x}) -> UserHeap break={:#x} (W^X R+W+NX)",
+                new_addr,
+                updated_brk
+            );
+        }
     }
     updated_brk as i64
 }
@@ -148,20 +150,24 @@ pub fn sys_munmap(addr: u64, len: usize) -> i64 {
     match ostd::mm::unmap_user_pages(addr, len) {
         Ok(()) => {
             crate::container::refresh_current_container_pages();
-            ostd::early_println!(
-                "[linux_abi::syscall] sys_munmap(addr={:#x}, len={}) -> OK (0)",
-                addr,
-                len
-            );
+            if super::SYSCALL_TRACE_VERBOSE {
+                ostd::early_println!(
+                    "[linux_abi::syscall] sys_munmap(addr={:#x}, len={}) -> OK (0)",
+                    addr,
+                    len
+                );
+            }
             0
         }
         Err(err) => {
-            ostd::early_println!(
-                "[linux_abi::syscall] sys_munmap(addr={:#x}, len={}) -> Error: {}",
-                addr,
-                len,
-                err
-            );
+            if super::SYSCALL_TRACE_VERBOSE {
+                ostd::early_println!(
+                    "[linux_abi::syscall] sys_munmap(addr={:#x}, len={}) -> Error: {}",
+                    addr,
+                    len,
+                    err
+                );
+            }
             -22 // -EINVAL
         }
     }

@@ -184,8 +184,10 @@ fn unlink_resolved(resolved: &str) -> i64 {
         return e;
     }
 
-    ostd::early_println!("[linux_abi::syscall] sys_unlink(\"{}\")", resolved);
-    ostd::fb_println!("[linux_abi::syscall] sys_unlink(\"{}\")", resolved);
+    if super::SYSCALL_TRACE_VERBOSE {
+        ostd::early_println!("[linux_abi::syscall] sys_unlink(\"{}\")", resolved);
+        ostd::fb_println!("[linux_abi::syscall] sys_unlink(\"{}\")", resolved);
+    }
 
     if crate::ext2::split_ext2_path(resolved).is_some() && resolved != "/mnt/ext2" {
         return match crate::ext2::unlink(resolved) {
@@ -238,8 +240,10 @@ fn rmdir_resolved(resolved: &str) -> i64 {
         return e;
     }
 
-    ostd::early_println!("[linux_abi::syscall] sys_rmdir(\"{}\")", resolved);
-    ostd::fb_println!("[linux_abi::syscall] sys_rmdir(\"{}\")", resolved);
+    if super::SYSCALL_TRACE_VERBOSE {
+        ostd::early_println!("[linux_abi::syscall] sys_rmdir(\"{}\")", resolved);
+        ostd::fb_println!("[linux_abi::syscall] sys_rmdir(\"{}\")", resolved);
+    }
 
     if resolved == "/disk" || resolved == "/mnt/fat0" || resolved == "/mnt/nvme0" || resolved == "/mnt/usb0" || resolved == "/mnt/ext2" || resolved == "/" {
         return -16i64; // -EBUSY

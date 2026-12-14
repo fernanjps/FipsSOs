@@ -58,6 +58,10 @@ pub use sock_ipc::*;
 pub use spawn_sys::*;
 pub use sysinfo::*;
 
+/// Enables verbose serial/framebuffer trace logging on hot syscall paths (`L12-11`).
+/// Disabled by default to avoid UART/FB overhead under heavy POSIX workloads.
+pub const SYSCALL_TRACE_VERBOSE: bool = false;
+
 /// Linux `x86_64` canonical syscall numbers.
 pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;

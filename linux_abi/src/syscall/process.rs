@@ -71,13 +71,15 @@ fn spawn_async_cow_child(
         return SyscallAction::Continue((-11i64) as u64); // -EAGAIN
     };
 
-    ostd::early_println!(
-        "[linux_abi::fork] sys_fork() -> Nuevo proceso hijo PID={} (Slot={}) | CR3: {:#x} -> {:#x} | SMP CoW Ready",
-        child_pid,
-        child_slot,
-        parent_cr3.phys_addr(),
-        child_cr3.phys_addr()
-    );
+    if super::SYSCALL_TRACE_VERBOSE {
+        ostd::early_println!(
+            "[linux_abi::fork] sys_fork() -> Nuevo proceso hijo PID={} (Slot={}) | CR3: {:#x} -> {:#x} | SMP CoW Ready",
+            child_pid,
+            child_slot,
+            parent_cr3.phys_addr(),
+            child_cr3.phys_addr()
+        );
+    }
 
     SyscallAction::Continue(child_pid)
 }
@@ -201,6 +203,7 @@ pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, _rusage: u64) 
             if status_addr != 0 && write_user_bytes(status_addr, &wait_status.to_le_bytes()).is_err() {
                 return SyscallAction::Continue((-14i64) as u64); // -EFAULT
             }
+            // Keep wait4 exit log enabled: E2E suite test_v74_window_server_ipc.py asserts on this line.
             if (wait_status & 0x7f) == 0 {
                 ostd::early_println!(
                     "[linux_abi::wait4] sys_wait4(pid={}) -> Recolectado hijo PID={} con status={:#x} (exit={})",
@@ -254,12 +257,14 @@ pub fn sys_sched_yield(user_rip: u64, user_rsp: u64) -> i64 {
 /// Linux `sys_getpid` (syscall 39): returns the `Koid` / `PID` of the calling Ring 3 `Process`.
 pub fn sys_getpid(user_rip: u64) -> i64 {
     let (pid, tid) = ostd::scheduler::active_pid_and_tid();
-    ostd::early_println!(
-        "[linux_abi::syscall] sys_getpid() -> PID=koid:{} (TID=koid:{}, RIP={:#x})",
-        pid,
-        tid,
-        user_rip
-    );
+    if super::SYSCALL_TRACE_VERBOSE {
+        ostd::early_println!(
+            "[linux_abi::syscall] sys_getpid() -> PID=koid:{} (TID=koid:{}, RIP={:#x})",
+            pid,
+            tid,
+            user_rip
+        );
+    }
     pid as i64
 }
 

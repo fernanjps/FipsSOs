@@ -2,13 +2,12 @@
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:/sbin:/usr/sbin:$PATH"
 
-RUSTFLAGS="-D warnings" cargo check --workspace --target x86_64-unknown-none
-RUSTFLAGS="-D warnings" cargo check --release --workspace --target x86_64-unknown-none
-
 mkdir -p build
-for suite in sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san; do
-    make -j4 "$suite" > "build/v981_${suite}.log" 2>&1
-done
+make qa-fast > build/v981_qa_fast.log 2>&1
+if [[ "${1:-}" == "--fast" ]]; then
+    cat build/v981_qa_fast.log
+    exit 0
+fi
 
 make -j4 PROFILE=release usb > build/v981_usb_release.log 2>&1
 make netsurf_disk > build/v981_netsurf_disk.log 2>&1
