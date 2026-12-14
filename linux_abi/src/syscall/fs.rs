@@ -324,6 +324,9 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     if new_offset < 0 {
         return -22;
     }
+    if node.is_dir && new_offset == 0 {
+        node.reset_dir_snapshot();
+    }
     node.seek_to(new_offset as usize);
     update_process_node(slot, fd, node);
     new_offset

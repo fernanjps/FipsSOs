@@ -10,11 +10,18 @@ use super::CapabilityVfs;
 impl CapabilityVfs {
     pub(super) fn open_backing_fs(&mut self, path: &str, flags: u64, is_ext2: bool) -> Result<u64, i64> {
         const O_CREAT: u64 = 0x40;
+        const O_EXCL: u64 = 0x80;
         const O_TRUNC: u64 = 0x200;
         const O_APPEND: u64 = 0x400;
+        const O_DIRECTORY: u64 = 0x10000;
 
-        if (!is_ext2 && !crate::fat32::is_mounted()) || (is_ext2 && !crate::ext2::is_mounted()) {
+        if (!is_ext2 && crate::fat32::volume_index_for_path(path).is_none())
+            || (is_ext2 && !crate::ext2::is_mounted())
+        {
             return Err(-2i64);
+        }
+        if (flags & O_DIRECTORY) != 0 {
+            return Err(-20i64); // -ENOTDIR
         }
 
         let _io = (!is_ext2).then(super::page_cache::lock_fat_io);
@@ -25,6 +32,9 @@ impl CapabilityVfs {
         };
         let mut data = match read_res {
             Ok(bytes) => {
+                if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                    return Err(-17i64); // -EEXIST
+                }
                 if (flags & O_TRUNC) != 0 {
                     if (flags & 3) == 0 {
                         return Err(-13i64);
@@ -82,8 +92,10 @@ impl CapabilityVfs {
             return;
         }
         let still_used = self.devices.values().any(|n| n.handle == handle)
-            || self.registered_files.values().any(|m| m.handle == handle);
+            || self.registered_files.values().any(|m| m.handle == handle)
+            || super::fd_table::any_process_holds_handle(handle);
         if !still_used {
+            self.shared_vmo_state.remove(&handle.raw());
             let _ = self.handle_table.remove(handle);
         }
     }
@@ -263,7 +275,7 @@ impl CapabilityVfs {
             .map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
         if new_len > vmo.size_bytes() {
-            return Err(-27i64); // -EFBIG
+            vmo.ensure_paged_len(new_len).map_err(|_| -27i64)?;
         }
         let _io = node.fat_generation.as_ref().map(|_| super::page_cache::lock_fat_io());
         if node.stale_fat_path() {
@@ -278,11 +290,22 @@ impl CapabilityVfs {
             vmo.write(0, &data).map_err(|_| -22i64)?;
         }
         if new_len > old_len {
-            let zeros = alloc::vec![0u8; new_len - old_len];
-            vmo.write(old_len, &zeros).map_err(|_| -22i64)?;
+            let mut off = old_len;
+            let zero_chunk = [0u8; 4096];
+            while off < new_len {
+                let take = (new_len - off).min(zero_chunk.len());
+                vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
+                off += take;
+            }
         } else if new_len < old_len {
-            let zeros = alloc::vec![0u8; old_len - new_len];
-            vmo.write(new_len, &zeros).map_err(|_| -22i64)?;
+            let mut off = new_len;
+            let zero_chunk = [0u8; 4096];
+            while off < old_len {
+                let take = (old_len - off).min(zero_chunk.len());
+                vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
+                off += take;
+            }
+            vmo.shrink_paged_len(new_len);
         }
         self.shared_vmo_state
             .insert(handle_raw.raw(), (new_len, true));
@@ -368,14 +391,24 @@ impl CapabilityVfs {
             let entry = self.handle_table.get(meta_handle, Rights::WRITE).map_err(|_| -13i64)?;
             let vmo = entry.as_vmo().map_err(|_| -19i64)?;
             if new_len > vmo.size_bytes() {
-                return Err(-27i64);
+                vmo.ensure_paged_len(new_len).map_err(|_| -27i64)?;
             }
+            let zero_chunk = [0u8; 4096];
             if new_len > meta.file_size {
-                let zeros = alloc::vec![0u8; new_len - meta.file_size];
-                vmo.write(meta.file_size, &zeros).map_err(|_| -22i64)?;
+                let mut off = meta.file_size;
+                while off < new_len {
+                    let take = (new_len - off).min(zero_chunk.len());
+                    vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
+                    off += take;
+                }
             } else if new_len < meta.file_size {
-                let zeros = alloc::vec![0u8; meta.file_size - new_len];
-                vmo.write(new_len, &zeros).map_err(|_| -22i64)?;
+                let mut off = new_len;
+                while off < meta.file_size {
+                    let take = (meta.file_size - off).min(zero_chunk.len());
+                    vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
+                    off += take;
+                }
+                vmo.shrink_paged_len(new_len);
             }
             meta.file_size = new_len;
             if norm.starts_with("/disk/") {
@@ -396,6 +429,9 @@ impl CapabilityVfs {
     pub fn write_node_vmo(&mut self, node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i64> {
         if node.is_dir {
             return Err(-21i64); // -EISDIR
+        }
+        if !node.is_device && (node.flags & 3) == 0 {
+            return Err(-9i64); // -EBADF (O_RDONLY)
         }
         if node.perf_id.is_some() {
             return Err(-9i64);
@@ -426,6 +462,9 @@ impl CapabilityVfs {
         }
         let src = &src[..crate::container_log::bounded_write(&node.path, node.position(), src.len())?];
         let write_end = node.position().saturating_add(src.len());
+        if write_end > vmo.size_bytes() {
+            let _ = vmo.ensure_paged_len(write_end);
+        }
         let to_write = if write_end > vmo.size_bytes() {
             let avail = vmo.size_bytes().saturating_sub(node.position());
             if avail == 0 {
@@ -436,10 +475,13 @@ impl CapabilityVfs {
             src.len()
         };
         if node.position() > base_size {
-            let gap = (node.position() - base_size).min(vmo.size_bytes().saturating_sub(base_size));
-            if gap > 0 {
-                let zeros = alloc::vec![0u8; gap];
-                vmo.write(base_size, &zeros).map_err(|_| -22i64)?;
+            let gap_end = node.position().min(vmo.size_bytes());
+            let mut off = base_size;
+            let zero_chunk = [0u8; 4096];
+            while off < gap_end {
+                let take = (gap_end - off).min(zero_chunk.len());
+                vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
+                off += take;
             }
         }
         let write_start = node.position();
@@ -475,6 +517,9 @@ impl CapabilityVfs {
     pub fn read_node_vmo(&self, node: &mut VfsDeviceNode, dst: &mut [u8]) -> Result<usize, i64> {
         if node.is_dir {
             return Err(-21i64); // -EISDIR
+        }
+        if !node.is_device && (node.flags & 3) == 1 {
+            return Err(-9i64); // -EBADF (O_WRONLY)
         }
         if node.path == super::devfs_sysfs::PATH_AUDIO {
             return ostd::arch::x86_64::audio::read_audio(dst);

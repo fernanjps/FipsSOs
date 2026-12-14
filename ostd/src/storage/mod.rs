@@ -17,8 +17,9 @@ pub use cache::BlockCacheStats;
 pub use gpt::BlockPartition;
 pub use nvme::{is_nvme_ready, nvme_snapshot, NvmeTelemetry};
 
-/// Initializes mass storage controllers (SATA AHCI and PCIe NVMe) and scans GPT partitions.
+/// Initializes mass storage controllers (SATA AHCI and PCIe NVMe), block cache, and GPT scan.
 pub fn init() {
+    cache::init();
     ahci::init();
     nvme::init();
     gpt::scan_all_partitions();

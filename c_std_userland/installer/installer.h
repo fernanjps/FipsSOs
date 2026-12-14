@@ -13,8 +13,8 @@
 #define INSTALL_ESP_SMALL_MIB   48ULL
 #define INSTALL_ESP_LARGE_MIB   64ULL
 #define INSTALL_EXT2_MIN_SECTORS (8ULL * INSTALL_MIB_SECTORS)
-/* The ext2 driver currently supports one 4 KiB group descriptor block. */
-#define INSTALL_EXT2_MAX_SECTORS (16ULL * 1024ULL * INSTALL_MIB_SECTORS)
+/* The ext2 driver supports multi-block group descriptor tables (>16 GiB). */
+#define INSTALL_EXT2_MAX_SECTORS (256ULL * 1024ULL * INSTALL_MIB_SECTORS)
 #define INSTALL_GPT_ENTRY_LBA   2ULL
 #define INSTALL_GPT_ENTRY_SECTORS 32ULL
 #define INSTALL_LIMINE_MAX_BYTES 65536U

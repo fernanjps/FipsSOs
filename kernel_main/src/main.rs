@@ -41,7 +41,7 @@ fn fipsos_main() {
     ostd::fb_console::update_boot_splash(100, "Iniciando sistema...");
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v9.8.1 activo (BOOT_MODE={} | GPT/Limine Disk Installer | fips-cc SDK).",
+        "[FipSOs] Framekernel FipSOs v9.9.0 activo (BOOT_MODE={} | NVMe 4Kn | Multi-Group ext2 | POSIX VFS).",
         ostd::boot::boot_mode_str()
     );
 

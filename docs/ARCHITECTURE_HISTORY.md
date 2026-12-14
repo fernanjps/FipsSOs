@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v9.8.1)
+# FipSOs Architecture & Phase History (v0.1 – v9.9.0)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -25,14 +25,14 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 - **`ostd/src/arch/x86_64/`**: `mod.rs`, `gdt.rs`, `idt.rs`, `irq.rs`, `ioapic.rs`, `smp.rs`, `acpi_tables.rs`, `keyboard.rs`, `mouse.rs`, `syscall.rs`, `exec_stack.rs`, `msr.rs`, `perf.rs`, `sigframe.rs`, `fpu.rs`, `entropy.rs`, `trap.s`, `switch.s`.
 - **`ostd/src/mm/`**: `mod.rs`, `frame.rs`, `heap.rs`, `dma.rs`, `vm_space/` (`mod.rs`, `brk.rs`, `uaccess.rs`, `cloning.rs`, `cow_fault.rs`, `mapping.rs`, `mmio.rs`, `page_table.rs`, `shared_map.rs`, `tlb.rs`).
 - **`ostd/src/scheduler/`**: `mod.rs`, `slots.rs`, `preempt.rs` (`spawn_smp_exec_task`), `daemon.rs`, `futex.rs`, `signals.rs` (50 ms `RESCHED_IPI` exit barrier), `smp_idle.rs`, `telemetry.rs`.
-- **`ostd/src/bus/` & `storage/` & `net/`**: `ecam.rs`, `msi.rs`, `usb/xhci*.rs`, `ahci.rs`, `nvme.rs`, `cache.rs`, `gpt.rs`, `e1000.rs`, `rx_dispatch.rs`, `loopback.rs`, `udp.rs`, `dns.rs`, `remote_shell.rs`.
+- **`ostd/src/bus/` & `storage/` & `net/`**: `ecam.rs`, `msi.rs`, `usb/xhci*.rs`, `ahci/{mod,init,cmd,recovery,irq}.rs`, `nvme.rs`, `nvme_queue.rs`, `cache/{mod,store,flush}.rs`, `gpt/{mod,format}.rs`, `e1000.rs`, `rx_dispatch.rs`, `loopback.rs`, `udp.rs`, `dns.rs`, `remote_shell.rs`.
 - **`kernel_objects/src/`**: `lib.rs`, `object.rs`, `handle.rs`, `vmo.rs` (`VmoBacking::PagedFrames`, up to 8 MiB), `channel.rs`, `service.rs` (`ServiceListener` named registry), `executor.rs`, `process.rs`, `thread.rs`.
 - **`linux_abi/src/syscall/`**: `mod.rs`, `cap_sys.rs`, `cap_ipc.rs` (`SYS_FIPS_CAP` cmds 10..18 + `VMO_MAPPINGS` tracking), `spawn_sys.rs` (`SYS_FIPS_SPAWN` 502), `sock_ipc.rs`, `fs.rs`, `fs_open.rs`, `fs_lifecycle.rs`, `epoll.rs`, `epoll/readiness.rs`, `epoll/select.rs`, `futex_sig.rs`, `process.rs`, `exec_sys.rs`, `mem.rs`, `musl_compat.rs`, `dispatch_ext.rs`, `sysinfo.rs`.
 - **`libs/libfipsos/` & `cpp_userland/`**: `fipsos_wm.h` (Pure C11 POD/`extern "C"` API), `fipsos_wm.hpp`, `fipsos_wm.cpp` (`FIPS_WM_PROTO_V2` dynamic VMO resize & multi-process IPC clipboard), `desktop_ui.cpp`, `ui_ipc_server.cpp/.hpp`, `ui_ipc_proto.cpp/.hpp`, `ui_app_manifest.cpp/.hpp` (`/etc/fipsos/apps.conf`), `ui_wm.cpp`, `ui_split_dock.cpp`, `ui_start_menu.cpp`, `fips_calc.cpp`, `fips_hello_win.cpp`, `fips_editor.cpp/.hpp`, `c_std_userland/fips_c_demo.c`, `avatar_cpp.cpp`.
 
 ---
 
-## 3. Phase History (v6.0 – v9.8.1)
+## 3. Phase History (v6.0 – v9.9.0)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -632,6 +632,24 @@ El cierre pasó ambos perfiles de `cargo check` con `-D warnings`, la imagen USB
 | v8.4, PTY interactiva | 13 705 → 13 705 |
 
 La inyección de OOM y el drenaje de 513 referencias se comprobaron por separado en host con tablas y confirmaciones simuladas. Las pruebas SMP no fuerzan la pérdida física de una IPI. FAT32 identifica las generaciones por ruta y no conserva una identidad de inodo a través de un cambio de nombre.
+
+### FipSOs v9.9 — Saneamiento de Cimientos Bloque 3: Almacenamiento Bare-Metal NVMe 4Kn / AHCI / Caché Aislada, `ext2` Multigrupo >16 GiB y Semántica POSIX de Directorios, `stat()`, `getdents64()` y RAM/tmpfs Dinámico
+
+- **Almacenamiento Bare-Metal NVMe 4Kn, AHCI Modular y Caché Aislada (`L0-20`, `L0-24` en `ostd/src/storage/`):**
+  - **NVMe (`nvme.rs`, `nvme_queue.rs`):** Almacena `lba_shift = lbads` del namespace activo y convierte `(lba512, count512)` a bloques nativos de disco con *read-modify-write* seguro para accesos no alineados en 4Kn (`lbads = 12`) sobre un bounce buffer DMA de 8 KiB con `PRP1 + PRP2` al cruzar página. Valida `(dw3 & 0xFFFF) as u16 == cid` en `submit_cmd_raw` descartando CQEs atrasados tras timeout (con reinicio limpio de colas I/O), respeta `CAP.MQES`, `CAP.TO` (en múltiplos de 500 ms) y `MDTS`, consulta namespaces activos vía `Identify CNS=0x02` con fallback a `NSID=1`, y emite `NVM FLUSH (0x00)` en `sync`.
+  - **AHCI modularizado (`ahci/{mod,init,cmd,recovery,irq}.rs`):** Incorpora el protocolo BIOS/OS Handoff (`CAP2.BOH`/`BOHC`), comprobación `CAP.S64A` (confinando asignaciones DMA `< 4 GiB` en controladores de 32 bits mediante `VmFrame::allocate_below`/`DmaBuffer::allocate_below`), enumeración completa de los 32 puertos sin `break` prematuro, `ATA FLUSH CACHE EXT (0xEA)` en `sync`, tolerancia a la errata de `PRDBC` en escrituras validando el estado de error/TFES, y recuperación de puerto (`ST=0 -> COMRESET -> ST=1`) ante timeout/TFES.
+  - **Caché de bloques y GPT (`cache/{mod,store,flush}.rs`, `block.rs`, `gpt/{mod,format}.rs`):** Sustituye el índice `BTreeMap` bajo `SpinLock` con `IF=0` por un arreglo fijo preasignado de 4 096 ranuras y una tabla hash abierta de 8 192 cubetas (cero asignaciones dinámicas bajo bloqueo). Aísla los errores de vaciado y desalojo por dispositivo para que un `Usb0` desconectado no bloquee `Sata0` ni `Nvme0n1`, sincroniza `discard_usb_cache` bajo `CACHE_IO` sin inversión de bloqueos, agrupa escrituras contiguas (hasta 16 sectores / 8 KiB) y emite flushes de hardware reales. En `gpt/`, añade fallback automático al Backup GPT cuando el primario está dañado y soporte `Usb0` en `find_disk_by_guid`.
+- **Escalabilidad e Integridad Real de `ext2` (`L12-13`, `L12-16` en `linux_abi/src/ext2/`, `vfs/ext2_io.rs`, `c_std_userland/installer/install_fs.c`):**
+  - Modularizados `ext2/mount.rs` e `inode.rs` (`inode_raw.rs` + `block_map.rs`). Reescrito `mkfs_ext2` (y sincronizado `install_fs.c`) para crear dinámicamente múltiples grupos de bloques con escalado real de inodos (`>= 8 192` inodos/grupo cuando el volumen lo permite), eliminando el techo de 128 MiB / 1 grupo / 2 038 inodos.
+  - Lectura y escritura de **GDT multibloque** en `Ext2Fs::mount` y `sync_meta()` superando el techo de 16 GiB (128 grupos), y validación estricta de `s_feature_ro_compat` montando en solo lectura ante flags no soportados (como `METADATA_CSUM`).
+  - `write_inode` realiza *read-modify-write* preservando `i_generation`, `i_file_acl`, `i_size_high` y la extensión `128..inode_size` en inodos de 256 B; soporte completo de indirección triple (`i_block[14]`) en lectura y truncado; rollback de bloques asignados y `sync_meta()` agrupado al final de `write_inode_data`; incremento temporal de `i_links_count` y actualización de `mtime`/`ctime` en `ext2::rename`; `truncate_ext2_inode` por chunks sin `vec![0u8; len]` pasando `len` real a `page_cache::resize_ext2`; validación `O_ACCMODE` en lectura/escritura.
+- **Semántica POSIX de Directorios, `stat()`, `getdents64()`, RAM/tmpfs Dinámico y E/S Posicional (`L12-10`, `L12-14`, `L12-18`):**
+  - Divididos `vfs/mount.rs` (`mount_storage.rs`, `mount_pseudo.rs`), `vfs/links.rs` (`rename.rs`), `syscall/compat.rs` (`stat_sys.rs`, `iovec_sys.rs`) y `syscall/fs_dir.rs` (`fs_entries.rs`, `fs_meta.rs`).
+  - `st_dev` único por sistema de archivos/punto de montaje y `st_ino` únicos persistentes en `ext2`, FAT32, DiskFS y RAM/tmpfs; `sys_getdents64` soporta `NAME_MAX = 255` con cursor real en disco para `ext2` y snapshot inmutable por FD de directorio (reiniciable con `lseek(0)`), garantizando borrado 100 % en una sola pasada durante `rm -rf`.
+  - Almacenamiento RAM/tmpfs dinámico en `Vmo::ensure_paged_len`/`shrink_paged_len` creciendo bajo demanda desde 4 KiB; cumplimiento estricto de `O_CREAT|O_EXCL` (`-EEXIST`), `O_DIRECTORY` (`-ENOTDIR`), rechazo de escritura sobre directorios (`-EISDIR`), validación `O_ACCMODE` y exigencia de directorio padre existente en `O_CREAT`; snapshots por FD abierto para `/proc/*` y `/sys/*`; `MAX_SYMLINK_DEPTH = 40`, verificación real de `..`, `vfs_rename` seguro con movimiento de subárbol y `-EXDEV`, y `fchmod`/`fchown` directos sobre `OpenInode`.
+  - `PATH_MAX = 4096` con lectura por bloques en `read_user_cstr_path`; eliminación del tope de 16 MiB en `truncate`/`ftruncate`; `pread64`/`pwrite64` en chunks acotados (32 KiB); corte en escritura parcial con aritmética comprobada en `sys_writev`/`sys_readv`; y `sys_lseek` consultando el tipo real del nodo en `fd <= 2`.
+- **Sonda `/bin/v99_storage_vfs_probe.elf`, Identidad `9.9.0-FipSOs` y Suite E2E `test_v99_storage_vfs_posix.py`:**
+  - Sonda condicionada a `WITH_PROBES=1` (preservando `usb-slim` limpio), sincronización completa de versión a `9.9.0-FipSOs`, y validación QEMU SMP (`PROFILE=release`) en dos fases: **Fase A** sobre SATA `ext2` multigrupo de 256 MiB con verificación host `e2fsck -fn` y **Fase B** sobre disco NVMe 4Kn real (`logical_block_size=4096,physical_block_size=4096`) validando escrituras alineadas 8 KiB (`PRP1+PRP2`), RMW no alineadas de 512 B/1 536 B y `NVM FLUSH` con `UsedFr delta = +0 frames` y `QuarantinedFr = 0`.
 
 ---
 

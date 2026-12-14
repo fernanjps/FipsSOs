@@ -181,8 +181,8 @@ pub fn sys_statx(dirfd: i64, path_addr: u64, flags: u64, mask: u64, statx_ptr: u
     out[112..120].copy_from_slice(&(meta.mtime as i64).to_le_bytes()); // stx_mtime.tv_sec
     out[128..132].copy_from_slice(&((meta.rdev >> 8) as u32).to_le_bytes()); // stx_rdev_major
     out[132..136].copy_from_slice(&((meta.rdev & 0xff) as u32).to_le_bytes()); // stx_rdev_minor
-    out[136..140].copy_from_slice(&0u32.to_le_bytes()); // stx_dev_major
-    out[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor
+    out[136..140].copy_from_slice(&((meta.dev >> 32) as u32).to_le_bytes()); // stx_dev_major
+    out[140..144].copy_from_slice(&(meta.dev.max(1) as u32).to_le_bytes()); // stx_dev_minor
 
     if write_user_bytes(statx_ptr, &out).is_err() {
         -14
@@ -315,10 +315,17 @@ pub fn sys_chown_at(dirfd: i64, path_addr: u64, uid: u32, gid: u32, flags: u64) 
 }
 
 pub fn sys_fchown(fd: u64, uid: u32, gid: u32) -> i64 {
-    let path = match metadata_fd_path(fd) { Ok(path) => path, Err(e) => return e };
-    if let Err(e) = super::sandbox::check_write_path_sandbox(&path) { return e; }
-    if crate::ext2::split_ext2_path(&path).is_some() {
-        return crate::ext2::chown(&path, uid, gid).map_or_else(|e| e, |()| 0);
+    let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else {
+        return -9; // -EBADF
+    };
+    if let Err(e) = super::sandbox::check_write_path_sandbox(&node.path) {
+        return e;
+    }
+    if let Some(inode) = &node.ext2_inode {
+        return inode.chown(uid, gid).map_or_else(|e| e, |()| 0);
+    }
+    if crate::ext2::split_ext2_path(&node.path).is_some() {
+        return crate::ext2::chown(&node.path, uid, gid).map_or_else(|e| e, |()| 0);
     }
     0
 }

@@ -5,10 +5,9 @@
 
 #define EXT2_BS             4096U
 #define EXT2_INODE_SIZE     256U
-#define EXT2_IPG            2048U
+#define EXT2_DEFAULT_IPG    8192U
 #define EXT2_BPG            (8U * EXT2_BS) /* 32768 blocks per group */
-#define EXT2_ITABLE_BLOCKS  ((EXT2_IPG * EXT2_INODE_SIZE) / EXT2_BS) /* 128 */
-#define EXT2_MAX_GROUPS     128U
+#define EXT2_MAX_GROUPS     2048U /* up to 256 GiB via multi-block GDT */
 #define EXT2_MAGIC_VAL      0xEF53U
 
 #define EXT2_S_IFDIR        0x4000U
@@ -92,25 +91,33 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay,
 
     uint64_t part_start_byte = lay->ext2_start_lba * 512ULL;
     uint64_t raw_blocks = lay->ext2_sectors / (EXT2_BS / 512ULL);
+    uint32_t ipg = (raw_blocks >= EXT2_BPG)
+        ? EXT2_DEFAULT_IPG
+        : (uint32_t)((((raw_blocks / 4ULL) < 256ULL ? 256ULL : ((raw_blocks / 4ULL) > EXT2_DEFAULT_IPG ? EXT2_DEFAULT_IPG : (raw_blocks / 4ULL))) / 16ULL) * 16ULL);
+    uint32_t itable_blocks = (ipg * EXT2_INODE_SIZE + EXT2_BS - 1U) / EXT2_BS;
     uint32_t groups = (uint32_t)((raw_blocks + EXT2_BPG - 1ULL) / EXT2_BPG);
-    if (groups > EXT2_MAX_GROUPS) return -1;
+    if (groups == 0U || groups > EXT2_MAX_GROUPS) return -1;
+    uint32_t gdt_blocks = (groups * 32U + EXT2_BS - 1U) / EXT2_BS;
     if (groups > 1U) {
         uint64_t last_start = (uint64_t)(groups - 1U) * EXT2_BPG;
-        if (raw_blocks - last_start < 4U + EXT2_ITABLE_BLOCKS) {
+        uint32_t last_super = has_superblock(groups - 1U) ? (1U + gdt_blocks) : 0U;
+        if (raw_blocks - last_start < last_super + 2U + itable_blocks + 16U) {
             groups--;
             raw_blocks = (uint64_t)groups * EXT2_BPG;
+            gdt_blocks = (groups * 32U + EXT2_BS - 1U) / EXT2_BS;
         }
     }
     uint32_t total_blocks = (uint32_t)raw_blocks;
-    uint32_t total_inodes = groups * EXT2_IPG;
+    uint32_t total_inodes = groups * ipg;
 
     static const char kReleaseText[] =
-        "NAME=\"FipSOs\"\nVERSION=\"9.8.1-FipSOs\"\nID=fipsos\nBOOT_MODE=INSTALLED\n";
+        "NAME=\"FipSOs\"\nVERSION=\"9.9.0-FipSOs\"\nID=fipsos\nBOOT_MODE=INSTALLED\n";
     uint32_t rel_blocks = ((uint32_t)sizeof(kReleaseText) - 1U + EXT2_BS - 1U) / EXT2_BS;
     uint32_t hello_blocks = (hello_len + EXT2_BS - 1U) / EXT2_BS;
 
-    uint32_t g0_itable = 4U;
-    uint32_t next_blk = g0_itable + EXT2_ITABLE_BLOCKS; /* 132 */
+    uint32_t g0_super = 1U + gdt_blocks;
+    uint32_t g0_itable = g0_super + 2U;
+    uint32_t next_blk = g0_itable + itable_blocks;
     uint32_t blk_root = next_blk++;
     uint32_t blk_home = next_blk++;
     uint32_t blk_user = next_blk++;
@@ -125,15 +132,14 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay,
     uint32_t g0_total_blocks = total_blocks < EXT2_BPG ? total_blocks : EXT2_BPG;
     if (g0_used_blocks >= g0_total_blocks) return -1;
 
-    uint8_t gdt[EXT2_BS];
-    memset(gdt, 0, sizeof(gdt));
+    uint8_t *gdt = (uint8_t *)calloc(gdt_blocks, EXT2_BS);
     uint32_t total_free_blocks = 0;
     uint32_t total_free_inodes = 0;
     uint8_t *zero_blk = (uint8_t *)calloc(1, EXT2_BS);
     uint8_t *bmap = (uint8_t *)malloc(EXT2_BS);
     uint8_t *imap = (uint8_t *)malloc(EXT2_BS);
-    if (!zero_blk || !bmap || !imap) {
-        free(zero_blk); free(bmap); free(imap);
+    if (!gdt || !zero_blk || !bmap || !imap) {
+        free(gdt); free(zero_blk); free(bmap); free(imap);
         return -1;
     }
 
@@ -141,16 +147,16 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay,
         uint32_t g_start = g * EXT2_BPG;
         uint32_t g_end = (g_start + EXT2_BPG < total_blocks) ? (g_start + EXT2_BPG) : total_blocks;
         uint32_t g_blocks = g_end - g_start;
-        uint32_t super_blocks = has_superblock(g) ? 2U : 0U;
+        uint32_t super_blocks = has_superblock(g) ? (1U + gdt_blocks) : 0U;
         uint32_t first_meta = g_start + super_blocks;
         uint32_t bmap_blk = first_meta;
         uint32_t imap_blk = first_meta + 1U;
         uint32_t itable_blk = first_meta + 2U;
-        uint32_t used_blks = (g == 0U) ? g0_used_blocks : (super_blocks + 2U + EXT2_ITABLE_BLOCKS);
+        uint32_t used_blks = (g == 0U) ? g0_used_blocks : (super_blocks + 2U + itable_blocks);
         uint32_t used_inos = (g == 0U) ? 18U : 0U;
         uint16_t used_dirs = (g == 0U) ? 7U : 0U;
         uint16_t free_blks = (uint16_t)(g_blocks - used_blks);
-        uint16_t free_inos = (uint16_t)(EXT2_IPG - used_inos);
+        uint16_t free_inos = (uint16_t)(ipg - used_inos);
         total_free_blocks += free_blks;
         total_free_inodes += free_inos;
 
@@ -169,12 +175,12 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay,
         if (write_ext2_block(disk_fd, part_start_byte, bmap_blk, bmap) != 0) goto fail;
 
         memset(imap, 0xFF, EXT2_BS);
-        for (uint32_t i = used_inos; i < EXT2_IPG; i++) {
+        for (uint32_t i = used_inos; i < ipg; i++) {
             imap[i / 8U] &= (uint8_t)~(1U << (i % 8U));
         }
         if (write_ext2_block(disk_fd, part_start_byte, imap_blk, imap) != 0) goto fail;
 
-        for (uint32_t t = 0; t < EXT2_ITABLE_BLOCKS; t++) {
+        for (uint32_t t = 0; t < itable_blocks; t++) {
             if (g > 0U || t >= 2U) {
                 if (write_ext2_block(disk_fd, part_start_byte, itable_blk + t, zero_blk) != 0) goto fail;
             }
@@ -254,7 +260,7 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay,
     inst_put_le32(sb + 28, 2U);
     inst_put_le32(sb + 32, EXT2_BPG);
     inst_put_le32(sb + 36, EXT2_BPG);
-    inst_put_le32(sb + 40, EXT2_IPG);
+    inst_put_le32(sb + 40, ipg);
     inst_put_le32(sb + 48, 1760000000U); /* s_wtime */
     inst_put_le16(sb + 54, 0xFFFFU); /* s_max_mnt_count */
     inst_put_le16(sb + 56, EXT2_MAGIC_VAL);
@@ -270,19 +276,23 @@ int inst_format_and_populate_ext2(int disk_fd, const install_layout_t *lay,
     for (uint32_t g = 1; g < groups; g++) {
         if (!has_superblock(g)) continue;
         inst_put_le16(sb + 90, (uint16_t)g);
-        if (write_ext2_block(disk_fd, part_start_byte, g * EXT2_BPG + 1U, gdt) != 0 ||
-            inst_pwrite_all(disk_fd, sb, 1024U, part_start_byte + (uint64_t)g * EXT2_BPG * EXT2_BS) != 0) {
-            goto fail;
+        for (uint32_t gb = 0; gb < gdt_blocks; gb++) {
+            if (write_ext2_block(disk_fd, part_start_byte, g * EXT2_BPG + 1U + gb, gdt + (size_t)gb * EXT2_BS) != 0)
+                goto fail;
         }
+        if (inst_pwrite_all(disk_fd, sb, 1024U, part_start_byte + (uint64_t)g * EXT2_BPG * EXT2_BS) != 0)
+            goto fail;
     }
     inst_put_le16(sb + 90, 0);
-    if (write_ext2_block(disk_fd, part_start_byte, 1U, gdt) != 0 ||
-        write_ext2_block(disk_fd, part_start_byte, 0U, sb_blk) != 0) goto fail;
+    for (uint32_t gb = 0; gb < gdt_blocks; gb++) {
+        if (write_ext2_block(disk_fd, part_start_byte, 1U + gb, gdt + (size_t)gb * EXT2_BS) != 0) goto fail;
+    }
+    if (write_ext2_block(disk_fd, part_start_byte, 0U, sb_blk) != 0) goto fail;
 
-    free(zero_blk); free(bmap); free(imap);
+    free(gdt); free(zero_blk); free(bmap); free(imap);
     return 0;
 
 fail:
-    free(zero_blk); free(bmap); free(imap);
+    free(gdt); free(zero_blk); free(bmap); free(imap);
     return -1;
 }

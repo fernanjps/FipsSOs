@@ -1,15 +1,17 @@
 #![forbid(unsafe_code)]
 
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use ostd::sync::SpinLock;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{inode_stat, split_ext2_path, walk_ino, Ext2Stat, EXT2_FS};
 use super::alloc::free_inode;
+use super::dir::{dir_read_from_offset, Ext2DirEntry};
 use super::inode::{
-    read_inode, read_inode_data, truncate_inode_blocks, write_inode, write_inode_data, Ext2Inode,
+    read_inode, read_inode_data, truncate_inode_blocks, truncate_inode_to_len, write_inode,
+    write_inode_data, Ext2Inode,
 };
-use super::superblock::Ext2Fs;
+use super::superblock::{ext2_now_secs, Ext2Fs, EXT2_S_IFMT};
+use super::{inode_stat, split_ext2_path, walk_ino, Ext2Stat, EXT2_FS};
 
 // Always take EXT2_FS before PINS, including during the final close.
 static PINS: SpinLock<BTreeMap<u32, Arc<AtomicUsize>>> = SpinLock::new(BTreeMap::new());
@@ -50,21 +52,80 @@ impl OpenInode {
     pub fn write(&self, offset: usize, src: &[u8], within_eof: bool) -> Result<usize, i64> {
         let mut guard = EXT2_FS.lock();
         let fs = guard.as_mut().ok_or(-19i64)?;
+        if fs.read_only {
+            return Err(-30);
+        }
         let mut node = read_inode(fs, self.0)?;
         if node.is_dir() {
             return Err(-21);
         }
         // Check EOF under the same filesystem lock as the write, including after truncate.
-        let len = if within_eof { src.len().min((node.i_size as usize).saturating_sub(offset)) } else { src.len() };
+        let cur_sz = node.full_size() as usize;
+        let len = if within_eof { src.len().min(cur_sz.saturating_sub(offset)) } else { src.len() };
         if len == 0 {
             return Ok(0);
         }
         write_inode_data(fs, self.0, &mut node, offset, &src[..len])
     }
 
+    pub fn truncate(&self, new_len: u64) -> Result<(), i64> {
+        let mut guard = EXT2_FS.lock();
+        let fs = guard.as_mut().ok_or(-19i64)?;
+        if fs.read_only {
+            return Err(-30);
+        }
+        let mut node = read_inode(fs, self.0)?;
+        if node.is_dir() {
+            return Err(-21);
+        }
+        truncate_inode_to_len(fs, self.0, &mut node, new_len)
+    }
+
+    pub fn chmod(&self, mode: u16) -> Result<(), i64> {
+        let mut guard = EXT2_FS.lock();
+        let fs = guard.as_mut().ok_or(-19i64)?;
+        if fs.read_only {
+            return Err(-30);
+        }
+        let mut node = read_inode(fs, self.0)?;
+        let ftype = node.i_mode & EXT2_S_IFMT;
+        node.i_mode = ftype | (mode & 0o7777);
+        node.i_ctime = ext2_now_secs();
+        write_inode(fs, self.0, &node)
+    }
+
+    pub fn chown(&self, uid: u32, gid: u32) -> Result<(), i64> {
+        if uid == u32::MAX && gid == u32::MAX {
+            return Ok(());
+        }
+        let mut guard = EXT2_FS.lock();
+        let fs = guard.as_mut().ok_or(-19i64)?;
+        if fs.read_only {
+            return Err(-30);
+        }
+        let mut node = read_inode(fs, self.0)?;
+        if uid != u32::MAX {
+            node.set_uid(uid);
+        }
+        if gid != u32::MAX {
+            node.set_gid(gid);
+        }
+        node.i_ctime = ext2_now_secs();
+        write_inode(fs, self.0, &node)
+    }
+
+    pub fn read_dir_from(&self, offset: u64, max_entries: usize) -> Result<Vec<(u64, Ext2DirEntry)>, i64> {
+        let guard = EXT2_FS.lock();
+        let fs = guard.as_ref().ok_or(-19i64)?;
+        dir_read_from_offset(fs, self.0, offset, max_entries)
+    }
+
     pub fn replace_contents(&self, contents: &[u8]) -> Result<(), i64> {
         let mut guard = EXT2_FS.lock();
         let fs = guard.as_mut().ok_or(-19i64)?;
+        if fs.read_only {
+            return Err(-30);
+        }
         let mut node = read_inode(fs, self.0)?;
         if node.is_dir() {
             return Err(-21);

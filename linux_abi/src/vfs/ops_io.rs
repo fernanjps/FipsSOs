@@ -34,6 +34,9 @@ impl CapabilityVfs {
         if node.is_dir {
             return Err(-21i64); // -EISDIR
         }
+        if !node.is_device && (node.flags & 3) == 1 {
+            return Err(-9i64); // -EBADF (O_WRONLY)
+        }
         if let Some(res) = super::ext2_io::try_read_virtual_char_dev(&node.path, dst) {
             return res;
         }
@@ -100,6 +103,9 @@ impl CapabilityVfs {
         if node.is_dir {
             return Err(-21i64); // -EISDIR
         }
+        if !node.is_device && (node.flags & 3) == 0 {
+            return Err(-9i64); // -EBADF (O_RDONLY)
+        }
         if super::ext2_io::is_any_virtual_char_dev(&node.path) {
             return Ok(src.len());
         }
@@ -142,6 +148,9 @@ impl CapabilityVfs {
 
         let src = &src[..crate::container_log::bounded_write(&node.path, node.position(), src.len())?];
         let write_end = node.position().saturating_add(src.len());
+        if write_end > vmo.size_bytes() {
+            let _ = vmo.ensure_paged_len(write_end);
+        }
         let to_write = if write_end > vmo.size_bytes() {
             let avail = vmo.size_bytes().saturating_sub(node.position());
             if avail == 0 {
@@ -153,10 +162,13 @@ impl CapabilityVfs {
         };
 
         if node.position() > cur_size {
-            let gap = node.position() - cur_size;
-            let zeros = alloc::vec![0u8; gap.min(vmo.size_bytes().saturating_sub(cur_size))];
-            if !zeros.is_empty() {
-                vmo.write(cur_size, &zeros).map_err(|_| -22i64)?;
+            let gap_end = node.position().min(vmo.size_bytes());
+            let mut off = cur_size;
+            let zero_chunk = [0u8; 4096];
+            while off < gap_end {
+                let take = (gap_end - off).min(zero_chunk.len());
+                vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
+                off += take;
             }
         }
         let write_start = node.position();

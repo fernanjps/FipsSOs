@@ -253,14 +253,7 @@ pub(super) fn check_sector_io(dev: BlockDeviceId, lba: u64, sector_count: usize,
 }
 
 fn write_device_sectors_cached(dev: BlockDeviceId, lba: u64, sector_count: usize, src: &[u8], write_through: bool) -> Result<(), &'static str> {
-    check_sector_io(dev, lba, sector_count, src.len())?;
-    for i in 0..sector_count {
-        let off = i * BLOCK_SECTOR_SIZE;
-        let mut sec = [0u8; BLOCK_SECTOR_SIZE];
-        sec.copy_from_slice(&src[off..off + BLOCK_SECTOR_SIZE]);
-        super::cache::write_cached_sector(dev, lba + i as u64, &sec, write_through)?;
-    }
-    Ok(())
+    super::cache::write_cached_sectors_batch(dev, lba, sector_count, src, write_through)
 }
 
 pub fn write_device_sectors_writeback(dev: BlockDeviceId, lba: u64, sector_count: usize, src: &[u8]) -> Result<(), &'static str> {
@@ -293,7 +286,7 @@ pub fn read_device_bytes(dev: BlockDeviceId, byte_offset: u64, dst: &mut [u8]) -
         let in_sec = (cur_off % (BLOCK_SECTOR_SIZE as u64)) as usize;
         let rem = avail - done;
         if in_sec == 0 && rem >= BLOCK_SECTOR_SIZE {
-            let secs = (rem / BLOCK_SECTOR_SIZE).min(8);
+            let secs = (rem / BLOCK_SECTOR_SIZE).min(16);
             let bytes = secs * BLOCK_SECTOR_SIZE;
             read_device_sectors_cached(dev, lba, secs, &mut dst[done..done + bytes])?;
             done += bytes;
@@ -326,7 +319,7 @@ pub fn write_device_bytes(dev: BlockDeviceId, byte_offset: u64, src: &[u8]) -> R
         let in_sec = (cur_off % (BLOCK_SECTOR_SIZE as u64)) as usize;
         let rem = avail - done;
         if in_sec == 0 && rem >= BLOCK_SECTOR_SIZE {
-            let secs = (rem / BLOCK_SECTOR_SIZE).min(8);
+            let secs = (rem / BLOCK_SECTOR_SIZE).min(16);
             let bytes = secs * BLOCK_SECTOR_SIZE;
             write_device_sectors_writeback(dev, lba, secs, &src[done..done + bytes])?;
             done += bytes;

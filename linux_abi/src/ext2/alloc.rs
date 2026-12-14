@@ -15,8 +15,19 @@ pub fn alloc_block(fs: &mut Ext2Fs) -> Result<u32, i64> {
     alloc_block_raw(fs, true)
 }
 
-/// Reserves one free data block with optional zero-fill (`false` when full block will be overwritten).
+/// Reserves one free data block and syncs metadata immediately.
 pub fn alloc_block_raw(fs: &mut Ext2Fs, zero_fill: bool) -> Result<u32, i64> {
+    let blk = alloc_block_deferred(fs, zero_fill)?;
+    fs.sync_meta().map_err(|_| -5i64)?;
+    Ok(blk)
+}
+
+/// Reserves one free data block updating its bitmap & in-memory counters WITHOUT syncing
+/// superblock/GDT on every 4 KiB block (caller batches `fs.sync_meta()` at end of operation).
+pub fn alloc_block_deferred(fs: &mut Ext2Fs, zero_fill: bool) -> Result<u32, i64> {
+    if fs.read_only {
+        return Err(-30); // -EROFS
+    }
     if fs.sb.s_free_blocks_count == 0 {
         return Err(-28); // -ENOSPC
     }
@@ -51,13 +62,16 @@ pub fn alloc_block_raw(fs: &mut Ext2Fs, zero_fill: bool) -> Result<u32, i64> {
 
                 if zero_fill {
                     let zero = vec![0u8; bs];
-                    write_block(&fs.span, phys_blk, bs, &zero).map_err(|_| -5i64)?;
+                    if write_block(&fs.span, phys_blk, bs, &zero).is_err() {
+                        bmap[byte_idx] &= !mask;
+                        let _ = write_block(&fs.span, gd.bg_block_bitmap, bs, &bmap);
+                        return Err(-5);
+                    }
                 }
 
                 NEXT_BLK_HINT.store(bit.saturating_add(1), Ordering::Relaxed);
                 gd.bg_free_blocks_count = gd.bg_free_blocks_count.saturating_sub(1);
                 fs.sb.s_free_blocks_count = fs.sb.s_free_blocks_count.saturating_sub(1);
-                fs.sync_meta().map_err(|_| -5i64)?;
                 return Ok(phys_blk);
             }
         }
@@ -66,8 +80,11 @@ pub fn alloc_block_raw(fs: &mut Ext2Fs, zero_fill: bool) -> Result<u32, i64> {
     Err(-28)
 }
 
-/// Frees physical block `phys_blk` in its group's block bitmap and updates free counters.
-pub fn free_block(fs: &mut Ext2Fs, phys_blk: u32) -> Result<(), i64> {
+/// Frees physical block `phys_blk` in its bitmap without immediate `sync_meta()` (for batching).
+pub fn free_block_deferred(fs: &mut Ext2Fs, phys_blk: u32) -> Result<(), i64> {
+    if fs.read_only {
+        return Err(-30);
+    }
     if phys_blk < fs.sb.s_first_data_block || phys_blk >= fs.sb.s_blocks_count {
         return Ok(());
     }
@@ -94,13 +111,21 @@ pub fn free_block(fs: &mut Ext2Fs, phys_blk: u32) -> Result<(), i64> {
         fs.groups[g_idx].bg_free_blocks_count =
             fs.groups[g_idx].bg_free_blocks_count.saturating_add(1);
         fs.sb.s_free_blocks_count = fs.sb.s_free_blocks_count.saturating_add(1);
-        fs.sync_meta().map_err(|_| -5i64)?;
     }
     Ok(())
 }
 
-/// Reserves a free inode (`>= EXT2_FIRST_INO` / `s_first_ino`) and updates group counters.
+/// Frees physical block `phys_blk` in its group's block bitmap and syncs metadata.
+pub fn free_block(fs: &mut Ext2Fs, phys_blk: u32) -> Result<(), i64> {
+    free_block_deferred(fs, phys_blk)?;
+    fs.sync_meta().map_err(|_| -5i64)
+}
+
+/// Reserves a free inode (`>= EXT2_FIRST_INO` / `s_first_ino`) across all block groups.
 pub fn alloc_inode(fs: &mut Ext2Fs, is_dir: bool) -> Result<u32, i64> {
+    if fs.read_only {
+        return Err(-30);
+    }
     if fs.sb.s_free_inodes_count == 0 {
         return Err(-28); // -ENOSPC
     }
@@ -137,7 +162,7 @@ pub fn alloc_inode(fs: &mut Ext2Fs, is_dir: bool) -> Result<u32, i64> {
                 continue;
             }
             if (imap[byte_idx] & mask) == 0 {
-                super::inode::init_inode_slot(fs, ino)?;
+                super::inode_raw::init_inode_slot(fs, ino)?;
                 imap[byte_idx] |= mask;
                 write_block(&fs.span, gd.bg_inode_bitmap, bs, &imap).map_err(|_| -5i64)?;
                 NEXT_INO_HINT.store(bit.saturating_add(1), Ordering::Relaxed);
@@ -158,6 +183,9 @@ pub fn alloc_inode(fs: &mut Ext2Fs, is_dir: bool) -> Result<u32, i64> {
 
 /// Releases inode `ino` back into its group's inode bitmap when `i_links_count == 0`.
 pub fn free_inode(fs: &mut Ext2Fs, ino: u32, is_dir: bool) -> Result<(), i64> {
+    if fs.read_only {
+        return Err(-30);
+    }
     if ino == 0 || ino > fs.sb.s_inodes_count {
         return Ok(());
     }
@@ -176,6 +204,16 @@ pub fn free_inode(fs: &mut Ext2Fs, ino: u32, is_dir: bool) -> Result<(), i64> {
     let byte_idx = (bit / 8) as usize;
     let mask = 1u8 << (bit % 8);
     if byte_idx < bs && (imap[byte_idx] & mask) != 0 {
+        // Stamp non-zero deletion time (i_dtime) so e2fsck recognizes cleanly freed inodes.
+        if let Ok(mut raw) = super::inode_raw::read_inode(fs, ino) {
+            raw.i_links_count = 0;
+            raw.i_dtime = super::superblock::ext2_now_secs().max(1);
+            raw.i_size = 0;
+            raw.i_size_high = 0;
+            raw.i_blocks = 0;
+            raw.i_block = [0u32; 15];
+            let _ = super::inode_raw::write_inode(fs, ino, &raw);
+        }
         imap[byte_idx] &= !mask;
         write_block(&fs.span, imap_blk, bs, &imap).map_err(|_| -5i64)?;
         fs.groups[g_idx].bg_free_inodes_count =

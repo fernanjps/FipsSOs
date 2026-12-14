@@ -345,16 +345,39 @@ pub fn is_dir(vfs_path: &str) -> bool {
     matches!(dir_ops::resolve_parent_and_entry(&vol, rel), Ok((_, _, Some(e))) if e.is_dir)
 }
 
-pub fn stat_path(vfs_path: &str) -> Option<(bool, usize)> {
+#[inline]
+pub fn volume_index_for_path(vfs_path: &str) -> Option<usize> {
+    split_mount_path(vfs_path).map(|(idx, _)| idx)
+}
+
+/// Deterministic unique inode number for a FAT32 entry (real cluster chain or FNV-1a for 0-byte files).
+pub fn entry_ino(rel_path: &str, first_cluster: u32) -> u64 {
+    if first_cluster >= 2 && first_cluster < 0x0FFF_FFF8 {
+        (u64::from(first_cluster) << 16) | 1
+    } else {
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for b in rel_path.bytes() {
+            h ^= u64::from(b.to_ascii_uppercase());
+            h = h.wrapping_mul(0x100_0000_01B3);
+        }
+        (h | (1u64 << 63)).max(2)
+    }
+}
+
+pub fn stat_path_ino(vfs_path: &str) -> Option<(bool, usize, u64)> {
     let (idx, rel) = split_mount_path(vfs_path)?;
     let vol = volume_at(idx)?;
     if rel.is_empty() {
-        return Some((true, 4096));
+        return Some((true, 4096, entry_ino("", vol.root_cluster.max(2))));
     }
     match dir_ops::resolve_parent_and_entry(&vol, rel) {
-        Ok((_, _, Some(e))) => Some((e.is_dir, e.size as usize)),
+        Ok((_, _, Some(e))) => Some((e.is_dir, e.size as usize, entry_ino(rel, e.first_cluster))),
         _ => None,
     }
+}
+
+pub fn stat_path(vfs_path: &str) -> Option<(bool, usize)> {
+    stat_path_ino(vfs_path).map(|(is_dir, sz, _)| (is_dir, sz))
 }
 
 pub fn list_dir(vfs_path: &str) -> Vec<Fat32Entry> {

@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! POSIX Positional File I/O (`sys_pread64` = 17, `sys_pwrite64` = 18).
-//! Reads and writes at an exact byte offset without altering the descriptor's persistent cursor `pos`.
-//! Returns `-EINVAL` (`-22`) for negative offsets and `-ESPIPE` (`-29`) for non-seekable streams.
+//! Processes transfers in bounded 32 KiB chunks without holding `GLOBAL_VFS` across user copies
+//! or allocating multi-MiB kernel buffers.
 
 use alloc::vec;
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
@@ -10,7 +10,7 @@ use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use crate::vfs::{get_process_node, VfsDeviceNode};
 use super::GLOBAL_VFS;
 
-const MAX_POS_IO_CHUNK: usize = 4 * 1024 * 1024;
+const POS_IO_CHUNK: usize = 32 * 1024;
 
 fn is_non_seekable(node: &VfsDeviceNode) -> bool {
     node.eventfd.is_some()
@@ -37,14 +37,14 @@ fn lookup_positional_node(fd: u64, offset: i64, count: usize) -> Result<VfsDevic
     Ok(node)
 }
 
-/// Linux `sys_pread64` (syscall 17): positional read without advancing persistent FD offset.
+/// Linux `sys_pread64` (syscall 17): chunked positional read without advancing persistent FD offset.
 pub fn sys_pread64(fd: u64, buf_addr: u64, count: usize, offset: i64) -> i64 {
     let mut tmp = match lookup_positional_node(fd, offset, count) {
         Ok(n) => n,
         Err(e) => return e,
     };
     if tmp.status_flags() & 3 == 1 {
-        return -9;
+        return -9; // -EBADF (O_WRONLY)
     }
     if let Err(e) = super::sandbox::check_read_fd_sandbox(&tmp) {
         return e;
@@ -55,20 +55,35 @@ pub fn sys_pread64(fd: u64, buf_addr: u64, count: usize, offset: i64) -> i64 {
     if buf_addr == 0 {
         return -14; // -EFAULT
     }
+
     tmp.positional_io(offset as usize);
-    let take = count.min(MAX_POS_IO_CHUNK);
-    let mut kbuf = vec![0u8; take];
-    let n = match GLOBAL_VFS.lock().read_node_vmo(&mut tmp, &mut kbuf) {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    if n > 0 && write_user_bytes(buf_addr, &kbuf[..n]).is_err() {
-        return -14;
+    let mut kbuf = vec![0u8; count.min(POS_IO_CHUNK)];
+    let mut done = 0usize;
+
+    while done < count {
+        let step = (count - done).min(kbuf.len());
+        let Some(dst_addr) = buf_addr.checked_add(done as u64) else {
+            return if done > 0 { done as i64 } else { -14 };
+        };
+        let n = match GLOBAL_VFS.lock().read_node_vmo(&mut tmp, &mut kbuf[..step]) {
+            Ok(r) => r,
+            Err(e) => return if done > 0 { done as i64 } else { e },
+        };
+        if n == 0 {
+            break;
+        }
+        if write_user_bytes(dst_addr, &kbuf[..n]).is_err() {
+            return if done > 0 { done as i64 } else { -14 };
+        }
+        done += n;
+        if n < step {
+            break;
+        }
     }
-    n as i64
+    done as i64
 }
 
-/// Linux `sys_pwrite64` (syscall 18): positional write without advancing persistent FD offset.
+/// Linux `sys_pwrite64` (syscall 18): chunked positional write without advancing persistent FD offset.
 pub fn sys_pwrite64(fd: u64, buf_addr: u64, count: usize, offset: i64) -> i64 {
     let mut tmp = match lookup_positional_node(fd, offset, count) {
         Ok(n) => n,
@@ -86,14 +101,27 @@ pub fn sys_pwrite64(fd: u64, buf_addr: u64, count: usize, offset: i64) -> i64 {
     if buf_addr == 0 {
         return -14; // -EFAULT
     }
-    let put = count.min(MAX_POS_IO_CHUNK);
-    let mut kbuf = vec![0u8; put];
-    if read_user_bytes(buf_addr, &mut kbuf).is_err() {
-        return -14;
-    }
+
     tmp.positional_io(offset as usize);
-    match GLOBAL_VFS.lock().write_node_vmo(&mut tmp, &kbuf) {
-        Ok(w) => w as i64,
-        Err(e) => e,
+    let mut kbuf = vec![0u8; count.min(POS_IO_CHUNK)];
+    let mut done = 0usize;
+
+    while done < count {
+        let step = (count - done).min(kbuf.len());
+        let Some(src_addr) = buf_addr.checked_add(done as u64) else {
+            return if done > 0 { done as i64 } else { -14 };
+        };
+        if read_user_bytes(src_addr, &mut kbuf[..step]).is_err() {
+            return if done > 0 { done as i64 } else { -14 };
+        }
+        let w = match GLOBAL_VFS.lock().write_node_vmo(&mut tmp, &kbuf[..step]) {
+            Ok(n) => n,
+            Err(e) => return if done > 0 { done as i64 } else { e },
+        };
+        done += w;
+        if w < step {
+            break;
+        }
     }
+    done as i64
 }

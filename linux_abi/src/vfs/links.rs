@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Enlaces Duros, Enlaces Simbólicos y Resolución Confinada (`MAX_SYMLINK_DEPTH = 8`) para VFS y `ext2`.
+//! Enlaces Duros, Enlaces Simbólicos (`MAX_SYMLINK_DEPTH = 40`), Inodos Persistentes
+//! y Renombrado Seguro para VFS, DiskFS, FAT32 y `ext2` (`linux_abi::vfs::links`).
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -9,17 +10,17 @@ use alloc::vec::Vec;
 use kernel_objects::HandleId;
 use ostd::sync::SpinLock;
 
-use super::dir::normalize_path;
+use super::dir::{normalize_path, path_parent};
 use super::CapabilityVfs;
 
-pub const MAX_SYMLINK_DEPTH: usize = 8;
+pub const MAX_SYMLINK_DEPTH: usize = 40;
 pub const ELOOP: i64 = -40;
 
-#[derive(Default)]
-struct RamLinkTable {
-    symlinks: BTreeMap<String, String>,
-    hardlinks: BTreeMap<String, u64>,
-    inode_paths: BTreeMap<u64, Vec<String>>,
+pub(super) struct RamLinkTable {
+    pub(super) symlinks: BTreeMap<String, String>,
+    pub(super) hardlinks: BTreeMap<String, u64>,
+    pub(super) inode_paths: BTreeMap<u64, Vec<String>>,
+    pub(super) path_inodes: BTreeMap<String, u64>,
     next_ino: u64,
 }
 
@@ -29,12 +30,50 @@ impl RamLinkTable {
             symlinks: BTreeMap::new(),
             hardlinks: BTreeMap::new(),
             inode_paths: BTreeMap::new(),
+            path_inodes: BTreeMap::new(),
             next_ino: 10_000,
         }
     }
+
+    fn alloc_ino(&mut self) -> u64 {
+        self.next_ino = self.next_ino.saturating_add(1).max(10_001);
+        self.next_ino
+    }
+
+    fn get_or_insert_ino(&mut self, path: &str) -> u64 {
+        if path == "/" {
+            return 2;
+        }
+        if let Some(&ino) = self.hardlinks.get(path) {
+            return ino;
+        }
+        if let Some(&ino) = self.path_inodes.get(path) {
+            return ino;
+        }
+        let id = self.alloc_ino();
+        self.path_inodes.insert(String::from(path), id);
+        id
+    }
 }
 
-static RAM_LINKS: SpinLock<RamLinkTable> = SpinLock::new(RamLinkTable::new());
+pub(super) static RAM_LINKS: SpinLock<RamLinkTable> = SpinLock::new(RamLinkTable::new());
+
+/// Ensures a persistent unique inode exists for `path` in the RAM/DiskFS inode table.
+pub fn ensure_path_inode(path: &str) -> u64 {
+    let norm = normalize_path(path);
+    RAM_LINKS.lock().get_or_insert_ino(&norm)
+}
+
+/// Returns the unique persistent inode for `path` (allocating once if not yet assigned).
+pub fn path_inode(path: &str) -> u64 {
+    ensure_path_inode(path)
+}
+
+/// Removes a path's inode entry when unlinked/removed (reclaiming map memory).
+pub fn remove_path_inode(path: &str) {
+    let norm = normalize_path(path);
+    RAM_LINKS.lock().path_inodes.remove(&norm);
+}
 
 fn join_confined(root_dir: &str, virt: &str) -> String {
     if root_dir.is_empty() || root_dir == "/" {
@@ -86,7 +125,37 @@ fn virtual_path(parts: &[String]) -> String {
     path
 }
 
-/// Resolves guest symlinks in the chroot and checks physical components of bind paths.
+/// Verifies an intermediate path component exists and is a directory before traversing `..`.
+fn verify_parent_is_dir(phys: &str) -> Result<(), i64> {
+    if phys == "/" || super::pty::is_pts_dir_path(phys) {
+        return Ok(());
+    }
+    if crate::ext2::split_ext2_path(phys).is_some() {
+        return match crate::ext2::stat_path(phys) {
+            Ok(st) if (st.mode & 0xF000) == 0x4000 => Ok(()),
+            Ok(_) => Err(-20), // -ENOTDIR
+            Err(e) => Err(e),
+        };
+    }
+    if crate::fat32::is_fat32_path(phys) {
+        return match crate::fat32::stat_path(phys) {
+            Some((true, _)) => Ok(()),
+            Some((false, _)) => Err(-20),
+            None => Err(-2),
+        };
+    }
+    let vfs = crate::syscall::GLOBAL_VFS.lock();
+    if vfs.is_directory(phys) {
+        Ok(())
+    } else if vfs.registered_files.contains_key(phys) || is_symlink(phys) {
+        Err(-20) // -ENOTDIR
+    } else {
+        Err(-2) // -ENOENT
+    }
+}
+
+/// Resolves guest symlinks in the chroot (`MAX_SYMLINK_DEPTH = 40`), validates intermediate
+/// directory components before `..`, and checks physical components of bind paths.
 pub fn resolve_path_follow(
     root_dir: &str,
     cwd_phys: &str,
@@ -131,21 +200,34 @@ pub fn resolve_path_follow(
         parts.extend(cwd.split('/').filter(|s| !s.is_empty()).map(String::from));
     }
 
-    let mut queue: VecDeque<(String, bool)> = raw_path.split('/')
-        .filter(|s| !s.is_empty()).map(|s| (String::from(s), false)).collect();
+    let mut queue: VecDeque<(String, bool)> = raw_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| (String::from(s), false))
+        .collect();
     let mut depth = 0;
     while let Some((seg, from_link)) = queue.pop_front() {
         if seg == "." {
             continue;
         }
         if seg == ".." {
+            if !parts.is_empty() {
+                let cur_virt = virtual_path(&parts);
+                let cur_phys = match map_bind(&cur_virt)? {
+                    Some(b) => b,
+                    None => join_confined(root_dir, &cur_virt),
+                };
+                verify_parent_is_dir(&cur_phys)?;
+            }
             if parts.pop().is_none() && from_link && root_dir != "/" {
                 return Err(-13);
             }
             continue;
         }
         let is_last = queue.is_empty();
-        if parts.len() >= 2 && parts[parts.len() - 2] == "dev" && parts[parts.len() - 1] == "pts"
+        if parts.len() >= 2
+            && parts[parts.len() - 2] == "dev"
+            && parts[parts.len() - 1] == "pts"
             && (!is_last || has_trailing_slash)
         {
             return Err(-20);
@@ -205,7 +287,11 @@ pub fn ram_nlink(phys_path: &str) -> u64 {
 }
 
 pub fn ram_inode_id(phys_path: &str) -> Option<u64> {
-    RAM_LINKS.lock().hardlinks.get(phys_path).copied()
+    let tbl = RAM_LINKS.lock();
+    tbl.hardlinks
+        .get(phys_path)
+        .or_else(|| tbl.path_inodes.get(phys_path))
+        .copied()
 }
 
 /// Creates a hard link from `old_phys` to `new_phys` on `ext2` or RAM VFS (sharing `Vmo` handle + `nlink`).
@@ -221,11 +307,18 @@ pub fn vfs_link(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Resu
     if crate::fat32::is_fat32_path(&old_p) || crate::fat32::is_fat32_path(&new_p) {
         return Err(-1); // -EPERM on FAT32
     }
+    if old_p.starts_with("/disk/") != new_p.starts_with("/disk/") {
+        return Err(-18); // -EXDEV
+    }
     if vfs.is_directory(&old_p) {
         return Err(-1);
     }
     if vfs.registered_files.contains_key(&new_p) || vfs.is_directory(&new_p) || is_symlink(&new_p) {
         return Err(-17); // -EEXIST
+    }
+    let parent = path_parent(&new_p);
+    if parent != "/" && !vfs.is_directory(parent) {
+        return Err(-2); // -ENOENT
     }
 
     let meta = vfs.registered_files.get(&old_p).cloned().ok_or(-2i64)?;
@@ -233,20 +326,19 @@ pub fn vfs_link(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Resu
         return Err(-1);
     }
 
-    vfs.record_parent_dirs(&new_p);
     vfs.register_file(new_p.clone(), meta.handle, meta.file_size, false);
 
     let mut tbl = RAM_LINKS.lock();
     let ino = if let Some(&existing_ino) = tbl.hardlinks.get(&old_p) {
         existing_ino
     } else {
-        tbl.next_ino = tbl.next_ino.saturating_add(1).max(10_001);
-        let id = tbl.next_ino;
+        let id = tbl.get_or_insert_ino(&old_p);
         tbl.hardlinks.insert(old_p.clone(), id);
         tbl.inode_paths.entry(id).or_default().push(old_p);
         id
     };
     tbl.hardlinks.insert(new_p.clone(), ino);
+    tbl.path_inodes.insert(new_p.clone(), ino);
     let list = tbl.inode_paths.entry(ino).or_default();
     if !list.contains(&new_p) {
         list.push(new_p);
@@ -269,17 +361,23 @@ pub fn vfs_symlink(vfs: &mut CapabilityVfs, target: &str, link_phys: &str) -> Re
     {
         return Err(-17); // -EEXIST
     }
-    vfs.record_parent_dirs(&link_p);
-    RAM_LINKS.lock().symlinks.insert(link_p, String::from(target));
+    let parent = path_parent(&link_p);
+    if parent != "/" && !vfs.is_directory(parent) {
+        return Err(-2); // -ENOENT
+    }
+    let mut tbl = RAM_LINKS.lock();
+    tbl.symlinks.insert(link_p.clone(), String::from(target));
+    tbl.get_or_insert_ino(&link_p);
     Ok(())
 }
 
-/// Removes a symlink or RAM hardlink entry (cleaning `RAM_LINKS` safely on unlink).
+/// Removes a symlink or RAM hardlink entry (cleaning `RAM_LINKS` and inode map on unlink).
 pub fn on_ram_unlink(vfs: &mut CapabilityVfs, phys_path: &str) -> Result<bool, i64> {
     let p = normalize_path(phys_path);
     {
         let mut tbl = RAM_LINKS.lock();
         if tbl.symlinks.remove(&p).is_some() {
+            tbl.path_inodes.remove(&p);
             return Ok(true);
         }
         if let Some(ino) = tbl.hardlinks.remove(&p) {
@@ -290,6 +388,7 @@ pub fn on_ram_unlink(vfs: &mut CapabilityVfs, phys_path: &str) -> Result<bool, i
                 }
             }
         }
+        tbl.path_inodes.remove(&p);
     }
     Ok(vfs.remove_node(&p))
 }
@@ -306,86 +405,9 @@ pub fn sync_shared_handle_size(vfs: &mut CapabilityVfs, handle: HandleId, new_si
     }
 }
 
-/// Renames a regular file, symlink, or RAM/ext2 entry.
-pub fn vfs_rename(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Result<(), i64> {
-    let old_p = normalize_path(old_phys);
-    let new_p = normalize_path(new_phys);
-    let old_ext2 = crate::ext2::split_ext2_path(&old_p).is_some();
-    let new_ext2 = crate::ext2::split_ext2_path(&new_p).is_some();
-    if old_ext2 && new_ext2 {
-        return crate::ext2::rename(&old_p, &new_p);
-    }
-    if old_ext2 != new_ext2 {
-        return Err(-18); // -EXDEV
-    }
+pub use super::rename::vfs_rename;
 
-    let old_fat = crate::fat32::is_fat32_path(&old_p);
-    let new_fat = crate::fat32::is_fat32_path(&new_p);
-    if old_fat && new_fat {
-        let _io = super::page_cache::lock_fat_io();
-        if old_p.eq_ignore_ascii_case(&new_p) {
-            return if crate::fat32::stat_path(&old_p).is_some() { Ok(()) } else { Err(-2) };
-        }
-        let mut data = crate::fat32::read_file(&old_p).map_err(|_| -2i64)?;
-        super::page_cache::overlay_read(&old_p, 0, &mut data);
-        crate::fat32::write_file(&new_p, &data).map_err(|_| -5i64)?;
-        super::page_cache::invalidate_fat_path(&new_p);
-        crate::fat32::unlink(&old_p).map_err(|_| -5i64)?;
-        super::page_cache::invalidate_fat_path(&old_p);
-        return Ok(());
-    }
-    if old_fat != new_fat {
-        return Err(-18); // -EXDEV
-    }
-
-    if old_p == new_p {
-        return if vfs.path_exists(&old_p) { Ok(()) } else { Err(-2) };
-    }
-    let mut tbl = RAM_LINKS.lock();
-    tbl.symlinks.remove(&new_p);
-    if let Some(victim_ino) = tbl.hardlinks.remove(&new_p) {
-        if let Some(paths) = tbl.inode_paths.get_mut(&victim_ino) {
-            paths.retain(|x| x != &new_p);
-        }
-    }
-    if let Some(target) = tbl.symlinks.remove(&old_p) {
-        tbl.symlinks.insert(new_p.clone(), target);
-        drop(tbl);
-        if let Some(displaced) = vfs.registered_files.remove(&new_p) {
-            vfs.release_handle_if_unused(displaced.handle);
-        }
-        vfs.record_parent_dirs(&new_p);
-        return Ok(());
-    }
-    if let Some(ino) = tbl.hardlinks.remove(&old_p) {
-        tbl.hardlinks.insert(new_p.clone(), ino);
-        if let Some(paths) = tbl.inode_paths.get_mut(&ino) {
-            for item in paths.iter_mut() {
-                if *item == old_p {
-                    *item = new_p.clone();
-                }
-            }
-        }
-    }
-    drop(tbl);
-
-    if let Some(meta) = vfs.registered_files.remove(&old_p) {
-        if let Some(displaced) = vfs.registered_files.remove(&new_p) {
-            vfs.release_handle_if_unused(displaced.handle);
-        }
-        vfs.record_parent_dirs(&new_p);
-        vfs.registered_files.insert(new_p, meta);
-        return Ok(());
-    }
-    if vfs.is_directory(&old_p) {
-        vfs.remove_directory(&old_p);
-        vfs.add_directory(&new_p);
-        return Ok(());
-    }
-    Err(-2)
-}
-
-/// Appends RAM VFS symlinks belonging directly to `dir_path` into `entries` for `getdents64`.
+/// Appends RAM VFS symlinks belonging directly to `dir_path` for `getdents64`.
 pub fn list_ram_symlinks_in(dir_path: &str) -> Vec<String> {
     let norm = normalize_path(dir_path);
     let tbl = RAM_LINKS.lock();

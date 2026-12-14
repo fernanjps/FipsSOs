@@ -186,10 +186,13 @@ pub fn rename(old_vfs_path: &str, new_vfs_path: &str) -> Result<(), i64> {
     let new_rel = split_ext2_path(new_vfs_path).ok_or(-18i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
+    if fs.read_only {
+        return Err(-30);
+    }
     let (old_parent, old_name) = split_parent_leaf(fs, old_rel)?;
     let (new_parent, new_name) = split_parent_leaf(fs, new_rel)?;
     let (ino, _) = dir_lookup(fs, old_parent, &old_name)?.ok_or(-2i64)?;
-    let source = read_inode(fs, ino)?;
+    let mut source = read_inode(fs, ino)?;
     let ftype = inode_file_type(&source);
 
     if ftype == EXT2_FT_DIR && is_descendant_dir(fs, new_parent, ino)? {
@@ -215,10 +218,22 @@ pub fn rename(old_vfs_path: &str, new_vfs_path: &str) -> Result<(), i64> {
         replaced = Some((existing_ino, ex, ex_ft));
     }
 
-    if replaced.is_some() {
-        super::dir::dir_replace_entry(fs, new_parent, &new_name, ino, ftype)?;
+    // Crash-safe link-count guard: bump i_links_count BEFORE adding the new entry,
+    // and decrement it ONLY AFTER removing the old directory entry.
+    let now = ext2_now_secs();
+    source.i_links_count = source.i_links_count.checked_add(1).ok_or(-31i64)?;
+    source.i_ctime = now;
+    write_inode(fs, ino, &source)?;
+
+    let insert_res = if replaced.is_some() {
+        super::dir::dir_replace_entry(fs, new_parent, &new_name, ino, ftype)
     } else {
-        dir_add_entry(fs, new_parent, ino, &new_name, ftype)?;
+        dir_add_entry(fs, new_parent, ino, &new_name, ftype)
+    };
+    if let Err(e) = insert_res {
+        source.i_links_count = source.i_links_count.saturating_sub(1);
+        let _ = write_inode(fs, ino, &source);
+        return Err(e);
     }
     if let Err(e) = dir_remove_entry(fs, old_parent, &old_name) {
         if let Some((ex_ino, _, ex_ft)) = replaced {
@@ -226,8 +241,14 @@ pub fn rename(old_vfs_path: &str, new_vfs_path: &str) -> Result<(), i64> {
         } else {
             let _ = dir_remove_entry(fs, new_parent, &new_name);
         }
+        source.i_links_count = source.i_links_count.saturating_sub(1);
+        let _ = write_inode(fs, ino, &source);
         return Err(e);
     }
+
+    source.i_links_count = source.i_links_count.saturating_sub(1);
+    source.i_ctime = ext2_now_secs();
+    write_inode(fs, ino, &source)?;
 
     if let Some((ex_ino, mut ex, _)) = replaced {
         let was_dir = ex.is_dir();
@@ -303,9 +324,12 @@ pub fn utimens(vfs_path: &str, atime: Option<u32>, mtime: Option<u32>) -> Result
 }
 
 pub fn flush() -> Result<(), &'static str> {
+    super::drain_deferred_open_inodes();
     let guard = EXT2_FS.lock();
     if let Some(fs) = guard.as_ref() {
-        fs.sync_meta()?;
+        if !fs.read_only {
+            fs.sync_meta()?;
+        }
         flush_device_cache(fs.span.dev)?;
     }
     Ok(())

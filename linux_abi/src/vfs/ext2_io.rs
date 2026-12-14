@@ -104,6 +104,11 @@ pub fn open_ext2_direct(
         vfs.devices_insert(fd, node);
         return Ok(fd);
     }
+    if crate::ext2::is_read_only()
+        && ((flags & O_ACCMODE) != 0 || (flags & (O_CREAT | O_TRUNC)) != 0)
+    {
+        return Err(-30); // -EROFS
+    }
 
     let existing = crate::ext2::stat_path(path);
     let file_size = match existing {
@@ -160,6 +165,11 @@ pub fn open_ext2_direct(
 
 /// Streams a read directly from `ext2` + Page Cache coherency overlay, advancing `node.position()`.
 pub fn read_ext2_node(node: &mut VfsDeviceNode, dst: &mut [u8]) -> Result<usize, i64> {
+    const O_ACCMODE: u64 = 3;
+    const O_WRONLY: u64 = 1;
+    if (node.flags & O_ACCMODE) == O_WRONLY {
+        return Err(-9); // -EBADF
+    }
     if let Some(res) = try_read_virtual_char_dev(&node.path, dst) {
         return res;
     }
@@ -179,6 +189,12 @@ pub fn read_ext2_node(node: &mut VfsDeviceNode, dst: &mut [u8]) -> Result<usize,
 
 /// Streams a write directly to `ext2` + Page Cache coherency overlay, serialized against `flush_keys`.
 pub fn write_ext2_node(node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i64> {
+    const O_ACCMODE: u64 = 3;
+    const O_RDONLY: u64 = 0;
+    const O_APPEND: u64 = 0x400;
+    if (node.flags & O_ACCMODE) == O_RDONLY {
+        return Err(-9); // -EBADF
+    }
     if is_virtual_byte_dev(&node.path) {
         return Ok(src.len());
     }
@@ -189,7 +205,6 @@ pub fn write_ext2_node(node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i6
         }
         return Ok(src.len());
     }
-    const O_APPEND: u64 = 0x400;
     let inode = node.ext2_inode.as_ref().ok_or(-9i64)?;
     let _coh = super::page_cache::lock_io_coherence(
         super::page_cache::DEV_EXT2,
@@ -215,10 +230,7 @@ pub fn truncate_ext2_inode(path: &str, inode: &crate::ext2::OpenInode, len: usiz
         super::page_cache::DEV_EXT2,
         u64::from(inode.number()),
     );
-    let mut data = alloc::vec![0; len];
-    let n = inode.read(0, &mut data)?;
-    super::page_cache::overlay_read_ext2(inode, 0, &mut data[..n]);
-    inode.replace_contents(&data)?;
+    inode.truncate(len as u64)?;
     super::page_cache::resize_ext2(inode, len);
     Ok(())
 }

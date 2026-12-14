@@ -40,6 +40,7 @@ pub struct VfsDeviceNode {
     pub perf_id: Option<u64>,
     pub unix_sock_id: Option<u64>,
     pub pty: Option<PtyEndpoint>,
+    pub dir_snapshot: Option<Arc<SpinLock<Option<alloc::vec::Vec<super::DirEntryInfo>>>>>,
 }
 
 impl core::fmt::Debug for VfsDeviceNode {
@@ -76,6 +77,11 @@ impl VfsDeviceNode {
     pub fn position(&self) -> usize { self.cursor.load(Ordering::Relaxed) }
     pub fn seek_to(&self, offset: usize) { self.cursor.store(offset, Ordering::Relaxed); }
     pub fn advance(&self, bytes: usize) { self.cursor.fetch_add(bytes, Ordering::Relaxed); }
+    pub fn reset_dir_snapshot(&self) {
+        if let Some(ref snap) = self.dir_snapshot {
+            *snap.lock() = None;
+        }
+    }
 
     // pread/pwrite operate on a private cursor and never modify the shared file description.
     pub fn positional_io(&mut self, offset: usize) {
@@ -152,6 +158,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            dir_snapshot: None,
         }
     }
 
@@ -179,6 +186,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            dir_snapshot: Some(Arc::new(SpinLock::new(None))),
         }
     }
 
@@ -206,6 +214,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            dir_snapshot: None,
         }
     }
 
@@ -233,6 +242,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            dir_snapshot: None,
         }
     }
 
@@ -260,6 +270,7 @@ impl VfsDeviceNode {
             perf_id: Some(perf_id),
             unix_sock_id: None,
             pty: None,
+            dir_snapshot: None,
         }
     }
 
@@ -287,6 +298,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: Some(unix_sock_id),
             pty: None,
+            dir_snapshot: None,
         }
     }
 
@@ -314,6 +326,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: Some(pty),
+            dir_snapshot: None,
         }
     }
 
@@ -341,6 +354,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            dir_snapshot: None,
         }
     }
 
@@ -368,6 +382,7 @@ impl VfsDeviceNode {
             perf_id: None,
             unix_sock_id: None,
             pty: None,
+            dir_snapshot: None,
         }
     }
 }

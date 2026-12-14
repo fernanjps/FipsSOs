@@ -26,6 +26,8 @@ mod ioctl_host;
 mod ioctl_media;
 pub mod links;
 pub mod mount;
+mod mount_pseudo;
+mod mount_storage;
 mod network_files;
 mod node;
 pub mod ops_io;
@@ -35,6 +37,7 @@ pub mod pipe;
 pub mod procfs_extra;
 pub mod pty;
 pub mod pty_ldisc;
+pub mod rename;
 pub mod telemetry;
 pub mod unix_sock;
 
@@ -115,6 +118,7 @@ impl CapabilityVfs {
     pub fn register_file(&mut self, path: String, handle: HandleId, file_size: usize, is_device: bool) {
         let norm = normalize_path(&path);
         self.record_parent_dirs(&norm);
+        links::ensure_path_inode(&norm);
         self.registered_files.insert(
             norm,
             VfsFileMeta {
@@ -131,10 +135,13 @@ impl CapabilityVfs {
         while let Some(idx) = curr.rfind('/') {
             if idx == 0 {
                 self.directories.insert(String::from("/"));
+                links::ensure_path_inode("/");
                 break;
             }
             let parent = &curr[..idx];
-            self.directories.insert(String::from(parent));
+            if self.directories.insert(String::from(parent)) {
+                links::ensure_path_inode(parent);
+            }
             curr = parent;
         }
     }

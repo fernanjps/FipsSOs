@@ -2,43 +2,86 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use kernel_objects::{KernelObject, Rights, Vmo, VmoUsage};
+use kernel_objects::{HandleId, KernelObject, Rights, Vmo, VmoUsage};
 use ostd::sync::SpinLock;
 
 use super::devfs_sysfs::*;
-use super::dir::normalize_path;
+use super::dir::{normalize_path, path_parent};
 use super::fd_table::*;
 use super::pipe::KernelPipe;
 use super::procfs_extra::dynamic_sysfs_text;
 use super::CapabilityVfs;
+
+const INITIAL_RAM_FILE_BYTES: usize = 4096;
 
 impl CapabilityVfs {
     pub fn open(&mut self, raw_path: &str, flags: u64) -> Result<u64, i64> {
         self.open_with_mode(raw_path, flags, 0o644, None)
     }
 
-    pub fn open_with_mode(&mut self, raw_path: &str, flags: u64, mode: u64, snapshot: Option<String>) -> Result<u64, i64> {
+    pub fn open_with_mode(
+        &mut self,
+        raw_path: &str,
+        flags: u64,
+        mode: u64,
+        snapshot: Option<String>,
+    ) -> Result<u64, i64> {
         let path = normalize_path(raw_path);
+        const O_ACCMODE: u64 = 3;
+        const O_RDONLY: u64 = 0;
+        const O_WRONLY: u64 = 1;
         const O_CREAT: u64 = 0x40;
+        const O_EXCL: u64 = 0x80;
         const O_TRUNC: u64 = 0x200;
         const O_APPEND: u64 = 0x400;
+        const O_DIRECTORY: u64 = 0x10000;
 
         if path == PATH_PROC_DMESG && self.registered_files.contains_key(&path) {
+            if (flags & O_DIRECTORY) != 0 {
+                return Err(-20);
+            }
+            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                return Err(-17);
+            }
             return self.open_dmesg(flags);
         }
         if path == PATH_SYS_NET && self.registered_files.contains_key(&path) {
+            if (flags & O_DIRECTORY) != 0 {
+                return Err(-20);
+            }
+            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                return Err(-17);
+            }
             return self.open_net_sysfs(flags);
         }
         if path == super::boot_media::PATH_SYS_DISKS && self.registered_files.contains_key(&path) {
+            if (flags & O_DIRECTORY) != 0 {
+                return Err(-20);
+            }
+            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                return Err(-17);
+            }
             return self.open_disks_sysfs(flags);
         }
         if super::boot_media::is_boot_artifact_path(&path) {
+            if (flags & O_DIRECTORY) != 0 {
+                return Err(-20);
+            }
+            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                return Err(-17);
+            }
             return super::boot_media::open_boot_media(self, &path, flags);
         }
 
         if super::ext2_io::is_any_virtual_char_dev(&path) {
+            if (flags & O_DIRECTORY) != 0 {
+                return Err(-20);
+            }
+            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                return Err(-17);
+            }
             let fd = self.alloc_fd();
-            let mut node = VfsDeviceNode::new_vmo(fd, path, kernel_objects::HandleId::null(), 0, true);
+            let mut node = VfsDeviceNode::new_vmo(fd, path, HandleId::null(), 0, true);
             node.flags = flags;
             self.devices.insert(fd, node);
             return Ok(fd);
@@ -49,13 +92,26 @@ impl CapabilityVfs {
         }
 
         if self.is_directory(&path) {
+            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                return Err(-17); // -EEXIST
+            }
+            if (flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC) != 0 {
+                return Err(-21); // -EISDIR
+            }
             let fd = self.alloc_fd();
-            let mut node = VfsDeviceNode::new_dir(fd, path);
+            let mut node = VfsDeviceNode::new_dir(fd, path.clone());
+            if path == "/mnt/ext2" && crate::ext2::is_mounted() {
+                node.ext2_inode = crate::ext2::OpenInode::open(&path).ok();
+            }
             node.flags = flags;
             self.devices.insert(fd, node);
             return Ok(fd);
         }
-        if crate::fat32::is_fat32_path(&path) && path != "/mnt/fat0" && path != "/mnt/nvme0" && path != "/mnt/usb0" {
+        if crate::fat32::is_fat32_path(&path)
+            && path != "/mnt/fat0"
+            && path != "/mnt/nvme0"
+            && path != "/mnt/usb0"
+        {
             return self.open_backing_fs(&path, flags, false);
         }
 
@@ -63,24 +119,69 @@ impl CapabilityVfs {
         let existing = self.registered_files.get(&path).cloned();
 
         if let Some(mut meta) = existing {
+            if (flags & O_DIRECTORY) != 0 {
+                return Err(-20); // -ENOTDIR
+            }
+            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                return Err(-17); // -EEXIST
+            }
+
+            // Dynamic /proc/* and /sys/* nodes: generate isolated per-FD snapshot (no shared 4 KiB VMO).
+            let dynamic_text = if snapshot.is_some() {
+                snapshot
+            } else {
+                dynamic_sysfs_text(&path)?
+            };
+            if let Some(text) = dynamic_text {
+                if path == PATH_BAT0_PROFILE && (flags & O_ACCMODE) == O_WRONLY {
+                    let fd = self.alloc_fd();
+                    let mut node = VfsDeviceNode::new_vmo(fd, path, HandleId::null(), 0, false);
+                    node.flags = flags;
+                    self.devices.insert(fd, node);
+                    return Ok(fd);
+                }
+                if (flags & O_ACCMODE) != O_RDONLY && path != PATH_BAT0_PROFILE {
+                    return Err(-30); // -EROFS
+                }
+                let snap_len = text.len();
+                let vmo = Vmo::new(snap_len.max(1), VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
+                if snap_len > 0 {
+                    vmo.write(0, text.as_bytes()).map_err(|_| -5i64)?;
+                }
+                let rights = if path == PATH_BAT0_PROFILE {
+                    Rights::READ | Rights::WRITE | Rights::TRANSFER
+                } else {
+                    Rights::READ | Rights::TRANSFER
+                };
+                let handle = self.handle_table.insert(vmo as Arc<dyn KernelObject>, rights);
+                let fd = self.alloc_fd();
+                let mut node = VfsDeviceNode::new_vmo(fd, path, handle, snap_len, false);
+                node.flags = flags;
+                self.devices.insert(fd, node);
+                return Ok(fd);
+            }
+
             if (flags & O_TRUNC) != 0 && !meta.is_device {
-                if (flags & 3) == 0 {
+                if (flags & O_ACCMODE) == O_RDONLY {
                     return Err(-13i64); // -EACCES
                 }
-                self.handle_table.get(meta.handle, Rights::WRITE).map_err(|_| -13i64)?;
+                let entry = self.handle_table.get(meta.handle, Rights::WRITE).map_err(|_| -13i64)?;
+                if let Ok(vmo) = entry.as_vmo() {
+                    vmo.shrink_paged_len(INITIAL_RAM_FILE_BYTES);
+                }
                 if path.starts_with("/disk/") {
                     crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
                 }
                 meta.file_size = 0;
-                if let Some(entry) = self.registered_files.get_mut(&path) {
-                    entry.file_size = 0;
+                if let Some(reg) = self.registered_files.get_mut(&path) {
+                    reg.file_size = 0;
                 }
                 self.shared_vmo_state.insert(meta.handle.raw(), (0, true));
                 super::links::sync_shared_handle_size(self, meta.handle, 0);
             }
             if !meta.is_device
-                && (flags & 3) != 0
-                && meta.handle != kernel_objects::HandleId::null()
+                && (flags & O_ACCMODE) != O_RDONLY
+                && meta.handle != HandleId::null()
             {
                 self.handle_table.get(meta.handle, Rights::WRITE).map_err(|_| -13i64)?;
             }
@@ -93,32 +194,28 @@ impl CapabilityVfs {
             }
             node.seek_to(if (flags & O_APPEND) != 0 { meta.file_size } else { 0 });
 
-            let text = if snapshot.is_some() { snapshot } else { dynamic_sysfs_text(&path)? };
-            if let Some(text) = text {
-                if let Ok(entry) = self.handle_table.get(node.handle, Rights::READ) {
-                    if let Ok(vmo) = entry.as_vmo() {
-                        vmo.write(0, text.as_bytes()).map_err(|_| -5i64)?;
-                        node.file_size = text.len();
-                        self.shared_vmo_state.insert(node.handle.raw(), (text.len(), node.is_device));
-                        if let Some(entry) = self.registered_files.get_mut(&path) {
-                            entry.file_size = text.len();
-                        }
-                    }
-                }
-            }
-
             self.devices.insert(fd, node);
             return Ok(fd);
         }
 
-        // If file does not exist, check O_CREAT
+        // If file does not exist, check O_CREAT (requiring existing parent directory)
         if (flags & O_CREAT) != 0 {
-            let alloc_len = if path.starts_with("/containers/") {
-                1536 * 1024
-            } else {
-                512 * 1024
-            };
-            let file_vmo = Vmo::new(alloc_len, VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
+            if (flags & O_DIRECTORY) != 0 {
+                return Err(-20); // -ENOTDIR
+            }
+            let parent = path_parent(&path);
+            if parent != "/" && !self.is_directory(parent) {
+                return Err(
+                    if self.registered_files.contains_key(parent)
+                        || super::links::is_symlink(parent)
+                    {
+                        -20 // -ENOTDIR
+                    } else {
+                        -2 // -ENOENT
+                    },
+                );
+            }
+            let file_vmo = Vmo::new(INITIAL_RAM_FILE_BYTES, VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
             if path.starts_with("/disk/") {
                 crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
             }
@@ -126,22 +223,22 @@ impl CapabilityVfs {
                 Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
                 Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
             );
-            self.record_parent_dirs(&path);
             self.register_file(path.clone(), file_handle, 0, false);
 
             let fd = self.alloc_fd();
             let mut node = VfsDeviceNode::new_vmo(fd, path.clone(), file_handle, 0, false);
             node.flags = flags;
             self.devices.insert(fd, node);
-            ostd::early_println!("[linux_abi::vfs] Archivo creado: \"{}\" -> fd={}", path, fd);
+            if crate::syscall::SYSCALL_TRACE_VERBOSE {
+                ostd::early_println!("[linux_abi::vfs] Archivo creado: \"{}\" -> fd={}", path, fd);
+            }
             return Ok(fd);
         }
 
         Err(-2i64) // -ENOENT
     }
 
-    /// Closes an open capability file descriptor (`sys_close`, syscall 3) after verifying its
-    /// `HandleId` and `Koid` in the capability table.
+    /// Closes an open capability file descriptor (`sys_close`, syscall 3).
     pub fn close(&mut self, fd: u64) -> Result<u64, i64> {
         if fd <= FD_STDERR {
             if let Some(node) = self.devices.get(&fd) {

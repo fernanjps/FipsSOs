@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
+use alloc::format;
 use alloc::string::String;
 
 use super::CapabilityVfs;
 
+#[derive(Clone, Debug)]
 pub struct DirEntryInfo {
     pub name: String,
+    pub ino: u64,
     pub is_dir: bool,
     pub is_chr: bool,
     pub is_lnk: bool,
@@ -41,7 +44,7 @@ pub fn normalize_path(path: &str) -> String {
     out
 }
 
-fn path_parent(path: &str) -> &str {
+pub(crate) fn path_parent(path: &str) -> &str {
     let p = path.trim_end_matches('/');
     if p.is_empty() {
         return "/";
@@ -53,7 +56,7 @@ fn path_parent(path: &str) -> &str {
     }
 }
 
-fn path_basename(path: &str) -> &str {
+pub(crate) fn path_basename(path: &str) -> &str {
     let p = path.trim_end_matches('/');
     match p.rfind('/') {
         Some(idx) => &p[idx + 1..],
@@ -61,6 +64,13 @@ fn path_basename(path: &str) -> &str {
     }
 }
 
+fn join_child(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{}", name)
+    } else {
+        format!("{}/{}", dir, name)
+    }
+}
 
 impl CapabilityVfs {
     pub fn is_directory(&self, path: &str) -> bool {
@@ -77,32 +87,42 @@ impl CapabilityVfs {
         self.directories.contains(&norm)
     }
 
-    /// Adds a directory path to the VFS.
+    /// Adds a directory path to the VFS and assigns a persistent unique inode.
     pub fn add_directory(&mut self, path: &str) {
         let norm = normalize_path(path);
         self.record_parent_dirs(&norm);
-        self.directories.insert(norm);
+        self.directories.insert(norm.clone());
+        super::links::ensure_path_inode(&norm);
     }
 
-    /// Lists directory contents for `sys_getdents64`.
+    /// Lists directory contents with real unique `ino` for `sys_getdents64`.
     pub fn list_directory(&self, dir_path: &str) -> alloc::vec::Vec<DirEntryInfo> {
         let norm_dir = normalize_path(dir_path);
         let mut entries = alloc::vec::Vec::new();
         let mut seen = alloc::collections::BTreeSet::new();
 
         if super::pty::is_pts_dir_path(&norm_dir) {
-            for name in [".", ".."] {
-                entries.push(DirEntryInfo {
-                    name: String::from(name),
-                    is_dir: true,
-                    is_chr: false,
-                    is_lnk: false,
-                    size: 4096,
-                });
-            }
+            entries.push(DirEntryInfo {
+                name: String::from("."),
+                ino: 498,
+                is_dir: true,
+                is_chr: false,
+                is_lnk: false,
+                size: 4096,
+            });
+            entries.push(DirEntryInfo {
+                name: String::from(".."),
+                ino: super::links::path_inode("/dev"),
+                is_dir: true,
+                is_chr: false,
+                is_lnk: false,
+                size: 4096,
+            });
             for pts_name in super::pty::active_pts_names() {
+                let id = pts_name.parse::<u64>().unwrap_or(0);
                 entries.push(DirEntryInfo {
                     name: pts_name,
+                    ino: 500 + id * 2,
                     is_dir: false,
                     is_chr: true,
                     is_lnk: false,
@@ -113,24 +133,37 @@ impl CapabilityVfs {
         }
 
         if crate::ext2::split_ext2_path(&norm_dir).is_some() {
-            for (name, is_dir, size) in [
-                (String::from("."), true, 4096),
-                (String::from(".."), true, 4096),
-            ] {
-                seen.insert(name.clone());
-                entries.push(DirEntryInfo {
-                    name,
-                    is_dir,
-                    is_chr: false,
-                    is_lnk: false,
-                    size,
-                });
-            }
+            let self_ino = crate::ext2::stat_path(&norm_dir).map_or(2, |s| u64::from(s.ino));
+            let par = path_parent(&norm_dir);
+            let par_ino = if crate::ext2::split_ext2_path(par).is_some() {
+                crate::ext2::stat_path(par).map_or(2, |s| u64::from(s.ino))
+            } else {
+                super::links::path_inode(par)
+            };
+            entries.push(DirEntryInfo {
+                name: String::from("."),
+                ino: self_ino,
+                is_dir: true,
+                is_chr: false,
+                is_lnk: false,
+                size: 4096,
+            });
+            entries.push(DirEntryInfo {
+                name: String::from(".."),
+                ino: par_ino,
+                is_dir: true,
+                is_chr: false,
+                is_lnk: false,
+                size: 4096,
+            });
+            seen.insert(String::from("."));
+            seen.insert(String::from(".."));
             if let Ok(ext_entries) = crate::ext2::list_dir(&norm_dir) {
                 for ee in ext_entries {
                     if seen.insert(ee.name.clone()) {
                         entries.push(DirEntryInfo {
                             name: ee.name,
+                            ino: u64::from(ee.ino),
                             is_dir: ee.is_dir,
                             is_chr: false,
                             is_lnk: ee.is_symlink,
@@ -143,24 +176,49 @@ impl CapabilityVfs {
         }
 
         if crate::fat32::is_fat32_path(&norm_dir) {
+            let self_ino = crate::fat32::stat_path_ino(&norm_dir).map_or(2, |(_, _, i)| i);
+            let par = path_parent(&norm_dir);
+            let par_ino = if crate::fat32::is_fat32_path(par) {
+                crate::fat32::stat_path_ino(par).map_or(2, |(_, _, i)| i)
+            } else {
+                super::links::path_inode(par)
+            };
+            entries.push(DirEntryInfo {
+                name: String::from("."),
+                ino: self_ino,
+                is_dir: true,
+                is_chr: false,
+                is_lnk: false,
+                size: 4096,
+            });
+            entries.push(DirEntryInfo {
+                name: String::from(".."),
+                ino: par_ino,
+                is_dir: true,
+                is_chr: false,
+                is_lnk: false,
+                size: 4096,
+            });
+            seen.insert(String::from("."));
+            seen.insert(String::from(".."));
             let fat_entries = crate::fat32::list_dir(&norm_dir);
-            for (name, is_dir, size) in [
-                (String::from("."), true, 4096),
-                (String::from(".."), true, 4096),
-            ] {
-                seen.insert(name.clone());
-                entries.push(DirEntryInfo {
-                    name,
-                    is_dir,
-                    is_chr: false,
-                    is_lnk: false,
-                    size,
-                });
-            }
+            let dir_rel = norm_dir
+                .strip_prefix("/mnt/fat0")
+                .or_else(|| norm_dir.strip_prefix("/mnt/nvme0"))
+                .or_else(|| norm_dir.strip_prefix("/mnt/usb0"))
+                .unwrap_or("")
+                .trim_matches('/');
             for fe in fat_entries {
                 if seen.insert(fe.name.clone()) {
+                    let child_rel = if dir_rel.is_empty() {
+                        fe.name.clone()
+                    } else {
+                        format!("{}/{}", dir_rel, fe.name)
+                    };
+                    let ino = crate::fat32::entry_ino(&child_rel, fe.first_cluster);
                     entries.push(DirEntryInfo {
                         name: fe.name,
+                        ino,
                         is_dir: fe.is_dir,
                         is_chr: false,
                         is_lnk: false,
@@ -171,8 +229,11 @@ impl CapabilityVfs {
             return entries;
         }
 
+        let self_ino = super::links::path_inode(&norm_dir);
+        let par_ino = super::links::path_inode(path_parent(&norm_dir));
         entries.push(DirEntryInfo {
             name: String::from("."),
+            ino: self_ino,
             is_dir: true,
             is_chr: false,
             is_lnk: false,
@@ -180,6 +241,7 @@ impl CapabilityVfs {
         });
         entries.push(DirEntryInfo {
             name: String::from(".."),
+            ino: par_ino,
             is_dir: true,
             is_chr: false,
             is_lnk: false,
@@ -197,8 +259,10 @@ impl CapabilityVfs {
                 let name = String::from(path_basename(d));
                 if !seen.contains(&name) {
                     seen.insert(name.clone());
+                    let child_path = join_child(&norm_dir, &name);
                     entries.push(DirEntryInfo {
                         name,
+                        ino: super::links::path_inode(&child_path),
                         is_dir: true,
                         is_chr: false,
                         is_lnk: false,
@@ -210,13 +274,13 @@ impl CapabilityVfs {
 
         // Direct child files & devices
         for (fpath, meta) in &self.registered_files {
-            let parent = path_parent(fpath);
-            if parent == norm_dir.as_str() {
+            if path_parent(fpath) == norm_dir.as_str() {
                 let name = String::from(path_basename(fpath));
                 if !seen.contains(&name) {
                     seen.insert(name.clone());
                     entries.push(DirEntryInfo {
                         name,
+                        ino: super::links::path_inode(fpath),
                         is_dir: false,
                         is_chr: meta.is_device,
                         is_lnk: false,
@@ -228,8 +292,10 @@ impl CapabilityVfs {
 
         for sym_name in super::links::list_ram_symlinks_in(&norm_dir) {
             if seen.insert(sym_name.clone()) {
+                let child_path = join_child(&norm_dir, &sym_name);
                 entries.push(DirEntryInfo {
                     name: sym_name,
+                    ino: super::links::path_inode(&child_path),
                     is_dir: false,
                     is_chr: false,
                     is_lnk: true,
@@ -255,11 +321,15 @@ impl CapabilityVfs {
             .directories
             .iter()
             .any(|d| d != &norm && path_parent(d) == norm.as_str());
-        if has_child_file || has_child_dir {
+        let has_child_sym = !super::links::list_ram_symlinks_in(&norm).is_empty();
+        if has_child_file || has_child_dir || has_child_sym {
             return false;
         }
         self.devices.retain(|_, n| n.path != norm);
-        self.directories.remove(&norm)
+        let removed = self.directories.remove(&norm);
+        if removed {
+            super::links::remove_path_inode(&norm);
+        }
+        removed
     }
-
 }
