@@ -13,7 +13,8 @@ use super::musl_compat::{
 };
 use super::tty_sys::{sys_getpgid, sys_getpgrp, sys_getsid, sys_setpgid, sys_setsid};
 use super::{
-    sys_accept, sys_arch_prctl, sys_bind, sys_clock_gettime, sys_clock_nanosleep, sys_connect,
+    pipe_retry_action, sys_accept, sys_accept4, sys_arch_prctl, sys_bind, sys_clock_gettime,
+    sys_clock_nanosleep, sys_connect,
     sys_epoll_create, sys_epoll_create1, sys_epoll_ctl, sys_fips_sandbox,
     sys_fstatfs, sys_getcpu, sys_getpeername, sys_getrandom, sys_getsockname, sys_getsockopt,
     sys_gettid, sys_link, sys_linkat, sys_listen, sys_msync, sys_nanosleep, sys_perf_event_open,
@@ -21,7 +22,7 @@ use super::{
     sys_renameat, sys_rt_sigaction, sys_rt_sigprocmask, sys_sched_getaffinity,
     sys_sendto, sys_set_robust_list, sys_set_tid_address, sys_setsockopt,
     sys_socket, sys_statfs, sys_symlink, sys_symlinkat, sys_sync, sys_sysinfo, sys_tgkill,
-    sys_tkill, sys_uname, SYS_ACCEPT, SYS_ARCH_PRCTL, SYS_BIND, SYS_CLOCK_GETTIME,
+    sys_tkill, sys_uname, SYS_ACCEPT, SYS_ACCEPT4, SYS_ARCH_PRCTL, SYS_BIND, SYS_CLOCK_GETTIME,
     SYS_CLOCK_NANOSLEEP, SYS_CONNECT, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL,
     SYS_FIPS_SANDBOX, SYS_FSTATFS, SYS_GETCPU, SYS_GETEGID,
     SYS_GETEUID, SYS_GETGID, SYS_GETPEERNAME, SYS_GETPGRP, SYS_GETPPID, SYS_GETRANDOM,
@@ -59,15 +60,30 @@ pub fn dispatch_ext_syscall(
         SYS_SYNC => SyscallAction::Continue(sys_sync() as u64),
         SYS_SOCKET => SyscallAction::Continue(sys_socket(arg0, arg1, arg2) as u64),
         SYS_CONNECT => SyscallAction::Continue(sys_connect(arg0, arg1, arg2) as u64),
-        SYS_ACCEPT => SyscallAction::Continue(sys_accept(arg0, arg1, arg2) as u64),
+        SYS_ACCEPT => {
+            let epoch = ostd::scheduler::io_wake_epoch();
+            pipe_retry_action(sys_accept(arg0, arg1, arg2), epoch, None)
+        }
+        SYS_ACCEPT4 => {
+            let epoch = ostd::scheduler::io_wake_epoch();
+            pipe_retry_action(sys_accept4(arg0, arg1, arg2, arg3), epoch, None)
+        }
         SYS_SENDTO => {
-            SyscallAction::Continue(sys_sendto(arg0, arg1, arg2 as usize, arg3, arg4, arg5) as u64)
+            let epoch = ostd::scheduler::io_wake_epoch();
+            pipe_retry_action(sys_sendto(arg0, arg1, arg2 as usize, arg3, arg4, arg5), epoch, None)
         }
         SYS_RECVFROM => {
-            SyscallAction::Continue(sys_recvfrom(arg0, arg1, arg2 as usize, arg3, arg4, arg5) as u64)
+            let epoch = ostd::scheduler::io_wake_epoch();
+            pipe_retry_action(sys_recvfrom(arg0, arg1, arg2 as usize, arg3, arg4, arg5), epoch, None)
         }
-        SYS_SENDMSG => SyscallAction::Continue(super::sock_ipc::sys_sendmsg(arg0, arg1, arg2) as u64),
-        SYS_RECVMSG => SyscallAction::Continue(super::sock_ipc::sys_recvmsg(arg0, arg1, arg2) as u64),
+        SYS_SENDMSG => {
+            let epoch = ostd::scheduler::io_wake_epoch();
+            pipe_retry_action(super::sock_ipc::sys_sendmsg(arg0, arg1, arg2), epoch, None)
+        }
+        SYS_RECVMSG => {
+            let epoch = ostd::scheduler::io_wake_epoch();
+            pipe_retry_action(super::sock_ipc::sys_recvmsg(arg0, arg1, arg2), epoch, None)
+        }
         SYS_SHUTDOWN => SyscallAction::Continue(super::sock_ipc::sys_shutdown(arg0, arg1) as u64),
         SYS_SOCKETPAIR => {
             SyscallAction::Continue(super::sock_ipc::sys_socketpair(arg0, arg1, arg2, arg3) as u64)

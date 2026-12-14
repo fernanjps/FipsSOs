@@ -364,13 +364,12 @@ pub fn sys_flock(fd: u64, operation: u64) -> ostd::arch::syscall::SyscallAction 
     crate::vfs::flock::sys_flock(fd, operation)
 }
 
-/// Linux `sys_gettimeofday` (syscall 96): fills `struct timeval { tv_sec, tv_usec }` from CMOS RTC.
+/// Linux `sys_gettimeofday` (syscall 96): fills `struct timeval` from monotonic `BOOT_EPOCH_NS + TSC`.
 pub fn sys_gettimeofday(tv_ptr: u64, tz_ptr: u64) -> i64 {
     if tv_ptr != 0 {
-        let rtc = ostd::arch::x86_64::rtc_power::read_rtc();
-        let secs = ostd::arch::x86_64::rtc_power::rtc_to_unix_timestamp(&rtc);
-        let ticks = ostd::arch::idt::timer_ticks();
-        let usec = (ticks % 100) * 10_000;
+        let ns = ostd::time::realtime_ns();
+        let secs = (ns / 1_000_000_000) as i64;
+        let usec = ((ns % 1_000_000_000) / 1_000) as i64;
         let mut buf = [0u8; 16];
         buf[0..8].copy_from_slice(&secs.to_le_bytes());
         buf[8..16].copy_from_slice(&usec.to_le_bytes());

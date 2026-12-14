@@ -235,11 +235,14 @@ pub(super) fn caught_signal_present(entry: &super::ProcessSlotDescriptor) -> boo
     caught_signal(entry).is_some()
 }
 
-fn pop_sig_from_entry(entry: &mut super::slots::ProcessSlotDescriptor) -> Option<(usize, SigActionSpec, u64)> {
+fn pop_sig_from_entry(
+    entry: &mut super::slots::ProcessSlotDescriptor,
+    restore_mask: Option<u64>,
+) -> Option<(usize, SigActionSpec, u64)> {
     let sig = caught_signal(entry)?;
     let spec = entry.sig_actions[sig];
     entry.pending_signals &= !(1 << sig);
-    let old_mask = entry.blocked_signals;
+    let old_mask = restore_mask.unwrap_or(entry.blocked_signals);
     let nodefer = (spec.flags & SA_NODEFER) != 0;
     let extra = if nodefer { spec.mask } else { spec.mask | (1 << sig) };
     entry.blocked_signals = (old_mask | extra) & !((1 << 9) | (1 << 19));
@@ -250,14 +253,21 @@ fn pop_sig_from_entry(entry: &mut super::slots::ProcessSlotDescriptor) -> Option
 pub fn try_pop_pending_sigaction_for_slot(slot: u64) -> Option<(usize, SigActionSpec, u64)> {
     let mut table = SCHEDULER_LOCK.try_lock()?;
     let entry = table.iter_mut().find(|e| e.slot == slot && e.state != TaskSlotState::Free)?;
-    pop_sig_from_entry(entry)
+    pop_sig_from_entry(entry, None)
 }
 
 /// Pops lowest pending unblocked signal for `slot` (safe for syscall exit path).
 pub fn pop_pending_sigaction_for_slot(slot: u64) -> Option<(usize, SigActionSpec, u64)> {
-    let mut table = SCHEDULER_LOCK.lock();
-    let entry = table.iter_mut().find(|e| e.slot == slot && e.state != TaskSlotState::Free)?;
-    pop_sig_from_entry(entry)
+    let saved = super::sleep::peek_saved_sigmask(slot);
+    let popped = {
+        let mut table = SCHEDULER_LOCK.lock();
+        let entry = table.iter_mut().find(|e| e.slot == slot && e.state != TaskSlotState::Free)?;
+        pop_sig_from_entry(entry, saved)
+    };
+    if popped.is_some() && saved.is_some() {
+        super::sleep::clear_saved_sigmask(slot);
+    }
+    popped
 }
 
 /// Dispatches signal via `kill` syscall on a PID or kernel daemon.

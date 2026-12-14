@@ -8,6 +8,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use ostd::sync::SpinLock;
 
 use super::devfs_sysfs::{PATH_DEV_PTMX, PATH_DEV_PTS};
@@ -38,6 +39,10 @@ struct PtySlot {
     session_id: u64,
     fg_pgrp: u64,
     ldisc: LineDiscipline,
+    master_rx_epoch: AtomicU64,
+    slave_rx_epoch: AtomicU64,
+    master_tx_epoch: AtomicU64,
+    slave_tx_epoch: AtomicU64,
 }
 
 impl PtySlot {
@@ -54,6 +59,10 @@ impl PtySlot {
             session_id: 0,
             fg_pgrp: 0,
             ldisc: LineDiscipline::new(),
+            master_rx_epoch: AtomicU64::new(0),
+            slave_rx_epoch: AtomicU64::new(0),
+            master_tx_epoch: AtomicU64::new(0),
+            slave_tx_epoch: AtomicU64::new(0),
         }
     }
 
@@ -66,6 +75,10 @@ impl PtySlot {
         self.session_id = 0;
         self.fg_pgrp = 0;
         self.ldisc.reset();
+        self.master_rx_epoch.store(0, Ordering::Relaxed);
+        self.slave_rx_epoch.store(0, Ordering::Relaxed);
+        self.master_tx_epoch.store(0, Ordering::Relaxed);
+        self.slave_tx_epoch.store(0, Ordering::Relaxed);
     }
 }
 
@@ -186,6 +199,8 @@ pub fn dec_ref(ep: PtyEndpoint) {
     if ep.is_master {
         slot.master_refs -= 1;
         if slot.master_refs == 0 {
+            slot.slave_rx_epoch.fetch_add(1, Ordering::Release);
+            slot.slave_tx_epoch.fetch_add(1, Ordering::Release);
             if slot.fg_pgrp != 0 {
                 slot.hangup = Some((slot.session_id, slot.fg_pgrp));
                 HANGUP_PENDING.store(true, core::sync::atomic::Ordering::Release);
@@ -195,6 +210,10 @@ pub fn dec_ref(ep: PtyEndpoint) {
         }
     } else {
         slot.slave_refs -= 1;
+        if slot.slave_refs == 0 {
+            slot.master_rx_epoch.fetch_add(1, Ordering::Release);
+            slot.master_tx_epoch.fetch_add(1, Ordering::Release);
+        }
     }
     if slot.master_refs == 0 && slot.slave_refs == 0 {
         slot.reset();
@@ -258,7 +277,11 @@ pub fn read_endpoint(ep: PtyEndpoint, dst: &mut [u8], nonblock: bool, start: u64
     }
     if ep.is_master {
         if !slot.ldisc.out_queue.is_empty() {
-            return Ok(slot.ldisc.out_queue.pop_into(dst, false));
+            let n = slot.ldisc.out_queue.pop_into(dst, false);
+            if n > 0 {
+                slot.slave_tx_epoch.fetch_add(1, Ordering::Release);
+            }
+            return Ok(n);
         }
         if slot.slave_refs == 0 && slot.slave_ever_opened {
             return Err(-5); // -EIO (all slaves closed)
@@ -266,7 +289,11 @@ pub fn read_endpoint(ep: PtyEndpoint, dst: &mut [u8], nonblock: bool, start: u64
         Err(-11) // -EAGAIN
     } else if slot.ldisc.termios.is_canonical() {
         if !slot.ldisc.in_queue.is_empty() {
-            return Ok(slot.ldisc.in_queue.pop_into(dst, true));
+            let n = slot.ldisc.in_queue.pop_into(dst, true);
+            if n > 0 {
+                slot.master_tx_epoch.fetch_add(1, Ordering::Release);
+            }
+            return Ok(n);
         }
         if slot.ldisc.eof_pending > 0 {
             slot.ldisc.eof_pending -= 1;
@@ -286,7 +313,11 @@ pub fn read_endpoint(ep: PtyEndpoint, dst: &mut [u8], nonblock: bool, start: u64
         let expired = timer_active && ostd::arch::idt::timer_ticks().saturating_sub(since) >= u64::from(vtime) * 10;
         if expired || slot.master_refs == 0 || (vmin == 0 && vtime == 0)
             || (available > 0 && (nonblock || available >= vmin.min(dst.len()))) {
-            return Ok(slot.ldisc.in_queue.pop_into(dst, false));
+            let n = slot.ldisc.in_queue.pop_into(dst, false);
+            if n > 0 {
+                slot.master_tx_epoch.fetch_add(1, Ordering::Release);
+            }
+            return Ok(n);
         }
         Err(-11)
     }
@@ -306,7 +337,13 @@ pub fn write_endpoint(ep: PtyEndpoint, src: &[u8]) -> Result<(usize, Option<u8>,
         if slot.slave_refs == 0 && slot.slave_ever_opened { return Err(-5); }
         let (n, sig) = slot.ldisc.feed_from_master(src);
         if n == 0 && !src.is_empty() { return Err(-11); }
-        if n > 0 { slot.last_input = ostd::arch::idt::timer_ticks(); }
+        if n > 0 {
+            slot.last_input = ostd::arch::idt::timer_ticks();
+            slot.slave_rx_epoch.fetch_add(1, Ordering::Release);
+            if !slot.ldisc.out_queue.is_empty() {
+                slot.master_rx_epoch.fetch_add(1, Ordering::Release);
+            }
+        }
         let fg = (slot.session_id, slot.fg_pgrp);
         Ok((n, sig, fg))
     } else {
@@ -317,22 +354,25 @@ pub fn write_endpoint(ep: PtyEndpoint, src: &[u8]) -> Result<(usize, Option<u8>,
         if n == 0 && !src.is_empty() {
             return Err(-11); // -EAGAIN
         }
+        if n > 0 {
+            slot.master_rx_epoch.fetch_add(1, Ordering::Release);
+        }
         Ok((n, None, (0, 0)))
     }
 }
 
-/// Returns Linux `poll`/`epoll` readiness bitmask for a PTY endpoint.
-pub fn poll_mask(ep: PtyEndpoint) -> u32 {
+/// Returns `(POLL_MASK, [rx_epoch, tx_epoch])` for a PTY endpoint.
+pub fn poll_readiness(ep: PtyEndpoint) -> (u32, [u64; 2]) {
     if (ep.id as usize) >= MAX_PTYS {
-        return POLLHUP;
+        return (POLLHUP, [0, 0]);
     }
     let tbl = PTY_TABLE.lock();
     let slot = &tbl[ep.id as usize];
     if !slot.allocated || slot.generation != ep.generation {
-        return POLLHUP;
+        return (POLLHUP, [0, 0]);
     }
     let mut ev = 0u32;
-    if ep.is_master {
+    let epochs = if ep.is_master {
         if !slot.ldisc.out_queue.is_empty() {
             ev |= POLLIN;
         }
@@ -341,6 +381,10 @@ pub fn poll_mask(ep: PtyEndpoint) -> u32 {
         } else if slot.ldisc.in_queue.free_space() > 0 {
             ev |= POLLOUT;
         }
+        [
+            slot.master_rx_epoch.load(Ordering::Acquire),
+            slot.master_tx_epoch.load(Ordering::Acquire),
+        ]
     } else {
         if slot.ldisc.slave_has_readable() || (slot.master_refs == 0 && !slot.ldisc.in_queue.is_empty()) {
             ev |= POLLIN;
@@ -350,8 +394,17 @@ pub fn poll_mask(ep: PtyEndpoint) -> u32 {
         } else if slot.ldisc.out_queue.free_space() > 0 {
             ev |= POLLOUT;
         }
-    }
-    ev
+        [
+            slot.slave_rx_epoch.load(Ordering::Acquire),
+            slot.slave_tx_epoch.load(Ordering::Acquire),
+        ]
+    };
+    (ev, epochs)
+}
+
+/// Returns Linux `poll`/`epoll` readiness bitmask for a PTY endpoint.
+pub fn poll_mask(ep: PtyEndpoint) -> u32 {
+    poll_readiness(ep).0
 }
 
 pub fn get_termios(ep: PtyEndpoint) -> Result<Termios, i64> {

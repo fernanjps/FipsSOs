@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-const PIPE_CAPACITY: usize = 16384;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+pub const PIPE_CAPACITY: usize = 16384;
 
 /// Circular memory buffer representing an anonymous POSIX pipe between processes.
 pub struct KernelPipe {
@@ -10,6 +12,8 @@ pub struct KernelPipe {
     pub count: usize,
     pub readers_count: usize,
     pub writers_count: usize,
+    pub rx_epoch: AtomicU64,
+    pub tx_epoch: AtomicU64,
 }
 
 impl KernelPipe {
@@ -21,6 +25,8 @@ impl KernelPipe {
             count: 0,
             readers_count: 1,
             writers_count: 1,
+            rx_epoch: AtomicU64::new(0),
+            tx_epoch: AtomicU64::new(0),
         }
     }
 
@@ -39,6 +45,9 @@ impl KernelPipe {
             self.write_pos = (self.write_pos + 1) % cap;
         }
         self.count += to_write;
+        if to_write > 0 {
+            self.rx_epoch.fetch_add(1, Ordering::Release);
+        }
         Ok(to_write)
     }
 
@@ -53,7 +62,32 @@ impl KernelPipe {
             self.read_pos = (self.read_pos + 1) % cap;
         }
         self.count -= to_read;
+        if to_read > 0 {
+            self.tx_epoch.fetch_add(1, Ordering::Release);
+        }
         to_read
+    }
+
+    pub fn on_end_closed(&mut self, is_write: bool) {
+        if is_write {
+            self.writers_count = self.writers_count.saturating_sub(1);
+            if self.writers_count == 0 {
+                self.rx_epoch.fetch_add(1, Ordering::Release);
+            }
+        } else {
+            self.readers_count = self.readers_count.saturating_sub(1);
+            if self.readers_count == 0 {
+                self.tx_epoch.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn epochs(&self) -> [u64; 2] {
+        [
+            self.rx_epoch.load(Ordering::Acquire),
+            self.tx_epoch.load(Ordering::Acquire),
+        ]
     }
 
     pub fn is_eof(&self) -> bool {

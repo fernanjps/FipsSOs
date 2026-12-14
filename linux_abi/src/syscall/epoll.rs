@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Multiplexación de E/S orientada a eventos (`poll`, `ppoll`, `select`, `pselect6` y `epoll`).
+//! Multiplexación de E/S orientada a eventos (`epoll`, `poll`, `ppoll`, `select`, `pselect6`).
 //!
-//! Soporta descriptores de pipes, sockets (`UDP`, `TCP` cableado y `loopback`), consolas,
-//! archivos regulares y descriptores `eventpoll` con disparadores Nivel-Triggered,
-//! Edge-Triggered (`EPOLLET`) y `EPOLLONESHOT`, limpiando referencias cuando se cierran FDs
-//! para evitar colisiones con FDs reciclados (`L12-01`).
+//! Soporta disparadores Nivel-Triggered, Edge-Triggered (`EPOLLET` basado en `event_epoch`),
+//! `EPOLLONESHOT`, rotación round-robin en `scan_epoll`, drenado NIC equivalente y máscara de
+//! señales temporal en `epoll_pwait`/`ppoll`/`pselect6` (`L12-28`).
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -23,7 +22,7 @@ mod select;
 use readiness::{
     active_epoll_id, fd_exists, poll_fd_checked, poll_fd_inner, WatchFile, WatchKey, WatchSource,
 };
-pub use select::{sys_pselect6, sys_select};
+pub use select::{sys_poll, sys_ppoll, sys_pselect6, sys_select};
 
 pub const POLLIN: u32 = 0x0001;
 pub const POLLPRI: u32 = 0x0002;
@@ -52,12 +51,12 @@ struct EpollEntry {
 
 struct EpollInstance {
     entries: BTreeMap<WatchKey, EpollEntry>,
+    rr_cursor: usize,
 }
 
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 static NEXT_EPOLL_ID: AtomicU64 = AtomicU64::new(1);
-static EPOLL_INSTANCES: SpinLock<BTreeMap<u64, EpollInstance>> =
-    SpinLock::new(BTreeMap::new());
+static EPOLL_INSTANCES: SpinLock<BTreeMap<u64, EpollInstance>> = SpinLock::new(BTreeMap::new());
 
 /// Destroys a kernel `epoll` instance when its last referencing descriptor closes.
 pub fn destroy_epoll_instance(epoll_id: u64) {
@@ -98,6 +97,7 @@ pub fn sys_epoll_create1(flags: u64) -> i64 {
         eid,
         EpollInstance {
             entries: BTreeMap::new(),
+            rr_cursor: 0,
         },
     );
     let slot = ostd::scheduler::active_slot();
@@ -130,13 +130,13 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
         return -9; // -EBADF
     }
     let Some(eid) = active_epoll_id(slot, epfd) else {
-        return -22; // -EINVAL (not an epoll fd)
+        return -22; // -EINVAL
     };
     if fd < 0 || !fd_exists(slot, fd) {
         return -9; // -EBADF
     }
     if fd as u64 == epfd {
-        return -22; // -EINVAL (cannot watch self)
+        return -22; // -EINVAL
     }
 
     let (ev_bits, data_val) = if op != EPOLL_CTL_DEL {
@@ -161,7 +161,7 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
         return -9;
     };
     if node.epoll_id == Some(eid) {
-        return -22; // dup of the same epoll instance
+        return -22;
     }
     let desc_id = node.open_desc_id();
     let socket = node.socket_id;
@@ -181,9 +181,12 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
     } else {
         (socket.map_or(WatchSource::Descriptor, WatchSource::Socket), None)
     };
+
     // Serialize registration with close/dup2. Never take the FD map under epoll.
     let tables = crate::vfs::PROCESS_FD_MAP.lock();
-    let Some(table) = tables.get(&owner_slot) else { return -9; };
+    let Some(table) = tables.get(&owner_slot) else {
+        return -9;
+    };
     if table.get(fd as u64).is_none_or(|n| n.open_desc_id() != desc_id)
         || table.get(epfd).and_then(|n| n.epoll_id) != Some(eid)
     {
@@ -233,17 +236,44 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
             }
             0
         }
-        _ => -22, // -EINVAL
+        _ => -22,
     }
 }
 
-/// Linux `sys_epoll_wait` / `sys_epoll_pwait` (syscalls 232 / 281): waits for events on packed 12B `epoll_event`.
+/// Linux `sys_epoll_wait` (syscall 232).
 pub fn sys_epoll_wait(frame: &TrapFrame) -> SyscallAction {
+    run_epoll_wait(frame, false)
+}
+
+/// Linux `sys_epoll_pwait` (syscall 281): applies/restores temporary `sigmask` (`r8`/`r9`).
+pub fn sys_epoll_pwait(frame: &TrapFrame) -> SyscallAction {
+    run_epoll_wait(frame, true)
+}
+
+fn run_epoll_wait(frame: &TrapFrame, has_sigmask: bool) -> SyscallAction {
+    let mut applied_mask = false;
+    if has_sigmask && frame.r8 != 0 {
+        match select::read_user_sigmask(frame.r8, frame.r9) {
+            Ok(mask) => {
+                ostd::scheduler::enter_temp_sigmask(mask);
+                applied_mask = true;
+            }
+            Err(errno) => return SyscallAction::Continue(errno as u64),
+        }
+    }
     let timeout = frame.r10 as i32 as i64;
     let deadline = poll_deadline(frame, timeout);
     let epoch = ostd::scheduler::io_wake_epoch();
     let rc = scan_epoll(frame.rdi, frame.rsi, frame.rdx as i32);
-    finish_poll(rc as u64, timeout, deadline, epoch)
+    let action = if rc < 0 {
+        SyscallAction::Continue(rc as u64)
+    } else {
+        finish_poll(rc as u64, timeout, deadline, epoch)
+    };
+    if applied_mask && matches!(action, SyscallAction::Continue(_)) {
+        ostd::scheduler::restore_temp_sigmask();
+    }
+    action
 }
 
 fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
@@ -262,33 +292,43 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
         return -14; // -EFAULT
     }
 
-    let snapshot: Vec<_> = {
+    ostd::arch::x86_64::input_events::poll_hardware();
+    let _ = ostd::net::rx_dispatch::drain_nic_frames(8);
+
+    let (mut snapshot, start_cursor) = {
         let mut instances = EPOLL_INSTANCES.lock();
         let Some(inst) = instances.get_mut(&eid) else {
             return -9;
         };
         inst.entries
             .retain(|_, entry| entry.file.as_ref().is_none_or(WatchFile::is_open));
-        inst.entries
+        let snap: Vec<_> = inst
+            .entries
             .iter()
             .filter(|(_, entry)| entry.armed)
             .map(|(&key, entry)| (key, entry.revision))
-            .collect()
+            .collect();
+        let cur = if snap.is_empty() {
+            0
+        } else {
+            inst.rr_cursor % snap.len()
+        };
+        (snap, cur)
     };
+    let snap_len = snapshot.len();
+    if snap_len > 1 && start_cursor > 0 {
+        snapshot.rotate_left(start_cursor);
+    }
 
     let mut ready: Vec<(i32, u32, u64)> = Vec::new();
     let mut stale_keys: Vec<WatchKey> = Vec::new();
     for (key @ (fd, desc_id, source), revision) in snapshot {
-        let raw_opt = match source {
+        let probed_opt = match source {
             WatchSource::Descriptor => poll_fd_checked(slot, fd, Some(desc_id), 0),
-            WatchSource::Socket(sid) => Some(ostd::net::socket_poll_events(sid)),
-            WatchSource::EventFd(_) => Some(0),
-            WatchSource::Input(_) => {
-                ostd::arch::x86_64::input_events::poll_hardware();
-                Some(0)
-            }
+            WatchSource::Socket(sid) => Some(ostd::net::socket_poll_readiness(sid)),
+            WatchSource::EventFd(_) | WatchSource::Input(_) => Some((0, [0, 0])),
         };
-        let Some(raw) = raw_opt else {
+        let Some((raw_probed, epochs_probed)) = probed_opt else {
             stale_keys.push(key);
             continue;
         };
@@ -308,7 +348,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
             };
             readiness
         } else {
-            (raw, [0; 2])
+            (raw_probed, epochs_probed)
         };
         let matched = if raw & POLLNVAL != 0 {
             POLLERR
@@ -316,8 +356,15 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
             raw & ((entry.events & 0x0FFF_FFFF) | POLLERR | POLLHUP)
         };
         let edge = entry.events & EPOLLET != 0;
-        let changed = if epochs[0] != entry.event_epochs[0] { POLLIN } else { 0 }
-            | if epochs[1] != entry.event_epochs[1] { POLLOUT } else { 0 };
+        let changed = if epochs[0] != entry.event_epochs[0] {
+            POLLIN
+        } else {
+            0
+        } | if epochs[1] != entry.event_epochs[1] {
+            POLLOUT
+        } else {
+            0
+        };
         let report = if edge {
             matched & (!entry.last_ready | changed)
         } else {
@@ -328,15 +375,18 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
             entry.armed = entry.events & EPOLLONESHOT == 0;
             entry.last_ready = matched;
             entry.event_epochs = epochs;
-        } else if edge {
+        } else if edge && report == 0 {
             entry.last_ready &= matched;
         }
     }
 
-    if !stale_keys.is_empty() {
+    if !stale_keys.is_empty() || (!ready.is_empty() && snap_len > 1) {
         if let Some(inst) = EPOLL_INSTANCES.lock().get_mut(&eid) {
             for key in stale_keys {
                 inst.entries.remove(&key);
+            }
+            if !ready.is_empty() && snap_len > 1 {
+                inst.rr_cursor = (start_cursor + ready.len()) % snap_len;
             }
         }
     }
@@ -356,43 +406,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> i64 {
     0
 }
 
-/// Linux poll(2). Scan once and park the syscall if no descriptor is ready.
-pub fn sys_poll(frame: &TrapFrame, timeout_ms: i64) -> SyscallAction {
-    let fds_ptr = frame.rdi;
-    let nfds = frame.rsi;
-    let error = |errno: i64| SyscallAction::Continue(errno as u64);
-    if nfds > 1024 {
-        return error(-22);
-    }
-    if nfds != 0 && validate_user_buffer(fds_ptr, nfds as usize * 8, true).is_err() {
-        return error(-14);
-    }
-
-    let deadline = poll_deadline(frame, timeout_ms);
-    let epoch = ostd::scheduler::io_wake_epoch();
-    let slot = ostd::scheduler::active_slot();
-    let mut ready = 0;
-    for i in 0..nfds {
-        let addr = fds_ptr + i * 8;
-        let mut pollfd = [0; 8];
-        if read_user_bytes(addr, &mut pollfd).is_err() {
-            return error(-14);
-        }
-        let fd = i32::from_le_bytes([pollfd[0], pollfd[1], pollfd[2], pollfd[3]]);
-        let events = u16::from_le_bytes([pollfd[4], pollfd[5]]) as u32;
-        let available = poll_fd_inner(slot, fd, 0);
-        let revents = available & (events | POLLERR | POLLHUP | POLLNVAL);
-        if write_user_bytes(addr + 6, &(revents as u16).to_le_bytes()).is_err() {
-            return error(-14);
-        }
-        if revents != 0 {
-            ready += 1;
-        }
-    }
-    finish_poll(ready, timeout_ms, deadline, epoch)
-}
-
-fn poll_deadline(frame: &TrapFrame, timeout_ms: i64) -> u64 {
+pub(super) fn poll_deadline(frame: &TrapFrame, timeout_ms: i64) -> u64 {
     ostd::scheduler::take_poll_deadline(frame).unwrap_or_else(|| {
         if timeout_ms < 0 {
             u64::MAX
@@ -402,36 +416,13 @@ fn poll_deadline(frame: &TrapFrame, timeout_ms: i64) -> u64 {
     })
 }
 
-fn finish_poll(ready: u64, timeout_ms: i64, deadline: u64, epoch: u64) -> SyscallAction {
+pub(super) fn finish_poll(ready: u64, timeout_ms: i64, deadline: u64, epoch: u64) -> SyscallAction {
     if ready > 0 || timeout_ms == 0 || ostd::arch::idt::timer_ticks() >= deadline {
         return SyscallAction::Continue(ready);
     }
-    let error = |errno: i64| SyscallAction::Continue(errno as u64);
     if ostd::scheduler::has_pending_caught_signal() {
-        return error(-4);
+        return SyscallAction::Continue((-4i64) as u64);
     }
     let next_probe = ostd::arch::idt::timer_ticks().saturating_add(1);
     SyscallAction::Sleep(ostd::scheduler::Sleep::retry_poll(next_probe, epoch, deadline))
-}
-
-/// Linux ppoll(2). Convert the userspace timeout once to the poll retry deadline.
-pub fn sys_ppoll(frame: &TrapFrame) -> SyscallAction {
-    let timeout_ms = if frame.rdx == 0 {
-        -1
-    } else {
-        let mut ts = [0u8; 16];
-        if read_user_bytes(frame.rdx, &mut ts).is_err() {
-            return SyscallAction::Continue((-14i64) as u64);
-        }
-        let sec = i64::from_le_bytes([ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7]]);
-        let nsec = i64::from_le_bytes([
-            ts[8], ts[9], ts[10], ts[11], ts[12], ts[13], ts[14], ts[15],
-        ]);
-        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
-            return SyscallAction::Continue((-22i64) as u64);
-        }
-        sec.saturating_mul(1000)
-            .saturating_add((nsec + 999_999) / 1_000_000)
-    };
-    sys_poll(frame, timeout_ms)
 }

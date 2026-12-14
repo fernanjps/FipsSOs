@@ -40,6 +40,7 @@ pub mod pty_ldisc;
 pub mod rename;
 pub mod telemetry;
 pub mod unix_sock;
+mod unix_sock_io;
 
 pub use block_dev::*;
 pub use devfs_sysfs::*;

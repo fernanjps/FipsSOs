@@ -264,9 +264,12 @@ pub(super) fn unlink_resolved(resolved: &str) -> i64 {
         ostd::fb_println!("[linux_abi::syscall] sys_unlink(\"{}\")", resolved);
     }
 
+    let unix_removed = crate::vfs::unix_sock::unlink_path(resolved);
+
     if crate::ext2::split_ext2_path(resolved).is_some() && resolved != "/mnt/ext2" {
         return match crate::ext2::unlink(resolved) {
             Ok(()) => 0,
+            Err(_) if unix_removed => 0,
             Err(e) => e,
         };
     }
@@ -301,7 +304,7 @@ pub(super) fn unlink_resolved(resolved: &str) -> i64 {
         return -21; // -EISDIR
     }
     let removed = crate::vfs::links::on_ram_unlink(&mut vfs, resolved).unwrap_or(false);
-    if !resolved.starts_with("/disk/") && !removed {
+    if !resolved.starts_with("/disk/") && !removed && !unix_removed {
         return -2;
     }
     0

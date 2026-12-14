@@ -1,15 +1,17 @@
 //! Blocking and Non-Blocking (`O_NONBLOCK` / `-EINPROGRESS`) TCP Three-Way Handshake Engine.
 
-use super::arp_ipv4::build_tcp_frame;
+use super::arp_ipv4::build_tcp_frame_with_options;
 use super::tcp_client::{
-    next_ephemeral_port, TcpConnection, TcpState, EPHEMERAL_END, EPHEMERAL_START, TCP_FLAG_SYN,
-    TCP_REGISTRY,
+    generate_isn, next_ephemeral_port, service_tcp_timers, TcpConnection, TcpState,
+    EPHEMERAL_END, EPHEMERAL_START, TCP_FLAG_SYN, TCP_REGISTRY,
 };
-use super::{read_tsc, NET_STACK};
+use super::tcp_io::transmit_raw_frame;
+use super::tcp_proto::{encode_syn_options, TCP_LOCAL_MSS, TCP_LOCAL_WSCALE};
 
-fn transmit_syn_for(conn: &TcpConnection) {
-    let mut syn_frame = [0u8; 128];
-    let syn_len = build_tcp_frame(
+fn build_syn_frame(conn: &TcpConnection, out: &mut [u8; 128]) -> usize {
+    let mut opts = [0u8; 8];
+    let opt_len = encode_syn_options(TCP_LOCAL_MSS, Some(TCP_LOCAL_WSCALE), &mut opts);
+    build_tcp_frame_with_options(
         conn.local_mac,
         conn.remote_mac,
         conn.local_ip,
@@ -19,39 +21,57 @@ fn transmit_syn_for(conn: &TcpConnection) {
         conn.syn_isn,
         0,
         TCP_FLAG_SYN,
-        65535,
+        65_535,
+        &opts[..opt_len],
         &[],
-        &mut syn_frame,
-    );
-    let _ = NET_STACK.lock().nic.transmit_frame(&syn_frame[..syn_len]);
+        out,
+    )
 }
 
 /// Advances any in-progress non-blocking `SynSent` handshake (NIC RX drain, SYN retransmit, timeout).
 pub(super) fn advance_syn_sent(socket_id: u64) {
     let _ = super::rx_dispatch::drain_nic_frames(16);
-    let mut registry = TCP_REGISTRY.lock();
-    let Some(conn) = registry.get_mut(&socket_id) else {
-        return;
-    };
-    if conn.state != TcpState::SynSent {
-        return;
+    let mut syn_pkt: Option<([u8; 128], usize)> = None;
+    let mut timed_out = false;
+    {
+        let mut registry = TCP_REGISTRY.lock();
+        let Some(conn) = registry.get_mut(&socket_id) else {
+            return;
+        };
+        if conn.state != TcpState::SynSent {
+            return;
+        }
+        if conn.syn_deadline_tsc != 0 && crate::time::tsc_expired(conn.syn_deadline_tsc) {
+            conn.reset(110); // ETIMEDOUT
+            timed_out = true;
+        } else if conn.syn_next_tx_tsc != 0 && crate::time::tsc_expired(conn.syn_next_tx_tsc) {
+            let mut frame = [0u8; 128];
+            let len = build_syn_frame(conn, &mut frame);
+            syn_pkt = Some((frame, len));
+            conn.syn_next_tx_tsc = crate::time::tsc_deadline_ms(600);
+        }
     }
-    if conn.syn_deadline_tsc != 0 && crate::time::tsc_expired(conn.syn_deadline_tsc) {
-        conn.reset(110); // ETIMEDOUT
-        return;
+    if let Some((frame, len)) = syn_pkt {
+        let _ = transmit_raw_frame(&frame[..len]);
     }
-    if conn.syn_next_tx_tsc != 0 && crate::time::tsc_expired(conn.syn_next_tx_tsc) {
-        transmit_syn_for(conn);
-        conn.syn_next_tx_tsc = crate::time::tsc_deadline_ms(600);
+    if timed_out {
+        crate::scheduler::wake_io_waiters();
     }
 }
 
 fn check_connect_state(socket_id: u64) -> Result<(), i64> {
     let registry = TCP_REGISTRY.lock();
     match registry.get(&socket_id).map(|conn| conn.state) {
-        Some(TcpState::Established | TcpState::CloseWait) => Err(-106), // -EISCONN
-        Some(TcpState::SynSent) => Err(-114),                           // -EALREADY
-        Some(TcpState::Closed) => Ok(()),
+        Some(
+            TcpState::Established
+            | TcpState::CloseWait
+            | TcpState::FinWait1
+            | TcpState::FinWait2,
+        ) => Err(-106), // -EISCONN
+        Some(TcpState::SynSent) => Err(-114), // -EALREADY
+        Some(TcpState::Closed | TcpState::TimeWait | TcpState::Closing | TcpState::LastAck) => {
+            Ok(())
+        }
         None if super::loopback::is_loopback_socket(socket_id) => Err(-106),
         None => Err(-9),
     }
@@ -65,20 +85,20 @@ pub fn connect_with_mode(
     nonblock: bool,
 ) -> Result<(), i64> {
     if super::loopback::is_loopback_ip(remote_ip)
-        || (remote_ip == super::current_ipv4() && super::tcp_server::is_listening_port(remote_port))
+        || (remote_ip == super::current_ipv4()
+            && super::tcp_server::is_listening_for(remote_ip, remote_port))
     {
-        return super::tcp_server::connect_loopback(socket_id, remote_port);
+        return super::tcp_server::connect_loopback(socket_id, remote_ip, remote_port);
     }
 
-    // Check existing state before resolving route or allocating port.
     check_connect_state(socket_id)?;
     let route = super::rx_dispatch::resolve_route(remote_ip).ok_or(-113i64)?;
     let (local_ip, src_mac, dst_mac) = (route.src_ip, route.src_mac, route.dst_mac);
-    let isn = (read_tsc() as u32) ^ 0x5F19_5001 ^ ((socket_id as u32).wrapping_mul(0x9E37_79B9));
-    let total_dl = crate::time::tsc_deadline_ms(3000);
+    let total_dl = crate::time::tsc_deadline_ms(3_000);
     let next_syn = crate::time::tsc_deadline_ms(600);
 
-    let local_port = {
+    let mut syn_frame = [0u8; 128];
+    let (local_port, isn, syn_len) = {
         let _ports = super::tcp_server::PORT_ASSIGNMENT.lock();
         let candidate = TCP_REGISTRY.lock().get(&socket_id).map(|conn| conn.local_port);
         let mut candidate = match candidate {
@@ -91,14 +111,18 @@ pub fn connect_with_mode(
                 let mut registry = TCP_REGISTRY.lock();
                 if !registry.values().any(|c| {
                     c.socket_id != socket_id
-                        && c.state != TcpState::Closed
+                        && !matches!(c.state, TcpState::Closed | TcpState::TimeWait)
                         && c.local_port == candidate
                 }) {
                     if super::config_epoch() != route.epoch {
                         return Err(-102);
                     }
                     let Some(conn) = registry.get_mut(&socket_id) else {
-                        return Err(if super::loopback::is_loopback_socket(socket_id) { -106 } else { -9 });
+                        return Err(if super::loopback::is_loopback_socket(socket_id) {
+                            -106
+                        } else {
+                            -9
+                        });
                     };
                     if conn.state == TcpState::SynSent {
                         return Err(-114);
@@ -106,6 +130,7 @@ pub fn connect_with_mode(
                     if conn.state != TcpState::Closed {
                         return Err(-106);
                     }
+                    let isn = generate_isn(local_ip, candidate, remote_ip, remote_port);
                     conn.local_port = candidate;
                     conn.local_ip = local_ip;
                     conn.remote_ip = remote_ip;
@@ -123,8 +148,10 @@ pub fn connect_with_mode(
                     conn.rst_received = false;
                     conn.is_eof = false;
                     conn.last_error = 0;
-                    transmit_syn_for(conn);
-                    assigned = Some(candidate);
+                    conn.ooo.clear();
+                    conn.tx.clear();
+                    let flen = build_syn_frame(conn, &mut syn_frame);
+                    assigned = Some((candidate, isn, flen));
                     break;
                 }
             }
@@ -132,6 +159,8 @@ pub fn connect_with_mode(
         }
         assigned.ok_or(-99i64)? // -EADDRNOTAVAIL
     };
+
+    let _ = transmit_raw_frame(&syn_frame[..syn_len]);
 
     crate::early_println!(
         "[ostd::net::tcp] Handshake TCP ({}): {}.{}.{}.{}:{} -> {}.{}.{}.{}:{} (ISN={:#x})",
@@ -148,6 +177,7 @@ pub fn connect_with_mode(
     while !crate::time::tsc_expired(total_dl) {
         let nic_ep = super::hal::irq_epoch();
         advance_syn_sent(socket_id);
+        service_tcp_timers();
 
         let st = TCP_REGISTRY
             .lock()

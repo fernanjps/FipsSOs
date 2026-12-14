@@ -17,8 +17,12 @@ pub mod remote_shell;
 pub mod route;
 pub mod rtl8139;
 pub mod rx_dispatch;
+pub mod socket_api;
 pub mod tcp_client;
 pub mod tcp_connect;
+pub mod tcp_io;
+pub mod tcp_lifecycle;
+pub mod tcp_proto;
 pub mod tcp_rx;
 pub mod tcp_server;
 pub mod tcp_tx;
@@ -32,6 +36,7 @@ pub use config::{
 };
 pub use route::{arp_stats, resolve_next_hop};
 pub use remote_shell::*;
+pub use socket_api::*;
 pub use tcp_client::*;
 
 /// Backward-compatible `ostd::net::tcp` namespace re-exporting client and remote console APIs.
@@ -64,6 +69,7 @@ pub fn poll_network_and_remote_console() {
     if hal::take_rx_pending() {
         let _ = rx_dispatch::drain_nic_frames(64);
     }
+    tcp_client::service_tcp_timers();
     remote_shell::poll_remote_console_tcp();
     let hook = BG_NET_POLL_HOOK.try_lock().and_then(|g| *g);
     if let Some(cb) = hook {
@@ -301,7 +307,7 @@ pub fn http_fetch_url(uri: &str) -> (NetPingResult, Vec<u8>) {
 
     let mut raw_resp = Vec::new();
     let mut chunk = [0u8; 1024];
-    for _ in 0..64 {
+    for _ in 0..256 {
         match tcp_client::recv(sock_id, &mut chunk) {
             Ok(0) => break,
             Ok(n) => raw_resp.extend_from_slice(&chunk[..n]),
@@ -346,117 +352,6 @@ pub fn net_ext_stats() -> NetExtStats {
         dns_queries: dq,
         dns_hits: dh,
     }
-}
-
-pub fn shutdown_any_socket(sid: u64, read: bool, write: bool) -> Result<(), i64> {
-    if udp::is_udp_socket(sid) {
-        udp::shutdown(sid, read, write)
-    } else {
-        tcp_client::shutdown(sid, read, write)
-    }
-}
-
-pub fn close_any_socket(sid: u64) -> Result<(), i64> {
-    if udp::is_udp_socket(sid) { udp::close(sid) } else { tcp_client::close(sid) }
-}
-
-pub fn socket_read(sid: u64, dst: &mut [u8]) -> Result<usize, i64> {
-    socket_recv(sid, dst, false)
-}
-
-pub fn socket_recv(sid: u64, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
-    if udp::is_udp_socket(sid) {
-        udp::recvfrom(sid, dst, nonblock).map(|(n, _, _)| n)
-    } else {
-        tcp_client::recv_with_mode(sid, dst, nonblock)
-    }
-}
-
-pub fn socket_peek(sid: u64, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
-    if udp::is_udp_socket(sid) {
-        udp::peek_from(sid, dst, nonblock).map(|(n, _, _)| n)
-    } else {
-        tcp_client::peek_with_mode(sid, dst, nonblock)
-    }
-}
-
-pub fn socket_write(sid: u64, src: &[u8]) -> Result<usize, i64> {
-    socket_send(sid, src, false)
-}
-
-pub fn socket_send(sid: u64, src: &[u8], nonblock: bool) -> Result<usize, i64> {
-    if udp::is_udp_socket(sid) {
-        udp::sendto(sid, src, None)
-    } else {
-        tcp_client::send_with_mode(sid, src, nonblock)
-    }
-}
-
-pub fn socket_local_addr(sid: u64) -> ([u8; 4], u16) {
-    if udp::is_udp_socket(sid) {
-        return udp::local_addr(sid).unwrap_or((current_ipv4(), 0));
-    }
-    tcp_client::socket_addrs(sid)
-        .map(|(l, _)| l)
-        .unwrap_or((current_ipv4(), 49152))
-}
-
-pub fn socket_peer_addr(sid: u64) -> ([u8; 4], u16) {
-    socket_connected_peer(sid).unwrap_or((current_gateway_ipv4(), 8080))
-}
-
-/// Returns the connected peer IPv4 endpoint, or `None` if unconnected.
-pub fn socket_connected_peer(sid: u64) -> Option<([u8; 4], u16)> {
-    if udp::is_udp_socket(sid) {
-        udp::peer_addr(sid)
-    } else {
-        tcp_client::connected_peer(sid)
-    }
-}
-
-/// Returns unified Linux `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP` readiness bitmask for socket `sid`.
-pub fn socket_poll_events(sid: u64) -> u32 {
-    const POLLIN: u32 = 0x0001;
-    const POLLOUT: u32 = 0x0004;
-    let _ = rx_dispatch::drain_nic_frames(8);
-    if udp::is_udp_socket(sid) {
-        let mut ev = POLLOUT;
-        if udp::has_readable(sid) {
-            ev |= POLLIN;
-        }
-        return ev;
-    }
-    if loopback::is_loopback_socket(sid) {
-        return loopback::tcp_poll_events(sid);
-    }
-    if tcp_server::is_listener_socket(sid) {
-        return if tcp_server::is_listener_readable(sid) { POLLIN } else { 0 };
-    }
-    tcp_client::poll_events(sid)
-}
-
-pub fn socket_set_rcv_timeout_ms(sid: u64, ms: u64) {
-    if udp::is_udp_socket(sid) {
-        udp::set_rcv_timeout_ms(sid, ms);
-    } else {
-        tcp_client::set_rcv_timeout_ms(sid, ms);
-    }
-}
-
-pub fn socket_take_error(sid: u64) -> i32 {
-    if udp::is_udp_socket(sid) || loopback::is_loopback_socket(sid) {
-        0
-    } else {
-        tcp_client::take_last_error(sid)
-    }
-}
-
-pub fn socket_type(sid: u64) -> i32 {
-    if udp::is_udp_socket(sid) { 2 } else { 1 }
-}
-
-pub fn socket_poll_readable(sid: u64) -> bool {
-    (socket_poll_events(sid) & 0x0001) != 0
 }
 
 #[inline]

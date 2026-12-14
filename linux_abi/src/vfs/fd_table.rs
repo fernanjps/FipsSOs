@@ -332,11 +332,7 @@ fn close_pipe_end(node: &VfsDeviceNode) -> bool {
     }
     let Some(pipe) = &node.pipe else { return false; };
     let mut pipe = pipe.lock();
-    if node.is_pipe_write {
-        pipe.writers_count -= 1;
-    } else {
-        pipe.readers_count -= 1;
-    }
+    pipe.on_end_closed(node.is_pipe_write);
     true
 }
 

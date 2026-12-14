@@ -204,7 +204,7 @@ impl VfsDeviceNode {
             is_device: false,
             cursor: Arc::default(),
             status: Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
-            flags: 0,
+            flags: 2, // O_RDWR so sendfile() and POSIX checks treat sockets as readable+writable
             is_dir: false,
             dirty: false,
             eventfd: None,
@@ -291,7 +291,7 @@ impl VfsDeviceNode {
             is_device: false,
             cursor: Arc::default(),
             status: Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)),
-            flags,
+            flags: (flags & (0x800 | 0x80000)) | 2, // O_RDWR | optional O_NONBLOCK/O_CLOEXEC
             is_dir: false,
             dirty: false,
             eventfd: None,

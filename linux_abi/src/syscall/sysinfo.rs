@@ -3,7 +3,7 @@
 use ostd::arch::syscall::write_user_bytes;
 use ostd::mm::validate_user_buffer;
 
-pub(super) const KERNEL_RELEASE: &str = "9.9.1-FipSOs";
+pub(super) const KERNEL_RELEASE: &str = "9.10.0-FipSOs";
 
 /// Linux `sys_uname` (syscall 63): returns system identification in `struct utsname` (390 bytes).
 pub fn sys_uname(buf_addr: u64) -> i64 {
@@ -43,18 +43,14 @@ pub fn sys_clock_gettime(clk_id: u64, tp_user_addr: u64) -> i64 {
 
     let (sec, nsec) = match clk_id {
         0 | 5 => {
-            // CLOCK_REALTIME (0) and CLOCK_REALTIME_COARSE (5)
-            let dt = ostd::arch::x86_64::rtc_power::read_rtc();
-            let unix_sec = ostd::arch::x86_64::rtc_power::rtc_to_unix_timestamp(&dt);
-            let nsec = ((ostd::arch::idt::timer_ticks() % 100) * 10_000_000) as i64;
-            (unix_sec, nsec)
+            // CLOCK_REALTIME (0) and CLOCK_REALTIME_COARSE (5): strictly monotonic BOOT_EPOCH_NS + monotonic_ns()
+            let ns = ostd::time::realtime_ns();
+            ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
         }
         1..=4 | 6 | 7 => {
             // MONOTONIC / PROCESS_CPUTIME / THREAD_CPUTIME / MONOTONIC_RAW / MONOTONIC_COARSE / BOOTTIME
-            let ticks = ostd::arch::idt::timer_ticks();
-            let sec = (ticks / 100) as i64;
-            let nsec = ((ticks % 100) * 10_000_000) as i64;
-            (sec, nsec)
+            let ns = ostd::time::monotonic_ns();
+            ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
         }
         _ => return -22, // -EINVAL: unsupported clock ID
     };
@@ -86,7 +82,9 @@ pub fn sys_sysinfo(info_addr: u64) -> i64 {
     buf[32..40].copy_from_slice(&totalram.to_le_bytes());
     buf[40..48].copy_from_slice(&freeram.to_le_bytes());
     buf[56..64].copy_from_slice(&bufferram.to_le_bytes());
-    let procs: u16 = 3;
+    let procs: u16 = ostd::scheduler::occupied_slots_snapshot()
+        .len()
+        .clamp(1, u16::MAX as usize) as u16;
     buf[80..82].copy_from_slice(&procs.to_le_bytes());
     let mem_unit: u32 = 1;
     buf[104..108].copy_from_slice(&mem_unit.to_le_bytes());

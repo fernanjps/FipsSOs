@@ -183,12 +183,12 @@ pub fn try_unlocked_sock_or_block_rw(
             if read_user_bytes(user_buf_vaddr, &mut kbuf[..chunk]).is_err() {
                 return Some(-14);
             }
-            return Some(super::unix_sock::write(uid, &kbuf[..chunk], false).map_or_else(|e| e as isize, |n| n as isize));
+            return Some(super::unix_sock::write(uid, &kbuf[..chunk], nonblock).map_or_else(|e| e as isize, |n| n as isize));
         }
         if validate_user_buffer(user_buf_vaddr, chunk, true).is_err() {
             return Some(-14);
         }
-        return Some(match super::unix_sock::read(uid, &mut kbuf[..chunk], false) {
+        return Some(match super::unix_sock::read(uid, &mut kbuf[..chunk], nonblock) {
             Ok(n) => {
                 if n > 0 && write_user_bytes(user_buf_vaddr, &kbuf[..n]).is_err() {
                     -14

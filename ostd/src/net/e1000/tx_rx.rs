@@ -1,14 +1,17 @@
 //! Intel 82540EM / 82574L (`e1000` / `e1000e`) DMA TX/RX Ring Operations (`ostd::net::e1000::tx_rx`).
+//!
+//! Asynchronous non-blocking TX ring enqueue (`L0-25`): never busy-spins under `IF=0`.
+
+use core::sync::atomic::{fence, Ordering};
 
 use super::{
     E1000Controller, E1000RxDesc, E1000TxDesc, DESC_STATUS_DD, DESC_STATUS_EOP, PKT_BUF_SIZE,
-    REG_RDT, REG_TDT, RX_RING_LEN, TX_CMD_EOP, TX_CMD_IFCS,
-    TX_CMD_RS, TX_RING_LEN,
+    REG_RDT, REG_TDT, RX_RING_LEN, TX_CMD_EOP, TX_CMD_IFCS, TX_CMD_RS, TX_RING_LEN,
 };
 
 impl E1000Controller {
-    /// Copies an Ethernet II frame into `TxDesc[tx_tail]`, rings hardware `TDT` (`0x3818`),
-    /// and waits for Bus Master DMA completion (`DESC_STATUS_DD`).
+    /// Asynchronously enqueues an Ethernet II frame into `TxDesc[tx_tail]` and rings `TDT`
+    /// without spinning under `IF=0`, reclaiming completed (`DD`) descriptors on subsequent sends.
     pub fn transmit_frame(&mut self, frame: &[u8]) -> bool {
         if !self.present || self.mmio_virt == 0 || frame.is_empty() || frame.len() > PKT_BUF_SIZE {
             self.tx_drops = self.tx_drops.wrapping_add(1);
@@ -19,30 +22,23 @@ impl E1000Controller {
         let idx = self.tx_tail;
         let tx_descs = self.tx_ring_virt as *mut E1000TxDesc;
 
-        // Ensure target descriptor is free (`DD != 0`) before overwriting.
-        let mut ready = false;
-        let pre_dl = crate::time::tsc_deadline_ms(20);
-        while !crate::time::tsc_expired(pre_dl) {
-            // SAFETY: Polling volatile `TxDesc[idx].status` updated by PCIe Bus Master DMA.
-            let desc_cur = unsafe { core::ptr::read_volatile(tx_descs.add(idx)) };
-            if (desc_cur.status & DESC_STATUS_DD) != 0 {
-                ready = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !ready {
+        // Reclaim asynchronously: if the next ring descriptor has not completed DMA yet (`DD == 0`),
+        // fail immediately without blocking interrupts so upper layers can retry or rely on TCP RTO.
+        // SAFETY: Reading volatile `TxDesc[idx].status` updated by PCIe Bus Master DMA.
+        let status = unsafe { core::ptr::read_volatile(&raw const (*tx_descs.add(idx)).status) };
+        if (status & DESC_STATUS_DD) == 0 {
             self.tx_drops = self.tx_drops.wrapping_add(1);
             return false;
         }
 
         let dst_ptr = self.tx_buf_virt[idx] as *mut u8;
-        // SAFETY: Writing packet bytes to owned 2 KiB DMA buffer and updating `TxDesc[idx]`.
+        // SAFETY: Copying frame bytes into owned 2 KiB DMA TX buffer and publishing `TxDesc[idx]`.
         unsafe {
-            for i in 0..wire_len {
-                let b = if i < frame.len() { frame[i] } else { 0 };
-                core::ptr::write_volatile(dst_ptr.add(i), b);
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), dst_ptr, frame.len());
+            if wire_len > frame.len() {
+                core::ptr::write_bytes(dst_ptr.add(frame.len()), 0, wire_len - frame.len());
             }
+            fence(Ordering::Release);
 
             let desc = E1000TxDesc {
                 buffer_addr: self.tx_buf_phys[idx],
@@ -54,32 +50,14 @@ impl E1000Controller {
                 special: 0,
             };
             core::ptr::write_volatile(tx_descs.add(idx), desc);
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            fence(Ordering::Release);
         }
 
         self.tx_tail = (idx + 1) % TX_RING_LEN;
         self.write_reg(REG_TDT, self.tx_tail as u32);
-
-        let mut completed = false;
-        let tx_dl = crate::time::tsc_deadline_ms(50);
-        while !crate::time::tsc_expired(tx_dl) {
-            // SAFETY: Polling volatile `status` byte updated by PCIe Bus Master DMA.
-            let desc_now = unsafe { core::ptr::read_volatile(tx_descs.add(idx)) };
-            if (desc_now.status & DESC_STATUS_DD) != 0 {
-                completed = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-
-        if completed {
-            self.tx_packets = self.tx_packets.wrapping_add(1);
-            self.tx_bytes = self.tx_bytes.wrapping_add(wire_len as u64);
-            true
-        } else {
-            self.tx_drops = self.tx_drops.wrapping_add(1);
-            false
-        }
+        self.tx_packets = self.tx_packets.wrapping_add(1);
+        self.tx_bytes = self.tx_bytes.wrapping_add(wire_len as u64);
+        true
     }
 
     /// Polls `RxDesc` ring for a valid Ethernet II frame (`DD != 0`), skipping/rearming
@@ -97,6 +75,7 @@ impl E1000Controller {
             if (desc.status & DESC_STATUS_DD) == 0 {
                 return None;
             }
+            fence(Ordering::Acquire);
 
             let raw_len = desc.length as usize;
             let end_of_packet = desc.status & DESC_STATUS_EOP != 0;
@@ -111,11 +90,9 @@ impl E1000Controller {
             let copy_len = if valid {
                 let len = raw_len;
                 let src_ptr = self.rx_buf_virt[next_idx] as *const u8;
-                // SAFETY: Reading `len` bytes from owned 2 KiB DMA RX buffer.
+                // SAFETY: Copying `len <= PKT_BUF_SIZE` bytes from owned 2 KiB DMA RX buffer.
                 unsafe {
-                    for (i, slot) in out.iter_mut().take(len).enumerate() {
-                        *slot = core::ptr::read_volatile(src_ptr.add(i));
-                    }
+                    core::ptr::copy_nonoverlapping(src_ptr, out.as_mut_ptr(), len);
                 }
                 Some(len)
             } else {
@@ -134,7 +111,7 @@ impl E1000Controller {
                     special: 0,
                 };
                 core::ptr::write_volatile(rx_descs.add(next_idx), rearmed);
-                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                fence(Ordering::Release);
             }
 
             self.rx_tail = next_idx;

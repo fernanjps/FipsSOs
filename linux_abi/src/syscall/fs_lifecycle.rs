@@ -8,6 +8,7 @@ use super::GLOBAL_VFS;
 fn close_socket_node(sid: u64) {
     if !crate::vfs::any_process_holds_socket(sid) {
         super::epoll::remove_socket_watches(sid);
+        super::sockopt::remove_inet_opts(sid);
         if !super::httpd_bg::owns_listener(sid) {
             let _ = ostd::net::close_any_socket(sid);
         }

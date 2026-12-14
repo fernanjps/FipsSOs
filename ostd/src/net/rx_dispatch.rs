@@ -1,18 +1,22 @@
 //! Interrupt-Driven Ethernet Frame Dispatch & ARP Resolution (`ostd::net::rx_dispatch`).
+//!
+//! Pops frames from the NIC DMA ring under a brief `RX_DISPATCH` lock and dispatches upper
+//! layers + TX responses strictly outside `RX_DISPATCH` with `IF=1` (`L0-25`).
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::sync::SpinLock;
+use crate::sync::{IoMutex, SpinLock};
 use super::arp_ipv4::{
-    inspect_and_answer_arp, l4_pseudo_checksum, parse_ipv4_packet, parse_tcp_segment, Ipv4Packet,
+    l4_pseudo_checksum, parse_ipv4_packet, parse_tcp_segment, process_arp_frame, Ipv4Packet,
     ETHERTYPE_ARP, ETHERTYPE_IPV4, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
 };
+use super::config;
 use super::e1000::PKT_BUF_SIZE;
 use super::hal::{irq_epoch, irq_epoch_ref};
-use super::config;
 use super::{current_ipv4, NET_STACK};
 
 pub(super) static RX_DISPATCH: SpinLock<()> = SpinLock::new(());
+static RX_DRAIN_ORDER: IoMutex<()> = IoMutex::new(());
 static NET_IRQ_WAKEUPS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -20,7 +24,7 @@ pub fn net_irq_wakeup_count() -> u64 {
     NET_IRQ_WAKEUPS.load(Ordering::Relaxed)
 }
 
-/// Sleeps briefly (<= 5 ms slice) awaiting an `e1000e` MSI interrupt (`0x41`) or expiry.
+/// Sleeps briefly (<= 5 ms slice) awaiting a NIC MSI interrupt (`0x41`) or expiry.
 pub fn wait_net_irq_brief(prev_epoch: u64, deadline_tsc: u64) -> bool {
     let slice_dl = crate::time::tsc_deadline_ms(5);
     let wait_dl = if deadline_tsc < slice_dl { deadline_tsc } else { slice_dl };
@@ -35,8 +39,10 @@ pub fn wait_net_irq_brief(prev_epoch: u64, deadline_tsc: u64) -> bool {
 
 fn deliver_udp(frame: &[u8], ip: &Ipv4Packet<'_>) {
     let udp = ip.payload;
-    if udp.len() < 8 || usize::from(u16::from_be_bytes([udp[4], udp[5]])) != udp.len()
-        || (udp[6..8] != [0, 0] && l4_pseudo_checksum(ip.src_ip, ip.dst_ip, IPPROTO_UDP, udp) != u16::MAX)
+    if udp.len() < 8
+        || usize::from(u16::from_be_bytes([udp[4], udp[5]])) != udp.len()
+        || (udp[6..8] != [0, 0]
+            && l4_pseudo_checksum(ip.src_ip, ip.dst_ip, IPPROTO_UDP, udp) != u16::MAX)
     {
         super::firewall::record_rx(false);
         return;
@@ -59,17 +65,22 @@ fn deliver_udp(frame: &[u8], ip: &Ipv4Packet<'_>) {
     }
 }
 
-/// Drains up to `max_frames` frames from `e1000e` DMA RX ring without holding `NET_STACK.lock()`
-/// across upper-layer UDP/TCP delivery callbacks.
+/// Drains up to `max_frames` frames from the NIC DMA RX ring under a brief `RX_DISPATCH` lock
+/// and executes upper-layer parsing, TCP state updates, and TX replies outside `RX_DISPATCH` (`IF=1`).
 pub fn drain_nic_frames(max_frames: usize) -> usize {
-    let Some(_dispatch) = RX_DISPATCH.try_lock() else {
+    let Some(_order) = RX_DRAIN_ORDER.try_lock() else {
         return 0;
     };
     super::tcp_server::reap_listeners();
+    super::tcp_client::service_tcp_timers();
+
     let mut processed = 0usize;
     let mut rx_buf = [0u8; PKT_BUF_SIZE];
     for _ in 0..max_frames {
         let popped = {
+            let Some(_dispatch) = RX_DISPATCH.try_lock() else {
+                break;
+            };
             let mut guard = NET_STACK.lock();
             if !guard.nic.is_present() {
                 return processed;
@@ -87,8 +98,7 @@ pub fn drain_nic_frames(max_frames: usize) -> usize {
             break;
         };
         processed += 1;
-        let frame = &rx_buf[..len];
-        dispatch_frame(frame, src_mac);
+        dispatch_frame(&rx_buf[..len], src_mac);
     }
     processed
 }
@@ -99,8 +109,9 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
     }
     let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
     if ethertype == ETHERTYPE_ARP {
-        let mut guard = NET_STACK.lock();
-        inspect_and_answer_arp(&mut guard.nic, frame, local_mac);
+        if let Some(reply) = process_arp_frame(frame, local_mac) {
+            let _ = NET_STACK.lock().nic.transmit_frame(&reply);
+        }
     } else if ethertype == ETHERTYPE_IPV4 {
         let Some(ip) = parse_ipv4_packet(frame) else {
             super::firewall::record_rx(false);
@@ -120,7 +131,11 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
                     super::firewall::record_rx(false);
                     return;
                 };
-                if !super::firewall::evaluate_ipv4_rx(IPPROTO_TCP, ip.src_ip, Some(segment.dst_port)) {
+                if !super::firewall::evaluate_ipv4_rx(
+                    IPPROTO_TCP,
+                    ip.src_ip,
+                    Some(segment.dst_port),
+                ) {
                     return;
                 }
                 if segment.dst_ip == [0; 4] || segment.dst_ip != current_ipv4() {
@@ -136,7 +151,9 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
                     super::tcp_server::feed_listener_segment(&segment, local_mac, peer_mac);
                 }
             }
-            _ => { super::firewall::evaluate_ipv4_rx(ip.protocol, ip.src_ip, None); }
+            _ => {
+                super::firewall::evaluate_ipv4_rx(ip.protocol, ip.src_ip, None);
+            }
         }
     }
 }

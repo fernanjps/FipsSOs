@@ -21,8 +21,10 @@ struct UdpSocket {
     remote_port: u16,
     rx_queue: VecDeque<([u8; 4], u16, Vec<u8>)>,
     rcv_timeout_ms: u64,
+    last_error: i32,
     read_shutdown: bool,
     write_shutdown: bool,
+    rx_epoch: AtomicU64,
 }
 
 static UDP_SOCKETS: SpinLock<BTreeMap<u64, UdpSocket>> = SpinLock::new(BTreeMap::new());
@@ -44,13 +46,26 @@ pub fn is_udp_socket(sid: u64) -> bool {
     UDP_SOCKETS.lock().contains_key(&sid)
 }
 
+fn udp_ip_conflicts(a: [u8; 4], b: [u8; 4]) -> bool {
+    a == [0; 4] || b == [0; 4] || a == b
+}
+
 pub fn create_socket() -> Result<u64, i64> {
     let sid = super::tcp_client::alloc_socket_id();
-    let mut port = NEXT_UDP_EPH_PORT.fetch_add(1, Ordering::Relaxed);
-    if port >= 60000 {
-        NEXT_UDP_EPH_PORT.store(40000, Ordering::Relaxed);
-        port = 40000;
+    let mut map = UDP_SOCKETS.lock();
+    let mut chosen = None;
+    for _ in 0..20_000u16 {
+        let mut port = NEXT_UDP_EPH_PORT.fetch_add(1, Ordering::Relaxed);
+        if !(40_000..60_000).contains(&port) {
+            NEXT_UDP_EPH_PORT.store(40_001, Ordering::Relaxed);
+            port = 40_000;
+        }
+        if !map.values().any(|s| s.local_port == port) {
+            chosen = Some(port);
+            break;
+        }
     }
+    let port = chosen.ok_or(-99i64)?; // -EADDRNOTAVAIL
     let sock = UdpSocket {
         local_ip: [0; 4],
         local_port: port,
@@ -58,16 +73,22 @@ pub fn create_socket() -> Result<u64, i64> {
         remote_port: 0,
         rx_queue: VecDeque::with_capacity(16),
         rcv_timeout_ms: 2_000,
+        last_error: 0,
         read_shutdown: false,
         write_shutdown: false,
+        rx_epoch: AtomicU64::new(0),
     };
-    UDP_SOCKETS.lock().insert(sid, sock);
+    map.insert(sid, sock);
     Ok(sid)
 }
 
 pub fn bind(sid: u64, ip: [u8; 4], port: u16) -> Result<(), i64> {
     let mut map = UDP_SOCKETS.lock();
-    if port != 0 && map.iter().any(|(&id, s)| id != sid && s.local_port == port) {
+    if port != 0
+        && map
+            .iter()
+            .any(|(&id, s)| id != sid && s.local_port == port && udp_ip_conflicts(s.local_ip, ip))
+    {
         return Err(-98); // -EADDRINUSE
     }
     let s = map.get_mut(&sid).ok_or(-88i64)?;
@@ -173,9 +194,12 @@ pub(super) fn deliver_udp_packet(
                 return;
             }
             s.rx_queue.push_back((src_ip, src_port, data));
+            s.rx_epoch.fetch_add(1, Ordering::Release);
             UDP_RX_PACKETS.fetch_add(1, Ordering::Relaxed);
             UDP_RX_EPOCH.fetch_add(1, Ordering::Release);
-            break;
+            drop(map);
+            crate::scheduler::wake_io_waiters();
+            return;
         }
     }
 }
@@ -219,8 +243,17 @@ fn recvfrom_inner(sid: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Resul
         return copy_datagram(s, out, peek).ok_or(-11); // -EAGAIN
     }
 
-    let deadline = crate::time::tsc_deadline_ms(timeout_ms);
-    while !crate::time::tsc_expired(deadline) {
+    let deadline = if timeout_ms == 0 {
+        u64::MAX
+    } else {
+        crate::time::tsc_deadline_ms(timeout_ms)
+    };
+    while deadline == u64::MAX || !crate::time::tsc_expired(deadline) {
+        if crate::scheduler::has_pending_caught_signal()
+            || crate::scheduler::has_pending_fatal_signal()
+        {
+            return Err(-4); // -EINTR
+        }
         let nic_ep = super::hal::irq_epoch();
         let rx_ep = UDP_RX_EPOCH.load(Ordering::Acquire);
         let _ = super::rx_dispatch::drain_nic_frames(8);
@@ -248,9 +281,12 @@ pub(super) fn shutdown(sid: u64, read: bool, write: bool) -> Result<(), i64> {
     if read {
         socket.read_shutdown = true;
         socket.rx_queue.clear();
+        socket.rx_epoch.fetch_add(1, Ordering::Release);
         UDP_RX_EPOCH.fetch_add(1, Ordering::Release);
     }
     socket.write_shutdown |= write;
+    drop(map);
+    crate::scheduler::wake_io_waiters();
     Ok(())
 }
 
@@ -270,17 +306,35 @@ pub fn peer_addr(sid: u64) -> Option<([u8; 4], u16)> {
         .and_then(|s| s.remote_ip.map(|ip| (ip, s.remote_port)))
 }
 
-pub fn has_readable(sid: u64) -> bool {
+pub fn poll_readiness(sid: u64) -> (u32, [u64; 2]) {
+    const POLLIN: u32 = 0x0001;
+    const POLLOUT: u32 = 0x0004;
     let _ = super::rx_dispatch::drain_nic_frames(4);
-    UDP_SOCKETS
-        .lock()
-        .get(&sid)
-        .map(|s| !s.rx_queue.is_empty() || s.read_shutdown)
-        .unwrap_or(false)
+    let map = UDP_SOCKETS.lock();
+    let Some(s) = map.get(&sid) else {
+        return (0x0018, [0, 0]); // POLLERR | POLLHUP
+    };
+    let mut ev = if s.write_shutdown { 0 } else { POLLOUT };
+    if !s.rx_queue.is_empty() || s.read_shutdown {
+        ev |= POLLIN;
+    }
+    (ev, [s.rx_epoch.load(Ordering::Acquire), 0])
+}
+
+pub fn has_readable(sid: u64) -> bool {
+    (poll_readiness(sid).0 & 0x0001) != 0
 }
 
 pub fn set_rcv_timeout_ms(sid: u64, ms: u64) {
     if let Some(s) = UDP_SOCKETS.lock().get_mut(&sid) {
-        s.rcv_timeout_ms = ms.clamp(100, 60_000);
+        s.rcv_timeout_ms = if ms == 0 { 0 } else { ms.clamp(10, 300_000) };
     }
+}
+
+pub fn take_error(sid: u64) -> i32 {
+    UDP_SOCKETS
+        .lock()
+        .get_mut(&sid)
+        .map(|s| core::mem::take(&mut s.last_error))
+        .unwrap_or(0)
 }

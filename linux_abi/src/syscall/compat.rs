@@ -137,17 +137,21 @@ pub fn sys_clock_nanosleep(clock_id: u64, flags: u64, req_addr: u64, rem_addr: u
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return SyscallAction::Continue((-22i64) as u64);
     }
-    let ticks = (sec as u64).saturating_mul(100).saturating_add((nsec as u64).div_ceil(10_000_000));
     let now = ostd::arch::idt::timer_ticks();
     let deadline = if flags == 0 {
+        let ticks = (sec as u64).saturating_mul(100).saturating_add((nsec as u64).div_ceil(10_000_000));
         now.saturating_add(ticks).saturating_add(u64::from(ticks != 0))
-    } else if clock_id == 0 {
-        let rtc = ostd::arch::x86_64::rtc_power::read_rtc();
-        let wall_sec = ostd::arch::x86_64::rtc_power::rtc_to_unix_timestamp(&rtc);
-        let wall_ticks = (wall_sec as u64).saturating_mul(100).saturating_add(now % 100);
-        now.saturating_add(ticks.saturating_sub(wall_ticks))
     } else {
-        ticks
+        let target_ns = (sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec as u64);
+        let cur_ns = if clock_id == 0 {
+            ostd::time::realtime_ns()
+        } else {
+            ostd::time::monotonic_ns()
+        };
+        let delta_ticks = target_ns.saturating_sub(cur_ns).div_ceil(10_000_000);
+        now.saturating_add(delta_ticks)
     };
     if deadline <= now {
         return SyscallAction::Continue(0);

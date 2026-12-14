@@ -32,7 +32,6 @@ pub fn stats() -> (u64, u64, u64) {
     )
 }
 
-#[derive(Clone)]
 struct LoopbackTcpEnd {
     peer_sid: u64,
     local_port: u16,
@@ -42,6 +41,10 @@ struct LoopbackTcpEnd {
     peer_closed: bool,
     read_shutdown: bool,
     write_shutdown: bool,
+    rcv_timeout_ms: u64,
+    last_error: i32,
+    rx_epoch: AtomicU64,
+    tx_epoch: AtomicU64,
 }
 
 static LOOPBACK_PENDING: SpinLock<BTreeMap<u16, VecDeque<u64>>> = SpinLock::new(BTreeMap::new());
@@ -73,6 +76,10 @@ pub(super) fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16, backl
                 peer_closed: false,
                 read_shutdown: false,
                 write_shutdown: false,
+                rcv_timeout_ms: 3_000,
+                last_error: 0,
+                rx_epoch: AtomicU64::new(0),
+                tx_epoch: AtomicU64::new(0),
             },
         );
         streams.insert(
@@ -86,6 +93,10 @@ pub(super) fn tcp_connect(client_sid: u64, local_port: u16, dst_port: u16, backl
                 peer_closed: false,
                 read_shutdown: false,
                 write_shutdown: false,
+                rcv_timeout_ms: 3_000,
+                last_error: 0,
+                rx_epoch: AtomicU64::new(0),
+                tx_epoch: AtomicU64::new(0),
             },
         );
     }
@@ -124,9 +135,15 @@ pub fn tcp_send(sid: u64, data: &[u8]) -> Result<usize, i64> {
         return Err(-32); // -EPIPE
     }
     let peer = streams.get_mut(&peer_sid).ok_or(-32i64)?;
-    if !peer.read_shutdown { peer.rx_buf.extend(data.iter().copied()); }
+    if !peer.read_shutdown {
+        peer.rx_buf.extend(data.iter().copied());
+        if !data.is_empty() {
+            peer.rx_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
     drop(streams);
     record_loopback_packet(data.len());
+    crate::scheduler::wake_io_waiters();
     Ok(data.len())
 }
 
@@ -135,8 +152,17 @@ fn tcp_recv_inner(sid: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Resul
     if out.is_empty() {
         return Ok(0);
     }
-    let dl = crate::time::tsc_deadline_ms(3_000);
-    while !crate::time::tsc_expired(dl) {
+    let timeout_ms = LOOPBACK_STREAMS
+        .lock()
+        .get(&sid)
+        .map(|e| e.rcv_timeout_ms)
+        .ok_or(-107i64)?;
+    let dl = if timeout_ms == 0 {
+        u64::MAX
+    } else {
+        crate::time::tsc_deadline_ms(timeout_ms)
+    };
+    while dl == u64::MAX || !crate::time::tsc_expired(dl) {
         let ep = LOOPBACK_EPOCH.load(Ordering::Acquire);
         {
             let mut streams = LOOPBACK_STREAMS.lock();
@@ -154,7 +180,12 @@ fn tcp_recv_inner(sid: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Resul
                     let peer_sid = end.peer_sid;
                     if let Some(peer) = streams.get_mut(&peer_sid) {
                         peer.tx_consumed = peer.tx_consumed.wrapping_add(take as u32);
+                        peer.tx_epoch.fetch_add(1, Ordering::Release);
                     }
+                }
+                drop(streams);
+                if !peek {
+                    crate::scheduler::wake_io_waiters();
                 }
                 return Ok(take);
             }
@@ -163,6 +194,11 @@ fn tcp_recv_inner(sid: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Resul
             }
         }
         if nonblock { return Err(-11); }
+        if crate::scheduler::has_pending_caught_signal()
+            || crate::scheduler::has_pending_fatal_signal()
+        {
+            return Err(-4); // -EINTR
+        }
         crate::scheduler::on_sys_sched_yield(0, 0);
         let slice_dl = crate::time::tsc_deadline_ms(2);
         let wait_dl = if dl < slice_dl { dl } else { slice_dl };
@@ -170,7 +206,7 @@ fn tcp_recv_inner(sid: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Resul
             LOOPBACK_EPOCH.load(Ordering::Acquire) != ep
         });
     }
-    Ok(0)
+    Err(-11) // -EAGAIN on receive timeout
 }
 
 pub(super) fn tcp_recv(sid: u64, out: &mut [u8], nonblock: bool) -> Result<usize, i64> {
@@ -192,15 +228,20 @@ pub(super) fn tcp_shutdown(sid: u64, read: bool, write: bool) -> Result<(), i64>
     if read {
         end.read_shutdown = true;
         end.rx_buf.clear();
+        end.rx_epoch.fetch_add(1, Ordering::Release);
     }
     if write {
         end.write_shutdown = true;
         let peer_sid = end.peer_sid;
         if let Some(peer) = streams.get_mut(&peer_sid) {
             peer.peer_closed = true;
+            peer.rx_epoch.fetch_add(1, Ordering::Release);
+            peer.tx_epoch.fetch_add(1, Ordering::Release);
         }
     }
+    drop(streams);
     LOOPBACK_EPOCH.fetch_add(1, Ordering::Release);
+    crate::scheduler::wake_io_waiters();
     Ok(())
 }
 
@@ -210,9 +251,12 @@ pub fn tcp_close(sid: u64) {
     if let Some(removed) = streams.remove(&sid) {
         if let Some(peer) = streams.get_mut(&removed.peer_sid) {
             peer.peer_closed = true;
+            peer.rx_epoch.fetch_add(1, Ordering::Release);
+            peer.tx_epoch.fetch_add(1, Ordering::Release);
         }
         drop(streams);
         LOOPBACK_EPOCH.fetch_add(1, Ordering::Release);
+        crate::scheduler::wake_io_waiters();
     }
 }
 
@@ -241,20 +285,48 @@ pub fn tcp_has_pending_accept(port: u16) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns readiness mask (`POLLIN=0x1`, `POLLOUT=0x4`, `POLLHUP=0x10`) for loopback endpoint `sid`.
-pub fn tcp_poll_events(sid: u64) -> u32 {
+/// Returns readiness mask + `[rx_epoch, tx_epoch]` for loopback endpoint `sid`.
+pub fn tcp_poll_readiness(sid: u64) -> (u32, [u64; 2]) {
     let streams = LOOPBACK_STREAMS.lock();
     let Some(end) = streams.get(&sid) else {
-        return 0;
+        return (0x0018, [0, 0]); // POLLERR | POLLHUP
     };
     let mut ev = 0u32;
     if !end.rx_buf.is_empty() || end.peer_closed || end.read_shutdown {
         ev |= 0x0001; // POLLIN
     }
-    if !end.peer_closed {
+    if !end.peer_closed && !end.write_shutdown {
         ev |= 0x0004; // POLLOUT
-    } else {
+    } else if end.peer_closed {
         ev |= 0x0010; // POLLHUP
     }
-    ev
+    if end.last_error != 0 {
+        ev |= 0x0008; // POLLERR
+    }
+    (
+        ev,
+        [
+            end.rx_epoch.load(Ordering::Acquire),
+            end.tx_epoch.load(Ordering::Acquire),
+        ],
+    )
+}
+
+/// Returns readiness mask (`POLLIN=0x1`, `POLLOUT=0x4`, `POLLHUP=0x10`) for loopback endpoint `sid`.
+pub fn tcp_poll_events(sid: u64) -> u32 {
+    tcp_poll_readiness(sid).0
+}
+
+pub fn tcp_set_rcv_timeout_ms(sid: u64, ms: u64) {
+    if let Some(end) = LOOPBACK_STREAMS.lock().get_mut(&sid) {
+        end.rcv_timeout_ms = if ms == 0 { 0 } else { ms.clamp(10, 300_000) };
+    }
+}
+
+pub fn tcp_take_error(sid: u64) -> i32 {
+    LOOPBACK_STREAMS
+        .lock()
+        .get_mut(&sid)
+        .map(|e| core::mem::take(&mut e.last_error))
+        .unwrap_or(0)
 }

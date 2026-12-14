@@ -1,12 +1,18 @@
 //! Real-time hardware timestamp (`RDTSC`) calibration & millisecond timeout helpers.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const DEFAULT_FALLBACK_TSC_HZ: u64 = 3_000_000_000; // Safe 3.0 GHz default prior to calibration
 const PIT_FREQ_HZ: u64 = 1_193_182;
 const PIT_10MS_TICKS: u16 = 11_932; // ~10.00015 ms at 1.193182 MHz
 
 static CALIBRATED_TSC_HZ: AtomicU64 = AtomicU64::new(0);
+static WALL_CLOCK_READY: AtomicBool = AtomicBool::new(false);
+static WALL_CLOCK_INIT_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
+static BOOT_MONO_BASE_NS: AtomicU64 = AtomicU64::new(0);
+static BOOT_REALTIME_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_MONO_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Reads the CPU hardware Time Stamp Counter (`RDTSC` on `x86_64`, `CNTVCT_EL0` on `aarch64`).
 #[inline(always)]
@@ -64,13 +70,71 @@ pub fn calibrate_tsc_pit() -> u64 {
             }
         };
         CALIBRATED_TSC_HZ.store(hz, Ordering::Release);
+        init_wall_clock();
         hz
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         CALIBRATED_TSC_HZ.store(DEFAULT_FALLBACK_TSC_HZ, Ordering::Release);
+        init_wall_clock();
         DEFAULT_FALLBACK_TSC_HZ
     }
+}
+
+/// Anchors `BOOT_REALTIME_OFFSET_NS` and `BOOT_TSC` once from CMOS RTC + PIT ticks (`L12-09`).
+pub fn init_wall_clock() {
+    if WALL_CLOCK_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = WALL_CLOCK_INIT_LOCK.lock();
+    if WALL_CLOCK_READY.load(Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let wall_secs = {
+        let dt = crate::arch::x86_64::rtc_power::read_rtc();
+        crate::arch::x86_64::rtc_power::rtc_to_unix_timestamp(&dt).max(0) as u64
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let wall_secs: u64 = 1_760_000_000;
+
+    let ticks = crate::arch::idt::timer_ticks();
+    let tsc_now = read_tsc();
+    let base_mono_ns = ticks.saturating_mul(10_000_000);
+    let wall_ns = wall_secs.saturating_mul(1_000_000_000);
+    BOOT_TSC.store(tsc_now, Ordering::Release);
+    BOOT_MONO_BASE_NS.store(base_mono_ns, Ordering::Release);
+    BOOT_REALTIME_OFFSET_NS.store(wall_ns.saturating_sub(base_mono_ns), Ordering::Release);
+    LAST_MONO_NS.store(base_mono_ns, Ordering::Release);
+    WALL_CLOCK_READY.store(true, Ordering::Release);
+}
+
+/// Returns strictly monotonic nanoseconds since boot with TSC sub-tick interpolation (`L12-09`).
+pub fn monotonic_ns() -> u64 {
+    if !WALL_CLOCK_READY.load(Ordering::Acquire) {
+        init_wall_clock();
+    }
+    let delta_tsc = read_tsc().saturating_sub(BOOT_TSC.load(Ordering::Acquire));
+    let hz = tsc_hz().max(1);
+    let tsc_ns = ((u128::from(delta_tsc) * 1_000_000_000u128) / u128::from(hz)) as u64;
+    let base = BOOT_MONO_BASE_NS.load(Ordering::Acquire);
+    let pit_ns = crate::arch::idt::timer_ticks().saturating_mul(10_000_000);
+    let candidate = base.saturating_add(tsc_ns).max(pit_ns);
+
+    let mut prev = LAST_MONO_NS.load(Ordering::Acquire);
+    loop {
+        let next = candidate.max(prev);
+        match LAST_MONO_NS.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(observed) => prev = observed,
+        }
+    }
+}
+
+/// Returns strictly monotonic Unix wall-clock nanoseconds (`BOOT_REALTIME_OFFSET_NS + monotonic_ns`).
+pub fn realtime_ns() -> u64 {
+    let mono = monotonic_ns();
+    BOOT_REALTIME_OFFSET_NS.load(Ordering::Acquire).saturating_add(mono)
 }
 
 /// Returns the calibrated TSC frequency in Hz (defaults to 3 GHz until PIT calibration runs).

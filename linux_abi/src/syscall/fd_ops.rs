@@ -98,7 +98,7 @@ pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: usize) -> i
         }
         start as usize
     };
-    let waitable = output.pipe.is_some() || output.pty.is_some();
+    let waitable = output.pipe.is_some() || output.pty.is_some() || output.unix_sock_id.is_some();
     let nonblocking = output.status_flags() & 0x800 != 0;
     let mut reader = input.clone();
     reader.positional_io(offset);
@@ -143,6 +143,9 @@ pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: usize) -> i
                 if read == 0 || written < read {
                     break;
                 }
+            }
+            Err(e) if e == super::fs::PIPE_RETRY_SENTINEL as i64 && total == 0 => {
+                return super::fs::PIPE_RETRY_SENTINEL;
             }
             Err(-11) if total == 0 && waitable && !nonblocking => {
                 return super::fs::PIPE_RETRY_SENTINEL;
@@ -321,6 +324,9 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
         F_GETFL => node.status_flags() as i64,
         F_SETFL => {
             node.set_status_flags(arg);
+            if let Some(uid) = node.unix_sock_id {
+                crate::vfs::unix_sock::set_nonblock(uid, (arg & 0x800) != 0);
+            }
             0
         }
         _ => -22,

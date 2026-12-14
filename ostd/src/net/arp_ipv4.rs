@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use super::current_ipv4;
 use super::hal::ActiveNic;
+use super::tcp_proto::{parse_tcp_options, TcpOptions};
 
 pub const ETH_HEADER_LEN: usize = 14;
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
@@ -11,10 +12,10 @@ pub const IPPROTO_ICMP: u8 = 1;
 pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
 
-/// Learns valid Ethernet/IPv4 neighbours and answers requests for the assigned address.
-pub(super) fn inspect_and_answer_arp(nic: &mut ActiveNic, frame: &[u8], our_mac: [u8; 6]) {
+/// Learns valid Ethernet/IPv4 neighbours and builds an ARP reply frame without holding `NET_STACK`.
+pub(super) fn process_arp_frame(frame: &[u8], our_mac: [u8; 6]) -> Option<[u8; 60]> {
     if frame.len() < 42 || frame[12..20] != [0x08, 0x06, 0, 1, 0x08, 0, 6, 4] {
-        return;
+        return None;
     }
     let op = u16::from_be_bytes([frame[20], frame[21]]);
     let sha = [frame[22], frame[23], frame[24], frame[25], frame[26], frame[27]];
@@ -24,18 +25,26 @@ pub(super) fn inspect_and_answer_arp(nic: &mut ActiveNic, frame: &[u8], our_mac:
     if my_ip == [0; 4] || tpa != my_ip || frame[6..12] != sha
         || sha == [0; 6] || sha == our_mac || sha[0] & 1 != 0
     {
-        return;
+        return None;
     }
     match op {
         1 if frame[..6] == [255; 6] || frame[..6] == our_mac => {
             super::config::arp_cache_insert(spa, sha);
-            let reply = build_arp_frame(our_mac, my_ip, sha, sha, spa, 2);
-            let _ = nic.transmit_frame(&reply);
+            Some(build_arp_frame(our_mac, my_ip, sha, sha, spa, 2))
         }
         2 if frame[..6] == our_mac && frame[32..38] == our_mac => {
             super::config::arp_cache_insert(spa, sha);
+            None
         }
-        _ => {}
+        _ => None,
+    }
+}
+
+/// Learns valid Ethernet/IPv4 neighbours and answers requests for the assigned address.
+#[allow(dead_code)]
+pub(super) fn inspect_and_answer_arp(nic: &mut ActiveNic, frame: &[u8], our_mac: [u8; 6]) {
+    if let Some(reply) = process_arp_frame(frame, our_mac) {
+        let _ = nic.transmit_frame(&reply);
     }
 }
 
@@ -198,10 +207,11 @@ pub struct TcpParsedHeader {
     pub ack_num: u32,
     pub flags: u8,
     pub window: u16,
+    pub options: TcpOptions,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_tcp_frame(
+pub fn build_tcp_frame_with_options(
     src_mac: [u8; 6],
     dst_mac: [u8; 6],
     src_ip: [u8; 4],
@@ -212,12 +222,17 @@ pub fn build_tcp_frame(
     ack: u32,
     flags: u8,
     window: u16,
+    options: &[u8],
     payload: &[u8],
     out: &mut [u8],
 ) -> usize {
-    let tcp_hdr_len = 20usize;
+    let opt_padded = (options.len().min(40) + 3) & !3;
+    let tcp_hdr_len = 20usize + opt_padded;
     let ip_total_len = 20 + tcp_hdr_len + payload.len();
     let total_len = 14 + ip_total_len;
+    if total_len > out.len() {
+        return 0;
+    }
 
     out[0..6].copy_from_slice(&dst_mac);
     out[6..12].copy_from_slice(&src_mac);
@@ -242,16 +257,41 @@ pub fn build_tcp_frame(
     tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
     tcp[4..8].copy_from_slice(&seq.to_be_bytes());
     tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-    tcp[12] = 5 << 4; // Data Offset = 5 (20 bytes)
+    tcp[12] = ((tcp_hdr_len / 4) as u8) << 4;
     tcp[13] = flags;
     tcp[14..16].copy_from_slice(&window.to_be_bytes());
+    let copy_opt = options.len().min(40);
+    if copy_opt > 0 {
+        tcp[20..20 + copy_opt].copy_from_slice(&options[..copy_opt]);
+    }
     if !payload.is_empty() {
-        tcp[20..20 + payload.len()].copy_from_slice(payload);
+        tcp[tcp_hdr_len..tcp_hdr_len + payload.len()].copy_from_slice(payload);
     }
     let tcp_csum = l4_pseudo_checksum(src_ip, dst_ip, IPPROTO_TCP, tcp);
     tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
 
     total_len
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_tcp_frame(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: &[u8],
+    out: &mut [u8],
+) -> usize {
+    build_tcp_frame_with_options(
+        src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, &[],
+        payload, out,
+    )
 }
 
 pub(super) struct Ipv4Packet<'a> {
@@ -313,6 +353,11 @@ pub(super) fn parse_tcp_segment(frame: &[u8]) -> Option<TcpSegment<'_>> {
     }
     let flags = tcp_hdr[13];
     let window = u16::from_be_bytes([tcp_hdr[14], tcp_hdr[15]]);
+    let options = if data_offset > 20 {
+        parse_tcp_options(&tcp_hdr[20..data_offset])
+    } else {
+        TcpOptions::default()
+    };
 
     Some(TcpSegment {
         src_ip, dst_ip, src_port, dst_port,
@@ -321,6 +366,7 @@ pub(super) fn parse_tcp_segment(frame: &[u8]) -> Option<TcpSegment<'_>> {
             ack_num,
             flags,
             window,
+            options,
         },
         payload: &tcp_hdr[data_offset..],
     })

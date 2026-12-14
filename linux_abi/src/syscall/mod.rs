@@ -37,7 +37,9 @@ pub mod netcfg_ctl;
 pub mod perf_sys;
 pub mod process;
 pub mod sandbox;
+mod sock_io;
 pub mod sock_ipc;
+pub mod sockopt;
 pub mod spawn_sys;
 pub mod stat_sys;
 pub mod sysinfo;
@@ -59,6 +61,7 @@ pub use perf_sys::*;
 pub use process::*;
 pub use sandbox::*;
 pub use sock_ipc::*;
+pub use sockopt::{sys_getsockopt, sys_setsockopt};
 pub use spawn_sys::*;
 pub use sysinfo::*;
 
@@ -177,6 +180,7 @@ pub const SYS_PSELECT6: u64 = 270;
 pub const SYS_PPOLL: u64 = 271;
 pub const SYS_SET_ROBUST_LIST: u64 = 273;
 pub const SYS_EPOLL_PWAIT: u64 = 281;
+pub const SYS_ACCEPT4: u64 = 288;
 pub const SYS_EVENTFD2: u64 = 290;
 pub const SYS_EPOLL_CREATE1: u64 = 291;
 pub const SYS_DUP3: u64 = 292;
@@ -248,7 +252,7 @@ pub fn read_all_by_path(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
 }
 
 
-fn pipe_retry_action(rc: i64, epoch: u64, start: Option<u64>) -> SyscallAction {
+pub(super) fn pipe_retry_action(rc: i64, epoch: u64, start: Option<u64>) -> SyscallAction {
     if rc == fs::PIPE_RETRY_SENTINEL as i64 {
         if ostd::scheduler::has_pending_caught_signal() {
             return SyscallAction::Continue((-4i64) as u64); // -EINTR
@@ -288,7 +292,7 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
     let needs_fd = matches!(syscall_num, SYS_READ | SYS_WRITE | SYS_CLOSE | SYS_FSTAT | SYS_LSEEK
         | SYS_IOCTL | SYS_PREAD64 | SYS_PWRITE64 | SYS_READV | SYS_WRITEV | SYS_FSYNC
         | SYS_FDATASYNC | SYS_FTRUNCATE | SYS_FCHMOD | SYS_GETDENTS64 | SYS_SENDFILE
-        | SYS_SENDTO | SYS_RECVFROM | SYS_BIND | SYS_CONNECT | SYS_ACCEPT | SYS_LISTEN
+        | SYS_SENDTO | SYS_RECVFROM | SYS_BIND | SYS_CONNECT | SYS_ACCEPT | SYS_ACCEPT4 | SYS_LISTEN
         | SYS_SHUTDOWN | SYS_SENDMSG | SYS_RECVMSG | SYS_GETSOCKOPT | SYS_SETSOCKOPT
         | SYS_GETSOCKNAME | SYS_GETPEERNAME | SYS_FSTATFS);
     let owns = |fd| crate::vfs::get_process_node(ostd::scheduler::active_slot(), fd).is_some();
@@ -307,7 +311,8 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
         pipe_retry_action(run(arg0, arg1, arg2), epoch, start)
     };
     match syscall_num {
-        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => epoll::sys_epoll_wait(frame),
+        SYS_EPOLL_WAIT => epoll::sys_epoll_wait(frame),
+        SYS_EPOLL_PWAIT => epoll::sys_epoll_pwait(frame),
         SYS_POLL => epoll::sys_poll(frame, arg2 as i32 as i64),
         SYS_SELECT => epoll::sys_select(frame),
         SYS_PSELECT6 => epoll::sys_pselect6(frame),

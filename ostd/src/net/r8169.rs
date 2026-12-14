@@ -209,7 +209,8 @@ impl R8169Controller {
             self.w32(REG_TNPDS_HI, (tx_ring.paddr() >> 32) as u32);
             self.w32(REG_TNPDS_LO, tx_ring.paddr() as u32);
 
-            self.w32(REG_RCR, 0x0000_E70F);
+            // Disable promiscuous mode (`AAP` bit 0 cleared -> APM | AM | AB + DMA/FIFO thresholds).
+            self.w32(REG_RCR, 0x0000_E70E);
             self.w32(REG_TCR, 0x0300_0700);
             self.w8(REG_CFG9346, 0x00);
             fence(Ordering::SeqCst);
@@ -259,7 +260,20 @@ impl R8169Controller {
     #[inline]
     pub const fn mac_address(&self) -> [u8; 6] { self.mac }
     #[inline]
-    pub const fn link_up(&self) -> bool { self.link_up }
+    pub fn link_up(&self) -> bool {
+        if !self.present || self.mmio_virt == 0 {
+            return false;
+        }
+        // SAFETY: `mmio_virt` maps the Realtek MMIO register aperture initialized during probe.
+        let physts = unsafe {
+            if self.variant == R8169Variant::Rtl8125 {
+                self.r16(REG_PHYSTATUS)
+            } else {
+                u16::from(self.r8(REG_PHYSTATUS))
+            }
+        };
+        (physts & PHY_LINK_STATUS) != 0
+    }
 
     pub fn pci_loc(&self) -> (u8, u8, u8) {
         self.pci_dev.map_or((0, 0, 0), |d| (d.bus, d.device, d.function))
@@ -360,7 +374,7 @@ impl R8169Controller {
             mmio_phys: self.mmio_phys,
             rx_ring_phys: self.rx_ring.as_ref().map_or(0, VmFrame::paddr),
             tx_ring_phys: self.tx_ring.as_ref().map_or(0, VmFrame::paddr),
-            mac: self.mac, link_up: self.link_up, tx_packets: self.tx_packets,
+            mac: self.mac, link_up: self.link_up(), tx_packets: self.tx_packets,
             rx_packets: self.rx_packets, tx_bytes: self.tx_bytes, rx_bytes: self.rx_bytes,
             tx_drops: self.tx_drops, rx_drops: self.rx_drops,
         }

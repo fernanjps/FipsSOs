@@ -22,7 +22,12 @@ pub mod reap;
 pub mod signals;
 mod sleep;
 pub(crate) use sleep::park as park_sleep;
-pub use sleep::{has_pending_caught_signal, io_wake_epoch, take_poll_deadline, reset_sigactions_for_exec, wake_io_waiters, write_select_timeval, Sleep, SleepKind};
+pub use sleep::{
+    enter_temp_sigmask, has_pending_caught_signal, io_wake_epoch, reset_sigactions_for_exec,
+    restore_temp_sigmask, take_poll_deadline, wake_io_waiters, write_select_timeval, Sleep,
+    SleepKind,
+};
+pub use slots::occupied_slots_snapshot;
 pub mod slots;
 mod terminal_exit;
 pub use terminal_exit::{register_terminal_exit_hooks, TerminalExitHooks};

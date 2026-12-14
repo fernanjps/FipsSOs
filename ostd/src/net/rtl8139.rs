@@ -253,8 +253,14 @@ impl Rtl8139Controller {
     }
 
     #[inline]
-    pub const fn link_up(&self) -> bool {
-        self.link_up
+    pub fn link_up(&self) -> bool {
+        if !self.present || self.io_base == 0 {
+            return false;
+        }
+        // SAFETY: `io_base` was validated from PCI BAR0 during `init_hardware`.
+        // Bit 2 of REG_MEDIA_STATUS is LINKB (active-low: 0 = link up).
+        let media = unsafe { inb(self.io_base + REG_MEDIA_STATUS) };
+        (media & (1 << 2)) == 0
     }
 
     pub fn pci_loc(&self) -> (u8, u8, u8) {
@@ -383,7 +389,7 @@ impl Rtl8139Controller {
             rx_ring_phys: self.rx_dma.as_ref().map_or(0, DmaBuffer::paddr),
             tx_ring_phys: self.tx_dma.as_ref().map_or(0, DmaBuffer::paddr),
             mac: self.mac,
-            link_up: self.link_up,
+            link_up: self.link_up(),
             tx_packets: self.tx_packets,
             rx_packets: self.rx_packets,
             tx_bytes: self.tx_bytes,
