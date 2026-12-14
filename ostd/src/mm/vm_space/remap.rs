@@ -8,9 +8,10 @@ use super::super::{
     frame::{allocate_frame, deallocate_frame, frame_refcount, inc_frame_ref},
     phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE,
 };
+use super::shared_map::PTE_SHARED_ANON;
 use super::{
     active_cr3, cow_fault::lookup_user_leaf_pte_mut, mapping::map_user_4k_page_with_flags,
-    mapping::map_user_pages_raw, mapping::unmap_user_pages_checked, register_user_region, tlb,
+    mapping::unmap_user_pages_checked, tlb,
     with_active_vm_space, COW_PAGE_LOCK, PTE_ADDR_MASK, PTE_COW, PTE_MMIO, PTE_PRESENT,
     PTE_PROT_NONE, PTE_SHARED, USER_SPACE_LOW_BASE, USER_SPACE_MAX_VADDR,
 };
@@ -98,28 +99,45 @@ pub(super) fn materialize_lazy_prot_none_pages(
     executable: bool,
 ) -> Result<(), &'static str> {
     let cr3 = active_cr3();
-    let mut missing_pages: Vec<VirtAddr> = Vec::new();
-    with_active_vm_space(|space| {
-        let _pages = COW_PAGE_LOCK.lock();
-        for i in 0..num_pages {
-            let va = page_aligned_start + (i * PAGE_SIZE) as u64;
-            let has_pte = unsafe { lookup_user_leaf_pte_mut(cr3, va) }.is_some_and(|ptr| {
-                let leaf = unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire);
-                (leaf & (PTE_PRESENT | PTE_PROT_NONE)) != 0
-            });
-            if !has_pte {
-                if let Some(reg) = space.find_region_covering(va) {
-                    if !reg.readable && !reg.writable && !reg.executable {
-                        missing_pages.push(va);
+    // Journal all leaves together. Publish only inaccessible pages until
+    // mprotect has validated the *entire* range and split any CoW aliases.
+    let (result, retired) = with_active_vm_space(|space| {
+        super::page_table::edit_pages(|edits| {
+            for i in 0..num_pages {
+                let va = page_aligned_start + (i * PAGE_SIZE) as u64;
+                if leaf_locked(cr3, va).is_some() {
+                    unsafe {
+                        super::page_table::check_user_page_protection(cr3, va, writable, executable)?;
                     }
+                    continue;
+                }
+                let lazy = space.find_region_covering(va)
+                    .is_some_and(|r| !r.readable && !r.writable && !r.executable);
+                if !lazy {
+                    return Err("Hueco sin reserva en mprotect");
+                }
+                let frame = allocate_frame().ok_or("Sin marcos para mprotect")?;
+                if let Err(e) = unsafe {
+                    map_user_4k_page_with_flags(edits, va, frame, false, false, PTE_PROT_NONE)
+                } {
+                    deallocate_frame(frame);
+                    return Err(e);
                 }
             }
-        }
+            Ok(())
+        })
     });
-    for va in missing_pages {
-        map_user_pages_raw(va, PAGE_SIZE, writable, executable)?;
+    if retired.needs_flush() {
+        retired.retire(tlb::shootdown_tlb(cr3, page_aligned_start, num_pages));
     }
-    Ok(())
+    result
+}
+
+// Caller holds COW_PAGE_LOCK. A page table can exist with an empty leaf.
+fn leaf_locked(cr3: PhysAddr, va: VirtAddr) -> Option<u64> {
+    let ptr = unsafe { lookup_user_leaf_pte_mut(cr3, va) }?;
+    let leaf = unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire);
+    (leaf & (PTE_PRESENT | PTE_PROT_NONE) != 0).then_some(leaf)
 }
 
 /// Implements Linux `madvise(addr, len, MADV_DONTNEED)` on private anonymous mappings:
@@ -143,7 +161,7 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
     let cr3 = active_cr3();
     let num_pages = aligned_size / PAGE_SIZE;
     let mut retired_frames: Vec<PhysAddr> = Vec::new();
-    let mut flushed_any = false;
+    let mut oom = false;
 
     {
         let _pages = COW_PAGE_LOCK.lock();
@@ -166,8 +184,13 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
                 continue;
             }
             if (leaf & PTE_COW) != 0 || frame_refcount(old_frame) > 1 {
+                if retired_frames.try_reserve(1).is_err() {
+                    oom = true;
+                    break;
+                }
                 let Some(new_frame) = allocate_frame() else {
-                    return Err(-12); // -ENOMEM
+                    oom = true;
+                    break;
                 };
                 // Keep exact permissions, drop PTE_COW, install newly zeroed frame.
                 let mut new_flags = leaf & !PTE_ADDR_MASK & !PTE_COW;
@@ -177,7 +200,6 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
                 atom.store((new_frame & PTE_ADDR_MASK) | new_flags, Ordering::Release);
                 tlb::flush_local_page(va);
                 retired_frames.push(old_frame);
-                flushed_any = true;
             } else {
                 // Exclusive private frame (`refcount == 1`): zero in-place (zero frame delta).
                 unsafe {
@@ -187,7 +209,7 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
         }
     }
 
-    if flushed_any {
+    if !retired_frames.is_empty() {
         let acked = tlb::shootdown_tlb(cr3, addr, num_pages);
         for frame in retired_frames {
             if acked {
@@ -197,7 +219,7 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
             }
         }
     }
-    Ok(())
+    if oom { Err(-12) } else { Ok(()) }
 }
 
 /// Implements Linux `mremap` (`25`) for anonymous mappings, supporting shrink, in-place grow,
@@ -224,136 +246,113 @@ pub fn mremap_anonymous_user_memory(
         .filter(|&e| e <= USER_SPACE_MAX_VADDR)
         .ok_or(-14i64)?;
 
-    let region = with_active_vm_space(|space| space.find_region_covering(old_addr)).ok_or(-14i64)?;
-    let (readable, writable, executable) = (region.readable, region.writable, region.executable);
-    let is_prot_none = !readable && !writable && !executable;
-
-    // 1. Shrink or unchanged size without fixed relocation.
-    if new_aligned <= old_aligned && fixed_new_addr.is_none() {
-        if new_aligned < old_aligned {
-            let tail = old_addr + new_aligned as u64;
-            unmap_user_pages_checked(tail, old_aligned - new_aligned).map_err(|_| -12i64)?;
-        }
-        return Ok(old_addr);
+    if fixed_new_addr.is_some() && !may_move {
+        return Err(-22);
     }
-
-    // 2. Try in-place expansion if no fixed address was requested.
-    if fixed_new_addr.is_none() && new_aligned > old_aligned {
-        let extra = new_aligned - old_aligned;
-        if !has_user_mapping_overlap(old_end, extra) {
-            if is_prot_none {
-                with_active_vm_space(|space| {
-                    space.upsert_region(old_end, extra, false, false, false);
-                });
-            } else {
-                map_user_pages_raw(old_end, extra, writable, executable).map_err(|_| -12i64)?;
-                register_user_region(old_end, extra, readable, writable, executable);
-            }
-            return Ok(old_addr);
-        }
-        if !may_move {
-            return Err(-12); // -ENOMEM
-        }
-    }
-
-    // 3. Relocate mapping to `fixed_new_addr` or a fresh virtual gap.
-    let dst_addr = if let Some(target) = fixed_new_addr {
-        if (target as usize) % PAGE_SIZE != 0
-            || target < USER_SPACE_LOW_BASE
-            || target.checked_add(new_aligned as u64).is_none_or(|e| e > USER_SPACE_MAX_VADDR)
+    if let Some(dst) = fixed_new_addr {
+        let end = dst.checked_add(new_aligned as u64).ok_or(-22i64)?;
+        if dst as usize % PAGE_SIZE != 0 || dst < USER_SPACE_LOW_BASE
+            || end > USER_SPACE_MAX_VADDR || (dst < old_end && old_addr < end)
         {
             return Err(-22);
         }
-        let target_end = target + new_aligned as u64;
-        if target < old_end && old_addr < target_end {
-            return Err(-22); // Linux rejects overlapping MREMAP_FIXED source & destination
-        }
-        unmap_user_pages_checked(target, new_aligned).map_err(|_| -12i64)?;
-        with_active_vm_space(|space| {
-            space.upsert_region(target, new_aligned, false, false, false);
-        });
-        target
-    } else {
-        with_active_vm_space(|space| -> Result<VirtAddr, i64> {
-            let base = space.find_free_mmap_gap(new_aligned).map_err(|_| -12i64)?;
-            space.upsert_region(base, new_aligned, false, false, false);
-            Ok(base)
-        })?
-    };
-
-    if is_prot_none {
-        let _ = unmap_user_pages_checked(old_addr, old_aligned);
-        return Ok(dst_addr);
     }
-
     let cr3 = active_cr3();
-    let copy_pages = (old_aligned.min(new_aligned)) / PAGE_SIZE;
-    let total_new_pages = new_aligned / PAGE_SIZE;
-
-    let (map_res, retired) = super::page_table::edit_pages(|edits| {
-        for i in 0..total_new_pages {
-            let dst_va = dst_addr + (i * PAGE_SIZE) as u64;
-            if i < copy_pages {
-                let src_va = old_addr + (i * PAGE_SIZE) as u64;
-                if let Some(src_ptr) = unsafe { lookup_user_leaf_pte_mut(cr3, src_va) } {
-                    let leaf = unsafe { AtomicU64::from_ptr(src_ptr) }.load(Ordering::Acquire);
-                    if (leaf & (PTE_PRESENT | PTE_PROT_NONE)) != 0 {
-                        if (leaf & PTE_MMIO) != 0 {
-                            return Err("mremap no soporta regiones MMIO");
-                        }
-                        let src_frame = leaf & PTE_ADDR_MASK;
-                        if (leaf & PTE_SHARED) != 0 {
-                            if inc_frame_ref(src_frame) == 0 {
-                                return Err("Overflow refcount en mremap compartido");
-                            }
-                            if let Err(err) = unsafe {
-                                map_user_4k_page_with_flags(
-                                    edits, dst_va, src_frame, writable, executable, PTE_SHARED,
-                                )
-                            } {
-                                deallocate_frame(src_frame);
-                                return Err(err);
-                            }
-                            continue;
-                        }
-                        let dst_frame = allocate_frame().ok_or("Sin marcos en mremap")?;
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                phys_to_virt(src_frame) as *const u8,
-                                phys_to_virt(dst_frame) as *mut u8,
-                                PAGE_SIZE,
-                            );
-                        }
-                        if let Err(err) = unsafe {
-                            map_user_4k_page_with_flags(edits, dst_va, dst_frame, writable, executable, 0)
-                        } {
-                            deallocate_frame(dst_frame);
-                            return Err(err);
-                        }
-                        continue;
-                    }
+    let region = with_active_vm_space(|space| {
+        let r = space.find_region_covering(old_addr).ok_or(-14i64)?;
+        if old_end > r.start_vaddr + r.size_bytes as u64 {
+            return Err(-14);
+        }
+        // A split at either boundary and insertion must not allocate after commit.
+        space.regions.try_reserve(3).map_err(|_| -12i64)?;
+        Ok::<_, i64>(r)
+    })?;
+    let (readable, writable, executable) = (region.readable, region.writable, region.executable);
+    let lazy = !readable && !writable && !executable;
+    let shared;
+    {
+        let _pages = COW_PAGE_LOCK.lock();
+        shared = leaf_locked(cr3, old_addr).is_some_and(|pte| pte & PTE_SHARED_ANON != 0);
+        let expected = if shared { PTE_SHARED | PTE_SHARED_ANON } else { 0 };
+        for i in 0..old_aligned / PAGE_SIZE {
+            match leaf_locked(cr3, old_addr + (i * PAGE_SIZE) as u64) {
+                None if !lazy || shared => return Err(-14),
+                Some(pte) if pte & (PTE_SHARED | PTE_SHARED_ANON | PTE_MMIO) != expected => {
+                    return Err(-22);
                 }
+                _ => {}
             }
-            let dst_frame = allocate_frame().ok_or("Sin marcos en mremap")?;
+        }
+    }
+    let dst = if let Some(target) = fixed_new_addr {
+        target
+    } else if new_aligned <= old_aligned {
+        if new_aligned < old_aligned {
+            unmap_user_pages_checked(old_addr + new_aligned as u64, old_aligned - new_aligned)
+                .map_err(|_| -12i64)?;
+        }
+        return Ok(old_addr);
+    } else if !has_user_mapping_overlap(old_end, new_aligned - old_aligned) {
+        old_addr
+    } else if may_move {
+        with_active_vm_space(|space| space.find_free_mmap_gap(new_aligned)).map_err(|_| -12i64)?
+    } else {
+        return Err(-12);
+    };
+    let old_pages = old_aligned / PAGE_SIZE;
+    let new_pages = new_aligned / PAGE_SIZE;
+    // Journal both ranges together. Preserve CoW, inaccessible resident data,
+    // and lazy holes. Never pre-unmap a fixed destination on a fallible path.
+    let (result, retired) = super::page_table::edit_pages(|edits| {
+        let first = if dst == old_addr { old_pages } else { 0 };
+        for i in first..new_pages {
+            let addr = dst + (i * PAGE_SIZE) as u64;
+            let src = if i < old_pages {
+                leaf_locked(cr3, old_addr + (i * PAGE_SIZE) as u64)
+            } else {
+                None
+            };
+            if src.is_none() && lazy && !shared {
+                edits.clear_leaf(cr3, addr)?;
+                continue;
+            }
+            let (frame, flags, write) = if let Some(leaf) = src {
+                let frame = leaf & PTE_ADDR_MASK;
+                if leaf & PTE_MMIO != 0 || inc_frame_ref(frame) == 0 {
+                    return Err("Origen invalido en mremap");
+                }
+                (frame, leaf & (PTE_COW | PTE_PROT_NONE | PTE_SHARED | PTE_SHARED_ANON), leaf & 2 != 0)
+            } else {
+                if i < old_pages {
+                    return Err("Origen sin mapear en mremap");
+                }
+                let flags = if shared { PTE_SHARED | PTE_SHARED_ANON } else { 0 }
+                    | if lazy { PTE_PROT_NONE } else { 0 };
+                (allocate_frame().ok_or("Sin marcos en mremap")?, flags, writable)
+            };
             if let Err(err) = unsafe {
-                map_user_4k_page_with_flags(edits, dst_va, dst_frame, writable, executable, 0)
+                map_user_4k_page_with_flags(edits, addr, frame, write, executable, flags)
             } {
-                deallocate_frame(dst_frame);
+                deallocate_frame(frame);
                 return Err(err);
+            }
+        }
+        if dst != old_addr {
+            for i in 0..old_pages {
+                edits.clear_leaf(cr3, old_addr + (i * PAGE_SIZE) as u64)?;
             }
         }
         Ok(())
     });
-
     if retired.needs_flush() {
-        let acked = tlb::shootdown_tlb(cr3, dst_addr, total_new_pages);
-        retired.retire(acked);
+        let src_ack = dst == old_addr || tlb::shootdown_tlb(cr3, old_addr, old_pages);
+        let dst_ack = tlb::shootdown_tlb(cr3, dst, new_pages);
+        retired.retire(src_ack && dst_ack);
     }
-    if map_res.is_err() {
-        with_active_vm_space(|space| space.unmap_regions(dst_addr, new_aligned));
-        return Err(-12);
-    }
-    register_user_region(dst_addr, new_aligned, readable, writable, executable);
-    let _ = unmap_user_pages_checked(old_addr, old_aligned);
-    Ok(dst_addr)
+    result.map_err(|_| -12i64)?;
+    with_active_vm_space(|space| {
+        space.unmap_regions(old_addr, old_aligned);
+        space.upsert_region(dst, new_aligned, readable, writable, executable);
+    });
+    Ok(dst)
 }

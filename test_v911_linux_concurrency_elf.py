@@ -6,13 +6,13 @@ Dynamic brk, POSIX argv/envp >20 KiB, Lazy PROT_NONE, mremap, MADV_DONTNEED, acc
 
   1. Stages a 64 MiB GPT SATA disk with an ext2 partition so /mnt/ext2 mounts cleanly.
   2. Boots QEMU SMP (PROFILE=release).
-  3. Verifies boot banner & `uname -r >= (9, 11, 0)` (`9.11.0-FipSOs`).
+  3. Verifies boot banner & `uname -r >= (9, 11, 1)` (`9.11.1-FipSOs`).
   4. Runs `/bin/v911_linux_concurrency_probe.elf` (warmup + steady-state audit) validating:
-       - 48 concurrent forked processes + 8 CLONE_THREAD workers (>32 slots),
-         partitioned futex wait/wake/timeout, and wait4(rusage)
+       - 68 concurrent forked processes + 8 CLONE_THREAD workers (>64 slots),
+         partitioned futex wait/wake/timeout and requeue, and wait4(rusage)
        - posix_spawn("/no/existe") ENOENT propagation via CLONE_VM|CLONE_VFORK,
-         CLONE_NEWPID -> EINVAL, RT signal 34 + sigaltstack/SA_ONSTACK + rt_sigpending,
-         per-thread rt_sigprocmask isolation, and fatal SIG_DFL on SIGABRT & SIGPIPE
+         CLONE_NEWPID -> EINVAL, RT signals 32/34/64 + sigaltstack/SA_ONSTACK + rt_sigpending,
+         SA_RESTART, SA_RESETHAND, execve from a worker, per-thread rt_sigprocmask isolation, and fatal SIG_DFL on SIGABRT & SIGPIPE
        - execve with 100 args + 48 envs (>20 KiB), lazy PROT_NONE (0 frames),
          EBADF without MAP_ANONYMOUS, MAP_FIXED_NOREPLACE, MAP_SHARED|MAP_ANONYMOUS across fork,
          mremap(MREMAP_MAYMOVE), madvise(MADV_DONTNEED), access(X_OK), mknodat(S_IFIFO),
@@ -36,7 +36,7 @@ import test_v87_docker_firewall_panel as v87
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 LOG_PREFIX = os.environ.get("FIPSOS_V911_LOG_PREFIX", "v911")
-MIN_VERSION = (9, 11, 0)
+MIN_VERSION = (9, 11, 1)
 
 DISK_IMG = os.path.join(BUILD_DIR, "test_v911_ext2.img")
 P1_START_LBA = 2048
@@ -125,7 +125,7 @@ def main() -> int:
         assert banner_ver >= MIN_VERSION, f"Expected banner >= {MIN_VERSION}, got {banner_ver}"
         print(f"[PASS] QEMU SMP booted cleanly to shell prompt (banner >= {banner_ver})")
 
-        # 1. Verify uname -r >= (9, 11, 0)
+        # 1. Verify uname -r >= (9, 11, 1)
         uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs", timeout=15.0)
         ver = parse_version_tuple(uname_out)
         assert ver >= MIN_VERSION, f"uname version {ver} < {MIN_VERSION}: {uname_out}"
@@ -144,6 +144,7 @@ def main() -> int:
             timeout=60.0,
         )
         assert "PASS 1/3" in out1 and "PASS 2/3" in out1 and "PASS 3/3" in out1, out1
+        assert "68 concurrent procs" in out1, out1
         assert "[v911_exec_child] PASS" in out1, out1
         print("[PASS] Warmup run of /bin/v911_linux_concurrency_probe.elf passed (3/3)")
 

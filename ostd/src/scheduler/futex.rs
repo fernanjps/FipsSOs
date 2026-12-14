@@ -7,7 +7,7 @@ use crate::arch::sigframe::UserCpuContext;
 use crate::arch::smp::send_ipi_all_excluding_self;
 use crate::mm::frame::{deallocate_frame, inc_frame_ref};
 use crate::mm::vm_space::{
-    ensure_writable_user_range, lookup_user_leaf_pte_mut, COW_PAGE_LOCK, PTE_ADDR_MASK, PTE_SHARED,
+    ensure_writable_user_range, lookup_user_leaf_pte_mut, COW_PAGE_LOCK, PTE_ADDR_MASK, PTE_MMIO, PTE_SHARED,
 };
 use crate::mm::{active_vm_space_token, validate_user_buffer, VmSpaceToken, PAGE_SIZE};
 use crate::sync::SpinLock;
@@ -23,7 +23,7 @@ pub const FUTEX_WAKE_BITSET: u64 = 10;
 pub const FUTEX_BITSET_MATCH_ANY: u32 = 0xFFFF_FFFF;
 
 /// Number of independent hash buckets partitioning futex waiters (power of two).
-pub const FUTEX_BUCKET_COUNT: usize = 64;
+pub use super::futex_hash::{futex_bucket_index, FUTEX_BUCKET_COUNT};
 const MAX_WAITERS_PER_BUCKET: usize = MAX_PROCESSES;
 const MAX_DEFERRED_FUTEX: usize = 512;
 const NO_BUCKET: u8 = u8::MAX;
@@ -31,18 +31,6 @@ const NO_BUCKET: u8 = u8::MAX;
 static DEFERRED_FUTEX_FRAMES: [AtomicU64; MAX_DEFERRED_FUTEX] =
     [const { AtomicU64::new(0) }; MAX_DEFERRED_FUTEX];
 static DEFERRED_FUTEX_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// Pure hash mixer mapping a resolved futex key into `0..FUTEX_BUCKET_COUNT`.
-#[inline]
-pub const fn futex_bucket_index(key_a: u64, key_b: u64) -> usize {
-    let mut h = key_a ^ key_b.rotate_left(27) ^ 0x9E37_79B9_7F4A_7C15u64;
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94D0_49BB_1331_11EBu64);
-    h ^= h >> 31;
-    (h as usize) & (FUTEX_BUCKET_COUNT - 1)
-}
 
 // Transfer the pin only after reserving space. On saturation the waiter
 // retains its reference until the next tick or an ordinary wake.
@@ -93,6 +81,7 @@ impl FutexKey {
 
 /// A validated futex word with its resolved `(phys_frame, offset)` and pinned backing frame.
 pub struct FutexWord {
+    addr: u64,
     key: FutexKey,
     phys_addr: u64,
 }
@@ -119,7 +108,7 @@ impl FutexWord {
         let flags = entry.load(Ordering::Acquire);
         let frame = flags & PTE_ADDR_MASK;
         let required = if clear { 7 } else { 5 }; // present, user, optionally writable
-        if flags & required != required || inc_frame_ref(frame) == 0 {
+        if flags & (required | PTE_MMIO) != required || inc_frame_ref(frame) == 0 {
             return Err(-14);
         }
         let offset = addr & ((PAGE_SIZE as u64) - 1);
@@ -129,7 +118,7 @@ impl FutexWord {
         } else {
             FutexKey::Shared(frame, offset)
         };
-        let word = Self { key, phys_addr };
+        let word = Self { addr, key, phys_addr };
         if clear {
             entry.fetch_or(0x60, Ordering::Relaxed);
             word.atomic().store(0, Ordering::Release);
@@ -138,6 +127,23 @@ impl FutexWord {
     }
 
     #[inline]
+    fn check_mapping_locked(&self) -> Result<(), i64> {
+        // Pinning prevents PFN reuse, not CoW or munmap. Revalidate while the
+        // bucket is locked, before comparing the word or publishing a waiter.
+        let root = crate::mm::active_cr3();
+        let ptr = unsafe { lookup_user_leaf_pte_mut(root, self.addr) }.ok_or(-14i64)?;
+        let leaf = unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire);
+        if leaf & (5 | PTE_MMIO) != 5 {
+            return Err(-14);
+        }
+        if leaf & PTE_ADDR_MASK != self.frame()
+            || matches!(self.key, FutexKey::Shared(..)) && leaf & PTE_SHARED == 0
+        {
+            return Err(-11);
+        }
+        Ok(())
+    }
+
     fn frame(&self) -> u64 {
         self.phys_addr & PTE_ADDR_MASK
     }
@@ -158,7 +164,7 @@ impl FutexWord {
 impl Clone for FutexWord {
     fn clone(&self) -> Self {
         inc_frame_ref(self.frame());
-        Self { key: self.key, phys_addr: self.phys_addr }
+        Self { addr: self.addr, key: self.key, phys_addr: self.phys_addr }
     }
 }
 
@@ -215,7 +221,7 @@ pub(crate) fn clear_child_tid(addr: u64) {
         return;
     }
     if let Ok(word) = FutexWord::resolve(addr, false, true) {
-        futex_wake(&word, 1, FUTEX_BITSET_MATCH_ANY);
+        let _ = futex_wake(&word, 1, FUTEX_BITSET_MATCH_ANY);
     }
 }
 
@@ -245,6 +251,8 @@ pub fn futex_prepare_wait(
     let b_idx = word.bucket_index();
     let res = {
         let mut bucket = FUTEX_BUCKETS[b_idx].lock();
+        let _pages = COW_PAGE_LOCK.lock();
+        word.check_mapping_locked()?;
         let current_val = word.atomic().load(Ordering::Acquire);
         if current_val != expected_val {
             Err(-11) // -EAGAIN / -EWOULDBLOCK
@@ -289,14 +297,14 @@ pub fn futex_prepare_wait(
 }
 
 /// Wakes up to `max_wake` threads blocked on `word` matching `bitset`.
-pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> usize {
+pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> Result<usize, i64> {
     drain_deferred_futex_frames();
     if bitset == 0 {
-        return 0;
+        return Ok(0);
     }
     FUTEX_WAKE_CALLS.fetch_add(1, Ordering::Relaxed);
     if max_wake == 0 {
-        return 0;
+        return Ok(0);
     }
 
     let b_idx = word.bucket_index();
@@ -305,12 +313,14 @@ pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> usize {
     let mut spill_drop: Vec<FutexWord> = Vec::new();
     let woken = {
         let mut bucket = FUTEX_BUCKETS[b_idx].lock();
+        let _pages = COW_PAGE_LOCK.lock();
+        word.check_mapping_locked()?;
         if bucket.waiters.is_empty() {
             0
         } else {
             let max_possible = (max_wake as usize).min(bucket.waiters.len());
             if max_possible > inline_drop.len() {
-                let _ = spill_drop.try_reserve(max_possible - inline_drop.len());
+                spill_drop.try_reserve(max_possible - inline_drop.len()).map_err(|_| -12i64)?;
             }
             let mut table = SCHEDULER_LOCK.lock();
             let mut woken_cnt = 0usize;
@@ -354,7 +364,7 @@ pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> usize {
         FUTEX_WOKEN_THREADS.fetch_add(woken as u64, Ordering::Relaxed);
         let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
     }
-    woken
+    Ok(woken)
 }
 
 /// Wakes up to `max_wake` waiters on `from_addr` and requeues up to `max_requeue` onto `to_addr`.
@@ -377,15 +387,17 @@ pub fn futex_requeue(
 
     let b_from = from.bucket_index();
     let b_to = to.bucket_index();
-    let mut dropped: Vec<FutexWord> = Vec::with_capacity(
-        ((max_wake as usize).saturating_add(max_requeue as usize)).min(MAX_PROCESSES),
-    );
+    let mut dropped = Vec::new();
+    let limit = (max_wake as usize).saturating_add(max_requeue as usize).min(MAX_PROCESSES);
+    dropped.try_reserve(limit).map_err(|_| -12i64)?;
 
     let (woken, total) = if b_from == b_to {
         let mut bucket = FUTEX_BUCKETS[b_from].lock();
+        let _pages = COW_PAGE_LOCK.lock();
+        from.check_mapping_locked()?;
+        to.check_mapping_locked()?;
         if let Some(expected) = cmp_val {
             if from.atomic().load(Ordering::Acquire) != expected {
-                drop(bucket);
                 return Err(-11); // -EAGAIN
             }
         }
@@ -427,7 +439,7 @@ pub fn futex_requeue(
         (woken_cnt, woken_cnt + req_cnt)
     } else {
         // Canonical lock order: always acquire lower bucket index before higher index.
-        let (lo, hi) = if b_from < b_to { (b_from, b_to) } else { (b_to, b_from) };
+        let (lo, hi) = super::futex_hash::bucket_order(b_from, b_to);
         let mut g_lo = FUTEX_BUCKETS[lo].lock();
         let mut g_hi = FUTEX_BUCKETS[hi].lock();
         let (from_b, to_b) = if b_from < b_to {
@@ -435,10 +447,11 @@ pub fn futex_requeue(
         } else {
             (&mut *g_hi, &mut *g_lo)
         };
+        let _pages = COW_PAGE_LOCK.lock();
+        from.check_mapping_locked()?;
+        to.check_mapping_locked()?;
         if let Some(expected) = cmp_val {
             if from.atomic().load(Ordering::Acquire) != expected {
-                drop(g_hi);
-                drop(g_lo);
                 return Err(-11);
             }
         }
@@ -446,8 +459,6 @@ pub fn futex_requeue(
             .min(from_b.waiters.len())
             .min(MAX_WAITERS_PER_BUCKET.saturating_sub(to_b.waiters.len()));
         if to_b.waiters.try_reserve(max_move).is_err() {
-            drop(g_hi);
-            drop(g_lo);
             return Err(-12);
         }
         let mut table = SCHEDULER_LOCK.lock();

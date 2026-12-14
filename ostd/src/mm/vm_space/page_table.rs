@@ -15,6 +15,30 @@ struct Edit {
 /// transaction closure sees live slots, under COW_PAGE_LOCK.
 pub(super) struct PageEdits(Vec<Edit>);
 
+impl PageEdits {
+    /// Journal removal too, so a failed fixed move restores the destination.
+    pub(super) fn clear_leaf(&mut self, cr3: PhysAddr, va: VirtAddr) -> Result<(), &'static str> {
+        let Some(ptr) = (unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, va) }) else {
+            return Ok(());
+        };
+        let atom = unsafe { AtomicU64::from_ptr(ptr) };
+        let old = atom.load(Ordering::Acquire);
+        if old & (PTE_PRESENT | PTE_PROT_NONE) == 0 {
+            return Ok(());
+        }
+        if old & super::PTE_MMIO != 0 {
+            return Err("No se puede reemplazar MMIO");
+        }
+        self.0.try_reserve(1).map_err(|_| "Sin memoria para desmapeo")?;
+        self.0.push(Edit {
+            slot: ptr, previous: old, on_abort: 0, on_commit: old & super::PTE_ADDR_MASK,
+        });
+        atom.store(0, Ordering::Release);
+        super::tlb::flush_local_page(va);
+        Ok(())
+    }
+}
+
 pub(super) struct RetiredPages {
     edits: PageEdits,
     aborted: bool,
@@ -124,7 +148,10 @@ pub(super) unsafe fn map_user_4k_page_with_flags(
     if old & (PTE_PRESENT | PTE_PROT_NONE) != 0 && (old & super::PTE_MMIO) != 0 {
         return Err("El mapeo MMIO requiere desmapeo explicito");
     }
-    let mut leaf_flags = PTE_PRESENT | PTE_USER | (extra_flags & !PTE_PROT_NONE);
+    let mut leaf_flags = PTE_USER | extra_flags;
+    if extra_flags & PTE_PROT_NONE == 0 {
+        leaf_flags |= PTE_PRESENT;
+    }
     if writable {
         leaf_flags |= PTE_WRITABLE;
     }

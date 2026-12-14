@@ -12,14 +12,7 @@ pub const SLOT_CHILD_CPP: u64 = 3;
 pub const SLOT_DESKTOP_UI: u64 = 4;
 pub const SLOT_BG_DOWNLOADER: u64 = 5;
 
-/// Maximum number of concurrent processes/threads tracked by the dynamic scheduler.
-pub const MAX_PROCESSES: usize = 256;
-/// Public alias consumed by Layer 1/2 (`linux_abi`) for per-slot arrays without hardcoded `32`.
-pub const MAX_PROCESS_SLOTS: usize = MAX_PROCESSES;
-/// Number of 64-bit bitset words covering all scheduler slots (`256 / 64 = 4`).
-pub const SLOT_BITSET_WORDS: usize = MAX_PROCESSES / 64;
-/// Bitset covering all `MAX_PROCESSES` scheduler slots (`[u64; 4]`).
-pub type SlotBitset = [u64; SLOT_BITSET_WORDS];
+pub use super::slot_bits::{SlotBitset, MAX_PROCESSES, MAX_PROCESS_SLOTS, SLOT_BITSET_WORDS};
 
 /// Maximum POSIX + Real-Time signal number (`1..=64`).
 pub const MAX_SIGNALS: usize = 64;
@@ -109,6 +102,7 @@ pub struct ProcessSlotDescriptor {
     pub switches: u64,
     pub(crate) sleep: Option<super::Sleep>,
     pub pending_signals: u64,
+    pub(super) rt_repeats: [u8; 33],
     pub blocked_signals: u64,
     pub caught_sig_mask: u64,
     pub ignored_sig_mask: u64,
@@ -180,6 +174,7 @@ const fn make_default_slot(slot: u64) -> ProcessSlotDescriptor {
         switches: 0,
         sleep: None,
         pending_signals: 0,
+        rt_repeats: [0; 33],
         blocked_signals: 0,
         caught_sig_mask: 0,
         ignored_sig_mask: 0,
@@ -369,6 +364,7 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     entry.sleep = None;
     super::signals::set_fatal_signal(slot, 0);
     entry.pending_signals = 0;
+    entry.rt_repeats = [0; 33];
     entry.blocked_signals = 0;
     entry.caught_sig_mask = 0;
     entry.ignored_sig_mask = 0;
@@ -722,6 +718,7 @@ pub fn promote_slot_as_process_leader(slot: u64, new_cr3: u64) {
     let entry = &mut table[idx];
     entry.leader_slot = slot;
     entry.is_thread = false;
+    entry.tid = entry.pid;
     entry.cr3_phys = new_cr3;
 }
 

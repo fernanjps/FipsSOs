@@ -105,9 +105,6 @@ pub fn try_mmap_regular_file(
                 return Some(Err(e));
             }
         }
-        if is_fixed && !is_fixed_noreplace {
-            let _ = unmap_user_pages(addr, len);
-        }
         let mapped = crate::vfs::page_cache::map_file_shared(
             target_vaddr,
             len,

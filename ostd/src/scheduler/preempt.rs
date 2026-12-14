@@ -176,6 +176,7 @@ pub fn spawn_smp_clone_task(
         dst.ticks = 0;
         dst.switches = 0;
         dst.pending_signals = 0;
+        dst.rt_repeats = [0; 33];
         dst.blocked_signals = p_blocked;
         dst.caught_sig_mask = caught_mask;
         dst.ignored_sig_mask = ignored_mask;
@@ -284,6 +285,7 @@ pub fn spawn_smp_exec_task(
         dst.ticks = 0;
         dst.switches = 0;
         dst.pending_signals = 0;
+        dst.rt_repeats = [0; 33];
         dst.blocked_signals = p_blocked;
         dst.caught_sig_mask = caught_mask;
         dst.ignored_sig_mask = ignored_mask;

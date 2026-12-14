@@ -97,7 +97,7 @@ pub fn sys_futex(
                 return SyscallAction::Continue((-22i64) as u64);
             }
             match FutexWord::lookup(uaddr, private) {
-                Ok(word) => SyscallAction::Continue(futex_wake(&word, val, bitset) as u64),
+                Ok(word) => SyscallAction::Continue(futex_wake(&word, val, bitset).map_or_else(|e| e as u64, |n| n as u64)),
                 Err(err) => SyscallAction::Continue(err as u64),
             }
         }

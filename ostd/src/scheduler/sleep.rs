@@ -30,6 +30,7 @@ pub enum SleepKind {
     RetryIo {
         epoch: u64,
         poll_deadline: Option<u64>,
+        restartable: bool,
         select_timeval: u64,
     },
 }
@@ -73,25 +74,25 @@ impl Sleep {
     }
 
     pub const fn retry_io(deadline: u64, epoch: u64) -> Self {
+        Self::retry_read_or_io(deadline, epoch, None)
+    }
+
+    /// TTY reads need their original start tick for VTIME. Its presence
+    /// does not turn read/readv into non-restartable polling operations.
+    pub const fn retry_read_or_io(deadline: u64, epoch: u64, start: Option<u64>) -> Self {
         Self {
             deadline,
             kind: SleepKind::RetryIo {
                 epoch,
-                poll_deadline: None,
+                poll_deadline: start,
+                restartable: true,
                 select_timeval: 0,
             },
         }
     }
 
     pub const fn retry_poll(deadline: u64, epoch: u64, expires_tick: u64) -> Self {
-        Self {
-            deadline,
-            kind: SleepKind::RetryIo {
-                epoch,
-                poll_deadline: Some(expires_tick),
-                select_timeval: 0,
-            },
-        }
+        Self::retry_select(deadline, epoch, expires_tick, 0)
     }
 
     pub const fn retry_select(deadline: u64, epoch: u64, expires_tsc: u64, timeval: u64) -> Self {
@@ -100,6 +101,7 @@ impl Sleep {
             kind: SleepKind::RetryIo {
                 epoch,
                 poll_deadline: Some(expires_tsc),
+                restartable: false,
                 select_timeval: timeval,
             },
         }
@@ -268,30 +270,24 @@ pub(super) fn finish(sleep: Option<Sleep>, ctx: &mut UserCpuContext) {
                 ctx.tf.rax = (-4i64) as u64; // -EINTR
             }
             SleepKind::WaitChild | SleepKind::RetryIo { .. } => {
-                if !has_pending_caught_signal() {
-                    if let SleepKind::RetryIo {
-                        poll_deadline: Some(deadline),
-                        ..
-                    } = sleep.kind
-                    {
+                let interrupted = has_pending_caught_signal();
+                let restartable = matches!(sleep.kind, SleepKind::WaitChild
+                    | SleepKind::RetryIo { restartable: true, .. });
+                let restart = interrupted && restartable
+                    && super::signals::peek_caught_signal_flags(super::active_slot())
+                        & crate::arch::sigframe::SA_RESTART != 0;
+                if !interrupted || restart {
+                    if let SleepKind::RetryIo { poll_deadline: Some(deadline), .. } = sleep.kind {
                         let tf = &ctx.tf;
                         let call = [tf.rip, tf.rsp, tf.rax, tf.rdi, tf.rsi, tf.rdx];
                         POLL_RETRIES.lock()[super::active_slot() as usize] = Some((call, deadline));
                     }
-                    // SYSCALL is two bytes. Keep RAX and all six argument registers for retry.
+                    // Keep RAX and the argument registers. If interrupted, the
+                    // signal frame must contain the RIP of the SYSCALL itself.
                     ctx.tf.rip -= 2;
-                    return;
-                }
-                // Check POSIX SA_RESTART for restartable blocking syscalls (wait4, blocking pipe/TTY I/O without poll timeout).
-                let is_poll_or_select = matches!(
-                    sleep.kind,
-                    SleepKind::RetryIo { poll_deadline: Some(_), .. }
-                        | SleepKind::RetryIo { select_timeval: 1.., .. }
-                );
-                let sa_flags = super::signals::peek_caught_signal_flags(super::active_slot());
-                if !is_poll_or_select && (sa_flags & crate::arch::sigframe::SA_RESTART) != 0 {
-                    // Restart syscall seamlessly once rt_sigreturn restores this context.
-                    ctx.tf.rip -= 2;
+                    if !interrupted {
+                        return;
+                    }
                 } else {
                     // A signal handler must save the post-syscall RIP and the EINTR result.
                     if let SleepKind::RetryIo { poll_deadline: Some(deadline), select_timeval, .. } = sleep.kind {

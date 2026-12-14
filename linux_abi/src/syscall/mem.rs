@@ -48,6 +48,7 @@ pub fn sys_brk(new_addr: u64) -> i64 {
             return expand_user_brk(0) as i64;
         }
     }
+    let _vm = crate::vfs::page_cache::lock_vm_operations();
     let updated_brk = expand_user_brk(new_addr);
     if new_addr != 0 {
         crate::container::refresh_current_container_pages();
@@ -204,18 +205,20 @@ pub fn sys_mremap(
     };
 
     let _vm = crate::vfs::page_cache::lock_vm_operations();
+    if let Some(dst) = fixed_target {
+        let old_end = old_addr + old_size as u64;
+        if dst < old_end && old_addr < dst + new_size as u64 {
+            return -22;
+        }
+        if crate::vfs::page_cache::overlaps_shared_file(
+            ostd::mm::active_vm_space_token(), dst, new_size,
+        ) {
+            return -22;
+        }
+    }
     if new_size > old_size {
         let extra_pages = new_size.div_ceil(4096).saturating_sub(old_size.div_ceil(4096));
         if let Err(e) = crate::container::check_and_reserve_cgroup_pages(extra_pages) {
-            return e;
-        }
-    }
-    if let Some(dst) = fixed_target {
-        if let Err(e) = crate::vfs::page_cache::unmap_shared_range(
-            ostd::mm::active_vm_space_token(),
-            dst,
-            new_size,
-        ) {
             return e;
         }
     }

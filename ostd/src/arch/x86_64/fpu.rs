@@ -114,11 +114,11 @@ impl FpuState {
     }
 
     pub(crate) fn valid_user_image(&self) -> bool {
-        let states = u64::from_le_bytes(self.0[512..520].try_into().unwrap());
-        let mask = u64::from(__FIPSOS_XCR0_LO.load(Ordering::Acquire));
-        states & !mask == 0
-            && self.0[520..576].iter().all(|&byte| byte == 0)
-            && self.mxcsr() & !MXCSR_MASK.load(Ordering::Acquire) == 0
+        super::fp_image::valid_user_image(
+            &self.0,
+            __FIPSOS_XCR0_LO.load(Ordering::Acquire),
+            MXCSR_MASK.load(Ordering::Acquire),
+        )
     }
 
     /// Reads the saved 32-bit `MXCSR` field from bytes `24..28` of the FPU save area.

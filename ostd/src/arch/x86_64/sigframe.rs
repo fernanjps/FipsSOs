@@ -149,7 +149,7 @@ impl LinuxMContext64 {
     }
 }
 
-/// Linux x86_64 `ucontext_t` (`424` bytes matching glibc/musl offsets up through `uc_sigmask`).
+/// Linux x86_64 `ucontext_t` (`304` bytes including the kernel 8-byte `uc_sigmask`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LinuxUContext64 {
@@ -158,7 +158,6 @@ pub struct LinuxUContext64 {
     pub uc_stack: LinuxStackT,
     pub uc_mcontext: LinuxMContext64,
     pub uc_sigmask: u64,
-    pub _uc_sigmask_ext: [u64; 15],
 }
 
 impl LinuxUContext64 {
@@ -169,7 +168,6 @@ impl LinuxUContext64 {
             uc_stack: LinuxStackT { ss_sp: 0, ss_flags: 0, _pad: 0, ss_size: 0 },
             uc_mcontext: LinuxMContext64::zeroed(),
             uc_sigmask: 0,
-            _uc_sigmask_ext: [0; 15],
         }
     }
 }
@@ -181,7 +179,7 @@ impl LinuxUContext64 {
 pub struct LinuxRtSigFrame {
     pub uc: LinuxUContext64,
     pub info: [u8; 128],
-    pub _pad_fp: [u8; 24],
+    pub _pad_fp: [u8; 16],
     pub fpstate: FpuState,
 }
 
@@ -191,9 +189,9 @@ const _: () = assert!(size_of::<LinuxMContext64>() == 256);
 const _: () = assert!(offset_of!(LinuxUContext64, uc_stack) == 16);
 const _: () = assert!(offset_of!(LinuxUContext64, uc_mcontext) == 40);
 const _: () = assert!(offset_of!(LinuxUContext64, uc_sigmask) == 296);
-const _: () = assert!(size_of::<LinuxUContext64>() == 424);
-const _: () = assert!(offset_of!(LinuxRtSigFrame, info) == 424);
-const _: () = assert!(offset_of!(LinuxRtSigFrame, fpstate) == 576);
+const _: () = assert!(size_of::<LinuxUContext64>() == 304);
+const _: () = assert!(offset_of!(LinuxRtSigFrame, info) == 304);
+const _: () = assert!(offset_of!(LinuxRtSigFrame, fpstate) == 448);
 const _: () = assert!(offset_of!(LinuxRtSigFrame, fpstate) % 64 == 0);
 
 // Linux x86_64 gregset_t indices (`REG_R8..REG_CR2`).
@@ -251,7 +249,7 @@ fn setup_sigframe(
     };
     let frame_addr = stack_top.checked_sub(frame_size as u64)? & !0x3Fu64;
     let sig_rsp = frame_addr.checked_sub(8)?;
-    if use_alt && sig_rsp < alt_stack.sp {
+    if (use_alt || alt_stack.contains_sp(orig_rsp)) && sig_rsp < alt_stack.sp {
         return None;
     }
     if sig_rsp < crate::mm::USER_SPACE_LOW_BASE || !is_canonical_user_addr(frame_addr + frame_size as u64) {
@@ -307,7 +305,7 @@ fn setup_sigframe(
     let mut sigframe = LinuxRtSigFrame {
         uc,
         info: [0u8; 128],
-        _pad_fp: [0u8; 24],
+        _pad_fp: [0u8; 16],
         fpstate: orig_ctx.fpu,
     };
     sigframe.info[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
@@ -406,7 +404,9 @@ pub fn restore_rt_sigframe(user_rsp: u64) -> Result<Box<UserCpuContext>, i64> {
     let mut fpu = FpuState::new();
     let fpregs_ptr = uc.uc_mcontext.fpregs;
     if fpregs_ptr != 0 {
-        if fpregs_ptr < crate::mm::USER_SPACE_LOW_BASE || !is_canonical_user_addr(fpregs_ptr) {
+        if fpregs_ptr & 63 != 0 || fpregs_ptr < crate::mm::USER_SPACE_LOW_BASE
+            || !is_canonical_user_addr(fpregs_ptr)
+        {
             return Err(-14);
         }
         let fpu_raw: &mut [u8] = unsafe {

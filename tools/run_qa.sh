@@ -4,14 +4,14 @@ export PATH="$HOME/.cargo/bin:/sbin:/usr/sbin:$PATH"
 
 mkdir -p build
 
-run_v9101_matrix() {
+run_matrix() {
+    local version=$1
+    shift
     local test id log rc=0
-    for test in v910_net_tcp_posix v99_storage_vfs_posix v98_mm_fd_hardening \
-                v96_alpine_netsurf v88_git_posix_compat v87_docker_firewall_panel \
-                v84_pty_termios_interactive; do
+    for test in "$@"; do
         id=${test%%_*}
-        log="build/v9101_qemu_$id.log"
-        if env PROFILE=release "FIPSOS_${id^^}_LOG_PREFIX=v9101_$id" python3 -u "test_$test.py" > "$log" 2>&1; then
+        log="build/${version}_qemu_$id.log"
+        if env PROFILE=release PYTHONOPTIMIZE=0 "FIPSOS_${id^^}_LOG_PREFIX=${version}_$id" python3 -u "test_$test.py" > "$log" 2>&1; then
             echo "[PASS] $test"
         else
             tail -n 25 "$log"
@@ -21,26 +21,48 @@ run_v9101_matrix() {
     return "$rc"
 }
 
+run_v9101_matrix() {
+    run_matrix v9101 v910_net_tcp_posix v99_storage_vfs_posix v98_mm_fd_hardening \
+        v96_alpine_netsurf v88_git_posix_compat v87_docker_firewall_panel v84_pty_termios_interactive
+}
+
+run_v9111_matrix() {
+    run_matrix v9111 v911_linux_concurrency_elf v910_net_tcp_posix v99_storage_vfs_posix \
+        v98_mm_fd_hardening v97_security_ring0_hardening v96_alpine_netsurf \
+        v88_git_posix_compat v85_desktop_pty_hda v84_pty_termios_interactive
+}
+
+if [[ "${1:-}" == "--v9111-matrix" ]]; then
+    run_v9111_matrix
+    exit 0
+fi
+
 if [[ "${1:-}" == "--v9101-matrix" ]]; then
     run_v9101_matrix
     exit 0
 fi
 
-make qa-fast > build/v9101_qa_fast.log 2>&1
+make qa-fast > build/v9111_qa_fast.log 2>&1
 if [[ "${1:-}" == "--fast" ]]; then
-    tail -n 25 build/v9101_qa_fast.log
+    tail -n 25 build/v9111_qa_fast.log
     exit 0
 fi
 
-make -j4 PROFILE=release usb-slim > build/v9101_usb_slim.log 2>&1
-tar tf build/initramfs.tar > build/v9101_slim_entries.log
-if grep -E 'probe|sample_tool|avatar_cpp|fips_sdk_demo|c_std_app|benchmark_simd' build/v9101_slim_entries.log; then exit 1; fi
-make -j4 PROFILE=release usb > build/v9101_usb_release.log 2>&1
-tar tf build/initramfs.tar > build/v9101_full_entries.log
-grep -qx bin/v99_storage_vfs_probe.elf build/v9101_full_entries.log
-make netsurf_disk > build/v9101_netsurf_disk.log 2>&1
+make -j4 PROFILE=release usb-slim > build/v9111_usb_slim.log 2>&1
+tar tf build/initramfs.tar > build/v9111_slim_entries.log
+if grep -E 'probe|sample_tool|avatar_cpp|fips_sdk_demo|c_std_app|benchmark_simd' build/v9111_slim_entries.log; then exit 1; fi
+make -j4 PROFILE=release usb > build/v9111_usb_release.log 2>&1
+tar tf build/initramfs.tar > build/v9111_full_entries.log
+grep -qx bin/v99_storage_vfs_probe.elf build/v9111_full_entries.log
+make netsurf_disk > build/v9111_netsurf_disk.log 2>&1
 export PROFILE=release
-grep -qx bin/v910_net_posix_probe.elf build/v9101_full_entries.log
+grep -qx bin/v910_net_posix_probe.elf build/v9111_full_entries.log
+if [[ "${1:-}" == "--v9111" ]]; then
+    grep -qx bin/v911_linux_concurrency_probe.elf build/v9111_full_entries.log
+    run_v9111_matrix
+    echo "[PASS] v9.11.1 release matrix (9/9)"
+    exit 0
+fi
 if [[ "${1:-}" == "--v9101" ]]; then
     run_v9101_matrix
     echo "[PASS] v9.10.1 release matrix (7/7)"

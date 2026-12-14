@@ -153,8 +153,8 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
     let is_inplace_exec = ostd::scheduler::is_slot_smp_task(pre_exec_slot);
     let is_vfork_child = ostd::scheduler::is_slot_vfork_child(pre_exec_slot);
     let needs_dethread = is_inplace_exec
-        && !is_vfork_child
-        && ostd::scheduler::exec_resources_shared(pre_exec_slot, parent_token);
+        && (ostd::scheduler::is_active_slot_thread()
+            || (!is_vfork_child && ostd::scheduler::exec_resources_shared(pre_exec_slot, parent_token)));
 
     let child_token: VmSpaceToken = if is_inplace_exec {
         match create_process_vm_space() {
@@ -217,7 +217,7 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
     // Point of no return: the new image is fully loaded. Release VT ownership and swap slot state.
     ostd::fb_console::release_vt_graphics_for_slot(pre_exec_slot);
     if is_inplace_exec {
-        if needs_dethread {
+        if needs_dethread || ostd::scheduler::slot_fd_owner(pre_exec_slot) != pre_exec_slot {
             let pre_owner = ostd::scheduler::slot_fd_owner(pre_exec_slot);
             if pre_owner != pre_exec_slot {
                 let root = get_process_root(pre_owner);
@@ -231,10 +231,12 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
                 set_process_container_id(pre_exec_slot, cid);
                 super::musl_compat::clone_slot_umask(pre_owner, pre_exec_slot);
             }
-            ostd::scheduler::reap::de_thread_for_exec(
-                ostd::scheduler::active_pid(),
-                pre_exec_slot,
-            );
+            if needs_dethread {
+                ostd::scheduler::reap::de_thread_for_exec(
+                    ostd::scheduler::active_pid(),
+                    pre_exec_slot,
+                );
+            }
             ostd::scheduler::promote_slot_as_process_leader(pre_exec_slot, child_cr3);
         } else {
             ostd::scheduler::set_slot_vm_space(pre_exec_slot, child_token);
@@ -244,15 +246,15 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
         ostd::scheduler::reset_sigactions_for_exec(pre_exec_slot);
         let _ = ostd::arch::syscall::set_user_fs_base_checked(0);
         let _ = ostd::scheduler::set_active_clear_tid(0);
-        if is_vfork_child {
-            // Wake vfork parent now that this child has switched to its own isolated VM space.
-            ostd::scheduler::release_vfork_parent(pre_exec_slot);
-        }
         if parent_cr3 != ostd::mm::master_kernel_cr3()
             && !ostd::scheduler::is_vm_space_referenced(parent_token)
         {
             crate::vfs::page_cache::cleanup_process_mappings(parent_token);
             let _ = destroy_process_vm_space_token(parent_token);
+        }
+        if is_vfork_child {
+            // Wake vfork parent now that this child has switched to its own isolated VM space.
+            ostd::scheduler::release_vfork_parent(pre_exec_slot);
         }
         set_active_program_name(resolved);
         let _ = super::cap_sys::on_exec_slot(pre_exec_slot, pre_exec_slot);

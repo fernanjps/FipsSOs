@@ -154,7 +154,6 @@ impl Elf64Loader {
         };
 
         let mut protections: Vec<(u64, u64, u32)> = Vec::new();
-        let mut previous_end = 0u64;
         let mut executable_entry = false;
         let mut segments_loaded = 0usize;
         let mut total_mapped_bytes = 0usize;
@@ -176,10 +175,6 @@ impl Elf64Loader {
             let end = p_vaddr
                 .checked_add(p_memsz as u64)
                 .ok_or(ElfError::SegmentOutOfBounds)?;
-            if p_vaddr < previous_end {
-                return Err(ElfError::SegmentOutOfBounds);
-            }
-            previous_end = end;
             executable_entry |= executable && (p_vaddr..end).contains(&entry_point);
 
             let seg_start_pg = p_vaddr & !0xFFF;
@@ -269,13 +264,13 @@ impl Elf64Loader {
                 .min(max_vaddr)
                 & !0xFFF;
             if relro_end > relro_start {
-                let _ = protect_user_segment(
+                protect_user_segment(
                     relro_start,
                     (relro_end - relro_start) as usize,
                     true,
                     false,
                     false,
-                );
+                ).map_err(ElfError::MappingFailed)?;
             }
         }
 

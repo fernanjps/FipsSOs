@@ -2,6 +2,7 @@ pub mod acpi_tables;
 pub mod audio;
 pub mod entropy;
 pub mod exec_stack;
+mod fp_image;
 pub mod fpu;
 pub mod gdt;
 pub mod idt;

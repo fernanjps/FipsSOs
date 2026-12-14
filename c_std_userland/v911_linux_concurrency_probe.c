@@ -20,6 +20,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -27,6 +28,8 @@ extern char **environ;
 #ifndef FUTEX_WAIT
 #define FUTEX_WAIT 0
 #define FUTEX_WAKE 1
+#define FUTEX_REQUEUE 3
+#define FUTEX_CMP_REQUEUE 4
 #define FUTEX_PRIVATE_FLAG 128
 #endif
 #ifndef MAP_FIXED_NOREPLACE
@@ -42,7 +45,7 @@ extern char **environ;
 #define SA_RESTORER 0x04000000UL
 #endif
 
-#define NUM_PROCS 48
+#define NUM_PROCS 68
 #define NUM_THREADS 8
 #define RT_SIG_TEST 34
 #define RT_SIG_MASK_TEST 35
@@ -91,6 +94,7 @@ __asm__(
 "    syscall\n"
 );
 
+extern int v9111_vm_edges(void);
 extern int v911_run_exec_child_mode(int argc, char **argv);
 extern int v911_test_3_exec_mmap_and_posix(void);
 
@@ -100,9 +104,10 @@ static int fail(const char *msg) {
     return 1;
 }
 
-/* ==================== TEST 1: >48 concurrent tasks + futex + wait4 ==================== */
+/* ==================== TEST 1: 68 concurrent tasks + futex + wait4 ==================== */
 struct shared_sync {
     uint32_t go;
+    uint32_t moved;
     uint32_t ready_cnt;
     uint32_t done_cnt;
 };
@@ -161,11 +166,19 @@ static int test_1_scalability_and_futex(void) {
         syscall(SYS_futex, &sh->go, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
         for (int i = 0; i < NUM_PROCS; i++) wait4(pids[i], NULL, 0, NULL);
         munmap(sh, 4096);
-        return fail("not all 48 children reached futex wait concurrently");
+        return fail("not all 68 children reached futex wait concurrently");
     }
 
     __atomic_store_n(&sh->go, 1, __ATOMIC_RELEASE);
+    /* Compare against a mismatched value first, then transfer in both directions. */
+    long bad = syscall(SYS_futex, &sh->go, FUTEX_CMP_REQUEUE, 0, INT_MAX, &sh->moved, 0);
+    int cmp_errno = errno;
+    long moved = syscall(SYS_futex, &sh->go, FUTEX_CMP_REQUEUE, 0, INT_MAX, &sh->moved, 1);
+    long back = syscall(SYS_futex, &sh->moved, FUTEX_REQUEUE, 0, INT_MAX, &sh->go, 0);
     long woken = syscall(SYS_futex, &sh->go, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    syscall(SYS_futex, &sh->moved, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    if (bad != -1 || cmp_errno != EAGAIN || moved <= 0 || moved != back || woken != moved)
+        return fail("FUTEX_CMP_REQUEUE / FUTEX_REQUEUE roundtrip failed");
     if (woken < 0) {
         munmap(sh, 4096);
         return fail("FUTEX_WAKE failed");
@@ -187,7 +200,7 @@ static int test_1_scalability_and_futex(void) {
     }
     if (__atomic_load_n(&sh->done_cnt, __ATOMIC_ACQUIRE) != NUM_PROCS) {
         munmap(sh, 4096);
-        return fail("done_cnt != 48 after futex wake");
+        return fail("done_cnt != 68 after futex wake");
     }
 
     /* Timed futex wait -> ETIMEDOUT */
@@ -242,6 +255,7 @@ static int test_1_scalability_and_futex(void) {
 
 /* ==================== TEST 2: CLONE_VFORK (posix_spawn) + RT signals + sigaltstack ==================== */
 static unsigned char g_alt_stack[16384] __attribute__((aligned(16)));
+static volatile int g_rt_count = 0;
 static volatile int g_rt_sig_seen = 0;
 static volatile int g_rt_si_signo = 0;
 static volatile int g_rt_on_altstack = 0;
@@ -251,7 +265,11 @@ static void rt_sig_handler(int sig, siginfo_t *info, void *uctx) {
     uintptr_t sp = (uintptr_t)&local_var;
     uintptr_t lo = (uintptr_t)g_alt_stack;
     uintptr_t hi = lo + sizeof(g_alt_stack);
-    (void)uctx;
+    const ucontext_t *uc = uctx;
+    if ((uintptr_t)info != (uintptr_t)uctx + 304 ||
+        !uc->uc_mcontext.fpregs || ((uintptr_t)uc->uc_mcontext.fpregs & 63))
+        return;
+    ++g_rt_count;
     g_rt_sig_seen = sig;
     g_rt_si_signo = info ? info->si_signo : -1;
     g_rt_on_altstack = (sp >= lo && sp < hi) ? 1 : 0;
@@ -279,7 +297,88 @@ static int sigmask_thread_fn(void *arg) {
     return 0;
 }
 
+static int vfork_child(void *arg) {
+    int sig = (int)(uintptr_t)arg;
+    if (sig) {
+        syscall(SYS_kill, syscall(SYS_getpid), sig);
+        return 99;
+    }
+    return 23;
+}
+
+static int exec_from_worker(void *arg) {
+    (void)arg;
+    char *args[] = {"/bin/v911_linux_concurrency_probe.elf", "--new-leader", NULL};
+    syscall(SYS_execve, args[0], args, NULL);
+    syscall(SYS_exit_group, 91);
+    return 91;
+}
+
+static int check_exec_from_worker(void) {
+    pid_t pid = fork();
+    if (pid < 0) return fail("fork for de_thread");
+    if (pid == 0) {
+        void *stack = mmap(NULL, 32768, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (stack == MAP_FAILED) _exit(92);
+        unsigned long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+        if (__v911_spawn_thread(flags, (char *)stack + 32768, NULL, NULL, 0, exec_from_worker, NULL) <= 0)
+            _exit(93);
+        struct timespec delay = {5, 0};
+        syscall(SYS_nanosleep, &delay, NULL);
+        _exit(94);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 37)
+        return fail("exec from non-leader failed");
+    return 0;
+}
+
+static int check_restart_and_reset(void) {
+    int fds[2], st = 0;
+    if (pipe(fds)) return fail("pipe for SA_RESTART");
+    struct ksigaction act = {
+        .k_handler = (uintptr_t)rt_sig_handler,
+        .k_flags = SA_SIGINFO | SA_RESTORER | SA_RESTART | SA_RESETHAND,
+        .k_restorer = (uintptr_t)__v911_restore_rt,
+    };
+    if (syscall(SYS_rt_sigaction, SIGUSR1, &act, NULL, 8)) return fail("install SA_RESTART");
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    if (pid < 0) return fail("fork for SA_RESTART");
+    if (!pid) {
+        close(fds[0]);
+        usleep(60000);
+        if (kill(parent, SIGUSR1)) _exit(1);
+        usleep(60000);
+        _exit(write(fds[1], "R", 1) == 1 ? 0 : 2);
+    }
+    close(fds[1]);
+    char buf = 0;
+    ssize_t n = read(fds[0], &buf, 1);
+    close(fds[0]);
+    if (waitpid(pid, &st, 0) != pid || st || n != 1 || buf != 'R' ||
+        g_rt_sig_seen != SIGUSR1 || syscall(SYS_rt_sigaction, SIGUSR1, NULL, &act, 8) ||
+        act.k_handler != 0)
+        return fail("SA_RESTART pipe read / SA_RESETHAND");
+    return 0;
+}
+
 static int test_2_vfork_and_rt_signals(void) {
+    /* The parent must retain its CR3 and wait status on every exit path. */
+    void *stack = mmap(NULL, 32768, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack == MAP_FAILED) return fail("vfork stack mmap");
+    const int signals[] = {0, SIGKILL, SIGSEGV};
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
+        int sig = signals[i], status = 0;
+        long pid = __v911_spawn_thread(CLONE_VM | CLONE_VFORK | SIGCHLD,
+            (char *)stack + 32768, NULL, NULL, 0, vfork_child, (void *)(uintptr_t)sig);
+        if (pid <= 0 || waitpid((pid_t)pid, &status, 0) != pid ||
+            (sig ? (!WIFSIGNALED(status) || WTERMSIG(status) != sig)
+                 : (!WIFEXITED(status) || WEXITSTATUS(status) != 23)))
+            return fail("vfork exit/signal status");
+    }
+    munmap(stack, 32768);
+
     /* 2a. posix_spawn("/no/existe") must propagate ENOENT from CLONE_VM|CLONE_VFORK child */
     pid_t sp_pid = -1;
     char *sp_argv[] = {"/no/existe", NULL};
@@ -326,6 +425,32 @@ static int test_2_vfork_and_rt_signals(void) {
         return fail("rt_sigprocmask unblock 34 failed");
     if (g_rt_sig_seen != RT_SIG_TEST || g_rt_si_signo != RT_SIG_TEST || !g_rt_on_altstack)
         return fail("RT signal 34 handler or SA_ONSTACK altstack failed");
+
+    /* Without an enabled altstack SA_ONSTACK uses the ordinary stack. */
+    stack_t disabled = { .ss_flags = SS_DISABLE };
+    if (sigaltstack(&disabled, NULL) != 0) return fail("disable altstack");
+    for (int sig = 32; sig <= 64; sig += 32) {
+        uint64_t bit = UINT64_C(1) << (sig - 1);
+        int before = g_rt_count;
+        struct ksigaction saved = {0};
+        if (syscall(SYS_rt_sigaction, sig, &act, &saved, 8) ||
+            syscall(SYS_rt_sigprocmask, SIG_BLOCK, &bit, NULL, 8))
+            return fail("RT boundary setup");
+        for (int i = 0; i < 2; ++i) {
+            if (syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), sig))
+                return fail("RT boundary enqueue");
+        }
+        if (syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &bit, NULL, 8))
+            return fail("RT boundary unblock");
+        for (int i = 0; i < 4 && g_rt_count < before + 2; ++i)
+            syscall(SYS_gettid);
+        if (g_rt_count != before + 2 || g_rt_sig_seen != sig || g_rt_on_altstack)
+            return fail("RT repetitions or SA_ONSTACK fallback");
+        if (syscall(SYS_rt_sigaction, sig, &saved, NULL, 8))
+            return fail("restore RT boundary handler");
+    }
+
+    if (check_restart_and_reset() || check_exec_from_worker()) return 1;
 
     /* 2c. Per-thread rt_sigprocmask isolation */
     void *tstack = mmap(NULL, 32768, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -382,12 +507,14 @@ static int test_2_vfork_and_rt_signals(void) {
     if (waitpid(p_pipe, &st, 0) != p_pipe || !WIFSIGNALED(st) || WTERMSIG(st) != SIGPIPE)
         return fail("SIGPIPE SIG_DFL did not terminate child with SIGPIPE");
 
-    printf("[v911_probe] PASS 2/3: posix_spawn(ENOENT) + RT sig 34 + sigaltstack + per-thread sigmask + SIGABRT/SIGPIPE\n");
+    printf("[v911_probe] PASS 2/3: vfork + RT 32/34/64 + altstack + restart/reset + de_thread + SIGABRT/SIGPIPE\n");
     fflush(stdout);
     return 0;
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--new-leader") == 0)
+        return syscall(SYS_gettid) == syscall(SYS_getpid) ? 37 : 95;
     if (argc >= 2 && strcmp(argv[1], "--exec-child") == 0) {
         return v911_run_exec_child_mode(argc, argv);
     }
@@ -395,6 +522,7 @@ int main(int argc, char **argv) {
     fflush(stdout);
     if (test_1_scalability_and_futex() != 0) return 1;
     if (test_2_vfork_and_rt_signals() != 0) return 2;
+    if (v9111_vm_edges() != 0) return 3;
     if (v911_test_3_exec_mmap_and_posix() != 0) return 3;
     printf("[v911_probe] ALL 3/3 CHECKS PASSED!\n");
     fflush(stdout);

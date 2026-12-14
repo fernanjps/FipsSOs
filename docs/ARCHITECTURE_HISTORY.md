@@ -702,6 +702,17 @@ La inyección de OOM y el drenaje de 513 referencias se comprobaron por separado
 - **Sonda, Pruebas Host y Suite E2E (`9.11.0-FipSOs`):**
   - Añadidas pruebas unitarias Rust en host `test_v9_11_host.rs` (bitset de 256 slots, particionado hash de 64 buckets de `futex` y `elf::parse`), sonda `/bin/v911_linux_concurrency_probe.elf` (condicionada a `WITH_PROBES=1`, excluida de `usb-slim`) y suite E2E `test_v911_linux_concurrency_elf.py` en QEMU SMP (`PROFILE=release`) confirmando `UsedFr delta = +0 frames` y `QuarantinedFr = 0`.
 
+### FipSOs v9.11.1 — Cierre del Bloque 5 y auditoría de Ring 0
+
+El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de las pruebas.
+
+- El planificador asume la liberación del espacio de direcciones al vincular el proceso. Una máscara de capacidades vacía conserva su valor. La reclamación recorre las cuatro palabras del mapa de 256 slots y limpia los descriptores, las señales y la umask antes de reutilizar el slot.
+- Los futex revalidan la traducción bajo el bloqueo de páginas después de tomar los buckets por índice ascendente. La sonda ejercita 68 procesos, espera con límite de tiempo y traslados de ida y vuelta con y sin comparación.
+- Las señales RT bloqueadas conservan hasta 256 ocurrencias por número e hilo. La siguiente devuelve `EAGAIN`. En x86_64, el desplazamiento de `siginfo_t` desde `ucontext` es de 304 bytes, verificado contra Linux. La restauración controla la alineación de `fpstate`, XCR0, la cabecera XSAVE y los bits permitidos de MXCSR. Se comprueba el límite de la pila alternativa incluso en entregas anidadas.
+- El analizador ELF valida los intervalos de memoria de `PT_LOAD` antes de copiar los segmentos. Se permiten páginas limítrofes compartidas si los bytes no se solapan y se cumple W^X. El crecimiento de `brk` respeta las reservas existentes.
+- `mprotect` materializa las reservas privadas con un registro de cambios. `mremap` conserva datos, páginas inaccesibles y CoW al trasladar un intervalo privado. El origen y el destino se revierten juntos ante un fallo de asignación. El traslado de memoria anónima compartida conserva su identidad. Se rechazan las regiones de dispositivos y los archivos compartidos. `MADV_DONTNEED` retira los marcos sustituidos incluso tras un fallo parcial.
+- `make qa-fast` integra 14 suites, entre ellas `v9111_host_san` con ASan/UBSan y siete pruebas en `test_v9_11_host.rs`. `bash tools/run_qa.sh --v9111` genera las imágenes release, inspecciona el initramfs y ejecuta nueve regresiones QEMU SMP. Las nueve pasaron con `UsedFr delta = +0 frames` y `QuarantinedFr = 0`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

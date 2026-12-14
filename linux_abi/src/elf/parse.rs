@@ -159,6 +159,7 @@ pub fn parse_program_headers(
 
     let mut loads = Vec::new();
     let mut interp: Option<(u64, u64)> = None;
+    let mut previous_end = 0u64;
     let mut relro: Option<(u64, u64)> = None;
     let mut has_crt_reloc = false;
 
@@ -172,6 +173,9 @@ pub fn parse_program_headers(
             PT_GNU_RELRO => {
                 let vaddr = read_u64_le(phdr_bytes, base + 16)?;
                 let memsz = read_u64_le(phdr_bytes, base + 40)?;
+                if relro.is_some() || vaddr.checked_add(memsz).is_none() {
+                    return Err(ElfError::SegmentOutOfBounds);
+                }
                 relro = Some((vaddr, memsz));
             }
             PT_INTERP => {
@@ -192,12 +196,13 @@ pub fn parse_program_headers(
                 let p_vaddr = read_u64_le(phdr_bytes, base + 16)?;
                 let p_filesz = read_u64_le(phdr_bytes, base + 32)?;
                 let p_memsz = read_u64_le(phdr_bytes, base + 40)?;
+                if p_filesz > p_memsz || (p_memsz != 0 && p_vaddr < previous_end) {
+                    return Err(ElfError::SegmentOutOfBounds);
+                }
                 if p_memsz == 0 {
                     continue;
                 }
-                if p_filesz > p_memsz {
-                    return Err(ElfError::SegmentOutOfBounds);
-                }
+                previous_end = p_vaddr.checked_add(p_memsz).ok_or(ElfError::SegmentOutOfBounds)?;
                 if (p_vaddr & 0xFFF) != (p_offset & 0xFFF) {
                     return Err(ElfError::MappingFailed(
                         "Segmento PT_LOAD desalineado respecto a pagina 4 KiB",

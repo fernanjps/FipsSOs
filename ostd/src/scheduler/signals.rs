@@ -118,7 +118,7 @@ pub fn set_sigaction_spec(pid: u64, signum: usize, spec: SigActionSpec) -> Resul
     let first_idx = table
         .iter()
         .position(|e| {
-            (e.pid == pid || (pid < MAX_PROCESSES as u64 && e.slot == pid))
+            e.pid == pid
                 && e.state != TaskSlotState::Free
         })
         .ok_or(-3i32)?;
@@ -126,7 +126,7 @@ pub fn set_sigaction_spec(pid: u64, signum: usize, spec: SigActionSpec) -> Resul
     let bit = sig_bit(signum);
 
     for (idx, entry) in table.iter_mut().enumerate() {
-        if (entry.pid == pid || (pid < MAX_PROCESSES as u64 && entry.slot == pid))
+        if entry.pid == pid
             && entry.state != TaskSlotState::Free
         {
             actions[idx][signum - 1] = spec;
@@ -137,6 +137,9 @@ pub fn set_sigaction_spec(pid: u64, signum: usize, spec: SigActionSpec) -> Resul
                 entry.caught_sig_mask &= !bit;
                 entry.ignored_sig_mask |= bit;
                 entry.pending_signals &= !bit;
+                if signum >= 32 {
+                    entry.rt_repeats[signum - 32] = 0;
+                }
             } else {
                 entry.caught_sig_mask &= !bit;
                 entry.ignored_sig_mask &= !bit;
@@ -153,7 +156,7 @@ pub fn get_sigaction_spec(pid: u64, signum: usize) -> SigActionSpec {
     }
     let table = SCHEDULER_LOCK.lock();
     let Some(idx) = table.iter().position(|e| {
-        (e.pid == pid || (pid < MAX_PROCESSES as u64 && e.slot == pid))
+        e.pid == pid
             && e.state != TaskSlotState::Free
     }) else {
         return SigActionSpec::default();
@@ -284,7 +287,11 @@ pub fn sigaltstack_for_slot(
             if ss.size < SignalAltStack::MINSIGSTKSZ {
                 return Err(-12); // -ENOMEM
             }
-            if ss.sp == 0 || !crate::arch::x86_64::exec_stack::is_canonical_user_addr(ss.sp) {
+            if ss.sp < crate::mm::USER_SPACE_LOW_BASE
+                || ss.sp.checked_add(ss.size).is_none_or(|end| {
+                    !crate::arch::x86_64::exec_stack::is_canonical_user_addr(end)
+                })
+            {
                 return Err(-14); // -EFAULT
             }
             entry.alt_stack = SignalAltStack { sp: ss.sp, flags: 0, size: ss.size };
@@ -374,6 +381,12 @@ fn deliver_to_table_index(
     let unblocked = sig == 9 || (blocked & bit) == 0;
     let fatal_now = sig == 9 || (!is_caught && !is_ignored && is_default_fatal_signal(sig) && unblocked);
 
+    // kill/tgkill carry no payload here. Count additional occurrences of
+    // each pending RT number under the same lock as the per-thread bitmap.
+    if sig >= 32 && table[i].pending_signals & bit != 0 {
+        let count = &mut table[i].rt_repeats[sig - 32];
+        *count = count.checked_add(1).ok_or(-11i64)?;
+    }
     if state == TaskSlotState::Starting {
         if fatal_now {
             set_fatal_signal(target_slot, sig as u8);
@@ -424,7 +437,7 @@ pub fn send_signal(pid: u64, sig: usize) -> Result<(), i64> {
     let table = SCHEDULER_LOCK.lock();
     let live = |e: &ProcessSlotDescriptor| !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited);
     let matches_proc = |e: &ProcessSlotDescriptor| {
-        live(e) && (e.pid == pid || (pid < MAX_PROCESSES as u64 && e.slot == pid))
+        live(e) && e.pid == pid
     };
 
     // POSIX process-directed delivery: prefer leader if unblocked, then any unblocked thread, then leader.
@@ -518,7 +531,11 @@ fn pop_sig_from_table(
     drop(actions);
 
     let entry = &mut table[idx];
-    entry.pending_signals &= !bit;
+    if sig >= 32 && entry.rt_repeats[sig - 32] != 0 {
+        entry.rt_repeats[sig - 32] -= 1;
+    } else {
+        entry.pending_signals &= !bit;
+    }
     let old_mask = entry.saved_poll_mask.take().unwrap_or(entry.blocked_signals);
     let nodefer = (spec.flags & SA_NODEFER) != 0;
     let extra = if nodefer { spec.mask } else { spec.mask | bit };

@@ -398,6 +398,14 @@ pub fn reclaim_orphans() {
 mod writeback;
 pub use writeback::{sync_all_dirty, sync_range};
 
+/// Fixed anonymous moves cannot discard dirty file mappings without writeback.
+pub(crate) fn overlaps_shared_file(cr3: VmSpaceToken, addr: u64, len: usize) -> bool {
+    let end = addr + len as u64;
+    PAGE_CACHE.lock().mappings.iter().any(|m| {
+        m.cr3 == cr3 && addr < m.vaddr + m.len as u64 && m.vaddr < end
+    })
+}
+
 /// Unmaps shared and ordinary PTEs in the range, harvesting dirty bits as the leaves are removed.
 pub fn unmap_shared_range(cr3: VmSpaceToken, addr: u64, len: usize) -> Result<bool, i64> {
     let end = addr + (len.div_ceil(PAGE_SIZE) * PAGE_SIZE) as u64;

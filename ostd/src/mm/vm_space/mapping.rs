@@ -480,7 +480,7 @@ pub fn protect_user_segment(
         if res.is_ok() && !cow_oom {
             for addr in addresses {
                 if !effective_readable
-                    && unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, addr) }.is_none()
+                    && unsafe { lookup_existing_user_4k_leaf(addr) }.is_none()
                 {
                     continue;
                 }

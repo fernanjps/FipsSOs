@@ -259,14 +259,9 @@ pub fn read_all_by_path(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
 
 pub(super) fn pipe_retry_action(rc: i64, epoch: u64, start: Option<u64>) -> SyscallAction {
     if rc == fs::PIPE_RETRY_SENTINEL as i64 {
-        if ostd::scheduler::has_pending_caught_signal() {
-            return SyscallAction::Continue((-4i64) as u64); // -EINTR
-        }
+        // Sleep::finish also handles a signal already pending before park.
         let deadline = ostd::arch::idt::timer_ticks().saturating_add(2);
-        let sleep = match start {
-            Some(tick) => ostd::scheduler::Sleep::retry_poll(deadline, epoch, tick),
-            None => ostd::scheduler::Sleep::retry_io(deadline, epoch),
-        };
+        let sleep = ostd::scheduler::Sleep::retry_read_or_io(deadline, epoch, start);
         return SyscallAction::Sleep(sleep);
     }
     SyscallAction::Continue(rc as u64)

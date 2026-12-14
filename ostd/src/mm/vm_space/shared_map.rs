@@ -23,6 +23,20 @@ pub fn map_shared_frames_to_user(
     executable: bool,
     may_write: bool,
 ) -> Result<VirtAddr, &'static str> {
+    map_shared_frames_at(target_vaddr, frames, writable, executable, may_write, 0)
+}
+
+// Distinguish anonymous shared pages from page-cache, capability and device VMOs.
+pub(super) const PTE_SHARED_ANON: u64 = 1 << 55;
+
+fn map_shared_frames_at(
+    target_vaddr: VirtAddr,
+    frames: &[Arc<VmFrame>],
+    writable: bool,
+    executable: bool,
+    may_write: bool,
+    kind: u64,
+) -> Result<VirtAddr, &'static str> {
     if frames.is_empty() {
         return Err("Lista vacia de marcos compartidos");
     }
@@ -60,7 +74,7 @@ pub fn map_shared_frames_to_user(
         return Err("Rango compartido fuera del espacio de usuario");
     }
     let cr3 = active_cr3();
-    let limits = if may_write { 0 } else { PTE_CAP_RO };
+    let limits = kind | if may_write { 0 } else { PTE_CAP_RO };
     let (installed, replaced) = with_active_vm_space(|space| {
         let (installed, replaced) =
             install_shared_pages(user_base, frames.iter().map(|f| f.paddr()), writable, executable, limits);
@@ -105,7 +119,7 @@ pub fn map_shared_anonymous_user_memory_at(
             .map_err(|_| "Sin marcos fisicos para MAP_SHARED|MAP_ANONYMOUS")?;
         frames.push(Arc::new(frame));
     }
-    map_shared_frames_to_user(target_vaddr, &frames, writable, executable, true)
+    map_shared_frames_at(target_vaddr, &frames, writable, executable, true, PTE_SHARED_ANON)
 }
 
 // Software bits on 4 KiB leaf entries, copied intact for PTE_SHARED on fork.

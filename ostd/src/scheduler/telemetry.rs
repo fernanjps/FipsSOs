@@ -22,31 +22,8 @@ static CLEANING_SLOTS: [AtomicU64; SLOT_BITSET_WORDS] =
     [const { AtomicU64::new(0) }; SLOT_BITSET_WORDS];
 static SLOT_TICKS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
-/// Tests whether `slot` bit is set in a 256-slot `SlotBitset`.
-#[inline]
-pub const fn slot_bitset_contains(mask: &SlotBitset, slot: u64) -> bool {
-    let idx = slot as usize;
-    if idx >= MAX_PROCESSES {
-        return false;
-    }
-    (mask[idx >> 6] & (1u64 << (idx & 63))) != 0
-}
-
-/// Returns `true` if every bit in `mask` is zero.
-#[inline]
-pub const fn slot_bitset_is_empty(mask: &SlotBitset) -> bool {
-    (mask[0] | mask[1] | mask[2] | mask[3]) == 0
-}
-
-#[inline]
-fn slot_word_and_bit(slot: u64) -> Option<(usize, u64)> {
-    let idx = slot as usize;
-    if idx < MAX_PROCESSES {
-        Some((idx >> 6, 1u64 << (idx & 63)))
-    } else {
-        None
-    }
-}
+pub use super::slot_bits::{slot_bitset_contains, slot_bitset_is_empty};
+use super::slot_bits::slot_word_and_bit;
 
 pub fn has_reclaimed_slots() -> bool {
     RECLAIMED_SLOTS_MASK

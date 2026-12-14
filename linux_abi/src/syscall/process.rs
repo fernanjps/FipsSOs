@@ -316,9 +316,7 @@ pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, rusage_addr: u
             if (options & WNOHANG) != 0 {
                 return SyscallAction::Continue(0);
             }
-            if ostd::scheduler::has_pending_caught_signal() {
-                return SyscallAction::Continue((-4i64) as u64); // -EINTR
-            }
+            // Handle SA_RESTART in the same path for pre-existing and later signals.
             let deadline = ostd::arch::idt::timer_ticks().saturating_add(5);
             SyscallAction::Sleep(ostd::scheduler::Sleep::wait_child(deadline))
         }

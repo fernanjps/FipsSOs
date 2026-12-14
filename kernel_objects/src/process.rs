@@ -87,6 +87,7 @@ impl Process {
 
     /// Binds this `Process` object to a scheduler slot in `ostd::scheduler`.
     #[inline]
+    /// Transfers VM teardown to the scheduler, including after slot reclamation.
     pub fn bind_slot(&self, slot: u64) {
         self.slot.store(slot, Ordering::Release);
     }
@@ -163,9 +164,7 @@ impl Process {
     pub fn capabilities(&self) -> CapabilityFlags {
         if let Some(slot) = self.slot() {
             let (live_mask, _) = ostd::scheduler::slot_capabilities(slot);
-            if live_mask != 0 {
-                return CapabilityFlags::from_raw(live_mask);
-            }
+            return CapabilityFlags::from_raw(live_mask);
         }
         CapabilityFlags::from_raw(self.capabilities.load(Ordering::Acquire))
     }
@@ -185,6 +184,9 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        if self.slot().is_some() {
+            return;
+        }
         let token = *self.vm_token.lock();
         let phys = token.phys_addr();
         if phys != 0

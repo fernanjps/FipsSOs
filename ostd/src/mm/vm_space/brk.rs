@@ -59,7 +59,9 @@ pub fn expand_user_brk(new_addr: VirtAddr) -> VirtAddr {
     let required_end = (new_addr + (PAGE_SIZE as u64) - 1) & !((PAGE_SIZE as u64) - 1);
     if required_end > mapped_end {
         let delta_bytes = (required_end - mapped_end) as usize;
-        if map_user_segment(mapped_end, delta_bytes, true, false).is_err() {
+        if super::has_user_mapping_overlap(mapped_end, delta_bytes)
+            || map_user_segment(mapped_end, delta_bytes, true, false).is_err()
+        {
             return current;
         }
         let total_mapped = (required_end - brk_base) as usize;
