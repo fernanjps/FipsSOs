@@ -319,6 +319,25 @@ pub fn vfs_rename(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Re
         return Err(-18); // -EXDEV
     }
 
+    let old_fat = crate::fat32::is_fat32_path(&old_p);
+    let new_fat = crate::fat32::is_fat32_path(&new_p);
+    if old_fat && new_fat {
+        if old_p == new_p {
+            return if crate::fat32::stat_path(&old_p).is_some() { Ok(()) } else { Err(-2) };
+        }
+        super::page_cache::flush_fat_path(&old_p);
+        let mut data = crate::fat32::read_file(&old_p).map_err(|_| -2i64)?;
+        super::page_cache::overlay_read(&old_p, 0, &mut data);
+        crate::fat32::write_file(&new_p, &data).map_err(|_| -5i64)?;
+        let _ = crate::fat32::unlink(&old_p);
+        super::page_cache::invalidate_fat_path(&old_p);
+        super::page_cache::invalidate_fat_path(&new_p);
+        return Ok(());
+    }
+    if old_fat != new_fat {
+        return Err(-18); // -EXDEV
+    }
+
     if old_p == new_p {
         return if vfs.path_exists(&old_p) { Ok(()) } else { Err(-2) };
     }

@@ -6,7 +6,7 @@ use alloc::vec;
 use ostd::arch::syscall::write_user_bytes;
 use ostd::mm::{map_anonymous_user_memory_at, protect_user_segment, unmap_user_pages};
 
-use crate::vfs::{VfsDeviceNode, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_WRITE};
+use crate::vfs::{VfsDeviceNode, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
 use super::GLOBAL_VFS;
 
 /// Attempts to map a regular file via `MAP_PRIVATE` or `MAP_SHARED`.
@@ -36,6 +36,7 @@ pub fn try_mmap_regular_file(
     if access == 1 {
         return Some(Err(-13));
     }
+    let readable = (prot & PROT_READ) != 0;
     let writable = (prot & PROT_WRITE) != 0;
     let executable = (prot & PROT_EXEC) != 0;
     let is_fixed = (flags & MAP_FIXED) != 0;
@@ -48,9 +49,24 @@ pub fn try_mmap_regular_file(
                 return Some(Err(e));
             }
         }
-        return crate::vfs::page_cache::map_file_shared(
+        let mapped = crate::vfs::page_cache::map_file_shared(
             target_vaddr, len, writable, executable, write_access.is_ok(), node, offset,
-        );
+        )?;
+        return Some(match mapped {
+            Ok(vaddr) if !readable && !writable && !executable => {
+                if protect_user_segment(vaddr, len, false, false, false).is_err() {
+                    let _ = crate::vfs::page_cache::unmap_shared_range(
+                        ostd::mm::active_vm_space_token(),
+                        vaddr,
+                        len,
+                    );
+                    Err(-12)
+                } else {
+                    Ok(vaddr)
+                }
+            }
+            other => other,
+        });
     }
 
     // MAP_PRIVATE on any regular file (`ext2`, `fat32`, `tarfs`, `diskfs`, RAM VFS):
@@ -92,8 +108,8 @@ pub fn try_mmap_regular_file(
         }
     }
 
-    if !writable || executable {
-        if protect_user_segment(mapped_vaddr, len, writable, executable).is_err() {
+    if !readable || !writable || executable {
+        if protect_user_segment(mapped_vaddr, len, readable, writable, executable).is_err() {
             let _ = unmap_user_pages(mapped_vaddr, len);
             return Some(Err(-12));
         }

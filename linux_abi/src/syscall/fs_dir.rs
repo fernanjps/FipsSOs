@@ -84,30 +84,18 @@ pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
         return -14; // -EFAULT
     }
     let slot = ostd::scheduler::active_slot();
-    let mut proc_node = crate::vfs::get_process_node(slot, fd);
-    let Some(node) = proc_node.clone().or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned()) else {
+    let Some(pnode) = crate::vfs::get_process_node(slot, fd) else {
         return -9;
     };
-    if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
+    if let Err(e) = super::sandbox::check_read_fd_sandbox(&pnode) {
         return e;
     }
 
-    let mut vfs = GLOBAL_VFS.lock();
-    let (dir_path, offset) = if let Some(ref pnode) = proc_node {
-        if !pnode.is_dir {
-            return -20; // -ENOTDIR
-        }
-        (pnode.path.clone(), pnode.position())
-    } else {
-        let node = match vfs.get_node(fd) {
-            Some(n) => n,
-            None => return -9, // -EBADF
-        };
-        if !node.is_dir {
-            return -20; // -ENOTDIR
-        }
-        (node.path.clone(), node.position())
-    };
+    let vfs = GLOBAL_VFS.lock();
+    if !pnode.is_dir {
+        return -20; // -ENOTDIR
+    }
+    let (dir_path, offset) = (pnode.path.clone(), pnode.position());
 
     let entries = vfs.list_directory(&dir_path);
     if offset >= entries.len() {
@@ -157,12 +145,8 @@ pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
         next_offset = offset + idx + 1;
     }
 
-    if let Some(ref mut pnode) = proc_node {
-        pnode.seek_to(next_offset);
-        crate::vfs::update_process_node(slot, fd, pnode.clone());
-    } else if let Some(node) = vfs.get_node_mut(fd) {
-        node.seek_to(next_offset);
-    }
+    pnode.seek_to(next_offset);
+    crate::vfs::update_process_node(slot, fd, pnode);
 
     written as i64
 }
@@ -218,6 +202,7 @@ fn unlink_resolved(resolved: &str) -> i64 {
             }
             return -2i64; // -ENOENT
         }
+        crate::vfs::page_cache::invalidate_fat_path(resolved);
         return 0;
     }
     if resolved.starts_with("/disk/") {
@@ -358,52 +343,38 @@ fn read_user_resolved_follow(path_user_addr: u64, follow_final: bool) -> Result<
 /// Linux `sys_fsync` / `sys_fdatasync` (74 / 75): flushes open dirty file or block cache to disk.
 pub fn sys_fsync(fd: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
-    let pnode = crate::vfs::get_process_node(slot, fd);
-    let node_path = if let Some(ref pn) = pnode {
-        if pn.pipe.is_some() || pn.eventfd.is_some() || (pn.is_device && crate::vfs::resolve_block_device(&pn.path).is_none()) {
-            return -22; // -EINVAL
-        }
-        Some(pn.path.clone())
-    } else {
-        GLOBAL_VFS.lock().get_node(fd).map(|n| n.path.clone())
+    let Some(mut pnode) = crate::vfs::get_process_node(slot, fd) else {
+        return -9; // -EBADF
     };
-    if let Some(ref p) = node_path {
-        if let Some(bdev) = crate::vfs::resolve_block_device(p) {
-            return if ostd::storage::flush_device_cache(bdev).is_ok() { 0 } else { -5 };
-        }
+    if pnode.pipe.is_some()
+        || pnode.eventfd.is_some()
+        || (pnode.is_device && crate::vfs::resolve_block_device(&pnode.path).is_none())
+    {
+        return -22; // -EINVAL
     }
-    let res = {
-        let mut vfs = GLOBAL_VFS.lock();
-        match vfs.fsync_fd(fd) {
-            Err(-9) => {
-                if let Some(mut pn) = pnode {
-                    vfs.fsync_node_vmo(&mut pn)
-                } else {
-                    Err(-9)
-                }
-            }
-            other => other,
-        }
-    };
+    let node_path = pnode.path.clone();
+    if let Some(bdev) = crate::vfs::resolve_block_device(&node_path) {
+        return if ostd::storage::flush_device_cache(bdev).is_ok() { 0 } else { -5 };
+    }
+    let res = GLOBAL_VFS.lock().fsync_node_vmo(&mut pnode);
     if let Err(e) = res {
         return e;
     }
-    if let Some(ref p) = node_path {
-        let _ = crate::vfs::page_cache::sync_range(ostd::mm::active_vm_space_token(), 0, 0, false);
-        if crate::ext2::split_ext2_path(p).is_some() {
-            let ext2_dev = crate::ext2::mounted_block_device().unwrap_or(ostd::storage::BlockDeviceId::Nvme0n1);
-            if ostd::storage::flush_device_cache(ext2_dev).is_err() {
-                return -5;
-            }
-        } else if let Some(bdev) = crate::fat32::device_for_path(p) {
-            if ostd::storage::flush_device_cache(bdev).is_err() {
-                return -5;
-            }
-        } else if p.starts_with("/disk/")
-            && ostd::storage::flush_device_cache(ostd::storage::BlockDeviceId::Sata0).is_err()
-        {
+    let p = &node_path;
+    let _ = crate::vfs::page_cache::sync_range(ostd::mm::active_vm_space_token(), 0, 0, false);
+    if crate::ext2::split_ext2_path(p).is_some() {
+        let ext2_dev = crate::ext2::mounted_block_device().unwrap_or(ostd::storage::BlockDeviceId::Nvme0n1);
+        if ostd::storage::flush_device_cache(ext2_dev).is_err() {
             return -5;
         }
+    } else if let Some(bdev) = crate::fat32::device_for_path(p) {
+        if ostd::storage::flush_device_cache(bdev).is_err() {
+            return -5;
+        }
+    } else if p.starts_with("/disk/")
+        && ostd::storage::flush_device_cache(ostd::storage::BlockDeviceId::Sata0).is_err()
+    {
+        return -5;
     }
     0
 }
@@ -437,7 +408,7 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
         return crate::vfs::ext2_io::truncate_ext2_inode(&node.path, inode, length as usize)
             .map_or_else(|e| e, |()| 0);
     }
-    let res = GLOBAL_VFS.lock().truncate_fd(fd, length as usize);
+    let res = GLOBAL_VFS.lock().truncate_node(&node, length as usize);
     match res {
         Ok(()) => {
             crate::vfs::sync_process_fd_size(slot, node.handle.raw(), length as usize);
@@ -493,11 +464,8 @@ pub fn sys_chmod(path_user_addr: u64, mode: u64) -> i64 {
 /// Linux `sys_fchmod` (91): updates mode of an open descriptor (real on `ext2`).
 pub fn sys_fchmod(fd: u64, mode: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
-    let path_opt = crate::vfs::get_process_node(slot, fd)
-        .map(|n| n.path)
-        .or_else(|| GLOBAL_VFS.lock().get_node(fd).map(|n| n.path.clone()));
-    match path_opt {
-        Some(p) => chmod_resolved(&p, mode),
+    match crate::vfs::get_process_node(slot, fd) {
+        Some(node) => chmod_resolved(&node.path, mode),
         None => -9, // -EBADF
     }
 }

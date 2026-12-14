@@ -1,20 +1,49 @@
 #![forbid(unsafe_code)]
 
-use super::{fat_identity, DEV_EXT2, PageCacheKey, PAGE_CACHE, PC_HITS, PAGE_SIZE, Ordering};
+use super::{
+    fat_raw_identity, Ordering, PageCacheKey, DEV_EXT2, PAGE_CACHE, PAGE_SIZE, PC_HITS,
+};
 
-/// Applies live resident Page Cache frame contents over `dst` read from `[offset .. offset + dst.len()]`.
+/// Resolves `(dev_id, inode_id, generation)` for both `ext2` (`DEV_EXT2`, inode number) and FAT32 paths (`L12-17`).
+fn resolve_cache_identity(file_path: &str) -> Option<(u32, u64, Option<u64>)> {
+    if let Some((dev_id, inode_id)) = fat_raw_identity(file_path) {
+        return Some((dev_id, inode_id, None));
+    }
+    if crate::ext2::split_ext2_path(file_path).is_some() && file_path != "/mnt/ext2" {
+        if let Ok(st) = crate::ext2::stat_path(file_path) {
+            return Some((DEV_EXT2, u64::from(st.ino), Some(0)));
+        }
+    }
+    None
+}
+
+/// Applies live resident Page Cache frame contents over `dst` read from `[offset .. offset + dst.len()]`,
+/// covering both FAT32 and `ext2` so `read()`, `execve`, and `MAP_PRIVATE` always observe `MAP_SHARED` writes.
 pub fn overlay_read(file_path: &str, offset: usize, dst: &mut [u8]) {
-    if let Some((dev_id, inode_id)) = fat_identity(file_path) {
-        read_cached(dev_id, inode_id, offset, dst);
+    if dst.is_empty() {
+        return;
+    }
+    if let Some((dev_id, inode_id, fixed_gen)) = resolve_cache_identity(file_path) {
+        read_cached(dev_id, inode_id, fixed_gen, offset, dst);
     }
 }
 
 pub fn overlay_read_ext2(inode: &crate::ext2::OpenInode, offset: usize, dst: &mut [u8]) {
-    read_cached(DEV_EXT2, u64::from(inode.number()), offset, dst);
+    if dst.is_empty() {
+        return;
+    }
+    read_cached(DEV_EXT2, u64::from(inode.number()), Some(0), offset, dst);
 }
 
-fn read_cached(dev_id: u32, inode_id: u64, offset: usize, dst: &mut [u8]) {
+fn read_cached(
+    dev_id: u32,
+    inode_id: u64,
+    fixed_gen: Option<u64>,
+    offset: usize,
+    dst: &mut [u8],
+) {
     let st = PAGE_CACHE.lock();
+    let generation = fixed_gen.unwrap_or_else(|| st.fat_generation(dev_id, inode_id));
     let mut done = 0usize;
     while done < dst.len() {
         let pos = offset + done;
@@ -24,10 +53,15 @@ fn read_cached(dev_id: u32, inode_id: u64, offset: usize, dst: &mut [u8]) {
         let key = PageCacheKey {
             dev_id,
             inode_id,
+            generation,
             page_index: page_idx,
         };
         if let Some(entry) = st.entries.get(&key) {
-            if entry.frame.read_bytes(in_page, &mut dst[done..done + take]).is_ok() {
+            if entry
+                .frame
+                .read_bytes(in_page, &mut dst[done..done + take])
+                .is_ok()
+            {
                 PC_HITS.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -37,17 +71,30 @@ fn read_cached(dev_id: u32, inode_id: u64, offset: usize, dst: &mut [u8]) {
 
 /// Propagates `write()` / `pwrite()` mutations into any resident Page Cache frames for live `MAP_SHARED` coherence.
 pub fn overlay_write(file_path: &str, offset: usize, src: &[u8]) {
-    if let Some((dev_id, inode_id)) = fat_identity(file_path) {
-        write_cached(dev_id, inode_id, offset, src);
+    if src.is_empty() {
+        return;
+    }
+    if let Some((dev_id, inode_id, fixed_gen)) = resolve_cache_identity(file_path) {
+        write_cached(dev_id, inode_id, fixed_gen, offset, src);
     }
 }
 
 pub fn overlay_write_ext2(inode: &crate::ext2::OpenInode, offset: usize, src: &[u8]) {
-    write_cached(DEV_EXT2, u64::from(inode.number()), offset, src);
+    if src.is_empty() {
+        return;
+    }
+    write_cached(DEV_EXT2, u64::from(inode.number()), Some(0), offset, src);
 }
 
-fn write_cached(dev_id: u32, inode_id: u64, offset: usize, src: &[u8]) {
+fn write_cached(
+    dev_id: u32,
+    inode_id: u64,
+    fixed_gen: Option<u64>,
+    offset: usize,
+    src: &[u8],
+) {
     let mut st = PAGE_CACHE.lock();
+    let generation = fixed_gen.unwrap_or_else(|| st.fat_generation(dev_id, inode_id));
     let mut done = 0usize;
     while done < src.len() {
         let pos = offset + done;
@@ -57,10 +104,15 @@ fn write_cached(dev_id: u32, inode_id: u64, offset: usize, src: &[u8]) {
         let key = PageCacheKey {
             dev_id,
             inode_id,
+            generation,
             page_index: page_idx,
         };
         if let Some(entry) = st.entries.get_mut(&key) {
-            if entry.frame.write_bytes(in_page, &src[done..done + put]).is_ok() {
+            if entry
+                .frame
+                .write_bytes(in_page, &src[done..done + put])
+                .is_ok()
+            {
                 entry.dirty = true;
             }
         }
@@ -68,7 +120,7 @@ fn write_cached(dev_id: u32, inode_id: u64, offset: usize, src: &[u8]) {
     }
 }
 
-/// Discard cached bytes after the preserved prefix when a file is resized.
+/// Discard cached bytes after the preserved prefix when an `ext2` file is resized.
 pub fn resize_ext2(inode: &crate::ext2::OpenInode, preserved: usize) {
     let zeros = [0; PAGE_SIZE];
     let state = PAGE_CACHE.lock();

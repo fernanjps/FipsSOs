@@ -49,7 +49,7 @@ pub(crate) fn prune_closed_locks(tables: &BTreeMap<u64, ProcessFdTable>) -> bool
     for slot in locks.iter_mut() {
         let Some(entry) = slot else { continue; };
         let held = tables.values().filter(|table| !table.exited).any(|table| {
-            table.descriptors.values().any(|node| node.description_id() == entry.description)
+            table.values().any(|node| node.description_id() == entry.description)
         });
         if !held {
             *slot = None;
@@ -99,7 +99,7 @@ pub fn sys_flock(fd: u64, operation: u64) -> SyscallAction {
     let (result, released) = {
         let map = PROCESS_FD_MAP.lock();
         let Some(node) = map.get(&owner).filter(|table| !table.exited)
-            .and_then(|table| table.descriptors.get(&fd))
+            .and_then(|table| table.get(fd))
         else {
             return SyscallAction::Continue((-9i64) as u64);
         };

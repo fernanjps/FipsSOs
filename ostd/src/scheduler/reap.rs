@@ -33,10 +33,14 @@ pub fn set_deferred_reap_pending(pending: bool) {
     DEFERRED_REAP_PENDING.store(pending, Ordering::Release);
 }
 
-/// Lock-free ISR-safe check for deferred futex or external reap work.
+/// Lock-free ISR-safe check for deferred futex, VM teardown, TLB quarantine, or external reap work.
 #[inline]
 pub(crate) fn has_deferred_work() -> bool {
-    crate::arch::keyboard::ps2_pending() || super::futex::has_deferred_futex_frames() || DEFERRED_REAP_PENDING.load(Ordering::Acquire)
+    crate::arch::keyboard::ps2_pending()
+        || super::futex::has_deferred_futex_frames()
+        || crate::mm::vm_space::cloning::has_deferred_vm_destroys()
+        || crate::mm::vm_space::tlb::has_quarantined_frames()
+        || DEFERRED_REAP_PENDING.load(Ordering::Acquire)
 }
 
 /// Lock-safe ISR check for whether `slot` needs user-return teardown, sleep completion, or signal delivery.
@@ -55,13 +59,16 @@ pub(crate) fn needs_user_exit_work(slot: u64) -> bool {
     })
 }
 
-/// Drains deferred futex frame releases and external reap hooks outside ISRs and spinlocks.
+/// Drains deferred futex frame releases, retired VM spaces, TLB quarantine, and external reap hooks
+/// outside ISRs and spinlocks.
 pub fn drain_deferred_work() {
     if crate::sync::current_cpu_irq_depth() != 0 || crate::sync::current_cpu_spinlock_depth() != 0 {
         return;
     }
     crate::arch::keyboard::drain_pending_ps2();
     super::futex::drain_deferred_futex_frames();
+    crate::mm::vm_space::cloning::drain_deferred_vm_destroys();
+    crate::mm::vm_space::tlb::drain_quarantined_frames();
     if DEFERRED_REAP_PENDING.swap(false, Ordering::AcqRel) {
         let hook = *DEFERRED_REAP_HOOK.lock();
         if let Some(f) = hook {

@@ -2,16 +2,24 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_objects::HandleId;
 use ostd::sync::SpinLock;
 use super::pty::PtyEndpoint;
 use super::{KernelPipe, FD_STDIN};
 
+static NEXT_OPEN_DESC_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_desc_id() -> u64 {
+    NEXT_OPEN_DESC_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Metadata for a virtual device node, file, directory, or pipe backed by a Vmo or kernel circular pipe.
 #[derive(Clone)]
 pub struct VfsDeviceNode {
     pub fd: u64,
+    desc_id: u64,
     pub path: String,
     pub handle: HandleId,
     pub file_size: usize,
@@ -93,8 +101,15 @@ impl VfsDeviceNode {
         Arc::as_ptr(&self.cursor) as usize
     }
 
+    /// Monotonic 64-bit open file description ID shared across `dup`/`dup2`/`fork`,
+    /// immune to allocator address reuse when FD numbers are recycled (`L12-01`).
+    #[inline]
+    pub fn open_desc_id(&self) -> u64 {
+        self.desc_id
+    }
+
     pub fn same_description(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.cursor, &other.cursor)
+        self.desc_id == other.desc_id && Arc::ptr_eq(&self.cursor, &other.cursor)
     }
 
     pub fn new_vmo(
@@ -106,6 +121,7 @@ impl VfsDeviceNode {
     ) -> Self {
         Self {
             fd,
+            desc_id: next_desc_id(),
             path,
             handle,
             file_size,
@@ -131,6 +147,7 @@ impl VfsDeviceNode {
     pub fn new_dir(fd: u64, path: String) -> Self {
         Self {
             fd,
+            desc_id: next_desc_id(),
             path,
             handle: HandleId::null(),
             file_size: 0,
@@ -156,6 +173,7 @@ impl VfsDeviceNode {
     pub fn new_socket(fd: u64, socket_id: u64) -> Self {
         Self {
             fd,
+            desc_id: next_desc_id(),
             path: alloc::format!("socket:[{}]", socket_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -181,6 +199,7 @@ impl VfsDeviceNode {
     pub fn new_epoll(fd: u64, epoll_id: u64) -> Self {
         Self {
             fd,
+            desc_id: next_desc_id(),
             path: alloc::format!("anon_inode:[eventpoll:{}]", epoll_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -206,6 +225,7 @@ impl VfsDeviceNode {
     pub fn new_perf(fd: u64, perf_id: u64) -> Self {
         Self {
             fd,
+            desc_id: next_desc_id(),
             path: alloc::format!("anon_inode:[perf_event:{}]", perf_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -231,6 +251,7 @@ impl VfsDeviceNode {
     pub fn new_unix_socket(fd: u64, unix_sock_id: u64, flags: u64) -> Self {
         Self {
             fd,
+            desc_id: next_desc_id(),
             path: alloc::format!("unix:[{}]", unix_sock_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -256,6 +277,7 @@ impl VfsDeviceNode {
     pub fn new_pty(fd: u64, path: String, pty: PtyEndpoint, flags: u64) -> Self {
         Self {
             fd,
+            desc_id: next_desc_id(),
             path,
             handle: HandleId::null(),
             file_size: 0,
@@ -281,6 +303,7 @@ impl VfsDeviceNode {
     pub fn new_console(fd: u64, name: &str) -> Self {
         Self {
             fd,
+            desc_id: next_desc_id(),
             path: String::from(name),
             handle: HandleId::null(),
             file_size: 0,
@@ -306,6 +329,7 @@ impl VfsDeviceNode {
     pub fn new_pipe(fd: u64, pipe: Arc<SpinLock<KernelPipe>>, is_pipe_write: bool) -> Self {
         Self {
             fd,
+            desc_id: next_desc_id(),
             path: alloc::format!("pipe:[{}]", fd),
             handle: HandleId::null(),
             file_size: 0,

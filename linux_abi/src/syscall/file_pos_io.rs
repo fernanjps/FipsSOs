@@ -27,9 +27,7 @@ fn lookup_positional_node(fd: u64, offset: i64, count: usize) -> Result<VfsDevic
         return Err(-22); // -EINVAL
     }
     let slot = ostd::scheduler::active_slot();
-    let node = get_process_node(slot, fd)
-        .or_else(|| GLOBAL_VFS.lock().get_node(fd).cloned())
-        .ok_or(-9i64)?; // -EBADF
+    let node = get_process_node(slot, fd).ok_or(-9i64)?; // -EBADF
     if node.is_dir {
         return Err(-21); // -EISDIR
     }

@@ -4,8 +4,7 @@ use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use ostd::mm::validate_user_buffer;
 
 use super::sock_ipc::{resolve_socket_backend, SocketBackend, MSG_DONTWAIT, MSG_PEEK};
-use super::GLOBAL_VFS;
-use crate::vfs::unix_sock;
+use crate::vfs::{install_lowest_process_fd, unix_sock, VfsDeviceNode};
 
 fn active_socket_id(fd: u64) -> Result<u64, i64> {
     match resolve_socket_backend(fd)? {
@@ -76,30 +75,15 @@ pub fn sys_socket(domain: u64, type_: u64, protocol: u64) -> i64 {
     };
 
     let slot = ostd::scheduler::active_slot();
-    let res = {
-        let mut vfs = GLOBAL_VFS.lock();
-        match vfs.register_socket_id(sock_id) {
-            Ok(fd) => {
-                if nonblock || cloexec {
-                    if let Some(n) = vfs.get_node_mut(fd) {
-                        if nonblock {
-                            n.flags |= 0x800;
-                        }
-                        if cloexec {
-                            n.flags |= 0x80000;
-                        }
-                    }
-                }
-                Ok((fd, vfs.get_node(fd).cloned()))
-            }
-            Err(e) => Err(e),
-        }
-    };
-    match res {
-        Ok((fd, maybe_node)) => {
-            if let Some(node) = maybe_node {
-                crate::vfs::insert_process_fd(slot, fd, node);
-            }
+    let mut node = VfsDeviceNode::new_socket(0, sock_id);
+    if nonblock {
+        node.flags |= 0x800;
+    }
+    if cloexec {
+        node.flags |= 0x80000;
+    }
+    match install_lowest_process_fd(slot, node) {
+        Ok(fd) => {
             ostd::early_println!(
                 "[linux_abi::sys_socket] socket(AF_INET, type={}, proto={}) -> fd={} (sid={})",
                 base_type,
@@ -434,20 +418,9 @@ pub fn sys_accept(fd: u64, _addr_user_vaddr: u64, _addr_len_ptr: u64) -> i64 {
         Err(e) => return e,
     };
     let slot = ostd::scheduler::active_slot();
-    let res = {
-        let mut vfs = GLOBAL_VFS.lock();
-        match vfs.register_socket_id(client_sock) {
-            Ok(new_fd) => Ok((new_fd, vfs.get_node(new_fd).cloned())),
-            Err(e) => Err(e),
-        }
-    };
-    match res {
-        Ok((new_fd, maybe_node)) => {
-            if let Some(node) = maybe_node {
-                crate::vfs::insert_process_fd(slot, new_fd, node);
-            }
-            new_fd as i64
-        }
+    let node = VfsDeviceNode::new_socket(0, client_sock);
+    match install_lowest_process_fd(slot, node) {
+        Ok(new_fd) => new_fd as i64,
         Err(e) => {
             let _ = ostd::net::tcp::close(client_sock);
             e

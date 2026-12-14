@@ -6,9 +6,11 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
-use ostd::mm::{map_shared_frames_to_user, unmap_user_pages_with_dirty, VmFrame, VmSpaceToken, PAGE_SIZE};
-use ostd::sync::{IoMutex, SpinLockGuard};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use ostd::mm::{
+    map_shared_frames_to_user, unmap_user_pages_with_dirty, VmFrame, VmSpaceToken, PAGE_SIZE,
+};
+use ostd::sync::{IoMutex, SpinLock, SpinLockGuard};
 
 use super::VfsDeviceNode;
 
@@ -24,6 +26,7 @@ static PC_WRITEBACKS: AtomicU64 = AtomicU64::new(0);
 struct PageCacheKey {
     pub dev_id: u32,
     pub inode_id: u64,
+    pub generation: u64,
     pub page_index: u64,
 }
 
@@ -42,12 +45,14 @@ struct SharedMapping {
     len: usize,
     dev_id: u32,
     inode_id: u64,
+    generation: u64,
     base_page_idx: u64,
 }
 
 struct PageCacheState {
     entries: BTreeMap<PageCacheKey, PageCacheEntry>,
     mappings: Vec<SharedMapping>,
+    fat_generations: BTreeMap<(u32, u64), u64>,
 }
 
 impl PageCacheState {
@@ -55,12 +60,34 @@ impl PageCacheState {
         Self {
             entries: BTreeMap::new(),
             mappings: Vec::new(),
+            fat_generations: BTreeMap::new(),
         }
+    }
+
+    fn fat_generation(&self, dev_id: u32, inode_id: u64) -> u64 {
+        self.fat_generations
+            .get(&(dev_id, inode_id))
+            .copied()
+            .unwrap_or(0)
     }
 }
 
 static PAGE_CACHE: IoMutex<PageCacheState> = IoMutex::new(PageCacheState::new());
 static VM_OPERATIONS: IoMutex<()> = IoMutex::new(());
+
+/// Sharded per-inode I/O coherence locks serializing `writeback::flush_keys` against
+/// `ext2_io::write_ext2_node` / `read_ext2_node` / `truncate_ext2_inode` (`L12-17`).
+static IO_COHERENCE_LOCKS: [IoMutex<()>; 16] = [const { IoMutex::new(()) }; 16];
+
+static DEFERRED_PC_CLEANUP: SpinLock<Vec<VmSpaceToken>> = SpinLock::new(Vec::new());
+static DEFERRED_PC_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Acquires the coherence lock for `(dev_id, inode_id)` (lock order: `GLOBAL_VFS`/`VM_OPERATIONS`
+/// -> `IO_COHERENCE_LOCKS` -> `PAGE_CACHE`/`EXT2_FS`).
+pub fn lock_io_coherence(dev_id: u32, inode_id: u64) -> SpinLockGuard<'static, (), false> {
+    let bucket = ((dev_id as u64).wrapping_mul(31) ^ inode_id) as usize % IO_COHERENCE_LOCKS.len();
+    IO_COHERENCE_LOCKS[bucket].lock()
+}
 
 /// Serializes PTE and file-mapping metadata changes across syscalls and process teardown.
 pub(crate) fn lock_vm_operations() -> SpinLockGuard<'static, (), false> {
@@ -91,7 +118,7 @@ fn fnv1a_path_ino(path: &str) -> u64 {
     h.max(1)
 }
 
-fn fat_identity(path: &str) -> Option<(u32, u64)> {
+pub(super) fn fat_raw_identity(path: &str) -> Option<(u32, u64)> {
     if !crate::fat32::is_fat32_path(path) {
         return None;
     }
@@ -105,6 +132,56 @@ fn fat_identity(path: &str) -> Option<(u32, u64)> {
     Some((dev, fnv1a_path_ino(path)))
 }
 
+/// Invalidates cached FAT32 pages for `path` and bumps its generation counter on `unlink`/`rename`/`truncate`
+/// so newly created files at the same path never inherit stale cached pages (`L12-17`).
+pub fn invalidate_fat_path(path: &str) {
+    if ostd::sync::current_cpu_irq_depth() != 0 {
+        return;
+    }
+    let Some((dev_id, inode_id)) = fat_raw_identity(path) else {
+        return;
+    };
+    let mut st = PAGE_CACHE.lock();
+    let old_gen = st.fat_generation(dev_id, inode_id);
+    st.fat_generations
+        .insert((dev_id, inode_id), old_gen.saturating_add(1));
+    let PageCacheState { entries, mappings, .. } = &mut *st;
+    let mut to_remove = Vec::new();
+    for (&key, entry) in entries.iter_mut() {
+        if key.dev_id == dev_id && key.inode_id == inode_id && key.generation <= old_gen {
+            entry.dirty = false;
+            if !any_mapping_covers(mappings, key) && Arc::strong_count(&entry.frame) == 1 {
+                to_remove.push(key);
+            }
+        }
+    }
+    for key in to_remove {
+        entries.remove(&key);
+    }
+}
+
+/// Flushes dirty FAT32 cached pages for `path` to disk (used before `rename`).
+pub fn flush_fat_path(path: &str) {
+    if ostd::sync::current_cpu_irq_depth() != 0 {
+        return;
+    }
+    let Some((dev_id, inode_id)) = fat_raw_identity(path) else {
+        return;
+    };
+    let keys: alloc::collections::BTreeSet<PageCacheKey> = {
+        let st = PAGE_CACHE.lock();
+        let gen = st.fat_generation(dev_id, inode_id);
+        st.entries
+            .keys()
+            .copied()
+            .filter(|k| k.dev_id == dev_id && k.inode_id == inode_id && k.generation == gen)
+            .collect()
+    };
+    if !keys.is_empty() {
+        let _ = writeback::flush_keys(Some(&keys));
+    }
+}
+
 #[derive(Clone)]
 enum BackingFile {
     Ext2(Arc<crate::ext2::OpenInode>),
@@ -114,7 +191,9 @@ enum BackingFile {
 impl BackingFile {
     fn read_page(&self, offset: usize, page: &mut [u8; PAGE_SIZE]) -> Result<(), i64> {
         match self {
-            Self::Ext2(inode) => { inode.read(offset, page)?; }
+            Self::Ext2(inode) => {
+                inode.read(offset, page)?;
+            }
             Self::Fat(path) => {
                 let data = crate::fat32::read_file(path).map_err(|_| -2i64)?;
                 if offset < data.len() {
@@ -128,8 +207,12 @@ impl BackingFile {
 
     fn write_page(&self, offset: usize, page: &[u8; PAGE_SIZE]) -> Result<(), i64> {
         match self {
-            Self::Ext2(inode) => { inode.write(offset, page, true)?; }
-            Self::Fat(path) => crate::fat32::write_mapped_range(path, offset, page).map_err(|_| -5i64)?,
+            Self::Ext2(inode) => {
+                inode.write(offset, page, true)?;
+            }
+            Self::Fat(path) => {
+                crate::fat32::write_mapped_range(path, offset, page).map_err(|_| -5i64)?;
+            }
         }
         Ok(())
     }
@@ -169,42 +252,51 @@ pub fn map_file_shared(
     node: &VfsDeviceNode,
     offset: usize,
 ) -> Option<Result<u64, i64>> {
-    let ((dev_id, inode_id), backing) = if let Some(inode) = &node.ext2_inode {
-        ((DEV_EXT2, u64::from(inode.number())), BackingFile::Ext2(Arc::clone(inode)))
+    let ((dev_id, inode_id, generation), backing) = if let Some(inode) = &node.ext2_inode {
+        (
+            (DEV_EXT2, u64::from(inode.number()), 0u64),
+            BackingFile::Ext2(Arc::clone(inode)),
+        )
     } else {
-        let id = fat_identity(&node.path)?;
-        (id, BackingFile::Fat(node.path.clone()))
+        let (dev, ino) = fat_raw_identity(&node.path)?;
+        let gen = PAGE_CACHE.lock().fat_generation(dev, ino);
+        ((dev, ino, gen), BackingFile::Fat(node.path.clone()))
     };
     let result = (|| {
         let base_page_idx = (offset / PAGE_SIZE) as u64;
         let num_pages = len.div_ceil(PAGE_SIZE);
         crate::container::check_and_reserve_cgroup_pages(num_pages)?;
-        // Reject ranges larger than physical memory before reserving heap storage for frames.
         if num_pages > ostd::mm::memory_stats().total_usable_frames {
             return Err(-12);
         }
         let mut frames = Vec::new();
         frames.try_reserve_exact(num_pages).map_err(|_| -12i64)?;
         for i in 0..num_pages {
-            frames.push(get_or_load_page(PageCacheKey {
-                dev_id,
-                inode_id,
-                page_index: base_page_idx + i as u64,
-            }, &backing)?);
+            frames.push(get_or_load_page(
+                PageCacheKey {
+                    dev_id,
+                    inode_id,
+                    generation,
+                    page_index: base_page_idx + i as u64,
+                },
+                &backing,
+            )?);
         }
 
         let cr3 = ostd::mm::active_vm_space_token();
         if target_vaddr != 0 {
             unmap_shared_range(cr3, target_vaddr, len)?;
         }
-        let mapped_vaddr = map_shared_frames_to_user(target_vaddr, &frames, writable, executable, may_write)
-            .map_err(|_| -12i64)?;
+        let mapped_vaddr =
+            map_shared_frames_to_user(target_vaddr, &frames, writable, executable, may_write)
+                .map_err(|_| -12i64)?;
         PAGE_CACHE.lock().mappings.push(SharedMapping {
             cr3,
             vaddr: mapped_vaddr,
             len: num_pages * PAGE_SIZE,
             dev_id,
             inode_id,
+            generation,
             base_page_idx,
         });
         Ok(mapped_vaddr)
@@ -215,7 +307,12 @@ pub fn map_file_shared(
     Some(result)
 }
 
-fn trim_mappings_for_range(mappings: &mut Vec<SharedMapping>, cr3: VmSpaceToken, start: u64, end: u64) {
+fn trim_mappings_for_range(
+    mappings: &mut Vec<SharedMapping>,
+    cr3: VmSpaceToken,
+    start: u64,
+    end: u64,
+) {
     if start >= end {
         return;
     }
@@ -246,7 +343,9 @@ fn trim_mappings_for_range(mappings: &mut Vec<SharedMapping>, cr3: VmSpaceToken,
 }
 
 /// Clones the page tables and shared file ranges while the caller holds the VM operations lock.
-pub(crate) fn clone_vm_for_fork_locked(parent_cr3: VmSpaceToken) -> Result<VmSpaceToken, &'static str> {
+pub(crate) fn clone_vm_for_fork_locked(
+    parent_cr3: VmSpaceToken,
+) -> Result<VmSpaceToken, &'static str> {
     let child_cr3 = ostd::mm::clone_user_vm_space(parent_cr3)?;
     let mut st = PAGE_CACHE.lock();
     let mut cloned = Vec::new();
@@ -263,7 +362,7 @@ pub(crate) fn clone_vm_for_fork_locked(parent_cr3: VmSpaceToken) -> Result<VmSpa
 
 fn any_mapping_covers(mappings: &[SharedMapping], key: PageCacheKey) -> bool {
     for m in mappings {
-        if m.dev_id == key.dev_id && m.inode_id == key.inode_id {
+        if m.dev_id == key.dev_id && m.inode_id == key.inode_id && m.generation == key.generation {
             let pages = (m.len / PAGE_SIZE) as u64;
             if key.page_index >= m.base_page_idx && key.page_index < m.base_page_idx + pages {
                 return true;
@@ -273,11 +372,12 @@ fn any_mapping_covers(mappings: &[SharedMapping], key: PageCacheKey) -> bool {
     false
 }
 
+/// Purges clean unmapped entries—including previously `quarantined` entries—once their last
+/// mapping drops (`Arc::strong_count == 1`), keeping `UsedFr delta = +0 frames` (`L12-17`).
 fn reclaim_unreferenced_clean_locked(st: &mut PageCacheState) {
     let mut to_remove = Vec::new();
     for (&key, entry) in &st.entries {
-        if !entry.quarantined
-            && !entry.dirty
+        if !entry.dirty
             && !any_mapping_covers(&st.mappings, key)
             && Arc::strong_count(&entry.frame) == 1
         {
@@ -321,12 +421,45 @@ pub fn unmap_shared_range(cr3: VmSpaceToken, addr: u64, len: usize) -> Result<bo
     result.map(|_| true)
 }
 
-/// Harvest while the detached process's page tables still exist, then remove its metadata.
-pub fn cleanup_process_mappings(cr3: VmSpaceToken) {
+fn cleanup_process_mappings_sync(cr3: VmSpaceToken) {
     let _vm = lock_vm_operations();
     let _ = writeback::sync_range_locked(cr3, 0, 0, false);
     PAGE_CACHE.lock().mappings.retain(|m| m.cr3 != cr3);
     reclaim_orphans();
+}
+
+/// Harvests dirty shared pages and releases mapping metadata on process exit, deferring safely
+/// if ever invoked from ISR or spinlock context (`L12-17`).
+pub fn cleanup_process_mappings(cr3: VmSpaceToken) {
+    if ostd::sync::current_cpu_irq_depth() != 0 || ostd::sync::current_cpu_spinlock_depth() != 0 {
+        let mut q = DEFERRED_PC_CLEANUP.lock();
+        if !q.contains(&cr3) {
+            q.push(cr3);
+        }
+        DEFERRED_PC_PENDING.store(true, Ordering::Release);
+        ostd::scheduler::reap::set_deferred_reap_pending(true);
+        return;
+    }
+    cleanup_process_mappings_sync(cr3);
+    drain_deferred_cleanups();
+}
+
+/// Drains any deferred exit `page_cache` cleanups outside ISR/spinlock context.
+pub fn drain_deferred_cleanups() {
+    if !DEFERRED_PC_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if ostd::sync::current_cpu_irq_depth() != 0 || ostd::sync::current_cpu_spinlock_depth() != 0 {
+        DEFERRED_PC_PENDING.store(true, Ordering::Release);
+        return;
+    }
+    let pending = {
+        let mut q = DEFERRED_PC_CLEANUP.lock();
+        core::mem::take(&mut *q)
+    };
+    for cr3 in pending {
+        cleanup_process_mappings_sync(cr3);
+    }
 }
 
 mod overlay;

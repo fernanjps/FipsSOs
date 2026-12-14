@@ -1,5 +1,7 @@
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::mm::{frame::allocate_frame, phys_to_virt, PhysAddr, VirtAddr};
-use super::PTE_COW;
+use super::{PTE_COW, PTE_PRESENT, PTE_PROT_NONE};
 
 /// Maps a single 4 KiB physical frame at `user_vaddr` in the active `CR3` 4-level page table
 /// with `PRESENT | USER` and strict `W^X` (`WRITABLE` vs `PTE_NX_BIT`) flags.
@@ -10,7 +12,6 @@ pub(crate) unsafe fn map_user_4k_page_with_flags(
     executable: bool,
     extra_flags: u64,
 ) -> Result<(), &'static str> {
-    const PTE_PRESENT: u64 = 1 << 0;
     const PTE_WRITABLE: u64 = 1 << 1;
     const PTE_USER: u64 = 1 << 2;
     const PTE_HUGE: u64 = 1 << 7;
@@ -58,10 +59,10 @@ pub(crate) unsafe fn map_user_4k_page_with_flags(
 
     let pt_idx = ((user_vaddr >> 12) & 0x1FF) as usize;
     let old = unsafe { core::ptr::read_volatile(table_ptr.add(pt_idx)) };
-    if old & (PTE_PRESENT | super::PTE_MMIO) == PTE_PRESENT | super::PTE_MMIO {
+    if old & (PTE_PRESENT | PTE_PROT_NONE) != 0 && (old & super::PTE_MMIO) != 0 {
         return Err("El mapeo MMIO requiere desmapeo explicito");
     }
-    let mut leaf_flags = PTE_PRESENT | PTE_USER | extra_flags;
+    let mut leaf_flags = PTE_PRESENT | PTE_USER | (extra_flags & !PTE_PROT_NONE);
     if writable {
         leaf_flags |= PTE_WRITABLE;
     }
@@ -80,7 +81,8 @@ pub(crate) unsafe fn map_user_4k_page_with_flags(
     Ok(())
 }
 
-/// Checks that the present leaf permits the requested access while the caller holds `COW_PAGE_LOCK`.
+/// Checks that a mapped leaf (`PTE_PRESENT` or `PTE_PROT_NONE`) permits the requested access
+/// while the caller holds `COW_PAGE_LOCK`.
 pub(super) unsafe fn check_user_page_protection(
     cr3: PhysAddr,
     user_vaddr: VirtAddr,
@@ -89,35 +91,59 @@ pub(super) unsafe fn check_user_page_protection(
 ) -> Result<(), &'static str> {
     let ptr = unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, user_vaddr) }
         .ok_or("Tabla de paginas intermedia no mapeada al aplicar protect_user_segment")?;
-    let leaf_entry = unsafe { core::ptr::read_volatile(ptr) };
-    if leaf_entry & super::PTE_PRESENT == 0 {
-        return Err("PTE hoja no presente al aplicar protect_user_segment");
+    let leaf_entry = unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire);
+    if (leaf_entry & (PTE_PRESENT | PTE_PROT_NONE)) == 0 {
+        return Err("PTE hoja no mapeada al aplicar protect_user_segment");
     }
 
     if (executable && leaf_entry & super::shared_map::PTE_CAP_NX != 0)
-        || (writable && leaf_entry & super::shared_map::PTE_CAP_RO != 0) {
+        || (writable && leaf_entry & super::shared_map::PTE_CAP_RO != 0)
+    {
         return Err(super::CAP_PROTECTION_DENIED);
     }
     Ok(())
 }
 
-/// Updates access while preserving the leaf's ownership, cache and hardware dirty flags.
-pub(super) unsafe fn protect_user_4k_page(cr3: PhysAddr, user_vaddr: VirtAddr, writable: bool, executable: bool) {
-    use core::sync::atomic::{AtomicU64, Ordering};
-
+/// Updates hardware access permissions while preserving the leaf's backing frame, ownership,
+/// cache, capability, and hardware dirty flags.
+/// Supports true `PROT_NONE` (`!readable && !writable && !executable`) via `PTE_PRESENT = 0` + `PTE_PROT_NONE`.
+pub(super) unsafe fn protect_user_4k_page(
+    cr3: PhysAddr,
+    user_vaddr: VirtAddr,
+    readable: bool,
+    writable: bool,
+    executable: bool,
+) {
     const PTE_WRITABLE: u64 = 1 << 1;
     const PTE_USER: u64 = 1 << 2;
     const PTE_NX_BIT: u64 = 1 << 63;
+
     let ptr = unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, user_vaddr) }
         .expect("La pagina verificada debe permanecer mapeada bajo COW_PAGE_LOCK");
     let leaf = unsafe { AtomicU64::from_ptr(ptr) };
-    let permissions = PTE_USER
-        | if writable { PTE_WRITABLE } else { 0 }
-        | if executable { 0 } else { PTE_NX_BIT };
-    let clear = PTE_WRITABLE | PTE_NX_BIT | if writable { PTE_COW } else { 0 };
+    let is_prot_none = !readable && !writable && !executable;
+
+    let (set_bits, clear_bits) = if is_prot_none {
+        (
+            PTE_USER | PTE_PROT_NONE | PTE_NX_BIT,
+            PTE_PRESENT | PTE_WRITABLE,
+        )
+    } else {
+        (
+            PTE_PRESENT
+                | PTE_USER
+                | if writable { PTE_WRITABLE } else { 0 }
+                | if executable { 0 } else { PTE_NX_BIT },
+            PTE_PROT_NONE
+                | PTE_WRITABLE
+                | PTE_NX_BIT
+                | if writable { PTE_COW } else { 0 },
+        )
+    };
+
     let mut entry = leaf.load(Ordering::Acquire);
     loop {
-        let updated = (entry & !clear) | permissions;
+        let updated = (entry & !clear_bits) | set_bits;
         match leaf.compare_exchange_weak(entry, updated, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => break,
             Err(actual) => entry = actual,

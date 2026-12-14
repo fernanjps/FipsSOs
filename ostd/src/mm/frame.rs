@@ -1,12 +1,16 @@
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use limine::memory_map::{Entry, EntryType};
 
 use super::{phys_to_virt, PhysAddr, PAGE_SIZE};
 
-/// Maximum physical address tracked by the bitmap allocator (32 GiB).
-const MAX_TRACKED_PHYS_ADDR: u64 = 32 * 1024 * 1024 * 1024;
 /// Protect low physical memory (< 1 MiB) including IVT/BIOS areas and the 0x8000 SMP AP trampoline.
-const MIN_ALLOCATABLE_FRAME: usize = (1024 * 1024) / PAGE_SIZE;
+const MIN_ALLOCATABLE_PHYS: u64 = 1024 * 1024;
+const MIN_ALLOCATABLE_FRAME: usize = (MIN_ALLOCATABLE_PHYS as usize) / PAGE_SIZE;
+
+#[inline]
+const fn align_up_u64(addr: u64, align: u64) -> u64 {
+    addr.saturating_add(align - 1) & !(align - 1)
+}
 
 fn e820_type_label(entry_type: EntryType) -> &'static str {
     if entry_type == EntryType::USABLE {
@@ -53,7 +57,7 @@ impl MemoryStats {
 /// A bit value of `0` indicates a FREE frame; `1` indicates an ALLOCATED/RESERVED frame.
 struct FrameAllocator {
     bitmap: &'static mut [u64],
-    refcounts: &'static [AtomicU16],
+    refcounts: &'static [AtomicU32],
     max_frames: usize,
     total_usable_frames: usize,
     free_frames: usize,
@@ -114,54 +118,48 @@ impl FrameAllocator {
                 }
             }
         }
-        if max_phys_addr > MAX_TRACKED_PHYS_ADDR {
-            crate::early_println!(
-                "[ostd::mm::e820] Limite bitmap 32 GiB (fisico maximo firmware={:#x}, usable={} MiB)",
-                max_phys_addr,
-                total_e820_usable / (1024 * 1024)
-            );
-            max_phys_addr = MAX_TRACKED_PHYS_ADDR;
-        }
+        crate::early_println!(
+            "[ostd::mm::e820] Tope fisico dinamico={:#x} (usable={} MiB)",
+            max_phys_addr,
+            total_e820_usable / (1024 * 1024)
+        );
 
         let max_frames = (max_phys_addr as usize).div_ceil(PAGE_SIZE);
         let bitmap_words = max_frames.div_ceil(64);
         let bitmap_bytes = bitmap_words * core::mem::size_of::<u64>();
         let bitmap_frames = bitmap_bytes.div_ceil(PAGE_SIZE);
-        let refcount_bytes = max_frames * core::mem::size_of::<AtomicU16>();
+        let refcount_bytes = max_frames * core::mem::size_of::<AtomicU32>();
         let refcount_frames = refcount_bytes.div_ceil(PAGE_SIZE);
         let total_meta_frames = bitmap_frames + refcount_frames;
         let meta_size_aligned = (total_meta_frames * PAGE_SIZE) as u64;
 
-        // Locate a USABLE region (>= 1 MiB preferred to protect BIOS/trampoline) large enough for bitmap + refcounts
+        // Locate a page-aligned USABLE region strictly >= 1 MiB (never touching BIOS/IVT or 0x8000 AP trampoline).
         let mut meta_phys_base: Option<u64> = None;
-        for min_base in [(1024 * 1024) as u64, PAGE_SIZE as u64] {
-            for entry in memory_map {
-                if entry.entry_type == EntryType::USABLE && entry.base < max_phys_addr {
-                    let start = entry.base.max(min_base);
-                    let end = entry.base.saturating_add(entry.length).min(max_phys_addr);
-                    if end > start && (end - start) >= meta_size_aligned {
-                        meta_phys_base = Some(start);
-                        break;
-                    }
+        for entry in memory_map {
+            if entry.entry_type == EntryType::USABLE && entry.base < max_phys_addr {
+                let aligned_base = align_up_u64(entry.base, PAGE_SIZE as u64);
+                let start = aligned_base.max(MIN_ALLOCATABLE_PHYS);
+                let raw_end = entry.base.saturating_add(entry.length).min(max_phys_addr);
+                let end = raw_end & !((PAGE_SIZE as u64) - 1);
+                if end > start && (end - start) >= meta_size_aligned {
+                    meta_phys_base = Some(start);
+                    break;
                 }
-            }
-            if meta_phys_base.is_some() {
-                break;
             }
         }
 
         let bitmap_phys = meta_phys_base
-            .expect("No se encontro una region USABLE para alojar bitmap+refcounts del FrameAllocator.");
+            .expect("No se encontro una region USABLE >= 1 MiB para bitmap+refcounts del FrameAllocator.");
         let bitmap_virt = phys_to_virt(bitmap_phys) as *mut u64;
         let refcount_phys = bitmap_phys + (bitmap_frames * PAGE_SIZE) as u64;
-        let refcount_virt = phys_to_virt(refcount_phys) as *mut AtomicU16;
+        let refcount_virt = phys_to_virt(refcount_phys) as *mut AtomicU32;
 
         // SAFETY: `bitmap_virt` and `refcount_virt` point to contiguous page-aligned USABLE memory in HHDM.
         let (bitmap_slice, refcount_slice) = unsafe {
             core::ptr::write_bytes(refcount_virt as *mut u8, 0, refcount_frames * PAGE_SIZE);
             (
                 core::slice::from_raw_parts_mut(bitmap_virt, bitmap_words),
-                core::slice::from_raw_parts(refcount_virt as *const AtomicU16, max_frames),
+                core::slice::from_raw_parts(refcount_virt as *const AtomicU32, max_frames),
             )
         };
 
@@ -180,7 +178,8 @@ impl FrameAllocator {
         // Free frames belonging to USABLE memory regions (>= 1 MiB to preserve trampoline/IVT)
         for entry in memory_map {
             if entry.entry_type == EntryType::USABLE && entry.base < max_phys_addr {
-                let start_frame = ((entry.base as usize).div_ceil(PAGE_SIZE)).max(MIN_ALLOCATABLE_FRAME);
+                let aligned_base = align_up_u64(entry.base, PAGE_SIZE as u64);
+                let start_frame = ((aligned_base as usize) / PAGE_SIZE).max(MIN_ALLOCATABLE_FRAME);
                 let capped_end = entry.base.saturating_add(entry.length).min(max_phys_addr);
                 let end_frame = ((capped_end as usize) / PAGE_SIZE).min(self.max_frames);
                 for frame_idx in start_frame..end_frame {
@@ -271,20 +270,40 @@ impl FrameAllocator {
     }
 
     /// Decrements reference count for `count` frames starting at `base_paddr`, freeing frames whose refcount reaches 0.
+    /// Defensively rejects reserved/kernel frames (`refcount == 0`) or already-free frames without corrupting the bitmap.
     pub fn deallocate_contiguous(&mut self, base_paddr: PhysAddr, count: usize) {
         let start_frame = (base_paddr as usize) / PAGE_SIZE;
         let mut freed_any = false;
-        for idx in start_frame..(start_frame + count) {
-            if idx >= MIN_ALLOCATABLE_FRAME && idx < self.max_frames && self.is_frame_allocated(idx) {
-                let cur = self.refcounts[idx].load(Ordering::Acquire);
-                if cur > 1 {
-                    self.refcounts[idx].store(cur - 1, Ordering::Release);
-                } else {
-                    self.refcounts[idx].store(0, Ordering::Release);
-                    self.set_frame_free(idx);
-                    self.free_frames += 1;
-                    freed_any = true;
-                }
+        for idx in start_frame..start_frame.saturating_add(count) {
+            if idx < MIN_ALLOCATABLE_FRAME || idx >= self.max_frames {
+                crate::early_println!(
+                    "[ostd::mm::frame] ERROR: deallocate fuera de rango paddr={:#x}",
+                    (idx as u64).saturating_mul(PAGE_SIZE as u64)
+                );
+                continue;
+            }
+            if !self.is_frame_allocated(idx) {
+                crate::early_println!(
+                    "[ostd::mm::frame] ERROR: double-free ignorado en marco libre paddr={:#x}",
+                    (idx as u64) * (PAGE_SIZE as u64)
+                );
+                continue;
+            }
+            let cur = self.refcounts[idx].load(Ordering::Acquire);
+            if cur == 0 {
+                crate::early_println!(
+                    "[ostd::mm::frame] ERROR: rechazo de liberacion en marco reservado/kernel (refcount=0) paddr={:#x}",
+                    (idx as u64) * (PAGE_SIZE as u64)
+                );
+                continue;
+            }
+            if cur > 1 {
+                self.refcounts[idx].store(cur - 1, Ordering::Release);
+            } else {
+                self.refcounts[idx].store(0, Ordering::Release);
+                self.set_frame_free(idx);
+                self.free_frames += 1;
+                freed_any = true;
             }
         }
         if freed_any {
@@ -295,17 +314,30 @@ impl FrameAllocator {
         }
     }
 
-    pub fn inc_ref(&self, paddr: PhysAddr) -> u16 {
+    pub fn inc_ref(&self, paddr: PhysAddr) -> u32 {
         let idx = (paddr as usize) / PAGE_SIZE;
-        if idx >= MIN_ALLOCATABLE_FRAME && idx < self.max_frames && self.is_frame_allocated(idx) {
-            let prev = self.refcounts[idx].fetch_add(1, Ordering::AcqRel);
-            prev.saturating_add(1)
-        } else {
-            0
+        if idx < MIN_ALLOCATABLE_FRAME || idx >= self.max_frames || !self.is_frame_allocated(idx) {
+            return 0;
+        }
+        let slot = &self.refcounts[idx];
+        let mut cur = slot.load(Ordering::Acquire);
+        loop {
+            if cur == 0 || cur == u32::MAX {
+                crate::early_println!(
+                    "[ostd::mm::frame] ERROR: inc_ref rechazado paddr={:#x} refcount={}",
+                    paddr,
+                    cur
+                );
+                return 0;
+            }
+            match slot.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return cur + 1,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
-    pub fn get_ref(&self, paddr: PhysAddr) -> u16 {
+    pub fn get_ref(&self, paddr: PhysAddr) -> u32 {
         let idx = (paddr as usize) / PAGE_SIZE;
         if idx >= MIN_ALLOCATABLE_FRAME && idx < self.max_frames && self.is_frame_allocated(idx) {
             self.refcounts[idx].load(Ordering::Acquire)
@@ -326,6 +358,15 @@ impl FrameAllocator {
 static FRAME_LOCK: AtomicBool = AtomicBool::new(false);
 static mut GLOBAL_FRAME_ALLOCATOR: FrameAllocator = FrameAllocator::empty();
 
+struct FrameLockGuard;
+
+impl Drop for FrameLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        FRAME_LOCK.store(false, Ordering::Release);
+    }
+}
+
 fn with_allocator<R>(f: impl FnOnce(&mut FrameAllocator) -> R) -> R {
     crate::arch::without_interrupts(|| {
         while FRAME_LOCK
@@ -334,12 +375,10 @@ fn with_allocator<R>(f: impl FnOnce(&mut FrameAllocator) -> R) -> R {
         {
             core::hint::spin_loop();
         }
+        let _guard = FrameLockGuard;
 
         // SAFETY: Protected by `FRAME_LOCK` atomic spinlock with local IRQs masked.
-        let result = unsafe { f(&mut *(&raw mut GLOBAL_FRAME_ALLOCATOR)) };
-
-        FRAME_LOCK.store(false, Ordering::Release);
-        result
+        unsafe { f(&mut *(&raw mut GLOBAL_FRAME_ALLOCATOR)) }
     })
 }
 
@@ -381,13 +420,13 @@ fn dealloc_frame(paddr: PhysAddr) {
 
 /// Increments the atomic share refcount of a 4 KiB physical frame (`CoW`).
 #[inline]
-pub(crate) fn inc_frame_ref(paddr: PhysAddr) -> u16 {
+pub(crate) fn inc_frame_ref(paddr: PhysAddr) -> u32 {
     with_allocator(|alloc| alloc.inc_ref(paddr))
 }
 
 /// Returns the current atomic refcount of a 4 KiB physical frame.
 #[inline]
-pub fn frame_refcount(paddr: PhysAddr) -> u16 {
+pub fn frame_refcount(paddr: PhysAddr) -> u32 {
     with_allocator(|alloc| alloc.get_ref(paddr))
 }
 

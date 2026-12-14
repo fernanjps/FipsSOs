@@ -1,11 +1,33 @@
-//! Local TLB Invalidations & SMP IPI Shootdown Engine (`ostd::mm::vm_space::tlb`).
+//! Local TLB Invalidations, Monotonic SMP IPI Shootdown Engine & Drainable Frame Quarantine (`ostd::mm::vm_space::tlb`).
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use super::{active_cr3, reload_active_cr3};
-use crate::{mm::PhysAddr, mm::VirtAddr, mm::PAGE_SIZE};
+use crate::{mm::PhysAddr, mm::VirtAddr, mm::PAGE_SIZE, sync::SpinLock};
 
 #[cfg(target_arch = "x86_64")]
 use crate::scheduler::{cpu_control_block, MAX_CPUS};
+
+const QUARANTINE_CAPACITY: usize = 256;
+
+#[derive(Clone, Copy)]
+struct QuarantinedEntry {
+    frame: PhysAddr,
+    min_gen: u64,
+}
+
+struct QuarantineQueue {
+    entries: [QuarantinedEntry; QUARANTINE_CAPACITY],
+    len: usize,
+}
+
+impl QuarantineQueue {
+    const fn new() -> Self {
+        Self {
+            entries: [QuarantinedEntry { frame: 0, min_gen: 0 }; QUARANTINE_CAPACITY],
+            len: 0,
+        }
+    }
+}
 
 static REQUEST_BUSY: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -13,6 +35,9 @@ static TARGET_CR3: AtomicU64 = AtomicU64::new(0);
 static START_VADDR: AtomicU64 = AtomicU64::new(0);
 static PAGE_COUNT: AtomicU64 = AtomicU64::new(0);
 static ACKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+static QUARANTINE_QUEUE: SpinLock<QuarantineQueue> = SpinLock::new(QuarantineQueue::new());
+static QUARANTINE_PENDING: AtomicUsize = AtomicUsize::new(0);
 
 struct RequestGuard;
 
@@ -53,33 +78,46 @@ pub fn flush_local_range(start_vaddr: VirtAddr, num_pages: usize) {
 }
 
 /// Invalidates `[start_vaddr, start_vaddr + num_pages * PAGE_SIZE)` locally if `target_cr3` matches,
-/// Broadcasts vector `0x45` and waits for CPUs that could still hold the affected translations.
-/// On timeout, callers keep affected frames quarantined.
+/// broadcasts vector `0x45`, and waits using monotonic 64-bit per-CPU generations (`ack_gen[cpu] >= req_gen`).
+/// When frames are waiting in quarantine, upgrades to a full all-CPU flush and drains them on ACK.
 pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pages: usize) -> bool {
     debug_assert_eq!(crate::sync::current_cpu_irq_depth(), 0, "TLB shootdown in IRQ");
-    if target_cr3 == 0 || active_cr3() == target_cr3 {
-        flush_local_range(start_vaddr, num_pages);
+    let drain_requested = QUARANTINE_PENDING.load(Ordering::Acquire) != 0;
+    let eff_target_cr3 = if drain_requested { 0 } else { target_cr3 };
+    let eff_num_pages = if drain_requested { 0 } else { num_pages };
+
+    if eff_target_cr3 == 0 || active_cr3() == eff_target_cr3 {
+        flush_local_range(start_vaddr, eff_num_pages);
     }
     if !crate::scheduler::is_boot_complete() {
+        if drain_requested {
+            drain_quarantined_up_to(u64::MAX);
+        }
         return true;
     }
     let cpu = crate::arch::current_cpu_index();
-    let mut targets = (0..MAX_CPUS)
+    let all_remote = (0..MAX_CPUS)
         .filter(|&i| i != cpu && cpu_control_block(i).is_some())
         .fold(0u64, |mask, i| mask | (1 << i));
-    let user_targets = super::remote_cpus_for_cr3(target_cr3, cpu);
+    let mut targets = all_remote;
+    let user_targets = if eff_target_cr3 == 0 {
+        None
+    } else {
+        super::remote_cpus_for_cr3(eff_target_cr3, cpu)
+    };
     if let Some(mask) = user_targets {
         targets &= mask;
     }
     if targets == 0 {
+        if drain_requested && all_remote == 0 {
+            drain_quarantined_up_to(u64::MAX);
+        }
         return true;
     }
     if crate::sync::current_cpu_spinlock_depth() != 0 {
         return shootdown_failed();
     }
 
-    // The request reservation does not disable IRQs. A caller already in an
-    // IRQ/syscall can also service the published request while contending.
     let deadline = crate::time::tsc_deadline_ms(500);
     while REQUEST_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         on_tlb_shootdown_ipi();
@@ -88,34 +126,42 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
         }
         core::hint::spin_loop();
     }
-    let _request = RequestGuard;
-    let writing = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    TARGET_CR3.store(target_cr3, Ordering::SeqCst);
-    START_VADDR.store(start_vaddr, Ordering::SeqCst);
-    PAGE_COUNT.store(num_pages as u64, Ordering::SeqCst);
-    let generation = writing + 1;
-    GENERATION.store(generation, Ordering::SeqCst);
+    let generation = {
+        let _request = RequestGuard;
+        let writing = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        TARGET_CR3.store(eff_target_cr3, Ordering::SeqCst);
+        START_VADDR.store(start_vaddr, Ordering::SeqCst);
+        PAGE_COUNT.store(eff_num_pages as u64, Ordering::SeqCst);
+        let req_gen = writing + 1;
+        GENERATION.store(req_gen, Ordering::SeqCst);
+        ACKS[cpu].fetch_max(req_gen, Ordering::Release);
 
-    if !crate::arch::x86_64::smp::send_ipi_all_excluding_self(
-        crate::arch::x86_64::irq::TLB_SHOOTDOWN_VECTOR as u8,
-    ) {
-        return shootdown_failed();
-    }
-    TOTAL_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
-    let deadline = crate::time::tsc_deadline_ms(500);
-    for (cpu, ack) in ACKS.iter().enumerate() {
-        if targets & (1 << cpu) == 0 {
-            continue;
+        if !crate::arch::x86_64::smp::send_ipi_all_excluding_self(
+            crate::arch::x86_64::irq::TLB_SHOOTDOWN_VECTOR as u8,
+        ) {
+            return shootdown_failed();
         }
-        while ack.load(Ordering::Acquire) != generation {
-            if user_targets.is_some() && !super::cpu_has_vm_root(cpu, target_cr3) {
-                break;
+        TOTAL_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
+        let wait_deadline = crate::time::tsc_deadline_ms(500);
+        for (remote_cpu, ack) in ACKS.iter().enumerate() {
+            if targets & (1 << remote_cpu) == 0 {
+                continue;
             }
-            if crate::time::tsc_expired(deadline) {
-                return shootdown_failed();
+            while ack.load(Ordering::Acquire) < req_gen {
+                if user_targets.is_some() && !super::cpu_has_vm_root(remote_cpu, eff_target_cr3) {
+                    break;
+                }
+                if crate::time::tsc_expired(wait_deadline) {
+                    return shootdown_failed();
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
         }
+        req_gen
+    };
+
+    if eff_target_cr3 == 0 && eff_num_pages == 0 && targets == all_remote {
+        drain_quarantined_up_to(generation);
     }
     true
 }
@@ -125,12 +171,90 @@ fn shootdown_failed() -> bool {
     false
 }
 
-/// Permanently quarantines a physical frame when SMP TLB shootdown failed to ACK,
-/// preventing stale remote TLB entries from causing physical Use-After-Free.
-#[inline]
+/// Places a physical frame into the bounded drainable quarantine queue until a strictly subsequent
+/// all-CPU TLB shootdown succeeds across every online CPU.
 pub(crate) fn quarantine_frame(frame: PhysAddr) {
-    let q = QUARANTINED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    crate::early_println!("[ostd::tlb] Quarantined frame {:#x} (total={})", frame, q);
+    if frame == 0 {
+        return;
+    }
+    let raw_gen = GENERATION.load(Ordering::SeqCst);
+    // If a shootdown is currently mid-publication (odd generation), require a generation strictly
+    // after that in-flight shootdown (`raw_gen + 1`) before freeing `frame`.
+    let min_gen = if (raw_gen & 1) != 0 { raw_gen + 1 } else { raw_gen };
+
+    let queued = {
+        let mut q = QUARANTINE_QUEUE.lock();
+        if q.len < QUARANTINE_CAPACITY {
+            let idx = q.len;
+            q.entries[idx] = QuarantinedEntry { frame, min_gen };
+            q.len += 1;
+            QUARANTINE_PENDING.store(q.len, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    };
+    let live = QUARANTINED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if !queued {
+        crate::early_println!(
+            "[ostd::tlb] WARN: cola de cuarentena llena ({}) al retener marco {:#x} (total={})",
+            QUARANTINE_CAPACITY,
+            frame,
+            live
+        );
+    }
+}
+
+/// Lock-free check whether any quarantined frames are awaiting a safe all-CPU shootdown drain.
+#[inline]
+pub(crate) fn has_quarantined_frames() -> bool {
+    QUARANTINE_PENDING.load(Ordering::Acquire) != 0
+}
+
+/// Triggers an all-CPU shootdown outside IRQs/spinlocks to drain and free quarantined frames.
+pub(crate) fn drain_quarantined_frames() {
+    if !has_quarantined_frames()
+        || crate::sync::current_cpu_irq_depth() != 0
+        || crate::sync::current_cpu_spinlock_depth() != 0
+    {
+        return;
+    }
+    let _ = shootdown_tlb(0, 0, 0);
+}
+
+fn drain_quarantined_up_to(safe_gen: u64) {
+    if QUARANTINE_PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    loop {
+        let mut batch = [0u64; 64];
+        let mut count = 0usize;
+        {
+            let mut q = QUARANTINE_QUEUE.lock();
+            let mut write_idx = 0usize;
+            for read_idx in 0..q.len {
+                let entry = q.entries[read_idx];
+                if entry.min_gen < safe_gen && count < batch.len() {
+                    batch[count] = entry.frame;
+                    count += 1;
+                } else {
+                    q.entries[write_idx] = entry;
+                    write_idx += 1;
+                }
+            }
+            q.len = write_idx;
+            QUARANTINE_PENDING.store(q.len, Ordering::Release);
+        }
+        if count == 0 {
+            break;
+        }
+        for &frame in &batch[..count] {
+            crate::mm::frame::deallocate_frame(frame);
+        }
+        let _ = QUARANTINED_FRAMES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(count as u64))
+        });
+    }
 }
 
 #[inline]
@@ -145,8 +269,8 @@ pub fn tlb_quarantine_stats() -> (u64, u64) {
 pub(crate) fn on_tlb_shootdown_ipi() {
     let cpu = crate::arch::current_cpu_index();
     let generation = GENERATION.load(Ordering::SeqCst);
-    let last_ack = ACKS[cpu].load(Ordering::Relaxed);
-    if generation == 0 || generation & 1 != 0 || last_ack >= generation {
+    let last_ack = ACKS[cpu].load(Ordering::Acquire);
+    if generation == 0 || (generation & 1) != 0 || last_ack >= generation {
         return;
     }
     let target = TARGET_CR3.load(Ordering::SeqCst);
@@ -155,8 +279,8 @@ pub(crate) fn on_tlb_shootdown_ipi() {
     if GENERATION.load(Ordering::SeqCst) != generation {
         return;
     }
-    if last_ack.wrapping_add(2) != generation {
-        // A timed-out request may have been replaced before this CPU could service it.
+    if last_ack + 2 != generation {
+        // Missed one or more generations: perform a full local TLB flush.
         flush_local_range(0, 0);
     } else if target == 0 || active_cr3() == target {
         flush_local_range(start, count);

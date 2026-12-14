@@ -1,19 +1,18 @@
 #![forbid(unsafe_code)]
 
-//! Descriptor duplication, pipes, `fcntl` and `sendfile` syscalls.
+//! Descriptor duplication (`dup`/`dup2`/`dup3`/`fcntl`), pipes (`pipe2`), `eventfd2`, and `sendfile`.
 
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use ostd::sync::SpinLock;
 
 use crate::vfs::fd_table::{
-    alloc_unified_fd, get_process_node, remove_process_fd,
-    replace_table_fd, PROCESS_FD_MAP,
+    get_process_node, install_lowest_process_fd, install_lowest_process_fd_pair, remove_process_fd,
+    replace_table_fd, PROCESS_FD_MAP, RLIMIT_NOFILE_MAX,
 };
-use crate::vfs::{KernelPipe, ProcessFdTable, CapabilityVfs, VfsDeviceNode};
+use crate::vfs::{CapabilityVfs, KernelPipe, ProcessFdTable, VfsDeviceNode};
 
 use super::fs::finish_orphan_nodes;
 use super::GLOBAL_VFS;
-
 
 pub const F_DUPFD: u64 = 0;
 pub const F_GETFD: u64 = 1;
@@ -23,7 +22,11 @@ pub const F_SETFL: u64 = 4;
 pub const F_DUPFD_CLOEXEC: u64 = 1030;
 pub const FD_CLOEXEC: u64 = 1;
 
-fn write_sendfile(vfs: &mut CapabilityVfs, out: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i64> {
+fn write_sendfile(
+    vfs: &mut CapabilityVfs,
+    out: &mut VfsDeviceNode,
+    src: &[u8],
+) -> Result<usize, i64> {
     if let Some(ep) = out.pty {
         let (written, signal, (sid, foreground)) = crate::vfs::pty::write_endpoint(ep, src)?;
         if let Some(sig) = signal.filter(|_| foreground > 0) {
@@ -65,7 +68,8 @@ fn write_sendfile(vfs: &mut CapabilityVfs, out: &mut VfsDeviceNode, src: &[u8]) 
 
 /// Linux sendfile copies from a regular file. A supplied offset leaves the shared input cursor intact.
 pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: usize) -> isize {
-    let (Some(input), Some(mut output)) = (super::fs::lookup_fd(in_fd), super::fs::lookup_fd(out_fd)) else {
+    let (Some(input), Some(mut output)) = (super::fs::lookup_fd(in_fd), super::fs::lookup_fd(out_fd))
+    else {
         return -9;
     };
     if let Err(e) = super::sandbox::check_read_fd_sandbox(&input)
@@ -107,7 +111,9 @@ pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: usize) -> i
             offset = input.position();
         }
         reader.seek_to(offset);
-        let chunk = (count - total).min(buf.len()).min((i64::MAX as usize).saturating_sub(offset));
+        let chunk = (count - total)
+            .min(buf.len())
+            .min((i64::MAX as usize).saturating_sub(offset));
         if chunk == 0 {
             break;
         }
@@ -138,43 +144,39 @@ pub fn sys_sendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: usize) -> i
                     break;
                 }
             }
-            Err(-11) if total == 0 && waitable && !nonblocking => return super::fs::PIPE_RETRY_SENTINEL,
+            Err(-11) if total == 0 && waitable && !nonblocking => {
+                return super::fs::PIPE_RETRY_SENTINEL;
+            }
             Err(e) if total == 0 => return e as isize,
             Err(_) => break,
         }
     }
-    if offset_ptr != 0 && total != 0 && write_user_bytes(offset_ptr, &(offset as i64).to_le_bytes()).is_err() {
+    if offset_ptr != 0
+        && total != 0
+        && write_user_bytes(offset_ptr, &(offset as i64).to_le_bytes()).is_err()
+    {
         return -14;
     }
     total as isize
 }
 
-/// Linux `sys_pipe2` (syscall 293 / 22): creates an anonymous pipe pair `[read_fd, write_fd]`.
+/// Linux `sys_pipe2` (syscall 293 / 22): creates an anonymous pipe pair at the two lowest free FDs.
 pub fn sys_pipe2(pipefd_addr: u64, flags: u64) -> i64 {
     if (flags & !(0x80000 | 0x800)) != 0 {
         return -22; // -EINVAL
     }
     let slot = ostd::scheduler::active_slot();
     let pipe = alloc::sync::Arc::new(SpinLock::new(KernelPipe::new()));
-    let r_fd = alloc_unified_fd();
-    let w_fd = alloc_unified_fd();
-
     let fd_flags = flags & (0x80000 | 0x800);
-    let mut r_node = VfsDeviceNode::new_pipe(r_fd, alloc::sync::Arc::clone(&pipe), false);
+    let mut r_node = VfsDeviceNode::new_pipe(0, alloc::sync::Arc::clone(&pipe), false);
     r_node.flags |= fd_flags;
-    let mut w_node = VfsDeviceNode::new_pipe(w_fd, pipe, true);
+    let mut w_node = VfsDeviceNode::new_pipe(0, pipe, true);
     w_node.flags |= fd_flags | 1;
 
-    let owner = ostd::scheduler::slot_fd_owner(slot);
-    {
-        let mut map = PROCESS_FD_MAP.lock();
-        let table = map.entry(owner).or_insert_with(ProcessFdTable::new);
-        table.descriptors.insert(r_fd, r_node);
-        table.descriptors.insert(w_fd, w_node);
-        if w_fd >= table.next_fd {
-            table.next_fd = w_fd + 1;
-        }
-    }
+    let (r_fd, w_fd) = match install_lowest_process_fd_pair(slot, r_node, w_node) {
+        Ok(pair) => pair,
+        Err(e) => return e,
+    };
 
     let mut buf = [0u8; 8];
     buf[0..4].copy_from_slice(&(r_fd as i32).to_le_bytes());
@@ -187,14 +189,13 @@ pub fn sys_pipe2(pipefd_addr: u64, flags: u64) -> i64 {
     0
 }
 
-/// Linux `eventfd2` creates a shared counter with independent descriptor flags.
+/// Linux `eventfd2` creates a shared counter at the lowest free per-process FD.
 pub fn sys_eventfd2(initval: u32, flags: u64) -> i64 {
     if flags & !(0x80000 | 0x800 | 1) != 0 {
         return -22;
     }
-    let fd = alloc_unified_fd();
     let mut node = VfsDeviceNode::new_vmo(
-        fd,
+        0,
         alloc::string::String::from("anon_inode:[eventfd]"),
         kernel_objects::HandleId::null(),
         0,
@@ -205,43 +206,60 @@ pub fn sys_eventfd2(initval: u32, flags: u64) -> i64 {
         initval,
         flags & 1 != 0,
     )));
-    crate::vfs::insert_process_fd(ostd::scheduler::active_slot(), fd, node);
-    fd as i64
+    match install_lowest_process_fd(ostd::scheduler::active_slot(), node) {
+        Ok(fd) => fd as i64,
+        Err(e) => e,
+    }
 }
 
 fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 {
-    if target > i32::MAX as u64 { return if find_free { -22 } else { -9 }; }
+    if target >= RLIMIT_NOFILE_MAX {
+        return if find_free { -22 } else { -9 };
+    }
     let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
-    let mut map = PROCESS_FD_MAP.lock();
-    let table = map.entry(owner).or_insert_with(ProcessFdTable::new);
-    let Some(mut cloned) = table.descriptors.get(&oldfd).cloned() else { return -9; };
-    let mut newfd = target;
-    while find_free && table.descriptors.contains_key(&newfd) { newfd += 1; }
-    if newfd > i32::MAX as u64 { return -24; }
-    cloned.fd = newfd;
-    if cloexec {
-        cloned.flags |= 0x80000;
-    } else {
-        cloned.flags &= !0x80000;
-    }
-    if let Some(ep) = cloned.pty {
-        crate::vfs::pty::inc_ref(ep);
-    }
-    if let Some(ref p) = cloned.pipe {
-        let mut pipe = p.lock();
-        if cloned.is_pipe_write {
-            pipe.writers_count += 1;
+    let (newfd, displaced, released) = {
+        let mut map = PROCESS_FD_MAP.lock();
+        let table = map.entry(owner).or_insert_with(ProcessFdTable::new);
+        let Some(mut cloned) = table.get(oldfd).cloned() else {
+            return -9;
+        };
+        let newfd = if find_free {
+            match table.alloc_lowest_fd(target) {
+                Ok(fd) => fd,
+                Err(e) => return e,
+            }
         } else {
-            pipe.readers_count += 1;
+            target
+        };
+        if cloexec {
+            cloned.flags |= 0x80000;
+        } else {
+            cloned.flags &= !0x80000;
         }
-    }
-    let displaced = replace_table_fd(table, newfd, cloned);
-    let released = displaced.is_some() && crate::vfs::flock::prune_closed_locks(&map);
-    drop(map);
+        if let Some(ep) = cloned.pty {
+            crate::vfs::pty::inc_ref(ep);
+        }
+        if let Some(ref p) = cloned.pipe {
+            let mut pipe = p.lock();
+            if cloned.is_pipe_write {
+                pipe.writers_count += 1;
+            } else {
+                pipe.readers_count += 1;
+            }
+        }
+        let displaced = match replace_table_fd(table, newfd, cloned) {
+            Ok(prev) => prev,
+            Err(e) => return e,
+        };
+        let released = displaced.is_some() && crate::vfs::flock::prune_closed_locks(&map);
+        (newfd, displaced, released)
+    };
+
     if released {
         ostd::scheduler::wake_io_waiters();
     }
     if let Some(prev) = displaced {
+        super::epoll::on_fd_closed(owner, newfd, prev.open_desc_id());
         if prev.pipe.is_some() || prev.pty.is_some() {
             ostd::scheduler::wake_io_waiters();
         } else {
@@ -254,17 +272,23 @@ fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 
     newfd as i64
 }
 
-/// Linux `sys_dup` (syscall 32): duplicates an open file descriptor.
+/// Linux `sys_dup` (syscall 32): duplicates `oldfd` onto the lowest unused per-process FD (`>= 0`).
 pub fn sys_dup(oldfd: u64) -> i64 {
-    let newfd = alloc_unified_fd();
-    sys_dup2(oldfd, newfd)
+    duplicate_fd(oldfd, 0, true, false)
 }
 
 /// Linux `sys_dup2` (syscall 33): duplicates an open file descriptor to `newfd`.
 pub fn sys_dup2(oldfd: u64, newfd: u64) -> i64 {
+    if newfd >= RLIMIT_NOFILE_MAX {
+        return -9; // -EBADF
+    }
     let slot = ostd::scheduler::active_slot();
     if oldfd == newfd {
-        return if get_process_node(slot, oldfd).is_some() { newfd as i64 } else { -9 };
+        return if get_process_node(slot, oldfd).is_some() {
+            newfd as i64
+        } else {
+            -9
+        };
     }
     duplicate_fd(oldfd, newfd, false, false)
 }
@@ -285,7 +309,9 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(owner).or_insert_with(ProcessFdTable::new);
-    let Some(node) = table.descriptors.get_mut(&fd) else { return -9; };
+    let Some(node) = table.get_mut(fd) else {
+        return -9;
+    };
     match cmd {
         F_GETFD => i64::from(node.flags & 0x80000 != 0),
         F_SETFD => {
@@ -293,7 +319,10 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             0
         }
         F_GETFL => node.status_flags() as i64,
-        F_SETFL => { node.set_status_flags(arg); 0 }
+        F_SETFL => {
+            node.set_status_flags(arg);
+            0
+        }
         _ => -22,
     }
 }

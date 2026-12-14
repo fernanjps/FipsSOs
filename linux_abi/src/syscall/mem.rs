@@ -2,11 +2,12 @@
 
 use ostd::mm::{expand_user_brk, protect_user_segment};
 
+const PROT_READ: u64 = 0x1;
 const PROT_WRITE: u64 = 0x2;
 const PROT_EXEC: u64 = 0x4;
 const USER_END: u64 = 0x0000_7fff_ffff_f000;
 
-/// Linux `sys_mprotect` (syscall 10): applies real `W^X` page table protections (`R`/`W`/`X`)
+/// Linux `sys_mprotect` (syscall 10): applies real `W^X` and `PROT_NONE` page table protections
 /// over mapped Lower-Half User Space pages via `ostd::mm::protect_user_segment`.
 pub fn sys_mprotect(addr: u64, len: usize, prot: u64) -> i64 {
     if (addr & 0xFFF) != 0 || addr >= USER_END {
@@ -15,6 +16,7 @@ pub fn sys_mprotect(addr: u64, len: usize, prot: u64) -> i64 {
     if len == 0 {
         return 0;
     }
+    let readable = (prot & PROT_READ) != 0;
     let writable = (prot & PROT_WRITE) != 0;
     let executable = (prot & PROT_EXEC) != 0;
     if writable && executable {
@@ -24,7 +26,7 @@ pub fn sys_mprotect(addr: u64, len: usize, prot: u64) -> i64 {
         return -12;
     }
     let _vm = crate::vfs::page_cache::lock_vm_operations();
-    match protect_user_segment(addr, len, writable, executable) {
+    match protect_user_segment(addr, len, readable, writable, executable) {
         Ok(()) => 0,
         Err(ostd::mm::vm_space::CAP_PROTECTION_DENIED) => -13,
         Err(_) => -12, // -ENOMEM

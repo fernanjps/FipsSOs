@@ -209,24 +209,8 @@ pub fn sys_fstat(fd: u64, statbuf_addr: u64) -> i64 {
         return -14; // -EFAULT
     }
 
-    let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
-    let proc_entry = crate::vfs::fd_table::PROCESS_FD_MAP
-        .lock()
-        .get(&owner)
-        .and_then(|t| t.descriptors.get(&fd).cloned());
-    if let Some(node) = proc_entry {
-        if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
-            return e;
-        }
-        return write_linux_stat(statbuf_addr, node_stat_fields(&node, fd));
-    }
-
-    if fd <= 2 {
-        return write_linux_stat(statbuf_addr, StatMeta::basic(0o020620, 0, fd + 1, 0x8801, 1));
-    }
-
-    let vfs_node = GLOBAL_VFS.lock().get_node(fd).cloned();
-    if let Some(node) = vfs_node {
+    let slot = ostd::scheduler::active_slot();
+    if let Some(node) = get_process_node(slot, fd) {
         if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
             return e;
         }

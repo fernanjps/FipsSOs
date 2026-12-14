@@ -334,8 +334,15 @@ impl Elf64Loader {
 
         if !executable_entry { return Err(ElfError::SegmentOutOfBounds); }
         for (lo, hi, flags) in protections {
-            protect_user_segment(lo, (hi - lo) as usize, flags & PF_W != 0, flags & PF_X != 0)
-                .map_err(ElfError::MappingFailed)?;
+            let readable = (flags & 4 != 0) || (flags & (PF_W | PF_X) != 0);
+            protect_user_segment(
+                lo,
+                (hi - lo) as usize,
+                readable,
+                flags & PF_W != 0,
+                flags & PF_X != 0,
+            )
+            .map_err(ElfError::MappingFailed)?;
         }
         if phdr_vaddr == 0 {
             phdr_vaddr = load_bias + (e_phoff as u64);

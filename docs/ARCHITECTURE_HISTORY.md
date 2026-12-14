@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v9.7.1)
+# FipSOs Architecture & Phase History (v0.1 – v9.8)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -23,16 +23,16 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 ## 2. Module Map (Key Subsystems)
 
 - **`ostd/src/arch/x86_64/`**: `mod.rs`, `gdt.rs`, `idt.rs`, `irq.rs`, `ioapic.rs`, `smp.rs`, `acpi_tables.rs`, `keyboard.rs`, `mouse.rs`, `syscall.rs`, `exec_stack.rs`, `msr.rs`, `perf.rs`, `sigframe.rs`, `fpu.rs`, `entropy.rs`, `trap.s`, `switch.s`.
-- **`ostd/src/mm/`**: `mod.rs`, `frame.rs`, `heap.rs`, `dma.rs`, `vm_space/` (`mod.rs`, `cloning.rs`, `cow_fault.rs`, `mapping.rs`, `mmio.rs`, `shared_map.rs`, `tlb.rs`).
+- **`ostd/src/mm/`**: `mod.rs`, `frame.rs`, `heap.rs`, `dma.rs`, `vm_space/` (`mod.rs`, `brk.rs`, `uaccess.rs`, `cloning.rs`, `cow_fault.rs`, `mapping.rs`, `mmio.rs`, `page_table.rs`, `shared_map.rs`, `tlb.rs`).
 - **`ostd/src/scheduler/`**: `mod.rs`, `slots.rs`, `preempt.rs` (`spawn_smp_exec_task`), `daemon.rs`, `futex.rs`, `signals.rs` (50 ms `RESCHED_IPI` exit barrier), `smp_idle.rs`, `telemetry.rs`.
 - **`ostd/src/bus/` & `storage/` & `net/`**: `ecam.rs`, `msi.rs`, `usb/xhci*.rs`, `ahci.rs`, `nvme.rs`, `cache.rs`, `gpt.rs`, `e1000.rs`, `rx_dispatch.rs`, `loopback.rs`, `udp.rs`, `dns.rs`, `remote_shell.rs`.
 - **`kernel_objects/src/`**: `lib.rs`, `object.rs`, `handle.rs`, `vmo.rs` (`VmoBacking::PagedFrames`, up to 8 MiB), `channel.rs`, `service.rs` (`ServiceListener` named registry), `executor.rs`, `process.rs`, `thread.rs`.
-- **`linux_abi/src/syscall/`**: `mod.rs`, `cap_sys.rs`, `cap_ipc.rs` (`SYS_FIPS_CAP` cmds 10..18 + `VMO_MAPPINGS` tracking), `spawn_sys.rs` (`SYS_FIPS_SPAWN` 502), `sock_ipc.rs`, `fs.rs`, `epoll.rs`, `futex_sig.rs`, `process.rs`, `exec_sys.rs`, `mem.rs`, `musl_compat.rs`, `dispatch_ext.rs`, `sysinfo.rs`.
+- **`linux_abi/src/syscall/`**: `mod.rs`, `cap_sys.rs`, `cap_ipc.rs` (`SYS_FIPS_CAP` cmds 10..18 + `VMO_MAPPINGS` tracking), `spawn_sys.rs` (`SYS_FIPS_SPAWN` 502), `sock_ipc.rs`, `fs.rs`, `fs_open.rs`, `fs_lifecycle.rs`, `epoll.rs`, `epoll/readiness.rs`, `epoll/select.rs`, `futex_sig.rs`, `process.rs`, `exec_sys.rs`, `mem.rs`, `musl_compat.rs`, `dispatch_ext.rs`, `sysinfo.rs`.
 - **`libs/libfipsos/` & `cpp_userland/`**: `fipsos_wm.h` (Pure C11 POD/`extern "C"` API), `fipsos_wm.hpp`, `fipsos_wm.cpp` (`FIPS_WM_PROTO_V2` dynamic VMO resize & multi-process IPC clipboard), `desktop_ui.cpp`, `ui_ipc_server.cpp/.hpp`, `ui_ipc_proto.cpp/.hpp`, `ui_app_manifest.cpp/.hpp` (`/etc/fipsos/apps.conf`), `ui_wm.cpp`, `ui_split_dock.cpp`, `ui_start_menu.cpp`, `fips_calc.cpp`, `fips_hello_win.cpp`, `fips_editor.cpp/.hpp`, `c_std_userland/fips_c_demo.c`, `avatar_cpp.cpp`.
 
 ---
 
-## 3. Phase History (v6.0 – v9.7.1)
+## 3. Phase History (v6.0 – v9.8)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -592,12 +592,29 @@ de esa sonda y de una sesión interactiva de Alpine.
 - **Verificación.** `v971_host_san` comprueba los 32 vectores de excepción, incluido `#GP → -11`, los límites del diagnóstico, la copia de la sonda y el cliente de control de `perf`. La sonda SMP cubre el último byte del anillo y compara el cálculo entero con resultados binarios de precisión simple.
 - **Resultados del cierre.** Pasaron los dos perfiles de `cargo check` con `-D warnings`, la compilación USB release y las nueve suites host con ASan/UBSan. En QEMU SMP, v9.7, v9.6, v8.7, v8.5, v8.3 y v7.7 registraron `UsedFr delta = +0 frames`. En el arranque sin COM1 se mide una vez registrada la shell. La prueba del escritorio lee el número de aplicaciones del manifiesto y comprueba el rechazo de perfiles inválidos por serie.
 
+### FipSOs v9.8 — Saneamiento de Cimientos Bloque 2: Coherencia de Memoria Física/Virtual sin Fugas, `PROT_NONE`, CoW SMP, Cuarentena Drenable, `page_cache` y FDs POSIX por Proceso
+
+- **Memoria física, Heap del kernel y Cuarentena TLB drenable (`L0-04`, `L0-06`, `L0-08` en `ostd/src/mm/`):**
+  - `FrameAllocator` (`frame.rs`) rechaza defensivamente cualquier intento de liberar marcos reservados/kernel (`refcount == 0`) o ya libres sin corromper el bitmap ni `free_frames`, migra refcounts de `AtomicU16` a `AtomicU32` con bucle CAS sin desbordamiento silencioso en `inc_ref`, alinea `entry.base` hacia arriba a `PAGE_SIZE`, confina metadatos estrictamente a `>= 1 MiB` y elimina el truncado rígido de 32 GiB dimensionando dinámicamente el mapa físico Limine.
+  - `FreeListHeap` / `LockedHeap` (`heap.rs`) guarda un encabezado `AllocHeader` con inicio y tamaño real del chunk para recuperar íntegras las colas `< MIN_BLOCK_SIZE` (0 fugas de 8 bytes y coalescencia completa), incorpora crecimiento adaptable descendente (`2 MiB -> 256 KiB -> 64 KiB -> max(4 KiB, needed)`) y encapsula el bloqueo en un guard RAII con `Drop`.
+  - `ostd::mm::vm_space::tlb` sustituye el abandono permanente en `quarantine_frame` por una cola acotada drenable de 256 entradas con generaciones monótonas de 64 bits por CPU (`ack_gen[cpu] >= req_gen`), actualizando los shootdowns pendientes a invalidación global en todas las CPUs y drenando los marcos tanto en el siguiente shootdown exitoso como desde `reap::drain_deferred_work`.
+- **CoW SMP, `PROT_NONE`, `MAP_FIXED`, MMIO Higher-Half y Teardown Diferido (`L0-01`, `L0-02`, `L0-03`, `L0-05`, `L0-07`, `L0-09` en `ostd/src/mm/vm_space/`):**
+  - Modularizado `vm_space/mod.rs` extrayendo `brk.rs` y `uaccess.rs`. En `cow_fault.rs`, `resolve_cow_page_locked` devuelve `CowChange::AlreadyWritable` con `flush_local_page` cuando otro hilo ya promovió la página (eliminando `SIGSEGV` espurios en SMP) y preserva `PTE_NX_BIT`, `PTE_CAP_NX` y bits de caché (`PWT`/`PCD`/`PAT`). `cloning.rs` actualiza las PTEs del padre por CAS atómico preservando bits A/D y completa `tlb::shootdown_tlb` del padre antes de registrar el `ProcessVmSpace` hijo.
+  - `UserVmRegion` y `protect_user_segment` incorporan `readable: bool` y soporte real de `PROT_NONE` (`PTE_PRESENT = 0` + bit software `PTE_PROT_NONE`, bit 54 para no colisionar con `PTE_SHARED` en bit 10), resolviendo CoW y aplicando permisos dentro de una única sección crítica `COW_PAGE_LOCK` y liberando limpiamente páginas `PROT_NONE` en `munmap`/exit (`UsedFr delta = +0`).
+  - `map_user_pages_with_preserve` ejecuta rollback completo (`0..k`) ante OOM; `ProcessVmSpace::find_free_mmap_gap` reutiliza huecos liberados por `munmap` evitando colisiones con `MAP_FIXED`; e `install_shared_pages` / `MAP_FIXED` desmapean y retiran marcos previos con shootdown.
+  - `mmio::map_kernel_range` opera sobre `MASTER_KERNEL_PML4`, propaga entradas Higher-Half (`256..512`) a todos los `ProcessVmSpace`, traduce el bit `PAT` (`bit 12 -> bit 7`) al dividir páginas de 2 MiB, hace rollback en OOM y emite shootdown SMP global. `resolve_user_phys_addr`, `expand_user_brk` (con desmapeo al encoger), `try_grow_user_stack` y `ensure_user_exec_trampoline` (poblado en HHDM y mapeado directamente `R+X`) quedan serializados; `destroy_registered_space` encola cualquier `PML4` aún activo en otra CPU en `DEFERRED_VM_DESTROY` drenado al cambiar de `CR3` y en el reaper.
+- **Tabla de FDs POSIX por Proceso con Reciclaje y Coherencia `page_cache` (`L12-01`, `L12-17`):**
+  - Divididos `syscall/fs.rs` (`fs.rs` + `fs_open.rs` + `fs_lifecycle.rs`) y `syscall/epoll.rs` (`epoll.rs` + `epoll/readiness.rs`). `ProcessFdTable` pasa a tabla densa indexada `0..4096` con reciclaje del índice libre más bajo e ID monótono de descripción abierta (`open_desc_id`) independiente del FD virtual: `close(1); dup(fd) == 1`, `dup2(0, 1024)` en un proceso no afecta a otros ni rompe `select()`, y `epoll` limpia/verifica watches por `(fd, desc_id)` al cerrarse descriptores.
+  - `page_cache::overlay_read`/`overlay_write` resuelven rutas `ext2` por `(DEV_EXT2, ino)` para que `read()`, `execve` y `MAP_PRIVATE` vean escrituras `MAP_SHARED` en vivo; `IO_COHERENCE_LOCKS` serializa `writeback::flush_keys` frente a `write_ext2_node`/`read_ext2_node`; `reclaim_unreferenced_clean_locked` purga entradas `quarantined` al caer su último mapeo; `cleanup_process_mappings` difiere el writeback fuera de contexto ISR; y FAT32 versiona/invalida generaciones de caché en `unlink`/`rename`/`truncate`.
+- **Sonda `/bin/v98_mm_fd_probe.elf`, Identidad `9.8.0-FipSOs` y Verificación E2E:**
+  - Actualizada la identidad activa a `9.8.0-FipSOs` (`uname -r`, banners, franja del framebuffer, escritorio, Panel Web, `limine.conf`, `limine_installed.conf`, `test_v941_host.c`) y añadida la suite QEMU SMP `test_v98_mm_fd_hardening.py` validando `PROT_NONE`, estrés CoW SMP multihilo, reciclaje POSIX de FDs (`close(1); dup`, 2 000 ciclos, `select()`, `epoll`, aislamiento `dup2(0, 1024)`), coherencia `page_cache` en `ext2` y reutilización de huecos `mmap`/`MAP_FIXED` con `UsedFr delta = +0 frames`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 
 1. **No IOMMU / VT-d DMA Isolation:** `TensorMacBuffer` + `FfiJail::run_tensor_mac` (`ostd/src/ffi_jail.rs`) provides exclusive Rust-borrowed staging buffers and XSAVE64 state save/restore for C FFI calls, but invoked C code and PCIe bus-mastering DMA devices remain inside the Layer 0 Trusted Computing Base (TCB).
 2. **Non-Preemptible SpinLocks in Ring 0:** Kernel subsystems synchronize with IRQ-safe spinlocks (`SpinLockIrqSave`) rather than adaptive sleep mutexes or epoch RCU; lock acquisition never crosses blocking I/O or scheduler yield boundaries.
-3. **No Disk Swap or OOM Eviction Beyond Quarantine Telemetry:** Pages whose SMP TLB shootdown ACK times out are permanently quarantined (`QuarantinedFr` in `/proc/meminfo`) to prevent Use-After-Free at the cost of unreclaimed frames; disk swap-out is not implemented.
+3. **No Disk Swap or OOM Eviction:** Pages whose SMP TLB shootdown ACK times out are held in a bounded drainable quarantine queue (`QuarantinedFr` in `/proc/meminfo`) and reclaimed automatically after the next successful all-CPU shootdown (`v9.8`); disk swap-out is not implemented.
 4. **`SCM_RIGHTS` Over POSIX `sendmsg`:** `sys_sendmsg` validates `msghdr`/`iovec` scatter-gather buffers honestly and returns `-EOPNOTSUPP` (`-95`) when non-zero ancillary `msg_controllen` is passed; capability object transfer across tasks uses `SYS_FIPS_CAP = 501` (`Channel::send_transferred`/`recv_transferred`).
 5. **`aarch64` Multi-Arch Parity:** `ostd/src/arch/aarch64` provides structural compilation parity stubs (`serial`, `syscall`, `topology`, `perf`, `entropy`), while active hardware execution (`MM`, `SMP`, `XSAVE64`, `PCIe/MSI`) targets `x86_64`.

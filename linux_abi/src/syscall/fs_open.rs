@@ -1,0 +1,83 @@
+#![forbid(unsafe_code)]
+
+//! Descriptor lookup and POSIX `open` / `openat` allocation into per-process FD tables (`L12-01`).
+
+use crate::vfs::{get_process_node, install_lowest_process_fd, VfsDeviceNode};
+use super::fs_lifecycle::finish_orphan_nodes;
+use super::GLOBAL_VFS;
+
+const O_CREAT: u64 = 0x40;
+const O_EXCL: u64 = 0x80;
+const O_NOFOLLOW: u64 = 0x20000;
+
+pub(super) fn lookup_fd(fd: u64) -> Option<VfsDeviceNode> {
+    get_process_node(ostd::scheduler::active_slot(), fd)
+}
+
+/// Opens an already-resolved path with POSIX creation `mode` and assigns the lowest free
+/// per-process FD (`0..RLIMIT_NOFILE_MAX`) in `PROCESS_FD_MAP`.
+pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> i64 {
+    if let Err(e) = super::sandbox::check_open_sandbox(resolved, flags) {
+        return e;
+    }
+    let caps_snapshot = (resolved == crate::vfs::devfs_sysfs::PATH_SYS_CAPS)
+        .then(super::sandbox::build_sys_caps_text);
+    let slot = ostd::scheduler::active_slot();
+    if let Some(res) = crate::vfs::pty::try_open_pty_node(resolved, flags) {
+        return match res {
+            Ok(node) => match install_lowest_process_fd(slot, node) {
+                Ok(fd) => fd as i64,
+                Err(e) => e,
+            },
+            Err(e) => e,
+        };
+    }
+
+    let mut vfs = GLOBAL_VFS.lock();
+    let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
+    if (exclusive || flags & O_NOFOLLOW != 0) && crate::vfs::links::is_symlink(resolved) {
+        return if exclusive { -17 } else { -40 }; // EEXIST or ELOOP
+    }
+    let mut res = vfs.open_with_mode(resolved, flags, mode, caps_snapshot);
+    if res == Err(-2) && (flags & O_CREAT) != 0 && resolved.starts_with("/disk/") {
+        if vfs.create_or_update_disk_file(resolved, &[]).is_ok() {
+            res = vfs.open_with_mode(resolved, flags, mode, None);
+        }
+    }
+    match res {
+        Ok(tmp_id) => {
+            // Detach staging node from `GLOBAL_VFS.devices` so per-process FDs never collide globally.
+            let maybe_node = vfs.remove_device_node(tmp_id);
+            drop(vfs);
+            let Some(node) = maybe_node else {
+                return -9;
+            };
+            match install_lowest_process_fd(slot, node.clone()) {
+                Ok(proc_fd) => proc_fd as i64,
+                Err(e) => {
+                    finish_orphan_nodes(alloc::vec![node]);
+                    e
+                }
+            }
+        }
+        Err(errno) => {
+            drop(vfs);
+            errno
+        }
+    }
+}
+
+/// Linux `sys_open` (syscall 2): resolves a null-terminated virtual device or file path from Ring 3
+/// and returns the lowest free per-process capability file descriptor.
+pub fn sys_open(user_path_vaddr: u64, flags: u64, mode: u64) -> i64 {
+    open_at(super::compat::AT_FDCWD, user_path_vaddr, flags, mode)
+}
+
+pub(super) fn open_at(dirfd: i64, user_path_vaddr: u64, flags: u64, mode: u64) -> i64 {
+    let follow_final = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
+    let resolved = match super::link_sys::resolve_at_dirfd_user(dirfd, user_path_vaddr, follow_final) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    open_resolved_path_mode(&resolved, flags, mode)
+}

@@ -2,17 +2,21 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 use ostd::sync::SpinLock;
 
 use super::devfs_sysfs::{FD_STDERR, FD_STDIN, FD_STDOUT};
 
 pub use super::node::VfsDeviceNode;
 
-/// Process-level file descriptor table tracking open file descriptions and redirections per process.
+/// Per-process descriptor table upper bound (`0..RLIMIT_NOFILE_MAX`), allowing `dup2(0, 1024)`
+/// in one process without impacting any other process or global `select()` descriptors (`L12-01`).
+pub const RLIMIT_NOFILE_MAX: u64 = 4096;
+
+/// Dense per-process file descriptor table with lowest-free POSIX FD allocation and recycling.
 #[derive(Clone)]
 pub struct ProcessFdTable {
-    pub descriptors: BTreeMap<u64, VfsDeviceNode>,
-    pub next_fd: u64,
+    slots: Vec<Option<VfsDeviceNode>>,
     pub cwd: String,
     pub program_name: String,
     pub root_dir: String,
@@ -23,13 +27,12 @@ pub struct ProcessFdTable {
 
 impl ProcessFdTable {
     pub fn new() -> Self {
-        let mut descriptors = BTreeMap::new();
-        descriptors.insert(FD_STDIN, VfsDeviceNode::new_console(FD_STDIN, "stdin"));
-        descriptors.insert(FD_STDOUT, VfsDeviceNode::new_console(FD_STDOUT, "stdout"));
-        descriptors.insert(FD_STDERR, VfsDeviceNode::new_console(FD_STDERR, "stderr"));
+        let mut slots = Vec::with_capacity(16);
+        slots.push(Some(VfsDeviceNode::new_console(FD_STDIN, "stdin")));
+        slots.push(Some(VfsDeviceNode::new_console(FD_STDOUT, "stdout")));
+        slots.push(Some(VfsDeviceNode::new_console(FD_STDERR, "stderr")));
         Self {
-            descriptors,
-            next_fd: 10,
+            slots,
             cwd: String::from("/"),
             program_name: String::new(),
             root_dir: String::from("/"),
@@ -37,6 +40,78 @@ impl ProcessFdTable {
             container_id: 0,
             exited: false,
         }
+    }
+
+    #[inline]
+    pub fn get(&self, fd: u64) -> Option<&VfsDeviceNode> {
+        self.slots.get(fd as usize).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, fd: u64) -> Option<&mut VfsDeviceNode> {
+        self.slots.get_mut(fd as usize).and_then(Option::as_mut)
+    }
+
+    #[inline]
+    pub fn contains_fd(&self, fd: u64) -> bool {
+        self.get(fd).is_some()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &VfsDeviceNode> {
+        self.slots.iter().filter_map(Option::as_ref)
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut VfsDeviceNode> {
+        self.slots.iter_mut().filter_map(Option::as_mut)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &VfsDeviceNode)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().map(|node| (idx as u64, node)))
+    }
+
+    /// Finds the lowest unused FD index `>= min_fd` strictly within `0..RLIMIT_NOFILE_MAX`.
+    pub fn alloc_lowest_fd(&self, min_fd: u64) -> Result<u64, i64> {
+        if min_fd >= RLIMIT_NOFILE_MAX {
+            return Err(-24); // -EMFILE
+        }
+        let start = min_fd as usize;
+        for idx in start..self.slots.len() {
+            if self.slots[idx].is_none() {
+                return Ok(idx as u64);
+            }
+        }
+        let next = self.slots.len().max(start) as u64;
+        if next >= RLIMIT_NOFILE_MAX {
+            return Err(-24); // -EMFILE
+        }
+        Ok(next)
+    }
+
+    pub fn set(&mut self, fd: u64, mut node: VfsDeviceNode) -> Result<Option<VfsDeviceNode>, i64> {
+        if fd >= RLIMIT_NOFILE_MAX {
+            return Err(-9); // -EBADF
+        }
+        let idx = fd as usize;
+        if idx >= self.slots.len() {
+            self.slots.resize(idx + 1, None);
+        }
+        node.fd = fd;
+        Ok(self.slots[idx].replace(node))
+    }
+
+    pub fn remove(&mut self, fd: u64) -> Option<VfsDeviceNode> {
+        let removed = self.slots.get_mut(fd as usize)?.take();
+        while self.slots.last().is_some_and(Option::is_none) {
+            self.slots.pop();
+        }
+        removed
+    }
+
+    pub fn take_all(&mut self) -> Vec<VfsDeviceNode> {
+        core::mem::take(&mut self.slots).into_iter().flatten().collect()
     }
 }
 
@@ -96,9 +171,9 @@ pub fn set_process_container_id(slot: u64, cid: u32) {
 }
 
 /// Returns all active process slots belonging to container `cid`.
-pub fn collect_container_slots(cid: u32) -> alloc::vec::Vec<u64> {
+pub fn collect_container_slots(cid: u32) -> Vec<u64> {
     if cid == 0 {
-        return alloc::vec::Vec::new();
+        return Vec::new();
     }
     PROCESS_FD_MAP
         .lock()
@@ -147,23 +222,23 @@ pub fn set_process_program_name(slot: u64, name: String) {
 pub static PROCESS_FD_MAP: SpinLock<BTreeMap<u64, ProcessFdTable>> =
     SpinLock::new(BTreeMap::new());
 
-/// First dynamic file descriptor (`0..=9` are reserved for stdio and static `/dev/*` nodes).
+/// First internal VFS staging ID (`0..=9` are reserved for boot static device entries in `GLOBAL_VFS`).
 pub const FIRST_DYNAMIC_FD: u64 = 10;
 
-static NEXT_UNIFIED_FD: core::sync::atomic::AtomicU64 =
+static NEXT_INTERNAL_VFS_ID: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(FIRST_DYNAMIC_FD);
 
-/// Allocates a unified descriptor number (`>= 10`) shared across `CapabilityVfs` and `ProcessFdTable`.
+/// Allocates an internal monotonic ID for temporary VFS staging nodes (never exposed as user FDs).
 pub fn alloc_unified_fd() -> u64 {
-    NEXT_UNIFIED_FD.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+    NEXT_INTERNAL_VFS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Ensures subsequent `alloc_unified_fd()` calls stay strictly above `fd`.
-pub fn reserve_unified_fd(fd: u64) {
-    let target = fd.saturating_add(1);
-    let mut cur = NEXT_UNIFIED_FD.load(core::sync::atomic::Ordering::Relaxed);
+/// Keeps internal boot-time staging IDs strictly above static mount entries (`mount.rs`).
+pub fn reserve_unified_fd(id: u64) {
+    let target = id.saturating_add(1);
+    let mut cur = NEXT_INTERNAL_VFS_ID.load(core::sync::atomic::Ordering::Relaxed);
     while cur < target {
-        match NEXT_UNIFIED_FD.compare_exchange_weak(
+        match NEXT_INTERNAL_VFS_ID.compare_exchange_weak(
             cur,
             target,
             core::sync::atomic::Ordering::Relaxed,
@@ -175,11 +250,37 @@ pub fn reserve_unified_fd(fd: u64) {
     }
 }
 
+/// Installs `node` at the lowest unused virtual FD `0..RLIMIT_NOFILE_MAX` of `slot`'s process table.
+pub fn install_lowest_process_fd(slot: u64, node: VfsDeviceNode) -> Result<u64, i64> {
+    let slot = owner(slot);
+    let mut map = PROCESS_FD_MAP.lock();
+    let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
+    let fd = table.alloc_lowest_fd(0)?;
+    let _ = table.set(fd, node)?;
+    Ok(fd)
+}
+
+/// Atomically installs a pair of nodes (e.g., `pipe2` or `socketpair`) at the two lowest unused FDs.
+pub fn install_lowest_process_fd_pair(
+    slot: u64,
+    n0: VfsDeviceNode,
+    n1: VfsDeviceNode,
+) -> Result<(u64, u64), i64> {
+    let slot = owner(slot);
+    let mut map = PROCESS_FD_MAP.lock();
+    let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
+    let fd0 = table.alloc_lowest_fd(0)?;
+    let fd1 = table.alloc_lowest_fd(fd0 + 1)?;
+    let _ = table.set(fd0, n0)?;
+    let _ = table.set(fd1, n1)?;
+    Ok((fd0, fd1))
+}
+
 /// Synchronizes `file_size` and `dirty` on any descriptors in `slot`'s table matching `handle_raw`.
 pub fn sync_process_fd_size(slot: u64, handle_raw: u32, new_len: usize) {
     let slot = owner(slot);
     if let Some(table) = PROCESS_FD_MAP.lock().get_mut(&slot) {
-        for node in table.descriptors.values_mut() {
+        for node in table.values_mut() {
             if node.handle.raw() == handle_raw {
                 node.file_size = new_len;
                 node.dirty = true;
@@ -192,7 +293,7 @@ pub fn sync_process_fd_size(slot: u64, handle_raw: u32, new_len: usize) {
 pub fn get_process_node(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
     let slot = owner(slot);
     if let Some(table) = PROCESS_FD_MAP.lock().get(&slot) {
-        return table.descriptors.get(&fd).cloned();
+        return table.get(fd).cloned();
     }
     if fd == FD_STDIN {
         Some(VfsDeviceNode::new_console(FD_STDIN, "stdin"))
@@ -210,10 +311,14 @@ pub fn insert_process_fd(slot: u64, fd: u64, node: VfsDeviceNode) -> Option<VfsD
     let slot = owner(slot);
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
-    let displaced = replace_table_fd(table, fd, node);
+    let displaced = replace_table_fd(table, fd, node).ok().flatten();
     let released = displaced.is_some() && super::flock::prune_closed_locks(&map);
     drop(map);
-    if released || displaced.as_ref().is_some_and(|node| node.pipe.is_some() || node.pty.is_some() || node.eventfd.is_some()) {
+    if released
+        || displaced
+            .as_ref()
+            .is_some_and(|node| node.pipe.is_some() || node.pty.is_some() || node.eventfd.is_some())
+    {
         ostd::scheduler::wake_io_waiters();
     }
     displaced
@@ -237,23 +342,22 @@ fn close_pipe_end(node: &VfsDeviceNode) -> bool {
 
 /// Scheduler exit hook. Return whether waiters should be woken under its runqueue lock.
 pub(crate) fn close_process_pipes(owner_slot: u64) -> bool {
-    let mut dropped = alloc::vec::Vec::new();
+    let mut dropped = Vec::new();
     let wake = {
         let mut map = PROCESS_FD_MAP.lock();
         let Some(table) = map.get_mut(&owner_slot) else { return false; };
         table.exited = true;
         let mut closed = false;
-        let pipe_fds: alloc::vec::Vec<u64> = table
-            .descriptors
+        let pipe_fds: Vec<u64> = table
             .iter()
-            .filter_map(|(&fd, node)| {
+            .filter_map(|(fd, node)| {
                 let is_pipe = close_pipe_end(node);
                 closed |= is_pipe || node.eventfd.is_some();
                 is_pipe.then_some(fd)
             })
             .collect();
         for fd in pipe_fds {
-            if let Some(node) = table.descriptors.remove(&fd) {
+            if let Some(node) = table.remove(fd) {
                 dropped.push(node);
             }
         }
@@ -263,24 +367,22 @@ pub(crate) fn close_process_pipes(owner_slot: u64) -> bool {
     wake
 }
 
-pub(crate) fn replace_table_fd(table: &mut ProcessFdTable, fd: u64, node: VfsDeviceNode) -> Option<VfsDeviceNode> {
-    let displaced = table.descriptors.insert(fd, node);
+pub(crate) fn replace_table_fd(
+    table: &mut ProcessFdTable,
+    fd: u64,
+    node: VfsDeviceNode,
+) -> Result<Option<VfsDeviceNode>, i64> {
+    let displaced = table.set(fd, node)?;
     if let Some(ref prev) = displaced {
         close_pipe_end(prev);
     }
-    if fd >= table.next_fd {
-        table.next_fd = fd + 1;
-    }
-    if fd >= FIRST_DYNAMIC_FD {
-        reserve_unified_fd(fd);
-    }
-    displaced
+    Ok(displaced)
 }
 
 /// Updates an existing descriptor node in `slot`'s table.
 pub fn update_process_node(slot: u64, fd: u64, node: VfsDeviceNode) {
     let slot = owner(slot);
-    if let Some(current) = PROCESS_FD_MAP.lock().get_mut(&slot).and_then(|t| t.descriptors.get_mut(&fd)) {
+    if let Some(current) = PROCESS_FD_MAP.lock().get_mut(&slot).and_then(|t| t.get_mut(fd)) {
         if current.same_description(&node) {
             current.dirty |= node.dirty;
             current.file_size = node.file_size;
@@ -296,7 +398,7 @@ pub fn any_process_holds_handle(handle: kernel_objects::HandleId) -> bool {
     PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.descriptors.values().any(|n| n.handle == handle))
+        .any(|t| t.values().any(|n| n.handle == handle))
 }
 
 /// Returns `true` if any active process holds an open FD backed by TCP `socket_id`.
@@ -304,7 +406,7 @@ pub fn any_process_holds_socket(socket_id: u64) -> bool {
     PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.descriptors.values().any(|n| n.socket_id == Some(socket_id)))
+        .any(|t| t.values().any(|n| n.socket_id == Some(socket_id)))
 }
 
 /// Returns `true` if any active process holds an open FD backed by `epoll_id`.
@@ -312,7 +414,7 @@ pub fn any_process_holds_epoll(epoll_id: u64) -> bool {
     PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.descriptors.values().any(|n| n.epoll_id == Some(epoll_id)))
+        .any(|t| t.values().any(|n| n.epoll_id == Some(epoll_id)))
 }
 
 /// Returns `true` if any active process holds an open FD backed by `perf_id`.
@@ -320,7 +422,7 @@ pub fn any_process_holds_perf_id(perf_id: u64) -> bool {
     PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.descriptors.values().any(|n| n.perf_id == Some(perf_id)))
+        .any(|t| t.values().any(|n| n.perf_id == Some(perf_id)))
 }
 
 /// Returns `true` if any active process holds an open FD backed by `AF_UNIX` endpoint `unix_id`.
@@ -328,24 +430,24 @@ pub fn any_process_holds_unix_socket(unix_id: u64) -> bool {
     PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.descriptors.values().any(|n| n.unix_sock_id == Some(unix_id)))
+        .any(|t| t.values().any(|n| n.unix_sock_id == Some(unix_id)))
 }
 
-/// Returns `true` if any active process still references descriptor number `fd`.
-pub fn any_process_holds_fd(fd: u64) -> bool {
+/// Returns `true` if any active process still holds an open FD for description `desc_id`.
+pub fn any_process_holds_desc_id(desc_id: u64) -> bool {
     PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.descriptors.contains_key(&fd))
+        .any(|t| t.values().any(|n| n.open_desc_id() == desc_id))
 }
 
-/// Removes and returns a file descriptor from process `slot`'s table.
+/// Removes and returns a file descriptor from process `slot`'s table, recycling the FD index.
 pub fn remove_process_fd(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
     let slot = owner(slot);
     let (node, wake_pipe) = {
         let mut map = PROCESS_FD_MAP.lock();
-        let table = map.get_mut(&slot)?;
-        let node = table.descriptors.remove(&fd)?;
+        let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
+        let node = table.remove(fd)?;
         let wake_pipe = close_pipe_end(&node) || node.eventfd.is_some();
         let released = super::flock::prune_closed_locks(&map);
         (node, wake_pipe || released)
@@ -360,7 +462,7 @@ pub fn remove_process_fd(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
 pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
     let mut map = PROCESS_FD_MAP.lock();
     let parent_table = map.get(&parent_slot).cloned().unwrap_or_else(ProcessFdTable::new);
-    for node in parent_table.descriptors.values() {
+    for node in parent_table.values() {
         if let Some(ep) = node.pty {
             super::pty::inc_ref(ep);
         }
@@ -376,7 +478,7 @@ pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
     let replaced = map.insert(child_slot, parent_table);
     let mut wake_pipe = false;
     if let Some(ref table) = replaced {
-        for node in table.descriptors.values() {
+        for node in table.values() {
             wake_pipe |= close_pipe_end(node);
         }
     }
@@ -389,23 +491,22 @@ pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
 }
 
 /// Closes all `FD_CLOEXEC` (`0x80000`) descriptors belonging to `slot` on POSIX `execve`.
-pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
+pub fn close_cloexec_fds(slot: u64) -> Vec<VfsDeviceNode> {
     let slot = owner(slot);
-    let mut closed = alloc::vec::Vec::new();
-    let mut dropped_pipes = alloc::vec::Vec::new();
+    let mut closed = Vec::new();
+    let mut dropped_pipes = Vec::new();
     let mut map = PROCESS_FD_MAP.lock();
     let Some(table) = map.get_mut(&slot) else {
         return closed;
     };
-    let fds: alloc::vec::Vec<u64> = table
-        .descriptors
+    let fds: Vec<u64> = table
         .iter()
         .filter(|(_, n)| (n.flags & 0x80000) != 0)
-        .map(|(&fd, _)| fd)
+        .map(|(fd, _)| fd)
         .collect();
     let mut wake_pipe = false;
     for fd in fds {
-        if let Some(node) = table.descriptors.remove(&fd) {
+        if let Some(node) = table.remove(fd) {
             if close_pipe_end(&node) {
                 wake_pipe = true;
                 dropped_pipes.push(node);
@@ -416,6 +517,12 @@ pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
     }
     let released = super::flock::prune_closed_locks(&map);
     drop(map);
+    for node in &dropped_pipes {
+        crate::syscall::epoll::on_fd_closed(slot, node.fd, node.open_desc_id());
+    }
+    for node in &closed {
+        crate::syscall::epoll::on_fd_closed(slot, node.fd, node.open_desc_id());
+    }
     drop(dropped_pipes);
     if wake_pipe || released || closed.iter().any(|node| node.eventfd.is_some()) {
         ostd::scheduler::wake_io_waiters();
@@ -425,21 +532,21 @@ pub fn close_cloexec_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
 
 /// Cleans up all open file descriptors for process `slot` upon termination,
 /// returning closed regular file nodes so their VMO handles/dirty state can be flushed.
-pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
-    let mut orphans = alloc::vec::Vec::new();
-    let mut dropped = alloc::vec::Vec::new();
+pub fn cleanup_process_fds(slot: u64) -> Vec<VfsDeviceNode> {
+    let mut orphans = Vec::new();
+    let mut dropped = Vec::new();
     let mut wake_pipe = false;
     {
         let mut map = PROCESS_FD_MAP.lock();
         if let Some(mut table) = map.remove(&slot) {
-            for (_, node) in core::mem::take(&mut table.descriptors) {
+            for node in table.take_all() {
                 if close_pipe_end(&node) {
                     wake_pipe = true;
                     dropped.push(node);
                 } else if node.socket_id.is_some()
                     || node.unix_sock_id.is_some()
                     || node.epoll_id.is_some()
-                    || node.fd >= FIRST_DYNAMIC_FD
+                    || node.perf_id.is_some()
                     || (!node.is_device && !node.is_dir)
                 {
                     orphans.push(node);
@@ -450,6 +557,12 @@ pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
         }
         wake_pipe |= super::flock::prune_closed_locks(&map);
     }
+    for node in &dropped {
+        crate::syscall::epoll::on_fd_closed(slot, node.fd, node.open_desc_id());
+    }
+    for node in &orphans {
+        crate::syscall::epoll::on_fd_closed(slot, node.fd, node.open_desc_id());
+    }
     drop(dropped);
     crate::ext2::drain_deferred_open_inodes();
     if wake_pipe {
@@ -457,4 +570,3 @@ pub fn cleanup_process_fds(slot: u64) -> alloc::vec::Vec<VfsDeviceNode> {
     }
     orphans
 }
-

@@ -231,17 +231,28 @@ impl CapabilityVfs {
         self.fsync_node_vmo(&mut node)
     }
 
-    /// Truncates or zero-extends an open file descriptor (`ftruncate`).
-    pub fn truncate_fd(&mut self, fd: u64, new_len: usize) -> Result<(), i64> {
-        let (handle_raw, old_len, node_path) = {
-            let node = self.devices.get(&fd).ok_or(-9i64)?;
-            if node.is_dir || node.is_device || node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() {
-                return Err(-22i64);
-            }
-            (node.handle, node.file_size, node.path.clone())
-        };
+    /// Truncates or zero-extends an open file node directly (`ftruncate` over per-process FDs).
+    pub fn truncate_node(&mut self, node: &VfsDeviceNode, new_len: usize) -> Result<(), i64> {
+        if node.is_dir
+            || node.is_device
+            || node.pipe.is_some()
+            || node.socket_id.is_some()
+            || node.unix_sock_id.is_some()
+        {
+            return Err(-22i64);
+        }
+        let handle_raw = node.handle;
+        let old_len = self
+            .shared_vmo_state
+            .get(&handle_raw.raw())
+            .map(|(sz, _)| *sz)
+            .unwrap_or(node.file_size);
+        let node_path = node.path.clone();
         crate::container_log::check_size(&node_path, new_len)?;
-        let entry = self.handle_table.get(handle_raw, Rights::WRITE).map_err(|_| -13i64)?;
+        let entry = self
+            .handle_table
+            .get(handle_raw, Rights::WRITE)
+            .map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
         if new_len > vmo.size_bytes() {
             return Err(-27i64); // -EFBIG
@@ -253,7 +264,8 @@ impl CapabilityVfs {
             let zeros = alloc::vec![0u8; old_len - new_len];
             vmo.write(new_len, &zeros).map_err(|_| -22i64)?;
         }
-        self.shared_vmo_state.insert(handle_raw.raw(), (new_len, true));
+        self.shared_vmo_state
+            .insert(handle_raw.raw(), (new_len, true));
         for other in self.devices.values_mut() {
             if other.handle.raw() == handle_raw.raw() {
                 other.file_size = new_len;
@@ -263,7 +275,16 @@ impl CapabilityVfs {
         if let Some(meta) = self.registered_files.get_mut(&node_path) {
             meta.file_size = new_len;
         }
+        if crate::fat32::is_fat32_path(&node_path) {
+            super::page_cache::invalidate_fat_path(&node_path);
+        }
         Ok(())
+    }
+
+    /// Truncates or zero-extends an open file descriptor (`ftruncate`).
+    pub fn truncate_fd(&mut self, fd: u64, new_len: usize) -> Result<(), i64> {
+        let node = self.devices.get(&fd).ok_or(-9i64)?.clone();
+        self.truncate_node(&node, new_len)
     }
 
     /// Checks whether `path` refers to an existing node on FAT32, ext2, symlinks or VFS (for `chmod`/`truncate`).
@@ -293,9 +314,11 @@ impl CapabilityVfs {
             return super::ext2_io::truncate_ext2_inode(&norm, &inode, new_len);
         }
         if is_fat {
+            super::page_cache::flush_fat_path(&norm);
             let mut data = crate::fat32::read_file(&norm).map_err(|_| -2i64)?;
             data.resize(new_len, 0);
             crate::fat32::write_file(&norm, &data).map_err(|_| -5i64)?;
+            super::page_cache::invalidate_fat_path(&norm);
             for node in self.devices.values_mut() {
                 if node.path == norm {
                     if let Ok(entry) = self.handle_table.get(node.handle, Rights::WRITE) {
@@ -345,8 +368,17 @@ impl CapabilityVfs {
         Err(-2i64)
     }
 
-    /// Writes `src` into a regular VMO or direct `ext2` node (used for process-dup'd FDs).
+    /// Writes `src` into a regular VMO, audio device, or direct `ext2` node.
     pub fn write_node_vmo(&mut self, node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i64> {
+        if node.is_dir {
+            return Err(-21i64); // -EISDIR
+        }
+        if node.perf_id.is_some() {
+            return Err(-9i64);
+        }
+        if node.path == super::devfs_sysfs::PATH_AUDIO {
+            return ostd::arch::x86_64::audio::write_audio(src);
+        }
         if super::ext2_io::is_any_virtual_char_dev(&node.path) || crate::ext2::split_ext2_path(&node.path).is_some() {
             return super::ext2_io::write_ext2_node(node, src);
         }
@@ -412,8 +444,14 @@ impl CapabilityVfs {
         Ok(len)
     }
 
-    /// Reads into `dst` from a regular VMO or direct `ext2` node (used for process-dup'd FDs).
+    /// Reads into `dst` from a regular VMO, audio device, perf counter, or direct `ext2` node.
     pub fn read_node_vmo(&self, node: &mut VfsDeviceNode, dst: &mut [u8]) -> Result<usize, i64> {
+        if node.is_dir {
+            return Err(-21i64); // -EISDIR
+        }
+        if node.path == super::devfs_sysfs::PATH_AUDIO {
+            return ostd::arch::x86_64::audio::read_audio(dst);
+        }
         if super::ext2_io::is_any_virtual_char_dev(&node.path) || crate::ext2::split_ext2_path(&node.path).is_some() {
             return super::ext2_io::read_ext2_node(node, dst);
         }

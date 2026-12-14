@@ -151,6 +151,7 @@ impl CapabilityVfs {
             return Err(-22i64); // -EINVAL
         }
 
+        let readable = (prot & PROT_READ) != 0;
         let writable = (prot & PROT_WRITE) != 0;
         let executable = (prot & PROT_EXEC) != 0;
         if writable && executable {
@@ -161,12 +162,17 @@ impl CapabilityVfs {
             return Err(-22i64); // -EINVAL
         }
         let target_vaddr = if is_fixed { addr } else { 0 };
-        let _ = PROT_READ;
 
-        // Support Linux MAP_ANONYMOUS (+ optional MAP_FIXED)
+        // Support Linux MAP_ANONYMOUS (+ optional MAP_FIXED and PROT_NONE)
         if (flags & MAP_ANONYMOUS) != 0 || fd == u64::MAX || (fd as i64) == -1 {
             let mapped_addr = map_anonymous_user_memory_at(target_vaddr, len, writable, executable)
                 .map_err(|_| -12i64)?;
+            if !readable && !writable && !executable {
+                if protect_user_segment(mapped_addr, len, false, false, false).is_err() {
+                    let _ = unmap_user_pages(mapped_addr, len);
+                    return Err(-12i64);
+                }
+            }
             ostd::early_println!(
                 "[linux_abi::vfs] sys_mmap(MAP_ANONYMOUS, addr={:#x}, len={}, prot={:#x}, flags={:#x}) -> UserVirt={:#x}",
                 addr, len, prot, flags, mapped_addr
@@ -177,12 +183,8 @@ impl CapabilityVfs {
         let is_shared = (flags & MAP_SHARED) != 0;
         let (node, maybe_obj) = {
             let slot = ostd::scheduler::active_slot();
-            let pnode = fd_table::get_process_node(slot, fd);
+            let node = fd_table::get_process_node(slot, fd).ok_or(-9i64)?;
             let vfs = crate::syscall::GLOBAL_VFS.lock();
-            let node = match pnode {
-                Some(n) => n,
-                None => vfs.devices.get(&fd).ok_or(-9i64)?.clone(),
-            };
             if node.handle == HandleId::null() {
                 (node, None)
             } else {
@@ -205,6 +207,7 @@ impl CapabilityVfs {
                     len,
                     offset,
                     live_size,
+                    readable,
                     writable,
                     executable,
                 );
@@ -229,8 +232,8 @@ impl CapabilityVfs {
                     return Err(-14i64);
                 }
             }
-            if !writable || executable {
-                if protect_user_segment(mapped_vaddr, len, writable, executable).is_err() {
+            if !readable || !writable || executable {
+                if protect_user_segment(mapped_vaddr, len, readable, writable, executable).is_err() {
                     let _ = unmap_user_pages(mapped_vaddr, len);
                     return Err(-12i64);
                 }

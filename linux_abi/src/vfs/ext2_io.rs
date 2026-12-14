@@ -166,6 +166,10 @@ pub fn read_ext2_node(node: &mut VfsDeviceNode, dst: &mut [u8]) -> Result<usize,
     }
     let off = node.position();
     let inode = node.ext2_inode.as_ref().ok_or(-9i64)?;
+    let _coh = super::page_cache::lock_io_coherence(
+        super::page_cache::DEV_EXT2,
+        u64::from(inode.number()),
+    );
     let n = inode.read(off, dst)?;
     if n > 0 {
         super::page_cache::overlay_read_ext2(inode, off, &mut dst[..n]);
@@ -174,7 +178,7 @@ pub fn read_ext2_node(node: &mut VfsDeviceNode, dst: &mut [u8]) -> Result<usize,
     Ok(n)
 }
 
-/// Streams a write directly to `ext2` + Page Cache coherency overlay, advancing `node.position()`.
+/// Streams a write directly to `ext2` + Page Cache coherency overlay, serialized against `flush_keys`.
 pub fn write_ext2_node(node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i64> {
     if is_virtual_byte_dev(&node.path) {
         return Ok(src.len());
@@ -188,6 +192,10 @@ pub fn write_ext2_node(node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i6
     }
     const O_APPEND: u64 = 0x400;
     let inode = node.ext2_inode.as_ref().ok_or(-9i64)?;
+    let _coh = super::page_cache::lock_io_coherence(
+        super::page_cache::DEV_EXT2,
+        u64::from(inode.number()),
+    );
     if node.status_flags() & O_APPEND != 0 {
         node.seek_to(inode.stat()?.size as usize);
     }
@@ -204,11 +212,15 @@ pub fn write_ext2_node(node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i6
 
 pub fn truncate_ext2_inode(path: &str, inode: &crate::ext2::OpenInode, len: usize) -> Result<(), i64> {
     crate::container_log::check_size(path, len)?;
+    let _coh = super::page_cache::lock_io_coherence(
+        super::page_cache::DEV_EXT2,
+        u64::from(inode.number()),
+    );
     let mut data = alloc::vec![0; len];
     let n = inode.read(0, &mut data)?;
     super::page_cache::overlay_read_ext2(inode, 0, &mut data[..n]);
     inode.replace_contents(&data)?;
-    super::page_cache::resize_ext2(inode, n);
+    super::page_cache::resize_ext2(inode, len);
     Ok(())
 }
 
@@ -219,6 +231,7 @@ pub fn mmap_ext2_private(
     len: usize,
     offset: usize,
     file_size: usize,
+    readable: bool,
     writable: bool,
     executable: bool,
 ) -> Result<u64, i64> {
@@ -248,8 +261,8 @@ pub fn mmap_ext2_private(
             done += n;
         }
     }
-    if !writable || executable {
-        if ostd::mm::protect_user_segment(mapped_vaddr, len, writable, executable).is_err() {
+    if !readable || !writable || executable {
+        if ostd::mm::protect_user_segment(mapped_vaddr, len, readable, writable, executable).is_err() {
             let _ = ostd::mm::unmap_user_pages(mapped_vaddr, len);
             return Err(-12);
         }

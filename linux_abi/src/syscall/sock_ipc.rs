@@ -7,8 +7,7 @@ use alloc::vec::Vec;
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use ostd::mm::validate_user_buffer;
 
-use super::GLOBAL_VFS;
-use crate::vfs::{get_process_node, insert_process_fd, unix_sock};
+use crate::vfs::{get_process_node, install_lowest_process_fd_pair, unix_sock, VfsDeviceNode};
 
 pub(super) const MSG_DONTWAIT: u64 = 0x40;
 pub(super) const MSG_PEEK: u64 = 0x02;
@@ -41,15 +40,7 @@ pub(super) fn resolve_socket_backend(fd: u64) -> Result<SocketBackend, i64> {
         }
         return Err(-88); // -ENOTSOCK
     }
-    let vfs = GLOBAL_VFS.lock();
-    let Some(node) = vfs.get_node(fd) else {
-        return Err(-9); // -EBADF
-    };
-    // Global socket entries are used for node reclamation, not as process descriptors.
-    if node.unix_sock_id.is_some() || node.socket_id.is_some() {
-        return Err(-9); // -EBADF
-    }
-    Err(-88) // -ENOTSOCK
+    Err(-9) // -EBADF
 }
 
 fn read_msghdr(msg_ptr: u64) -> Result<ParsedMsgHdr, i64> {
@@ -92,19 +83,9 @@ fn read_iovecs(iov_ptr: u64, iovlen: usize) -> Result<Vec<(u64, usize)>, i64> {
     Ok(out)
 }
 
-/// Closes a `VfsDeviceNode` backed by an `AF_UNIX` endpoint when no descriptor holds it.
-pub fn close_unix_socket_node(fd: u64, uid: u64) {
-    let close_ep = {
-        let mut vfs = GLOBAL_VFS.lock();
-        if fd >= crate::vfs::FIRST_DYNAMIC_FD
-            && vfs.get_node(fd).and_then(|g| g.unix_sock_id) == Some(uid)
-            && !crate::vfs::any_process_holds_fd(fd)
-        {
-            vfs.remove_device_node(fd);
-        }
-        !crate::vfs::any_process_holds_unix_socket(uid)
-    };
-    if close_ep {
+/// Closes an `AF_UNIX` endpoint when no descriptor holds it.
+pub fn close_unix_socket_node(uid: u64) {
+    if !crate::vfs::any_process_holds_unix_socket(uid) {
         unix_sock::close(uid);
     }
 }
@@ -125,28 +106,15 @@ pub fn sys_socketpair(domain: u64, sock_type: u64, protocol: u64, sv_ptr: u64) -
         Err(e) => return e,
     };
     let slot = ostd::scheduler::active_slot();
-    let (fd0, fd1) = {
-        let mut vfs = GLOBAL_VFS.lock();
-        let Ok(f0) = vfs.register_unix_socket_id(id0, sock_type) else {
-            drop(vfs);
+    let n0 = VfsDeviceNode::new_unix_socket(0, id0, sock_type);
+    let n1 = VfsDeviceNode::new_unix_socket(0, id1, sock_type);
+    let (fd0, fd1) = match install_lowest_process_fd_pair(slot, n0, n1) {
+        Ok(pair) => pair,
+        Err(e) => {
             unix_sock::close(id0);
             unix_sock::close(id1);
-            return -24; // -EMFILE
-        };
-        let Ok(f1) = vfs.register_unix_socket_id(id1, sock_type) else {
-            let _ = vfs.close(f0);
-            drop(vfs);
-            unix_sock::close(id0);
-            unix_sock::close(id1);
-            return -24;
-        };
-        if let Some(n0) = vfs.get_node(f0).cloned() {
-            insert_process_fd(slot, f0, n0);
+            return e;
         }
-        if let Some(n1) = vfs.get_node(f1).cloned() {
-            insert_process_fd(slot, f1, n1);
-        }
-        (f0, f1)
     };
 
     let mut out = [0u8; 8];

@@ -7,16 +7,32 @@ use super::super::{
     phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE,
 };
 use super::{
-    active_cr3, map_user_pages_raw, tlb, with_active_vm_space, COW_PAGE_LOCK, PTE_ADDR_MASK,
-    PTE_COW, USER_SPACE_LOW_BASE, USER_SPACE_MAX_VADDR, USER_STACK_DEFAULT_BASE,
-    USER_STACK_MIN_VADDR, USER_STACK_TOP_VADDR,
+    active_cr3, map_user_pages_raw, shared_map, tlb, with_active_vm_space, COW_PAGE_LOCK,
+    PTE_ADDR_MASK, PTE_COW, PTE_MMIO, PTE_PRESENT, PTE_PROT_NONE, PTE_SHARED, USER_SPACE_LOW_BASE,
+    USER_SPACE_MAX_VADDR, USER_STACK_DEFAULT_BASE, USER_STACK_MIN_VADDR, USER_STACK_TOP_VADDR,
 };
+use crate::sync::IoMutex;
 
-const PTE_PRESENT: u64 = 1 << 0;
 const PTE_WRITABLE: u64 = 1 << 1;
 const PTE_USER: u64 = 1 << 2;
+const PTE_WRITE_THROUGH: u64 = 1 << 3;
+const PTE_CACHE_DISABLE: u64 = 1 << 4;
+const PTE_ACCESSED: u64 = 1 << 5;
+const PTE_DIRTY: u64 = 1 << 6;
+const PTE_PAT: u64 = 1 << 7;
 const PTE_HUGE: u64 = 1 << 7;
 const PTE_NX_BIT: u64 = 1 << 63;
+
+/// Software/hardware PTE bits preserved when promoting or copying a CoW leaf page (`L0-01`).
+const PTE_COW_PRESERVE_MASK: u64 = PTE_NX_BIT
+    | shared_map::PTE_CAP_NX
+    | PTE_WRITE_THROUGH
+    | PTE_CACHE_DISABLE
+    | PTE_PAT
+    | PTE_ACCESSED
+    | PTE_DIRTY;
+
+static STACK_GROW_LOCK: IoMutex<()> = IoMutex::new(());
 
 static COW_FAULTS: AtomicU64 = AtomicU64::new(0);
 static COW_PROMOTIONS: AtomicU64 = AtomicU64::new(0);
@@ -62,8 +78,9 @@ pub(crate) unsafe fn lookup_user_leaf_pte_mut(cr3: PhysAddr, user_vaddr: VirtAdd
     Some(table_ptr.add(pt_idx))
 }
 
-enum CowChange {
+pub(super) enum CowChange {
     Unchanged,
+    AlreadyWritable,
     Promoted,
     Replaced(PhysAddr),
 }
@@ -72,21 +89,34 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
     // SAFETY: Caller holds `COW_PAGE_LOCK`; `cr3` and `page_vaddr` are validated in Lower-Half.
     unsafe {
         let pte_ptr = lookup_user_leaf_pte_mut(cr3, page_vaddr)?;
-        let leaf = core::ptr::read_volatile(pte_ptr);
-        if leaf & super::PTE_MMIO != 0
-            || (leaf & (PTE_PRESENT | PTE_USER | PTE_COW)) != (PTE_PRESENT | PTE_USER | PTE_COW)
+        let atom = AtomicU64::from_ptr(pte_ptr);
+        let leaf = atom.load(Ordering::Acquire);
+        if (leaf & (PTE_MMIO | PTE_PROT_NONE)) != 0 {
+            return Some(CowChange::Unchanged);
+        }
+        // L0-01: Another CPU/thread in the same CR3 already resolved this CoW fault.
+        // Flush stale read-only entry from local TLB and resume without spurious SIGSEGV.
+        if (leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE)) == (PTE_PRESENT | PTE_USER | PTE_WRITABLE)
+            && (leaf & PTE_COW) == 0
         {
+            tlb::flush_local_page(page_vaddr);
+            return Some(CowChange::AlreadyWritable);
+        }
+        if (leaf & (PTE_PRESENT | PTE_USER | PTE_COW)) != (PTE_PRESENT | PTE_USER | PTE_COW) {
+            return Some(CowChange::Unchanged);
+        }
+        if (leaf & shared_map::PTE_CAP_RO) != 0 {
             return Some(CowChange::Unchanged);
         }
         let old_frame = leaf & PTE_ADDR_MASK;
         if old_frame == 0 {
             return Some(CowChange::Unchanged);
         }
-        let nx_bit = leaf & PTE_NX_BIT;
+        let preserved = leaf & PTE_COW_PRESERVE_MASK;
         if frame_refcount(old_frame) <= 1 {
             // Sole remaining owner: promote to writable in-place (Zero-Copy).
-            let updated = old_frame | PTE_PRESENT | PTE_WRITABLE | PTE_USER | nx_bit;
-            core::ptr::write_volatile(pte_ptr, updated);
+            let updated = old_frame | PTE_PRESENT | PTE_WRITABLE | PTE_USER | preserved;
+            atom.store(updated, Ordering::Release);
             COW_FAULTS.fetch_add(1, Ordering::Relaxed);
             COW_PROMOTIONS.fetch_add(1, Ordering::Relaxed);
             Some(CowChange::Promoted)
@@ -97,12 +127,55 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
                 phys_to_virt(new_frame) as *mut u8,
                 PAGE_SIZE,
             );
-            let updated = new_frame | PTE_PRESENT | PTE_WRITABLE | PTE_USER | nx_bit;
-            core::ptr::write_volatile(pte_ptr, updated);
+            let updated = new_frame | PTE_PRESENT | PTE_WRITABLE | PTE_USER | preserved;
+            atom.store(updated, Ordering::Release);
             COW_FAULTS.fetch_add(1, Ordering::Relaxed);
             COW_COPIES.fetch_add(1, Ordering::Relaxed);
             Some(CowChange::Replaced(old_frame))
         }
+    }
+}
+
+/// Breaks CoW sharing for any private leaf (`PTE_PRESENT` or `PTE_PROT_NONE`, non-`PTE_SHARED`,
+/// non-`PTE_MMIO`) when `mprotect(..., PROT_WRITE)` runs inside the caller's single `COW_PAGE_LOCK`
+/// critical section (`L0-03`), closing the TOCTOU window with concurrent `fork()`.
+pub(super) fn break_private_cow_for_mprotect_locked(
+    cr3: PhysAddr,
+    page_vaddr: VirtAddr,
+) -> Option<CowChange> {
+    // SAFETY: Caller holds `COW_PAGE_LOCK` and already validated the leaf with `check_user_page_protection`.
+    unsafe {
+        let pte_ptr = lookup_user_leaf_pte_mut(cr3, page_vaddr)?;
+        let atom = AtomicU64::from_ptr(pte_ptr);
+        let leaf = atom.load(Ordering::Acquire);
+        if (leaf & (PTE_PRESENT | PTE_PROT_NONE)) == 0
+            || (leaf & (PTE_SHARED | PTE_MMIO)) != 0
+            || (leaf & shared_map::PTE_CAP_RO) != 0
+        {
+            return Some(CowChange::Unchanged);
+        }
+        let old_frame = leaf & PTE_ADDR_MASK;
+        if old_frame == 0 {
+            return Some(CowChange::Unchanged);
+        }
+        if frame_refcount(old_frame) <= 1 {
+            if (leaf & PTE_COW) != 0 {
+                atom.fetch_and(!PTE_COW, Ordering::AcqRel);
+                COW_PROMOTIONS.fetch_add(1, Ordering::Relaxed);
+                return Some(CowChange::Promoted);
+            }
+            return Some(CowChange::Unchanged);
+        }
+        let new_frame = allocate_frame()?;
+        core::ptr::copy_nonoverlapping(
+            phys_to_virt(old_frame) as *const u8,
+            phys_to_virt(new_frame) as *mut u8,
+            PAGE_SIZE,
+        );
+        let flags = (leaf & !PTE_ADDR_MASK) & !PTE_COW;
+        atom.store(new_frame | flags, Ordering::Release);
+        COW_COPIES.fetch_add(1, Ordering::Relaxed);
+        Some(CowChange::Replaced(old_frame))
     }
 }
 
@@ -114,6 +187,7 @@ fn try_resolve_cow_write(fault_addr: VirtAddr) -> bool {
         resolve_cow_page_locked(cr3, page_vaddr)
     };
     match change {
+        Some(CowChange::AlreadyWritable) => true,
         Some(CowChange::Promoted) => {
             tlb::shootdown_tlb(cr3, page_vaddr, 1);
             true
@@ -127,7 +201,7 @@ fn try_resolve_cow_write(fault_addr: VirtAddr) -> bool {
     }
 }
 
-fn retire_cow_frame(frame: PhysAddr, acked: bool) {
+pub(super) fn retire_cow_frame(frame: PhysAddr, acked: bool) {
     if acked {
         deallocate_frame(frame);
     } else {
@@ -140,9 +214,26 @@ fn try_grow_user_stack(fault_addr: VirtAddr, error_code: u64, user_rsp: VirtAddr
     if page_vaddr < USER_STACK_MIN_VADDR || page_vaddr >= USER_STACK_DEFAULT_BASE {
         return false;
     }
-    // Enforce stack-pointer proximity on Ring 3 accesses (up to 64 KiB frame step below RSP).
-    if (error_code & 0x4) != 0 && user_rsp != 0 && fault_addr < user_rsp.saturating_sub(65536) {
+    // Enforce stack-pointer proximity on Ring 3 accesses (allow up to 256 KiB stack frames/VLAs).
+    if (error_code & 0x4) != 0 && user_rsp != 0 && fault_addr < user_rsp.saturating_sub(256 * 1024) {
         return false;
+    }
+
+    let _stack_lock = STACK_GROW_LOCK.lock();
+    let cr3 = active_cr3();
+    {
+        let _pages = COW_PAGE_LOCK.lock();
+        if let Some(pte_ptr) = unsafe { lookup_user_leaf_pte_mut(cr3, page_vaddr) } {
+            let leaf = unsafe { AtomicU64::from_ptr(pte_ptr) }.load(Ordering::Acquire);
+            if (leaf & PTE_PROT_NONE) != 0 {
+                // Guard page (`PROT_NONE`) must always deliver SIGSEGV.
+                return false;
+            }
+            if (leaf & (PTE_PRESENT | PTE_USER)) == (PTE_PRESENT | PTE_USER) {
+                tlb::flush_local_page(page_vaddr);
+                return true;
+            }
+        }
     }
 
     let (cur_stack_low, stack_top, overlaps_other) = with_active_vm_space(|space| {
@@ -151,8 +242,12 @@ fn try_grow_user_stack(fault_addr: VirtAddr, error_code: u64, user_rsp: VirtAddr
         let mut overlaps = false;
         for r in &space.regions {
             let r_end = r.start_vaddr.saturating_add(r.size_bytes as u64);
-            if r.start_vaddr >= USER_STACK_MIN_VADDR && r_end <= USER_STACK_TOP_VADDR + 4096
-                && r.start_vaddr <= USER_STACK_DEFAULT_BASE && r_end >= USER_STACK_DEFAULT_BASE
+            if r.readable
+                && r.writable
+                && r.start_vaddr >= USER_STACK_MIN_VADDR
+                && r_end <= USER_STACK_TOP_VADDR + 4096
+                && r.start_vaddr <= USER_STACK_DEFAULT_BASE
+                && r_end >= USER_STACK_DEFAULT_BASE
             {
                 if r.start_vaddr < low {
                     low = r.start_vaddr;
@@ -177,11 +272,13 @@ fn try_grow_user_stack(fault_addr: VirtAddr, error_code: u64, user_rsp: VirtAddr
 
     with_active_vm_space(|space| {
         space.regions.retain(|r| {
-            !(r.start_vaddr >= USER_STACK_MIN_VADDR
+            !(r.readable
+                && r.writable
+                && r.start_vaddr >= USER_STACK_MIN_VADDR
                 && r.start_vaddr <= USER_STACK_DEFAULT_BASE
                 && r.start_vaddr.saturating_add(r.size_bytes as u64) >= USER_STACK_DEFAULT_BASE)
         });
-        space.upsert_region(page_vaddr, (stack_top - page_vaddr) as usize, true, false);
+        space.upsert_region(page_vaddr, (stack_top - page_vaddr) as usize, true, true, false);
     });
 
     let added_pages = (grow_bytes / PAGE_SIZE) as u64;
@@ -210,7 +307,7 @@ pub fn try_handle_user_page_fault(
     false
 }
 
-/// Breaks any CoW-shared pages in `[user_vaddr, user_vaddr + len)` before kernel `write_user_bytes` or `mprotect(PROT_WRITE)`.
+/// Breaks any CoW-shared pages in `[user_vaddr, user_vaddr + len)` before kernel `write_user_bytes`.
 pub fn ensure_writable_user_range(user_vaddr: VirtAddr, len: usize) -> Result<(), &'static str> {
     if len == 0 {
         return Ok(());
@@ -230,13 +327,18 @@ pub fn ensure_writable_user_range(user_vaddr: VirtAddr, len: usize) -> Result<()
         let mut p = start_page;
         while p < end_page {
             match resolve_cow_page_locked(cr3, p) {
-                Some(CowChange::Promoted) => { touched_start.get_or_insert(p); }
+                Some(CowChange::Promoted) => {
+                    touched_start.get_or_insert(p);
+                }
                 Some(CowChange::Replaced(frame)) => {
                     touched_start.get_or_insert(p);
                     replaced.push(frame);
                 }
-                Some(CowChange::Unchanged) => {}
-                None => { failed = true; break; }
+                Some(CowChange::AlreadyWritable) | Some(CowChange::Unchanged) => {}
+                None => {
+                    failed = true;
+                    break;
+                }
             }
             p += PAGE_SIZE as u64;
         }
@@ -248,5 +350,9 @@ pub fn ensure_writable_user_range(user_vaddr: VirtAddr, len: usize) -> Result<()
             retire_cow_frame(frame, acked);
         }
     }
-    if failed { Err("Fallo CoW / OOM al materializar pagina escribible") } else { Ok(()) }
+    if failed {
+        Err("Fallo CoW / OOM al materializar pagina escribible")
+    } else {
+        Ok(())
+    }
 }

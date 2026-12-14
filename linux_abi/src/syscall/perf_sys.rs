@@ -10,7 +10,7 @@ use ostd::arch::syscall::read_user_bytes;
 use ostd::mm::write_user_bytes;
 use ostd::sync::SpinLock;
 
-use super::GLOBAL_VFS;
+use crate::vfs::{install_lowest_process_fd, VfsDeviceNode};
 
 pub const SYS_PERF_EVENT_OPEN: u64 = 298;
 pub const FIPSOS_IOCTL_PERF_SNAPSHOT: u64 = 0xC010_5308;
@@ -90,7 +90,7 @@ pub fn build_proc_perf_text() -> String {
     let cpus = ostd::arch::perf::per_cpu_counts();
     let (pmu_v, pmu_gp, pmu_fix) = ostd::arch::perf::pmu_caps();
     let mut out = format!(
-        "FipSOs v9.7.1 Kernel Performance Counters\n\
+        "FipSOs v9.8.0 Kernel Performance Counters\n\
          syscalls:          {}\n\
          context_switches:  {}\n\
          page_faults:       {}\n\
@@ -178,20 +178,14 @@ pub fn sys_perf_event_open(
     );
 
     let slot = ostd::scheduler::active_slot();
-    let mut vfs = GLOBAL_VFS.lock();
-    let fd = match vfs.register_perf_id(perf_id) {
-        Ok(f) => f,
+    let node = VfsDeviceNode::new_perf(0, perf_id);
+    match install_lowest_process_fd(slot, node) {
+        Ok(fd) => fd as i64,
         Err(e) => {
             PERF_EVENTS.lock().remove(&perf_id);
-            return e;
+            e
         }
-    };
-    let node = vfs.get_node(fd).cloned();
-    drop(vfs);
-    if let Some(n) = node {
-        crate::vfs::insert_process_fd(slot, fd, n);
     }
-    fd as i64
 }
 
 pub fn read_perf_counter(perf_id: u64, dst: &mut [u8]) -> Result<usize, i64> {
