@@ -323,6 +323,44 @@ pub fn utimens(vfs_path: &str, atime: Option<u32>, mtime: Option<u32>) -> Result
     write_inode(fs, ino, &node)
 }
 
+pub fn mknod(vfs_path: &str, full_mode: u16) -> Result<(), i64> {
+    let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
+    let mut guard = EXT2_FS.lock();
+    let fs = guard.as_mut().ok_or(-19i64)?;
+    if fs.read_only {
+        return Err(-30); // -EROFS
+    }
+    if walk_ino(fs, rel).is_ok() {
+        return Err(-17); // -EEXIST
+    }
+    let ftype_mode = full_mode & 0o170000;
+    let dir_ft = match ftype_mode {
+        0o100000 => EXT2_FT_REG_FILE,
+        0o010000 => 5u8, // EXT2_FT_FIFO
+        _ => return Err(-22),
+    };
+    let (parent_ino, name) = split_parent_leaf(fs, rel)?;
+    let new_ino = alloc_inode(fs, false)?;
+    let now = ext2_now_secs();
+    let node = Ext2Inode {
+        i_mode: full_mode,
+        i_atime: now,
+        i_ctime: now,
+        i_mtime: now,
+        i_links_count: 1,
+        ..Default::default()
+    };
+    if let Err(e) = write_inode(fs, new_ino, &node) {
+        let _ = free_inode(fs, new_ino, false);
+        return Err(e);
+    }
+    if let Err(e) = dir_add_entry(fs, parent_ino, new_ino, &name, dir_ft) {
+        let _ = free_inode(fs, new_ino, false);
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn flush() -> Result<(), &'static str> {
     super::drain_deferred_open_inodes();
     let guard = EXT2_FS.lock();

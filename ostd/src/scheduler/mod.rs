@@ -320,7 +320,7 @@ pub fn on_enter_child(slot: u64, child_pid: u64, child_tid: u64, entry_rip: u64,
             }
         }
     }
-    if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
+    if let Some(entry) = table.get_mut(slot as usize) {
         entry.is_running = true;
         entry.state = TaskSlotState::Running;
         entry.pid = child_pid;
@@ -331,7 +331,10 @@ pub fn on_enter_child(slot: u64, child_pid: u64, child_tid: u64, entry_rip: u64,
         entry.pinned_cpu = 0;
         entry.assigned_cpu = 0;
         entry.pending_signals = 0;
-        entry.sig_actions = [SigActionSpec::default(); 32];
+        entry.caught_sig_mask = 0;
+        entry.ignored_sig_mask = 0;
+        entry.alt_stack = SignalAltStack::disabled();
+        signals::clear_slot_sig_actions(slot);
         entry.cap_mask = caps;
         entry.sandbox_flags = restrictions;
     }

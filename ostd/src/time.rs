@@ -109,10 +109,11 @@ pub fn init_wall_clock() {
     WALL_CLOCK_READY.store(true, Ordering::Release);
 }
 
-/// Returns nondecreasing nanoseconds since boot with TSC sub-tick interpolation (`L12-09`).
-pub fn monotonic_ns() -> u64 {
+/// Returns nondecreasing nanoseconds since boot without ever acquiring a spinlock (ISR-safe).
+#[inline]
+pub fn monotonic_ns_irq_safe() -> u64 {
     if !WALL_CLOCK_READY.load(Ordering::Acquire) {
-        init_wall_clock();
+        return crate::arch::idt::timer_ticks().saturating_mul(10_000_000);
     }
     let delta_tsc = read_tsc().saturating_sub(BOOT_TSC.load(Ordering::Acquire));
     let hz = tsc_hz().max(1);
@@ -130,6 +131,14 @@ pub fn monotonic_ns() -> u64 {
             Err(observed) => prev = observed,
         }
     }
+}
+
+/// Returns nondecreasing nanoseconds since boot with TSC sub-tick interpolation (`L12-09`).
+pub fn monotonic_ns() -> u64 {
+    if !WALL_CLOCK_READY.load(Ordering::Acquire) {
+        init_wall_clock();
+    }
+    monotonic_ns_irq_safe()
 }
 
 /// Returns nondecreasing Unix wall-clock nanoseconds (`BOOT_REALTIME_OFFSET_NS + monotonic_ns`).

@@ -12,6 +12,7 @@ pub mod cap_sys;
 pub mod compat;
 pub mod dispatch_ext;
 pub mod epoll;
+mod exec_stream;
 pub mod exec_sys;
 pub mod fd_ops;
 pub mod file_mmap;
@@ -95,6 +96,7 @@ pub const SYS_ACCESS: u64 = 21;
 pub const SYS_PIPE: u64 = 22;
 pub const SYS_SELECT: u64 = 23;
 pub const SYS_SCHED_YIELD: u64 = 24;
+pub const SYS_MREMAP: u64 = 25;
 pub const SYS_MSYNC: u64 = 26;
 pub const SYS_DUP: u64 = 32;
 pub const SYS_DUP2: u64 = 33;
@@ -148,6 +150,9 @@ pub const SYS_GETEUID: u64 = 107;
 pub const SYS_GETEGID: u64 = 108;
 pub const SYS_GETPPID: u64 = 110;
 pub const SYS_GETPGRP: u64 = 111;
+pub const SYS_RT_SIGPENDING: u64 = 127;
+pub const SYS_RT_SIGSUSPEND: u64 = 130;
+pub const SYS_SIGALTSTACK: u64 = 131;
 pub const SYS_STATFS: u64 = 137;
 pub const SYS_FSTATFS: u64 = 138;
 pub const SYS_ARCH_PRCTL: u64 = 158;
@@ -297,7 +302,7 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
         | SYS_GETSOCKNAME | SYS_GETPEERNAME | SYS_FSTATFS);
     let owns = |fd| crate::vfs::get_process_node(ostd::scheduler::active_slot(), fd).is_some();
     if (needs_fd && !owns(arg0)) || (syscall_num == SYS_SENDFILE && !owns(arg1))
-        || (syscall_num == SYS_MMAP && arg3 & 0x20 == 0 && arg4 != u64::MAX && !owns(arg4))
+        || (syscall_num == SYS_MMAP && arg3 & 0x20 == 0 && !owns(arg4))
     {
         return SyscallAction::Continue((-9i64) as u64);
     }
@@ -338,6 +343,9 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
             SyscallAction::Continue(sys_mprotect(arg0, arg1 as usize, arg2) as u64)
         }
         SYS_MUNMAP => SyscallAction::Continue(sys_munmap(arg0, arg1 as usize) as u64),
+        SYS_MREMAP => {
+            SyscallAction::Continue(sys_mremap(arg0, arg1 as usize, arg2 as usize, arg3, arg4) as u64)
+        }
         SYS_BRK => SyscallAction::Continue(sys_brk(arg0) as u64),
         SYS_IOCTL => SyscallAction::Continue(sys_ioctl(arg0, arg1, arg2) as u64),
         SYS_PREAD64 => SyscallAction::Continue(sys_pread64(arg0, arg1, arg2 as usize, arg3 as i64) as u64),
@@ -417,16 +425,18 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
             }
         }
         SYS_RT_SIGRETURN => sys_rt_sigreturn(frame),
+        SYS_RT_SIGPENDING => SyscallAction::Continue(sys_rt_sigpending(arg0, arg1) as u64),
+        SYS_RT_SIGSUSPEND => sys_rt_sigsuspend(arg0, arg1),
+        SYS_SIGALTSTACK => {
+            SyscallAction::Continue(sys_sigaltstack(arg0, arg1, frame.user_rsp) as u64)
+        }
         SYS_FUTEX => sys_futex(arg0, arg1, arg2 as u32, arg3, arg4, arg5 as u32, frame),
         SYS_GETPID => {
             let ret = sys_getpid(frame.user_rip);
             SyscallAction::Continue(ret as u64)
         }
         SYS_KILL => SyscallAction::Continue(sys_kill(arg0, arg1) as u64),
-        SYS_FCNTL => {
-            let ret = sys_fcntl(arg0, arg1, arg2);
-            SyscallAction::Continue(ret as u64)
-        }
+        SYS_FCNTL => sys_fcntl(arg0, arg1, arg2),
         SYS_UNLINK => {
             let ret = sys_unlink(arg0);
             SyscallAction::Continue(ret as u64)
@@ -449,7 +459,8 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
             SyscallAction::Continue(ret as u64)
         }
         SYS_CLONE => sys_clone(arg0, arg1, arg2, arg3, arg4, frame),
-        SYS_FORK | SYS_VFORK => sys_fork(frame),
+        SYS_FORK => sys_fork(frame),
+        SYS_VFORK => sys_vfork(frame),
         SYS_EXECVE => sys_execve(arg0, arg1, arg2),
         SYS_EXIT => handle_exit_syscall(arg0 as i32, false),
         SYS_EXIT_GROUP => handle_exit_syscall(arg0 as i32, true),

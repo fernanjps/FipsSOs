@@ -1,19 +1,23 @@
-//! Full CPU Interrupt Context (`IrqTrapFrame`, `UserCpuContext`) & Linux x86_64 Signal Frame (`ostd::arch::x86_64::sigframe`).
+//! Full CPU Interrupt Context (`IrqTrapFrame`, `UserCpuContext`) & Linux x86_64 ABI Signal Frame
+//! (`siginfo_t` + `ucontext_t` + 64-byte aligned `fpstate`) (`ostd::arch::x86_64::sigframe`).
 
 use alloc::boxed::Box;
-use core::mem::size_of;
+use core::mem::{offset_of, size_of};
 
 use crate::mm::{read_user_bytes, write_user_bytes};
-use crate::scheduler::SigActionSpec;
+use crate::scheduler::{SigActionSpec, SignalAltStack};
 use super::exec_stack::is_canonical_user_addr;
 use super::fpu::{FpuState, XSAVE_AREA_SIZE};
 use super::syscall::{get_user_fs_base, read_fs_base_raw, TrapFrame};
 
-pub const SA_SIGINFO: u64 = 0x4;
+pub const SA_SIGINFO: u64 = 0x0000_0004;
 pub const SA_RESTORER: u64 = 0x0400_0000;
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_RESTART: u64 = 0x1000_0000;
 pub const SA_NODEFER: u64 = 0x4000_0000;
+pub const SA_RESETHAND: u64 = 0x8000_0000;
 
-pub const SIGFRAME_MAGIC: u64 = 0xF195_0516_CAFE_0015;
+const SIGFRAME_FS_TAG: u64 = 0xF195_0516_F5BA_5E01;
 pub const USER_SIGTRAMP_VADDR: u64 = 0x0000_7000_0000_0000;
 
 /// Machine code for `mov rax, 15; syscall` (`SYS_RT_SIGRETURN`), mapped R+X at `USER_SIGTRAMP_VADDR`.
@@ -66,7 +70,7 @@ pub struct UserCpuContext {
 }
 
 const _: () = assert!(size_of::<FpuState>() == XSAVE_AREA_SIZE);
-const _: () = assert!(core::mem::offset_of!(UserCpuContext, tf) == 832);
+const _: () = assert!(offset_of!(UserCpuContext, tf) == 832);
 const _: () = assert!(size_of::<UserCpuContext>() == 1024);
 const _: () = assert!(core::mem::align_of::<UserCpuContext>() == 64);
 
@@ -120,25 +124,105 @@ impl UserCpuContext {
     }
 }
 
-/// Real Ring 3 signal frame pushed below the 128-byte x86_64 Red Zone upon signal delivery.
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-pub struct FipsosRtSigFrame {
-    pub magic: u64,
-    pub saved_sigmask: u64,
-    pub signum: u64,
-    pub _pad0: u64,
-    pub siginfo: [u8; 128],
-    pub _pad_align: [u64; 4],
-    pub saved_ctx: UserCpuContext,
+/// Linux x86_64 `stack_t` (24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LinuxStackT {
+    pub ss_sp: u64,
+    pub ss_flags: i32,
+    pub _pad: u32,
+    pub ss_size: u64,
 }
 
-const _: () = assert!(core::mem::offset_of!(FipsosRtSigFrame, saved_ctx) % 64 == 0);
+/// Linux x86_64 `mcontext_t` (`gregset_t[23]` + `fpregs` ptr + `__reserved1[8]`, 256 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LinuxMContext64 {
+    pub gregs: [u64; 23],
+    pub fpregs: u64,
+    pub reserved1: [u64; 8],
+}
+
+impl LinuxMContext64 {
+    const fn zeroed() -> Self {
+        Self { gregs: [0; 23], fpregs: 0, reserved1: [0; 8] }
+    }
+}
+
+/// Linux x86_64 `ucontext_t` (`424` bytes matching glibc/musl offsets up through `uc_sigmask`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LinuxUContext64 {
+    pub uc_flags: u64,
+    pub uc_link: u64,
+    pub uc_stack: LinuxStackT,
+    pub uc_mcontext: LinuxMContext64,
+    pub uc_sigmask: u64,
+    pub _uc_sigmask_ext: [u64; 15],
+}
+
+impl LinuxUContext64 {
+    const fn zeroed() -> Self {
+        Self {
+            uc_flags: 0,
+            uc_link: 0,
+            uc_stack: LinuxStackT { ss_sp: 0, ss_flags: 0, _pad: 0, ss_size: 0 },
+            uc_mcontext: LinuxMContext64::zeroed(),
+            uc_sigmask: 0,
+            _uc_sigmask_ext: [0; 15],
+        }
+    }
+}
+
+/// Linux x86_64 `rt_sigframe` payload placed immediately above the 8-byte `pretcode` return address
+/// (`user_rsp` on `SYS_RT_SIGRETURN` points directly at `uc`).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct LinuxRtSigFrame {
+    pub uc: LinuxUContext64,
+    pub info: [u8; 128],
+    pub _pad_fp: [u8; 24],
+    pub fpstate: FpuState,
+}
+
+// Compile-time Linux x86_64 ABI layout assertions (`uapi/asm/ucontext.h` & `sys/ucontext.h`).
+const _: () = assert!(size_of::<LinuxStackT>() == 24);
+const _: () = assert!(size_of::<LinuxMContext64>() == 256);
+const _: () = assert!(offset_of!(LinuxUContext64, uc_stack) == 16);
+const _: () = assert!(offset_of!(LinuxUContext64, uc_mcontext) == 40);
+const _: () = assert!(offset_of!(LinuxUContext64, uc_sigmask) == 296);
+const _: () = assert!(size_of::<LinuxUContext64>() == 424);
+const _: () = assert!(offset_of!(LinuxRtSigFrame, info) == 424);
+const _: () = assert!(offset_of!(LinuxRtSigFrame, fpstate) == 576);
+const _: () = assert!(offset_of!(LinuxRtSigFrame, fpstate) % 64 == 0);
+
+// Linux x86_64 gregset_t indices (`REG_R8..REG_CR2`).
+const REG_R8: usize = 0;
+const REG_R9: usize = 1;
+const REG_R10: usize = 2;
+const REG_R11: usize = 3;
+const REG_R12: usize = 4;
+const REG_R13: usize = 5;
+const REG_R14: usize = 6;
+const REG_R15: usize = 7;
+const REG_RDI: usize = 8;
+const REG_RSI: usize = 9;
+const REG_RBP: usize = 10;
+const REG_RBX: usize = 11;
+const REG_RDX: usize = 12;
+const REG_RAX: usize = 13;
+const REG_RCX: usize = 14;
+const REG_RSP: usize = 15;
+const REG_RIP: usize = 16;
+const REG_EFL: usize = 17;
+const REG_CSGSFS: usize = 18;
+const REG_OLDMASK: usize = 21;
 
 fn setup_sigframe(
     spec: SigActionSpec,
     sig: usize,
     old_mask: u64,
+    alt_stack: SignalAltStack,
     orig_ctx: &UserCpuContext,
 ) -> Option<UserCpuContext> {
     if spec.handler <= 1 || !is_canonical_user_addr(spec.handler) || spec.handler < crate::mm::USER_SPACE_LOW_BASE {
@@ -155,12 +239,27 @@ fn setup_sigframe(
         USER_SIGTRAMP_VADDR
     };
 
-    let frame_size = size_of::<FipsosRtSigFrame>();
+    let frame_size = size_of::<LinuxRtSigFrame>();
     let orig_rsp = orig_ctx.tf.rsp;
-    let frame_addr = (orig_rsp.saturating_sub(128).saturating_sub(frame_size as u64)) & !0x3Fu64;
+    let use_alt = (spec.flags & SA_ONSTACK) != 0
+        && alt_stack.is_enabled()
+        && !alt_stack.contains_sp(orig_rsp);
+    let stack_top = if use_alt {
+        alt_stack.sp.checked_add(alt_stack.size)?
+    } else {
+        orig_rsp.checked_sub(128)? // Skip 128-byte SysV AMD64 Red Zone
+    };
+    let frame_addr = stack_top.checked_sub(frame_size as u64)? & !0x3Fu64;
     let sig_rsp = frame_addr.checked_sub(8)?;
+    if use_alt && sig_rsp < alt_stack.sp {
+        return None;
+    }
+    if sig_rsp < crate::mm::USER_SPACE_LOW_BASE || !is_canonical_user_addr(frame_addr + frame_size as u64) {
+        return None;
+    }
 
-    if sig_rsp >= crate::mm::vm_space::USER_STACK_MIN_VADDR
+    if !use_alt
+        && sig_rsp >= crate::mm::vm_space::USER_STACK_MIN_VADDR
         && sig_rsp < crate::mm::vm_space::USER_STACK_DEFAULT_BASE
     {
         let _ = crate::mm::try_handle_user_page_fault(sig_rsp, 0b110, sig_rsp);
@@ -168,29 +267,69 @@ fn setup_sigframe(
         let _ = crate::mm::try_handle_user_page_fault(frame_addr + (frame_size as u64) - 1, 0b110, sig_rsp);
     }
 
-    let mut sigframe = FipsosRtSigFrame {
-        magic: SIGFRAME_MAGIC,
-        saved_sigmask: old_mask,
-        signum: sig as u64,
-        _pad0: 0,
-        siginfo: [0u8; 128],
-        _pad_align: [0; 4],
-        saved_ctx: *orig_ctx,
+    let mut uc = LinuxUContext64::zeroed();
+    uc.uc_stack = LinuxStackT {
+        ss_sp: alt_stack.sp,
+        ss_flags: if alt_stack.contains_sp(orig_rsp) {
+            alt_stack.flags | SignalAltStack::SS_ONSTACK
+        } else {
+            alt_stack.flags
+        },
+        _pad: 0,
+        ss_size: alt_stack.size,
     };
-    sigframe.siginfo[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+    let g = &mut uc.uc_mcontext.gregs;
+    g[REG_R8] = orig_ctx.tf.r8;
+    g[REG_R9] = orig_ctx.tf.r9;
+    g[REG_R10] = orig_ctx.tf.r10;
+    g[REG_R11] = orig_ctx.tf.r11;
+    g[REG_R12] = orig_ctx.tf.r12;
+    g[REG_R13] = orig_ctx.tf.r13;
+    g[REG_R14] = orig_ctx.tf.r14;
+    g[REG_R15] = orig_ctx.tf.r15;
+    g[REG_RDI] = orig_ctx.tf.rdi;
+    g[REG_RSI] = orig_ctx.tf.rsi;
+    g[REG_RBP] = orig_ctx.tf.rbp;
+    g[REG_RBX] = orig_ctx.tf.rbx;
+    g[REG_RDX] = orig_ctx.tf.rdx;
+    g[REG_RAX] = orig_ctx.tf.rax;
+    g[REG_RCX] = orig_ctx.tf.rcx;
+    g[REG_RSP] = orig_ctx.tf.rsp;
+    g[REG_RIP] = orig_ctx.tf.rip;
+    g[REG_EFL] = orig_ctx.tf.rflags;
+    g[REG_CSGSFS] = (orig_ctx.tf.cs & 0xFFFF) | ((orig_ctx.tf.ss & 0xFFFF) << 48);
+    g[REG_OLDMASK] = old_mask;
+    uc.uc_mcontext.fpregs = frame_addr + (offset_of!(LinuxRtSigFrame, fpstate) as u64);
+    uc.uc_mcontext.reserved1[0] = orig_ctx.fs_base;
+    uc.uc_mcontext.reserved1[1] = SIGFRAME_FS_TAG;
+    uc.uc_sigmask = old_mask;
+
+    let mut sigframe = LinuxRtSigFrame {
+        uc,
+        info: [0u8; 128],
+        _pad_fp: [0u8; 24],
+        fpstate: orig_ctx.fpu,
+    };
+    sigframe.info[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
 
     let frame_bytes: &[u8] = unsafe {
-        core::slice::from_raw_parts((&sigframe as *const FipsosRtSigFrame) as *const u8, frame_size)
+        core::slice::from_raw_parts((&sigframe as *const LinuxRtSigFrame) as *const u8, frame_size)
     };
     write_user_bytes(frame_addr, frame_bytes).ok()?;
     write_user_bytes(sig_rsp, &restorer.to_le_bytes()).ok()?;
 
-    let mut next = *orig_ctx;
+    // Clean FPU/SSE/AVX state for signal handler entry (`FCW=0x037F`, `MXCSR=0x1F80`, XMM/YMM zeroed) (L0-16).
+    let mut next = UserCpuContext {
+        fpu: FpuState::new(),
+        tf: orig_ctx.tf,
+        fs_base: orig_ctx.fs_base,
+        _pad: [0; 3],
+    };
     next.tf.rip = spec.handler;
     next.tf.rsp = sig_rsp;
     next.tf.rdi = sig as u64;
-    next.tf.rsi = frame_addr + 32;
-    next.tf.rdx = frame_addr + (core::mem::offset_of!(FipsosRtSigFrame, saved_ctx) as u64);
+    next.tf.rsi = frame_addr + (offset_of!(LinuxRtSigFrame, info) as u64);
+    next.tf.rdx = frame_addr; // &ucontext_t
     next.tf.rax = 0;
     next.tf.rflags = (orig_ctx.tf.rflags | 0x202) & !(1u64 << 10); // Clear DF per SysV AMD64 ABI
     Some(next)
@@ -198,79 +337,122 @@ fn setup_sigframe(
 
 pub(crate) fn deliver_signal_to_context(ctx: &mut UserCpuContext) {
     let slot = crate::scheduler::active_slot();
-    if let Some((sig, spec, mask)) = crate::scheduler::pop_pending_sigaction_for_slot(slot) {
-        if let Some(next) = setup_sigframe(spec, sig, mask, ctx) {
+    if let Some((sig, spec, mask, alt_stack)) = crate::scheduler::pop_pending_sigaction_for_slot(slot) {
+        if let Some(next) = setup_sigframe(spec, sig, mask, alt_stack, ctx) {
             *ctx = next;
         } else {
-            crate::scheduler::restore_sigprocmask_for_slot(slot, mask);
+            // POSIX / L0-18: failure writing signal frame forces fatal SIGSEGV (11).
+            crate::scheduler::force_fatal_signal(slot, 11);
         }
     }
 }
 
-/// Builds a `FipsosRtSigFrame` when returning from a syscall with a pending unblocked signal.
+/// Builds a `LinuxRtSigFrame` when returning from a syscall with a pending unblocked signal.
 pub fn deliver_signal_on_syscall(frame: &TrapFrame) -> Option<UserCpuContext> {
     let slot = crate::scheduler::active_slot();
-    let (sig, spec, old_mask) = crate::scheduler::pop_pending_sigaction_for_slot(slot)?;
+    let (sig, spec, old_mask, alt_stack) = crate::scheduler::pop_pending_sigaction_for_slot(slot)?;
     let mut fpu = FpuState::new();
     fpu.save();
     let orig_ctx = UserCpuContext::from_syscall_trap(frame, &fpu, get_user_fs_base());
-    let next = setup_sigframe(spec, sig, old_mask, &orig_ctx);
+    let next = setup_sigframe(spec, sig, old_mask, alt_stack, &orig_ctx);
     if next.is_none() {
-        crate::scheduler::restore_sigprocmask_for_slot(slot, old_mask);
+        crate::scheduler::force_fatal_signal(slot, 11);
     }
     next
 }
 
-/// Builds a `FipsosRtSigFrame` when returning to Ring 3 outside interrupt context (`IF=1`).
+/// Builds a `LinuxRtSigFrame` when returning to Ring 3 outside interrupt context (`IF=1`).
 pub(crate) fn deliver_signal_on_user_return(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
     if (tf.cs & 0b11) != 3 {
         return;
     }
     let slot = crate::scheduler::active_slot();
-    let Some((sig, spec, old_mask)) = crate::scheduler::pop_pending_sigaction_for_slot(slot) else {
+    let Some((sig, spec, old_mask, alt_stack)) =
+        crate::scheduler::pop_pending_sigaction_for_slot(slot)
+    else {
         return;
     };
     let cur_fs = read_fs_base_raw();
     let orig_ctx = UserCpuContext::capture_from_irq(tf, fpu_bytes as *const u8, cur_fs);
-    if let Some(new_ctx) = setup_sigframe(spec, sig, old_mask, &orig_ctx) {
+    if let Some(new_ctx) = setup_sigframe(spec, sig, old_mask, alt_stack, &orig_ctx) {
         new_ctx.write_to_irq(tf, fpu_bytes);
     } else {
-        crate::scheduler::restore_sigprocmask_for_slot(slot, old_mask);
+        crate::scheduler::force_fatal_signal(slot, 11);
     }
 }
 
-/// Reads and validates `FipsosRtSigFrame` at `user_rsp` for `SYS_RT_SIGRETURN (15)`.
+/// Reads and validates Linux x86_64 `ucontext_t` (+ `fpstate`) at `user_rsp` for `SYS_RT_SIGRETURN (15)`.
 pub fn restore_rt_sigframe(user_rsp: u64) -> Result<Box<UserCpuContext>, i64> {
-    let frame_size = size_of::<FipsosRtSigFrame>();
-    let mut sigframe = FipsosRtSigFrame {
-        magic: 0,
-        saved_sigmask: 0,
-        signum: 0,
-        _pad0: 0,
-        siginfo: [0u8; 128],
-        _pad_align: [0; 4],
-        saved_ctx: UserCpuContext::new_entry(0, 0),
+    let mut uc = LinuxUContext64::zeroed();
+    let uc_bytes: &mut [u8] = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut uc as *mut LinuxUContext64) as *mut u8,
+            size_of::<LinuxUContext64>(),
+        )
     };
-    let raw: &mut [u8] = unsafe {
-        core::slice::from_raw_parts_mut((&mut sigframe as *mut FipsosRtSigFrame) as *mut u8, frame_size)
-    };
-    read_user_bytes(user_rsp, raw).map_err(|_| -14i64)?;
-    if sigframe.magic != SIGFRAME_MAGIC || !sigframe.saved_ctx.fpu.valid_user_image() {
-        return Err(-22); // -EINVAL
-    }
-    if sigframe.saved_ctx.tf.rip < crate::mm::USER_SPACE_LOW_BASE
-        || !is_canonical_user_addr(sigframe.saved_ctx.tf.rip)
-        || sigframe.saved_ctx.tf.rsp < crate::mm::USER_SPACE_LOW_BASE
-        || !is_canonical_user_addr(sigframe.saved_ctx.tf.rsp)
+    read_user_bytes(user_rsp, uc_bytes).map_err(|_| -14i64)?;
+
+    let g = &uc.uc_mcontext.gregs;
+    let rip = g[REG_RIP];
+    let rsp = g[REG_RSP];
+    if rip < crate::mm::USER_SPACE_LOW_BASE
+        || !is_canonical_user_addr(rip)
+        || rsp < crate::mm::USER_SPACE_LOW_BASE
+        || !is_canonical_user_addr(rsp)
     {
         return Err(-14); // -EFAULT
     }
 
-    if !is_canonical_user_addr(sigframe.saved_ctx.fs_base) {
-        return Err(-22);
+    let mut fpu = FpuState::new();
+    let fpregs_ptr = uc.uc_mcontext.fpregs;
+    if fpregs_ptr != 0 {
+        if fpregs_ptr < crate::mm::USER_SPACE_LOW_BASE || !is_canonical_user_addr(fpregs_ptr) {
+            return Err(-14);
+        }
+        let fpu_raw: &mut [u8] = unsafe {
+            core::slice::from_raw_parts_mut((&mut fpu as *mut FpuState) as *mut u8, XSAVE_AREA_SIZE)
+        };
+        read_user_bytes(fpregs_ptr, fpu_raw).map_err(|_| -14i64)?;
+        if !fpu.valid_user_image() {
+            return Err(-22); // -EINVAL
+        }
     }
-    sigframe.saved_ctx.tf.rflags = (sigframe.saved_ctx.tf.rflags & 0x0024_0cd5) | 0x202;
+
+    let fs_base = if uc.uc_mcontext.reserved1[1] == SIGFRAME_FS_TAG {
+        let saved = uc.uc_mcontext.reserved1[0];
+        if !is_canonical_user_addr(saved) {
+            return Err(-22);
+        }
+        saved
+    } else {
+        get_user_fs_base()
+    };
+
+    let rflags = (g[REG_EFL] & 0x0024_0cd5) | 0x202;
+    let tf = IrqTrapFrame {
+        rax: g[REG_RAX],
+        rcx: g[REG_RCX],
+        rdx: g[REG_RDX],
+        rsi: g[REG_RSI],
+        rdi: g[REG_RDI],
+        r8: g[REG_R8],
+        r9: g[REG_R9],
+        r10: g[REG_R10],
+        r11: g[REG_R11],
+        rbx: g[REG_RBX],
+        rbp: g[REG_RBP],
+        r12: g[REG_R12],
+        r13: g[REG_R13],
+        r14: g[REG_R14],
+        r15: g[REG_R15],
+        rip,
+        cs: 0x23,
+        rflags,
+        rsp,
+        ss: 0x1b,
+    };
+
     let slot = crate::scheduler::active_slot();
-    crate::scheduler::restore_sigprocmask_for_slot(slot, sigframe.saved_sigmask);
-    Ok(Box::new(sigframe.saved_ctx))
+    crate::scheduler::restore_sigprocmask_for_slot(slot, uc.uc_sigmask);
+    Ok(Box::new(UserCpuContext { fpu, tf, fs_base, _pad: [0; 3] }))
 }

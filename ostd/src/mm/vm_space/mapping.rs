@@ -422,6 +422,26 @@ pub fn protect_user_segment(
     let num_pages = total_aligned_bytes / PAGE_SIZE;
 
     let effective_readable = readable || writable || executable;
+    if effective_readable {
+        super::remap::materialize_lazy_prot_none_pages(
+            page_aligned_start,
+            num_pages,
+            writable,
+            executable,
+        )?;
+    }
+    let lazy_prot_none_ranges: Vec<(VirtAddr, VirtAddr)> = if !effective_readable {
+        with_active_vm_space(|space| {
+            space
+                .regions
+                .iter()
+                .filter(|r| !r.readable && !r.writable && !r.executable)
+                .map(|r| (r.start_vaddr, r.start_vaddr.saturating_add(r.size_bytes as u64)))
+                .collect()
+        })
+    } else {
+        Vec::new()
+    };
     let cr3 = active_cr3();
     let mut replaced_cow_frames: Vec<PhysAddr> = Vec::new();
     let mut cow_oom = false;
@@ -434,6 +454,11 @@ pub fn protect_user_segment(
             if let Err(e) =
                 unsafe { super::page_table::check_user_page_protection(cr3, addr, writable, executable) }
             {
+                if !effective_readable
+                    && lazy_prot_none_ranges.iter().any(|&(s, e)| addr >= s && addr < e)
+                {
+                    continue;
+                }
                 res = Err(e);
                 break;
             }
@@ -454,6 +479,11 @@ pub fn protect_user_segment(
         }
         if res.is_ok() && !cow_oom {
             for addr in addresses {
+                if !effective_readable
+                    && unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, addr) }.is_none()
+                {
+                    continue;
+                }
                 // SAFETY: Verified all leaves and resolved private CoW under the same lock.
                 unsafe {
                     super::page_table::protect_user_4k_page(

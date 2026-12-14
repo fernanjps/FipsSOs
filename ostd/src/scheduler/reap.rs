@@ -1,5 +1,6 @@
 //! Deferred Reaping, Safe User-Return Exit/Signal Delivery & SMP Teardown (`ostd::scheduler::reap`).
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::arch::idt::{timer_ticks, RESCHED_IPI_VECTOR};
 use crate::arch::sigframe::{IrqTrapFrame, UserCpuContext};
@@ -164,11 +165,10 @@ pub(crate) fn detach_exiting_vm(slot: u64, vm: crate::mm::VmSpaceToken) -> u64 {
 
 /// Marks the group for exit. Each CPU releases its own task's resources at the Ring 3 boundary.
 pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64, wait_status: i32) {
-    if tgid == 0 {
+    if tgid == 0 || (except_slot as usize) >= MAX_PROCESSES {
         return;
     }
-    let mut peers = [(0, 0); MAX_PROCESSES];
-    let mut count = 0;
+    let mut peers: Vec<(u64, u64)> = Vec::with_capacity(MAX_PROCESSES);
     {
         let mut table = SCHEDULER_LOCK.lock();
         let group_status = table[except_slot as usize].group_exit_status.unwrap_or(wait_status);
@@ -181,19 +181,65 @@ pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64, wait_status: i3
                 continue;
             }
             super::signals::set_fatal_signal(entry.slot, 9);
-            entry.pending_signals |= 1 << 8;
+            entry.pending_signals |= 1u64 << 8;
             if let Some(sleep) = entry.sleep.as_mut() {
                 sleep.deadline = 0;
             }
-            peers[count] = (entry.slot, entry.tid);
-            count += 1;
+            peers.push((entry.slot, entry.tid));
         }
     }
-    for &(slot, tid) in &peers[..count] {
+    for &(slot, tid) in &peers {
         super::futex::cancel_waiters_for_signal(slot, tid);
     }
-    if count != 0 {
+    if !peers.is_empty() {
         let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+    }
+}
+
+/// Terminates sibling threads of `tgid` except `except_slot` for POSIX `execve` `de_thread`
+/// and waits cooperatively until no sibling shares `except_slot`'s old thread group.
+pub fn de_thread_for_exec(tgid: u64, except_slot: u64) {
+    if tgid == 0 || (except_slot as usize) >= MAX_PROCESSES {
+        return;
+    }
+    let mut peers: Vec<(u64, u64)> = Vec::with_capacity(MAX_PROCESSES);
+    {
+        let mut table = SCHEDULER_LOCK.lock();
+        for entry in table.iter_mut().filter(|e| {
+            e.pid == tgid
+                && e.slot != except_slot
+                && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+        }) {
+            super::signals::set_fatal_signal(entry.slot, 9);
+            entry.pending_signals |= 1u64 << 8;
+            entry.auto_reap = true;
+            if let Some(sleep) = entry.sleep.as_mut() {
+                sleep.deadline = 0;
+            }
+            peers.push((entry.slot, entry.tid));
+        }
+    }
+    for &(slot, tid) in &peers {
+        super::futex::cancel_waiters_for_signal(slot, tid);
+    }
+    if peers.is_empty() {
+        return;
+    }
+    let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+    let start_ns = crate::time::monotonic_ns();
+    loop {
+        let alive = {
+            let table = SCHEDULER_LOCK.lock();
+            table.iter().any(|e| {
+                e.pid == tgid
+                    && e.slot != except_slot
+                    && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+            })
+        };
+        if !alive || crate::time::monotonic_ns().saturating_sub(start_ns) >= 500_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
     }
 }
 

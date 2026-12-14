@@ -41,7 +41,7 @@ fn fipsos_main() {
     ostd::fb_console::update_boot_splash(100, "Iniciando sistema...");
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v9.10.1 activo (BOOT_MODE={} | TCP RFC 9293 | AF_UNIX | EPOLLET | TSC Clock).",
+        "[FipSOs] Framekernel FipSOs v9.11.0 activo (BOOT_MODE={} | 256 Slots | Futex Hash | RT Signals | CLONE_VFORK | Stream ELF).",
         ostd::boot::boot_mode_str()
     );
 

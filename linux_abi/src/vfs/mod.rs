@@ -4,7 +4,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use kernel_objects::{HandleId, HandleTable, KernelObject, Rights};
 use ostd::mm::{
-    map_anonymous_user_memory_at, map_vmo_to_user_at, protect_user_segment, unmap_user_pages,
+    has_user_mapping_overlap, map_anonymous_user_memory_at, map_shared_anonymous_user_memory_at,
+    map_vmo_to_user_at, protect_user_segment, reserve_user_prot_none_at, unmap_user_pages,
     write_user_bytes, USER_SPACE_LOW_BASE,
 };
 
@@ -55,6 +56,7 @@ pub struct VfsFileMeta {
     pub handle: HandleId,
     pub file_size: usize,
     pub is_device: bool,
+    pub mode: u16,
 }
 
 /// Capability-oriented Virtual File System unifying hardware device nodes (`/dev/dri/card0`,
@@ -117,6 +119,18 @@ impl CapabilityVfs {
     }
 
     pub fn register_file(&mut self, path: String, handle: HandleId, file_size: usize, is_device: bool) {
+        let mode = if is_device { 0o020666 } else { 0o100755 };
+        self.register_file_with_mode(path, handle, file_size, is_device, mode);
+    }
+
+    pub fn register_file_with_mode(
+        &mut self,
+        path: String,
+        handle: HandleId,
+        file_size: usize,
+        is_device: bool,
+        mode: u16,
+    ) {
         let norm = normalize_path(&path);
         self.record_parent_dirs(&norm);
         links::ensure_path_inode(&norm);
@@ -126,8 +140,40 @@ impl CapabilityVfs {
                 handle,
                 file_size,
                 is_device,
+                mode,
             },
         );
+    }
+
+    pub fn set_file_mode(&mut self, path: &str, perm: u16) -> bool {
+        let norm = normalize_path(path);
+        if let Some(meta) = self.registered_files.get_mut(&norm) {
+            let ftype = meta.mode & 0o170000;
+            meta.mode = (if ftype == 0 { 0o100000 } else { ftype }) | (perm & 0o7777);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn open_vmo_for_read(
+        &self,
+        path: &str,
+    ) -> Result<(alloc::sync::Arc<dyn KernelObject>, usize, u16), i64> {
+        let norm = normalize_path(path);
+        let meta = self.registered_files.get(&norm).ok_or(-2i64)?;
+        if meta.is_device || (meta.mode & 0o170000) != 0o100000 {
+            return Err(-13); // -EACCES
+        }
+        let entry = self
+            .handle_table
+            .get(meta.handle, Rights::READ)
+            .map_err(|_| -13i64)?;
+        let size = self
+            .shared_vmo_state
+            .get(&meta.handle.raw())
+            .map_or(meta.file_size, |(sz, _)| *sz);
+        Ok((alloc::sync::Arc::clone(entry.object()), size, meta.mode))
     }
 
     pub fn record_parent_dirs(&mut self, path: &str) {
@@ -165,22 +211,32 @@ impl CapabilityVfs {
         if writable && executable {
             return Err(-13i64); // -EACCES (W^X)
         }
-        let is_fixed = (flags & MAP_FIXED) != 0;
+        let is_shared = (flags & MAP_SHARED) != 0;
+        let is_private = (flags & MAP_PRIVATE) != 0;
+        if is_shared == is_private {
+            return Err(-22i64); // -EINVAL: must specify MAP_SHARED xor MAP_PRIVATE
+        }
+        let is_fixed_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
+        let is_fixed = (flags & MAP_FIXED) != 0 || is_fixed_noreplace;
         if is_fixed && (addr == 0 || (addr & 0xFFF) != 0 || addr < USER_SPACE_LOW_BASE) {
             return Err(-22i64); // -EINVAL
         }
+        if is_fixed_noreplace && has_user_mapping_overlap(addr, len) {
+            return Err(-17i64); // -EEXIST
+        }
         let target_vaddr = if is_fixed { addr } else { 0 };
 
-        // Support Linux MAP_ANONYMOUS (+ optional MAP_FIXED and PROT_NONE)
-        if (flags & MAP_ANONYMOUS) != 0 || fd == u64::MAX || (fd as i64) == -1 {
-            let mapped_addr = map_anonymous_user_memory_at(target_vaddr, len, writable, executable)
-                .map_err(|_| -12i64)?;
-            if !readable && !writable && !executable {
-                if protect_user_segment(mapped_addr, len, false, false, false).is_err() {
-                    let _ = unmap_user_pages(mapped_addr, len);
-                    return Err(-12i64);
-                }
-            }
+        // Support Linux MAP_ANONYMOUS (+ MAP_SHARED, MAP_FIXED/NOREPLACE, and lazy zero-frame PROT_NONE).
+        if (flags & MAP_ANONYMOUS) != 0 {
+            let mapped_addr = if !readable && !writable && !executable {
+                reserve_user_prot_none_at(target_vaddr, len).map_err(|_| -12i64)?
+            } else if is_shared {
+                map_shared_anonymous_user_memory_at(target_vaddr, len, writable, executable)
+                    .map_err(|_| -12i64)?
+            } else {
+                map_anonymous_user_memory_at(target_vaddr, len, writable, executable)
+                    .map_err(|_| -12i64)?
+            };
             if crate::syscall::SYSCALL_TRACE_VERBOSE {
                 ostd::early_println!(
                     "[linux_abi::vfs] sys_mmap(MAP_ANONYMOUS, addr={:#x}, len={}, prot={:#x}, flags={:#x}) -> UserVirt={:#x}",
@@ -189,8 +245,9 @@ impl CapabilityVfs {
             }
             return Ok(mapped_addr);
         }
-
-        let is_shared = (flags & MAP_SHARED) != 0;
+        if fd == u64::MAX || (fd as i64) < 0 {
+            return Err(-9i64); // -EBADF when fd == -1 without MAP_ANONYMOUS
+        }
         let (node, maybe_obj) = {
             let slot = ostd::scheduler::active_slot();
             let node = fd_table::get_process_node(slot, fd).ok_or(-9i64)?;

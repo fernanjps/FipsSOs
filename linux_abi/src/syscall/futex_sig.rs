@@ -1,20 +1,25 @@
 #![forbid(unsafe_code)]
 
-//! Linux `x86_64` Futex (`SYS_FUTEX`), Real Signal Delivery (`rt_sigaction`/`rt_sigreturn`),
-//! Thread Identity (`gettid`/`tkill`/`tgkill`), and CPU Topology (`getcpu`) Syscalls.
+//! Linux `x86_64` Futex (`SYS_FUTEX`), Real Signal Delivery (`rt_sigaction`/`rt_sigreturn`/
+//! `rt_sigprocmask`/`rt_sigpending`/`rt_sigsuspend`/`sigaltstack`), Thread Identity
+//! (`gettid`/`tkill`/`tgkill`), and CPU Topology (`getcpu`) Syscalls.
 
 use ostd::arch::fpu::FpuState;
 use ostd::arch::syscall::{
     get_user_fs_base, read_user_bytes, write_user_bytes, SyscallAction, TrapFrame, UserCpuContext,
 };
 use ostd::scheduler::{
-    futex_prepare_wait, futex_requeue, futex_wake, get_sigaction_spec, get_sigprocmask,
-    send_signal_tid, set_sigaction_spec, set_sigprocmask, SigActionSpec, FUTEX_BITSET_MATCH_ANY,
-    FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
-    FUTEX_WAKE_BITSET, FutexWord,
+    futex_prepare_wait, futex_requeue, futex_wake, get_pending_signals_for_slot,
+    get_sigaction_spec, get_sigprocmask_for_slot, send_signal_tid, set_sigaction_spec,
+    set_sigprocmask_for_slot, sigaltstack_for_slot, SigActionSpec, SignalAltStack,
+    FUTEX_BITSET_MATCH_ANY, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET,
+    FUTEX_WAKE, FUTEX_WAKE_BITSET, FutexWord, MAX_SIGNALS,
 };
 
-fn parse_futex_timeout_ticks(timeout_ptr: u64, absolute: bool, realtime: bool) -> Result<Option<u64>, i64> {
+const LINUX_SIGSET_BYTES: u64 = 8;
+
+/// Converts a user `struct timespec` into an absolute monotonic nanosecond deadline (`ostd::time::monotonic_ns()`).
+fn parse_futex_timeout_ns(timeout_ptr: u64, absolute: bool, realtime: bool) -> Result<Option<u64>, i64> {
     if timeout_ptr == 0 {
         return Ok(None);
     }
@@ -22,22 +27,25 @@ fn parse_futex_timeout_ticks(timeout_ptr: u64, absolute: bool, realtime: bool) -
     if read_user_bytes(timeout_ptr, &mut ts).is_err() {
         return Err(-14); // -EFAULT
     }
-    let sec = i64::from_le_bytes([ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7]]);
-    let nsec = i64::from_le_bytes([ts[8], ts[9], ts[10], ts[11], ts[12], ts[13], ts[14], ts[15]]);
+    let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return Err(-22); // -EINVAL
     }
-    let ticks = (sec as u64)
-        .saturating_mul(100)
-        .saturating_add((nsec as u64).div_ceil(10_000_000));
-    let now = ostd::arch::idt::timer_ticks();
+    let ts_ns = (sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64);
+    let now_mono = ostd::time::monotonic_ns();
     if realtime {
-        use ostd::arch::x86_64::rtc_power::{read_rtc, rtc_to_unix_timestamp};
-        let rtc_sec = rtc_to_unix_timestamp(&read_rtc()).max(0) as u64;
-        let wall = rtc_sec.saturating_mul(100).saturating_add(now % 100);
-        return Ok(Some(now.saturating_add(ticks.saturating_sub(wall))));
+        let now_wall = ostd::time::realtime_ns();
+        let deadline = if absolute {
+            now_mono.saturating_add(ts_ns.saturating_sub(now_wall))
+        } else {
+            now_mono.saturating_add(ts_ns)
+        };
+        return Ok(Some(deadline));
     }
-    Ok(Some(if absolute { ticks } else { now.saturating_add(ticks) }))
+    Ok(Some(if absolute { ts_ns } else { now_mono.saturating_add(ts_ns) }))
 }
 
 /// Linux `sys_futex` (syscall 202): supports `WAIT`, `WAKE`, `REQUEUE`, `CMP_REQUEUE`, `WAIT_BITSET`, `WAKE_BITSET`.
@@ -62,14 +70,23 @@ pub fn sys_futex(
     match cmd {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let bitset = if cmd == FUTEX_WAIT_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY };
-            let deadline = match parse_futex_timeout_ticks(timeout_or_val2, cmd == FUTEX_WAIT_BITSET, realtime) {
-                Ok(d) => d,
-                Err(e) => return SyscallAction::Continue(e as u64),
-            };
+            let deadline_ns =
+                match parse_futex_timeout_ns(timeout_or_val2, cmd == FUTEX_WAIT_BITSET, realtime) {
+                    Ok(d) => d,
+                    Err(e) => return SyscallAction::Continue(e as u64),
+                };
             let mut fpu = FpuState::new();
             fpu.save();
             let ctx = UserCpuContext::from_syscall_trap(frame, &fpu, get_user_fs_base());
-            match futex_prepare_wait(uaddr, private, val, bitset, deadline, ostd::scheduler::active_slot(), &ctx) {
+            match futex_prepare_wait(
+                uaddr,
+                private,
+                val,
+                bitset,
+                deadline_ns,
+                ostd::scheduler::active_slot(),
+                &ctx,
+            ) {
                 Ok(()) => SyscallAction::YieldOrBlock { mark_blocked: true },
                 Err(e) => SyscallAction::Continue(e as u64),
             }
@@ -95,19 +112,13 @@ pub fn sys_futex(
     }
 }
 
-/// Linux `sys_rt_sigaction` (syscall 13): configures or inspects full 32-byte `kernel_sigaction`.
-pub fn sys_rt_sigaction(signum: u64, act_ptr: u64, oldact_ptr: u64, _sigsetsize: u64) -> i64 {
-    if signum == 0 || signum > 64 || signum == 9 || signum == 19 {
+/// Linux `sys_rt_sigaction` (syscall 13): stores/inspects full 32-byte `kernel_sigaction` for signals `1..=64`.
+pub fn sys_rt_sigaction(signum: u64, act_ptr: u64, oldact_ptr: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != LINUX_SIGSET_BYTES {
         return -22; // -EINVAL
     }
-    if signum >= 32 {
-        if oldact_ptr != 0 {
-            let zero = [0u8; 32];
-            if write_user_bytes(oldact_ptr, &zero).is_err() {
-                return -14;
-            }
-        }
-        return 0;
+    if signum == 0 || signum > MAX_SIGNALS as u64 || signum == 9 || signum == 19 {
+        return -22; // -EINVAL
     }
     let (active_pid, _) = ostd::scheduler::active_pid_and_tid();
     if oldact_ptr != 0 {
@@ -123,38 +134,30 @@ pub fn sys_rt_sigaction(signum: u64, act_ptr: u64, oldact_ptr: u64, _sigsetsize:
     }
     if act_ptr != 0 {
         let mut act32 = [0u8; 32];
-        let spec = if read_user_bytes(act_ptr, &mut act32).is_ok() {
-            SigActionSpec {
-                handler: u64::from_le_bytes([
-                    act32[0], act32[1], act32[2], act32[3], act32[4], act32[5], act32[6], act32[7],
-                ]),
-                flags: u64::from_le_bytes([
-                    act32[8], act32[9], act32[10], act32[11], act32[12], act32[13], act32[14], act32[15],
-                ]),
-                restorer: u64::from_le_bytes([
-                    act32[16], act32[17], act32[18], act32[19], act32[20], act32[21], act32[22], act32[23],
-                ]),
-                mask: u64::from_le_bytes([
-                    act32[24], act32[25], act32[26], act32[27], act32[28], act32[29], act32[30], act32[31],
-                ]),
-            }
-        } else {
-            let mut act8 = [0u8; 8];
-            if read_user_bytes(act_ptr, &mut act8).is_err() {
-                return -14; // -EFAULT
-            }
-            SigActionSpec { handler: u64::from_le_bytes(act8), ..Default::default() }
+        if read_user_bytes(act_ptr, &mut act32).is_err() {
+            return -14; // -EFAULT: strictly require full 32-byte kernel_sigaction
+        }
+        let spec = SigActionSpec {
+            handler: u64::from_le_bytes(act32[0..8].try_into().unwrap()),
+            flags: u64::from_le_bytes(act32[8..16].try_into().unwrap()),
+            restorer: u64::from_le_bytes(act32[16..24].try_into().unwrap()),
+            mask: u64::from_le_bytes(act32[24..32].try_into().unwrap()),
         };
-        let _ = set_sigaction_spec(active_pid, signum as usize, spec);
+        if let Err(e) = set_sigaction_spec(active_pid, signum as usize, spec) {
+            return e as i64;
+        }
     }
     0
 }
 
-/// Linux `sys_rt_sigprocmask` (syscall 14): inspects or updates caller signal mask.
-pub fn sys_rt_sigprocmask(how: i32, set_ptr: u64, oldset_ptr: u64, _sigsetsize: u64) -> i64 {
-    let (active_pid, _) = ostd::scheduler::active_pid_and_tid();
+/// Linux `sys_rt_sigprocmask` (syscall 14): inspects or updates the calling thread's per-slot signal mask.
+pub fn sys_rt_sigprocmask(how: i32, set_ptr: u64, oldset_ptr: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != LINUX_SIGSET_BYTES {
+        return -22; // -EINVAL
+    }
+    let slot = ostd::scheduler::active_slot();
     if oldset_ptr != 0 {
-        let old_mask = get_sigprocmask(active_pid);
+        let old_mask = get_sigprocmask_for_slot(slot);
         if write_user_bytes(oldset_ptr, &old_mask.to_le_bytes()).is_err() {
             return -14;
         }
@@ -165,14 +168,80 @@ pub fn sys_rt_sigprocmask(how: i32, set_ptr: u64, oldset_ptr: u64, _sigsetsize: 
             return -14;
         }
         let set = u64::from_le_bytes(mask_bytes);
-        if let Err(e) = set_sigprocmask(active_pid, how, set) {
+        if let Err(e) = set_sigprocmask_for_slot(slot, how, set) {
             return e as i64;
         }
     }
     0
 }
 
-/// Linux `sys_rt_sigreturn` (syscall 15): restores saved `FipsosRtSigFrame` and signal mask.
+/// Linux `sys_rt_sigpending` (syscall 127): writes the calling thread's pending signal bitmask (`1..=64`).
+pub fn sys_rt_sigpending(set_ptr: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != LINUX_SIGSET_BYTES {
+        return -22; // -EINVAL
+    }
+    if set_ptr == 0 {
+        return -14; // -EFAULT
+    }
+    let pending = get_pending_signals_for_slot(ostd::scheduler::active_slot());
+    if write_user_bytes(set_ptr, &pending.to_le_bytes()).is_err() {
+        -14
+    } else {
+        0
+    }
+}
+
+/// Linux `sys_rt_sigsuspend` (syscall 130): atomically replaces caller's thread mask and sleeps until a signal arrives.
+pub fn sys_rt_sigsuspend(mask_ptr: u64, sigsetsize: u64) -> SyscallAction {
+    if sigsetsize != LINUX_SIGSET_BYTES {
+        return SyscallAction::Continue((-22i64) as u64); // -EINVAL
+    }
+    let mut mask_bytes = [0u8; 8];
+    if mask_ptr == 0 || read_user_bytes(mask_ptr, &mut mask_bytes).is_err() {
+        return SyscallAction::Continue((-14i64) as u64); // -EFAULT
+    }
+    let mask = u64::from_le_bytes(mask_bytes);
+    ostd::scheduler::enter_temp_sigmask(mask);
+    if ostd::scheduler::has_pending_fatal_signal() || ostd::scheduler::has_pending_caught_signal() {
+        return SyscallAction::Continue((-4i64) as u64); // -EINTR
+    }
+    SyscallAction::Sleep(ostd::scheduler::Sleep::sigsuspend())
+}
+
+/// Linux `sys_sigaltstack` (syscall 131): gets/sets the calling thread's alternate signal stack (`stack_t`, 24 B).
+pub fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64, user_rsp: u64) -> i64 {
+    let new_ss = if ss_ptr != 0 {
+        let mut raw = [0u8; 24];
+        if read_user_bytes(ss_ptr, &mut raw).is_err() {
+            return -14; // -EFAULT
+        }
+        Some(SignalAltStack {
+            sp: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            flags: i32::from_le_bytes(raw[8..12].try_into().unwrap()),
+            size: u64::from_le_bytes(raw[16..24].try_into().unwrap()),
+        })
+    } else {
+        None
+    };
+
+    let old = match sigaltstack_for_slot(ostd::scheduler::active_slot(), new_ss, user_rsp) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+
+    if old_ss_ptr != 0 {
+        let mut raw = [0u8; 24];
+        raw[0..8].copy_from_slice(&old.sp.to_le_bytes());
+        raw[8..12].copy_from_slice(&old.flags.to_le_bytes());
+        raw[16..24].copy_from_slice(&old.size.to_le_bytes());
+        if write_user_bytes(old_ss_ptr, &raw).is_err() {
+            return -14; // -EFAULT
+        }
+    }
+    0
+}
+
+/// Linux `sys_rt_sigreturn` (syscall 15): restores saved Linux x86_64 `ucontext_t` + `fpstate` and signal mask.
 pub fn sys_rt_sigreturn(frame: &TrapFrame) -> SyscallAction {
     match ostd::arch::sigframe::restore_rt_sigframe(frame.user_rsp) {
         Ok(ctx) => SyscallAction::RestoreContext(ctx),
@@ -185,9 +254,9 @@ pub fn sys_gettid() -> i64 {
     ostd::scheduler::active_pid_and_tid().1 as i64
 }
 
-/// Linux `sys_tkill` (syscall 200): sends signal `sig` to thread `tid`.
+/// Linux `sys_tkill` (syscall 200): sends signal `sig` (`0..=64`) to thread `tid`.
 pub fn sys_tkill(tid: i64, sig: u64) -> i64 {
-    if tid <= 0 || sig >= 32 {
+    if tid <= 0 || sig > MAX_SIGNALS as u64 {
         return -22;
     }
     match send_signal_tid(None, tid as u64, sig as usize) {
@@ -196,9 +265,9 @@ pub fn sys_tkill(tid: i64, sig: u64) -> i64 {
     }
 }
 
-/// Linux `sys_tgkill` (syscall 234): sends signal `sig` to thread `tid` inside group `tgid`.
+/// Linux `sys_tgkill` (syscall 234): sends signal `sig` (`0..=64`) to thread `tid` inside group `tgid`.
 pub fn sys_tgkill(tgid: i64, tid: i64, sig: u64) -> i64 {
-    if tgid <= 0 || tid <= 0 || sig >= 32 {
+    if tgid <= 0 || tid <= 0 || sig > MAX_SIGNALS as u64 {
         return -22;
     }
     match send_signal_tid(Some(tgid as u64), tid as u64, sig as usize) {

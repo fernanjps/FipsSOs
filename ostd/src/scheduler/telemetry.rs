@@ -1,11 +1,12 @@
 //! Real-Time SMP Core, Slot Reclamation & Process Telemetry Snapshot (`ostd::scheduler::telemetry`).
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use super::slots::{
     collect_cr3_for_free, free_reaped_cr3s, reap_orphan_and_bg_zombies, reset_slot_to_free,
-    ProcessSlotDescriptor, TaskSlotState, MAX_PROCESSES, SCHEDULER_LOCK, SLOT_BG_DOWNLOADER,
-    SLOT_CHILD_CPP, SLOT_CHILD_RUST, SLOT_DAEMON, SLOT_DESKTOP_UI, SLOT_SHELL,
+    ProcessSlotDescriptor, SlotBitset, TaskSlotState, MAX_PROCESSES, SCHEDULER_LOCK,
+    SLOT_BG_DOWNLOADER, SLOT_BITSET_WORDS, SLOT_CHILD_CPP, SLOT_CHILD_RUST, SLOT_DAEMON,
+    SLOT_DESKTOP_UI, SLOT_SHELL,
 };
 use super::smp_idle::{CPU_CONTROLS, MAX_CPUS};
 use super::{
@@ -15,48 +16,105 @@ use super::{
     SHELL_TID,
 };
 
-static RECLAIMED_SLOTS_MASK: AtomicU32 = AtomicU32::new(0);
-static CLEANING_SLOTS: AtomicU32 = AtomicU32::new(0);
+static RECLAIMED_SLOTS_MASK: [AtomicU64; SLOT_BITSET_WORDS] =
+    [const { AtomicU64::new(0) }; SLOT_BITSET_WORDS];
+static CLEANING_SLOTS: [AtomicU64; SLOT_BITSET_WORDS] =
+    [const { AtomicU64::new(0) }; SLOT_BITSET_WORDS];
 static SLOT_TICKS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
+/// Tests whether `slot` bit is set in a 256-slot `SlotBitset`.
+#[inline]
+pub const fn slot_bitset_contains(mask: &SlotBitset, slot: u64) -> bool {
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES {
+        return false;
+    }
+    (mask[idx >> 6] & (1u64 << (idx & 63))) != 0
+}
+
+/// Returns `true` if every bit in `mask` is zero.
+#[inline]
+pub const fn slot_bitset_is_empty(mask: &SlotBitset) -> bool {
+    (mask[0] | mask[1] | mask[2] | mask[3]) == 0
+}
+
+#[inline]
+fn slot_word_and_bit(slot: u64) -> Option<(usize, u64)> {
+    let idx = slot as usize;
+    if idx < MAX_PROCESSES {
+        Some((idx >> 6, 1u64 << (idx & 63)))
+    } else {
+        None
+    }
+}
+
 pub fn has_reclaimed_slots() -> bool {
-    RECLAIMED_SLOTS_MASK.load(Ordering::Acquire) != 0
+    RECLAIMED_SLOTS_MASK
+        .iter()
+        .any(|w| w.load(Ordering::Acquire) != 0)
 }
 
 /// Returns the wait status while the reclaimed slot remains reserved for cleanup.
 pub fn reclaimed_slot_wait_status(slot: u64) -> i32 {
-    SCHEDULER_LOCK.lock().get(slot as usize).map_or(0, |entry| entry.exit_code)
+    SCHEDULER_LOCK
+        .lock()
+        .get(slot as usize)
+        .map_or(0, |entry| entry.exit_code)
 }
 
 #[inline]
 pub(crate) fn mark_slot_reclaimed_external(slot: u64) {
-    if slot >= 2 && slot < 32 {
-        RECLAIMED_SLOTS_MASK.fetch_or(1u32 << slot, Ordering::AcqRel);
+    if slot >= 2 {
+        if let Some((word, bit)) = slot_word_and_bit(slot) {
+            RECLAIMED_SLOTS_MASK[word].fetch_or(bit, Ordering::AcqRel);
+        }
     }
 }
 
 #[inline]
 pub(crate) fn is_slot_reclaim_pending(slot: u64) -> bool {
-    slot < 32 && ((RECLAIMED_SLOTS_MASK.load(Ordering::Acquire) | CLEANING_SLOTS.load(Ordering::Acquire)) & (1u32 << slot)) != 0
+    let Some((word, bit)) = slot_word_and_bit(slot) else {
+        return false;
+    };
+    let pending = RECLAIMED_SLOTS_MASK[word].load(Ordering::Acquire)
+        | CLEANING_SLOTS[word].load(Ordering::Acquire);
+    (pending & bit) != 0
 }
 
-/// Returns and clears the bitmask of scheduler slots freed since the last check (for FD cleanup).
-#[inline]
-pub fn take_reclaimed_slots_mask() -> u32 {
-    let pending = RECLAIMED_SLOTS_MASK.load(Ordering::Acquire);
-    if pending == 0 { return 0; }
-    let table = SCHEDULER_LOCK.lock();
-    let mut claim = RECLAIMED_SLOTS_MASK.load(Ordering::Acquire) & !CLEANING_SLOTS.load(Ordering::Acquire);
-    for e in table.iter().filter(|e| !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)) {
-        claim &= !(1u32 << e.leader_slot);
+/// Returns and clears the 256-slot bitset of scheduler slots freed since the last check (for FD cleanup).
+pub fn take_reclaimed_slots_mask() -> SlotBitset {
+    if !has_reclaimed_slots() {
+        return [0u64; SLOT_BITSET_WORDS];
     }
-    CLEANING_SLOTS.fetch_or(claim, Ordering::Release);
-    RECLAIMED_SLOTS_MASK.fetch_and(!claim, Ordering::AcqRel);
+    let table = SCHEDULER_LOCK.lock();
+    let mut claim = [0u64; SLOT_BITSET_WORDS];
+    for w in 0..SLOT_BITSET_WORDS {
+        claim[w] = RECLAIMED_SLOTS_MASK[w].load(Ordering::Acquire)
+            & !CLEANING_SLOTS[w].load(Ordering::Acquire);
+    }
+    for e in table
+        .iter()
+        .filter(|e| !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie))
+    {
+        if let Some((word, bit)) = slot_word_and_bit(e.leader_slot) {
+            claim[word] &= !bit;
+        }
+    }
+    for w in 0..SLOT_BITSET_WORDS {
+        if claim[w] != 0 {
+            CLEANING_SLOTS[w].fetch_or(claim[w], Ordering::Release);
+            RECLAIMED_SLOTS_MASK[w].fetch_and(!claim[w], Ordering::AcqRel);
+        }
+    }
     claim
 }
 
-pub fn finish_reclaimed_slots(mask: u32) {
-    CLEANING_SLOTS.fetch_and(!mask, Ordering::Release);
+pub fn finish_reclaimed_slots(mask: SlotBitset) {
+    for w in 0..SLOT_BITSET_WORDS {
+        if mask[w] != 0 {
+            CLEANING_SLOTS[w].fetch_and(!mask[w], Ordering::Release);
+        }
+    }
 }
 
 /// Synchronously reaps orphan and auto-reap zombies before draining the reclaimed slot mask.
@@ -104,7 +162,7 @@ pub(super) fn free_child_index(table: &[ProcessSlotDescriptor; MAX_PROCESSES]) -
     })
 }
 
-/// Acquires `preferred_slot` for `sys_execve` when idle, or an unused dynamic slot (`6..32`)
+/// Acquires `preferred_slot` for `sys_execve` when idle, or an unused dynamic slot (`6..MAX_PROCESSES`)
 /// if `preferred_slot` is currently occupied, recording `child_cr3` cleanly.
 pub fn acquire_exec_slot(preferred_slot: u64, child: crate::mm::VmSpaceToken) -> Option<u64> {
     let child_cr3 = child.registered_phys()?;
@@ -331,7 +389,8 @@ pub fn collect_live_telemetry(
                 state_code(entry.state)
             };
 
-            let user_pages = crate::mm::count_user_pages(crate::mm::VmSpaceToken::for_registered_cr3(cr3)) as u32;
+            let user_pages =
+                crate::mm::count_user_pages(crate::mm::VmSpaceToken::for_registered_cr3(cr3)) as u32;
             let live_ticks = slot_live_ticks(entry.slot).max(entry.ticks) as u32;
             let mut name_buf = [0u8; 16];
             copy_name_16(&mut name_buf, entry.name_str().as_bytes());
@@ -357,7 +416,7 @@ pub fn collect_live_telemetry(
             pid: httpd_pid,
             tid: httpd_pid.saturating_add(1),
             cr3_phys: master_cr3,
-            slot_id: 31,
+            slot_id: (MAX_PROCESSES - 1) as u32,
             state: 2,
             user_pages: 0,
             ticks: CPU_CONTROLS[1].irq_ticks.load(Ordering::Relaxed) as u32,
@@ -367,28 +426,6 @@ pub fn collect_live_telemetry(
     }
 
     (online_cores.max(1), count as u32)
-}
-
-/// Returns a snapshot of live `cr3_phys` per scheduler slot (`0` when Free or Exited).
-fn snapshot_slot_cr3s() -> [u64; MAX_PROCESSES] {
-    let mut out = [0u64; MAX_PROCESSES];
-    let table = SCHEDULER_LOCK.lock();
-    let active_slot = super::active_slot();
-    let active_cr3 = crate::mm::active_cr3();
-    let master_cr3 = crate::mm::master_kernel_cr3();
-    for (idx, entry) in table.iter().take(MAX_PROCESSES).enumerate() {
-        if entry.state != TaskSlotState::Free
-            && entry.state != TaskSlotState::Exited
-            && entry.pid != 0
-        {
-            let mut cr3 = entry.cr3_phys;
-            if cr3 == 0 && entry.slot == active_slot && active_cr3 != master_cr3 {
-                cr3 = active_cr3;
-            }
-            out[idx] = cr3;
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -413,6 +450,24 @@ pub fn smp_sched_stats() -> SmpSchedStats {
     }
 }
 
-pub fn snapshot_slot_vm_spaces() -> [crate::mm::VmSpaceToken; MAX_PROCESSES] {
-    snapshot_slot_cr3s().map(crate::mm::VmSpaceToken::for_registered_cr3)
+/// Returns a heap-allocated snapshot of live `VmSpaceToken` per scheduler slot (`null` when Free/Exited).
+pub fn snapshot_slot_vm_spaces() -> Vec<crate::mm::VmSpaceToken> {
+    let mut out = alloc::vec![crate::mm::VmSpaceToken::null(); MAX_PROCESSES];
+    let table = SCHEDULER_LOCK.lock();
+    let active_slot = super::active_slot();
+    let active_cr3 = crate::mm::active_cr3();
+    let master_cr3 = crate::mm::master_kernel_cr3();
+    for (idx, entry) in table.iter().take(MAX_PROCESSES).enumerate() {
+        if entry.state != TaskSlotState::Free
+            && entry.state != TaskSlotState::Exited
+            && entry.pid != 0
+        {
+            let mut cr3 = entry.cr3_phys;
+            if cr3 == 0 && entry.slot == active_slot && active_cr3 != master_cr3 {
+                cr3 = active_cr3;
+            }
+            out[idx] = crate::mm::VmSpaceToken::for_registered_cr3(cr3);
+        }
+    }
+    out
 }

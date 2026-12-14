@@ -30,13 +30,15 @@ static RR_CURSOR: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SMP_RING3_SWITCHES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static AP_RING3_TASKS_RUN: AtomicU64 = AtomicU64::new(0);
 
-/// Parameters required to enqueue a concurrent `CLONE_VM` thread or `CLONE_DETACHED` process.
+/// Parameters required to enqueue a concurrent `CLONE_VM` thread, `CLONE_VFORK` child,
+/// or `CLONE_DETACHED` CoW process.
 pub struct CloneTaskParams {
     pub parent_slot: u64,
     pub parent_pid: u64,
     pub vm_space: crate::mm::VmSpaceToken,
     pub is_thread: bool,
     pub share_files: bool,
+    pub vfork: bool,
     pub clear_child_tid: u64,
     pub newsp: u64,
     pub tls_opt: Option<u64>,
@@ -115,7 +117,7 @@ pub fn spawn_smp_clone_task(
         let new_tid = NEXT_DYNAMIC_PID.fetch_add(1, Ordering::Relaxed);
         let slot = table[free_idx].slot;
 
-        let (p_leader_slot, p_ppid, p_pgid, p_sid, p_actions, p_blocked, p_caps, p_sb, p_name, p_len) =
+        let (p_leader_slot, p_ppid, p_pgid, p_sid, p_blocked, p_caps, p_sb, p_name, p_len) =
             if let Some(parent) = table.iter().find(|e| {
                 e.slot == p.parent_slot
                     && e.pid == p.parent_pid
@@ -128,7 +130,6 @@ pub fn spawn_smp_clone_task(
                     parent.ppid,
                     if parent.pgid != 0 { parent.pgid } else { parent.pid },
                     if parent.sid != 0 { parent.sid } else { parent.pid },
-                    parent.sig_actions,
                     parent.blocked_signals,
                     parent.cap_mask,
                     parent.sandbox_flags,
@@ -140,6 +141,9 @@ pub fn spawn_smp_clone_task(
                 free_reaped_cr3s(freed_cr3s);
                 return None;
             };
+
+        let (caught_mask, ignored_mask) =
+            super::signals::copy_slot_sig_actions(p.parent_slot, slot, false);
 
         let (pid, ppid, leader_slot) = if p.is_thread {
             (p.parent_pid, p_ppid, if p.share_files { p_leader_slot } else { slot })
@@ -173,7 +177,11 @@ pub fn spawn_smp_clone_task(
         dst.switches = 0;
         dst.pending_signals = 0;
         dst.blocked_signals = p_blocked;
-        dst.sig_actions = p_actions;
+        dst.caught_sig_mask = caught_mask;
+        dst.ignored_sig_mask = ignored_mask;
+        dst.alt_stack = super::slots::SignalAltStack::disabled();
+        dst.vfork_parent_slot = if p.vfork { Some(p.parent_slot) } else { None };
+        dst.vfork_parent_pid = if p.vfork { p.parent_pid } else { 0 };
         dst.clear_child_tid = p.clear_child_tid;
         dst.cap_mask = p_caps;
         dst.sandbox_flags = p_sb;
@@ -247,9 +255,8 @@ pub fn spawn_smp_exec_task(
             parent.cap_mask,
             parent.sandbox_flags,
         );
-        let p_actions = parent
-            .sig_actions
-            .map(|action| if action.handler == 1 { action } else { Default::default() });
+        let (caught_mask, ignored_mask) =
+            super::signals::copy_slot_sig_actions(p.parent_slot, slot, true);
 
         FD_OWNER_SLOTS[slot as usize].store(slot, Ordering::Release);
         SMP_TASK_FLAGS[slot as usize].store(true, Ordering::Release);
@@ -278,7 +285,11 @@ pub fn spawn_smp_exec_task(
         dst.switches = 0;
         dst.pending_signals = 0;
         dst.blocked_signals = p_blocked;
-        dst.sig_actions = p_actions;
+        dst.caught_sig_mask = caught_mask;
+        dst.ignored_sig_mask = ignored_mask;
+        dst.alt_stack = super::slots::SignalAltStack::disabled();
+        dst.vfork_parent_slot = None;
+        dst.vfork_parent_pid = 0;
         dst.clear_child_tid = 0;
         dst.cap_mask = p_caps & p.requested_caps;
         dst.sandbox_flags = p_sb;

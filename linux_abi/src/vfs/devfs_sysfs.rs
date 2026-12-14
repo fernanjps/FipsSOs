@@ -74,6 +74,7 @@ pub const MAP_SHARED: u64 = 0x01;
 pub const MAP_PRIVATE: u64 = 0x02;
 pub const MAP_FIXED: u64 = 0x10;
 pub const MAP_ANONYMOUS: u64 = 0x20;
+pub const MAP_FIXED_NOREPLACE: u64 = 0x0010_0000;
 
 /// FipSOs ioctl command codes for `/dev/dri/card0` (DRM/Vulkan), `/dev/accel/accel0` (NPU/IA),
 /// `/dev/fb0` (Framebuffer Zero-Copy Double Buffer), `/dev/input/mouse0` (PS/2 Pointer),
@@ -236,7 +237,7 @@ pub fn build_hwmon_text() -> String {
     let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v9.10.1 Hardware Monitor & Sensores (BOOT_MODE={}):\n\
+        "[HWMON] FipSOs v9.11.0 Hardware Monitor & Sensores (BOOT_MODE={}):\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\
@@ -379,7 +380,7 @@ pub fn build_hwmon_text() -> String {
 /// Builds `/proc/version` kernel release banner.
 pub fn build_version_text() -> String {
     String::from(
-        "FipSOs version 9.10.1-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #26 SMP\n",
+        "FipSOs version 9.11.0-FipSOs (framekernel@x86_64) (rustc #![forbid(unsafe_code)] + gcc/C++20) #27 SMP\n",
     )
 }
 

@@ -158,22 +158,26 @@ pub(super) fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, _fd: u64) -> St
     }
     if crate::fat32::is_fat32_path(&node.path) {
         if let Some((is_dir, sz, ino)) = crate::fat32::stat_path_ino(&node.path) {
-            let mode = if is_dir { 0o040755 } else { 0o100644 };
+            let mode = if is_dir { 0o040755 } else { 0o100755 };
             let eff_sz = if is_dir { 4096 } else { node.file_size.max(sz) as i64 };
             return StatMeta::basic(dev_id_for_path(&node.path), mode, eff_sz, ino, 0, 1);
         }
     }
     let dev = dev_id_for_path(&node.path);
-    let mode = if node.is_dir { 0o040755u32 } else { 0o100755u32 };
-    let size = if node.is_dir {
-        4096
+    let (mode, size) = if node.is_dir {
+        (0o040755u32, 4096i64)
     } else if node.path == "/etc/hosts" || node.path.ends_with("/etc/resolv.conf") {
-        GLOBAL_VFS.lock().network_file_size(node).unwrap_or(node.file_size) as i64
+        let vfs = GLOBAL_VFS.lock();
+        let mode = vfs.registered_files.get(&node.path).map_or(0o100644u32, |m| u32::from(m.mode));
+        let sz = vfs.network_file_size(node).unwrap_or(node.file_size) as i64;
+        (mode, sz)
     } else {
         let vfs = GLOBAL_VFS.lock();
-        vfs.shared_vmo_state
+        let mode = vfs.registered_files.get(&node.path).map_or(0o100755u32, |m| u32::from(m.mode));
+        let sz = vfs.shared_vmo_state
             .get(&node.handle.raw())
-            .map_or(node.file_size, |(sz, _)| *sz) as i64
+            .map_or(node.file_size, |(sz, _)| *sz) as i64;
+        (mode, sz)
     };
     let ino = node.ram_ino.unwrap_or_else(|| crate::vfs::links::path_inode(&node.path));
     let nlink = crate::vfs::links::open_link_count(ino, &node.path, node.is_dir);
@@ -220,16 +224,27 @@ pub(super) fn query_stat_fields(
     let raw_path = if raw_path.is_empty() { String::from(".") } else { raw_path };
     let follow_final = (flags & AT_SYMLINK_NOFOLLOW) == 0;
     let resolved = resolve_at_path(dirfd, &raw_path, follow_final)?;
-    super::sandbox::check_read_path_sandbox(&resolved)?;
+    match query_stat_resolved(&resolved, follow_final) {
+        Ok(meta) => Ok(meta),
+        Err(-2) if raw_path == "." && get_cwd() == "/" => {
+            Ok(StatMeta::basic(DEV_RAM, 0o040755, 4096, crate::vfs::links::path_inode("/"), 0, 2))
+        }
+        Err(e) => Err(e),
+    }
+}
 
-    if crate::vfs::pty::is_ptmx_path(&resolved) {
+/// Queries `StatMeta` for an already-resolved physical path.
+pub(super) fn query_stat_resolved(resolved: &str, follow_final: bool) -> Result<StatMeta, i64> {
+    super::sandbox::check_read_path_sandbox(resolved)?;
+
+    if crate::vfs::pty::is_ptmx_path(resolved) {
         return Ok(StatMeta::basic(DEV_DEVFS, 0o020666, 0, 499, (5u64 << 8) | 2, 1));
     }
-    if crate::vfs::pty::is_pts_dir_path(&resolved) {
+    if crate::vfs::pty::is_pts_dir_path(resolved) {
         return Ok(StatMeta::basic(DEV_DEVPTS, 0o040755, 4096, 498, 0, 2));
     }
-    if let Some(id) = crate::vfs::pty::parse_pts_index(&resolved) {
-        return if crate::vfs::pty::is_active_pts_path(&resolved) {
+    if let Some(id) = crate::vfs::pty::parse_pts_index(resolved) {
+        return if crate::vfs::pty::is_active_pts_path(resolved) {
             Ok(StatMeta::basic(
                 DEV_DEVPTS,
                 0o020620,
@@ -242,13 +257,13 @@ pub(super) fn query_stat_fields(
             Err(-2)
         };
     }
-    if crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved) {
-        let ino = crate::vfs::links::path_inode(&resolved);
+    if crate::vfs::ext2_io::is_any_virtual_char_dev(resolved) {
+        let ino = crate::vfs::links::path_inode(resolved);
         return Ok(StatMeta::basic(DEV_DEVFS, 0o020666, 0, ino, 0x0109, 1));
     }
 
-    if crate::ext2::split_ext2_path(&resolved).is_some() {
-        let st = crate::ext2::stat_path(&resolved)?;
+    if crate::ext2::split_ext2_path(resolved).is_some() {
+        let st = crate::ext2::stat_path(resolved)?;
         return Ok(StatMeta {
             dev: DEV_EXT2,
             mode: st.mode as u32,
@@ -265,37 +280,43 @@ pub(super) fn query_stat_fields(
     }
 
     if !follow_final {
-        if let Some(slen) = crate::vfs::links::symlink_len(&resolved) {
-            let ino = crate::vfs::links::path_inode(&resolved);
-            return Ok(StatMeta::basic(dev_id_for_path(&resolved), 0o120777, slen as i64, ino, 0, 1));
+        if let Some(slen) = crate::vfs::links::symlink_len(resolved) {
+            let ino = crate::vfs::links::path_inode(resolved);
+            return Ok(StatMeta::basic(dev_id_for_path(resolved), 0o120777, slen as i64, ino, 0, 1));
         }
     }
 
-    if crate::fat32::is_fat32_path(&resolved) {
-        if let Some((is_dir, size, ino)) = crate::fat32::stat_path_ino(&resolved) {
-            let mode = if is_dir { 0o040755 } else { 0o100644 };
+    if crate::fat32::is_fat32_path(resolved) {
+        if let Some((is_dir, size, ino)) = crate::fat32::stat_path_ino(resolved) {
+            let mode = if is_dir { 0o040755 } else { 0o100755 };
             let nlink = if is_dir { 2 } else { 1 };
-            return Ok(StatMeta::basic(dev_id_for_path(&resolved), mode, size as i64, ino, 0, nlink));
+            return Ok(StatMeta::basic(dev_id_for_path(resolved), mode, size as i64, ino, 0, nlink));
         }
         return Err(-2);
     }
 
-    let dev = dev_id_for_path(&resolved);
+    let dev = dev_id_for_path(resolved);
     let vfs = GLOBAL_VFS.lock();
-    if vfs.is_directory(&resolved)
+    if vfs.is_directory(resolved)
         || matches!(
-            resolved.as_str(),
+            resolved,
             "/" | "/dev" | "/proc" | "/bin" | "/disk" | "/etc" | "/models"
         )
     {
-        let ino = crate::vfs::links::path_inode(&resolved);
+        let ino = crate::vfs::links::path_inode(resolved);
         return Ok(StatMeta::basic(dev, 0o040755, 4096, ino, 0, 2));
     }
 
-    if let Some(size) = vfs.get_file_size_by_path(&resolved) {
-        let mode = if resolved.starts_with("/dev/") { 0o020666 } else { 0o100755 };
-        let ino = crate::vfs::links::path_inode(&resolved);
-        let nlink = crate::vfs::links::ram_nlink(&resolved);
+    if let Some(size) = vfs.get_file_size_by_path(resolved) {
+        let mode = if resolved.starts_with("/dev/") {
+            0o020666
+        } else {
+            vfs.registered_files
+                .get(resolved)
+                .map_or(0o100755u32, |m| u32::from(m.mode))
+        };
+        let ino = crate::vfs::links::path_inode(resolved);
+        let nlink = crate::vfs::links::ram_nlink(resolved);
         return Ok(StatMeta::basic(dev, mode, size as i64, ino, 0, nlink));
     }
     drop(vfs);
@@ -304,15 +325,11 @@ pub(super) fn query_stat_fields(
         for inode in crate::diskfs::list_files() {
             if inode.used && inode.path == resolved {
                 let is_dir = inode.file_type == crate::diskfs::FileType::Directory;
-                let mode = if is_dir { 0o040755 } else { 0o100644 };
-                let ino = crate::vfs::links::path_inode(&resolved);
+                let mode = if is_dir { 0o040755 } else { 0o100755 };
+                let ino = crate::vfs::links::path_inode(resolved);
                 return Ok(StatMeta::basic(DEV_DISKFS, mode, inode.size_bytes as i64, ino, 0, if is_dir { 2 } else { 1 }));
             }
         }
-    }
-
-    if raw_path == "." && get_cwd() == "/" {
-        return Ok(StatMeta::basic(DEV_RAM, 0o040755, 4096, crate::vfs::links::path_inode("/"), 0, 2));
     }
 
     Err(-2)

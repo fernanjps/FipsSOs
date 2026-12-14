@@ -81,6 +81,33 @@ pub fn map_shared_frames_to_user(
     Ok(user_base)
 }
 
+/// Allocates zeroed physical frames and maps them with `PTE_SHARED` so `MAP_SHARED | MAP_ANONYMOUS`
+/// mappings remain mutually visible across `fork()` between parent and child (`L12-07`).
+pub fn map_shared_anonymous_user_memory_at(
+    target_vaddr: VirtAddr,
+    len: usize,
+    writable: bool,
+    executable: bool,
+) -> Result<VirtAddr, &'static str> {
+    if len == 0 {
+        return Err("Tamano compartido anonimo cero");
+    }
+    if writable && executable {
+        return Err("Violacion W^X en map_shared_anonymous_user_memory_at");
+    }
+    let num_pages = len.div_ceil(PAGE_SIZE);
+    let mut frames = alloc::vec::Vec::new();
+    frames
+        .try_reserve(num_pages)
+        .map_err(|_| "Sin memoria de heap para lista de marcos compartidos")?;
+    for _ in 0..num_pages {
+        let frame = VmFrame::allocate()
+            .map_err(|_| "Sin marcos fisicos para MAP_SHARED|MAP_ANONYMOUS")?;
+        frames.push(Arc::new(frame));
+    }
+    map_shared_frames_to_user(target_vaddr, &frames, writable, executable, true)
+}
+
 // Software bits on 4 KiB leaf entries, copied intact for PTE_SHARED on fork.
 pub(super) const PTE_CAP_NX: u64 = 1 << 11;
 pub(super) const PTE_CAP_RO: u64 = 1 << 52;

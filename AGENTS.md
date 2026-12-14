@@ -69,6 +69,11 @@ c:\FipsSOs\
    - Nunca usar `todo!()`, `unimplemented!()` o valores dummy que silencien errores de tipo o lógica en rutas críticas de arranque o ejecución.
    - Todo cambio de código debe compilar limpiamente sin advertencias críticas ni roturas del ABI.
 
+5. **Política de Tamaño de Archivos en Dos Niveles (`tools/static_audit.py`):**
+   - **Capas 1–3 y userland (todo archivo fuente fuera de `ostd/`):** tope duro estricto `< 600` líneas (error si `>= 600`).
+   - **Capa 0 (`ostd/`):** aviso suave informativo en `>= 600` líneas y tope duro estricto `< 950` líneas (error si `>= 950`), evitando divisiones artificiales en drivers y código crítico de Ring 0 mientras se mantiene la cohesión.
+   - Todo archivo `.rs` fuera de `ostd/` mantiene la obligación estricta de `#![forbid(unsafe_code)]` en la línea 1.
+
 ---
 
 ## 4. Comandos de Construcción, Ejecución y Pruebas

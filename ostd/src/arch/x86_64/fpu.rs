@@ -30,6 +30,22 @@ static MXCSR_MASK: AtomicU32 = AtomicU32::new(0x0000_ffbf);
 
 #[no_mangle]
 pub static __FIPSOS_XCR0_LO: AtomicU32 = AtomicU32::new(0);
+#[no_mangle]
+pub static __FIPSOS_FPU_READY: AtomicU32 = AtomicU32::new(0);
+static CLEAN_FPU_STATE: FpuState = FpuState::new();
+
+/// Resets hardware x87/SSE/AVX state to a clean architectural default (`FCW=0x037F`, `MXCSR=0x1F80`,
+/// all `XMM`/`YMM` zeroed) before entering a new Ring 3 process or signal handler (`L0-16`).
+#[inline]
+pub fn reset_clean_state() {
+    CLEAN_FPU_STATE.restore();
+}
+
+/// Assembly entry point to reset hardware FPU/SSE/AVX state cleanly (`L0-16`).
+#[no_mangle]
+pub extern "C" fn __fipsos_reset_fpu() {
+    reset_clean_state();
+}
 
 #[inline]
 pub fn xsave_active() -> bool {
@@ -168,6 +184,7 @@ pub fn init() {
     }
     assert!(init_core(true), "FipSOs requiere estado x87/SSE compatible");
     FPU_INITIALIZED.store(true, Ordering::Release);
+    __FIPSOS_FPU_READY.store(1, Ordering::Release);
     let mut state = FpuState::new();
     state.save();
     let mxcsr_mask = u32::from_le_bytes(state.0[28..32].try_into().unwrap());

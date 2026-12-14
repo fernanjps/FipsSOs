@@ -46,7 +46,12 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
     if (exclusive || flags & O_NOFOLLOW != 0) && crate::vfs::links::is_symlink(resolved) {
         return if exclusive { -17 } else { -40 }; // EEXIST or ELOOP
     }
-    let res = vfs.open_with_mode(resolved, flags, mode, caps_snapshot);
+    let effective_mode = if (flags & O_CREAT) != 0 {
+        super::musl_compat::apply_umask(mode)
+    } else {
+        mode
+    };
+    let res = vfs.open_with_mode(resolved, flags, effective_mode, caps_snapshot);
     match res {
         Ok(tmp_id) => {
             // Detach staging node from `GLOBAL_VFS.devices` so per-process FDs never collide globally.

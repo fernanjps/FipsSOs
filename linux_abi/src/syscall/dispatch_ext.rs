@@ -3,23 +3,26 @@
 use ostd::arch::syscall::SyscallAction;
 
 use super::musl_compat::{
-    sys_chown_at, sys_faccessat, sys_fchdir, sys_fchown, sys_flock,
-    sys_getresuid, sys_gettimeofday, sys_madvise, sys_prctl, sys_statx,
-    sys_umask, sys_utimensat, SYS_CHOWN, SYS_FACCESSAT2, SYS_FCHDIR, SYS_FCHOWN, SYS_FCHOWNAT,
-    SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FLOCK, SYS_FSETXATTR, SYS_GETGROUPS, SYS_GETPGID,
-    SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETSID, SYS_GETTIMEOFDAY, SYS_LCHOWN,
-    SYS_MADVISE, SYS_PRCTL, SYS_RENAMEAT2, SYS_SETGID, SYS_SETPGID, SYS_SETSID, SYS_SETUID,
-    SYS_STATX, SYS_UMASK, SYS_UTIMENSAT,
+    sys_chown_at, sys_faccessat, sys_fchdir, sys_fchown, sys_flock, sys_getresuid,
+    sys_gettimeofday, sys_madvise, sys_mknodat, sys_prctl, sys_setgroups, sys_statx, sys_umask,
+    sys_utimensat, SYS_CHOWN, SYS_CLOCK_GETRES, SYS_FACCESSAT2, SYS_FCHDIR, SYS_FCHOWN,
+    SYS_FCHOWNAT, SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FLOCK, SYS_FREMOVEXATTR, SYS_FSETXATTR,
+    SYS_GETGROUPS, SYS_GETPGID, SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETRUSAGE,
+    SYS_GETSID, SYS_GETTIMEOFDAY, SYS_GETXATTR, SYS_LCHOWN, SYS_LGETXATTR, SYS_LISTXATTR,
+    SYS_LLISTXATTR, SYS_LREMOVEXATTR, SYS_LSETXATTR, SYS_MADVISE, SYS_MKNOD, SYS_MKNODAT,
+    SYS_PRCTL, SYS_REMOVEXATTR, SYS_RENAMEAT2, SYS_SETGID, SYS_SETGROUPS, SYS_SETPGID,
+    SYS_SETREGID, SYS_SETRESGID, SYS_SETRESUID, SYS_SETREUID, SYS_SETRLIMIT, SYS_SETSID,
+    SYS_SETUID, SYS_SETXATTR, SYS_STATX, SYS_UMASK, SYS_UTIMENSAT,
 };
 use super::tty_sys::{sys_getpgid, sys_getpgrp, sys_getsid, sys_setpgid, sys_setsid};
 use super::{
     pipe_retry_action, sys_accept, sys_accept4, sys_arch_prctl, sys_bind, sys_clock_gettime,
     sys_clock_nanosleep, sys_connect,
     sys_epoll_create, sys_epoll_create1, sys_epoll_ctl, sys_fips_sandbox,
-    sys_fstatfs, sys_getcpu, sys_getpeername, sys_getrandom, sys_getsockname, sys_getsockopt,
-    sys_gettid, sys_link, sys_linkat, sys_listen, sys_msync, sys_nanosleep, sys_perf_event_open,
-    sys_prlimit64, sys_reboot, sys_recvfrom, sys_rename,
-    sys_renameat, sys_rt_sigaction, sys_rt_sigprocmask, sys_sched_getaffinity,
+    sys_fstatfs, sys_getcpu, sys_getpeername, sys_getrandom, sys_getrusage, sys_getsockname,
+    sys_getsockopt, sys_gettid, sys_link, sys_linkat, sys_listen, sys_msync, sys_nanosleep,
+    sys_perf_event_open, sys_prlimit64, sys_reboot, sys_recvfrom, sys_rename, sys_renameat,
+    sys_renameat2, sys_rt_sigaction, sys_rt_sigprocmask, sys_sched_getaffinity, sys_clock_getres,
     sys_sendto, sys_set_robust_list, sys_set_tid_address, sys_setsockopt,
     sys_socket, sys_statfs, sys_symlink, sys_symlinkat, sys_sync, sys_sysinfo, sys_tgkill,
     sys_tkill, sys_uname, SYS_ACCEPT, SYS_ACCEPT4, SYS_ARCH_PRCTL, SYS_BIND, SYS_CLOCK_GETTIME,
@@ -107,21 +110,29 @@ pub fn dispatch_ext_syscall(
         SYS_UMASK => SyscallAction::Continue(sys_umask(arg0) as u64),
         SYS_FLOCK => sys_flock(arg0, arg1),
         SYS_GETTIMEOFDAY => SyscallAction::Continue(sys_gettimeofday(arg0, arg1) as u64),
-        SYS_FSETXATTR | SYS_FGETXATTR | SYS_FLISTXATTR => {
+        SYS_GETRUSAGE => SyscallAction::Continue(sys_getrusage(arg0 as i32, arg1) as u64),
+        SYS_CLOCK_GETRES => SyscallAction::Continue(sys_clock_getres(arg0, arg1) as u64),
+        SYS_SETXATTR | SYS_LSETXATTR | SYS_FSETXATTR | SYS_GETXATTR | SYS_LGETXATTR
+        | SYS_FGETXATTR | SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR | SYS_REMOVEXATTR
+        | SYS_LREMOVEXATTR | SYS_FREMOVEXATTR => {
             SyscallAction::Continue((-95i64) as u64) // -EOPNOTSUPP
         }
-        SYS_RENAMEAT2 => SyscallAction::Continue(if arg4 == 0 {
-            sys_renameat(arg0 as i64, arg1, arg2 as i64, arg3) as u64
-        } else {
-            (-22i64) as u64
-        }),
+        SYS_RENAMEAT2 => SyscallAction::Continue(
+            sys_renameat2(arg0 as i64, arg1, arg2 as i64, arg3, arg4) as u64,
+        ),
+        SYS_MKNOD => SyscallAction::Continue(sys_mknodat(-100, arg0, arg1, arg2) as u64),
+        SYS_MKNODAT => SyscallAction::Continue(sys_mknodat(arg0 as i64, arg1, arg2, arg3) as u64),
         SYS_GETRLIMIT => SyscallAction::Continue(sys_prlimit64(0, arg0, 0, arg1) as u64),
+        SYS_SETRLIMIT => SyscallAction::Continue(sys_prlimit64(0, arg0, arg1, 0) as u64),
         SYS_SETPGID => SyscallAction::Continue(sys_setpgid(arg0 as i64, arg1 as i64) as u64),
         SYS_GETPGID => SyscallAction::Continue(sys_getpgid(arg0 as i64) as u64),
         SYS_SETSID => SyscallAction::Continue(sys_setsid() as u64),
         SYS_GETSID => SyscallAction::Continue(sys_getsid(arg0 as i64) as u64),
         SYS_GETGROUPS => SyscallAction::Continue(0),
-        SYS_SETUID | SYS_SETGID => SyscallAction::Continue(if arg0 == 0 { 0 } else { (-1i64) as u64 }),
+        SYS_SETGROUPS => SyscallAction::Continue(sys_setgroups(arg0 as usize, arg1) as u64),
+        SYS_SETUID | SYS_SETGID | SYS_SETREUID | SYS_SETREGID | SYS_SETRESUID | SYS_SETRESGID => {
+            SyscallAction::Continue(0)
+        }
         SYS_GETRESUID | SYS_GETRESGID => {
             SyscallAction::Continue(sys_getresuid(arg0, arg1, arg2) as u64)
         }

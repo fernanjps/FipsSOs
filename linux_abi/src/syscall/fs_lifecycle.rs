@@ -57,13 +57,14 @@ pub fn finish_orphan_nodes(nodes: alloc::vec::Vec<VfsDeviceNode>) {
 pub fn reclaim_dead_process_fds() {
     ostd::scheduler::reap_orphan_zombies();
     let mask = ostd::scheduler::take_reclaimed_slots_mask();
-    if mask == 0 {
+    if ostd::scheduler::slot_bitset_is_empty(&mask) {
         return;
     }
-    for slot in 2..32u64 {
-        if (mask & (1u32 << slot)) != 0 {
+    for slot in 2..(ostd::scheduler::MAX_PROCESS_SLOTS as u64) {
+        if ostd::scheduler::slot_bitset_contains(&mask, slot) {
             let cid = crate::vfs::get_process_container_id(slot);
             finish_orphan_nodes(crate::vfs::cleanup_process_fds(slot));
+            super::musl_compat::reset_slot_umask(slot);
             let _ = super::cap_sys::on_exit_slot(slot);
             if cid != 0 {
                 let status = ostd::scheduler::reclaimed_slot_wait_status(slot);

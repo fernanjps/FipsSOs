@@ -130,14 +130,24 @@ core::arch::global_asm!(
     "    mov ds, ax",
     "    mov es, ax",
     ".Lexc_kentry:",
-    "    lea rdi, [rsp + 136]", /* &mut InterruptStackFrame (rip, cs, rflags, rsp, ss) */
-    "    mov rsi, [rsp + 128]", /* error_code */
-    "    mov rdx, cr2",         /* cr2 */
-    "    mov rcx, [rsp + 120]", /* vector */
-    "    mov r8, rsp",          /* &mut SavedGprs */
+    "    mov rbp, rsp",         /* rbp = &mut SavedGprs */
+    "    mov r13, cr2",         /* Capture CR2 immediately before any sti/helper */
+    "    sub rsp, 832",
+    "    and rsp, -64",         /* 64-byte aligned 832B XSAVE/FXSAVE area (L0-16) */
+    "    mov r12, rsp",
+    "    xor eax, eax",
+    "    mov ecx, 104",
+    "    mov rdi, r12",
+    "    rep stosq",
+    "    mov rdi, r12",
+    "    call __fipsos_save_fpu",
 
-    "    mov rbp, rsp",
-    "    and rsp, -16",
+    "    lea rdi, [rbp + 136]", /* &mut InterruptStackFrame (rip, cs, rflags, rsp, ss) */
+    "    mov rsi, [rbp + 128]", /* error_code */
+    "    mov rdx, r13",         /* cr2 */
+    "    mov rcx, [rbp + 120]", /* vector */
+    "    mov r8, rbp",          /* &mut SavedGprs */
+
     // CR2 is captured and kernel GS is active. Permit IPIs while resolving
     // user faults, but preserve the interrupt gate semantics for kernel faults.
     "    test byte ptr [rbp + 144], 3",
@@ -146,6 +156,8 @@ core::arch::global_asm!(
     ".Lexc_dispatch:",
     "    call __rust_exception_dispatcher",
     "    cli",
+    "    mov rdi, r12",
+    "    call __fipsos_restore_fpu",
     "    mov rsp, rbp",
 
     "    test byte ptr [rsp + 144], 3",

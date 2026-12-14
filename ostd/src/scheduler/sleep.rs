@@ -22,6 +22,11 @@ pub enum SleepKind {
         padding_ns: u32,
     },
     WaitChild,
+    VforkWait {
+        child_slot: u64,
+        child_pid: u64,
+    },
+    SigSuspend,
     RetryIo {
         epoch: u64,
         poll_deadline: Option<u64>,
@@ -50,6 +55,20 @@ impl Sleep {
         Self {
             deadline,
             kind: SleepKind::WaitChild,
+        }
+    }
+
+    pub const fn vfork_wait(child_slot: u64, child_pid: u64) -> Self {
+        Self {
+            deadline: u64::MAX,
+            kind: SleepKind::VforkWait { child_slot, child_pid },
+        }
+    }
+
+    pub const fn sigsuspend() -> Self {
+        Self {
+            deadline: u64::MAX,
+            kind: SleepKind::SigSuspend,
         }
     }
 
@@ -166,6 +185,15 @@ pub(crate) fn park(cpu: usize, frame: &TrapFrame, mut sleep: Sleep) {
         if epoch != io_wake_epoch() {
             sleep.deadline = 0;
         }
+    } else if let SleepKind::VforkWait { child_slot, child_pid } = sleep.kind {
+        let ci = child_slot as usize;
+        let still_vforking = ci < MAX_PROCESSES
+            && table[ci].pid == child_pid
+            && table[ci].vfork_parent_slot == Some(active_slot_on(cpu))
+            && !matches!(table[ci].state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie);
+        if !still_vforking {
+            sleep.deadline = 0;
+        }
     }
     let idx = active_slot_on(cpu) as usize;
     SLOT_CONTEXTS.lock()[idx] = ctx;
@@ -180,10 +208,19 @@ pub(crate) fn park(cpu: usize, frame: &TrapFrame, mut sleep: Sleep) {
 }
 
 pub(super) fn due(entry: &super::ProcessSlotDescriptor) -> bool {
-    entry.sleep.is_none_or(|s| {
-        timer_ticks() >= s.deadline
-            || super::signals::fatal_signal(entry.slot) != 0
-            || super::signals::caught_signal(entry).is_some()
+    entry.sleep.is_none_or(|s| match s.kind {
+        SleepKind::VforkWait { .. } => {
+            s.deadline == 0 || super::signals::fatal_signal(entry.slot) != 0
+        }
+        SleepKind::SigSuspend => {
+            super::signals::fatal_signal(entry.slot) != 0
+                || super::signals::caught_signal(entry).is_some()
+        }
+        _ => {
+            timer_ticks() >= s.deadline
+                || super::signals::fatal_signal(entry.slot) != 0
+                || super::signals::caught_signal(entry).is_some()
+        }
     })
 }
 
@@ -224,6 +261,12 @@ pub(super) fn finish(sleep: Option<Sleep>, ctx: &mut UserCpuContext) {
                     }
                 }
             }
+            SleepKind::VforkWait { child_pid, .. } => {
+                ctx.tf.rax = child_pid;
+            }
+            SleepKind::SigSuspend => {
+                ctx.tf.rax = (-4i64) as u64; // -EINTR
+            }
             SleepKind::WaitChild | SleepKind::RetryIo { .. } => {
                 if !has_pending_caught_signal() {
                     if let SleepKind::RetryIo {
@@ -239,11 +282,23 @@ pub(super) fn finish(sleep: Option<Sleep>, ctx: &mut UserCpuContext) {
                     ctx.tf.rip -= 2;
                     return;
                 }
-                // A signal handler must save the post-syscall RIP and the EINTR result.
-                if let SleepKind::RetryIo { poll_deadline: Some(deadline), select_timeval, .. } = sleep.kind {
-                    write_select_timeval(select_timeval, deadline);
+                // Check POSIX SA_RESTART for restartable blocking syscalls (wait4, blocking pipe/TTY I/O without poll timeout).
+                let is_poll_or_select = matches!(
+                    sleep.kind,
+                    SleepKind::RetryIo { poll_deadline: Some(_), .. }
+                        | SleepKind::RetryIo { select_timeval: 1.., .. }
+                );
+                let sa_flags = super::signals::peek_caught_signal_flags(super::active_slot());
+                if !is_poll_or_select && (sa_flags & crate::arch::sigframe::SA_RESTART) != 0 {
+                    // Restart syscall seamlessly once rt_sigreturn restores this context.
+                    ctx.tf.rip -= 2;
+                } else {
+                    // A signal handler must save the post-syscall RIP and the EINTR result.
+                    if let SleepKind::RetryIo { poll_deadline: Some(deadline), select_timeval, .. } = sleep.kind {
+                        write_select_timeval(select_timeval, deadline);
+                    }
+                    ctx.tf.rax = (-4i64) as u64;
                 }
-                ctx.tf.rax = (-4i64) as u64;
             }
         }
     }
@@ -288,16 +343,14 @@ pub fn has_pending_caught_signal() -> bool {
 
 /// Resets caught signal dispositions (`handler > 1`) to `SIG_DFL` on POSIX `execve`, preserving `SIG_IGN`.
 pub fn reset_sigactions_for_exec(slot: u64) {
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES {
+        return;
+    }
     let mut table = SCHEDULER_LOCK.lock();
-    if let Some(entry) = table
-        .iter_mut()
-        .find(|e| e.slot == slot && e.state != TaskSlotState::Free)
-    {
+    let entry = &mut table[idx];
+    if entry.state != TaskSlotState::Free {
         entry.execed = true;
-        for action in &mut entry.sig_actions {
-            if action.handler > 1 {
-                *action = Default::default();
-            }
-        }
+        super::signals::reset_slot_caught_actions_locked(entry);
     }
 }

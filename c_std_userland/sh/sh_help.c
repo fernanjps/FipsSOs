@@ -4,7 +4,7 @@
 void print_banner(void) {
     static const char banner_msg[] =
         "\n\033[1;36m======================================================================\033[0m\n"
-        "\033[1;32m  FipSOs v9.10.1 Framekernel (x86_64 SMP | TCP RFC 9293 | AF_UNIX | EPOLLET | TSC Clock)\033[0m\n"
+        "\033[1;32m  FipSOs v9.11.0 Framekernel (x86_64 SMP | 256 Slots | Futex Hash | RT Signals | Stream ELF)\033[0m\n"
         "\033[1;33m  Polyglot Kernel: ASM + C11 + Rust + C++20 | System V ABI | Modular Shell\033[0m\n"
         "\033[1;35m  Boot: UEFI/BIOS Hybrid Bare-Metal Ready\033[0m\n"
         "\033[1;36m======================================================================\033[0m\n"

@@ -223,7 +223,12 @@ impl CapabilityVfs {
                 Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
                 Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
             );
-            self.register_file(path.clone(), file_handle, 0, false);
+            let perm = if (mode & 0o7777) == 0 {
+                0o644u16
+            } else {
+                (mode & 0o7777) as u16
+            };
+            self.register_file_with_mode(path.clone(), file_handle, 0, false, 0o100000 | perm);
 
             let fd = self.alloc_fd();
             let mut node = VfsDeviceNode::new_vmo(fd, path.clone(), file_handle, 0, false);

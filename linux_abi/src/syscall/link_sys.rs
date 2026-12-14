@@ -182,6 +182,21 @@ pub fn sys_rename(oldpath_addr: u64, newpath_addr: u64) -> i64 {
 }
 
 pub fn sys_renameat(olddirfd: i64, oldpath_addr: u64, newdirfd: i64, newpath_addr: u64) -> i64 {
+    sys_renameat2(olddirfd, oldpath_addr, newdirfd, newpath_addr, 0)
+}
+
+/// Linux `sys_renameat2` (syscall 316): supports `RENAME_NOREPLACE (1)` atomically under `GLOBAL_VFS`.
+pub fn sys_renameat2(
+    olddirfd: i64,
+    oldpath_addr: u64,
+    newdirfd: i64,
+    newpath_addr: u64,
+    flags: u64,
+) -> i64 {
+    const RENAME_NOREPLACE: u64 = 1;
+    if (flags & !RENAME_NOREPLACE) != 0 {
+        return -22; // -EINVAL
+    }
     let old_phys = match resolve_at_user(olddirfd, oldpath_addr, false) {
         Ok(p) => p,
         Err(e) => return e,
@@ -197,6 +212,18 @@ pub fn sys_renameat(olddirfd: i64, oldpath_addr: u64, newdirfd: i64, newpath_add
         return e;
     }
     let mut vfs = GLOBAL_VFS.lock();
+    if (flags & RENAME_NOREPLACE) != 0 {
+        let dst_exists = if crate::ext2::split_ext2_path(&new_phys).is_some() {
+            crate::ext2::stat_path(&new_phys).is_ok()
+        } else if crate::fat32::is_fat32_path(&new_phys) {
+            crate::fat32::stat_path(&new_phys).is_some()
+        } else {
+            vfs.path_exists(&new_phys) || crate::vfs::links::is_symlink(&new_phys)
+        };
+        if dst_exists {
+            return -17; // -EEXIST
+        }
+    }
     match crate::vfs::links::vfs_rename(&mut vfs, &old_phys, &new_phys) {
         Ok(()) => 0,
         Err(e) => e,

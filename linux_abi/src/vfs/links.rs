@@ -336,7 +336,7 @@ pub fn vfs_link(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Resu
         return Err(-1);
     }
 
-    vfs.register_file(new_p.clone(), meta.handle, meta.file_size, false);
+    vfs.register_file_with_mode(new_p.clone(), meta.handle, meta.file_size, false, meta.mode);
 
     let mut tbl = RAM_LINKS.lock();
     let ino = if let Some(&existing_ino) = tbl.hardlinks.get(&old_p) {

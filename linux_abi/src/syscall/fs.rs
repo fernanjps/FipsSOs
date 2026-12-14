@@ -192,6 +192,10 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
                     }
                 }
                 Err(e) => {
+                    if e == -32 {
+                        let (_, tid) = ostd::scheduler::active_pid_and_tid();
+                        let _ = ostd::scheduler::send_signal_tid(None, tid, 13); // SIGPIPE
+                    }
                     if written > 0 {
                         ostd::scheduler::wake_io_waiters();
                         return written as isize;

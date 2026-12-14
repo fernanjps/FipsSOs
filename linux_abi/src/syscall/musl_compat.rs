@@ -19,20 +19,39 @@ pub const SYS_LCHOWN: u64 = 94;
 pub const SYS_UMASK: u64 = 95;
 pub const SYS_GETTIMEOFDAY: u64 = 96;
 pub const SYS_GETRLIMIT: u64 = 97;
+pub const SYS_GETRUSAGE: u64 = 98;
 pub const SYS_SETUID: u64 = 105;
 pub const SYS_SETGID: u64 = 106;
 pub const SYS_SETPGID: u64 = 109;
 pub const SYS_SETSID: u64 = 112;
+pub const SYS_SETREUID: u64 = 113;
+pub const SYS_SETREGID: u64 = 114;
 pub const SYS_GETGROUPS: u64 = 115;
+pub const SYS_SETGROUPS: u64 = 116;
+pub const SYS_SETRESUID: u64 = 117;
 pub const SYS_GETRESUID: u64 = 118;
+pub const SYS_SETRESGID: u64 = 119;
 pub const SYS_GETRESGID: u64 = 120;
 pub const SYS_GETPGID: u64 = 121;
 pub const SYS_GETSID: u64 = 124;
+pub const SYS_MKNOD: u64 = 133;
 pub const SYS_PRCTL: u64 = 157;
+pub const SYS_SETRLIMIT: u64 = 160;
+pub const SYS_SETXATTR: u64 = 188;
+pub const SYS_LSETXATTR: u64 = 189;
 pub const SYS_FSETXATTR: u64 = 190;
+pub const SYS_GETXATTR: u64 = 191;
+pub const SYS_LGETXATTR: u64 = 192;
 pub const SYS_FGETXATTR: u64 = 193;
+pub const SYS_LISTXATTR: u64 = 194;
+pub const SYS_LLISTXATTR: u64 = 195;
 pub const SYS_FLISTXATTR: u64 = 196;
+pub const SYS_REMOVEXATTR: u64 = 197;
+pub const SYS_LREMOVEXATTR: u64 = 198;
+pub const SYS_FREMOVEXATTR: u64 = 199;
+pub const SYS_CLOCK_GETRES: u64 = 229;
 pub const SYS_MADVISE: u64 = 28;
+pub const SYS_MKNODAT: u64 = 259;
 pub const SYS_FCHOWNAT: u64 = 260;
 pub const SYS_UTIMENSAT: u64 = 280;
 pub const SYS_RENAMEAT2: u64 = 316;
@@ -42,7 +61,8 @@ pub const SYS_FACCESSAT2: u64 = 439;
 const MAX_ENOSYS_LOGS: u64 = 64;
 static ENOSYS_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 static SEEN_ENOSYS: SpinLock<[u64; 32]> = SpinLock::new([u64::MAX; 32]);
-static SLOT_UMASKS: SpinLock<[u16; 32]> = SpinLock::new([0o022u16; 32]);
+static SLOT_UMASKS: SpinLock<[u16; ostd::scheduler::MAX_PROCESS_SLOTS]> =
+    SpinLock::new([0o022u16; ostd::scheduler::MAX_PROCESS_SLOTS]);
 
 pub(super) fn read_tty(addr: u64, len: usize) -> isize {
     let settings = super::tty_sys::console_termios_snapshot();
@@ -97,9 +117,39 @@ pub fn trace_enosys(syscall_num: u64, user_rip: u64) {
     }
 }
 
+pub fn current_umask() -> u16 {
+    let slot = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot()) as usize;
+    if slot >= ostd::scheduler::MAX_PROCESS_SLOTS {
+        return 0o022;
+    }
+    SLOT_UMASKS.lock()[slot]
+}
+
+#[inline]
+pub fn apply_umask(mode: u64) -> u64 {
+    let perm = (mode & 0o7777) & !u64::from(current_umask());
+    (mode & !0o7777) | perm
+}
+
+pub fn clone_slot_umask(parent_slot: u64, child_slot: u64) {
+    let p = ostd::scheduler::slot_fd_owner(parent_slot) as usize;
+    let c = ostd::scheduler::slot_fd_owner(child_slot) as usize;
+    if p < ostd::scheduler::MAX_PROCESS_SLOTS && c < ostd::scheduler::MAX_PROCESS_SLOTS {
+        let mut tbl = SLOT_UMASKS.lock();
+        tbl[c] = tbl[p];
+    }
+}
+
+pub fn reset_slot_umask(slot: u64) {
+    let idx = slot as usize;
+    if idx < ostd::scheduler::MAX_PROCESS_SLOTS {
+        SLOT_UMASKS.lock()[idx] = 0o022;
+    }
+}
+
 pub fn sys_umask(mask: u64) -> i64 {
     let slot = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot()) as usize;
-    if slot >= 32 {
+    if slot >= ostd::scheduler::MAX_PROCESS_SLOTS {
         return 0o022;
     }
     let mut tbl = SLOT_UMASKS.lock();
@@ -128,23 +178,119 @@ pub fn sys_getresuid(ruid_ptr: u64, euid_ptr: u64, suid_ptr: u64) -> i64 {
     0
 }
 
-pub fn sys_faccessat(dirfd: i64, path_addr: u64, _mode: u64, flags: u64) -> i64 {
+/// Validates POSIX `F_OK` / `R_OK (4)` / `W_OK (2)` / `X_OK (1)` against real mode bits (`L12-03`).
+pub(super) fn check_access_resolved(resolved: &str, mode: u64, follow_final: bool) -> i64 {
+    const X_OK: u64 = 1;
+    const W_OK: u64 = 2;
+    const R_OK: u64 = 4;
+    if mode > 7 {
+        return -22; // -EINVAL
+    }
+    let meta = match super::stat_sys::query_stat_resolved(resolved, follow_final) {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+    if (mode & W_OK) != 0 {
+        if let Err(e) = super::sandbox::check_write_path_sandbox(resolved) {
+            return e;
+        }
+        if crate::ext2::split_ext2_path(resolved).is_some() && crate::ext2::is_read_only() {
+            return -30; // -EROFS
+        }
+        if (meta.mode & 0o222) == 0 {
+            return -13; // -EACCES
+        }
+    }
+    if (mode & R_OK) != 0 && (meta.mode & 0o444) == 0 {
+        return -13; // -EACCES
+    }
+    if (mode & X_OK) != 0 && (meta.mode & 0o111) == 0 {
+        return -13; // -EACCES
+    }
+    0
+}
+
+pub fn sys_faccessat(dirfd: i64, path_addr: u64, mode: u64, flags: u64) -> i64 {
     const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_EACCESS: u64 = 0x200;
+    if (flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS)) != 0 {
+        return -22; // -EINVAL
+    }
     let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
     let resolved = match super::link_sys::resolve_at_dirfd_user(dirfd, path_addr, follow) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if let Err(e) = super::sandbox::check_read_path_sandbox(&resolved) { return e; }
-    if crate::vfs::ext2_io::is_any_virtual_char_dev(&resolved)
-        || crate::vfs::pty::is_ptmx_path(&resolved)
-        || crate::vfs::pty::is_pts_dir_path(&resolved)
-        || crate::vfs::pty::is_active_pts_path(&resolved)
-    {
-        return 0;
+    check_access_resolved(&resolved, mode, follow)
+}
+
+pub fn sys_mknodat(dirfd: i64, path_addr: u64, mode: u64, _dev: u64) -> i64 {
+    const S_IFMT: u64 = 0o170000;
+    const S_IFREG: u64 = 0o100000;
+    const S_IFIFO: u64 = 0o010000;
+    let ftype = match mode & S_IFMT {
+        0 | S_IFREG => S_IFREG,
+        S_IFIFO => S_IFIFO,
+        _ => return -22, // -EINVAL
+    };
+    let resolved = match super::link_sys::resolve_at_dirfd_user(dirfd, path_addr, false) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) {
+        return e;
     }
-    let exists = GLOBAL_VFS.lock().path_exists(&resolved);
-    if exists { 0 } else { -2 }
+    let perm = (apply_umask(mode) & 0o7777) as u16;
+    let full_mode = (ftype as u16) | perm;
+
+    if crate::ext2::split_ext2_path(&resolved).is_some() && resolved != "/mnt/ext2" {
+        return crate::ext2::mknod(&resolved, full_mode).map_or_else(|e| e, |()| 0);
+    }
+
+    let mut vfs = GLOBAL_VFS.lock();
+    if vfs.is_directory(&resolved)
+        || vfs.registered_files.contains_key(&resolved)
+        || crate::vfs::links::is_symlink(&resolved)
+    {
+        return -17; // -EEXIST
+    }
+    let parent = crate::vfs::dir::path_parent(&resolved);
+    if parent != "/" && !vfs.is_directory(parent) {
+        return if vfs.registered_files.contains_key(parent)
+            || crate::vfs::links::is_symlink(parent)
+        {
+            -20 // -ENOTDIR
+        } else {
+            -2 // -ENOENT
+        };
+    }
+    let Ok(vmo) = kernel_objects::Vmo::new(4096, kernel_objects::VmoUsage::InitramfsFile) else {
+        return -12;
+    };
+    let handle = vfs.register_raw_vmo_handle(
+        vmo as alloc::sync::Arc<dyn kernel_objects::KernelObject>,
+        kernel_objects::Rights::READ
+            | kernel_objects::Rights::WRITE
+            | kernel_objects::Rights::MAP
+            | kernel_objects::Rights::TRANSFER,
+    );
+    vfs.register_file_with_mode(resolved, handle, 0, false, full_mode);
+    0
+}
+
+pub fn sys_setgroups(size: usize, list_ptr: u64) -> i64 {
+    if size > 65536 {
+        return -22; // -EINVAL
+    }
+    if size > 0 {
+        let Some(bytes) = size.checked_mul(4) else {
+            return -22;
+        };
+        if list_ptr == 0 || validate_user_buffer(list_ptr, bytes, false).is_err() {
+            return -14; // -EFAULT
+        }
+    }
+    0
 }
 
 pub fn sys_mkdirat(dirfd: i64, path_addr: u64, mode: u64) -> i64 {
@@ -191,9 +337,24 @@ pub fn sys_statx(dirfd: i64, path_addr: u64, flags: u64, mask: u64, statx_ptr: u
     }
 }
 
-pub fn sys_madvise(addr: u64, _len: usize, _advice: i32) -> i64 {
-    if (addr & 0xFFF) != 0 || addr >= 0x0000_7FFF_FFFF_F000 {
-        return -22;
+pub fn sys_madvise(addr: u64, len: usize, advice: i32) -> i64 {
+    const MADV_DONTNEED: i32 = 4;
+    const USER_END: u64 = 0x0000_7FFF_FFFF_F000;
+    if (addr & 0xFFF) != 0 || addr >= USER_END || advice < 0 {
+        return -22; // -EINVAL
+    }
+    if len == 0 {
+        return 0;
+    }
+    if addr.checked_add(len as u64).is_none_or(|e| e > USER_END) {
+        return -12; // -ENOMEM
+    }
+    if advice == MADV_DONTNEED {
+        let _vm = crate::vfs::page_cache::lock_vm_operations();
+        return match ostd::mm::madvise_dontneed(addr, len) {
+            Ok(()) => 0,
+            Err(errno) => errno,
+        };
     }
     0
 }
@@ -207,22 +368,44 @@ pub fn sys_prctl(option: u64, arg2: u64) -> i64 {
         PR_GET_DUMPABLE => 1,
         PR_SET_NO_NEW_PRIVS => -95,
         PR_SET_NAME => {
-            if let Ok(name) = super::fs_dir::read_user_cstr_path(arg2) {
-                ostd::scheduler::set_slot_name(ostd::scheduler::active_slot(), &name);
+            if arg2 == 0 {
+                return -14;
+            }
+            let mut raw = [0u8; 16];
+            let mut len = 0usize;
+            while len < 15 {
+                let mut b = [0u8; 1];
+                if read_user_bytes(arg2 + (len as u64), &mut b).is_err() {
+                    return -14;
+                }
+                if b[0] == 0 {
+                    break;
+                }
+                raw[len] = b[0];
+                len += 1;
+            }
+            if let Ok(name) = core::str::from_utf8(&raw[..len]) {
+                ostd::scheduler::set_slot_name(ostd::scheduler::active_slot(), name);
                 0
             } else {
-                -14
+                -22
             }
         }
         PR_GET_NAME => {
             if arg2 == 0 {
                 return -14;
             }
-            let pname = super::get_active_program_name();
-            let leaf = pname.rsplit('/').next().unwrap_or("fipsos");
+            let (slot_name, slot_len) = ostd::scheduler::slot_name_bytes(ostd::scheduler::active_slot());
             let mut buf = [0u8; 16];
-            let n = leaf.len().min(15);
-            buf[..n].copy_from_slice(&leaf.as_bytes()[..n]);
+            if slot_len > 0 {
+                let n = slot_len.min(15);
+                buf[..n].copy_from_slice(&slot_name[..n]);
+            } else {
+                let pname = super::get_active_program_name();
+                let leaf = pname.rsplit('/').next().unwrap_or("fipsos");
+                let n = leaf.len().min(15);
+                buf[..n].copy_from_slice(&leaf.as_bytes()[..n]);
+            }
             if write_user_bytes(arg2, &buf).is_err() { -14 } else { 0 }
         }
         _ => -22,

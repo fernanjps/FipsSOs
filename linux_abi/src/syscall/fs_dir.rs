@@ -52,19 +52,11 @@ pub fn sys_chdir(path_addr: u64) -> i64 {
     0
 }
 
-/// Linux `sys_access` (syscall 21): checks user's permissions for a file or directory.
-pub fn sys_access(path_user_addr: u64, _mode: u64) -> i64 {
+/// Linux `sys_access` (syscall 21): checks real POSIX `R_OK`/`W_OK`/`X_OK` permissions.
+pub fn sys_access(path_user_addr: u64, mode: u64) -> i64 {
     let resolved = match super::link_sys::read_user_resolved_follow(path_user_addr, true) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if let Err(e) = super::sandbox::check_read_path_sandbox(&resolved) {
-        return e;
-    }
-    let vfs = GLOBAL_VFS.lock();
-    if vfs.path_exists(&resolved) {
-        0
-    } else {
-        -2 // -ENOENT
-    }
+    super::musl_compat::check_access_resolved(&resolved, mode, true)
 }

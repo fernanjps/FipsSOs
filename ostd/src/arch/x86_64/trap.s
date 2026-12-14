@@ -124,6 +124,8 @@ __fipsos_enter_ap_ring3:
 /* rdi points to the aligned context. Only the no-XSAVE CPU profile takes the legacy path. */
 .global __fipsos_save_fpu
 __fipsos_save_fpu:
+    cmp dword ptr [rip + __FIPSOS_FPU_READY], 0
+    je .Lsave_fpu_skip
     mov eax, dword ptr [rip + __FIPSOS_XCR0_LO]
     test eax, eax
     jz .Lsave_legacy
@@ -132,10 +134,13 @@ __fipsos_save_fpu:
     ret
 .Lsave_legacy:
     fxsave64 [rdi]
+.Lsave_fpu_skip:
     ret
 
 .global __fipsos_restore_fpu
 __fipsos_restore_fpu:
+    cmp dword ptr [rip + __FIPSOS_FPU_READY], 0
+    je .Lrestore_fpu_skip
     mov eax, dword ptr [rip + __FIPSOS_XCR0_LO]
     test eax, eax
     jz .Lrestore_legacy
@@ -144,6 +149,7 @@ __fipsos_restore_fpu:
     ret
 .Lrestore_legacy:
     fxrstor64 [rdi]
+.Lrestore_fpu_skip:
     ret
 
 __fipsos_restore_user_ctx_common:
@@ -197,6 +203,16 @@ __fipsos_enter_ring3:
 
     /* Save kernel RSP in CpuLocal.saved_kernel_rsp (gs:[0x10]) */
     mov gs:[0x10], rsp
+
+    /* Reset hardware x87/SSE/AVX registers to a clean state before entering Ring 3 (L0-16) */
+    push rdi
+    push rsi
+    mov rbp, rsp
+    and rsp, -16
+    call __fipsos_reset_fpu
+    mov rsp, rbp
+    pop rsi
+    pop rdi
 
     mov ax, 0x1b
     mov ds, ax

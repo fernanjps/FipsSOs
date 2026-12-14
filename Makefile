@@ -5,7 +5,7 @@ PROFILE        ?= debug
 WITH_PROBES    ?= 1
 CARGO_FLAGS    := $(if $(filter release,$(PROFILE)),--release,)
 QA_PATH        := $(HOME)/.cargo/bin:/sbin:/usr/sbin:$(PATH)
-HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san
+HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san v9_11_host_san
 KERNEL_ELF     := target/$(TARGET)/$(PROFILE)/fipsos-kernel
 NPU_INFER_ELF  := target/$(TARGET)/$(PROFILE)/npu_infer
 
@@ -49,6 +49,7 @@ V97_PROBE_ELF  := $(BUILD_DIR)/v97_hardening_probe.elf
 V98_PROBE_ELF  := $(BUILD_DIR)/v98_mm_fd_probe.elf
 V99_PROBE_ELF  := $(BUILD_DIR)/v99_storage_vfs_probe.elf
 V910_PROBE_ELF := $(BUILD_DIR)/v910_net_posix_probe.elf
+V911_PROBE_ELF := $(BUILD_DIR)/v911_linux_concurrency_probe.elf
 FIPS_FETCH_ELF := $(BUILD_DIR)/fips_fetch.elf
 FIPS_CC_ELF    := $(BUILD_DIR)/fips_cc.elf
 FIPS_BROWSER_ELF := $(BUILD_DIR)/fips_browser.elf
@@ -260,6 +261,11 @@ v9101_host_san:
 	rustc --edition=2021 -D warnings --test test_v9101_timers.rs -o $(BUILD_DIR)/test_v9101_timers
 	$(BUILD_DIR)/test_v9101_timers
 
+v9_11_host_san:
+	mkdir -p $(BUILD_DIR)
+	rustc --edition=2021 -D warnings --test test_v9_11_host.rs -o $(BUILD_DIR)/test_v9_11_host
+	$(BUILD_DIR)/test_v9_11_host
+
 c_user: sdk_libs $(SDL12_FBDEV_SO)
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ic_std_userland c_std_userland/pkg.c $(PKG_SRCS) $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(PKG_ELF)
@@ -305,6 +311,7 @@ ifeq ($(WITH_PROBES),1)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v98_mm_fd_probe.c c_std_userland/v98_fd_pc_checks.c -o $(V98_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v99_storage_vfs_probe.c c_std_userland/v991_storage_edges.c -o $(V99_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v910_net_posix_probe.c c_std_userland/v9101_net_edges.c -o $(V910_PROBE_ELF)
+	$(CC) $(CFLAGS) -Werror c_std_userland/v911_linux_concurrency_probe.c c_std_userland/v911_mmap_posix_checks.c -o $(V911_PROBE_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -nostdlib c_std_userland/sample_tool.c -o $(SAMPLE_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -msse2 -nostdlib c_std_userland/benchmark_simd.c -o $(BENCHMARK_ELF)
 endif
@@ -359,15 +366,15 @@ INITRAMFS_PROBE_ENTRIES := bin/avatar_cpp.elf bin/fips_sdk_demo.elf bin/c_std_ap
 	bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf \
 	bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf \
 	bin/v92_media_emu_probe.elf bin/v95_linux_bridge_probe.elf bin/v97_hardening_probe.elf bin/v98_mm_fd_probe.elf \
-	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf
+	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/v911_linux_concurrency_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf
 
 INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES)),$(INITRAMFS_PROBE_ENTRIES),)
 
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v9.10.1\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v9.10.1 Framekernel (x86_64 SMP | TCP RFC 9293 | AF_UNIX | EPOLLET | TSC Clock)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v9.11.0\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v9.11.0 Framekernel (x86_64 SMP | 256 Slots | Futex Hash | RT Signals | Stream ELF)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -426,6 +433,7 @@ ifeq ($(WITH_PROBES),1)
 	cp -v $(V98_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v98_mm_fd_probe.elf
 	cp -v $(V99_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v99_storage_vfs_probe.elf
 	cp -v $(V910_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v910_net_posix_probe.elf
+	cp -v $(V911_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v911_linux_concurrency_probe.elf
 	cp -v $(SAMPLE_ELF) $(INITRAMFS_ROOT)/bin/sample_tool.elf
 	cp -v $(BENCHMARK_ELF) $(INITRAMFS_ROOT)/bin/benchmark_simd.elf
 endif
@@ -498,15 +506,15 @@ qa-fast:
 	PATH="$(QA_PATH)" RUSTFLAGS="-D warnings" cargo check --workspace --target $(TARGET)
 	@echo "=== [qa-fast 2/4] cargo check (--release, -D warnings) ==="
 	PATH="$(QA_PATH)" RUSTFLAGS="-D warnings" cargo check --release --workspace --target $(TARGET)
-	@echo "=== [qa-fast 3/4] static audit (<600 lines & #![forbid(unsafe_code)]) ==="
+	@echo "=== [qa-fast 3/4] static audit (two-tier caps & #![forbid(unsafe_code)]) ==="
 	python3 tools/static_audit.py
-	@echo "=== [qa-fast 4/4] host ASan/UBSan + Rust suites (12/12) ==="
+	@echo "=== [qa-fast 4/4] host ASan/UBSan + Rust suites (13/13) ==="
 	@mkdir -p $(BUILD_DIR)
 	@set -e; for suite in $(HOST_SAN_SUITES); do \
 		echo "--- [qa-fast] $$suite ---"; \
 		PATH="$(QA_PATH)" $(MAKE) --no-print-directory "$$suite"; \
 	done
-	@echo "=== [qa-fast] ALL CHECKS PASSED (debug + release + static audit + 12 host suites) ==="
+	@echo "=== [qa-fast] ALL CHECKS PASSED (debug + release + static audit + 13 host suites) ==="
 
 run: iso $(DISK_IMAGE)
 	$(QEMU) $(QEMU_FLAGS) -cdrom $(ISO_IMAGE)

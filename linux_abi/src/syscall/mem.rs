@@ -1,11 +1,17 @@
 #![forbid(unsafe_code)]
 
-use ostd::mm::{expand_user_brk, protect_user_segment};
+use ostd::mm::{
+    expand_user_brk, has_user_mapping_overlap, mremap_anonymous_user_memory, protect_user_segment,
+    unmap_user_pages,
+};
 
 const PROT_READ: u64 = 0x1;
 const PROT_WRITE: u64 = 0x2;
 const PROT_EXEC: u64 = 0x4;
 const USER_END: u64 = 0x0000_7fff_ffff_f000;
+
+const MREMAP_MAYMOVE: u64 = 1;
+const MREMAP_FIXED: u64 = 2;
 
 /// Linux `sys_mprotect` (syscall 10): applies real `W^X` and `PROT_NONE` page table protections
 /// over mapped Lower-Half User Space pages via `ostd::mm::protect_user_segment`.
@@ -34,7 +40,7 @@ pub fn sys_mprotect(addr: u64, len: usize, prot: u64) -> i64 {
 }
 
 /// Linux `sys_brk` (syscall 12): queries (`new_addr == 0`) or expands the Ring 3 User Heap
-/// starting at `0x0000_0000_0200_0000` with strict `W^X` (`R+W+NX`) 4 KiB page mappings.
+/// starting dynamically above the loaded ELF image with strict `W^X` (`R+W+NX`) 4 KiB pages.
 pub fn sys_brk(new_addr: u64) -> i64 {
     if new_addr != 0 {
         let add_pages = ostd::mm::brk_additional_pages(new_addr);
@@ -56,9 +62,8 @@ pub fn sys_brk(new_addr: u64) -> i64 {
     updated_brk as i64
 }
 
-
-/// Linux `sys_mmap` (syscall 9): maps a capability VFS device node (`/dev/dri/card0` or `/dev/accel/accel0`)
-/// backed by a Zero-Copy `Vmo`, or anonymous memory (`MAP_ANONYMOUS`) into Ring 3 Lower-Half User Space (`0x1000_0000+`).
+/// Linux `sys_mmap` (syscall 9): maps a regular file, capability VFS device node, or anonymous
+/// memory (`MAP_PRIVATE` / `MAP_SHARED`, lazy `PROT_NONE`, `MAP_FIXED` / `MAP_FIXED_NOREPLACE`).
 pub fn sys_mmap(
     addr: u64,
     len: usize,
@@ -68,31 +73,57 @@ pub fn sys_mmap(
     offset: usize,
 ) -> i64 {
     let anonymous = flags & crate::vfs::MAP_ANONYMOUS != 0;
-    let fixed = flags & crate::vfs::MAP_FIXED != 0;
-    if len == 0 || offset & 0xfff != 0 || len as u64 >= USER_END
-        || (!anonymous && (offset as u64).checked_add(len as u64).is_none_or(|end| end > i64::MAX as u64))
-        || (fixed && (addr < ostd::mm::USER_SPACE_LOW_BASE || addr & 0xfff != 0
-            || addr.checked_add(len as u64).is_none_or(|end| end > USER_END)))
+    let fixed_noreplace = flags & crate::vfs::MAP_FIXED_NOREPLACE != 0;
+    let fixed = (flags & crate::vfs::MAP_FIXED != 0) || fixed_noreplace;
+    let shared = flags & crate::vfs::MAP_SHARED != 0;
+    let private = flags & crate::vfs::MAP_PRIVATE != 0;
+
+    if len == 0
+        || offset & 0xfff != 0
+        || len as u64 >= USER_END
+        || shared == private
+        || (!anonymous
+            && (offset as u64)
+                .checked_add(len as u64)
+                .is_none_or(|end| end > i64::MAX as u64))
+        || (fixed
+            && (addr < ostd::mm::USER_SPACE_LOW_BASE
+                || addr & 0xfff != 0
+                || addr.checked_add(len as u64).is_none_or(|end| end > USER_END)))
     {
-        return -22;
+        return -22; // -EINVAL
     }
     if prot & (PROT_WRITE | PROT_EXEC) == PROT_WRITE | PROT_EXEC {
-        return -13;
+        return -13; // -EACCES (W^X)
     }
+
     let _vm = crate::vfs::page_cache::lock_vm_operations();
+    if fixed_noreplace && has_user_mapping_overlap(addr, len) {
+        return -17; // -EEXIST
+    }
+
+    let is_prot_none = (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0;
     let file_node = if anonymous {
-        let add_pages = len.div_ceil(4096);
-        if let Err(e) = crate::container::check_and_reserve_cgroup_pages(add_pages) {
-            return e;
+        if !is_prot_none {
+            let add_pages = len.div_ceil(4096);
+            if let Err(e) = crate::container::check_and_reserve_cgroup_pages(add_pages) {
+                return e;
+            }
         }
         None
     } else {
-        let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
+        if fd == u64::MAX || (fd as i64) < 0 {
+            return -9; // -EBADF
+        }
+        let Some(node) = super::fs::lookup_fd(fd) else {
+            return -9;
+        };
         if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
             return e;
         }
         Some(node)
     };
+
     if let Some(ref node) = file_node {
         if node.path == crate::vfs::fb_dev::PATH_FB0 {
             if let Err(e) = super::sandbox::check_raw_fb_sandbox() {
@@ -106,7 +137,9 @@ pub fn sys_mmap(
                 Err(e) => e,
             };
         }
-        if let Some(res) = super::file_mmap::try_mmap_regular_file(node, addr, len, prot, flags, offset) {
+        if let Some(res) =
+            super::file_mmap::try_mmap_regular_file(node, addr, len, prot, flags, offset)
+        {
             return match res {
                 Ok(vaddr) => {
                     crate::container::refresh_current_container_pages();
@@ -116,10 +149,14 @@ pub fn sys_mmap(
             };
         }
     }
-    if fixed {
-        if let Err(e) = crate::vfs::page_cache::unmap_shared_range(ostd::mm::active_vm_space_token(), addr, len) {
+
+    if fixed && !fixed_noreplace {
+        if let Err(e) =
+            crate::vfs::page_cache::unmap_shared_range(ostd::mm::active_vm_space_token(), addr, len)
+        {
             return e;
         }
+        let _ = unmap_user_pages(addr, len);
     }
     match crate::vfs::CapabilityVfs::mmap(addr, len, prot, flags, fd, offset) {
         Ok(mapped_addr) => {
@@ -130,10 +167,72 @@ pub fn sys_mmap(
     }
 }
 
+/// Linux `sys_mremap` (syscall 25): resizes or relocates an anonymous mapping (`MREMAP_MAYMOVE`, `MREMAP_FIXED`).
+pub fn sys_mremap(
+    old_addr: u64,
+    old_size: usize,
+    new_size: usize,
+    flags: u64,
+    new_addr: u64,
+) -> i64 {
+    if (flags & !(MREMAP_MAYMOVE | MREMAP_FIXED)) != 0 {
+        return -22; // -EINVAL
+    }
+    let may_move = (flags & MREMAP_MAYMOVE) != 0;
+    let fixed = (flags & MREMAP_FIXED) != 0;
+    if fixed && !may_move {
+        return -22; // -EINVAL: MREMAP_FIXED requires MREMAP_MAYMOVE
+    }
+    if old_size == 0
+        || new_size == 0
+        || (old_addr & 0xFFF) != 0
+        || old_addr < ostd::mm::USER_SPACE_LOW_BASE
+        || old_addr.checked_add(old_size as u64).is_none_or(|e| e > USER_END)
+    {
+        return -22; // -EINVAL
+    }
+    let fixed_target = if fixed {
+        if (new_addr & 0xFFF) != 0
+            || new_addr < ostd::mm::USER_SPACE_LOW_BASE
+            || new_addr.checked_add(new_size as u64).is_none_or(|e| e > USER_END)
+        {
+            return -22;
+        }
+        Some(new_addr)
+    } else {
+        None
+    };
+
+    let _vm = crate::vfs::page_cache::lock_vm_operations();
+    if new_size > old_size {
+        let extra_pages = new_size.div_ceil(4096).saturating_sub(old_size.div_ceil(4096));
+        if let Err(e) = crate::container::check_and_reserve_cgroup_pages(extra_pages) {
+            return e;
+        }
+    }
+    if let Some(dst) = fixed_target {
+        if let Err(e) = crate::vfs::page_cache::unmap_shared_range(
+            ostd::mm::active_vm_space_token(),
+            dst,
+            new_size,
+        ) {
+            return e;
+        }
+    }
+    match mremap_anonymous_user_memory(old_addr, old_size, new_size, may_move, fixed_target) {
+        Ok(addr) => {
+            crate::container::refresh_current_container_pages();
+            addr as i64
+        }
+        Err(errno) => errno,
+    }
+}
 
 /// Linux `sys_munmap` (syscall 11): unmaps Lower-Half user pages, flushes TLB, and frees physical frames.
 pub fn sys_munmap(addr: u64, len: usize) -> i64 {
-    if len == 0 || addr & 0xfff != 0 || addr < ostd::mm::USER_SPACE_LOW_BASE
+    if len == 0
+        || addr & 0xfff != 0
+        || addr < ostd::mm::USER_SPACE_LOW_BASE
         || addr.saturating_add(len as u64) > USER_END
     {
         return -22;
@@ -147,7 +246,7 @@ pub fn sys_munmap(addr: u64, len: usize) -> i64 {
             return result.map_or_else(|e| e, |_| 0);
         }
     }
-    match ostd::mm::unmap_user_pages(addr, len) {
+    match unmap_user_pages(addr, len) {
         Ok(()) => {
             crate::container::refresh_current_container_pages();
             if super::SYSCALL_TRACE_VERBOSE {
@@ -172,4 +271,3 @@ pub fn sys_munmap(addr: u64, len: usize) -> i64 {
         }
     }
 }
-

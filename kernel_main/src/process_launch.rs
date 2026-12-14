@@ -99,18 +99,28 @@ pub fn launch_system_processes() {
     let shell_process = Process::new(
         if is_compiled_elf { target_bin } else { "fipsos-shell.elf" },
         ostd::arch::syscall::USER_CODE_BASE_VADDR,
-    );
+    ).expect("Fallo al crear directorio raiz PML4 aislado para shell_process");
     ostd::mm::switch_to_vm_space(&shell_process.vm_token());
-    let loaded_elf = Elf64Loader::load(&elf_image, 0)
+    let loaded_elf = Elf64Loader::load_with_base(&elf_image, None)
         .expect("Fallo al cargar el binario ELF64 inicial en el CR3 aislado");
+    ostd::mm::set_user_brk_base(loaded_elf.max_vaddr);
 
+    let default_envs = [
+        "PATH=/bin:/usr/bin:/sbin:/usr/sbin",
+        "HOME=/root",
+        "TERM=xterm-256color",
+    ];
     let initial_rsp = if is_compiled_elf {
-        ostd::arch::syscall::setup_sysv_abi_user_stack_args(
+        ostd::arch::syscall::setup_sysv_abi_user_stack_full(
             args,
-            loaded_elf.entry_point,
-            loaded_elf.phdr_vaddr,
-            loaded_elf.phentsize,
-            loaded_elf.phnum,
+            &default_envs,
+            ostd::arch::syscall::ExecStackParams {
+                main_entry_rip: loaded_elf.entry_point,
+                phdr_vaddr: loaded_elf.phdr_vaddr,
+                phent: loaded_elf.phentsize,
+                phnum: loaded_elf.phnum,
+                interp_base: 0,
+            },
         ).expect("Fallo al configurar stack System V ABI para proceso inicial")
     } else {
         0x0080_3FF0

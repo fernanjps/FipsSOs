@@ -5,6 +5,27 @@ use ostd::mm::{active_vm_space_token, destroy_process_vm_space_token, switch_to_
 
 use crate::vfs::clone_process_fds;
 
+const CLONE_VM: u64 = 0x0000_0100;
+const CLONE_FS: u64 = 0x0000_0200;
+const CLONE_FILES: u64 = 0x0000_0400;
+const CLONE_SIGHAND: u64 = 0x0000_0800;
+const CLONE_VFORK: u64 = 0x0000_4000;
+const CLONE_THREAD: u64 = 0x0001_0000;
+const CLONE_SETTLS: u64 = 0x0008_0000;
+const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+/// Unsupported Linux namespace clone flags (`CLONE_NEW*`) — must explicitly return `-EINVAL`.
+const CLONE_UNSUPPORTED_NS_MASK: u64 = 0x0000_0080 // CLONE_NEWTIME
+    | 0x0002_0000 // CLONE_NEWNS
+    | 0x0200_0000 // CLONE_NEWCGROUP
+    | 0x0400_0000 // CLONE_NEWUTS
+    | 0x0800_0000 // CLONE_NEWIPC
+    | 0x1000_0000 // CLONE_NEWUSER
+    | 0x2000_0000 // CLONE_NEWPID
+    | 0x4000_0000; // CLONE_NEWNET
+
 fn spawn_async_cow_child(
     frame: &TrapFrame,
     newsp: u64,
@@ -13,10 +34,8 @@ fn spawn_async_cow_child(
     child_tidptr: u64,
     flags: u64,
     tls_opt: Option<u64>,
+    vfork: bool,
 ) -> SyscallAction {
-    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
-    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
-
     let parent_cr3 = active_vm_space_token();
     let parent_slot = ostd::scheduler::active_slot();
     let (parent_pid, _) = ostd::scheduler::active_pid_and_tid();
@@ -41,6 +60,7 @@ fn spawn_async_cow_child(
             vm_space: child_cr3,
             is_thread: false,
             share_files: false,
+            vfork,
             clear_child_tid,
             newsp,
             tls_opt,
@@ -51,6 +71,7 @@ fn spawn_async_cow_child(
         |child_slot, child_tid| {
             let p_owner = ostd::scheduler::slot_fd_owner(parent_slot);
             clone_process_fds(p_owner, child_slot);
+            super::musl_compat::clone_slot_umask(p_owner, child_slot);
             super::cap_sys::on_fork_slot(p_owner, child_slot);
             crate::container::on_process_fork(crate::vfs::get_process_container_id(child_slot), child_tid);
             if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
@@ -67,36 +88,119 @@ fn spawn_async_cow_child(
     let Some((child_slot, child_pid)) = spawned else {
         crate::vfs::page_cache::cleanup_process_mappings(child_cr3);
         let _ = destroy_process_vm_space_token(child_cr3);
-        ostd::early_println!("[linux_abi::fork] Tabla de procesos llena (32 procesos)");
+        ostd::early_println!(
+            "[linux_abi::fork] Tabla de procesos llena ({} slots)",
+            ostd::scheduler::MAX_PROCESS_SLOTS
+        );
         return SyscallAction::Continue((-11i64) as u64); // -EAGAIN
     };
 
     if super::SYSCALL_TRACE_VERBOSE {
         ostd::early_println!(
-            "[linux_abi::fork] sys_fork() -> Nuevo proceso hijo PID={} (Slot={}) | CR3: {:#x} -> {:#x} | SMP CoW Ready",
+            "[linux_abi::fork] sys_fork() -> Nuevo proceso hijo PID={} (Slot={}) | CR3: {:#x} -> {:#x} | vfork={}",
             child_pid,
             child_slot,
             parent_cr3.phys_addr(),
-            child_cr3.phys_addr()
+            child_cr3.phys_addr(),
+            vfork
         );
     }
 
-    SyscallAction::Continue(child_pid)
+    if vfork {
+        SyscallAction::Sleep(ostd::scheduler::Sleep::vfork_wait(child_slot, child_pid))
+    } else {
+        SyscallAction::Continue(child_pid)
+    }
 }
 
-/// Linux `sys_fork` / `sys_vfork` (syscalls 57 / 58): duplicates the calling process via CoW
-/// into an asynchronous SMP `Ready` task and returns `child_pid` immediately to the parent.
+/// Spawns a `CLONE_VM` task: either a thread (`CLONE_THREAD`) or a `musl` `posix_spawn()` /
+/// `system()` / `popen()` `CLONE_VM | CLONE_VFORK` child sharing the parent's address space.
+#[allow(clippy::too_many_arguments)]
+fn spawn_shared_vm_task(
+    frame: &TrapFrame,
+    is_thread: bool,
+    vfork: bool,
+    share_files: bool,
+    newsp: u64,
+    clear_child_tid: u64,
+    parent_tidptr: u64,
+    child_tidptr: u64,
+    flags: u64,
+    tls_opt: Option<u64>,
+) -> SyscallAction {
+    let parent_cr3 = active_vm_space_token();
+    let parent_slot = ostd::scheduler::active_slot();
+    let (parent_pid, _) = ostd::scheduler::active_pid_and_tid();
+
+    let mut fpu = ostd::arch::fpu::FpuState::new();
+    fpu.save();
+    let parent_fs_base = ostd::arch::syscall::get_user_fs_base();
+
+    let Some((child_slot, child_tid)) = ostd::scheduler::spawn_smp_clone_task(
+        ostd::scheduler::CloneTaskParams {
+            parent_slot,
+            parent_pid,
+            vm_space: parent_cr3,
+            is_thread,
+            share_files,
+            vfork,
+            clear_child_tid,
+            newsp,
+            tls_opt,
+            parent_fs_base,
+            parent_trap: *frame,
+            parent_fpu: fpu,
+        },
+        |child_slot, child_tid| {
+            let p_owner = ostd::scheduler::slot_fd_owner(parent_slot);
+            if !share_files {
+                clone_process_fds(p_owner, child_slot);
+                super::musl_compat::clone_slot_umask(p_owner, child_slot);
+                super::cap_sys::on_fork_slot(p_owner, child_slot);
+            }
+            crate::container::on_process_fork(
+                crate::vfs::get_process_container_id(child_slot),
+                child_tid,
+            );
+            if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
+                let _ = write_user_bytes(parent_tidptr, &(child_tid as i32).to_le_bytes());
+            }
+            if (flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
+                let _ = write_user_bytes(child_tidptr, &(child_tid as i32).to_le_bytes());
+            }
+        },
+    ) else {
+        return SyscallAction::Continue((-11i64) as u64); // -EAGAIN
+    };
+
+    if vfork {
+        SyscallAction::Sleep(ostd::scheduler::Sleep::vfork_wait(child_slot, child_tid))
+    } else {
+        SyscallAction::Continue(child_tid)
+    }
+}
+
+/// Linux `sys_fork` (syscall 57): duplicates the calling process via CoW into an asynchronous SMP task.
 pub fn sys_fork(frame: &TrapFrame) -> SyscallAction {
     if let Err(e) = super::sandbox::check_spawn_sandbox() {
         return SyscallAction::Continue(e as u64);
     }
     super::fs::reclaim_dead_process_fds();
-    spawn_async_cow_child(frame, 0, 0, 0, 0, 0, None)
+    spawn_async_cow_child(frame, 0, 0, 0, 0, 0, None, false)
 }
 
+/// Linux `sys_vfork` (syscall 58): creates a child process and cooperatively blocks the parent
+/// until the child calls `execve` or `_exit`.
+pub fn sys_vfork(frame: &TrapFrame) -> SyscallAction {
+    if let Err(e) = super::sandbox::check_spawn_sandbox() {
+        return SyscallAction::Continue(e as u64);
+    }
+    super::fs::reclaim_dead_process_fds();
+    spawn_async_cow_child(frame, 0, 0, 0, 0, 0, None, true)
+}
 
-/// Linux `sys_clone` (syscall 56): supports shared-VM SMP threads (`CLONE_VM | CLONE_THREAD`)
-/// and asynchronous SMP CoW `fork`/`vfork` child processes.
+/// Linux `sys_clone` (syscall 56): supports shared-VM SMP threads (`CLONE_VM | CLONE_THREAD`),
+/// `CLONE_VM | CLONE_VFORK` (`musl` `posix_spawn()`/`system()`/`popen()`), and CoW `fork`/`vfork`.
 pub fn sys_clone(
     flags: u64,
     newsp: u64,
@@ -105,17 +209,11 @@ pub fn sys_clone(
     tls: u64,
     frame: &TrapFrame,
 ) -> SyscallAction {
-    const CLONE_VM: u64 = 0x0000_0100;
-    const CLONE_FS: u64 = 0x0000_0200;
-    const CLONE_FILES: u64 = 0x0000_0400;
-    const CLONE_SIGHAND: u64 = 0x0000_0800;
-    const CLONE_THREAD: u64 = 0x0001_0000;
-    const CLONE_SETTLS: u64 = 0x0008_0000;
-    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
-    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
-    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
     let _ = (CLONE_FS, CLONE_SIGHAND);
 
+    if (flags & CLONE_UNSUPPORTED_NS_MASK) != 0 {
+        return SyscallAction::Continue((-22i64) as u64); // -EINVAL: namespaces unsupported
+    }
     if let Err(e) = super::sandbox::check_spawn_sandbox() {
         return SyscallAction::Continue(e as u64);
     }
@@ -142,58 +240,43 @@ pub fn sys_clone(
         0
     };
 
-    let is_thread = (flags & CLONE_VM) != 0 && (flags & CLONE_THREAD) != 0;
-    if !is_thread {
-        return spawn_async_cow_child(frame, newsp, clear_tid, parent_tidptr, child_tidptr, flags, tls_opt);
-    }
-
-    let parent_cr3 = active_vm_space_token();
-    let parent_slot = ostd::scheduler::active_slot();
-    let (parent_pid, _) = ostd::scheduler::active_pid_and_tid();
+    let has_vm = (flags & CLONE_VM) != 0;
+    let is_thread = has_vm && (flags & CLONE_THREAD) != 0;
+    let is_vfork = (flags & CLONE_VFORK) != 0;
     let share_files = (flags & CLONE_FILES) != 0;
 
-    let mut fpu = ostd::arch::fpu::FpuState::new();
-    fpu.save();
-    let parent_fs_base = ostd::arch::syscall::get_user_fs_base();
-
-    let Some((_, child_tid)) = ostd::scheduler::spawn_smp_clone_task(
-        ostd::scheduler::CloneTaskParams {
-            parent_slot,
-            parent_pid,
-            vm_space: parent_cr3,
-            is_thread: true,
+    if is_thread || (has_vm && is_vfork) {
+        return spawn_shared_vm_task(
+            frame,
+            is_thread,
+            is_vfork && !is_thread,
             share_files,
-            clear_child_tid: clear_tid,
             newsp,
+            clear_tid,
+            parent_tidptr,
+            child_tidptr,
+            flags,
             tls_opt,
-            parent_fs_base,
-            parent_trap: *frame,
-            parent_fpu: fpu,
-        },
-        |child_slot, child_tid| {
-            if !share_files {
-                let p_owner = ostd::scheduler::slot_fd_owner(parent_slot);
-                clone_process_fds(p_owner, child_slot);
-            }
-            if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
-                let _ = write_user_bytes(parent_tidptr, &(child_tid as i32).to_le_bytes());
-            }
-            if (flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
-                let _ = write_user_bytes(child_tidptr, &(child_tid as i32).to_le_bytes());
-            }
-        },
-    ) else {
-        return SyscallAction::Continue((-11i64) as u64); // -EAGAIN
-    };
+        );
+    }
 
-    SyscallAction::Continue(child_tid)
+    spawn_async_cow_child(
+        frame,
+        newsp,
+        clear_tid,
+        parent_tidptr,
+        child_tidptr,
+        flags,
+        tls_opt,
+        is_vfork,
+    )
 }
 
-
 /// Linux `sys_wait4` (syscall 61): cooperatively waits for child termination without blocking
-/// the CPU, supports `WNOHANG`, returns POSIX `WIFEXITED`/`WIFSIGNALED` status, and recycles slots.
-pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, _rusage: u64) -> SyscallAction {
+/// the CPU, supports `WNOHANG`, fills zeroed `struct rusage` (144 B) when non-null, and recycles slots.
+pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, rusage_addr: u64) -> SyscallAction {
     const WNOHANG: u64 = 1;
+    const SIZEOF_LINUX_RUSAGE: usize = 144;
     let parent_pid = ostd::scheduler::active_pid();
 
     super::fs::reclaim_dead_process_fds();
@@ -202,6 +285,12 @@ pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, _rusage: u64) 
             super::fs::reclaim_dead_process_fds();
             if status_addr != 0 && write_user_bytes(status_addr, &wait_status.to_le_bytes()).is_err() {
                 return SyscallAction::Continue((-14i64) as u64); // -EFAULT
+            }
+            if rusage_addr != 0 {
+                let zero_ru = [0u8; SIZEOF_LINUX_RUSAGE];
+                if write_user_bytes(rusage_addr, &zero_ru).is_err() {
+                    return SyscallAction::Continue((-14i64) as u64); // -EFAULT
+                }
             }
             // Keep wait4 exit log enabled: E2E suite test_v74_window_server_ipc.py asserts on this line.
             if (wait_status & 0x7f) == 0 {
@@ -237,7 +326,6 @@ pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, _rusage: u64) 
     }
 }
 
-
 /// Linux `sys_sched_yield` (syscall 24): voluntarily yields the active thread's CPU quantum
 /// to the preemptive Round-Robin scheduler and `simd-worker`.
 pub fn sys_sched_yield(user_rip: u64, user_rsp: u64) -> i64 {
@@ -253,7 +341,6 @@ pub fn sys_sched_yield(user_rip: u64, user_rsp: u64) -> i64 {
     0
 }
 
-
 /// Linux `sys_getpid` (syscall 39): returns the `Koid` / `PID` of the calling Ring 3 `Process`.
 pub fn sys_getpid(user_rip: u64) -> i64 {
     let (pid, tid) = ostd::scheduler::active_pid_and_tid();
@@ -267,7 +354,6 @@ pub fn sys_getpid(user_rip: u64) -> i64 {
     }
     pid as i64
 }
-
 
 /// Linux `sys_sched_getaffinity` (syscall 204): writes a CPU affinity bitmask for the process.
 pub fn sys_sched_getaffinity(_pid: i64, cpusetsize: usize, mask_ptr: u64) -> isize {
@@ -285,7 +371,6 @@ pub fn sys_sched_getaffinity(_pid: i64, cpusetsize: usize, mask_ptr: u64) -> isi
     }
     8
 }
-
 
 /// Flushes all VFS page caches, `ext2`, FAT32, `/mnt/usb0` block caches, and USB SCSI cache.
 pub fn sync_all_filesystems() -> i64 {
@@ -341,13 +426,13 @@ impl PowerAction {
     }
 }
 
-
-/// Linux `sys_kill` (62) implementation for signaling or terminating a process, process group, or daemon.
+/// Linux `sys_kill` (62) implementation for signaling or terminating a process, process group, or daemon (`0..=64`).
 pub fn sys_kill(pid: u64, sig: u64) -> i64 {
     let spid = i64::from(pid as i32); // Linux pid_t is signed 32-bit.
-    ostd::early_println!("[linux_abi::syscall] sys_kill(pid={}, sig={})", spid, sig);
-
-    if sig >= 32 {
+    if super::SYSCALL_TRACE_VERBOSE {
+        ostd::early_println!("[linux_abi::syscall] sys_kill(pid={}, sig={})", spid, sig);
+    }
+    if sig > ostd::scheduler::MAX_SIGNALS as u64 {
         return -22; // -EINVAL
     }
     let res = if spid == 0 || spid < -1 {
@@ -365,4 +450,3 @@ pub fn sys_kill(pid: u64, sig: u64) -> i64 {
     super::fs::reclaim_dead_process_fds();
     res
 }
-

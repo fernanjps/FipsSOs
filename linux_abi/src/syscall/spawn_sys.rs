@@ -1,92 +1,60 @@
 #![forbid(unsafe_code)]
 
-//! Non-blocking asynchronous ELF64 process spawn (`SYS_FIPS_SPAWN = 502`) for SMP multi-process GUI apps.
+//! Non-blocking asynchronous ELF64 process spawn (`SYS_FIPS_SPAWN = 502`) and kernel-initiated
+//! streaming ELF64 spawn (`spawn_kernel_elf`, with unified `PT_INTERP` + dynamic `brk` support).
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use ostd::arch::syscall::{read_user_bytes, setup_sysv_abi_user_stack_exec, ExecStackParams};
+use ostd::arch::syscall::{setup_sysv_abi_user_stack_bytes, ExecStackParams};
 use ostd::mm::{
     active_vm_space_token, create_process_vm_space, destroy_process_vm_space_token,
     reset_user_brk, switch_to_vm_space, VmSpaceToken,
 };
 use ostd::scheduler::{spawn_smp_exec_task, SpawnExecParams};
 
-use crate::elf::{Elf64Loader, DEFAULT_INTERP_BASE};
+use crate::elf::Elf64Loader;
 use crate::vfs::{
     get_process_container_id, get_process_cwd, get_process_hostname, get_process_root,
     insert_process_fd, set_process_container_id, set_process_cwd, set_process_hostname,
     set_process_program_name, set_process_root, VfsDeviceNode, FD_STDERR, FD_STDIN, FD_STDOUT,
 };
-use super::{try_resolve_path, GLOBAL_VFS};
+use super::exec_stream::{
+    load_elf_and_interp_streaming, read_user_byte_array, VfsExecFile, MAX_EXEC_ARGS,
+    MAX_EXEC_ENVS, MAX_EXEC_TOTAL_BYTES,
+};
+use super::try_resolve_path;
 
 pub const SYS_FIPS_SPAWN: u64 = 502;
 pub const SPAWN_AUTO_REAP: u64 = 1;
 pub const SPAWN_CAP_MASK_PRESENT: u64 = 1 << 1;
 pub const SPAWN_CAP_SHIFT: u32 = 8;
 
-fn read_cstr_list(vec_vaddr: u64, max_items: usize) -> Result<Vec<String>, i64> {
-    let mut out = Vec::new();
-    if vec_vaddr == 0 {
-        return Ok(out);
-    }
-    for i in 0..=max_items {
-        let mut ptr_bytes = [0u8; 8];
-        read_user_bytes(vec_vaddr.checked_add((i * 8) as u64).ok_or(-14i64)?, &mut ptr_bytes).map_err(|_| -14i64)?;
-        let str_vaddr = u64::from_le_bytes(ptr_bytes);
-        if str_vaddr == 0 {
-            return Ok(out);
+fn open_spawn_target(path_str: &str, resolved: &str) -> Result<(VfsExecFile, u64, String), i64> {
+    match VfsExecFile::open(resolved, true) {
+        Ok((file, size)) => Ok((file, size, String::from(resolved))),
+        Err(-2) if path_str.starts_with('/') && !resolved.ends_with(".elf") => {
+            let with_elf = alloc::format!("{}.elf", resolved);
+            let (file, size) = VfsExecFile::open(&with_elf, true)?;
+            Ok((file, size, with_elf))
         }
-        if i == max_items {
-            return Err(-7);
-        }
-        let mut str_buf = [0u8; 512];
-        let mut len = 0usize;
-        let mut nul = false;
-        while len < str_buf.len() {
-            let mut b = [0u8; 1];
-            read_user_bytes(str_vaddr.checked_add(len as u64).ok_or(-14i64)?, &mut b).map_err(|_| -14i64)?;
-            if b[0] == 0 {
-                nul = true;
-                break;
-            }
-            str_buf[len] = b[0];
-            len += 1;
-        }
-        if !nul {
-            return Err(-7);
-        }
-        let s = core::str::from_utf8(&str_buf[..len]).map_err(|_| -22i64)?;
-        out.push(String::from(s));
-    }
-    Ok(out)
-}
-
-fn load_spawn_elf_bytes(path_str: &str, resolved: &str) -> Result<Vec<u8>, i64> {
-    let mut elf = GLOBAL_VFS.lock().read_all_by_path(resolved);
-    if elf.is_err() && path_str.starts_with('/') && !resolved.ends_with(".elf") {
-        let with_elf = alloc::format!("{}.elf", resolved);
-        if let Ok(b) = GLOBAL_VFS.lock().read_all_by_path(&with_elf) {
-            elf = Ok(b);
-        }
-    }
-    if elf.is_err() && !path_str.starts_with('/') {
-        let cands = [
-            try_resolve_path(&alloc::format!("/bin/{}", path_str)).unwrap_or_default(),
-            try_resolve_path(&alloc::format!("/bin/{}.elf", path_str)).unwrap_or_default(),
-        ];
-        let vfs = GLOBAL_VFS.lock();
-        for c in &cands {
-            if !c.is_empty() {
-                if let Ok(b) = vfs.read_all_by_path(c) {
-                    return Ok(b);
+        Err(-2) if !path_str.starts_with('/') => {
+            for cand in [
+                try_resolve_path(&alloc::format!("/bin/{}", path_str)).unwrap_or_default(),
+                try_resolve_path(&alloc::format!("/bin/{}.elf", path_str)).unwrap_or_default(),
+            ] {
+                if !cand.is_empty() {
+                    if let Ok((file, size)) = VfsExecFile::open(&cand, true) {
+                        return Ok((file, size, cand));
+                    }
                 }
             }
+            Err(-2)
         }
+        Err(e) => Err(e),
     }
-    elf
 }
 
-/// FipSOs non-blocking process spawn (`SYS_FIPS_SPAWN = 502`): loads an isolated ELF64 image
+/// FipSOs non-blocking process spawn (`SYS_FIPS_SPAWN = 502`): streams an isolated ELF64 image
 /// into a fresh `VmSpaceToken`, enqueues it on the SMP scheduler, and returns `child_pid` immediately.
 pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -> i64 {
     if let Err(e) = super::sandbox::check_spawn_sandbox() {
@@ -100,26 +68,35 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
     if path_str.is_empty() {
         return -2; // -ENOENT
     }
-    let resolved = match try_resolve_path(path_str) {
+    let initial_resolved = match try_resolve_path(path_str) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let elf_bytes = match load_spawn_elf_bytes(path_str, &resolved) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    let mut args = match read_cstr_list(argv_ptr, 32) {
+    let (mut exec_file, exec_size, resolved) = match open_spawn_target(path_str, &initial_resolved)
+    {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let envs = match read_cstr_list(envp_ptr, 16) {
+
+    let mut budget = MAX_EXEC_TOTAL_BYTES;
+    let mut args = match read_user_byte_array(argv_ptr, MAX_EXEC_ARGS, &mut budget) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let envs = match read_user_byte_array(envp_ptr, MAX_EXEC_ENVS, &mut budget) {
         Ok(v) => v,
         Err(e) => return e,
     };
     if args.is_empty() {
-        args.push(path_owned.clone());
+        args.push(path_owned.as_bytes().to_vec());
     }
-    if Elf64Loader::validate_header(&elf_bytes).is_err() {
+
+    let mut hdr = [0u8; 64];
+    let hdr_len = match exec_file.read_prefix(&mut hdr) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if Elf64Loader::validate_header(&hdr[..hdr_len]).is_err() {
         return -8; // -ENOEXEC
     }
 
@@ -144,60 +121,31 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
         let _ = destroy_process_vm_space_token(c);
     };
 
-    let pie_base = Elf64Loader::choose_pie_base(&elf_bytes);
-    let Ok(main_elf) = Elf64Loader::load(&elf_bytes, pie_base) else {
-        abort(parent_token, child_token);
-        return -8;
-    };
-    if main_elf.max_vaddr > ostd::mm::USER_STACK_MIN_VADDR
-        && main_elf.min_vaddr < ostd::mm::USER_STACK_TOP_VADDR
-    {
-        abort(parent_token, child_token);
-        return -8;
-    }
-
-    let (exec_entry, interp_base) = if let Some(ref raw_interp) = main_elf.interp_path {
-        let Ok(res_interp) = try_resolve_path(raw_interp) else {
+    let image = match load_elf_and_interp_streaming(
+        &mut exec_file,
+        exec_size,
+        &resolved,
+        try_resolve_path,
+    ) {
+        Ok(img) => img,
+        Err(e) => {
             abort(parent_token, child_token);
-            return -2;
-        };
-        let Ok(ibytes) = GLOBAL_VFS.lock().read_all_by_path(&res_interp) else {
-            abort(parent_token, child_token);
-            return -2;
-        };
-        let ibase = if main_elf.max_vaddr.saturating_add(0x0010_0000) >= DEFAULT_INTERP_BASE
-            && main_elf.min_vaddr < (DEFAULT_INTERP_BASE + 0x0100_0000)
-        {
-            (main_elf.max_vaddr.saturating_add(0x0010_0000) + 0xFFF) & !0xFFF
-        } else {
-            DEFAULT_INTERP_BASE
-        };
-        let Ok(ielf) = Elf64Loader::load(&ibytes, ibase) else {
-            abort(parent_token, child_token);
-            return -8;
-        };
-        if (ielf.max_vaddr > main_elf.min_vaddr && ielf.min_vaddr < main_elf.max_vaddr)
-            || (ielf.max_vaddr > ostd::mm::USER_STACK_MIN_VADDR
-                && ielf.min_vaddr < ostd::mm::USER_STACK_TOP_VADDR)
-        {
-            abort(parent_token, child_token);
-            return -8;
+            return e;
         }
-        (ielf.entry_point, ielf.load_bias)
-    } else {
-        (main_elf.entry_point, 0)
     };
 
-    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let env_refs: Vec<&str> = envs.iter().map(|s| s.as_str()).collect();
+    let arg_refs: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+    let env_refs: Vec<&[u8]> = envs.iter().map(Vec::as_slice).collect();
     let stack_params = ExecStackParams {
-        main_entry_rip: main_elf.entry_point,
-        phdr_vaddr: main_elf.phdr_vaddr,
-        phent: main_elf.phentsize,
-        phnum: main_elf.phnum,
-        interp_base,
+        main_entry_rip: image.main_elf.entry_point,
+        phdr_vaddr: image.main_elf.phdr_vaddr,
+        phent: image.main_elf.phentsize,
+        phnum: image.main_elf.phnum,
+        interp_base: image.interp_base,
     };
-    let Ok(child_rsp) = setup_sysv_abi_user_stack_exec(&arg_refs, &env_refs, path_str, stack_params) else {
+    let Ok(child_rsp) =
+        setup_sysv_abi_user_stack_bytes(&arg_refs, &env_refs, path_str.as_bytes(), stack_params)
+    else {
         abort(parent_token, child_token);
         return -12;
     };
@@ -214,7 +162,7 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
         parent_slot,
         parent_pid,
         vm_space: child_token,
-        entry_rip: exec_entry,
+        entry_rip: image.entry_point,
         user_rsp: child_rsp,
         auto_reap,
         requested_caps,
@@ -236,6 +184,7 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
         set_process_hostname(slot, parent_host);
         set_process_container_id(slot, parent_cid);
         set_process_program_name(slot, resolved.clone());
+        super::musl_compat::clone_slot_umask(parent_slot, slot);
         crate::container::on_process_fork(parent_cid, pid);
     }) else {
         let _ = destroy_process_vm_space_token(child_token);
@@ -255,28 +204,63 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
     child_pid as i64
 }
 
-/// Spawns a Ring 3 ELF64 binary asynchronously from kernel context (e.g. Web Panel deferred actions).
-/// Auto-reaps on exit and never blocks the caller.
+/// Spawns a Ring 3 ELF64 binary asynchronously from kernel context (e.g. Web Panel deferred actions),
+/// supporting streaming `PT_LOAD` and dynamic `PT_INTERP` via the unified loader.
 pub fn spawn_kernel_elf(path_str: &str, args: &[String], envs: &[String]) -> Result<u64, i64> {
-    let elf_bytes = GLOBAL_VFS.lock().read_all_by_path(path_str)?;
-    Elf64Loader::validate_header(&elf_bytes).map_err(|_| -8i64)?;
+    let resolved = crate::vfs::links::resolve_path_follow("/", "/", path_str, true)?;
+    let (mut exec_file, exec_size) = VfsExecFile::open(&resolved, true)?;
+    let mut hdr = [0u8; 64];
+    let hdr_len = exec_file.read_prefix(&mut hdr)?;
+    Elf64Loader::validate_header(&hdr[..hdr_len]).map_err(|_| -8i64)?;
+
     super::fs::reclaim_dead_process_fds();
-    let caps = kernel_objects::CAP_SPAWN | kernel_objects::CAP_NET
-        | kernel_objects::CAP_FS_READ | kernel_objects::CAP_FS_WRITE;
+    let caps = kernel_objects::CAP_SPAWN
+        | kernel_objects::CAP_NET
+        | kernel_objects::CAP_FS_READ
+        | kernel_objects::CAP_FS_WRITE;
     let slots = ostd::scheduler::occupied_slots_snapshot();
-    let (parent_slot, parent_pid) = slots.iter()
+    let (parent_slot, parent_pid) = slots
+        .iter()
         .filter(|slot| slot.cap_mask & caps == caps)
-        .find(|slot| crate::vfs::get_process_container_id(slot.slot) == 0 && get_process_root(slot.slot) == "/")
+        .find(|slot| {
+            crate::vfs::get_process_container_id(slot.slot) == 0
+                && get_process_root(slot.slot) == "/"
+        })
         .map(|slot| (slot.slot, slot.pid))
         .ok_or(-11i64)?;
+
     let child_token = create_process_vm_space().map_err(|_| -12i64)?;
-    let prepared = ostd::arch::x86_64::without_interrupts(|| {
-        let parent_token = active_vm_space_token();
-        switch_to_vm_space(&child_token);
-        let result = prepare_kernel_elf(&elf_bytes, path_str, args, envs);
-        switch_to_vm_space(&parent_token);
-        result
-    });
+    let parent_token = active_vm_space_token();
+    switch_to_vm_space(&child_token);
+    reset_user_brk();
+
+    let prepared = (|| -> Result<(u64, u64), i64> {
+        let image = load_elf_and_interp_streaming(
+            &mut exec_file,
+            exec_size,
+            &resolved,
+            |raw_interp| crate::vfs::links::resolve_path_follow("/", "/", raw_interp, true),
+        )?;
+        let arg_refs: Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
+        let env_refs: Vec<&[u8]> = envs.iter().map(|s| s.as_bytes()).collect();
+        let params = ExecStackParams {
+            main_entry_rip: image.main_elf.entry_point,
+            phdr_vaddr: image.main_elf.phdr_vaddr,
+            phent: image.main_elf.phentsize,
+            phnum: image.main_elf.phnum,
+            interp_base: image.interp_base,
+        };
+        let rsp = setup_sysv_abi_user_stack_bytes(
+            &arg_refs,
+            &env_refs,
+            path_str.as_bytes(),
+            params,
+        )
+        .map_err(|_| -12i64)?;
+        Ok((image.entry_point, rsp))
+    })();
+    switch_to_vm_space(&parent_token);
+
     let (entry_rip, child_rsp) = match prepared {
         Ok(image) => image,
         Err(err) => {
@@ -295,7 +279,6 @@ pub fn spawn_kernel_elf(path_str: &str, args: &[String], envs: &[String]) -> Res
         requested_caps: kernel_objects::CAP_ALL,
         name: path_str,
     };
-    let resolved = String::from(path_str);
     let Some((child_slot, child_pid, _)) = spawn_smp_exec_task(params, |slot, _pid| {
         let null_in = VfsDeviceNode::new_vmo(
             FD_STDIN,
@@ -325,25 +308,4 @@ pub fn spawn_kernel_elf(path_str: &str, args: &[String], envs: &[String]) -> Res
         parent_pid
     );
     Ok(child_pid)
-}
-
-fn prepare_kernel_elf(elf: &[u8], path: &str, args: &[String], envs: &[String]) -> Result<(u64, u64), i64> {
-    reset_user_brk();
-    let image = Elf64Loader::load(elf, Elf64Loader::choose_pie_base(elf)).map_err(|_| -8i64)?;
-    if image.interp_path.is_some() || (image.max_vaddr > ostd::mm::USER_STACK_MIN_VADDR
-        && image.min_vaddr < ostd::mm::USER_STACK_TOP_VADDR)
-    {
-        return Err(-8);
-    }
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let envs: Vec<_> = envs.iter().map(String::as_str).collect();
-    let params = ExecStackParams {
-        main_entry_rip: image.entry_point,
-        phdr_vaddr: image.phdr_vaddr,
-        phent: image.phentsize,
-        phnum: image.phnum,
-        interp_base: 0,
-    };
-    let rsp = setup_sysv_abi_user_stack_exec(&args, &envs, path, params).map_err(|_| -12i64)?;
-    Ok((image.entry_point, rsp))
 }

@@ -34,10 +34,14 @@ const SIGWINCH: usize = 28;
 const O_NONBLOCK: u64 = 0x800;
 
 /// Original monotonic tick of a read, preserved across scheduler retries.
-static READ_START: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static READ_START: [AtomicU64; ostd::scheduler::MAX_PROCESS_SLOTS] =
+    [const { AtomicU64::new(0) }; ostd::scheduler::MAX_PROCESS_SLOTS];
 
 pub fn begin_read(start: u64) {
-    READ_START[ostd::scheduler::active_slot() as usize].store(start, Ordering::Release);
+    let idx = ostd::scheduler::active_slot() as usize;
+    if idx < READ_START.len() {
+        READ_START[idx].store(start, Ordering::Release);
+    }
 }
 
 /// Console TTY fallback state (when stdin/stdout/stderr are not redirected to a PTY).
@@ -64,7 +68,12 @@ pub fn try_pty_read(proc_node: &Option<VfsDeviceNode>, user_buf_vaddr: u64, len:
     if validate_user_buffer(user_buf_vaddr, max_len, true).is_err() {
         return Some(-14); // -EFAULT
     }
-    let start = READ_START[ostd::scheduler::active_slot() as usize].load(Ordering::Acquire);
+    let idx = ostd::scheduler::active_slot() as usize;
+    let start = if idx < READ_START.len() {
+        READ_START[idx].load(Ordering::Acquire)
+    } else {
+        0
+    };
     let nonblock = node.status_flags() & O_NONBLOCK != 0;
     let mut kbuf = [0u8; 4096];
     Some(match pty::read_endpoint(ep, &mut kbuf[..max_len], nonblock, start) {

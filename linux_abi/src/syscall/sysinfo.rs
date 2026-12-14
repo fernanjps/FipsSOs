@@ -3,7 +3,7 @@
 use ostd::arch::syscall::write_user_bytes;
 use ostd::mm::validate_user_buffer;
 
-pub(super) const KERNEL_RELEASE: &str = "9.10.1-FipSOs";
+pub(super) const KERNEL_RELEASE: &str = "9.11.0-FipSOs";
 
 /// Linux `sys_uname` (syscall 63): returns system identification in `struct utsname` (390 bytes).
 pub fn sys_uname(buf_addr: u64) -> i64 {
@@ -63,6 +63,48 @@ pub fn sys_clock_gettime(clk_id: u64, tp_user_addr: u64) -> i64 {
         return -14i64; // -EFAULT
     }
     0
+}
+
+/// Linux `sys_clock_getres` (syscall 229): writes clock resolution (`1 ns` for TSC-calibrated clocks).
+pub fn sys_clock_getres(clk_id: u64, res_user_addr: u64) -> i64 {
+    if clk_id > 7 {
+        return -22; // -EINVAL
+    }
+    if res_user_addr != 0 {
+        let mut buf = [0u8; 16];
+        buf[8..16].copy_from_slice(&1i64.to_le_bytes()); // tv_nsec = 1
+        if write_user_bytes(res_user_addr, &buf).is_err() {
+            return -14; // -EFAULT
+        }
+    }
+    0
+}
+
+/// Linux `sys_getrusage` (syscall 98): fills a 144-byte `struct rusage` for self/children/thread.
+pub fn sys_getrusage(who: i32, usage_addr: u64) -> i64 {
+    const RUSAGE_SELF: i32 = 0;
+    const RUSAGE_CHILDREN: i32 = -1;
+    const RUSAGE_THREAD: i32 = 1;
+    if !matches!(who, RUSAGE_SELF | RUSAGE_CHILDREN | RUSAGE_THREAD) {
+        return -22; // -EINVAL
+    }
+    if usage_addr == 0 || validate_user_buffer(usage_addr, 144, true).is_err() {
+        return -14; // -EFAULT
+    }
+    let mut ru = [0u8; 144];
+    let ticks = ostd::scheduler::slot_cpu_ticks(ostd::scheduler::active_slot());
+    let total_us = ticks.saturating_mul(10_000); // 100 Hz tick = 10 ms
+    if who != RUSAGE_CHILDREN {
+        let sec = (total_us / 1_000_000) as i64;
+        let usec = (total_us % 1_000_000) as i64;
+        ru[0..8].copy_from_slice(&sec.to_le_bytes());
+        ru[8..16].copy_from_slice(&usec.to_le_bytes());
+    }
+    if write_user_bytes(usage_addr, &ru).is_err() {
+        -14
+    } else {
+        0
+    }
 }
 
 /// Linux `sys_sysinfo` (syscall 99): fills a 112-byte standard Linux `struct sysinfo`.

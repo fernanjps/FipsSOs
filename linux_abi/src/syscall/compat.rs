@@ -74,9 +74,9 @@ pub fn sys_prlimit64(pid: i64, resource: u64, new_rlim_addr: u64, old_rlim_addr:
     }
     if old_rlim_addr != 0 {
         let (cur, max) = match resource {
-            3 => (8u64 * 1024 * 1024, u64::MAX), // RLIMIT_STACK: 8 MiB
-            7 => (1024u64, 4096u64),             // RLIMIT_NOFILE
-            _ => (u64::MAX, u64::MAX),           // RLIMIT_AS / DATA / CORE / etc.
+            3 => (2u64 * 1024 * 1024, 2u64 * 1024 * 1024), // RLIMIT_STACK: 2 MiB real stack
+            7 => (1024u64, 4096u64),                        // RLIMIT_NOFILE
+            _ => (u64::MAX, u64::MAX),                      // RLIMIT_AS / DATA / CORE / etc.
         };
         let mut buf = [0u8; 16];
         buf[0..8].copy_from_slice(&cur.to_le_bytes());

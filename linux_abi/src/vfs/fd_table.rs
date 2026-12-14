@@ -448,7 +448,8 @@ pub fn remove_process_fd(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
         let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
         let node = table.remove(fd)?;
         let wake_pipe = close_pipe_end(&node) || node.eventfd.is_some();
-        let released = super::flock::prune_closed_locks(&map);
+        let released = super::flock::release_posix_locks_for_node(slot, &node)
+            | super::flock::prune_closed_locks(&map);
         (node, wake_pipe || released)
     };
     if wake_pipe {

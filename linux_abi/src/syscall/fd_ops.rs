@@ -2,7 +2,7 @@
 
 //! Descriptor duplication (`dup`/`dup2`/`dup3`/`fcntl`), pipes (`pipe2`), `eventfd2`, and `sendfile`.
 
-use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
+use ostd::arch::syscall::{read_user_bytes, write_user_bytes, SyscallAction};
 use ostd::sync::SpinLock;
 
 use crate::vfs::fd_table::{
@@ -19,6 +19,9 @@ pub const F_GETFD: u64 = 1;
 pub const F_SETFD: u64 = 2;
 pub const F_GETFL: u64 = 3;
 pub const F_SETFL: u64 = 4;
+pub const F_GETLK: u64 = 5;
+pub const F_SETLK: u64 = 6;
+pub const F_SETLKW: u64 = 7;
 pub const F_DUPFD_CLOEXEC: u64 = 1030;
 pub const FD_CLOEXEC: u64 = 1;
 
@@ -304,18 +307,21 @@ pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> i64 {
     duplicate_fd(oldfd, newfd, false, (flags & 0x80000) != 0)
 }
 
-/// Linux `sys_fcntl` (syscall 72): file descriptor duplication and flag control.
-pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
+/// Linux `sys_fcntl` (syscall 72): file descriptor duplication, flag control, and POSIX record locks.
+pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SyscallAction {
+    if matches!(cmd, F_GETLK | F_SETLK | F_SETLKW) {
+        return crate::vfs::flock::sys_fcntl_lock(fd, cmd, arg);
+    }
     if cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC {
-        return duplicate_fd(fd, arg, true, cmd == F_DUPFD_CLOEXEC);
+        return SyscallAction::Continue(duplicate_fd(fd, arg, true, cmd == F_DUPFD_CLOEXEC) as u64);
     }
     let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(owner).or_insert_with(ProcessFdTable::new);
     let Some(node) = table.get_mut(fd) else {
-        return -9;
+        return SyscallAction::Continue((-9i64) as u64);
     };
-    match cmd {
+    let rc = match cmd {
         F_GETFD => i64::from(node.flags & 0x80000 != 0),
         F_SETFD => {
             node.flags = (node.flags & !0x80000) | ((arg & FD_CLOEXEC) << 19);
@@ -330,5 +336,6 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             0
         }
         _ => -22,
-    }
+    };
+    SyscallAction::Continue(rc as u64)
 }

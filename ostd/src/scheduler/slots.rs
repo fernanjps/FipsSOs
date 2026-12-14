@@ -13,10 +13,48 @@ pub const SLOT_DESKTOP_UI: u64 = 4;
 pub const SLOT_BG_DOWNLOADER: u64 = 5;
 
 /// Maximum number of concurrent processes/threads tracked by the dynamic scheduler.
-pub const MAX_PROCESSES: usize = 32;
+pub const MAX_PROCESSES: usize = 256;
+/// Public alias consumed by Layer 1/2 (`linux_abi`) for per-slot arrays without hardcoded `32`.
+pub const MAX_PROCESS_SLOTS: usize = MAX_PROCESSES;
+/// Number of 64-bit bitset words covering all scheduler slots (`256 / 64 = 4`).
+pub const SLOT_BITSET_WORDS: usize = MAX_PROCESSES / 64;
+/// Bitset covering all `MAX_PROCESSES` scheduler slots (`[u64; 4]`).
+pub type SlotBitset = [u64; SLOT_BITSET_WORDS];
+
+/// Maximum POSIX + Real-Time signal number (`1..=64`).
+pub const MAX_SIGNALS: usize = 64;
+
 /// Host power management for trusted tasks. App spawns only grant app capabilities.
 pub const CAP_SYS_BOOT: u64 = 1 << 6;
 const INITIAL_CAP_MASK: u64 = 0x3F | CAP_SYS_BOOT;
+
+/// Alternate signal stack (`stack_t`) stored per thread/slot (`sigaltstack (131)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignalAltStack {
+    pub sp: u64,
+    pub flags: i32,
+    pub size: u64,
+}
+
+impl SignalAltStack {
+    pub const SS_ONSTACK: i32 = 1;
+    pub const SS_DISABLE: i32 = 2;
+    pub const MINSIGSTKSZ: u64 = 2048;
+
+    pub const fn disabled() -> Self {
+        Self { sp: 0, flags: Self::SS_DISABLE, size: 0 }
+    }
+
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        (self.flags & Self::SS_DISABLE) == 0 && self.sp != 0 && self.size >= Self::MINSIGSTKSZ
+    }
+
+    #[inline]
+    pub const fn contains_sp(&self, rsp: u64) -> bool {
+        self.is_enabled() && rsp >= self.sp && rsp < self.sp.saturating_add(self.size)
+    }
+}
 
 /// Process and task lifecycle state in the scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,13 +68,19 @@ pub enum TaskSlotState {
     Exited,
 }
 
-/// Complete Linux x86_64 `sigaction` disposition stored per signal `1..31`.
+/// Complete Linux x86_64 `sigaction` disposition stored per signal `1..=64`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SigActionSpec {
     pub handler: u64,
     pub flags: u64,
     pub restorer: u64,
     pub mask: u64,
+}
+
+impl SigActionSpec {
+    pub const fn empty() -> Self {
+        Self { handler: 0, flags: 0, restorer: 0, mask: 0 }
+    }
 }
 
 /// Concurrent task/thread descriptor used for SMP preemption and POSIX process semantics.
@@ -66,8 +110,12 @@ pub struct ProcessSlotDescriptor {
     pub(crate) sleep: Option<super::Sleep>,
     pub pending_signals: u64,
     pub blocked_signals: u64,
+    pub caught_sig_mask: u64,
+    pub ignored_sig_mask: u64,
     pub(super) saved_poll_mask: Option<u64>,
-    pub sig_actions: [SigActionSpec; 32],
+    pub alt_stack: SignalAltStack,
+    pub vfork_parent_slot: Option<u64>,
+    pub vfork_parent_pid: u64,
     pub clear_child_tid: u64,
     pub cap_mask: u64,
     pub sandbox_flags: u64,
@@ -95,8 +143,6 @@ impl ProcessSlotDescriptor {
         self.name_len = copy_len as u8;
     }
 }
-
-const EMPTY_SIG_ACTION: SigActionSpec = SigActionSpec { handler: 0, flags: 0, restorer: 0, mask: 0 };
 
 const fn encode_const_name(s: &str) -> ([u8; 32], u8) {
     let mut buf = [0u8; 32];
@@ -135,8 +181,12 @@ const fn make_default_slot(slot: u64) -> ProcessSlotDescriptor {
         sleep: None,
         pending_signals: 0,
         blocked_signals: 0,
+        caught_sig_mask: 0,
+        ignored_sig_mask: 0,
         saved_poll_mask: None,
-        sig_actions: [EMPTY_SIG_ACTION; 32],
+        alt_stack: SignalAltStack::disabled(),
+        vfork_parent_slot: None,
+        vfork_parent_pid: 0,
         clear_child_tid: 0,
         cap_mask: INITIAL_CAP_MASK,
         sandbox_flags: 0,
@@ -236,11 +286,64 @@ pub(crate) fn free_reaped_cr3s(cr3s: Vec<u64>) {
     }
 }
 
+/// Wakes a parent blocked in `SleepKind::VforkWait` when its `CLONE_VFORK` child execs or exits.
+pub(crate) fn wake_vfork_parent_locked(
+    table: &mut [ProcessSlotDescriptor; MAX_PROCESSES],
+    child_idx: usize,
+) -> bool {
+    let Some(p_slot) = table[child_idx].vfork_parent_slot.take() else {
+        return false;
+    };
+    let p_pid = table[child_idx].vfork_parent_pid;
+    let c_slot = table[child_idx].slot;
+    let c_pid = table[child_idx].pid;
+    table[child_idx].vfork_parent_pid = 0;
+    let pi = p_slot as usize;
+    if pi < MAX_PROCESSES && table[pi].pid == p_pid && table[pi].state != TaskSlotState::Free {
+        if let Some(sleep) = table[pi].sleep.as_mut() {
+            if matches!(
+                sleep.kind,
+                super::SleepKind::VforkWait { child_slot, child_pid }
+                    if child_slot == c_slot && child_pid == c_pid
+            ) {
+                sleep.deadline = 0;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Releases a `CLONE_VFORK` parent waiting for `child_slot` (invoked once child commits `execve`).
+pub fn release_vfork_parent(child_slot: u64) {
+    let woke = {
+        let idx = child_slot as usize;
+        if idx >= MAX_PROCESSES {
+            return;
+        }
+        let mut table = SCHEDULER_LOCK.lock();
+        wake_vfork_parent_locked(&mut table, idx)
+    };
+    if woke {
+        let _ = crate::arch::smp::send_ipi_all_excluding_self(crate::arch::idt::RESCHED_IPI_VECTOR as u8);
+    }
+}
+
+/// Returns `true` if `slot` is currently a `CLONE_VFORK` child with a suspended parent.
+pub fn is_slot_vfork_child(slot: u64) -> bool {
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES {
+        return false;
+    }
+    SCHEDULER_LOCK.lock()[idx].vfork_parent_slot.is_some()
+}
+
 pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     let slot = entry.slot;
     mark_slot_reclaimed_external(slot);
     reset_slot_ticks(slot);
     super::sleep::clear_poll_retry(slot);
+    super::signals::clear_slot_sig_actions(slot);
     if (slot as usize) < MAX_PROCESSES {
         FD_OWNER_SLOTS[slot as usize].store(slot, Ordering::Release);
         SMP_TASK_FLAGS[slot as usize].store(false, Ordering::Release);
@@ -267,8 +370,12 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     super::signals::set_fatal_signal(slot, 0);
     entry.pending_signals = 0;
     entry.blocked_signals = 0;
+    entry.caught_sig_mask = 0;
+    entry.ignored_sig_mask = 0;
     entry.saved_poll_mask = None;
-    entry.sig_actions = [EMPTY_SIG_ACTION; 32];
+    entry.alt_stack = SignalAltStack::disabled();
+    entry.vfork_parent_slot = None;
+    entry.vfork_parent_pid = 0;
     entry.clear_child_tid = 0;
     entry.cap_mask = INITIAL_CAP_MASK;
     entry.sandbox_flags = 0;
@@ -293,6 +400,7 @@ pub(crate) fn reap_orphan_and_bg_zombies(
                         && p.state != TaskSlotState::Exited
                 });
             if table[i].auto_reap || table[i].is_thread || !parent_alive {
+                let _ = wake_vfork_parent_locked(table, i);
                 let cr3 = table[i].cr3_phys;
                 let still_shared = cr3 != 0
                     && table
@@ -326,7 +434,11 @@ pub(crate) fn is_cr3_referenced(cr3_phys: u64) -> bool {
 }
 
 pub(crate) fn group_exit_status(slot: u64) -> Option<i32> {
-    SCHEDULER_LOCK.lock()[slot as usize].group_exit_status
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES {
+        return None;
+    }
+    SCHEDULER_LOCK.lock()[idx].group_exit_status
 }
 
 /// Returns the slot that owns the FD/CWD/chroot table for `slot` (supports `CLONE_FILES`).
@@ -359,7 +471,7 @@ pub fn set_active_clear_tid(tidptr: u64) -> u64 {
         SLOT_CLEAR_TID[slot as usize].store(tidptr, Ordering::Release);
     }
     let mut table = SCHEDULER_LOCK.lock();
-    if let Some(entry) = table.iter_mut().find(|e| e.slot == slot && e.state != TaskSlotState::Free) {
+    if let Some(entry) = table.get_mut(slot as usize).filter(|e| e.state != TaskSlotState::Free) {
         entry.clear_child_tid = tidptr;
         return entry.tid;
     }
@@ -380,15 +492,18 @@ pub fn take_slot_clear_tid(slot: u64) -> u64 {
 
 /// Updates `entry.state` to `Blocked` (or `Running`) while pushing/popping synchronous parents.
 pub fn set_slot_blocked(slot: u64, blocked: bool) {
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES {
+        return;
+    }
     let mut table = SCHEDULER_LOCK.lock();
-    if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
-        if blocked && entry.state == TaskSlotState::Running {
-            entry.state = TaskSlotState::Blocked;
-            entry.is_running = false;
-        } else if !blocked && (entry.state == TaskSlotState::Blocked || entry.state == TaskSlotState::Ready) {
-            entry.state = TaskSlotState::Running;
-            entry.is_running = true;
-        }
+    let entry = &mut table[idx];
+    if blocked && entry.state == TaskSlotState::Running {
+        entry.state = TaskSlotState::Blocked;
+        entry.is_running = false;
+    } else if !blocked && (entry.state == TaskSlotState::Blocked || entry.state == TaskSlotState::Ready) {
+        entry.state = TaskSlotState::Running;
+        entry.is_running = true;
     }
 }
 
@@ -419,6 +534,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         if slot < 2 {
             return None;
         }
+        wake_waiters |= wake_vfork_parent_locked(&mut table, idx);
         let auto_reap = table[idx].auto_reap || table[idx].is_thread || ppid <= 1;
         table[idx].cr3_phys = 0;
         table[idx].exit_code = table[idx].group_exit_status.unwrap_or(wait_status);
@@ -429,9 +545,9 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         } else {
             table[idx].state = TaskSlotState::Zombie;
             table[idx].is_running = false;
-            for parent in table.iter_mut().filter(|e| e.pid == ppid) {
-                if !parent.is_thread {
-                    parent.pending_signals |= 1 << 16; // SIGCHLD
+            for parent in table.iter_mut().filter(|e| e.pid == ppid && e.state != TaskSlotState::Free) {
+                if !parent.is_thread && (parent.caught_sig_mask & (1u64 << 16)) != 0 {
+                    parent.pending_signals |= 1u64 << 16; // SIGCHLD (only when caught; SIG_DFL is ignored)
                 }
                 if let Some(sleep) = parent.sleep.as_mut().filter(|s| s.kind == super::SleepKind::WaitChild) {
                     sleep.deadline = 0;
@@ -519,15 +635,38 @@ pub fn collect_zombie_child(parent_pid: u64, target_pid: i64) -> Result<(u64, i3
 }
 
 pub fn set_slot_name(slot: u64, raw_path: &str) {
-    let mut table = SCHEDULER_LOCK.lock();
-    if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
-        entry.set_name(raw_path);
+    let idx = slot as usize;
+    if idx < MAX_PROCESSES {
+        SCHEDULER_LOCK.lock()[idx].set_name(raw_path);
     }
 }
 
+/// Returns the scheduler-stored name of `slot` as a stack buffer + length (unified `PR_GET_NAME`).
+pub fn slot_name_bytes(slot: u64) -> ([u8; 32], usize) {
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES {
+        return ([0u8; 32], 0);
+    }
+    let table = SCHEDULER_LOCK.lock();
+    let entry = &table[idx];
+    let len = (entry.name_len as usize).min(entry.name.len());
+    (entry.name, len)
+}
+
+/// Returns accumulated scheduler CPU ticks for `slot` (used by `getrusage`).
+pub fn slot_cpu_ticks(slot: u64) -> u64 {
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES {
+        return 0;
+    }
+    SCHEDULER_LOCK.lock()[idx].ticks
+}
+
 pub fn sync_slot_identity(slot: u64, pid: u64, raw_path: &str) {
-    let mut table = SCHEDULER_LOCK.lock();
-    if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
+    let idx = slot as usize;
+    if idx < MAX_PROCESSES {
+        let mut table = SCHEDULER_LOCK.lock();
+        let entry = &mut table[idx];
         entry.pid = pid;
         if entry.tid == 0 {
             entry.tid = pid;
@@ -537,17 +676,26 @@ pub fn sync_slot_identity(slot: u64, pid: u64, raw_path: &str) {
 }
 
 pub fn slot_capabilities(slot: u64) -> (u64, u64) {
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES {
+        return (0, 0);
+    }
     let table = SCHEDULER_LOCK.lock();
-    table.iter().find(|e| e.slot == slot && e.state != TaskSlotState::Free)
-        .map_or((0, 0), |e| (e.cap_mask, e.sandbox_flags))
+    let e = &table[idx];
+    if e.state != TaskSlotState::Free { (e.cap_mask, e.sandbox_flags) } else { (0, 0) }
 }
 
 pub fn narrow_slot_capabilities(slot: u64, mask: u64, flags: u64) -> (u64, u64) {
-    let mut table = SCHEDULER_LOCK.lock();
-    let Some(entry) = table.iter().find(|e| e.slot == slot && e.state != TaskSlotState::Free) else {
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES {
         return (0, 0);
-    };
-    let (pid, narrowed, restrictions) = (entry.pid, entry.cap_mask & mask, entry.sandbox_flags | flags);
+    }
+    let mut table = SCHEDULER_LOCK.lock();
+    if table[idx].state == TaskSlotState::Free {
+        return (0, 0);
+    }
+    let (pid, narrowed, restrictions) =
+        (table[idx].pid, table[idx].cap_mask & mask, table[idx].sandbox_flags | flags);
     for entry in table.iter_mut().filter(|e| e.pid == pid && e.state != TaskSlotState::Free) {
         entry.cap_mask &= narrowed;
         entry.sandbox_flags |= flags;
@@ -556,14 +704,29 @@ pub fn narrow_slot_capabilities(slot: u64, mask: u64, flags: u64) -> (u64, u64) 
 }
 
 pub fn set_slot_auto_reap(slot: u64, enabled: bool) {
-    let mut table = SCHEDULER_LOCK.lock();
-    if let Some(entry) = table.iter_mut().find(|e| e.slot == slot) {
-        entry.auto_reap = enabled;
+    let idx = slot as usize;
+    if idx < MAX_PROCESSES {
+        SCHEDULER_LOCK.lock()[idx].auto_reap = enabled;
     }
 }
 
+/// Sets `leader_slot` / `FD_OWNER_SLOTS` when a thread calls `de_thread` during `execve`.
+pub fn promote_slot_as_process_leader(slot: u64, new_cr3: u64) {
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES {
+        return;
+    }
+    FD_OWNER_SLOTS[idx].store(slot, Ordering::Release);
+    IS_THREAD_FLAGS[idx].store(false, Ordering::Release);
+    let mut table = SCHEDULER_LOCK.lock();
+    let entry = &mut table[idx];
+    entry.leader_slot = slot;
+    entry.is_thread = false;
+    entry.cr3_phys = new_cr3;
+}
+
 pub fn occupied_slots_snapshot() -> Vec<ProcessSlotDescriptor> {
-    let mut occupied = Vec::with_capacity(MAX_PROCESSES);
+    let mut occupied = Vec::new();
     let table = SCHEDULER_LOCK.lock();
     occupied.extend(table.iter().copied().filter(|e| e.state != TaskSlotState::Free && e.pid != 0));
     occupied

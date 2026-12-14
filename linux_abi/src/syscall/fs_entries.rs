@@ -58,8 +58,9 @@ pub(super) fn create_dir_resolved(resolved: &str, mode: u64) -> i64 {
     if let Err(e) = super::sandbox::check_write_path_sandbox(resolved) {
         return e;
     }
+    let effective_mode = super::musl_compat::apply_umask(mode);
     if crate::ext2::split_ext2_path(resolved).is_some() && resolved != "/mnt/ext2" {
-        return crate::ext2::mkdir(resolved, mode as u16).map_or_else(|e| e, |()| 0);
+        return crate::ext2::mkdir(resolved, effective_mode as u16).map_or_else(|e| e, |()| 0);
     }
     if crate::fat32::is_fat32_path(resolved)
         && resolved != "/mnt/fat0"

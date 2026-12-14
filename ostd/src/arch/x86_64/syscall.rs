@@ -8,9 +8,9 @@ use crate::sync::SpinLock;
 
 pub use crate::mm::vm_space::protect_user_segment;
 pub use super::exec_stack::{
-    setup_sysv_abi_user_stack, setup_sysv_abi_user_stack_args, setup_sysv_abi_user_stack_exec,
-    setup_sysv_abi_user_stack_full, ExecStackParams, USER_CHILD_STACK_BASE_VADDR,
-    USER_CHILD_STACK_PAGES,
+    setup_sysv_abi_user_stack, setup_sysv_abi_user_stack_args, setup_sysv_abi_user_stack_bytes,
+    setup_sysv_abi_user_stack_exec, setup_sysv_abi_user_stack_full, ExecStackParams,
+    USER_CHILD_STACK_BASE_VADDR, USER_CHILD_STACK_PAGES,
 };
 pub use super::sigframe::{IrqTrapFrame, UserCpuContext};
 pub(crate) use super::user_ctx::{
@@ -277,6 +277,7 @@ pub extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             if let Some(sig_ctx) = super::sigframe::deliver_signal_on_syscall(frame) {
                 return prepare_iretq_context(cpu, crate::mm::active_cr3(), sig_ctx);
             }
+            crate::scheduler::signals::exit_if_fatal(frame.user_rip);
             if ret_val as i64 == -4 {
                 crate::scheduler::restore_temp_sigmask();
             }
@@ -319,6 +320,7 @@ pub extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             PARENT_CONTEXT_STACKS[cpu].lock().push(parent_ctx);
             crate::scheduler::set_slot_blocked(parent_slot, true);
             set_user_fs_base(0);
+            crate::arch::fpu::reset_clean_state();
             super::perf::inc_context_switch();
             *frame = TrapFrame::empty(entry_rip, user_rsp);
             0

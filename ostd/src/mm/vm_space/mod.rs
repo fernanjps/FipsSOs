@@ -20,6 +20,7 @@ pub mod cow_fault;
 pub mod mapping;
 pub mod mmio;
 mod page_table;
+pub mod remap;
 pub mod shared_map;
 pub mod tlb;
 pub mod uaccess;
@@ -28,6 +29,7 @@ pub use brk::*;
 pub use cloning::*;
 pub use cow_fault::*;
 pub use mapping::*;
+pub use remap::*;
 pub use shared_map::*;
 pub use tlb::*;
 pub use uaccess::*;
@@ -87,6 +89,7 @@ pub(crate) struct ProcessVmSpace {
     generation: u64,
     pub regions: Vec<UserVmRegion>,
     pub(crate) vmo_cache: Vec<MappedVmoCacheEntry>,
+    pub brk_base: VirtAddr,
     pub current_brk: VirtAddr,
     pub mapped_brk_end: VirtAddr,
     pub next_mmap_vaddr: VirtAddr,
@@ -99,10 +102,25 @@ impl ProcessVmSpace {
             generation: NEXT_VM_GENERATION.fetch_add(1, Ordering::Relaxed),
             regions: Vec::new(),
             vmo_cache: Vec::new(),
+            brk_base: USER_HEAP_BASE_VADDR,
             current_brk: USER_HEAP_BASE_VADDR,
             mapped_brk_end: USER_HEAP_BASE_VADDR,
             next_mmap_vaddr: USER_MMAP_BASE_VADDR,
         }
+    }
+
+    pub(crate) fn overlaps_any_region(&self, start_vaddr: VirtAddr, size_bytes: usize) -> bool {
+        let end_vaddr = start_vaddr.saturating_add(size_bytes as u64);
+        self.regions.iter().any(|r| {
+            let r_end = r.start_vaddr.saturating_add(r.size_bytes as u64);
+            r.start_vaddr < end_vaddr && start_vaddr < r_end
+        })
+    }
+
+    pub(crate) fn find_region_covering(&self, page_vaddr: VirtAddr) -> Option<UserVmRegion> {
+        self.regions.iter().copied().find(|r| {
+            page_vaddr >= r.start_vaddr && page_vaddr < r.start_vaddr.saturating_add(r.size_bytes as u64)
+        })
     }
 
     pub(crate) fn upsert_region(
