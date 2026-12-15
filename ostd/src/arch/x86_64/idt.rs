@@ -335,17 +335,19 @@ pub fn init() {
     }
 
     crate::early_println!(
-        "[ostd::arch::idt] IDT cargada: excepciones 0..31 | ISA={:#x},{:#x},{:#x} | MSI={:#x}..{:#x}",
+        "[ostd::arch::idt] IDT cargada: excepciones 0..31 | ISA={:#x},{:#x},{:#x} | MSI={:#x}..{:#x}, HDA={:#x}",
         TIMER_INTERRUPT_VECTOR,
         KEYBOARD_INTERRUPT_VECTOR,
         MOUSE_INTERRUPT_VECTOR,
         MSI_E1000_VECTOR,
-        MSI_XHCI_VECTOR
+        MSI_XHCI_VECTOR,
+        MSI_HDA_VECTOR
     );
     crate::fb_println!(
-        "[ostd::arch::idt] IDT blindada: 32 excepciones + I/O APIC + MSI/MSI-X ({:#x}..{:#x}) activos",
+        "[ostd::arch::idt] IDT blindada: 32 excepciones + I/O APIC + MSI/MSI-X ({:#x}..{:#x}, HDA {:#x}) activos",
         MSI_E1000_VECTOR,
-        MSI_XHCI_VECTOR
+        MSI_XHCI_VECTOR,
+        MSI_HDA_VECTOR
     );
 }
 

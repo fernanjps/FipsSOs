@@ -100,9 +100,16 @@ impl Controller {
     }
 
     pub unsafe fn start(&mut self) -> Result<(), &'static str> {
-        let mmio_size = self.usb.bar0_size.max(XHCI_MMIO_SIZE);
+        let mmio_size = self.usb.bar0_size;
+        if !(4096..=XHCI_MAX_MMIO_SIZE).contains(&mmio_size)
+            || !mmio_size.is_power_of_two()
+            || self.usb.bar0_phys & (mmio_size as u64 - 1) != 0
+            || self.usb.bar0_phys.checked_add(mmio_size as u64).is_none()
+        {
+            return Err("BAR0 xHCI invalido");
+        }
         // Enable MMIO Space before reset; Bus Master DMA is enabled only after HCRST completes.
-        pci_set_command(self.usb.dev, 1 << 1, 0);
+        if pci_set_command(self.usb.dev, 2, 4) & 6 != 2 { return Err("xHCI PCI MMIO"); }
         let cap = crate::mm::vm_space::mmio::try_map_kernel_mmio(self.usb.bar0_phys, mmio_size)
             .ok_or("sin espacio MMIO para xHCI")?;
         let read = |offset| core::ptr::read_volatile((cap + offset) as *const u32);
@@ -117,6 +124,7 @@ impl Controller {
         self.max_slots = hcs1 as u8;
         self.max_ports = ((hcs1 >> 24) as u8).min(64);
         if self.version == u16::MAX || caplen < 0x20 || caplen % 4 != 0 || self.max_slots == 0
+            || caplen + REG_PORT_BASE + u64::from(self.max_ports) * PORT_REG_STRIDE > mmio_size as u64
             || dboff < caplen || dboff + u64::from(self.max_slots) * 4 + 4 > mmio_size as u64
             || rtsoff < caplen || rtsoff + 0x40 > mmio_size as u64
         {
@@ -139,7 +147,7 @@ impl Controller {
             return Err("timeout de reset HCRST/CNR");
         }
         // Enable Bus Master DMA strictly after HCRST completes.
-        pci_set_command(self.usb.dev, (1 << 1) | (1 << 2), 0);
+        if pci_set_command(self.usb.dev, 6, 0) & 6 != 6 { return Err("xHCI PCI DMA"); }
         if read(caplen + REG_PAGESIZE) & 1 == 0 {
             return Err("xHCI no admite paginas DMA de 4 KiB");
         }
@@ -152,6 +160,10 @@ impl Controller {
         let scratch = Scratchpads::allocate(hcs2, limit)?;
         let mut slots = Vec::new();
         slots.try_reserve_exact(usize::from(self.max_ports)).map_err(|_| "sin memoria para Slots")?;
+        let mut quarantined_slots = Vec::new();
+        let mut quarantined_msc = Vec::new();
+        quarantined_slots.try_reserve_exact(self.max_slots as usize).map_err(|_| "sin reserva HID")?;
+        quarantined_msc.try_reserve_exact(self.max_slots as usize).map_err(|_| "sin reserva MSC")?;
         // Each ring, ERST and DCBAA resides in its own 4-KiB page. Segment sizes
         // are <= 1 KiB, so every segment is aligned and stays within a 64-KiB region.
         if let Some(sp) = &scratch {
@@ -163,7 +175,7 @@ impl Controller {
             opbase: op, dbbase: db, ir0, ctx_size: if hcc1 & (1 << 2) != 0 { 64 } else { 32 },
             max_slots: self.max_slots, dma_limit: limit, dcbaa_vaddr: dcbaa.vaddr(),
             commands: ProducerRing::new(command.vaddr(), command.paddr(), CMD_RING_USABLE),
-            events: EventRing::new(event.vaddr(), event.paddr()), stalled: false,
+            events: EventRing::new(event.vaddr(), event.paddr())?, stalled: false,
         };
         fence(Ordering::SeqCst);
         core::ptr::write_volatile((op + REG_CONFIG) as *mut u32, u32::from(self.max_slots));
@@ -179,7 +191,7 @@ impl Controller {
         self.dma = Some(RunningDma {
             _dcbaa: dcbaa, _command: command, _event: event, _erst: erst,
             _scratch: scratch, rings, slots, msc: None,
-            quarantined_slots: Vec::new(), quarantined_msc: Vec::new(),
+            quarantined_slots, quarantined_msc,
         });
         core::ptr::write_volatile(cmd, if msi { 5 } else { 1 });
         if !wait_until(100, || status(op) & (HCH | FATAL_STATUS) == 0) {

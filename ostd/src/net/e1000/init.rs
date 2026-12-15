@@ -35,7 +35,7 @@ impl E1000Controller {
 
         // Enable MMIO Space while keeping Bus Master DMA off until CTRL.RST completes (`L0-23`).
         let mmio_cmd = enable_mmio_space(dev);
-        if (mmio_cmd & 0x02) == 0 {
+        if (mmio_cmd & 0x06) != 2 {
             crate::early_println!(
                 "[ostd::net::e1000] PCI CMD={:#06x} sin MemorySpace habilitado.",
                 mmio_cmd

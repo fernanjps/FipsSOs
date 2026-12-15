@@ -164,7 +164,7 @@ pub unsafe fn ensure_bsp_lapic_ready() -> u8 {
     if !X2APIC_ACTIVE.load(Ordering::Acquire) && LAPIC_VIRT.load(Ordering::Acquire) == 0 {
         init_local_apic();
     }
-    current_lapic_id() as u8
+    u8::try_from(current_lapic_id()).unwrap_or(u8::MAX)
 }
 
 /// Calibrates the Local APIC Timer tick count for a 10 ms (~100 Hz) period using the TSC/PIT clock.
@@ -210,11 +210,10 @@ unsafe fn probe_madt_ioapic() -> (u64, u32, u32) {
     (ioapic_phys, id_reg, ver_reg)
 }
 
-fn alloc_ap_stack_top(bytes: usize) -> Option<u64> {
-    let buf = crate::mm::dma::DmaBuffer::allocate(bytes).ok()?;
-    let top = buf.vaddr() + (buf.size_bytes() as u64);
+fn publish_stack(buf: crate::mm::dma::DmaBuffer) -> u64 {
+    let top = buf.vaddr() + buf.size_bytes() as u64;
     core::mem::forget(buf);
-    Some(top)
+    top
 }
 
 fn lookup_logical_cpu_by_lapic(lapic_id: u32) -> Option<usize> {
@@ -288,10 +287,14 @@ fn prepare_ap_slot(logical_idx: usize, lapic_id: u32) -> bool {
     if logical_idx == 0 || logical_idx >= MAX_CPUS {
         return false;
     }
-    let Some(ap_top) = alloc_ap_stack_top(AP_STACK_SIZE) else { return false; };
-    let Some(irq_top) = alloc_ap_stack_top(super::gdt::AP_IRQ_STACK_SIZE) else { return false; };
-    let Some(df_top) = alloc_ap_stack_top(super::gdt::AP_DF_STACK_SIZE) else { return false; };
-    let Some(sys_top) = alloc_ap_stack_top(super::user_ctx::SYSCALL_KERNEL_STACK_SIZE) else { return false; };
+    // Release earlier allocations on OOM. Only committed stacks live forever.
+    use crate::mm::dma::DmaBuffer;
+    let Ok(ap) = DmaBuffer::allocate(AP_STACK_SIZE) else { return false; };
+    let Ok(irq) = DmaBuffer::allocate(super::gdt::AP_IRQ_STACK_SIZE) else { return false; };
+    let Ok(df) = DmaBuffer::allocate(super::gdt::AP_DF_STACK_SIZE) else { return false; };
+    let Ok(sys) = DmaBuffer::allocate(super::user_ctx::SYSCALL_KERNEL_STACK_SIZE) else { return false; };
+    let (ap_top, irq_top, df_top, sys_top) =
+        (publish_stack(ap), publish_stack(irq), publish_stack(df), publish_stack(sys));
     AP_STACK_TOPS[logical_idx].store(ap_top, Ordering::Release);
     super::gdt::register_ap_stacks(logical_idx, irq_top, df_top);
     super::user_ctx::register_ap_syscall_stack(logical_idx, sys_top);
@@ -346,6 +349,11 @@ pub fn init() {
             return;
         }
         woken_limine[idx] = true;
+        if cpu.lapic_id == u32::MAX || lookup_logical_cpu_by_lapic(cpu.lapic_id).is_some()
+            || (!is_x2apic_active() && cpu.lapic_id >= 255)
+        {
+            return;
+        }
         if next_logical >= MAX_CPUS {
             parked_excess += 1;
             return;

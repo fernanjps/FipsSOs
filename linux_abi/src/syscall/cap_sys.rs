@@ -4,7 +4,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use alloc::vec;
+use alloc::vec::Vec;
 use kernel_objects::{
     Channel, ChannelError, ChannelTransferError, HandleError, HandleId, HandleTable, KernelObject,
     Rights, Vmo, VmoUsage,
@@ -97,11 +97,12 @@ fn cap_create_vmo(tbl: &mut HandleTable, size_bytes: usize, rights_raw: u64, tag
     };
     if tag_ptr != 0 {
         let copy_len = size_bytes.min(256);
-        let mut buf = vec![0u8; copy_len];
-        if read_user_bytes(tag_ptr, &mut buf).is_err() {
+        let mut tag = [0u8; 256];
+        let buf = &mut tag[..copy_len];
+        if read_user_bytes(tag_ptr, buf).is_err() {
             return -14; // -EFAULT
         }
-        if vmo.write(0, &buf).is_err() {
+        if vmo.write(0, buf).is_err() {
             return -22;
         }
     }
@@ -129,7 +130,9 @@ fn cap_read_vmo(tbl: &HandleTable, raw_id: u64, user_dst: u64, len: usize) -> i6
         Err(e) => return map_handle_err(e),
     };
     let max_len = len.min(vmo.size_bytes());
-    let mut kbuf = vec![0u8; max_len];
+    let mut kbuf = Vec::new();
+    if kbuf.try_reserve_exact(max_len).is_err() { return -12; }
+    kbuf.resize(max_len, 0);
     if vmo.read(0, &mut kbuf).is_err() {
         return -22;
     }
@@ -158,7 +161,9 @@ fn cap_write_vmo(tbl: &HandleTable, raw_id: u64, user_src: u64, len: usize) -> i
     if len > vmo.size_bytes() {
         return -28; // -ENOSPC
     }
-    let mut kbuf = vec![0u8; len];
+    let mut kbuf = Vec::new();
+    if kbuf.try_reserve_exact(len).is_err() { return -12; }
+    kbuf.resize(len, 0);
     if read_user_bytes(user_src, &mut kbuf).is_err() {
         return -14; // -EFAULT
     }
@@ -215,7 +220,7 @@ fn cap_chan_send(tbl: &mut HandleTable, ch_raw: u64, xfer_raw: u64, atten_raw: u
     } else {
         Some(Rights::from_bits_truncate(atten_raw as u32))
     };
-    match ch.send_transferred(tbl, vec![], &[(xfer_id, attenuated)]) {
+    match ch.send_transferred(tbl, Vec::new(), &[(xfer_id, attenuated)]) {
         Ok(()) => 0,
         Err(ChannelTransferError::Handle(e)) => map_handle_err(e),
         Err(ChannelTransferError::Channel(e)) => map_channel_err(e),

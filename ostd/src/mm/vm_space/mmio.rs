@@ -92,6 +92,13 @@ fn map_kernel_range(phys_addr: PhysAddr, size_bytes: usize, firmware: bool) -> O
         let mut mod_slots: Vec<(*mut u64, u64)> = Vec::new();
         let mut pml4_updates: Vec<(usize, u64)> = Vec::new();
 
+        // Reserve the rollback journal before touching any PTE. Each
+        // 512-page group may cross one extra boundary at each level.
+        let parent_slots = (num_pages.div_ceil(512) + 1).checked_mul(3)?;
+        alloc_tables.try_reserve_exact(parent_slots).ok()?;
+        retired.try_reserve_exact(parent_slots).ok()?;
+        mod_slots.try_reserve_exact(num_pages.checked_add(parent_slots)?).ok()?;
+        pml4_updates.try_reserve_exact(parent_slots).ok()?;
         let res: Option<()> = (|| {
             for i in 0..num_pages {
                 let paddr = phys_page_start + ((i * PAGE_SIZE) as u64);

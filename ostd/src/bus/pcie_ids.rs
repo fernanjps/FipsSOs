@@ -43,3 +43,31 @@ pub const fn decode_bar(bar_idx: u8, low: u32, high: Option<u32>) -> Option<u64>
     };
     if phys == 0 { None } else { Some(phys) }
 }
+
+/// Per-segment DFS. Mark on insertion so even overlapping bridge ranges
+/// cannot overflow the worklist or consume the kernel stack recursively.
+pub(crate) struct BusWalk {
+    seen: [bool; 256],
+    stack: [u8; 256],
+    len: usize,
+}
+
+impl BusWalk {
+    pub fn new() -> Self {
+        Self { seen: [false; 256], stack: [0; 256], len: 0 }
+    }
+
+    pub fn push(&mut self, first: u8, last: u8) {
+        for bus in (first..=last).rev() {
+            if !core::mem::replace(&mut self.seen[bus as usize], true) {
+                self.stack[self.len] = bus;
+                self.len += 1;
+            }
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<u8> {
+        self.len = self.len.checked_sub(1)?;
+        Some(self.stack[self.len])
+    }
+}

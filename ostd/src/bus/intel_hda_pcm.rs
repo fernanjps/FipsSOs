@@ -10,7 +10,7 @@ use crate::mm::VirtAddr;
 
 use super::intel_hda::{
     irq_epoch_ref, mmio_r32, mmio_w16, mmio_w32, mmio_w8, BdlEntry, HdaStream,
-    FMT_48KHZ_16BIT_2CH, HDA_IN, HDA_INFO, HDA_OUT, PCM_DMA_BYTES, SD_OFF_BDLPL, SD_OFF_BDLPU,
+    FMT_48KHZ_16BIT_2CH, HDA_IN, HDA_INFO, HDA_OUT, PCM_DMA_BYTES, PCM_SILENCE_BYTES, SD_OFF_BDLPL, SD_OFF_BDLPU,
     SD_OFF_CBL, SD_OFF_CTL, SD_OFF_FMT, SD_OFF_LPIB, SD_OFF_LVI, SD_OFF_STS,
 };
 
@@ -110,8 +110,9 @@ pub(super) unsafe fn run_stream_dma(
     sd_base: u64,
     stream_tag: u32,
     bdl: &DmaBuffer,
-    pcm_phys: u64,
-    cbl_len: usize,
+    pcm: &DmaBuffer,
+    payload_len: usize,
+    playback: bool,
     wait_ms: u64,
     msi_enabled: bool,
 ) -> Result<u32, i64> {
@@ -123,9 +124,28 @@ pub(super) unsafe fn run_stream_dma(
         return Err(-22);
     }
 
-    let half = (cbl_len / 2) as u32;
-    let e0 = BdlEntry { addr: pcm_phys, len: half, ioc: 0 };
-    let e1 = BdlEntry { addr: pcm_phys + half as u64, len: (cbl_len as u32) - half, ioc: 1 };
+    if payload_len == 0 || payload_len > PCM_DMA_BYTES || payload_len % 256 != 0 {
+        return Err(-22);
+    }
+    let pcm_phys = pcm.paddr();
+    let (e0, e1) = if playback {
+        // Complete at the end of the submitted audio, before the cyclic
+        // position wraps. A late stop then plays silence instead of repeating
+        // the first samples. This tail is zeroed on allocation and never filled.
+        if pcm.size_bytes() < PCM_DMA_BYTES + PCM_SILENCE_BYTES { return Err(-22); }
+        (
+            BdlEntry { addr: pcm_phys, len: payload_len as u32, ioc: 1 },
+            BdlEntry { addr: pcm_phys + PCM_DMA_BYTES as u64, len: PCM_SILENCE_BYTES as u32, ioc: 0 },
+        )
+    } else {
+        if payload_len > pcm.size_bytes() { return Err(-22); }
+        let half = (payload_len / 2) as u32;
+        (
+            BdlEntry { addr: pcm_phys, len: half, ioc: 0 },
+            BdlEntry { addr: pcm_phys + half as u64, len: half, ioc: 1 },
+        )
+    };
+    let cbl_len = e0.len + e1.len;
     let b0: [u8; 16] = core::mem::transmute(e0);
     let b1: [u8; 16] = core::mem::transmute(e1);
     bdl.write_bytes(0, &b0).map_err(|_| -5i64)?;
@@ -134,11 +154,13 @@ pub(super) unsafe fn run_stream_dma(
     mmio_w32(mmio, sd_base + SD_OFF_CTL, 1);
     let reset = wait_ctl(mmio, sd_base, 1, 1);
     mmio_w32(mmio, sd_base + SD_OFF_CTL, 0);
-    reset?;
-    wait_ctl(mmio, sd_base, 1, 0)?;
+    if let Err(err) = reset.and_then(|_| wait_ctl(mmio, sd_base, 1, 0)) {
+        bdl.write_bytes(0, &[0; 32]).map_err(|_| -5i64)?;
+        return Err(err);
+    }
 
     mmio_w8(mmio, sd_base + SD_OFF_STS, 0x1C); // Clear BCIS/FIFOE/DESE
-    mmio_w32(mmio, sd_base + SD_OFF_CBL, cbl_len as u32);
+    mmio_w32(mmio, sd_base + SD_OFF_CBL, cbl_len);
     mmio_w16(mmio, sd_base + SD_OFF_LVI, 1);
     mmio_w16(mmio, sd_base + SD_OFF_FMT, FMT_48KHZ_16BIT_2CH);
     mmio_w32(mmio, sd_base + SD_OFF_BDLPL, bdl_phys as u32);
@@ -153,7 +175,8 @@ pub(super) unsafe fn run_stream_dma(
 
     let mut max_lpib = 0u32;
     let mut stream_err = false;
-    let deadline = crate::time::tsc_deadline_ms(wait_ms.max(25));
+    // Leave bounded headroom for the codec FIFO and scheduling latency.
+    let deadline = crate::time::tsc_deadline_ms(wait_ms.saturating_add(100));
     let (done, _woke) = crate::storage::block::wait_irq_epoch(epoch_ref, prev_epoch, deadline, || {
         let lpib = mmio_r32(mmio, sd_base + SD_OFF_LPIB);
         max_lpib = max_lpib.max(lpib);
@@ -162,19 +185,31 @@ pub(super) unsafe fn run_stream_dma(
             stream_err = true;
             return true;
         }
-        (sts & 0x04) != 0 && max_lpib > 0
+        // IOC marks the last byte of the payload. BCIS is authoritative even
+        // if the cyclic position has already wrapped to zero at this sample.
+        (sts & 0x04) != 0
     });
     let result = if stream_err {
         Err(-5)
     } else if done {
         Ok(max_lpib)
     } else {
+        crate::early_println!("[ostd::hda] DMA timeout SD={:#x} CTL/STS={:#x} LPIB={} CBL={} MSI={}",
+            sd_base, mmio_r32(mmio, sd_base + SD_OFF_CTL), max_lpib, cbl_len,
+            epoch_ref.load(Ordering::Acquire) != prev_epoch);
         Err(-110)
     };
 
     mmio_w32(mmio, sd_base + SD_OFF_CTL, stream_tag << 20);
     wait_ctl(mmio, sd_base, 2, 0)?;
+    // Do not recycle descriptors until RUN is confirmed clear. The stream
+    // owns both buffers for its lifetime, even if the hardware won't stop.
     mmio_w8(mmio, sd_base + SD_OFF_STS, 0x1C);
+    mmio_w32(mmio, sd_base + SD_OFF_BDLPL, 0);
+    mmio_w32(mmio, sd_base + SD_OFF_BDLPU, 0);
+    mmio_w16(mmio, sd_base + SD_OFF_LVI, 0);
+    mmio_w32(mmio, sd_base + SD_OFF_CBL, 0);
+    bdl.write_bytes(0, &[0; 32]).map_err(|_| -5i64)?;
     result
 }
 
@@ -211,8 +246,9 @@ fn play_chunk_stream(stream: &HdaStream, chunk: &[u8]) -> Result<u32, i64> {
             stream.sd_base,
             stream.stream_tag,
             &stream.bdl_dma,
-            stream.pcm_dma.paddr(),
+            &stream.pcm_dma,
             cbl_len,
+            true,
             wait_ms,
             stream.msi_enabled,
         )?
@@ -321,8 +357,9 @@ pub fn read_pcm(dst: &mut [u8]) -> Result<usize, i64> {
             stream.sd_base,
             stream.stream_tag,
             &stream.bdl_dma,
-            stream.pcm_dma.paddr(),
+            &stream.pcm_dma,
             cbl_len,
+            false,
             125,
             stream.msi_enabled,
         )?;

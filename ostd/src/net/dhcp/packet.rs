@@ -203,12 +203,18 @@ pub(super) fn parse_reply(
     if !is_valid_netmask(netmask) || !is_valid_host_in_subnet(ip, netmask) {
         return None;
     }
+    // A renewal ACK may omit unchanged options.
+    let previous = match selection {
+        Selection::Renew(cur, _) => Some(cur),
+        _ => None,
+    };
     let gateway = opts.routers
         .and_then(|routers| addresses(routers).find(|&router| {
             router != ip
                 && same_subnet(ip, router, netmask)
                 && is_valid_host_in_subnet(router, netmask)
         }))
+        .or_else(|| previous.filter(|c| opts.routers.is_none() && c.netmask == netmask).map(|c| c.gateway))
         .unwrap_or([0; 4]);
     let mut dns = [0u8; 4];
     let mut dns2 = [0u8; 4];
@@ -223,6 +229,10 @@ pub(super) fn parse_reply(
                 }
             }
         }
+    }
+    if let Some(cur) = previous.filter(|_| opts.dns.is_none()) {
+        dns = cur.dns;
+        dns2 = cur.dns2;
     }
     let lease_secs = opts.lease.filter(|&lease| lease > 0).unwrap_or(3600);
     Some(Reply {

@@ -4,7 +4,6 @@
 //! multi-handle `Channel` messages, and named `ServiceListener` rendezvous.
 
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use kernel_objects::{
     max_paged_vmo_bytes, ChannelError, HandleId, HandleTable, KernelObject, Rights, ServiceError,
@@ -108,10 +107,11 @@ fn read_service_name(ptr: u64, len: usize) -> Result<alloc::string::String, i64>
     if len == 0 || len > MAX_SERVICE_NAME_LEN {
         return Err(-22); // -EINVAL
     }
-    let mut buf = vec![0u8; len];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| -12i64)?;
+    buf.resize(len, 0);
     read_user_bytes(ptr, &mut buf).map_err(|_| -14i64)?;
-    let s = core::str::from_utf8(&buf).map_err(|_| -22i64)?;
-    Ok(alloc::string::String::from(s))
+    alloc::string::String::from_utf8(buf).map_err(|_| -22i64)
 }
 
 fn map_svc_err(e: ServiceError) -> i64 {
@@ -194,7 +194,13 @@ fn cmd_map_vmo(owner: u64, vmo_raw: u64, prot: u64, offset: usize, len: usize) -
     };
 
     let cr3 = ostd::mm::active_vm_space_token();
-    VMO_MAPPINGS.lock().push(VmoMappingEntry {
+    let mut maps = VMO_MAPPINGS.lock();
+    if maps.try_reserve(1).is_err() {
+        drop(maps);
+        let _ = unmap_user_pages_checked(vaddr, aligned_len);
+        return -12;
+    }
+    maps.push(VmoMappingEntry {
         owner_slot: owner,
         cr3,
         vaddr,

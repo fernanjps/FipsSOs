@@ -122,7 +122,11 @@ impl MscDevice {
                         _ => Err(TransferError::Fault),
                     };
                 }
-                on_event(&event);
+                if matches!(event.kind(), TRB_TYPE_PORT_STATUS_CHANGE | TRB_TYPE_TRANSFER_EVENT) {
+                    ctx.events.defer(event);
+                } else {
+                    on_event(&event);
+                }
                 continue;
             }
             let _ = crate::storage::block::wait_irq_epoch(epoch_ref, prev_epoch, deadline, || {

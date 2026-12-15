@@ -64,6 +64,7 @@ fn record_binding(binding: MsiBinding) {
 pub fn active_bindings() -> Vec<MsiBinding> {
     let table = MSI_BINDINGS.lock();
     let mut out = Vec::new();
+    if out.try_reserve_exact(table.len()).is_err() { return out; }
     for slot in table.iter() {
         if let Some(b) = *slot {
             out.push(b);
@@ -99,9 +100,9 @@ fn find_msi_caps(bus: u8, dev: u8, func: u8) -> (Option<u16>, Option<u16>) {
     (msi_cap, msix_cap)
 }
 
-fn disable_intx_enable_busmaster(bus: u8, dev: u8, func: u8) {
+fn disable_intx(bus: u8, dev: u8, func: u8) {
     let cmd = cfg_read_u16(bus, dev, func, 0x04);
-    let next_cmd = cmd | (1 << 1) | (1 << 2) | PCI_CMD_INTX_DISABLE;
+    let next_cmd = cmd | PCI_CMD_INTX_DISABLE;
     cfg_write_u16(bus, dev, func, 0x04, next_cmd);
 }
 
@@ -114,7 +115,7 @@ fn configure_msix(
 ) -> Result<(), MsiError> {
     let ctrl = cfg_read_u16(dev.bus, dev.device, dev.function, cap + 2);
     let table_entries = (usize::from(ctrl & 0x07FF) + 1).min(2048);
-    let table_bytes = (table_entries * 16).max(4096);
+    let table_bytes = table_entries * 16;
 
     let table_info = cfg_read_u32(dev.bus, dev.device, dev.function, cap + 4);
     let bir = (table_info & 0x07) as u8;
@@ -122,6 +123,7 @@ fn configure_msix(
     let bar_phys = read_mmio_bar(dev.bus, dev.device, dev.function, bir).ok_or(MsiError::InvalidBar)?;
     let table_phys = bar_phys.checked_add(table_off).ok_or(MsiError::InvalidBar)?;
 
+    table_phys.checked_add(table_bytes as u64).ok_or(MsiError::InvalidBar)?;
     let table_virt = crate::mm::vm_space::mmio::try_map_kernel_mmio(table_phys, table_bytes)
         .ok_or(MsiError::MmioOom)?;
 
@@ -150,7 +152,7 @@ fn configure_msix(
         cfg_write_u16(dev.bus, dev.device, dev.function, mcap + 2, mctrl & !1);
     }
 
-    disable_intx_enable_busmaster(dev.bus, dev.device, dev.function);
+    disable_intx(dev.bus, dev.device, dev.function);
     let cur_ctrl = cfg_read_u16(dev.bus, dev.device, dev.function, cap + 2);
     let new_ctrl = (cur_ctrl | (1 << 15)) & !(1 << 14); // MSIX_ENABLE=1, FUNCTION_MASK=0
     cfg_write_u16(dev.bus, dev.device, dev.function, cap + 2, new_ctrl);
@@ -187,7 +189,7 @@ fn configure_msi(
         cfg_write_u16(dev.bus, dev.device, dev.function, cap + 8, vector as u16);
     }
 
-    disable_intx_enable_busmaster(dev.bus, dev.device, dev.function);
+    disable_intx(dev.bus, dev.device, dev.function);
     let new_ctrl = (ctrl & !(0b111 << 4)) | 0x0001;
     cfg_write_u16(dev.bus, dev.device, dev.function, cap + 2, new_ctrl);
 
@@ -207,6 +209,8 @@ pub fn try_enable_msi_or_msix(
     prefer_msix: bool,
     label: &'static str,
 ) -> Result<MsiMode, MsiError> {
+    // Physical MSI without interrupt remapping has an 8-bit destination.
+    if dest_apic_id == u8::MAX { return Err(MsiError::EnableFailed); }
     let (msi_cap, msix_cap) = find_msi_caps(dev.bus, dev.device, dev.function);
     let mut last_err = MsiError::NoCapability;
     let mode = if prefer_msix {

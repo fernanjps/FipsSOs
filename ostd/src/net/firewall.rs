@@ -341,10 +341,15 @@ fn track_outbound_flow(
     let now = now_ticks();
     let mut ct = CONNTRACK.lock();
     let mut empty_or_expired: Option<usize> = None;
-    let mut oldest_idx = 0usize;
+    // Rotate ties when a burst fills the table in a single timer tick.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let start = NEXT.load(Ordering::Relaxed) as usize % MAX_CONNTRACK_ENTRIES;
+    let mut oldest_idx = start;
     let mut oldest_tick = u64::MAX;
 
-    for (idx, e) in ct.iter_mut().enumerate() {
+    for step in 0..MAX_CONNTRACK_ENTRIES {
+        let idx = (start + step) % MAX_CONNTRACK_ENTRIES;
+        let e = &mut ct[idx];
         if e.active
             && e.ip_proto == ip_proto
             && e.local_ip == local_ip
@@ -365,6 +370,7 @@ fn track_outbound_flow(
         }
     }
     let target = empty_or_expired.unwrap_or(oldest_idx);
+    NEXT.store((target + 1) as u64, Ordering::Relaxed);
     ct[target] = ConntrackEntry {
         active: true,
         ip_proto,
@@ -416,13 +422,9 @@ pub fn evaluate_ipv4_tx(
     src_port: Option<u16>,
     dst_port: Option<u16>,
 ) -> bool {
-    track_outbound_flow(
-        ip_proto,
-        src_ip,
-        src_port.unwrap_or(0),
-        dst_ip,
-        dst_port.unwrap_or(0),
-    );
+    if let (Some(src), Some(dst)) = (src_port, dst_port) {
+        track_outbound_flow(ip_proto, src_ip, src, dst_ip, dst);
+    }
     FW_TX_ALLOWED.fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -486,7 +488,7 @@ pub fn evaluate_ipv4_rx_flow(
         None => {
             if FW_DEFAULT_ALLOW.load(Ordering::Acquire) {
                 true
-            } else if matches_conntrack_reply(
+            } else if src_port.is_some() && dst_port.is_some() && matches_conntrack_reply(
                 ip_proto,
                 src_ip,
                 dst_ip,

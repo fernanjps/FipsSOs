@@ -197,6 +197,11 @@ impl HandleTable {
 
     /// Inserts a `KernelObject` enforcing `MAX_HANDLES_PER_PROCESS`, skipping `HandleId(0)`
     /// and avoiding collisions on `u32` wraparound (`L0-33`).
+    #[cfg(test)]
+    pub(crate) fn set_next_for_test(&mut self, id: u32) {
+        self.next_id = id;
+    }
+
     pub fn try_insert(
         &mut self,
         object: Arc<dyn KernelObject>,

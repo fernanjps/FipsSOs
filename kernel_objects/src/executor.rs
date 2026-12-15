@@ -141,8 +141,12 @@ impl Executor {
     /// Polls all currently ready tasks in the queue once without blocking.
     /// Returns the number of `poll` invocations performed.
     pub fn poll_ready(&mut self) -> usize {
+        self.poll_budget(MAX_POLLS_PER_RUN)
+    }
+
+    fn poll_budget(&mut self, budget: usize) -> usize {
         let mut polled_count = 0;
-        let snapshot_len = self.ready_queue.lock().len().min(MAX_POLLS_PER_RUN);
+        let snapshot_len = self.ready_queue.lock().len().min(budget);
 
         for _ in 0..snapshot_len {
             let Some(task_id) = self.ready_queue.lock().pop_front() else {
@@ -166,6 +170,8 @@ impl Executor {
 
             match task.poll(&mut cx) {
                 Poll::Ready(()) => {
+                    // A retained waker must not requeue a finished task.
+                    task.is_queued.store(true, Ordering::Release);
                     self.tasks.remove(&task_id);
                     self.waker_cache.remove(&task_id);
                 }
@@ -180,7 +186,7 @@ impl Executor {
     pub fn run_until_idle(&mut self) -> usize {
         let mut total_polls = 0;
         while total_polls < MAX_POLLS_PER_RUN && !self.ready_queue.lock().is_empty() {
-            let polled = self.poll_ready();
+            let polled = self.poll_budget(MAX_POLLS_PER_RUN - total_polls);
             if polled == 0 {
                 break;
             }

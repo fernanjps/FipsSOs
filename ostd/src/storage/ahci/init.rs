@@ -9,7 +9,7 @@ use crate::mm::dma::{DmaBuffer, VmFrame};
 use crate::mm::{map_kernel_mmio, VirtAddr};
 
 use super::cmd::identify_ata_device;
-use super::recovery::{program_port_dma, start_port, stop_port};
+use super::recovery::{enable_fis, program_port_dma, start_port, stop_port};
 use super::{
     AhciDriverState, AhciPortSummary, AHCI_ABAR_VIRT, AHCI_DMA_BUF_SIZE, AHCI_MMIO_SIZE,
     AHCI_PORT_IDX, AHCI_PORT_VIRT, AHCI_READY, AHCI_SIG_ATA, AHCI_SIG_ATAPI, AHCI_STATE,
@@ -48,7 +48,7 @@ pub fn init() {
     };
 
     // Enable MMIO Space while keeping Bus Master off until BOHC handoff and ports are stopped.
-    let _ = enable_mmio_space(dev);
+    if enable_mmio_space(dev) & 6 != 2 { return; }
     let abar_mmio = map_kernel_mmio(bar5_phys, AHCI_MMIO_SIZE);
 
     // SAFETY: Accessing mapped ABAR MMIO registers in Ring 0.
@@ -61,8 +61,14 @@ pub fn init() {
 
         // 2. Enable AHCI mode in GHC and inspect CAP.S64A + PI.
         let ghc_ptr = (abar_mmio + REG_GHC as u64) as *mut u32;
-        let ghc = core::ptr::read_volatile(ghc_ptr);
-        core::ptr::write_volatile(ghc_ptr, ghc | GHC_AE);
+        core::ptr::write_volatile(ghc_ptr, GHC_AE);
+        core::ptr::write_volatile(ghc_ptr, GHC_AE | 1); // GHC.HR
+        let deadline = crate::time::tsc_deadline_ms(1_000);
+        while core::ptr::read_volatile(ghc_ptr) & 1 != 0 {
+            if crate::time::tsc_expired(deadline) { return; }
+            core::hint::spin_loop();
+        }
+        core::ptr::write_volatile(ghc_ptr, GHC_AE);
 
         let cap = core::ptr::read_volatile((abar_mmio + REG_CAP as u64) as *const u32);
         let s64a = (cap & CAP_S64A) != 0;
@@ -74,10 +80,11 @@ pub fn init() {
         for p in 0..32u8 {
             if (pi & (1u32 << p)) != 0 {
                 let port_mmio = abar_mmio + 0x100 + (p as u64) * 0x80;
-                let _ = stop_port(port_mmio);
+                if stop_port(port_mmio).is_err() { return; }
             }
         }
         let pci_cmd = enable_bus_master(dev);
+        if pci_cmd & 6 != 6 { return; }
 
         let Ok(dma_structs_frame) = VmFrame::allocate_below(dma_limit) else {
             crate::early_println!("[ostd::storage::ahci] Sin memoria DMA compatible (S64A={}).", s64a as u8);
@@ -100,21 +107,30 @@ pub fn init() {
             let ssts = core::ptr::read_volatile((port_mmio + PORT_REG_SSTS as u64) as *const u32);
             let det = ssts & 0x0F;
             let ipm = (ssts >> 8) & 0x0F;
-            let sig = core::ptr::read_volatile((port_mmio + PORT_REG_SIG as u64) as *const u32);
+            if det != 3 || ipm != 1 { continue; }
 
-            if det == 3 && ipm == 1 && sig == AHCI_SIG_ATAPI {
-                crate::early_println!(
-                    "[ostd::storage::ahci] Puerto {} es unidad optica SATAPI (SIG={:#x}), omitido.",
-                    p, sig
-                );
-                continue;
-            }
-            if det != 3 || ipm != 1 || sig != AHCI_SIG_ATA {
-                continue;
-            }
-
-            if stop_port(port_mmio).is_err() { continue; }
+            // GHC.HR invalidates PxSIG. Enable reception into our own FB
+            // before sampling the first device-to-host register FIS.
             program_port_dma(port_mmio, frame_vaddr, frame_paddr);
+            enable_fis(port_mmio);
+            let sig_ptr = (port_mmio + PORT_REG_SIG as u64) as *const u32;
+            let deadline = crate::time::tsc_deadline_ms(500);
+            let sig = loop {
+                let value = core::ptr::read_volatile(sig_ptr);
+                if (value != u32::MAX && value != 0) || crate::time::tsc_expired(deadline) {
+                    break value;
+                }
+                core::hint::spin_loop();
+            };
+            if sig != AHCI_SIG_ATA {
+                if stop_port(port_mmio).is_err() {
+                    *super::STALLED_DMA.lock() = Some((dma_structs_frame, bounce_buffer));
+                    return;
+                }
+                let kind = if sig == AHCI_SIG_ATAPI { "SATAPI" } else { "sin firma ATA" };
+                crate::early_println!("[ostd::storage::ahci] Puerto {} {} (SIG={:#x}), omitido.", p, kind, sig);
+                continue;
+            }
             start_port(port_mmio);
 
             match identify_ata_device(port_mmio, frame_vaddr, frame_paddr, &bounce_buffer) {

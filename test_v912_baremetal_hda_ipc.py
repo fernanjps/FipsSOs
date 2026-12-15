@@ -8,7 +8,7 @@ FipSOs v9.12 End-to-End Verification Suite (Layer 0 Audit Closure):
   - Dynamic VMO / vectorized DMA & bounded IPC Channel/HandleTable/Executor (L0-10, L0-33)
 
 Verifies in QEMU SMP (PROFILE=release):
-  1. Boot banner & `uname -r >= (9, 12, 0)` (`9.12.0-FipSOs`).
+  1. Boot banner & `uname -r >= (9, 12, 1)` (`9.12.1-FipSOs`).
   2. Boot log confirms ACPI/IOAPIC/SMP, Intel HDA (`GCAP`/`64OK`/`CORB`/`RIRB`/`DAC`/`PinOut`),
      and xHCI + USB HID keyboard & mouse enumeration.
   3. Warmup + steady-state execution of `/bin/v912_baremetal_ipc_probe.elf`:
@@ -34,7 +34,7 @@ import test_v87_docker_firewall_panel as v87
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 LOG_PREFIX = os.environ.get("FIPSOS_V912_LOG_PREFIX", "v912")
-MIN_VERSION = (9, 12, 0)
+MIN_VERSION = (9, 12, 1)
 
 DISK_IMG = os.path.join(BUILD_DIR, "test_v912_sata.img")
 SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
@@ -93,7 +93,7 @@ def main() -> int:
         "-device", "hda-duplex,audiodev=aud0",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-kbd,bus=xhci.0",
-        "-device", "usb-mouse,bus=xhci.0",
+        "-device", "usb-mouse,bus=xhci.0,id=mouse0",
         "-netdev", "user,id=net0",
         "-device", "e1000e,netdev=net0",
         "-serial", f"file:{SERIAL_LOG}",
@@ -122,12 +122,13 @@ def main() -> int:
         assert "[ostd::hda] Intel HDA" in boot_log and "64OK=" in boot_log and "CORB=" in boot_log, (
             f"Missing Intel HDA GCAP/CORB/RIRB boot log:\n{boot_log}"
         )
+        assert "(intel-hda) -> Msi vector=0x47" in boot_log, "HDA MSI vector missing"
         assert "[ostd::bus::xhci::hid]" in boot_log, f"Missing xHCI HID boot log:\n{boot_log}"
         hid_lines = [ln for ln in boot_log.splitlines() if "[ostd::bus::xhci::hid]" in ln]
         assert len(hid_lines) >= 2, f"Expected USB kbd + mouse HID lines, got:\n{hid_lines}"
         print(f"[PASS] Hardware boot telemetry verified (IOAPIC, 2-CPU SMP, Intel HDA, {len(hid_lines)} xHCI HID devices)")
 
-        # 2. Verify uname -r >= (9, 12, 0)
+        # 2. Verify uname -r >= (9, 12, 1)
         uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs", timeout=15.0)
         ver = parse_version_tuple(uname_out)
         assert ver >= MIN_VERSION, f"uname version {ver} < {MIN_VERSION}: {uname_out}"
@@ -138,6 +139,23 @@ def main() -> int:
         assert "Policy=ALLOW" in fw_out, f"Unexpected initial firewall status:\n{fw_out}"
         print("[PASS] fw status reports Policy=ALLOW and conntrack_hits telemetry")
 
+        # Check that hot-plug returns the old slot's DMA and leaves the keyboard usable.
+        _ = v73.parse_used_frames(qmp)
+        before_usb = v73.parse_used_frames(qmp)
+        pos = len(base.read_serial())
+        response = qmp.cmd("device_del", {"id": "mouse0"})
+        assert "return" in response, response
+        assert base.wait_for_serial("Disable Slot completado", timeout=12, offset=pos)[0]
+        unplugged = v73.parse_used_frames(qmp)
+        assert before_usb - unplugged == 3, (before_usb, unplugged)
+        pos = len(base.read_serial())
+        response = qmp.cmd("device_add", {"driver": "usb-mouse", "bus": "xhci.0", "id": "mouse1"})
+        assert "return" in response, response
+        assert base.wait_for_serial("Hot-plug enumerado", timeout=12, offset=pos)[0]
+        after_usb = v73.parse_used_frames(qmp)
+        assert before_usb == after_usb, (before_usb, after_usb)
+        print("[PASS] xHCI mouse reconnected, three DMA frames recovered and reused")
+
         # 4. Warmup run of /bin/v912_baremetal_ipc_probe.elf
         out1 = v73.run_cli_cmd(
             qmp,
@@ -147,6 +165,11 @@ def main() -> int:
         )
         assert "PASS 1/3" in out1 and "PASS 2/3" in out1 and "PASS 3/3" in out1, out1
         print("[PASS] Warmup run of /bin/v912_baremetal_ipc_probe.elf passed (3/3)")
+
+        hwmon = v73.run_cli_cmd(qmp, "cat /sys/fipsos/hwmon", "MSI_IRQs=", timeout=15.0)
+        irq_count = re.search(r"Intel HDA PCM[^\n]*MSI_IRQs=(\d+)", hwmon)
+        assert irq_count and int(irq_count[1]) > 0, hwmon
+        print(f"[PASS] HDA vector 0x47 delivered {irq_count[1]} interrupts")
 
         # 5. Steady-state run auditing UsedFr delta == +0 and QuarantinedFr == 0
         _ = v73.parse_used_frames(qmp)

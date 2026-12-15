@@ -26,7 +26,7 @@ pub(super) unsafe fn stop_port(port_mmio: VirtAddr) -> Result<(), &'static str> 
 }
 
 // Caller owns a stopped port with valid CLB and FB.
-unsafe fn enable_fis(port_mmio: VirtAddr) {
+pub(super) unsafe fn enable_fis(port_mmio: VirtAddr) {
     let ptr = (port_mmio + PORT_REG_CMD as u64) as *mut u32;
     core::ptr::write_volatile(ptr, core::ptr::read_volatile(ptr) | PORT_CMD_FRE);
 }

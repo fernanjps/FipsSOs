@@ -99,8 +99,16 @@ pub fn wait_irq_epoch(
             // SAFETY: Close the check-to-halt window. The BSP timer also wakes HLT on a missing MSI.
             unsafe { core::arch::asm!("cli", options(nostack, preserves_flags)); }
         }
+        let mut observed = prev_epoch;
         while !is_done() && !crate::time::tsc_expired(deadline_tsc) {
-            if can_irq_wait && epoch.load(Ordering::Acquire) == prev_epoch {
+            if can_irq_wait {
+                // A shared MSI (e.g. HDA capture vs playback) may wake us for
+                // another stream. Recheck once and return to interruptible HLT.
+                let current = epoch.load(Ordering::Acquire);
+                if current != observed {
+                    observed = current;
+                    continue;
+                }
                 // SAFETY: STI defers IRQ delivery through HLT. CLI closes the window after wake.
                 unsafe { core::arch::asm!("sti", "hlt", "cli", options(nostack, preserves_flags)); }
             } else {

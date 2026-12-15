@@ -26,6 +26,16 @@ run_v9101_matrix() {
         v96_alpine_netsurf v88_git_posix_compat v87_docker_firewall_panel v84_pty_termios_interactive
 }
 
+run_v9121_matrix() {
+    run_matrix v9121 v912_baremetal_hda_ipc v911_linux_concurrency_elf v910_net_tcp_posix \
+        v99_storage_vfs_posix v96_alpine_netsurf v87_docker_firewall_panel v85_desktop_pty_hda
+}
+
+if [[ "${1:-}" == "--v9121-matrix" ]]; then
+    run_v9121_matrix
+    exit 0
+fi
+
 run_v9111_matrix() {
     run_matrix v9111 v911_linux_concurrency_elf v910_net_tcp_posix v99_storage_vfs_posix \
         v98_mm_fd_hardening v97_security_ring0_hardening v96_alpine_netsurf \
@@ -42,23 +52,30 @@ if [[ "${1:-}" == "--v9101-matrix" ]]; then
     exit 0
 fi
 
-make qa-fast > build/v9111_qa_fast.log 2>&1
+# Includes v9121_host_san and the Rust production-module suite.
+make qa-fast > build/v9121_qa_fast.log 2>&1
 if [[ "${1:-}" == "--fast" ]]; then
-    tail -n 25 build/v9111_qa_fast.log
+    tail -n 25 build/v9121_qa_fast.log
     exit 0
 fi
 
-make -j4 PROFILE=release usb-slim > build/v9111_usb_slim.log 2>&1
-tar tf build/initramfs.tar > build/v9111_slim_entries.log
-if grep -E 'probe|sample_tool|avatar_cpp|fips_sdk_demo|c_std_app|benchmark_simd' build/v9111_slim_entries.log; then exit 1; fi
-make -j4 PROFILE=release usb > build/v9111_usb_release.log 2>&1
-tar tf build/initramfs.tar > build/v9111_full_entries.log
-grep -qx bin/v99_storage_vfs_probe.elf build/v9111_full_entries.log
-make netsurf_disk > build/v9111_netsurf_disk.log 2>&1
+make -j4 PROFILE=release usb-slim > build/v9121_usb_slim.log 2>&1
+tar tf build/initramfs.tar > build/v9121_slim_entries.log
+if grep -E 'probe|sample_tool|avatar_cpp|fips_sdk_demo|c_std_app|benchmark_simd' build/v9121_slim_entries.log; then exit 1; fi
+make -j4 PROFILE=release usb > build/v9121_usb_release.log 2>&1
+tar tf build/initramfs.tar > build/v9121_full_entries.log
+grep -qx bin/v99_storage_vfs_probe.elf build/v9121_full_entries.log
+make netsurf_disk > build/v9121_netsurf_disk.log 2>&1
 export PROFILE=release
-grep -qx bin/v910_net_posix_probe.elf build/v9111_full_entries.log
+grep -qx bin/v910_net_posix_probe.elf build/v9121_full_entries.log
+if [[ "${1:-}" == "--v9121" ]]; then
+    grep -qx bin/v912_baremetal_ipc_probe.elf build/v9121_full_entries.log
+    run_v9121_matrix
+    echo "[PASS] v9.12.1 release matrix (7/7)"
+    exit 0
+fi
 if [[ "${1:-}" == "--v9111" ]]; then
-    grep -qx bin/v911_linux_concurrency_probe.elf build/v9111_full_entries.log
+    grep -qx bin/v911_linux_concurrency_probe.elf build/v9121_full_entries.log
     run_v9111_matrix
     echo "[PASS] v9.11.1 release matrix (9/9)"
     exit 0

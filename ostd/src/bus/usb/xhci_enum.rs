@@ -110,6 +110,7 @@ impl XhciHidSlot {
             return None;
         }
         let len = usize::from(ep.max_packet) - residual;
+        if len > out.len() { self.retiring = true; return None; }
         fence(Ordering::Acquire);
         core::ptr::copy_nonoverlapping(self.data_virt() as *const u8, out.as_mut_ptr(), len);
         Some(len)
@@ -159,12 +160,14 @@ impl XhciRingCtx {
             if ev.kind() == TRB_TYPE_CMD_COMPLETION && ev.parameter == trb {
                 true
             } else {
-                on_event(ev);
+                if ev.kind() == TRB_TYPE_CMD_COMPLETION { on_event(ev); }
                 false
             }
         });
         let Some(event) = event else {
-            self.stalled = true;
+            // Disable owns only the retiring slot. Keep its DMA pinned and
+            // leave active HID/MSC transfer rings running on a missing reply.
+            if opcode != TRB_TYPE_DISABLE_SLOT { self.stalled = true; }
             return Err("timeout esperando Command Completion");
         };
         let returned = event.slot();
@@ -172,7 +175,7 @@ impl XhciRingCtx {
             return Err("comando rechazado por xHCI");
         }
         if returned == 0 || returned > self.max_slots || (slot != 0 && returned != slot) {
-            self.stalled = true;
+            if opcode != TRB_TYPE_DISABLE_SLOT { self.stalled = true; }
             return Err("Command Completion con Slot ID invalido");
         }
         Ok(returned)
@@ -189,6 +192,9 @@ unsafe fn wait_event(ctx: &mut XhciRingCtx, mut matches: impl FnMut(&Event) -> b
             ctx.events.acknowledge(ctx.ir0);
             if matches(&event) {
                 return Some(event);
+            }
+            if matches!(event.kind(), TRB_TYPE_PORT_STATUS_CHANGE | TRB_TYPE_TRANSFER_EVENT) {
+                ctx.events.defer(event);
             }
             continue;
         }
@@ -234,6 +240,7 @@ unsafe fn reset_root_port(opbase: VirtAddr, port: u8) -> Result<u8, &'static str
 }
 
 unsafe fn control(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, setup: u64, data_len: u16) -> Result<(), &'static str> {
+    if data_len > 2048 { return Err("datos de control demasiado largos"); }
     let data = slot.data_phys();
     let trt = if data_len > 0 { 3 << 16 } else { 0 };
     let setup_trb = slot.ep0.stage(setup, 8, (TRB_TYPE_SETUP << 10) | trt | (1 << 6));
@@ -342,6 +349,7 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
 
     control(ctx, slot, (8u64 << 48) | 0x0100_0680, 8)?;
     if speed == 1 {
+        fence(Ordering::Acquire);
         let packet = u32::from(core::ptr::read_volatile((slot.data_virt() + 7) as *const u8));
         if !matches!(packet, 8 | 16 | 32 | 64) {
             return Err("bMaxPacketSize0 invalido");
@@ -354,6 +362,7 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
         }
     }
     control(ctx, slot, (9u64 << 48) | 0x0200_0680, 9)?;
+    fence(Ordering::Acquire);
     let descriptor = slot.data_virt() as *const u8;
     let total = u16::from_le_bytes([core::ptr::read_volatile(descriptor.add(2)),
         core::ptr::read_volatile(descriptor.add(3))]);
@@ -378,6 +387,7 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
 
         core::ptr::write_bytes(input as *mut u8, 0, slot.input.size_bytes());
         core::ptr::write_volatile((input + 4) as *mut u32, 1 | (1 << endpoint.dci));
+        fence(Ordering::Acquire);
         core::ptr::copy_nonoverlapping(slot.output.vaddr() as *const u8, slot_ctx as *mut u8, ctx.ctx_size);
         let dw0 = core::ptr::read_volatile(slot_ctx as *const u32);
         core::ptr::write_volatile(slot_ctx as *mut u32, (dw0 & !(0x1f << 27)) | (u32::from(endpoint.dci) << 27));
@@ -427,6 +437,7 @@ unsafe fn configure_msc_endpoints(
         (input + 4) as *mut u32,
         1 | (1 << msc_ep.bulk_out_dci) | (1 << msc_ep.bulk_in_dci),
     );
+    fence(Ordering::Acquire);
     core::ptr::copy_nonoverlapping(slot.output.vaddr() as *const u8, slot_ctx as *mut u8, ctx.ctx_size);
     let dw0 = core::ptr::read_volatile(slot_ctx as *const u32);
     core::ptr::write_volatile(slot_ctx as *mut u32, (dw0 & !(0x1f << 27)) | (u32::from(max_dci) << 27));
@@ -469,6 +480,11 @@ pub(super) unsafe fn enumerate_port(
     let speed = reset_root_port(ctx.opbase, port)?;
     let mut slot = XhciHidSlot::allocate(port, ctx.dma_limit)?;
     let id = ctx.command(0, TRB_TYPE_ENABLE_SLOT, 0)?;
+    if slots.iter().chain(quarantined_slots.iter()).any(|s| s.slot_id == id)
+        || msc_slot.iter().chain(quarantined_msc.iter()).any(|m| m.slot_id == id)
+    {
+        return Err("Slot ID en uso o aislado");
+    }
     slot.slot_id = id;
     core::ptr::write_volatile((ctx.dcbaa_vaddr + u64::from(id) * 8) as *mut u64, slot.output.paddr());
     match configure_slot(ctx, &mut slot, speed) {

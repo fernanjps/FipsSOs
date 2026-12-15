@@ -18,6 +18,7 @@
 #define SYS_FIPS_CAP          501L
 #define FIPS_CAP_CREATE_VMO   1L
 #define FIPS_CAP_READ_VMO     2L
+#define FIPS_CAP_WRITE_VMO    3L
 #define FIPS_CAP_DUPLICATE    4L
 #define FIPS_CAP_CHAN_CREATE  5L
 #define FIPS_CAP_CHAN_SEND    6L
@@ -251,14 +252,37 @@ static int test_2_ipc_cycle_dup_and_bounds(void) {
     /* Self-transfer cycle (ha -> ha) and peer-transfer cycle (hb -> ha) must return -ELOOP (-40) */
     long self_rc = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CHAN_SEND, (long)pair[0], (long)pair[0], -1L, 0, 0);
     long peer_rc = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CHAN_SEND, (long)pair[0], (long)pair[1], -1L, 0, 0);
+    uint32_t other[2] = {0};
+    rc = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CHAN_CREATE, (long)other, 0, 0, 0, 0);
+    if (rc != 0) return fail("second channel", rc);
+    rc = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CHAN_SEND, pair[0], other[1], -1L, 0, 0);
+    if (rc != 0) return fail("acyclic transfer", rc);
+    rc = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CHAN_SEND, other[0], pair[1], -1L, 0, 0);
+    if (rc != -ELOOP) return fail("indirect channel cycle", rc);
+    (void)raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CLOSE, other[0], 0, 0, 0, 0);
     (void)raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CLOSE, (long)pair[0], 0, 0, 0, 0);
     (void)raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CLOSE, (long)pair[1], 0, 0, 0, 0);
     if (self_rc != -ELOOP) return fail("self-channel transfer did not return -ELOOP", self_rc);
     if (peer_rc != -ELOOP) return fail("peer-channel transfer did not return -ELOOP", peer_rc);
 
+    /* Exercise full words and each possible tail through the real DMA VMO. */
+    long dma = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CREATE_VMO, 4096, RIGHT_READ | RIGHT_WRITE, 0, 0, 0);
+    if (dma <= 0) return fail("DMA VMO create", dma);
+    unsigned char src[48], dst[48];
+    for (unsigned i = 0; i < sizeof src; ++i) src[i] = (unsigned char)(17 * i + 3);
+    for (long n = 1; n <= 32; ++n) {
+        memset(dst, 0xa5, sizeof dst);
+        rc = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_WRITE_VMO, dma, (long)(src + 1), n, 0, 0);
+        if (rc != n) return fail("DMA VMO write tail", rc);
+        rc = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_READ_VMO, dma, (long)(dst + 3), n, 0, 0);
+        if (rc != n || memcmp(src + 1, dst + 3, (size_t)n) || dst[2] != 0xa5 || dst[n + 3] != 0xa5)
+            return fail("DMA VMO read tail", rc);
+    }
+    raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CLOSE, dma, 0, 0, 0, 0);
+
     /* Verify clone_for_fork respects Rights::DUPLICATE */
-    const char *tag_dup = "V912_DUP_OK";
-    const char *tag_nodup = "V912_NODUP";
+    const char tag_dup[256] = "V912_DUP_OK";
+    const char tag_nodup[256] = "V912_NODUP";
     long h_dup = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CREATE_VMO, 4096,
                          (long)(RIGHT_READ | RIGHT_WRITE | RIGHT_DUPLICATE), (long)tag_dup, 0, 0);
     long h_nodup = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CREATE_VMO, 4096,

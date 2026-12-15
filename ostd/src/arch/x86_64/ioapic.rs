@@ -248,14 +248,14 @@ pub unsafe fn init_interrupt_controllers() {
         }
     }
 
-    if active_count > 0 {
+    let bsp_apic = super::smp::ensure_bsp_lapic_ready();
+    BSP_APIC_ID.store(bsp_apic, Ordering::Release);
+    // Never alias a high x2APIC ID to another CPU or use broadcast ID 255.
+    if active_count > 0 && bsp_apic != u8::MAX {
         // Mask ALL legacy 8259 PIC IRQs cleanly so delivery runs exclusively through APIC.
         outb(0x21, 0xFF);
         outb(0xA1, 0xFF);
         PIC8259_MASKED.store(true, Ordering::Release);
-
-        let bsp_apic = super::smp::ensure_bsp_lapic_ready();
-        BSP_APIC_ID.store(bsp_apic, Ordering::Release);
 
         let (timer_gsi, timer_flags) = resolve_isa_iso(&acpi, 0);
         let (kb_gsi, kb_flags) = resolve_isa_iso(&acpi, 1);
@@ -294,7 +294,7 @@ pub unsafe fn init_interrupt_controllers() {
         outb(0xA1, 0xEF);
         PIC8259_MASKED.store(false, Ordering::Release);
         IOAPIC_ACTIVE.store(false, Ordering::Release);
-        crate::early_println!("[ostd::ioapic] ACPI IOAPIC ausente; usando fallback 8259 PIC (0xF8/0xEF)");
+        crate::early_println!("[ostd::ioapic] IOAPIC sin destino valido; usando fallback 8259 PIC (0xF8/0xEF)");
     }
 
     init_hpet(&acpi);

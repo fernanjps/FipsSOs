@@ -534,6 +534,9 @@ pub fn has_pending_key() -> bool {
 pub fn wait_for_input_event() -> u8 {
     loop {
         crate::net::poll_network_and_remote_console();
+        if crate::scheduler::online_cpu_count() == 1 {
+            crate::bus::xhci::service_hotplug();
+        }
         crate::bus::xhci::poll_xhci_events();
         if let Some(ch) = try_pop_key_nonblocking() {
             return ch;

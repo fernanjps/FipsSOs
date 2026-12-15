@@ -44,6 +44,8 @@ pub(super) const SD_OFF_BDLPU: u64 = 0x1C;
 const HDA_MMIO_SIZE: usize = 0x4000;
 const DMA32_LIMIT: u64 = 1u64 << 32;
 pub(super) const PCM_DMA_BYTES: usize = 16 * 1024;
+/// Immutable, zero-filled tail to cover playback stop latency after IOC.
+pub(super) const PCM_SILENCE_BYTES: usize = 8192;
 pub(super) const FMT_48KHZ_16BIT_2CH: u16 = 0x0011;
 
 static HDA_IRQ_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -249,6 +251,7 @@ unsafe fn setup_corb_rirb(ctl: &mut HdaController) -> bool {
         if (mmio_r8(mmio, REG_CORBCTL) & 0x02) == 0 { break; }
         core::hint::spin_loop();
     }
+    if mmio_r8(mmio, REG_CORBCTL) & 2 != 0 { return false; }
     let corb_sz_reg = mmio_r8(mmio, REG_CORBSIZE);
     let Some((corb_code, _)) = negotiate_ring_size(corb_sz_reg) else { return false; };
     mmio_w8(mmio, REG_CORBSIZE, (corb_sz_reg & !0x03) | corb_code);
@@ -279,6 +282,7 @@ unsafe fn setup_corb_rirb(ctl: &mut HdaController) -> bool {
         if (mmio_r8(mmio, REG_RIRBCTL) & 0x02) == 0 { break; }
         core::hint::spin_loop();
     }
+    if mmio_r8(mmio, REG_RIRBCTL) & 2 != 0 { return false; }
     let rirb_sz_reg = mmio_r8(mmio, REG_RIRBSIZE);
     let Some((rirb_code, _)) = negotiate_ring_size(rirb_sz_reg) else { return false; };
     mmio_w8(mmio, REG_RIRBSIZE, (rirb_sz_reg & !0x03) | rirb_code);
@@ -362,8 +366,9 @@ unsafe fn read_conn_list(ctl: &mut HdaController, codec: u8, nid: u8, out: &mut 
             for shift in [0u32, 16u32] {
                 if i >= len || count >= out.len() { break; }
                 let v = ((entry >> shift) & 0xFFFF) as u16;
-                let target = (v & 0x7FFF) as u8;
-                if (v & 0x8000) != 0 && count > 0 {
+                let Ok(target) = u8::try_from(v & 0x7FFF) else { return 0; };
+                if (v & 0x8000) != 0 {
+                    if count == 0 || target <= out[count - 1] { return 0; }
                     let prev = out[count - 1];
                     for n in prev.saturating_add(1)..=target {
                         if count >= out.len() { break; }
@@ -381,7 +386,8 @@ unsafe fn read_conn_list(ctl: &mut HdaController, codec: u8, nid: u8, out: &mut 
                 if i >= len || count >= out.len() { break; }
                 let v = ((entry >> shift) & 0xFF) as u8;
                 let target = v & 0x7F;
-                if (v & 0x80) != 0 && count > 0 {
+                if (v & 0x80) != 0 {
+                    if count == 0 || target <= out[count - 1] { return 0; }
                     let prev = out[count - 1];
                     for n in prev.saturating_add(1)..=target {
                         if count >= out.len() { break; }
@@ -413,7 +419,7 @@ unsafe fn find_path_to_type(
     path: &mut [(u8, u8); 5],
     path_len: &mut usize,
 ) -> Option<u8> {
-    if depth >= 4 {
+    if depth >= 4 || path[..*path_len].iter().any(|&(n, _)| n == cur_nid) {
         return None;
     }
     let w = find_widget(widgets, cur_nid)?;
@@ -471,7 +477,7 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
     let fg_count = (sub & 0xFF) as u8;
 
     let mut afg_nid = 0u8;
-    for nid in fg_start..fg_start.saturating_add(fg_count) {
+    for nid in (fg_start..=u8::MAX).take(fg_count as usize).filter(|&n| n != 0) {
         let fg_type = send_verb(ctl, codec, nid, 0xF0005).unwrap_or(0) & 0xFF;
         if fg_type == 0x01 {
             afg_nid = nid;
@@ -492,8 +498,9 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
     let (mut best_out_pin, mut best_out_score) = (0u8, 0u8);
     let (mut best_in_pin, mut best_in_score) = (0u8, 0u8);
 
-    for nid in w_start..w_start.saturating_add(w_count) {
-        let wcaps = send_verb(ctl, codec, nid, 0xF0009).unwrap_or(0);
+    for nid in (w_start..=u8::MAX).take(usize::from(w_count).min(widgets.len())) {
+        if nid == 0 || nid == afg_nid { continue; }
+        let Some(wcaps) = send_verb(ctl, codec, nid, 0xF0009) else { continue; };
         let wtype = ((wcaps >> 20) & 0xF) as u8;
         let (mut pcaps, mut cfg_def) = (0u32, 0u32);
         if wtype == 0x0 && fallback_dac == 0 {
@@ -579,7 +586,9 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
         let _ = send_verb(ctl, codec, best_out_pin, 0x70500); // D0
         let _ = send_verb(ctl, codec, best_out_pin, pin_ctrl);
         unmute_output_amp(ctl, codec, best_out_pin, w.wcaps);
-        let _ = send_verb(ctl, codec, best_out_pin, 0x70C02); // EAPD Enable for speakers/headphones
+        if w.pcaps & (1 << 16) != 0 {
+            let _ = send_verb(ctl, codec, best_out_pin, 0x70C02);
+        }
     }
 
     // Activate EAPD on any additional connected speaker/headphone pins advertising EAPD capability.
@@ -631,7 +640,7 @@ pub fn init() {
         return;
     };
     // Enable MMIO Space first; Bus Master DMA is enabled only after controller reset (`L0-23`).
-    let _ = crate::bus::pcie::pci_set_command(dev, 1 << 1, 0);
+    if crate::bus::pcie::enable_mmio_space(dev) & 6 != 2 { return; }
     let Some(mmio) = crate::mm::vm_space::mmio::try_map_kernel_mmio(bar0_phys, HDA_MMIO_SIZE) else {
         crate::early_println!("[ostd::hda] Fallo al mapear MMIO BAR0={:#x}", bar0_phys);
         return;
@@ -655,7 +664,7 @@ pub fn init() {
         DmaBuffer::allocate_below(4096, dma_limit, 1),
         DmaBuffer::allocate_below(4096, dma_limit, 1),
         DmaBuffer::allocate_below(4096, dma_limit, 1),
-        DmaBuffer::allocate_below(PCM_DMA_BYTES, dma_limit, 1),
+        DmaBuffer::allocate_below(PCM_DMA_BYTES + PCM_SILENCE_BYTES, dma_limit, 1),
         DmaBuffer::allocate_below(4096, dma_limit, 1),
         DmaBuffer::allocate_below(PCM_DMA_BYTES, dma_limit, 1),
     ) else {
@@ -664,7 +673,7 @@ pub fn init() {
     };
 
     // Enable Bus Master DMA strictly after controller reset.
-    let _ = crate::bus::pcie::pci_set_command(dev, (1 << 1) | (1 << 2), 0);
+    if crate::bus::pcie::enable_bus_master(dev) & 6 != 6 { return; }
 
     let mut ctl = HDA_CTRL.lock();
     ctl.mmio = mmio;
@@ -685,6 +694,7 @@ pub fn init() {
             }
         }
         if oss == 0 || !setup_corb_rirb(&mut ctl) {
+            crate::bus::pcie::pci_set_command(dev, 0, 4);
             crate::early_println!("[ostd::hda] Fallo al configurar CORB/RIRB o OSS=0");
             return;
         }

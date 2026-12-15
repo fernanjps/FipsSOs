@@ -35,6 +35,7 @@ struct LeaseTracker {
     epoch: u64,
     acquired_tick: u64,
     renew_xid: u32,
+    rebinding: bool,
     next_tx_tick: u64,
     renewals_ok: u64,
     t1_triggers: u64,
@@ -49,6 +50,7 @@ impl LeaseTracker {
             epoch: 0,
             acquired_tick: 0,
             renew_xid: 0,
+            rebinding: false,
             next_tx_tick: 0,
             renewals_ok: 0,
             t1_triggers: 0,
@@ -58,6 +60,8 @@ impl LeaseTracker {
 }
 
 static LEASE_TRACKER: SpinLock<LeaseTracker> = SpinLock::new(LeaseTracker::empty());
+// Serialize the handoff of RECEIVE without holding a spinlock over NIC work.
+static RENEWAL_POLL: crate::sync::IoMutex<()> = crate::sync::IoMutex::new(());
 static FOREGROUND_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[inline]
@@ -79,6 +83,7 @@ fn record_acquired_lease(config: NetConfig) {
     lt.config = config;
     lt.epoch = config_epoch();
     lt.acquired_tick = now;
+    lt.rebinding = false;
     lt.renew_xid = 0;
     lt.next_tx_tick = 0;
 }
@@ -176,6 +181,7 @@ impl Exchange {
             net.nic.mac_address()
         };
         {
+            let _handoff = RENEWAL_POLL.lock();
             if FOREGROUND_ACTIVE
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
@@ -312,6 +318,7 @@ impl Drop for Exchange {
 /// Non-blocking RFC 2131 `T1` (50%) renewal and `T2` (87.5%) rebinding poll invoked from
 /// `ostd::net::poll_network_and_remote_console()` without ever blocking the caller (`L0-27`).
 pub fn poll_lease_renewal() {
+    let Some(_handoff) = RENEWAL_POLL.try_lock() else { return; };
     if FOREGROUND_ACTIVE.load(Ordering::Acquire) {
         return;
     }
@@ -321,7 +328,8 @@ pub fn poll_lease_renewal() {
     if !lt.active {
         return;
     }
-    if config_epoch() != lt.epoch || current_config().mode != NetMode::Dhcp {
+    if config_epoch() != lt.epoch {
+        if let Some(mut rx) = RECEIVE.try_lock() { *rx = None; }
         lt.active = false;
         lt.renew_xid = 0;
         return;
@@ -335,21 +343,20 @@ pub fn poll_lease_renewal() {
 
     // 1. Check if a non-blocking renewal DHCPACK/DHCPNAK arrived.
     if lt.renew_xid != 0 {
-        let reply = RECEIVE
-            .try_lock()
-            .and_then(|mut rx| rx.as_mut().and_then(|r| r.reply.take()));
+        let Some(mut rx) = RECEIVE.try_lock() else { return; };
+        let reply = rx.as_mut().filter(|r| r.xid == lt.renew_xid).and_then(|r| r.reply.take());
+        if reply.is_some() { *rx = None; }
+        drop(rx);
         match reply {
             Some(Reply { kind: ReplyKind::Ack, config }) => {
                 let expected_epoch = lt.epoch;
+                lt.rebinding = false;
                 lt.config = config;
                 lt.acquired_tick = now;
                 lt.renew_xid = 0;
                 lt.next_tx_tick = 0;
                 lt.renewals_ok = lt.renewals_ok.saturating_add(1);
                 drop(lt);
-                if let Some(mut rx) = RECEIVE.try_lock() {
-                    *rx = None;
-                }
                 if apply_config_if_current(config, Some(expected_epoch)) {
                     let new_epoch = config_epoch();
                     if let Some(mut lt2) = LEASE_TRACKER.try_lock() {
@@ -368,9 +375,6 @@ pub fn poll_lease_renewal() {
                 lt.active = false;
                 lt.renew_xid = 0;
                 drop(lt);
-                if let Some(mut rx) = RECEIVE.try_lock() {
-                    *rx = None;
-                }
                 return;
             }
             _ => {}
@@ -388,7 +392,9 @@ pub fn poll_lease_renewal() {
     }
 
     // 2. Rate-limited non-blocking DHCPREQUEST transmission (every 5 s = 500 ticks).
-    if lt.next_tx_tick != 0 && now < lt.next_tx_tick {
+    // Short leases must reach broadcast T2 even if the T1 retry is not due.
+    let entering_t2 = phase == LeasePhase::RebindingT2 && !lt.rebinding;
+    if !entering_t2 && lt.next_tx_tick != 0 && now < lt.next_tx_tick {
         return;
     }
     let rebinding = phase == LeasePhase::RebindingT2;
@@ -402,20 +408,16 @@ pub fn poll_lease_renewal() {
         return;
     };
     let xid = if lt.renew_xid != 0 { lt.renew_xid } else { next_xid(mac) };
-    lt.renew_xid = xid;
-    lt.next_tx_tick = now.saturating_add(500);
-    drop(lt);
 
     let selection = Selection::Renew(cfg, rebinding);
-    if let Some(mut rx) = RECEIVE.try_lock() {
-        if !FOREGROUND_ACTIVE.load(Ordering::Acquire) {
-            *rx = Some(Receive { xid, mac, selection, reply: None });
-        } else {
-            return;
-        }
-    } else {
-        return;
-    }
+    let Some(mut rx) = RECEIVE.try_lock() else { return; };
+    if rx.as_ref().is_some_and(|r| r.reply.is_some()) { return; }
+    *rx = Some(Receive { xid, mac, selection, reply: None });
+    drop(rx);
+    lt.renew_xid = xid;
+    lt.rebinding = rebinding;
+    lt.next_tx_tick = now.saturating_add(500);
+    drop(lt);
 
     let payload = packet::request(xid, mac, 0, selection);
     let dst_ip = if rebinding || cfg.dhcp_server == [0; 4] {

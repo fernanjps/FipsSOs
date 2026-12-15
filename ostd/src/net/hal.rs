@@ -125,15 +125,14 @@ impl ActiveNic {
 
     #[inline]
     pub fn send_frame(&mut self, frame: &[u8]) -> bool {
-        if !super::firewall::inspect_eth_tx_frame(frame) {
-            return false;
-        }
-        match self {
+        // Publish state only for accepted TX, before releasing the NIC lock.
+        let sent = match self {
             Self::None => false,
             Self::E1000(c) => c.transmit_frame(frame),
             Self::R8169(c) => c.transmit_frame(frame),
             Self::Rtl8139(c) => c.transmit_frame(frame),
-        }
+        };
+        sent && super::firewall::inspect_eth_tx_frame(frame)
     }
 
     #[inline]

@@ -2,7 +2,7 @@
 
 //! Host unit tests for FipSOs v9.12 (Layer 0 audit closure — direct production module coverage):
 //!   1. `ostd/src/bus/pcie_ids.rs`: `e1000` Device ID allowlist and rejection of 64-bit `BAR5`.
-//!   2. `ostd/src/bus/usb/hid.rs`: 3/4/5/8-byte Boot/Extended mouse reports + `CapsLock`/`NumLock`.
+//!   2. `ostd/src/bus/usb/hid.rs`: 3..=8-byte Boot/Extended mouse reports + `CapsLock`/`NumLock`.
 //!   3. `ostd/src/net/firewall.rs`: `default_deny` policy + 5-tuple outbound `conntrack` + TTL.
 //!   4. `ostd/src/net/dhcp/lease.rs`: RFC 2131 `T1` (50%) / `T2` (87.5%) / `Expired` lease phases.
 //!   5. `kernel_objects/src/{handle,channel,executor}.rs`: `Channel` `Arc` cycle rejection,
@@ -100,15 +100,19 @@ pub mod thread {
 pub mod vmo {
     pub struct Vmo;
 }
-pub mod service {
-    pub struct ServiceListener;
-}
+#[allow(dead_code)]
+#[path = "kernel_objects/src/service.rs"]
+pub mod service;
 
 // --- Direct imports of real production kernel source files ---
 
 #[path = "ostd/src/bus/pcie_ids.rs"]
 mod pcie_ids;
 
+#[allow(dead_code)]
+#[path = "ostd/src/net/ipv4.rs"]
+mod config;
+mod test_v9121_dhcp;
 #[path = "ostd/src/net/dhcp/lease.rs"]
 mod dhcp_lease;
 
@@ -216,6 +220,10 @@ fn usb_hid_mouse_3_to_8_bytes_and_keyboard_caps_num_lock() {
     assert_eq!(parse_hid_mouse_report(&[1, 2]), None);
 
     // 3-byte Boot mouse report (no wheel).
+    for n in 3..=8 {
+        let m = parse_hid_mouse_report(&[5, 0x80, 0x7f, 0xff, 1, 2, 3, 4][..n]).unwrap();
+        assert_eq!((m.buttons, m.dx, m.dy, m.wheel), (5, -128, 127, if n == 3 { 0 } else { -1 }));
+    }
     let m3 = parse_hid_mouse_report(&[0x01, 0x0A, 0xFE]).expect("3-byte mouse");
     assert_eq!((m3.buttons, m3.dx, m3.dy, m3.wheel), (1, 10, -2, 0));
 
@@ -414,4 +422,166 @@ fn executor_deduplicates_wakes_and_bounds_run_until_idle() {
     let ran_round2 = exec.run_until_idle();
     assert_eq!(ran_round2, 50);
     assert_eq!(exec.active_task_count(), 0);
+}
+
+#[test]
+fn bridge_cycles_overlapping_ranges_and_bus_255() {
+    let mut walk = pcie_ids::BusWalk::new();
+    walk.push(0, 0);
+    assert_eq!(walk.pop(), Some(0));
+    walk.push(1, 255);
+    for id in 1..=255 {
+        assert_eq!(walk.pop(), Some(id));
+        walk.push(0, id);
+        walk.push(id, 255);
+    }
+    assert_eq!(walk.pop(), None);
+}
+
+#[path = "ostd/src/bus/usb/msc/cdb.rs"]
+mod cdb;
+
+#[test]
+fn scsi_rw_at_lba_and_block_count_boundaries() {
+    let last = u64::from(u32::MAX);
+    for write in [false, true] {
+        let (short, len) = cdb::encode_scsi_rw_cdb(write, last, 1, false);
+        assert_eq!((short[0], len), (if write { 0x2a } else { 0x28 }, 10));
+        assert_eq!(&short[2..6], &[255; 4]);
+        for (lba, blocks, force) in [(last, 2, false), (1, 65536, false),
+                                     (u64::MAX - 1, 1, false), (1, 1, true)] {
+            let (long, len) = cdb::encode_scsi_rw_cdb(write, lba, blocks, force);
+            assert_eq!((long[0], len), (if write { 0x8a } else { 0x88 }, 16));
+            assert_eq!(&long[2..10], &lba.to_be_bytes());
+            assert_eq!(&long[10..14], &blocks.to_be_bytes());
+        }
+    }
+}
+
+#[test]
+fn conntrack_evicts_oldest_unrefreshed_flow_then_expires() {
+    firewall::reset_rules();
+    firewall::set_default_allow(false);
+    let (local, peer) = ([10, 0, 2, 15], [10, 0, 2, 2]);
+    let reply = |p| firewall::evaluate_ipv4_rx_flow(IPPROTO_UDP, peer, local, Some(53), Some(p));
+    for p in 1000..=1128 {
+        arch::idt::MOCK_TICKS.store(u64::from(p), Ordering::Release);
+        if p == 1128 { assert!(reply(1000)); }
+        assert!(firewall::evaluate_ipv4_tx(IPPROTO_UDP, local, peer, Some(p), Some(53)));
+    }
+    assert_eq!(firewall::snapshot().conntrack_entries, 128);
+    assert!(reply(1000) && !reply(1001) && reply(1128));
+    arch::idt::MOCK_TICKS.store(1129 + CONNTRACK_TTL_TICKS, Ordering::Release);
+    assert_eq!(firewall::snapshot().conntrack_entries, 0);
+    // Missing ICMP identifiers are not echo replies, even when ID zero was used.
+    assert!(firewall::evaluate_ipv4_tx(IPPROTO_ICMP, local, peer, Some(0), Some(0)));
+    assert!(!firewall::evaluate_ipv4_rx_flow(IPPROTO_ICMP, peer, local, None, None));
+    for port in 2000..2256 {
+        firewall::evaluate_ipv4_tx(IPPROTO_UDP, local, peer, Some(port), Some(53));
+    }
+    for port in 2000..2256 { assert_eq!(reply(port), port >= 2128); }
+    assert!(!reply(1128));
+    firewall::reset_rules();
+}
+
+#[test]
+fn handle_wrap_skips_null_and_live_entries() {
+    let mut t = HandleTable::new();
+    let original = DummyObj::new();
+    let first = t.try_insert(original.clone(), Rights::ALL).unwrap();
+    t.set_next_for_test(u32::MAX);
+    assert_eq!(t.duplicate(first, Rights::READ).unwrap().raw(), u32::MAX);
+    assert_eq!(t.duplicate(first, Rights::READ).unwrap().raw(), 2);
+    assert_eq!(t.get(first, Rights::ALL).unwrap().koid(), original.koid());
+}
+
+#[test]
+fn channel_drop_releases_only_unread_inbound_bytes() {
+    use channel::{global_channel_bytes_in_flight as bytes, MessagePacket};
+    let start = bytes();
+    let (a, b) = Channel::create_pair();
+    for n in [7, 13, 65536] {
+        a.write_msg(MessagePacket::new(vec![1; n], vec![])).unwrap();
+    }
+    b.write_msg(MessagePacket::new(vec![2; 5], vec![])).unwrap();
+    assert_eq!(bytes(), start + 65561);
+    assert_eq!(b.try_read_msg().unwrap().unwrap().data.len(), 7);
+    assert_eq!(bytes(), start + 65554);
+    drop(b);
+    assert_eq!(bytes(), start + 5);
+    assert_eq!(a.write_msg(MessagePacket::new(vec![3; 9], vec![])), Err(ChannelError::PeerClosed));
+    assert_eq!(bytes(), start + 5);
+    drop(a);
+    assert_eq!(bytes(), start);
+}
+
+#[test]
+fn three_channel_cycle_preserves_sender_handle() {
+    let mut t = HandleTable::new();
+    let (a, ar) = Channel::create_pair();
+    let (b, br) = Channel::create_pair();
+    let (c, cr) = Channel::create_pair();
+    let ha = t.try_insert(ar, Rights::ALL).unwrap();
+    let hb = t.try_insert(br, Rights::ALL).unwrap();
+    let hc = t.try_insert(cr, Rights::ALL).unwrap();
+    a.send_transferred(&mut t, vec![], &[(hb, None)]).unwrap();
+    b.send_transferred(&mut t, vec![], &[(hc, None)]).unwrap();
+    assert_eq!(c.send_transferred(&mut t, vec![], &[(ha, None)]),
+        Err(ChannelTransferError::Channel(ChannelError::SelfTransferCycle)));
+    assert!(t.get(ha, Rights::ALL).is_ok());
+}
+
+#[test]
+fn listener_permissions_quota_and_pending_cycle() {
+    use service::{ServiceError, ServiceListener as L, MAX_REGISTERED_SERVICES, MAX_SERVICE_BACKLOG};
+    for name in ["sys.test", "kernel.test", "fipsos.wm.test"] {
+        assert_eq!(L::register_with_authority(name, false).unwrap_err(), ServiceError::AccessDenied);
+    }
+    let listeners: Vec<_> = (0..MAX_REGISTERED_SERVICES).map(|i| {
+        L::register_with_authority(&format!("app{i}"), false).unwrap()
+    }).collect();
+    assert_eq!(L::register("extra").unwrap_err(), ServiceError::RegistryFull);
+    let clients: Vec<_> = (0..MAX_SERVICE_BACKLOG).map(|i| L::connect("app0", i as u64).unwrap()).collect();
+    assert_eq!(L::connect("app0", 99).unwrap_err(), ServiceError::QueueFull);
+    let mut t = HandleTable::new();
+    let h = t.try_insert(listeners[0].clone(), Rights::TRANSFER).unwrap();
+    assert_eq!(clients[0].send_transferred(&mut t, vec![], &[(h, None)]),
+        Err(ChannelTransferError::Channel(ChannelError::SelfTransferCycle)));
+    assert_eq!(listeners[0].try_accept().unwrap().1, 0);
+    drop(t);
+    drop(listeners);
+    assert!(L::register("extra").is_ok());
+}
+
+#[test]
+fn executor_caps_combined_poll_rounds() {
+    let mut exec = Executor::new();
+    for _ in 0..3 {
+        exec.spawn(async { for _ in 0..400 { executor::yield_now().await; } });
+    }
+    assert_eq!(exec.run_until_idle(), MAX_POLLS_PER_RUN);
+    assert_eq!(exec.run_until_idle(), 3 * 401 - MAX_POLLS_PER_RUN);
+}
+
+#[test]
+fn opposite_channel_transfers_cannot_both_publish() {
+    use std::sync::Barrier;
+    for _ in 0..16 {
+        let (a, ar) = Channel::create_pair();
+        let (b, br) = Channel::create_pair();
+        let gate = Barrier::new(2);
+        let send = |ch: &Channel, obj: &Arc<Channel>| {
+            let mut t = HandleTable::new();
+            let h = t.try_insert(obj.clone(), Rights::TRANSFER).unwrap();
+            gate.wait();
+            ch.send_transferred(&mut t, vec![], &[(h, None)])
+        };
+        std::thread::scope(|scope| {
+            let one = scope.spawn(|| send(&a, &br));
+            let two = send(&b, &ar);
+            let one = one.join().unwrap();
+            let cycle = Err(ChannelTransferError::Channel(ChannelError::SelfTransferCycle));
+            assert!((one.is_ok() && two == cycle) || (one == cycle && two.is_ok()));
+        });
+    }
 }

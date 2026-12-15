@@ -15,6 +15,7 @@ use crate::sync::SpinLock;
 use super::xhci_enum::{port_status, XhciRingCtx};
 
 mod bot;
+mod cdb;
 mod scsi;
 pub use bot::{run_bot_self_test as bot_self_test, BotSelfTestReport};
 use super::xhci_regs::*;

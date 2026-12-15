@@ -7,8 +7,7 @@ use crate::sync::SpinLock;
 
 const PCI_CONFIG_ADDRESS: u16 = 0x0CF8;
 const PCI_CONFIG_DATA: u16 = 0x0CFC;
-const MAX_MCFG_SEGMENTS: usize = 8;
-const MAX_EXTRA_BUS_MAPS: usize = 32;
+pub(super) const MAX_MCFG_SEGMENTS: usize = 8;
 
 #[derive(Clone, Copy, Default)]
 pub struct EcamSegment {
@@ -18,18 +17,10 @@ pub struct EcamSegment {
     pub end_bus: u8,
 }
 
-#[derive(Clone, Copy, Default)]
-struct ExtraBusMap {
-    segment: u16,
-    bus: u8,
-    virt: u64,
-}
-
 struct EcamTables {
     segments: [EcamSegment; MAX_MCFG_SEGMENTS],
     seg_count: usize,
-    extra_maps: [ExtraBusMap; MAX_EXTRA_BUS_MAPS],
-    extra_count: usize,
+    extra_maps: [[u64; 256]; MAX_MCFG_SEGMENTS],
 }
 
 impl EcamTables {
@@ -37,8 +28,7 @@ impl EcamTables {
         Self {
             segments: [EcamSegment { base_addr: 0, segment: 0, start_bus: 0, end_bus: 0 }; MAX_MCFG_SEGMENTS],
             seg_count: 0,
-            extra_maps: [ExtraBusMap { segment: 0, bus: 0, virt: 0 }; MAX_EXTRA_BUS_MAPS],
-            extra_count: 0,
+            extra_maps: [[0; 256]; MAX_MCFG_SEGMENTS],
         }
     }
 }
@@ -127,20 +117,13 @@ fn bus_ecam_virt_seg(segment: u16, bus: u8) -> u64 {
         if again != 0 {
             return again;
         }
-    } else {
-        for m in &tables.extra_maps[..tables.extra_count] {
-            if m.segment == segment && m.bus == bus {
-                return m.virt;
-            }
-        }
     }
-    let Some(seg) = tables.segments[..tables.seg_count]
-        .iter()
-        .copied()
-        .find(|s| s.segment == segment && bus >= s.start_bus && bus <= s.end_bus)
-    else {
-        return 0;
-    };
+    let Some(index) = tables.segments[..tables.seg_count].iter()
+        .position(|s| s.segment == segment && bus >= s.start_bus && bus <= s.end_bus)
+    else { return 0; };
+    let cached = tables.extra_maps[index][bus as usize];
+    if cached != 0 { return cached; }
+    let seg = tables.segments[index];
     // PCI Firmware Spec: MCFG base_addr corresponds to bus 0 of the segment group.
     let Some(bus_phys) = seg.base_addr.checked_add(u64::from(bus) << 20) else {
         return 0;
@@ -150,10 +133,8 @@ fn bus_ecam_virt_seg(segment: u16, bus: u8) -> u64 {
     };
     if segment == 0 {
         BUS_ECAM_VIRT[bus as usize].store(virt, Ordering::Release);
-    } else if tables.extra_count < MAX_EXTRA_BUS_MAPS {
-        let idx = tables.extra_count;
-        tables.extra_maps[idx] = ExtraBusMap { segment, bus, virt };
-        tables.extra_count += 1;
+    } else {
+        tables.extra_maps[index][bus as usize] = virt;
     }
     virt
 }

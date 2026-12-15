@@ -110,7 +110,7 @@ pub fn init() {
     };
 
     // Enable MMIO Space only before disabling CC.EN so residual UEFI DMA cannot run.
-    let _ = enable_mmio_space(pci_dev);
+    if enable_mmio_space(pci_dev) & 6 != 2 { return; }
     let mmio_base = map_kernel_mmio(bar0_phys, NVME_MMIO_SIZE);
 
     // SAFETY: Accessing valid mapped NVMe BAR0 MMIO aperture.
@@ -157,6 +157,7 @@ pub fn init() {
     if unsafe { mmio_read32(mmio_base, REG_CSTS) } & 1 != 0 { return; }
     // Enable Bus Master DMA strictly after controller reset (`CSTS.RDY == 0`).
     let pci_cmd = enable_bus_master(pci_dev);
+    if pci_cmd & 6 != 6 { return; }
     crate::early_println!(
         "[ostd::storage::nvme] Dispositivo PCIe NVMe detectado en {:02x}:{:02x}.{} (Vendor={:#06x} Device={:#06x}, CMD={:#06x}) BAR0={:#x}",
         pci_dev.bus, pci_dev.device, pci_dev.function, pci_dev.vendor_id, pci_dev.device_id, pci_cmd, bar0_phys

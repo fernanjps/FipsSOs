@@ -727,6 +727,15 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 - **Sonda, Pruebas Host, Sincronización `9.12.0-FipSOs` y Verificación E2E:**
   - Añadidas pruebas unitarias Rust en host `test_v912_host.rs` (`v912_host_san` en `make qa-fast`) ejercitando directamente los módulos reales (`pcie_ids.rs`, `usb/hid.rs`, `net/firewall.rs`, `dhcp/lease.rs`, `handle.rs`, `channel.rs`, `executor.rs`), sonda `/bin/v912_baremetal_ipc_probe.elf` (excluida de `usb-slim`) y suite E2E `test_v912_baremetal_hda_ipc.py` en QEMU SMP (`PROFILE=release`) con `intel-hda` + `hda-duplex` + `qemu-xhci` + `usb-kbd` + `usb-mouse`.
 
+### FipSOs v9.12.1 — Cierre de auditoría de Capa 0 e IPC
+
+- El arranque, `uname -r`, el framebuffer, el escritorio, el Panel Web, el instalador y Limine anuncian `9.12.1-FipSOs`.
+- HDA comprueba la parada del DMA antes de limpiar los descriptores. El recorrido de widgets descarta conexiones fuera de rango. xHCI valida la apertura BAR0 y conserva eventos ajenos durante las esperas. La enumeración en caliente se realiza fuera del sondeo de entrada.
+- PCIe recorre los puentes con una pila explícita y un conjunto de buses visitados por segmento. Se comprueba el reinicio antes de habilitar Bus Master. La reserva de las pilas de cada AP se revierte si falla una asignación. Los destinos físicos de interrupción de ocho bits se validan antes de usarlos.
+- El firewall registra transmisiones aceptadas por la NIC y rota los empates al expulsar flujos. DHCP coordina las renovaciones con la negociación manual y respeta la transición a T2 en concesiones cortas.
+- IPC detecta ciclos a través de varios canales y conexiones de servicio pendientes. El ejecutor respeta el presupuesto total por ronda. La sonda de Ring 3 comprueba `-ELOOP` y copias de 1 a 32 bytes sobre un VMO DMA.
+- El [informe de auditoría](AUDIT_v9.12.1.md) describe las pruebas de host, la matriz QEMU SMP y los límites de la verificación. El cierre se reproduce con `bash tools/run_qa.sh --v9121`.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)

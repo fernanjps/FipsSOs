@@ -204,7 +204,7 @@ impl Driver {
             if fault {
                 break;
             }
-            let Some(event) = self.disable_event.take().or_else(|| dma.rings.events.pop()) else { break; };
+            let Some(event) = self.disable_event.take().or_else(|| dma.rings.events.next_for_drain()) else { break; };
             match event.kind() {
                 TRB_TYPE_CMD_COMPLETION => {
                     if let Some(pending) = self.disable.as_ref().filter(|p| p.trb == event.parameter) {
@@ -350,30 +350,57 @@ impl Driver {
                 self.disable = Some(PendingDisable {
                     slot: slot.slot_id, trb, deadline: crate::time::tsc_deadline_ms(XHCI_TX_TIMEOUT_MS),
                 });
-            } else if self.pending_hotplug_mask != 0 && !dma.rings.stalled {
-                let bit = self.pending_hotplug_mask.trailing_zeros() as u8;
-                self.pending_hotplug_mask &= !(1u64 << bit);
-                let port = bit + 1;
-                let already_bound = dma.slots.iter().any(|s| s.port_num == port && !s.retiring)
-                    || dma.msc.as_ref().is_some_and(|m| m.port_num == port && !m.retiring);
-                if !already_bound && port <= controller.max_ports && (port_status(op, port) & PORTSC_CCS) != 0 {
-                    let prev_slots = dma.slots.len();
-                    let had_msc = dma.msc.is_some();
-                    if enumerate_port(
-                        &mut dma.rings, port, &mut dma.slots, &mut dma.msc,
-                        &mut dma.quarantined_slots, &mut dma.quarantined_msc,
-                    ).is_ok() {
-                        controller.active_ports = controller.active_ports.saturating_add(1);
-                        for slot in &mut dma.slots[prev_slots..] {
-                            slot.arm(dma.rings.dbbase);
-                        }
-                        if !had_msc && dma.msc.is_some() {
-                            msc::publish_online();
-                        }
-                        crate::early_println!("[ostd::bus::xhci] Hot-plug enumerado en Puerto {}", port);
+            }
+        }
+    }
+
+    unsafe fn service_hotplug(&mut self) {
+        let controller = &mut self.controller;
+        let Some(dma) = controller.dma.as_mut() else { return; };
+        if controller.halted || self.disable.is_some() || dma.rings.stalled
+            || dma.slots.iter().any(|s| s.retiring)
+            || dma.msc.as_ref().is_some_and(|m| m.retiring)
+        {
+            return;
+        }
+        let op = dma.rings.opbase;
+        if self.pending_hotplug_mask != 0 {
+            let bit = self.pending_hotplug_mask.trailing_zeros() as u8;
+            self.pending_hotplug_mask &= !(1u64 << bit);
+            let port = bit + 1;
+            let already_bound = dma.slots.iter().any(|s| s.port_num == port && !s.retiring)
+                || dma.msc.as_ref().is_some_and(|m| m.port_num == port && !m.retiring);
+            let isolated = dma.quarantined_slots.iter().any(|s| s.port_num == port)
+                || dma.quarantined_msc.iter().any(|m| m.port_num == port);
+            if !isolated && !already_bound && port <= controller.max_ports && (port_status(op, port) & PORTSC_CCS) != 0 {
+                let prev_slots = dma.slots.len();
+                let had_msc = dma.msc.is_some();
+                if enumerate_port(
+                    &mut dma.rings, port, &mut dma.slots, &mut dma.msc,
+                    &mut dma.quarantined_slots, &mut dma.quarantined_msc,
+                ).is_ok() {
+                    controller.active_ports = controller.active_ports.saturating_add(1);
+                    for slot in &mut dma.slots[prev_slots..] {
+                        slot.arm(dma.rings.dbbase);
                     }
+                    if !had_msc && dma.msc.is_some() {
+                        msc::publish_online();
+                    }
+                    crate::early_println!("[ostd::bus::xhci] Hot-plug enumerado en Puerto {}", port);
                 }
             }
+        }
+    }
+}
+
+/// Port resets and control transfers may wait. Run only from a background
+/// context, never from the bounded keyboard/mouse/network event drain.
+pub(crate) fn service_hotplug() {
+    if !USB_INITIALIZED.load(Ordering::Acquire) { return; }
+    let Some(_drain) = DRAIN.try_lock() else { return; };
+    if let Some(mut guard) = DRIVER.try_lock() {
+        if let Some(driver) = guard.as_mut() {
+            unsafe { driver.service_hotplug(); }
         }
     }
 }

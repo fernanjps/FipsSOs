@@ -423,6 +423,10 @@ def main() -> int:
         delta_web = used_after_web - used_before_web
         print(f"[INFO] UsedFr across Web Panel API operations: {used_before_web} -> {used_after_web} (delta={delta_web:+d})")
         assert delta_web == 0, f"Frame leak in Web Panel container/firewall API! delta={delta_web}"
+        out = v73.run_cli_cmd(qmp, "cat /proc/meminfo", "QuarantinedFr:", timeout=15.0)
+        quarantine = re.search(r"QuarantinedFr:\s+(\d+)", out)
+        assert quarantine and int(quarantine[1]) == 0, out
+        print("[PASS] QuarantinedFr = 0")
         print("[PASS] ALL FipSOs v8.7.1 E2E CHECKS PASSED (UsedFr delta = +0 frames)")
         return 0
     finally:

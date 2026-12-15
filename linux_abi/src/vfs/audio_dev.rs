@@ -42,14 +42,15 @@ pub fn hda_hwmon_summary() -> alloc::string::String {
     let state = hda_status_label();
     let (vol, muted) = ostd::bus::intel_hda::mixer_state();
     alloc::format!(
-        "{} (48000Hz S16LE 2ch, vol={}%, mute={}, DAC={}, PinOut={}, frames={}, LPIB={})",
+        "{} (48000Hz S16LE 2ch, vol={}%, mute={}, DAC={}, PinOut={}, frames={}, LPIB={}) MSI_IRQs={}",
         state,
         vol,
         if muted { "ON" } else { "OFF" },
         info.dac_nid,
         info.pin_nid,
         info.frames_played,
-        info.last_lpib
+        info.last_lpib,
+        ostd::bus::intel_hda::msi_irq_count()
     )
 }
 

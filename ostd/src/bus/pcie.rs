@@ -110,11 +110,16 @@ pub(crate) const fn decode_mmio_bar(low: u32, high: u32) -> Option<u64> {
     decode_bar(0, low, Some(high))
 }
 
-fn scan_bus_recursive(segment: u16, bus: u8, visited: &mut [bool; 256], out: &mut Vec<PciDevice>) {
-    if visited[bus as usize] {
-        return;
+use super::pcie_ids::BusWalk;
+
+fn scan_bus_recursive(segment: u16, root: u8, visited: &mut BusWalk, out: &mut Vec<PciDevice>) {
+    visited.push(root, root);
+    while let Some(bus) = visited.pop() {
+        scan_one_bus(segment, bus, visited, out);
     }
-    visited[bus as usize] = true;
+}
+
+fn scan_one_bus(segment: u16, bus: u8, visited: &mut BusWalk, out: &mut Vec<PciDevice>) {
     for device in 0u8..32 {
         let vendor_f0 = super::ecam::cfg_read_u16_seg(segment, bus, device, 0, 0x00);
         if vendor_f0 == 0xFFFF {
@@ -146,14 +151,7 @@ fn scan_bus_recursive(segment: u16, bus: u8, visited: &mut [bool; 256], out: &mu
                 let sec_bus = super::ecam::cfg_read_u8_seg(segment, bus, device, function, 0x19);
                 let sub_bus = super::ecam::cfg_read_u8_seg(segment, bus, device, function, 0x1A);
                 if sec_bus != 0 && sec_bus != bus {
-                    scan_bus_recursive(segment, sec_bus, visited, out);
-                    if sub_bus >= sec_bus {
-                        for b in sec_bus..=sub_bus {
-                            if !visited[b as usize] {
-                                scan_bus_recursive(segment, b, visited, out);
-                            }
-                        }
-                    }
+                    visited.push(sec_bus, sub_bus.max(sec_bus));
                 }
             }
         }
@@ -168,7 +166,7 @@ fn cached_pci_devices() -> Vec<PciDevice> {
     let mut devices = Vec::new();
     let (segments, seg_count) = super::ecam::mcfg_segments();
     if seg_count == 0 {
-        let mut visited = [false; 256];
+        let mut visited = BusWalk::new();
         let root_hdr = pci_read_u8(0, 0, 0, 0x0E);
         if (root_hdr & 0x80) == 0 {
             scan_bus_recursive(0, 0, &mut visited, &mut devices);
@@ -180,17 +178,19 @@ fn cached_pci_devices() -> Vec<PciDevice> {
             }
         }
     } else {
+        let mut walks: [_; super::ecam::MAX_MCFG_SEGMENTS] = core::array::from_fn(|_| BusWalk::new());
         for seg in &segments[..seg_count] {
-            let mut visited = [false; 256];
+            let index = segments[..seg_count].iter().position(|s| s.segment == seg.segment).unwrap();
+            let visited = &mut walks[index];
             let root_hdr = super::ecam::cfg_read_u8_seg(seg.segment, seg.start_bus, 0, 0, 0x0E);
             if seg.start_bus == 0 && (root_hdr & 0x80) != 0 {
                 for func in 0u8..8 {
                     if super::ecam::cfg_read_u16_seg(seg.segment, 0, 0, func, 0x00) != 0xFFFF {
-                        scan_bus_recursive(seg.segment, func, &mut visited, &mut devices);
+                        scan_bus_recursive(seg.segment, func, visited, &mut devices);
                     }
                 }
             } else {
-                scan_bus_recursive(seg.segment, seg.start_bus, &mut visited, &mut devices);
+                scan_bus_recursive(seg.segment, seg.start_bus, visited, &mut devices);
             }
         }
     }
@@ -326,10 +326,10 @@ pub fn probe_mmio_bar_size(bus: u8, device: u8, function: u8, bar_idx: u8) -> Op
         if mask32 == 0 { 0 } else { u64::from((!mask32).wrapping_add(1)) }
     };
     pci_write_u32(bus, device, function, 0x04, u32::from(orig_cmd));
-    if size == 0 {
+    if !size.is_power_of_two() || size > usize::MAX as u64 {
         None
     } else {
-        Some((size.clamp(4096, 16 * 1024 * 1024)) as usize)
+        Some(size as usize)
     }
 }
 
@@ -542,7 +542,10 @@ pub fn probe_all_usb_controllers() -> Vec<DiscoveredUsbDevice> {
     for_each_pci_func(|dev| {
         if dev.class_code == PCI_CLASS_SERIAL_BUS && dev.subclass == PCI_SUBCLASS_USB {
             if let Some(bar0_phys) = read_mmio_bar0(dev.bus, dev.device, dev.function) {
-                let bar0_size = probe_mmio_bar_size(dev.bus, dev.device, dev.function, 0).unwrap_or(0x10000);
+                if enable_mmio_space(dev) & 6 != 2 { return false; }
+                let Some(bar0_size) = probe_mmio_bar_size(dev.bus, dev.device, dev.function, 0) else {
+                    return false;
+                };
                 let pci_cmd = pci_read_u16(dev.bus, dev.device, dev.function, 0x04);
                 list.push(DiscoveredUsbDevice {
                     dev,

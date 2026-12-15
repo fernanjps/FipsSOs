@@ -131,6 +131,7 @@ static int parse_port(const char *s, uint16_t *port_out) {
         *port_out = 0;
         return 1;
     }
+    if (*s < '0' || *s > '9') return 0;
     char *endp = NULL;
     unsigned long v = strtoul(s, &endp, 10);
     if (!endp || *endp != '\0' || v == 0 || v > 65535UL) return 0;

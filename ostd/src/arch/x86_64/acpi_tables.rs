@@ -316,7 +316,9 @@ unsafe fn parse_mcfg(phys: u64, info: &mut AcpiInfo) {
         let segment = read_unaligned(base.add(off + 8) as *const u16);
         let start_bus = *base.add(off + 10);
         let end_bus = *base.add(off + 11);
-        if base_addr != 0 && end_bus >= start_bus {
+        if base_addr != 0 && base_addr & 0xfffff == 0 && end_bus >= start_bus
+            && base_addr.checked_add((u64::from(end_bus) + 1) << 20).is_some()
+        {
             let idx = info.mcfg_count as usize;
             if idx < info.mcfg_segments.len() {
                 info.mcfg_segments[idx] = McfgSegment {

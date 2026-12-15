@@ -189,6 +189,7 @@ pub fn ap_worker_loop(cpu_id: u32) -> ! {
         if idx == 1 {
             crate::net::poll_network_and_remote_console();
             super::daemon::poll_registered_executor();
+            crate::bus::usb::xhci::service_hotplug();
         }
         let processed_rings = crate::ipc::poll_active_rings();
         if processed_rings > 0 {

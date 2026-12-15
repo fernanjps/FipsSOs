@@ -107,12 +107,22 @@ impl ServiceListener {
             .get(name)
             .ok_or(ServiceError::NotFound)?;
         let mut q = queue.lock();
-        if q.pending.len() >= MAX_SERVICE_BACKLOG {
+        if q.pending.len() >= MAX_SERVICE_BACKLOG || q.pending.try_reserve(1).is_err() {
             return Err(ServiceError::QueueFull);
         }
         let (server_ch, client_ch) = Channel::create_service_pair(Self::is_gui_service(name));
         q.pending.push_back((server_ch, peer_pid));
         Ok(client_ch)
+    }
+
+    pub(crate) fn visit_pending<E>(
+        &self,
+        mut visit: impl FnMut(Arc<dyn KernelObject>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for (ch, _) in &self.queue.lock().pending {
+            visit(ch.clone())?;
+        }
+        Ok(())
     }
 
     /// Non-blocking dequeue of an inbound client `(server_channel, client_pid)` connection.

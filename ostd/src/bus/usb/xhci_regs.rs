@@ -3,7 +3,7 @@
 use core::sync::atomic::{fence, Ordering};
 use crate::mm::VirtAddr;
 
-pub const XHCI_MMIO_SIZE: usize = 0x10000;
+pub const XHCI_MAX_MMIO_SIZE: usize = 16 * 1024 * 1024;
 
 // Capability Register Offsets
 pub const REG_CAP_VER: u64 = 0x00;
@@ -172,11 +172,29 @@ pub(super) struct EventRing {
     phys: u64,
     index: usize,
     cycle: u32,
+    deferred: alloc::collections::VecDeque<Event>,
 }
 
 impl EventRing {
-    pub const fn new(virt: VirtAddr, phys: u64) -> Self {
-        Self { virt, phys, index: 0, cycle: 1 }
+    pub fn new(virt: VirtAddr, phys: u64) -> Result<Self, &'static str> {
+        // One outstanding HID TRB per port and one coalesced change per port.
+        let mut deferred = alloc::collections::VecDeque::new();
+        deferred.try_reserve_exact(128).map_err(|_| "sin cola de eventos xHCI")?;
+        Ok(Self { virt, phys, index: 0, cycle: 1, deferred })
+    }
+
+    pub fn defer(&mut self, ev: Event) {
+        if ev.kind() == TRB_TYPE_PORT_STATUS_CHANGE {
+            let port = (ev.parameter >> 24) & 255;
+            if !(1..=64).contains(&port) || self.deferred.iter().any(|e| {
+                e.kind() == ev.kind() && (e.parameter >> 24) & 255 == port
+            }) { return; }
+        }
+        if self.deferred.len() < 128 { self.deferred.push_back(ev); }
+    }
+
+    pub unsafe fn next_for_drain(&mut self) -> Option<Event> {
+        self.deferred.pop_front().or_else(|| self.pop())
     }
 
     #[inline]
