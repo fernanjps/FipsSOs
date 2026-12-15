@@ -191,8 +191,13 @@ pub(super) fn check_access_resolved(resolved: &str, mode: u64, follow_final: boo
         Err(e) => return e,
     };
     if (mode & W_OK) != 0 {
-        if let Err(e) = super::sandbox::check_write_path_sandbox(resolved) {
-            return e;
+        let ctr_wl_connect = resolved == crate::container_runtime::PATH_WAYLAND_SOCK
+            && crate::vfs::unix_sock::is_bound_path(resolved)
+            && crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0;
+        if !ctr_wl_connect {
+            if let Err(e) = super::sandbox::check_write_path_sandbox(resolved) {
+                return e;
+            }
         }
         if crate::ext2::split_ext2_path(resolved).is_some() && crate::ext2::is_read_only() {
             return -30; // -EROFS

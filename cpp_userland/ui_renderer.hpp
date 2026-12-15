@@ -126,6 +126,7 @@ struct CompositorState {
     static constexpr int kWinCount       = kNativeWinCount + kMaxExtWins;
     FloatingWindow wins[kWinCount];
     int            z_order[kWinCount];
+    uint8_t        ext_owner[kMaxExtWins]; // 0=free, 1=fipsos.wm IPC, 2=Wayland
     int            dragging_win;
     int            drag_off_x;
     int            drag_off_y;

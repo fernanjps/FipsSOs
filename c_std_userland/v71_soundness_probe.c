@@ -110,11 +110,15 @@ static int test_caps_and_exec(void) {
     long h_xfer_src = cap_call(FIPS_CAP_CREATE_VMO, 4096,
                                RIGHT_READ | RIGHT_WRITE | RIGHT_TRANSFER | RIGHT_DUPLICATE,
                                (uint64_t)(uintptr_t)"FipSOs-v7.1-EXEC-CAP");
-    long h_drop = cap_call(FIPS_CAP_CREATE_VMO, 4096, RIGHT_READ, (uint64_t)(uintptr_t)"DROPME");
-    if (h_xfer_src <= 0 || h_drop <= 0) return 8;
+    long h_drop = cap_call(FIPS_CAP_CREATE_VMO, 4096, RIGHT_READ | RIGHT_DUPLICATE,
+                           (uint64_t)(uintptr_t)"DROPME");
+    long h_nodup = cap_call(FIPS_CAP_CREATE_VMO, 4096, RIGHT_READ | RIGHT_TRANSFER,
+                            (uint64_t)(uintptr_t)"NODUP!");
+    if (h_xfer_src <= 0 || h_drop <= 0 || h_nodup <= 0) return 8;
 
-    /* Attenuate over Channel to READ | TRANSFER (drop WRITE + DUPLICATE). */
-    if (cap_call(FIPS_CAP_CHAN_SEND, pair[0], (uint64_t)h_xfer_src, RIGHT_READ | RIGHT_TRANSFER) != 0)
+    /* Attenuate over Channel to READ | TRANSFER | DUPLICATE (drop WRITE; L0-33 requires DUPLICATE across fork). */
+    if (cap_call(FIPS_CAP_CHAN_SEND, pair[0], (uint64_t)h_xfer_src,
+                 RIGHT_READ | RIGHT_TRANSFER | RIGHT_DUPLICATE) != 0)
         return 9;
     if (cap_call(FIPS_CAP_READ_VMO, (uint64_t)h_xfer_src, (uint64_t)(uintptr_t)rbuf, 4) != EBADF_NEG)
         return 10;
@@ -126,12 +130,16 @@ static int test_caps_and_exec(void) {
     int pid = fork();
     if (pid < 0) return 12;
     if (pid == 0) {
+        char fbuf[8];
+        if (cap_call(FIPS_CAP_READ_VMO, (uint64_t)h_nodup, (uint64_t)(uintptr_t)fbuf, 6) != EBADF_NEG) {
+            _exit(14);
+        }
         char s_ok[24], s_drop[24];
         snprintf(s_ok, sizeof(s_ok), "%u", h_ok);
         snprintf(s_drop, sizeof(s_drop), "%ld", h_drop);
         char *argv[] = {"/bin/v71_soundness_probe", "--exec-child", s_ok, s_drop, NULL};
         char *envp[] = {"PATH=/bin", NULL};
-        /* FipSOs execve spawns the new image and returns its status once it exits. */
+        /* FipSOs execve replaces the forked child in-place. */
         long ex = execve("/bin/v71_soundness_probe", argv, envp);
         _exit(ex < 0 ? 99 : (int)(ex & 0xFF));
     }
@@ -146,6 +154,7 @@ static int test_caps_and_exec(void) {
     cap_call(FIPS_CAP_CLOSE, (uint64_t)h_src, 0, 0);
     cap_call(FIPS_CAP_CLOSE, (uint64_t)h_ro, 0, 0);
     cap_call(FIPS_CAP_CLOSE, (uint64_t)h_drop, 0, 0);
+    cap_call(FIPS_CAP_CLOSE, (uint64_t)h_nodup, 0, 0);
     cap_call(FIPS_CAP_CLOSE, (uint64_t)h_ok, 0, 0);
     cap_call(FIPS_CAP_CLOSE, pair[0], 0, 0);
     cap_call(FIPS_CAP_CLOSE, pair[1], 0, 0);
@@ -170,7 +179,8 @@ static int test_af_unix(void) {
     bad_msg.msg_iovlen = 3;
     bad_msg.msg_control = ctrl;
     bad_msg.msg_controllen = sizeof(ctrl);
-    if (raw_sys4(SYS_SENDMSG, sv[0], (long)(uintptr_t)&bad_msg, 0, 0) != EOPNOTSUPP_NEG)
+    /* Since v10.0 AF_UNIX supports SCM_RIGHTS; malformed cmsghdr bytes must fail with -EINVAL. */
+    if (raw_sys4(SYS_SENDMSG, sv[0], (long)(uintptr_t)&bad_msg, 0, 0) != EINVAL_NEG)
         return 22;
 
     bad_msg.msg_control = NULL;

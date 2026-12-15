@@ -338,6 +338,7 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
             is_dir: true,
             is_chr: false,
             is_lnk: false,
+            is_sock: false,
             size: 4096,
         });
     };
@@ -348,6 +349,7 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
             is_dir: false,
             is_chr: false,
             is_lnk: false,
+            is_sock: false,
             size: 0,
         });
     };
@@ -358,6 +360,7 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
             is_dir: false,
             is_chr: false,
             is_lnk: true,
+            is_sock: false,
             size: 0,
         });
     };

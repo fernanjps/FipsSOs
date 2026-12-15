@@ -60,7 +60,7 @@ static int valid_field(const char *value, size_t capacity) {
 static int cmd_run(int argc, char **argv) {
     const char *name = NULL, *hostname = NULL;
     uint32_t mem_mb = 0;
-    int tty_mode = 0, detached = 0, fb_mode = 0;
+    int tty_mode = 0, detached = 0, fb_mode = 0, wayland_mode = 0;
     struct container_bind_req binds[DOCKER_MAX_BINDS];
     int bind_cnt = 0;
     const char *cli_envs[12];
@@ -96,6 +96,8 @@ static int cmd_run(int argc, char **argv) {
             /* interactive stdin */
         } else if (!strcmp(argv[idx], "--fb")) {
             fb_mode = 1;
+        } else if (!strcmp(argv[idx], "--wayland")) {
+            wayland_mode = 1;
         } else {
             fprintf(stderr, "docker run: opcion desconocida '%s'\n", argv[idx]);
             return 1;
@@ -103,7 +105,7 @@ static int cmd_run(int argc, char **argv) {
         idx++;
     }
     if (idx >= argc) {
-        fprintf(stderr, "Uso: docker run [-d] [-t] [--fb] [--name N] [--mem MB] [-v H:C] [-e K=V] <imagen> [cmd...]\n");
+        fprintf(stderr, "Uso: docker run [-d] [-t] [--fb] [--wayland] [--name N] [--mem MB] [-v H:C] [-e K=V] <imagen> [cmd...]\n");
         return 1;
     }
 
@@ -198,6 +200,14 @@ static int cmd_run(int argc, char **argv) {
         meta.cmd[cur + alen] = '\0';
     }
     if (img_info.default_env[0]) copy_field(meta.env_blob, sizeof(meta.env_blob), img_info.default_env);
+    if (wayland_mode) {
+        if (append_env_item(meta.env_blob, sizeof(meta.env_blob), "XDG_RUNTIME_DIR=/run/user/0") < 0
+            || append_env_item(meta.env_blob, sizeof(meta.env_blob), "WAYLAND_DISPLAY=wayland-0") < 0) {
+            fprintf(stderr, "docker run: sin espacio para entorno Wayland\n");
+            ctl_call(&req, CTR_OP_REMOVE, (uint32_t)cid);
+            return 1;
+        }
+    }
     for (int e = 0; e < cli_env_cnt; e++) {
         if (append_env_item(meta.env_blob, sizeof(meta.env_blob), cli_envs[e]) < 0) {
             fprintf(stderr, "docker run: variables de entorno invalidas o demasiado largas\n");
@@ -213,7 +223,7 @@ static int cmd_run(int argc, char **argv) {
 
     struct container_ctl_req mreq;
     memset(&mreq, 0, sizeof(mreq));
-    mreq.mem_mb = (detached ? 1U : 0U) | (fb_mode ? 2U : 0U);
+    mreq.mem_mb = (detached ? 1U : 0U) | (fb_mode ? 2U : 0U) | (wayland_mode ? 4U : 0U);
     mreq.data_ptr = (uint64_t)(uintptr_t)&meta;
     long meta_rc = ctl_call(&mreq, CTR_OP_SET_META, (uint32_t)cid);
     if (meta_rc < 0) {
@@ -313,7 +323,7 @@ static int cmd_run(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("FipSOs v10.0.1 Container Engine (/bin/docker)\n"
+        printf("FipSOs v10.1.0 Container Engine (/bin/docker)\n"
                "Uso: docker <images | import TAR IMG | build -t IMG PATH | run [OPTS] IMG [CMD]\n"
                "             | ps [-a] | logs ID | exec ID CMD... | stop ID | rm [-f] ID | inspect ID>\n");
         return 1;

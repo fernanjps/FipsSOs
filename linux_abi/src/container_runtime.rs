@@ -17,8 +17,9 @@ pub use crate::container_binds::{
     resolve_bind_symlink_confined, validate_bind_pair,
 };
 pub(crate) use crate::container_binds::{
-    container_allows_fb, container_binds, is_fb_device_path, match_container_bind,
-    remap_container_bind, reverse_map_container_bind,
+    container_allows_fb, container_allows_wayland, container_binds, container_id_allows_wayland,
+    is_fb_device_path, match_container_bind, remap_container_bind, reverse_map_container_bind,
+    PATH_WAYLAND_SOCK,
 };
 pub use crate::container_lifecycle::{
     container_counts, drain_deferred_container_exits, lookup_log_path, make_short_id,
@@ -131,8 +132,9 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             };
             let detached = (param & 1) != 0;
             let allow_fb = (param & 2) != 0;
+            let allow_wayland = (param & 4) != 0;
             if !valid_env_blob(env_blob)
-                || param > 3
+                || param > 7
                 || (!log_path.is_empty()
                     && crate::vfs::links::reject_symlink_ancestors(log_path).is_err())
             {
@@ -140,6 +142,11 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             }
             if allow_fb {
                 if let Err(e) = crate::syscall::sandbox::check_raw_fb_sandbox() {
+                    return e;
+                }
+            }
+            if allow_wayland {
+                if let Err(e) = crate::syscall::sandbox::check_gui_sandbox() {
                     return e;
                 }
             }
@@ -164,6 +171,7 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             c.env_blob = String::from(env_blob);
             c.detached = detached;
             c.allow_fb_devices = allow_fb;
+            c.allow_wayland = allow_wayland;
             0
         }
         CTR_OP_STOP => {

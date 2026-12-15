@@ -12,6 +12,7 @@ pub struct DirEntryInfo {
     pub is_dir: bool,
     pub is_chr: bool,
     pub is_lnk: bool,
+    pub is_sock: bool,
     pub size: usize,
 }
 
@@ -108,6 +109,7 @@ impl CapabilityVfs {
                 is_dir: true,
                 is_chr: false,
                 is_lnk: false,
+                is_sock: false,
                 size: 4096,
             });
             entries.push(DirEntryInfo {
@@ -116,6 +118,7 @@ impl CapabilityVfs {
                 is_dir: true,
                 is_chr: false,
                 is_lnk: false,
+                is_sock: false,
                 size: 4096,
             });
             for pts_name in super::pty::active_pts_names() {
@@ -126,6 +129,7 @@ impl CapabilityVfs {
                     is_dir: false,
                     is_chr: true,
                     is_lnk: false,
+                    is_sock: false,
                     size: 0,
                 });
             }
@@ -149,6 +153,7 @@ impl CapabilityVfs {
                 is_dir: true,
                 is_chr: false,
                 is_lnk: false,
+                is_sock: false,
                 size: 4096,
             });
             entries.push(DirEntryInfo {
@@ -157,6 +162,7 @@ impl CapabilityVfs {
                 is_dir: true,
                 is_chr: false,
                 is_lnk: false,
+                is_sock: false,
                 size: 4096,
             });
             seen.insert(String::from("."));
@@ -170,6 +176,7 @@ impl CapabilityVfs {
                             is_dir: ee.is_dir,
                             is_chr: false,
                             is_lnk: ee.is_symlink,
+                            is_sock: false,
                             size: ee.size as usize,
                         });
                     }
@@ -192,6 +199,7 @@ impl CapabilityVfs {
                 is_dir: true,
                 is_chr: false,
                 is_lnk: false,
+                is_sock: false,
                 size: 4096,
             });
             entries.push(DirEntryInfo {
@@ -200,6 +208,7 @@ impl CapabilityVfs {
                 is_dir: true,
                 is_chr: false,
                 is_lnk: false,
+                is_sock: false,
                 size: 4096,
             });
             seen.insert(String::from("."));
@@ -225,6 +234,7 @@ impl CapabilityVfs {
                         is_dir: fe.is_dir,
                         is_chr: false,
                         is_lnk: false,
+                        is_sock: false,
                         size: fe.size as usize,
                     });
                 }
@@ -240,6 +250,7 @@ impl CapabilityVfs {
             is_dir: true,
             is_chr: false,
             is_lnk: false,
+            is_sock: false,
             size: 4096,
         });
         entries.push(DirEntryInfo {
@@ -248,6 +259,7 @@ impl CapabilityVfs {
             is_dir: true,
             is_chr: false,
             is_lnk: false,
+            is_sock: false,
             size: 4096,
         });
         seen.insert(String::from("."));
@@ -269,6 +281,7 @@ impl CapabilityVfs {
                         is_dir: true,
                         is_chr: false,
                         is_lnk: false,
+                        is_sock: false,
                         size: 4096,
                     });
                 }
@@ -287,6 +300,7 @@ impl CapabilityVfs {
                         is_dir: false,
                         is_chr: meta.is_device,
                         is_lnk: false,
+                        is_sock: false,
                         size: meta.file_size,
                     });
                 }
@@ -302,6 +316,44 @@ impl CapabilityVfs {
                     is_dir: false,
                     is_chr: false,
                     is_lnk: true,
+                    is_sock: false,
+                    size: 0,
+                });
+            }
+        }
+
+        for sock_name in super::unix_sock::list_bound_in_dir(&norm_dir) {
+            if seen.insert(sock_name.clone()) {
+                let child_path = join_child(&norm_dir, &sock_name);
+                entries.push(DirEntryInfo {
+                    name: sock_name,
+                    ino: super::links::path_inode(&child_path),
+                    is_dir: false,
+                    is_chr: false,
+                    is_lnk: false,
+                    is_sock: true,
+                    size: 0,
+                });
+            }
+        }
+
+        if let Some(cid) = norm_dir
+            .strip_prefix("/.fips-tmpfs/")
+            .and_then(|s| s.strip_suffix("/run/user/0"))
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            if crate::container_runtime::container_id_allows_wayland(cid)
+                && crate::syscall::sandbox::check_cap(kernel_objects::CAP_GUI).is_ok()
+                && super::unix_sock::is_bound_path(crate::container_runtime::PATH_WAYLAND_SOCK)
+                && seen.insert(String::from("wayland-0"))
+            {
+                entries.push(DirEntryInfo {
+                    name: String::from("wayland-0"),
+                    ino: super::links::path_inode(crate::container_runtime::PATH_WAYLAND_SOCK),
+                    is_dir: false,
+                    is_chr: false,
+                    is_lnk: false,
+                    is_sock: true,
                     size: 0,
                 });
             }

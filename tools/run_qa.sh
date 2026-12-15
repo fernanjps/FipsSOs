@@ -74,10 +74,20 @@ if [[ "${1:-}" == "--v1001-matrix" ]]; then
     exit 0
 fi
 
-# Includes v1001_host_san and the Rust production-module suite.
-make qa-fast > build/v1001_qa_fast.log 2>&1
+run_v101_matrix() {
+    run_matrix v101 v101_wayland_compositor v100_ipc_apk_git_disk \
+        v74_window_server_ipc v76_libfipsos_v2_decouple v96_alpine_netsurf
+}
+
+if [[ "${1:-}" == "--v101-matrix" ]]; then
+    run_v101_matrix
+    exit 0
+fi
+
+# Includes v101_host_san and the Rust production-module suite.
+make qa-fast > build/v101_qa_fast.log 2>&1
 if [[ "${1:-}" == "--fast" ]]; then
-    tail -n 25 build/v1001_qa_fast.log
+    tail -n 25 build/v101_qa_fast.log
     exit 0
 fi
 
@@ -90,6 +100,12 @@ grep -qx bin/v99_storage_vfs_probe.elf build/v1001_full_entries.log
 make netsurf_disk > build/v1001_netsurf_disk.log 2>&1
 export PROFILE=release
 grep -qx bin/v910_net_posix_probe.elf build/v1001_full_entries.log
+if [[ "${1:-}" == "--v101" ]]; then
+    grep -qx bin/v101_wayland_client_probe.elf build/v1001_full_entries.log
+    run_v101_matrix
+    echo "[PASS] v10.1 release matrix (5/5)"
+    exit 0
+fi
 if [[ "${1:-}" == "--v1001" ]]; then
     grep -qx bin/v100_ipc_modern_probe.elf build/v1001_full_entries.log
     run_v1001_matrix

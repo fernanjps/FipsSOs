@@ -1,0 +1,161 @@
+#pragma once
+#include "wl_proto.hpp"
+#include "wl_abi.hpp"
+#include "../ui_renderer.hpp"
+
+namespace fipsos::wl {
+
+constexpr int      kWlMaxClients        = 8;
+constexpr int      kWlMaxClientObjs     = 128;
+constexpr int      kWlMaxClientPools    = 16;
+constexpr int      kWlMaxClientBuffers  = 32;
+constexpr int      kWlMaxClientSurfaces = 8;
+constexpr uint32_t kWlRxBufCap          = 8192U;
+constexpr uint32_t kWlTxBufCap          = 8192U;
+constexpr uint32_t kWlMaxRxFds          = 32U;
+constexpr uint32_t kWlMaxTxFds          = 16U;
+
+struct WlObject {
+    uint32_t  id;
+    WlObjKind kind;
+    uint8_t   version;
+    int16_t   slot;
+};
+
+struct WlShmPool {
+    bool     active;
+    bool     destroyed;
+    int32_t  fd;
+    uint8_t* map_addr;
+    int32_t  size;
+    uint16_t buf_refs;
+};
+
+struct WlBuffer {
+    bool     active;
+    uint32_t obj_id;
+    int16_t  pool_idx;
+    int32_t  offset;
+    int32_t  width;
+    int32_t  height;
+    int32_t  stride;
+    uint32_t format;
+};
+
+struct WlSurface {
+    bool       active;
+    uint32_t   obj_id;
+    uint32_t   xdg_surface_id;
+    uint32_t   xdg_toplevel_id;
+    int16_t    cur_buf_idx;
+    int16_t    pending_buf_idx;
+    bool       has_pending_buf;
+    bool       pending_damage;
+    bool       pending_release;
+    bool       close_sent;
+    uint32_t   pending_frame_cb;
+    uint32_t   active_frame_cb;
+    int32_t    scale;
+    int        wid;
+    WlXdgState xdg;
+    char       title[48];
+    char       app_id[48];
+};
+
+struct WlClient {
+    bool      active;
+    bool      disconnecting;
+    int64_t   fd;
+    uint64_t  peer_pid;
+    uint32_t  rx_len;
+    uint32_t  tx_len;
+    uint32_t  rx_fd_cnt;
+    uint32_t  tx_fd_cnt;
+    uint8_t   rx_buf[kWlRxBufCap];
+    uint8_t   tx_buf[kWlTxBufCap];
+    int32_t   rx_fds[kWlMaxRxFds];
+    int32_t   tx_fds[kWlMaxTxFds];
+
+    uint32_t  pointer_id;
+    uint8_t   pointer_ver;
+    uint32_t  keyboard_id;
+    uint8_t   keyboard_ver;
+    uint32_t  output_id;
+    uint32_t  ptr_focus_surf;
+    uint32_t  kbd_focus_surf;
+
+    WlObject  objs[kWlMaxClientObjs];
+    WlShmPool pools[kWlMaxClientPools];
+    WlBuffer  buffers[kWlMaxClientBuffers];
+    WlSurface surfaces[kWlMaxClientSurfaces];
+};
+
+struct WlServerState {
+    int64_t  listen_fd;
+    uint32_t serial;
+    int      ptr_client;
+    int      ptr_surf;
+    WlClient clients[kWlMaxClients];
+};
+
+extern WlServerState g_wl;
+
+// Public compositor integration hooks
+void wl_server_init() noexcept;
+bool wl_server_poll() noexcept;
+void wl_server_shutdown() noexcept;
+bool wl_server_owns_wid(int wid) noexcept;
+void wl_server_draw_window(int wid, bool focused) noexcept;
+void wl_server_send_mouse(int wid, uint16_t kind, int mx, int my, uint8_t btns) noexcept;
+void wl_server_send_key(int wid, uint8_t key) noexcept;
+void wl_server_send_focus(int wid, bool focused) noexcept;
+bool wl_server_can_resize(int wid) noexcept;
+void wl_server_send_configure(int wid, uint16_t new_w, uint16_t new_h) noexcept;
+void wl_server_request_close(int wid) noexcept;
+void wl_server_kill_wid(int wid) noexcept;
+void wl_server_update_pointer_hover(int mx, int my) noexcept;
+
+// Internal wire / object / module helpers
+bool     wl_client_queue_msg(WlClient& c, const WlMsgBuilder& b, int32_t attach_fd = -1) noexcept;
+bool     wl_client_flush(WlClient& c) noexcept;
+int      wl_client_recv(WlClient& c) noexcept;
+int32_t  wl_client_pop_fd(WlClient& c) noexcept;
+uint32_t wl_next_serial() noexcept;
+void     wl_log(const char* msg) noexcept;
+
+WlObject* wl_find_obj(WlClient& c, uint32_t id) noexcept;
+bool      wl_add_obj(WlClient& c, uint32_t id, WlObjKind kind, uint8_t ver, int16_t slot) noexcept;
+void      wl_remove_obj(WlClient& c, uint32_t id, bool send_delete_id) noexcept;
+void      wl_send_error(WlClient& c, uint32_t obj_id, uint32_t code, const char* msg) noexcept;
+void      wl_disconnect_client(int cidx, const char* reason) noexcept;
+
+int  wl_alloc_ext_wid() noexcept;
+void wl_release_ext_wid(int wid) noexcept;
+bool wl_find_wid(int wid, int& out_cidx, int& out_sidx) noexcept;
+
+// wl_shm.cpp
+void wl_shm_send_formats(WlClient& c, uint32_t shm_id) noexcept;
+void wl_shm_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
+void wl_shm_pool_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
+void wl_buffer_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
+void wl_shm_release_all(WlClient& c) noexcept;
+
+// wl_xdg.cpp
+void wl_compositor_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
+void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd, bool& need_compose) noexcept;
+void wl_xdg_base_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
+void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
+void wl_xdg_toplevel_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd, bool& need_compose) noexcept;
+void wl_xdg_after_flip() noexcept;
+void wl_xdg_teardown_client(int cidx) noexcept;
+void wl_xdg_send_toplevel_configure(WlClient& c, WlSurface& s, int32_t w, int32_t h, bool activated) noexcept;
+void wl_xdg_send_close(WlClient& c, WlSurface& s) noexcept;
+
+// wl_input.cpp
+void wl_seat_send_announce(WlClient& c, uint32_t seat_id, uint8_t ver) noexcept;
+void wl_seat_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
+void wl_pointer_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
+void wl_keyboard_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
+void wl_input_on_client_teardown(int cidx) noexcept;
+
+} // namespace fipsos::wl

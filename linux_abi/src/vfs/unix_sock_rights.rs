@@ -4,6 +4,7 @@
 //! for `AF_UNIX` endpoints (`linux_abi::vfs::unix_sock_rights`).
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -304,4 +305,54 @@ pub fn poll_readiness(id: u64) -> (u32, [u64; 2]) {
 
 pub fn poll_mask(id: u64) -> u32 {
     poll_readiness(id).0
+}
+
+pub fn is_bound_path(path: &str) -> bool {
+    let key = super::unix_sock::UnixAddrKey::Path(String::from(path));
+    UNIX_BOUND.lock().contains_key(&key)
+}
+
+/// Returns the `S_IFSOCK` mode for a bound filesystem `AF_UNIX` path (lock order: `UNIX_SOCKETS` -> `UNIX_BOUND`).
+pub fn bound_path_mode(path: &str) -> Option<u32> {
+    let key = super::unix_sock::UnixAddrKey::Path(String::from(path));
+    let tbl = UNIX_SOCKETS.lock();
+    let id = UNIX_BOUND.lock().get(&key).copied()?;
+    Some(tbl.get(&id).map_or(0o140777, |e| e.mode))
+}
+
+/// Updates the permission bits of a bound filesystem `AF_UNIX` socket (`chmod`).
+pub fn set_bound_path_mode(path: &str, perm: u16) -> bool {
+    let key = super::unix_sock::UnixAddrKey::Path(String::from(path));
+    let mut tbl = UNIX_SOCKETS.lock();
+    let Some(id) = UNIX_BOUND.lock().get(&key).copied() else {
+        return false;
+    };
+    if let Some(entry) = tbl.get_mut(&id) {
+        entry.mode = 0o140000 | u32::from(perm & 0o7777);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn socket_mode(id: u64) -> u32 {
+    UNIX_SOCKETS.lock().get(&id).map_or(0o140777, |e| e.mode)
+}
+
+/// Lists direct child basenames of bound filesystem `AF_UNIX` sockets inside `dir_path`.
+pub fn list_bound_in_dir(dir_path: &str) -> Vec<String> {
+    let norm = super::dir::normalize_path(dir_path);
+    let bound = UNIX_BOUND.lock();
+    let mut out = Vec::new();
+    for key in bound.keys() {
+        if let super::unix_sock::UnixAddrKey::Path(p) = key {
+            if super::dir::path_parent(p) == norm.as_str() {
+                let leaf = super::dir::path_basename(p);
+                if !leaf.is_empty() {
+                    out.push(String::from(leaf));
+                }
+            }
+        }
+    }
+    out
 }

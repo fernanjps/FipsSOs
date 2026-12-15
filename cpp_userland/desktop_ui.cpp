@@ -13,6 +13,7 @@
 #include "ui_ipc_server.hpp"
 #include "ui_relief_fx.hpp"
 #include "ui_quick_carousel.hpp"
+#include "wayland/wl_server.hpp"
 
 namespace fipsos::ui {
 
@@ -273,6 +274,8 @@ void process_mouse_events() noexcept {
     const bool was_down   = (g_ui.prev_btns & MOUSE_BTN_LEFT) != 0U;
     const bool right_down = (ms.buttons & MOUSE_BTN_RIGHT) != 0U;
     const bool was_rdown  = (g_ui.prev_btns & MOUSE_BTN_RIGHT) != 0U;
+    const bool mid_down   = (ms.buttons & MOUSE_BTN_MIDDLE) != 0U;
+    const bool was_mdown  = (g_ui.prev_btns & MOUSE_BTN_MIDDLE) != 0U;
     g_ui.mouse_x    = ms.x;
     g_ui.mouse_y    = ms.y;
     g_ui.mouse_btns = ms.buttons;
@@ -280,7 +283,17 @@ void process_mouse_events() noexcept {
     g_ui.prev_btns  = ms.buttons;
 
     if (right_down && !was_rdown)     wm_handle_right_press(ms.x, ms.y);
-    else if (left_down && !was_down)  wm_handle_left_press(ms.x, ms.y);
+    else if (!right_down && was_rdown) {
+        const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
+        if (wl::wl_server_owns_wid(top_w) && g_ui.wins[top_w].open && !g_ui.wins[top_w].minimized) {
+            wl::wl_server_send_mouse(top_w, 5U /* RIGHT_UP */, ms.x, ms.y, ms.buttons);
+        }
+    } else if (mid_down != was_mdown) {
+        const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
+        if (wl::wl_server_owns_wid(top_w) && g_ui.wins[top_w].open && !g_ui.wins[top_w].minimized) {
+            wl::wl_server_send_mouse(top_w, mid_down ? 6U : 7U, ms.x, ms.y, ms.buttons);
+        }
+    } else if (left_down && !was_down)  wm_handle_left_press(ms.x, ms.y);
     else if (!left_down && was_down) {
         const int was_drag   = g_ui.dragging_win;
         const int was_resize = g_ui.resizing_win;
@@ -439,11 +452,12 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     }
 
     ipc_server_init();
+    wl::wl_server_init();
     relief_fx_init();
     quick_carousel_init();
     compose_all_to_backbuf();
     flip_full();
-    print_literal("[desktop_ui.elf] FipSOs v10.0.1 Split Dock Window Server Compositor (FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v10.1.0 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -463,6 +477,9 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
             check_standalone_esc();
         }
         if (!g_ui.should_exit && ipc_server_poll()) {
+            had_event = true;
+        }
+        if (!g_ui.should_exit && wl::wl_server_poll()) {
             had_event = true;
         }
         if (!g_ui.should_exit && pty_term_poll()) {
@@ -507,6 +524,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     quick_carousel_shutdown();
     relief_fx_shutdown();
     pty_term_shutdown();
+    wl::wl_server_shutdown();
     ipc_server_shutdown();
     log_dirty_telemetry();
     sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 0ULL);
@@ -518,7 +536,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     if (g_ui.ctl_fd >= 0)   sys_close(static_cast<uint64_t>(g_ui.ctl_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.0.1:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.1.0:/$\n");
     sys_exit(0);
 }
 

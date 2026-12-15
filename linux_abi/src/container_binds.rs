@@ -15,6 +15,8 @@ use crate::container_config::checked_absolute_path;
 use crate::syscall::GLOBAL_VFS;
 use crate::vfs::links::MAX_SYMLINK_DEPTH;
 
+pub const PATH_WAYLAND_SOCK: &str = "/run/user/0/wayland-0";
+
 pub(crate) fn path_suffix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     path.strip_prefix(prefix)
         .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
@@ -87,6 +89,28 @@ pub(crate) fn container_allows_fb(cid: u32, root: &str) -> bool {
     CONTAINERS.lock().slots.iter().any(|c| {
         c.active && !c.pending_remove && c.id == cid && c.allow_fb_devices && c.root_path == root
     })
+}
+
+/// Returns `true` when container `cid` opted into host Wayland socket bridging (`--wayland`).
+pub(crate) fn container_allows_wayland(cid: u32, root: &str) -> bool {
+    if cid == 0 {
+        return false;
+    }
+    CONTAINERS.lock().slots.iter().any(|c| {
+        c.active && !c.pending_remove && c.id == cid && c.allow_wayland && c.root_path == root
+    })
+}
+
+/// Returns `true` when container `cid` (regardless of caller root lookup) has `--wayland` enabled.
+pub(crate) fn container_id_allows_wayland(cid: u32) -> bool {
+    if cid == 0 {
+        return false;
+    }
+    CONTAINERS
+        .lock()
+        .slots
+        .iter()
+        .any(|c| c.active && !c.pending_remove && c.id == cid && c.allow_wayland)
 }
 
 /// Resolves `rel_tail` inside `host_root` allowing relative symlinks whose targets stay strictly

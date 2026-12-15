@@ -62,6 +62,7 @@ pub mod container {
         pub active: bool,
         pub pending_remove: bool,
         pub allow_fb_devices: bool,
+        pub allow_wayland: bool,
         pub id: u32,
         pub root_path: String,
         pub binds: Vec<BindMount>,

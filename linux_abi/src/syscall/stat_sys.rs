@@ -134,6 +134,13 @@ pub(super) fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, _fd: u64) -> St
     if node.eventfd.is_some() || node.timerfd.is_some() || node.signalfd.is_some() {
         return StatMeta::basic(DEV_DEVFS, 0o600, 0, node.open_desc_id() | (1 << 63), 0, 1);
     }
+    if let Some(uid) = node.unix_sock_id {
+        let mode = crate::vfs::unix_sock::socket_mode(uid);
+        return StatMeta::basic(DEV_RAM, mode, 0, 0x5000_0000_0000_0000u64 | uid, 0, 1);
+    }
+    if let Some(sid) = node.socket_id {
+        return StatMeta::basic(DEV_DEVFS, 0o140777, 0, 0x6000_0000_0000_0000u64 | sid, 0, 1);
+    }
     if node.pipe.is_some() {
         return StatMeta::basic(DEV_DEVFS, 0o010600, 0, node.open_desc_id() | (1 << 63), 0, 1);
     }
@@ -304,6 +311,10 @@ pub(super) fn query_stat_resolved(resolved: &str, follow_final: bool) -> Result<
     }
 
     let dev = dev_id_for_path(resolved);
+    if let Some(sock_mode) = crate::vfs::unix_sock::bound_path_mode(resolved) {
+        let ino = crate::vfs::links::path_inode(resolved);
+        return Ok(StatMeta::basic(dev, sock_mode, 0, ino, 0, 1));
+    }
     let vfs = GLOBAL_VFS.lock();
     if vfs.is_directory(resolved)
         || matches!(

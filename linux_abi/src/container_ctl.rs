@@ -165,6 +165,7 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
                 pending_remove: false,
                 detached: false,
                 allow_fb_devices: false,
+                allow_wayland: false,
                 mem_limit_pages,
                 used_pages: 0,
                 peak_pages: 0,

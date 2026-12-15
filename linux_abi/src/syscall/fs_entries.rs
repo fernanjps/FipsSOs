@@ -226,6 +226,8 @@ pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
             4 // DT_DIR
         } else if entry.is_lnk {
             10 // DT_LNK
+        } else if entry.is_sock {
+            12 // DT_SOCK
         } else if entry.is_chr {
             2 // DT_CHR
         } else {

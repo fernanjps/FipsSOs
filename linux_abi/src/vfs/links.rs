@@ -178,6 +178,8 @@ pub fn resolve_path_follow(
     let binds = crate::container_runtime::container_binds(cid, root_dir);
     let allow_fb = crate::container_runtime::container_allows_fb(cid, root_dir)
         && crate::syscall::sandbox::check_cap(kernel_objects::CAP_RAW_FB).is_ok();
+    let allow_wayland = crate::container_runtime::container_allows_wayland(cid, root_dir)
+        && crate::syscall::sandbox::check_cap(kernel_objects::CAP_GUI).is_ok();
     let map_bind = |virt: &str| -> Result<Option<String>, i64> {
         if cid != 0 && crate::container_runtime::is_fb_device_path(virt) {
             if !allow_fb {
@@ -192,6 +194,9 @@ pub fn resolve_path_follow(
         }
         if let Some(bound) = crate::container_runtime::remap_container_bind(&binds, virt) {
             return Ok(Some(bound));
+        }
+        if cid != 0 && virt == crate::container_runtime::PATH_WAYLAND_SOCK && allow_wayland {
+            return Ok(Some(String::from(virt)));
         }
         if cid != 0 && is_runtime_path(virt) {
             if virt == "/dev/shm/io_ring" { return Err(-13); }

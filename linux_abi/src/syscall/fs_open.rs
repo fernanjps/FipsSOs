@@ -21,6 +21,9 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
     if let Err(e) = super::sandbox::check_open_sandbox(resolved, flags) {
         return e;
     }
+    if crate::vfs::unix_sock::is_bound_path(resolved) {
+        return -6; // -ENXIO: cannot open an AF_UNIX socket via open(2)
+    }
     if let Some(mfd) = crate::vfs::procfs_pid::proc_memfd(resolved) {
         if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return -17; }
         if flags & O_NOFOLLOW != 0 { return -40; }

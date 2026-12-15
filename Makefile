@@ -5,7 +5,7 @@ PROFILE        ?= debug
 WITH_PROBES    ?= 1
 CARGO_FLAGS    := $(if $(filter release,$(PROFILE)),--release,)
 QA_PATH        := $(HOME)/.cargo/bin:/sbin:/usr/sbin:$(PATH)
-HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san v9111_host_san v9_11_host_san v912_host_san v9121_host_san v913_host_san v9131_host_san v100_host_san v1001_host_san
+HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san v9111_host_san v9_11_host_san v912_host_san v9121_host_san v913_host_san v9131_host_san v100_host_san v1001_host_san v101_host_san
 KERNEL_ELF     := target/$(TARGET)/$(PROFILE)/fipsos-kernel
 NPU_INFER_ELF  := target/$(TARGET)/$(PROFILE)/npu_infer
 
@@ -53,6 +53,8 @@ V911_PROBE_ELF := $(BUILD_DIR)/v911_linux_concurrency_probe.elf
 V912_PROBE_ELF := $(BUILD_DIR)/v912_baremetal_ipc_probe.elf
 V913_PROBE_ELF := $(BUILD_DIR)/v913_abi_closure_probe.elf
 V100_PROBE_ELF := $(BUILD_DIR)/v100_ipc_modern_probe.elf
+V101_PROBE_ELF := $(BUILD_DIR)/v101_wayland_client_probe.elf
+WAYLAND_SRCS   := cpp_userland/wayland/wl_wire.cpp cpp_userland/wayland/wl_server.cpp cpp_userland/wayland/wl_shm.cpp cpp_userland/wayland/wl_xdg.cpp cpp_userland/wayland/wl_input.cpp
 FIPS_FETCH_ELF := $(BUILD_DIR)/fips_fetch.elf
 FIPS_CC_ELF    := $(BUILD_DIR)/fips_cc.elf
 FIPS_BROWSER_ELF := $(BUILD_DIR)/fips_browser.elf
@@ -279,42 +281,30 @@ v9_11_host_san:
 
 v9121_host_san:
 	mkdir -p $(BUILD_DIR)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie \
-		-fsanitize=address,undefined -fno-omit-frame-pointer \
-		test_v9121_host.c -o $(BUILD_DIR)/test_v9121_host
-	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
-		$(BUILD_DIR)/test_v9121_host
-
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer test_v9121_host.c -o $(BUILD_DIR)/test_v9121_host
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v9121_host
 v912_host_san:
 	mkdir -p $(BUILD_DIR)
-	rustc --edition=2021 -D warnings --test test_v912_host.rs -o $(BUILD_DIR)/test_v912_host
-	$(BUILD_DIR)/test_v912_host --test-threads=1
-
+	rustc --edition=2021 -D warnings --test test_v912_host.rs -o $(BUILD_DIR)/test_v912_host && $(BUILD_DIR)/test_v912_host --test-threads=1
 v9131_host_san:
 	mkdir -p $(BUILD_DIR)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie \
-		-fsanitize=address,undefined -fno-omit-frame-pointer \
-		test_v9131_host.c -o $(BUILD_DIR)/test_v9131_host
-	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
-		$(BUILD_DIR)/test_v9131_host
-
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer test_v9131_host.c -o $(BUILD_DIR)/test_v9131_host
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v9131_host
 v913_host_san:
 	mkdir -p $(BUILD_DIR)
-	rustc --edition=2021 -D warnings --test test_v913_host.rs -o $(BUILD_DIR)/test_v913_host
-	$(BUILD_DIR)/test_v913_host --test-threads=1
-
+	rustc --edition=2021 -D warnings --test test_v913_host.rs -o $(BUILD_DIR)/test_v913_host && $(BUILD_DIR)/test_v913_host --test-threads=1
 v1001_host_san:
 	mkdir -p $(BUILD_DIR)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie \
-		-fsanitize=address,undefined -fno-omit-frame-pointer \
-		test_v1001_host.c -o $(BUILD_DIR)/test_v1001_host
-	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
-		$(BUILD_DIR)/test_v1001_host
-
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer test_v1001_host.c -o $(BUILD_DIR)/test_v1001_host
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1001_host
 v100_host_san:
 	mkdir -p $(BUILD_DIR)
-	rustc --edition=2021 -D warnings --test test_v100_host.rs -o $(BUILD_DIR)/test_v100_host
-	$(BUILD_DIR)/test_v100_host --test-threads=1
+	rustc --edition=2021 -D warnings --test test_v100_host.rs -o $(BUILD_DIR)/test_v100_host && $(BUILD_DIR)/test_v100_host --test-threads=1
+v101_host_san:
+	mkdir -p $(BUILD_DIR)
+	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -c cpp_userland/wayland/wl_wire.cpp -o $(BUILD_DIR)/v101_wl_wire_host.o
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer test_v101_host.c $(BUILD_DIR)/v101_wl_wire_host.o -o $(BUILD_DIR)/test_v101_host
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v101_host
 
 c_user: sdk_libs $(SDL12_FBDEV_SO)
 	mkdir -p $(BUILD_DIR)
@@ -365,6 +355,7 @@ ifeq ($(WITH_PROBES),1)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v912_baremetal_ipc_probe.c -o $(V912_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v913_abi_closure_probe.c -o $(V913_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v100_ipc_modern_probe.c -o $(V100_PROBE_ELF)
+	$(CC) $(CFLAGS) -Werror c_std_userland/v101_wayland_client_probe.c -o $(V101_PROBE_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -nostdlib c_std_userland/sample_tool.c -o $(SAMPLE_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -msse2 -nostdlib c_std_userland/benchmark_simd.c -o $(BENCHMARK_ELF)
 endif
@@ -380,7 +371,7 @@ cpp_user: sdk_libs
 	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/fips_hello_win.cpp $(LIBFIPSOS_WM_O) -o $(FIPS_HELLO_ELF)
 	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -Icpp_userland -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/fips_editor.cpp $(LIBFIPSOS_WM_O) -o $(FIPS_EDITOR_ELF)
 	$(CC) -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -no-pie -nostdlib -O2 -Wall -Wextra -Werror -Ilibs/libfipsos -T cpp_userland/linker_cpp_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 c_std_userland/fips_c_demo.c $(LIBFIPSOS_WM_O) -o $(FIPS_C_DEMO_ELF)
-	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -Ilibs/libfips_gfx -T cpp_userland/linker_desktop_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/desktop_ui.cpp cpp_userland/ui_renderer.cpp cpp_userland/ui_wallpaper.cpp cpp_userland/ui_split_dock.cpp cpp_userland/ui_relief_fx.cpp cpp_userland/ui_quick_carousel.cpp cpp_userland/ui_start_menu.cpp cpp_userland/ui_launcher_search.cpp cpp_userland/ui_app_manifest.cpp cpp_userland/ui_wm.cpp cpp_userland/ui_explorer.cpp cpp_userland/ui_explorer_sidebar.cpp cpp_userland/ui_apps.cpp cpp_userland/ui_live_monitor.cpp cpp_userland/ui_terminal.cpp cpp_userland/ui_pty_term.cpp cpp_userland/ui_login.cpp cpp_userland/ui_security.cpp cpp_userland/ui_ipc_server.cpp cpp_userland/ui_ipc_proto.cpp $(LIBFIPS_GFX_A) -o $(DESKTOP_UI_ELF)
+	$(CXX) $(CXXFLAGS) -Ilibs/libfipsos -Ilibs/libfips_gfx -T cpp_userland/linker_desktop_user.ld -Wl,--gc-sections,--strip-all,--build-id=none -Wl,-z,max-page-size=0x1000 cpp_userland/desktop_ui.cpp cpp_userland/ui_renderer.cpp cpp_userland/ui_wallpaper.cpp cpp_userland/ui_split_dock.cpp cpp_userland/ui_relief_fx.cpp cpp_userland/ui_quick_carousel.cpp cpp_userland/ui_start_menu.cpp cpp_userland/ui_launcher_search.cpp cpp_userland/ui_app_manifest.cpp cpp_userland/ui_wm.cpp cpp_userland/ui_explorer.cpp cpp_userland/ui_explorer_sidebar.cpp cpp_userland/ui_apps.cpp cpp_userland/ui_live_monitor.cpp cpp_userland/ui_terminal.cpp cpp_userland/ui_pty_term.cpp cpp_userland/ui_login.cpp cpp_userland/ui_security.cpp cpp_userland/ui_ipc_server.cpp cpp_userland/ui_ipc_proto.cpp $(WAYLAND_SRCS) $(LIBFIPS_GFX_A) -o $(DESKTOP_UI_ELF)
 	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_gfx -Ilibs/libfips_web -Icpp_userland cpp_userland/fips_browser.cpp cpp_userland/fips_browser_net.cpp cpp_userland/fips_browser_storage.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_WEB_A) $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_BROWSER_ELF)
 	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_gfx -Ilibs/libfips_media -Icpp_userland cpp_userland/fips_player.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_MEDIA_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_PLAYER_ELF)
 	$(CXX) -std=c++20 -D_DEFAULT_SOURCE -static -O2 -fno-exceptions -fno-rtti -fno-stack-protector -no-pie -Wall -Wextra -Werror -Ilibs/libfipsos -Ilibs/libfips_c -Ilibs/libfips_gfx -Icpp_userland cpp_userland/fips_imgview.cpp $(LIBFIPSOS_WM_O) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_IMGVIEW_ELF)
@@ -419,15 +410,15 @@ INITRAMFS_PROBE_ENTRIES := bin/avatar_cpp.elf bin/fips_sdk_demo.elf bin/c_std_ap
 	bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf \
 	bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf \
 	bin/v92_media_emu_probe.elf bin/v95_linux_bridge_probe.elf bin/v97_hardening_probe.elf bin/v98_mm_fd_probe.elf \
-	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/v911_linux_concurrency_probe.elf bin/v912_baremetal_ipc_probe.elf bin/v913_abi_closure_probe.elf bin/v100_ipc_modern_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf
+	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/v911_linux_concurrency_probe.elf bin/v912_baremetal_ipc_probe.elf bin/v913_abi_closure_probe.elf bin/v100_ipc_modern_probe.elf bin/v101_wayland_client_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf
 
 INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES)),$(INITRAMFS_PROBE_ENTRIES),)
 
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.0.1\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.0.1 Framekernel (x86_64 SMP | SCM_RIGHTS | memfd | eventfd/timerfd/signalfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.1.0\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.1.0 Framekernel (x86_64 SMP | Wayland Compositor | SCM_RIGHTS | memfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -490,6 +481,7 @@ ifeq ($(WITH_PROBES),1)
 	cp -v $(V912_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v912_baremetal_ipc_probe.elf
 	cp -v $(V913_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v913_abi_closure_probe.elf
 	cp -v $(V100_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v100_ipc_modern_probe.elf
+	cp -v $(V101_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v101_wayland_client_probe.elf
 	cp -v $(SAMPLE_ELF) $(INITRAMFS_ROOT)/bin/sample_tool.elf
 	cp -v $(BENCHMARK_ELF) $(INITRAMFS_ROOT)/bin/benchmark_simd.elf
 endif

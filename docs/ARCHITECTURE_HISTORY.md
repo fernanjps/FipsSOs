@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.0.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.0.1)
+## 3. Phase History (v6.0 – v10.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -785,6 +785,17 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 - **Eventos.** `epoll_wait` considera el primer vencimiento de los temporizadores armados y el plazo de la llamada, con resolución del tick del planificador. Rearmar un temporizador despierta a los lectores. Las señales bloqueadas actualizan la época de E/S antes de que un hilo pueda quedar dormido y los lectores de `signalfd` observan las señales bloqueadas pendientes del líder.
 - **Validación.** `make qa-fast` incluye `v1001_host_san` con ASan y UBSan y los módulos Rust de producción de `test_v100_host.rs`. La sonda ampliada se empaqueta solo con `WITH_PROBES=1`. Agota los 4096 descriptores y reintenta `recvmsg` tras liberar uno. También verifica la salida por `SIGKILL` con un mapeo activo y un mensaje sin leer. `bash tools/run_qa.sh --v1001` construye las imágenes de distribución y ejecuta ocho suites QEMU SMP. La opción `--v1001-matrix` reutiliza las imágenes de prueba existentes.
 - **Resultados del cierre.** Pasaron 20/20 suites de host y 8/8 suites QEMU SMP en `release` (v100, v913, v912, v911, v910, v96, v88 y v84). Todas registraron `UsedFr delta = +0 frames` y `QuarantinedFr = 0`. El volumen de 512 MiB conservó el paquete de `apk` y el clon de Git tras el reinicio. `e2fsck -fn` devolvió 0. El archivo `initramfs.tar` de `usb-slim` contiene cero sondas.
+
+### FipSOs v10.1 — Bloque 2 Ruta a Firefox: Servidor Wayland Nativo y Puente Seguro `--wayland`
+
+- **Puente Seguro `--wayland` y Visibilidad `S_IFSOCK` (`linux_abi/src/container*.rs`, `linux_abi/src/vfs/{links,dir,unix_sock,unix_sock_rights}.rs`, `linux_abi/src/syscall/{stat_sys,fs_meta,fs_open,fs_entries,sandbox,musl_compat}.rs`, `c_std_userland/docker_fips.c`):**
+  - `docker run --wayland` (protegido por `CAP_GUI` en `CTR_OP_SET_META`, bit 2) expone exclusivamente la ruta `/run/user/0/wayland-0` hacia el socket `AF_UNIX` del compositor del host e inyecta `XDG_RUNTIME_DIR=/run/user/0` y `WAYLAND_DISPLAY=wayland-0`, conservando intacto el aislamiento privado por contenedor de `/dev/shm` y el resto de `/run` (`/.fips-tmpfs/{cid}`) y bloqueando mutaciones (`unlink`/`bind`/`chmod`/`open`) sobre el socket del host desde contenedores.
+  - `stat`/`fstat`/`newfstatat` sobre sockets `AF_UNIX` vinculados o abiertos reportan `S_IFSOCK` (`0140000`) con `chmod` efectivo y visibilidad `DT_SOCK` (`12`) en `getdents64`, compatible con `libwayland-client` y GLib.
+- **Servidor Wayland Nativo Modular en `desktop_ui.elf` (`cpp_userland/wayland/{wl_abi.hpp,wl_proto.hpp,wl_wire.cpp,wl_keymap.hpp,wl_server.hpp,wl_server.cpp,wl_shm.cpp,wl_xdg.cpp,wl_input.cpp}`):**
+  - Protocolo binario oficial `wayland-1` sobre `/run/user/0/wayland-0` con `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`, `MSG_DONTWAIT`), validación defensiva de cabeceras (`8 <= size <= 4096`, alineado a 4 bytes, FDs presentes) y hasta 8 clientes simultáneos compartiendo los slots externos `8..15` del Z-order y Split Dock sin romper `FIPS_WM_PROTO_V1`/`V2`.
+  - Globals anunciados: `wl_compositor` (v4), `wl_shm` (v1, `ARGB8888`/`XRGB8888`, `create_pool` validado con `fstat` + `mmap(PROT_READ, MAP_SHARED)` <= 64 MiB, `resize` sin fugas, `create_buffer` con aritmética segura, `wl_buffer::release` tras flip), `xdg_wm_base` (v3, `xdg_surface`, `xdg_toplevel`, `configure`/`ack_configure`/`set_title`/`move`/`close`), `wl_seat` (v5, `wl_pointer` en `wl_fixed` 24.8 + `wl_keyboard` con keymap XKB v1 real entregado por `memfd_create` sellado vía `SCM_RIGHTS` y keycodes evdev), `wl_output` (v3), `wl_subcompositor` (v1) y `wl_data_device_manager` (v3).
+- **Verificación, Versión `10.1.0-FipSOs` y Suite E2E (`test_v101_host.c`, `c_std_userland/v101_wayland_client_probe.c`, `test_v101_wayland_compositor.py`):**
+  - Versión sincronizada a `10.1.0-FipSOs`; suite host ASan/UBSan `v101_host_san` (21/21 en `make qa-fast`), sonda nativa `/bin/v101_wayland_client_probe.elf` (condicionada a `WITH_PROBES=1`, excluida de `usb-slim`) y suite E2E QEMU SMP (`test_v101_wayland_compositor.py`) validando ventana Wayland renderizada en `desktop_ui.elf`, entrada de clic y teclado, rechazo `--bad-wire`, muerte por `SIGKILL`, puente `--wayland` + aislamiento `/dev/shm` desde Alpine y handshake real con `libwayland-client` (`wl_display_connect(NULL)`), todo con `UsedFr delta = +0 frames` y `QuarantinedFr = 0`.
 
 ---
 

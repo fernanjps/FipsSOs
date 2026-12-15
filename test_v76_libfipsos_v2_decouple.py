@@ -113,7 +113,7 @@ def main() -> int:
         qmp.send_combo(["meta_l", "t"])
         time.sleep(0.45)
         off_cset = len(base.read_serial())
-        v73.send_text_ext(qmp, "/bin/fips_c_demo.elf --clip-set FIPSOS_V76_CLIP_MAGIC &\n")
+        v73.send_text_ext(qmp, "/bin/fips_c_demo.elf --clip-set FIPSOS_V76_CLIP_MAGIC & > /dev/tty0\n")
         assert base.wait_for_serial("[fips_c_demo.elf] C_CLIP_SET_OK", timeout=12.0, offset=off_cset)[0], (
             f"Pure C11 --clip-set failed:\n{base.read_serial()[off_cset:]}"
         )
@@ -123,14 +123,12 @@ def main() -> int:
         print("[PASS] Pure C11 client (`fipsos_wm.h`) wrote IPC clipboard `FIPSOS_V76_CLIP_MAGIC`")
 
         # 2. Manifest discovery + decoupled /bin/fips_editor.elf spawn with independent PID/CR3
-        off_ed = len(base.read_serial())
-        qmp.send_key("meta_l")
         manifest_seen, _ = base.wait_for_serial(
             "[ui_start_menu] Manifiesto cargado:",
             timeout=10.0,
-            offset=off_ed,
+            offset=off_gui,
         )
-        manifest_log = base.read_serial()[off_ed:]
+        manifest_log = base.read_serial()[off_gui:]
         manifest_match = re.search(
             r"\[ui_start_menu\] Manifiesto cargado:\s*(\d+)\s+apps externas",
             manifest_log,
@@ -138,6 +136,8 @@ def main() -> int:
         assert manifest_seen and manifest_match and int(manifest_match.group(1)) >= 3, (
             f"Expected at least 3 external apps in manifest:\n{manifest_log}"
         )
+        off_ed = len(base.read_serial())
+        qmp.send_key("meta_l")
         time.sleep(0.35)
         v73.send_text_ext(qmp, "editor\n")
         assert base.wait_for_serial("[ui_ipc_server] Ventana externa wid=8", timeout=15.0, offset=off_ed)[0]
@@ -185,7 +185,7 @@ def main() -> int:
         qmp.send_combo(["meta_l", "t"])
         time.sleep(0.35)
         off_cget = len(base.read_serial())
-        v73.send_text_ext(qmp, "/bin/fips_c_demo.elf --clip-get &\n")
+        v73.send_text_ext(qmp, "/bin/fips_c_demo.elf --clip-get & > /dev/tty0\n")
         assert base.wait_for_serial("[fips_c_demo.elf] C_CLIP_GET=FIPSOS_V76_CLIP_MAGIC_ED", timeout=12.0, offset=off_cget)[0], (
             f"Reverse clipboard mismatch:\n{base.read_serial()[off_cget:]}"
         )
@@ -194,7 +194,7 @@ def main() -> int:
         print("[PASS] Reverse cross-process clipboard: `/bin/fips_editor.elf` (`Ctrl+C`) -> Pure C11 client exact match")
 
         off_cstr = len(base.read_serial())
-        v73.send_text_ext(qmp, "/bin/fips_c_demo.elf --resize-stress &\n")
+        v73.send_text_ext(qmp, "/bin/fips_c_demo.elf --resize-stress & > /dev/tty0\n")
         assert base.wait_for_serial("[fips_c_demo.elf] C_RESIZE_STRESS_OK", timeout=15.0, offset=off_cstr)[0], (
             f"Pure C11 --resize-stress failed:\n{base.read_serial()[off_cstr:]}"
         )
@@ -203,7 +203,7 @@ def main() -> int:
         print("[PASS] Pure C11 client `--resize-stress` (3 sequential VMO renegotiations) verified")
 
         off_kill = len(base.read_serial())
-        v73.send_text_ext(qmp, "/bin/fips_c_demo.elf --resize-loop &\n")
+        v73.send_text_ext(qmp, "/bin/fips_c_demo.elf --resize-loop & > /dev/tty0\n")
         assert base.wait_for_serial("[fips_c_demo.elf] C_RESIZE_LOOP_ACTIVE", timeout=12.0, offset=off_kill)[0], (
             f"Pure C11 --resize-loop did not start:\n{base.read_serial()[off_kill:]}"
         )

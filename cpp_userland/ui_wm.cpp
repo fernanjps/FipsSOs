@@ -12,6 +12,7 @@
 #include "ui_security.hpp"
 #include "ui_ipc_server.hpp"
 #include "ui_quick_carousel.hpp"
+#include "wayland/wl_server.hpp"
 #include "fipsos_wm.h"
 
 namespace fipsos::ui {
@@ -256,6 +257,17 @@ void wm_handle_right_press(int mx, int my) noexcept {
         g_ui.tray_open = false;
         compose_all_to_backbuf();
         flip_full();
+        return;
+    }
+    for (int z = CompositorState::kWinCount - 1; z >= 0; --z) {
+        const int wid = g_ui.z_order[z];
+        const FloatingWindow& w = g_ui.wins[wid];
+        if (!w.open || w.minimized || w.workspace != g_ui.current_ws || !pt_in_rect(mx, my, w.x, w.y, w.w, w.h)) continue;
+        if (wl::wl_server_owns_wid(wid) && my >= w.y + 34) {
+            focus_window(wid);
+            wl::wl_server_send_mouse(wid, 4U /* RIGHT_DOWN */, mx, my, g_ui.mouse_btns);
+        }
+        return;
     }
 }
 
@@ -412,9 +424,11 @@ void wm_handle_pointer_motion(int mx, int my, uint8_t btns) noexcept {
     quick_carousel_update_hover(mx, my, btns);
     start_menu_update_hover(mx, my);
     tray_popup_update_hover(mx, my);
+    wl::wl_server_update_pointer_hover(mx, my);
     const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
-    if (top_w >= CompositorState::kNativeWinCount && g_ui.wins[top_w].open &&
-        !g_ui.wins[top_w].minimized && g_ui.wins[top_w].workspace == g_ui.current_ws &&
+    if (top_w >= CompositorState::kNativeWinCount && !wl::wl_server_owns_wid(top_w) &&
+        g_ui.wins[top_w].open && !g_ui.wins[top_w].minimized &&
+        g_ui.wins[top_w].workspace == g_ui.current_ws &&
         !g_ui.start_open && !g_ui.quick_menu_open && !g_ui.tray_open) {
         ipc_server_send_mouse(top_w, 1U /* MOUSE_MOVE */, mx, my, btns);
     }
@@ -485,6 +499,7 @@ void init_compositor_windows() noexcept {
     g_ui.wins[7] = FloatingWindow{7, max_i(32, (g_ui.screen_w - 576) / 2), max_i(28, (g_ui.taskbar_y - 420) / 2), 576, 420, false, false, 0xF59E0B, "Ajustes del Sistema & Personalizaci\xC3\xB3" "n", 0};
     for (int i = CompositorState::kNativeWinCount; i < CompositorState::kWinCount; ++i) {
         g_ui.wins[i] = FloatingWindow{i, 180, 90, 280, 220, false, false, 0xF59E0B, "", 0};
+        g_ui.ext_owner[i - CompositorState::kNativeWinCount] = 0U;
         g_ui.z_order[i - CompositorState::kNativeWinCount] = i;
     }
     g_ui.z_order[8]  = 7;
@@ -511,7 +526,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v10.0.1 (Super=Inicio | 1-8 | Q TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v10.1.0 (Super=Inicio | 1-8 | Q TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;

@@ -2,6 +2,7 @@
 #include "ui_app_manifest.hpp"
 #include "ui_ipc_proto.hpp"
 #include "ui_wm.hpp"
+#include "wayland/wl_server.hpp"
 
 namespace fipsos::ui {
 
@@ -56,6 +57,7 @@ void teardown_slot(int idx, const char* reason) noexcept {
     }
     g_ui.wins[wid].open = false;
     g_ui.wins[wid].minimized = false;
+    if (g_ui.ext_owner[idx] == 1U) g_ui.ext_owner[idx] = 0U;
 
     release_surface(s.vmo_h, s.surface, s.surface_bytes);
     if (s.chan_h != 0U) {
@@ -126,13 +128,14 @@ bool ipc_server_poll() noexcept {
 
         int free_idx = -1;
         for (int i = 0; i < CompositorState::kMaxExtWins; ++i) {
-            if (!g_ext[i].active) { free_idx = i; break; }
+            if (!g_ext[i].active && g_ui.ext_owner[i] == 0U) { free_idx = i; break; }
         }
         if (free_idx < 0) {
             fipsos::sys_fips_cap(fipsos::wm::CAP_CLOSE, static_cast<uint64_t>(ch));
             break;
         }
         zero_bytes(&g_ext[free_idx], sizeof(ExtClientSlot));
+        g_ui.ext_owner[free_idx]  = 1U;
         g_ext[free_idx].active    = true;
         g_ext[free_idx].proto_ver = FIPS_WM_PROTO_VERSION;
         g_ext[free_idx].chan_h    = static_cast<uint32_t>(ch);
@@ -229,6 +232,7 @@ void ipc_server_shutdown() noexcept {
 }
 
 void ipc_server_draw_window(int wid, bool focused) noexcept {
+    if (wl::wl_server_owns_wid(wid)) { wl::wl_server_draw_window(wid, focused); return; }
     const int idx = ext_idx_from_wid(wid);
     if (idx < 0 || !g_ext[idx].active || !g_ext[idx].has_window || g_ext[idx].surface == nullptr) return;
     const FloatingWindow& w = g_ui.wins[wid];
@@ -270,6 +274,7 @@ void ipc_server_draw_window(int wid, bool focused) noexcept {
 }
 
 void ipc_server_send_mouse(int wid, uint16_t kind, int screen_mx, int screen_my, uint8_t btns) noexcept {
+    if (wl::wl_server_owns_wid(wid)) { wl::wl_server_send_mouse(wid, kind, screen_mx, screen_my, btns); return; }
     const int idx = ext_idx_from_wid(wid);
     if (idx < 0 || !g_ext[idx].has_window || g_ext[idx].close_pending) return;
     const FloatingWindow& w = g_ui.wins[wid];
@@ -284,6 +289,7 @@ void ipc_server_send_mouse(int wid, uint16_t kind, int screen_mx, int screen_my,
 }
 
 void ipc_server_send_key(int wid, uint8_t key) noexcept {
+    if (wl::wl_server_owns_wid(wid)) { wl::wl_server_send_key(wid, key); return; }
     const int idx = ext_idx_from_wid(wid);
     if (idx < 0 || !g_ext[idx].has_window || g_ext[idx].close_pending) return;
     const fipsos::wm::FipsWmEventPayload ev{
@@ -294,6 +300,7 @@ void ipc_server_send_key(int wid, uint8_t key) noexcept {
 }
 
 void ipc_server_send_focus(int wid, bool focused) noexcept {
+    if (wl::wl_server_owns_wid(wid)) { wl::wl_server_send_focus(wid, focused); return; }
     const int idx = ext_idx_from_wid(wid);
     if (idx < 0 || !g_ext[idx].has_window || g_ext[idx].close_pending) return;
     const fipsos::wm::FipsWmEventPayload ev{
@@ -304,12 +311,14 @@ void ipc_server_send_focus(int wid, bool focused) noexcept {
 }
 
 bool ipc_server_can_resize(int wid) noexcept {
+    if (wl::wl_server_owns_wid(wid)) return wl::wl_server_can_resize(wid);
     const int idx = ext_idx_from_wid(wid);
     return idx >= 0 && g_ext[idx].has_window && !g_ext[idx].close_pending &&
         g_ext[idx].proto_ver == FIPS_WM_PROTO_VERSION;
 }
 
 void ipc_server_send_configure(int wid, uint16_t new_w, uint16_t new_h) noexcept {
+    if (wl::wl_server_owns_wid(wid)) { wl::wl_server_send_configure(wid, new_w, new_h); return; }
     if (!ipc_server_can_resize(wid)) return;
     const int idx = ext_idx_from_wid(wid);
     const uint16_t cw = static_cast<uint16_t>(clamp_i(new_w, FIPS_WM_MIN_W, FIPS_WM_MAX_W));
@@ -323,6 +332,7 @@ void ipc_server_send_configure(int wid, uint16_t new_w, uint16_t new_h) noexcept
 }
 
 void ipc_server_request_close(int wid) noexcept {
+    if (wl::wl_server_owns_wid(wid)) { wl::wl_server_request_close(wid); return; }
     const int idx = ext_idx_from_wid(wid);
     if (idx < 0 || !g_ext[idx].active) return;
     if (g_ext[idx].close_pending) {
@@ -351,6 +361,10 @@ bool ipc_server_is_editor(int wid) noexcept {
 void ipc_server_kill_top_external() noexcept {
     for (int z = CompositorState::kWinCount - 1; z >= 0; --z) {
         const int wid = g_ui.z_order[z];
+        if (wl::wl_server_owns_wid(wid)) {
+            wl::wl_server_kill_wid(wid);
+            return;
+        }
         const int idx = ext_idx_from_wid(wid);
         if (idx >= 0 && g_ext[idx].active && g_ext[idx].peer_pid != 0ULL) {
             fipsos::sys_kill(g_ext[idx].peer_pid, 9ULL);
@@ -367,8 +381,10 @@ void ipc_server_resize_top_external(int dw, int dh) noexcept {
         const int wid = g_ui.z_order[z];
         const int idx = ext_idx_from_wid(wid);
         if (ipc_server_can_resize(wid)) {
-            const int nw = clamp_i(static_cast<int>(g_ext[idx].surf_w) + dw, FIPS_WM_MIN_W, FIPS_WM_MAX_W);
-            const int nh = clamp_i(static_cast<int>(g_ext[idx].surf_h) + dh, FIPS_WM_MIN_H, FIPS_WM_MAX_H);
+            const int cur_w = wl::wl_server_owns_wid(wid) ? (g_ui.wins[wid].w - 2) : static_cast<int>(g_ext[idx].surf_w);
+            const int cur_h = wl::wl_server_owns_wid(wid) ? (g_ui.wins[wid].h - 35) : static_cast<int>(g_ext[idx].surf_h);
+            const int nw = clamp_i(cur_w + dw, FIPS_WM_MIN_W, FIPS_WM_MAX_W);
+            const int nh = clamp_i(cur_h + dh, FIPS_WM_MIN_H, FIPS_WM_MAX_H);
             ipc_server_send_configure(wid, static_cast<uint16_t>(nw), static_cast<uint16_t>(nh));
             return;
         }

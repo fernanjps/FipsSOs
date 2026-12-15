@@ -195,6 +195,11 @@ pub fn check_write_path_sandbox(path: &str) -> Result<(), i64> {
     {
         return Err(-13); // -EACCES
     }
+    if path == crate::container_runtime::PATH_WAYLAND_SOCK
+        && crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0
+    {
+        return Err(-13); // -EACCES: container cannot mutate/unlink/bind host Wayland socket
+    }
     if path == crate::vfs::devfs_sysfs::PATH_SYS_CAPS
         || crate::vfs::boot_media::is_boot_media_path(path)
     {

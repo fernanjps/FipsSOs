@@ -197,6 +197,7 @@ pub(super) enum UnixRole {
 pub(super) struct UnixSocketEntry {
     pub sock_type: UnixSockType,
     pub nonblock: bool,
+    pub mode: u32,
     pub bound_addr: Option<UnixAddrKey>,
     pub peer_addr: Option<UnixAddrKey>,
     pub cred: UnixCred,
@@ -240,6 +241,7 @@ pub fn create_socket(sock_type: u64) -> Result<u64, i64> {
         UnixSocketEntry {
             sock_type: kind,
             nonblock,
+            mode: 0o140777,
             bound_addr: None,
             peer_addr: None,
             cred: UnixCred::current(),
@@ -270,6 +272,7 @@ pub fn create_pair(sock_type: u64) -> Result<(u64, u64), i64> {
         UnixSocketEntry {
             sock_type: kind,
             nonblock,
+            mode: 0o140777,
             bound_addr: None,
             peer_addr: None,
             cred,
@@ -285,6 +288,7 @@ pub fn create_pair(sock_type: u64) -> Result<(u64, u64), i64> {
         UnixSocketEntry {
             sock_type: kind,
             nonblock,
+            mode: 0o140777,
             bound_addr: None,
             peer_addr: None,
             cred,
@@ -309,8 +313,19 @@ pub fn bind(id: u64, addr: UnixAddrKey) -> Result<(), i64> {
     if entry.bound_addr.is_some() {
         return Err(-22); // -EINVAL
     }
+    let mode = 0o140000u32 | (0o777u32 & !u32::from(crate::syscall::musl_compat::current_umask()));
+    let path_for_ino = match &addr {
+        UnixAddrKey::Path(p) => Some(p.clone()),
+        UnixAddrKey::Abstract(_) => None,
+    };
     bound.insert(addr.clone(), id);
+    entry.mode = mode;
     entry.bound_addr = Some(addr);
+    drop(bound);
+    drop(tbl);
+    if let Some(p) = path_for_ino {
+        crate::vfs::links::ensure_path_inode(&p);
+    }
     Ok(())
 }
 
@@ -429,6 +444,7 @@ pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
         UnixSocketEntry {
             sock_type: client_type,
             nonblock: false,
+            mode: 0o140777,
             bound_addr: Some(target.clone()),
             peer_addr: client_bound.clone(),
             cred: listener_cred,
@@ -538,6 +554,7 @@ pub use super::unix_sock_io::{
     peek, read, read_waitall, recv_msg, send_msg, write, RecvUnixResult,
 };
 pub use super::unix_sock_rights::{
-    any_inflight_fd, close, detach_inflight_ids, discard_inflight_ids, poll_mask, poll_readiness,
-    register_inflight_fds, shutdown, snapshot_inflight_nodes,
+    any_inflight_fd, bound_path_mode, close, detach_inflight_ids, discard_inflight_ids,
+    is_bound_path, list_bound_in_dir, poll_mask, poll_readiness, register_inflight_fds,
+    set_bound_path_mode, shutdown, snapshot_inflight_nodes, socket_mode,
 };

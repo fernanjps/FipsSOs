@@ -300,10 +300,10 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
     if validate_user_buffer(msg_ptr, MSGHDR_SIZE, true).is_err() {
         return -14;
     }
-    if hdr.controllen > 0 {
+    if hdr.control_ptr != 0 && hdr.controllen > 0 {
         if hdr.controllen > super::unix_cmsg::MAX_CONTROL_BYTES as u64 { return -22; }
         let check_len = hdr.controllen as usize;
-        if hdr.control_ptr == 0 || validate_user_buffer(hdr.control_ptr, check_len, true).is_err() {
+        if validate_user_buffer(hdr.control_ptr, check_len, true).is_err() {
             return -14; // -EFAULT before consuming message/FDs
         }
     }
