@@ -28,6 +28,7 @@ pub mod ioctl;
 mod ioctl_host;
 mod ioctl_media;
 pub mod links;
+pub mod memfd;
 pub mod mount;
 mod mount_pseudo;
 mod mount_storage;
@@ -43,10 +44,13 @@ pub mod procfs_pid;
 pub mod pty;
 pub mod pty_ldisc;
 pub mod rename;
+pub mod signalfd;
 pub mod sysfs_gen;
 pub mod telemetry;
+pub mod timerfd;
 pub mod unix_sock;
 mod unix_sock_io;
+mod unix_sock_rights;
 
 pub use block_dev::*;
 pub use devfs_sysfs::*;
@@ -160,6 +164,16 @@ impl CapabilityVfs {
         } else {
             false
         }
+    }
+
+    /// Looks up a `Vmo` by capability handle and rights (used for `/dev/shm` `MAP_SHARED`).
+    pub fn open_vmo_by_handle(
+        &self,
+        handle: HandleId,
+        rights: Rights,
+    ) -> Result<alloc::sync::Arc<dyn KernelObject>, i64> {
+        let entry = self.handle_table.get(handle, rights).map_err(|_| -13i64)?;
+        Ok(alloc::sync::Arc::clone(entry.object()))
     }
 
     pub fn open_vmo_for_read(

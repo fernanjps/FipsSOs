@@ -178,6 +178,9 @@ pub fn resolve_path_follow(
     let binds = crate::container_runtime::container_binds(cid, root_dir);
     let allow_fb = crate::container_runtime::container_allows_fb(cid, root_dir)
         && crate::syscall::sandbox::check_cap(kernel_objects::CAP_RAW_FB).is_ok();
+    let is_shared_tmpfs = |p: &str| {
+        p == "/dev/shm" || p.starts_with("/dev/shm/") || p == "/run" || p.starts_with("/run/")
+    };
     let map_bind = |virt: &str| -> Result<Option<String>, i64> {
         if cid != 0 && crate::container_runtime::is_fb_device_path(virt) {
             if !allow_fb {
@@ -190,7 +193,16 @@ pub fn resolve_path_follow(
             }
             return Ok(Some(String::from(virt)));
         }
-        Ok(crate::container_runtime::remap_container_bind(&binds, virt))
+        if let Some(bound) = crate::container_runtime::remap_container_bind(&binds, virt) {
+            return Ok(Some(bound));
+        }
+        if !root_dir.is_empty() && root_dir != "/" && is_shared_tmpfs(virt) {
+            if cid != 0 && virt == "/dev/shm/io_ring" {
+                return Err(-13); // -EACCES: host zero-syscall ring stays isolated from containers
+            }
+            return Ok(Some(String::from(virt)));
+        }
+        Ok(None)
     };
     let mut parts: Vec<String> = Vec::new();
     if !raw_path.starts_with('/') {
@@ -198,6 +210,8 @@ pub fn resolve_path_follow(
         let cwd = if let Some(guest) = bound_cwd {
             reject_symlink_ancestors(cwd_phys)?;
             guest
+        } else if is_shared_tmpfs(cwd_phys) {
+            String::from(cwd_phys)
         } else if (allow_fb && cwd_phys == "/dev/input")
             || crate::container::inside_root(root_dir, cwd_phys)
         {

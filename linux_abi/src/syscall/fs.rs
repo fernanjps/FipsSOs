@@ -27,6 +27,12 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     if let Some(event) = &node.eventfd {
         return event.read(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
     }
+    if let Some(timer) = &node.timerfd {
+        return timer.read(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
+    }
+    if let Some(sigfd) = &node.signalfd {
+        return sigfd.read(slot, user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
+    }
     if let Some(input) = &node.input_file {
         return input.read(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
     }
@@ -139,6 +145,9 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     }
     if let Some(event) = &node.eventfd {
         return event.write(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
+    }
+    if node.timerfd.is_some() || node.signalfd.is_some() {
+        return -22; // -EINVAL: timerfd and signalfd are read-only
     }
     if let Some(input) = &node.input_file {
         return input.write(user_buf_vaddr, len);
@@ -275,6 +284,8 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
         return -9; // -EBADF
     };
     if node.eventfd.is_some()
+        || node.timerfd.is_some()
+        || node.signalfd.is_some()
         || node.pipe.is_some()
         || node.pty.is_some()
         || node.socket_id.is_some()
@@ -320,10 +331,15 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
 
     let vfs = GLOBAL_VFS.lock();
     let end_size = node
-        .ext2_inode
+        .memfd
         .as_ref()
-        .and_then(|inode| inode.stat().ok())
-        .map(|st| st.size as usize)
+        .map(|m| m.size())
+        .or_else(|| {
+            node.ext2_inode
+                .as_ref()
+                .and_then(|inode| inode.stat().ok())
+                .map(|st| st.size as usize)
+        })
         .or_else(|| {
             node.fat32_vol
                 .and_then(|_| crate::fat32::stat_path(&node.path).map(|(_, sz)| sz))

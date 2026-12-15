@@ -13,8 +13,8 @@ pub(crate) use super::fs_entries::read_user_cstr_path;
 pub(super) use super::fs_entries::create_dir_resolved;
 pub use super::fs_entries::{sys_getdents64, sys_mkdir, sys_rmdir, sys_unlink, sys_unlinkat};
 pub use super::fs_meta::{
-    sys_chmod, sys_fchmod, sys_fchmodat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_statfs,
-    sys_sync, sys_truncate,
+    sys_chmod, sys_fallocate, sys_fchmod, sys_fchmodat, sys_fstatfs, sys_fsync, sys_ftruncate,
+    sys_statfs, sys_sync, sys_truncate,
 };
 
 /// Linux `sys_getcwd` (syscall 79): copies current working directory into user buffer.

@@ -764,10 +764,25 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 
 ---
 
+### FipSOs v10.0 — Apertura de Serie v10: Primitivas IPC Linux Modernas (Ruta a Wayland/GTK3/Firefox)
+
+- **`AF_UNIX` Completo (`linux_abi/src/vfs/{unix_sock,unix_sock_io,unix_sock_rights}.rs`, `linux_abi/src/syscall/{unix_cmsg,sock_ipc,sock_io,sockopt}.rs`):**
+  - Transferencia de descriptores `SCM_RIGHTS` (`SOL_SOCKET = 1`, `SCM_RIGHTS = 1`, alineación `CMSG_ALIGN = 8`, hasta 16 FDs por `cmsg`) con registro en vuelo (`INFLIGHT_FDS`) que mantiene vivos los recursos/pipes/PTYs/VMOs incluso si el emisor cierra su FD antes del `recvmsg`, respetando `MSG_CMSG_CLOEXEC`, `MSG_CTRUNC`, `MSG_TRUNC`, `MSG_PEEK`, `MSG_DONTWAIT`, rechazo `-EOPNOTSUPP` en sockets no-`AF_UNIX` y rollback limpio ante `-EMFILE`/`-EFAULT`.
+  - Soporte completo de `SOCK_SEQPACKET` (fronteras estrictas de mensaje + `bind`/`listen`/`connect`/`accept4` + `SCM_RIGHTS`), `SOCK_DGRAM` (conectado y no conectado con `sendto`/`recvfrom`) y `getsockopt(SOL_SOCKET, SO_PEERCRED = 17)` devolviendo `struct ucred { pid, uid, gid }`.
+- **`memfd_create (319)`, Sellos y `/dev/shm` `TMPFS_MAGIC` (`kernel_objects/src/{vmo,vmo_paged,vmo_ring}.rs`, `linux_abi/src/vfs/memfd.rs`, `linux_abi/src/syscall/{fd_ops,file_mmap,fs_meta,fs_dir/statfs}.rs`):**
+  - Nuevo respaldo dinámico paginado de marcos físicos en `Vmo` (`VmoBacking::DynamicFrames`) imputado a cgroups, respaldando `memfd_create(MFD_CLOEXEC | MFD_ALLOW_SEALING)` y archivos `/dev/shm/*` con `mmap(MAP_SHARED)` Zero-Copy coherente entre procesos (`fork()` y `SCM_RIGHTS`), `UsedFr delta = +0` y `/proc/self/fd/<N> -> /memfd:<nombre> (deleted)`.
+  - Máquina de sellos en `fcntl` (`F_ADD_SEALS = 1033`, `F_GET_SEALS = 1034`: `F_SEAL_SEAL`, `F_SEAL_SHRINK`, `F_SEAL_GROW`, `F_SEAL_WRITE` con `-EBUSY` si hay mapeos compartidos escribibles activos y `-EPERM` al violar sellos), montaje de `/dev/shm` (`01777`), `/run` (`0755`) y `/run/user/0` (`0700`) accesibles desde contenedores `ext2` reportando `TMPFS_MAGIC = 0x01021994`, y soporte básico de `SYS_FALLOCATE (285)` en `memfd`, RAM/tmpfs y `ext2`.
+- **`eventfd2`, `timerfd_*` y `signalfd4` Integrados con `epoll`/`poll`/`select` (`ostd/src/scheduler/signals.rs`, `linux_abi/src/vfs/{eventfd,timerfd,signalfd}.rs`, `linux_abi/src/syscall/{event_fds,epoll.rs,epoll/readiness.rs}`):**
+  - `SYS_EVENTFD (284)` / `SYS_EVENTFD2 (290)` (`EFD_SEMAPHORE`), `SYS_TIMERFD_CREATE (283)` / `SYS_TIMERFD_SETTIME (286)` / `SYS_TIMERFD_GETTIME (287)` (`CLOCK_REALTIME`/`CLOCK_MONOTONIC`, `TFD_TIMER_ABSTIME`, one-shot y periódicos con despertar en `epoll_wait` al vencimiento del timer más cercano) y `SYS_SIGNALFD (282)` / `SYS_SIGNALFD4 (289)` entregando `struct signalfd_siginfo` de 128 bytes con despertar inmediato en señales bloqueadas.
+- **Verificación, Versión `10.0.0-FipSOs` y Validación `apk` + `git` en `ext2`:**
+  - Versión sincronizada a `10.0.0-FipSOs` en kernel, framebuffer, escritorio, Panel Web, instalador y Limine; sonda `/bin/v100_ipc_modern_probe.elf` (condicionada a `WITH_PROBES=1`), pruebas unitarias host `test_v100_host.rs` (`v100_host_san` en `make qa-fast`) y suite E2E `test_v100_ipc_apk_git_disk.py` en QEMU SMP (2 GiB RAM, 512 MiB `ext2`) validando sonda IPC moderna, `apk` + `git clone` persistentes tras reinicio y `e2fsck -fn` limpio con `UsedFr delta = +0` y `QuarantinedFr = 0`.
+
+---
+
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 
 1. **No IOMMU / VT-d DMA Isolation:** `TensorMacBuffer` + `FfiJail::run_tensor_mac` (`ostd/src/ffi_jail.rs`) provides exclusive Rust-borrowed staging buffers and XSAVE64 state save/restore for C FFI calls, but invoked C code and PCIe bus-mastering DMA devices remain inside the Layer 0 Trusted Computing Base (TCB).
 2. **Non-Preemptible SpinLocks in Ring 0:** Kernel subsystems synchronize with IRQ-safe spinlocks (`SpinLockIrqSave`) rather than adaptive sleep mutexes or epoch RCU; lock acquisition never crosses blocking I/O or scheduler yield boundaries.
 3. **No Disk Swap or OOM Eviction.** Pages awaiting a global TLB acknowledgement appear as `QuarantinedFr` in `/proc/meminfo`. The first 256 slots are preallocated. Larger bursts require kernel heap space. Disk swap-out is unavailable.
-4. **`SCM_RIGHTS` Over POSIX `sendmsg`:** `sys_sendmsg` validates `msghdr`/`iovec` scatter-gather buffers honestly and returns `-EOPNOTSUPP` (`-95`) when non-zero ancillary `msg_controllen` is passed; capability object transfer across tasks uses `SYS_FIPS_CAP = 501` (`Channel::send_transferred`/`recv_transferred`).
+4. **`SCM_RIGHTS` Scope:** `sys_sendmsg`/`sys_recvmsg` support `SOL_SOCKET`/`SCM_RIGHTS` FD passing (up to 16 FDs per `cmsg`) exclusively over `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) and reject ancillary control messages on non-`AF_UNIX` sockets with `-EOPNOTSUPP` (`-95`); native capability handle transfer continues to use `SYS_FIPS_CAP = 501`.
 5. **`aarch64` Multi-Arch Parity:** `ostd/src/arch/aarch64` provides structural compilation parity stubs (`serial`, `syscall`, `topology`, `perf`, `entropy`), while active hardware execution (`MM`, `SMP`, `XSAVE64`, `PCIe/MSI`) targets `x86_64`.

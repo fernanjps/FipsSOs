@@ -151,7 +151,13 @@ pub fn check_read_fd_sandbox(node: &crate::vfs::VfsDeviceNode) -> Result<(), i64
     if node.socket_id.is_some() || node.unix_sock_id.is_some() {
         return check_net_sandbox();
     }
-    if node.pipe.is_some() || is_console_fd(node) {
+    if node.pipe.is_some()
+        || node.memfd.is_some()
+        || node.eventfd.is_some()
+        || node.timerfd.is_some()
+        || node.signalfd.is_some()
+        || is_console_fd(node)
+    {
         return Ok(());
     }
     check_read_path_sandbox(&node.path)
@@ -161,7 +167,12 @@ pub fn check_write_fd_sandbox(node: &crate::vfs::VfsDeviceNode) -> Result<(), i6
     if node.socket_id.is_some() || node.unix_sock_id.is_some() {
         return check_net_sandbox();
     }
-    if node.pipe.is_some() || is_console_fd(node)
+    if node.pipe.is_some()
+        || node.memfd.is_some()
+        || node.eventfd.is_some()
+        || node.timerfd.is_some()
+        || node.signalfd.is_some()
+        || is_console_fd(node)
         || crate::vfs::ext2_io::is_any_virtual_char_dev(&node.path)
     {
         return Ok(());

@@ -2,15 +2,24 @@
 
 //! Linux `AF_UNIX` `socketpair(2)`, `shutdown(2)`, `sendmsg(2)`, and `recvmsg(2)` syscalls.
 //!
-//! Supports `msg_name`/`msg_namelen` (unconnected UDP / `musl` DNS), `MSG_WAITALL`,
-//! `MSG_NOSIGNAL`, `check_net_sandbox()`, and fallible bounded allocations (`L12-27`).
+//! Supports `SCM_RIGHTS` FD passing (`SOL_SOCKET`/`SCM_RIGHTS`, `MSG_CMSG_CLOEXEC`, `MSG_CTRUNC`,
+//! atomic rollback on `-EMFILE`/`-EFAULT`), `SOCK_SEQPACKET`/`SOCK_DGRAM` packet boundaries,
+//! `msg_name`/`msg_namelen` (unconnected UDP & `AF_UNIX` `SOCK_DGRAM`), `MSG_PEEK`, `MSG_DONTWAIT`,
+//! `MSG_WAITALL`, and `MSG_NOSIGNAL`.
 
 use alloc::vec::Vec;
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use ostd::mm::validate_user_buffer;
 
-use super::net_sys::read_ipv4_sockaddr;
-use crate::vfs::{get_process_node, install_lowest_process_fd_pair, unix_sock, VfsDeviceNode};
+use super::net_sys::{read_ipv4_sockaddr, read_unix_sockaddr};
+use super::unix_cmsg::{
+    deliver_recvmsg_rights, parse_sendmsg_rights, rollback_installed_fds, MSG_TRUNC,
+};
+use crate::vfs::{
+    get_process_node, install_lowest_process_fd_pair,
+    unix_sock::{self, UnixAddrKey},
+    VfsDeviceNode,
+};
 
 pub(super) const MSG_PEEK: u64 = 0x02;
 pub(super) const MSG_DONTWAIT: u64 = 0x40;
@@ -28,6 +37,7 @@ struct ParsedMsgHdr {
     namelen: u32,
     iov_ptr: u64,
     iovlen: usize,
+    control_ptr: u64,
     controllen: u64,
 }
 
@@ -64,6 +74,7 @@ fn read_msghdr(msg_ptr: u64) -> Result<ParsedMsgHdr, i64> {
     }
     let iov_ptr = u64::from_le_bytes(raw[16..24].try_into().unwrap());
     let iovlen_u64 = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+    let control_ptr = u64::from_le_bytes(raw[32..40].try_into().unwrap());
     let controllen = u64::from_le_bytes(raw[40..48].try_into().unwrap());
     if iovlen_u64 > MAX_IOVECS as u64 {
         return Err(-22); // -EINVAL
@@ -77,6 +88,7 @@ fn read_msghdr(msg_ptr: u64) -> Result<ParsedMsgHdr, i64> {
         namelen,
         iov_ptr,
         iovlen,
+        control_ptr,
         controllen,
     })
 }
@@ -99,7 +111,7 @@ fn read_iovecs(iov_ptr: u64, iovlen: usize) -> Result<Vec<(u64, usize)>, i64> {
     Ok(out)
 }
 
-/// Closes an `AF_UNIX` endpoint when no descriptor holds it.
+/// Closes an `AF_UNIX` endpoint when no descriptor or in-flight message holds it.
 pub fn close_unix_socket_node(uid: u64) {
     if !crate::vfs::any_process_holds_unix_socket(uid) {
         super::sockopt::remove_unix_opts(uid);
@@ -107,7 +119,7 @@ pub fn close_unix_socket_node(uid: u64) {
     }
 }
 
-/// Linux `sys_socketpair` (53): creates a connected pair of `AF_UNIX` stream or datagram sockets.
+/// Linux `sys_socketpair` (53): creates a connected pair of `AF_UNIX` stream/dgram/seqpacket sockets.
 pub fn sys_socketpair(domain: u64, sock_type: u64, protocol: u64, sv_ptr: u64) -> i64 {
     if domain != unix_sock::AF_UNIX {
         return -97; // -EAFNOSUPPORT
@@ -162,7 +174,7 @@ pub fn sys_shutdown(fd: u64, how: u64) -> i64 {
     }
 }
 
-/// Linux `sys_sendmsg` (46): transmits scattered `iovec` buffers honoring `msg_name` and `MSG_NOSIGNAL`.
+/// Linux `sys_sendmsg` (46): transmits scattered `iovec` buffers with `msg_name` and `AF_UNIX` `SCM_RIGHTS`.
 pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
     let hdr = match read_msghdr(msg_ptr) {
         Ok(h) => h,
@@ -177,22 +189,36 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         if let Err(e) = super::sandbox::check_net_sandbox() {
             return e;
         }
-    }
-    let dest = if hdr.namelen == 0 {
-        None
-    } else if hdr.name_ptr == 0 {
-        return -14;
-    } else if matches!(backend, SocketBackend::Inet(_)) {
-        match read_ipv4_sockaddr(hdr.name_ptr, u64::from(hdr.namelen)) {
-            Ok(addr) => Some(addr),
-            Err(e) => return e,
+        if hdr.controllen != 0 {
+            return -95; // -EOPNOTSUPP: SCM_RIGHTS is only supported on AF_UNIX
         }
-    } else {
-        return -106; // Connected Unix socketpair
-    };
-    if hdr.controllen != 0 {
-        return -95; // -EOPNOTSUPP
     }
+
+    let mut inet_dest = None;
+    let mut unix_dest: Option<UnixAddrKey> = None;
+    if hdr.namelen != 0 {
+        if hdr.name_ptr == 0 {
+            return -14;
+        }
+        match backend {
+            SocketBackend::Inet(_) => match read_ipv4_sockaddr(hdr.name_ptr, u64::from(hdr.namelen)) {
+                Ok(addr) => inet_dest = Some(addr),
+                Err(e) => return e,
+            },
+            SocketBackend::Unix(_) => match read_unix_sockaddr(hdr.name_ptr, u64::from(hdr.namelen)) {
+                Ok(addr) => {
+                    if let UnixAddrKey::Path(ref p) = addr {
+                        if let Err(e) = super::sandbox::check_read_path_sandbox(p) {
+                            return e;
+                        }
+                    }
+                    unix_dest = Some(addr);
+                }
+                Err(e) => return e,
+            },
+        }
+    }
+
     let iovs = match read_iovecs(hdr.iov_ptr, hdr.iovlen) {
         Ok(v) => v,
         Err(e) => return e,
@@ -222,14 +248,19 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         .map(|n| (n.status_flags() & 0x800) != 0)
         .unwrap_or(false);
     let nonblock = (flags & MSG_DONTWAIT) != 0 || node_nb;
-    let _nosignal = (flags & MSG_NOSIGNAL) != 0; // Kernel returns -EPIPE without raising SIGPIPE.
+    let _nosignal = (flags & MSG_NOSIGNAL) != 0;
 
     match backend {
         SocketBackend::Unix(uid) => {
-            unix_sock::write(uid, &payload, nonblock).map_or_else(|e| e, |n| n as i64)
+            let rights_ids = match parse_sendmsg_rights(slot, uid, hdr.control_ptr, hdr.controllen) {
+                Ok(ids) => ids,
+                Err(e) => return e,
+            };
+            unix_sock::send_msg(uid, &payload, unix_dest.as_ref(), rights_ids, nonblock)
+                .map_or_else(|e| e, |n| n as i64)
         }
         SocketBackend::Inet(sid) if ostd::net::udp::is_udp_socket(sid) => {
-            ostd::net::udp::sendto(sid, &payload, dest).map_or_else(|e| e, |n| n as i64)
+            ostd::net::udp::sendto(sid, &payload, inet_dest).map_or_else(|e| e, |n| n as i64)
         }
         SocketBackend::Inet(sid) => {
             ostd::net::tcp::send_with_mode(sid, &payload, nonblock).map_or_else(|e| e, |n| n as i64)
@@ -237,7 +268,7 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
     }
 }
 
-/// Linux `sys_recvmsg` (47): receives bytes into scattered `iovec` buffers with `msg_name` and `MSG_WAITALL`.
+/// Linux `sys_recvmsg` (47): receives bytes + `AF_UNIX` `SCM_RIGHTS` with clean rollback on error.
 pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
     let hdr = match read_msghdr(msg_ptr) {
         Ok(h) => h,
@@ -266,9 +297,14 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
             total_cap = total_cap.saturating_add(len).min(MAX_MSG_TOTAL);
         }
     }
-    // Validate every output before consuming bytes. Preserve the header across RetryIo.
     if validate_user_buffer(msg_ptr, MSGHDR_SIZE, true).is_err() {
         return -14;
+    }
+    if hdr.controllen > 0 {
+        let check_len = usize::try_from(hdr.controllen).unwrap_or(4096).min(4096);
+        if hdr.control_ptr == 0 || validate_user_buffer(hdr.control_ptr, check_len, true).is_err() {
+            return -14; // -EFAULT before consuming message/FDs
+        }
     }
     let name = if hdr.name_ptr != 0 {
         let size = if matches!(backend, SocketBackend::Unix(_)) { 110 } else { 16 };
@@ -279,8 +315,10 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
     } else {
         None
     };
+
     let is_udp = matches!(backend, SocketBackend::Inet(sid) if ostd::net::udp::is_udp_socket(sid));
-    if total_cap == 0 && !is_udp {
+    let is_unix_pkt = matches!(backend, SocketBackend::Unix(uid) if unix_sock::is_packet_socket(uid));
+    if total_cap == 0 && !is_udp && !is_unix_pkt {
         return 0;
     }
 
@@ -297,17 +335,21 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
     let peek = (flags & MSG_PEEK) != 0;
     let waitall = (flags & MSG_WAITALL) != 0 && !nonblock && !peek;
 
+    let mut msg_flags = 0u32;
+    let mut rx_rights: Vec<u64> = Vec::new();
+    let mut unix_src: Option<UnixAddrKey> = None;
+
     let (recvd, udp_src) = match backend {
         SocketBackend::Unix(uid) => {
-            let r = if peek {
-                unix_sock::peek(uid, &mut kbuf, nonblock)
-            } else if waitall {
-                unix_sock::read_waitall(uid, &mut kbuf, nonblock)
-            } else {
-                unix_sock::read(uid, &mut kbuf, nonblock)
-            };
-            match r {
-                Ok(n) => (n, None),
+            match unix_sock::recv_msg(uid, &mut kbuf, nonblock, peek, waitall, true) {
+                Ok(res) => {
+                    if res.truncated {
+                        msg_flags |= MSG_TRUNC;
+                    }
+                    rx_rights = res.rights_ids;
+                    unix_src = res.sender_addr;
+                    (res.bytes, None)
+                }
                 Err(e) => return e,
             }
         }
@@ -360,6 +402,7 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         }
         let n = len.min(recvd - copied);
         if write_user_bytes(base, &kbuf[copied..copied + n]).is_err() {
+            unix_sock::discard_inflight_ids(&rx_rights);
             return if copied > 0 { copied as i64 } else { -14 };
         }
         copied += n;
@@ -368,15 +411,57 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
     if let Some(out) = name {
         let result = match (backend, udp_src) {
             (_, Some((ip, port))) => out.write_sockaddr_in(ip, port),
-            (SocketBackend::Unix(uid), _) => match unix_sock::peer_addr(uid) {
-                Some(peer) => out.write_sockaddr_un(Some(&peer)),
-                None => out.write(&[], 0),
-            },
+            (SocketBackend::Unix(uid), _) => {
+                let src = unix_src.clone().or_else(|| unix_sock::peer_addr(uid));
+                match src {
+                    Some(peer) => out.write_sockaddr_un(Some(&peer)),
+                    None => out.write(&[], 0),
+                }
+            }
             _ => out.write(&[], 0),
         };
-        if let Err(e) = result { return e; }
+        if let Err(e) = result {
+            unix_sock::discard_inflight_ids(&rx_rights);
+            return e;
+        }
     }
-    if write_user_bytes(msg_ptr + 40, &[0u8; 12]).is_err() {
+
+    let (written_clen, installed_fds) = match deliver_recvmsg_rights(
+        slot,
+        rx_rights,
+        hdr.control_ptr,
+        hdr.controllen,
+        flags,
+    ) {
+        Ok((clen, extra_flags, fds)) => {
+            msg_flags |= extra_flags;
+            (clen as u64, fds)
+        }
+        Err((errno, remaining_ids)) => {
+            if !remaining_ids.is_empty() {
+                let requeued = if !peek && is_unix_pkt {
+                    if let SocketBackend::Unix(uid) = backend {
+                        kbuf.truncate(recvd);
+                        unix_sock::requeue_packet_front(uid, kbuf, remaining_ids.clone(), unix_src)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !requeued {
+                    unix_sock::discard_inflight_ids(&remaining_ids);
+                }
+            }
+            return errno;
+        }
+    };
+
+    let mut tail = [0u8; 12];
+    tail[0..8].copy_from_slice(&written_clen.to_le_bytes());
+    tail[8..12].copy_from_slice(&msg_flags.to_le_bytes());
+    if write_user_bytes(msg_ptr + 40, &tail).is_err() {
+        rollback_installed_fds(slot, &installed_fds);
         return -14;
     }
     copied as i64

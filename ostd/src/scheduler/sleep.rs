@@ -140,6 +140,10 @@ pub fn io_wake_epoch() -> u64 {
     IO_EPOCH.load(Ordering::Acquire)
 }
 
+pub(super) fn bump_io_wake_epoch() {
+    IO_EPOCH.fetch_add(1, Ordering::Release);
+}
+
 /// Updates the remaining time for Linux select, including a signal wakeup before the syscall replays.
 pub fn write_select_timeval(addr: u64, deadline_tsc: u64) {
     if addr == 0 {

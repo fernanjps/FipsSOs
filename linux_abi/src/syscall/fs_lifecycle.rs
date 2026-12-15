@@ -15,7 +15,7 @@ fn close_socket_node(sid: u64) {
     }
 }
 
-pub(super) fn release_closed_fd_node(node: VfsDeviceNode) -> Result<(), i64> {
+pub(crate) fn release_closed_fd_node(node: VfsDeviceNode) -> Result<(), i64> {
     let desc_id = node.open_desc_id();
     let res = if let Some(sid) = node.socket_id {
         close_socket_node(sid);

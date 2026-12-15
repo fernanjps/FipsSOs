@@ -208,7 +208,8 @@ impl CapabilityVfs {
                     crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
                 }
                 if let Ok(vmo) = entry.as_vmo() {
-                    vmo.shrink_paged_len(INITIAL_RAM_FILE_BYTES);
+                    let keep = if path.starts_with("/dev/shm/") { 0 } else { INITIAL_RAM_FILE_BYTES };
+                    vmo.shrink_paged_len(keep);
                 }
                 meta.file_size = 0;
                 if let Some(reg) = self.registered_files.get_mut(&path) {
@@ -254,24 +255,30 @@ impl CapabilityVfs {
                 );
             }
             let is_ram_file = !path.starts_with("/disk/");
-            let init_pages = INITIAL_RAM_FILE_BYTES / 4096;
-            if is_ram_file {
-                crate::container::charge_extra_cgroup_pages(init_pages)?;
-            }
-            let file_vmo = match Vmo::new(INITIAL_RAM_FILE_BYTES, VmoUsage::InitramfsFile) {
-                Ok(v) => v,
-                Err(_) => {
-                    if is_ram_file {
-                        crate::container::uncharge_extra_cgroup_pages(init_pages);
-                    }
-                    return Err(-12i64);
+            let is_shm_file = path.starts_with("/dev/shm/");
+            let file_vmo = if is_shm_file {
+                Vmo::new_dynamic_paged(VmoUsage::ProcessMemory)
+            } else {
+                let init_pages = INITIAL_RAM_FILE_BYTES / 4096;
+                if is_ram_file {
+                    crate::container::charge_extra_cgroup_pages(init_pages)?;
                 }
+                let v = match Vmo::new(INITIAL_RAM_FILE_BYTES, VmoUsage::InitramfsFile) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        if is_ram_file {
+                            crate::container::uncharge_extra_cgroup_pages(init_pages);
+                        }
+                        return Err(-12i64);
+                    }
+                };
+                if is_ram_file {
+                    crate::container::record_vmo_charge(&v, 0);
+                }
+                v
             };
             if path.starts_with("/disk/") {
                 crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
-            }
-            if is_ram_file {
-                crate::container::record_vmo_charge(&file_vmo, 0);
             }
             let file_handle = self.handle_table.insert(
                 Arc::clone(&file_vmo) as Arc<dyn KernelObject>,

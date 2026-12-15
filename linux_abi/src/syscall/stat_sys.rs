@@ -128,7 +128,10 @@ pub(super) fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, _fd: u64) -> St
             1,
         );
     }
-    if node.eventfd.is_some() {
+    if let Some(ref mfd) = node.memfd {
+        return StatMeta::basic(DEV_RAM, 0o100777, mfd.size() as i64, mfd.ino(), 0, 1);
+    }
+    if node.eventfd.is_some() || node.timerfd.is_some() || node.signalfd.is_some() {
         return StatMeta::basic(DEV_DEVFS, 0o600, 0, node.open_desc_id() | (1 << 63), 0, 1);
     }
     if node.pipe.is_some() {
@@ -165,7 +168,7 @@ pub(super) fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, _fd: u64) -> St
     }
     let dev = dev_id_for_path(&node.path);
     let (mode, size) = if node.is_dir {
-        (0o040755u32, 4096i64)
+        (ram_dir_mode(&node.path), 4096i64)
     } else if node.path == "/etc/hosts" || node.path.ends_with("/etc/resolv.conf") {
         let vfs = GLOBAL_VFS.lock();
         let mode = vfs.registered_files.get(&node.path).map_or(0o100644u32, |m| u32::from(m.mode));
@@ -305,11 +308,11 @@ pub(super) fn query_stat_resolved(resolved: &str, follow_final: bool) -> Result<
     if vfs.is_directory(resolved)
         || matches!(
             resolved,
-            "/" | "/dev" | "/proc" | "/bin" | "/disk" | "/etc" | "/models"
+            "/" | "/dev" | "/dev/shm" | "/proc" | "/bin" | "/disk" | "/etc" | "/models" | "/run" | "/run/user" | "/run/user/0"
         )
     {
         let ino = crate::vfs::links::path_inode(resolved);
-        return Ok(StatMeta::basic(dev, 0o040755, 4096, ino, 0, 2));
+        return Ok(StatMeta::basic(dev, ram_dir_mode(resolved), 4096, ino, 0, 2));
     }
 
     if let Some(size) = vfs.get_file_size_by_path(resolved) {
@@ -338,6 +341,20 @@ pub(super) fn query_stat_resolved(resolved: &str, follow_final: bool) -> Result<
     }
 
     Err(-2)
+}
+
+fn ram_dir_mode(path: &str) -> u32 {
+    if path == "/dev/shm"
+        || path == "/tmp"
+        || path.ends_with("/dev/shm")
+        || path.ends_with("/tmp")
+    {
+        0o041777
+    } else if path == "/run/user/0" || path.ends_with("/run/user/0") {
+        0o040700
+    } else {
+        0o040755
+    }
 }
 
 /// Linux `sys_newfstatat` (syscall 262): queries file metadata relative to `dirfd` (`AT_FDCWD`).

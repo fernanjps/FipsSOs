@@ -16,26 +16,27 @@ use super::musl_compat::{
 };
 use super::tty_sys::{sys_getpgid, sys_getpgrp, sys_getsid, sys_setpgid, sys_setsid};
 use super::{
-    pipe_retry_action, sys_accept, sys_accept4, sys_arch_prctl, sys_bind, sys_clock_gettime,
-    sys_clock_nanosleep, sys_connect,
-    sys_epoll_create, sys_epoll_create1, sys_epoll_ctl, sys_fips_sandbox,
-    sys_fstatfs, sys_getcpu, sys_getpeername, sys_getrandom, sys_getrusage, sys_getsockname,
-    sys_getsockopt, sys_gettid, sys_link, sys_linkat, sys_listen, sys_msync, sys_nanosleep,
+    pipe_retry_action, sys_accept, sys_accept4, sys_arch_prctl, sys_bind, sys_clock_getres,
+    sys_clock_gettime, sys_clock_nanosleep, sys_connect, sys_epoll_create, sys_epoll_create1,
+    sys_epoll_ctl, sys_eventfd, sys_fallocate, sys_fips_sandbox, sys_fstatfs, sys_getcpu,
+    sys_getpeername, sys_getrandom, sys_getrusage, sys_getsockname, sys_getsockopt, sys_gettid,
+    sys_link, sys_linkat, sys_listen, sys_memfd_create, sys_msync, sys_nanosleep,
     sys_perf_event_open, sys_prlimit64, sys_reboot, sys_recvfrom, sys_rename, sys_renameat,
-    sys_renameat2, sys_rt_sigaction, sys_rt_sigprocmask, sys_sched_getaffinity, sys_clock_getres,
-    sys_sendto, sys_set_robust_list, sys_set_tid_address, sys_setsockopt,
+    sys_renameat2, sys_rt_sigaction, sys_rt_sigprocmask, sys_sched_getaffinity, sys_sendto,
+    sys_set_robust_list, sys_set_tid_address, sys_setsockopt, sys_signalfd, sys_signalfd4,
     sys_socket, sys_statfs, sys_symlink, sys_symlinkat, sys_sync, sys_sysinfo, sys_tgkill,
-    sys_tkill, sys_uname, SYS_ACCEPT, SYS_ACCEPT4, SYS_ARCH_PRCTL, SYS_BIND, SYS_CLOCK_GETTIME,
-    SYS_CLOCK_NANOSLEEP, SYS_CONNECT, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL,
-    SYS_FIPS_SANDBOX, SYS_FSTATFS, SYS_GETCPU, SYS_GETEGID,
-    SYS_GETEUID, SYS_GETGID, SYS_GETPEERNAME, SYS_GETPGRP, SYS_GETPPID, SYS_GETRANDOM,
-    SYS_GETSOCKNAME, SYS_GETSOCKOPT, SYS_GETTID, SYS_GETUID, SYS_LINK, SYS_LINKAT, SYS_LISTEN,
-    SYS_MSYNC, SYS_NANOSLEEP, SYS_PERF_EVENT_OPEN, SYS_PRLIMIT64,
-    SYS_REBOOT, SYS_RECVFROM, SYS_RECVMSG, SYS_RENAME, SYS_RENAMEAT, SYS_RSEQ,
-    SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK, SYS_SCHED_GETAFFINITY,
-    SYS_SENDMSG, SYS_SENDTO, SYS_SETITIMER, SYS_SETSOCKOPT, SYS_SET_ROBUST_LIST,
-    SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATFS, SYS_SYMLINK,
-    SYS_SYMLINKAT, SYS_SYNC, SYS_SYSINFO, SYS_TGKILL, SYS_TKILL, SYS_UNAME,
+    sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime, sys_tkill, sys_uname,
+    SYS_ACCEPT, SYS_ACCEPT4, SYS_ARCH_PRCTL, SYS_BIND, SYS_CLOCK_GETTIME, SYS_CLOCK_NANOSLEEP,
+    SYS_CONNECT, SYS_EPOLL_CREATE, SYS_EPOLL_CREATE1, SYS_EPOLL_CTL, SYS_EVENTFD, SYS_FALLOCATE,
+    SYS_FIPS_SANDBOX, SYS_FSTATFS, SYS_GETCPU, SYS_GETEGID, SYS_GETEUID, SYS_GETGID,
+    SYS_GETPEERNAME, SYS_GETPGRP, SYS_GETPPID, SYS_GETRANDOM, SYS_GETSOCKNAME, SYS_GETSOCKOPT,
+    SYS_GETTID, SYS_GETUID, SYS_LINK, SYS_LINKAT, SYS_LISTEN, SYS_MEMFD_CREATE, SYS_MSYNC,
+    SYS_NANOSLEEP, SYS_PERF_EVENT_OPEN, SYS_PRLIMIT64, SYS_REBOOT, SYS_RECVFROM, SYS_RECVMSG,
+    SYS_RENAME, SYS_RENAMEAT, SYS_RSEQ, SYS_RT_SIGACTION, SYS_RT_SIGPROCMASK,
+    SYS_SCHED_GETAFFINITY, SYS_SENDMSG, SYS_SENDTO, SYS_SETITIMER, SYS_SETSOCKOPT,
+    SYS_SET_ROBUST_LIST, SYS_SET_TID_ADDRESS, SYS_SHUTDOWN, SYS_SIGNALFD, SYS_SIGNALFD4,
+    SYS_SOCKET, SYS_SOCKETPAIR, SYS_STATFS, SYS_SYMLINK, SYS_SYMLINKAT, SYS_SYNC, SYS_SYSINFO,
+    SYS_TGKILL, SYS_TIMERFD_CREATE, SYS_TIMERFD_GETTIME, SYS_TIMERFD_SETTIME, SYS_TKILL, SYS_UNAME,
 };
 
 /// Dispatches auxiliary POSIX, networking, signal, time, and sandbox syscalls.
@@ -60,6 +61,20 @@ pub fn dispatch_ext_syscall(
         SYS_EPOLL_CREATE => SyscallAction::Continue(sys_epoll_create(arg0 as i64) as u64),
         SYS_EPOLL_CREATE1 => SyscallAction::Continue(sys_epoll_create1(arg0) as u64),
         SYS_EPOLL_CTL => SyscallAction::Continue(sys_epoll_ctl(arg0, arg1, arg2 as i32, arg3) as u64),
+        SYS_EVENTFD => SyscallAction::Continue(sys_eventfd(arg0 as u32) as u64),
+        SYS_TIMERFD_CREATE => SyscallAction::Continue(sys_timerfd_create(arg0, arg1) as u64),
+        SYS_TIMERFD_SETTIME => {
+            SyscallAction::Continue(sys_timerfd_settime(arg0, arg1, arg2, arg3) as u64)
+        }
+        SYS_TIMERFD_GETTIME => SyscallAction::Continue(sys_timerfd_gettime(arg0, arg1) as u64),
+        SYS_SIGNALFD => SyscallAction::Continue(sys_signalfd(arg0 as i32, arg1, arg2) as u64),
+        SYS_SIGNALFD4 => {
+            SyscallAction::Continue(sys_signalfd4(arg0 as i32, arg1, arg2, arg3) as u64)
+        }
+        SYS_MEMFD_CREATE => SyscallAction::Continue(sys_memfd_create(arg0, arg1) as u64),
+        SYS_FALLOCATE => {
+            SyscallAction::Continue(sys_fallocate(arg0, arg1, arg2 as i64, arg3 as i64) as u64)
+        }
         SYS_SYNC => SyscallAction::Continue(sys_sync() as u64),
         SYS_SOCKET => SyscallAction::Continue(sys_socket(arg0, arg1, arg2) as u64),
         SYS_CONNECT => {

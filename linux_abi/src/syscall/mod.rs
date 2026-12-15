@@ -14,6 +14,7 @@ mod cap_vmo;
 pub mod compat;
 pub mod dispatch_ext;
 pub mod epoll;
+pub mod event_fds;
 mod exec_stream;
 pub mod exec_sys;
 pub mod fd_ops;
@@ -47,11 +48,13 @@ pub mod spawn_sys;
 pub mod stat_sys;
 pub mod sysinfo;
 pub mod tty_sys;
+pub mod unix_cmsg;
 
 pub use cap_ipc::*;
 pub use cap_sys::*;
 pub use compat::*;
 pub use epoll::*;
+pub use event_fds::*;
 pub use exec_sys::*;
 pub use fd_ops::*;
 pub use file_pos_io::*;
@@ -265,7 +268,7 @@ pub fn read_all_by_path(path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
 pub(super) fn pipe_retry_action(rc: i64, epoch: u64, start: Option<u64>) -> SyscallAction {
     if rc == fs::PIPE_RETRY_SENTINEL as i64 {
         // Sleep::finish also handles a signal already pending before park.
-        let deadline = ostd::arch::idt::timer_ticks().saturating_add(2);
+        let deadline = ostd::arch::idt::timer_ticks().saturating_add(1);
         let sleep = ostd::scheduler::Sleep::retry_read_or_io(deadline, epoch, start);
         return SyscallAction::Sleep(sleep);
     }
@@ -299,7 +302,8 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
         | SYS_FDATASYNC | SYS_FTRUNCATE | SYS_FCHMOD | SYS_GETDENTS64 | SYS_SENDFILE
         | SYS_SENDTO | SYS_RECVFROM | SYS_BIND | SYS_CONNECT | SYS_ACCEPT | SYS_ACCEPT4 | SYS_LISTEN
         | SYS_SHUTDOWN | SYS_SENDMSG | SYS_RECVMSG | SYS_GETSOCKOPT | SYS_SETSOCKOPT
-        | SYS_GETSOCKNAME | SYS_GETPEERNAME | SYS_FSTATFS);
+        | SYS_GETSOCKNAME | SYS_GETPEERNAME | SYS_FSTATFS
+        | SYS_FALLOCATE | SYS_TIMERFD_SETTIME | SYS_TIMERFD_GETTIME);
     let owns = |fd| crate::vfs::get_process_node(ostd::scheduler::active_slot(), fd).is_some();
     if (needs_fd && !owns(arg0)) || (syscall_num == SYS_SENDFILE && !owns(arg1))
         || (syscall_num == SYS_MMAP && arg3 & 0x20 == 0 && !owns(arg4))

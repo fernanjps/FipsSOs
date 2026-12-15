@@ -6,8 +6,8 @@ use ostd::arch::syscall::{read_user_bytes, write_user_bytes, SyscallAction};
 use ostd::sync::SpinLock;
 
 use crate::vfs::fd_table::{
-    get_process_node, install_lowest_process_fd, install_lowest_process_fd_pair, remove_process_fd,
-    replace_table_fd, PROCESS_FD_MAP, RLIMIT_NOFILE_MAX,
+    get_process_node, install_lowest_process_fd_pair, remove_process_fd, replace_table_fd,
+    PROCESS_FD_MAP, RLIMIT_NOFILE_MAX,
 };
 use crate::vfs::{CapabilityVfs, KernelPipe, ProcessFdTable, VfsDeviceNode};
 
@@ -23,6 +23,8 @@ pub const F_GETLK: u64 = 5;
 pub const F_SETLK: u64 = 6;
 pub const F_SETLKW: u64 = 7;
 pub const F_DUPFD_CLOEXEC: u64 = 1030;
+pub const F_ADD_SEALS: u64 = crate::vfs::memfd::F_ADD_SEALS;
+pub const F_GET_SEALS: u64 = crate::vfs::memfd::F_GET_SEALS;
 pub const FD_CLOEXEC: u64 = 1;
 
 fn write_sendfile(
@@ -195,29 +197,6 @@ pub fn sys_pipe2(pipefd_addr: u64, flags: u64) -> i64 {
     0
 }
 
-/// Linux `eventfd2` creates a shared counter at the lowest free per-process FD.
-pub fn sys_eventfd2(initval: u32, flags: u64) -> i64 {
-    if flags & !(0x80000 | 0x800 | 1) != 0 {
-        return -22;
-    }
-    let mut node = VfsDeviceNode::new_vmo(
-        0,
-        alloc::string::String::from("anon_inode:[eventfd]"),
-        kernel_objects::HandleId::null(),
-        0,
-        false,
-    );
-    node.flags = (flags & (0x80000 | 0x800)) | 2;
-    node.eventfd = Some(alloc::sync::Arc::new(crate::vfs::eventfd::EventFd::new(
-        initval,
-        flags & 1 != 0,
-    )));
-    match install_lowest_process_fd(ostd::scheduler::active_slot(), node) {
-        Ok(fd) => fd as i64,
-        Err(e) => e,
-    }
-}
-
 fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 {
     if target >= RLIMIT_NOFILE_MAX {
         return if find_free { -22 } else { -9 };
@@ -307,13 +286,29 @@ pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> i64 {
     duplicate_fd(oldfd, newfd, false, (flags & 0x80000) != 0)
 }
 
-/// Linux `sys_fcntl` (syscall 72): file descriptor duplication, flag control, and POSIX record locks.
+/// Linux `sys_fcntl` (syscall 72): file descriptor duplication, flag control, memfd seals, and POSIX locks.
 pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SyscallAction {
     if matches!(cmd, F_GETLK | F_SETLK | F_SETLKW) {
         return crate::vfs::flock::sys_fcntl_lock(fd, cmd, arg);
     }
     if cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC {
         return SyscallAction::Continue(duplicate_fd(fd, arg, true, cmd == F_DUPFD_CLOEXEC) as u64);
+    }
+    if cmd == F_ADD_SEALS || cmd == F_GET_SEALS {
+        let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else {
+            return SyscallAction::Continue((-9i64) as u64); // -EBADF
+        };
+        let Some(ref mfd) = node.memfd else {
+            return SyscallAction::Continue((-22i64) as u64); // -EINVAL
+        };
+        let rc = if cmd == F_GET_SEALS {
+            mfd.seals() as i64
+        } else if (node.status_flags() & 3) == 0 {
+            -1 // -EPERM: F_ADD_SEALS requires writable descriptor
+        } else {
+            mfd.add_seals(arg).map_or_else(|e| e, |()| 0)
+        };
+        return SyscallAction::Continue(rc as u64);
     }
     let owner = ostd::scheduler::slot_fd_owner(ostd::scheduler::active_slot());
     let mut map = PROCESS_FD_MAP.lock();

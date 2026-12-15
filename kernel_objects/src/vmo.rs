@@ -7,6 +7,15 @@ use ostd::mm::{memory_stats, virt_to_phys, DmaBuffer, DmaError, PhysAddr, VirtAd
 use ostd::sync::SpinLock;
 
 use crate::object::{KernelObject, Koid, ObjectType};
+use crate::vmo_paged::{
+    clone_frame_range, grow_dynamic_frames, read_frame_slice, shrink_dynamic_frames,
+    write_frame_slice,
+};
+pub use crate::vmo_ring::{
+    VmoCqEntry, VmoRingHeader, VmoSqEntry, VMO_RING_MAGIC, VMO_RING_OP_3D_TRANSFORM,
+    VMO_RING_OP_ECHO, VMO_RING_OP_MEM_CRC, VMO_RING_OP_NET_POLL, VMO_RING_OP_NOP,
+    VMO_RING_QUEUE_DEPTH, VMO_RING_VERSION,
+};
 
 /// Intended usage profile of a Virtual Memory Object (`Vmo`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,93 +38,6 @@ impl fmt::Display for VmoUsage {
             Self::InitramfsFile => f.write_str("InitramfsFile (TarFs)"),
             Self::SharedRing => f.write_str("SharedRing (Zero-Syscall SQ/CQ)"),
         }
-    }
-}
-
-/// Magic identifier for Zero-Syscall VMO I/O Rings (`'VMOR'`).
-pub const VMO_RING_MAGIC: u32 = 0x564D_4F52;
-/// Protocol version for Zero-Syscall VMO I/O Rings.
-pub const VMO_RING_VERSION: u32 = 1;
-/// Queue capacity (depth) of the ring buffers (32 entries).
-pub const VMO_RING_QUEUE_DEPTH: usize = 32;
-
-/// Operation codes for Zero-Syscall Submission Queue Entries (SQEs).
-pub const VMO_RING_OP_NOP: u32 = 0;
-pub const VMO_RING_OP_ECHO: u32 = 1;
-pub const VMO_RING_OP_3D_TRANSFORM: u32 = 2;
-pub const VMO_RING_OP_NET_POLL: u32 = 3;
-pub const VMO_RING_OP_MEM_CRC: u32 = 4;
-
-/// Submission Queue Entry (SQE) produced by Ring 3 userland, consumed by Ring 0 kernel.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct VmoSqEntry {
-    pub opcode: u32,
-    pub flags: u32,
-    pub user_data: u64,
-    pub buffer_offset: u64,
-    pub len: u32,
-    pub reserved: u32,
-}
-
-/// Completion Queue Entry (CQE) produced by Ring 0 kernel, consumed by Ring 3 userland.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct VmoCqEntry {
-    pub user_data: u64,
-    pub result: i32,
-    pub flags: u32,
-}
-
-/// Fixed header layout residing at byte 0 of the Shared Ring VMO.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VmoRingHeader {
-    pub magic: u32,
-    pub version: u32,
-    pub queue_depth: u32,
-    pub flags: u32,
-    pub sq_head: u32,
-    pub sq_tail: u32,
-    pub cq_head: u32,
-    pub cq_tail: u32,
-    pub sq_dropped: u32,
-    pub cq_overflow: u32,
-    pub reserved: [u32; 6],
-}
-
-impl VmoRingHeader {
-    /// Creates a default initialized ring header.
-    pub const fn new() -> Self {
-        Self {
-            magic: VMO_RING_MAGIC,
-            version: VMO_RING_VERSION,
-            queue_depth: VMO_RING_QUEUE_DEPTH as u32,
-            flags: 0,
-            sq_head: 0,
-            sq_tail: 0,
-            cq_head: 0,
-            cq_tail: 0,
-            sq_dropped: 0,
-            cq_overflow: 0,
-            reserved: [0; 6],
-        }
-    }
-
-    /// Serializes header into bytes.
-    pub fn to_bytes(&self) -> [u8; 64] {
-        let mut buf = [0u8; 64];
-        buf[0..4].copy_from_slice(&self.magic.to_le_bytes());
-        buf[4..8].copy_from_slice(&self.version.to_le_bytes());
-        buf[8..12].copy_from_slice(&self.queue_depth.to_le_bytes());
-        buf[12..16].copy_from_slice(&self.flags.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.sq_head.to_le_bytes());
-        buf[20..24].copy_from_slice(&self.sq_tail.to_le_bytes());
-        buf[24..28].copy_from_slice(&self.cq_head.to_le_bytes());
-        buf[28..32].copy_from_slice(&self.cq_tail.to_le_bytes());
-        buf[32..36].copy_from_slice(&self.sq_dropped.to_le_bytes());
-        buf[36..40].copy_from_slice(&self.cq_overflow.to_le_bytes());
-        buf
     }
 }
 
@@ -172,6 +94,7 @@ pub fn max_paged_vmo_bytes() -> usize {
 enum VmoBacking {
     Contiguous(Arc<DmaBuffer>),
     PagedFrames(Arc<Vec<Arc<VmFrame>>>),
+    DynamicFrames(Arc<SpinLock<Vec<Arc<VmFrame>>>>),
     StaticSlice(&'static [u8]),
     Paged(Arc<SpinLock<Vec<u8>>>),
 }
@@ -265,12 +188,25 @@ impl Vmo {
         }))
     }
 
+    /// Creates a growable/shrinkable Zero-Copy `Vmo` backed by individual 4 KiB `VmFrame`s
+    /// (for `memfd_create` and `/dev/shm` shared mappings across processes).
+    pub fn new_dynamic_paged(usage: VmoUsage) -> Arc<Self> {
+        Arc::new(Self {
+            koid: Koid::allocate(),
+            quota: Arc::new(crate::vmo_quota::VmoQuota::new()),
+            requested_size: 0,
+            usage,
+            backing: VmoBacking::DynamicFrames(Arc::new(SpinLock::new(Vec::new()))),
+        })
+    }
+
     /// Creates a child/shared `Vmo` that shares the exact same underlying backing
     /// (Zero-Copy) with a new `Koid`.
     pub fn clone_shared(&self) -> Arc<Self> {
         let backing = match &self.backing {
             VmoBacking::Contiguous(buf) => VmoBacking::Contiguous(Arc::clone(buf)),
             VmoBacking::PagedFrames(frames) => VmoBacking::PagedFrames(Arc::clone(frames)),
+            VmoBacking::DynamicFrames(frames) => VmoBacking::DynamicFrames(Arc::clone(frames)),
             VmoBacking::StaticSlice(s) => VmoBacking::StaticSlice(*s),
             VmoBacking::Paged(v) => VmoBacking::Paged(Arc::clone(v)),
         };
@@ -295,6 +231,7 @@ impl Vmo {
         match &self.backing {
             VmoBacking::Contiguous(buf) => buf.size_bytes(),
             VmoBacking::PagedFrames(frames) => frames.len() * PAGE_SIZE,
+            VmoBacking::DynamicFrames(frames) => frames.lock().len() * PAGE_SIZE,
             VmoBacking::StaticSlice(s) => s.len(),
             VmoBacking::Paged(v) => v.lock().len(),
         }
@@ -306,6 +243,7 @@ impl Vmo {
         match &self.backing {
             VmoBacking::Contiguous(buf) => buf.frame_count(),
             VmoBacking::PagedFrames(frames) => frames.len(),
+            VmoBacking::DynamicFrames(frames) => frames.lock().len(),
             VmoBacking::StaticSlice(s) => s.len().div_ceil(PAGE_SIZE),
             VmoBacking::Paged(v) => v.lock().len().div_ceil(PAGE_SIZE),
         }
@@ -317,7 +255,7 @@ impl Vmo {
         match &self.backing {
             VmoBacking::Contiguous(buf) => Some(buf.paddr()),
             VmoBacking::StaticSlice(s) => virt_to_phys(s.as_ptr() as VirtAddr),
-            VmoBacking::PagedFrames(_) | VmoBacking::Paged(_) => None,
+            VmoBacking::PagedFrames(_) | VmoBacking::DynamicFrames(_) | VmoBacking::Paged(_) => None,
         }
     }
 
@@ -327,7 +265,7 @@ impl Vmo {
         match &self.backing {
             VmoBacking::Contiguous(buf) => Some(buf.vaddr()),
             VmoBacking::StaticSlice(s) => Some(s.as_ptr() as VirtAddr),
-            VmoBacking::PagedFrames(_) | VmoBacking::Paged(_) => None,
+            VmoBacking::PagedFrames(_) | VmoBacking::DynamicFrames(_) | VmoBacking::Paged(_) => None,
         }
     }
 
@@ -343,6 +281,7 @@ impl Vmo {
                 }
             }
             VmoBacking::PagedFrames(frames) => frames.get(page_idx).map(|f| f.paddr()),
+            VmoBacking::DynamicFrames(frames) => frames.lock().get(page_idx).map(|f| f.paddr()),
             VmoBacking::StaticSlice(s) => {
                 let byte_off = page_idx.checked_mul(PAGE_SIZE)?;
                 if byte_off < s.len() {
@@ -367,8 +306,22 @@ impl Vmo {
         match &self.backing {
             VmoBacking::Contiguous(buf) => Arc::strong_count(buf),
             VmoBacking::PagedFrames(frames) => Arc::strong_count(frames),
+            VmoBacking::DynamicFrames(frames) => Arc::strong_count(frames),
             VmoBacking::StaticSlice(_) => 1,
             VmoBacking::Paged(v) => Arc::strong_count(v),
+        }
+    }
+
+    /// Clones `Arc<VmFrame>` references for `[start_page .. start_page + page_count]` if paged-frame backed.
+    pub fn clone_dynamic_frames(
+        &self,
+        start_page: usize,
+        page_count: usize,
+    ) -> Option<Result<Vec<Arc<VmFrame>>, VmoError>> {
+        match &self.backing {
+            VmoBacking::DynamicFrames(frames) => Some(clone_frame_range(&frames.lock(), start_page, page_count)),
+            VmoBacking::PagedFrames(frames) => Some(clone_frame_range(frames, start_page, page_count)),
+            _ => None,
         }
     }
 
@@ -416,23 +369,8 @@ impl Vmo {
     pub fn read(&self, offset: usize, dst: &mut [u8]) -> Result<(), VmoError> {
         match &self.backing {
             VmoBacking::Contiguous(buf) => buf.read_bytes(offset, dst).map_err(VmoError::from),
-            VmoBacking::PagedFrames(frames) => {
-                let cap = frames.len() * PAGE_SIZE;
-                let end = offset.checked_add(dst.len()).ok_or(VmoError::OutOfBounds { offset, len: dst.len(), size: cap })?;
-                if end > cap {
-                    return Err(VmoError::OutOfBounds { offset, len: dst.len(), size: cap });
-                }
-                let mut done = 0usize;
-                while done < dst.len() {
-                    let cur = offset + done;
-                    let pg = cur / PAGE_SIZE;
-                    let pg_off = cur % PAGE_SIZE;
-                    let chunk = (PAGE_SIZE - pg_off).min(dst.len() - done);
-                    frames[pg].read_bytes(pg_off, &mut dst[done..done + chunk])?;
-                    done += chunk;
-                }
-                Ok(())
-            }
+            VmoBacking::PagedFrames(frames) => read_frame_slice(frames, offset, dst),
+            VmoBacking::DynamicFrames(frames) => read_frame_slice(&frames.lock(), offset, dst),
             VmoBacking::StaticSlice(s) => {
                 let end = offset.checked_add(dst.len()).ok_or(VmoError::OutOfBounds {
                     offset,
@@ -473,23 +411,8 @@ impl Vmo {
     pub fn write(&self, offset: usize, src: &[u8]) -> Result<(), VmoError> {
         match &self.backing {
             VmoBacking::Contiguous(buf) => buf.write_bytes(offset, src).map_err(VmoError::from),
-            VmoBacking::PagedFrames(frames) => {
-                let cap = frames.len() * PAGE_SIZE;
-                let end = offset.checked_add(src.len()).ok_or(VmoError::OutOfBounds { offset, len: src.len(), size: cap })?;
-                if end > cap {
-                    return Err(VmoError::OutOfBounds { offset, len: src.len(), size: cap });
-                }
-                let mut done = 0usize;
-                while done < src.len() {
-                    let cur = offset + done;
-                    let pg = cur / PAGE_SIZE;
-                    let pg_off = cur % PAGE_SIZE;
-                    let chunk = (PAGE_SIZE - pg_off).min(src.len() - done);
-                    frames[pg].write_bytes(pg_off, &src[done..done + chunk])?;
-                    done += chunk;
-                }
-                Ok(())
-            }
+            VmoBacking::PagedFrames(frames) => write_frame_slice(frames, offset, src),
+            VmoBacking::DynamicFrames(frames) => write_frame_slice(&frames.lock(), offset, src),
             VmoBacking::StaticSlice(_) => Err(VmoError::ReadOnly),
             VmoBacking::Paged(v) => {
                 let mut g = v.lock();
@@ -513,6 +436,10 @@ impl Vmo {
 
     /// Computes the target capacity in bytes that `ensure_paged_len(min_len)` will allocate.
     pub fn planned_paged_len(&self, min_len: usize) -> usize {
+        if matches!(self.backing, VmoBacking::DynamicFrames(_)) {
+            let cur_len = self.size_bytes();
+            return if min_len <= cur_len { cur_len } else { min_len.div_ceil(PAGE_SIZE) * PAGE_SIZE };
+        }
         const MAX_GROW_BYTES: usize = 32 * 1024 * 1024;
         let cur_len = self.size_bytes();
         if min_len <= cur_len { return cur_len; }
@@ -530,6 +457,9 @@ impl Vmo {
     }
 
     fn grow_paged(&self, min_len: usize, allow_double: bool) -> Result<(), VmoError> {
+        if let VmoBacking::DynamicFrames(frames) = &self.backing {
+            return grow_dynamic_frames(frames, min_len);
+        }
         let VmoBacking::Paged(v) = &self.backing else {
             return if min_len <= self.size_bytes() { Ok(()) } else {
                 Err(VmoError::OutOfBounds { offset: 0, len: min_len, size: self.size_bytes() })
@@ -561,8 +491,13 @@ impl Vmo {
         Ok(())
     }
 
-    /// Shrinks a paged RAM/tmpfs `Vmo` back down to `min_len` (page-aligned, min 4 KiB) outside `SpinLock`.
+    /// Shrinks a paged RAM/tmpfs or dynamic-frame `Vmo` back down to `min_len`, releasing excess frames outside locks.
     pub fn shrink_paged_len(&self, min_len: usize) {
+        if let VmoBacking::DynamicFrames(frames) = &self.backing {
+            let target_pages = shrink_dynamic_frames(frames, min_len);
+            self.quota.shrink(target_pages);
+            return;
+        }
         let VmoBacking::Paged(v) = &self.backing else { return; };
         let cur_len = v.lock().len();
         if min_len >= cur_len { return; }

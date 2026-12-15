@@ -6,12 +6,12 @@ use alloc::vec::Vec;
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use ostd::mm::validate_user_buffer;
 
-use super::net_sys::{node_is_nonblock, read_ipv4_sockaddr};
+use super::net_sys::{node_is_nonblock, read_ipv4_sockaddr, read_unix_sockaddr};
 use super::sock_ipc::{
     resolve_socket_backend, SocketBackend, MSG_DONTWAIT, MSG_PEEK, MSG_WAITALL,
 };
 use super::sockopt::SocketOutput;
-use crate::vfs::unix_sock;
+use crate::vfs::unix_sock::{self, UnixAddrKey};
 
 /// Linux `sys_sendto` (syscall 44): sends data on TCP, UDP, or `AF_UNIX` without infallible allocs.
 pub fn sys_sendto(
@@ -58,13 +58,28 @@ pub fn sys_sendto(
             };
             ostd::net::udp::sendto(sid, &dgram[..len], dest).map_or_else(|e| e, |n| n as i64)
         }
-        SocketBackend::Unix(uid) if unix_sock::socket_type(uid) == 2 => {
+        SocketBackend::Unix(uid) if unix_sock::is_packet_socket(uid) => {
             if len > 64 * 1024 {
                 return -90;
             }
             if validate_user_buffer(buf_user_vaddr, len, false).is_err() {
                 return -14;
             }
+            let dest = if dest_addr != 0 {
+                match read_unix_sockaddr(dest_addr, addr_len) {
+                    Ok(a) => {
+                        if let UnixAddrKey::Path(ref p) = a {
+                            if let Err(e) = super::sandbox::check_read_path_sandbox(p) {
+                                return e;
+                            }
+                        }
+                        Some(a)
+                    }
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
             let mut kbuf = Vec::new();
             if kbuf.try_reserve_exact(len).is_err() {
                 return -12;
@@ -73,7 +88,8 @@ pub fn sys_sendto(
             if read_user_bytes(buf_user_vaddr, &mut kbuf).is_err() {
                 return -14;
             }
-            unix_sock::write(uid, &kbuf, nonblock).map_or_else(|e| e, |n| n as i64)
+            unix_sock::send_msg(uid, &kbuf, dest.as_ref(), Vec::new(), nonblock)
+                .map_or_else(|e| e, |n| n as i64)
         }
         _ => {
             let mut kbuf = [0u8; 4096];
@@ -124,7 +140,8 @@ pub fn sys_recvfrom(
         }
     }
     let udp = matches!(backend, SocketBackend::Inet(sid) if ostd::net::udp::is_udp_socket(sid));
-    if len == 0 && !udp {
+    let unix_pkt = matches!(backend, SocketBackend::Unix(uid) if unix_sock::is_packet_socket(uid));
+    if len == 0 && !udp && !unix_pkt {
         return 0;
     }
     let source = if src_addr == 0 {
@@ -164,9 +181,9 @@ pub fn sys_recvfrom(
     }
 
     if let SocketBackend::Unix(uid) = backend {
-        if unix_sock::socket_type(uid) == 2 {
+        if unix_sock::is_packet_socket(uid) {
             let cap = len.min(64 * 1024);
-            if validate_user_buffer(buf_user_vaddr, cap, true).is_err() {
+            if cap > 0 && validate_user_buffer(buf_user_vaddr, cap, true).is_err() {
                 return -14;
             }
             let mut kbuf = Vec::new();
@@ -174,21 +191,20 @@ pub fn sys_recvfrom(
                 return -12;
             }
             kbuf.resize(cap, 0);
-            let recv = if peek { unix_sock::peek } else { unix_sock::read };
-            let n = match recv(uid, &mut kbuf, nonblock) {
-                Ok(n) => n,
+            let res = match unix_sock::recv_msg(uid, &mut kbuf, nonblock, peek, false, false) {
+                Ok(r) => r,
                 Err(e) => return e,
             };
-            if n > 0 && write_user_bytes(buf_user_vaddr, &kbuf[..n]).is_err() {
+            if res.bytes > 0 && write_user_bytes(buf_user_vaddr, &kbuf[..res.bytes]).is_err() {
                 return -14;
             }
             if let Some(out) = source {
-                let peer = unix_sock::peer_addr(uid);
+                let peer = res.sender_addr.or_else(|| unix_sock::peer_addr(uid));
                 if let Err(e) = out.write_sockaddr_un(peer.as_ref()) {
                     return e;
                 }
             }
-            return n as i64;
+            return res.bytes as i64;
         }
     }
 

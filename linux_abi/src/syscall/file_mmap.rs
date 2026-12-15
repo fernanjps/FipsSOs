@@ -6,8 +6,8 @@
 use alloc::vec;
 use ostd::arch::syscall::write_user_bytes;
 use ostd::mm::{
-    has_user_mapping_overlap, map_anonymous_user_memory_at, protect_user_segment,
-    reserve_user_prot_none_at, unmap_user_pages,
+    has_user_mapping_overlap, map_anonymous_user_memory_at, map_shared_frames_to_user,
+    protect_user_segment, reserve_user_prot_none_at, unmap_user_pages, PAGE_SIZE,
 };
 
 use crate::vfs::{
@@ -54,6 +54,8 @@ pub fn try_mmap_regular_file(
         || node.socket_id.is_some()
         || node.unix_sock_id.is_some()
         || node.eventfd.is_some()
+        || node.timerfd.is_some()
+        || node.signalfd.is_some()
         || node.epoll_id.is_some()
     {
         return None;
@@ -84,15 +86,22 @@ pub fn try_mmap_regular_file(
     // Lazy `PROT_NONE` reservation: allocate ZERO physical frames and copy ZERO bytes (`L12-07`).
     if !readable && !writable && !executable {
         if is_fixed && !is_fixed_noreplace {
-            if let Err(e) =
-                crate::vfs::page_cache::unmap_shared_range(ostd::mm::active_vm_space_token(), addr, len)
-            {
+            let cr3 = ostd::mm::active_vm_space_token();
+            if let Err(e) = crate::vfs::page_cache::unmap_shared_range(cr3, addr, len) {
                 return Some(Err(e));
             }
             if unmap_user_pages(addr, len).is_err() { return Some(Err(-22)); }
-            super::cap_ipc::on_munmap_range(ostd::mm::active_vm_space_token(), addr, len);
+            super::cap_ipc::on_munmap_range(cr3, addr, len);
+            crate::vfs::memfd::on_munmap_range(cr3, addr, len);
         }
         return Some(reserve_user_prot_none_at(target_vaddr, len).map_err(|_| -12i64));
+    }
+
+    if let Some(ref mfd) = node.memfd {
+        if is_shared && writable && access != 2 {
+            return Some(Err(-13)); // -EACCES
+        }
+        return Some(mfd.mmap(target_vaddr, len, readable, writable, executable, is_shared, offset));
     }
 
     if is_shared {
@@ -106,7 +115,7 @@ pub fn try_mmap_regular_file(
                 return Some(Err(e));
             }
         }
-        let mapped = crate::vfs::page_cache::map_file_shared(
+        if let Some(mapped) = crate::vfs::page_cache::map_file_shared(
             target_vaddr,
             len,
             writable,
@@ -114,8 +123,48 @@ pub fn try_mmap_regular_file(
             write_access.is_ok(),
             node,
             offset,
-        )?;
-        return Some(mapped);
+        ) {
+            return Some(mapped);
+        }
+        if node.handle != kernel_objects::HandleId::null() {
+            let start_pg = offset / PAGE_SIZE;
+            let num_pg = len.div_ceil(PAGE_SIZE);
+            let frames_opt = {
+                let vfs = GLOBAL_VFS.lock();
+                vfs.open_vmo_by_handle(node.handle, kernel_objects::Rights::READ | kernel_objects::Rights::MAP)
+                    .ok()
+                    .and_then(|obj| obj.as_vmo().and_then(|vmo| vmo.clone_dynamic_frames(start_pg, num_pg)))
+            };
+            if let Some(frames_res) = frames_opt {
+                let frames = match frames_res {
+                    Ok(f) => f,
+                    Err(_) => return Some(Err(-22)),
+                };
+                if let Err(e) = crate::container::check_and_reserve_cgroup_pages(num_pg) {
+                    return Some(Err(e));
+                }
+                let cr3 = ostd::mm::active_vm_space_token();
+                if target_vaddr != 0 {
+                    if let Err(e) = crate::vfs::page_cache::unmap_shared_range(cr3, target_vaddr, len) {
+                        return Some(Err(e));
+                    }
+                    crate::vfs::memfd::on_munmap_range(cr3, target_vaddr, len);
+                }
+                let mapped = map_shared_frames_to_user(
+                    target_vaddr,
+                    &frames,
+                    writable,
+                    executable,
+                    write_access.is_ok(),
+                )
+                .map_err(|_| -12i64);
+                if let Ok(va) = mapped {
+                    super::cap_ipc::on_munmap_range(cr3, va, len);
+                }
+                return Some(mapped);
+            }
+        }
+        return None;
     }
 
     // MAP_PRIVATE on any regular file (`ext2`, `fat32`, `tarfs`, `diskfs`, RAM VFS):
@@ -125,13 +174,13 @@ pub fn try_mmap_regular_file(
         return Some(Err(e));
     }
     if is_fixed && !is_fixed_noreplace {
-        if let Err(e) =
-            crate::vfs::page_cache::unmap_shared_range(ostd::mm::active_vm_space_token(), addr, len)
-        {
+        let cr3 = ostd::mm::active_vm_space_token();
+        if let Err(e) = crate::vfs::page_cache::unmap_shared_range(cr3, addr, len) {
             return Some(Err(e));
         }
         if unmap_user_pages(addr, len).is_err() { return Some(Err(-22)); }
-        super::cap_ipc::on_munmap_range(ostd::mm::active_vm_space_token(), addr, len);
+        super::cap_ipc::on_munmap_range(cr3, addr, len);
+        crate::vfs::memfd::on_munmap_range(cr3, addr, len);
     }
     let mapped_vaddr = match map_anonymous_user_memory_at(target_vaddr, len, true, false) {
         Ok(v) => v,

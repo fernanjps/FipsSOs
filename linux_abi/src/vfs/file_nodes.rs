@@ -18,7 +18,7 @@ fn map_diskfs_err(err: &'static str) -> i64 {
 }
 
 /// Grows a RAM/tmpfs `Vmo` charging the REAL allocated capacity delta against container cgroup quota (`L12-29`).
-pub(super) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) -> Result<(), i64> {
+pub(crate) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) -> Result<(), i64> {
     if write_end <= vmo.size_bytes() {
         return Ok(());
     }
@@ -184,7 +184,16 @@ impl CapabilityVfs {
 
     /// Flushes dirty persistent backing state for an arbitrary VFS regular-file node.
     pub fn fsync_node_vmo(&mut self, node: &mut VfsDeviceNode) -> Result<(), i64> {
-        if node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() || node.is_device {
+        if node.memfd.is_some() {
+            return Ok(());
+        }
+        if node.pipe.is_some()
+            || node.socket_id.is_some()
+            || node.unix_sock_id.is_some()
+            || node.timerfd.is_some()
+            || node.signalfd.is_some()
+            || node.is_device
+        {
             return Err(-22i64); // -EINVAL
         }
         if node.ext2_inode.is_some() || super::fat32_io::is_direct_fat32_node(node) {
@@ -220,11 +229,16 @@ impl CapabilityVfs {
 
     /// Truncates or zero-extends an open file node directly (`ftruncate` over per-process FDs).
     pub fn truncate_node(&mut self, node: &VfsDeviceNode, new_len: usize) -> Result<(), i64> {
+        if let Some(ref mfd) = node.memfd {
+            return mfd.truncate(new_len);
+        }
         if node.is_dir
             || node.is_device
             || node.pipe.is_some()
             || node.socket_id.is_some()
             || node.unix_sock_id.is_some()
+            || node.timerfd.is_some()
+            || node.signalfd.is_some()
         {
             return Err(-22i64);
         }
@@ -368,6 +382,15 @@ impl CapabilityVfs {
         if !node.is_device && (node.flags & 3) == 0 {
             return Err(-9i64); // -EBADF (O_RDONLY)
         }
+        if let Some(ref mfd) = node.memfd {
+            if (node.status_flags() & 0x400) != 0 {
+                node.seek_to(mfd.size());
+            }
+            let w = mfd.write_at(node.position(), src)?;
+            node.advance(w);
+            node.file_size = mfd.size();
+            return Ok(w);
+        }
         if node.perf_id.is_some() {
             return Err(-9i64);
         }
@@ -466,6 +489,11 @@ impl CapabilityVfs {
         }
         if super::fat32_io::is_direct_fat32_node(node) {
             return super::fat32_io::read_fat32_node(node, dst);
+        }
+        if let Some(ref mfd) = node.memfd {
+            let n = mfd.read_at(node.position(), dst)?;
+            node.advance(n);
+            return Ok(n);
         }
         if let Some(pid) = node.perf_id {
             return crate::syscall::perf_sys::read_perf_counter(pid, dst);

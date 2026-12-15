@@ -323,7 +323,7 @@ pub fn seed_container_images(vfs: &mut CapabilityVfs) {
     let _ = FIPSOS_IOCTL_CONTAINER_CTL;
     vfs.add_directory("/containers");
     for &(root, is_ai) in &[("/containers/base-rootfs", false), ("/containers/ai-rootfs", true)] {
-        for sub in ["", "/bin", "/lib", "/etc", "/dev", "/tmp", "/proc"] {
+        for sub in ["", "/bin", "/lib", "/etc", "/dev", "/dev/shm", "/run", "/run/user", "/run/user/0", "/tmp", "/proc"] {
             vfs.add_directory(&format!("{}{}", root, sub));
         }
         let release_text = if is_ai {

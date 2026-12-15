@@ -10,6 +10,8 @@ use crate::vfs::eventfd::EventFd;
 use crate::vfs::get_process_node;
 use crate::vfs::input_dev::InputFile;
 use crate::vfs::pipe::PIPE_CAPACITY;
+use crate::vfs::signalfd::SignalFd;
+use crate::vfs::timerfd::TimerFd;
 
 use super::{EPOLL_INSTANCES, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
 
@@ -18,12 +20,16 @@ pub(super) enum WatchSource {
     Descriptor,
     Socket(u64),
     EventFd(usize),
+    TimerFd(usize),
+    SignalFd(usize),
     Input(usize),
 }
 
 #[derive(Clone)]
 pub(super) enum WatchFile {
     EventFd(Weak<EventFd>),
+    TimerFd(Weak<TimerFd>),
+    SignalFd(Weak<SignalFd>),
     Input(Weak<InputFile>),
 }
 
@@ -31,14 +37,25 @@ impl WatchFile {
     pub(super) fn is_open(&self) -> bool {
         match self {
             Self::EventFd(file) => file.strong_count() != 0,
+            Self::TimerFd(file) => file.strong_count() != 0,
+            Self::SignalFd(file) => file.strong_count() != 0,
             Self::Input(file) => file.strong_count() != 0,
         }
     }
 
-    pub(super) fn readiness(&self) -> Option<(u32, [u64; 2])> {
+    pub(super) fn readiness(&self, slot: u64) -> Option<(u32, [u64; 2])> {
         match self {
             Self::EventFd(file) => Some(file.upgrade()?.readiness()),
+            Self::TimerFd(file) => Some(file.upgrade()?.readiness()),
+            Self::SignalFd(file) => Some(file.upgrade()?.readiness(slot)),
             Self::Input(file) => Some(file.upgrade()?.readiness()),
+        }
+    }
+
+    pub(super) fn next_timer_deadline_ns(&self) -> Option<u64> {
+        match self {
+            Self::TimerFd(file) => file.upgrade()?.next_deadline_mono_ns(),
+            _ => None,
         }
     }
 }
@@ -92,6 +109,12 @@ pub(super) fn poll_fd_checked(
     }
     if let Some(event) = &node.eventfd {
         return Some(event.readiness());
+    }
+    if let Some(timer) = &node.timerfd {
+        return Some(timer.readiness());
+    }
+    if let Some(sigfd) = &node.signalfd {
+        return Some(sigfd.readiness(slot));
     }
     if let Some(input) = &node.input_file {
         ostd::arch::x86_64::input_events::poll_hardware();
@@ -149,8 +172,11 @@ pub(super) fn poll_fd_checked(
                     poll_fd_checked(slot, wfd, Some(desc_id), depth + 1).map_or(0, |(m, _)| m)
                 }
                 WatchSource::Socket(sid) => ostd::net::socket_poll_events(sid),
-                WatchSource::EventFd(_) | WatchSource::Input(_) => {
-                    file.and_then(|file| file.readiness()).map_or(0, |(mask, _)| mask)
+                WatchSource::EventFd(_)
+                | WatchSource::TimerFd(_)
+                | WatchSource::SignalFd(_)
+                | WatchSource::Input(_) => {
+                    file.and_then(|file| file.readiness(slot)).map_or(0, |(mask, _)| mask)
                 }
             };
             if ready & mask != 0 {

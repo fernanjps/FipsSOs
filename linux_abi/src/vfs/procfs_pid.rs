@@ -98,7 +98,9 @@ fn confine_display_path(raw: &str, root: &str) -> String {
         if let Some(guest) = crate::container_runtime::reverse_map_container_bind(&binds, raw) {
             return guest;
         }
-        if !raw.starts_with("/dev/") { return String::from("/"); }
+        if !raw.starts_with("/dev/") && raw != "/run" && !raw.starts_with("/run/") {
+            return String::from("/");
+        }
     }
     String::from(raw)
 }
@@ -106,6 +108,9 @@ fn confine_display_path(raw: &str, root: &str) -> String {
 fn format_fd_target(target_slot: u64, fd: u64) -> Option<String> {
     let node = get_process_node(target_slot, fd)?;
     let caller_root = get_process_root(ostd::scheduler::active_slot());
+    if let Some(ref mfd) = node.memfd {
+        return Some(format!("/memfd:{} (deleted)", mfd.name));
+    }
     if node.pipe.is_some() {
         return Some(format!("pipe:[{}]", node.open_desc_id()));
     }
@@ -114,6 +119,12 @@ fn format_fd_target(target_slot: u64, fd: u64) -> Option<String> {
     }
     if node.eventfd.is_some() {
         return Some(String::from("anon_inode:[eventfd]"));
+    }
+    if node.timerfd.is_some() {
+        return Some(String::from("anon_inode:[timerfd]"));
+    }
+    if node.signalfd.is_some() {
+        return Some(String::from("anon_inode:[signalfd]"));
     }
     if node.epoll_id.is_some() {
         return Some(String::from("anon_inode:[eventpoll]"));

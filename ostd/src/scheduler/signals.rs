@@ -1,7 +1,7 @@
 //! POSIX & Real-Time (`1..=64`) Signal Dispatch, Per-Thread Mask & Alt-Stack (`ostd::scheduler::signals`).
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use crate::arch::idt::RESCHED_IPI_VECTOR;
 use crate::arch::sigframe::{SA_NODEFER, SA_RESETHAND};
 use crate::arch::smp::send_ipi_all_excluding_self;
@@ -20,6 +20,13 @@ use super::{
 /// Lock order invariant: ALWAYS acquire `SCHEDULER_LOCK` before `SLOT_SIG_ACTIONS`.
 static SLOT_SIG_ACTIONS: SpinLock<[[SigActionSpec; MAX_SIGNALS]; MAX_PROCESSES]> =
     SpinLock::new([[SigActionSpec::empty(); MAX_SIGNALS]; MAX_PROCESSES]);
+
+/// Per-slot last sender PID per signal (`256 * 64 * 4 = 64 KiB` in `.bss`, `SCHEDULER_LOCK` before lock).
+static SLOT_SIG_SENDERS: SpinLock<[[u32; MAX_SIGNALS]; MAX_PROCESSES]> =
+    SpinLock::new([[0u32; MAX_SIGNALS]; MAX_PROCESSES]);
+
+/// Per-slot monotonic signal delivery epoch for `signalfd4` `EPOLLET` edge detection.
+static SLOT_SIG_EPOCHS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
 // Linux sigset_t numbers signal N (1..=64) at bit (N - 1). SIGKILL=9 (bit 8), SIGSTOP=19 (bit 18).
 pub(super) const UNMASKABLE: u64 = (1u64 << 8) | (1u64 << 18);
@@ -62,6 +69,7 @@ pub(crate) fn clear_slot_sig_actions(slot: u64) {
     if idx < MAX_PROCESSES {
         let mut tbl = SLOT_SIG_ACTIONS.lock();
         tbl[idx] = [SigActionSpec::empty(); MAX_SIGNALS];
+        SLOT_SIG_SENDERS.lock()[idx] = [0u32; MAX_SIGNALS];
     }
 }
 
@@ -253,6 +261,81 @@ pub fn get_pending_signals_for_slot(slot: u64) -> u64 {
     }
 }
 
+/// Monotonic signal delivery epoch for `slot` (used by `signalfd4` with `EPOLLET`).
+pub fn signal_delivery_epoch(slot: u64) -> u64 {
+    let idx = slot as usize;
+    if idx < MAX_PROCESSES {
+        SLOT_SIG_EPOCHS[idx].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
+/// Checks pending signals on `slot` (or process leader for threads) matching `mask` (`signalfd4`).
+pub fn peek_pending_signals_for_signalfd(slot: u64, mask: u64) -> u64 {
+    let idx = slot as usize;
+    let eff_mask = mask & !UNMASKABLE;
+    if idx >= MAX_PROCESSES || eff_mask == 0 {
+        return 0;
+    }
+    let table = SCHEDULER_LOCK.lock();
+    if table[idx].state == TaskSlotState::Free {
+        return 0;
+    }
+    let mut hits = table[idx].pending_signals & eff_mask;
+    if hits == 0 && table[idx].is_thread {
+        let pid = table[idx].pid;
+        if let Some(leader) = table.iter().find(|e| e.pid == pid && !e.is_thread && e.state != TaskSlotState::Free) {
+            hits = leader.pending_signals & leader.blocked_signals & eff_mask;
+        }
+    }
+    hits
+}
+
+/// Atomically pops the lowest pending signal matching `mask` for `signalfd4` `read(2)`.
+/// Returns `Some((signo, sender_pid, sender_uid, si_code))`.
+pub fn pop_pending_signal_for_signalfd(slot: u64, mask: u64) -> Option<(u32, u32, u32, i32)> {
+    let idx = slot as usize;
+    let eff_mask = mask & !UNMASKABLE;
+    if idx >= MAX_PROCESSES || eff_mask == 0 {
+        return None;
+    }
+    let mut table = SCHEDULER_LOCK.lock();
+    if table[idx].state == TaskSlotState::Free {
+        return None;
+    }
+    let target_idx = if (table[idx].pending_signals & eff_mask) != 0 {
+        idx
+    } else if table[idx].is_thread {
+        let pid = table[idx].pid;
+        table
+            .iter()
+            .position(|e| {
+                e.pid == pid
+                    && !e.is_thread
+                    && e.state != TaskSlotState::Free
+                    && (e.pending_signals & e.blocked_signals & eff_mask) != 0
+            })?
+    } else {
+        return None;
+    };
+    let avail = table[target_idx].pending_signals & eff_mask;
+    if avail == 0 {
+        return None;
+    }
+    let tz = avail.trailing_zeros() as usize;
+    let sig = tz + 1;
+    let bit = sig_bit(sig);
+    let entry = &mut table[target_idx];
+    if sig >= 32 && entry.rt_repeats[sig - 32] != 0 {
+        entry.rt_repeats[sig - 32] -= 1;
+    } else {
+        entry.pending_signals &= !bit;
+    }
+    let sender_pid = SLOT_SIG_SENDERS.lock()[target_idx][sig - 1];
+    Some((sig as u32, sender_pid, 0, 0))
+}
+
 /// Inspects and/or updates the per-thread alternate signal stack (`sigaltstack (131)`).
 pub fn sigaltstack_for_slot(
     slot: u64,
@@ -374,7 +457,7 @@ fn deliver_to_table_index(
     if sig != 9 && sig != 19 && is_ignored {
         return Ok(());
     }
-    if !is_caught && !is_ignored && is_default_ignored_signal(sig) {
+    if !is_caught && !is_ignored && is_default_ignored_signal(sig) && (blocked & bit) == 0 {
         return Ok(());
     }
 
@@ -386,6 +469,16 @@ fn deliver_to_table_index(
     if sig >= 32 && table[i].pending_signals & bit != 0 {
         let count = &mut table[i].rt_repeats[sig - 32];
         *count = count.checked_add(1).ok_or(-11i64)?;
+    }
+    let caller_slot = super::active_slot() as usize;
+    let sender_pid = if caller_slot < MAX_PROCESSES && table[caller_slot].state != TaskSlotState::Free {
+        table[caller_slot].pid as u32
+    } else {
+        0
+    };
+    if i < MAX_PROCESSES {
+        SLOT_SIG_SENDERS.lock()[i][sig - 1] = sender_pid;
+        SLOT_SIG_EPOCHS[i].fetch_add(1, Ordering::Release);
     }
     if state == TaskSlotState::Starting {
         if fatal_now {
@@ -408,16 +501,24 @@ fn deliver_to_table_index(
 
     table[i].pending_signals |= bit;
     let was_sleeping = table[i].sleep.is_some();
+    let mut woke_signalfd_io = false;
     if unblocked {
         if let Some(ref mut sl) = table[i].sleep {
             if !matches!(sl.kind, super::SleepKind::VforkWait { .. }) {
                 sl.deadline = 0;
             }
         }
+    } else if let Some(ref mut sl) = table[i].sleep {
+        if matches!(sl.kind, super::SleepKind::RetryIo { .. }) {
+            sl.deadline = 0;
+            super::sleep::bump_io_wake_epoch();
+            woke_signalfd_io = true;
+        }
     }
-    let need_ipi = unblocked
-        && (was_sleeping
-            || (state == TaskSlotState::Running && assigned_cpu != crate::arch::current_cpu_index()));
+    let need_ipi = woke_signalfd_io
+        || (unblocked
+            && (was_sleeping
+                || (state == TaskSlotState::Running && assigned_cpu != crate::arch::current_cpu_index())));
     drop(table);
 
     if unblocked && state == TaskSlotState::Blocked {

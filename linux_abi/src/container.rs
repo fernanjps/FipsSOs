@@ -127,6 +127,13 @@ pub fn virtual_cwd(root_dir: &str, cwd_phys: &str) -> String {
         return normalize_path(cwd_phys);
     }
     let cid = get_process_container_id(ostd::scheduler::active_slot());
+    if cwd_phys == "/dev/shm"
+        || cwd_phys.starts_with("/dev/shm/")
+        || cwd_phys == "/run"
+        || cwd_phys.starts_with("/run/")
+    {
+        return String::from(cwd_phys);
+    }
     if cwd_phys == "/dev/input" && crate::container_runtime::container_allows_fb(cid, root_dir) {
         return String::from(cwd_phys);
     }

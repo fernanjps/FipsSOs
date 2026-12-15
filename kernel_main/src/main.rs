@@ -41,7 +41,7 @@ fn fipsos_main() {
     ostd::fb_console::update_boot_splash(100, "Iniciando sistema...");
     ostd::scheduler::mark_boot_complete();
     dual_println!(
-        "[FipSOs] Framekernel FipSOs v9.13.1 activo (BOOT_MODE={} | Direct FAT32 | CoW DiskFS | Cgroups | /proc | Decoupled WebPanel).",
+        "[FipSOs] Framekernel FipSOs v10.0.0 activo (BOOT_MODE={} | SCM_RIGHTS | memfd | eventfd/timerfd/signalfd | /dev/shm).",
         ostd::boot::boot_mode_str()
     );
 

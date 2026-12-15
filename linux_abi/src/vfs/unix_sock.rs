@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Real `AF_UNIX` stream/datagram IPC with named VFS/abstract sockets and cooperative blocking.
+//! Real `AF_UNIX` stream, datagram, and seqpacket IPC (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`)
+//! with named VFS/abstract sockets, `SO_PEERCRED`, `SCM_RIGHTS` in-flight FDs, and cooperative blocking.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -14,7 +15,9 @@ use crate::syscall::fs::PIPE_RETRY_SENTINEL;
 pub const AF_UNIX: u64 = 1;
 pub const SOCK_STREAM: u64 = 1;
 pub const SOCK_DGRAM: u64 = 2;
+pub const SOCK_SEQPACKET: u64 = 5;
 pub const SOCK_NONBLOCK: u64 = 0x800;
+pub const MAX_SCM_RIGHTS_FDS: usize = 16;
 
 pub const SHUT_RD: u64 = 0;
 pub const SHUT_WR: u64 = 1;
@@ -30,6 +33,56 @@ pub(super) const POLLOUT: u32 = 0x0004;
 pub(super) const POLLERR: u32 = 0x0008;
 pub(super) const POLLHUP: u32 = 0x0010;
 
+/// Supported `AF_UNIX` socket types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnixSockType {
+    Stream,
+    Dgram,
+    SeqPacket,
+}
+
+impl UnixSockType {
+    #[inline]
+    pub const fn as_raw(self) -> i32 {
+        match self {
+            Self::Stream => SOCK_STREAM as i32,
+            Self::Dgram => SOCK_DGRAM as i32,
+            Self::SeqPacket => SOCK_SEQPACKET as i32,
+        }
+    }
+
+    #[inline]
+    pub const fn is_packet(self) -> bool {
+        matches!(self, Self::Dgram | Self::SeqPacket)
+    }
+}
+
+/// Linux `struct ucred` credentials captured for `SO_PEERCRED (17)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnixCred {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl UnixCred {
+    pub fn current() -> Self {
+        Self {
+            pid: ostd::scheduler::active_pid() as i32,
+            uid: 0,
+            gid: 0,
+        }
+    }
+
+    pub const fn unconnected() -> Self {
+        Self {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        }
+    }
+}
+
 /// Canonical `AF_UNIX` bound address (filesystem path or Linux abstract namespace `\0name`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UnixAddrKey {
@@ -37,9 +90,19 @@ pub enum UnixAddrKey {
     Abstract(Vec<u8>),
 }
 
+/// One discrete message queued on a `SOCK_DGRAM` or `SOCK_SEQPACKET` endpoint.
+pub(super) struct UnixPacket {
+    pub data: Vec<u8>,
+    pub rights_ids: Vec<u64>,
+    pub sender_addr: Option<UnixAddrKey>,
+}
+
 pub(super) struct SideState {
     pub rx_buf: VecDeque<u8>,
-    pub rx_dgrams: VecDeque<Vec<u8>>,
+    pub rx_read_seq: u64,
+    pub rx_write_seq: u64,
+    pub rx_stream_rights: VecDeque<(u64, Vec<u64>)>,
+    pub rx_dgrams: VecDeque<UnixPacket>,
     pub rd_shut: bool,
     pub wr_shut: bool,
     pub closed: bool,
@@ -48,9 +111,12 @@ pub(super) struct SideState {
 }
 
 impl SideState {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             rx_buf: VecDeque::new(),
+            rx_read_seq: 0,
+            rx_write_seq: 0,
+            rx_stream_rights: VecDeque::new(),
             rx_dgrams: VecDeque::new(),
             rd_shut: false,
             wr_shut: false,
@@ -59,12 +125,26 @@ impl SideState {
             tx_epoch: AtomicU64::new(0),
         }
     }
+
+    pub(super) fn drain_all_rights(&mut self) -> Vec<u64> {
+        let mut out = Vec::new();
+        while let Some(pkt) = self.rx_dgrams.pop_front() {
+            out.extend(pkt.rights_ids);
+        }
+        while let Some((_, ids)) = self.rx_stream_rights.pop_front() {
+            out.extend(ids);
+        }
+        self.rx_buf.clear();
+        out
+    }
 }
 
 pub(super) struct UnixPair {
-    pub is_dgram: bool,
+    pub sock_type: UnixSockType,
     pub side_a: SideState,
     pub side_b: SideState,
+    pub cred_a: UnixCred,
+    pub cred_b: UnixCred,
 }
 
 impl UnixPair {
@@ -83,10 +163,23 @@ impl UnixPair {
             (&self.side_a, &self.side_b)
         }
     }
+
+    pub(super) fn peer_cred(&self, is_side_b: bool) -> UnixCred {
+        if is_side_b {
+            self.cred_a
+        } else {
+            self.cred_b
+        }
+    }
 }
 
 pub(super) enum UnixRole {
     Unbound,
+    Dgram {
+        inbox: Arc<SpinLock<SideState>>,
+        peer_id: Option<u64>,
+        peer_cred: Option<UnixCred>,
+    },
     Listening {
         backlog: usize,
         pending: VecDeque<(u64, Option<UnixAddrKey>)>,
@@ -99,10 +192,11 @@ pub(super) enum UnixRole {
 }
 
 pub(super) struct UnixSocketEntry {
-    pub is_dgram: bool,
+    pub sock_type: UnixSockType,
     pub nonblock: bool,
     pub bound_addr: Option<UnixAddrKey>,
     pub peer_addr: Option<UnixAddrKey>,
+    pub cred: UnixCred,
     pub last_error: i32,
     pub role: UnixRole,
 }
@@ -112,42 +206,57 @@ pub(super) static UNIX_SOCKETS: SpinLock<BTreeMap<u64, UnixSocketEntry>> =
 pub(super) static UNIX_BOUND: SpinLock<BTreeMap<UnixAddrKey, u64>> = SpinLock::new(BTreeMap::new());
 static NEXT_UNIX_ID: AtomicU64 = AtomicU64::new(1);
 
-fn parse_sock_type(sock_type: u64) -> Result<(bool, bool), i64> {
-    if sock_type & !(0xf | SOCK_NONBLOCK | 0x80000) != 0 { return Err(-22); }
-    let base_type = sock_type & 0xF;
-    let is_dgram = match base_type {
-        SOCK_STREAM => false,
-        SOCK_DGRAM => true,
+fn parse_sock_type(sock_type: u64) -> Result<(UnixSockType, bool), i64> {
+    if sock_type & !(0xf | SOCK_NONBLOCK | 0x80000) != 0 {
+        return Err(-22);
+    }
+    let kind = match sock_type & 0xF {
+        SOCK_STREAM => UnixSockType::Stream,
+        SOCK_DGRAM => UnixSockType::Dgram,
+        SOCK_SEQPACKET => UnixSockType::SeqPacket,
         _ => return Err(-94), // -ESOCKTNOSUPPORT
     };
-    Ok((is_dgram, (sock_type & SOCK_NONBLOCK) != 0))
+    Ok((kind, (sock_type & SOCK_NONBLOCK) != 0))
 }
 
-/// Creates a standalone `AF_UNIX` socket for `bind`/`listen`/`connect`/`accept`.
+/// Creates a standalone `AF_UNIX` socket (`SOCK_STREAM`, `SOCK_DGRAM`, or `SOCK_SEQPACKET`).
 pub fn create_socket(sock_type: u64) -> Result<u64, i64> {
-    let (is_dgram, nonblock) = parse_sock_type(sock_type)?;
+    let (kind, nonblock) = parse_sock_type(sock_type)?;
     let id = NEXT_UNIX_ID.fetch_add(1, Ordering::Relaxed);
+    let role = if kind == UnixSockType::Dgram {
+        UnixRole::Dgram {
+            inbox: Arc::new(SpinLock::new(SideState::new())),
+            peer_id: None,
+            peer_cred: None,
+        }
+    } else {
+        UnixRole::Unbound
+    };
     UNIX_SOCKETS.lock().insert(
         id,
         UnixSocketEntry {
-            is_dgram,
+            sock_type: kind,
             nonblock,
             bound_addr: None,
             peer_addr: None,
+            cred: UnixCred::current(),
             last_error: 0,
-            role: UnixRole::Unbound,
+            role,
         },
     );
     Ok(id)
 }
 
-/// Creates a connected pair of `AF_UNIX` stream or datagram sockets, returning `(id0, id1)`.
+/// Creates a connected pair of `AF_UNIX` stream, datagram, or seqpacket sockets, returning `(id0, id1)`.
 pub fn create_pair(sock_type: u64) -> Result<(u64, u64), i64> {
-    let (is_dgram, nonblock) = parse_sock_type(sock_type)?;
+    let (kind, nonblock) = parse_sock_type(sock_type)?;
+    let cred = UnixCred::current();
     let pair = Arc::new(SpinLock::new(UnixPair {
-        is_dgram,
+        sock_type: kind,
         side_a: SideState::new(),
         side_b: SideState::new(),
+        cred_a: cred,
+        cred_b: cred,
     }));
     let id0 = NEXT_UNIX_ID.fetch_add(1, Ordering::Relaxed);
     let id1 = NEXT_UNIX_ID.fetch_add(1, Ordering::Relaxed);
@@ -155,10 +264,11 @@ pub fn create_pair(sock_type: u64) -> Result<(u64, u64), i64> {
     tbl.insert(
         id0,
         UnixSocketEntry {
-            is_dgram,
+            sock_type: kind,
             nonblock,
             bound_addr: None,
             peer_addr: None,
+            cred,
             last_error: 0,
             role: UnixRole::Connected {
                 pair: Arc::clone(&pair),
@@ -169,10 +279,11 @@ pub fn create_pair(sock_type: u64) -> Result<(u64, u64), i64> {
     tbl.insert(
         id1,
         UnixSocketEntry {
-            is_dgram,
+            sock_type: kind,
             nonblock,
             bound_addr: None,
             peer_addr: None,
+            cred,
             last_error: 0,
             role: UnixRole::Connected {
                 pair,
@@ -205,17 +316,18 @@ pub fn unlink_path(path: &str) -> bool {
     UNIX_BOUND.lock().remove(&key).is_some()
 }
 
-/// Marks a bound `AF_UNIX` stream socket as passive listener.
+/// Marks a bound `AF_UNIX` `SOCK_STREAM` or `SOCK_SEQPACKET` socket as passive listener.
 pub fn listen(id: u64, backlog: usize) -> Result<(), i64> {
     let mut tbl = UNIX_SOCKETS.lock();
     let entry = tbl.get_mut(&id).ok_or(-9i64)?;
-    if entry.is_dgram {
+    if entry.sock_type == UnixSockType::Dgram {
         return Err(-95); // -EOPNOTSUPP
     }
     if entry.bound_addr.is_none() {
         return Err(-22); // -EINVAL
     }
     let cap = backlog.clamp(1, 64);
+    entry.cred = UnixCred::current();
     match &mut entry.role {
         UnixRole::Unbound => {
             entry.role = UnixRole::Listening {
@@ -229,14 +341,14 @@ pub fn listen(id: u64, backlog: usize) -> Result<(), i64> {
             *b = cap;
             Ok(())
         }
-        UnixRole::Connected { .. } => Err(-22),
+        UnixRole::Connected { .. } | UnixRole::Dgram { .. } => Err(-22),
     }
 }
 
-/// Connects an `AF_UNIX` stream socket to a listening peer bound at `target`.
+/// Connects an `AF_UNIX` stream, seqpacket, or datagram socket to `target`.
 pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
     let mut tbl = UNIX_SOCKETS.lock();
-    let listener_id = {
+    let target_id = {
         let bound = UNIX_BOUND.lock();
         match bound.get(&target).copied() {
             Some(lid) => lid,
@@ -248,11 +360,11 @@ pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
             }
         }
     };
-    if listener_id == id {
+    if target_id == id {
         return Err(-22);
     }
 
-    let (client_is_dgram, client_bound, nonblock) = {
+    let (client_type, client_bound, nonblock) = {
         let client = tbl.get(&id).ok_or(-9i64)?;
         if matches!(client.role, UnixRole::Connected { .. }) {
             return Err(-106); // -EISCONN
@@ -260,18 +372,32 @@ pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
         if matches!(client.role, UnixRole::Listening { .. }) {
             return Err(-22); // -EINVAL
         }
-        (client.is_dgram, client.bound_addr.clone(), client.nonblock)
+        (client.sock_type, client.bound_addr.clone(), client.nonblock)
     };
-    if client_is_dgram {
+    let client_cred = UnixCred::current();
+
+    if client_type == UnixSockType::Dgram {
+        let target_cred = {
+            let target_entry = tbl.get(&target_id).ok_or(-111i64)?;
+            if target_entry.sock_type != UnixSockType::Dgram {
+                return Err(-91); // -EPROTOTYPE
+            }
+            target_entry.cred
+        };
         if let Some(client) = tbl.get_mut(&id) {
             client.peer_addr = Some(target);
+            client.cred = client_cred;
+            if let UnixRole::Dgram { peer_id, peer_cred, .. } = &mut client.role {
+                *peer_id = Some(target_id);
+                *peer_cred = Some(target_cred);
+            }
         }
         return Ok(());
     }
 
-    {
-        let listener = tbl.get(&listener_id).ok_or(-111i64)?;
-        if listener.is_dgram {
+    let listener_cred = {
+        let listener = tbl.get(&target_id).ok_or(-111i64)?;
+        if listener.sock_type != client_type {
             return Err(-91); // -EPROTOTYPE
         }
         match &listener.role {
@@ -282,21 +408,25 @@ pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
             }
             _ => return Err(-111), // -ECONNREFUSED
         }
-    }
+        listener.cred
+    };
 
     let pair = Arc::new(SpinLock::new(UnixPair {
-        is_dgram: false,
+        sock_type: client_type,
         side_a: SideState::new(),
         side_b: SideState::new(),
+        cred_a: client_cred,
+        cred_b: listener_cred,
     }));
     let server_child_id = NEXT_UNIX_ID.fetch_add(1, Ordering::Relaxed);
     tbl.insert(
         server_child_id,
         UnixSocketEntry {
-            is_dgram: false,
+            sock_type: client_type,
             nonblock: false,
             bound_addr: Some(target.clone()),
             peer_addr: client_bound.clone(),
+            cred: listener_cred,
             last_error: 0,
             role: UnixRole::Connected {
                 pair: Arc::clone(&pair),
@@ -306,12 +436,13 @@ pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
     );
     if let Some(client) = tbl.get_mut(&id) {
         client.peer_addr = Some(target);
+        client.cred = client_cred;
         client.role = UnixRole::Connected {
             pair,
             is_side_b: false,
         };
     }
-    if let Some(listener) = tbl.get_mut(&listener_id) {
+    if let Some(listener) = tbl.get_mut(&target_id) {
         if let UnixRole::Listening {
             pending,
             accept_epoch,
@@ -327,7 +458,7 @@ pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
     Ok(())
 }
 
-/// Accepts a queued `AF_UNIX` stream connection or parks cooperatively via `PIPE_RETRY_SENTINEL`.
+/// Accepts a queued `AF_UNIX` stream/seqpacket connection or parks cooperatively.
 pub fn accept(id: u64, nonblock_override: bool) -> Result<(u64, Option<UnixAddrKey>), i64> {
     let mut tbl = UNIX_SOCKETS.lock();
     let entry = tbl.get_mut(&id).ok_or(-9i64)?;
@@ -353,8 +484,33 @@ pub fn socket_type(id: u64) -> i32 {
     UNIX_SOCKETS
         .lock()
         .get(&id)
-        .map(|e| if e.is_dgram { 2 } else { 1 })
-        .unwrap_or(1)
+        .map(|e| e.sock_type.as_raw())
+        .unwrap_or(SOCK_STREAM as i32)
+}
+
+pub fn is_packet_socket(id: u64) -> bool {
+    UNIX_SOCKETS
+        .lock()
+        .get(&id)
+        .is_some_and(|e| e.sock_type.is_packet())
+}
+
+pub fn peer_cred(id: u64) -> UnixCred {
+    let tbl = UNIX_SOCKETS.lock();
+    let Some(entry) = tbl.get(&id) else {
+        return UnixCred::unconnected();
+    };
+    match &entry.role {
+        UnixRole::Connected { pair, is_side_b } => {
+            let pair = Arc::clone(pair);
+            let side_b = *is_side_b;
+            drop(tbl);
+            let cred = pair.lock().peer_cred(side_b);
+            cred
+        }
+        UnixRole::Dgram { peer_cred: Some(c), .. } => *c,
+        _ => UnixCred::unconnected(),
+    }
 }
 
 pub fn take_last_error(id: u64) -> i32 {
@@ -374,5 +530,9 @@ pub fn peer_addr(id: u64) -> Option<UnixAddrKey> {
 }
 
 pub use super::unix_sock_io::{
-    close, peek, poll_mask, poll_readiness, read, read_waitall, shutdown, write,
+    peek, read, read_waitall, recv_msg, requeue_packet_front, send_msg, write, RecvUnixResult,
+};
+pub use super::unix_sock_rights::{
+    any_inflight_fd, close, detach_inflight_ids, discard_inflight_ids, poll_mask, poll_readiness,
+    register_inflight_fds, shutdown, snapshot_inflight_nodes,
 };

@@ -153,6 +153,7 @@ pub fn sys_mmap(
         }
         if unmap_user_pages(addr, len).is_err() { return -22; }
         super::cap_ipc::on_munmap_range(cr3, addr, len);
+        crate::vfs::memfd::on_munmap_range(cr3, addr, len);
     }
     match crate::vfs::CapabilityVfs::mmap(addr, len, prot, flags, fd, offset) {
         Ok(mapped_addr) => mapped_addr as i64,
@@ -242,6 +243,7 @@ pub fn sys_munmap(addr: u64, len: usize) -> i64 {
     match unmap_user_pages(addr, len) {
         Ok(()) => {
             super::cap_ipc::on_munmap_range(cr3, addr, len);
+            crate::vfs::memfd::on_munmap_range(cr3, addr, len);
             crate::container::refresh_current_container_pages();
             if super::SYSCALL_TRACE_VERBOSE {
                 ostd::early_println!(

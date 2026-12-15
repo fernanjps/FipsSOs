@@ -1,11 +1,47 @@
 #![forbid(unsafe_code)]
 
+//! Linux `statfs`/`fstatfs` populating standard 120-byte `struct statfs` with `TMPFS_MAGIC` (`0x01021994`)
+//! on `/tmp`, `/dev/shm`, `/run`, `/run/user/0`, and `memfd` (host and containers).
+
+pub const TMPFS_MAGIC: i64 = 0x0102_1994;
+
+fn is_tmpfs_rel(p: &str) -> bool {
+    p == "/tmp"
+        || p.starts_with("/tmp/")
+        || p == "/dev/shm"
+        || p.starts_with("/dev/shm/")
+        || p == "/run"
+        || p.starts_with("/run/")
+        || p.starts_with("/memfd:")
+}
+
+fn is_tmpfs_path(path: &str) -> bool {
+    if is_tmpfs_rel(path) {
+        return true;
+    }
+    let root = crate::vfs::get_process_root(ostd::scheduler::active_slot());
+    if !root.is_empty() && root != "/" {
+        if let Some(rel) = path.strip_prefix(root.as_str()) {
+            if is_tmpfs_rel(rel) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Helper function to populate a 120-byte standard Linux `struct statfs`.
 pub fn fill_statfs(path: &str, buf_addr: u64) -> i64 {
     let mut buf = [0u8; 120];
     let mut ext2_files = 10000i64;
     let mut ext2_ffree = 9900i64;
-    let (f_type, bsize, blocks, bfree, bavail) = if crate::ext2::split_ext2_path(path).is_some() {
+    let (f_type, bsize, blocks, bfree, bavail) = if is_tmpfs_path(path) {
+        let stats = ostd::mm::memory_stats();
+        let bsize = 4096i64;
+        let blocks = (stats.total_bytes() / 4096) as i64;
+        let bfree = (stats.free_bytes() / 4096) as i64;
+        (TMPFS_MAGIC, bsize, blocks, bfree, bfree)
+    } else if crate::ext2::split_ext2_path(path).is_some() {
         if let Some((tb, fb, ti, fi)) = crate::ext2::statfs_info() {
             ext2_files = ti as i64;
             ext2_ffree = fi as i64;
@@ -16,15 +52,13 @@ pub fn fill_statfs(path: &str, buf_addr: u64) -> i64 {
     } else if crate::fat32::is_fat32_path(path) {
         (0x4d44i64, 4096i64, 32768i64, 28000i64, 28000i64)
     } else if path.starts_with("/disk") {
-        // SATA AHCI DiskFS: ~32MB volume (8192 blocks of 4096 bytes)
         (0xef53i64, 4096i64, 8192i64, 8000i64, 8000i64)
     } else {
-        // RootFS (RAM/Initramfs)
         let stats = ostd::mm::memory_stats();
         let bsize = 4096i64;
         let blocks = (stats.total_bytes() / 4096) as i64;
         let bfree = (stats.free_bytes() / 4096) as i64;
-        (0x01021994i64, bsize, blocks, bfree, bfree)
+        (TMPFS_MAGIC, bsize, blocks, bfree, bfree)
     };
 
     let files = ext2_files;
@@ -40,7 +74,6 @@ pub fn fill_statfs(path: &str, buf_addr: u64) -> i64 {
     buf[32..40].copy_from_slice(&bavail.to_le_bytes());
     buf[40..48].copy_from_slice(&files.to_le_bytes());
     buf[48..56].copy_from_slice(&ffree.to_le_bytes());
-    // f_fsid (56..64)
     buf[64..72].copy_from_slice(&namelen.to_le_bytes());
     buf[72..80].copy_from_slice(&frsize.to_le_bytes());
     buf[80..88].copy_from_slice(&flags.to_le_bytes());

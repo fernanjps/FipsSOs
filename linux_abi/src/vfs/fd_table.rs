@@ -221,15 +221,68 @@ pub fn insert_process_fd(slot: u64, fd: u64, node: VfsDeviceNode) -> Option<VfsD
     if released
         || displaced
             .as_ref()
-            .is_some_and(|node| node.pipe.is_some() || node.pty.is_some() || node.eventfd.is_some())
+            .is_some_and(|node| {
+                node.pipe.is_some()
+                    || node.pty.is_some()
+                    || node.eventfd.is_some()
+                    || node.timerfd.is_some()
+                    || node.signalfd.is_some()
+            })
     {
         ostd::scheduler::wake_io_waiters();
     }
     displaced
 }
 
+/// Increments manual reference counts (`pty`, `pipe`) for a cloned descriptor node.
+pub fn retain_node_refs(node: &VfsDeviceNode) {
+    if let Some(ep) = node.pty {
+        super::pty::inc_ref(ep);
+    }
+    if let Some(ref p) = node.pipe {
+        let mut pipe = p.lock();
+        if node.is_pipe_write {
+            pipe.writers_count += 1;
+        } else {
+            pipe.readers_count += 1;
+        }
+    }
+}
+
+/// Atomically installs a batch of transferred `SCM_RIGHTS` descriptors at the lowest free FDs.
+/// Returns `-EMFILE (-24)` without mutating the table if fewer than `nodes.len()` slots are free.
+pub fn install_process_fds_batch(
+    slot: u64,
+    nodes: Vec<VfsDeviceNode>,
+    cloexec: bool,
+) -> Result<Vec<u64>, i64> {
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let slot = owner(slot);
+    let mut map = PROCESS_FD_MAP.lock();
+    let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
+    let mut fds = Vec::new();
+    fds.try_reserve_exact(nodes.len()).map_err(|_| -12i64)?;
+    let mut next_min = 0u64;
+    for _ in 0..nodes.len() {
+        let fd = table.alloc_lowest_fd(next_min)?;
+        fds.push(fd);
+        next_min = fd + 1;
+    }
+    for (fd, mut node) in fds.iter().copied().zip(nodes) {
+        if cloexec {
+            node.flags |= 0x80000;
+        } else {
+            node.flags &= !0x80000;
+        }
+        let _ = table.set(fd, node)?;
+    }
+    Ok(fds)
+}
+
 /// Closes one installed pipe or PTY endpoint. Cloned inspection snapshots never change these counts.
-pub(super) fn close_pipe_end_pub(node: &VfsDeviceNode) -> bool {
+pub(crate) fn close_pipe_end_pub(node: &VfsDeviceNode) -> bool {
     close_pipe_end(node)
 }
 
@@ -256,7 +309,10 @@ pub(crate) fn close_process_pipes(owner_slot: u64) -> bool {
             .iter()
             .filter_map(|(fd, node)| {
                 let is_pipe = close_pipe_end(node);
-                closed |= is_pipe || node.eventfd.is_some();
+                closed |= is_pipe
+                    || node.eventfd.is_some()
+                    || node.timerfd.is_some()
+                    || node.signalfd.is_some();
                 is_pipe.then_some(fd)
             })
             .collect();
@@ -297,55 +353,61 @@ pub fn update_process_node(slot: u64, fd: u64, node: VfsDeviceNode) {
     }
 }
 
-/// Returns `true` if any active process holds an open FD backed by `handle`.
+/// Returns `true` if any active process or in-flight `SCM_RIGHTS` message holds `handle`.
 pub fn any_process_holds_handle(handle: kernel_objects::HandleId) -> bool {
     if handle == kernel_objects::HandleId::null() {
         return false;
     }
-    PROCESS_FD_MAP
+    let held = PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.values().any(|n| n.handle == handle))
+        .any(|t| t.values().any(|n| n.handle == handle));
+    held || super::unix_sock::any_inflight_fd(|n| n.handle == handle)
 }
 
-/// Returns `true` if any active process holds an open FD backed by TCP `socket_id`.
+/// Returns `true` if any active process or in-flight `SCM_RIGHTS` message holds TCP `socket_id`.
 pub fn any_process_holds_socket(socket_id: u64) -> bool {
-    PROCESS_FD_MAP
+    let held = PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.values().any(|n| n.socket_id == Some(socket_id)))
+        .any(|t| t.values().any(|n| n.socket_id == Some(socket_id)));
+    held || super::unix_sock::any_inflight_fd(|n| n.socket_id == Some(socket_id))
 }
 
-/// Returns `true` if any active process holds an open FD backed by `epoll_id`.
+/// Returns `true` if any active process or in-flight `SCM_RIGHTS` message holds `epoll_id`.
 pub fn any_process_holds_epoll(epoll_id: u64) -> bool {
-    PROCESS_FD_MAP
+    let held = PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.values().any(|n| n.epoll_id == Some(epoll_id)))
+        .any(|t| t.values().any(|n| n.epoll_id == Some(epoll_id)));
+    held || super::unix_sock::any_inflight_fd(|n| n.epoll_id == Some(epoll_id))
 }
 
-/// Returns `true` if any active process holds an open FD backed by `perf_id`.
+/// Returns `true` if any active process or in-flight `SCM_RIGHTS` message holds `perf_id`.
 pub fn any_process_holds_perf_id(perf_id: u64) -> bool {
-    PROCESS_FD_MAP
+    let held = PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.values().any(|n| n.perf_id == Some(perf_id)))
+        .any(|t| t.values().any(|n| n.perf_id == Some(perf_id)));
+    held || super::unix_sock::any_inflight_fd(|n| n.perf_id == Some(perf_id))
 }
 
-/// Returns `true` if any active process holds an open FD backed by `AF_UNIX` endpoint `unix_id`.
+/// Returns `true` if any active process or in-flight `SCM_RIGHTS` message holds `AF_UNIX` `unix_id`.
 pub fn any_process_holds_unix_socket(unix_id: u64) -> bool {
-    PROCESS_FD_MAP
+    let held = PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.values().any(|n| n.unix_sock_id == Some(unix_id)))
+        .any(|t| t.values().any(|n| n.unix_sock_id == Some(unix_id)));
+    held || super::unix_sock::any_inflight_fd(|n| n.unix_sock_id == Some(unix_id))
 }
 
-/// Returns `true` if any active process still holds an open FD for description `desc_id`.
+/// Returns `true` if any active process or in-flight `SCM_RIGHTS` message holds `desc_id`.
 pub fn any_process_holds_desc_id(desc_id: u64) -> bool {
-    PROCESS_FD_MAP
+    let held = PROCESS_FD_MAP
         .lock()
         .values()
-        .any(|t| t.values().any(|n| n.open_desc_id() == desc_id))
+        .any(|t| t.values().any(|n| n.open_desc_id() == desc_id));
+    held || super::unix_sock::any_inflight_fd(|n| n.open_desc_id() == desc_id)
 }
 
 /// Removes and returns a file descriptor from process `slot`'s table, recycling the FD index.
@@ -355,7 +417,10 @@ pub fn remove_process_fd(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
         let mut map = PROCESS_FD_MAP.lock();
         let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
         let node = table.remove(fd)?;
-        let wake_pipe = close_pipe_end(&node) || node.eventfd.is_some();
+        let wake_pipe = close_pipe_end(&node)
+            || node.eventfd.is_some()
+            || node.timerfd.is_some()
+            || node.signalfd.is_some();
         let released = super::flock::release_posix_locks_for_node(slot, &node)
             | super::flock::prune_closed_locks(&map);
         (node, wake_pipe || released)
@@ -431,7 +496,12 @@ pub fn close_cloexec_fds(slot: u64) -> Vec<VfsDeviceNode> {
         crate::syscall::epoll::on_desc_possibly_closed(node.open_desc_id());
     }
     drop(dropped_pipes);
-    if wake_pipe || released || closed.iter().any(|node| node.eventfd.is_some()) {
+    if wake_pipe
+        || released
+        || closed.iter().any(|node| {
+            node.eventfd.is_some() || node.timerfd.is_some() || node.signalfd.is_some()
+        })
+    {
         ostd::scheduler::wake_io_waiters();
     }
     closed

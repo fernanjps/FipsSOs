@@ -28,6 +28,9 @@ pub fn sys_fstatfs(fd: u64, buf_addr: u64) -> i64 {
     if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
         return e;
     }
+    if node.memfd.is_some() {
+        return fill_statfs("/memfd:", buf_addr);
+    }
     fill_statfs(&node.path, buf_addr)
 }
 
@@ -37,8 +40,13 @@ pub fn sys_fsync(fd: u64) -> i64 {
     let Some(mut pnode) = crate::vfs::get_process_node(slot, fd) else {
         return -9; // -EBADF
     };
+    if pnode.memfd.is_some() {
+        return 0;
+    }
     if pnode.pipe.is_some()
         || pnode.eventfd.is_some()
+        || pnode.timerfd.is_some()
+        || pnode.signalfd.is_some()
         || (pnode.is_device && crate::vfs::resolve_block_device(&pnode.path).is_none())
     {
         return -22; // -EINVAL
@@ -90,14 +98,23 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
     };
     let slot = ostd::scheduler::active_slot();
     let Some(node) = super::fs::lookup_fd(fd) else { return -9; };
-    if node.pipe.is_some() || node.eventfd.is_some() || node.is_device || node.is_dir {
+    if node.pipe.is_some()
+        || node.eventfd.is_some()
+        || node.timerfd.is_some()
+        || node.signalfd.is_some()
+        || node.is_device
+        || node.is_dir
+    {
         return -22; // -EINVAL
     }
-    if let Err(e) = super::sandbox::check_write_path_sandbox(&node.path) {
+    if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) {
         return e;
     }
     if node.flags & 3 == 0 {
         return -22; // -EINVAL: ftruncate needs a writable descriptor
+    }
+    if let Some(ref mfd) = node.memfd {
+        return mfd.truncate(new_len).map_or_else(|e| e, |()| 0);
     }
     if let Some(inode) = &node.ext2_inode {
         let _vfs = GLOBAL_VFS.lock();
@@ -177,6 +194,74 @@ pub fn sys_fchmod(fd: u64, mode: u64) -> i64 {
         return inode.chmod(mode as u16).map_or_else(|e| e, |()| 0);
     }
     chmod_resolved(&node.path, mode)
+}
+
+/// Linux `sys_fallocate` (syscall 285): preallocates/extends regular files (`memfd`, RAM/tmpfs, `ext2`).
+pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
+    if offset < 0 || len <= 0 {
+        return -22; // -EINVAL
+    }
+    if mode != 0 {
+        return -95; // -EOPNOTSUPP
+    }
+    let Some(end_i64) = offset.checked_add(len) else {
+        return -27; // -EFBIG
+    };
+    let Ok(end) = usize::try_from(end_i64) else {
+        return -27;
+    };
+    let slot = ostd::scheduler::active_slot();
+    let Some(node) = super::fs::lookup_fd(fd) else {
+        return -9; // -EBADF
+    };
+    if node.pipe.is_some() {
+        return -29; // -ESPIPE
+    }
+    if node.is_dir
+        || node.is_device
+        || node.socket_id.is_some()
+        || node.unix_sock_id.is_some()
+        || node.eventfd.is_some()
+        || node.timerfd.is_some()
+        || node.signalfd.is_some()
+        || node.epoll_id.is_some()
+    {
+        return -19; // -ENODEV
+    }
+    if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) {
+        return e;
+    }
+    if (node.flags & 3) == 0 {
+        return -9; // -EBADF (not open for writing)
+    }
+    if let Some(ref mfd) = node.memfd {
+        return mfd.fallocate(offset as usize, len as usize).map_or_else(|e| e, |()| 0);
+    }
+    if let Some(ref inode) = node.ext2_inode {
+        let cur = inode.stat().map(|s| s.size as usize).unwrap_or(node.file_size);
+        if end > cur {
+            let _vfs = GLOBAL_VFS.lock();
+            return crate::vfs::ext2_io::truncate_ext2_inode(&node.path, inode, end)
+                .map_or_else(|e| e, |()| 0);
+        }
+        return 0;
+    }
+    let mut vfs = GLOBAL_VFS.lock();
+    let cur = vfs
+        .shared_vmo_state
+        .get(&node.handle.raw())
+        .map(|(sz, _)| *sz)
+        .unwrap_or(node.file_size);
+    if end > cur {
+        if let Err(e) = vfs.truncate_node(&node, end) {
+            return e;
+        }
+        drop(vfs);
+        if node.handle != kernel_objects::HandleId::null() {
+            crate::vfs::sync_process_fd_size(slot, node.handle.raw(), end);
+        }
+    }
+    0
 }
 
 /// Linux `sys_fchmodat` (268): resolves `dirfd`-relative path and updates POSIX mode.

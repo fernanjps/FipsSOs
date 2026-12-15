@@ -375,6 +375,8 @@ pub(crate) fn clone_vm_for_fork_locked(
         }
     }
     st.mappings.extend(cloned);
+    drop(st);
+    super::memfd::on_fork_vm(parent_cr3, child_cr3);
     Ok(child_cr3)
 }
 
@@ -432,6 +434,7 @@ pub fn unmap_shared_range(cr3: VmSpaceToken, addr: u64, len: usize) -> Result<bo
     }
     let (acked, dirty) = unmap_user_pages_with_dirty(addr, len).map_err(|_| -22i64)?;
     crate::syscall::cap_ipc::on_munmap_range(cr3, addr, len);
+    super::memfd::on_munmap_range(cr3, addr, len);
     let keys = probes.iter().map(|&(_, _, key)| key).collect();
     {
         let mut st = PAGE_CACHE.lock();
@@ -452,6 +455,7 @@ fn cleanup_process_mappings_sync(cr3: VmSpaceToken) {
     let _vm = lock_vm_operations();
     let _ = writeback::sync_range_locked(cr3, 0, 0, false);
     PAGE_CACHE.lock().mappings.retain(|m| m.cr3 != cr3);
+    super::memfd::on_destroy_vm(cr3);
     reclaim_orphans();
 }
 

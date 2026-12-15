@@ -141,6 +141,7 @@ fn opt_size_for(backend: SocketBackend, level: u64, optname: u64, for_get: bool)
         (SOL_SOCKET, 0x4648) if is_inet && !for_get => Ok(2), // FipSOs HTTP server port
         (SOL_SOCKET, 2 | 6 | 7 | 8 | 9 | 15) => Ok(4),        // REUSEADDR, BROADCAST, SNDBUF, RCVBUF, KEEPALIVE, REUSEPORT
         (SOL_SOCKET, 3 | 4 | 39) if for_get => Ok(4),         // SO_TYPE, SO_ERROR, SO_DOMAIN
+        (SOL_SOCKET, 17) if !is_inet && for_get => Ok(12),    // SO_PEERCRED (AF_UNIX struct ucred)
         (SOL_SOCKET, 13) => Ok(8),                            // SO_LINGER
         (SOL_SOCKET, 20 | 21) => Ok(16),                      // SO_RCVTIMEO / SO_SNDTIMEO
         (IPPROTO_IP, 1 | 2) if is_inet => Ok(4),              // IP_TOS / IP_TTL
@@ -307,6 +308,15 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval: u64, optlen_ptr
                 0
             };
             value[..4].copy_from_slice(&err.to_le_bytes());
+        }
+        (SOL_SOCKET, 17) => {
+            let SocketBackend::Unix(uid) = backend else {
+                return -92;
+            };
+            let cred = unix_sock::peer_cred(uid);
+            value[0..4].copy_from_slice(&cred.pid.to_le_bytes());
+            value[4..8].copy_from_slice(&cred.uid.to_le_bytes());
+            value[8..12].copy_from_slice(&cred.gid.to_le_bytes());
         }
         (SOL_SOCKET, 39) => {
             let dom: i32 = match backend {
