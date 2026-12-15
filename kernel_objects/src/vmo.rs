@@ -1,10 +1,9 @@
 #![forbid(unsafe_code)]
 
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use ostd::mm::{virt_to_phys, DmaBuffer, DmaError, PhysAddr, VirtAddr, VmFrame, PAGE_SIZE};
+use ostd::mm::{memory_stats, virt_to_phys, DmaBuffer, DmaError, PhysAddr, VirtAddr, VmFrame, PAGE_SIZE};
 use ostd::sync::SpinLock;
 
 use crate::object::{KernelObject, Koid, ObjectType};
@@ -152,8 +151,19 @@ impl From<DmaError> for VmoError {
     }
 }
 
-/// Maximum byte size allowed for a non-contiguous paged-frame VMO (8 MiB = 2048 frames).
-pub const MAX_PAGED_VMO_BYTES: usize = 8 * 1024 * 1024;
+/// Defensive lower bound for dynamic paged-frame VMO limit (16 MiB).
+pub const MIN_PAGED_VMO_BYTES: usize = 16 * 1024 * 1024;
+/// Defensive upper cap per single paged-frame VMO allocation (256 MiB).
+pub const MAX_PAGED_VMO_BYTES: usize = 256 * 1024 * 1024;
+
+/// Computes the dynamic paged-frame VMO byte cap scaled to available physical RAM (`L0-10`).
+pub fn max_paged_vmo_bytes() -> usize {
+    let total_ram = memory_stats().total_bytes();
+    if total_ram == 0 {
+        return MIN_PAGED_VMO_BYTES;
+    }
+    (total_ram / 2).clamp(MIN_PAGED_VMO_BYTES, MAX_PAGED_VMO_BYTES)
+}
 
 /// Virtual Memory Object (`Vmo`) wrapping physical frames from `ostd::mm` via `Arc`.
 ///
@@ -195,7 +205,11 @@ impl Vmo {
         let backing = match usage {
             VmoUsage::InitramfsFile => {
                 let len = requested_size.max(1);
-                VmoBacking::Paged(Arc::new(SpinLock::new(vec![0u8; len])))
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(len)
+                    .map_err(|_| VmoError::AllocationFailed(DmaError::OutOfContiguousMemory))?;
+                buf.resize(len, 0);
+                VmoBacking::Paged(Arc::new(SpinLock::new(buf)))
             }
             _ => VmoBacking::Contiguous(Arc::new(DmaBuffer::allocate(requested_size)?)),
         };
@@ -224,11 +238,14 @@ impl Vmo {
         if requested_size == 0 {
             return Err(VmoError::AllocationFailed(DmaError::ZeroSize));
         }
-        if requested_size > MAX_PAGED_VMO_BYTES {
+        if requested_size > max_paged_vmo_bytes() {
             return Err(VmoError::AllocationFailed(DmaError::OutOfContiguousMemory));
         }
         let frame_count = requested_size.div_ceil(PAGE_SIZE);
-        let mut frames = Vec::with_capacity(frame_count);
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(frame_count)
+            .map_err(|_| VmoError::AllocationFailed(DmaError::OutOfContiguousMemory))?;
         for _ in 0..frame_count {
             frames.push(Arc::new(VmFrame::allocate()?));
         }
@@ -285,28 +302,47 @@ impl Vmo {
         }
     }
 
-    /// Base physical address of the backing memory (HHDM-translated for static/paged VMOs).
+    /// Base physical address ONLY if this `Vmo` is physically contiguous (`None` for non-contiguous VMOs).
     #[inline]
-    pub fn phys_addr(&self) -> PhysAddr {
+    pub fn phys_addr(&self) -> Option<PhysAddr> {
         match &self.backing {
-            VmoBacking::Contiguous(buf) => buf.paddr(),
-            VmoBacking::PagedFrames(frames) => frames.first().map_or(0, |f| f.paddr()),
-            VmoBacking::StaticSlice(s) => virt_to_phys(s.as_ptr() as VirtAddr).unwrap_or(0),
-            VmoBacking::Paged(v) => {
-                let g = v.lock();
-                virt_to_phys(g.as_ptr() as VirtAddr).unwrap_or(0)
-            }
+            VmoBacking::Contiguous(buf) => Some(buf.paddr()),
+            VmoBacking::StaticSlice(s) => virt_to_phys(s.as_ptr() as VirtAddr),
+            VmoBacking::PagedFrames(_) | VmoBacking::Paged(_) => None,
         }
     }
 
-    /// Base virtual address in the Higher-Half Direct Map (HHDM).
+    /// Base HHDM virtual address ONLY if this `Vmo` is contiguous/static (`None` for non-contiguous VMOs).
     #[inline]
-    pub fn virt_addr(&self) -> VirtAddr {
+    pub fn virt_addr(&self) -> Option<VirtAddr> {
         match &self.backing {
-            VmoBacking::Contiguous(buf) => buf.vaddr(),
-            VmoBacking::PagedFrames(frames) => frames.first().map_or(0, |f| f.vaddr()),
-            VmoBacking::StaticSlice(s) => s.as_ptr() as VirtAddr,
-            VmoBacking::Paged(v) => v.lock().as_ptr() as VirtAddr,
+            VmoBacking::Contiguous(buf) => Some(buf.vaddr()),
+            VmoBacking::StaticSlice(s) => Some(s.as_ptr() as VirtAddr),
+            VmoBacking::PagedFrames(_) | VmoBacking::Paged(_) => None,
+        }
+    }
+
+    /// Returns the physical address of the `page_idx`-th 4 KiB page of this `Vmo` (contiguous or paged).
+    #[inline]
+    pub fn frame_phys(&self, page_idx: usize) -> Option<PhysAddr> {
+        match &self.backing {
+            VmoBacking::Contiguous(buf) => {
+                if page_idx < buf.frame_count() {
+                    buf.paddr().checked_add((page_idx * PAGE_SIZE) as u64)
+                } else {
+                    None
+                }
+            }
+            VmoBacking::PagedFrames(frames) => frames.get(page_idx).map(|f| f.paddr()),
+            VmoBacking::StaticSlice(s) => {
+                let byte_off = page_idx.checked_mul(PAGE_SIZE)?;
+                if byte_off < s.len() {
+                    virt_to_phys((s.as_ptr() as VirtAddr).checked_add(byte_off as u64)?)
+                } else {
+                    None
+                }
+            }
+            VmoBacking::Paged(_) => None,
         }
     }
 

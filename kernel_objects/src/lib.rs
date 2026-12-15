@@ -22,17 +22,25 @@ pub use capability::{
 };
 
 pub use channel::{
-    Channel, ChannelError, ChannelReadFuture, ChannelTransferError, MessagePacket,
-    MAX_CHANNEL_MSG_BYTES, MAX_CHANNEL_MSG_HANDLES, MAX_CHANNEL_QUEUE_DEPTH,
+    global_channel_bytes_in_flight, Channel, ChannelError, ChannelReadFuture,
+    ChannelTransferError, MessagePacket, MAX_CHANNEL_MSG_BYTES, MAX_CHANNEL_MSG_HANDLES,
+    MAX_CHANNEL_QUEUE_DEPTH, MAX_GLOBAL_CHANNEL_BYTES,
 };
-pub use executor::{yield_now, Executor, Task, TaskId, YieldNow};
-pub use handle::{HandleEntry, HandleError, HandleId, HandleTable, Rights, TransferredHandle};
+pub use executor::{yield_now, Executor, Task, TaskId, YieldNow, MAX_POLLS_PER_RUN};
+pub use handle::{
+    HandleEntry, HandleError, HandleId, HandleTable, Rights, TransferredHandle,
+    MAX_HANDLES_PER_PROCESS,
+};
 pub use object::{KernelObject, Koid, ObjectType};
 pub use process::{Process, ProcessState, SchedulerRegistry};
-pub use service::{ServiceError, ServiceListener, MAX_SERVICE_BACKLOG, MAX_SERVICE_NAME_LEN};
+pub use service::{
+    ServiceError, ServiceListener, MAX_REGISTERED_SERVICES, MAX_SERVICE_BACKLOG,
+    MAX_SERVICE_NAME_LEN,
+};
 pub use thread::{Thread, ThreadState};
 pub use vmo::{
-    Vmo, VmoCqEntry, VmoError, VmoRingHeader, VmoSqEntry, VmoUsage, MAX_PAGED_VMO_BYTES,
-    VMO_RING_MAGIC, VMO_RING_OP_3D_TRANSFORM, VMO_RING_OP_ECHO, VMO_RING_OP_MEM_CRC,
-    VMO_RING_OP_NET_POLL, VMO_RING_OP_NOP, VMO_RING_QUEUE_DEPTH, VMO_RING_VERSION,
+    max_paged_vmo_bytes, Vmo, VmoCqEntry, VmoError, VmoRingHeader, VmoSqEntry, VmoUsage,
+    MAX_PAGED_VMO_BYTES, MIN_PAGED_VMO_BYTES, VMO_RING_MAGIC, VMO_RING_OP_3D_TRANSFORM,
+    VMO_RING_OP_ECHO, VMO_RING_OP_MEM_CRC, VMO_RING_OP_NET_POLL, VMO_RING_OP_NOP,
+    VMO_RING_QUEUE_DEPTH, VMO_RING_VERSION,
 };

@@ -5,7 +5,7 @@
 //! (`Identify CNS=0x02`), validates `CQE.CID`, uses `PRP2` for multi-page transfers,
 //! and issues `NVM FLUSH (0x00)` on cache sync.
 
-use crate::bus::pcie::{probe_nvme_controller, PciDevice};
+use crate::bus::pcie::{enable_bus_master, enable_mmio_space, probe_nvme_controller, PciDevice};
 use crate::mm::dma::DmaBuffer;
 use crate::mm::{map_kernel_mmio, VirtAddr, PAGE_SIZE};
 use crate::sync::SpinLock;
@@ -100,7 +100,7 @@ const EMPTY_TELEMETRY: NvmeTelemetry = NvmeTelemetry {
 
 /// Discovers, initializes, and brings up Admin + I/O Queue Pairs on the PCIe NVMe controller.
 pub fn init() {
-    let (pci_dev, bar0_phys, pci_cmd) = match probe_nvme_controller() {
+    let (pci_dev, bar0_phys, _pre_cmd) = match probe_nvme_controller() {
         Some(res) => res,
         None => {
             crate::early_println!("[ostd::storage::nvme] No se detecto controladora PCIe NVMe en el bus.");
@@ -109,11 +109,8 @@ pub fn init() {
         }
     };
 
-    crate::early_println!(
-        "[ostd::storage::nvme] Dispositivo PCIe NVMe detectado en {:02x}:{:02x}.{} (Vendor={:#06x} Device={:#06x}, CMD={:#06x}) BAR0={:#x}",
-        pci_dev.bus, pci_dev.device, pci_dev.function, pci_dev.vendor_id, pci_dev.device_id, pci_cmd, bar0_phys
-    );
-
+    // Enable MMIO Space only before disabling CC.EN so residual UEFI DMA cannot run.
+    let _ = enable_mmio_space(pci_dev);
     let mmio_base = map_kernel_mmio(bar0_phys, NVME_MMIO_SIZE);
 
     // SAFETY: Accessing valid mapped NVMe BAR0 MMIO aperture.
@@ -158,6 +155,12 @@ pub fn init() {
 
     // 2. Allocate Admin, I/O (QID=1), and 8 KiB (2-page) contiguous DMA bounce buffer
     if unsafe { mmio_read32(mmio_base, REG_CSTS) } & 1 != 0 { return; }
+    // Enable Bus Master DMA strictly after controller reset (`CSTS.RDY == 0`).
+    let pci_cmd = enable_bus_master(pci_dev);
+    crate::early_println!(
+        "[ostd::storage::nvme] Dispositivo PCIe NVMe detectado en {:02x}:{:02x}.{} (Vendor={:#06x} Device={:#06x}, CMD={:#06x}) BAR0={:#x}",
+        pci_dev.bus, pci_dev.device, pci_dev.function, pci_dev.vendor_id, pci_dev.device_id, pci_cmd, bar0_phys
+    );
     let Some(mut admin_q) = NvmeQueue::new(0, admin_depth) else {
         crate::early_println!("[ostd::storage::nvme] Error: sin memoria fisica DMA para ASQ/ACQ.");
         return;

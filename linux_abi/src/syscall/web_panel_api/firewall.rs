@@ -177,6 +177,20 @@ pub(super) fn handle_firewall_post(body: &[u8]) -> (&'static str, Vec<u8>) {
             crate::vfs::devfs_sysfs::invalidate_hwmon_cache();
             ("200 OK", b"{\"ok\":true,\"action\":\"reset\"}\n".to_vec())
         }
+        Some("policy") if fields.len() == 2 => {
+            let allow = match rule_act {
+                Some("allow") | Some("ALLOW") => true,
+                Some("deny") | Some("DENY") => false,
+                _ => return ("400 Bad Request", b"{\"error\":\"invalid_policy\"}\n".to_vec()),
+            };
+            firewall::set_default_allow(allow);
+            crate::vfs::devfs_sysfs::invalidate_hwmon_cache();
+            let resp = format!(
+                "{{\"ok\":true,\"action\":\"policy\",\"policy\":\"{}\"}}\n",
+                if allow { "ALLOW" } else { "DENY" }
+            );
+            ("200 OK", resp.into_bytes())
+        }
         _ => ("400 Bad Request", b"{\"error\":\"invalid_action\"}\n".to_vec()),
     }
 }

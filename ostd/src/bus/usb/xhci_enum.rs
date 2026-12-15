@@ -1,6 +1,7 @@
 //! Root-port enumeration and USB HID boot endpoints.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{fence, Ordering};
 
 use crate::mm::dma::VmFrame;
 use crate::mm::VirtAddr;
@@ -57,6 +58,8 @@ pub struct XhciHidSlot {
     pub prev_kbd_keys: [u8; 6],
     pub prev_kbd_mod: u8,
     pub super_combo_used: bool,
+    pub caps_lock: bool,
+    pub num_lock: bool,
 }
 
 impl XhciHidSlot {
@@ -73,6 +76,7 @@ impl XhciHidSlot {
             slot_id: 0, port_num: port, output, input, buffers, ep0, interrupt,
             endpoint: None, pending_trb: None, retiring: false,
             prev_kbd_keys: [0; 6], prev_kbd_mod: 0, super_combo_used: false,
+            caps_lock: false, num_lock: true,
         })
     }
 
@@ -106,6 +110,7 @@ impl XhciHidSlot {
             return None;
         }
         let len = usize::from(ep.max_packet) - residual;
+        fence(Ordering::Acquire);
         core::ptr::copy_nonoverlapping(self.data_virt() as *const u8, out.as_mut_ptr(), len);
         Some(len)
     }
@@ -176,15 +181,20 @@ impl XhciRingCtx {
 
 unsafe fn wait_event(ctx: &mut XhciRingCtx, mut matches: impl FnMut(&Event) -> bool) -> Option<Event> {
     let deadline = crate::time::tsc_deadline_ms(XHCI_TX_TIMEOUT_MS);
+    let epoch_ref = super::xhci::irq_epoch_ref();
     while !crate::time::tsc_expired(deadline) {
+        let prev_epoch = epoch_ref.load(Ordering::Acquire);
         if let Some(event) = ctx.events.pop() {
+            clear_irq_pending(ctx.opbase, ctx.ir0);
             ctx.events.acknowledge(ctx.ir0);
             if matches(&event) {
                 return Some(event);
             }
-        } else {
-            core::hint::spin_loop();
+            continue;
         }
+        let _ = crate::storage::block::wait_irq_epoch(epoch_ref, prev_epoch, deadline, || {
+            ctx.events.has_pending()
+        });
     }
     None
 }
@@ -351,6 +361,7 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
         return Err("longitud invalida del descriptor USB");
     }
     control(ctx, slot, (u64::from(total) << 48) | 0x0200_0680, total)?;
+    fence(Ordering::Acquire);
     let descriptor = core::slice::from_raw_parts(slot.data_virt() as *const u8, usize::from(total));
     if let Some(endpoint) = parse_boot_endpoint(descriptor) {
         control(ctx, slot, (u64::from(endpoint.configuration) << 16) | 0x0900, 0)?;
@@ -360,6 +371,7 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
         if endpoint.kind == HidDeviceKind::Gamepad {
             let setup = (u64::from(endpoint.report_len) << 48) | (u64::from(endpoint.interface) << 32) | 0x2200_0681;
             control(ctx, slot, setup, endpoint.report_len)?;
+            fence(Ordering::Acquire);
             let report = core::slice::from_raw_parts(slot.data_virt() as *const u8, usize::from(endpoint.report_len));
             if !super::hid_gamepad::is_gamepad_report_descriptor(report) { return Err("HID sin uso de gamepad o joystick"); }
         }
@@ -440,8 +452,8 @@ unsafe fn disable_probe_slot(ctx: &mut XhciRingCtx, id: u8) -> bool {
         crate::early_println!("[ostd::bus::xhci] Disable Slot completado durante enumeracion (Slot={})", id);
         true
     } else {
-        // The controller can still DMA until it confirms Disable Slot or halts.
-        ctx.stalled = true;
+        // Isolate the failing slot without stalling unrelated slots unless the Command Ring itself died.
+        crate::early_println!("[ostd::bus::xhci] Disable Slot rechazado en enumeracion (Slot={}); aislando slot", id);
         false
     }
 }
@@ -451,6 +463,8 @@ pub(super) unsafe fn enumerate_port(
     port: u8,
     slots: &mut Vec<XhciHidSlot>,
     msc_slot: &mut Option<MscDevice>,
+    quarantined_slots: &mut Vec<XhciHidSlot>,
+    quarantined_msc: &mut Vec<MscDevice>,
 ) -> Result<(), &'static str> {
     let speed = reset_root_port(ctx.opbase, port)?;
     let mut slot = XhciHidSlot::allocate(port, ctx.dma_limit)?;
@@ -467,7 +481,8 @@ pub(super) unsafe fn enumerate_port(
                 Ok(dma) => dma,
                 Err(error) => {
                     if !disable_probe_slot(ctx, id) {
-                        slots.push(slot);
+                        slot.retiring = true;
+                        quarantined_slots.push(slot);
                     }
                     return Err(error);
                 }
@@ -478,7 +493,8 @@ pub(super) unsafe fn enumerate_port(
             );
             if let Err(error) = configured.and_then(|_| msc.init_scsi(ctx)) {
                 if !disable_probe_slot(ctx, id) {
-                    *msc_slot = Some(msc);
+                    msc.retiring = true;
+                    quarantined_msc.push(msc);
                 }
                 return Err(error);
             }
@@ -487,7 +503,8 @@ pub(super) unsafe fn enumerate_port(
         }
         other => {
             if !disable_probe_slot(ctx, id) {
-                slots.push(slot);
+                slot.retiring = true;
+                quarantined_slots.push(slot);
             }
             Err(other.err().unwrap_or("dispositivo MSC secundario omitido"))
         }

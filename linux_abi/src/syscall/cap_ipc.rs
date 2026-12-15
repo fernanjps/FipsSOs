@@ -7,8 +7,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use kernel_objects::{
-    ChannelError, HandleId, HandleTable, KernelObject, Rights, ServiceError, ServiceListener,
-    Vmo, VmoUsage, MAX_PAGED_VMO_BYTES, MAX_SERVICE_NAME_LEN,
+    max_paged_vmo_bytes, ChannelError, HandleId, HandleTable, KernelObject, Rights, ServiceError,
+    ServiceListener, Vmo, VmoUsage, MAX_SERVICE_NAME_LEN,
 };
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use ostd::mm::{
@@ -120,11 +120,13 @@ fn map_svc_err(e: ServiceError) -> i64 {
         ServiceError::AlreadyExists => -17, // -EEXIST
         ServiceError::NotFound => -2,       // -ENOENT
         ServiceError::QueueFull => -11,     // -EAGAIN
+        ServiceError::RegistryFull => -28,  // -ENOSPC
+        ServiceError::AccessDenied => -13,  // -EACCES
     }
 }
 
 fn cmd_create_paged_vmo(owner: u64, size_bytes: usize, rights_raw: u64) -> i64 {
-    if size_bytes == 0 || size_bytes > MAX_PAGED_VMO_BYTES {
+    if size_bytes == 0 || size_bytes > max_paged_vmo_bytes() {
         return -22; // -EINVAL
     }
     let aligned = size_bytes.div_ceil(PAGE_SIZE) * PAGE_SIZE;
@@ -135,7 +137,10 @@ fn cmd_create_paged_vmo(owner: u64, size_bytes: usize, rights_raw: u64) -> i64 {
     let rights = Rights::from_bits_truncate(rights_raw as u32);
     let mut map = PROCESS_CAP_TABLES.lock();
     let tbl = map.entry(owner).or_insert_with(HandleTable::new);
-    tbl.insert(vmo as Arc<dyn KernelObject>, rights).raw() as i64
+    match tbl.try_insert(vmo as Arc<dyn KernelObject>, rights) {
+        Ok(hid) => hid.raw() as i64,
+        Err(e) => map_handle_err(e),
+    }
 }
 
 fn cmd_map_vmo(owner: u64, vmo_raw: u64, prot: u64, offset: usize, len: usize) -> i64 {
@@ -340,17 +345,24 @@ fn cmd_svc_register(owner: u64, name_ptr: u64, name_len: usize) -> i64 {
     if ServiceListener::is_gui_service(&name) {
         if let Err(e) = super::sandbox::check_gui_sandbox() { return e; }
     }
-    let listener = match ServiceListener::register(&name) {
+    let allow_reserved = if ServiceListener::is_gui_service(&name) {
+        super::sandbox::check_gui_sandbox().is_ok()
+    } else {
+        super::sandbox::check_host_admin(kernel_objects::CAP_SPAWN).is_ok()
+    };
+    let listener = match ServiceListener::register_with_authority(&name, allow_reserved) {
         Ok(l) => l,
         Err(e) => return map_svc_err(e),
     };
     let mut map = PROCESS_CAP_TABLES.lock();
     let tbl = map.entry(owner).or_insert_with(HandleTable::new);
-    tbl.insert(
+    match tbl.try_insert(
         listener as Arc<dyn KernelObject>,
         Rights::READ | Rights::WRITE | Rights::TRANSFER,
-    )
-    .raw() as i64
+    ) {
+        Ok(hid) => hid.raw() as i64,
+        Err(e) => map_handle_err(e),
+    }
 }
 
 fn cmd_svc_accept(owner: u64, listener_raw: u64, out_pid_ptr: u64) -> i64 {
@@ -381,7 +393,10 @@ fn cmd_svc_accept(owner: u64, listener_raw: u64, out_pid_ptr: u64) -> i64 {
     let mut map = PROCESS_CAP_TABLES.lock();
     let tbl = map.entry(owner).or_insert_with(HandleTable::new);
     let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER | Rights::DUPLICATE;
-    tbl.insert(srv_ch as Arc<dyn KernelObject>, rights).raw() as i64
+    match tbl.try_insert(srv_ch as Arc<dyn KernelObject>, rights) {
+        Ok(hid) => hid.raw() as i64,
+        Err(e) => map_handle_err(e),
+    }
 }
 
 fn cmd_svc_connect(owner: u64, name_ptr: u64, name_len: usize) -> i64 {
@@ -402,7 +417,10 @@ fn cmd_svc_connect(owner: u64, name_ptr: u64, name_len: usize) -> i64 {
     let mut map = PROCESS_CAP_TABLES.lock();
     let tbl = map.entry(owner).or_insert_with(HandleTable::new);
     let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER | Rights::DUPLICATE;
-    tbl.insert(cli_ch as Arc<dyn KernelObject>, rights).raw() as i64
+    match tbl.try_insert(cli_ch as Arc<dyn KernelObject>, rights) {
+        Ok(hid) => hid.raw() as i64,
+        Err(e) => map_handle_err(e),
+    }
 }
 
 fn cmd_vmo_info(owner: u64, vmo_raw: u64, out_size_ptr: u64) -> i64 {

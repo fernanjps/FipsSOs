@@ -106,8 +106,11 @@ impl MscDevice {
         on_event: &mut impl FnMut(&Event),
     ) -> Result<Event, TransferError> {
         let deadline = crate::time::tsc_deadline_ms(MSC_IO_TIMEOUT_MS);
+        let epoch_ref = super::super::xhci::irq_epoch_ref();
         while !crate::time::tsc_expired(deadline) && port_status(ctx.opbase, self.port_num) & PORTSC_CCS != 0 {
+            let prev_epoch = epoch_ref.load(Ordering::Acquire);
             if let Some(event) = ctx.events.pop() {
+                clear_irq_pending(ctx.opbase, ctx.ir0);
                 ctx.events.acknowledge(ctx.ir0);
                 if event.kind() == TRB_TYPE_TRANSFER_EVENT && event.slot() == self.slot_id
                     && event.endpoint() == dci
@@ -120,9 +123,11 @@ impl MscDevice {
                     };
                 }
                 on_event(&event);
-            } else {
-                core::hint::spin_loop();
+                continue;
             }
+            let _ = crate::storage::block::wait_irq_epoch(epoch_ref, prev_epoch, deadline, || {
+                (port_status(ctx.opbase, self.port_num) & PORTSC_CCS) == 0 || ctx.events.has_pending()
+            });
         }
         Err(TransferError::Fault)
     }
@@ -278,6 +283,7 @@ impl MscDevice {
         if received != 13 {
             return Err(BotError::Transport);
         }
+        fence(Ordering::Acquire);
         let csw = core::ptr::read(self.csw_virt() as *const [u8; 13]);
         let meaningful = match classify_csw(&csw, tag, len, actual) {
             CswOutcome::Passed(m) => m,
@@ -285,6 +291,7 @@ impl MscDevice {
             CswOutcome::PhaseError => return Err(BotError::Transport),
         };
         if let Data::In(dst) = data {
+            fence(Ordering::Acquire);
             core::ptr::copy_nonoverlapping(self.data_virt() as *const u8, dst.as_mut_ptr(), meaningful);
         }
         Ok(meaningful)

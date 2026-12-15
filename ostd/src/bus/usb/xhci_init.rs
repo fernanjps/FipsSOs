@@ -5,7 +5,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use crate::bus::pcie::{pci_set_command, DiscoveredUsbDevice};
 use crate::mm::dma::{DmaBuffer, VmFrame};
-use crate::mm::{map_kernel_mmio, VirtAddr};
+use crate::mm::VirtAddr;
 use super::msc::MscDevice;
 use super::xhci_enum::{enumerate_port, XhciHidSlot, XhciRingCtx};
 use super::xhci_regs::*;
@@ -50,6 +50,8 @@ pub(super) struct RunningDma {
     pub rings: XhciRingCtx,
     pub slots: Vec<XhciHidSlot>,
     pub msc: Option<MscDevice>,
+    pub quarantined_slots: Vec<XhciHidSlot>,
+    pub quarantined_msc: Vec<MscDevice>,
 }
 
 pub(super) struct Controller {
@@ -98,7 +100,11 @@ impl Controller {
     }
 
     pub unsafe fn start(&mut self) -> Result<(), &'static str> {
-        let cap = map_kernel_mmio(self.usb.bar0_phys, XHCI_MMIO_SIZE);
+        let mmio_size = self.usb.bar0_size.max(XHCI_MMIO_SIZE);
+        // Enable MMIO Space before reset; Bus Master DMA is enabled only after HCRST completes.
+        pci_set_command(self.usb.dev, 1 << 1, 0);
+        let cap = crate::mm::vm_space::mmio::try_map_kernel_mmio(self.usb.bar0_phys, mmio_size)
+            .ok_or("sin espacio MMIO para xHCI")?;
         let read = |offset| core::ptr::read_volatile((cap + offset) as *const u32);
         let capver = read(REG_CAP_VER);
         let caplen = u64::from(capver & 0xff);
@@ -111,15 +117,15 @@ impl Controller {
         self.max_slots = hcs1 as u8;
         self.max_ports = ((hcs1 >> 24) as u8).min(64);
         if self.version == u16::MAX || caplen < 0x20 || caplen % 4 != 0 || self.max_slots == 0
-            || dboff < caplen || dboff + u64::from(self.max_slots) * 4 + 4 > XHCI_MMIO_SIZE as u64
-            || rtsoff < caplen || rtsoff + 0x40 > XHCI_MMIO_SIZE as u64
+            || dboff < caplen || dboff + u64::from(self.max_slots) * 4 + 4 > mmio_size as u64
+            || rtsoff < caplen || rtsoff + 0x40 > mmio_size as u64
         {
             return Err("registros de capacidad invalidos");
         }
         let op = cap + caplen;
         let db = cap + dboff;
         let ir0 = cap + rtsoff + 0x20;
-        if !perform_bios_handoff(cap, (hcc1 >> 16) as u16) {
+        if !perform_bios_handoff(cap, (hcc1 >> 16) as u16, mmio_size) {
             return Err("timeout de cesion BIOS/OS");
         }
         request_halt(op);
@@ -132,6 +138,8 @@ impl Controller {
         if !wait_until(1_000, || core::ptr::read_volatile(cmd) & RESET == 0 && status(op) & CNR == 0) {
             return Err("timeout de reset HCRST/CNR");
         }
+        // Enable Bus Master DMA strictly after HCRST completes.
+        pci_set_command(self.usb.dev, (1 << 1) | (1 << 2), 0);
         if read(caplen + REG_PAGESIZE) & 1 == 0 {
             return Err("xHCI no admite paginas DMA de 4 KiB");
         }
@@ -168,8 +176,11 @@ impl Controller {
         let dest = crate::arch::x86_64::ioapic::bsp_apic_id();
         let msi = crate::bus::msi::enable_msi_or_msix(self.usb.dev, 0x44, dest, false, "xhci-usb3").is_some();
         core::ptr::write_volatile(ir0 as *mut u32, if msi { 3 } else { 1 });
-        self.dma = Some(RunningDma { _dcbaa: dcbaa, _command: command, _event: event, _erst: erst,
-            _scratch: scratch, rings, slots, msc: None });
+        self.dma = Some(RunningDma {
+            _dcbaa: dcbaa, _command: command, _event: event, _erst: erst,
+            _scratch: scratch, rings, slots, msc: None,
+            quarantined_slots: Vec::new(), quarantined_msc: Vec::new(),
+        });
         core::ptr::write_volatile(cmd, if msi { 5 } else { 1 });
         if !wait_until(100, || status(op) & (HCH | FATAL_STATUS) == 0) {
             self.stop_after_start_failure();
@@ -193,7 +204,10 @@ impl Controller {
             let reg = (op + REG_PORT_BASE + u64::from(p) * PORT_REG_STRIDE) as *const u32;
             if core::ptr::read_volatile(reg) & PORTSC_CCS != 0 {
                 self.active_ports += 1;
-                if let Err(reason) = enumerate_port(&mut dma.rings, p + 1, &mut dma.slots, &mut dma.msc) {
+                if let Err(reason) = enumerate_port(
+                    &mut dma.rings, p + 1, &mut dma.slots, &mut dma.msc,
+                    &mut dma.quarantined_slots, &mut dma.quarantined_msc,
+                ) {
                     crate::early_println!("[ostd::bus::xhci] Puerto {}: {}", p + 1, reason);
                 }
                 if dma.rings.stalled {

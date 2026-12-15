@@ -532,7 +532,16 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         }
         wake_waiters |= wake_vfork_parent_locked(&mut table, idx);
         let auto_reap = table[idx].auto_reap || table[idx].is_thread || ppid <= 1;
+        let old_cr3 = table[idx].cr3_phys;
         table[idx].cr3_phys = 0;
+        if old_cr3 != 0
+            && !table
+                .iter()
+                .enumerate()
+                .any(|(j, p)| j != idx && p.cr3_phys == old_cr3 && p.state != TaskSlotState::Free)
+        {
+            collect_cr3_for_free(old_cr3, &mut freed_cr3s);
+        }
         table[idx].exit_code = table[idx].group_exit_status.unwrap_or(wait_status);
         wake_waiters |= super::terminal_exit::close_last_pipe_table(&mut *table, slot);
         mark_slot_reclaimed_external(slot);

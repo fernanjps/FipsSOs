@@ -1,48 +1,93 @@
-//! Symmetric Multi-Processing (SMP) & AP Bootstrapping (`ostd::arch::x86_64::smp`).
+//! Symmetric Multi-Processing (SMP), x2APIC/xAPIC & AP Bootstrapping (`ostd::arch::x86_64::smp`).
 //!
-//! Conforms to the Limine MP / SMP Boot Protocol:
-//! - Enumerates all Application Processors (APs) reported by ACPI / Firmware.
-//! - Awakes each AP via `goto_address`.
-//! - Configures per-core page tables (`MASTER_KERNEL_PML4`), dedicated 32 KiB AP stack,
-//!   per-core GDT/TSS, IDT, FPU/SSE2, and Local APIC (xAPIC).
-//! - Enters the concurrent task execution loop in `ostd::scheduler`.
+//! Conforms to the Limine MP / SMP Boot Protocol (`L0-19`):
+//! - Supports up to `MAX_CPUS = 64` logical CPUs with dynamically allocated dedicated stacks
+//!   (32 KiB kernel, 32 KiB IRQ, 8 KiB IST1 `#DF`, 128 KiB syscall) and safe parking for excess CPUs.
+//! - Detects and supports architectural x2APIC (`CPUID.01H:ECX[21]` + `IA32_APIC_BASE[10]`,
+//!   MSRs `0x800..0x83F`) with transparent fallback to xAPIC MMIO.
+//! - Calibrates the AP Local APIC periodic timer against TSC/PIT on the BSP (~100 Hz).
 
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::scheduler::MAX_CPUS;
 
-/// Dedicated 32 KiB stack per Application Processor (AP).
+/// Dedicated 32 KiB bootstrap/kernel stack per Application Processor (AP).
 pub const AP_STACK_SIZE: usize = 32 * 1024;
 
 static LAPIC_VIRT: AtomicU64 = AtomicU64::new(0);
+static X2APIC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAPIC_TIMER_10MS_TICKS: AtomicU32 = AtomicU32::new(0x0008_0000);
 
-#[repr(C, align(16))]
-struct ApStack([u8; AP_STACK_SIZE]);
-
-static mut AP_STACKS: [ApStack; 16] = [
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-    ApStack([0; AP_STACK_SIZE]),
-];
+static AP_LAPIC_MAP: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
+static AP_STACK_TOPS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
+const APIC_BASE_X2APIC: u64 = 1 << 10;
 const APIC_BASE_ENABLE: u64 = 1 << 11;
+
+const X2APIC_MSR_ID: u32 = 0x802;
+const X2APIC_MSR_TPR: u32 = 0x808;
+const X2APIC_MSR_EOI: u32 = 0x80B;
+const X2APIC_MSR_SVR: u32 = 0x80F;
+const X2APIC_MSR_ICR: u32 = 0x830;
+const X2APIC_MSR_LVT_TIMER: u32 = 0x832;
+const X2APIC_MSR_TIMER_INIT: u32 = 0x838;
+const X2APIC_MSR_TIMER_CURR: u32 = 0x839;
+const X2APIC_MSR_TIMER_DIV: u32 = 0x83E;
+
 const DEFAULT_LAPIC_PHYS: u64 = 0xFEE0_0000;
 const DEFAULT_IOAPIC_PHYS: u64 = 0xFEC0_0000;
 
-/// Resolves the physical Local APIC MMIO base from ACPI MADT (falling back to `0xFEE0_0000`).
+/// Returns whether architectural x2APIC MSR mode (`0x800..0x83F`) is active.
+#[inline]
+pub fn is_x2apic_active() -> bool {
+    X2APIC_ACTIVE.load(Ordering::Acquire)
+}
+
+#[inline]
+fn cpuid_supports_x2apic() -> bool {
+    let ecx: u32;
+    // SAFETY: CPUID leaf 1 is universally available on x86_64.
+    unsafe {
+        core::arch::asm!(
+            "push rbx",
+            "mov eax, 1",
+            "cpuid",
+            "pop rbx",
+            out("eax") _,
+            out("ecx") ecx,
+            out("edx") _,
+            options(nomem, preserves_flags)
+        );
+    }
+    (ecx & (1 << 21)) != 0
+}
+
+#[inline]
+unsafe fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    core::arch::asm!(
+        "rdmsr",
+        in("ecx") msr,
+        out("eax") lo,
+        out("edx") hi,
+        options(nomem, nostack, preserves_flags)
+    );
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[inline]
+unsafe fn wrmsr(msr: u32, val: u64) {
+    core::arch::asm!(
+        "wrmsr",
+        in("ecx") msr,
+        in("eax") (val as u32),
+        in("edx") ((val >> 32) as u32),
+        options(nomem, nostack, preserves_flags)
+    );
+}
+
 fn madt_lapic_phys() -> u64 {
     let acpi = super::acpi_tables::info();
     if acpi.valid && acpi.local_apic_addr != 0 {
@@ -52,31 +97,53 @@ fn madt_lapic_phys() -> u64 {
     }
 }
 
-/// Configures and enables the Local APIC (xAPIC) via MSR and MADT-discovered MMIO.
+/// Configures and enables the Local APIC in x2APIC MSR mode (if firmware enabled it or CPU supports
+/// it cleanly without `#GP`) or transparent xAPIC MMIO mode.
 pub unsafe fn init_local_apic() {
-    let eax: u32;
-    let edx: u32;
-    core::arch::asm!(
-        "rdmsr",
-        in("ecx") IA32_APIC_BASE_MSR,
-        out("eax") eax,
-        out("edx") edx,
-        options(nomem, nostack, preserves_flags)
-    );
-    let mut apic_base_msr = ((edx as u64) << 32) | (eax as u64);
+    let mut apic_base = rdmsr(IA32_APIC_BASE_MSR);
+    let already_x2apic = (apic_base & APIC_BASE_X2APIC) != 0;
+    let want_x2apic = already_x2apic || X2APIC_ACTIVE.load(Ordering::Acquire);
 
-    if (apic_base_msr & APIC_BASE_ENABLE) == 0 {
-        apic_base_msr |= APIC_BASE_ENABLE;
-        core::arch::asm!(
-            "wrmsr",
-            in("ecx") IA32_APIC_BASE_MSR,
-            in("eax") (apic_base_msr as u32),
-            in("edx") ((apic_base_msr >> 32) as u32),
-            options(nomem, nostack, preserves_flags)
-        );
+    let mut use_x2apic = false;
+    if want_x2apic && cpuid_supports_x2apic() {
+        let target = apic_base | APIC_BASE_ENABLE | APIC_BASE_X2APIC;
+        if target != apic_base {
+            let _ = super::msr::wrmsr_safe(IA32_APIC_BASE_MSR, target);
+            apic_base = rdmsr(IA32_APIC_BASE_MSR);
+        }
+        if (apic_base & (APIC_BASE_ENABLE | APIC_BASE_X2APIC)) == (APIC_BASE_ENABLE | APIC_BASE_X2APIC)
+            && super::msr::rdmsr_safe(X2APIC_MSR_ID).is_some()
+        {
+            use_x2apic = true;
+        }
+    } else if !want_x2apic && LAPIC_VIRT.load(Ordering::Acquire) == 0 && cpuid_supports_x2apic() {
+        // On BSP first init: probe x2APIC if ACPI MADT advertised Type 9 x2APIC entries.
+        let acpi = super::acpi_tables::info();
+        if acpi.valid && acpi.has_x2apic_madt {
+            let target = apic_base | APIC_BASE_ENABLE | APIC_BASE_X2APIC;
+            if super::msr::wrmsr_safe(IA32_APIC_BASE_MSR, target) {
+                apic_base = rdmsr(IA32_APIC_BASE_MSR);
+                if (apic_base & APIC_BASE_X2APIC) != 0 && super::msr::rdmsr_safe(X2APIC_MSR_ID).is_some() {
+                    use_x2apic = true;
+                }
+            }
+        }
     }
 
-    let msr_phys = apic_base_msr & 0x000F_FFFF_FFFF_F000;
+    if use_x2apic {
+        X2APIC_ACTIVE.store(true, Ordering::Release);
+        wrmsr(X2APIC_MSR_SVR, 0x1FF);
+        wrmsr(X2APIC_MSR_TPR, 0);
+        wrmsr(X2APIC_MSR_EOI, 0);
+        return;
+    }
+
+    if (apic_base & APIC_BASE_ENABLE) == 0 {
+        apic_base |= APIC_BASE_ENABLE;
+        wrmsr(IA32_APIC_BASE_MSR, apic_base);
+    }
+
+    let msr_phys = apic_base & 0x000F_FFFF_FFFF_F000;
     let lapic_phys = if msr_phys != 0 { msr_phys } else { madt_lapic_phys() };
     let existing = LAPIC_VIRT.load(Ordering::Acquire);
     let lapic_virt = if existing != 0 {
@@ -87,29 +154,45 @@ pub unsafe fn init_local_apic() {
         virt
     };
 
-    // SVR (Spurious Interrupt Vector Register, offset 0x0F0):
-    // Bit 8 = 1 (APIC Software Enable), Vector = 0xFF (255) -> 0x1FF
-    let svr_ptr = (lapic_virt + 0x0F0) as *mut u32;
-    core::ptr::write_volatile(svr_ptr, 0x1FF);
-
-    // TPR (Task Priority Register, offset 0x080): 0 to accept all interrupts
-    let tpr_ptr = (lapic_virt + 0x080) as *mut u32;
-    core::ptr::write_volatile(tpr_ptr, 0);
-
-    // EOI (End of Interrupt, offset 0x0B0): clear pending
-    let eoi_ptr = (lapic_virt + 0x0B0) as *mut u32;
-    core::ptr::write_volatile(eoi_ptr, 0);
+    core::ptr::write_volatile((lapic_virt + 0x0F0) as *mut u32, 0x1FF); // SVR: Enable + vector 0xFF
+    core::ptr::write_volatile((lapic_virt + 0x080) as *mut u32, 0);     // TPR: accept all
+    core::ptr::write_volatile((lapic_virt + 0x0B0) as *mut u32, 0);     // EOI: clear pending
 }
 
-/// Ensures the BSP Local APIC (xAPIC) is enabled via MSR + MMIO and returns its LAPIC ID.
+/// Ensures the BSP Local APIC is enabled and returns its 8-bit LAPIC ID for I/O APIC/MSI routing.
 pub unsafe fn ensure_bsp_lapic_ready() -> u8 {
-    if LAPIC_VIRT.load(Ordering::Acquire) == 0 {
+    if !X2APIC_ACTIVE.load(Ordering::Acquire) && LAPIC_VIRT.load(Ordering::Acquire) == 0 {
         init_local_apic();
     }
     current_lapic_id() as u8
 }
 
-/// Probes the MADT-discovered I/O APIC MMIO registers (`IOAPICID` and `IOAPICVER`).
+/// Calibrates the Local APIC Timer tick count for a 10 ms (~100 Hz) period using the TSC/PIT clock.
+unsafe fn calibrate_lapic_timer_10ms() -> u32 {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        wrmsr(X2APIC_MSR_TIMER_DIV, 0x3);
+        wrmsr(X2APIC_MSR_LVT_TIMER, 0x0001_0000); // Masked one-shot
+        wrmsr(X2APIC_MSR_TIMER_INIT, 0xFFFF_FFFF);
+        crate::time::tsc_delay_us(10_000);
+        let curr = rdmsr(X2APIC_MSR_TIMER_CURR) as u32;
+        wrmsr(X2APIC_MSR_TIMER_INIT, 0);
+        let elapsed = 0xFFFF_FFFFu32.saturating_sub(curr);
+        return if elapsed == 0 { 0x0008_0000 } else { elapsed.clamp(0x0001_0000, 0x1000_0000) };
+    }
+    let base = LAPIC_VIRT.load(Ordering::Acquire);
+    if base == 0 {
+        return 0x0008_0000;
+    }
+    core::ptr::write_volatile((base + 0x3E0) as *mut u32, 0x3);         // Divide by 16
+    core::ptr::write_volatile((base + 0x320) as *mut u32, 0x0001_0000); // Masked one-shot
+    core::ptr::write_volatile((base + 0x380) as *mut u32, 0xFFFF_FFFF); // Start countdown
+    crate::time::tsc_delay_us(10_000);
+    let curr = core::ptr::read_volatile((base + 0x390) as *const u32);
+    core::ptr::write_volatile((base + 0x380) as *mut u32, 0);           // Stop BSP LAPIC timer
+    let elapsed = 0xFFFF_FFFFu32.saturating_sub(curr);
+    if elapsed == 0 { 0x0008_0000 } else { elapsed.clamp(0x0001_0000, 0x1000_0000) }
+}
+
 unsafe fn probe_madt_ioapic() -> (u64, u32, u32) {
     let acpi = super::acpi_tables::info();
     let ioapic_phys = if acpi.valid && acpi.ioapic_count > 0 && acpi.ioapics[0].mmio_addr != 0 {
@@ -127,16 +210,35 @@ unsafe fn probe_madt_ioapic() -> (u64, u32, u32) {
     (ioapic_phys, id_reg, ver_reg)
 }
 
+fn alloc_ap_stack_top(bytes: usize) -> Option<u64> {
+    let buf = crate::mm::dma::DmaBuffer::allocate(bytes).ok()?;
+    let top = buf.vaddr() + (buf.size_bytes() as u64);
+    core::mem::forget(buf);
+    Some(top)
+}
+
+fn lookup_logical_cpu_by_lapic(lapic_id: u32) -> Option<usize> {
+    for idx in 1..MAX_CPUS {
+        if AP_LAPIC_MAP[idx].load(Ordering::Acquire) == lapic_id {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 /// Trampoline entry point invoked directly by Limine on each Application Processor (`AP`).
+/// Safely parks any unmapped or excess CPU (`>= MAX_CPUS`) without touching shared stacks or TSS.
 #[no_mangle]
 pub unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
-    let cpu_id = cpu.id as usize;
     let lapic_id = cpu.lapic_id;
-    let stack_top = (&raw const AP_STACKS[cpu_id.min(15)])
-        .cast::<u8>()
-        .add(AP_STACK_SIZE) as u64;
+    let Some(logical_idx) = lookup_logical_cpu_by_lapic(lapic_id) else {
+        super::halt_loop();
+    };
+    let stack_top = AP_STACK_TOPS[logical_idx].load(Ordering::Acquire);
+    if stack_top == 0 {
+        super::halt_loop();
+    }
 
-    // Switch stack to our dedicated 32 KiB AP stack (RSP % 16 == 0 before call -> RSP % 16 == 8 on entry)
     core::arch::asm!(
         "cli",
         "cld",
@@ -145,57 +247,67 @@ pub unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
         "call {entry}",
         stack = in(reg) stack_top,
         entry = sym ap_startup_continue,
-        in("rdi") cpu_id,
+        in("rdi") logical_idx,
         in("rsi") lapic_id as u64,
         options(noreturn)
     );
 }
 
-/// Second stage AP initialization executing on the dedicated 32 KiB `AP_STACK`.
+/// Second stage AP initialization executing on its dedicated dynamically allocated 32 KiB stack.
 unsafe extern "C" fn ap_startup_continue(cpu_id: usize, lapic_id: u64) -> ! {
-    // 1. Carga la tabla de paginas del kernel (MASTER_KERNEL_PML4)
+    if cpu_id == 0 || cpu_id >= MAX_CPUS {
+        super::halt_loop();
+    }
     crate::mm::vm_space::init_ap_cr3();
 
-    // 2. Inicializa la GDT y TSS dedicados para este nucleo
-    let stack_top = (&raw const AP_STACKS[cpu_id.min(15)])
-        .cast::<u8>()
-        .add(AP_STACK_SIZE) as u64;
+    let stack_top = AP_STACK_TOPS[cpu_id].load(Ordering::Acquire);
     super::gdt::init_ap_gdt(cpu_id, stack_top);
-
-    // 3. Inicializa la IDT compartida en este AP
     super::idt::load_idtr();
 
-    // 4. Activa las caracteristicas de hardware de punto flotante y SIMD (FPU, SSE/SSE2, XSAVE/AVX)
     if !super::fpu::init_core(false) {
         crate::early_println!("[ostd::smp] AP {} sin soporte XCR0 compatible", cpu_id);
         super::halt_loop();
     }
 
-    // 5. Configura PerCpu GS.base y MSRs de syscall (STAR/LSTAR/FMASK/EFER) en este AP
     super::syscall::init_core(cpu_id);
-
-    // 6. Configura el Local APIC del nucleo y su Timer periódico para AP (vector 0x40)
     init_local_apic();
     init_ap_lapic_timer();
 
-    // 7. Registra el AP como activo en el planificador
     crate::scheduler::register_ap_online(cpu_id as u32, lapic_id as u32);
-
     crate::early_println!(
-        "[ostd::smp] AP Core #{} (LAPIC ID {}) despierto y online en Anillo 0 | GDT/TSS/IDT OK | LAPIC activo",
+        "[ostd::smp] AP Core #{} (LAPIC ID {}) online en Ring 0 | GDT/TSS/IDT OK | {} activo",
         cpu_id,
-        lapic_id
+        lapic_id,
+        if is_x2apic_active() { "x2APIC" } else { "xAPIC" }
     );
 
-    // 7. Pasa al bucle de ejecucion concurrente del planificador
     crate::scheduler::ap_worker_loop(cpu_id as u32);
 }
 
-/// Initializes SMP on the BSP, enumerates APs via ACPI MADT APIC IDs, and awakens them.
+fn prepare_ap_slot(logical_idx: usize, lapic_id: u32) -> bool {
+    if logical_idx == 0 || logical_idx >= MAX_CPUS {
+        return false;
+    }
+    let Some(ap_top) = alloc_ap_stack_top(AP_STACK_SIZE) else { return false; };
+    let Some(irq_top) = alloc_ap_stack_top(super::gdt::AP_IRQ_STACK_SIZE) else { return false; };
+    let Some(df_top) = alloc_ap_stack_top(super::gdt::AP_DF_STACK_SIZE) else { return false; };
+    let Some(sys_top) = alloc_ap_stack_top(super::user_ctx::SYSCALL_KERNEL_STACK_SIZE) else { return false; };
+    AP_STACK_TOPS[logical_idx].store(ap_top, Ordering::Release);
+    super::gdt::register_ap_stacks(logical_idx, irq_top, df_top);
+    super::user_ctx::register_ap_syscall_stack(logical_idx, sys_top);
+    AP_LAPIC_MAP[logical_idx].store(lapic_id, Ordering::Release);
+    true
+}
+
+/// Initializes SMP on the BSP, calibrates the AP LAPIC timer, allocates per-AP stacks up to `MAX_CPUS=64`,
+/// awakens APs guided by MADT (both Type 0 xAPIC and Type 9 x2APIC), and parks any excess CPUs safely.
 pub fn init() {
-    let (ioapic_phys, ioapic_id, ioapic_ver) = unsafe {
+    let (ioapic_phys, ioapic_id, ioapic_ver, cal_ticks) = unsafe {
         init_local_apic();
-        probe_madt_ioapic()
+        let cal = calibrate_lapic_timer_10ms();
+        LAPIC_TIMER_10MS_TICKS.store(cal, Ordering::Release);
+        let (phys, id, ver) = probe_madt_ioapic();
+        (phys, id, ver, cal)
     };
     let lapic_phys = madt_lapic_phys();
     let max_redirs = ((ioapic_ver >> 16) & 0xFF) + 1;
@@ -207,40 +319,64 @@ pub fn init() {
     };
 
     let bsp_lapic_id = mp_response.bsp_lapic_id();
+    AP_LAPIC_MAP[0].store(bsp_lapic_id, Ordering::Release);
     crate::scheduler::register_bsp(bsp_lapic_id);
 
     let cpus = mp_response.cpus();
     crate::early_println!(
-        "[ostd::smp] MADT LAPIC={:#x} IOAPIC={:#x} (ID={}, Ver={:#x}, Redirs={}) | BSP LAPIC ID={} | Limine CPUs={}",
+        "[ostd::smp] MADT LAPIC={:#x} ({}, cal10ms={:#x}) IOAPIC={:#x} (ID={}, Ver={:#x}, Redirs={}) | BSP LAPIC ID={} | Limine CPUs={} (max={})",
         lapic_phys,
+        if is_x2apic_active() { "x2APIC" } else { "xAPIC" },
+        cal_ticks,
         ioapic_phys,
         (ioapic_id >> 24) & 0xF,
         ioapic_ver & 0xFF,
         max_redirs,
         bsp_lapic_id,
-        cpus.len()
+        cpus.len(),
+        MAX_CPUS
     );
 
-    let mut woken = [false; 16];
+    let mut woken_limine = [false; 256];
+    let mut next_logical = 1usize;
+    let mut parked_excess = 0usize;
+
+    let mut wake_cpu = |idx: usize, cpu: &limine::mp::Cpu, via_madt: bool| {
+        if idx >= woken_limine.len() || woken_limine[idx] || cpu.lapic_id == bsp_lapic_id {
+            return;
+        }
+        woken_limine[idx] = true;
+        if next_logical >= MAX_CPUS {
+            parked_excess += 1;
+            return;
+        }
+        let logical_id = next_logical;
+        if !prepare_ap_slot(logical_id, cpu.lapic_id) {
+            crate::early_println!(
+                "[ostd::smp] Sin memoria de pila para AP #{} (LAPIC {}); aparcado de forma segura.",
+                logical_id, cpu.lapic_id
+            );
+            return;
+        }
+        next_logical += 1;
+        crate::early_println!(
+            "[ostd::smp] Despertando AP Core #{} {}(LAPIC ID {})...",
+            logical_id,
+            if via_madt { "via MADT " } else { "" },
+            cpu.lapic_id
+        );
+        cpu.goto_address.write(ap_entry);
+    };
+
     if acpi.valid && acpi.cpu_count > 0 {
         let count = (acpi.cpu_count as usize).min(acpi.local_apic_ids.len());
-        crate::early_println!(
-            "[ostd::smp] Encendido SMP guiado por MADT APIC IDs: {:?}",
-            &acpi.local_apic_ids[..count]
-        );
         for &madt_apic_id in &acpi.local_apic_ids[..count] {
-            if madt_apic_id as u32 == bsp_lapic_id {
+            if madt_apic_id == bsp_lapic_id {
                 continue;
             }
             for (idx, cpu) in cpus.iter().enumerate() {
-                if idx < woken.len() && !woken[idx] && cpu.lapic_id as u8 == madt_apic_id {
-                    woken[idx] = true;
-                    crate::early_println!(
-                        "[ostd::smp] Despertando AP Core #{} via MADT (LAPIC ID {})...",
-                        cpu.id,
-                        cpu.lapic_id
-                    );
-                    cpu.goto_address.write(ap_entry);
+                if cpu.lapic_id == madt_apic_id {
+                    wake_cpu(idx, cpu, true);
                     break;
                 }
             }
@@ -248,40 +384,44 @@ pub fn init() {
     }
 
     for (idx, cpu) in cpus.iter().enumerate() {
-        if cpu.lapic_id != bsp_lapic_id && idx < woken.len() && !woken[idx] {
-            woken[idx] = true;
-            crate::early_println!(
-                "[ostd::smp] Despertando AP Core #{} (LAPIC ID {})...",
-                cpu.id,
-                cpu.lapic_id
-            );
-            cpu.goto_address.write(ap_entry);
-        }
+        wake_cpu(idx, cpu, false);
     }
 
-    // Esperar sincronizacion de los APs
-    let mut spins = 0usize;
-    while crate::scheduler::online_cpu_count() < cpus.len() && spins < 2_000_000 {
+    if parked_excess > 0 {
+        crate::early_println!(
+            "[ostd::smp] {} CPUs excedentes sobre MAX_CPUS={} aparcados de forma segura.",
+            parked_excess, MAX_CPUS
+        );
+    }
+
+    let target_online = next_logical;
+    let ap_deadline = crate::time::tsc_deadline_ms(500);
+    while crate::scheduler::online_cpu_count() < target_online && !crate::time::tsc_expired(ap_deadline) {
         core::hint::spin_loop();
-        spins += 1;
     }
 
     let active_cores = crate::scheduler::online_cpu_count();
     crate::early_println!(
-        "[ostd::smp] Inicializacion SMP completada: {} nucleos activos.",
-        active_cores
+        "[ostd::smp] Inicializacion SMP completada: {} nucleos activos (modo {}).",
+        active_cores,
+        if is_x2apic_active() { "x2APIC" } else { "xAPIC" }
     );
     crate::fb_println!(
-        "[ostd::smp] Limine SMP: {} nucleos activos (BSP ID={}, APs={})",
+        "[ostd::smp] Limine SMP: {} nucleos activos (BSP ID={}, APs={}, {})",
         active_cores,
         bsp_lapic_id,
-        active_cores.saturating_sub(1)
+        active_cores.saturating_sub(1),
+        if is_x2apic_active() { "x2APIC" } else { "xAPIC" }
     );
 }
 
-/// Returns the hardware LAPIC ID of the calling CPU from the xAPIC MMIO ID register.
+/// Returns the hardware LAPIC ID of the calling CPU from x2APIC MSR `0x802` or xAPIC MMIO `0x020`.
 #[inline]
 pub fn current_lapic_id() -> u32 {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        // SAFETY: x2APIC mode is active; MSR 0x802 returns the full 32-bit x2APIC ID.
+        return unsafe { rdmsr(X2APIC_MSR_ID) as u32 };
+    }
     let base = LAPIC_VIRT.load(Ordering::Acquire);
     if base == 0 {
         return 0;
@@ -290,10 +430,15 @@ pub fn current_lapic_id() -> u32 {
     unsafe { core::ptr::read_volatile((base + 0x020) as *const u32) >> 24 }
 }
 
-/// Signals End-Of-Interrupt (EOI) to the calling core's Local APIC.
+/// Signals End-Of-Interrupt (EOI) to the calling core's Local APIC (x2APIC MSR or xAPIC MMIO).
 #[inline]
 pub fn acknowledge_lapic_eoi() {
     super::perf::inc_irq();
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        // SAFETY: Writing 0 to x2APIC EOI MSR 0x80B.
+        unsafe { wrmsr(X2APIC_MSR_EOI, 0) };
+        return;
+    }
     let base = LAPIC_VIRT.load(Ordering::Acquire);
     if base != 0 {
         // SAFETY: Writing 0 to mapped xAPIC EOI register (offset 0x0B0) in Ring 0.
@@ -301,8 +446,14 @@ pub fn acknowledge_lapic_eoi() {
     }
 }
 
-/// Sends a Fixed hardware IPI to all online remote cores (excluding self).
+/// Sends a Fixed hardware IPI to all online remote cores (excluding self) via x2APIC or xAPIC.
 pub fn send_ipi_all_excluding_self(vector: u8) -> bool {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        let cmd: u64 = (0b11u64 << 18) | (1u64 << 14) | u64::from(vector);
+        // SAFETY: x2APIC ICR MSR 0x830 issues IPIs atomically in a single 64-bit wrmsr.
+        unsafe { wrmsr(X2APIC_MSR_ICR, cmd) };
+        return true;
+    }
     let base = LAPIC_VIRT.load(Ordering::Acquire);
     if base == 0 {
         return false;
@@ -325,18 +476,22 @@ pub fn send_ipi_all_excluding_self(vector: u8) -> bool {
     true
 }
 
-/// Enables the AP Local APIC Timer in periodic mode on IDT vector `0x40`.
+/// Enables the AP Local APIC Timer in periodic mode on IDT vector `0x40` using the BSP-calibrated count.
 unsafe fn init_ap_lapic_timer() {
+    let init_cnt = LAPIC_TIMER_10MS_TICKS.load(Ordering::Acquire);
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        wrmsr(X2APIC_MSR_TIMER_DIV, 0x3);
+        wrmsr(X2APIC_MSR_LVT_TIMER, 0x0002_0040);
+        wrmsr(X2APIC_MSR_TIMER_INIT, u64::from(init_cnt));
+        return;
+    }
     let base = LAPIC_VIRT.load(Ordering::Acquire);
     if base == 0 {
         return;
     }
-    // SAFETY: Configuring xAPIC Timer Divide (0x3E0), LVT Timer (0x320), and Initial Count (0x380).
-    unsafe {
-        core::ptr::write_volatile((base + 0x3E0) as *mut u32, 0x3);
-        core::ptr::write_volatile((base + 0x320) as *mut u32, 0x0002_0040);
-        core::ptr::write_volatile((base + 0x380) as *mut u32, 0x0008_0000);
-    }
+    core::ptr::write_volatile((base + 0x3E0) as *mut u32, 0x3);
+    core::ptr::write_volatile((base + 0x320) as *mut u32, 0x0002_0040);
+    core::ptr::write_volatile((base + 0x380) as *mut u32, init_cnt);
 }
 
 core::arch::global_asm!(

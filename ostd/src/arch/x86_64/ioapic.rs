@@ -3,6 +3,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use super::acpi_tables::AcpiInfo;
+use crate::sync::SpinLock;
 
 const IOREGSEL_OFFSET: usize = 0x00;
 const IOWIN_OFFSET: usize = 0x10;
@@ -26,10 +27,26 @@ static BSP_APIC_ID: AtomicU8 = AtomicU8::new(0);
 static IOAPIC_ID: AtomicU8 = AtomicU8::new(0);
 static IOAPIC_VER: AtomicU8 = AtomicU8::new(0);
 static IOAPIC_MAX_REDIRS: AtomicU8 = AtomicU8::new(0);
+static IOAPIC_COUNT: AtomicU8 = AtomicU8::new(0);
 static IOAPIC_MMIO_PHYS: AtomicU64 = AtomicU64::new(0);
 static TIMER_GSI: AtomicU32 = AtomicU32::new(0);
 static KB_GSI: AtomicU32 = AtomicU32::new(1);
 static MOUSE_GSI: AtomicU32 = AtomicU32::new(12);
+
+#[derive(Clone, Copy, Default)]
+struct ActiveIoApic {
+    id: u8,
+    ver: u8,
+    max_redirs: u8,
+    gsi_base: u32,
+    mmio_phys: u64,
+    mmio_virt: u64,
+}
+
+static ACTIVE_IOAPICS: SpinLock<([ActiveIoApic; 8], usize)> = SpinLock::new((
+    [ActiveIoApic { id: 0, ver: 0, max_redirs: 0, gsi_base: 0, mmio_phys: 0, mmio_virt: 0 }; 8],
+    0,
+));
 
 static HPET_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HPET_VIRT: AtomicU64 = AtomicU64::new(0);
@@ -155,9 +172,25 @@ unsafe fn init_hpet(acpi: &AcpiInfo) {
     );
 }
 
+unsafe fn route_gsi_across_ioapics(
+    ioapics: &[ActiveIoApic],
+    gsi: u32,
+    flags: u16,
+    vector: u8,
+    dest_apic_id: u8,
+) -> bool {
+    for ioa in ioapics {
+        if gsi >= ioa.gsi_base && gsi < ioa.gsi_base.saturating_add(u32::from(ioa.max_redirs)) {
+            route_ioapic_isa(ioa.mmio_virt, ioa.gsi_base, ioa.max_redirs, gsi, flags, vector, dest_apic_id);
+            return true;
+        }
+    }
+    false
+}
+
 /// Initializes the 8254 PIT, remaps & masks the legacy 8259 PICs when ACPI I/O APIC is available,
-/// routes Timer (`0x20`), PS/2 Keyboard (`0x21`) and PS/2 Mouse (`0x2C`) via MADT ISO + IOAPIC,
-/// and enables the HPET monotonic hardware counter.
+/// initializes ALL MADT I/O APICs, routes Timer (`0x20`), PS/2 Keyboard (`0x21`) and PS/2 Mouse (`0x2C`)
+/// via MADT ISO + matching I/O APIC, and enables the HPET monotonic hardware counter.
 pub unsafe fn init_interrupt_controllers() {
     // 1. Remap Master & Slave 8259 PIC out of exception vectors (0x20..0x2F)
     outb(0x20, 0x11);
@@ -175,9 +208,47 @@ pub unsafe fn init_interrupt_controllers() {
     outb(0x40, 0x2E);
 
     let acpi = super::acpi_tables::info();
-    let has_ioapic = acpi.valid && acpi.ioapic_count > 0 && acpi.ioapics[0].mmio_addr != 0;
+    let madt_ioapic_count = if acpi.valid {
+        (acpi.ioapic_count as usize).min(acpi.ioapics.len())
+    } else {
+        0
+    };
 
-    if has_ioapic {
+    let mut active = [ActiveIoApic::default(); 8];
+    let mut active_count = 0usize;
+    for i in 0..madt_ioapic_count {
+        let ioa = acpi.ioapics[i];
+        if ioa.mmio_addr == 0 {
+            continue;
+        }
+        let mmio_phys = u64::from(ioa.mmio_addr);
+        let Some(virt) = crate::mm::vm_space::mmio::try_map_kernel_mmio(mmio_phys, 4096) else {
+            continue;
+        };
+        let id_reg = ioapic_read(virt, IOAPIC_REG_ID);
+        let ver_reg = ioapic_read(virt, IOAPIC_REG_VER);
+        let hw_id = ((id_reg >> 24) & 0x0F) as u8;
+        let hw_ver = (ver_reg & 0xFF) as u8;
+        let max_redirs = (((ver_reg >> 16) & 0xFF) + 1).min(240) as u8;
+        for r in 0..u32::from(max_redirs) {
+            let reg_lo = IOAPIC_REG_REDTBL_BASE + r * 2;
+            ioapic_write(virt, reg_lo, REDTBL_MASK);
+            ioapic_write(virt, reg_lo + 1, 0);
+        }
+        if active_count < active.len() {
+            active[active_count] = ActiveIoApic {
+                id: hw_id,
+                ver: hw_ver,
+                max_redirs,
+                gsi_base: ioa.gsi_base,
+                mmio_phys,
+                mmio_virt: virt,
+            };
+            active_count += 1;
+        }
+    }
+
+    if active_count > 0 {
         // Mask ALL legacy 8259 PIC IRQs cleanly so delivery runs exclusively through APIC.
         outb(0x21, 0xFF);
         outb(0xA1, 0xFF);
@@ -186,65 +257,37 @@ pub unsafe fn init_interrupt_controllers() {
         let bsp_apic = super::smp::ensure_bsp_lapic_ready();
         BSP_APIC_ID.store(bsp_apic, Ordering::Release);
 
-        let ioa = acpi.ioapics[0];
-        let mmio_phys = ioa.mmio_addr as u64;
-        let virt = crate::mm::map_kernel_mmio(mmio_phys, 4096);
-        let id_reg = ioapic_read(virt, IOAPIC_REG_ID);
-        let ver_reg = ioapic_read(virt, IOAPIC_REG_VER);
-        let hw_id = ((id_reg >> 24) & 0x0F) as u8;
-        let hw_ver = (ver_reg & 0xFF) as u8;
-        let max_redirs = (((ver_reg >> 16) & 0xFF) + 1).min(64) as u8;
-
-        for i in 0..(max_redirs as u32) {
-            let reg_lo = IOAPIC_REG_REDTBL_BASE + i * 2;
-            ioapic_write(virt, reg_lo, REDTBL_MASK);
-            ioapic_write(virt, reg_lo + 1, 0);
-        }
-
         let (timer_gsi, timer_flags) = resolve_isa_iso(&acpi, 0);
         let (kb_gsi, kb_flags) = resolve_isa_iso(&acpi, 1);
         let (mouse_gsi, mouse_flags) = resolve_isa_iso(&acpi, 12);
 
-        route_ioapic_isa(
-            virt,
-            ioa.gsi_base,
-            max_redirs,
-            timer_gsi,
-            timer_flags,
-            super::irq::TIMER_INTERRUPT_VECTOR as u8,
-            bsp_apic,
+        let slice = &active[..active_count];
+        let _ = route_gsi_across_ioapics(
+            slice, timer_gsi, timer_flags, super::irq::TIMER_INTERRUPT_VECTOR as u8, bsp_apic,
         );
-        route_ioapic_isa(
-            virt,
-            ioa.gsi_base,
-            max_redirs,
-            kb_gsi,
-            kb_flags,
-            super::irq::KEYBOARD_INTERRUPT_VECTOR as u8,
-            bsp_apic,
+        let _ = route_gsi_across_ioapics(
+            slice, kb_gsi, kb_flags, super::irq::KEYBOARD_INTERRUPT_VECTOR as u8, bsp_apic,
         );
-        route_ioapic_isa(
-            virt,
-            ioa.gsi_base,
-            max_redirs,
-            mouse_gsi,
-            mouse_flags,
-            super::irq::MOUSE_INTERRUPT_VECTOR as u8,
-            bsp_apic,
+        let _ = route_gsi_across_ioapics(
+            slice, mouse_gsi, mouse_flags, super::irq::MOUSE_INTERRUPT_VECTOR as u8, bsp_apic,
         );
 
-        IOAPIC_ID.store(hw_id, Ordering::Release);
-        IOAPIC_VER.store(hw_ver, Ordering::Release);
-        IOAPIC_MAX_REDIRS.store(max_redirs, Ordering::Release);
-        IOAPIC_MMIO_PHYS.store(mmio_phys, Ordering::Release);
+        let primary = active[0];
+        *ACTIVE_IOAPICS.lock() = (active, active_count);
+        IOAPIC_ID.store(primary.id, Ordering::Release);
+        IOAPIC_VER.store(primary.ver, Ordering::Release);
+        IOAPIC_MAX_REDIRS.store(primary.max_redirs, Ordering::Release);
+        IOAPIC_COUNT.store(active_count as u8, Ordering::Release);
+        IOAPIC_MMIO_PHYS.store(primary.mmio_phys, Ordering::Release);
         TIMER_GSI.store(timer_gsi, Ordering::Release);
         KB_GSI.store(kb_gsi, Ordering::Release);
         MOUSE_GSI.store(mouse_gsi, Ordering::Release);
         IOAPIC_ACTIVE.store(true, Ordering::Release);
 
         crate::early_println!(
-            "[ostd::ioapic] I/O APIC@{} (ID={}, Ver={:#x}, Redirs={}, 8259_PIC=MASKED) -> BSP_LAPIC={} | PIT:GSI {}->0x20, KB:GSI {}->0x21, Mouse:GSI {}->0x2C",
-            mmio_phys, hw_id, hw_ver, max_redirs, bsp_apic, timer_gsi, kb_gsi, mouse_gsi
+            "[ostd::ioapic] {} I/O APIC(s) activos | Primario@{:#x} (ID={}, Ver={:#x}, Redirs={}, 8259_PIC=MASKED) -> BSP_LAPIC={} | PIT:GSI {}->0x20, KB:GSI {}->0x21, Mouse:GSI {}->0x2C",
+            active_count, primary.mmio_phys, primary.id, primary.ver, primary.max_redirs,
+            bsp_apic, timer_gsi, kb_gsi, mouse_gsi
         );
     } else {
         outb(0x21, 0xF8);
@@ -255,6 +298,11 @@ pub unsafe fn init_interrupt_controllers() {
     }
 
     init_hpet(&acpi);
+}
+
+#[inline]
+pub fn ioapic_count() -> u8 {
+    IOAPIC_COUNT.load(Ordering::Acquire)
 }
 
 #[inline]

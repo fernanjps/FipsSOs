@@ -1,4 +1,6 @@
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU64, Ordering};
+use crate::scheduler::MAX_CPUS;
 
 /// Selector index and privilege constants for the x86_64 GDT.
 pub const KERNEL_CODE_SELECTOR: u16 = 0x08;
@@ -16,13 +18,13 @@ const DF_STACK_SIZE: usize = 8 * 1024; // 8 KiB IST1 stack per AP
 #[repr(C, align(16))]
 struct AlignedStack([u8; STACK_SIZE]);
 
-#[repr(C, align(16))]
-struct DfStack([u8; DF_STACK_SIZE]);
+pub(super) const AP_IRQ_STACK_SIZE: usize = STACK_SIZE;
+pub(super) const AP_DF_STACK_SIZE: usize = DF_STACK_SIZE;
 
 static mut RING0_STACK: AlignedStack = AlignedStack([0; STACK_SIZE]);
 static mut DOUBLE_FAULT_STACK: AlignedStack = AlignedStack([0; STACK_SIZE]);
-static mut AP_IRQ_STACKS: [AlignedStack; 16] = [const { AlignedStack([0; STACK_SIZE]) }; 16];
-static mut AP_DF_STACKS: [DfStack; 16] = [const { DfStack([0; DF_STACK_SIZE]) }; 16];
+static AP_IRQ_STACK_TOPS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static AP_DF_STACK_TOPS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// Architectural 64-bit Task State Segment (TSS).
 #[repr(C, packed)]
@@ -71,8 +73,16 @@ struct DescriptorTablePointer {
 static mut TSS: TaskStateSegment = TaskStateSegment::new();
 static mut GDT: GdtTable = GdtTable { entries: [0; 7] };
 
-static mut AP_TSS: [TaskStateSegment; 16] = [const { TaskStateSegment::new() }; 16];
-static mut AP_GDT: [GdtTable; 16] = [const { GdtTable { entries: [0; 7] } }; 16];
+static mut AP_TSS: [TaskStateSegment; MAX_CPUS] = [const { TaskStateSegment::new() }; MAX_CPUS];
+static mut AP_GDT: [GdtTable; MAX_CPUS] = [const { GdtTable { entries: [0; 7] } }; MAX_CPUS];
+
+/// Registers dynamically allocated IRQ and Double-Fault (IST1) stack tops for logical AP `cpu_id`.
+pub(super) fn register_ap_stacks(cpu_id: usize, irq_top: u64, df_top: u64) {
+    if cpu_id > 0 && cpu_id < MAX_CPUS {
+        AP_IRQ_STACK_TOPS[cpu_id].store(irq_top, Ordering::Release);
+        AP_DF_STACK_TOPS[cpu_id].store(df_top, Ordering::Release);
+    }
+}
 
 /// Initializes the x86_64 GDT (Ring 0 & Ring 3 segments) and loads the TSS.
 pub fn init() {
@@ -144,11 +154,17 @@ pub fn init() {
 }
 
 /// Initializes a dedicated GDT and TSS for an Application Processor (`AP`),
-/// loading `GDTR`, resetting segment registers (`CS=0x08`, `DS/ES/SS=0x10`), and loading `TR=0x28`.
+/// safely parking any out-of-range CPU instead of clamping onto a shared stack/TSS (`L0-19`).
 pub unsafe fn init_ap_gdt(cpu_id: usize, _stack_top: u64) {
-    let idx = cpu_id.min(15);
-    let irq_top = (&raw const AP_IRQ_STACKS[idx]).cast::<u8>().add(STACK_SIZE) as u64;
-    let df_top = (&raw const AP_DF_STACKS[idx]).cast::<u8>().add(DF_STACK_SIZE) as u64;
+    if cpu_id == 0 || cpu_id >= MAX_CPUS {
+        super::halt_loop();
+    }
+    let idx = cpu_id;
+    let irq_top = AP_IRQ_STACK_TOPS[idx].load(Ordering::Acquire);
+    let df_top = AP_DF_STACK_TOPS[idx].load(Ordering::Acquire);
+    if irq_top == 0 || df_top == 0 {
+        super::halt_loop();
+    }
     let tss = &raw mut AP_TSS[idx];
     (*tss).privilege_stack_table[0] = irq_top;
     (*tss).interrupt_stack_table[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = df_top;

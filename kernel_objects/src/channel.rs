@@ -6,10 +6,13 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use ostd::sync::SpinLock;
 
-use crate::handle::{HandleError, HandleId, HandleTable, Rights, TransferredHandle};
+use crate::handle::{
+    HandleError, HandleId, HandleTable, Rights, TransferredHandle, MAX_HANDLES_PER_PROCESS,
+};
 use crate::object::{KernelObject, Koid, ObjectType};
 
 /// Maximum number of byte payload allowed in a single Zircon-style `MessagePacket` (64 KiB).
@@ -20,6 +23,46 @@ pub const MAX_CHANNEL_MSG_HANDLES: usize = 64;
 
 /// Maximum number of queued unread packets per direction on a `Channel`.
 pub const MAX_CHANNEL_QUEUE_DEPTH: usize = 64;
+
+/// Global cap on total in-flight payload bytes queued across all `Channel`s in Ring 0 (`L0-33`).
+pub const MAX_GLOBAL_CHANNEL_BYTES: usize = 8 * 1024 * 1024;
+
+static GLOBAL_CHANNEL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn try_reserve_global_bytes(len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    loop {
+        let cur = GLOBAL_CHANNEL_BYTES.load(Ordering::Acquire);
+        let Some(next) = cur.checked_add(len) else {
+            return false;
+        };
+        if next > MAX_GLOBAL_CHANNEL_BYTES {
+            return false;
+        }
+        if GLOBAL_CHANNEL_BYTES
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+fn release_global_bytes(len: usize) {
+    if len != 0 {
+        let _ = GLOBAL_CHANNEL_BYTES.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some(cur.saturating_sub(len))
+        });
+    }
+}
+
+/// Returns total queued channel payload bytes currently in flight across the kernel.
+#[inline]
+pub fn global_channel_bytes_in_flight() -> usize {
+    GLOBAL_CHANNEL_BYTES.load(Ordering::Acquire)
+}
 
 /// Errors returned by Zircon-style `Channel` IPC operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +75,12 @@ pub enum ChannelError {
     TooManyHandles(usize),
     /// The destination direction queue reached `MAX_CHANNEL_QUEUE_DEPTH`.
     QueueFull,
+    /// Global in-flight channel memory quota (`MAX_GLOBAL_CHANNEL_BYTES`) was exceeded.
+    QuotaExceeded,
+    /// Kernel heap allocation for queuing failed cleanly without panicking.
+    OutOfMemory,
+    /// Attempted to send a channel endpoint through itself or its peer, which would form an `Arc` cycle.
+    SelfTransferCycle,
 }
 
 /// Errors returned when transferring capability handles across endpoints and `HandleTable`s.
@@ -193,24 +242,41 @@ impl Channel {
         }
     }
 
-    /// Enqueues a `MessagePacket` (bytes + `HandleId` capabilities) to the peer endpoint
-    /// and wakes any asynchronous task awaiting `read_msg_async` on the peer.
+    /// Enqueues a `MessagePacket` (bytes + transferred capabilities) to the peer endpoint
+    /// while enforcing global byte quota, `try_reserve`, and self-transfer `Arc` cycle prevention (`L0-33`).
     pub fn write_msg(&self, packet: MessagePacket) -> Result<(), ChannelError> {
-        if packet.data.len() > MAX_CHANNEL_MSG_BYTES {
-            return Err(ChannelError::PayloadTooLarge(packet.data.len()));
+        let data_len = packet.data.len();
+        if data_len > MAX_CHANNEL_MSG_BYTES {
+            return Err(ChannelError::PayloadTooLarge(data_len));
         }
         let total_handles = packet.handles.len().saturating_add(packet.transferred.len());
         if total_handles > MAX_CHANNEL_MSG_HANDLES {
             return Err(ChannelError::TooManyHandles(total_handles));
         }
+        // Prevent permanent `Arc` reference cycles by rejecting transfers of self or peer endpoint.
+        for th in &packet.transferred {
+            let k = th.object.koid();
+            if k == self.koid || k == self.peer_koid {
+                return Err(ChannelError::SelfTransferCycle);
+            }
+        }
+        if !try_reserve_global_bytes(data_len) {
+            return Err(ChannelError::QuotaExceeded);
+        }
 
         let waker_to_notify = {
             let mut guard = self.outbound_queue().lock();
             if guard.peer_closed {
+                release_global_bytes(data_len);
                 return Err(ChannelError::PeerClosed);
             }
             if guard.messages.len() >= MAX_CHANNEL_QUEUE_DEPTH {
+                release_global_bytes(data_len);
                 return Err(ChannelError::QueueFull);
+            }
+            if guard.messages.try_reserve(1).is_err() {
+                release_global_bytes(data_len);
+                return Err(ChannelError::OutOfMemory);
             }
             guard.messages.push_back(packet);
             guard.reader_waker.take()
@@ -227,6 +293,7 @@ impl Channel {
     pub fn try_read_msg(&self) -> Result<Option<MessagePacket>, ChannelError> {
         let mut guard = self.inbound_queue().lock();
         if let Some(pkt) = guard.messages.pop_front() {
+            release_global_bytes(pkt.data.len());
             return Ok(Some(pkt));
         }
         if guard.peer_closed {
@@ -259,13 +326,20 @@ impl Channel {
                 handles.len(),
             )));
         }
-        let mut transferred = Vec::with_capacity(handles.len());
+        let mut transferred = Vec::new();
+        transferred
+            .try_reserve_exact(handles.len())
+            .map_err(|_| ChannelTransferError::Channel(ChannelError::OutOfMemory))?;
         for (i, &(hid, attenuation)) in handles.iter().enumerate() {
             if handles[..i].iter().any(|(prev, _)| *prev == hid) {
                 return Err(ChannelTransferError::Handle(HandleError::NotFound(hid)));
             }
             let required = Rights::TRANSFER | attenuation.unwrap_or(Rights::empty());
             let entry = sender_table.get(hid, required).map_err(ChannelTransferError::Handle)?;
+            let obj_koid = entry.object().koid();
+            if obj_koid == self.koid || obj_koid == self.peer_koid {
+                return Err(ChannelTransferError::Channel(ChannelError::SelfTransferCycle));
+            }
             transferred.push(TransferredHandle {
                 object: Arc::clone(entry.object()),
                 rights: attenuation.unwrap_or(entry.rights()),
@@ -285,12 +359,36 @@ impl Channel {
         &self,
         receiver_table: &mut HandleTable,
     ) -> Result<Option<(Vec<u8>, Vec<HandleId>, Vec<HandleId>)>, ChannelError> {
-        let Some(pkt) = self.try_read_msg()? else {
-            return Ok(None);
+        // Verify destination handle capacity before popping from the queue so no packet is lost on TableFull.
+        let pkt = {
+            let mut guard = self.inbound_queue().lock();
+            let Some(front) = guard.messages.front() else {
+                if guard.peer_closed {
+                    return Err(ChannelError::PeerClosed);
+                }
+                return Ok(None);
+            };
+            if receiver_table.len().saturating_add(front.transferred.len()) > MAX_HANDLES_PER_PROCESS {
+                return Err(ChannelError::TooManyHandles(front.transferred.len()));
+            }
+            let pkt = guard.messages.pop_front().unwrap();
+            release_global_bytes(pkt.data.len());
+            pkt
         };
-        let mut installed = Vec::with_capacity(pkt.transferred.len());
+        let mut installed = Vec::new();
+        if installed.try_reserve_exact(pkt.transferred.len()).is_err() {
+            return Err(ChannelError::OutOfMemory);
+        }
         for th in pkt.transferred {
-            installed.push(receiver_table.install_transferred(th));
+            match receiver_table.try_install_transferred(th) {
+                Ok(hid) => installed.push(hid),
+                Err(_) => {
+                    for h in installed {
+                        let _ = receiver_table.remove(h);
+                    }
+                    return Err(ChannelError::TooManyHandles(MAX_HANDLES_PER_PROCESS));
+                }
+            }
         }
         Ok(Some((pkt.data, pkt.handles, installed)))
     }
@@ -303,12 +401,17 @@ impl Drop for Channel {
             outbound.peer_closed = true;
             outbound.reader_waker.take()
         };
-        // Nobody can read our inbox now. Drop queued capabilities outside both locks.
+        // Nobody can read our inbox now. Release byte quota and drop queued capabilities outside locks.
         let discarded = {
             let mut inbound = self.inbound_queue().lock();
             inbound.peer_closed = true;
             core::mem::take(&mut inbound.messages)
         };
+        let mut discarded_bytes = 0usize;
+        for pkt in &discarded {
+            discarded_bytes = discarded_bytes.saturating_add(pkt.data.len());
+        }
+        release_global_bytes(discarded_bytes);
         drop(discarded);
 
         if let Some(waker) = waker_to_notify {
@@ -353,6 +456,7 @@ impl<'a> Future for ChannelReadFuture<'a> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut guard = self.channel.inbound_queue().lock();
         if let Some(packet) = guard.messages.pop_front() {
+            release_global_bytes(packet.data.len());
             return Poll::Ready(Ok(packet));
         }
         if guard.peer_closed {

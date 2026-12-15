@@ -1,3 +1,5 @@
+use core::sync::atomic::{fence, Ordering};
+
 use super::{
     frame::{allocate_dma_frames, allocate_frame, deallocate_contiguous_frames},
     phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE,
@@ -18,6 +20,65 @@ pub enum DmaError {
     },
 }
 
+/// Copies `dst.len()` bytes from DMA memory at `src` using aligned `u64` word transfers
+/// preceded by an `Acquire` memory barrier (`L0-10`).
+#[inline]
+unsafe fn copy_from_dma_aligned(mut src: *const u8, dst: &mut [u8]) {
+    fence(Ordering::Acquire);
+    let len = dst.len();
+    let mut off = 0usize;
+    while off < len && ((src as usize) & 7) != 0 {
+        dst[off] = core::ptr::read_volatile(src);
+        src = src.add(1);
+        off += 1;
+    }
+    while len - off >= 8 {
+        let word = core::ptr::read_volatile(src as *const u64);
+        dst[off..off + 8].copy_from_slice(&word.to_ne_bytes());
+        src = src.add(8);
+        off += 8;
+    }
+    while off < len {
+        dst[off] = core::ptr::read_volatile(src);
+        src = src.add(1);
+        off += 1;
+    }
+}
+
+/// Copies `src.len()` bytes into DMA memory at `dst` using aligned `u64` word transfers
+/// followed by a `Release` memory barrier (`L0-10`).
+#[inline]
+unsafe fn copy_to_dma_aligned(mut dst: *mut u8, src: &[u8]) {
+    let len = src.len();
+    let mut off = 0usize;
+    while off < len && ((dst as usize) & 7) != 0 {
+        core::ptr::write_volatile(dst, src[off]);
+        dst = dst.add(1);
+        off += 1;
+    }
+    while len - off >= 8 {
+        let word = u64::from_ne_bytes([
+            src[off],
+            src[off + 1],
+            src[off + 2],
+            src[off + 3],
+            src[off + 4],
+            src[off + 5],
+            src[off + 6],
+            src[off + 7],
+        ]);
+        core::ptr::write_volatile(dst as *mut u64, word);
+        dst = dst.add(8);
+        off += 8;
+    }
+    while off < len {
+        core::ptr::write_volatile(dst, src[off]);
+        dst = dst.add(1);
+        off += 1;
+    }
+    fence(Ordering::Release);
+}
+
 /// Safe RAII handle to a single 4 KiB physical memory frame (`PAGE_SIZE`).
 #[derive(Debug)]
 pub struct VmFrame {
@@ -36,25 +97,22 @@ impl VmFrame {
         Ok(Self { paddr })
     }
 
-    /// Physical address of this 4 KiB frame.
     #[inline]
     pub const fn paddr(&self) -> PhysAddr {
         self.paddr
     }
 
-    /// Higher-Half Direct Map (HHDM) virtual address of this 4 KiB frame.
     #[inline]
     pub fn vaddr(&self) -> VirtAddr {
         phys_to_virt(self.paddr)
     }
 
-    /// Size of the frame in bytes (`4096`).
     #[inline]
     pub const fn size_bytes(&self) -> usize {
         PAGE_SIZE
     }
 
-    /// Reads bytes from the frame at `offset` into `dst`.
+    /// Reads bytes from the frame at `offset` into `dst` using aligned `u64` DMA block transfers.
     pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), DmaError> {
         let end = offset.checked_add(dst.len()).ok_or(DmaError::OutOfBounds {
             offset,
@@ -68,16 +126,13 @@ impl VmFrame {
                 capacity: PAGE_SIZE,
             });
         }
-
         let src_ptr = (self.vaddr() as *const u8).wrapping_add(offset);
-        for (i, byte) in dst.iter_mut().enumerate() {
-            // SAFETY: Bounds checked against `PAGE_SIZE` and mapped via HHDM.
-            *byte = unsafe { core::ptr::read_volatile(src_ptr.add(i)) };
-        }
+        // SAFETY: Bounds checked against `PAGE_SIZE` and mapped via HHDM.
+        unsafe { copy_from_dma_aligned(src_ptr, dst) };
         Ok(())
     }
 
-    /// Writes bytes from `src` into the frame at `offset`.
+    /// Writes bytes from `src` into the frame at `offset` using aligned `u64` DMA block transfers.
     pub fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<(), DmaError> {
         let end = offset.checked_add(src.len()).ok_or(DmaError::OutOfBounds {
             offset,
@@ -91,14 +146,9 @@ impl VmFrame {
                 capacity: PAGE_SIZE,
             });
         }
-
         let dst_ptr = (self.vaddr() as *mut u8).wrapping_add(offset);
-        for (i, &byte) in src.iter().enumerate() {
-            // SAFETY: Bounds checked against `PAGE_SIZE` and mapped via HHDM.
-            unsafe {
-                core::ptr::write_volatile(dst_ptr.add(i), byte);
-            }
-        }
+        // SAFETY: Bounds checked against `PAGE_SIZE` and mapped via HHDM.
+        unsafe { copy_to_dma_aligned(dst_ptr, src) };
         Ok(())
     }
 }
@@ -127,14 +177,18 @@ impl DmaBuffer {
 
     /// The alignment is expressed in pages and the physical limit is exclusive.
     pub(crate) fn allocate_below(
-        requested_bytes: usize, limit: u64, alignment_pages: usize,
+        requested_bytes: usize,
+        limit: u64,
+        alignment_pages: usize,
     ) -> Result<Self, DmaError> {
         if requested_bytes == 0 {
             return Err(DmaError::ZeroSize);
         }
 
         let frame_count = requested_bytes.div_ceil(PAGE_SIZE);
-        let size_bytes = frame_count.checked_mul(PAGE_SIZE).ok_or(DmaError::OutOfContiguousMemory)?;
+        let size_bytes = frame_count
+            .checked_mul(PAGE_SIZE)
+            .ok_or(DmaError::OutOfContiguousMemory)?;
         let paddr = allocate_dma_frames(frame_count, limit, alignment_pages.max(1))
             .ok_or(DmaError::OutOfContiguousMemory)?;
 
@@ -145,31 +199,28 @@ impl DmaBuffer {
         })
     }
 
-    /// Base physical address of the contiguous DMA region (suitable for PCIe/IOMMU/NPU descriptors).
     #[inline]
     pub const fn paddr(&self) -> PhysAddr {
         self.paddr
     }
 
-    /// Base virtual address of the contiguous DMA region in the Higher-Half Direct Map (HHDM).
     #[inline]
     pub fn vaddr(&self) -> VirtAddr {
         phys_to_virt(self.paddr)
     }
 
-    /// Number of contiguous 4 KiB physical frames backing this buffer.
     #[inline]
     pub const fn frame_count(&self) -> usize {
         self.frame_count
     }
 
-    /// Total page-aligned capacity of this buffer in bytes.
     #[inline]
     pub const fn size_bytes(&self) -> usize {
         self.size_bytes
     }
 
-    /// Safely copies `dst.len()` bytes starting from `offset` inside the DMA buffer into `dst`.
+    /// Safely copies `dst.len()` bytes starting from `offset` inside the DMA buffer into `dst`
+    /// using aligned `u64` word transfers with `fence(Acquire)`.
     pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), DmaError> {
         let end = offset.checked_add(dst.len()).ok_or(DmaError::OutOfBounds {
             offset,
@@ -183,16 +234,14 @@ impl DmaBuffer {
                 capacity: self.size_bytes,
             });
         }
-
         let src_ptr = (self.vaddr() as *const u8).wrapping_add(offset);
-        for (i, slot) in dst.iter_mut().enumerate() {
-            // SAFETY: `offset + i < self.size_bytes` and memory is mapped in HHDM.
-            *slot = unsafe { core::ptr::read_volatile(src_ptr.add(i)) };
-        }
+        // SAFETY: `offset + dst.len() <= self.size_bytes` and memory is mapped in HHDM.
+        unsafe { copy_from_dma_aligned(src_ptr, dst) };
         Ok(())
     }
 
-    /// Safely writes `src.len()` bytes from `src` into the DMA buffer starting at `offset`.
+    /// Safely writes `src.len()` bytes from `src` into the DMA buffer starting at `offset`
+    /// using aligned `u64` word transfers with `fence(Release)`.
     pub fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<(), DmaError> {
         let end = offset.checked_add(src.len()).ok_or(DmaError::OutOfBounds {
             offset,
@@ -206,14 +255,9 @@ impl DmaBuffer {
                 capacity: self.size_bytes,
             });
         }
-
         let dst_ptr = (self.vaddr() as *mut u8).wrapping_add(offset);
-        for (i, &byte) in src.iter().enumerate() {
-            // SAFETY: `offset + i < self.size_bytes` and memory is mapped in HHDM.
-            unsafe {
-                core::ptr::write_volatile(dst_ptr.add(i), byte);
-            }
-        }
+        // SAFETY: `offset + src.len() <= self.size_bytes` and memory is mapped in HHDM.
+        unsafe { copy_to_dma_aligned(dst_ptr, src) };
         Ok(())
     }
 }

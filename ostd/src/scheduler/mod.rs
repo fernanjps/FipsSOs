@@ -346,14 +346,19 @@ pub fn on_enter_child(slot: u64, child_pid: u64, child_tid: u64, entry_rip: u64,
 
 /// Restores the active foreground slot to the stacked parent when a child calls `sys_exit`.
 pub fn on_exit_child(exit_rip: u64, wait_status: i32) -> (u64, u64) {
-    let cur_depth = PARENT_SLOT_DEPTH.load(Ordering::Acquire);
-    let resumed_parent = if cur_depth > 0 {
+    let resumed_parent = loop {
+        let cur_depth = PARENT_SLOT_DEPTH.load(Ordering::Acquire);
+        if cur_depth == 0 {
+            break SLOT_SHELL;
+        }
         let new_depth = cur_depth - 1;
-        PARENT_SLOT_DEPTH.store(new_depth, Ordering::Release);
-        let idx = (new_depth as usize).min(PARENT_SLOT_STACK.len() - 1);
-        PARENT_SLOT_STACK[idx].load(Ordering::Acquire)
-    } else {
-        SLOT_SHELL
+        if PARENT_SLOT_DEPTH
+            .compare_exchange_weak(cur_depth, new_depth, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let idx = (new_depth as usize).min(PARENT_SLOT_STACK.len() - 1);
+            break PARENT_SLOT_STACK[idx].load(Ordering::Acquire);
+        }
     };
 
     let prev_slot = active_slot();

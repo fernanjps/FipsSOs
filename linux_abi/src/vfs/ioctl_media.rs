@@ -183,7 +183,7 @@ impl CapabilityVfs {
         );
         ostd::early_println!(
             "[linux_abi::vfs] sys_ioctl(fd={} \"{}\", FB_IOCTL_PRESENT_RECT {}x{}) -> Blit Zero-Copy desde VMO {} (Phys={:#x})",
-            fd, node.path, width, height, vmo.koid(), vmo.phys_addr()
+            fd, node.path, width, height, vmo.koid(), vmo.phys_addr().unwrap_or(0)
         );
         Ok((width * height) as u64)
     }

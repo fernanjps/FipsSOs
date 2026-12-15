@@ -72,6 +72,15 @@ pub struct IsoEntry {
     pub flags: u16,
 }
 
+/// Discovered PCIe MCFG ECAM allocation entry (ACPI PCI Firmware Spec).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct McfgSegment {
+    pub base_addr: u64,
+    pub segment: u16,
+    pub start_bus: u8,
+    pub end_bus: u8,
+}
+
 /// Parsed hardware facts from ACPI RSDP -> XSDT/RSDT -> MADT, FADT, MCFG, and HPET.
 #[derive(Clone, Copy, Debug)]
 pub struct AcpiInfo {
@@ -84,15 +93,18 @@ pub struct AcpiInfo {
     pub hpet_phys: u64,
     pub local_apic_addr: u64,
     pub cpu_count: u8,
-    pub local_apic_ids: [u8; 16],
+    pub has_x2apic_madt: bool,
+    pub local_apic_ids: [u32; 64],
     pub ioapic_count: u8,
-    pub ioapics: [IoApicInfo; 4],
+    pub ioapics: [IoApicInfo; 8],
     pub iso_count: u8,
     pub isos: [IsoEntry; 16],
     pub mcfg_ecam_base: u64,
     pub mcfg_segment: u16,
     pub mcfg_start_bus: u8,
     pub mcfg_end_bus: u8,
+    pub mcfg_count: u8,
+    pub mcfg_segments: [McfgSegment; 8],
     pub hpet_mmio_base: u64,
     pub pm1a_cnt_blk: u32,
     pub pm1b_cnt_blk: u32,
@@ -108,6 +120,7 @@ impl AcpiInfo {
     const fn empty() -> Self {
         const EMPTY_IOAPIC: IoApicInfo = IoApicInfo { id: 0, mmio_addr: 0, gsi_base: 0 };
         const EMPTY_ISO: IsoEntry = IsoEntry { bus: 0, irq_source: 0, gsi: 0, flags: 0 };
+        const EMPTY_MCFG: McfgSegment = McfgSegment { base_addr: 0, segment: 0, start_bus: 0, end_bus: 0 };
         Self {
             valid: false,
             revision: 0,
@@ -118,15 +131,18 @@ impl AcpiInfo {
             hpet_phys: 0,
             local_apic_addr: 0,
             cpu_count: 0,
-            local_apic_ids: [0; 16],
+            has_x2apic_madt: false,
+            local_apic_ids: [0; 64],
             ioapic_count: 0,
-            ioapics: [EMPTY_IOAPIC; 4],
+            ioapics: [EMPTY_IOAPIC; 8],
             iso_count: 0,
             isos: [EMPTY_ISO; 16],
             mcfg_ecam_base: 0,
             mcfg_segment: 0,
             mcfg_start_bus: 0,
             mcfg_end_bus: 0,
+            mcfg_count: 0,
+            mcfg_segments: [EMPTY_MCFG; 8],
             hpet_mmio_base: 0,
             pm1a_cnt_blk: 0,
             pm1b_cnt_blk: 0,
@@ -189,11 +205,12 @@ unsafe fn parse_madt(phys: u64, info: &mut AcpiInfo) {
         }
         match rec_type {
             0 if rec_len >= 8 => {
-                let apic_id = *base.add(off + 3);
+                let apic_id = u32::from(*base.add(off + 3));
                 let flags = read_unaligned(base.add(off + 4) as *const u32);
-                if (flags & 0x03) != 0 && (info.cpu_count as usize) < info.local_apic_ids.len() {
-                    let idx = info.cpu_count as usize;
-                    info.local_apic_ids[idx] = apic_id;
+                let count = info.cpu_count as usize;
+                let duplicate = info.local_apic_ids[..count].contains(&apic_id);
+                if (flags & 0x03) != 0 && !duplicate && count < info.local_apic_ids.len() {
+                    info.local_apic_ids[count] = apic_id;
                     info.cpu_count += 1;
                 }
             }
@@ -220,6 +237,21 @@ unsafe fn parse_madt(phys: u64, info: &mut AcpiInfo) {
             }
             5 if rec_len >= 12 => {
                 info.local_apic_addr = read_unaligned(base.add(off + 4) as *const u64);
+            }
+            9 if rec_len >= 16 => {
+                // ACPI MADT Type 9: Processor Local x2APIC (32-bit x2APIC ID)
+                let x2apic_id = read_unaligned(base.add(off + 4) as *const u32);
+                let flags = read_unaligned(base.add(off + 8) as *const u32);
+                if (flags & 0x03) != 0 {
+                    info.has_x2apic_madt = true;
+                    let count = info.cpu_count as usize;
+                    if !info.local_apic_ids[..count].contains(&x2apic_id)
+                        && count < info.local_apic_ids.len()
+                    {
+                        info.local_apic_ids[count] = x2apic_id;
+                        info.cpu_count += 1;
+                    }
+                }
             }
             _ => {}
         }
@@ -248,8 +280,9 @@ unsafe fn parse_fadt(phys: u64, info: &mut AcpiInfo) {
     let x_dsdt = table.get(140..148)
         .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap_or_default()))
         .unwrap_or(0);
+    // Support modern large UEFI DSDT tables without truncating at 512 KiB (up to 16 MiB).
     for addr in [x_dsdt, dsdt] {
-        if let Some(dsdt_table) = sdt(addr, b"DSDT", SDT_HEADER_LEN, 512 * 1024) {
+        if let Some(dsdt_table) = sdt(addr, b"DSDT", SDT_HEADER_LEN, 16 * 1024 * 1024) {
             info.dsdt_phys = addr;
             if let Some((a, b)) = parse_s5(&dsdt_table[SDT_HEADER_LEN..]) {
                 info.s5_slp_typa = Some(a);
@@ -277,15 +310,31 @@ unsafe fn parse_mcfg(phys: u64, info: &mut AcpiInfo) {
     let Some(table) = sdt(phys, b"MCFG", 60, 65536) else { return; };
     let base = table.as_ptr();
     info.mcfg_phys = phys;
-    let base_addr = read_unaligned(base.add(44) as *const u64);
-    let segment = read_unaligned(base.add(52) as *const u16);
-    let start_bus = *base.add(54);
-    let end_bus = *base.add(55);
-    if base_addr != 0 && end_bus >= start_bus {
-        info.mcfg_ecam_base = base_addr;
-        info.mcfg_segment = segment;
-        info.mcfg_start_bus = start_bus;
-        info.mcfg_end_bus = end_bus;
+    let mut off = 44usize;
+    while off + 16 <= table.len() {
+        let base_addr = read_unaligned(base.add(off) as *const u64);
+        let segment = read_unaligned(base.add(off + 8) as *const u16);
+        let start_bus = *base.add(off + 10);
+        let end_bus = *base.add(off + 11);
+        if base_addr != 0 && end_bus >= start_bus {
+            let idx = info.mcfg_count as usize;
+            if idx < info.mcfg_segments.len() {
+                info.mcfg_segments[idx] = McfgSegment {
+                    base_addr,
+                    segment,
+                    start_bus,
+                    end_bus,
+                };
+                info.mcfg_count += 1;
+            }
+            if info.mcfg_ecam_base == 0 {
+                info.mcfg_ecam_base = base_addr;
+                info.mcfg_segment = segment;
+                info.mcfg_start_bus = start_bus;
+                info.mcfg_end_bus = end_bus;
+            }
+        }
+        off += 16;
     }
 }
 

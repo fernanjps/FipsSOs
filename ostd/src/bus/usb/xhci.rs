@@ -6,13 +6,17 @@ use crate::bus::pcie::DiscoveredUsbDevice;
 use crate::mm::PhysAddr;
 use crate::sync::{IoMutex, SpinLock};
 use super::msc::{self, MscDevice};
-use super::xhci_enum::{port_status, HidDeviceKind};
+use super::xhci_enum::{enumerate_port, port_status, HidDeviceKind};
 use super::xhci_init::{halt_confirmed, request_halt, status, Controller, FATAL_STATUS, HALT_TIMEOUT_MS};
-use super::xhci_regs::{COMP_SUCCESS, PORTSC_CCS, REG_USBSTS, TRB_TYPE_CMD_COMPLETION,
+use super::xhci_regs::{clear_irq_pending, COMP_SUCCESS, PORTSC_CCS, PORTSC_PED, PORTSC_RW1C_MASK,
+    PORT_REG_STRIDE, REG_PORT_BASE, TRB_TYPE_CMD_COMPLETION, TRB_TYPE_PORT_STATUS_CHANGE,
     TRB_TYPE_TRANSFER_EVENT, XHCI_TX_TIMEOUT_MS};
 use super::{UsbControllerKind, UsbControllerTelemetry, USB_INITIALIZED};
 
-pub use super::hid::{decode_hid_boot_keycode, parse_hid_mouse_report, process_hid_boot_report};
+pub use super::hid::{
+    decode_hid_boot_keycode, decode_hid_boot_keycode_with_locks, parse_hid_mouse_report,
+    process_hid_boot_report,
+};
 use super::hid::{handle_hid_kbd_report, HidMouseReport};
 
 const DRAIN_BUDGET: usize = 16;
@@ -20,6 +24,8 @@ const HID_BUFFER_CAPACITY: usize = 256;
 
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 static MSI_IRQS: AtomicU64 = AtomicU64::new(0);
+static XHCI_IRQ_EPOCH: AtomicU64 = AtomicU64::new(0);
+static HOTPLUG_EVENTS: AtomicU64 = AtomicU64::new(0);
 static KBD_EVENTS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
 
@@ -55,6 +61,7 @@ struct Driver {
     controller: Controller,
     disable: Option<PendingDisable>,
     disable_event: Option<super::xhci_regs::Event>,
+    pending_hotplug_mask: u64,
 }
 
 static DRIVER: IoMutex<Option<Driver>> = IoMutex::new(None);
@@ -73,7 +80,18 @@ static TTY: SpinLock<TtyQueue> = SpinLock::new(TtyQueue {
 
 /// The MSI handler never takes controller or input queue locks.
 pub fn on_msi_irq() {
+    XHCI_IRQ_EPOCH.fetch_add(1, Ordering::Release);
     MSI_IRQS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(super) fn irq_epoch_ref() -> &'static AtomicU64 {
+    &XHCI_IRQ_EPOCH
+}
+
+#[inline]
+pub fn hotplug_events() -> u64 {
+    HOTPLUG_EVENTS.load(Ordering::Relaxed)
 }
 
 pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
@@ -102,7 +120,12 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
     if claimed {
         let release = controller.halted && controller.dma.is_none();
         let msc_ready = !controller.halted && controller.dma.as_ref().is_some_and(|dma| dma.msc.is_some());
-        *DRIVER.lock() = Some(Driver { controller, disable: None, disable_event: None });
+        *DRIVER.lock() = Some(Driver {
+            controller,
+            disable: None,
+            disable_event: None,
+            pending_hotplug_mask: 0,
+        });
         if msc_ready {
             msc::publish_online();
         }
@@ -114,7 +137,7 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
 }
 
 struct InputBatch {
-    keys: [(u8, u8); 6 * DRAIN_BUDGET],
+    keys: [(u8, u8, bool, bool); 6 * DRAIN_BUDGET],
     key_count: usize,
     gui: [u16; 7 * DRAIN_BUDGET],
     gui_count: usize,
@@ -125,7 +148,7 @@ struct InputBatch {
 impl InputBatch {
     fn new() -> Self {
         Self {
-            keys: [(0, 0); 6 * DRAIN_BUDGET],
+            keys: [(0, 0, false, true); 6 * DRAIN_BUDGET],
             key_count: 0,
             gui: [0; 7 * DRAIN_BUDGET],
             gui_count: 0,
@@ -135,8 +158,8 @@ impl InputBatch {
     }
 
     fn emit(&self) {
-        for &(modifier, key) in &self.keys[..self.key_count] {
-            decode_hid_boot_keycode(modifier, key);
+        for &(modifier, key, caps, num) in &self.keys[..self.key_count] {
+            decode_hid_boot_keycode_with_locks(modifier, key, caps, num);
         }
         for &ev in &self.gui[..self.gui_count] {
             crate::arch::x86_64::keyboard::push_gui_event(ev);
@@ -173,15 +196,10 @@ impl Driver {
 
         let ir0 = dma.rings.ir0;
         let op_status = status(op);
-        if op_status & (1 << 3) != 0 {
-            core::ptr::write_volatile((op + REG_USBSTS) as *mut u32, 1 << 3);
-        }
-        let iman = core::ptr::read_volatile(ir0 as *const u32);
-        if iman & 1 != 0 {
-            core::ptr::write_volatile(ir0 as *mut u32, (iman & 2) | 1);
-        }
+        clear_irq_pending(op, ir0);
 
-        let mut fault = dma.rings.stalled || op_status & (FATAL_STATUS | 1) != 0;
+        let fault = dma.rings.stalled || op_status & (FATAL_STATUS | 1) != 0;
+        let mut isolated_disable_slot: Option<u8> = None;
         for _ in 0..DRAIN_BUDGET {
             if fault {
                 break;
@@ -189,19 +207,20 @@ impl Driver {
             let Some(event) = self.disable_event.take().or_else(|| dma.rings.events.pop()) else { break; };
             match event.kind() {
                 TRB_TYPE_CMD_COMPLETION => {
-                    if self.disable.as_ref().is_some_and(|pending| pending.trb == event.parameter) {
-                        if event.code() == COMP_SUCCESS && event.slot() != 0
-                            && self.disable.as_ref().is_some_and(|pending| pending.slot == event.slot())
-                        {
-                            dma.rings.clear_slot(event.slot());
-                            dma.slots.retain(|slot| slot.slot_id != event.slot());
-                            if dma.msc.as_ref().is_some_and(|msc| msc.slot_id == event.slot()) {
+                    if let Some(pending) = self.disable.as_ref().filter(|p| p.trb == event.parameter) {
+                        let target_slot = pending.slot;
+                        if event.code() == COMP_SUCCESS && event.slot() == target_slot && target_slot != 0 {
+                            dma.rings.clear_slot(target_slot);
+                            dma.slots.retain(|slot| slot.slot_id != target_slot);
+                            if dma.msc.as_ref().is_some_and(|msc| msc.slot_id == target_slot) {
                                 dma.msc = None;
                             }
                             self.disable = None;
-                            crate::early_println!("[ostd::bus::xhci] Disable Slot completado (Slot={})", event.slot());
+                            crate::early_println!("[ostd::bus::xhci] Disable Slot completado (Slot={})", target_slot);
                         } else {
-                            fault = true;
+                            // Isolate failing slot instead of halting the entire xHCI controller.
+                            isolated_disable_slot = Some(target_slot);
+                            self.disable = None;
                         }
                     }
                 }
@@ -228,10 +247,59 @@ impl Driver {
                         _ => {}
                     }
                 }
+                TRB_TYPE_PORT_STATUS_CHANGE => {
+                    let port_id = ((event.parameter >> 24) & 0xFF) as u8;
+                    HOTPLUG_EVENTS.fetch_add(1, Ordering::Relaxed);
+                    if port_id >= 1 && port_id <= controller.max_ports {
+                        let reg = (op + REG_PORT_BASE + u64::from(port_id - 1) * PORT_REG_STRIDE) as *mut u32;
+                        let ps = core::ptr::read_volatile(reg);
+                        core::ptr::write_volatile(reg, (ps & !(PORTSC_PED | PORTSC_RW1C_MASK)) | (ps & PORTSC_RW1C_MASK));
+                        if (ps & PORTSC_CCS) == 0 {
+                            for s in &mut dma.slots {
+                                if s.port_num == port_id && !s.retiring {
+                                    s.retiring = true;
+                                }
+                            }
+                            if let Some(m) = dma.msc.as_mut() {
+                                if m.port_num == port_id && !m.retiring {
+                                    m.retiring = true;
+                                    msc::set_offline();
+                                }
+                            }
+                        } else if port_id <= 64 {
+                            self.pending_hotplug_mask |= 1u64 << (port_id - 1);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
         dma.rings.events.acknowledge(ir0);
+        if isolated_disable_slot.is_none()
+            && self.disable.as_ref().is_some_and(|p| crate::time::tsc_expired(p.deadline))
+        {
+            if let Some(p) = self.disable.take() {
+                isolated_disable_slot = Some(p.slot);
+            }
+        }
+        if let Some(bad_slot) = isolated_disable_slot {
+            if let Some(pos) = dma.slots.iter().position(|s| s.slot_id == bad_slot) {
+                let mut s = dma.slots.remove(pos);
+                s.retiring = true;
+                dma.quarantined_slots.push(s);
+            }
+            if dma.msc.as_ref().is_some_and(|m| m.slot_id == bad_slot) {
+                msc::set_offline();
+                if let Some(mut m) = dma.msc.take() {
+                    m.retiring = true;
+                    dma.quarantined_msc.push(m);
+                }
+            }
+            crate::early_println!(
+                "[ostd::bus::xhci] Disable Slot fallo/timeout (Slot={}); slot aislado sin detener el controlador.",
+                bad_slot
+            );
+        }
         for slot in &mut dma.slots {
             if !slot.retiring && port_status(op, slot.port_num) & PORTSC_CCS == 0 {
                 slot.retiring = true;
@@ -245,7 +313,7 @@ impl Driver {
                 msc::set_offline();
             }
         }
-        if fault || self.disable.as_ref().is_some_and(|p| crate::time::tsc_expired(p.deadline)) {
+        if fault {
             if dma.slots.iter().any(|slot| slot.kind() == Some(HidDeviceKind::Mouse)) {
                 input.mouse(HidMouseReport::default());
             }
@@ -256,7 +324,7 @@ impl Driver {
             request_halt(op);
             controller.halted = true;
             controller.halting = Some(crate::time::tsc_deadline_ms(HALT_TIMEOUT_MS));
-            crate::early_println!("[ostd::bus::xhci] Detenido por error de controlador o de Disable Slot.");
+            crate::early_println!("[ostd::bus::xhci] Detenido por error fatal del controlador xHCI.");
         } else if self.disable.is_none() {
             if let Some(msc) = dma.msc.as_ref().filter(|msc| msc.retiring) {
                 if port_status(op, msc.port_num) & PORTSC_CCS == 0 {
@@ -282,6 +350,29 @@ impl Driver {
                 self.disable = Some(PendingDisable {
                     slot: slot.slot_id, trb, deadline: crate::time::tsc_deadline_ms(XHCI_TX_TIMEOUT_MS),
                 });
+            } else if self.pending_hotplug_mask != 0 && !dma.rings.stalled {
+                let bit = self.pending_hotplug_mask.trailing_zeros() as u8;
+                self.pending_hotplug_mask &= !(1u64 << bit);
+                let port = bit + 1;
+                let already_bound = dma.slots.iter().any(|s| s.port_num == port && !s.retiring)
+                    || dma.msc.as_ref().is_some_and(|m| m.port_num == port && !m.retiring);
+                if !already_bound && port <= controller.max_ports && (port_status(op, port) & PORTSC_CCS) != 0 {
+                    let prev_slots = dma.slots.len();
+                    let had_msc = dma.msc.is_some();
+                    if enumerate_port(
+                        &mut dma.rings, port, &mut dma.slots, &mut dma.msc,
+                        &mut dma.quarantined_slots, &mut dma.quarantined_msc,
+                    ).is_ok() {
+                        controller.active_ports = controller.active_ports.saturating_add(1);
+                        for slot in &mut dma.slots[prev_slots..] {
+                            slot.arm(dma.rings.dbbase);
+                        }
+                        if !had_msc && dma.msc.is_some() {
+                            msc::publish_online();
+                        }
+                        crate::early_println!("[ostd::bus::xhci] Hot-plug enumerado en Puerto {}", port);
+                    }
+                }
             }
         }
     }

@@ -125,6 +125,9 @@ impl ActiveNic {
 
     #[inline]
     pub fn send_frame(&mut self, frame: &[u8]) -> bool {
+        if !super::firewall::inspect_eth_tx_frame(frame) {
+            return false;
+        }
         match self {
             Self::None => false,
             Self::E1000(c) => c.transmit_frame(frame),

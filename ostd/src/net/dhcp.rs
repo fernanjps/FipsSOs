@@ -1,8 +1,11 @@
 //! Bounded, allocation-free DHCPv4 discovery and runtime DORA.
 
+mod lease;
 mod packet;
 
-use core::sync::atomic::{AtomicU32, Ordering};
+pub use lease::{lease_phase_for_elapsed, LeasePhase};
+
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
 
 use crate::sync::SpinLock;
@@ -23,6 +26,61 @@ const TIMEOUT: &str = "Timeout negociando DHCPv4 (sin respuesta ACK)";
 enum Selection {
     Offer,
     Ack(NetConfig),
+    Renew(NetConfig, bool),
+}
+
+struct LeaseTracker {
+    active: bool,
+    config: NetConfig,
+    epoch: u64,
+    acquired_tick: u64,
+    renew_xid: u32,
+    next_tx_tick: u64,
+    renewals_ok: u64,
+    t1_triggers: u64,
+    t2_triggers: u64,
+}
+
+impl LeaseTracker {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            config: NetConfig::fallback(),
+            epoch: 0,
+            acquired_tick: 0,
+            renew_xid: 0,
+            next_tx_tick: 0,
+            renewals_ok: 0,
+            t1_triggers: 0,
+            t2_triggers: 0,
+        }
+    }
+}
+
+static LEASE_TRACKER: SpinLock<LeaseTracker> = SpinLock::new(LeaseTracker::empty());
+static FOREGROUND_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn timer_ticks_now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::arch::idt::timer_ticks()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+fn record_acquired_lease(config: NetConfig) {
+    let now = timer_ticks_now();
+    let mut lt = LEASE_TRACKER.lock();
+    lt.active = config.mode == NetMode::Dhcp && config.lease_secs > 0;
+    lt.config = config;
+    lt.epoch = config_epoch();
+    lt.acquired_tick = now;
+    lt.renew_xid = 0;
+    lt.next_tx_tick = 0;
 }
 
 struct Receive {
@@ -118,10 +176,13 @@ impl Exchange {
             net.nic.mac_address()
         };
         {
-            let mut rx = RECEIVE.lock();
-            if rx.is_some() {
+            if FOREGROUND_ACTIVE
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
                 return Err("DHCPv4 ya esta negociando");
             }
+            let mut rx = RECEIVE.lock();
             *rx = Some(Receive {
                 xid: 0,
                 mac,
@@ -196,6 +257,7 @@ impl Exchange {
                 if !apply_config_if_current(config, Some(self.epoch)) {
                     return Poll::Ready(Err("La configuracion de red cambio durante DHCPv4"));
                 }
+                record_acquired_lease(config);
                 crate::early_println!(
                     "[ostd::net::dhcp] DHCP_OK confirmado: IP={} MASK={} GW={} DNS={} DNS2={} Lease={}s (DHCPACK confirmado: IP={})",
                     core::net::Ipv4Addr::from(config.ip),
@@ -243,6 +305,128 @@ impl Exchange {
 impl Drop for Exchange {
     fn drop(&mut self) {
         *RECEIVE.lock() = None;
+        FOREGROUND_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Non-blocking RFC 2131 `T1` (50%) renewal and `T2` (87.5%) rebinding poll invoked from
+/// `ostd::net::poll_network_and_remote_console()` without ever blocking the caller (`L0-27`).
+pub fn poll_lease_renewal() {
+    if FOREGROUND_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(mut lt) = LEASE_TRACKER.try_lock() else {
+        return;
+    };
+    if !lt.active {
+        return;
+    }
+    if config_epoch() != lt.epoch || current_config().mode != NetMode::Dhcp {
+        lt.active = false;
+        lt.renew_xid = 0;
+        return;
+    }
+    let now = timer_ticks_now();
+    let elapsed_secs = now.saturating_sub(lt.acquired_tick) / 100;
+    let phase = lease_phase_for_elapsed(elapsed_secs, lt.config.lease_secs);
+    if matches!(phase, LeasePhase::Unbound | LeasePhase::Bound) {
+        return;
+    }
+
+    // 1. Check if a non-blocking renewal DHCPACK/DHCPNAK arrived.
+    if lt.renew_xid != 0 {
+        let reply = RECEIVE
+            .try_lock()
+            .and_then(|mut rx| rx.as_mut().and_then(|r| r.reply.take()));
+        match reply {
+            Some(Reply { kind: ReplyKind::Ack, config }) => {
+                let expected_epoch = lt.epoch;
+                lt.config = config;
+                lt.acquired_tick = now;
+                lt.renew_xid = 0;
+                lt.next_tx_tick = 0;
+                lt.renewals_ok = lt.renewals_ok.saturating_add(1);
+                drop(lt);
+                if let Some(mut rx) = RECEIVE.try_lock() {
+                    *rx = None;
+                }
+                if apply_config_if_current(config, Some(expected_epoch)) {
+                    let new_epoch = config_epoch();
+                    if let Some(mut lt2) = LEASE_TRACKER.try_lock() {
+                        lt2.epoch = new_epoch;
+                    }
+                    crate::early_println!(
+                        "[ostd::net::dhcp] Renovacion DHCPACK ({:?}) IP={} Lease={}s",
+                        phase,
+                        core::net::Ipv4Addr::from(config.ip),
+                        config.lease_secs
+                    );
+                }
+                return;
+            }
+            Some(Reply { kind: ReplyKind::Nak, .. }) => {
+                lt.active = false;
+                lt.renew_xid = 0;
+                drop(lt);
+                if let Some(mut rx) = RECEIVE.try_lock() {
+                    *rx = None;
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    if phase == LeasePhase::Expired {
+        lt.active = false;
+        lt.renew_xid = 0;
+        drop(lt);
+        if let Some(mut rx) = RECEIVE.try_lock() {
+            *rx = None;
+        }
+        return;
+    }
+
+    // 2. Rate-limited non-blocking DHCPREQUEST transmission (every 5 s = 500 ticks).
+    if lt.next_tx_tick != 0 && now < lt.next_tx_tick {
+        return;
+    }
+    let rebinding = phase == LeasePhase::RebindingT2;
+    if rebinding {
+        lt.t2_triggers = lt.t2_triggers.saturating_add(1);
+    } else {
+        lt.t1_triggers = lt.t1_triggers.saturating_add(1);
+    }
+    let cfg = lt.config;
+    let Some(mac) = NET_STACK.try_lock().and_then(|n| n.nic.is_present().then(|| n.nic.mac_address())) else {
+        return;
+    };
+    let xid = if lt.renew_xid != 0 { lt.renew_xid } else { next_xid(mac) };
+    lt.renew_xid = xid;
+    lt.next_tx_tick = now.saturating_add(500);
+    drop(lt);
+
+    let selection = Selection::Renew(cfg, rebinding);
+    if let Some(mut rx) = RECEIVE.try_lock() {
+        if !FOREGROUND_ACTIVE.load(Ordering::Acquire) {
+            *rx = Some(Receive { xid, mac, selection, reply: None });
+        } else {
+            return;
+        }
+    } else {
+        return;
+    }
+
+    let payload = packet::request(xid, mac, 0, selection);
+    let dst_ip = if rebinding || cfg.dhcp_server == [0; 4] {
+        [255; 4]
+    } else {
+        cfg.dhcp_server
+    };
+    let mut frame = [0u8; 342];
+    let len = build_udp_payload_frame(mac, [255; 6], cfg.ip, dst_ip, 68, 67, &payload, &mut frame);
+    if let Some(mut net) = NET_STACK.try_lock() {
+        let _ = net.nic.transmit_frame(&frame[..len]);
     }
 }
 

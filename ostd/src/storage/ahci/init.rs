@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use crate::bus::pcie::probe_ahci_controller;
+use crate::bus::pcie::{enable_bus_master, enable_mmio_space, probe_ahci_controller};
 use crate::mm::dma::{DmaBuffer, VmFrame};
 use crate::mm::{map_kernel_mmio, VirtAddr};
 
@@ -41,12 +41,14 @@ unsafe fn perform_bios_handoff(abar_mmio: VirtAddr) -> Option<bool> {
 
 /// Probes and initializes the Intel ICH9 / standard PCIe SATA AHCI controller.
 pub fn init() {
-    let Some((dev, bar5_phys, pci_cmd)) = probe_ahci_controller() else {
+    let Some((dev, bar5_phys, _pre_cmd)) = probe_ahci_controller() else {
         crate::early_println!("[ostd::storage::ahci] No se detecto controladora SATA AHCI en el bus PCIe.");
         crate::fb_println!("[ostd::storage::ahci] No se detecto controladora SATA AHCI en el bus PCIe.");
         return;
     };
 
+    // Enable MMIO Space while keeping Bus Master off until BOHC handoff and ports are stopped.
+    let _ = enable_mmio_space(dev);
     let abar_mmio = map_kernel_mmio(bar5_phys, AHCI_MMIO_SIZE);
 
     // SAFETY: Accessing mapped ABAR MMIO registers in Ring 0.
@@ -67,6 +69,15 @@ pub fn init() {
         let dma_limit = if s64a { u64::MAX } else { 0x1_0000_0000u64 };
 
         let pi = core::ptr::read_volatile((abar_mmio + REG_PI as u64) as *const u32);
+
+        // Stop any residual firmware DMA on all implemented ports before enabling PCIe Bus Master.
+        for p in 0..32u8 {
+            if (pi & (1u32 << p)) != 0 {
+                let port_mmio = abar_mmio + 0x100 + (p as u64) * 0x80;
+                let _ = stop_port(port_mmio);
+            }
+        }
+        let pci_cmd = enable_bus_master(dev);
 
         let Ok(dma_structs_frame) = VmFrame::allocate_below(dma_limit) else {
             crate::early_println!("[ostd::storage::ahci] Sin memoria DMA compatible (S64A={}).", s64a as u8);

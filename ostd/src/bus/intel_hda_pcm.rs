@@ -1,8 +1,18 @@
 //! Intel HDA Output/Input PCM DMA streaming and deterministic sine-wave tone generator.
+//!
+//! All streaming operations serialize through `IoMutex` (`HDA_OUT` / `HDA_IN`) with `IF=1`
+//! and await DMA completion cooperatively via `wait_irq_epoch` so SMP TLB shootdown IPIs
+//! and system timers are never blocked during playback or capture (`L0-21`).
 
 use core::sync::atomic::{fence, AtomicU8, Ordering};
 use crate::mm::dma::DmaBuffer;
 use crate::mm::VirtAddr;
+
+use super::intel_hda::{
+    irq_epoch_ref, mmio_r32, mmio_w16, mmio_w32, mmio_w8, BdlEntry, HdaStream,
+    FMT_48KHZ_16BIT_2CH, HDA_IN, HDA_INFO, HDA_OUT, PCM_DMA_BYTES, SD_OFF_BDLPL, SD_OFF_BDLPU,
+    SD_OFF_CBL, SD_OFF_CTL, SD_OFF_FMT, SD_OFF_LPIB, SD_OFF_LVI, SD_OFF_STS,
+};
 
 const MUTE: u8 = 0x80;
 static MIXER: AtomicU8 = AtomicU8::new(100);
@@ -18,7 +28,12 @@ pub fn set_mixer_volume(vol: u8) -> Result<u8, i64> {
     }
     let mut state = MIXER.load(Ordering::Relaxed);
     loop {
-        match MIXER.compare_exchange_weak(state, (state & MUTE) | vol, Ordering::Relaxed, Ordering::Relaxed) {
+        match MIXER.compare_exchange_weak(
+            state,
+            (state & MUTE) | vol,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
             Ok(_) => return Ok(vol),
             Err(current) => state = current,
         }
@@ -42,12 +57,6 @@ fn scale_pcm_s16le(src: &[u8], dst: &mut [u8], vol: u8, muted: bool) {
         out.copy_from_slice(&scaled.to_le_bytes());
     }
 }
-
-use super::intel_hda::{
-    BdlEntry, HdaController, FMT_48KHZ_16BIT_2CH, HDA, PCM_DMA_BYTES, SD_OFF_BDLPL, SD_OFF_BDLPU,
-    SD_OFF_CBL, SD_OFF_CTL, SD_OFF_FMT, SD_OFF_LPIB, SD_OFF_LVI, SD_OFF_STS, mmio_r32, mmio_w16,
-    mmio_w32, mmio_w8,
-};
 
 /// Result telemetry for a completed Intel HDA PCM DMA playback operation.
 #[derive(Clone, Copy, Debug)]
@@ -86,14 +95,16 @@ fn sine_sample_u8(phase: u8) -> i16 {
 unsafe fn wait_ctl(mmio: VirtAddr, sd: u64, mask: u32, expected: u32) -> Result<(), i64> {
     let deadline = crate::time::tsc_deadline_ms(25);
     while mmio_r32(mmio, sd + SD_OFF_CTL) & mask != expected {
-        if crate::time::tsc_expired(deadline) { return Err(-110); }
+        if crate::time::tsc_expired(deadline) {
+            return Err(-110);
+        }
         core::hint::spin_loop();
     }
     Ok(())
 }
 
-/// Runs a single BDL DMA transfer on stream descriptor `sd_base`, verifies `LPIB` advance,
-/// and stops the stream cleanly (`RUN=0`) before returning the maximum observed `LPIB`.
+/// Runs a single BDL DMA transfer on stream descriptor `sd_base` with `IF=1`, awaiting
+/// completion cooperatively through `wait_irq_epoch`, then stops the stream cleanly (`RUN=0`).
 pub(super) unsafe fn run_stream_dma(
     mmio: VirtAddr,
     sd_base: u64,
@@ -102,6 +113,7 @@ pub(super) unsafe fn run_stream_dma(
     pcm_phys: u64,
     cbl_len: usize,
     wait_ms: u64,
+    msi_enabled: bool,
 ) -> Result<u32, i64> {
     mmio_w32(mmio, sd_base + SD_OFF_CTL, 0);
     wait_ctl(mmio, sd_base, 2, 0)?;
@@ -133,90 +145,108 @@ pub(super) unsafe fn run_stream_dma(
     mmio_w32(mmio, sd_base + SD_OFF_BDLPU, (bdl_phys >> 32) as u32);
     fence(Ordering::SeqCst);
 
-    // Start DMA playback/capture (RUN=1)
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, (stream_tag << 20) | 0x02);
+    let epoch_ref = irq_epoch_ref();
+    let prev_epoch = epoch_ref.load(Ordering::Acquire);
+    let ioc_flag = if msi_enabled { 0x04 } else { 0 };
+    // Start DMA playback/capture (RUN=1, IOCE=1 if MSI is active).
+    mmio_w32(mmio, sd_base + SD_OFF_CTL, (stream_tag << 20) | ioc_flag | 0x02);
 
     let mut max_lpib = 0u32;
+    let mut stream_err = false;
     let deadline = crate::time::tsc_deadline_ms(wait_ms.max(25));
-    let result = loop {
+    let (done, _woke) = crate::storage::block::wait_irq_epoch(epoch_ref, prev_epoch, deadline, || {
         let lpib = mmio_r32(mmio, sd_base + SD_OFF_LPIB);
         max_lpib = max_lpib.max(lpib);
         let sts = mmio_r32(mmio, sd_base + SD_OFF_CTL) >> 24;
-        if sts & 0x18 != 0 { break Err(-5); }
-        if sts & 0x04 != 0 && max_lpib > 0 { break Ok(max_lpib); }
-        if crate::time::tsc_expired(deadline) { break Err(-110); }
-        core::hint::spin_loop();
+        if (sts & 0x18) != 0 {
+            stream_err = true;
+            return true;
+        }
+        (sts & 0x04) != 0 && max_lpib > 0
+    });
+    let result = if stream_err {
+        Err(-5)
+    } else if done {
+        Ok(max_lpib)
+    } else {
+        Err(-110)
     };
+
     mmio_w32(mmio, sd_base + SD_OFF_CTL, stream_tag << 20);
     wait_ctl(mmio, sd_base, 2, 0)?;
     mmio_w8(mmio, sd_base + SD_OFF_STS, 0x1C);
     result
 }
 
-fn play_chunk_locked(ctl: &mut HdaController, chunk: &[u8]) -> Result<u32, i64> {
-    if !ctl.info.present || ctl.info.oss == 0 {
-        return Err(-19); // -ENODEV
-    }
-    let sd_base = 0x80 + (ctl.info.iss as u64) * 0x20;
+fn play_chunk_stream(stream: &HdaStream, chunk: &[u8]) -> Result<u32, i64> {
     let copy_len = chunk.len().min(PCM_DMA_BYTES);
     let cbl_len = copy_len.next_multiple_of(256);
     // An earlier stop timeout leaves the buffer owned by the device.
-    unsafe { wait_ctl(ctl.mmio, sd_base, 2, 0)?; }
-    let pcm_phys = {
-        let pcm = ctl.pcm_dma.as_ref().ok_or(-19i64)?;
-        if copy_len < cbl_len {
-            let zeros = [0u8; 256];
-            pcm.write_bytes(copy_len, &zeros[..cbl_len - copy_len]).map_err(|_| -5i64)?;
+    // SAFETY: `stream.mmio` maps Intel HDA BAR0 registers in Ring 0.
+    unsafe { wait_ctl(stream.mmio, stream.sd_base, 2, 0)?; }
+
+    if copy_len < cbl_len {
+        let zeros = [0u8; 256];
+        stream.pcm_dma.write_bytes(copy_len, &zeros[..cbl_len - copy_len]).map_err(|_| -5i64)?;
+    }
+    let (vol, muted) = mixer_state();
+    if !muted && vol == 100 {
+        stream.pcm_dma.write_bytes(0, &chunk[..copy_len]).map_err(|_| -5i64)?;
+    } else {
+        let mut scaled = [0u8; 512];
+        let mut off = 0usize;
+        while off < copy_len {
+            let blk = (copy_len - off).min(scaled.len());
+            scale_pcm_s16le(&chunk[off..off + blk], &mut scaled[..blk], vol, muted);
+            stream.pcm_dma.write_bytes(off, &scaled[..blk]).map_err(|_| -5i64)?;
+            off += blk;
         }
-        let (vol, muted) = mixer_state();
-        if !muted && vol == 100 {
-            pcm.write_bytes(0, &chunk[..copy_len]).map_err(|_| -5i64)?;
-        } else {
-            let mut scaled = [0u8; 512];
-            let mut off = 0usize;
-            while off < copy_len {
-                let blk = (copy_len - off).min(scaled.len());
-                scale_pcm_s16le(&chunk[off..off + blk], &mut scaled[..blk], vol, muted);
-                pcm.write_bytes(off, &scaled[..blk]).map_err(|_| -5i64)?;
-                off += blk;
-            }
-        }
-        pcm.paddr()
-    };
-    let mmio = ctl.mmio;
+    }
+
     let wait_ms = ((cbl_len as u64) * 1000 / 192_000).clamp(15, 100) + 25;
-    let lpib = {
-        let bdl = ctl.bdl_dma.as_ref().ok_or(-19i64)?;
-        // SAFETY: `mmio` maps Intel HDA BAR0 registers in Ring 0; `bdl` and `pcm_phys` are valid DMA.
-        unsafe { run_stream_dma(mmio, sd_base, 1, bdl, pcm_phys, cbl_len, wait_ms)? }
+    // SAFETY: `HDA_OUT` IoMutex exclusively serializes output stream DMA while keeping `IF=1`.
+    let lpib = unsafe {
+        run_stream_dma(
+            stream.mmio,
+            stream.sd_base,
+            stream.stream_tag,
+            &stream.bdl_dma,
+            stream.pcm_dma.paddr(),
+            cbl_len,
+            wait_ms,
+            stream.msi_enabled,
+        )?
     };
     let frames = (copy_len / 4) as u64;
-    ctl.info.frames_played = ctl.info.frames_played.saturating_add(frames);
+    let mut info = HDA_INFO.lock();
+    info.frames_played = info.frames_played.saturating_add(frames);
     if lpib > 0 {
-        ctl.info.last_lpib = lpib;
+        info.last_lpib = lpib;
     }
-    ctl.info.streams_played = ctl.info.streams_played.saturating_add(1);
+    info.streams_played = info.streams_played.saturating_add(1);
     Ok(lpib)
 }
 
 /// Plays raw PCM S16LE 48 kHz stereo samples over Intel HDA output stream (`OSD0`) in bounded DMA chunks.
 pub fn play_pcm_stats(data: &[u8]) -> Result<HdaPlayStats, i64> {
-    if data.len() % 4 != 0 { return Err(-22); }
-    let mut ctl = HDA.lock();
-    if !ctl.info.present || ctl.info.oss == 0 {
-        return Err(-19);
+    if data.len() % 4 != 0 {
+        return Err(-22);
     }
+    let guard = HDA_OUT.lock();
+    let Some(stream) = guard.as_ref() else {
+        return Err(-19);
+    };
     if data.is_empty() {
         return Ok(HdaPlayStats {
             bytes_played: 0,
             frames_played: 0,
-            last_lpib: ctl.info.last_lpib,
+            last_lpib: HDA_INFO.lock().last_lpib,
             sample_rate_hz: 48_000,
         });
     }
     let mut max_lpib = 0u32;
     for chunk in data.chunks(PCM_DMA_BYTES) {
-        max_lpib = max_lpib.max(play_chunk_locked(&mut ctl, chunk)?);
+        max_lpib = max_lpib.max(play_chunk_stream(stream, chunk)?);
     }
     Ok(HdaPlayStats {
         bytes_played: data.len(),
@@ -227,16 +257,16 @@ pub fn play_pcm_stats(data: &[u8]) -> Result<HdaPlayStats, i64> {
 }
 
 /// Generates a clean 48 kHz 16-bit stereo sine wave (~200 ms default) without heap allocation
-/// and plays it through Intel HDA `OSD0` DMA, returning verified `LPIB` and frame counts.
+/// and plays it through Intel HDA `OSD0` DMA with `IF=1`, returning verified `LPIB` and frame counts.
 pub fn play_test_tone(freq_hz: u32, duration_ms: u32) -> Result<HdaPlayStats, i64> {
-    let mut ctl = HDA.lock();
-    if !ctl.info.present || ctl.info.oss == 0 {
+    let guard = HDA_OUT.lock();
+    let Some(stream) = guard.as_ref() else {
         return Err(-19);
-    }
+    };
     let freq = if freq_hz == 0 { 440 } else { freq_hz.clamp(100, 4000) };
     let dur_ms = if duration_ms == 0 { 200 } else { duration_ms.clamp(20, 1000) };
     let total_frames = ((48_000u64 * (dur_ms as u64)) / 1000) as usize;
-    let phase_step_fp = (((freq as u64) << 24) / 48_000) as u32; // 8.16 fixed point (0..256 full wave)
+    let phase_step_fp = (((freq as u64) << 24) / 48_000) as u32;
 
     let mut phase_acc: u32 = 0;
     let mut frames_done = 0usize;
@@ -255,7 +285,7 @@ pub fn play_test_tone(freq_hz: u32, duration_ms: u32) -> Result<HdaPlayStats, i6
             buf[off + 3] = le[1];
             phase_acc = phase_acc.wrapping_add(phase_step_fp);
         }
-        let lpib = play_chunk_locked(&mut ctl, &buf[..chunk_frames * 4])?;
+        let lpib = play_chunk_stream(stream, &buf[..chunk_frames * 4])?;
         if lpib > max_lpib {
             max_lpib = lpib;
         }
@@ -270,33 +300,36 @@ pub fn play_test_tone(freq_hz: u32, duration_ms: u32) -> Result<HdaPlayStats, i6
     })
 }
 
-/// Captures raw PCM samples from the Intel HDA input stream (`ISD0`) BDL DMA engine.
+/// Captures raw PCM samples from the Intel HDA input stream (`ISD0`) BDL DMA engine with `IF=1`.
 pub fn read_pcm(dst: &mut [u8]) -> Result<usize, i64> {
-    if dst.len() % 4 != 0 { return Err(-22); }
-    let mut ctl = HDA.lock();
-    if !ctl.info.present || ctl.info.iss == 0 {
-        return Err(-19);
+    if dst.len() % 4 != 0 {
+        return Err(-22);
     }
+    let guard = HDA_IN.lock();
+    let Some(stream) = guard.as_ref() else {
+        return Err(-19);
+    };
     if dst.is_empty() {
         return Ok(0);
     }
-    let sd_base = 0x80u64;
     let copy_len = dst.len().min(PCM_DMA_BYTES);
     let cbl_len = copy_len.next_multiple_of(256);
-    let pcm_phys = ctl.in_pcm_dma.as_ref().ok_or(-19i64)?.paddr();
-    let mmio = ctl.mmio;
-    {
-        let bdl = ctl.in_bdl_dma.as_ref().ok_or(-19i64)?;
-        // SAFETY: Configuring HDA input stream descriptor `ISD0` mapped at `mmio`.
-        unsafe {
-            run_stream_dma(mmio, sd_base, 2, bdl, pcm_phys, cbl_len, 125)?;
-        }
+    // SAFETY: `HDA_IN` IoMutex exclusively serializes input stream DMA while keeping `IF=1`.
+    unsafe {
+        run_stream_dma(
+            stream.mmio,
+            stream.sd_base,
+            stream.stream_tag,
+            &stream.bdl_dma,
+            stream.pcm_dma.paddr(),
+            cbl_len,
+            125,
+            stream.msi_enabled,
+        )?;
     }
-    fence(Ordering::SeqCst);
-    {
-        let pcm = ctl.in_pcm_dma.as_ref().ok_or(-19i64)?;
-        pcm.read_bytes(0, &mut dst[..copy_len]).map_err(|_| -5i64)?;
-    }
-    ctl.info.frames_captured = ctl.info.frames_captured.saturating_add((copy_len / 4) as u64);
+    fence(Ordering::Acquire);
+    stream.pcm_dma.read_bytes(0, &mut dst[..copy_len]).map_err(|_| -5i64)?;
+    let mut info = HDA_INFO.lock();
+    info.frames_captured = info.frames_captured.saturating_add((copy_len / 4) as u64);
     Ok(copy_len)
 }

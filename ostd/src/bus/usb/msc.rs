@@ -151,6 +151,7 @@ pub(super) struct MscDevice {
     next_tag: u32,
     pub total_sectors: u64,
     pub sector_size: u32,
+    pub use_rw16: bool,
     pub retiring: bool,
     sync_pending: bool,
 }
@@ -173,7 +174,8 @@ impl MscDevice {
         Self {
             slot_id, port_num, _output: output, _input: input, _ep0_frame: ep0_frame,
             _bulk_frame: bulk_frame, dma, ep0, bulk_out, bulk_in, ep,
-            next_tag: 1, total_sectors: 0, sector_size: 512, retiring: false, sync_pending: false,
+            next_tag: 1, total_sectors: 0, sector_size: 512, use_rw16: false,
+            retiring: false, sync_pending: false,
         }
     }
 

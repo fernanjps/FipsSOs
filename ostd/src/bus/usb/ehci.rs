@@ -1,10 +1,11 @@
-use crate::bus::pcie::{pci_read_u32, pci_write_u32, DiscoveredUsbDevice};
+use crate::bus::pcie::{enable_bus_master, enable_mmio_space, pci_read_u32, pci_write_u32, DiscoveredUsbDevice};
 use crate::mm::map_kernel_mmio;
 use super::{UsbControllerKind, UsbControllerTelemetry, LEGACY_USB_MMIO_SIZE, USB_CTRL_TIMEOUT_MS};
 
 pub const EHCI_MMIO_SIZE: usize = 0x1000;
 
 pub fn init_ehci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
+                let _ = enable_mmio_space(usb.dev);
                 let capbase = map_kernel_mmio(usb.bar0_phys, LEGACY_USB_MMIO_SIZE);
 
                 // EHCI Capability Registers
@@ -46,6 +47,7 @@ pub fn init_ehci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
                     }
                 }
 
+                let pci_cmd = enable_bus_master(usb.dev);
                 let opbase = capbase + caplen;
                 // SAFETY: Operational registers at `opbase`.
                 let (usbsts, usbcmd) = unsafe {
@@ -98,7 +100,7 @@ pub fn init_ehci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
                     usb.dev.function,
                     usb.dev.vendor_id,
                     usb.dev.device_id,
-                    usb.pci_cmd,
+                    pci_cmd,
                     usb.bar0_phys,
                     capbase,
                     hciversion,

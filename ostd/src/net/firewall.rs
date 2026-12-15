@@ -1,12 +1,18 @@
-//! Zero-Heap Ring 0 IPv4 Packet Firewall (`ostd::net::firewall`).
-//! Fixed SMP-safe table of up to 32 priority-ordered rules + default ALLOW policy.
+//! Zero-Heap Ring 0 Stateful IPv4 Packet Firewall (`ostd::net::firewall`).
+//!
+//! Fixed SMP-safe table of up to 32 priority-ordered rules, configurable default policy
+//! (`default_allow = true` at boot, toggleable to `default_deny`), bounded 5-tuple outbound
+//! `conntrack` table (128 entries, zero heap), and TX/RX evaluation (`L0-27`).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
-use super::arp_ipv4::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP};
+use super::arp_ipv4::{ETHERTYPE_IPV4, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP};
 
 pub const MAX_FW_RULES: usize = 32;
+pub const MAX_CONNTRACK_ENTRIES: usize = 128;
+/// Conntrack entry idle lifetime in 100 Hz timer ticks (60 seconds).
+pub const CONNTRACK_TTL_TICKS: u64 = 6_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -103,8 +109,36 @@ pub struct FwSnapshot {
     pub default_allow: bool,
     pub rx_allowed: u64,
     pub rx_dropped: u64,
+    pub tx_allowed: u64,
+    pub conntrack_hits: u64,
+    pub conntrack_entries: usize,
     pub rule_count: usize,
     pub rules: [FwRule; MAX_FW_RULES],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConntrackEntry {
+    active: bool,
+    ip_proto: u8,
+    local_ip: [u8; 4],
+    local_port: u16,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    last_tick: u64,
+}
+
+impl ConntrackEntry {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            ip_proto: 0,
+            local_ip: [0; 4],
+            local_port: 0,
+            remote_ip: [0; 4],
+            remote_port: 0,
+            last_tick: 0,
+        }
+    }
 }
 
 struct FirewallTable {
@@ -124,8 +158,25 @@ impl FirewallTable {
 }
 
 static FW_TABLE: SpinLock<FirewallTable> = SpinLock::new(FirewallTable::new());
+static CONNTRACK: SpinLock<[ConntrackEntry; MAX_CONNTRACK_ENTRIES]> =
+    SpinLock::new([ConntrackEntry::empty(); MAX_CONNTRACK_ENTRIES]);
+static FW_DEFAULT_ALLOW: AtomicBool = AtomicBool::new(true);
 static FW_RX_ALLOWED: AtomicU64 = AtomicU64::new(0);
 static FW_RX_DROPPED: AtomicU64 = AtomicU64::new(0);
+static FW_TX_ALLOWED: AtomicU64 = AtomicU64::new(0);
+static FW_CONNTRACK_HITS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn now_ticks() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::arch::idt::timer_ticks()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
 
 #[inline]
 fn cidr_matches(pkt_ip: [u8; 4], rule_ip: [u8; 4], prefix_len: u8) -> bool {
@@ -151,6 +202,17 @@ fn mask_ip(ip: [u8; 4], prefix_len: u8) -> [u8; 4] {
         u32::MAX << (32 - prefix_len)
     };
     (u32::from_be_bytes(ip) & mask).to_be_bytes()
+}
+
+/// Sets the default fallback policy (`true` = `ALLOW`, `false` = `DENY` with stateful conntrack).
+pub fn set_default_allow(allow: bool) {
+    FW_DEFAULT_ALLOW.store(allow, Ordering::Release);
+}
+
+/// Returns whether default fallback policy is `ALLOW` (`true`) or `DENY` (`false`).
+#[inline]
+pub fn default_allow() -> bool {
+    FW_DEFAULT_ALLOW.load(Ordering::Acquire)
 }
 
 /// Adds a new firewall rule. Validates prefix (`0..=32`) and protocol/port consistency.
@@ -213,16 +275,25 @@ pub fn delete_rule(id: u32) -> Result<(), i64> {
     Ok(())
 }
 
-/// Removes all active firewall rules (restoring clean default ALLOW state).
+/// Removes all active firewall rules, clears conntrack, and restores default `ALLOW` policy.
 pub fn reset_rules() {
-    let mut tbl = FW_TABLE.lock();
-    for i in 0..MAX_FW_RULES {
-        tbl.rules[i] = FwRule::empty();
+    {
+        let mut tbl = FW_TABLE.lock();
+        for i in 0..MAX_FW_RULES {
+            tbl.rules[i] = FwRule::empty();
+        }
+        tbl.count = 0;
     }
-    tbl.count = 0;
+    {
+        let mut ct = CONNTRACK.lock();
+        for entry in ct.iter_mut() {
+            *entry = ConntrackEntry::empty();
+        }
+    }
+    FW_DEFAULT_ALLOW.store(true, Ordering::Release);
 }
 
-/// Returns a consistent snapshot of firewall policy, counters, and active rules.
+/// Returns a consistent snapshot of firewall policy, counters, conntrack stats, and active rules.
 pub fn snapshot() -> FwSnapshot {
     let tbl = FW_TABLE.lock();
     let mut rules = [FwRule::empty(); MAX_FW_RULES];
@@ -230,10 +301,21 @@ pub fn snapshot() -> FwSnapshot {
     for i in 0..count {
         rules[i] = tbl.rules[i];
     }
+    drop(tbl);
+    let now = now_ticks();
+    let active_ct = {
+        let ct = CONNTRACK.lock();
+        ct.iter()
+            .filter(|e| e.active && now.saturating_sub(e.last_tick) <= CONNTRACK_TTL_TICKS)
+            .count()
+    };
     FwSnapshot {
-        default_allow: true,
+        default_allow: FW_DEFAULT_ALLOW.load(Ordering::Acquire),
         rx_allowed: FW_RX_ALLOWED.load(Ordering::Relaxed),
         rx_dropped: FW_RX_DROPPED.load(Ordering::Relaxed),
+        tx_allowed: FW_TX_ALLOWED.load(Ordering::Relaxed),
+        conntrack_hits: FW_CONNTRACK_HITS.load(Ordering::Relaxed),
+        conntrack_entries: active_ct,
         rule_count: count,
         rules,
     }
@@ -245,20 +327,183 @@ pub(super) fn record_rx(allowed: bool) -> bool {
     allowed
 }
 
-/// Evaluates a validated IPv4 packet in insertion order before transport delivery.
-pub(super) fn evaluate_ipv4_rx(ip_proto: u8, src_ip: [u8; 4], dst_port: Option<u16>) -> bool {
-    let allowed = {
+/// Records an outbound 5-tuple flow in the bounded zero-heap conntrack table.
+fn track_outbound_flow(
+    ip_proto: u8,
+    local_ip: [u8; 4],
+    local_port: u16,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+) {
+    if remote_ip == [0; 4] || remote_ip == [255; 4] {
+        return;
+    }
+    let now = now_ticks();
+    let mut ct = CONNTRACK.lock();
+    let mut empty_or_expired: Option<usize> = None;
+    let mut oldest_idx = 0usize;
+    let mut oldest_tick = u64::MAX;
+
+    for (idx, e) in ct.iter_mut().enumerate() {
+        if e.active
+            && e.ip_proto == ip_proto
+            && e.local_ip == local_ip
+            && e.local_port == local_port
+            && e.remote_ip == remote_ip
+            && e.remote_port == remote_port
+        {
+            e.last_tick = now;
+            return;
+        }
+        if !e.active || now.saturating_sub(e.last_tick) > CONNTRACK_TTL_TICKS {
+            if empty_or_expired.is_none() {
+                empty_or_expired = Some(idx);
+            }
+        } else if e.last_tick < oldest_tick {
+            oldest_tick = e.last_tick;
+            oldest_idx = idx;
+        }
+    }
+    let target = empty_or_expired.unwrap_or(oldest_idx);
+    ct[target] = ConntrackEntry {
+        active: true,
+        ip_proto,
+        local_ip,
+        local_port,
+        remote_ip,
+        remote_port,
+        last_tick: now,
+    };
+}
+
+/// Checks if an inbound packet belongs to an active outbound 5-tuple flow in `CONNTRACK`.
+fn matches_conntrack_reply(
+    ip_proto: u8,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+) -> bool {
+    let now = now_ticks();
+    let mut ct = CONNTRACK.lock();
+    for e in ct.iter_mut() {
+        if !e.active {
+            continue;
+        }
+        if now.saturating_sub(e.last_tick) > CONNTRACK_TTL_TICKS {
+            e.active = false;
+            continue;
+        }
+        if e.ip_proto == ip_proto
+            && e.remote_ip == src_ip
+            && e.local_ip == dst_ip
+            && e.remote_port == src_port
+            && e.local_port == dst_port
+        {
+            e.last_tick = now;
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluates an outbound IPv4 packet and registers its 5-tuple in `conntrack` so reply
+/// traffic continues to flow when `default_deny` is enabled (`L0-27`).
+pub fn evaluate_ipv4_tx(
+    ip_proto: u8,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+) -> bool {
+    track_outbound_flow(
+        ip_proto,
+        src_ip,
+        src_port.unwrap_or(0),
+        dst_ip,
+        dst_port.unwrap_or(0),
+    );
+    FW_TX_ALLOWED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Inspects a raw outbound Ethernet frame before NIC transmission, tracking IPv4 flows in `conntrack`.
+pub(super) fn inspect_eth_tx_frame(frame: &[u8]) -> bool {
+    if frame.len() < 34 {
+        return true;
+    }
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    if ethertype != ETHERTYPE_IPV4 {
+        return true;
+    }
+    let ihl = usize::from(frame[14] & 0x0F) * 4;
+    if ihl < 20 || 14 + ihl > frame.len() {
+        return true;
+    }
+    let ip_proto = frame[23];
+    let src_ip = [frame[26], frame[27], frame[28], frame[29]];
+    let dst_ip = [frame[30], frame[31], frame[32], frame[33]];
+    let l4 = &frame[14 + ihl..];
+    let (src_port, dst_port) = match ip_proto {
+        IPPROTO_TCP | IPPROTO_UDP if l4.len() >= 4 => (
+            Some(u16::from_be_bytes([l4[0], l4[1]])),
+            Some(u16::from_be_bytes([l4[2], l4[3]])),
+        ),
+        IPPROTO_ICMP if l4.len() >= 6 && l4[0] == 8 => {
+            let id = u16::from_be_bytes([l4[4], l4[5]]);
+            (Some(id), Some(id))
+        }
+        _ => (None, None),
+    };
+    evaluate_ipv4_tx(ip_proto, src_ip, dst_ip, src_port, dst_port)
+}
+
+/// Evaluates an inbound IPv4 flow against priority rules, stateful `conntrack`, and default policy.
+pub fn evaluate_ipv4_rx_flow(
+    ip_proto: u8,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+) -> bool {
+    let explicit = {
         let mut table = FW_TABLE.lock();
         let count = table.count;
-        let rule = table.rules[..count].iter_mut().find(|rule| {
-            rule.proto.matches_ip_proto(ip_proto)
-                && cidr_matches(src_ip, rule.src_ip, rule.src_prefix_len)
-                && (rule.dst_port == 0 || dst_port == Some(rule.dst_port))
-        });
-        rule.is_none_or(|rule| {
-            rule.hits = rule.hits.saturating_add(1);
-            rule.action == FwAction::Allow
-        })
+        table.rules[..count]
+            .iter_mut()
+            .find(|rule| {
+                rule.proto.matches_ip_proto(ip_proto)
+                    && cidr_matches(src_ip, rule.src_ip, rule.src_prefix_len)
+                    && (rule.dst_port == 0 || dst_port == Some(rule.dst_port))
+            })
+            .map(|rule| {
+                rule.hits = rule.hits.saturating_add(1);
+                rule.action == FwAction::Allow
+            })
+    };
+    let allowed = match explicit {
+        Some(verdict) => verdict,
+        None => {
+            if FW_DEFAULT_ALLOW.load(Ordering::Acquire) {
+                true
+            } else if matches_conntrack_reply(
+                ip_proto,
+                src_ip,
+                dst_ip,
+                src_port.unwrap_or(0),
+                dst_port.unwrap_or(0),
+            ) {
+                FW_CONNTRACK_HITS.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        }
     };
     record_rx(allowed)
+}
+
+/// Backward-compatible inbound IPv4 evaluation helper (stateless fallback when peer tuple is omitted).
+pub(super) fn evaluate_ipv4_rx(ip_proto: u8, src_ip: [u8; 4], dst_port: Option<u16>) -> bool {
+    evaluate_ipv4_rx_flow(ip_proto, src_ip, [0; 4], None, dst_port)
 }

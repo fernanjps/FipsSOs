@@ -70,6 +70,7 @@ pub fn poll_network_and_remote_console() {
         let _ = rx_dispatch::drain_nic_frames(64);
     }
     tcp_client::service_tcp_timers();
+    dhcp::poll_lease_renewal();
     remote_shell::poll_remote_console_tcp();
     let hook = BG_NET_POLL_HOOK.try_lock().and_then(|g| *g);
     if let Some(cb) = hook {

@@ -1,7 +1,7 @@
 use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 
 const GP_VECTOR: u64 = 13;
-const MAX_CPUS: usize = 32;
+use crate::scheduler::MAX_CPUS;
 
 static MSR_GP_RECOVERED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static MSR_GP_LAST_FAULT_MSR: AtomicU64 = AtomicU64::new(0);
@@ -53,7 +53,7 @@ pub fn last_fault_msr() -> u64 {
 
 #[inline]
 fn current_cpu_slot() -> usize {
-    super::current_cpu_id() % MAX_CPUS
+    super::current_cpu_index().min(MAX_CPUS - 1)
 }
 
 /// Attempts Ring 0 recovery from `#GP` caused by `rdmsr` (`0F 32`) or `wrmsr` (`0F 30`).

@@ -317,6 +317,7 @@ pub fn init() {
         IDT.entries[MSI_AHCI_VECTOR].set_handler(__isr_ahci_msi as *const () as usize, 0);
         IDT.entries[MSI_NVME_VECTOR].set_handler(__isr_nvme_msi as *const () as usize, 0);
         IDT.entries[MSI_XHCI_VECTOR].set_handler(__isr_xhci_msi as *const () as usize, 0);
+        IDT.entries[MSI_HDA_VECTOR].set_handler(__isr_hda_msi as *const () as usize, 0);
         IDT.entries[TLB_SHOOTDOWN_VECTOR].set_handler(__isr_tlb_shootdown_ipi as *const () as usize, 0);
         IDT.entries[RESCHED_IPI_VECTOR].set_handler(__isr_resched_ipi as *const () as usize, 0);
         IDT.entries[SPURIOUS_APIC_VECTOR].set_handler(__isr_spurious_irq as *const () as usize, 0);

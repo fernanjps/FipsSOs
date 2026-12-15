@@ -56,7 +56,13 @@ fn deliver_udp(frame: &[u8], ip: &Ipv4Packet<'_>) {
             return;
         }
     }
-    if !super::firewall::evaluate_ipv4_rx(IPPROTO_UDP, ip.src_ip, Some(dst_port)) {
+    if !super::firewall::evaluate_ipv4_rx_flow(
+        IPPROTO_UDP,
+        ip.src_ip,
+        ip.dst_ip,
+        Some(src_port),
+        Some(dst_port),
+    ) {
         return;
     }
     let cfg = config::current_config();
@@ -119,7 +125,18 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
         };
         match ip.protocol {
             IPPROTO_ICMP => {
-                if !super::firewall::evaluate_ipv4_rx(IPPROTO_ICMP, ip.src_ip, None) {
+                let icmp_id = if ip.payload.len() >= 6 && ip.payload[0] == 0 {
+                    Some(u16::from_be_bytes([ip.payload[4], ip.payload[5]]))
+                } else {
+                    None
+                };
+                if !super::firewall::evaluate_ipv4_rx_flow(
+                    IPPROTO_ICMP,
+                    ip.src_ip,
+                    ip.dst_ip,
+                    icmp_id,
+                    icmp_id,
+                ) {
                     return;
                 }
                 let peer_mac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
@@ -131,9 +148,11 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
                     super::firewall::record_rx(false);
                     return;
                 };
-                if !super::firewall::evaluate_ipv4_rx(
+                if !super::firewall::evaluate_ipv4_rx_flow(
                     IPPROTO_TCP,
                     ip.src_ip,
+                    ip.dst_ip,
+                    Some(segment.src_port),
                     Some(segment.dst_port),
                 ) {
                     return;

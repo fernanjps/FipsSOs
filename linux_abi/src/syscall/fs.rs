@@ -33,7 +33,9 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     if len == 0 {
         return 0;
     }
-    if node.path == crate::vfs::audio_dev::PATH_DSP {
+    if node.path == crate::vfs::audio_dev::PATH_DSP
+        || node.path == crate::vfs::devfs_sysfs::PATH_AUDIO
+    {
         if node.flags & 3 == 1 {
             return -9;
         }
@@ -144,7 +146,9 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     if len == 0 {
         return 0;
     }
-    if node.path == crate::vfs::audio_dev::PATH_DSP {
+    if node.path == crate::vfs::audio_dev::PATH_DSP
+        || node.path == crate::vfs::devfs_sysfs::PATH_AUDIO
+    {
         if node.flags & 3 == 0 {
             return -9;
         }

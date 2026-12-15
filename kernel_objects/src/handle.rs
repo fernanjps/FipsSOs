@@ -70,6 +70,9 @@ impl fmt::Display for HandleId {
     }
 }
 
+/// Maximum number of active capability handles permitted in a single process `HandleTable` (`L0-33`).
+pub const MAX_HANDLES_PER_PROCESS: usize = 1024;
+
 /// Errors returned when querying or manipulating a `HandleTable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandleError {
@@ -87,6 +90,8 @@ pub enum HandleError {
         expected: ObjectType,
         actual: ObjectType,
     },
+    /// The process `HandleTable` reached `MAX_HANDLES_PER_PROCESS`.
+    TableFull,
 }
 
 /// Entry stored inside a `HandleTable`, pairing a shared `KernelObject` with capability `Rights`.
@@ -190,18 +195,40 @@ impl HandleTable {
         }
     }
 
-    /// Inserts a `KernelObject` into the table with the specified `Rights`, returning its `HandleId`.
-    pub fn insert(&mut self, object: Arc<dyn KernelObject>, rights: Rights) -> HandleId {
-        let id = HandleId(self.next_id);
-        self.next_id += 1;
-
+    /// Inserts a `KernelObject` enforcing `MAX_HANDLES_PER_PROCESS`, skipping `HandleId(0)`
+    /// and avoiding collisions on `u32` wraparound (`L0-33`).
+    pub fn try_insert(
+        &mut self,
+        object: Arc<dyn KernelObject>,
+        rights: Rights,
+    ) -> Result<HandleId, HandleError> {
+        if self.entries.len() >= MAX_HANDLES_PER_PROCESS {
+            return Err(HandleError::TableFull);
+        }
+        let id = loop {
+            let candidate = if self.next_id == 0 { 1 } else { self.next_id };
+            self.next_id = candidate.wrapping_add(1);
+            if self.next_id == 0 {
+                self.next_id = 1;
+            }
+            let hid = HandleId(candidate);
+            if !self.entries.contains_key(&hid) {
+                break hid;
+            }
+        };
         let entry = HandleEntry {
             handle_id: id,
             object,
             rights,
         };
         self.entries.insert(id, entry);
-        id
+        Ok(id)
+    }
+
+    /// Inserts a `KernelObject` into the table (panics only if internal kernel boot table overflows).
+    pub fn insert(&mut self, object: Arc<dyn KernelObject>, rights: Rights) -> HandleId {
+        self.try_insert(object, rights)
+            .expect("HandleTable supero MAX_HANDLES_PER_PROCESS")
     }
 
     /// Looks up a handle and verifies that it possesses at least `required_rights`.
@@ -235,7 +262,7 @@ impl HandleTable {
     ) -> Result<HandleId, HandleError> {
         let existing = self.get(handle, Rights::DUPLICATE | new_rights)?;
         let obj = Arc::clone(&existing.object);
-        Ok(self.insert(obj, new_rights))
+        self.try_insert(obj, new_rights)
     }
 
     /// Removes and extracts a handle for IPC transfer after verifying `Rights::TRANSFER`
@@ -260,15 +287,27 @@ impl HandleTable {
         })
     }
 
+    /// Installs a previously extracted transferred capability respecting `MAX_HANDLES_PER_PROCESS`.
+    pub fn try_install_transferred(
+        &mut self,
+        transferred: TransferredHandle,
+    ) -> Result<HandleId, HandleError> {
+        self.try_insert(transferred.object, transferred.rights)
+    }
+
     /// Installs a previously extracted transferred capability into this table, returning a new `HandleId`.
     pub fn install_transferred(&mut self, transferred: TransferredHandle) -> HandleId {
         self.insert(transferred.object, transferred.rights)
     }
 
-    /// Clones this capability table for a child created by `fork`/`clone`.
+    /// Clones this capability table for a child created by `fork`/`clone`, strictly respecting
+    /// `Rights::DUPLICATE` (handles without `DUPLICATE` are not inherited across `fork`, `L0-33`).
     pub fn clone_for_fork(&self) -> Self {
         let mut entries = BTreeMap::new();
         for (&id, entry) in &self.entries {
+            if !entry.rights.contains(Rights::DUPLICATE) {
+                continue;
+            }
             entries.insert(
                 id,
                 HandleEntry {

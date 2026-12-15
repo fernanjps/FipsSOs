@@ -47,6 +47,7 @@ pub const TRB_TYPE_STOP_ENDPOINT: u32 = 15;
 pub const TRB_TYPE_SET_TR_DEQUEUE: u32 = 16;
 pub const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
 pub const TRB_TYPE_CMD_COMPLETION: u32 = 33;
+pub const TRB_TYPE_PORT_STATUS_CHANGE: u32 = 34;
 
 // Completion Codes
 pub const COMP_SUCCESS: u8 = 1;
@@ -178,6 +179,18 @@ impl EventRing {
         Self { virt, phys, index: 0, cycle: 1 }
     }
 
+    #[inline]
+    pub unsafe fn has_pending(&self) -> bool {
+        let ptr = (self.virt + self.index as u64 * 16) as *const u32;
+        let control = core::ptr::read_volatile(ptr.add(3));
+        if (control & 1) == self.cycle {
+            fence(Ordering::Acquire);
+            true
+        } else {
+            false
+        }
+    }
+
     pub unsafe fn pop(&mut self) -> Option<Event> {
         let ptr = (self.virt + self.index as u64 * 16) as *const u32;
         let control = core::ptr::read_volatile(ptr.add(3));
@@ -204,14 +217,27 @@ impl EventRing {
     }
 }
 
+/// Clears latched xHCI interrupt status bits (`USBSTS.EINT` and `IMAN.IP`) so subsequent MSI edges fire.
+#[inline]
+pub(crate) unsafe fn clear_irq_pending(opbase: VirtAddr, ir0: VirtAddr) {
+    let op_status = core::ptr::read_volatile((opbase + REG_USBSTS) as *const u32);
+    if (op_status & (1 << 3)) != 0 {
+        core::ptr::write_volatile((opbase + REG_USBSTS) as *mut u32, 1 << 3);
+    }
+    let iman = core::ptr::read_volatile(ir0 as *const u32);
+    if (iman & 1) != 0 {
+        core::ptr::write_volatile(ir0 as *mut u32, (iman & 2) | 1);
+    }
+}
+
 /// Performs xHCI BIOS-to-OS Legacy Support Handoff via Extended Capabilities (`xECP` in BAR0).
-pub(crate) fn perform_bios_handoff(capbase: u64, xecp_dwords: u16) -> bool {
+pub(crate) fn perform_bios_handoff(capbase: u64, xecp_dwords: u16, mmio_size: usize) -> bool {
     if xecp_dwords == 0 {
         return true;
     }
     let mut rel_offset = (xecp_dwords as usize) * 4;
     for _ in 0..256 {
-        if rel_offset + 8 > XHCI_MMIO_SIZE {
+        if rel_offset + 8 > mmio_size {
             return false;
         }
         let cap_addr = capbase + (rel_offset as u64);

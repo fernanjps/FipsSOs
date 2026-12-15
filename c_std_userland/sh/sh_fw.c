@@ -16,10 +16,11 @@
 #define FIPSOS_IOCTL_FIREWALL_CTL 0xC010530CUL
 #define FW_MAX_RULES 32
 
-#define FW_OP_STATUS 1U
-#define FW_OP_ADD    2U
-#define FW_OP_DEL    3U
-#define FW_OP_RESET  4U
+#define FW_OP_STATUS     1U
+#define FW_OP_ADD        2U
+#define FW_OP_DEL        3U
+#define FW_OP_RESET      4U
+#define FW_OP_SET_POLICY 5U
 
 #define FW_ACT_ALLOW 0U
 #define FW_ACT_DENY  1U
@@ -140,6 +141,7 @@ static int parse_port(const char *s, uint16_t *port_out) {
 static void print_fw_usage(void) {
     printf("Uso:\n"
            "  fw status\n"
+           "  fw policy <allow|deny>\n"
            "  fw add <allow|deny> <tcp|udp|icmp|any> <src_ip[/prefix]|any> <port|any>\n"
            "  fw del <id>\n"
            "  fw reset\n");
@@ -157,11 +159,12 @@ static void fw_status(void) {
         fprintf(stderr, "fw status: error (errno=%d)\n", errno);
         return;
     }
-    printf("[fw] Policy=%s | Rules=%u/%u | rx_allowed=%llu | rx_dropped=%llu\n",
+    printf("[fw] Policy=%s | Rules=%u/%u | rx_allowed=%llu | rx_dropped=%llu | conntrack_hits=%llu\n",
            resp.default_allow ? "ALLOW" : "DENY",
            resp.rule_count, (unsigned)FW_MAX_RULES,
            (unsigned long long)resp.rx_allowed,
-           (unsigned long long)resp.rx_dropped);
+           (unsigned long long)resp.rx_dropped,
+           (unsigned long long)resp.reserved);
     if (resp.rule_count == 0) {
         printf("  (sin reglas activas)\n");
         return;
@@ -251,6 +254,25 @@ void cmd_fw(int argc, char **argv) {
             return;
         }
         printf("[fw] Regla #%lu eliminada.\n", id);
+        return;
+    }
+    if (strcmp(argv[1], "policy") == 0) {
+        if (argc != 3) {
+            print_fw_usage();
+            return;
+        }
+        struct FwCtlReq req;
+        memset(&req, 0, sizeof(req));
+        req.op = FW_OP_SET_POLICY;
+        if (strcmp(argv[2], "allow") == 0) req.action = FW_ACT_ALLOW;
+        else if (strcmp(argv[2], "deny") == 0) req.action = FW_ACT_DENY;
+        else { fprintf(stderr, "fw policy: politica invalida '%s' (usa allow|deny)\n", argv[2]); return; }
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_FIREWALL_CTL, &req) < 0) {
+            fprintf(stderr, "fw policy: fallo (errno=%d)\n", errno);
+            return;
+        }
+        printf("[fw] Politica por defecto actualizada a %s.\n",
+               req.action == FW_ACT_ALLOW ? "ALLOW" : "DENY");
         return;
     }
     if (strcmp(argv[1], "reset") == 0) {

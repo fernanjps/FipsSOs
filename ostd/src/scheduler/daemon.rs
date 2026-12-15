@@ -21,9 +21,25 @@ pub(crate) static mut DAEMON_FPU_STATE: FpuState = FpuState::new();
 pub(crate) static DAEMON_CONTEXT_READY: AtomicBool = AtomicBool::new(false);
 pub(crate) static DAEMON_IN_SWITCH: AtomicBool = AtomicBool::new(false);
 static EXECUTOR_POLL: crate::sync::SpinLock<Option<fn()>> = crate::sync::SpinLock::new(None);
+static EXECUTOR_BUSY: AtomicBool = AtomicBool::new(false);
 
 pub fn register_executor_poll(poll: fn()) {
     *EXECUTOR_POLL.lock() = Some(poll);
+}
+
+/// Polls the registered Ring 0 async `Executor` safely in both UP and SMP modes (non-reentrant).
+pub(crate) fn poll_registered_executor() {
+    let Some(poll) = *EXECUTOR_POLL.lock() else {
+        return;
+    };
+    if EXECUTOR_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    poll();
+    EXECUTOR_BUSY.store(false, Ordering::Release);
 }
 
 
@@ -52,10 +68,6 @@ extern "C" fn npu_telemetry_daemon_entry() -> ! {
         let ticks = DAEMON_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
         let sw = DAEMON_SWITCHES.fetch_add(1, Ordering::Relaxed) + 1;
 
-        let poll = *EXECUTOR_POLL.lock();
-        if let Some(poll) = poll {
-            poll();
-        }
         crate::fb_console::draw_scheduler_telemetry_pulse(timer_ticks(), sw + ticks);
 
         // SAFETY: Preserving the daemon's SIMD/FPU context (`XSAVE64`) and switching hardware `RSP`
@@ -159,14 +171,11 @@ pub fn switch_to_daemon_once() {
     if !DAEMON_CONTEXT_READY.load(Ordering::Acquire) || !DAEMON_ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    // In multi-core SMP mode, Core 1 executes npu-telemetryd concurrently!
-    if online_cpu_count() > 1 {
-        return;
-    }
     if DAEMON_IN_SWITCH
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
     {
+        poll_registered_executor();
         return;
     }
 
@@ -188,6 +197,7 @@ pub fn switch_to_daemon_once() {
     });
 
     DAEMON_IN_SWITCH.store(false, Ordering::Release);
+    poll_registered_executor();
 }
 
 /// Returns whether `npu-telemetryd` is active.

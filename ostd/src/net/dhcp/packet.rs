@@ -40,7 +40,15 @@ pub(super) fn request(xid: u32, mac: [u8; 6], secs: u16, selection: Selection) -
     out[..3].copy_from_slice(&[1, 1, 6]);
     out[4..8].copy_from_slice(&xid.to_be_bytes());
     out[8..10].copy_from_slice(&secs.to_be_bytes());
-    out[10] = 0x80; // Broadcast replies until the address is assigned.
+    match selection {
+        Selection::Renew(cfg, broadcast) => {
+            out[10] = if broadcast { 0x80 } else { 0x00 };
+            out[12..16].copy_from_slice(&cfg.ip); // ciaddr per RFC 2131 Section 4.3.6
+        }
+        _ => {
+            out[10] = 0x80; // Broadcast replies until the address is assigned.
+        }
+    }
     out[28..34].copy_from_slice(&mac);
     out[236..HEADER_LEN].copy_from_slice(&COOKIE);
 
@@ -58,6 +66,9 @@ pub(super) fn request(xid: u32, mac: [u8; 6], secs: u16, selection: Selection) -
             append(TYPE, &[REQUEST]);
             append(REQUESTED_IP, &offer.ip);
             append(SERVER, &offer.dhcp_server);
+        }
+        Selection::Renew(_, _) => {
+            append(TYPE, &[REQUEST]);
         }
     }
     append(PARAMETERS, &[MASK, ROUTER, DNS, LEASE]);
@@ -172,6 +183,18 @@ pub(super) fn parse_reply(
                 return None;
             }
             (ReplyKind::Ack, offer.netmask)
+        }
+        (kind, Selection::Renew(cur, rebinding)) if rebinding || server == cur.dhcp_server => {
+            if kind == ReplyKind::Nak as u8 && (ip == [0; 4] || ip == cur.ip) {
+                return Some(Reply {
+                    kind: ReplyKind::Nak,
+                    config: cur,
+                });
+            }
+            if kind != ReplyKind::Ack as u8 || ip != cur.ip {
+                return None;
+            }
+            (ReplyKind::Ack, cur.netmask)
         }
         _ => return None,
     };

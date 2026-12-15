@@ -14,6 +14,7 @@ pub const MSI_NVME_VECTOR: usize = 0x43;
 pub const MSI_XHCI_VECTOR: usize = 0x44;
 pub const TLB_SHOOTDOWN_VECTOR: usize = 0x45;
 pub const RESCHED_IPI_VECTOR: usize = 0x46;
+pub const MSI_HDA_VECTOR: usize = 0x47;
 pub const SPURIOUS_APIC_VECTOR: usize = 0xFF;
 
 static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -23,6 +24,7 @@ static E1000_MSI_IRQS: AtomicU64 = AtomicU64::new(0);
 static AHCI_MSI_IRQS: AtomicU64 = AtomicU64::new(0);
 static NVME_MSI_IRQS: AtomicU64 = AtomicU64::new(0);
 static XHCI_MSI_IRQS: AtomicU64 = AtomicU64::new(0);
+static HDA_MSI_IRQS: AtomicU64 = AtomicU64::new(0);
 static TLB_IPI_IRQS: AtomicU64 = AtomicU64::new(0);
 static RESCHED_IPI_IRQS: AtomicU64 = AtomicU64::new(0);
 static SPURIOUS_IRQS: AtomicU64 = AtomicU64::new(0);
@@ -182,6 +184,7 @@ core::arch::global_asm!(
     "IRQ_STUB __isr_ahci_msi, __rust_ahci_msi_handler",
     "IRQ_STUB __isr_nvme_msi, __rust_nvme_msi_handler",
     "IRQ_STUB __isr_xhci_msi, __rust_xhci_msi_handler",
+    "IRQ_STUB __isr_hda_msi, __rust_hda_msi_handler",
     "IRQ_STUB __isr_tlb_shootdown_ipi, __rust_tlb_shootdown_handler",
     "TIMER_IRQ_STUB __isr_resched_ipi, __rust_resched_ipi_handler",
     "IRQ_STUB __isr_spurious_irq, __rust_spurious_irq_handler",
@@ -195,6 +198,7 @@ extern "C" {
     pub fn __isr_ahci_msi();
     pub fn __isr_nvme_msi();
     pub fn __isr_xhci_msi();
+    pub fn __isr_hda_msi();
     pub fn __isr_tlb_shootdown_ipi();
     pub fn __isr_resched_ipi();
     pub fn __isr_spurious_irq();
@@ -283,6 +287,14 @@ extern "C" fn __rust_xhci_msi_handler(_frame: &InterruptStackFrame) {
 }
 
 #[no_mangle]
+extern "C" fn __rust_hda_msi_handler(_frame: &InterruptStackFrame) {
+    let _irq = crate::sync::IrqDepthGuard::enter();
+    HDA_MSI_IRQS.fetch_add(1, Ordering::Relaxed);
+    crate::bus::intel_hda::on_msi_irq();
+    super::smp::acknowledge_lapic_eoi();
+}
+
+#[no_mangle]
 extern "C" fn __rust_tlb_shootdown_handler(_frame: &InterruptStackFrame) {
     let _irq = crate::sync::IrqDepthGuard::enter();
     TLB_IPI_IRQS.fetch_add(1, Ordering::Relaxed);
@@ -350,6 +362,7 @@ pub fn count_for_vector(vector: u8) -> u64 {
         MSI_AHCI_VECTOR => AHCI_MSI_IRQS.load(Ordering::Relaxed),
         MSI_NVME_VECTOR => NVME_MSI_IRQS.load(Ordering::Relaxed),
         MSI_XHCI_VECTOR => XHCI_MSI_IRQS.load(Ordering::Relaxed),
+        MSI_HDA_VECTOR => HDA_MSI_IRQS.load(Ordering::Relaxed),
         TLB_SHOOTDOWN_VECTOR => TLB_IPI_IRQS.load(Ordering::Relaxed),
         RESCHED_IPI_VECTOR => RESCHED_IPI_IRQS.load(Ordering::Relaxed),
         SPURIOUS_APIC_VECTOR => SPURIOUS_IRQS.load(Ordering::Relaxed),

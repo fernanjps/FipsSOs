@@ -9,7 +9,7 @@ use super::{
     REG_TXDCTL, RX_RING_LEN, TCTL_COLD_SHIFT, TCTL_CT_SHIFT, TCTL_EN, TCTL_PSP,
     TX_RING_LEN,
 };
-use crate::bus::pcie::probe_e1000_nic;
+use crate::bus::pcie::{enable_bus_master, enable_mmio_space, probe_e1000_nic};
 use crate::mm::frame::allocate_frame;
 use crate::mm::{map_kernel_mmio, phys_to_virt};
 use core::sync::atomic::Ordering;
@@ -26,24 +26,26 @@ impl E1000Controller {
     /// Probes PCIe (`0x8086`), verifies Bus Master + Memory Space, resets controller,
     /// detects MAC, allocates DMA rings (`64` RX / `32` TX), and enables MSI `0x41`.
     pub fn init_hardware(&mut self) {
-        let Some((dev, bar0_phys, pci_cmd)) = probe_e1000_nic() else {
+        let Some((dev, bar0_phys, _pre_cmd)) = probe_e1000_nic() else {
             crate::early_println!(
                 "[ostd::net::e1000] No se detecto controlador PCIe Intel e1000/e1000e en el bus."
             );
             return;
         };
 
-        if (pci_cmd & 0x06) != 0x06 {
+        // Enable MMIO Space while keeping Bus Master DMA off until CTRL.RST completes (`L0-23`).
+        let mmio_cmd = enable_mmio_space(dev);
+        if (mmio_cmd & 0x02) == 0 {
             crate::early_println!(
-                "[ostd::net::e1000] PCI CMD={:#06x} sin BusMaster/MemorySpace habilitado.",
-                pci_cmd
+                "[ostd::net::e1000] PCI CMD={:#06x} sin MemorySpace habilitado.",
+                mmio_cmd
             );
             return;
         }
 
         let mmio_virt = map_kernel_mmio(bar0_phys, E1000_MMIO_SIZE);
         self.pci_dev = Some(dev);
-        self.pci_cmd = pci_cmd;
+        self.pci_cmd = mmio_cmd;
         self.mmio_phys = bar0_phys;
         self.mmio_virt = mmio_virt;
 
@@ -74,6 +76,17 @@ impl E1000Controller {
         }
         self.write_reg(REG_IMC, 0xFFFF_FFFF);
         let _ = self.read_reg(REG_ICR);
+
+        // Enable Bus Master DMA strictly after CTRL.RST has quiesced any firmware DMA.
+        let pci_cmd = enable_bus_master(dev);
+        if (pci_cmd & 0x06) != 0x06 {
+            crate::early_println!(
+                "[ostd::net::e1000] PCI CMD={:#06x} sin BusMaster habilitado tras reset.",
+                pci_cmd
+            );
+            return;
+        }
+        self.pci_cmd = pci_cmd;
 
         // Retry MAC detection after reset if pre-reset read fell back to default
         if mac == [0x52, 0x54, 0x00, 0x12, 0x34, 0x56] {

@@ -1,10 +1,11 @@
-use crate::bus::pcie::DiscoveredUsbDevice;
+use crate::bus::pcie::{enable_bus_master, enable_mmio_space, DiscoveredUsbDevice};
 use crate::mm::map_kernel_mmio;
 use super::{UsbControllerKind, UsbControllerTelemetry, LEGACY_USB_MMIO_SIZE, USB_CTRL_TIMEOUT_MS};
 
 pub const OHCI_MMIO_SIZE: usize = 0x1000;
 
 pub fn init_ohci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
+                let _ = enable_mmio_space(usb.dev);
                 let capbase = map_kernel_mmio(usb.bar0_phys, LEGACY_USB_MMIO_SIZE);
 
                 // OHCI Operational Registers: bounded 100 ms TSC wait if reset/SMM ownership active
@@ -29,6 +30,7 @@ pub fn init_ohci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
                     (rev as u16, ctrl, rh)
                 };
 
+                let pci_cmd = enable_bus_master(usb.dev);
                 let max_ports = ((rh_desca & 0xFF) as u8).min(15);
                 let is_halted = (hccontrol & 0xC0) == 0;
                 let mut active_ports = 0u8;
@@ -52,7 +54,7 @@ pub fn init_ohci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
                     usb.dev.function,
                     usb.dev.vendor_id,
                     usb.dev.device_id,
-                    usb.pci_cmd,
+                    pci_cmd,
                     usb.bar0_phys,
                     capbase,
                     hcrev,

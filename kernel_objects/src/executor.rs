@@ -7,9 +7,12 @@ use alloc::task::Wake;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use ostd::sync::SpinLock;
+
+/// Maximum poll iterations performed in a single `Executor::run_until_idle` round (`L0-33`).
+pub const MAX_POLLS_PER_RUN: usize = 1024;
 
 /// Unique identifier for a kernel asynchronous task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -35,9 +38,10 @@ impl fmt::Display for TaskId {
     }
 }
 
-/// Stackless asynchronous kernel task wrapping a pinned `Future`.
+/// Stackless asynchronous kernel task wrapping a pinned `Future` and deduplicated wake state.
 pub struct Task {
     id: TaskId,
+    is_queued: Arc<AtomicBool>,
     future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
 }
 
@@ -46,6 +50,7 @@ impl Task {
     pub fn new(future: impl Future<Output = ()> + Send + 'static) -> Self {
         Self {
             id: TaskId::allocate(),
+            is_queued: Arc::new(AtomicBool::new(false)),
             future: Box::pin(future),
         }
     }
@@ -62,19 +67,37 @@ impl Task {
 
 struct TaskWaker {
     task_id: TaskId,
+    is_queued: Arc<AtomicBool>,
     ready_queue: Arc<SpinLock<VecDeque<TaskId>>>,
 }
 
 impl TaskWaker {
-    fn new_waker(task_id: TaskId, ready_queue: Arc<SpinLock<VecDeque<TaskId>>>) -> Waker {
+    fn new_waker(
+        task_id: TaskId,
+        is_queued: Arc<AtomicBool>,
+        ready_queue: Arc<SpinLock<VecDeque<TaskId>>>,
+    ) -> Waker {
         Waker::from(Arc::new(Self {
             task_id,
+            is_queued,
             ready_queue,
         }))
     }
 
     fn wake_task(&self) {
-        self.ready_queue.lock().push_back(self.task_id);
+        // Deduplicate repeated wake calls while this task is already in `ready_queue` (`L0-33`).
+        if self
+            .is_queued
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let mut q = self.ready_queue.lock();
+            if q.try_reserve(1).is_ok() {
+                q.push_back(self.task_id);
+            } else {
+                self.is_queued.store(false, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -88,7 +111,7 @@ impl Wake for TaskWaker {
     }
 }
 
-/// Cooperative `async/await` kernel executor managing a task table, `Waker` cache, and ready queue.
+/// Cooperative `async/await` kernel executor managing a task table, `Waker` cache, and bounded ready queue.
 pub struct Executor {
     tasks: BTreeMap<TaskId, Task>,
     ready_queue: Arc<SpinLock<VecDeque<TaskId>>>,
@@ -109,6 +132,7 @@ impl Executor {
     pub fn spawn(&mut self, future: impl Future<Output = ()> + Send + 'static) -> TaskId {
         let task = Task::new(future);
         let id = task.id();
+        task.is_queued.store(true, Ordering::Release);
         self.tasks.insert(id, task);
         self.ready_queue.lock().push_back(id);
         id
@@ -118,7 +142,7 @@ impl Executor {
     /// Returns the number of `poll` invocations performed.
     pub fn poll_ready(&mut self) -> usize {
         let mut polled_count = 0;
-        let snapshot_len = self.ready_queue.lock().len();
+        let snapshot_len = self.ready_queue.lock().len().min(MAX_POLLS_PER_RUN);
 
         for _ in 0..snapshot_len {
             let Some(task_id) = self.ready_queue.lock().pop_front() else {
@@ -129,10 +153,13 @@ impl Executor {
                 continue;
             };
 
-            let waker = self
-                .waker_cache
-                .entry(task_id)
-                .or_insert_with(|| TaskWaker::new_waker(task_id, Arc::clone(&self.ready_queue)));
+            // Clear `is_queued` before polling so a task calling `cx.waker().wake_by_ref()`
+            // inside `poll()` can re-enqueue itself cleanly once.
+            task.is_queued.store(false, Ordering::Release);
+            let queued_flag = Arc::clone(&task.is_queued);
+            let waker = self.waker_cache.entry(task_id).or_insert_with(|| {
+                TaskWaker::new_waker(task_id, queued_flag, Arc::clone(&self.ready_queue))
+            });
 
             let mut cx = Context::from_waker(waker);
             polled_count += 1;
@@ -149,12 +176,15 @@ impl Executor {
         polled_count
     }
 
-    /// Cooperatively drives all ready tasks until the ready queue is drained or all tasks finish.
-    /// Returns the total number of `poll` steps executed.
+    /// Cooperatively drives ready tasks up to `MAX_POLLS_PER_RUN` polls per round (prevents livelock).
     pub fn run_until_idle(&mut self) -> usize {
         let mut total_polls = 0;
-        while !self.ready_queue.lock().is_empty() {
-            total_polls += self.poll_ready();
+        while total_polls < MAX_POLLS_PER_RUN && !self.ready_queue.lock().is_empty() {
+            let polled = self.poll_ready();
+            if polled == 0 {
+                break;
+            }
+            total_polls = total_polls.saturating_add(polled);
         }
         total_polls
     }
@@ -163,6 +193,12 @@ impl Executor {
     #[inline]
     pub fn active_task_count(&self) -> usize {
         self.tasks.len()
+    }
+
+    /// Returns the current number of entries waiting in the ready queue.
+    #[inline]
+    pub fn ready_queue_len(&self) -> usize {
+        self.ready_queue.lock().len()
     }
 }
 

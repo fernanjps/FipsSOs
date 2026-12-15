@@ -28,14 +28,22 @@ pub const USER_CODE_BASE_VADDR: u64 = USER_SPACE_LOW_BASE;
 pub const USER_STACK_BASE_VADDR: u64 = USER_STACK_DEFAULT_BASE;
 pub const USER_STACK_PAGES: usize = 4;
 
-const SYSCALL_KERNEL_STACK_SIZE: usize = 128 * 1024;
+pub(super) const SYSCALL_KERNEL_STACK_SIZE: usize = 128 * 1024;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct SyscallStack([u8; SYSCALL_KERNEL_STACK_SIZE]);
 
-static mut SYSCALL_STACKS: [SyscallStack; crate::scheduler::MAX_CPUS] =
-    [const { SyscallStack([0; SYSCALL_KERNEL_STACK_SIZE]) }; crate::scheduler::MAX_CPUS];
+static mut BSP_SYSCALL_STACK: SyscallStack = SyscallStack([0; SYSCALL_KERNEL_STACK_SIZE]);
+static AP_SYSCALL_STACK_TOPS: [AtomicU64; crate::scheduler::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::scheduler::MAX_CPUS];
+
+/// Registers the dynamically allocated 128 KiB Ring 0 syscall stack top for AP `cpu_id`.
+pub(super) fn register_ap_syscall_stack(cpu_id: usize, stack_top: u64) {
+    if cpu_id > 0 && cpu_id < crate::scheduler::MAX_CPUS {
+        AP_SYSCALL_STACK_TOPS[cpu_id].store(stack_top, Ordering::Release);
+    }
+}
 
 static PERCPU_GS_READY: AtomicBool = AtomicBool::new(false);
 
@@ -212,10 +220,21 @@ pub(crate) fn exit_ap_usermode() -> ! {
 
 /// Initializes `PerCpuData` (`GS.base`/`KERNEL_GS_BASE`) and `syscall`/`sysretq` MSRs on `cpu_id`.
 pub unsafe fn init_core(cpu_id: usize) {
-    let idx = cpu_id.min(crate::scheduler::MAX_CPUS - 1);
-    let stack_top = (&raw const SYSCALL_STACKS[idx])
-        .cast::<u8>()
-        .add(SYSCALL_KERNEL_STACK_SIZE) as u64;
+    if cpu_id >= crate::scheduler::MAX_CPUS {
+        super::halt_loop();
+    }
+    let idx = cpu_id;
+    let stack_top = if idx == 0 {
+        (&raw const BSP_SYSCALL_STACK)
+            .cast::<u8>()
+            .add(SYSCALL_KERNEL_STACK_SIZE) as u64
+    } else {
+        let top = AP_SYSCALL_STACK_TOPS[idx].load(Ordering::Acquire);
+        if top == 0 {
+            super::halt_loop();
+        }
+        top
+    };
 
     let cpu_local = &raw mut CPU_LOCALS[idx];
     (*cpu_local).kernel_syscall_rsp = stack_top;

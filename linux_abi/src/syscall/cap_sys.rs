@@ -34,9 +34,10 @@ fn active_cap_owner() -> u64 {
 
 pub(super) fn map_handle_err(err: HandleError) -> i64 {
     match err {
-        HandleError::NotFound(_) => -9,          // -EBADF
-        HandleError::AccessDenied { .. } => -13, // -EACCES
+        HandleError::NotFound(_) => -9,             // -EBADF
+        HandleError::AccessDenied { .. } => -13,    // -EACCES
         HandleError::WrongObjectType { .. } => -22, // -EINVAL
+        HandleError::TableFull => -24,              // -EMFILE
     }
 }
 
@@ -44,7 +45,10 @@ pub(super) fn map_channel_err(err: ChannelError) -> i64 {
     match err {
         ChannelError::PeerClosed => -32,        // -EPIPE
         ChannelError::PayloadTooLarge(_) => -90, // -EMSGSIZE
-        ChannelError::TooManyHandles(_) => -22, // -EINVAL
+        ChannelError::TooManyHandles(_) => -24, // -EMFILE
+        ChannelError::QuotaExceeded => -105,    // -ENOBUFS
+        ChannelError::OutOfMemory => -12,       // -ENOMEM
+        ChannelError::SelfTransferCycle => -40, // -ELOOP
         ChannelError::QueueFull => super::cap_ipc::channel_err_extra(err),
     }
 }
@@ -102,8 +106,10 @@ fn cap_create_vmo(tbl: &mut HandleTable, size_bytes: usize, rights_raw: u64, tag
         }
     }
     let rights = Rights::from_bits_truncate(rights_raw as u32);
-    let hid = tbl.insert(vmo as Arc<dyn KernelObject>, rights);
-    hid.raw() as i64
+    match tbl.try_insert(vmo as Arc<dyn KernelObject>, rights) {
+        Ok(hid) => hid.raw() as i64,
+        Err(e) => map_handle_err(e),
+    }
 }
 
 fn cap_read_vmo(tbl: &HandleTable, raw_id: u64, user_dst: u64, len: usize) -> i64 {
@@ -165,8 +171,17 @@ fn cap_write_vmo(tbl: &HandleTable, raw_id: u64, user_src: u64, len: usize) -> i
 fn cap_chan_create(tbl: &mut HandleTable, out_pair_ptr: u64) -> i64 {
     let (ch_a, ch_b) = Channel::create_pair();
     let base_rights = Rights::READ | Rights::WRITE | Rights::TRANSFER | Rights::DUPLICATE;
-    let ha = tbl.insert(ch_a as Arc<dyn KernelObject>, base_rights).raw();
-    let hb = tbl.insert(ch_b as Arc<dyn KernelObject>, base_rights).raw();
+    let ha = match tbl.try_insert(ch_a as Arc<dyn KernelObject>, base_rights) {
+        Ok(h) => h.raw(),
+        Err(e) => return map_handle_err(e),
+    };
+    let hb = match tbl.try_insert(ch_b as Arc<dyn KernelObject>, base_rights) {
+        Ok(h) => h.raw(),
+        Err(e) => {
+            let _ = tbl.remove(HandleId::from_raw(ha));
+            return map_handle_err(e);
+        }
+    };
     let mut pair_bytes = [0u8; 8];
     pair_bytes[0..4].copy_from_slice(&ha.to_le_bytes());
     pair_bytes[4..8].copy_from_slice(&hb.to_le_bytes());

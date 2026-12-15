@@ -4,8 +4,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::slots::{SLOT_SHELL, SLOT_DAEMON, SLOT_BG_DOWNLOADER};
 use super::{BG_DOWNLOADER_ACTIVE, BG_DOWNLOADER_TICKS, BG_DOWNLOADER_SWITCHES};
 
-/// Maximum number of supported CPU cores.
-pub const MAX_CPUS: usize = 16;
+/// Maximum number of supported CPU cores (`L0-19`: scaled to 64 for bare-metal workstations/servers).
+pub const MAX_CPUS: usize = 64;
 
 static BOOT_COMPLETE: AtomicBool = AtomicBool::new(false);
 pub(crate) static BSP_IDLE_HLT: AtomicBool = AtomicBool::new(false);
@@ -30,20 +30,17 @@ pub fn bsp_idle_hlt() {
 }
 
 /// Records a hardware LAPIC periodic timer IRQ on an Application Processor (`AP`),
-/// driving pure non-blocking SMP Ring 3 scheduling when `CS & 3 == 3`.
+/// resolving `cpu_idx` in O(1) via `CpuLocal` (`GS_BASE`) and driving SMP Ring 3 scheduling.
 pub fn on_ap_timer_irq(
-    lapic_id: u32,
+    _lapic_id: u32,
     tf: &mut crate::arch::sigframe::IrqTrapFrame,
     fpu_bytes: *mut u8,
 ) -> bool {
-    let mut cpu_idx: usize = 1;
-    for (idx, c) in CPU_CONTROLS.iter().enumerate().skip(1) {
-        if c.online.load(Ordering::Acquire) && c.lapic_id.load(Ordering::Acquire) as u32 == lapic_id {
-            cpu_idx = idx;
-            break;
-        }
+    let cpu_idx = crate::arch::current_cpu_index();
+    if cpu_idx == 0 || cpu_idx >= MAX_CPUS {
+        return false;
     }
-    let blk = &CPU_CONTROLS[cpu_idx.min(MAX_CPUS - 1)];
+    let blk = &CPU_CONTROLS[cpu_idx];
     blk.irq_ticks.fetch_add(1, Ordering::Relaxed);
 
     if (tf.cs & 0b11) == 3 {
@@ -95,24 +92,17 @@ impl CpuControlBlock {
     }
 }
 
-pub(crate) static CPU_CONTROLS: [CpuControlBlock; MAX_CPUS] = [
-    CpuControlBlock::new(0),
-    CpuControlBlock::new(1),
-    CpuControlBlock::new(2),
-    CpuControlBlock::new(3),
-    CpuControlBlock::new(4),
-    CpuControlBlock::new(5),
-    CpuControlBlock::new(6),
-    CpuControlBlock::new(7),
-    CpuControlBlock::new(8),
-    CpuControlBlock::new(9),
-    CpuControlBlock::new(10),
-    CpuControlBlock::new(11),
-    CpuControlBlock::new(12),
-    CpuControlBlock::new(13),
-    CpuControlBlock::new(14),
-    CpuControlBlock::new(15),
-];
+const fn init_cpu_controls() -> [CpuControlBlock; MAX_CPUS] {
+    let mut arr = [const { CpuControlBlock::new(0) }; MAX_CPUS];
+    let mut i = 0usize;
+    while i < MAX_CPUS {
+        arr[i] = CpuControlBlock::new(i as u32);
+        i += 1;
+    }
+    arr
+}
+
+pub(crate) static CPU_CONTROLS: [CpuControlBlock; MAX_CPUS] = init_cpu_controls();
 
 /// Registers the Bootstrap Processor (BSP) in the CPU control table.
 pub fn register_bsp(lapic_id: u32) {
@@ -124,7 +114,10 @@ pub fn register_bsp(lapic_id: u32) {
 
 /// Registers an Application Processor (AP) as online in the CPU control table.
 pub fn register_ap_online(cpu_id: u32, lapic_id: u32) {
-    let idx = (cpu_id as usize).min(MAX_CPUS - 1);
+    let idx = cpu_id as usize;
+    if idx == 0 || idx >= MAX_CPUS {
+        return;
+    }
     let block = &CPU_CONTROLS[idx];
     block.lapic_id.store(lapic_id as u64, Ordering::Release);
     block.is_bsp.store(false, Ordering::Release);
@@ -168,7 +161,10 @@ pub fn cpu_control_block(cpu_id: usize) -> Option<&'static CpuControlBlock> {
 /// - When `DAEMON_ACTIVE` is true, Core 1 executes `npu-telemetryd` tasks (`SLOT_DAEMON`).
 /// - Idle Power Governor: When no work is queued, Core 1 executes `hlt` with interrupts enabled (`sti; hlt`).
 pub fn ap_worker_loop(cpu_id: u32) -> ! {
-    let idx = (cpu_id as usize).min(MAX_CPUS - 1);
+    let idx = cpu_id as usize;
+    if idx == 0 || idx >= MAX_CPUS {
+        crate::arch::halt_loop();
+    }
     let block = &CPU_CONTROLS[idx];
 
     // Keep interrupts disabled (IF=0) on APs until BSP completes boot & VFS mounting.
@@ -189,9 +185,10 @@ pub fn ap_worker_loop(cpu_id: u32) -> ! {
             did_work = true;
         }
 
-        // 1. Poll non-blocking network/remote console & drain Zero-Syscall IPC rings on AP (outside IRQ)
+        // 1. Poll non-blocking network/remote console, Ring 0 async Executor, & Zero-Syscall IPC rings with IF=1
         if idx == 1 {
             crate::net::poll_network_and_remote_console();
+            super::daemon::poll_registered_executor();
         }
         let processed_rings = crate::ipc::poll_active_rings();
         if processed_rings > 0 {
@@ -210,17 +207,17 @@ pub fn ap_worker_loop(cpu_id: u32) -> ! {
         }
 
         if !did_work {
-            // Idle Power Governor: Core 1 suspends safely with interrupts enabled waiting for next hardware IRQ
+            // Idle Power Governor: AP suspends cleanly with IF=1 (`sti; hlt`) waiting for next IRQ/IPI.
             block.idle_ticks.fetch_add(1, Ordering::Relaxed);
             let pause_iters = crate::arch::x86_64::power_battery::idle_pause_iters();
             let hlt_cycles = crate::arch::x86_64::power_battery::idle_hlt_cycles();
-            // SAFETY: Low-power CPU pause and interrupt suspension sequence in Ring 0
+            // SAFETY: Low-power CPU pause and interrupt-enabled halt in Ring 0 (outside all locks).
             unsafe {
                 for _ in 0..pause_iters {
                     core::arch::x86_64::_mm_pause();
                 }
                 for _ in 0..hlt_cycles {
-                    core::arch::asm!("hlt", options(nomem, nostack));
+                    core::arch::asm!("sti", "hlt", options(nomem, nostack));
                 }
             }
         } else {

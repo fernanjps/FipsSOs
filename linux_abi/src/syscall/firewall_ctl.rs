@@ -15,6 +15,7 @@ const FW_OP_STATUS: u32 = 1;
 const FW_OP_ADD: u32 = 2;
 const FW_OP_DEL: u32 = 3;
 const FW_OP_RESET: u32 = 4;
+const FW_OP_SET_POLICY: u32 = 5;
 
 /// Dispatches `FIPSOS_IOCTL_FIREWALL_CTL` (`0xC010_530C`).
 pub fn handle_firewall_ioctl(user_arg: u64) -> Result<u64, i64> {
@@ -46,6 +47,7 @@ pub fn handle_firewall_ioctl(user_arg: u64) -> Result<u64, i64> {
             out[4..8].copy_from_slice(&(snap.rule_count as u32).to_le_bytes());
             out[8..16].copy_from_slice(&snap.rx_allowed.to_le_bytes());
             out[16..24].copy_from_slice(&snap.rx_dropped.to_le_bytes());
+            out[24..32].copy_from_slice(&snap.conntrack_hits.to_le_bytes());
             for i in 0..snap.rule_count {
                 let r = &snap.rules[i];
                 let off = FW_STATUS_HDR_SIZE + i * FW_RULE_INFO_SIZE;
@@ -83,6 +85,16 @@ pub fn handle_firewall_ioctl(user_arg: u64) -> Result<u64, i64> {
             firewall::reset_rules();
             crate::vfs::devfs_sysfs::invalidate_hwmon_cache();
             Ok(0)
+        }
+        FW_OP_SET_POLICY => {
+            let allow = match action_raw {
+                0 => true,  // FW_ACT_ALLOW -> default_allow
+                1 => false, // FW_ACT_DENY  -> default_deny (+ stateful conntrack)
+                _ => return Err(-22),
+            };
+            firewall::set_default_allow(allow);
+            crate::vfs::devfs_sysfs::invalidate_hwmon_cache();
+            Ok(u64::from(allow))
         }
         _ => Err(-22),
     }

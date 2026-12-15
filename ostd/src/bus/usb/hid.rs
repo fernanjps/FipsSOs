@@ -1,13 +1,13 @@
 //! USB HID Boot Protocol Decoders for Keyboard (`bInterfaceProtocol = 0x01`)
 //! and Mouse (`bInterfaceProtocol = 0x02`).
 //!
-//! Translates 8-byte Boot Keyboard reports and 3-4 byte Boot Mouse reports into
-//! the shared kernel input queues used transparently alongside PS/2.
+//! Translates 8-byte Boot Keyboard reports (with `CapsLock` / `NumLock` state) and
+//! `>= 3`-byte Boot/Extended Mouse reports into the shared kernel input queues.
 
 use super::xhci_enum::XhciHidSlot;
 
 /// Decoded USB HID Boot Mouse report (`buttons`, signed `dx`, `dy`, `wheel`).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HidMouseReport {
     pub buttons: u8,
     pub dx: i8,
@@ -15,19 +15,27 @@ pub struct HidMouseReport {
     pub wheel: i8,
 }
 
-/// Accepts the three boot bytes and the optional fourth wheel byte.
+/// Accepts any Boot/Extended HID mouse report of `>= 3` bytes, taking the first 3 bytes
+/// (`buttons`, `dx`, `dy`) and optional 4th byte (`wheel`) for compatibility with 5–8 byte mice.
 pub fn parse_hid_mouse_report(rep: &[u8]) -> Option<HidMouseReport> {
-    let (buttons, dx, dy, wheel) = match rep {
-        [buttons, dx, dy] => (*buttons, *dx, *dy, 0),
-        [buttons, dx, dy, wheel] => (*buttons, *dx, *dy, *wheel),
-        _ => return None,
-    };
-    Some(HidMouseReport { buttons: buttons & 7, dx: dx as i8, dy: dy as i8, wheel: wheel as i8 })
+    if rep.len() < 3 {
+        return None;
+    }
+    let buttons = rep[0] & 7;
+    let dx = rep[1] as i8;
+    let dy = rep[2] as i8;
+    let wheel = if rep.len() >= 4 { rep[3] as i8 } else { 0 };
+    Some(HidMouseReport { buttons, dx, dy, wheel })
 }
 
-/// Translates a USB HID Keyboard Usage ID + modifier bitmask into an ASCII byte.
+/// Translates a USB HID Keyboard Usage ID + modifier bitmask + lock LED state into an ASCII byte.
 #[inline]
-pub(super) fn hid_keycode_to_ascii(modifier: u8, keycode: u8) -> Option<u8> {
+pub fn hid_keycode_to_ascii_with_locks(
+    modifier: u8,
+    keycode: u8,
+    caps_lock: bool,
+    num_lock: bool,
+) -> Option<u8> {
     if keycode == 0 {
         return None;
     }
@@ -38,7 +46,8 @@ pub(super) fn hid_keycode_to_ascii(modifier: u8, keycode: u8) -> Option<u8> {
             if ctrl {
                 Some((keycode - 0x04) + 1)
             } else {
-                Some(if shift { b'A' + (keycode - 0x04) } else { b'a' + (keycode - 0x04) })
+                let upper = shift ^ caps_lock;
+                Some(if upper { b'A' + (keycode - 0x04) } else { b'a' + (keycode - 0x04) })
             }
         }
         0x1E..=0x26 => Some(if shift {
@@ -63,14 +72,25 @@ pub(super) fn hid_keycode_to_ascii(modifier: u8, keycode: u8) -> Option<u8> {
         0x36 => Some(if shift { b'<' } else { b',' }),
         0x37 => Some(if shift { b'>' } else { b'.' }),
         0x38 => Some(if shift { b'?' } else { b'/' }),
-        0x59..=0x61 => Some(b'1' + (keycode - 0x59)),
-        0x62 => Some(b'0'),
+        0x54 => Some(b'/'),
+        0x55 => Some(b'*'),
+        0x56 => Some(b'-'),
+        0x57 => Some(b'+'),
+        0x59..=0x61 if num_lock => Some(b'1' + (keycode - 0x59)),
+        0x62 if num_lock => Some(b'0'),
+        0x63 if num_lock => Some(b'.'),
         _ => None,
     }
 }
 
-/// Translates a USB HID Boot Keyboard usage code into TTY bytes or GUI Super events.
-pub fn decode_hid_boot_keycode(modifier: u8, keycode: u8) {
+/// Translates a USB HID Keyboard Usage ID + modifier bitmask into an ASCII byte (`CapsLock=false`, `NumLock=true`).
+#[inline]
+pub fn hid_keycode_to_ascii(modifier: u8, keycode: u8) -> Option<u8> {
+    hid_keycode_to_ascii_with_locks(modifier, keycode, false, true)
+}
+
+/// Translates a USB HID Boot Keyboard usage code + lock states into TTY bytes or GUI Super events.
+pub fn decode_hid_boot_keycode_with_locks(modifier: u8, keycode: u8, caps_lock: bool, num_lock: bool) {
     let has_ctrl = (modifier & 0x11) != 0;
     let has_shift = (modifier & 0x22) != 0;
     if has_ctrl && has_shift && (keycode == 0x06 || keycode == 0x19) {
@@ -88,22 +108,38 @@ pub fn decode_hid_boot_keycode(modifier: u8, keycode: u8) {
         0x50 => super::push_hid_bytes(b"\x1b[D"),  // Left
         0x51 => super::push_hid_bytes(b"\x1b[B"),  // Down
         0x52 => super::push_hid_bytes(b"\x1b[A"),  // Up
+        // Numpad navigation when NumLock is off
+        0x59 if !num_lock => super::push_hid_bytes(b"\x1b[F"),  // End
+        0x5A if !num_lock => super::push_hid_bytes(b"\x1b[B"),  // Down
+        0x5B if !num_lock => super::push_hid_bytes(b"\x1b[6~"), // PageDown
+        0x5C if !num_lock => super::push_hid_bytes(b"\x1b[D"),  // Left
+        0x5E if !num_lock => super::push_hid_bytes(b"\x1b[C"),  // Right
+        0x5F if !num_lock => super::push_hid_bytes(b"\x1b[H"),  // Home
+        0x60 if !num_lock => super::push_hid_bytes(b"\x1b[A"),  // Up
+        0x61 if !num_lock => super::push_hid_bytes(b"\x1b[5~"), // PageUp
+        0x63 if !num_lock => super::push_hid_bytes(b"\x1b[3~"), // Delete
         0xE3 | 0xE7 => {
             crate::arch::x86_64::keyboard::push_gui_event(crate::arch::x86_64::keyboard::GUI_EV_SUPER_TAP)
         }
         _ => {
-            if let Some(b) = hid_keycode_to_ascii(modifier, keycode) {
+            if let Some(b) = hid_keycode_to_ascii_with_locks(modifier, keycode, caps_lock, num_lock) {
                 super::push_hid_bytes(&[b]);
             }
         }
     }
 }
 
-/// Decodes an 8-byte boot USB HID keyboard report, separating `Super` taps/combos from TTY keys.
+/// Translates a USB HID Boot Keyboard usage code into TTY bytes or GUI Super events.
+pub fn decode_hid_boot_keycode(modifier: u8, keycode: u8) {
+    decode_hid_boot_keycode_with_locks(modifier, keycode, false, true);
+}
+
+/// Decodes an 8-byte boot USB HID keyboard report, tracking `CapsLock`/`NumLock`
+/// and separating `Super` taps/combos from TTY keys.
 pub fn handle_hid_kbd_report(
     slot: &mut XhciHidSlot,
     rep: &[u8],
-    kbd_keys: &mut [(u8, u8)],
+    kbd_keys: &mut [(u8, u8, bool, bool)],
     kbd_count: &mut usize,
     gui_events: &mut [u16],
     gui_ev_count: &mut usize,
@@ -116,8 +152,6 @@ pub fn handle_hid_kbd_report(
     let prev_gui = slot.prev_kbd_mod & 0x88 != 0;
     let now_gui = modifier & 0x88 != 0;
     if keys.iter().any(|key| matches!(key, 1..=3)) {
-        // ErrorRollOver/POSTFail/ErrorUndefined are not key transitions. Keep the
-        // last good key set, accept modifier releases and suppress ambiguous taps.
         crate::arch::x86_64::input_events::push_usb_hid_report(
             slot.prev_kbd_mod, &slot.prev_kbd_keys, *modifier, &slot.prev_kbd_keys,
         );
@@ -130,6 +164,14 @@ pub fn handle_hid_kbd_report(
     }
     for (i, &k) in keys.iter().enumerate() {
         if k == 0 || (0xe0..=0xe7).contains(&k) || slot.prev_kbd_keys.contains(&k) || keys[..i].contains(&k) {
+            continue;
+        }
+        if k == 0x39 {
+            slot.caps_lock = !slot.caps_lock;
+            continue;
+        }
+        if k == 0x53 {
+            slot.num_lock = !slot.num_lock;
             continue;
         }
         if now_gui {
@@ -147,7 +189,7 @@ pub fn handle_hid_kbd_report(
                 }
             }
         } else if *kbd_count < kbd_keys.len() {
-            kbd_keys[*kbd_count] = (*modifier, k);
+            kbd_keys[*kbd_count] = (*modifier, k, slot.caps_lock, slot.num_lock);
             *kbd_count += 1;
         }
     }
