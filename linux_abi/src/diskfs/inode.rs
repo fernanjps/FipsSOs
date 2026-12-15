@@ -221,7 +221,11 @@ pub(crate) fn read_inode_table() -> Result<Vec<u8>, &'static str> {
     Ok(buf)
 }
 
-pub(crate) fn write_inode_table(buf: &[u8]) -> Result<(), &'static str> {
-    ostd::storage::write_sectors(DISKFS_INODE_START_LBA as u64, DISKFS_INODE_SECTORS, buf)
+pub(crate) fn write_inode_sector(buf: &[u8], offset: usize) -> Result<(), &'static str> {
+    // A 128-byte inode fits in one sector. Do not risk an error in a later,
+    // unrelated sector after the new extent pointer is already on disk.
+    let sector = offset / 512;
+    let lba = DISKFS_INODE_START_LBA as u64 + sector as u64;
+    ostd::storage::write_sectors(lba, 1, &buf[sector * 512..][..512])
         .map_err(|_| "Fallo al escribir tabla de inodos")
 }

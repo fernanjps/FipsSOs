@@ -754,6 +754,16 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 
 ---
 
+### FipSOs v9.13.1 — Cierre de auditoría de las capas 1 y 2
+
+- El balance acumulado de [AUDIT_LAYER0.md](AUDIT_LAYER0.md) es **34/34**. El de [AUDIT_LAYERS_1_2.md](AUDIT_LAYERS_1_2.md) es **32/33**. **L12-33** queda diferido al desarrollo del driver Wi-Fi físico.
+- El kernel, `uname -r`, la franja del framebuffer, el escritorio, el Panel Web, el instalador y las dos configuraciones de Limine anuncian la versión `9.13.1-FipSOs`.
+- IPC conserva el primer mensaje y su cuota hasta completar la copia. La vida del VMO determina cuándo se devuelven las páginas de RAM al contenedor que las reservó. El panel procesa las peticiones fuera del sondeo de red y prioriza la credencial de DiskFS.
+- FAT32 conserva los bloqueos al asignar o retirar el primer clúster. DiskFS actualiza el sector del inodo antes de liberar la extensión anterior. La entrega de eventos respeta el lector exclusivo y el reloj solicitado.
+- El [informe de cierre](AUDIT_v9.13.1.md) detalla la cobertura y las limitaciones. Para reproducir las pruebas se usa `bash tools/run_qa.sh --v9131`.
+
+---
+
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 
 1. **No IOMMU / VT-d DMA Isolation:** `TensorMacBuffer` + `FfiJail::run_tensor_mac` (`ostd/src/ffi_jail.rs`) provides exclusive Rust-borrowed staging buffers and XSAVE64 state save/restore for C FFI calls, but invoked C code and PCIe bus-mastering DMA devices remain inside the Layer 0 Trusted Computing Base (TCB).

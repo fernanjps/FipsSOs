@@ -191,14 +191,15 @@ pub fn resolve_dirfd_confined(base_phys: &str, raw_path: &str) -> String {
 pub(crate) fn live_container_usage(cid: u32) -> (u64, u32) {
     let slots = collect_container_slots(cid);
     let cr3s = ostd::scheduler::snapshot_slot_vm_spaces();
-    let (mut pages, mut pids) = (0u64, 0u32);
+    let mut tokens = Vec::new();
+    let mut pids = 0;
     for s in slots {
-        let idx = s as usize;
-        if idx < cr3s.len() && cr3s[idx].phys_addr() != 0 {
-            pages += ostd::mm::count_user_pages(cr3s[idx]) as u64;
+        if let Some(&token) = cr3s.get(s as usize).filter(|t| t.phys_addr() != 0) {
+            if !tokens.contains(&token) { tokens.push(token); }
             pids += 1;
         }
     }
+    let pages = ostd::mm::vm_space::count_unique_user_pages(&tokens) as u64;
     (pages, pids)
 }
 
@@ -262,6 +263,12 @@ pub fn charge_extra_cgroup_pages(add_pages: usize) -> Result<(), i64> {
     }
 }
 
+/// Transfer a successful reservation to the backing object until shrink or last close.
+pub fn record_vmo_charge(vmo: &kernel_objects::Vmo, first: usize) {
+    let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
+    vmo.record_charge(cid, first, container_cgroup::uncharge_extra_pages_for);
+}
+
 /// Releases previously charged non-CR3 container memory (RAM file shrink/unlink or rollback).
 pub fn uncharge_extra_cgroup_pages(pages: usize) {
     let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
@@ -276,8 +283,7 @@ pub fn refresh_current_container_pages() {
     if cid == 0 {
         return;
     }
-    let (live_vm, pids) = live_container_usage(cid);
-    let (total_used, peak) = container_cgroup::sync_live_vm_pages(cid, live_vm);
+    let (total_used, peak, pids) = container_cgroup::reconcile_usage(cid, || live_container_usage(cid));
     let mut reg = CONTAINERS.lock();
     if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == cid) {
         c.used_pages = total_used;
@@ -378,4 +384,14 @@ pub fn sys_sethostname(name_addr: u64, len: usize) -> i64 {
         }
     }
     0
+}
+
+/// Declared after the VM guard, so failed mappings and early returns reconcile
+/// their CAS reservations before another mapping operation can start.
+pub(crate) struct RefreshVmOnDrop;
+
+impl Drop for RefreshVmOnDrop {
+    fn drop(&mut self) {
+        refresh_current_container_pages();
+    }
 }

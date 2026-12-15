@@ -16,6 +16,9 @@ pub struct CpuTopology {
     pub leaf1_ecx: u32,
     pub leaf7_ebx: u32,
     pub ext1_edx: u32,
+    pub l2_kib: u32,
+    pub clflush_bytes: u32,
+    pub address_bits: Option<(u8, u8)>,
     pub sse4_2: bool,
     pub avx: bool,
     pub avx2: bool,
@@ -73,12 +76,16 @@ pub fn detect() -> CpuTopology {
     let mut logical_cores = 1u32;
     let mut leaf1_edx = 0u32;
     let mut leaf1_ecx = 0u32;
+    let mut clflush_bytes = 0;
     let mut sse4_2 = false;
     let mut avx = false;
 
     if max_basic_leaf >= 1 {
         let leaf1 = __cpuid(1);
         leaf1_edx = leaf1.edx;
+        if leaf1_edx & (1 << 19) != 0 {
+            clflush_bytes = ((leaf1.ebx >> 8) & 0xff) * 8;
+        }
         leaf1_ecx = leaf1.ecx;
         stepping = (leaf1.eax & 0xF) as u8;
         let base_model = ((leaf1.eax >> 4) & 0xF) as u8;
@@ -132,6 +139,13 @@ pub fn detect() -> CpuTopology {
     } else {
         0
     };
+    let l2_kib = if ext0.eax >= 0x8000_0006 {
+        __cpuid(0x8000_0006).ecx >> 16
+    } else { 0 };
+    let address_bits = (ext0.eax >= 0x8000_0008).then(|| {
+        let widths = __cpuid(0x8000_0008).eax;
+        (widths as u8, (widths >> 8) as u8)
+    });
     let mut brand_bytes = [0u8; 48];
     let mut brand_len = 0usize;
 
@@ -167,6 +181,9 @@ pub fn detect() -> CpuTopology {
         leaf1_ecx,
         leaf7_ebx,
         ext1_edx,
+        l2_kib,
+        clflush_bytes,
+        address_bits,
         sse4_2,
         avx,
         avx2,

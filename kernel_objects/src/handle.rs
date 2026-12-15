@@ -97,6 +97,7 @@ pub enum HandleError {
 /// Entry stored inside a `HandleTable`, pairing a shared `KernelObject` with capability `Rights`.
 #[derive(Clone)]
 pub struct HandleEntry {
+    pending: bool,
     handle_id: HandleId,
     object: Arc<dyn KernelObject>,
     rights: Rights,
@@ -222,6 +223,7 @@ impl HandleTable {
             }
         };
         let entry = HandleEntry {
+            pending: false,
             handle_id: id,
             object,
             rights,
@@ -245,6 +247,7 @@ impl HandleTable {
         let entry = self
             .entries
             .get(&handle)
+            .filter(|e| !e.pending)
             .ok_or(HandleError::NotFound(handle))?;
 
         if !entry.rights.contains(required_rights) {
@@ -310,12 +313,13 @@ impl HandleTable {
     pub fn clone_for_fork(&self) -> Self {
         let mut entries = BTreeMap::new();
         for (&id, entry) in &self.entries {
-            if !entry.rights.contains(Rights::DUPLICATE) {
+            if entry.pending || !entry.rights.contains(Rights::DUPLICATE) {
                 continue;
             }
             entries.insert(
                 id,
                 HandleEntry {
+                    pending: false,
                     handle_id: entry.handle_id,
                     object: Arc::clone(&entry.object),
                     rights: entry.rights,
@@ -343,8 +347,40 @@ impl HandleTable {
         count
     }
 
-    /// Removes and returns a `HandleEntry` from the table, closing the capability.
+    /// Pending IDs occupy capacity but cannot be looked up, inherited or closed by peers.
+    pub fn stage(&mut self, th: TransferredHandle) -> Result<HandleId, HandleError> {
+        let id = self.try_install_transferred(th)?;
+        self.entries.get_mut(&id).unwrap().pending = true;
+        Ok(id)
+    }
+
+    /// Hide already validated sender entries until publication succeeds or fails.
+    pub(crate) fn stage_outgoing(&mut self, ids: &[(HandleId, Option<Rights>)]) {
+        for (id, _) in ids {
+            self.entries.get_mut(id).unwrap().pending = true;
+        }
+    }
+
+    pub fn finish_outgoing(&mut self, ids: &[(HandleId, Option<Rights>)], sent: bool) {
+        for (id, _) in ids {
+            self.finish_staged(core::slice::from_ref(id), !sent);
+        }
+    }
+
+    pub fn finish_staged(&mut self, ids: &[HandleId], commit: bool) {
+        for id in ids {
+            if let Some(entry) = self.entries.get_mut(id).filter(|e| e.pending) {
+                if commit {
+                    entry.pending = false;
+                } else {
+                    self.entries.remove(id);
+                }
+            }
+        }
+    }
+
     pub fn remove(&mut self, handle: HandleId) -> Result<HandleEntry, HandleError> {
+        self.get(handle, Rights::empty())?;
         self.entries
             .remove(&handle)
             .ok_or(HandleError::NotFound(handle))

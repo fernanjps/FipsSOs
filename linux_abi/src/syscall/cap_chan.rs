@@ -2,20 +2,19 @@
 
 //! Capability Channel IPC and Container-Isolated `ServiceListener` commands (`L12-08`).
 //!
-//! Clones `Arc<dyn KernelObject>` under `PROCESS_CAP_TABLES` and drops the `SpinLock` before
-//! heap allocations or user-space copies, using peek-checked pop + rollback so messages and
-//! handles are never lost on `-EMSGSIZE`, `-EFAULT`, or `-EMFILE`.
+//! User copies and VMO allocations run outside the per-owner handle lock.
+//! The queue retains handles on `-EMSGSIZE`, `-EFAULT`, or `-EMFILE`.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use kernel_objects::{
-    ChannelError, HandleId, HandleTable, KernelObject, MessagePacket, Rights, ServiceError,
-    ServiceListener, TransferredHandle, MAX_HANDLES_PER_PROCESS, MAX_SERVICE_NAME_LEN,
+    ChannelError, HandleId, KernelObject, Rights, ServiceError,
+    ServiceListener, MAX_SERVICE_NAME_LEN,
 };
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 
-use super::cap_sys::{map_channel_err, map_handle_err, PROCESS_CAP_TABLES};
+use super::cap_sys::{map_channel_err, map_handle_err, table};
 
 const MAX_IPC_MSG_DATA: usize = 20480;
 const CHAN_MSG_DESC_BYTES: usize = 48;
@@ -122,29 +121,9 @@ pub(super) fn cmd_chan_msg_send(owner: u64, ch_raw: u64, desc_ptr: u64) -> i64 {
         specs[i] = (HandleId::from_raw(desc.handles[i]), atten);
     }
 
-    let mut map = PROCESS_CAP_TABLES.lock();
-    let tbl = map.entry(owner).or_insert_with(HandleTable::new);
-    let ch_obj = {
-        let entry = match tbl.get(HandleId::from_raw(ch_raw as u32), Rights::WRITE) {
-            Ok(e) => e,
-            Err(e) => return map_handle_err(e),
-        };
-        if let Err(e) = entry.as_channel() {
-            return map_handle_err(e);
-        }
-        Arc::clone(entry.object())
-    };
-    let Some(ch) = ch_obj.as_channel() else {
-        return -22;
-    };
-    if ch.requires_gui() && !has_gui {
-        return -13;
-    }
-    match ch.send_transferred(tbl, data, &specs[..hcnt]) {
-        Ok(()) => 0,
-        Err(kernel_objects::ChannelTransferError::Handle(e)) => map_handle_err(e),
-        Err(kernel_objects::ChannelTransferError::Channel(e)) => map_channel_err(e),
-    }
+    super::cap_sys::send_packet(
+        owner, HandleId::from_raw(ch_raw as u32), has_gui, data, &specs[..hcnt],
+    )
 }
 
 pub(super) fn cmd_chan_msg_recv(owner: u64, ch_raw: u64, desc_ptr: u64) -> i64 {
@@ -154,14 +133,13 @@ pub(super) fn cmd_chan_msg_recv(owner: u64, ch_raw: u64, desc_ptr: u64) -> i64 {
         Err(e) => return e,
     };
     let dcap = desc.data_cap as usize;
-    if dcap > MAX_IPC_MSG_DATA || (dcap > 0 && desc.data_ptr == 0) {
+    if dcap > MAX_IPC_MSG_DATA {
         return -22; // -EINVAL
     }
 
     // Clone channel Arc under brief lock and release SpinLock before popping/copying user bytes.
     let ch_obj = {
-        let mut map = PROCESS_CAP_TABLES.lock();
-        let tbl = map.entry(owner).or_insert_with(HandleTable::new);
+        let tbl = table(owner).lock();
         let entry = match tbl.get(HandleId::from_raw(ch_raw as u32), Rights::READ) {
             Ok(e) => e,
             Err(e) => return map_handle_err(e),
@@ -178,79 +156,22 @@ pub(super) fn cmd_chan_msg_recv(owner: u64, ch_raw: u64, desc_ptr: u64) -> i64 {
         return -13;
     }
 
+    if dcap > 0 && desc.data_ptr == 0 { return -14; }
     // Peek-checked pop: fails with -EMSGSIZE (-90) without popping if payload/handles do not fit.
-    let pkt = match ch.try_pop_packet_checked(dcap, 4) {
-        Ok(Some(packet)) => packet,
-        Ok(None) => return -11, // -EAGAIN
-        Err(ChannelError::PayloadTooLarge(_)) | Err(ChannelError::TooManyHandles(_)) => {
-            return -90; // -EMSGSIZE (message preserved intact in channel queue)
+    match ch.receive_with(dcap, 4, |pkt| {
+        if !pkt.data.is_empty() {
+            write_user_bytes(desc.data_ptr, &pkt.data).map_err(|_| -14i64)?;
         }
-        Err(e) => return map_channel_err(e),
-    };
-
-    // Copy payload to user space outside all locks; roll back packet on -EFAULT.
-    if !pkt.data.is_empty() && write_user_bytes(desc.data_ptr, &pkt.data).is_err() {
-        ch.push_front_rollback(pkt);
-        return -14; // -EFAULT
+        super::cap_sys::deliver_handles(owner, &pkt.transferred, |ids| {
+            write_chan_msg_reply(desc_ptr, pkt.data.len() as u32, desc.data_cap, ids)?;
+            Ok(0)
+        })
+    }) {
+        Ok(Some(result)) => result.unwrap_or_else(|e| e),
+        Ok(None) => -11,
+        Err(ChannelError::TooManyHandles(_)) => -90,
+        Err(e) => map_channel_err(e),
     }
-
-    // Install transferred handles under brief PROCESS_CAP_TABLES lock, rolling back on -EMFILE.
-    let data_len = pkt.data.len() as u32;
-    let mut installed = [HandleId::null(); 4];
-    let mut installed_cnt = 0usize;
-    let pkt_data = pkt.data;
-    if !pkt.transferred.is_empty() {
-        let mut map = PROCESS_CAP_TABLES.lock();
-        let tbl = map.entry(owner).or_insert_with(HandleTable::new);
-        if tbl.len().saturating_add(pkt.transferred.len()) > MAX_HANDLES_PER_PROCESS {
-            drop(map);
-            ch.push_front_rollback(MessagePacket::with_transferred(pkt_data, pkt.transferred));
-            return -24; // -EMFILE
-        }
-        for th in pkt.transferred {
-            match tbl.try_install_transferred(th) {
-                Ok(hid) => {
-                    installed[installed_cnt] = hid;
-                    installed_cnt += 1;
-                }
-                Err(_) => {
-                    let mut restored = Vec::new();
-                    for h in installed.iter().take(installed_cnt) {
-                        if let Ok(ent) = tbl.remove(*h) {
-                            restored.push(TransferredHandle {
-                                object: Arc::clone(ent.object()),
-                                rights: ent.rights(),
-                            });
-                        }
-                    }
-                    drop(map);
-                    ch.push_front_rollback(MessagePacket::with_transferred(pkt_data, restored));
-                    return -24; // -EMFILE
-                }
-            }
-        }
-    }
-
-    // Write descriptor reply outside all locks; if -EFAULT, reclaim installed handles and re-queue packet.
-    if let Err(err) = write_chan_msg_reply(desc_ptr, data_len, desc.data_cap, &installed[..installed_cnt]) {
-        let mut restored = Vec::new();
-        if installed_cnt > 0 {
-            let mut map = PROCESS_CAP_TABLES.lock();
-            if let Some(tbl) = map.get_mut(&owner) {
-                for h in installed.iter().take(installed_cnt) {
-                    if let Ok(ent) = tbl.remove(*h) {
-                        restored.push(TransferredHandle {
-                            object: Arc::clone(ent.object()),
-                            rights: ent.rights(),
-                        });
-                    }
-                }
-            }
-        }
-        ch.push_front_rollback(MessagePacket::with_transferred(pkt_data, restored));
-        return err;
-    }
-    0
 }
 
 pub(super) fn cmd_svc_register(owner: u64, name_ptr: u64, name_len: usize) -> i64 {
@@ -278,8 +199,7 @@ pub(super) fn cmd_svc_register(owner: u64, name_ptr: u64, name_len: usize) -> i6
         Ok(l) => l,
         Err(e) => return map_svc_err(e),
     };
-    let mut map = PROCESS_CAP_TABLES.lock();
-    let tbl = map.entry(owner).or_insert_with(HandleTable::new);
+    let mut tbl = table(owner).lock();
     match tbl.try_insert(
         listener as Arc<dyn KernelObject>,
         Rights::READ | Rights::WRITE | Rights::TRANSFER,
@@ -292,8 +212,7 @@ pub(super) fn cmd_svc_register(owner: u64, name_ptr: u64, name_len: usize) -> i6
 pub(super) fn cmd_svc_accept(owner: u64, listener_raw: u64, out_pid_ptr: u64) -> i64 {
     let cid = crate::vfs::get_process_container_id(ostd::scheduler::active_slot());
     let listener_obj = {
-        let mut map = PROCESS_CAP_TABLES.lock();
-        let tbl = map.entry(owner).or_insert_with(HandleTable::new);
+        let tbl = table(owner).lock();
         let entry = match tbl.get(HandleId::from_raw(listener_raw as u32), Rights::READ) {
             Ok(e) => e,
             Err(e) => return map_handle_err(e),
@@ -317,24 +236,14 @@ pub(super) fn cmd_svc_accept(owner: u64, listener_raw: u64, out_pid_ptr: u64) ->
             return e;
         }
     }
-    let Some((srv_ch, peer_pid)) = listener.try_accept() else {
-        return -11; // -EAGAIN
-    };
-    if out_pid_ptr != 0 && write_user_bytes(out_pid_ptr, &peer_pid.to_le_bytes()).is_err() {
-        listener.push_front_rollback((srv_ch, peer_pid));
-        return -14; // -EFAULT (connection preserved)
-    }
-    let mut map = PROCESS_CAP_TABLES.lock();
-    let tbl = map.entry(owner).or_insert_with(HandleTable::new);
-    let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER | Rights::DUPLICATE;
-    match tbl.try_insert(Arc::clone(&srv_ch) as Arc<dyn KernelObject>, rights) {
-        Ok(hid) => hid.raw() as i64,
-        Err(e) => {
-            drop(map);
-            listener.push_front_rollback((srv_ch, peer_pid));
-            map_handle_err(e)
+    listener.accept_with(|srv_ch, peer_pid| {
+        if out_pid_ptr != 0 {
+            write_user_bytes(out_pid_ptr, &peer_pid.to_le_bytes()).map_err(|_| -14i64)?;
         }
-    }
+        let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER | Rights::DUPLICATE;
+        table(owner).lock().try_insert(srv_ch, rights)
+            .map(|id| id.raw() as i64).map_err(map_handle_err)
+    }).unwrap_or(Err(-11)).unwrap_or_else(|e| e)
 }
 
 pub(super) fn cmd_svc_connect(owner: u64, name_ptr: u64, name_len: usize) -> i64 {
@@ -356,8 +265,7 @@ pub(super) fn cmd_svc_connect(owner: u64, name_ptr: u64, name_len: usize) -> i64
         Ok(c) => c,
         Err(e) => return map_svc_err(e),
     };
-    let mut map = PROCESS_CAP_TABLES.lock();
-    let tbl = map.entry(owner).or_insert_with(HandleTable::new);
+    let mut tbl = table(owner).lock();
     let rights = Rights::READ | Rights::WRITE | Rights::TRANSFER | Rights::DUPLICATE;
     match tbl.try_insert(cli_ch as Arc<dyn KernelObject>, rights) {
         Ok(hid) => hid.raw() as i64,

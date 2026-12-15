@@ -15,6 +15,7 @@ pub mod process;
 pub mod service;
 pub mod thread;
 pub mod vmo;
+mod vmo_quota;
 
 pub use capability::{
     CapabilityFlags, CAP_ALL, CAP_FS_READ, CAP_FS_RO, CAP_FS_RW, CAP_FS_WRITE, CAP_GUI, CAP_NET,

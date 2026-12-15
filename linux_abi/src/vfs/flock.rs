@@ -60,20 +60,24 @@ impl FileKey {
     }
 }
 
-/// Upgrades lock keys and open FD cluster caches when a 0-byte FAT32 file acquires its first cluster (`L12-19`).
-pub(crate) fn upgrade_fat32_key(vol_idx: u32, path: &str, new_cluster: u32) {
-    if new_cluster < 2 {
-        return;
-    }
-    let upper = path.to_ascii_uppercase();
-    let old_key = FileKey::Fat32Zero(vol_idx, upper);
-    let new_key = FileKey::Fat32(vol_idx, new_cluster);
+/// Serialize both first allocation and truncate-to-zero with flock, fcntl and close.
+pub(crate) fn rekey_fat32(vol_idx: u32, path: &str, old: u32, new_cluster: u32) {
+    if old == new_cluster { return; }
+    let key = |cluster| if cluster >= 2 {
+        FileKey::Fat32(vol_idx, cluster)
+    } else {
+        FileKey::Fat32Zero(vol_idx, path.to_ascii_uppercase())
+    };
+    let (old_key, new_key) = (key(old), key(new_cluster));
+    let generation = super::page_cache::fat_path_generation(path);
     let tables = PROCESS_FD_MAP.lock();
+    let mut locks = FLOCKS.lock();
+    let mut plocks = POSIX_LOCKS.lock();
     for table in tables.values() {
         for node in table.values() {
             if node.fat32_vol == Some(vol_idx) && node.path.eq_ignore_ascii_case(path) {
                 if let Some(ref c) = node.fat32_cluster {
-                    if c.load(core::sync::atomic::Ordering::Acquire) < 2 {
+                    if generation.is_some_and(|g| node.matches_fat_generation(g)) {
                         c.store(new_cluster, core::sync::atomic::Ordering::Release);
                     }
                 }
@@ -81,7 +85,6 @@ pub(crate) fn upgrade_fat32_key(vol_idx: u32, path: &str, new_cluster: u32) {
         }
     }
     {
-        let mut locks = FLOCKS.lock();
         for entry in locks.iter_mut().flatten() {
             if entry.file == old_key {
                 entry.file = new_key.clone();
@@ -89,7 +92,6 @@ pub(crate) fn upgrade_fat32_key(vol_idx: u32, path: &str, new_cluster: u32) {
         }
     }
     {
-        let mut plocks = POSIX_LOCKS.lock();
         for entry in plocks.iter_mut() {
             if entry.file == old_key {
                 entry.file = new_key.clone();
@@ -364,8 +366,7 @@ pub fn sys_fcntl_lock(fd: u64, cmd: u64, flock_ptr: u64) -> SyscallAction {
         Ok(r) => r,
         Err(e) => return SyscallAction::Continue(e as u64),
     };
-    let (file, start, end, access) = (
-        FileKey::from_node(&node),
+    let (start, end, access) = (
         range.0,
         range.1,
         node.status_flags() & 3,
@@ -384,6 +385,7 @@ pub fn sys_fcntl_lock(fd: u64, cmd: u64, flock_ptr: u64) -> SyscallAction {
         let want_excl = l_type == F_WRLCK;
         let conflict = {
             let locks = POSIX_LOCKS.lock();
+            let file = FileKey::from_node(&node);
             locks
                 .iter()
                 .find(|e| {
@@ -418,6 +420,7 @@ pub fn sys_fcntl_lock(fd: u64, cmd: u64, flock_ptr: u64) -> SyscallAction {
 
     let (result, released) = {
         let mut locks = POSIX_LOCKS.lock();
+        let file = FileKey::from_node(&node);
         if l_type == F_UNLCK {
             let changed = subtract_owner_range(&mut locks, &file, owner_pid, start, end);
             (Ok(()), changed)

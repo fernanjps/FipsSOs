@@ -74,9 +74,10 @@ pub fn open_fat32_direct(
                 if (flags & O_ACCMODE) == 0 {
                     return Err(-13); // -EACCES
                 }
-                crate::fat32::truncate_file(path, 0).map_err(map_fat32_err)?;
-                super::page_cache::invalidate_fat_path(path);
-                (0usize, 0u32, vidx)
+                let first = crate::fat32::truncate_file(path, 0).map_err(map_fat32_err)?;
+                super::page_cache::resize_fat(path, 0);
+                super::flock::rekey_fat32(vidx as u32, path, first_clus, first);
+                (0usize, first, vidx)
             } else {
                 (size, first_clus, vidx)
             }
@@ -175,13 +176,8 @@ pub fn write_fat32_node(node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i
         node.seek_to(off.saturating_add(w));
         node.file_size = new_size;
     }
-    if prev_cluster < 2 && first_clus >= 2 {
-        if let Some(ref c) = node.fat32_cluster {
-            c.store(first_clus, Ordering::Release);
-        }
-        if let Some(vol_idx) = node.fat32_vol {
-            super::flock::upgrade_fat32_key(vol_idx, &node.path, first_clus);
-        }
+    if let Some(vol) = node.fat32_vol {
+        super::flock::rekey_fat32(vol, &node.path, prev_cluster, first_clus);
     }
     Ok(w)
 }
@@ -193,39 +189,19 @@ pub fn truncate_fat32_node(node: &VfsDeviceNode, new_len: usize) -> Result<(), i
     if node.stale_fat_path() {
         return Err(-116); // -ESTALE
     }
-    let prev_cluster = node
-        .fat32_cluster
-        .as_ref()
-        .map_or(0, |c| c.load(Ordering::Acquire));
-    let first_clus = crate::fat32::truncate_file(&node.path, new_len).map_err(map_fat32_err)?;
-    super::page_cache::invalidate_fat_path(&node.path);
-    if let (Some(gen), Some(current)) = (
-        &node.fat_generation,
-        super::page_cache::fat_path_generation(&node.path),
-    ) {
-        gen.store(current, Ordering::Release);
-    }
-    if let Some(ref c) = node.fat32_cluster {
-        c.store(first_clus, Ordering::Release);
-    }
-    if prev_cluster < 2 && first_clus >= 2 {
-        if let Some(vol_idx) = node.fat32_vol {
-            super::flock::upgrade_fat32_key(vol_idx, &node.path, first_clus);
-        }
-    }
+    resize_locked(&node.path, new_len)
+}
+
+fn resize_locked(path: &str, new_len: usize) -> Result<(), i64> {
+    let (_, old_len, old, vol) = crate::fat32::stat_entry(path).ok_or(-2i64)?;
+    let first = crate::fat32::truncate_file(path, new_len).map_err(map_fat32_err)?;
+    super::page_cache::resize_fat(path, old_len.min(new_len));
+    super::flock::rekey_fat32(vol as u32, path, old, first);
     Ok(())
 }
 
-/// Trunca o extiende un archivo FAT32 por ruta (`truncate`).
 pub fn truncate_fat32_path(path: &str, new_len: usize) -> Result<(), i64> {
     crate::container_log::check_size(path, new_len)?;
     let _io = super::page_cache::lock_fat_io();
-    let first_clus = crate::fat32::truncate_file(path, new_len).map_err(map_fat32_err)?;
-    super::page_cache::invalidate_fat_path(path);
-    if first_clus >= 2 {
-        if let Some(vol_idx) = crate::fat32::volume_index_for_path(path) {
-            super::flock::upgrade_fat32_key(vol_idx as u32, path, first_clus);
-        }
-    }
-    Ok(())
+    resize_locked(path, new_len)
 }

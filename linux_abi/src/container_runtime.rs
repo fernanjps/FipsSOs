@@ -248,10 +248,10 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             // Atomically confine root/cwd/hostname, close inherited host FDs (>2), and purge CapTable (L12-30).
             let closed_fds =
                 crate::vfs::attach_process_to_container(slot, id, root_path, hostname);
-            drop(_vm);
-            crate::syscall::finish_orphan_nodes(closed_fds);
             crate::syscall::cap_sys::clear_slot_caps(slot);
             crate::container::refresh_current_container_pages();
+            drop(_vm);
+            crate::syscall::finish_orphan_nodes(closed_fds);
             0
         }
         _ => -22,

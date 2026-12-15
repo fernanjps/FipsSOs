@@ -204,16 +204,11 @@ impl CapabilityVfs {
                     return Err(-13i64); // -EACCES
                 }
                 let entry = self.handle_table.get(meta.handle, Rights::WRITE).map_err(|_| -13i64)?;
-                if let Ok(vmo) = entry.as_vmo() {
-                    let old_pages = vmo.size_bytes().div_ceil(4096);
-                    vmo.shrink_paged_len(INITIAL_RAM_FILE_BYTES);
-                    let new_pages = vmo.size_bytes().div_ceil(4096);
-                    if !path.starts_with("/disk/") && old_pages > new_pages {
-                        crate::container::uncharge_extra_cgroup_pages(old_pages - new_pages);
-                    }
-                }
                 if path.starts_with("/disk/") {
                     crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
+                }
+                if let Ok(vmo) = entry.as_vmo() {
+                    vmo.shrink_paged_len(INITIAL_RAM_FILE_BYTES);
                 }
                 meta.file_size = 0;
                 if let Some(reg) = self.registered_files.get_mut(&path) {
@@ -274,6 +269,9 @@ impl CapabilityVfs {
             };
             if path.starts_with("/disk/") {
                 crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
+            }
+            if is_ram_file {
+                crate::container::record_vmo_charge(&file_vmo, 0);
             }
             let file_handle = self.handle_table.insert(
                 Arc::clone(&file_vmo) as Arc<dyn KernelObject>,

@@ -33,6 +33,7 @@ pub(super) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) ->
 
     if planned_delta > 0 && crate::container::charge_extra_cgroup_pages(planned_delta).is_ok() {
         if vmo.ensure_paged_len(write_end).is_ok() {
+            crate::container::record_vmo_charge(vmo, old_pages);
             let actual_delta = vmo.size_bytes().div_ceil(4096).saturating_sub(old_pages);
             if planned_delta > actual_delta {
                 crate::container::uncharge_extra_cgroup_pages(planned_delta - actual_delta);
@@ -51,6 +52,7 @@ pub(super) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) ->
         }
         return Err(-12i64);
     }
+    crate::container::record_vmo_charge(vmo, old_pages);
     Ok(())
 }
 
@@ -154,16 +156,11 @@ impl CapabilityVfs {
             }
         });
         let removed = removed_meta.is_some() || !dev_handles.is_empty();
-        let is_ram = !norm.starts_with("/disk/");
-        let mut freed_pages = 0usize;
         if let Some(meta) = removed_meta {
-            freed_pages = freed_pages.saturating_add(self.release_handle_if_unused(meta.handle));
+            self.release_handle_if_unused(meta.handle);
         }
         for handle in dev_handles {
-            freed_pages = freed_pages.saturating_add(self.release_handle_if_unused(handle));
-        }
-        if is_ram && freed_pages > 0 {
-            crate::container::uncharge_extra_cgroup_pages(freed_pages);
+            self.release_handle_if_unused(handle);
         }
         removed
     }
@@ -251,7 +248,6 @@ impl CapabilityVfs {
             .map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
         let is_ram = !node_path.starts_with("/disk/");
-        let old_pages = vmo.size_bytes().div_ceil(4096);
         grow_ram_vmo_charged(vmo, new_len, is_ram)?;
         if new_len > old_len {
             let mut off = old_len;
@@ -270,10 +266,6 @@ impl CapabilityVfs {
                 off += take;
             }
             vmo.shrink_paged_len(new_len);
-            let new_pages = vmo.size_bytes().div_ceil(4096);
-            if is_ram && old_pages > new_pages {
-                crate::container::uncharge_extra_cgroup_pages(old_pages - new_pages);
-            }
         }
         self.shared_vmo_state
             .insert(handle_raw.raw(), (new_len, true));
@@ -335,7 +327,6 @@ impl CapabilityVfs {
             let entry = self.handle_table.get(meta_handle, Rights::WRITE).map_err(|_| -13i64)?;
             let vmo = entry.as_vmo().map_err(|_| -19i64)?;
             let is_ram = !norm.starts_with("/disk/");
-            let old_pages = vmo.size_bytes().div_ceil(4096);
             grow_ram_vmo_charged(vmo, new_len, is_ram)?;
             let zero_chunk = [0u8; 512];
             if new_len > meta.file_size {
@@ -353,10 +344,6 @@ impl CapabilityVfs {
                     off += take;
                 }
                 vmo.shrink_paged_len(new_len);
-                let new_pages = vmo.size_bytes().div_ceil(4096);
-                if is_ram && old_pages > new_pages {
-                    crate::container::uncharge_extra_cgroup_pages(old_pages - new_pages);
-                }
             }
             meta.file_size = new_len;
             if norm.starts_with("/disk/") {

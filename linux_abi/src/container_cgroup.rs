@@ -53,6 +53,8 @@ impl AtomicCgroupSlot {
         loop {
             let cur = self.packed_pages.load(Ordering::Acquire);
             let (vm, extra) = Self::unpack(cur);
+            let field = if into_extra { extra } else { vm };
+            if delta > u64::from(u32::MAX) - field { return Err(-12); }
             let next_total = vm.saturating_add(extra).saturating_add(delta);
             if limit > 0 && next_total > limit {
                 return Err(-12); // -ENOMEM
@@ -91,9 +93,10 @@ impl AtomicCgroupSlot {
         }
     }
 
-    pub fn sync_vm_pages(&self, live_vm: u64) -> u64 {
+    pub fn sync_vm_pages(&self, measure: impl Fn() -> (u64, u32)) -> (u64, u32) {
         loop {
             let cur = self.packed_pages.load(Ordering::Acquire);
+            let (live_vm, pids) = measure();
             let (_, extra) = Self::unpack(cur);
             let next = Self::pack(live_vm, extra);
             if self
@@ -103,7 +106,7 @@ impl AtomicCgroupSlot {
             {
                 let total = live_vm.saturating_add(extra);
                 self.peak_pages.fetch_max(total, Ordering::AcqRel);
-                return total;
+                return (total, pids);
             }
         }
     }
@@ -125,7 +128,7 @@ static CGROUP_SLOTS: [AtomicCgroupSlot; MAX_CONTAINERS] =
 static SLOT_CIDS: [AtomicU32; MAX_SLOTS] = [const { AtomicU32::new(0) }; MAX_SLOTS];
 
 /// Lock-free ISR-safe ring buffer for deferred container process exits (`((cid << 32) | exit_code)`).
-const EXIT_RING_CAP: usize = 64;
+const EXIT_RING_CAP: usize = MAX_SLOTS;
 static DEFERRED_EXITS: [AtomicU64; EXIT_RING_CAP] = [const { AtomicU64::new(0) }; EXIT_RING_CAP];
 
 #[inline]
@@ -211,16 +214,23 @@ pub fn uncharge_extra_pages_for(cid: u32, pages: usize) {
 }
 
 /// Syncs the `vm_pages` component of `cid` to live CR3 count while preserving `extra_pages`.
-pub fn sync_live_vm_pages(cid: u32, live_vm: u64) -> (u64, u64) {
+pub fn reconcile_usage(cid: u32, measure: impl Fn() -> (u64, u32)) -> (u64, u64, u32) {
     if let Some(cg) = find_cg(cid) {
-        let total = cg.sync_vm_pages(live_vm);
-        (total, cg.peak_pages())
+        // Retry the measurement if a fault or a RAM charge raced the page walk.
+        let (total, pids) = cg.sync_vm_pages(measure);
+        (total, cg.peak_pages(), pids)
     } else {
-        (live_vm, live_vm)
+        let (live, pids) = measure();
+        (live, live, pids)
     }
 }
 
-/// Returns `(total_pages, peak_pages)` from the lock-free atomic counters for `cid`.
+#[cfg(test)]
+pub fn sync_live_vm_pages(cid: u32, live_vm: u64) -> (u64, u64) {
+    let (total, peak, _) = reconcile_usage(cid, || (live_vm, 0));
+    (total, peak)
+}
+
 pub fn snapshot_usage(cid: u32) -> Option<(u64, u64)> {
     find_cg(cid).map(|cg| (cg.total_pages(), cg.peak_pages()))
 }

@@ -34,6 +34,8 @@
 #define FIPS_CAP_CLOSE            8L
 #define FIPS_CAP_COUNT            9L
 #define FIPS_CAP_CREATE_PAGED_VMO 10L
+#define FIPS_CAP_MAP_VMO          11L
+#define FIPS_CAP_UNMAP_VMO        12L
 #define FIPS_CAP_CHAN_MSG_SEND    13L
 #define FIPS_CAP_CHAN_MSG_RECV    14L
 #define FIPS_CAP_SVC_REGISTER     15L
@@ -110,6 +112,21 @@ static int test_1_fat32_direct_flock_lfn(void) {
     int fd = open(big_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
     if (fd < 0) return fail("open FAT32 256 KiB file failed", fd);
 
+    if (flock(fd, LOCK_EX | LOCK_NB)) return fail("lock before first allocation", errno);
+    int peer = open(big_path, O_RDWR);
+    if (peer < 0 || pwrite(peer, "xyz", 3, 4095) != 3)
+        return fail("unaligned first allocation", errno);
+    int later = open(big_path, O_RDWR);
+    if (later < 0 || flock(later, LOCK_EX | LOCK_NB) != -1 || errno != EAGAIN)
+        return fail("lost flock on first cluster promotion", errno);
+    char edge[6];
+    if (ftruncate(peer, 4096) || ftruncate(peer, 4099) ||
+        pread(fd, edge, sizeof edge, 4093) != 6 || memcmp(edge, "\0\0x\0\0\0", 6))
+        return fail("truncate and zero extension", errno);
+    if (ftruncate(peer, 0) || flock(later, LOCK_EX | LOCK_NB) != -1 || errno != EAGAIN)
+        return fail("lost flock on zero truncate", errno);
+    close(peer);
+    close(later);
     uint8_t chunk[4096];
     for (size_t off = 0; off < BIG_FILE_BYTES; off += sizeof(chunk)) {
         for (size_t i = 0; i < sizeof(chunk); i++) {
@@ -143,6 +160,12 @@ static int test_1_fat32_direct_flock_lfn(void) {
         }
     }
 
+    unsigned char *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (shared == MAP_FAILED) return fail("FAT32 mmap", errno);
+    shared[17] = 42;
+    if (pread(fd, edge, 1, 17) != 1 || edge[0] != 42 ||
+        pwrite(fd, "q", 1, 17) != 1 || shared[17] != 'q' || munmap(shared, 4096))
+        return fail("FAT32 direct I/O and MAP_SHARED coherence", errno);
     /* Cross-process flock() exclusion on FAT32 */
     if (flock(fd, LOCK_EX) != 0) {
         close(fd);
@@ -295,7 +318,14 @@ static int test_2_procfs_evdev_blockdev(void) {
     int evfd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
     if (evfd < 0) return fail("open /dev/input/event0 failed", evfd);
     int grab1 = ioctl(evfd, EVIOCGRAB_REQ, (unsigned long)1);
+    int second = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+    if (second < 0 || ioctl(second, EVIOCGRAB_REQ, 1UL) != -1 || errno != EBUSY)
+        return fail("second evdev grab", errno);
+    close(second);
     int grab0 = ioctl(evfd, EVIOCGRAB_REQ, (unsigned long)0);
+    int invalid_clock = -1;
+    if (ioctl(evfd, EVIOCSCLOCKID_REQ, &invalid_clock) != -1 || errno != EINVAL)
+        return fail("invalid evdev clock", errno);
     int clk_id = 1; /* CLOCK_MONOTONIC */
     int clk_rc = ioctl(evfd, EVIOCSCLOCKID_REQ, &clk_id);
     close(evfd);
@@ -494,6 +524,11 @@ static int test_4_cap_ipc_lossless_recv(void) {
     rdesc.data_cap = (uint32_t)sizeof(small_buf);
     long r_small = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CHAN_MSG_RECV, (long)pair[1], (long)&rdesc, 0, 0, 0);
 
+    rdesc.data_ptr = UINT64_MAX;
+    rdesc.data_cap = 32;
+    long fault = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CHAN_MSG_RECV, (long)pair[1], (long)&rdesc, 0, 0, 0);
+    if (fault != -EFAULT) return fail("CHAN_MSG_RECV invalid destination", fault);
+
     /* Subsequent receive with 64-byte buffer MUST recover the exact intact 32-byte payload */
     char full_buf[64];
     memset(full_buf, 0, sizeof(full_buf));
@@ -518,6 +553,21 @@ static int test_4_cap_ipc_lossless_recv(void) {
     return 0;
 }
 
+static int test_partial_vmo_unmap(void) {
+    long h = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CREATE_PAGED_VMO, 12288,
+                     RIGHT_READ | RIGHT_WRITE | (1UL << 3), 0, 0, 0);
+    if (h < 0) return fail("create 3-page VMO", h);
+    long base = raw_sc6(SYS_FIPS_CAP, FIPS_CAP_MAP_VMO, h, PROT_READ | PROT_WRITE, 0, 12288, 0);
+    if (base < 0) return fail("map 3-page VMO", base);
+    if (munmap((void *)(base + 4096), 4096) ||
+        raw_sc6(SYS_FIPS_CAP, FIPS_CAP_UNMAP_VMO, base, 12288, 0, 0, 0) != -EINVAL ||
+        raw_sc6(SYS_FIPS_CAP, FIPS_CAP_UNMAP_VMO, base, 4096, 0, 0, 0) ||
+        raw_sc6(SYS_FIPS_CAP, FIPS_CAP_UNMAP_VMO, base + 8192, 4096, 0, 0, 0) ||
+        raw_sc6(SYS_FIPS_CAP, FIPS_CAP_CLOSE, h, 0, 0, 0, 0))
+        return fail("partial VMO munmap fragments", errno);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--hold") == 0) {
         struct timespec ts = {0, 100 * 1000 * 1000L};
@@ -532,6 +582,7 @@ int main(int argc, char **argv) {
     if (test_1_fat32_direct_flock_lfn() != 0) return 1;
     if (test_2_procfs_evdev_blockdev() != 0) return 1;
     if (test_3_containers_cgroup_isolation() != 0) return 1;
+    if (test_partial_vmo_unmap()) return 1;
     if (test_4_cap_ipc_lossless_recv() != 0) return 1;
     printf("[v913_probe] ALL_PASS\n");
     fflush(stdout);

@@ -222,16 +222,16 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
                 root_path.clone(),
                 hostname,
             );
+            crate::syscall::cap_sys::clear_slot_caps(slot);
+            crate::container::refresh_current_container_pages();
             drop(_vm);
             crate::syscall::finish_orphan_nodes(closed_fds);
-            crate::syscall::cap_sys::clear_slot_caps(slot);
             if detached {
                 ostd::scheduler::set_slot_auto_reap(slot, true);
             }
             if crate::ext2::split_ext2_path(&root_path).is_some() {
                 crate::vfs::sync_single_ext2_container_resolv(&root_path);
             }
-            crate::container::refresh_current_container_pages();
             0
         }
         CTR_OP_FINISH => {

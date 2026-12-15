@@ -6,7 +6,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use kernel_objects::{max_paged_vmo_bytes, HandleId, HandleTable, KernelObject, Rights, Vmo, VmoUsage};
+use kernel_objects::{max_paged_vmo_bytes, HandleId, KernelObject, Rights, Vmo, VmoUsage};
 use ostd::arch::syscall::write_user_bytes;
 use ostd::mm::{
     unmap_user_pages_checked,
@@ -15,7 +15,7 @@ use ostd::mm::{
 };
 use ostd::sync::SpinLock;
 
-use super::cap_sys::{map_handle_err, PROCESS_CAP_TABLES};
+use super::cap_sys::{map_handle_err, table};
 
 const PROT_WRITE: u64 = 0x2;
 const PROT_EXEC: u64 = 0x4;
@@ -45,14 +45,31 @@ pub fn on_munmap_range(cr3: VmSpaceToken, addr: u64, len: usize) {
         return;
     };
     let mut maps = VMO_MAPPINGS.lock();
-    maps.retain(|m| {
-        if m.cr3 != cr3 {
-            return true;
+    // A contiguous hole can split at most one mapping. Never leave a stale
+    // capability range spanning an address which has been returned to userspace.
+    let mut right = None;
+    maps.retain_mut(|m| {
+        let end = m.vaddr + m.len as u64;
+        if m.cr3 != cr3 || m.vaddr >= unmap_end || end <= addr { return true; }
+        if m.vaddr < addr {
+            if end > unmap_end {
+                right = Some(VmoMappingEntry {
+                    vaddr: unmap_end, len: (end - unmap_end) as usize, ..*m
+                });
+            }
+            m.len = (addr - m.vaddr) as usize;
+            true
+        } else if end > unmap_end {
+            m.vaddr = unmap_end;
+            m.len = (end - unmap_end) as usize;
+            true
+        } else {
+            false
         }
-        let m_end = m.vaddr.saturating_add(m.len as u64);
-        // Keep only non-overlapping entries.
-        m_end <= addr || m.vaddr >= unmap_end
     });
+    if let Some(fragment) = right {
+        maps.push(fragment);
+    }
 }
 
 pub(super) fn cmd_create_paged_vmo(owner: u64, size_bytes: usize, rights_raw: u64) -> i64 {
@@ -71,16 +88,12 @@ pub(super) fn cmd_create_paged_vmo(owner: u64, size_bytes: usize, rights_raw: u6
             return -12; // -ENOMEM
         }
     };
+    crate::container::record_vmo_charge(&vmo, 0);
     let rights = Rights::from_bits_truncate(rights_raw as u32);
-    let mut map = PROCESS_CAP_TABLES.lock();
-    let tbl = map.entry(owner).or_insert_with(HandleTable::new);
+    let mut tbl = table(owner).lock();
     match tbl.try_insert(vmo as Arc<dyn KernelObject>, rights) {
         Ok(hid) => hid.raw() as i64,
-        Err(e) => {
-            drop(map);
-            crate::container::uncharge_extra_cgroup_pages(pages);
-            map_handle_err(e)
-        }
+        Err(e) => map_handle_err(e),
     }
 }
 
@@ -98,10 +111,9 @@ pub(super) fn cmd_map_vmo(owner: u64, vmo_raw: u64, prot: u64, offset: usize, le
     } else {
         Rights::MAP | Rights::READ
     };
-    // Clone Arc<dyn KernelObject> under PROCESS_CAP_TABLES and release lock before VM operations.
+    // Clone Arc<dyn KernelObject> under the owner lock and release lock before VM operations.
     let obj = {
-        let mut map = PROCESS_CAP_TABLES.lock();
-        let tbl = map.entry(owner).or_insert_with(HandleTable::new);
+        let tbl = table(owner).lock();
         let entry = match tbl.get(HandleId::from_raw(vmo_raw as u32), req_rights) {
             Ok(e) => e,
             Err(e) => return map_handle_err(e),
@@ -128,6 +140,7 @@ pub(super) fn cmd_map_vmo(owner: u64, vmo_raw: u64, prot: u64, offset: usize, le
     if let Err(e) = crate::container::check_and_reserve_cgroup_pages(aligned_len / PAGE_SIZE) {
         return e;
     }
+    let _usage = crate::container::RefreshVmOnDrop;
     let mapped_res = if let Some(frames) = vmo.paged_frames() {
         let start_pg = offset / PAGE_SIZE;
         let end_pg = start_pg + (aligned_len / PAGE_SIZE);
@@ -155,7 +168,6 @@ pub(super) fn cmd_map_vmo(owner: u64, vmo_raw: u64, prot: u64, offset: usize, le
         len: aligned_len,
     });
     drop(maps);
-    crate::container::refresh_current_container_pages();
     vaddr as i64
 }
 
@@ -168,17 +180,9 @@ pub(super) fn cmd_unmap_vmo(owner: u64, vaddr: u64, len: usize) -> i64 {
     };
     let _vm = crate::vfs::page_cache::lock_vm_operations();
     let cr3 = ostd::mm::active_vm_space_token();
-    let found = {
-        let mut maps = VMO_MAPPINGS.lock();
-        if let Some(pos) = maps.iter().position(|m| {
-            m.owner_slot == owner && m.cr3 == cr3 && m.vaddr == vaddr && m.len == aligned_len
-        }) {
-            maps.remove(pos);
-            true
-        } else {
-            false
-        }
-    };
+    let found = VMO_MAPPINGS.lock().iter().any(|m| {
+        m.owner_slot == owner && m.cr3 == cr3 && m.vaddr == vaddr && m.len == aligned_len
+    });
     if !found {
         return -22; // -EINVAL
     }
@@ -187,6 +191,7 @@ pub(super) fn cmd_unmap_vmo(owner: u64, vaddr: u64, len: usize) -> i64 {
         Ok(false) => -5, // hardware invalidation timed out; frames were quarantined
         Err(_) => -22,
     };
+    if res != -22 { on_munmap_range(cr3, vaddr, aligned_len); }
     crate::container::refresh_current_container_pages();
     res
 }
@@ -196,8 +201,7 @@ pub(super) fn cmd_vmo_info(owner: u64, vmo_raw: u64, out_size_ptr: u64) -> i64 {
         return -14; // -EFAULT
     }
     let sz = {
-        let mut map = PROCESS_CAP_TABLES.lock();
-        let tbl = map.entry(owner).or_insert_with(HandleTable::new);
+        let tbl = table(owner).lock();
         let entry = match tbl.get(HandleId::from_raw(vmo_raw as u32), Rights::READ | Rights::MAP) {
             Ok(e) => e,
             Err(e) => return map_handle_err(e),

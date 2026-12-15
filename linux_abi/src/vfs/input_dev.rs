@@ -42,6 +42,8 @@ pub fn device_index(path: &str) -> Option<usize> {
 }
 
 /// Every open gets its own cursor. dup and fork hold the same open description.
+static NEXT_READER: AtomicU64 = AtomicU64::new(1);
+
 pub struct InputFile {
     device: usize,
     readable: bool,
@@ -49,7 +51,7 @@ pub struct InputFile {
     cursor: AtomicU64,
     reader: IoMutex<MicePacket>,
     mice_partial: AtomicBool,
-    grabbed: AtomicBool,
+    reader_id: u64,
     clock_id: AtomicU32,
 }
 
@@ -62,7 +64,7 @@ impl InputFile {
             cursor: AtomicU64::new(input_events::current_seq(device)),
             reader: IoMutex::new(MicePacket { bytes: [0; PS2_PACKET_BYTES], offset: PS2_PACKET_BYTES }),
             mice_partial: AtomicBool::new(false),
-            grabbed: AtomicBool::new(false),
+            reader_id: NEXT_READER.fetch_add(1, Ordering::Relaxed),
             clock_id: AtomicU32::new(1), // CLOCK_MONOTONIC default
         }
     }
@@ -81,7 +83,11 @@ impl InputFile {
         }
         let cursor = self.cursor.load(Ordering::Acquire);
         let seq = input_events::current_seq(self.device);
-        let ready = cursor != seq || self.mice_partial.load(Ordering::Acquire);
+        let ready = if self.device == 2 {
+            cursor != seq || self.mice_partial.load(Ordering::Acquire)
+        } else {
+            input_events::read_event(self.device, cursor, self.reader_id).is_some()
+        };
         (if ready { POLLIN } else { 0 }, [seq, 0])
     }
 
@@ -103,9 +109,16 @@ impl InputFile {
         let mut cursor = self.cursor.load(Ordering::Relaxed);
         let mut done = 0;
         for _ in 0..(len / INPUT_EVENT_BYTES).min(MAX_READ_EVENTS) {
-            let Some((next, event)) = input_events::read_event(self.device, cursor) else {
+            let Some((next, mut event)) = input_events::read_event(self.device, cursor, self.reader_id) else {
                 break;
             };
+            // No suspend offset on this platform. BOOTTIME and MONOTONIC coincide.
+            if self.clock_id.load(Ordering::Acquire) == 0 {
+                let offset = ostd::time::realtime_ns().saturating_sub(ostd::time::monotonic_ns());
+                let us = event.tv_usec + (offset / 1000) as i64;
+                event.tv_sec += us / 1_000_000;
+                event.tv_usec = us % 1_000_000;
+            }
             let written = addr.checked_add(done as u64)
                 .is_some_and(|dst| write_user_bytes(dst, &event.to_bytes()).is_ok());
             if !written {
@@ -178,7 +191,7 @@ impl InputFile {
         let req = request as u32;
         if req == EVIOCGRAB {
             // Linux ABI passes EVIOCGRAB arg as a scalar integer (0 = ungrab, non-zero = grab).
-            self.grabbed.store(arg != 0, Ordering::Release);
+            input_events::set_grab(self.device, self.reader_id, arg != 0)?;
             return Ok(0);
         }
         if req == EVIOCSCLOCKID {
@@ -289,4 +302,12 @@ fn copy_query(dst: u64, data: &[u8], size: usize) -> Result<u64, i64> {
         write_user_bytes(dst, &data[..bytes]).map_err(|_| -14i64)?;
     }
     Ok(bytes as u64)
+}
+
+impl Drop for InputFile {
+    fn drop(&mut self) {
+        if self.device != 2 {
+            let _ = input_events::set_grab(self.device, self.reader_id, false);
+        }
+    }
 }

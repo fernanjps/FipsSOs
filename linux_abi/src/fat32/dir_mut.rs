@@ -12,7 +12,7 @@ use super::dir_walk::{
 };
 use super::fat_table::{
     allocate_cluster, collect_chain, ensure_chain_len, free_chain, truncate_chain, write_fat_entry,
-    FAT32_EOC_WRITE, FAT32_FREE,
+    FAT32_EOC_WRITE,
 };
 use super::lfn::{
     build_83_record, build_lfn_records, build_short_name_83, current_dos_date_time,
@@ -66,6 +66,8 @@ fn write_slot_records(
     let mut start_slot = find_contiguous_slots(&reusable_before_end, needed);
     let mut crosses_old_end = false;
 
+    let orig_tail = chain.last().copied().ok_or("Directorio padre vacio")?;
+    let mut newly_allocated = Vec::new();
     if start_slot.is_none() {
         let trailing_deleted = reusable_before_end
             .iter()
@@ -74,8 +76,6 @@ fn write_slot_records(
             .count();
         let candidate = old_end - trailing_deleted;
         let end_slot = candidate + needed;
-        let orig_tail = chain.last().copied().ok_or("Directorio padre vacio")?;
-        let mut newly_allocated = Vec::new();
         let zeroed = vec![0u8; bpc];
         while chain.len() * slots_per_clus < end_slot {
             if newly_allocated.len() >= 4 {
@@ -117,31 +117,44 @@ fn write_slot_records(
         (end - 1) / slots_per_clus
     };
 
-    for c_idx in first_c..=last_c {
-        let clus = *chain.get(c_idx).ok_or("Indice de cluster fuera de rango")?;
-        let mut buf = read_cluster(vol, clus)?;
-        let clus_slot_base = c_idx * slots_per_clus;
-        let clus_slot_end = clus_slot_base + slots_per_clus;
+    let mut originals = Vec::new();
+    let result = (|| {
+        for c_idx in first_c..=last_c {
+            let clus = *chain.get(c_idx).ok_or("Indice de cluster fuera de rango")?;
+            let mut buf = read_cluster(vol, clus)?;
+            originals.push((clus, buf.clone()));
+            let clus_slot_base = c_idx * slots_per_clus;
+            let clus_slot_end = clus_slot_base + slots_per_clus;
 
-        let copy_from = start.max(clus_slot_base);
-        let copy_to = end.min(clus_slot_end);
-        for g in copy_from..copy_to {
-            let off = (g - clus_slot_base) * 32;
-            buf[off..off + 32].copy_from_slice(&records[g - start]);
+            let copy_from = start.max(clus_slot_base);
+            let copy_to = end.min(clus_slot_end);
+            for g in copy_from..copy_to {
+                let off = (g - clus_slot_base) * 32;
+                buf[off..off + 32].copy_from_slice(&records[g - start]);
+            }
+            if need_zero_sentinel && end >= clus_slot_base && end < clus_slot_end {
+                let off = (end - clus_slot_base) * 32;
+                buf[off..off + 32].fill(0);
+            }
+            write_cluster(vol, clus, &buf)?;
         }
-        if need_zero_sentinel && end >= clus_slot_base && end < clus_slot_end {
-            let off = (end - clus_slot_base) * 32;
-            buf[off..off + 32].fill(0);
+        Ok(())
+    })();
+    if let Err(e) = result {
+        for (cluster, original) in originals.iter().rev() {
+            write_cluster(vol, *cluster, original)?;
         }
-        write_cluster(vol, clus, &buf)?;
+        rollback_dir_alloc(vol, orig_tail, &newly_allocated);
+        return Err(e);
     }
     Ok(())
 }
 
 fn rollback_dir_alloc(vol: &Fat32Volume, orig_tail: u32, newly_allocated: &[u32]) {
-    let _ = write_fat_entry(vol, orig_tail, FAT32_EOC_WRITE);
-    for &c in newly_allocated {
-        let _ = write_fat_entry(vol, c, FAT32_FREE);
+    if let Some(&first) = newly_allocated.first() {
+        if write_fat_entry(vol, orig_tail, FAT32_EOC_WRITE).is_ok() {
+            let _ = free_chain(vol, first);
+        }
     }
 }
 
@@ -188,8 +201,11 @@ fn update_dir_entry_meta(
     let clus = *chain
         .get(entry_slot / slots_per_clus)
         .ok_or("Slot de entrada fuera de rango")?;
-    let off = (entry_slot % slots_per_clus) * 32;
-    let mut buf = read_cluster(vol, clus)?;
+    let pos = (entry_slot % slots_per_clus) * 32;
+    let lba = cluster_lba(vol, clus)? + (pos / 512) as u64;
+    let off = pos % 512;
+    let mut buf = [0; 512];
+    read_part_sector(&vol.partition, lba, &mut buf)?;
     let (dos_date, dos_time) = current_dos_date_time();
     let hi = (((first_cluster & 0x0FFF_FFFF) >> 16) as u16).to_le_bytes();
     let lo = ((first_cluster & 0xFFFF) as u16).to_le_bytes();
@@ -199,7 +215,7 @@ fn update_dir_entry_meta(
     buf[off + 24..off + 26].copy_from_slice(&dos_date.to_le_bytes());
     buf[off + 26..off + 28].copy_from_slice(&lo);
     buf[off + 28..off + 32].copy_from_slice(&size.to_le_bytes());
-    write_cluster(vol, clus, &buf)
+    write_part_sector(&vol.partition, lba, &buf)
 }
 
 /// Rellena con ceros el rango `[start .. end)` en los clústeres de `chain` sector a sector.
@@ -364,7 +380,7 @@ pub fn truncate_file_size(
         let new_first = if keep == 0 { 0 } else { entry.first_cluster };
         update_dir_entry_meta(vol, parent_dir, &entry, new_first, new_len as u32)?;
         if entry.first_cluster >= 2 {
-            let _ = truncate_chain(vol, entry.first_cluster, keep);
+            truncate_chain(vol, entry.first_cluster, keep)?;
         }
         return Ok(new_first);
     }

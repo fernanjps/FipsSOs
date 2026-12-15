@@ -390,6 +390,29 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
 
 /// Counts live mapped 4 KiB pages (`PTE_PRESENT` or `PTE_PROT_NONE`) in the Lower-Half of `token`.
 pub fn count_user_pages(token: super::VmSpaceToken) -> usize {
+    walk_user_pages(token, |_| {})
+}
+
+/// Count shared fork pages once until a write actually breaks CoW. Keep the
+/// frame numbers private to ostd and allocate scratch space outside page locks.
+pub fn count_unique_user_pages(tokens: &[super::VmSpaceToken]) -> usize {
+    if tokens.len() == 1 { return count_user_pages(tokens[0]); }
+    let upper: usize = tokens.iter().map(|&t| count_user_pages(t)).sum();
+    let mut frames = alloc::vec::Vec::new();
+    if frames.try_reserve_exact(upper).is_err() { return upper; }
+    let mut total = 0;
+    for &token in tokens {
+        total += walk_user_pages(token, |frame| {
+            if frames.len() < frames.capacity() { frames.push(frame); }
+        });
+    }
+    let untracked = total - frames.len();
+    frames.sort_unstable();
+    frames.dedup();
+    untracked + frames.len()
+}
+
+fn walk_user_pages(token: super::VmSpaceToken, mut visit: impl FnMut(u64)) -> usize {
     let spaces = PROCESS_VM_SPACES.lock();
     if !spaces.iter().any(|space| token.matches(space)) {
         return 0;
@@ -440,6 +463,8 @@ pub fn count_user_pages(token: super::VmSpaceToken) -> usize {
                 for &pt_e in pt.iter() {
                     if (pt_e & (PTE_PRESENT | PTE_PROT_NONE)) != 0 {
                         pages += 1;
+                        let frame = pt_e & PTE_ADDR_MASK;
+                        if frame != 0 { visit(frame); }
                     }
                 }
             }

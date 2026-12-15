@@ -129,6 +129,18 @@ pub(super) fn attach_response(
     let Some(index) = server.conns.iter().position(|c| c.sid == sid) else {
         return;
     };
+    let (data, deferred) = if deferred.is_some() {
+        let waiting = server.conns.iter().filter(|conn| {
+            matches!(&conn.phase, Phase::Writing(w) if w.deferred.is_some())
+        }).count();
+        if worker::reserve_deferred(waiting) {
+            (data, deferred)
+        } else {
+            (request::response("503 Service Unavailable", "text/plain", b"Action queue full\n"), None)
+        }
+    } else {
+        (data, None)
+    };
     if let Some(write) = Writing::new(sid, data, deferred) {
         server.conns[index].phase = Phase::Writing(write);
         return;
@@ -194,9 +206,6 @@ pub fn poll_bg_httpd() {
     let mut ready_count = 0usize;
     let mut rejects: [Option<(u64, &'static str)>; MAX_HTTP_CONNS] = [const { None }; MAX_HTTP_CONNS];
     let mut reject_count = 0usize;
-    let mut acknowledged_actions: [Option<DeferredAction>; MAX_HTTP_CONNS] =
-        [const { None }; MAX_HTTP_CONNS];
-    let mut acknowledged_count = 0usize;
     let mut stopped_listener = None;
     let listener_id;
 
@@ -226,7 +235,7 @@ pub fn poll_bg_httpd() {
                             if reject_count < MAX_HTTP_CONNS {
                                 rejects[reject_count] = Some((conn.sid, status));
                                 reject_count += 1;
-                                conn.phase = Phase::Dispatching;
+                                conn.phase = Phase::Dispatching { deadline: tsc_deadline_ms(30_000) };
                                 true
                             } else {
                                 false
@@ -245,7 +254,7 @@ pub fn poll_bg_httpd() {
                                     number: server.requests,
                                 });
                                 ready_count += 1;
-                                conn.phase = Phase::Dispatching;
+                                conn.phase = Phase::Dispatching { deadline: tsc_deadline_ms(30_000) };
                                 true
                             } else {
                                 false
@@ -263,10 +272,7 @@ pub fn poll_bg_httpd() {
                         WriteStep::Done => false,
                         WriteStep::Deferred(action) => {
                             let is_power = matches!(action, DeferredAction::Power(_));
-                            if acknowledged_count < MAX_HTTP_CONNS {
-                                acknowledged_actions[acknowledged_count] = Some(action);
-                                acknowledged_count += 1;
-                            }
+                            worker::enqueue_deferred(action);
                             is_power
                         }
                     },
@@ -277,7 +283,10 @@ pub fn poll_bg_httpd() {
                                     && (!status.is_eof || status.snd_una != status.snd_nxt)
                             })
                     }
-                    Phase::Dispatching => true,
+                    Phase::Dispatching { deadline } => {
+                        !ostd::time::tsc_expired(*deadline)
+                            && tcp::tx_status(conn.sid).is_some_and(|s| s.open_for_write)
+                    }
                 };
                 if !keep {
                     let _ = tcp::close(conn.sid);
@@ -317,10 +326,6 @@ pub fn poll_bg_httpd() {
         attach_response(listener_id, sid, data, None);
     }
 
-    // Hand acknowledged actions and complete HTTP requests to the decoupled worker queue.
-    for action in acknowledged_actions.into_iter().take(acknowledged_count).flatten() {
-        let _ = worker::enqueue_deferred(action);
-    }
     for req in ready_reqs.into_iter().take(ready_count).flatten() {
         let sid = req.sid;
         if !worker::enqueue_request(req) {

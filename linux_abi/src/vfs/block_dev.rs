@@ -248,7 +248,7 @@ pub fn try_unlocked_sock_or_block_rw(
 
     let (btarget, mut off) = block_opt?;
     let acc = pnode.flags & 3;
-    if is_write && acc == 0 {
+    if acc == 3 || (is_write && acc == 0) {
         return Some(-9); // -EBADF (O_RDONLY)
     }
     if !is_write && acc == 1 {

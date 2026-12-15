@@ -79,12 +79,6 @@ pub(super) fn create_dir_resolved(resolved: &str, mode: u64) -> i64 {
         }
         return 0;
     }
-    if resolved.starts_with("/disk/") || resolved == "/disk" {
-        if let Err(e) = crate::diskfs::create_directory(resolved) {
-            ostd::early_println!("[linux_abi::syscall] sys_mkdir error on diskfs: {}", e);
-            return if e.contains("ya existe") { -17 } else { -5 };
-        }
-    }
     let mut vfs = GLOBAL_VFS.lock();
     if vfs.is_directory(resolved)
         || vfs.registered_files.contains_key(resolved)
@@ -101,6 +95,12 @@ pub(super) fn create_dir_resolved(resolved: &str, mode: u64) -> i64 {
         } else {
             -2 // -ENOENT
         };
+    }
+    if resolved.starts_with("/disk/") || resolved == "/disk" {
+        if let Err(e) = crate::diskfs::create_directory(resolved) {
+            ostd::early_println!("[linux_abi::syscall] sys_mkdir error on diskfs: {}", e);
+            return if e.contains("ya existe") { -17 } else { -5 };
+        }
     }
     vfs.add_directory(resolved);
     0
@@ -293,6 +293,7 @@ pub(super) fn unlink_resolved(resolved: &str) -> i64 {
         crate::vfs::page_cache::invalidate_fat_path(resolved);
         return 0;
     }
+    let mut vfs = GLOBAL_VFS.lock();
     if resolved.starts_with("/disk/") {
         if let Err(e) = crate::diskfs::delete_file(resolved) {
             ostd::early_println!("[linux_abi::syscall] Fallo en sys_unlink: {}", e);
@@ -303,7 +304,6 @@ pub(super) fn unlink_resolved(resolved: &str) -> i64 {
         }
     }
 
-    let mut vfs = GLOBAL_VFS.lock();
     if !crate::vfs::links::is_symlink(resolved) && vfs.is_directory(resolved) {
         return -21; // -EISDIR
     }
@@ -361,6 +361,7 @@ pub(super) fn rmdir_resolved(resolved: &str) -> i64 {
         return 0;
     }
 
+    let mut vfs = GLOBAL_VFS.lock();
     if resolved.starts_with("/disk/") {
         if let Err(e) = crate::diskfs::delete_directory(resolved) {
             ostd::early_println!("[linux_abi::syscall] Fallo en sys_rmdir: {}", e);
@@ -375,7 +376,6 @@ pub(super) fn rmdir_resolved(resolved: &str) -> i64 {
         }
     }
 
-    let mut vfs = GLOBAL_VFS.lock();
     if !vfs.is_directory(resolved) {
         return if vfs.registered_files.contains_key(resolved)
             || crate::vfs::links::is_symlink(resolved)

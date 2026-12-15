@@ -46,21 +46,32 @@ void cmd_webpanel(int argc, char** argv) {
 
     if (strcmp(argv[1], "start") == 0) {
         ctl.op = 1;
-        int port = 8080;
-        if (argc >= 3 && argv[2]) {
-            int p = atoi(argv[2]);
-            if (p > 0 && p <= 65535) {
-                port = p;
+        unsigned port = 8080;
+        if (argc > 3 || (argc == 3 && (!argv[2] || !*argv[2]))) {
+            print_webpanel_usage();
+            return;
+        }
+        if (argc == 3) {
+            port = 0;
+            for (const char *p = argv[2]; *p; ++p) {
+                if (*p < '0' || *p > '9' || (port = port * 10 + (*p - '0')) > 65535) {
+                    print_webpanel_usage();
+                    return;
+                }
+            }
+            if (!port) {
+                print_webpanel_usage();
+                return;
             }
         }
         ctl.port = (uint16_t)port;
         if (sh_ctl_ioctl(FIPSOS_IOCTL_WEBPANEL_CTL, &ctl) < 0) {
-            printf("\033[1;31m[webpanel]\033[0m Error iniciando el panel web en puerto %d.\n", port);
+            printf("\033[1;31m[webpanel]\033[0m Error iniciando el panel web en puerto %u.\n", port);
             return;
         }
         ctl.token[sizeof(ctl.token) - 1] = '\0';
         printf(
-            "\033[1;32m[webpanel]\033[0m Panel Web Hibrido FipSOs v9.13.0 ACTIVO en el puerto %u\n"
+            "\033[1;32m[webpanel]\033[0m Panel Web Hibrido FipSOs v9.13.1 ACTIVO en el puerto %u\n"
             "           Token activo: %s\n",
             (unsigned)ctl.port,
             ctl.token

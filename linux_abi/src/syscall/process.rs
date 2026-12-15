@@ -39,13 +39,14 @@ fn spawn_async_cow_child(
     let parent_cr3 = active_vm_space_token();
     let parent_slot = ostd::scheduler::active_slot();
     let (parent_pid, _) = ostd::scheduler::active_pid_and_tid();
+    let vm = crate::vfs::page_cache::lock_vm_operations();
     // Enforce container memory cgroup quota on fork page-table overhead (CoW copies charged on fault).
     if let Err(e) = crate::container::check_and_reserve_cgroup_pages(4) {
         return SyscallAction::Continue(e as u64);
     }
 
     // Keep the copied MMIO mappings and the inherited capability mask from the same state.
-    let vm = crate::vfs::page_cache::lock_vm_operations();
+    let usage = crate::container::RefreshVmOnDrop;
     let child_cr3 = match crate::vfs::page_cache::clone_vm_for_fork_locked(parent_cr3) {
         Ok(cr3) => cr3,
         Err(e) => {
@@ -88,6 +89,7 @@ fn spawn_async_cow_child(
             }
         },
     );
+    drop(usage);
     drop(vm);
     let Some((child_slot, child_pid)) = spawned else {
         crate::vfs::page_cache::cleanup_process_mappings(child_cr3);

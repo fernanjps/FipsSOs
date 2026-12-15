@@ -17,6 +17,7 @@ pub(super) fn lookup_fd(fd: u64) -> Option<VfsDeviceNode> {
 /// Opens an already-resolved path with POSIX creation `mode` and assigns the lowest free
 /// per-process FD (`0..RLIMIT_NOFILE_MAX`) in `PROCESS_FD_MAP`.
 pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> i64 {
+    if flags & 3 == 3 { return -22; }
     if let Err(e) = super::sandbox::check_open_sandbox(resolved, flags) {
         return e;
     }

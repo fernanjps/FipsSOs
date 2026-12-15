@@ -106,10 +106,14 @@ pub fn write_fat_entry(vol: &Fat32Volume, cluster: u32, value: u32) -> Result<()
     let fat_sec_offset = byte_off / 512;
     let in_sec = (byte_off % 512) as usize;
 
+    let mut originals = Vec::new();
     for fat_idx in 0..(vol.num_fats as u64) {
         let rel_lba = vol.fat_begin_lba + fat_idx * (vol.fat_size_sectors as u64) + fat_sec_offset;
         let mut sec = [0u8; 512];
         read_part_sector(&vol.partition, rel_lba, &mut sec)?;
+        originals.push((rel_lba, sec));
+    }
+    for (idx, &(rel_lba, mut sec)) in originals.iter().enumerate() {
         let existing = u32::from_le_bytes([
             sec[in_sec],
             sec[in_sec + 1],
@@ -118,7 +122,12 @@ pub fn write_fat_entry(vol: &Fat32Volume, cluster: u32, value: u32) -> Result<()
         ]);
         let updated = (existing & !FAT32_MASK) | (value & FAT32_MASK);
         sec[in_sec..in_sec + 4].copy_from_slice(&updated.to_le_bytes());
-        write_part_sector(&vol.partition, rel_lba, &sec)?;
+        if let Err(e) = write_part_sector(&vol.partition, rel_lba, &sec) {
+            for (lba, old) in originals[..=idx].iter().rev() {
+                let _ = write_part_sector(&vol.partition, *lba, old);
+            }
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -149,6 +158,9 @@ where
         }
         chain.push(cur);
         cur = read_next(cur)? & FAT32_MASK;
+        if cur < 2 || (0x0fff_fff0..FAT32_BAD).contains(&cur) {
+            return Err("Cadena FAT32 con enlace libre o reservado");
+        }
     }
     if cur >= 2 && cur < FAT32_EOC_MIN && chain.len() >= max_iters {
         return Err("Cadena FAT32 excede limite maximo de clusters");
@@ -247,6 +259,9 @@ pub fn ensure_chain_len(
     } else {
         Vec::new()
     };
+    if needed > MAX_CHAIN_LEN || needed > vol.total_clusters as usize {
+        return Err("Sin espacio libre o excede limite FAT32");
+    }
     let old_len = chain.len();
     if needed <= old_len {
         return Ok((chain, old_len));
@@ -262,14 +277,11 @@ pub fn ensure_chain_len(
                 prev = Some(c);
             }
             Err(e) => {
-                if let Some(tail) = orig_tail {
-                    let _ = write_fat_entry(vol, tail, FAT32_EOC_WRITE);
-                }
-                for &c in &added {
-                    let _ = write_fat_entry(vol, c, FAT32_FREE);
-                }
-                if !added.is_empty() {
-                    update_fsinfo_delta(vol, added.len() as i64, None);
+                if let Some(&first) = added.first() {
+                    if let Some(tail) = orig_tail {
+                        write_fat_entry(vol, tail, FAT32_EOC_WRITE)?;
+                    }
+                    free_chain(vol, first)?;
                 }
                 return Err(e);
             }

@@ -92,6 +92,10 @@ pub fn drain_deferred_container_exits() {
     if ostd::sync::current_cpu_irq_depth() != 0 || ostd::sync::current_cpu_spinlock_depth() != 0 {
         return;
     }
+    let Some(_vm) = crate::vfs::page_cache::try_lock_vm_operations() else {
+        ostd::scheduler::reap::set_deferred_reap_pending(true);
+        return;
+    };
     while let Some((cid, exit_code)) = container_cgroup::pop_deferred_exit() {
         reconcile_container_exit(cid, exit_code);
     }
@@ -100,13 +104,8 @@ pub fn drain_deferred_container_exits() {
 fn reconcile_container_exit(cid: u32, exit_code: i32) {
     // Strictly outside CONTAINERS.lock(): inspect live process slots and CR3 page counts.
     let remaining_slots = collect_container_slots(cid);
-    let (live_vm, pids) = if remaining_slots.is_empty() {
-        (0, 0)
-    } else {
-        live_container_usage(cid)
-    };
-    let (total_used, peak) = container_cgroup::sync_live_vm_pages(cid, live_vm);
-
+    let (total_used, peak, pids) =
+        container_cgroup::reconcile_usage(cid, || live_container_usage(cid));
     let mut reg = CONTAINERS.lock();
     if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == cid) {
         c.peak_pages = c.peak_pages.max(peak);
@@ -133,6 +132,7 @@ fn reconcile_container_exit(cid: u32, exit_code: i32) {
 pub fn refresh_all_containers() {
     crate::syscall::fs::reclaim_dead_process_fds();
     drain_deferred_container_exits();
+    let Some(_vm) = crate::vfs::page_cache::try_lock_vm_operations() else { return; };
     let active_ids: Vec<u32> = {
         let reg = CONTAINERS.lock();
         reg.slots
@@ -144,8 +144,8 @@ pub fn refresh_all_containers() {
     for cid in active_ids {
         // Compute live usage strictly OUTSIDE CONTAINERS.lock() (L12-29 lock order).
         let remaining_slots = collect_container_slots(cid);
-        let (live_vm, pids) = live_container_usage(cid);
-        let (total_used, peak) = container_cgroup::sync_live_vm_pages(cid, live_vm);
+        let (total_used, peak, pids) =
+            container_cgroup::reconcile_usage(cid, || live_container_usage(cid));
         let mut reg = CONTAINERS.lock();
         if let Some(c) = reg
             .slots
@@ -274,6 +274,7 @@ pub fn remove_container(id: u32, key: &str, force: bool) -> Result<String, i64> 
     }
     refresh_all_containers();
     // Query live slots strictly OUTSIDE CONTAINERS.lock().
+    let _vm = crate::vfs::page_cache::lock_vm_operations();
     let live_slots = collect_container_slots(cid);
     let mut reg = CONTAINERS.lock();
     let Some(idx) = reg.slots.iter().position(|c| c.active && c.id == cid) else {

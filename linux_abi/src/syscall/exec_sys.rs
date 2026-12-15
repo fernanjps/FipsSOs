@@ -230,6 +230,7 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
                 set_process_hostname(pre_exec_slot, host);
                 set_process_container_id(pre_exec_slot, cid);
                 super::musl_compat::clone_slot_umask(pre_owner, pre_exec_slot);
+                super::cap_sys::on_fork_slot(pre_owner, pre_exec_slot);
             }
             if needs_dethread {
                 ostd::scheduler::reap::de_thread_for_exec(

@@ -184,7 +184,7 @@ pub fn create_directory(path: &str) -> Result<(), &'static str> {
 
     let offset = slot_idx * DISKFS_INODE_SIZE;
     dir_inode.write_to_bytes(&mut inode_buf[offset..offset + DISKFS_INODE_SIZE]);
-    write_inode_table(&inode_buf)?;
+    write_inode_sector(&inode_buf, offset)?;
 
     let mut inode_count = u32::from_le_bytes([sb_buf[20], sb_buf[21], sb_buf[22], sb_buf[23]]);
     inode_count += 1;
@@ -248,7 +248,7 @@ pub fn delete_directory(path: &str) -> Result<(), &'static str> {
 
     let offset = slot_idx * DISKFS_INODE_SIZE;
     inode_buf[offset..offset + DISKFS_INODE_SIZE].fill(0);
-    write_inode_table(&inode_buf)?;
+    write_inode_sector(&inode_buf, offset)?;
 
     let mut inode_count = u32::from_le_bytes([sb_buf[20], sb_buf[21], sb_buf[22], sb_buf[23]]);
     if inode_count > 0 {
@@ -344,7 +344,7 @@ pub fn save_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
     };
     let offset = slot_idx * DISKFS_INODE_SIZE;
     updated_inode.write_to_bytes(&mut inode_buf[offset..offset + DISKFS_INODE_SIZE]);
-    if let Err(e) = write_inode_table(&inode_buf) {
+    if let Err(e) = write_inode_sector(&inode_buf, offset) {
         if allocated_sectors > 0 {
             bitmap_free_sectors(&mut bitmap, new_lba, allocated_sectors);
             let _ = write_bitmap(&bitmap);
@@ -432,7 +432,7 @@ pub fn delete_file(path: &str) -> Result<(), &'static str> {
     // 1. Limpiar inodo primero para no dejar punteros colgantes ante fallo de energía.
     let offset = slot_idx * DISKFS_INODE_SIZE;
     inode_buf[offset..offset + DISKFS_INODE_SIZE].fill(0);
-    write_inode_table(&inode_buf)?;
+    write_inode_sector(&inode_buf, offset)?;
 
     // 2. Liberar sectores en el bitmap una vez desvinculado el inodo.
     if inode.sector_count > 0 && inode.start_lba >= DISKFS_DATA_START_LBA {

@@ -139,10 +139,11 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
             COW_PROMOTIONS.fetch_add(1, Ordering::Relaxed);
             Some(CowChange::Promoted)
         } else {
+            let new_frame = allocate_frame()?;
             if !cow_cgroup_allow_active_page() {
+                deallocate_frame(new_frame);
                 return None;
             }
-            let new_frame = allocate_frame()?;
             core::ptr::copy_nonoverlapping(
                 phys_to_virt(old_frame) as *const u8,
                 phys_to_virt(new_frame) as *mut u8,
@@ -187,10 +188,11 @@ pub(super) fn break_private_cow_for_mprotect_locked(
             }
             return Some(CowChange::Unchanged);
         }
+        let new_frame = allocate_frame()?;
         if !cow_cgroup_allow_active_page() {
+            deallocate_frame(new_frame);
             return None;
         }
-        let new_frame = allocate_frame()?;
         core::ptr::copy_nonoverlapping(
             phys_to_virt(old_frame) as *const u8,
             phys_to_virt(new_frame) as *mut u8,

@@ -185,6 +185,7 @@ pub struct Vmo {
     requested_size: usize,
     usage: VmoUsage,
     backing: VmoBacking,
+    quota: Arc<crate::vmo_quota::VmoQuota>,
 }
 
 impl fmt::Debug for Vmo {
@@ -198,6 +199,10 @@ impl fmt::Debug for Vmo {
 }
 
 impl Vmo {
+    pub fn record_charge(&self, cid: u32, first: usize, release: fn(u32, usize)) {
+        self.quota.record(cid, first, self.size_bytes().div_ceil(PAGE_SIZE), release);
+    }
+
     /// Allocates a new `Vmo`. `ZeroCopyAccel`, `SharedRing`, and `ProcessMemory` use physically
     /// contiguous `DmaBuffer` frames; `InitramfsFile` uses paged heap memory to avoid exhausting
     /// contiguous physical frames.
@@ -215,6 +220,7 @@ impl Vmo {
         };
         Ok(Arc::new(Self {
             koid: Koid::allocate(),
+            quota: Arc::new(crate::vmo_quota::VmoQuota::new()),
             requested_size,
             usage,
             backing,
@@ -226,6 +232,7 @@ impl Vmo {
     pub fn from_static_slice(slice: &'static [u8], usage: VmoUsage) -> Arc<Self> {
         Arc::new(Self {
             koid: Koid::allocate(),
+            quota: Arc::new(crate::vmo_quota::VmoQuota::new()),
             requested_size: slice.len(),
             usage,
             backing: VmoBacking::StaticSlice(slice),
@@ -251,6 +258,7 @@ impl Vmo {
         }
         Ok(Arc::new(Self {
             koid: Koid::allocate(),
+            quota: Arc::new(crate::vmo_quota::VmoQuota::new()),
             requested_size,
             usage,
             backing: VmoBacking::PagedFrames(Arc::new(frames)),
@@ -268,6 +276,7 @@ impl Vmo {
         };
         Arc::new(Self {
             koid: Koid::allocate(),
+            quota: Arc::clone(&self.quota),
             requested_size: self.requested_size,
             usage: self.usage,
             backing,
@@ -558,7 +567,7 @@ impl Vmo {
         let cur_len = v.lock().len();
         if min_len >= cur_len { return; }
         let target = min_len.max(PAGE_SIZE).div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
-        if cur_len <= target.saturating_mul(2) { return; }
+        if cur_len <= target { return; }
         let mut shrunk = Vec::new();
         if shrunk.try_reserve_exact(target).is_err() { return; }
         shrunk.resize(target, 0);
@@ -570,6 +579,7 @@ impl Vmo {
             core::mem::replace(&mut *g, shrunk)
         };
         drop(old);
+        self.quota.shrink(target / PAGE_SIZE);
     }
 }
 

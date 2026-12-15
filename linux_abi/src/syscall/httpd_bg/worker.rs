@@ -124,13 +124,16 @@ pub(super) fn enqueue_request(req: PendingRequest) -> bool {
     true
 }
 
-pub(super) fn enqueue_deferred(action: DeferredAction) -> bool {
+/// SERVER serializes admission and ACK publication. Only the worker removes
+/// actions and it preserves the capacity promised to outstanding responses.
+pub(super) fn reserve_deferred(waiting: usize) -> bool {
     let mut q = WORK_QUEUE.lock();
-    if q.deferred.len() >= MAX_WORKER_DEFERRED || q.deferred.try_reserve(1).is_err() {
-        return false;
-    }
-    q.deferred.push_back(action);
-    true
+    q.deferred.len() + waiting < MAX_WORKER_DEFERRED
+        && q.deferred.try_reserve(waiting + 1).is_ok()
+}
+
+pub(super) fn enqueue_deferred(action: DeferredAction) {
+    WORK_QUEUE.lock().deferred.push_back(action);
 }
 
 pub(super) fn cancel_listener(listener: u64) {
@@ -166,15 +169,12 @@ pub fn drain_worker() {
     web_panel_api::poll_dhcp();
 
     // 1. Drain acknowledged deferred actions (power, netcfg, container spawn) without holding queue lock.
-    let deferred_batch = {
-        let mut q = WORK_QUEUE.lock();
-        core::mem::take(&mut q.deferred)
-    };
-    for action in deferred_batch {
-        action.execute();
+    let count = WORK_QUEUE.lock().deferred.len();
+    for _ in 0..count {
+        let action = WORK_QUEUE.lock().deferred.pop_front();
+        if let Some(action) = action { action.execute(); }
     }
 
-    // 2. Drain queued HTTP requests (bounded batch).
     let req_batch = {
         let mut q = WORK_QUEUE.lock();
         core::mem::take(&mut q.requests)
@@ -222,27 +222,21 @@ pub fn drain_worker() {
         let mut q = WORK_QUEUE.lock();
         core::mem::take(&mut q.pings)
     };
-    let mut remaining = Vec::new();
-    for mut job in pings.drain(..) {
+    // Only the busy worker can add pings. Reuse the reserved vector so a
+    // pending job cannot disappear on allocation failure and strand its socket.
+    pings.retain_mut(|job| {
         if !super::is_listener_active(job.listener) {
-            continue;
+            return false;
         }
         if !tcp::tx_status(job.sid).is_some_and(|s| s.open_for_write) {
             super::drop_connection(job.listener, job.sid);
-            continue;
+            return false;
         }
         if let Some(resp_bytes) = job.poll_step() {
             super::attach_response(job.listener, job.sid, resp_bytes, None);
-        } else {
-            remaining.push(job);
+            return false;
         }
-    }
-    if !remaining.is_empty() {
-        let mut q = WORK_QUEUE.lock();
-        for job in remaining {
-            if q.pings.len() < MAX_ACTIVE_PINGS && q.pings.try_reserve(1).is_ok() {
-                q.pings.push(job);
-            }
-        }
-    }
+        true
+    });
+    WORK_QUEUE.lock().pings = pings;
 }

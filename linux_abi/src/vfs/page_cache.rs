@@ -99,6 +99,10 @@ pub fn lock_io_coherence(dev_id: u32, inode_id: u64) -> SpinLockGuard<'static, (
     IO_COHERENCE_LOCKS[bucket].lock()
 }
 
+pub(crate) fn try_lock_vm_operations() -> Option<SpinLockGuard<'static, (), false>> {
+    VM_OPERATIONS.try_lock()
+}
+
 /// Serializes PTE and file-mapping metadata changes across syscalls and process teardown.
 pub(crate) fn lock_vm_operations() -> SpinLockGuard<'static, (), false> {
     loop {
@@ -142,7 +146,23 @@ pub(super) fn fat_raw_identity(path: &str) -> Option<(u32, u64)> {
     Some((dev, fnv1a_path_ino(path)))
 }
 
-/// Invalidates cached FAT32 pages for `path` and bumps its generation counter on `unlink`/`rename`/`truncate`
+/// Truncate keeps the file identity and dirty prefix of existing shared mappings.
+pub(super) fn resize_fat(path: &str, preserved: usize) {
+    let Some((dev, ino)) = fat_raw_identity(path) else { return; };
+    let state = PAGE_CACHE.lock();
+    let generation = state.fat_generation(dev, ino);
+    let zeros = [0; PAGE_SIZE];
+    for (key, entry) in &state.entries {
+        if key.dev_id == dev && key.inode_id == ino && key.generation == generation {
+            let keep = preserved.saturating_sub(key.page_index as usize * PAGE_SIZE);
+            if keep < PAGE_SIZE {
+                let _ = entry.frame.write_bytes(keep, &zeros[..PAGE_SIZE - keep]);
+            }
+        }
+    }
+}
+
+/// Invalidates cached FAT32 pages for `path` and bumps its generation counter on `unlink`/`rename`
 /// so newly created files at the same path never inherit stale cached pages (`L12-17`).
 pub fn invalidate_fat_path(path: &str) {
     if ostd::sync::current_cpu_irq_depth() != 0 {
@@ -287,6 +307,7 @@ pub fn map_file_shared(
         let mapped_vaddr =
             map_shared_frames_to_user(target_vaddr, &frames, writable, executable, may_write)
                 .map_err(|_| -12i64)?;
+        crate::syscall::cap_ipc::on_munmap_range(cr3, mapped_vaddr, len);
         PAGE_CACHE.lock().mappings.push(SharedMapping {
             cr3,
             vaddr: mapped_vaddr,
@@ -410,6 +431,7 @@ pub fn unmap_shared_range(cr3: VmSpaceToken, addr: u64, len: usize) -> Result<bo
         return Ok(false);
     }
     let (acked, dirty) = unmap_user_pages_with_dirty(addr, len).map_err(|_| -22i64)?;
+    crate::syscall::cap_ipc::on_munmap_range(cr3, addr, len);
     let keys = probes.iter().map(|&(_, _, key)| key).collect();
     {
         let mut st = PAGE_CACHE.lock();

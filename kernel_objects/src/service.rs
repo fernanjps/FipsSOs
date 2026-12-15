@@ -28,12 +28,14 @@ pub enum ServiceError {
 }
 
 struct ServiceQueue {
+    accepting: bool,
     pending: VecDeque<(Arc<Channel>, u64)>,
 }
 
 impl ServiceQueue {
     const fn new() -> Self {
         Self {
+            accepting: false,
             pending: VecDeque::new(),
         }
     }
@@ -146,18 +148,30 @@ impl ServiceListener {
 
     /// Non-blocking dequeue of an inbound client `(server_channel, client_pid)` connection.
     pub fn try_accept(&self) -> Option<(Arc<Channel>, u64)> {
-        self.queue.lock().pending.pop_front()
+        self.accept_with(|ch, pid| Ok::<_, ()>((ch, pid)))?.ok()
     }
 
-    /// Re-enqueues an accepted connection at the front of the pending queue on rollback (`-EFAULT`/`-EMFILE`).
-    pub fn push_front_rollback(&self, conn: (Arc<Channel>, u64)) {
+    /// Keep the backlog slot reserved until both peer PID and handle are delivered.
+    pub fn accept_with<T, E>(
+        &self,
+        deliver: impl FnOnce(Arc<Channel>, u64) -> Result<T, E>,
+    ) -> Option<Result<T, E>> {
+        let (ch, pid) = {
+            let mut q = self.queue.lock();
+            if q.accepting { return None; }
+            let head = q.pending.front()?.clone();
+            q.accepting = true;
+            head
+        };
+        let result = deliver(ch, pid);
         let mut q = self.queue.lock();
-        if q.pending.try_reserve(1).is_ok() {
-            q.pending.push_front(conn);
+        if result.is_ok() {
+            q.pending.pop_front();
         }
+        q.accepting = false;
+        Some(result)
     }
 
-    /// Namespace ID owning this service listener (`0` = host, `>0` = container).
     #[inline]
     pub fn namespace_id(&self) -> u32 {
         self.namespace_id

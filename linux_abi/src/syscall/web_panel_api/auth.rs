@@ -2,7 +2,9 @@
 
 //! Web panel credentials shared by the control ioctl and authenticated HTTP requests.
 
-use ostd::sync::SpinLock;
+use ostd::sync::{IoMutex, SpinLock};
+
+static TOKEN_IO: IoMutex<()> = IoMutex::new(());
 
 use super::GLOBAL_VFS;
 
@@ -78,14 +80,24 @@ fn read_ext2_token() -> Option<Token> {
     parse_token_bytes(&bytes)
 }
 
-fn persist_ext2_token(payload: &[u8]) -> Result<(), i64> {
+const STAGED_TOKEN: &str = "/mnt/ext2/etc/fipsos/.web_token.new";
+
+fn stage_ext2_token(payload: &[u8]) -> Result<(), i64> {
     for dir in ["/mnt/ext2/etc", "/mnt/ext2/etc/fipsos"] {
         match crate::ext2::mkdir(dir, 0o755) {
             Ok(()) | Err(-17) => {}
             Err(e) => return Err(e),
         }
     }
-    crate::ext2::write_file_with_mode(EXT2_TOKEN_PATH, 0, payload, true, true, 0o600)?;
+    match crate::ext2::unlink(STAGED_TOKEN) {
+        Ok(()) | Err(-2) => {}
+        Err(e) => return Err(e),
+    }
+    let n = crate::ext2::write_file_with_mode(STAGED_TOKEN, 0, payload, true, true, 0o600)?;
+    if n != payload.len() {
+        let _ = crate::ext2::unlink(STAGED_TOKEN);
+        return Err(-5);
+    }
     Ok(())
 }
 
@@ -93,6 +105,7 @@ pub(in crate::syscall) fn prepare_token() -> Result<(), i64> {
     if TOKEN.lock().is_some() {
         return Ok(());
     }
+    let _io = TOKEN_IO.lock();
     // Unified canonical lookup order: DiskFS (/disk/web_token) -> ext2 -> RAM fallback.
     let configured = read_vfs_token(CANONICAL_TOKEN_PATH)
         .or_else(read_ext2_token)
@@ -124,7 +137,9 @@ pub(in crate::syscall) fn prepare_token() -> Result<(), i64> {
 
 /// Installs a token that is already stored in the boot configuration.
 pub(in crate::syscall) fn restore_token(text: &str) -> Result<(), i64> {
-    let token = Token::new(text.as_bytes()).ok_or(-22i64)?;
+    let _io = TOKEN_IO.lock();
+    let fallback = Token::new(text.as_bytes()).ok_or(-22i64)?;
+    let token = read_vfs_token(CANONICAL_TOKEN_PATH).or_else(read_ext2_token).unwrap_or(fallback);
     *TOKEN.lock() = Some(token);
     *AUTH_LIMITER.lock() = (0, 0);
     Ok(())
@@ -137,25 +152,36 @@ pub(in crate::syscall) fn set_runtime_token(text: &str) -> Result<(), i64> {
     line[text.len()] = b'\n';
     let payload = &line[..=text.len()];
 
-    // Persist to backing storage outside GLOBAL_VFS and propagate any write failure (L12-31).
-    let diskfs_writable = !crate::diskfs::is_protected_mode() && ostd::storage::is_storage_ready();
-    if diskfs_writable {
-        crate::diskfs::save_file(CANONICAL_TOKEN_PATH, payload).map_err(|_| -5i64)?;
-    }
-    if crate::ext2::is_mounted() && (!crate::ext2::is_read_only() || !diskfs_writable) {
-        persist_ext2_token(payload)?;
-    }
+    let _io = TOKEN_IO.lock();
+    let disk = !crate::diskfs::is_protected_mode() && ostd::storage::is_storage_ready();
+    let ext = crate::ext2::is_mounted() && !crate::ext2::is_read_only();
+    if ext { stage_ext2_token(payload)?; }
+    if !disk && !ext && crate::ext2::is_mounted() { return Err(-30); }
 
-    {
-        let mut vfs = GLOBAL_VFS.lock();
-        vfs.create_or_update_disk_file(CANONICAL_TOKEN_PATH, payload)?;
-        if vfs.get_file_size_by_path(RAM_TOKEN_PATH).is_some() {
-            vfs.create_or_update_disk_file(RAM_TOKEN_PATH, payload)?;
+    // DiskFS is authoritative when present. Once it commits, publish the
+    // same value even if updating the secondary volume fails.
+    let mut vfs = GLOBAL_VFS.lock();
+    if disk && crate::diskfs::save_file(CANONICAL_TOKEN_PATH, payload).is_err() {
+        if ext { let _ = crate::ext2::unlink(STAGED_TOKEN); }
+        return Err(-5);
+    }
+    let mut mirror = Ok(());
+    if ext {
+        mirror = crate::ext2::rename(STAGED_TOKEN, EXT2_TOKEN_PATH);
+        if mirror.is_err() {
+            let _ = crate::ext2::unlink(STAGED_TOKEN);
+            if !disk { return mirror; }
         }
     }
+    let published = vfs.create_or_update_disk_file(CANONICAL_TOKEN_PATH, payload);
+    if !disk && !ext && published.is_err() { return Err(-12); }
     *TOKEN.lock() = Some(token);
     *AUTH_LIMITER.lock() = (0, 0);
-    Ok(())
+    published?;
+    if vfs.get_file_size_by_path(RAM_TOKEN_PATH).is_some() {
+        vfs.create_or_update_disk_file(RAM_TOKEN_PATH, payload)?;
+    }
+    mirror
 }
 
 pub(in crate::syscall) fn copy_token(out: &mut [u8]) {

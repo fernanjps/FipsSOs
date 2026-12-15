@@ -51,6 +51,8 @@ impl RawInputEvent {
 
 struct EvRing {
     buf: [RawInputEvent; RING_CAP],
+    owner: u64,
+    recipients: [u64; RING_CAP],
     oldest: u64,
     next: u64,
     e0_pending: bool,
@@ -69,6 +71,8 @@ impl EvRing {
         };
         Self {
             buf: [empty; RING_CAP],
+            owner: 0,
+            recipients: [0; RING_CAP],
             oldest: 0,
             next: 0,
             e0_pending: false,
@@ -88,6 +92,7 @@ impl EvRing {
                 }
             }
         }
+        self.recipients[self.next as usize % RING_CAP] = self.owner;
         self.buf[self.next as usize % RING_CAP] = ev;
         self.next = self.next.wrapping_add(1);
     }
@@ -96,7 +101,7 @@ impl EvRing {
         self.buf[seq as usize % RING_CAP]
     }
 
-    fn read(&self, cursor: u64) -> Option<(u64, RawInputEvent)> {
+    fn read(&self, mut cursor: u64, reader: u64) -> Option<(u64, RawInputEvent)> {
         let pending = self.next.wrapping_sub(cursor);
         if pending == 0 {
             return None;
@@ -106,7 +111,14 @@ impl EvRing {
             let dropped = make_ev((first.tv_sec, first.tv_usec), EV_SYN, SYN_DROPPED, 0);
             return Some((self.oldest, dropped));
         }
-        Some((cursor.wrapping_add(1), self.at(cursor)))
+        while cursor != self.next {
+            let recipient = self.recipients[cursor as usize % RING_CAP];
+            if recipient == 0 || recipient == reader {
+                return Some((cursor.wrapping_add(1), self.at(cursor)));
+            }
+            cursor = cursor.wrapping_add(1);
+        }
+        None
     }
 
     fn update_pressed(&mut self, code: u16, down: bool) -> bool {
@@ -252,12 +264,8 @@ fn usb_hid_to_linux(usage: u8) -> u16 {
 }
 
 fn current_timeval() -> (i64, i64) {
-    let ticks = crate::time::read_tsc();
-    let hz = crate::time::tsc_hz().max(1);
-    let sec = (ticks / hz) as i64;
-    let rem = ticks % hz;
-    let usec = ((rem as u128 * 1_000_000u128) / (hz as u128)) as i64;
-    (sec, usec)
+    let micros = crate::time::monotonic_ns_irq_safe() / 1000;
+    ((micros / 1_000_000) as i64, (micros % 1_000_000) as i64)
 }
 
 #[inline]
@@ -388,7 +396,7 @@ pub(crate) fn push_mouse_event(dx: i32, dy: i32, wheel: i8, buttons: u8) -> bool
         return false;
     }
     ring.push(make_ev(ts, EV_SYN, SYN_REPORT, 0));
-    MICE_RING.lock().push_delta(dx, dy, buttons);
+    if ring.owner == 0 { MICE_RING.lock().push_delta(dx, dy, buttons); }
     true
 }
 
@@ -415,8 +423,20 @@ pub fn current_seq(dev_idx: usize) -> u64 {
 }
 
 /// Returns the event at a client's cursor and the proposed cursor after a successful copy.
-pub fn read_event(dev_idx: usize, cursor: u64) -> Option<(u64, RawInputEvent)> {
-    device_ring(dev_idx)?.lock().read(cursor)
+pub fn read_event(dev_idx: usize, cursor: u64, reader: u64) -> Option<(u64, RawInputEvent)> {
+    device_ring(dev_idx)?.lock().read(cursor, reader)
+}
+
+/// Serialize acquisition with event publication. Tags survive release and subsequent grabs.
+pub fn set_grab(dev_idx: usize, reader: u64, enable: bool) -> Result<(), i64> {
+    let mut ring = device_ring(dev_idx).ok_or(-25i64)?.lock();
+    if enable {
+        if ring.owner != 0 { return Err(-16); }
+        ring.owner = reader;
+    } else if ring.owner == reader {
+        ring.owner = 0;
+    }
+    Ok(())
 }
 
 /// Returns the next 3-byte PS/2 packet from `/dev/input/mice` and the advanced cursor.

@@ -162,6 +162,11 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     {
         let slot = ostd::scheduler::active_slot();
         if let Some(pnode) = get_process_node(slot, fd) {
+            let write = request == crate::vfs::BLKFLSBUF;
+            let acc = pnode.flags & 3;
+            if acc == 3 || (write && acc == 0) || (!write && acc == 1) { return -9; }
+            let cap = if write { kernel_objects::CAP_FS_WRITE } else { kernel_objects::CAP_FS_READ };
+            if let Err(e) = super::sandbox::check_host_admin(cap) { return e; }
             if let Some(res) = crate::vfs::try_block_ioctl(&pnode.path, request, arg) {
                 return res.map_or_else(|e| e, |v| v as i64);
             }

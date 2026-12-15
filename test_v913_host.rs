@@ -8,6 +8,25 @@
 
 extern crate alloc;
 extern crate self as ostd;
+extern crate self as bitflags;
+
+mod test_cap_host_support;
+pub use test_cap_host_support::{parser, process, service, sync, thread, vmo};
+
+#[allow(dead_code)]
+#[path = "kernel_objects/src/object.rs"]
+mod object;
+#[allow(dead_code)]
+#[path = "kernel_objects/src/channel.rs"]
+mod channel;
+#[allow(dead_code)]
+#[path = "kernel_objects/src/handle.rs"]
+mod handle;
+#[path = "kernel_objects/src/vmo_quota.rs"]
+mod vmo_quota;
+#[allow(dead_code)]
+#[path = "linux_abi/src/vfs/pty_ldisc.rs"]
+mod pty_ldisc;
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -101,11 +120,24 @@ pub mod vfs {
 pub mod partition {
     #[derive(Debug, Clone, Copy)]
     pub struct Fat32Partition;
-    pub fn read_part_sector(_p: &Fat32Partition, _lba: u64, _dst: &mut [u8; 512]) -> Result<(), &'static str> {
-        Err("mock")
+    use std::sync::Mutex;
+
+    pub static FAT: Mutex<[[u8; 512]; 2]> = Mutex::new([[0; 512]; 2]);
+    pub static FAIL_NEXT: Mutex<Option<u64>> = Mutex::new(None);
+
+    pub fn read_part_sector(_: &Fat32Partition, lba: u64, dst: &mut [u8; 512]) -> Result<(), &'static str> {
+        *dst = *FAT.lock().unwrap().get(lba as usize).ok_or("bad LBA")?;
+        Ok(())
     }
-    pub fn write_part_sector(_p: &Fat32Partition, _lba: u64, _src: &[u8; 512]) -> Result<(), &'static str> {
-        Err("mock")
+
+    pub fn write_part_sector(_: &Fat32Partition, lba: u64, src: &[u8; 512]) -> Result<(), &'static str> {
+        let mut fail = FAIL_NEXT.lock().unwrap();
+        if *fail == Some(lba) {
+            *fail = None;
+            return Err("injected mirror I/O error");
+        }
+        *FAT.lock().unwrap().get_mut(lba as usize).ok_or("bad LBA")? = *src;
+        Ok(())
     }
 }
 
@@ -241,7 +273,12 @@ fn container_bind_mount_relative_symlink_confinement() {
     symlinks.insert(String::from("/host/vol/loop_a"), String::from("loop_b"));
     symlinks.insert(String::from("/host/vol/loop_b"), String::from("loop_a"));
 
+    symlinks.insert("/host/vol/nested".into(), "sub/../sub/escape2".into());
+    symlinks.insert("/host/vol/sub/back".into(), "../abs_escape".into());
     let lookup = |p: &str| symlinks.get(p).cloned();
+    for name in ["nested", "nested/file", "sub/back", "sub/back/leaf"] {
+        assert_eq!(resolve_bind_symlink_confined("/host/vol", name, true, lookup), Err(-13));
+    }
 
     // Legitimate relative symlinks staying inside /host/vol succeed.
     assert_eq!(
@@ -356,4 +393,165 @@ fn container_atomic_cgroup_accounting_and_cas_concurrency() {
     assert_eq!(total_ok, 128, "CAS must admit exact limit (128) with zero TOCTOU over-admission");
     assert_eq!(snapshot_usage(9), Some((128, 128)));
     release_cgroup_slot_by_cid(9);
+}
+
+#[test]
+fn charged_backing_survives_unlink_and_refunds_each_owner_once() {
+    use container_cgroup::*;
+    use std::sync::Arc;
+    for cid in [30, 31] { init_cgroup_slot(cid as usize, cid, 32); }
+    charge_vm_pages_for(30, 4).unwrap();
+    let file = Arc::new(vmo_quota::VmoQuota::new());
+    charge_extra_pages_for(30, 8).unwrap();
+    file.record(30, 0, 8, uncharge_extra_pages_for);
+    let fd = file.clone();
+    drop(file); // unlink or replacement while still open
+    assert_eq!(snapshot_usage(30), Some((12, 12)));
+    charge_extra_pages_for(31, 3).unwrap();
+    fd.record(31, 8, 11, uncharge_extra_pages_for);
+    fd.shrink(9);
+    fd.shrink(9);
+    assert_eq!(snapshot_usage(31), Some((1, 3)));
+    fd.shrink(1);
+    assert_eq!(snapshot_usage(30), Some((5, 12)));
+    assert_eq!(snapshot_usage(31), Some((0, 3)));
+    drop(fd);
+    assert_eq!(snapshot_usage(30), Some((4, 12)));
+    uncharge_extra_pages_for(30, usize::MAX);
+    assert_eq!(snapshot_usage(30), Some((4, 12)));
+    assert_eq!(charge_vm_pages_for(30, usize::MAX), Err(-12));
+    for cid in [30, 31] { release_cgroup_slot_by_cid(cid); }
+}
+
+#[test]
+fn receive_rollback_preserves_fifo_handles_depth_and_quota() {
+    use channel::{Channel, ChannelError, MessagePacket, MAX_CHANNEL_QUEUE_DEPTH, global_channel_bytes_in_flight};
+    use handle::{HandleTable, Rights};
+    use object::KernelObject;
+    let baseline = global_channel_bytes_in_flight();
+    let (tx, rx) = Channel::create_pair();
+    let (cap, _other) = Channel::create_pair();
+    let koid = cap.koid();
+    let mut send = HandleTable::new();
+    let id = send.insert(cap, Rights::ALL);
+    tx.send_transferred(&mut send, vec![0, 7], &[(id, None)]).unwrap();
+    assert!(send.is_empty());
+    for i in 1..MAX_CHANNEL_QUEUE_DEPTH {
+        tx.write_msg(MessagePacket::new(vec![i as u8], vec![])).unwrap();
+    }
+    let full = baseline + MAX_CHANNEL_QUEUE_DEPTH + 1;
+    let (retry, _other_retry) = Channel::create_pair();
+    let retry_koid = retry.koid();
+    let retry_id = send.insert(retry, Rights::ALL);
+    assert_eq!(
+        tx.send_transferred(&mut send, vec![9], &[(retry_id, Some(Rights::READ))]),
+        Err(channel::ChannelTransferError::Channel(ChannelError::QueueFull))
+    );
+    assert_eq!(send.get(retry_id, Rights::ALL).unwrap().koid(), retry_koid);
+    assert_eq!(global_channel_bytes_in_flight(), full);
+    assert_eq!(rx.try_pop_packet_checked(1, 1), Err(ChannelError::PayloadTooLarge(2)));
+    assert_eq!(rx.try_pop_packet_checked(2, 0), Err(ChannelError::TooManyHandles(1)));
+    let mut recv = HandleTable::new();
+    for err in [-14, -24] {
+        let result = rx.receive_with(2, 1, |p| {
+            assert_eq!(p.data, [0, 7]);
+            let staged = recv.stage(p.transferred[0].clone()).unwrap();
+            assert!(recv.get(staged, Rights::READ).is_err());
+            assert!(recv.remove(staged).is_err());
+            assert!(recv.clone_for_fork().is_empty());
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    assert_eq!(rx.try_read_msg(), Ok(None));
+                    assert_eq!(tx.write_msg(MessagePacket::new(vec![9], vec![])), Err(ChannelError::QueueFull));
+                    assert_eq!(global_channel_bytes_in_flight(), full);
+                });
+            });
+            recv.finish_staged(&[staged], false);
+            Err::<(), _>(err)
+        });
+        assert_eq!(result, Ok(Some(Err(err))));
+        assert!(recv.is_empty());
+        assert_eq!(global_channel_bytes_in_flight(), full);
+    }
+    let (data, _, ids) = rx.recv_transferred(&mut recv).unwrap().unwrap();
+    assert_eq!(data, [0, 7]);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(recv.get(ids[0], Rights::ALL).unwrap().koid(), koid);
+    for i in 1..MAX_CHANNEL_QUEUE_DEPTH {
+        assert_eq!(rx.try_read_msg().unwrap().unwrap().data, [i as u8]);
+    }
+    assert_eq!(global_channel_bytes_in_flight(), baseline);
+}
+
+#[test]
+fn accept_rollback_keeps_fifo_and_namespace() {
+    use service::{ServiceListener, MAX_SERVICE_BACKLOG};
+    let srv = ServiceListener::register_in_namespace(7, "test", false).unwrap();
+    assert!(ServiceListener::connect_in_namespace(8, "test", 999).is_err());
+    let clients: Vec<_> = (1..=MAX_SERVICE_BACKLOG).map(|pid|
+        ServiceListener::connect_in_namespace(7, "test", pid as u64).unwrap()
+    ).collect();
+    assert_eq!(srv.accept_with(|_, pid| {
+        assert_eq!(pid, 1);
+        assert!(srv.try_accept().is_none());
+        assert!(ServiceListener::connect_in_namespace(7, "test", 999).is_err());
+        Err::<(), _>(-14)
+    }), Some(Err(-14)));
+    for pid in 1..=clients.len() {
+        assert_eq!(srv.try_accept().unwrap().1, pid as u64);
+    }
+    assert!(srv.try_accept().is_none());
+}
+
+#[test]
+fn vsusp_obeys_isig_and_raw_mode() {
+    use pty_ldisc::*;
+    let mut line = LineDiscipline::new();
+    assert_eq!(line.feed_from_master(&[26]), (1, Some(20)));
+    line.termios.c_lflag &= !(ISIG | ICANON);
+    assert_eq!(line.feed_from_master(&[26]), (1, None));
+    assert_eq!(line.in_queue.pop(), Some(26));
+}
+
+#[test]
+fn fat_mirror_write_failure_and_full_disk_restore_old_chain() {
+    use fat_table::*;
+    let vol = Fat32Volume {
+        partition: partition::Fat32Partition, fat_begin_lba: 0, num_fats: 2,
+        fat_size_sectors: 1, fsinfo_sector: 0, total_clusters: 4,
+    };
+    write_fat_entry(&vol, 2, FAT32_EOC_WRITE).unwrap();
+    write_fat_entry(&vol, 4, FAT32_EOC_WRITE).unwrap();
+    let before = *partition::FAT.lock().unwrap();
+    *partition::FAIL_NEXT.lock().unwrap() = Some(1);
+    assert!(ensure_chain_len(&vol, 2, 2).is_err());
+    assert_eq!(*partition::FAT.lock().unwrap(), before);
+    assert!(ensure_chain_len(&vol, 2, 4).is_err());
+    assert_eq!(*partition::FAT.lock().unwrap(), before);
+    let (chain, old) = ensure_chain_len(&vol, 2, 3).unwrap();
+    assert_eq!((chain, old), (vec![2, 3, 5], 1));
+    truncate_chain(&vol, 2, 1).unwrap();
+    assert_eq!(*partition::FAT.lock().unwrap(), before);
+    for invalid in [0, 1, 0x0fff_fff0, FAT32_BAD] {
+        assert!(collect_chain_with(2, 4, |_| Ok(invalid)).is_err());
+    }
+}
+
+#[test]
+fn reconciliation_retries_a_racing_charge() {
+    use container_cgroup::*;
+    let calls = std::cell::Cell::new(0);
+    init_cgroup_slot(32, 32, 8);
+    let usage = reconcile_usage(32, || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            charge_vm_pages_for(32, 1).unwrap();
+            (0, 1)
+        } else {
+            (1, 1)
+        }
+    });
+    assert_eq!(calls.get(), 2);
+    assert_eq!(usage, (1, 1, 1));
+    release_cgroup_slot_by_cid(32);
 }

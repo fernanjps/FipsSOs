@@ -42,13 +42,13 @@ pub fn sys_mprotect(addr: u64, len: usize, prot: u64) -> i64 {
 /// Linux `sys_brk` (syscall 12): queries (`new_addr == 0`) or expands the Ring 3 User Heap
 /// starting dynamically above the loaded ELF image with strict `W^X` (`R+W+NX`) 4 KiB pages.
 pub fn sys_brk(new_addr: u64) -> i64 {
+    let _vm = crate::vfs::page_cache::lock_vm_operations();
     if new_addr != 0 {
         let add_pages = ostd::mm::brk_additional_pages(new_addr);
         if crate::container::check_and_reserve_cgroup_pages(add_pages).is_err() {
             return expand_user_brk(0) as i64;
         }
     }
-    let _vm = crate::vfs::page_cache::lock_vm_operations();
     let updated_brk = expand_user_brk(new_addr);
     if new_addr != 0 {
         crate::container::refresh_current_container_pages();
@@ -99,6 +99,7 @@ pub fn sys_mmap(
     }
 
     let _vm = crate::vfs::page_cache::lock_vm_operations();
+    let _usage = crate::container::RefreshVmOnDrop;
     if fixed_noreplace && has_user_mapping_overlap(addr, len) {
         return -17; // -EEXIST
     }
@@ -131,10 +132,7 @@ pub fn sys_mmap(
                 return e;
             }
             return match crate::vfs::fb_dev::mmap_fb0(node, len, prot, flags, offset) {
-                Ok(vaddr) => {
-                    crate::container::refresh_current_container_pages();
-                    vaddr as i64
-                }
+                Ok(vaddr) => vaddr as i64,
                 Err(e) => e,
             };
         }
@@ -142,10 +140,7 @@ pub fn sys_mmap(
             super::file_mmap::try_mmap_regular_file(node, addr, len, prot, flags, offset)
         {
             return match res {
-                Ok(vaddr) => {
-                    crate::container::refresh_current_container_pages();
-                    vaddr as i64
-                }
+                Ok(vaddr) => vaddr as i64,
                 Err(e) => e,
             };
         }
@@ -156,14 +151,11 @@ pub fn sys_mmap(
         if let Err(e) = crate::vfs::page_cache::unmap_shared_range(cr3, addr, len) {
             return e;
         }
+        if unmap_user_pages(addr, len).is_err() { return -22; }
         super::cap_ipc::on_munmap_range(cr3, addr, len);
-        let _ = unmap_user_pages(addr, len);
     }
     match crate::vfs::CapabilityVfs::mmap(addr, len, prot, flags, fd, offset) {
-        Ok(mapped_addr) => {
-            crate::container::refresh_current_container_pages();
-            mapped_addr as i64
-        }
+        Ok(mapped_addr) => mapped_addr as i64,
         Err(errno) => errno,
     }
 }
@@ -205,6 +197,7 @@ pub fn sys_mremap(
     };
 
     let _vm = crate::vfs::page_cache::lock_vm_operations();
+    let _usage = crate::container::RefreshVmOnDrop;
     if let Some(dst) = fixed_target {
         let old_end = old_addr + old_size as u64;
         if dst < old_end && old_addr < dst + new_size as u64 {
@@ -223,10 +216,7 @@ pub fn sys_mremap(
         }
     }
     match mremap_anonymous_user_memory(old_addr, old_size, new_size, may_move, fixed_target) {
-        Ok(addr) => {
-            crate::container::refresh_current_container_pages();
-            addr as i64
-        }
+        Ok(addr) => addr as i64,
         Err(errno) => errno,
     }
 }
@@ -242,7 +232,6 @@ pub fn sys_munmap(addr: u64, len: usize) -> i64 {
     }
     let _vm = crate::vfs::page_cache::lock_vm_operations();
     let cr3 = ostd::mm::active_vm_space_token();
-    super::cap_ipc::on_munmap_range(cr3, addr, len);
     match crate::vfs::page_cache::unmap_shared_range(cr3, addr, len) {
         Ok(false) => {}
         result => {
@@ -252,6 +241,7 @@ pub fn sys_munmap(addr: u64, len: usize) -> i64 {
     }
     match unmap_user_pages(addr, len) {
         Ok(()) => {
+            super::cap_ipc::on_munmap_range(cr3, addr, len);
             crate::container::refresh_current_container_pages();
             if super::SYSCALL_TRACE_VERBOSE {
                 ostd::early_println!(

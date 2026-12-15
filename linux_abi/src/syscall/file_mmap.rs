@@ -89,7 +89,8 @@ pub fn try_mmap_regular_file(
             {
                 return Some(Err(e));
             }
-            let _ = unmap_user_pages(addr, len);
+            if unmap_user_pages(addr, len).is_err() { return Some(Err(-22)); }
+            super::cap_ipc::on_munmap_range(ostd::mm::active_vm_space_token(), addr, len);
         }
         return Some(reserve_user_prot_none_at(target_vaddr, len).map_err(|_| -12i64));
     }
@@ -129,7 +130,8 @@ pub fn try_mmap_regular_file(
         {
             return Some(Err(e));
         }
-        let _ = unmap_user_pages(addr, len);
+        if unmap_user_pages(addr, len).is_err() { return Some(Err(-22)); }
+        super::cap_ipc::on_munmap_range(ostd::mm::active_vm_space_token(), addr, len);
     }
     let mapped_vaddr = match map_anonymous_user_memory_at(target_vaddr, len, true, false) {
         Ok(v) => v,

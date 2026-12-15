@@ -324,13 +324,14 @@ pub fn build_cpuid_flags_string(topo: &ostd::arch::topology::CpuTopology) -> Str
 /// Builds the real-time `/proc/cpuinfo` multicore specifications text from live CPUID.
 pub fn build_cpuinfo_text() -> String {
     let topo = ostd::arch::topology::detect();
-    let num_cpus = ostd::scheduler::online_cpu_count().max(1);
     let mhz = ostd::arch::x86_64::sensors::cpu_mhz();
     let bogomips = mhz.saturating_mul(2);
     let flags_str = build_cpuid_flags_string(&topo);
     let mut out = String::new();
 
-    for i in 0..num_cpus {
+    for i in 0..ostd::scheduler::MAX_CPUS {
+        let Some(cpu) = ostd::scheduler::cpu_control_block(i) else { continue; };
+        let apic = cpu.lapic_id.load(core::sync::atomic::Ordering::Acquire);
         use core::fmt::Write;
         let _ = writeln!(out, "processor\t: {}", i);
         let _ = writeln!(out, "vendor_id\t: {}", topo.vendor());
@@ -339,23 +340,23 @@ pub fn build_cpuinfo_text() -> String {
         let _ = writeln!(out, "model name\t: {}", topo.brand());
         let _ = writeln!(out, "stepping\t: {}", topo.stepping);
         let _ = writeln!(out, "cpu MHz\t\t: {}.000", mhz);
-        let _ = writeln!(out, "cache size\t: 512 KB");
-        let _ = writeln!(out, "physical id\t: 0");
-        let _ = writeln!(out, "siblings\t: {}", num_cpus);
-        let _ = writeln!(out, "core id\t\t: {}", i);
-        let _ = writeln!(out, "cpu cores\t: {}", num_cpus);
-        let _ = writeln!(out, "apicid\t\t: {}", i);
-        let _ = writeln!(out, "initial apicid\t: {}", i);
-        let _ = writeln!(out, "fpu\t\t: yes");
-        let _ = writeln!(out, "fpu_exception\t: yes");
+        if topo.l2_kib != 0 {
+            let _ = writeln!(out, "cache size\t: {} KB", topo.l2_kib);
+        }
+        let _ = writeln!(out, "siblings\t: {}", topo.logical_cores);
+        let _ = writeln!(out, "apicid\t\t: {}", apic);
+        let _ = writeln!(out, "fpu\t\t: {}", if topo.leaf1_edx & 1 != 0 { "yes" } else { "no" });
         let _ = writeln!(out, "cpuid level\t: {}", topo.max_basic_leaf);
         let _ = writeln!(out, "wp\t\t: yes");
         let _ = writeln!(out, "flags\t\t: {}", flags_str);
         let _ = writeln!(out, "bugs\t\t:");
         let _ = writeln!(out, "bogomips\t: {}.00", bogomips);
-        let _ = writeln!(out, "clflush size\t: 64");
-        let _ = writeln!(out, "cache_alignment\t: 64");
-        let _ = writeln!(out, "address sizes\t: 40 bits physical, 48 bits virtual");
+        if topo.clflush_bytes != 0 {
+            let _ = writeln!(out, "clflush size\t: {}", topo.clflush_bytes);
+        }
+        if let Some((physical, linear)) = topo.address_bits {
+            let _ = writeln!(out, "address sizes\t: {} bits physical, {} bits virtual", physical, linear);
+        }
         let _ = writeln!(out, "power management:\n");
     }
 

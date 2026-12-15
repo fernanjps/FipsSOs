@@ -157,7 +157,8 @@ enum EndpointSide {
 }
 
 struct DirectionQueue {
-    messages: VecDeque<MessagePacket>,
+    messages: VecDeque<Arc<MessagePacket>>,
+    receiving: bool,
     reader_waker: Option<Waker>,
     peer_closed: bool,
 }
@@ -166,6 +167,7 @@ impl DirectionQueue {
     const fn new() -> Self {
         Self {
             messages: VecDeque::new(),
+            receiving: false,
             reader_waker: None,
             peer_closed: false,
         }
@@ -322,7 +324,7 @@ impl Channel {
                 release_global_bytes(data_len);
                 return Err(ChannelError::OutOfMemory);
             }
-            guard.messages.push_back(packet);
+            guard.messages.push_back(Arc::new(packet));
             guard.reader_waker.take()
         };
         drop(graph);
@@ -336,15 +338,45 @@ impl Channel {
 
     /// Attempts a non-blocking read from the inbound queue of this channel endpoint.
     pub fn try_read_msg(&self) -> Result<Option<MessagePacket>, ChannelError> {
-        let mut guard = self.inbound_queue().lock();
-        if let Some(pkt) = guard.messages.pop_front() {
-            release_global_bytes(pkt.data.len());
-            return Ok(Some(pkt));
+        self.try_pop_packet_checked(usize::MAX, usize::MAX)
+    }
+
+    /// Keep the head visible to cycle detection, depth and quota checks during copyout.
+    /// No queue lock crosses the callback. A failed copy needs no allocation or requeue.
+    pub fn receive_with<T, E>(
+        &self,
+        max_data: usize,
+        max_handles: usize,
+        deliver: impl FnOnce(&MessagePacket) -> Result<T, E>,
+    ) -> Result<Option<Result<T, E>>, ChannelError> {
+        let packet = {
+            let mut q = self.inbound_queue().lock();
+            if q.receiving { return Ok(None); }
+            let Some(front) = q.messages.front() else {
+                return if q.peer_closed { Err(ChannelError::PeerClosed) } else { Ok(None) };
+            };
+            if front.data.len() > max_data {
+                return Err(ChannelError::PayloadTooLarge(front.data.len()));
+            }
+            if front.transferred.len() > max_handles {
+                return Err(ChannelError::TooManyHandles(front.transferred.len()));
+            }
+            let packet = Arc::clone(front);
+            q.receiving = true;
+            packet
+        };
+        let result = deliver(&packet);
+        let mut q = self.inbound_queue().lock();
+        if result.is_ok() {
+            q.messages.pop_front();
+            release_global_bytes(packet.data.len());
         }
-        if guard.peer_closed {
-            return Err(ChannelError::PeerClosed);
-        }
-        Ok(None)
+        drop(packet);
+        q.receiving = false;
+        let waker = q.reader_waker.take();
+        drop(q);
+        if let Some(w) = waker { w.wake(); }
+        Ok(Some(result))
     }
 
     /// Peeks the front inbound packet and pops it only if its payload and handle count fit within
@@ -355,6 +387,7 @@ impl Channel {
         max_handles: usize,
     ) -> Result<Option<MessagePacket>, ChannelError> {
         let mut guard = self.inbound_queue().lock();
+        if guard.receiving { return Ok(None); }
         let Some(front) = guard.messages.front() else {
             if guard.peer_closed {
                 return Err(ChannelError::PeerClosed);
@@ -367,21 +400,9 @@ impl Channel {
         if front.transferred.len() > max_handles {
             return Err(ChannelError::TooManyHandles(front.transferred.len()));
         }
-        let pkt = guard.messages.pop_front().unwrap();
+        let pkt = Arc::into_inner(guard.messages.pop_front().unwrap()).unwrap();
         release_global_bytes(pkt.data.len());
         Ok(Some(pkt))
-    }
-
-    /// Re-enqueues a popped packet back at the front of the inbound queue on user-copy rollback (`-EFAULT`).
-    pub fn push_front_rollback(&self, packet: MessagePacket) {
-        let len = packet.data.len();
-        let mut guard = self.inbound_queue().lock();
-        if guard.messages.try_reserve(1).is_ok() {
-            if len != 0 {
-                GLOBAL_CHANNEL_BYTES.fetch_add(len, Ordering::AcqRel);
-            }
-            guard.messages.push_front(packet);
-        }
     }
 
     /// Asynchronously waits for the next `MessagePacket` on this endpoint using the kernel `Waker`
@@ -412,6 +433,22 @@ impl Channel {
         transferred
             .try_reserve_exact(handles.len())
             .map_err(|_| ChannelTransferError::Channel(ChannelError::OutOfMemory))?;
+        self.stage_transfer(sender_table, handles, &mut transferred)?;
+        let result = self.write_msg(MessagePacket::with_transferred(data, transferred));
+        sender_table.finish_outgoing(handles, result.is_ok());
+        result.map_err(ChannelTransferError::Channel)
+    }
+
+    /// The caller supplies preallocated space and releases the handle lock before enqueue.
+    pub fn stage_transfer(
+        &self,
+        sender_table: &mut HandleTable,
+        handles: &[(HandleId, Option<Rights>)],
+        transferred: &mut Vec<TransferredHandle>,
+    ) -> Result<(), ChannelTransferError> {
+        if !transferred.is_empty() || transferred.capacity() < handles.len() {
+            return Err(ChannelTransferError::Channel(ChannelError::OutOfMemory));
+        }
         for (i, &(hid, attenuation)) in handles.iter().enumerate() {
             if handles[..i].iter().any(|(prev, _)| *prev == hid) {
                 return Err(ChannelTransferError::Handle(HandleError::NotFound(hid)));
@@ -427,11 +464,7 @@ impl Channel {
                 rights: attenuation.unwrap_or(entry.rights()),
             });
         }
-        self.write_msg(MessagePacket::with_transferred(data, transferred))
-            .map_err(ChannelTransferError::Channel)?;
-        for &(hid, _) in handles {
-            let _ = sender_table.remove(hid);
-        }
+        sender_table.stage_outgoing(handles);
         Ok(())
     }
 
@@ -445,6 +478,7 @@ impl Channel {
         let mut installed = Vec::new();
         let pkt = {
             let mut guard = self.inbound_queue().lock();
+            if guard.receiving { return Ok(None); }
             let Some(front) = guard.messages.front() else {
                 if guard.peer_closed {
                     return Err(ChannelError::PeerClosed);
@@ -456,7 +490,7 @@ impl Channel {
             }
             installed.try_reserve_exact(front.transferred.len())
                 .map_err(|_| ChannelError::OutOfMemory)?;
-            let pkt = guard.messages.pop_front().unwrap();
+            let pkt = Arc::into_inner(guard.messages.pop_front().unwrap()).unwrap();
             release_global_bytes(pkt.data.len());
             pkt
         };
@@ -536,7 +570,12 @@ impl<'a> Future for ChannelReadFuture<'a> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut guard = self.channel.inbound_queue().lock();
+        if guard.receiving {
+            guard.reader_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
         if let Some(packet) = guard.messages.pop_front() {
+            let packet = Arc::into_inner(packet).unwrap();
             release_global_bytes(packet.data.len());
             return Poll::Ready(Ok(packet));
         }

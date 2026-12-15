@@ -19,7 +19,7 @@ pub(super) const CLOSE_TIMEOUT_MS: u64 = 1_000;
 
 pub(super) enum Phase {
     Reading(Reading),
-    Dispatching,
+    Dispatching { deadline: u64 },
     Writing(Writing),
     Closing { deadline: u64 },
 }
@@ -33,7 +33,7 @@ pub(super) struct Reading {
 
 pub(super) struct Writing {
     data: Vec<u8>,
-    deferred: Option<DeferredAction>,
+    pub(super) deferred: Option<DeferredAction>,
     start_seq: u32,
     sent: usize,
     acked: usize,

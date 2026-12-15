@@ -57,6 +57,11 @@ fn parse_pid_segment(seg: &str) -> Option<u64> {
 fn resolve_visible_pid(seg: &str) -> Option<(u64, u64, u64, String)> {
     let caller_slot = ostd::scheduler::active_slot();
     let caller_cid = get_process_container_id(caller_slot);
+    let visible_parent = |pid: u64| {
+        if caller_cid == 0 || ostd::scheduler::occupied_slots_snapshot().iter()
+            .any(|s| s.pid == pid && get_process_container_id(s.slot) == caller_cid)
+        { pid } else { 0 }
+    };
     if seg == "self" {
         let pid = ostd::scheduler::active_pid();
         let slots = ostd::scheduler::occupied_slots_snapshot();
@@ -66,7 +71,7 @@ fn resolve_visible_pid(seg: &str) -> Option<(u64, u64, u64, String)> {
             .find(|s| s.slot == caller_slot)
             .map(|s| String::from(s.name_str()))
             .unwrap_or_else(|| get_process_program_name(caller_slot));
-        return Some((caller_slot, pid, ppid, name));
+        return Some((caller_slot, pid, visible_parent(ppid), name));
     }
     let target_pid = parse_pid_segment(seg)?;
     let slots = ostd::scheduler::occupied_slots_snapshot();
@@ -80,18 +85,20 @@ fn resolve_visible_pid(seg: &str) -> Option<(u64, u64, u64, String)> {
     } else {
         String::from(info.name_str())
     };
-    Some((info.slot, info.pid, info.ppid, name))
+    Some((info.slot, info.pid, visible_parent(info.ppid), name))
 }
 
 fn confine_display_path(raw: &str, root: &str) -> String {
     if !root.is_empty() && root != "/" {
-        if let Some(rel) = raw.strip_prefix(root) {
-            return if rel.is_empty() {
-                String::from("/")
-            } else {
-                String::from(rel)
-            };
+        if let Some(rel) = raw.strip_prefix(root).filter(|p| p.is_empty() || p.starts_with('/')) {
+            return String::from(if rel.is_empty() { "/" } else { rel });
         }
+        let cid = get_process_container_id(ostd::scheduler::active_slot());
+        let binds = crate::container_runtime::container_binds(cid, root);
+        if let Some(guest) = crate::container_runtime::reverse_map_container_bind(&binds, raw) {
+            return guest;
+        }
+        if !raw.starts_with("/dev/") { return String::from("/"); }
     }
     String::from(raw)
 }
@@ -155,10 +162,10 @@ pub fn try_readlink_proc(phys_path: &str) -> Option<Result<String, i64>> {
     if pid_seg != "self" && parse_pid_segment(pid_seg).is_none() {
         return None;
     }
-    let Some((target_slot, _, _, _)) = resolve_visible_pid(pid_seg) else {
+    let Some((target_slot, pid, _, _)) = resolve_visible_pid(pid_seg) else {
         return Some(Err(-2)); // -ENOENT
     };
-    match (leaf, parts.next(), parts.next()) {
+    let result = match (leaf, parts.next(), parts.next()) {
         ("exe", None, None) => Some(Ok(format_exe_target(target_slot))),
         ("fd", Some(fd_str), None) => {
             let Ok(fd_num) = fd_str.parse::<u64>() else {
@@ -170,7 +177,14 @@ pub fn try_readlink_proc(phys_path: &str) -> Option<Result<String, i64>> {
             }
         }
         _ => None,
-    }
+    };
+    if same_process(pid_seg, target_slot, pid) { result } else { Some(Err(-2)) }
+}
+
+// Recheck after reading mutable slot data so a recycled scheduler slot cannot
+// expose the replacement process between pathname lookup and publication.
+fn same_process(seg: &str, slot: u64, pid: u64) -> bool {
+    seg == "self" || resolve_visible_pid(seg).is_some_and(|(s, p, _, _)| s == slot && p == pid)
 }
 
 fn build_pid_status(target_slot: u64, pid: u64, ppid: u64, name: &str) -> String {
@@ -254,7 +268,7 @@ pub fn dynamic_proc_bytes(phys_path: &str) -> Result<Option<Vec<u8>>, i64> {
                 let Some((target_slot, pid, ppid, name)) = resolve_visible_pid(pid_seg) else {
                     return Err(-2); // -ENOENT (hidden or dead PID)
                 };
-                return match leaf {
+                let result = match leaf {
                     "cmdline" => Ok(Some(get_process_cmdline(target_slot))),
                     "status" => Ok(Some(build_pid_status(target_slot, pid, ppid, &name).into_bytes())),
                     "stat" => Ok(Some(build_pid_stat(target_slot, pid, ppid, &name).into_bytes())),
@@ -262,6 +276,7 @@ pub fn dynamic_proc_bytes(phys_path: &str) -> Result<Option<Vec<u8>>, i64> {
                     "mounts" => Ok(Some(super::procfs_extra::build_mounts_text().into_bytes())),
                     _ => Err(-2),
                 };
+                return if same_process(pid_seg, target_slot, pid) { result } else { Err(-2) };
             }
         }
     }
@@ -386,7 +401,7 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
             for fd in list_process_fds(target_slot) {
                 push_lnk(&mut out, &format!("{}", fd), 100_000 + pid * 1024 + fd);
             }
-            Some(out)
+            same_process(pid_seg, target_slot, pid).then_some(out)
         }
         _ => None,
     }

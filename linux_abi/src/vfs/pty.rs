@@ -279,10 +279,13 @@ pub fn try_open_pty_node(path: &str, flags: u64) -> Option<Result<VfsDeviceNode,
     } else if super::ext2_io::is_virtual_dev(path, super::devfs_sysfs::PATH_DEV_TTY) {
         let sid = ostd::scheduler::get_active_sid();
         let mut table = PTY_TABLE.lock();
-        let (id, slot) = table
+        let Some((id, slot)) = table
             .iter_mut()
             .enumerate()
-            .find(|(_, s)| sid != 0 && s.session_id == sid)?;
+            .find(|(_, s)| s.allocated && sid != 0 && s.session_id == sid)
+        else {
+            return Some(Err(-6)); // ENXIO, no controlling terminal
+        };
         open_controlling_slave(slot, id as u8)
     } else {
         return None;

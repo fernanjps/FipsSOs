@@ -10,7 +10,7 @@ FipSOs v9.13 End-to-End Verification Suite (Layers 1–2 Audit Closure):
   - CoW DiskFS mutex + aligned 64 KiB cap (L12-21) & evdev EVIOCGRAB / /dev/sda O_RDONLY rejection (L12-22)
 
 Verifies in QEMU SMP (PROFILE=release):
-  1. Boot banner & `uname -r >= (9, 13, 0)` (`9.13.0-FipSOs`).
+  1. Boot banner & `uname -r >= (9, 13, 1)` (`9.13.1-FipSOs`).
   2. Warmup + steady-state execution of `/bin/v913_abi_closure_probe.elf` (all 4 checks PASS).
   3. WebPanel `POST /api/exec` (`ping 10.0.2.2`) runs asynchronously without blocking concurrent `GET /api/status`.
   4. Token rotation rejects <12-char tokens, rotates to a valid token, persists to `/disk/web_token`,
@@ -35,7 +35,7 @@ import test_v87_docker_firewall_panel as v87
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 LOG_PREFIX = os.environ.get("FIPSOS_V913_LOG_PREFIX", "v913")
-MIN_VERSION = (9, 13, 0)
+MIN_VERSION = (9, 13, 1)
 
 DISK_IMG = os.path.join(BUILD_DIR, "test_v913_sata.img")
 SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
@@ -113,7 +113,7 @@ def main() -> int:
         assert banner_ver >= MIN_VERSION, f"Expected banner >= {MIN_VERSION}, got {banner_ver}"
         print(f"[PASS] QEMU SMP booted cleanly to shell prompt (banner >= {banner_ver})")
 
-        # 1. Verify uname -r >= (9, 13, 0)
+        # 1. Verify uname -r >= (9, 13, 1)
         uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs", timeout=15.0)
         ver = parse_version_tuple(uname_out)
         assert ver >= MIN_VERSION, f"uname version {ver} < {MIN_VERSION}: {uname_out}"
