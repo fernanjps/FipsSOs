@@ -86,9 +86,29 @@ fn rename_entry(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Resu
         if old_p.eq_ignore_ascii_case(&new_p) {
             return if crate::fat32::stat_path(&old_p).is_some() { Ok(()) } else { Err(-2) };
         }
-        let mut data = crate::fat32::read_file(&old_p).map_err(|_| -2i64)?;
-        super::page_cache::overlay_read(&old_p, 0, &mut data);
-        crate::fat32::write_file(&new_p, &data).map_err(|_| -5i64)?;
+        let Some((is_dir, total_sz, _, _)) = crate::fat32::stat_entry(&old_p) else {
+            return Err(-2);
+        };
+        if is_dir {
+            return Err(-21);
+        }
+        if crate::fat32::stat_entry(&new_p).is_some() {
+            crate::fat32::truncate_file(&new_p, 0).map_err(|_| -5i64)?;
+        } else {
+            crate::fat32::create_empty_file(&new_p).map_err(|_| -5i64)?;
+        }
+        let mut chunk = alloc::vec![0u8; 16384];
+        let mut off = 0usize;
+        while off < total_sz {
+            let step = (total_sz - off).min(chunk.len());
+            let (n, _, _) = crate::fat32::read_range(&old_p, off, &mut chunk[..step]).map_err(|_| -5i64)?;
+            if n == 0 {
+                break;
+            }
+            super::page_cache::overlay_read(&old_p, off, &mut chunk[..n]);
+            crate::fat32::write_range(&new_p, off, &chunk[..n]).map_err(|_| -5i64)?;
+            off += n;
+        }
         super::page_cache::invalidate_fat_path(&new_p);
         crate::fat32::unlink(&old_p).map_err(|_| -5i64)?;
         super::page_cache::invalidate_fat_path(&old_p);

@@ -5,15 +5,16 @@
 //! Provides on-disk superblock ("FIPSOS_DISKFS_V2"), 128-entry inode table, 4 KiB sector bitmap,
 //! hierarchical directory creation/removal, and zero-copy file persistence on SATA AHCI port 0.
 
+pub mod alloc;
 pub mod inode;
 pub mod ops;
 
 pub use inode::*;
 pub use ops::*;
 
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
+use ::alloc::string::String;
+use ::alloc::vec;
+use ::alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 static PROTECTED_MODE: AtomicBool = AtomicBool::new(false);
@@ -70,6 +71,7 @@ pub fn init_or_mount() -> Vec<DiskFsFile> {
         return Vec::new();
     }
 
+    let _lock = alloc::lock_diskfs();
     let mut sb_buf = [0u8; 512];
     if let Err(err) = ostd::storage::read_sectors(0, 1, &mut sb_buf) {
         ostd::early_println!("[DiskFS] Error al leer Superbloque (LBA 0): {}", err);
@@ -112,11 +114,10 @@ pub fn init_or_mount() -> Vec<DiskFsFile> {
                         });
                     }
                     FileType::RegularFile => {
-                        const MAX_BOOT_DISKFS_FILE_BYTES: u32 = 64 * 1024;
-                        if inode.size_bytes > MAX_BOOT_DISKFS_FILE_BYTES
-                            || inode.start_lba == 0
-                            || inode.sector_count > 128
-                        {
+                        let invalid_extent = inode.size_bytes > (DISKFS_MAX_FILE_BYTES as u32)
+                            || inode.sector_count > DISKFS_MAX_FILE_SECTORS
+                            || (inode.size_bytes > 0 && inode.start_lba == 0);
+                        if invalid_extent {
                             ostd::early_println!(
                                 "[DiskFS] Inodo {} (\"{}\") fuera de rango (LBA={}, size={}, sect={}), omitido.",
                                 i,
@@ -206,7 +207,7 @@ pub fn init_or_mount() -> Vec<DiskFsFile> {
         }
 
         PROTECTED_MODE.store(false, Ordering::Release);
-        format_and_create_initial()
+        format_and_create_initial_locked()
     }
 }
 
@@ -215,6 +216,7 @@ pub fn list_files() -> Vec<DiskFsInode> {
     if !ostd::storage::is_storage_ready() || is_protected_mode() {
         return Vec::new();
     }
+    let _lock = alloc::lock_diskfs();
     let inode_buf = match read_inode_table() {
         Ok(b) => b,
         Err(_) => return Vec::new(),

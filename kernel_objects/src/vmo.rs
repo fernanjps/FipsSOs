@@ -502,44 +502,49 @@ impl Vmo {
         }
     }
 
-    /// Grows a paged RAM/tmpfs `Vmo` on demand in 4 KiB increments (allocating outside `SpinLock`).
+    /// Computes the target capacity in bytes that `ensure_paged_len(min_len)` will allocate.
+    pub fn planned_paged_len(&self, min_len: usize) -> usize {
+        const MAX_GROW_BYTES: usize = 32 * 1024 * 1024;
+        let cur_len = self.size_bytes();
+        if min_len <= cur_len { return cur_len; }
+        (min_len.div_ceil(PAGE_SIZE) * PAGE_SIZE).max(cur_len.saturating_mul(2).min(MAX_GROW_BYTES))
+    }
+
+    /// Grows a paged RAM/tmpfs `Vmo` on demand (doubling to amortize sequential writes).
     pub fn ensure_paged_len(&self, min_len: usize) -> Result<(), VmoError> {
+        self.grow_paged(min_len, true)
+    }
+
+    /// Grows a paged RAM/tmpfs `Vmo` to exact page-aligned `min_len` without doubling past cgroup quota.
+    pub fn ensure_paged_len_exact(&self, min_len: usize) -> Result<(), VmoError> {
+        self.grow_paged(min_len, false)
+    }
+
+    fn grow_paged(&self, min_len: usize, allow_double: bool) -> Result<(), VmoError> {
         let VmoBacking::Paged(v) = &self.backing else {
-            return if min_len <= self.size_bytes() {
-                Ok(())
-            } else {
-                Err(VmoError::OutOfBounds {
-                    offset: 0,
-                    len: min_len,
-                    size: self.size_bytes(),
-                })
+            return if min_len <= self.size_bytes() { Ok(()) } else {
+                Err(VmoError::OutOfBounds { offset: 0, len: min_len, size: self.size_bytes() })
             };
         };
         const MAX_GROW_BYTES: usize = 32 * 1024 * 1024;
         if min_len > MAX_GROW_BYTES {
-            return Err(VmoError::OutOfBounds {
-                offset: 0,
-                len: min_len,
-                size: MAX_GROW_BYTES,
-            });
+            return Err(VmoError::OutOfBounds { offset: 0, len: min_len, size: MAX_GROW_BYTES });
         }
         let cur_len = v.lock().len();
-        if min_len <= cur_len {
-            return Ok(());
-        }
-        // Amortize sequential 4 KiB writes without exceeding the RAM-file cap.
-        let target = (min_len.div_ceil(PAGE_SIZE) * PAGE_SIZE)
-            .max(cur_len.saturating_mul(2).min(MAX_GROW_BYTES));
+        if min_len <= cur_len { return Ok(()); }
+        let aligned = min_len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let target = if allow_double {
+            aligned.max(cur_len.saturating_mul(2).min(MAX_GROW_BYTES))
+        } else {
+            aligned
+        };
         let mut grown = Vec::new();
-        grown
-            .try_reserve_exact(target)
+        grown.try_reserve_exact(target)
             .map_err(|_| VmoError::AllocationFailed(DmaError::OutOfContiguousMemory))?;
         grown.resize(target, 0);
         let old = {
             let mut g = v.lock();
-            if g.len() >= target {
-                return Ok(());
-            }
+            if g.len() >= target { return Ok(()); }
             grown[..g.len()].copy_from_slice(&g);
             core::mem::replace(&mut *g, grown)
         };
@@ -549,25 +554,17 @@ impl Vmo {
 
     /// Shrinks a paged RAM/tmpfs `Vmo` back down to `min_len` (page-aligned, min 4 KiB) outside `SpinLock`.
     pub fn shrink_paged_len(&self, min_len: usize) {
-        let VmoBacking::Paged(v) = &self.backing else {
-            return;
-        };
+        let VmoBacking::Paged(v) = &self.backing else { return; };
         let cur_len = v.lock().len();
         if min_len >= cur_len { return; }
         let target = min_len.max(PAGE_SIZE).div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
-        if cur_len <= target.saturating_mul(2) {
-            return;
-        }
+        if cur_len <= target.saturating_mul(2) { return; }
         let mut shrunk = Vec::new();
-        if shrunk.try_reserve_exact(target).is_err() {
-            return;
-        }
+        if shrunk.try_reserve_exact(target).is_err() { return; }
         shrunk.resize(target, 0);
         let old = {
             let mut g = v.lock();
-            if g.len() != cur_len {
-                return;
-            }
+            if g.len() != cur_len { return; }
             let copy = target.min(g.len());
             shrunk[..copy].copy_from_slice(&g[..copy]);
             core::mem::replace(&mut *g, shrunk)
@@ -577,15 +574,7 @@ impl Vmo {
 }
 
 impl KernelObject for Vmo {
-    fn koid(&self) -> Koid {
-        self.koid
-    }
-
-    fn object_type(&self) -> ObjectType {
-        ObjectType::Vmo
-    }
-
-    fn as_vmo(&self) -> Option<&Vmo> {
-        Some(self)
-    }
+    fn koid(&self) -> Koid { self.koid }
+    fn object_type(&self) -> ObjectType { ObjectType::Vmo }
+    fn as_vmo(&self) -> Option<&Vmo> { Some(self) }
 }

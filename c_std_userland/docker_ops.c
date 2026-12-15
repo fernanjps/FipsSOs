@@ -87,12 +87,17 @@ int cmd_ps(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--all") == 0) show_all = 1;
     }
-    struct container_ext_info list[DOCKER_MAX_CONTAINERS];
+    struct container_ext_info *list = calloc(DOCKER_MAX_CONTAINERS, sizeof(*list));
+    if (!list) {
+        fprintf(stderr, "docker ps: sin memoria\n");
+        return 1;
+    }
     struct container_ctl_req req;
     memset(&req, 0, sizeof(req));
     req.data_ptr = (uint64_t)(uintptr_t)list;
     long count = ctl_call(&req, CTR_OP_LIST_EXT, 0);
     if (count < 0) {
+        free(list);
         fprintf(stderr, "docker ps: error leyendo contenedores (errno=%ld)\n", -count);
         return 1;
     }
@@ -107,6 +112,7 @@ int cmd_ps(int argc, char **argv) {
                (unsigned long long)c->init_pid,
                c->cmd[0] ? c->cmd : "-");
     }
+    free(list);
     return 0;
 }
 
@@ -195,9 +201,8 @@ int cmd_exec(int argc, char **argv) {
     if (pid == 0) {
         struct container_ctl_req sub;
         memset(&sub, 0, sizeof(sub));
+        /* CTR_OP_ATTACH_EXEC atomically confines root/cwd/hostname, closes FDs > 2, and clears CapTable. */
         if (ctl_call(&sub, CTR_OP_ATTACH_EXEC, info.id) < 0) _exit(125);
-        if (info.hostname[0]) (void)syscall(SYS_SETHOSTNAME_NR, info.hostname, strlen(info.hostname));
-        if (syscall(SYS_CHROOT_NR, info.root_path) < 0) _exit(125);
         if (chdir("/") < 0) _exit(125);
         char *envp[24];
         docker_build_envp(env_blob, envp);

@@ -1,0 +1,272 @@
+#![forbid(unsafe_code)]
+
+//! Lock-Free Atomic Memory Cgroup Accounting & Deferred Container Exit Queue (`L12-29`).
+//!
+//! Packs `(vm_pages: u32, extra_pages: u32)` into a single `AtomicU64` per container so
+//! `brk`, `mmap`, `file_mmap`, `cap_ipc` VMOs, CoW faults, and RAM/tmpfs files share one
+//! race-free CAS reservation with zero TOCTOU and zero `SpinLock` nesting.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use crate::container::MAX_CONTAINERS;
+
+const MAX_SLOTS: usize = ostd::scheduler::MAX_PROCESS_SLOTS;
+
+/// Packed `(vm_pages: u32, extra_pages: u32)` atomic memory counter for one container slot.
+pub struct AtomicCgroupSlot {
+    cid: AtomicU32,
+    limit_pages: AtomicU64,
+    /// Low 32 bits = `vm_pages` (CR3 mapped pages), High 32 bits = `extra_pages` (VMOs + RAM/tmpfs).
+    packed_pages: AtomicU64,
+    peak_pages: AtomicU64,
+}
+
+impl AtomicCgroupSlot {
+    pub const fn empty() -> Self {
+        Self {
+            cid: AtomicU32::new(0),
+            limit_pages: AtomicU64::new(0),
+            packed_pages: AtomicU64::new(0),
+            peak_pages: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn unpack(packed: u64) -> (u64, u64) {
+        (packed & 0xFFFF_FFFF, packed >> 32)
+    }
+
+    #[inline]
+    pub fn pack(vm: u64, extra: u64) -> u64 {
+        let lo = vm.min(u32::MAX as u64);
+        let hi = extra.min(u32::MAX as u64);
+        (hi << 32) | lo
+    }
+
+    /// Atomically reserves `delta` pages into either `vm_pages` or `extra_pages` iff
+    /// `limit == 0 || (vm + extra + delta) <= limit`. Returns `Ok(new_total)` or `Err(-12)`.
+    pub fn try_charge(&self, delta: u64, into_extra: bool) -> Result<u64, i64> {
+        if delta == 0 {
+            return Ok(self.total_pages());
+        }
+        let limit = self.limit_pages.load(Ordering::Acquire);
+        loop {
+            let cur = self.packed_pages.load(Ordering::Acquire);
+            let (vm, extra) = Self::unpack(cur);
+            let next_total = vm.saturating_add(extra).saturating_add(delta);
+            if limit > 0 && next_total > limit {
+                return Err(-12); // -ENOMEM
+            }
+            let next = if into_extra {
+                Self::pack(vm, extra.saturating_add(delta))
+            } else {
+                Self::pack(vm.saturating_add(delta), extra)
+            };
+            if self
+                .packed_pages
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.peak_pages.fetch_max(next_total, Ordering::AcqRel);
+                return Ok(next_total);
+            }
+        }
+    }
+
+    pub fn uncharge_extra(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        loop {
+            let cur = self.packed_pages.load(Ordering::Acquire);
+            let (vm, extra) = Self::unpack(cur);
+            let next = Self::pack(vm, extra.saturating_sub(delta));
+            if self
+                .packed_pages
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    pub fn sync_vm_pages(&self, live_vm: u64) -> u64 {
+        loop {
+            let cur = self.packed_pages.load(Ordering::Acquire);
+            let (_, extra) = Self::unpack(cur);
+            let next = Self::pack(live_vm, extra);
+            if self
+                .packed_pages
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let total = live_vm.saturating_add(extra);
+                self.peak_pages.fetch_max(total, Ordering::AcqRel);
+                return total;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn total_pages(&self) -> u64 {
+        let (vm, extra) = Self::unpack(self.packed_pages.load(Ordering::Acquire));
+        vm.saturating_add(extra)
+    }
+
+    #[inline]
+    pub fn peak_pages(&self) -> u64 {
+        self.peak_pages.load(Ordering::Acquire)
+    }
+}
+
+static CGROUP_SLOTS: [AtomicCgroupSlot; MAX_CONTAINERS] =
+    [const { AtomicCgroupSlot::empty() }; MAX_CONTAINERS];
+static SLOT_CIDS: [AtomicU32; MAX_SLOTS] = [const { AtomicU32::new(0) }; MAX_SLOTS];
+
+/// Lock-free ISR-safe ring buffer for deferred container process exits (`((cid << 32) | exit_code)`).
+const EXIT_RING_CAP: usize = 64;
+static DEFERRED_EXITS: [AtomicU64; EXIT_RING_CAP] = [const { AtomicU64::new(0) }; EXIT_RING_CAP];
+
+#[inline]
+pub fn set_slot_container_id(slot: u64, cid: u32) {
+    let idx = slot as usize;
+    if idx < MAX_SLOTS {
+        SLOT_CIDS[idx].store(cid, Ordering::Release);
+    }
+}
+
+#[inline]
+pub fn get_slot_container_id_fast(slot: u64) -> u32 {
+    let idx = slot as usize;
+    if idx < MAX_SLOTS {
+        SLOT_CIDS[idx].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
+pub fn init_cgroup_slot(slot_idx: usize, cid: u32, limit_pages: u64) {
+    if slot_idx < MAX_CONTAINERS {
+        let cg = &CGROUP_SLOTS[slot_idx];
+        cg.packed_pages.store(0, Ordering::Release);
+        cg.peak_pages.store(0, Ordering::Release);
+        cg.limit_pages.store(limit_pages, Ordering::Release);
+        cg.cid.store(cid, Ordering::Release);
+    }
+}
+
+pub fn release_cgroup_slot_by_cid(cid: u32) {
+    if cid == 0 {
+        return;
+    }
+    for cg in &CGROUP_SLOTS {
+        if cg.cid.load(Ordering::Acquire) == cid {
+            cg.cid.store(0, Ordering::Release);
+            cg.limit_pages.store(0, Ordering::Release);
+            cg.packed_pages.store(0, Ordering::Release);
+            cg.peak_pages.store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn find_cg(cid: u32) -> Option<&'static AtomicCgroupSlot> {
+    if cid == 0 {
+        return None;
+    }
+    CGROUP_SLOTS.iter().find(|cg| cg.cid.load(Ordering::Acquire) == cid)
+}
+
+/// Lock-free atomic reservation for VM pages (`brk`, `mmap`, `file_mmap`, `VMO_MAP`, `fork`).
+pub fn charge_vm_pages_for(cid: u32, add_pages: usize) -> Result<u64, i64> {
+    if add_pages == 0 || cid == 0 {
+        return Ok(0);
+    }
+    let Some(cg) = find_cg(cid) else {
+        return Ok(0);
+    };
+    cg.try_charge(add_pages as u64, false)
+}
+
+/// Lock-free atomic reservation for non-CR3 pages (`VMO_CREATE`, RAM/tmpfs file creation/growth).
+pub fn charge_extra_pages_for(cid: u32, add_pages: usize) -> Result<u64, i64> {
+    if add_pages == 0 || cid == 0 {
+        return Ok(0);
+    }
+    let Some(cg) = find_cg(cid) else {
+        return Ok(0);
+    };
+    cg.try_charge(add_pages as u64, true)
+}
+
+/// Releases previously charged non-CR3 pages (on RAM file truncate/unlink or VMO creation rollback).
+pub fn uncharge_extra_pages_for(cid: u32, pages: usize) {
+    if pages == 0 || cid == 0 {
+        return;
+    }
+    if let Some(cg) = find_cg(cid) {
+        cg.uncharge_extra(pages as u64);
+    }
+}
+
+/// Syncs the `vm_pages` component of `cid` to live CR3 count while preserving `extra_pages`.
+pub fn sync_live_vm_pages(cid: u32, live_vm: u64) -> (u64, u64) {
+    if let Some(cg) = find_cg(cid) {
+        let total = cg.sync_vm_pages(live_vm);
+        (total, cg.peak_pages())
+    } else {
+        (live_vm, live_vm)
+    }
+}
+
+/// Returns `(total_pages, peak_pages)` from the lock-free atomic counters for `cid`.
+pub fn snapshot_usage(cid: u32) -> Option<(u64, u64)> {
+    find_cg(cid).map(|cg| (cg.total_pages(), cg.peak_pages()))
+}
+
+/// Lock-free CoW fault charge hook registered with `ostd::mm::register_cow_cgroup_charge_hook`.
+/// Returns `true` if the active container has memory quota for 1 additional private CoW frame.
+pub fn cow_cgroup_charge_hook(slot: u64) -> bool {
+    let cid = get_slot_container_id_fast(slot);
+    if cid == 0 {
+        return true;
+    }
+    let Some(cg) = find_cg(cid) else {
+        return true;
+    };
+    cg.try_charge(1, false).is_ok()
+}
+
+/// Enqueues a container process exit event lock-freely (safe even inside ISR / spinlock contexts).
+pub fn enqueue_deferred_exit(cid: u32, exit_code: i32) {
+    if cid == 0 {
+        return;
+    }
+    let packed = ((cid as u64) << 32) | ((exit_code as u32) as u64);
+    for slot in &DEFERRED_EXITS {
+        if slot
+            .compare_exchange(0, packed, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            ostd::scheduler::reap::set_deferred_reap_pending(true);
+            return;
+        }
+    }
+    // Ring full: overwrite last entry with latest cid exit so reap always reconciles.
+    DEFERRED_EXITS[EXIT_RING_CAP - 1].store(packed, Ordering::Release);
+    ostd::scheduler::reap::set_deferred_reap_pending(true);
+}
+
+/// Pops one queued `(cid, exit_code)` from the lock-free exit ring buffer.
+pub fn pop_deferred_exit() -> Option<(u32, i32)> {
+    for slot in &DEFERRED_EXITS {
+        let val = slot.swap(0, Ordering::AcqRel);
+        if val != 0 {
+            let cid = (val >> 32) as u32;
+            let code = (val & 0xFFFF_FFFF) as u32 as i32;
+            return Some((cid, code));
+        }
+    }
+    None
+}

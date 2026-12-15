@@ -42,16 +42,21 @@ impl BlockTarget {
     }
 }
 
-/// Resolves whole disks (`/dev/sda`, `/dev/nvme0n1`) and GPT partitions (`/dev/nvme0n1p1..`, `/dev/sda1..`).
+/// Resolves whole disks (`/dev/sda`, `/dev/nvme0n1`, `/dev/usb0`) and partitions (`/dev/nvme0n1p1..`, `/dev/sda1..`, `/dev/usb0p1..`).
 pub fn resolve_block_target(path: &str) -> Option<BlockTarget> {
     match path {
         "/dev/sda" | "/dev/sata0" => Some(BlockTarget::Whole(BlockDeviceId::Sata0)),
         "/dev/nvme0n1" => Some(BlockTarget::Whole(BlockDeviceId::Nvme0n1)),
+        "/dev/usb0" => Some(BlockTarget::Whole(BlockDeviceId::Usb0)),
         _ => {
             let (dev, suffix) = if let Some(s) = path.strip_prefix("/dev/nvme0n1p") {
                 (BlockDeviceId::Nvme0n1, s)
             } else if let Some(s) = path.strip_prefix("/dev/sda") {
                 (BlockDeviceId::Sata0, s)
+            } else if let Some(s) = path.strip_prefix("/dev/usb0p") {
+                (BlockDeviceId::Usb0, s)
+            } else if let Some(s) = path.strip_prefix("/dev/usb0") {
+                (BlockDeviceId::Usb0, s)
             } else {
                 return None;
             };
@@ -142,6 +147,9 @@ pub fn try_block_ioctl(path: &str, request: u64, arg: u64) -> Option<Result<u64,
             if !matches!(target, BlockTarget::Whole(_)) {
                 return Some(Err(-22i64));
             }
+            if let Err(e) = crate::syscall::sandbox::check_host_admin(kernel_objects::CAP_FS_WRITE) {
+                return Some(Err(e));
+            }
             if ostd::storage::flush_device_cache(dev).is_err() {
                 return Some(Err(-5i64));
             }
@@ -151,6 +159,7 @@ pub fn try_block_ioctl(path: &str, request: u64, arg: u64) -> Option<Result<u64,
                 return Some(Err(-5i64));
             }
             ostd::storage::gpt::rescan_device(dev);
+            crate::syscall::GLOBAL_VFS.lock().refresh_partition_nodes(dev);
             Some(Ok(0))
         }
         _ => None,
@@ -238,6 +247,21 @@ pub fn try_unlocked_sock_or_block_rw(
     }
 
     let (btarget, mut off) = block_opt?;
+    let acc = pnode.flags & 3;
+    if is_write && acc == 0 {
+        return Some(-9); // -EBADF (O_RDONLY)
+    }
+    if !is_write && acc == 1 {
+        return Some(-9); // -EBADF (O_WRONLY)
+    }
+    let req_cap = if is_write {
+        kernel_objects::CAP_FS_WRITE
+    } else {
+        kernel_objects::CAP_FS_READ
+    };
+    if let Err(e) = crate::syscall::sandbox::check_host_admin(req_cap) {
+        return Some(e as isize);
+    }
     let mut done = 0usize;
     let mut kbuf = [0u8; 4096];
     while done < len {

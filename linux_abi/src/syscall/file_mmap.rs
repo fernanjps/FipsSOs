@@ -26,7 +26,7 @@ fn live_regular_file_size(node: &VfsDeviceNode) -> usize {
     }
     if crate::fat32::is_fat32_path(&node.path) {
         if let Some((_, sz)) = crate::fat32::stat_path(&node.path) {
-            return node.file_size.max(sz);
+            return sz;
         }
     }
     let vfs = GLOBAL_VFS.lock();

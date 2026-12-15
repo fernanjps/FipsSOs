@@ -87,6 +87,44 @@ impl CapabilityVfs {
             return Ok(fd);
         }
 
+        if super::procfs_pid::is_proc_dir(&path) {
+            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                return Err(-17);
+            }
+            if (flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC) != 0 {
+                return Err(-21); // -EISDIR
+            }
+            let fd = self.alloc_fd();
+            let mut node = VfsDeviceNode::new_dir(fd, path);
+            node.flags = flags;
+            self.devices.insert(fd, node);
+            return Ok(fd);
+        }
+        if let Some(proc_bytes) = super::procfs_pid::dynamic_proc_bytes(&path)? {
+            if (flags & O_DIRECTORY) != 0 {
+                return Err(-20);
+            }
+            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                return Err(-17);
+            }
+            if (flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC) != 0 {
+                return Err(-30); // -EROFS
+            }
+            let snap_len = proc_bytes.len();
+            let vmo = Vmo::new(snap_len.max(1), VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
+            if snap_len > 0 {
+                vmo.write(0, &proc_bytes).map_err(|_| -5i64)?;
+            }
+            let handle = self
+                .handle_table
+                .insert(vmo as Arc<dyn KernelObject>, Rights::READ | Rights::TRANSFER);
+            let fd = self.alloc_fd();
+            let mut node = VfsDeviceNode::new_vmo(fd, path, handle, snap_len, false);
+            node.flags = flags;
+            self.devices.insert(fd, node);
+            return Ok(fd);
+        }
+
         if crate::ext2::split_ext2_path(&path).is_some() && path != "/mnt/ext2" {
             return super::ext2_io::open_ext2_direct(self, &path, flags, mode);
         }
@@ -112,7 +150,7 @@ impl CapabilityVfs {
             && path != "/mnt/nvme0"
             && path != "/mnt/usb0"
         {
-            return self.open_backing_fs(&path, flags, false);
+            return super::fat32_io::open_fat32_direct(self, &path, flags);
         }
 
         // Check if file exists in registered_files
@@ -167,7 +205,12 @@ impl CapabilityVfs {
                 }
                 let entry = self.handle_table.get(meta.handle, Rights::WRITE).map_err(|_| -13i64)?;
                 if let Ok(vmo) = entry.as_vmo() {
+                    let old_pages = vmo.size_bytes().div_ceil(4096);
                     vmo.shrink_paged_len(INITIAL_RAM_FILE_BYTES);
+                    let new_pages = vmo.size_bytes().div_ceil(4096);
+                    if !path.starts_with("/disk/") && old_pages > new_pages {
+                        crate::container::uncharge_extra_cgroup_pages(old_pages - new_pages);
+                    }
                 }
                 if path.starts_with("/disk/") {
                     crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
@@ -215,7 +258,20 @@ impl CapabilityVfs {
                     },
                 );
             }
-            let file_vmo = Vmo::new(INITIAL_RAM_FILE_BYTES, VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
+            let is_ram_file = !path.starts_with("/disk/");
+            let init_pages = INITIAL_RAM_FILE_BYTES / 4096;
+            if is_ram_file {
+                crate::container::charge_extra_cgroup_pages(init_pages)?;
+            }
+            let file_vmo = match Vmo::new(INITIAL_RAM_FILE_BYTES, VmoUsage::InitramfsFile) {
+                Ok(v) => v,
+                Err(_) => {
+                    if is_ram_file {
+                        crate::container::uncharge_extra_cgroup_pages(init_pages);
+                    }
+                    return Err(-12i64);
+                }
+            };
             if path.starts_with("/disk/") {
                 crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
             }

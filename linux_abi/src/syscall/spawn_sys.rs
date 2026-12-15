@@ -184,6 +184,7 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
         set_process_hostname(slot, parent_host);
         set_process_container_id(slot, parent_cid);
         set_process_program_name(slot, resolved.clone());
+        crate::vfs::set_process_cmdline_bytes(slot, &args);
         super::musl_compat::clone_slot_umask(parent_slot, slot);
         crate::container::on_process_fork(parent_cid, pid);
     }) else {
@@ -295,6 +296,7 @@ pub fn spawn_kernel_elf(path_str: &str, args: &[String], envs: &[String]) -> Res
         set_process_hostname(slot, String::from("fipsos"));
         set_process_container_id(slot, 0);
         set_process_program_name(slot, resolved.clone());
+        crate::vfs::set_process_cmdline(slot, args);
     }) else {
         let _ = destroy_process_vm_space_token(child_token);
         return Err(-11);

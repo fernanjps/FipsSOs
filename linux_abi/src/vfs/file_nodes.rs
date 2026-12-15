@@ -7,97 +7,70 @@ use super::dir::normalize_path;
 use super::fd_table::VfsDeviceNode;
 use super::CapabilityVfs;
 
-impl CapabilityVfs {
-    pub(super) fn open_backing_fs(&mut self, path: &str, flags: u64, is_ext2: bool) -> Result<u64, i64> {
-        const O_CREAT: u64 = 0x40;
-        const O_EXCL: u64 = 0x80;
-        const O_TRUNC: u64 = 0x200;
-        const O_APPEND: u64 = 0x400;
-        const O_DIRECTORY: u64 = 0x10000;
-
-        if (!is_ext2 && crate::fat32::volume_index_for_path(path).is_none())
-            || (is_ext2 && !crate::ext2::is_mounted())
-        {
-            return Err(-2i64);
-        }
-        if (flags & O_DIRECTORY) != 0 {
-            return Err(-20i64); // -ENOTDIR
-        }
-
-        let _io = (!is_ext2).then(super::page_cache::lock_fat_io);
-        let read_res = if is_ext2 {
-            crate::ext2::read_file_all(path)
-        } else {
-            crate::fat32::read_file(path).map_err(|_| -2i64)
-        };
-        let mut data = match read_res {
-            Ok(bytes) => {
-                if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
-                    return Err(-17i64); // -EEXIST
-                }
-                if (flags & O_TRUNC) != 0 {
-                    if (flags & 3) == 0 {
-                        return Err(-13i64);
-                    }
-                    if is_ext2 {
-                        crate::ext2::write_file(path, 0, &[], true, true)?;
-                    } else {
-                        crate::fat32::write_file(path, &[]).map_err(|_| -5i64)?;
-                        super::page_cache::invalidate_fat_path(path);
-                    }
-                    alloc::vec::Vec::new()
-                } else {
-                    bytes
-                }
-            }
-            Err(_) => {
-                if (flags & O_CREAT) != 0 {
-                    if is_ext2 {
-                        crate::ext2::write_file(path, 0, &[], true, false)?;
-                    } else {
-                        crate::fat32::write_file(path, &[]).map_err(|_| -2i64)?;
-                    }
-                    alloc::vec::Vec::new()
-                } else {
-                    return Err(-2i64);
-                }
-            }
-        };
-
-        if !data.is_empty() {
-            super::page_cache::overlay_read(path, 0, &mut data);
-        }
-        let file_size = data.len();
-        let alloc_len = (file_size + 65536).max(65536).div_ceil(4096) * 4096;
-        let file_vmo = Vmo::new(alloc_len, VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
-        if !data.is_empty() {
-            file_vmo.write(0, &data).map_err(|_| -22i64)?;
-        }
-        let file_handle = self.handle_table.insert(
-            Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-        );
-        let fd = self.alloc_fd();
-        let mut node = VfsDeviceNode::new_vmo(fd, alloc::string::String::from(path), file_handle, file_size, false);
-        node.flags = flags;
-        node.fat_generation = super::page_cache::fat_path_generation(path)
-            .map(|gen| Arc::new(core::sync::atomic::AtomicU64::new(gen)));
-        node.seek_to(if (flags & O_APPEND) != 0 { file_size } else { 0 });
-        self.devices.insert(fd, node);
-        Ok(fd)
+fn map_diskfs_err(err: &'static str) -> i64 {
+    if err.contains("limite maximo") {
+        -27 // -EFBIG
+    } else if err.contains("lleno") {
+        -28 // -ENOSPC
+    } else {
+        -5 // -EIO
     }
+}
 
-    pub(super) fn release_handle_if_unused(&mut self, handle: kernel_objects::HandleId) {
+/// Grows a RAM/tmpfs `Vmo` charging the REAL allocated capacity delta against container cgroup quota (`L12-29`).
+pub(super) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) -> Result<(), i64> {
+    if write_end <= vmo.size_bytes() {
+        return Ok(());
+    }
+    if !is_ram {
+        return vmo.ensure_paged_len(write_end).map_err(|_| -12i64);
+    }
+    let old_pages = vmo.size_bytes().div_ceil(4096);
+    let planned_pages = vmo.planned_paged_len(write_end).div_ceil(4096);
+    let exact_pages = write_end.div_ceil(4096);
+    let planned_delta = planned_pages.saturating_sub(old_pages);
+    let exact_delta = exact_pages.saturating_sub(old_pages);
+
+    if planned_delta > 0 && crate::container::charge_extra_cgroup_pages(planned_delta).is_ok() {
+        if vmo.ensure_paged_len(write_end).is_ok() {
+            let actual_delta = vmo.size_bytes().div_ceil(4096).saturating_sub(old_pages);
+            if planned_delta > actual_delta {
+                crate::container::uncharge_extra_cgroup_pages(planned_delta - actual_delta);
+            }
+            return Ok(());
+        }
+        crate::container::uncharge_extra_cgroup_pages(planned_delta);
+        return Err(-12i64);
+    }
+    if exact_delta > 0 {
+        crate::container::charge_extra_cgroup_pages(exact_delta)?;
+    }
+    if vmo.ensure_paged_len_exact(write_end).is_err() {
+        if exact_delta > 0 {
+            crate::container::uncharge_extra_cgroup_pages(exact_delta);
+        }
+        return Err(-12i64);
+    }
+    Ok(())
+}
+
+impl CapabilityVfs {
+    pub(super) fn release_handle_if_unused(&mut self, handle: kernel_objects::HandleId) -> usize {
         if handle == kernel_objects::HandleId::null() {
-            return;
+            return 0;
         }
         let still_used = self.devices.values().any(|n| n.handle == handle)
             || self.registered_files.values().any(|m| m.handle == handle)
             || super::fd_table::any_process_holds_handle(handle);
         if !still_used {
             self.shared_vmo_state.remove(&handle.raw());
-            let _ = self.handle_table.remove(handle);
+            if let Ok(entry) = self.handle_table.remove(handle) {
+                if let Ok(vmo) = entry.as_vmo() {
+                    return vmo.size_bytes().div_ceil(4096);
+                }
+            }
         }
+        0
     }
 
     /// Creates or atomically replaces a regular VMO-backed file node and releases stale handles.
@@ -181,50 +154,44 @@ impl CapabilityVfs {
             }
         });
         let removed = removed_meta.is_some() || !dev_handles.is_empty();
+        let is_ram = !norm.starts_with("/disk/");
+        let mut freed_pages = 0usize;
         if let Some(meta) = removed_meta {
-            self.release_handle_if_unused(meta.handle);
+            freed_pages = freed_pages.saturating_add(self.release_handle_if_unused(meta.handle));
         }
         for handle in dev_handles {
-            self.release_handle_if_unused(handle);
+            freed_pages = freed_pages.saturating_add(self.release_handle_if_unused(handle));
+        }
+        if is_ram && freed_pages > 0 {
+            crate::container::uncharge_extra_cgroup_pages(freed_pages);
         }
         removed
     }
 
     pub(super) fn flush_backing_node(&self, node: &VfsDeviceNode) -> Result<(), i64> {
         let is_disk = node.path.starts_with("/disk/");
-        let is_fat = crate::fat32::is_fat32_path(&node.path);
-        let is_ext2 = crate::ext2::split_ext2_path(&node.path).is_some();
-        if node.is_device || (!is_disk && !is_fat && !is_ext2) {
+        if node.is_device || !is_disk || node.handle == kernel_objects::HandleId::null() {
+            return Ok(());
+        }
+        if !self.registered_files.get(&node.path).is_some_and(|m| m.handle == node.handle) {
             return Ok(());
         }
         let entry = self.handle_table.get(node.handle, Rights::READ).map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
-        let _io = is_fat.then(super::page_cache::lock_fat_io);
-        if node.stale_fat_path() {
-            return Ok(());
-        }
         let mut buf = alloc::vec![0u8; node.file_size];
         if node.file_size > 0 {
             vmo.read(0, &mut buf).map_err(|_| -22i64)?;
         }
-        super::page_cache::overlay_read(&node.path, 0, &mut buf);
-        if is_disk {
-            if !self.registered_files.get(&node.path).is_some_and(|m| m.handle == node.handle) {
-                return Ok(());
-            }
-            crate::diskfs::save_file(&node.path, &buf).map_err(|_| -5i64)?;
-        } else if is_fat {
-            crate::fat32::write_file(&node.path, &buf).map_err(|_| -5i64)?;
-        } else if is_ext2 {
-            crate::ext2::write_file(&node.path, 0, &buf, true, true)?;
-        }
-        Ok(())
+        crate::diskfs::save_file(&node.path, &buf).map_err(map_diskfs_err)
     }
 
     /// Flushes dirty persistent backing state for an arbitrary VFS regular-file node.
     pub fn fsync_node_vmo(&mut self, node: &mut VfsDeviceNode) -> Result<(), i64> {
         if node.pipe.is_some() || node.socket_id.is_some() || node.unix_sock_id.is_some() || node.is_device {
             return Err(-22i64); // -EINVAL
+        }
+        if node.ext2_inode.is_some() || super::fat32_io::is_direct_fat32_node(node) {
+            return Ok(());
         }
         let (shared_sz, shared_dirty) = self
             .shared_vmo_state
@@ -264,6 +231,9 @@ impl CapabilityVfs {
         {
             return Err(-22i64);
         }
+        if super::fat32_io::is_direct_fat32_node(node) {
+            return super::fat32_io::truncate_fat32_node(node, new_len);
+        }
         let handle_raw = node.handle;
         let old_len = self
             .shared_vmo_state
@@ -272,26 +242,17 @@ impl CapabilityVfs {
             .unwrap_or(node.file_size);
         let node_path = node.path.clone();
         crate::container_log::check_size(&node_path, new_len)?;
+        if node_path.starts_with("/disk/") && new_len > crate::diskfs::DISKFS_MAX_FILE_BYTES {
+            return Err(-27i64); // -EFBIG
+        }
         let entry = self
             .handle_table
             .get(handle_raw, Rights::WRITE)
             .map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
-        if new_len > vmo.size_bytes() {
-            vmo.ensure_paged_len(new_len).map_err(|_| -27i64)?;
-        }
-        let _io = node.fat_generation.as_ref().map(|_| super::page_cache::lock_fat_io());
-        if node.stale_fat_path() {
-            return Err(-116);
-        }
-        if node.fat_generation.is_some() {
-            let mut data = alloc::vec![0u8; new_len];
-            let keep = new_len.min(old_len);
-            vmo.read(0, &mut data[..keep]).map_err(|_| -22i64)?;
-            super::page_cache::overlay_read(&node_path, 0, &mut data[..keep]);
-            crate::fat32::write_file(&node_path, &data).map_err(|_| -5i64)?;
-            vmo.write(0, &data).map_err(|_| -22i64)?;
-        }
+        let is_ram = !node_path.starts_with("/disk/");
+        let old_pages = vmo.size_bytes().div_ceil(4096);
+        grow_ram_vmo_charged(vmo, new_len, is_ram)?;
         if new_len > old_len {
             let mut off = old_len;
             let zero_chunk = [0u8; 512];
@@ -309,6 +270,10 @@ impl CapabilityVfs {
                 off += take;
             }
             vmo.shrink_paged_len(new_len);
+            let new_pages = vmo.size_bytes().div_ceil(4096);
+            if is_ram && old_pages > new_pages {
+                crate::container::uncharge_extra_cgroup_pages(old_pages - new_pages);
+            }
         }
         self.shared_vmo_state
             .insert(handle_raw.raw(), (new_len, true));
@@ -319,12 +284,6 @@ impl CapabilityVfs {
             }
         }
         super::links::sync_shared_handle_size(self, handle_raw, new_len);
-        if crate::fat32::is_fat32_path(&node_path) {
-            super::page_cache::invalidate_fat_path(&node_path);
-            if let (Some(gen), Some(current)) = (&node.fat_generation, super::page_cache::fat_path_generation(&node_path)) {
-                gen.store(current, core::sync::atomic::Ordering::Release);
-            }
-        }
         Ok(())
     }
 
@@ -361,26 +320,10 @@ impl CapabilityVfs {
             return super::ext2_io::truncate_ext2_inode(&norm, &inode, new_len);
         }
         if is_fat {
-            let _io = super::page_cache::lock_fat_io();
-            let mut data = crate::fat32::read_file(&norm).map_err(|_| -2i64)?;
-            super::page_cache::overlay_read(&norm, 0, &mut data);
-            data.resize(new_len, 0);
-            crate::fat32::write_file(&norm, &data).map_err(|_| -5i64)?;
-            super::page_cache::invalidate_fat_path(&norm);
-            for node in self.devices.values_mut() {
-                if node.path == norm {
-                    if let Ok(entry) = self.handle_table.get(node.handle, Rights::WRITE) {
-                        if let Ok(vmo) = entry.as_vmo() {
-                            if new_len <= vmo.size_bytes() {
-                                let _ = vmo.write(0, &data);
-                            }
-                        }
-                    }
-                    node.file_size = new_len;
-                    node.dirty = false;
-                }
-            }
-            return Ok(());
+            return super::fat32_io::truncate_fat32_path(&norm, new_len);
+        }
+        if norm.starts_with("/disk/") && new_len > crate::diskfs::DISKFS_MAX_FILE_BYTES {
+            return Err(-27i64); // -EFBIG
         }
         let fd_match = self.devices.values().find(|n| n.path == norm).map(|n| n.fd);
         if let Some(fd) = fd_match {
@@ -391,9 +334,9 @@ impl CapabilityVfs {
             let meta_handle = meta.handle;
             let entry = self.handle_table.get(meta_handle, Rights::WRITE).map_err(|_| -13i64)?;
             let vmo = entry.as_vmo().map_err(|_| -19i64)?;
-            if new_len > vmo.size_bytes() {
-                vmo.ensure_paged_len(new_len).map_err(|_| -27i64)?;
-            }
+            let is_ram = !norm.starts_with("/disk/");
+            let old_pages = vmo.size_bytes().div_ceil(4096);
+            grow_ram_vmo_charged(vmo, new_len, is_ram)?;
             let zero_chunk = [0u8; 512];
             if new_len > meta.file_size {
                 let mut off = meta.file_size;
@@ -410,6 +353,10 @@ impl CapabilityVfs {
                     off += take;
                 }
                 vmo.shrink_paged_len(new_len);
+                let new_pages = vmo.size_bytes().div_ceil(4096);
+                if is_ram && old_pages > new_pages {
+                    crate::container::uncharge_extra_cgroup_pages(old_pages - new_pages);
+                }
             }
             meta.file_size = new_len;
             if norm.starts_with("/disk/") {
@@ -417,7 +364,7 @@ impl CapabilityVfs {
                 if new_len > 0 {
                     vmo.read(0, &mut buf).map_err(|_| -22i64)?;
                 }
-                crate::diskfs::save_file(&norm, &buf).map_err(|_| -5i64)?;
+                crate::diskfs::save_file(&norm, &buf).map_err(map_diskfs_err)?;
             }
             self.shared_vmo_state.insert(meta_handle.raw(), (new_len, true));
             super::links::sync_shared_handle_size(self, meta_handle, new_len);
@@ -443,6 +390,9 @@ impl CapabilityVfs {
         if super::ext2_io::is_any_virtual_char_dev(&node.path) || crate::ext2::split_ext2_path(&node.path).is_some() {
             return super::ext2_io::write_ext2_node(node, src);
         }
+        if super::fat32_io::is_direct_fat32_node(node) {
+            return super::fat32_io::write_fat32_node(node, src);
+        }
         if node.path == super::devfs_sysfs::PATH_BAT0_PROFILE {
             let text = core::str::from_utf8(src).map_err(|_| -22i64)?;
             if !text.trim().is_empty() {
@@ -464,9 +414,10 @@ impl CapabilityVfs {
         let src = &src[..crate::container_log::bounded_write(&node.path, node.position(), src.len())?];
         if src.is_empty() { return Ok(0); }
         let write_end = node.position().checked_add(src.len()).ok_or(-27i64)?;
-        if write_end > vmo.size_bytes() {
-            let _ = vmo.ensure_paged_len(write_end);
+        if node.path.starts_with("/disk/") && write_end > crate::diskfs::DISKFS_MAX_FILE_BYTES {
+            return Err(-27i64); // -EFBIG (alineado con el límite de montaje DiskFS)
         }
+        grow_ram_vmo_charged(vmo, write_end, !node.path.starts_with("/disk/"))?;
         let to_write = if write_end > vmo.size_bytes() {
             let avail = vmo.size_bytes().saturating_sub(node.position());
             if avail == 0 {
@@ -525,6 +476,9 @@ impl CapabilityVfs {
         }
         if super::ext2_io::is_any_virtual_char_dev(&node.path) || crate::ext2::split_ext2_path(&node.path).is_some() {
             return super::ext2_io::read_ext2_node(node, dst);
+        }
+        if super::fat32_io::is_direct_fat32_node(node) {
+            return super::fat32_io::read_fat32_node(node, dst);
         }
         if let Some(pid) = node.perf_id {
             return crate::syscall::perf_sys::read_perf_counter(pid, dst);

@@ -8,6 +8,7 @@ use ostd::sync::SpinLock;
 use super::devfs_sysfs::{FD_STDERR, FD_STDIN, FD_STDOUT};
 
 pub use super::node::VfsDeviceNode;
+pub use super::proc_meta::*;
 
 /// Per-process descriptor table upper bound (`0..RLIMIT_NOFILE_MAX`), allowing `dup2(0, 1024)`
 /// in one process without impacting any other process or global `select()` descriptors (`L12-01`).
@@ -19,6 +20,7 @@ pub struct ProcessFdTable {
     slots: Vec<Option<VfsDeviceNode>>,
     pub cwd: String,
     pub program_name: String,
+    pub cmdline: Vec<u8>,
     pub root_dir: String,
     pub hostname: String,
     pub container_id: u32,
@@ -35,6 +37,7 @@ impl ProcessFdTable {
             slots,
             cwd: String::from("/"),
             program_name: String::new(),
+            cmdline: Vec::new(),
             root_dir: String::from("/"),
             hostname: String::from("fipsos-pc"),
             container_id: 0,
@@ -118,105 +121,6 @@ impl ProcessFdTable {
 #[inline]
 fn owner(slot: u64) -> u64 {
     ostd::scheduler::slot_fd_owner(slot)
-}
-
-/// Returns the Mount namespace root directory for process `slot` (defaults to `"/"`).
-pub fn get_process_root(slot: u64) -> String {
-    let slot = owner(slot);
-    PROCESS_FD_MAP
-        .lock()
-        .get(&slot)
-        .map(|t| if t.root_dir.is_empty() { String::from("/") } else { t.root_dir.clone() })
-        .unwrap_or_else(|| String::from("/"))
-}
-
-/// Updates the Mount namespace root directory for process `slot`.
-pub fn set_process_root(slot: u64, new_root: String) {
-    let slot = owner(slot);
-    let mut map = PROCESS_FD_MAP.lock();
-    let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
-    table.root_dir = new_root;
-}
-
-/// Returns the UTS namespace hostname for process `slot` (defaults to `"fipsos-pc"`).
-pub fn get_process_hostname(slot: u64) -> String {
-    let slot = owner(slot);
-    PROCESS_FD_MAP
-        .lock()
-        .get(&slot)
-        .map(|t| if t.hostname.is_empty() { String::from("fipsos-pc") } else { t.hostname.clone() })
-        .unwrap_or_else(|| String::from("fipsos-pc"))
-}
-
-/// Updates the UTS namespace hostname for process `slot`.
-pub fn set_process_hostname(slot: u64, new_host: String) {
-    let slot = owner(slot);
-    let mut map = PROCESS_FD_MAP.lock();
-    let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
-    table.hostname = new_host;
-}
-
-/// Returns the container cgroup ID bound to process `slot` (`0` = host).
-pub fn get_process_container_id(slot: u64) -> u32 {
-    let slot = owner(slot);
-    PROCESS_FD_MAP.lock().get(&slot).map(|t| t.container_id).unwrap_or(0)
-}
-
-/// Updates the container cgroup ID bound to process `slot`.
-pub fn set_process_container_id(slot: u64, cid: u32) {
-    let slot = owner(slot);
-    let mut map = PROCESS_FD_MAP.lock();
-    let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
-    table.container_id = cid;
-}
-
-/// Returns all active process slots belonging to container `cid`.
-pub fn collect_container_slots(cid: u32) -> Vec<u64> {
-    if cid == 0 {
-        return Vec::new();
-    }
-    PROCESS_FD_MAP
-        .lock()
-        .iter()
-        .filter(|(_, t)| t.container_id == cid)
-        .map(|(&slot, _)| slot)
-        .collect()
-}
-
-/// Returns the isolated working directory for process `slot` (defaults to `"/"`).
-pub fn get_process_cwd(slot: u64) -> String {
-    let slot = owner(slot);
-    PROCESS_FD_MAP
-        .lock()
-        .get(&slot)
-        .map(|t| if t.cwd.is_empty() { String::from("/") } else { t.cwd.clone() })
-        .unwrap_or_else(|| String::from("/"))
-}
-
-/// Updates the isolated working directory for process `slot`.
-pub fn set_process_cwd(slot: u64, new_cwd: String) {
-    let slot = owner(slot);
-    let mut map = PROCESS_FD_MAP.lock();
-    let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
-    table.cwd = new_cwd;
-}
-
-/// Returns the isolated active program name for process `slot`.
-pub fn get_process_program_name(slot: u64) -> String {
-    let slot = owner(slot);
-    PROCESS_FD_MAP
-        .lock()
-        .get(&slot)
-        .map(|t| t.program_name.clone())
-        .unwrap_or_default()
-}
-
-/// Updates the isolated active program name for process `slot`.
-pub fn set_process_program_name(slot: u64, name: String) {
-    let slot = owner(slot);
-    let mut map = PROCESS_FD_MAP.lock();
-    let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
-    table.program_name = name;
 }
 
 pub static PROCESS_FD_MAP: SpinLock<BTreeMap<u64, ProcessFdTable>> =
@@ -325,6 +229,10 @@ pub fn insert_process_fd(slot: u64, fd: u64, node: VfsDeviceNode) -> Option<VfsD
 }
 
 /// Closes one installed pipe or PTY endpoint. Cloned inspection snapshots never change these counts.
+pub(super) fn close_pipe_end_pub(node: &VfsDeviceNode) -> bool {
+    close_pipe_end(node)
+}
+
 fn close_pipe_end(node: &VfsDeviceNode) -> bool {
     if let Some(ep) = node.pty {
         super::pty::dec_ref(ep);
@@ -475,6 +383,7 @@ pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
             }
         }
     }
+    let child_cid = parent_table.container_id;
     let replaced = map.insert(child_slot, parent_table);
     let mut wake_pipe = false;
     if let Some(ref table) = replaced {
@@ -484,6 +393,7 @@ pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
     }
     let released = super::flock::prune_closed_locks(&map);
     drop(map);
+    crate::container_cgroup::set_slot_container_id(child_slot, child_cid);
     drop(replaced);
     if wake_pipe || released {
         ostd::scheduler::wake_io_waiters();
@@ -554,6 +464,7 @@ pub fn cleanup_process_fds(slot: u64) -> Vec<VfsDeviceNode> {
         }
         wake_pipe |= super::flock::prune_closed_locks(&map);
     }
+    crate::container_cgroup::set_slot_container_id(slot, 0);
     for node in &dropped {
         crate::syscall::epoll::on_desc_possibly_closed(node.open_desc_id());
     }

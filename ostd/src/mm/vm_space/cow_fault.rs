@@ -1,6 +1,6 @@
 //! Hardware Page Fault (`#PF` Vector 14) Copy-on-Write (CoW) & Demand User Stack Handler (`ostd::mm::vm_space::cow_fault`).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::super::{
     frame::{allocate_frame, deallocate_frame, frame_refcount},
@@ -38,6 +38,24 @@ static COW_FAULTS: AtomicU64 = AtomicU64::new(0);
 static COW_PROMOTIONS: AtomicU64 = AtomicU64::new(0);
 static COW_COPIES: AtomicU64 = AtomicU64::new(0);
 static DEMAND_STACK_PAGES: AtomicU64 = AtomicU64::new(0);
+static COW_CGROUP_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers a lock-free cgroup page-charge hook `fn(slot: u64) -> bool` invoked before
+/// CoW frame copies allocate a new physical frame (`L12-29`). Must never acquire locks.
+pub fn register_cow_cgroup_charge_hook(hook: fn(u64) -> bool) {
+    COW_CGROUP_HOOK.store(hook as usize, Ordering::Release);
+}
+
+#[inline]
+fn cow_cgroup_allow_active_page() -> bool {
+    let raw = COW_CGROUP_HOOK.load(Ordering::Acquire);
+    if raw == 0 {
+        return true;
+    }
+    // SAFETY: `raw` was stored from a valid `fn(u64) -> bool` in `register_cow_cgroup_charge_hook`.
+    let hook: fn(u64) -> bool = unsafe { core::mem::transmute(raw) };
+    hook(crate::scheduler::active_slot())
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VmFaultStats {
@@ -121,6 +139,9 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
             COW_PROMOTIONS.fetch_add(1, Ordering::Relaxed);
             Some(CowChange::Promoted)
         } else {
+            if !cow_cgroup_allow_active_page() {
+                return None;
+            }
             let new_frame = allocate_frame()?;
             core::ptr::copy_nonoverlapping(
                 phys_to_virt(old_frame) as *const u8,
@@ -165,6 +186,9 @@ pub(super) fn break_private_cow_for_mprotect_locked(
                 return Some(CowChange::Promoted);
             }
             return Some(CowChange::Unchanged);
+        }
+        if !cow_cgroup_allow_active_page() {
+            return None;
         }
         let new_frame = allocate_frame()?;
         core::ptr::copy_nonoverlapping(

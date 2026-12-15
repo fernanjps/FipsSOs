@@ -159,7 +159,7 @@ pub(super) fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, _fd: u64) -> St
     if crate::fat32::is_fat32_path(&node.path) {
         if let Some((is_dir, sz, ino)) = crate::fat32::stat_path_ino(&node.path) {
             let mode = if is_dir { 0o040755 } else { 0o100755 };
-            let eff_sz = if is_dir { 4096 } else { node.file_size.max(sz) as i64 };
+            let eff_sz = if is_dir { 4096 } else { sz as i64 };
             return StatMeta::basic(dev_id_for_path(&node.path), mode, eff_sz, ino, 0, 1);
         }
     }
@@ -256,6 +256,11 @@ pub(super) fn query_stat_resolved(resolved: &str, follow_final: bool) -> Result<
         } else {
             Err(-2)
         };
+    }
+    if let Some(res) = crate::vfs::procfs_pid::query_proc_stat(resolved, follow_final) {
+        return res.map(|(mode, size, ino, nlink)| {
+            StatMeta::basic(DEV_PROCFS, mode, size, ino, 0, nlink)
+        });
     }
     if crate::vfs::ext2_io::is_any_virtual_char_dev(resolved) {
         let ino = crate::vfs::links::path_inode(resolved);

@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use kernel_objects::{KernelObject, Rights, Vmo, VmoUsage};
 
 use crate::tarfs::TarFs;
-use super::devfs_sysfs::{PATH_DEV_NVME0N1, PATH_DEV_SATA0, PATH_DEV_SDA};
+use super::devfs_sysfs::{PATH_DEV_NVME0N1, PATH_DEV_SATA0, PATH_DEV_SDA, PATH_DEV_USB0};
 use super::fd_table::VfsDeviceNode;
 use super::CapabilityVfs;
 
@@ -145,6 +145,7 @@ impl CapabilityVfs {
             (ostd::storage::BlockDeviceId::Sata0, PATH_DEV_SDA),
             (ostd::storage::BlockDeviceId::Sata0, PATH_DEV_SATA0),
             (ostd::storage::BlockDeviceId::Nvme0n1, PATH_DEV_NVME0N1),
+            (ostd::storage::BlockDeviceId::Usb0, PATH_DEV_USB0),
         ] {
             if ostd::storage::is_device_ready(bdev) {
                 let bsz = ostd::storage::device_size_bytes(bdev) as usize;
@@ -164,5 +165,30 @@ impl CapabilityVfs {
         }
 
         mounted_disk
+    }
+
+    /// Refreshes VFS `/dev/<disk>*` partition device nodes after `BLKRRPART` (`L12-22`).
+    pub fn refresh_partition_nodes(&mut self, dev: ostd::storage::BlockDeviceId) {
+        let prefix = match dev {
+            ostd::storage::BlockDeviceId::Nvme0n1 => "/dev/nvme0n1p",
+            ostd::storage::BlockDeviceId::Sata0 => "/dev/sda",
+            ostd::storage::BlockDeviceId::Usb0 => "/dev/usb0p",
+        };
+        let is_part_path = |p: &str| -> bool {
+            p.strip_prefix(prefix)
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        };
+        self.registered_files.retain(|p, _| !is_part_path(p));
+        self.devices.retain(|_, n| !is_part_path(&n.path));
+
+        for part in ostd::storage::gpt::list_partitions() {
+            if part.dev != dev {
+                continue;
+            }
+            let ppath = alloc::format!("{}{}", prefix, part.index);
+            let psz = part.total_sectors.saturating_mul(512) as usize;
+            self.record_parent_dirs(&ppath);
+            self.register_file(ppath, kernel_objects::HandleId::null(), psz, true);
+        }
     }
 }

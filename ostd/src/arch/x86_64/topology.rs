@@ -11,6 +11,11 @@ pub struct CpuTopology {
     pub model: u8,
     pub stepping: u8,
     pub logical_cores: u32,
+    pub max_basic_leaf: u32,
+    pub leaf1_edx: u32,
+    pub leaf1_ecx: u32,
+    pub leaf7_ebx: u32,
+    pub ext1_edx: u32,
     pub sse4_2: bool,
     pub avx: bool,
     pub avx2: bool,
@@ -66,11 +71,15 @@ pub fn detect() -> CpuTopology {
     let mut model = 0u8;
     let mut stepping = 0u8;
     let mut logical_cores = 1u32;
+    let mut leaf1_edx = 0u32;
+    let mut leaf1_ecx = 0u32;
     let mut sse4_2 = false;
     let mut avx = false;
 
     if max_basic_leaf >= 1 {
         let leaf1 = __cpuid(1);
+        leaf1_edx = leaf1.edx;
+        leaf1_ecx = leaf1.ecx;
         stepping = (leaf1.eax & 0xF) as u8;
         let base_model = ((leaf1.eax >> 4) & 0xF) as u8;
         let base_family = ((leaf1.eax >> 8) & 0xF) as u8;
@@ -106,16 +115,23 @@ pub fn detect() -> CpuTopology {
         }
     }
 
+    let mut leaf7_ebx = 0u32;
     let mut avx2 = false;
     let mut avx512f = false;
     if max_basic_leaf >= 7 {
         let leaf7 = __cpuid_count(7, 0);
+        leaf7_ebx = leaf7.ebx;
         avx2 = (leaf7.ebx & (1 << 5)) != 0;
         avx512f = (leaf7.ebx & (1 << 16)) != 0;
     }
 
-    // Extended leaves 0x80000002..=0x80000004: 48-byte Processor Brand String
+    // Extended leaves 0x80000001..=0x80000004: Extended feature flags + 48-byte Brand String
     let ext0 = __cpuid(0x8000_0000);
+    let ext1_edx = if ext0.eax >= 0x8000_0001 {
+        __cpuid(0x8000_0001).edx
+    } else {
+        0
+    };
     let mut brand_bytes = [0u8; 48];
     let mut brand_len = 0usize;
 
@@ -146,6 +162,11 @@ pub fn detect() -> CpuTopology {
         model,
         stepping,
         logical_cores,
+        max_basic_leaf,
+        leaf1_edx,
+        leaf1_ecx,
+        leaf7_ebx,
+        ext1_edx,
         sse4_2,
         avx,
         avx2,

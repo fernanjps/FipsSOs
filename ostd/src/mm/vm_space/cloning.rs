@@ -447,3 +447,79 @@ pub fn count_user_pages(token: super::VmSpaceToken) -> usize {
     }
     pages
 }
+
+/// Snapshots contiguous Lower-Half user virtual memory mappings `(start, end, read, write, exec)`
+/// for `/proc/<pid>/maps` (capped at 256 merged ranges).
+pub fn snapshot_user_vma_ranges(
+    token: super::VmSpaceToken,
+) -> alloc::vec::Vec<(u64, u64, bool, bool, bool)> {
+    const MAX_RANGES: usize = 256;
+    const PTE_WRITABLE: u64 = 1 << 1;
+    const PTE_NX: u64 = 1 << 63;
+    let mut ranges: alloc::vec::Vec<(u64, u64, bool, bool, bool)> = alloc::vec::Vec::new();
+    let spaces = PROCESS_VM_SPACES.lock();
+    if !spaces.iter().any(|space| token.matches(space)) {
+        return ranges;
+    }
+    let _pages = COW_PAGE_LOCK.lock();
+    let pml4_phys = token.phys_addr();
+    if pml4_phys == 0 || pml4_phys == master_kernel_cr3() {
+        return ranges;
+    }
+    let pml4 = unsafe { &*(phys_to_virt(pml4_phys) as *const [u64; 512]) };
+    for (p4_i, &pml4_e) in pml4[0..256].iter().enumerate() {
+        if (pml4_e & PTE_PRESENT) == 0 {
+            continue;
+        }
+        let pdpt_phys = pml4_e & PTE_ADDR_MASK;
+        if pdpt_phys == 0 {
+            continue;
+        }
+        let pdpt = unsafe { &*(phys_to_virt(pdpt_phys) as *const [u64; 512]) };
+        for (p3_i, &pdpt_e) in pdpt.iter().enumerate() {
+            if (pdpt_e & PTE_PRESENT) == 0 || (pdpt_e & (1 << 7)) != 0 {
+                continue;
+            }
+            let pd_phys = pdpt_e & PTE_ADDR_MASK;
+            if pd_phys == 0 {
+                continue;
+            }
+            let pd = unsafe { &*(phys_to_virt(pd_phys) as *const [u64; 512]) };
+            for (p2_i, &pd_e) in pd.iter().enumerate() {
+                if (pd_e & PTE_PRESENT) == 0 || (pd_e & (1 << 7)) != 0 {
+                    continue;
+                }
+                let pt_phys = pd_e & PTE_ADDR_MASK;
+                if pt_phys == 0 {
+                    continue;
+                }
+                let pt = unsafe { &*(phys_to_virt(pt_phys) as *const [u64; 512]) };
+                for (p1_i, &pt_e) in pt.iter().enumerate() {
+                    if (pt_e & (PTE_PRESENT | PTE_PROT_NONE)) == 0 {
+                        continue;
+                    }
+                    let vaddr = ((p4_i as u64) << 39)
+                        | ((p3_i as u64) << 30)
+                        | ((p2_i as u64) << 21)
+                        | ((p1_i as u64) << 12);
+                    let prot_none = (pt_e & PTE_PROT_NONE) != 0 && (pt_e & PTE_PRESENT) == 0;
+                    let r = !prot_none;
+                    let w = !prot_none && ((pt_e & (PTE_WRITABLE | PTE_COW)) != 0);
+                    let x = !prot_none && ((pt_e & PTE_NX) == 0);
+                    let end = vaddr + 4096;
+                    if let Some(last) = ranges.last_mut() {
+                        if last.1 == vaddr && last.2 == r && last.3 == w && last.4 == x {
+                            last.1 = end;
+                            continue;
+                        }
+                    }
+                    if ranges.len() >= MAX_RANGES {
+                        return ranges;
+                    }
+                    ranges.push((vaddr, end, r, w, x));
+                }
+            }
+        }
+    }
+    ranges
+}

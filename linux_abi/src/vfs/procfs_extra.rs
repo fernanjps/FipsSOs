@@ -252,12 +252,82 @@ pub fn build_mounts_text() -> String {
     )
 }
 
-/// Builds the real-time `/proc/cpuinfo` multicore specifications text.
+/// Formats real CPUID feature flags detected by `ostd::arch::topology` (never hardcodes fake `avx`/`aes`).
+pub fn build_cpuid_flags_string(topo: &ostd::arch::topology::CpuTopology) -> String {
+    let mut flags = String::new();
+    let mut push = |bit: bool, name: &str| {
+        if bit {
+            if !flags.is_empty() {
+                flags.push(' ');
+            }
+            flags.push_str(name);
+        }
+    };
+    let d1 = topo.leaf1_edx;
+    let c1 = topo.leaf1_ecx;
+    let b7 = topo.leaf7_ebx;
+    let e1 = topo.ext1_edx;
+
+    push(d1 & (1 << 0) != 0, "fpu");
+    push(d1 & (1 << 1) != 0, "vme");
+    push(d1 & (1 << 2) != 0, "de");
+    push(d1 & (1 << 3) != 0, "pse");
+    push(d1 & (1 << 4) != 0, "tsc");
+    push(d1 & (1 << 5) != 0, "msr");
+    push(d1 & (1 << 6) != 0, "pae");
+    push(d1 & (1 << 7) != 0, "mce");
+    push(d1 & (1 << 8) != 0, "cx8");
+    push(d1 & (1 << 9) != 0, "apic");
+    push(d1 & (1 << 11) != 0, "sep");
+    push(d1 & (1 << 12) != 0, "mtrr");
+    push(d1 & (1 << 13) != 0, "pge");
+    push(d1 & (1 << 14) != 0, "mca");
+    push(d1 & (1 << 15) != 0, "cmov");
+    push(d1 & (1 << 16) != 0, "pat");
+    push(d1 & (1 << 17) != 0, "pse36");
+    push(d1 & (1 << 19) != 0, "clflush");
+    push(d1 & (1 << 23) != 0, "mmx");
+    push(d1 & (1 << 24) != 0, "fxsr");
+    push(d1 & (1 << 25) != 0, "sse");
+    push(d1 & (1 << 26) != 0, "sse2");
+    push(d1 & (1 << 28) != 0, "ht");
+    push(e1 & (1 << 11) != 0, "syscall");
+    push(e1 & (1 << 20) != 0, "nx");
+    push(e1 & (1 << 29) != 0, "lm");
+    push(e1 & (1 << 27) != 0, "rdtscp");
+    push(c1 & (1 << 0) != 0, "pni");
+    push(c1 & (1 << 1) != 0, "pclmulqdq");
+    push(c1 & (1 << 9) != 0, "ssse3");
+    push(c1 & (1 << 12) != 0, "fma");
+    push(c1 & (1 << 13) != 0, "cx16");
+    push(c1 & (1 << 17) != 0, "pcid");
+    push(c1 & (1 << 19) != 0, "sse4_1");
+    push(c1 & (1 << 20) != 0, "sse4_2");
+    push(c1 & (1 << 21) != 0, "x2apic");
+    push(c1 & (1 << 23) != 0, "popcnt");
+    push(c1 & (1 << 25) != 0, "aes");
+    push(c1 & (1 << 26) != 0, "xsave");
+    push(c1 & (1 << 27) != 0, "osxsave");
+    push(c1 & (1 << 28) != 0, "avx");
+    push(c1 & (1 << 29) != 0, "f16c");
+    push(c1 & (1 << 30) != 0, "rdrand");
+    push(c1 & (1 << 31) != 0, "hypervisor");
+    push(b7 & (1 << 3) != 0, "bmi1");
+    push(b7 & (1 << 5) != 0, "avx2");
+    push(b7 & (1 << 7) != 0, "smep");
+    push(b7 & (1 << 8) != 0, "bmi2");
+    push(b7 & (1 << 16) != 0, "avx512f");
+    push(b7 & (1 << 20) != 0, "smap");
+    flags
+}
+
+/// Builds the real-time `/proc/cpuinfo` multicore specifications text from live CPUID.
 pub fn build_cpuinfo_text() -> String {
     let topo = ostd::arch::topology::detect();
     let num_cpus = ostd::scheduler::online_cpu_count().max(1);
     let mhz = ostd::arch::x86_64::sensors::cpu_mhz();
     let bogomips = mhz.saturating_mul(2);
+    let flags_str = build_cpuid_flags_string(&topo);
     let mut out = String::new();
 
     for i in 0..num_cpus {
@@ -278,12 +348,9 @@ pub fn build_cpuinfo_text() -> String {
         let _ = writeln!(out, "initial apicid\t: {}", i);
         let _ = writeln!(out, "fpu\t\t: yes");
         let _ = writeln!(out, "fpu_exception\t: yes");
-        let _ = writeln!(out, "cpuid level\t: 13");
+        let _ = writeln!(out, "cpuid level\t: {}", topo.max_basic_leaf);
         let _ = writeln!(out, "wp\t\t: yes");
-        let _ = writeln!(
-            out,
-            "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx lm constant_tsc rep_good nopl cpuid pni pclmulqdq ssse3 cx16 pcid sse4_1 sse4_2 x2apic popcnt aes xsave avx hypervisor"
-        );
+        let _ = writeln!(out, "flags\t\t: {}", flags_str);
         let _ = writeln!(out, "bugs\t\t:");
         let _ = writeln!(out, "bogomips\t: {}.00", bogomips);
         let _ = writeln!(out, "clflush size\t: 64");

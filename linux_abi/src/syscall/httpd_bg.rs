@@ -1,55 +1,27 @@
 #![forbid(unsafe_code)]
 
-//! Non-blocking HTTP/1.x poller for the background web panel.
+//! Non-blocking HTTP/1.x poller for the background web panel (`L12-26`).
+//!
+//! `poll_bg_httpd` only advances TCP framing/I/O and enqueues requests/actions to `worker::drain_worker`,
+//! keeping the network poll hook free of `EXT2_FS`/`GLOBAL_VFS`, `spawn_kernel_elf`, and blocking ICMP.
 
+mod conn;
 mod request;
+mod worker;
 
 use alloc::vec::Vec;
 use core::mem;
 use ostd::net::tcp;
 use ostd::sync::SpinLock;
-use ostd::time::{tsc_deadline_ms, tsc_expired};
+use ostd::time::tsc_deadline_ms;
 
 use super::web_panel_api::{self, DeferredAction};
-use request::{Framing, MAX_REQUEST_BYTES};
+use conn::{
+    read_request, Connection, PendingRequest, Phase, ReadStep, Reading, WriteStep, Writing,
+    CLOSE_TIMEOUT_MS, MAX_HTTP_CONNS, READ_IDLE_TIMEOUT_MS, READ_TOTAL_TIMEOUT_MS,
+};
 
-const MAX_HTTP_CONNS: usize = 16;
-const READ_IDLE_TIMEOUT_MS: u64 = 5_000;
-const READ_TOTAL_TIMEOUT_MS: u64 = 15_000;
-const WRITE_TOTAL_TIMEOUT_MS: u64 = 10_000;
-const RETRANSMIT_MS: u64 = 250;
-const MAX_RETRANSMITS: u8 = 4;
-const CLOSE_TIMEOUT_MS: u64 = 1_000;
-
-enum Phase {
-    Reading(Reading),
-    Dispatching,
-    Writing(Writing),
-    Closing { deadline: u64 },
-}
-
-struct Reading {
-    raw: Vec<u8>,
-    framing: Option<Framing>,
-    idle_deadline: u64,
-    total_deadline: u64,
-}
-
-struct Writing {
-    data: Vec<u8>,
-    deferred: Option<DeferredAction>,
-    start_seq: u32,
-    sent: usize,
-    acked: usize,
-    retry_deadline: u64,
-    retries: u8,
-    deadline: u64,
-}
-
-struct Connection {
-    sid: u64,
-    phase: Phase,
-}
+pub use worker::drain_worker;
 
 struct Server {
     listener: u64,
@@ -102,20 +74,24 @@ pub fn start_webpanel(port: u16) -> Result<u16, i64> {
     Ok(port)
 }
 
-fn stop(server: &mut Option<Server>) -> bool {
-    let Some(server) = server.take() else {
-        return false;
-    };
+fn stop(server: &mut Option<Server>) -> Option<u64> {
+    let server = server.take()?;
     ostd::scheduler::unregister_bg_httpd();
     let _ = tcp::close(server.listener);
     for conn in server.conns {
         let _ = tcp::close(conn.sid);
     }
-    true
+    Some(server.listener)
 }
 
 pub fn stop_webpanel() -> bool {
-    stop(&mut SERVER.lock())
+    let stopped = stop(&mut SERVER.lock());
+    if let Some(listener) = stopped {
+        worker::cancel_listener(listener);
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) fn owns_listener(sid: u64) -> bool {
@@ -123,6 +99,42 @@ pub(super) fn owns_listener(sid: u64) -> bool {
         .lock()
         .as_ref()
         .is_some_and(|server| server.listener == sid)
+}
+
+pub(super) fn is_listener_active(listener: u64) -> bool {
+    SERVER
+        .lock()
+        .as_ref()
+        .is_some_and(|server| server.listener == listener)
+}
+
+pub(super) fn drop_connection(listener: u64, sid: u64) {
+    let mut guard = SERVER.lock();
+    if let Some(server) = guard.as_mut().filter(|s| s.listener == listener) {
+        server.conns.retain(|c| c.sid != sid);
+        let _ = tcp::close(sid);
+    }
+}
+
+pub(super) fn attach_response(
+    listener: u64,
+    sid: u64,
+    data: Vec<u8>,
+    deferred: Option<DeferredAction>,
+) {
+    let mut guard = SERVER.lock();
+    let Some(server) = guard.as_mut().filter(|s| s.listener == listener) else {
+        return;
+    };
+    let Some(index) = server.conns.iter().position(|c| c.sid == sid) else {
+        return;
+    };
+    if let Some(write) = Writing::new(sid, data, deferred) {
+        server.conns[index].phase = Phase::Writing(write);
+        return;
+    }
+    server.conns.swap_remove(index);
+    let _ = tcp::close(sid);
 }
 
 pub fn webpanel_status_snapshot() -> (bool, u16, usize, u64) {
@@ -169,278 +181,155 @@ pub fn handle_webpanel_ioctl(arg: u64) -> Result<u64, i64> {
     Ok(u64::from(active))
 }
 
-enum ReadStep {
-    Wait,
-    Closed,
-    Reject(&'static str),
-    Ready(Framing),
-}
-
-fn read_request(sid: u64, read: &mut Reading) -> ReadStep {
-    if tsc_expired(read.idle_deadline) || tsc_expired(read.total_deadline) {
-        return ReadStep::Closed;
-    }
-    let mut chunk = [0u8; 1024];
-    for _ in 0..4 {
-        let room = MAX_REQUEST_BYTES - read.raw.len();
-        let limit = chunk.len().min(room);
-        match tcp::recv_with_mode(sid, &mut chunk[..limit], true) {
-            Err(-11) => break,
-            Err(_) | Ok(0) => return ReadStep::Closed,
-            Ok(n) => {
-                read.idle_deadline = tsc_deadline_ms(READ_IDLE_TIMEOUT_MS);
-                read.raw.extend_from_slice(&chunk[..n]);
-            }
-        }
-        if read.framing.is_none() {
-            match request::frame_request(&read.raw) {
-                Ok(framing) => read.framing = framing,
-                Err(status) => return ReadStep::Reject(status),
-            }
-        }
-        if let Some(framing) = read
-            .framing
-            .take_if(|framing| framing.is_complete(&read.raw))
-        {
-            return ReadStep::Ready(framing);
-        }
-    }
-    ReadStep::Wait
-}
-
-impl Writing {
-    fn new(sid: u64, data: Vec<u8>, deferred: Option<DeferredAction>) -> Option<Self> {
-        let status = tcp::tx_status(sid)?;
-        status.open_for_write.then(|| Self {
-            data,
-            deferred,
-            start_seq: status.snd_nxt,
-            sent: 0,
-            acked: 0,
-            retry_deadline: tsc_deadline_ms(RETRANSMIT_MS),
-            retries: 0,
-            deadline: tsc_deadline_ms(WRITE_TOTAL_TIMEOUT_MS),
-        })
-    }
-
-    fn step(&mut self, sid: u64) -> WriteStep {
-        let Some(status) = tcp::tx_status(sid) else {
-            return WriteStep::Done;
-        };
-        if tsc_expired(self.deadline) {
-            return WriteStep::Done;
-        }
-        let loopback = ostd::net::loopback::is_loopback_socket(sid);
-        let acked = if loopback && self.deferred.is_some() {
-            let Some(consumed) = ostd::net::loopback::tcp_consumed_by_peer(sid) else {
-                return WriteStep::Done;
-            };
-            consumed as usize
-        } else if loopback {
-            self.sent
-        } else {
-            status.snd_una.wrapping_sub(self.start_seq) as usize
-        };
-        if acked > self.acked && acked <= self.sent {
-            self.acked = acked;
-            self.retries = 0;
-            self.retry_deadline = tsc_deadline_ms(RETRANSMIT_MS);
-        }
-        if !status.open_for_write && (self.acked != self.data.len() || self.deferred.is_none()) {
-            return WriteStep::Done;
-        }
-        if self.acked == self.data.len() {
-            if let Some(action) = self.deferred.take() {
-                if !loopback && status.open_for_write {
-                    let _ = ostd::net::shutdown_any_socket(sid, false, true);
-                }
-                return WriteStep::Deferred(action);
-            }
-            if loopback {
-                return WriteStep::Done;
-            }
-            if status.peer_wnd == 0 {
-                return WriteStep::Wait;
-            }
-            return if ostd::net::shutdown_any_socket(sid, false, true).is_ok() {
-                WriteStep::FinSent
-            } else {
-                WriteStep::Wait
-            };
-        }
-
-        for _ in 0..4 {
-            if self.sent == self.data.len() {
-                break;
-            }
-            match tcp::send_segment_windowed(sid, &self.data[self.sent..]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if self.sent == self.acked {
-                        self.retry_deadline = tsc_deadline_ms(RETRANSMIT_MS);
-                    }
-                    self.sent += n;
-                }
-                Err(_) => return WriteStep::Done,
-            }
-        }
-
-        if self.sent > self.acked && status.peer_wnd > 0 && tsc_expired(self.retry_deadline) {
-            if self.retries >= MAX_RETRANSMITS {
-                return WriteStep::Done;
-            }
-            let seq = self.start_seq.wrapping_add(self.acked as u32);
-            match tcp::retransmit_segment(sid, seq, &self.data[self.acked..self.sent]) {
-                Ok(true) => self.retries += 1,
-                Ok(false) => {}
-                Err(_) => return WriteStep::Done,
-            }
-            self.retry_deadline = tsc_deadline_ms(RETRANSMIT_MS);
-        }
-        WriteStep::Wait
-    }
-}
-
-enum WriteStep {
-    Wait,
-    FinSent,
-    Done,
-    Deferred(DeferredAction),
-}
-
-struct PendingRequest {
-    sid: u64,
-    raw: Vec<u8>,
-    framing: Framing,
-    number: u64,
-}
-
 pub fn poll_bg_httpd() {
-    web_panel_api::poll_dhcp();
     if !ostd::scheduler::bg_httpd_status().0 {
+        if worker::has_pending_work() {
+            ostd::scheduler::reap::set_deferred_reap_pending(true);
+        }
         return;
     }
     let _ = ostd::net::rx_dispatch::drain_nic_frames(16);
-    let Some(mut guard) = SERVER.try_lock() else {
-        return;
-    };
-    let Some(server) = guard.as_mut() else {
-        return;
-    };
-    if tcp::listener_port(server.listener) != Some(server.port) {
-        stop(&mut guard);
-        return;
-    }
 
-    let mut requests = Vec::new();
-    let mut acknowledged_actions = [const { None }; MAX_HTTP_CONNS];
-    let mut acknowledged_count = 0;
-    server.conns.retain_mut(|conn| {
-        let keep = match &mut conn.phase {
-            Phase::Reading(read) => match read_request(conn.sid, read) {
-                ReadStep::Wait => true,
-                ReadStep::Closed => false,
-                ReadStep::Reject(status) => {
-                    let data = request::response(status, "text/plain", status.as_bytes());
-                    Writing::new(conn.sid, data, None).is_some_and(|write| {
-                        conn.phase = Phase::Writing(write);
-                        true
-                    })
-                }
-                ReadStep::Ready(framing) => {
-                    server.requests = server.requests.saturating_add(1);
-                    requests.push(PendingRequest {
-                        sid: conn.sid,
-                        raw: mem::take(&mut read.raw),
-                        framing,
-                        number: server.requests,
-                    });
-                    conn.phase = Phase::Dispatching;
-                    true
-                }
-            },
-            Phase::Writing(write) => match write.step(conn.sid) {
-                WriteStep::Wait => true,
-                WriteStep::FinSent => {
-                    conn.phase = Phase::Closing {
-                        deadline: tsc_deadline_ms(CLOSE_TIMEOUT_MS),
-                    };
-                    true
-                }
-                WriteStep::Done => false,
-                WriteStep::Deferred(action) => {
-                    let is_power = matches!(action, DeferredAction::Power(_));
-                    acknowledged_actions[acknowledged_count] = Some(action);
-                    acknowledged_count += 1;
-                    is_power
-                }
-            },
-            Phase::Closing { deadline } => {
-                !tsc_expired(*deadline)
-                    && tcp::tx_status(conn.sid).is_some_and(|status| {
-                        !status.rst_received && (!status.is_eof || status.snd_una != status.snd_nxt)
-                    })
+    let mut ready_reqs: [Option<PendingRequest>; MAX_HTTP_CONNS] = [const { None }; MAX_HTTP_CONNS];
+    let mut ready_count = 0usize;
+    let mut rejects: [Option<(u64, &'static str)>; MAX_HTTP_CONNS] = [const { None }; MAX_HTTP_CONNS];
+    let mut reject_count = 0usize;
+    let mut acknowledged_actions: [Option<DeferredAction>; MAX_HTTP_CONNS] =
+        [const { None }; MAX_HTTP_CONNS];
+    let mut acknowledged_count = 0usize;
+    let mut stopped_listener = None;
+    let listener_id;
+
+    {
+        let Some(mut guard) = SERVER.try_lock() else {
+            if worker::has_pending_work() {
+                ostd::scheduler::reap::set_deferred_reap_pending(true);
             }
-            Phase::Dispatching => true,
+            return;
         };
-        if !keep {
-            let _ = tcp::close(conn.sid);
-        }
-        keep
-    });
+        let Some(server) = guard.as_mut() else {
+            return;
+        };
+        if tcp::listener_port(server.listener) != Some(server.port) {
+            stopped_listener = stop(&mut guard);
+            listener_id = 0;
+        } else {
+            listener_id = server.listener;
+            let port = server.port;
+            let active_conns = server.conns.len();
+            server.conns.retain_mut(|conn| {
+                let keep = match &mut conn.phase {
+                    Phase::Reading(read) => match read_request(conn.sid, read) {
+                        ReadStep::Wait => true,
+                        ReadStep::Closed => false,
+                        ReadStep::Reject(status) => {
+                            if reject_count < MAX_HTTP_CONNS {
+                                rejects[reject_count] = Some((conn.sid, status));
+                                reject_count += 1;
+                                conn.phase = Phase::Dispatching;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        ReadStep::Ready(framing) => {
+                            if ready_count < MAX_HTTP_CONNS {
+                                server.requests = server.requests.saturating_add(1);
+                                ready_reqs[ready_count] = Some(PendingRequest {
+                                    listener: listener_id,
+                                    sid: conn.sid,
+                                    port,
+                                    active_conns,
+                                    raw: mem::take(&mut read.raw),
+                                    framing,
+                                    number: server.requests,
+                                });
+                                ready_count += 1;
+                                conn.phase = Phase::Dispatching;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    },
+                    Phase::Writing(write) => match write.step(conn.sid) {
+                        WriteStep::Wait => true,
+                        WriteStep::FinSent => {
+                            conn.phase = Phase::Closing {
+                                deadline: tsc_deadline_ms(CLOSE_TIMEOUT_MS),
+                            };
+                            true
+                        }
+                        WriteStep::Done => false,
+                        WriteStep::Deferred(action) => {
+                            let is_power = matches!(action, DeferredAction::Power(_));
+                            if acknowledged_count < MAX_HTTP_CONNS {
+                                acknowledged_actions[acknowledged_count] = Some(action);
+                                acknowledged_count += 1;
+                            }
+                            is_power
+                        }
+                    },
+                    Phase::Closing { deadline } => {
+                        !ostd::time::tsc_expired(*deadline)
+                            && tcp::tx_status(conn.sid).is_some_and(|status| {
+                                !status.rst_received
+                                    && (!status.is_eof || status.snd_una != status.snd_nxt)
+                            })
+                    }
+                    Phase::Dispatching => true,
+                };
+                if !keep {
+                    let _ = tcp::close(conn.sid);
+                }
+                keep
+            });
 
-    for _ in 0..(MAX_HTTP_CONNS - server.conns.len()).min(8) {
-        let Some(sid) = tcp::try_accept_nonblocking(server.listener) else {
-            break;
-        };
-        server.conns.push(Connection {
-            sid,
-            phase: Phase::Reading(Reading {
-                raw: Vec::new(),
-                framing: None,
-                idle_deadline: tsc_deadline_ms(READ_IDLE_TIMEOUT_MS),
-                total_deadline: tsc_deadline_ms(READ_TOTAL_TIMEOUT_MS),
-            }),
-        });
+            for _ in 0..(MAX_HTTP_CONNS - server.conns.len()).min(8) {
+                let Some(sid) = tcp::try_accept_nonblocking(server.listener) else {
+                    break;
+                };
+                if server.conns.try_reserve(1).is_err() {
+                    let _ = tcp::close(sid);
+                    break;
+                }
+                server.conns.push(Connection {
+                    sid,
+                    phase: Phase::Reading(Reading {
+                        raw: Vec::new(),
+                        framing: None,
+                        idle_deadline: tsc_deadline_ms(READ_IDLE_TIMEOUT_MS),
+                        total_deadline: tsc_deadline_ms(READ_TOTAL_TIMEOUT_MS),
+                    }),
+                });
+            }
+        }
     }
 
-    let (listener, port, count) = (server.listener, server.port, server.conns.len());
-    drop(guard);
+    if let Some(lid) = stopped_listener {
+        worker::cancel_listener(lid);
+        return;
+    }
+
+    // Build reject responses outside SERVER.lock().
+    for (sid, status) in rejects.into_iter().take(reject_count).flatten() {
+        let data = request::response(status, "text/plain", status.as_bytes());
+        attach_response(listener_id, sid, data, None);
+    }
+
+    // Hand acknowledged actions and complete HTTP requests to the decoupled worker queue.
     for action in acknowledged_actions.into_iter().take(acknowledged_count).flatten() {
-        // The response was acknowledged. Execute power/netcfg with no HTTP or TCP locks held.
-        action.execute();
+        let _ = worker::enqueue_deferred(action);
     }
-    for req in requests {
-        // Diagnostics can acquire VFS, scheduler and NIC locks. No server lock is held here.
-        if !SERVER
-            .lock()
-            .as_ref()
-            .is_some_and(|server| server.listener == listener)
-        {
-            break;
+    for req in ready_reqs.into_iter().take(ready_count).flatten() {
+        let sid = req.sid;
+        if !worker::enqueue_request(req) {
+            let busy = request::response("503 Service Unavailable", "text/plain", b"Worker queue full\n");
+            attach_response(listener_id, sid, busy, None);
         }
-        if !tcp::tx_status(req.sid).is_some_and(|status| status.open_for_write) {
-            let mut guard = SERVER.lock();
-            if let Some(server) = guard.as_mut().filter(|s| s.listener == listener) {
-                server.conns.retain(|c| c.sid != req.sid);
-                let _ = tcp::close(req.sid);
-            }
-            continue;
-        }
-        let mut deferred = None;
-        let data = request::dispatch(&req.raw, req.framing, port, count, req.number, &mut deferred);
-        let mut guard = SERVER.lock();
-        let Some(server) = guard.as_mut().filter(|s| s.listener == listener) else {
-            break;
-        };
-        let Some(index) = server.conns.iter().position(|c| c.sid == req.sid) else {
-            continue;
-        };
-        if let Some(write) = Writing::new(req.sid, data, deferred) {
-            server.conns[index].phase = Phase::Writing(write);
-            continue;
-        }
-        server.conns.swap_remove(index);
-        let _ = tcp::close(req.sid);
+    }
+
+    if worker::has_pending_work() {
+        ostd::scheduler::reap::set_deferred_reap_pending(true);
     }
 }

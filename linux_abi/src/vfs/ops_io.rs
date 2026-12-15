@@ -43,6 +43,9 @@ impl CapabilityVfs {
         if crate::ext2::split_ext2_path(&node.path).is_some() {
             return super::ext2_io::read_ext2_node(node, dst);
         }
+        if super::fat32_io::is_direct_fat32_node(node) {
+            return super::fat32_io::read_fat32_node(node, dst);
+        }
         if node.path == PATH_AUDIO {
             return ostd::arch::x86_64::audio::read_audio(dst);
         }
@@ -53,6 +56,10 @@ impl CapabilityVfs {
             return super::gamepad_dev::read_js0(dst);
         }
         if let Some(target) = super::block_dev::resolve_block_target(&node.path) {
+            if (node.flags & 3) == 1 {
+                return Err(-9i64); // -EBADF (O_WRONLY)
+            }
+            crate::syscall::sandbox::check_host_admin(kernel_objects::CAP_FS_READ)?;
             let n = super::block_dev::read_block_target_bytes(target, node.position() as u64, dst).map_err(|_| -5i64)?;
             node.advance(n);
             return Ok(n);
@@ -112,6 +119,9 @@ impl CapabilityVfs {
         if crate::ext2::split_ext2_path(&node.path).is_some() {
             return super::ext2_io::write_ext2_node(node, src);
         }
+        if super::fat32_io::is_direct_fat32_node(node) {
+            return super::fat32_io::write_fat32_node(node, src);
+        }
         if node.path == PATH_AUDIO {
             return ostd::arch::x86_64::audio::write_audio(src);
         }
@@ -119,6 +129,10 @@ impl CapabilityVfs {
             return super::audio_dev::write_dsp(src);
         }
         if let Some(target) = super::block_dev::resolve_block_target(&node.path) {
+            if (node.flags & 3) == 0 {
+                return Err(-9i64); // -EBADF (O_RDONLY)
+            }
+            crate::syscall::sandbox::check_host_admin(kernel_objects::CAP_FS_WRITE)?;
             let n = super::block_dev::write_block_target_bytes(target, node.position() as u64, src).map_err(|_| -5i64)?;
             node.advance(n);
             return Ok(n);
@@ -149,9 +163,11 @@ impl CapabilityVfs {
         let src = &src[..crate::container_log::bounded_write(&node.path, node.position(), src.len())?];
         if src.is_empty() { return Ok(0); }
         let write_end = node.position().checked_add(src.len()).ok_or(-27i64)?;
-        if write_end > vmo.size_bytes() {
-            let _ = vmo.ensure_paged_len(write_end);
+        if node.path.starts_with("/disk/") && write_end > crate::diskfs::DISKFS_MAX_FILE_BYTES {
+            return Err(-27i64); // -EFBIG
         }
+        let is_ram = !node.path.starts_with("/disk/") && !crate::fat32::is_fat32_path(&node.path);
+        super::file_nodes::grow_ram_vmo_charged(vmo, write_end, is_ram)?;
         let to_write = if write_end > vmo.size_bytes() {
             let avail = vmo.size_bytes().saturating_sub(node.position());
             if avail == 0 {
@@ -201,6 +217,8 @@ impl CapabilityVfs {
             .unwrap_or_else(|| {
                 if let Some(inode) = &node.ext2_inode {
                     inode.stat().map(|s| s.size as i64).unwrap_or(node.file_size as i64)
+                } else if node.fat32_vol.is_some() {
+                    crate::fat32::stat_path(&node.path).map(|(_, sz)| sz as i64).unwrap_or(node.file_size as i64)
                 } else {
                     self.shared_vmo_state.get(&node.handle.raw()).map_or(node.file_size, |(size, _)| *size) as i64
                 }

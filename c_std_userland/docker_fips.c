@@ -69,7 +69,7 @@ static int cmd_run(int argc, char **argv) {
     int idx = 2;
     while (idx < argc && argv[idx][0] == '-') {
         if (!strcmp(argv[idx], "--name") && idx + 1 < argc) name = argv[++idx];
-        else if (!strcmp(argv[idx], "--mem") && idx + 1 < argc) mem_mb = (uint32_t)atoi(argv[++idx]);
+        else if ((!strcmp(argv[idx], "--mem") || !strcmp(argv[idx], "--memory") || !strcmp(argv[idx], "-m")) && idx + 1 < argc) mem_mb = (uint32_t)atoi(argv[++idx]);
         else if (!strcmp(argv[idx], "--hostname") && idx + 1 < argc) hostname = argv[++idx];
         else if (!strcmp(argv[idx], "-d") || !strcmp(argv[idx], "--detach")) detached = 1;
         else if ((!strcmp(argv[idx], "-v") || !strcmp(argv[idx], "--volume")) && idx + 1 < argc) {
@@ -249,9 +249,6 @@ static int cmd_run(int argc, char **argv) {
             pid_t my_pgid = getpid();
             if (setpgid(0, my_pgid) < 0 || (previous_fg >= 0 && tcsetpgrp(0, my_pgid) < 0)) _exit(125);
         }
-        struct container_ctl_req sub;
-        memset(&sub, 0, sizeof(sub));
-        if (ctl_call(&sub, CTR_OP_ATTACH_SELF, (uint32_t)cid) < 0) _exit(125);
         if (detached && meta.log_path[0]) {
             int lfd = open(meta.log_path, O_WRONLY | O_APPEND | O_NOFOLLOW);
             if (lfd < 0 || dup2(lfd, 1) < 0 || dup2(lfd, 2) < 0) _exit(125);
@@ -264,8 +261,11 @@ static int cmd_run(int argc, char **argv) {
         }
         char resolv[256];
         ssize_t resolv_len = read_host_resolv_conf(resolv, sizeof(resolv));
+        struct container_ctl_req sub;
+        memset(&sub, 0, sizeof(sub));
+        /* CTR_OP_ATTACH_SELF atomically confines root/cwd/hostname, closes FDs > 2, and clears CapTable. */
+        if (ctl_call(&sub, CTR_OP_ATTACH_SELF, (uint32_t)cid) < 0) _exit(125);
         if (syscall(SYS_SETHOSTNAME_NR, host_buf, strlen(host_buf)) < 0) _exit(125);
-        if (syscall(SYS_CHROOT_NR, img_info.root_path) < 0) _exit(125);
         if (chdir("/") < 0) _exit(125);
         if (resolv_len > 0) sync_container_resolv_conf(resolv, (size_t)resolv_len);
 
@@ -313,7 +313,7 @@ static int cmd_run(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("FipSOs v9.12.1 Container Engine (/bin/docker)\n"
+        printf("FipSOs v9.13.0 Container Engine (/bin/docker)\n"
                "Uso: docker <images | import TAR IMG | build -t IMG PATH | run [OPTS] IMG [CMD]\n"
                "             | ps [-a] | logs ID | exec ID CMD... | stop ID | rm [-f] ID | inspect ID>\n");
         return 1;

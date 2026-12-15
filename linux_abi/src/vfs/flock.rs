@@ -31,18 +31,69 @@ const SEEK_END: i16 = 2;
 #[derive(Clone, PartialEq, Eq)]
 enum FileKey {
     Ext2(u32),
+    Fat32(u32, u32),
+    Fat32Zero(u32, String),
     Vmo(u32),
     Path(String),
 }
 
 impl FileKey {
+    /// Derives a persistent lock identity without performing disk I/O (safe under `PROCESS_FD_MAP`).
     fn from_node(node: &VfsDeviceNode) -> Self {
         if let Some(inode) = &node.ext2_inode {
             Self::Ext2(inode.number())
+        } else if let Some(vol_idx) = node.fat32_vol {
+            let clus = node
+                .fat32_cluster
+                .as_ref()
+                .map_or(0, |c| c.load(core::sync::atomic::Ordering::Acquire));
+            if clus >= 2 {
+                Self::Fat32(vol_idx, clus)
+            } else {
+                Self::Fat32Zero(vol_idx, node.path.to_ascii_uppercase())
+            }
         } else if node.handle != kernel_objects::HandleId::null() {
             Self::Vmo(node.handle.raw())
         } else {
             Self::Path(node.path.clone())
+        }
+    }
+}
+
+/// Upgrades lock keys and open FD cluster caches when a 0-byte FAT32 file acquires its first cluster (`L12-19`).
+pub(crate) fn upgrade_fat32_key(vol_idx: u32, path: &str, new_cluster: u32) {
+    if new_cluster < 2 {
+        return;
+    }
+    let upper = path.to_ascii_uppercase();
+    let old_key = FileKey::Fat32Zero(vol_idx, upper);
+    let new_key = FileKey::Fat32(vol_idx, new_cluster);
+    let tables = PROCESS_FD_MAP.lock();
+    for table in tables.values() {
+        for node in table.values() {
+            if node.fat32_vol == Some(vol_idx) && node.path.eq_ignore_ascii_case(path) {
+                if let Some(ref c) = node.fat32_cluster {
+                    if c.load(core::sync::atomic::Ordering::Acquire) < 2 {
+                        c.store(new_cluster, core::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+    {
+        let mut locks = FLOCKS.lock();
+        for entry in locks.iter_mut().flatten() {
+            if entry.file == old_key {
+                entry.file = new_key.clone();
+            }
+        }
+    }
+    {
+        let mut plocks = POSIX_LOCKS.lock();
+        for entry in plocks.iter_mut() {
+            if entry.file == old_key {
+                entry.file = new_key.clone();
+            }
         }
     }
 }
@@ -200,6 +251,8 @@ fn resolve_flock_range(node: &VfsDeviceNode, whence: i16, l_start: i64, l_len: i
         SEEK_END => {
             let sz = if let Some(inode) = &node.ext2_inode {
                 inode.stat().map(|s| s.size as usize).unwrap_or(node.file_size)
+            } else if node.fat32_vol.is_some() {
+                crate::fat32::stat_path(&node.path).map(|(_, s)| s).unwrap_or(node.file_size)
             } else {
                 node.file_size
             };
@@ -296,7 +349,7 @@ pub fn sys_fcntl_lock(fd: u64, cmd: u64, flock_ptr: u64) -> SyscallAction {
     let owner_pid = ostd::scheduler::active_pid();
     let epoch = ostd::scheduler::io_wake_epoch();
 
-    let (file, start, end, access) = {
+    let node = {
         let map = PROCESS_FD_MAP.lock();
         let Some(node) = map
             .get(&owner_slot)
@@ -305,12 +358,18 @@ pub fn sys_fcntl_lock(fd: u64, cmd: u64, flock_ptr: u64) -> SyscallAction {
         else {
             return SyscallAction::Continue((-9i64) as u64);
         };
-        let range = match resolve_flock_range(node, l_whence, l_start, l_len) {
-            Ok(r) => r,
-            Err(e) => return SyscallAction::Continue(e as u64),
-        };
-        (FileKey::from_node(node), range.0, range.1, node.status_flags() & 3)
+        node.clone()
     };
+    let range = match resolve_flock_range(&node, l_whence, l_start, l_len) {
+        Ok(r) => r,
+        Err(e) => return SyscallAction::Continue(e as u64),
+    };
+    let (file, start, end, access) = (
+        FileKey::from_node(&node),
+        range.0,
+        range.1,
+        node.status_flags() & 3,
+    );
 
     if cmd != F_GETLK {
         if l_type == F_RDLCK && access == 1 {

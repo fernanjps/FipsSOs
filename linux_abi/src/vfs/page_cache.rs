@@ -188,11 +188,7 @@ impl BackingFile {
                 inode.read(offset, page)?;
             }
             Self::Fat(path) => {
-                let data = crate::fat32::read_file(path).map_err(|_| -2i64)?;
-                if offset < data.len() {
-                    let take = (data.len() - offset).min(PAGE_SIZE);
-                    page[..take].copy_from_slice(&data[offset..offset + take]);
-                }
+                let _ = crate::fat32::read_range(path, offset, page).map_err(|_| -2i64)?;
             }
         }
         Ok(())

@@ -257,6 +257,7 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
             ostd::scheduler::release_vfork_parent(pre_exec_slot);
         }
         set_active_program_name(resolved);
+        crate::vfs::set_process_cmdline_bytes(pre_exec_slot, &args);
         let _ = super::cap_sys::on_exec_slot(pre_exec_slot, pre_exec_slot);
         crate::container::refresh_current_container_pages();
         return SyscallAction::RestoreContext(alloc::boxed::Box::new(
@@ -279,6 +280,7 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
     ostd::scheduler::reset_sigactions_for_exec(exec_slot);
     let _ = ostd::scheduler::set_active_clear_tid(0);
     set_active_program_name(resolved.clone());
+    crate::vfs::set_process_cmdline_bytes(exec_slot, &args);
     crate::container::refresh_current_container_pages();
 
     ostd::early_println!(

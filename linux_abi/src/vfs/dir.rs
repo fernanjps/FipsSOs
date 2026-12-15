@@ -75,7 +75,7 @@ fn join_child(dir: &str, name: &str) -> String {
 impl CapabilityVfs {
     pub fn is_directory(&self, path: &str) -> bool {
         let norm = normalize_path(path);
-        if super::pty::is_pts_dir_path(&norm) {
+        if super::pty::is_pts_dir_path(&norm) || super::procfs_pid::is_proc_dir(&norm) {
             return true;
         }
         if crate::ext2::split_ext2_path(&norm).is_some() {
@@ -130,6 +130,9 @@ impl CapabilityVfs {
                 });
             }
             return entries;
+        }
+        if let Some(proc_entries) = super::procfs_pid::list_proc_directory(&norm_dir) {
+            return proc_entries;
         }
 
         if crate::ext2::split_ext2_path(&norm_dir).is_some() {

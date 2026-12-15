@@ -12,6 +12,7 @@ use crate::vfs::devfs_sysfs;
 use super::process::PowerAction;
 use super::GLOBAL_VFS;
 
+mod apps;
 mod auth;
 mod containers;
 mod exec;
@@ -22,8 +23,35 @@ mod netcfg;
 pub(super) use auth::{
     copy_token, is_authorized, prepare_token, restore_token, set_runtime_token,
 };
-pub(super) use netcfg::{poll_dhcp, NetCfgAction};
-use exec::{extract_exec_cmd, run_diagnostic_command};
+pub(super) use exec::PingSpec;
+pub(super) use netcfg::{has_pending_dhcp, poll_dhcp, NetCfgAction};
+use exec::{extract_exec_cmd, run_diagnostic_command, try_parse_ping_cmd};
+
+pub(super) enum ApiOutcome {
+    Ready(&'static str, &'static str, Vec<u8>),
+    AsyncPing(PingSpec),
+}
+
+pub(super) fn format_exec_response(cmd: &str, ok: bool, exit_code: i32, mut output: String) -> Vec<u8> {
+    let mut truncated = false;
+    if output.len() > MAX_EXEC_OUT_LEN {
+        let mut end = MAX_EXEC_OUT_LEN;
+        while end > 0 && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.truncate(end);
+        truncated = true;
+    }
+    format!(
+        "{{\"ok\":{},\"exit_code\":{},\"cmd\":\"{}\",\"truncated\":{},\"output\":\"{}\"}}\n",
+        ok,
+        exit_code,
+        json_escape(cmd),
+        truncated,
+        json_escape(&output)
+    )
+    .into_bytes()
+}
 
 /// Side effect executed only after the HTTP `200 OK` response has been TCP-acknowledged.
 #[derive(Clone)]
@@ -140,7 +168,7 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     format!(
-        "{{\"version\":\"{}\",\"banner\":\"FipSOs v9.12.1 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
+        "{{\"version\":\"{}\",\"banner\":\"FipSOs v9.13.0 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
          \"thermal\":{{\"available\":{},\"celsius\":{},\"tj_max\":{},\"label\":\"{}\"}},\
@@ -251,86 +279,7 @@ fn build_caps_json() -> String {
     out
 }
 
-struct AppEntry {
-    title: String,
-    exec: String,
-    icon: String,
-    keywords: String,
-    caps: String,
-}
-
-fn parse_apps_conf_into(text: &str, out: &mut Vec<AppEntry>) {
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() < 4 || parts.len() > 5 {
-            continue;
-        }
-        let title = parts[0].trim();
-        let exec = parts[1].trim();
-        let icon = parts[2].trim();
-        let keywords = parts[3].trim();
-        let caps = if parts.len() == 5 {
-            parts[4].trim()
-        } else {
-            "all"
-        };
-        if title.is_empty() || !exec.starts_with('/') || caps.is_empty() {
-            continue;
-        }
-        if let Some(existing) = out.iter_mut().find(|a| a.exec == exec) {
-            existing.title = String::from(title);
-            existing.icon = String::from(icon);
-            existing.keywords = String::from(keywords);
-            existing.caps = String::from(caps);
-        } else if out.len() < 16 {
-            out.push(AppEntry {
-                title: String::from(title),
-                exec: String::from(exec),
-                icon: String::from(icon),
-                keywords: String::from(keywords),
-                caps: String::from(caps),
-            });
-        }
-    }
-}
-
-fn build_apps_json() -> String {
-    let mut apps = Vec::<AppEntry>::new();
-    for path in [
-        "/etc/fipsos/apps.conf",
-        "/mnt/ext2/etc/fipsos/apps.conf",
-        "/disk/apps.conf",
-    ] {
-        if let Some(bytes) = read_vfs_file_nonblocking(path) {
-            if let Ok(text) = core::str::from_utf8(&bytes) {
-                parse_apps_conf_into(text, &mut apps);
-            }
-        }
-    }
-    let mut out = String::from("{\"apps\":[");
-    for (i, app) in apps.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let _ = write!(
-            out,
-            "{{\"title\":\"{}\",\"exec\":\"{}\",\"icon\":\"{}\",\"keywords\":\"{}\",\"caps\":\"{}\"}}",
-            json_escape(&app.title),
-            json_escape(&app.exec),
-            json_escape(&app.icon),
-            json_escape(&app.keywords),
-            json_escape(&app.caps)
-        );
-    }
-    out.push_str("]}\n");
-    out
-}
-
-/// Dispatches an authenticated `/api/*` HTTP request and returns `(status, content_type, body)`.
+/// Dispatches an authenticated `/api/*` HTTP request and returns `ApiOutcome`.
 pub(super) fn handle_api_request(
     method: &str,
     clean_uri: &str,
@@ -339,9 +288,10 @@ pub(super) fn handle_api_request(
     port: u16,
     connections: (usize, u64),
     deferred: &mut Option<DeferredAction>,
-) -> (&'static str, &'static str, Vec<u8>) {
+) -> ApiOutcome {
+    let ready = |st, ct, data| ApiOutcome::Ready(st, ct, data);
     if !auth::is_authorized(headers) {
-        return (
+        return ready(
             "401 Unauthorized",
             "application/json; charset=utf-8",
             b"{\"error\":\"unauthorized\"}\n".to_vec(),
@@ -351,75 +301,73 @@ pub(super) fn handle_api_request(
     match clean_uri {
         "/api/status" => {
             if method != "GET" {
-                return (
+                return ready(
                     "405 Method Not Allowed",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
                 );
             }
             let json = build_status_json(port, connections.0, connections.1);
-            ("200 OK", "application/json; charset=utf-8", json.into_bytes())
+            ready("200 OK", "application/json; charset=utf-8", json.into_bytes())
         }
         "/api/caps" => {
             if method != "GET" {
-                return (
+                return ready(
                     "405 Method Not Allowed",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
                 );
             }
             let json = build_caps_json();
-            ("200 OK", "application/json; charset=utf-8", json.into_bytes())
+            ready("200 OK", "application/json; charset=utf-8", json.into_bytes())
         }
         "/api/apps" => {
             if method != "GET" {
-                return (
+                return ready(
                     "405 Method Not Allowed",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
                 );
             }
-            let json = build_apps_json();
-            ("200 OK", "application/json; charset=utf-8", json.into_bytes())
+            let json = apps::build_apps_json();
+            ready("200 OK", "application/json; charset=utf-8", json.into_bytes())
         }
         "/api/exec" => {
             if method != "POST" {
-                return (
+                return ready(
                     "405 Method Not Allowed",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
                 );
             }
             let Some(cmd) = extract_exec_cmd(body) else {
-                return (
+                return ready(
                     "400 Bad Request",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"invalid_or_oversized_cmd\"}\n".to_vec(),
                 );
             };
-            let (ok, exit_code, mut output) = run_diagnostic_command(&cmd);
-            let mut truncated = false;
-            if output.len() > MAX_EXEC_OUT_LEN {
-                let mut end = MAX_EXEC_OUT_LEN;
-                while end > 0 && !output.is_char_boundary(end) {
-                    end -= 1;
+            match try_parse_ping_cmd(&cmd) {
+                Ok(Some(spec)) => return ApiOutcome::AsyncPing(spec),
+                Err((ok, exit_code, output)) => {
+                    return ready(
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        format_exec_response(&cmd, ok, exit_code, output),
+                    );
                 }
-                output.truncate(end);
-                truncated = true;
+                Ok(None) => {}
             }
-            let resp = format!(
-                "{{\"ok\":{},\"exit_code\":{},\"cmd\":\"{}\",\"truncated\":{},\"output\":\"{}\"}}\n",
-                ok,
-                exit_code,
-                json_escape(&cmd),
-                truncated,
-                json_escape(&output)
-            );
-            ("200 OK", "application/json; charset=utf-8", resp.into_bytes())
+            let (ok, exit_code, output) = run_diagnostic_command(&cmd);
+            ready(
+                "200 OK",
+                "application/json; charset=utf-8",
+                format_exec_response(&cmd, ok, exit_code, output),
+            )
         }
         "/api/netcfg" => {
             if method != "POST" {
-                return (
+                return ready(
                     "405 Method Not Allowed",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
@@ -430,42 +378,42 @@ pub(super) fn handle_api_request(
                     let mode_name = action.mode_str();
                     *deferred = Some(DeferredAction::NetCfg(action));
                     let resp = format!("{{\"ok\":true,\"mode\":\"{}\",\"deferred\":true}}\n", mode_name);
-                    ("200 OK", "application/json; charset=utf-8", resp.into_bytes())
+                    ready("200 OK", "application/json; charset=utf-8", resp.into_bytes())
                 }
                 Err(code) => {
                     let resp = format!("{{\"error\":\"{}\"}}\n", code);
-                    ("400 Bad Request", "application/json; charset=utf-8", resp.into_bytes())
+                    ready("400 Bad Request", "application/json; charset=utf-8", resp.into_bytes())
                 }
             }
         }
         "/api/containers" => {
             if method != "GET" {
-                return (
+                return ready(
                     "405 Method Not Allowed",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
                 );
             }
-            ("200 OK", "application/json; charset=utf-8", containers::build_containers_json().into_bytes())
+            ready("200 OK", "application/json; charset=utf-8", containers::build_containers_json().into_bytes())
         }
         "/api/containers/action" => {
             if method != "POST" {
-                return (
+                return ready(
                     "405 Method Not Allowed",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
                 );
             }
             let (st, payload) = containers::handle_container_action(body, deferred);
-            (st, "application/json; charset=utf-8", payload)
+            ready(st, "application/json; charset=utf-8", payload)
         }
         "/api/firewall" => match method {
-            "GET" => ("200 OK", "application/json; charset=utf-8", firewall::build_firewall_json().into_bytes()),
+            "GET" => ready("200 OK", "application/json; charset=utf-8", firewall::build_firewall_json().into_bytes()),
             "POST" => {
                 let (st, payload) = firewall::handle_firewall_post(body);
-                (st, "application/json; charset=utf-8", payload)
+                ready(st, "application/json; charset=utf-8", payload)
             }
-            _ => (
+            _ => ready(
                 "405 Method Not Allowed",
                 "application/json; charset=utf-8",
                 b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
@@ -473,14 +421,14 @@ pub(super) fn handle_api_request(
         },
         "/api/power" => {
             if method != "POST" {
-                return (
+                return ready(
                     "405 Method Not Allowed",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
                 );
             }
             let Some((action, name)) = extract_power_action(body) else {
-                return (
+                return ready(
                     "400 Bad Request",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"invalid_power_action\"}\n".to_vec(),
@@ -488,9 +436,9 @@ pub(super) fn handle_api_request(
             };
             *deferred = Some(DeferredAction::Power(action));
             let resp = format!("{{\"ok\":true,\"action\":\"{}\",\"sync\":true}}\n", name);
-            ("200 OK", "application/json; charset=utf-8", resp.into_bytes())
+            ready("200 OK", "application/json; charset=utf-8", resp.into_bytes())
         }
-        _ => (
+        _ => ready(
             "404 Not Found",
             "application/json; charset=utf-8",
             b"{\"error\":\"not_found\"}\n".to_vec(),

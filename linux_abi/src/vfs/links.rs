@@ -244,6 +244,32 @@ pub fn resolve_path_follow(
         parts.push(seg);
         let virt = virtual_path(&parts);
         if virt.len() >= crate::syscall::fs_entries::PATH_MAX { return Err(-36); }
+        if let Some((bind, tail)) = crate::container_runtime::match_container_bind(&binds, &virt) {
+            reject_symlink_ancestors(&bind.host_path)?;
+            if !is_last || follow_final || has_trailing_slash {
+                // Allow relative symlinks confined strictly within `bind.host_path` (L12-30).
+                let resolved_phys = crate::container_runtime::resolve_bind_symlink_confined(
+                    &bind.host_path,
+                    tail,
+                    true,
+                    readlink_raw_any,
+                )?;
+                let new_tail = resolved_phys
+                    .strip_prefix(bind.host_path.as_str())
+                    .unwrap_or("");
+                let new_virt = if new_tail.is_empty() {
+                    bind.container_path.clone()
+                } else {
+                    format!("{}{}", bind.container_path, new_tail)
+                };
+                parts = new_virt
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
+            continue;
+        }
         if let Some(bound) = map_bind(&virt)? {
             reject_symlink_ancestors(&bound)?;
             continue;
@@ -266,6 +292,15 @@ pub fn resolve_path_follow(
     }
 
     let virt = virtual_path(&parts);
+    if let Some((bind, tail)) = crate::container_runtime::match_container_bind(&binds, &virt) {
+        reject_symlink_ancestors(&bind.host_path)?;
+        return crate::container_runtime::resolve_bind_symlink_confined(
+            &bind.host_path,
+            tail,
+            follow_final || has_trailing_slash,
+            readlink_raw_any,
+        );
+    }
     if let Some(bound) = map_bind(&virt)? {
         reject_symlink_ancestors(&bound)?;
         return Ok(bound);

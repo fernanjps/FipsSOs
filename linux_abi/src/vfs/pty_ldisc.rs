@@ -325,6 +325,7 @@ impl LineDiscipline {
             if self.termios.is_isig() {
                 let vintr = self.termios.c_cc[VINTR];
                 let vquit = self.termios.c_cc[VQUIT];
+                let vsusp = self.termios.c_cc[VSUSP];
                 if vintr != 0 && b == vintr {
                     if self.termios.is_echo() {
                         let _ = self.out_queue.push_slice(b"^C");
@@ -346,6 +347,18 @@ impl LineDiscipline {
                         self.flush_input();
                     }
                     sig = Some(3); // SIGQUIT
+                    consumed += 1;
+                    break;
+                }
+                if vsusp != 0 && b == vsusp {
+                    if self.termios.is_echo() {
+                        let _ = self.out_queue.push_slice(b"^Z");
+                        self.echo_byte(b'\n');
+                    }
+                    if (self.termios.c_lflag & NOFLSH) == 0 {
+                        self.flush_input();
+                    }
+                    sig = Some(20); // SIGTSTP
                     consumed += 1;
                     break;
                 }

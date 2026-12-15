@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use ostd::arch::syscall::write_user_bytes;
+use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use ostd::arch::x86_64::input_events::{
     self, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_KEY, EV_REL, EV_SYN, INPUT_EVENT_BYTES, REL_WHEEL,
     REL_X, REL_Y,
@@ -15,6 +15,10 @@ use crate::syscall::fs::PIPE_RETRY_SENTINEL;
 pub const PATH_EVENT0: &str = "/dev/input/event0";
 pub const PATH_EVENT1: &str = "/dev/input/event1";
 pub const PATH_MICE: &str = "/dev/input/mice";
+
+/// Standard Linux `_IOW('E', 0x90, int)` and `_IOW('E', 0xA0, int)` evdev ioctls (`L12-22`).
+pub const EVIOCGRAB: u32 = 0x4004_4590;
+pub const EVIOCSCLOCKID: u32 = 0x4004_45A0;
 
 const EV_VERSION: u32 = 0x0001_0001;
 const BUS_I8042: u16 = 0x11;
@@ -45,6 +49,8 @@ pub struct InputFile {
     cursor: AtomicU64,
     reader: IoMutex<MicePacket>,
     mice_partial: AtomicBool,
+    grabbed: AtomicBool,
+    clock_id: AtomicU32,
 }
 
 impl InputFile {
@@ -56,6 +62,8 @@ impl InputFile {
             cursor: AtomicU64::new(input_events::current_seq(device)),
             reader: IoMutex::new(MicePacket { bytes: [0; PS2_PACKET_BYTES], offset: PS2_PACKET_BYTES }),
             mice_partial: AtomicBool::new(false),
+            grabbed: AtomicBool::new(false),
+            clock_id: AtomicU32::new(1), // CLOCK_MONOTONIC default
         }
     }
 
@@ -168,6 +176,21 @@ impl InputFile {
             return Err(-25);
         }
         let req = request as u32;
+        if req == EVIOCGRAB {
+            // Linux ABI passes EVIOCGRAB arg as a scalar integer (0 = ungrab, non-zero = grab).
+            self.grabbed.store(arg != 0, Ordering::Release);
+            return Ok(0);
+        }
+        if req == EVIOCSCLOCKID {
+            let mut raw = [0u8; 4];
+            read_user_bytes(arg, &mut raw).map_err(|_| -14i64)?;
+            let cid = i32::from_le_bytes(raw);
+            if !matches!(cid, 0 | 1 | 7) {
+                return Err(-22); // -EINVAL (CLOCK_REALTIME / CLOCK_MONOTONIC / CLOCK_BOOTTIME)
+            }
+            self.clock_id.store(cid as u32, Ordering::Release);
+            return Ok(0);
+        }
         let nr = req & 0xFF;
         let size = ((req >> 16) & 0x3FFF) as usize;
 
@@ -247,10 +270,12 @@ impl InputFile {
     }
 }
 
-/// Linux encodes evdev query requests as read-only ioctls with type 'E'.
+/// Linux encodes evdev query requests as `_IOR('E', ...)` and grab/clock controls as `_IOW('E', ...)` (`L12-22`).
 pub fn is_evdev_ioctl(request: u64) -> bool {
     let req = request as u32;
-    req >> 30 == 2 && (req >> 8) & 0xFF == 0x45
+    let ty = (req >> 8) & 0xFF;
+    let dir = req >> 30;
+    ty == 0x45 && (dir == 2 || req == EVIOCGRAB || req == EVIOCSCLOCKID)
 }
 
 fn set_bit(buf: &mut [u8], bit: u16) {

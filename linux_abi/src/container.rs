@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Kernel Container Subsystem (`linux_abi::container`).
-//! Mount (`sys_chroot`), UTS (`sys_sethostname`), PID tracking & Memory Cgroup enforcement.
+//! Mount (`sys_chroot`), UTS (`sys_sethostname`), PID tracking & Atomic Memory Cgroup enforcement.
 
 use alloc::format;
 use alloc::string::String;
@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use ostd::arch::syscall::read_user_bytes;
 use ostd::sync::SpinLock;
 
+use crate::container_cgroup;
 use crate::syscall::GLOBAL_VFS;
 use crate::vfs::{
     collect_container_slots, get_process_container_id, get_process_root, normalize_path,
@@ -19,7 +20,7 @@ pub use crate::container_ctl::{dispatch_container_ioctl, seed_container_images};
 
 pub const SYS_CHROOT: u64 = 161;
 pub const SYS_SETHOSTNAME: u64 = 170;
-pub const MAX_CONTAINERS: usize = 16;
+pub const MAX_CONTAINERS: usize = 64;
 pub const MAX_CTR_BINDS: usize = 4;
 
 pub const CTR_STATUS_CREATED: u32 = 0;
@@ -46,6 +47,7 @@ pub(crate) struct ContainerSlot {
     pub finished_tick: u64,
     pub stopping: bool,
     pub kill_pending: bool,
+    pub pending_remove: bool,
     pub detached: bool,
     pub allow_fb_devices: bool,
     pub mem_limit_pages: u64,
@@ -76,6 +78,7 @@ impl ContainerSlot {
             finished_tick: 0,
             stopping: false,
             kill_pending: false,
+            pending_remove: false,
             detached: false,
             allow_fb_devices: false,
             mem_limit_pages: 0,
@@ -111,7 +114,11 @@ impl ContainerRegistry {
 pub(crate) static CONTAINERS: SpinLock<ContainerRegistry> = SpinLock::new(ContainerRegistry::new());
 
 pub(crate) fn inside_root(root: &str, path: &str) -> bool {
-    root == "/" || path == root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/'))
+    root == "/"
+        || path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|tail| tail.starts_with('/'))
 }
 
 /// Converts a physical kernel VFS `cwd` into a virtual path relative to `root_dir`.
@@ -127,8 +134,15 @@ pub fn virtual_cwd(root_dir: &str, cwd_phys: &str) -> String {
     if let Some(virt) = crate::container_runtime::reverse_map_container_bind(&binds, cwd_phys) {
         return virt;
     }
-    if let Some(rest) = cwd_phys.strip_prefix(root_dir).filter(|_| inside_root(root_dir, cwd_phys)) {
-        if rest.is_empty() { String::from("/") } else { normalize_path(rest) }
+    if let Some(rest) = cwd_phys
+        .strip_prefix(root_dir)
+        .filter(|_| inside_root(root_dir, cwd_phys))
+    {
+        if rest.is_empty() {
+            String::from("/")
+        } else {
+            normalize_path(rest)
+        }
     } else {
         String::from("/")
     }
@@ -151,7 +165,11 @@ pub fn resolve_for_process(root_dir: &str, cwd_phys: &str, user_path: &str) -> S
         normalize_path(p)
     } else {
         let vcwd = virtual_cwd(root_dir, cwd_phys);
-        let full = if vcwd == "/" { format!("/{}", p) } else { format!("{}/{}", vcwd, p) };
+        let full = if vcwd == "/" {
+            format!("/{}", p)
+        } else {
+            format!("{}/{}", vcwd, p)
+        };
         normalize_path(&full)
     };
     join_confined(root_dir, &virt)
@@ -162,7 +180,11 @@ pub fn resolve_dirfd_confined(base_phys: &str, raw_path: &str) -> String {
     let root_dir = get_process_root(ostd::scheduler::active_slot());
     let p = raw_path.trim();
     let vbase = virtual_cwd(&root_dir, base_phys);
-    let full = if vbase == "/" { format!("/{}", p) } else { format!("{}/{}", vbase, p) };
+    let full = if vbase == "/" {
+        format!("/{}", p)
+    } else {
+        format!("{}/{}", vbase, p)
+    };
     join_confined(&root_dir, &normalize_path(&full))
 }
 
@@ -180,54 +202,86 @@ pub(crate) fn live_container_usage(cid: u32) -> (u64, u32) {
     (pages, pids)
 }
 
-/// Enforces Memory Cgroup quota before `sys_brk` or `sys_mmap(MAP_ANONYMOUS)` maps pages.
+/// Atomically enforces Memory Cgroup quota without TOCTOU (`brk`, `mmap`, `file_mmap`, `VMO_MAP`, `fork`).
 pub fn check_and_reserve_cgroup_pages(add_pages: usize) -> Result<(), i64> {
     if add_pages == 0 {
         return Ok(());
     }
-    let cid = get_process_container_id(ostd::scheduler::active_slot());
+    let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
     if cid == 0 {
         return Ok(());
     }
-    let limit = {
-        let reg = CONTAINERS.lock();
-        reg.slots
-            .iter()
-            .find(|c| c.active && c.id == cid)
-            .map(|c| c.mem_limit_pages)
-            .unwrap_or(0)
-    };
-    let (used, pids) = live_container_usage(cid);
-    let next_used = used.saturating_add(add_pages as u64);
-    let mut reg = CONTAINERS.lock();
-    if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == cid) {
-        c.used_pages = used;
-        c.peak_pages = c.peak_pages.max(used);
-        c.pid_count = pids.max(1);
-        if limit > 0 && next_used > limit {
-            ostd::early_println!(
-                "[cgroup::mem] Container #{} \"{}\" OOM bloqueado: used={} + req={} > limit={} paginas (-ENOMEM)",
-                cid, c.name, used, add_pages, limit
-            );
-            return Err(-12); // -ENOMEM
+    match container_cgroup::charge_vm_pages_for(cid, add_pages) {
+        Ok(total) => {
+            if let Some(mut reg) = CONTAINERS.try_lock() {
+                if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == cid) {
+                    c.used_pages = total;
+                    c.peak_pages = c.peak_pages.max(total);
+                }
+            }
+            Ok(())
         }
-        c.used_pages = next_used;
-        c.peak_pages = c.peak_pages.max(next_used);
+        Err(e) => {
+            ostd::early_println!(
+                "[cgroup::mem] Container #{} OOM bloqueado: +{} paginas (-ENOMEM)",
+                cid,
+                add_pages
+            );
+            Err(e)
+        }
     }
-    Ok(())
 }
 
-/// Refreshes live container memory usage and process count after execve/munmap.
+/// Atomically charges non-CR3 container memory (`VMO_CREATE` and RAM/tmpfs `/tmp` growth, `L12-29`).
+pub fn charge_extra_cgroup_pages(add_pages: usize) -> Result<(), i64> {
+    if add_pages == 0 {
+        return Ok(());
+    }
+    let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
+    if cid == 0 {
+        return Ok(());
+    }
+    match container_cgroup::charge_extra_pages_for(cid, add_pages) {
+        Ok(total) => {
+            if let Some(mut reg) = CONTAINERS.try_lock() {
+                if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == cid) {
+                    c.used_pages = total;
+                    c.peak_pages = c.peak_pages.max(total);
+                }
+            }
+            Ok(())
+        }
+        Err(e) => {
+            ostd::early_println!(
+                "[cgroup::mem] Container #{} OOM (VMO/RAMFS) bloqueado: +{} paginas (-ENOMEM)",
+                cid,
+                add_pages
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Releases previously charged non-CR3 container memory (RAM file shrink/unlink or rollback).
+pub fn uncharge_extra_cgroup_pages(pages: usize) {
+    let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
+    if cid != 0 && pages > 0 {
+        container_cgroup::uncharge_extra_pages_for(cid, pages);
+    }
+}
+
+/// Refreshes live container memory usage and process count after execve/munmap (strict lock order).
 pub fn refresh_current_container_pages() {
-    let cid = get_process_container_id(ostd::scheduler::active_slot());
+    let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
     if cid == 0 {
         return;
     }
-    let (used, pids) = live_container_usage(cid);
+    let (live_vm, pids) = live_container_usage(cid);
+    let (total_used, peak) = container_cgroup::sync_live_vm_pages(cid, live_vm);
     let mut reg = CONTAINERS.lock();
     if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == cid) {
-        c.used_pages = used;
-        c.peak_pages = c.peak_pages.max(used);
+        c.used_pages = total_used;
+        c.peak_pages = c.peak_pages.max(peak);
         if c.status == CTR_STATUS_RUNNING {
             c.pid_count = pids.max(1);
         }
@@ -240,37 +294,37 @@ pub fn on_process_fork(cid: u32, child_pid: u64) {
     }
     let pending_signal = {
         let mut reg = CONTAINERS.lock();
-        reg.slots.iter_mut().find(|c| c.active && c.id == cid).and_then(|c| {
-            c.pid_count = c.pid_count.saturating_add(1);
-            c.stopping.then_some(if c.kill_pending { 9 } else { 15 })
-        })
+        reg.slots
+            .iter_mut()
+            .find(|c| c.active && c.id == cid)
+            .and_then(|c| {
+                c.pid_count = c.pid_count.saturating_add(1);
+                c.stopping.then_some(if c.kill_pending { 9 } else { 15 })
+            })
     };
     if let Some(signal) = pending_signal {
         let _ = ostd::scheduler::send_signal(child_pid, signal);
     }
 }
 
+/// Records container process termination safely from any context (defers out of ISR/spinlocks, `L12-29`).
 pub fn on_process_exit(cid: u32, exit_code: i32) {
     if cid == 0 {
         return;
     }
-    let mut reg = CONTAINERS.lock();
-    if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == cid) {
-        let (used, pids) = live_container_usage(cid);
-        c.peak_pages = c.peak_pages.max(used);
-        c.pid_count = pids;
-        c.used_pages = used;
-        if crate::vfs::collect_container_slots(cid).is_empty() {
-            c.status = if c.stopping { CTR_STATUS_STOPPED } else { CTR_STATUS_EXITED };
-            c.last_exit_code = exit_code;
-            c.used_pages = 0;
-            c.finished_tick = ostd::arch::x86_64::idt::timer_ticks();
-        }
+    container_cgroup::enqueue_deferred_exit(cid, exit_code);
+    if ostd::sync::current_cpu_irq_depth() == 0 && ostd::sync::current_cpu_spinlock_depth() == 0 {
+        crate::container_lifecycle::drain_deferred_container_exits();
     }
 }
 
-/// Linux `sys_chroot` (161): confines active process (and descendants) inside directory `path`.
+/// Linux `sys_chroot` (161): requires host administrative capability (`CAP_SPAWN | CAP_FS_WRITE`, `L12-30`).
 pub fn sys_chroot(path_addr: u64) -> i64 {
+    if let Err(e) = crate::syscall::sandbox::check_host_admin(
+        kernel_objects::CAP_SPAWN | kernel_objects::CAP_FS_WRITE,
+    ) {
+        return e;
+    }
     let raw = match crate::syscall::fs_dir::read_user_cstr_path(path_addr) {
         Ok(p) if !p.is_empty() => p,
         Ok(_) => return -2,
@@ -280,7 +334,8 @@ pub fn sys_chroot(path_addr: u64) -> i64 {
     let root = get_process_root(slot);
     let cwd = crate::vfs::get_process_cwd(slot);
     let target = match crate::vfs::links::resolve_path_follow(&root, &cwd, &raw, true) {
-        Ok(path) => path, Err(errno) => return errno,
+        Ok(path) => path,
+        Err(errno) => return errno,
     };
     if !GLOBAL_VFS.lock().is_directory(&target) {
         return -2; // -ENOENT
@@ -288,7 +343,12 @@ pub fn sys_chroot(path_addr: u64) -> i64 {
     set_process_root(slot, target.clone());
     set_process_cwd(slot, target.clone());
     let pid = ostd::scheduler::active_pid();
-    ostd::early_println!("[container] sys_chroot(PID={}, slot={}) -> root=\"{}\"", pid, slot, target);
+    ostd::early_println!(
+        "[container] sys_chroot(PID={}, slot={}) -> root=\"{}\"",
+        pid,
+        slot,
+        target
+    );
     0
 }
 

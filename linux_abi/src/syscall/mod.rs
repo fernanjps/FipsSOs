@@ -7,8 +7,10 @@ use ostd::sync::IoMutex;
 use crate::vfs::CapabilityVfs;
 
 pub mod bootcfg_ctl;
+mod cap_chan;
 pub mod cap_ipc;
 pub mod cap_sys;
+mod cap_vmo;
 pub mod compat;
 pub mod dispatch_ext;
 pub mod epoll;
@@ -228,11 +230,14 @@ pub(crate) fn try_resolve_path(path: &str) -> Result<alloc::string::String, i64>
 fn drain_layer12_deferred_reap() {
     crate::ext2::drain_deferred_open_inodes();
     crate::vfs::page_cache::drain_deferred_cleanups();
+    crate::container_lifecycle::drain_deferred_container_exits();
+    httpd_bg::drain_worker();
 }
 
 /// Initializes the capability VFS and registers the Linux `x86_64` syscall dispatcher with `ostd`.
 pub fn init() {
     GLOBAL_VFS.lock().mount_default_nodes();
+    ostd::mm::register_cow_cgroup_charge_hook(crate::container_cgroup::cow_cgroup_charge_hook);
     ostd::scheduler::reap::register_deferred_reap_hook(drain_layer12_deferred_reap);
     ostd::scheduler::register_terminal_exit_hooks(ostd::scheduler::TerminalExitHooks {
         close_fds: crate::vfs::fd_table::close_process_pipes,

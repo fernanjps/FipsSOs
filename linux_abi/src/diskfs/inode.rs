@@ -19,6 +19,10 @@ pub const DISKFS_BITMAP_SECTORS: usize = 8; // 8 sectors * 512 = 4,096 bytes = 3
 pub const DISKFS_BITMAP_BYTES: usize = 4096;
 
 pub const DISKFS_DATA_START_LBA: u32 = 64; // Data sectors begin at LBA 64
+/// Límite máximo de archivo alineado entre escritura (`save_file`) y montaje (`init_or_mount`) (`L12-21`).
+pub const DISKFS_MAX_FILE_BYTES: usize = 64 * 1024;
+pub const DISKFS_MAX_FILE_SECTORS: u32 = (DISKFS_MAX_FILE_BYTES / 512) as u32;
+pub const DISKFS_MAX_PATH_BYTES: usize = 103;
 
 // Aliases for compatibility
 pub const DISKFS_MAX_FILES: usize = DISKFS_MAX_INODES;
@@ -101,7 +105,7 @@ impl DiskFsInode {
         slice[20..24].copy_from_slice(&self.created_time.to_le_bytes());
 
         let path_bytes = self.path.as_bytes();
-        let max_copy = path_bytes.len().min(103);
+        let max_copy = path_bytes.len().min(DISKFS_MAX_PATH_BYTES);
         slice[24..24 + max_copy].copy_from_slice(&path_bytes[..max_copy]);
         slice[24 + max_copy] = 0;
     }

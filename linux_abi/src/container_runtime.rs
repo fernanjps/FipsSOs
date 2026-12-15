@@ -1,21 +1,31 @@
 #![forbid(unsafe_code)]
 
-//! Extended Container Runtime (`linux_abi::container_runtime`).
-//! Bind mounts (`-v`) with strict anti-traversal confinement, detached lifecycle (`stop`, `logs`, `exec`),
-//! and snapshots for CLI `/bin/docker` and Web Panel API.
+//! Extended Container Runtime (`linux_abi::container_runtime`) — facade over
+//! `container_binds` and `container_lifecycle` plus `dispatch_runtime_op`.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 
 use crate::container::{
-    live_container_usage, BindMount, ContainerSlot, CONTAINERS, CTR_STATUS_EXITED,
-    CTR_STATUS_CREATED, CTR_STATUS_RUNNING, CTR_STATUS_STOPPED, MAX_CONTAINERS, MAX_CTR_BINDS,
+    BindMount, ContainerSlot, CONTAINERS, CTR_STATUS_CREATED, CTR_STATUS_RUNNING, MAX_CONTAINERS,
+    MAX_CTR_BINDS,
 };
-use crate::container_config::{checked_absolute_path, read_fixed, valid_env_blob};
-use crate::syscall::GLOBAL_VFS;
-use crate::vfs::{collect_container_slots, set_process_container_id};
+use crate::container_config::{read_fixed, valid_env_blob};
+
+pub use crate::container_binds::{
+    resolve_bind_symlink_confined, validate_bind_pair,
+};
+pub(crate) use crate::container_binds::{
+    container_allows_fb, container_binds, is_fb_device_path, match_container_bind,
+    remap_container_bind, reverse_map_container_bind,
+};
+pub use crate::container_lifecycle::{
+    container_counts, drain_deferred_container_exits, lookup_log_path, make_short_id,
+    refresh_all_containers, remove_container, signal_container, snapshot_containers,
+    ContainerSummary,
+};
+pub(crate) use crate::container_lifecycle::{check_attach_resources, find_target};
 
 pub const CTR_OP_ADD_BIND: u32 = 10;
 pub const CTR_OP_SET_META: u32 = 11;
@@ -30,255 +40,11 @@ const META_REQ_BYTES: usize = 480;
 const EXT_INFO_BYTES: usize = 384;
 const ENV_BLOB_BYTES: usize = 256;
 
-#[derive(Clone)]
-pub struct ContainerSummary {
-    pub id: u32,
-    pub short_id: String,
-    pub name: String,
-    pub image: String,
-    pub status: u32,
-    pub init_pid: u64,
-    pub pid_count: u32,
-    pub last_exit_code: i32,
-    pub cmd: String,
-    pub log_path: String,
-    pub created_tick: u64,
-    pub finished_tick: u64,
-}
-
-impl ContainerSummary {
-    pub const fn status_str(&self) -> &'static str {
-        match self.status {
-            CTR_STATUS_RUNNING => "RUNNING",
-            CTR_STATUS_EXITED => "EXITED",
-            CTR_STATUS_STOPPED => "STOPPED",
-            _ => "CREATED",
-        }
-    }
-}
-
-pub fn make_short_id(cid: u32) -> String {
-    let mixed = 0x8700_0000u32.wrapping_add(cid.wrapping_mul(0x009E_3779));
-    format!("{:08x}", mixed)
-}
-
 fn write_fixed(dst: &mut [u8], s: &str) {
     dst.fill(0);
     let b = s.as_bytes();
     let n = b.len().min(dst.len().saturating_sub(1));
     dst[..n].copy_from_slice(&b[..n]);
-}
-
-fn find_target(reg: &crate::container::ContainerRegistry, id: u32, key: &str) -> Option<usize> {
-    let active = reg.slots.iter().enumerate().filter(|(_, c)| c.active);
-    if id != 0 {
-        if let Some((idx, _)) = active.clone().find(|(_, c)| c.id == id) {
-            return Some(idx);
-        }
-    }
-    if let Some((idx, _)) = active.clone().find(|(_, c)| c.name == key || c.short_id == key) {
-        return Some(idx);
-    }
-    if key.len() < 4 {
-        return None;
-    }
-    let mut prefixes = active.filter(|(_, c)| c.short_id.starts_with(key));
-    let (idx, _) = prefixes.next()?;
-    prefixes.next().is_none().then_some(idx)
-}
-
-/// Validates both bind endpoints and rejects symlinked host ancestors.
-pub fn validate_bind_pair(host_raw: &str, ctr_raw: &str) -> Result<(String, String), i64> {
-    let host = checked_absolute_path(host_raw)?;
-    let guest = checked_absolute_path(ctr_raw)?;
-    if host == "/dev" || is_fb_device_path(&host) {
-        return Err(-13);
-    }
-    crate::vfs::links::reject_symlink_ancestors(&host)?;
-    if !GLOBAL_VFS.lock().is_directory(&host) {
-        return Err(-2);
-    }
-    Ok((host, guest))
-}
-
-fn path_suffix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    path.strip_prefix(prefix).filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
-}
-
-/// Returns the bind namespace for the current container root.
-pub(crate) fn container_binds(cid: u32, root: &str) -> Vec<BindMount> {
-    if cid == 0 {
-        return Vec::new();
-    }
-    CONTAINERS.lock().slots.iter()
-        .find(|c| c.active && c.id == cid && c.root_path == root)
-        .map_or_else(Vec::new, |c| c.binds.clone())
-}
-
-pub(crate) fn remap_container_bind(binds: &[BindMount], virt: &str) -> Option<String> {
-    let mount = binds.iter()
-        .filter_map(|b| path_suffix(virt, &b.container_path).map(|tail| (b, tail)))
-        .max_by_key(|(b, _)| b.container_path.len())?;
-    Some(format!("{}{}", mount.0.host_path, mount.1))
-}
-
-/// Returns `true` when the active container `cid` opted into `/dev/fb0` and `/dev/input/*` access (`--fb`).
-pub(crate) fn container_allows_fb(cid: u32, root: &str) -> bool {
-    if cid == 0 {
-        return false;
-    }
-    CONTAINERS.lock().slots.iter()
-        .any(|c| c.active && c.id == cid && c.allow_fb_devices && c.root_path == root)
-}
-
-pub(crate) fn is_fb_device_path(path: &str) -> bool {
-    path == crate::vfs::fb_dev::PATH_FB0 || path == "/dev/input" || path.starts_with("/dev/input/")
-}
-
-/// Called under the VM operations lock before assigning a container namespace.
-pub(crate) fn check_attach_resources(slot: u64, allow_fb: bool) -> Result<(), i64> {
-    if ostd::scheduler::exec_resources_shared(slot, ostd::mm::active_vm_space_token()) {
-        return Err(-16); // A peer could retain its host namespace while sharing this address space.
-    }
-    if (!allow_fb || crate::syscall::sandbox::check_cap(kernel_objects::CAP_RAW_FB).is_err())
-        && ostd::mm::vm_space::active_user_has_mmio()
-    {
-        return Err(-13);
-    }
-    Ok(())
-}
-
-pub(crate) fn reverse_map_container_bind(binds: &[BindMount], physical: &str) -> Option<String> {
-    let mount = binds.iter()
-        .filter_map(|b| path_suffix(physical, &b.host_path).map(|tail| (b, tail)))
-        .filter(|(b, tail)| {
-            let virtual_path = format!("{}{}", b.container_path, tail);
-            remap_container_bind(binds, &virtual_path).as_deref() == Some(physical)
-        })
-        .max_by_key(|(b, _)| b.host_path.len())?;
-    Some(format!("{}{}", mount.0.container_path, mount.1))
-}
-
-/// Reaps dead/orphan container processes and reconciles registry state so `ps`/`stop`/`rm` stay accurate.
-pub fn refresh_all_containers() {
-    crate::syscall::fs::reclaim_dead_process_fds();
-    let active_ids: Vec<u32> = {
-        let reg = CONTAINERS.lock();
-        reg.slots
-            .iter()
-            .filter(|c| c.active && c.status == CTR_STATUS_RUNNING)
-            .map(|c| c.id)
-            .collect()
-    };
-    for cid in active_ids {
-        let mut reg = CONTAINERS.lock();
-        if let Some(c) = reg.slots.iter_mut().find(|s| s.active && s.id == cid && s.status == CTR_STATUS_RUNNING) {
-            let (used, pids) = live_container_usage(cid);
-            c.peak_pages = c.peak_pages.max(used);
-            c.pid_count = pids;
-            c.used_pages = used;
-        }
-    }
-}
-
-/// Returns `(total_containers, running_containers)` for `/sys/fipsos/hwmon` and `/api/status`.
-pub fn container_counts() -> (usize, usize) {
-    let reg = CONTAINERS.lock();
-    let mut total = 0usize;
-    let mut running = 0usize;
-    for c in &reg.slots {
-        if c.active {
-            total += 1;
-            if c.status == CTR_STATUS_RUNNING {
-                running += 1;
-            }
-        }
-    }
-    (total, running)
-}
-
-/// Returns a snapshot of all active/stopped containers for the Web Panel API.
-pub fn snapshot_containers() -> Vec<ContainerSummary> {
-    refresh_all_containers();
-    let reg = CONTAINERS.lock();
-    reg.slots
-        .iter()
-        .filter(|c| c.active)
-        .map(|c| ContainerSummary {
-            id: c.id,
-            short_id: c.short_id.clone(),
-            name: c.name.clone(),
-            image: c.image.clone(),
-            status: c.status,
-            init_pid: c.init_pid,
-            pid_count: c.pid_count,
-            last_exit_code: c.last_exit_code,
-            cmd: c.cmd.clone(),
-            log_path: c.log_path.clone(),
-            created_tick: c.created_tick,
-            finished_tick: c.finished_tick,
-        })
-        .collect()
-}
-
-/// Signals member processes using a stable container ID and individual PIDs.
-pub fn signal_container(id: u32, key: &str, sig: u8) -> Result<bool, i64> {
-    refresh_all_containers();
-    let (cid, pids) = {
-        let mut reg = CONTAINERS.lock();
-        let idx = find_target(&reg, id, key).ok_or(-2i64)?;
-        let c = &mut reg.slots[idx];
-        if c.status == CTR_STATUS_CREATED {
-            c.status = CTR_STATUS_STOPPED;
-            c.finished_tick = ostd::arch::x86_64::idt::timer_ticks();
-        }
-        if c.status != CTR_STATUS_RUNNING {
-            return Ok(false);
-        }
-        c.stopping = true;
-        if sig == 9 {
-            c.kill_pending = true;
-        }
-        let slots = collect_container_slots(c.id);
-        let pids: Vec<_> = ostd::scheduler::occupied_slots_snapshot().into_iter()
-            .filter(|info| slots.contains(&info.slot))
-            .map(|info| info.pid)
-            .collect();
-        (c.id, pids)
-    };
-    for pid in pids {
-        let _ = ostd::scheduler::send_signal(pid, sig as usize);
-    }
-    refresh_all_containers();
-    let reg = CONTAINERS.lock();
-    Ok(reg.slots.iter().any(|c| c.active && c.id == cid && c.status == CTR_STATUS_RUNNING))
-}
-
-/// Removes a quiescent container. Forced removal first requests termination of all members.
-pub fn remove_container(id: u32, key: &str, force: bool) -> Result<String, i64> {
-    let cid = {
-        let reg = CONTAINERS.lock();
-        reg.slots[find_target(&reg, id, key).ok_or(-2i64)?].id
-    };
-    if force {
-        signal_container(cid, "", 9)?;
-    }
-    refresh_all_containers();
-    let mut reg = CONTAINERS.lock();
-    let idx = find_target(&reg, cid, "").ok_or(-2i64)?;
-    let c = &mut reg.slots[idx];
-    if c.status == CTR_STATUS_RUNNING || !collect_container_slots(cid).is_empty() {
-        return Err(-16);
-    }
-    let log_path = core::mem::take(&mut c.log_path);
-    *c = ContainerSlot::empty();
-    Ok(log_path)
-}
-
-pub fn lookup_log_path(id: u32, key: &str) -> Result<(u32, String), i64> {
-    let reg = CONTAINERS.lock();
-    let c = &reg.slots[find_target(&reg, id, key).ok_or(-2i64)?];
-    Ok((c.id, c.log_path.clone()))
 }
 
 fn encode_ext_info(c: &ContainerSlot) -> [u8; EXT_INFO_BYTES] {
@@ -316,27 +82,36 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
             if read_user_bytes(data_ptr, &mut buf).is_err() {
                 return -14;
             }
-            let pair = read_fixed(&buf[..64]).and_then(|host| {
-                validate_bind_pair(host, read_fixed(&buf[64..])?)
-            });
+            let pair = read_fixed(&buf[..64])
+                .and_then(|host| validate_bind_pair(host, read_fixed(&buf[64..])?));
             let (host_path, container_path) = match pair {
                 Ok(pair) => pair,
                 Err(e) => return e,
             };
             let mut reg = CONTAINERS.lock();
-            let Some(c) = reg.slots.iter_mut().find(|s| s.active && s.id == id) else {
+            let Some(c) = reg
+                .slots
+                .iter_mut()
+                .find(|s| s.active && !s.pending_remove && s.id == id)
+            else {
                 return -2;
             };
             if c.status != CTR_STATUS_CREATED {
                 return -16;
             }
-            if c.binds.iter().any(|b| b.container_path == container_path || b.host_path == host_path) {
+            if c.binds
+                .iter()
+                .any(|b| b.container_path == container_path || b.host_path == host_path)
+            {
                 return -17;
             }
             if c.binds.len() >= MAX_CTR_BINDS {
                 return -28;
             }
-            c.binds.push(BindMount { host_path, container_path });
+            c.binds.push(BindMount {
+                host_path,
+                container_path,
+            });
             0
         }
         CTR_OP_SET_META => {
@@ -348,14 +123,18 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
                 return -14;
             }
             let (Ok(cmd), Ok(log_path), Ok(env_blob)) = (
-                read_fixed(&buf[..128]), read_fixed(&buf[128..224]), read_fixed(&buf[224..]),
+                read_fixed(&buf[..128]),
+                read_fixed(&buf[128..224]),
+                read_fixed(&buf[224..]),
             ) else {
                 return -22;
             };
             let detached = (param & 1) != 0;
             let allow_fb = (param & 2) != 0;
-            if !valid_env_blob(env_blob) || param > 3
-                || (!log_path.is_empty() && crate::vfs::links::reject_symlink_ancestors(log_path).is_err())
+            if !valid_env_blob(env_blob)
+                || param > 3
+                || (!log_path.is_empty()
+                    && crate::vfs::links::reject_symlink_ancestors(log_path).is_err())
             {
                 return -22;
             }
@@ -365,7 +144,11 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
                 }
             }
             let mut reg = CONTAINERS.lock();
-            let Some(c) = reg.slots.iter_mut().find(|s| s.active && s.id == id) else {
+            let Some(c) = reg
+                .slots
+                .iter_mut()
+                .find(|s| s.active && !s.pending_remove && s.id == id)
+            else {
                 return -2;
             };
             if c.status != CTR_STATUS_CREATED {
@@ -399,13 +182,16 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
                 let reg = CONTAINERS.lock();
                 reg.slots
                     .iter()
-                    .filter(|c| c.active)
+                    .filter(|c| c.active && !c.pending_remove)
                     .take(MAX_CONTAINERS)
                     .map(encode_ext_info)
                     .collect()
             };
             for (i, raw) in items.iter().enumerate() {
-                if write_user_bytes(match data_ptr.checked_add((i * EXT_INFO_BYTES) as u64) { Some(ptr) => ptr, None => return -14 }, raw).is_err() {
+                let Some(ptr) = data_ptr.checked_add((i * EXT_INFO_BYTES) as u64) else {
+                    return -14;
+                };
+                if write_user_bytes(ptr, raw).is_err() {
                     return -14;
                 }
             }
@@ -439,18 +225,33 @@ pub fn dispatch_runtime_op(op: u32, id: u32, param: u32, data_ptr: u64, name: &s
         CTR_OP_ATTACH_EXEC => {
             let slot = ostd::scheduler::active_slot();
             let _vm = crate::vfs::page_cache::lock_vm_operations();
-            let mut reg = CONTAINERS.lock();
-            let Some(c) = reg.slots.iter_mut().find(|s| s.active && s.id == id) else {
-                return -2;
+            // Extract target metadata under CONTAINERS.lock() and drop BEFORE PROCESS_FD_MAP.
+            let (root_path, hostname, allow_fb) = {
+                let mut reg = CONTAINERS.lock();
+                let Some(c) = reg
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.active && !s.pending_remove && s.id == id)
+                else {
+                    return -2;
+                };
+                if c.status != CTR_STATUS_RUNNING || c.stopping {
+                    return -19;
+                }
+                if let Err(e) = check_attach_resources(slot, c.allow_fb_devices) {
+                    return e;
+                }
+                c.pid_count = c.pid_count.saturating_add(1);
+                (c.root_path.clone(), c.hostname.clone(), c.allow_fb_devices)
             };
-            if c.status != CTR_STATUS_RUNNING || c.stopping {
-                return -19;
-            }
-            if let Err(e) = check_attach_resources(slot, c.allow_fb_devices) {
-                return e;
-            }
-            set_process_container_id(slot, id);
-            c.pid_count = c.pid_count.saturating_add(1);
+            let _ = allow_fb;
+            // Atomically confine root/cwd/hostname, close inherited host FDs (>2), and purge CapTable (L12-30).
+            let closed_fds =
+                crate::vfs::attach_process_to_container(slot, id, root_path, hostname);
+            drop(_vm);
+            crate::syscall::finish_orphan_nodes(closed_fds);
+            crate::syscall::cap_sys::clear_slot_caps(slot);
+            crate::container::refresh_current_container_pages();
             0
         }
         _ => -22,

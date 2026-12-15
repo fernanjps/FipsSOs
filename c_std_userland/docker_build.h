@@ -11,7 +11,7 @@ extern long syscall(long number, ...);
 #define SYS_CHROOT_NR      161L
 #define SYS_SETHOSTNAME_NR 170L
 #define FIPSOS_IOCTL_CONTAINER_CTL 0xC0105307UL
-#define DOCKER_MAX_CONTAINERS 16
+#define DOCKER_MAX_CONTAINERS 64
 #define DOCKER_MAX_BINDS      4
 
 enum {

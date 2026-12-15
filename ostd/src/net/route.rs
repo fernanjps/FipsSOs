@@ -119,6 +119,79 @@ pub fn resolve_next_hop_mac(dst_ip: [u8; 4]) -> (bool, [u8; 6], [u8; 6]) {
     )
 }
 
+pub(super) enum NonBlockingRoute {
+    Ready(Route),
+    NeedArp {
+        epoch: u64,
+        src_ip: [u8; 4],
+        src_mac: [u8; 6],
+        hop: [u8; 4],
+    },
+    Unavailable,
+}
+
+/// Non-blocking route lookup: returns an immediate `Route` if cached/broadcast, or `NeedArp`.
+pub(super) fn try_route_nonblocking(dst_ip: [u8; 4]) -> NonBlockingRoute {
+    let (cfg, epoch) = config_snapshot();
+    let src_mac = {
+        let net = NET_STACK.lock();
+        if !net.nic.is_present() || config_epoch() != epoch {
+            return NonBlockingRoute::Unavailable;
+        }
+        net.nic.mac_address()
+    };
+    if cfg.ip == [0; 4] || dst_ip == [0; 4] {
+        return NonBlockingRoute::Unavailable;
+    }
+    if broadcast_in_config(cfg, dst_ip) {
+        return NonBlockingRoute::Ready(Route {
+            epoch,
+            src_ip: cfg.ip,
+            src_mac,
+            dst_mac: [255; 6],
+        });
+    }
+    let hop = resolve_next_hop_for(cfg, dst_ip);
+    if hop == [0; 4] {
+        return NonBlockingRoute::Unavailable;
+    }
+    if let Some(mac) = arp_cache_lookup(hop, epoch) {
+        return NonBlockingRoute::Ready(Route {
+            epoch,
+            src_ip: cfg.ip,
+            src_mac,
+            dst_mac: mac,
+        });
+    }
+    NonBlockingRoute::NeedArp {
+        epoch,
+        src_ip: cfg.ip,
+        src_mac,
+        hop,
+    }
+}
+
+pub(super) fn send_arp_probe(epoch: u64, src_ip: [u8; 4], src_mac: [u8; 6], hop: [u8; 4]) -> bool {
+    let req = build_arp_frame(src_mac, src_ip, [255; 6], [0; 6], hop, 1);
+    Route {
+        epoch,
+        src_ip,
+        src_mac,
+        dst_mac: [255; 6],
+    }
+    .transmit(&req)
+}
+
+pub(super) fn poll_arp_cache(hop: [u8; 4], epoch: u64) -> Option<[u8; 6]> {
+    let mac = arp_cache_lookup(hop, epoch)?;
+    ARP_OK_COUNT.fetch_add(1, Ordering::Relaxed);
+    Some(mac)
+}
+
+pub(super) fn record_arp_fail() {
+    ARP_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn resolve_gateway_mac() -> (bool, [u8; 6], [u8; 6]) {
     resolve_next_hop_mac(current_gateway_ipv4())
 }

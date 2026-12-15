@@ -6,7 +6,7 @@ use alloc::string::String;
 use ostd::arch::syscall::write_user_bytes;
 
 use crate::vfs::{get_process_cwd, get_process_node, get_process_root};
-use super::{get_active_program_name, GLOBAL_VFS};
+use super::GLOBAL_VFS;
 
 const AT_FDCWD: i64 = -100;
 const AT_SYMLINK_FOLLOW: u64 = 0x400;
@@ -119,32 +119,38 @@ pub fn sys_readlinkat(dirfd: i64, path_addr: u64, buf_addr: u64, bufsiz: usize) 
         Ok(_) => return -2,
         Err(e) => return e,
     };
-    if raw == "/proc/self/exe" {
-        let prog = get_active_program_name();
-        let root = get_process_root(ostd::scheduler::active_slot());
-        let confined = if !root.is_empty() && root != "/" {
-            if let Some(rel) = prog.strip_prefix(root.as_str()) {
-                if rel.is_empty() { "/" } else { rel }
-            } else {
-                "/exe"
+    if let Some(res) = crate::vfs::procfs_pid::try_readlink_proc(&raw) {
+        return match res {
+            Ok(target) => {
+                let bytes = target.as_bytes();
+                let copy_len = bytes.len().min(bufsiz);
+                if write_user_bytes(buf_addr, &bytes[..copy_len]).is_err() {
+                    -14
+                } else {
+                    copy_len as i64
+                }
             }
-        } else if prog.is_empty() {
-            "/bin/busybox"
-        } else {
-            prog.as_str()
-        };
-        let target = confined.as_bytes();
-        let copy_len = target.len().min(bufsiz);
-        return if write_user_bytes(buf_addr, &target[..copy_len]).is_err() {
-            -14
-        } else {
-            copy_len as i64
+            Err(e) => e,
         };
     }
     let link_phys = match resolve_at_user(dirfd, path_addr, false) {
         Ok(p) => p,
         Err(e) => return e,
     };
+    if let Some(res) = crate::vfs::procfs_pid::try_readlink_proc(&link_phys) {
+        return match res {
+            Ok(target) => {
+                let bytes = target.as_bytes();
+                let copy_len = bytes.len().min(bufsiz);
+                if write_user_bytes(buf_addr, &bytes[..copy_len]).is_err() {
+                    -14
+                } else {
+                    copy_len as i64
+                }
+            }
+            Err(e) => e,
+        };
+    }
     if let Err(e) = super::sandbox::check_read_path_sandbox(&link_phys) {
         return e;
     }

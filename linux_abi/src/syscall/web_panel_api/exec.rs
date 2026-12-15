@@ -77,6 +77,45 @@ fn read_hex(chars: &mut Chars<'_>) -> Option<u32> {
     (0..4).try_fold(0, |value, _| Some(value * 16 + chars.next()?.to_digit(16)?))
 }
 
+pub(in crate::syscall) struct PingSpec {
+    pub cmd: String,
+    pub dst_ip: [u8; 4],
+    pub count: u16,
+}
+
+/// Parses `ping [IPv4] [1..4]` into an asynchronous `PingSpec` so `/api/exec` never blocks
+/// network polling (`L12-26`). Returns `Ok(None)` for non-ping commands.
+pub(super) fn try_parse_ping_cmd(cmd: &str) -> Result<Option<PingSpec>, (bool, i32, String)> {
+    let mut parts = cmd.split_whitespace();
+    if parts.next() != Some("ping") {
+        return Ok(None);
+    }
+    let arg = parts.next().unwrap_or("");
+    let dst_ip = if arg.is_empty() {
+        ostd::net::current_gateway_ipv4()
+    } else {
+        let Ok(ip) = arg.parse::<core::net::Ipv4Addr>() else {
+            return Err((false, 2, String::from("ping: IPv4 invalida\n")));
+        };
+        ip.octets()
+    };
+    if !ostd::net::icmp::is_valid_destination(dst_ip) {
+        return Err((false, 2, String::from("ping: IPv4 invalida\n")));
+    }
+    let count = match parts.next() {
+        None => 2,
+        Some(value) => match value.parse::<u16>() {
+            Ok(count @ 1..=4) if parts.next().is_none() => count,
+            _ => return Err((false, 2, String::from("Uso: ping <IPv4> [1..4]\n"))),
+        },
+    };
+    Ok(Some(PingSpec {
+        cmd: String::from(cmd),
+        dst_ip,
+        count,
+    }))
+}
+
 pub(super) fn run_diagnostic_command(cmd: &str) -> (bool, i32, String) {
     let mut parts = cmd.split_whitespace();
     let Some(verb) = parts.next() else {
@@ -104,40 +143,7 @@ pub(super) fn run_diagnostic_command(cmd: &str) -> (bool, i32, String) {
         "dmesg" => (true, 0, ostd::dmesg::snapshot_text()),
         "arp" => (true, 0, crate::vfs::procfs_extra::build_arp_text()),
         "bootcfg" => (true, 0, super::super::bootcfg_ctl::status_summary_text()),
-        "ping" => {
-            let dst_ip = if arg.is_empty() {
-                ostd::net::current_gateway_ipv4()
-            } else {
-                let Ok(ip) = arg.parse::<core::net::Ipv4Addr>() else {
-                    return (false, 2, String::from("ping: IPv4 invalida\n"));
-                };
-                ip.octets()
-            };
-            if !ostd::net::icmp::is_valid_destination(dst_ip) {
-                return (false, 2, String::from("ping: IPv4 invalida\n"));
-            }
-            let count = match parts.next() {
-                None => 2,
-                Some(value) => match value.parse::<u16>() {
-                    Ok(count @ 1..=4) if parts.next().is_none() => count,
-                    _ => return (false, 2, String::from("Uso: ping <IPv4> [1..4]\n")),
-                },
-            };
-            let mut out = format!("PING {}.{}.{}.{}: {} paquetes ICMP Echo\n", dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3], count);
-            let mut rx = 0u16;
-            for seq in 1..=count {
-                let r = ostd::net::icmp::ping_ipv4(dst_ip, seq, 350);
-                if r.received {
-                    rx += 1;
-                    let _ = writeln!(out, "64 bytes from {}.{}.{}.{}: icmp_seq={} ttl={} time={}.{:03} ms",
-                        dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3], seq, r.ttl, r.rtt_us / 1000, r.rtt_us % 1000);
-                } else {
-                    let _ = writeln!(out, "Request timeout for icmp_seq={}", seq);
-                }
-            }
-            let _ = writeln!(out, "{} packets transmitted, {} received", count, rx);
-            (rx > 0, if rx > 0 { 0 } else { 1 }, out)
-        }
+        "ping" => (false, 2, String::from("ping: debe despacharse via worker asincrono\n")),
         "ps" => {
             let slots = ostd::scheduler::occupied_slots_snapshot();
             let mut out = String::from("PID   | NAME               | CAPS\n");

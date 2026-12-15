@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 //! Gestión de la Tabla de Asignación de Archivos FAT32 (entradas de 32 bits,
-//! recorrido de cadenas de clústeres, reserva libre y sincronización FAT1/FAT2).
+//! recorrido de cadenas de clústeres con detección $O(N)$ de ciclos, reserva
+//! con rollback sin fugas y sincronización FAT1/FAT2).
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use super::partition::{read_part_sector, write_part_sector};
@@ -15,6 +17,65 @@ pub const FAT32_EOC_MIN: u32 = 0x0FFF_FFF8;
 pub const FAT32_EOC_WRITE: u32 = 0x0FFF_FFFF;
 
 const MAX_CHAIN_LEN: usize = 65536;
+
+/// Conjunto hash de direccionamiento abierto $O(1)$ amortizado para detectar ciclos
+/// en cadenas FAT32 en tiempo total $O(N)$ y memoria proporcional al tamaño real de la cadena.
+/// Como los clústeres FAT32 válidos son siempre `>= 2`, el valor `0` actúa como centinela vacío.
+struct ClusterHashSet {
+    slots: Vec<u32>,
+    count: usize,
+}
+
+impl ClusterHashSet {
+    fn new() -> Self {
+        Self {
+            slots: vec![0u32; 16],
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn hash_slot(cluster: u32, mask: usize) -> usize {
+        (cluster.wrapping_mul(0x9E37_79B1) as usize) & mask
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(16);
+        let mut next = vec![0u32; new_cap];
+        let mask = new_cap - 1;
+        for &c in &self.slots {
+            if c != 0 {
+                let mut idx = Self::hash_slot(c, mask);
+                while next[idx] != 0 {
+                    idx = (idx + 1) & mask;
+                }
+                next[idx] = c;
+            }
+        }
+        self.slots = next;
+    }
+
+    /// Inserta `cluster` (`>= 2`). Devuelve `false` si ya existía (ciclo detectado).
+    fn insert(&mut self, cluster: u32) -> bool {
+        if self.count * 2 >= self.slots.len() {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_slot(cluster, mask);
+        loop {
+            let cur = self.slots[idx];
+            if cur == 0 {
+                self.slots[idx] = cluster;
+                self.count += 1;
+                return true;
+            }
+            if cur == cluster {
+                return false;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
 
 /// Lee la entrada de 32 bits de la tabla FAT1 para `cluster` (enmascarada con `0x0FFF_FFFF`).
 pub fn read_fat_entry(vol: &Fat32Volume, cluster: u32) -> Result<u32, &'static str> {
@@ -62,11 +123,19 @@ pub fn write_fat_entry(vol: &Fat32Volume, cluster: u32, value: u32) -> Result<()
     Ok(())
 }
 
-/// Recorre la cadena completa de clústeres comenzando en `start_cluster`.
-pub fn collect_chain(vol: &Fat32Volume, start_cluster: u32) -> Result<Vec<u32>, &'static str> {
+/// Recorre la cadena completa de clústeres usando un lector genérico con detección $O(N)$ de ciclos.
+pub fn collect_chain_with<F>(
+    start_cluster: u32,
+    total_clusters: u32,
+    mut read_next: F,
+) -> Result<Vec<u32>, &'static str>
+where
+    F: FnMut(u32) -> Result<u32, &'static str>,
+{
     let mut chain = Vec::new();
+    let mut visited = ClusterHashSet::new();
     let mut cur = start_cluster & FAT32_MASK;
-    let max_iters = (vol.total_clusters as usize).min(MAX_CHAIN_LEN);
+    let max_iters = (total_clusters as usize).min(MAX_CHAIN_LEN);
 
     for _ in 0..max_iters {
         if cur < 2 || cur >= FAT32_EOC_MIN {
@@ -75,16 +144,21 @@ pub fn collect_chain(vol: &Fat32Volume, start_cluster: u32) -> Result<Vec<u32>, 
         if cur == FAT32_BAD {
             return Err("Cluster defectuoso (BAD) en cadena FAT32");
         }
-        if (cur - 2) >= vol.total_clusters || chain.contains(&cur) {
+        if (cur - 2) >= total_clusters || !visited.insert(cur) {
             return Err("Cadena FAT32 corrupta, ciclica o fuera de limites");
         }
         chain.push(cur);
-        cur = read_fat_entry(vol, cur)?;
+        cur = read_next(cur)? & FAT32_MASK;
     }
     if cur >= 2 && cur < FAT32_EOC_MIN && chain.len() >= max_iters {
         return Err("Cadena FAT32 excede limite maximo de clusters");
     }
     Ok(chain)
+}
+
+/// Recorre la cadena completa de clústeres comenzando en `start_cluster` en tiempo $O(N)$.
+pub fn collect_chain(vol: &Fat32Volume, start_cluster: u32) -> Result<Vec<u32>, &'static str> {
+    collect_chain_with(start_cluster, vol.total_clusters, |c| read_fat_entry(vol, c))
 }
 
 fn find_free_cluster(vol: &Fat32Volume, start_hint: u32) -> Result<u32, &'static str> {
@@ -146,15 +220,84 @@ fn update_fsinfo_delta(vol: &Fat32Volume, delta_free: i64, last_alloc: Option<u3
 }
 
 /// Reserva un nuevo clúster libre, lo marca `EOC` y lo enlaza al final de `prev_cluster` si existe.
+/// Revierte la asignación si falla el enlace para evitar fugas de clústeres.
 pub fn allocate_cluster(vol: &Fat32Volume, prev_cluster: Option<u32>) -> Result<u32, &'static str> {
     let hint = prev_cluster.map_or(2, |c| c.saturating_add(1));
     let new_cluster = find_free_cluster(vol, hint)?;
     write_fat_entry(vol, new_cluster, FAT32_EOC_WRITE)?;
     if let Some(prev) = prev_cluster {
-        write_fat_entry(vol, prev, new_cluster)?;
+        if let Err(e) = write_fat_entry(vol, prev, new_cluster) {
+            let _ = write_fat_entry(vol, new_cluster, FAT32_FREE);
+            return Err(e);
+        }
     }
     update_fsinfo_delta(vol, -1, Some(new_cluster));
     Ok(new_cluster)
+}
+
+/// Garantiza que la cadena iniciada en `start_cluster` tenga al menos `needed` clústeres.
+/// Si falla alguna reserva intermedia, libera todos los clústeres recién añadidos sin fugas.
+pub fn ensure_chain_len(
+    vol: &Fat32Volume,
+    start_cluster: u32,
+    needed: usize,
+) -> Result<(Vec<u32>, usize), &'static str> {
+    let mut chain = if start_cluster >= 2 && start_cluster < FAT32_EOC_MIN {
+        collect_chain(vol, start_cluster)?
+    } else {
+        Vec::new()
+    };
+    let old_len = chain.len();
+    if needed <= old_len {
+        return Ok((chain, old_len));
+    }
+    let orig_tail = chain.last().copied();
+    let mut added = Vec::new();
+    let mut prev = orig_tail;
+    for _ in old_len..needed {
+        match allocate_cluster(vol, prev) {
+            Ok(c) => {
+                added.push(c);
+                chain.push(c);
+                prev = Some(c);
+            }
+            Err(e) => {
+                if let Some(tail) = orig_tail {
+                    let _ = write_fat_entry(vol, tail, FAT32_EOC_WRITE);
+                }
+                for &c in &added {
+                    let _ = write_fat_entry(vol, c, FAT32_FREE);
+                }
+                if !added.is_empty() {
+                    update_fsinfo_delta(vol, added.len() as i64, None);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok((chain, old_len))
+}
+
+/// Libera clústeres por encima de `keep` en una cadena existente (truncado seguro).
+pub fn truncate_chain(vol: &Fat32Volume, start_cluster: u32, keep: usize) -> Result<u32, &'static str> {
+    if start_cluster < 2 || start_cluster >= FAT32_EOC_MIN {
+        return Ok(0);
+    }
+    if keep == 0 {
+        free_chain(vol, start_cluster)?;
+        return Ok(0);
+    }
+    let chain = collect_chain(vol, start_cluster)?;
+    if chain.len() <= keep {
+        return Ok(start_cluster);
+    }
+    write_fat_entry(vol, chain[keep - 1], FAT32_EOC_WRITE)?;
+    let freed = &chain[keep..];
+    for &c in freed {
+        write_fat_entry(vol, c, FAT32_FREE)?;
+    }
+    update_fsinfo_delta(vol, freed.len() as i64, None);
+    Ok(start_cluster)
 }
 
 /// Libera toda la cadena de clústeres a partir de `start_cluster` en FAT1 y FAT2.

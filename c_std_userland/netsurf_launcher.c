@@ -197,9 +197,9 @@ int main(int argc, char **argv) {
         if (launch_signal) _exit(128 + launch_signal);
         struct container_ctl_req sub;
         memset(&sub, 0, sizeof(sub));
+        /* CTR_OP_ATTACH_SELF atomically confines root/cwd/hostname, closes FDs > 2, and clears CapTable. */
         if (ctl_call(&sub, CTR_OP_ATTACH_SELF, (uint32_t)cid) < 0) _exit(125);
-        (void)syscall(SYS_SETHOSTNAME_NR, "netsurf", 7);
-        if (syscall(SYS_CHROOT_NR, rootfs) < 0 || chdir("/") < 0) _exit(125);
+        if (chdir("/") < 0) _exit(125);
         if (resolv_len > 0) sync_container_resolv_conf(resolv, (size_t)resolv_len);
 
         const char *ca_in = DEFAULT_CA;

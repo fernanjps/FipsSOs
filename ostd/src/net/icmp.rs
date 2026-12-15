@@ -180,3 +180,218 @@ pub(super) fn ping_on_route(route: &Route, dst: [u8; 4], seq: u16, timeout_ms: u
     }
     IcmpPingReply::timeout(seq)
 }
+
+enum PingState {
+    Immediate(IcmpPingReply),
+    ResolvingArp {
+        dst: [u8; 4],
+        seq: u16,
+        timeout_ms: u64,
+        epoch: u64,
+        src_ip: [u8; 4],
+        src_mac: [u8; 6],
+        hop: [u8; 4],
+        attempts_left: u8,
+        deadline: u64,
+    },
+    WaitingReply {
+        route_epoch: u64,
+        seq: u16,
+        started: u64,
+        deadline: u64,
+        slot: ProbeSlot,
+    },
+    Done,
+}
+
+/// Non-blocking single ICMP Echo transaction driven incrementally without stalling network polling.
+pub struct PingExchange {
+    state: PingState,
+}
+
+impl PingExchange {
+    fn launch_echo(route: &Route, dst: [u8; 4], seq: u16, timeout_ms: u64) -> PingState {
+        let nonce = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+        let id = nonce as u16;
+        let mut data = [0; PROBE_DATA];
+        data[..8].copy_from_slice(&nonce.to_be_bytes());
+        data[8..16].copy_from_slice(&read_tsc().to_be_bytes());
+        let probe = Probe {
+            ip: dst,
+            local_ip: route.src_ip,
+            id,
+            seq,
+            data,
+            received: None,
+        };
+        let Some(slot) = ProbeSlot::insert(probe) else {
+            return PingState::Immediate(IcmpPingReply::timeout(seq));
+        };
+        let mut frame = [0; HEADER_BYTES + PROBE_DATA];
+        let len = build_echo(
+            route.src_mac,
+            route.dst_mac,
+            route.src_ip,
+            dst,
+            ECHO_REQUEST,
+            id,
+            seq,
+            &data,
+            &mut frame,
+        );
+        let started = read_tsc();
+        if !route.transmit(&frame[..len]) {
+            return PingState::Immediate(IcmpPingReply::timeout(seq));
+        }
+        PingState::WaitingReply {
+            route_epoch: route.epoch,
+            seq,
+            started,
+            deadline: tsc_deadline_ms(timeout_ms.clamp(100, 1000)),
+            slot,
+        }
+    }
+
+    /// Starts one non-blocking ICMP Echo probe (resolving ARP incrementally if not yet cached).
+    pub fn start(dst: [u8; 4], seq: u16, timeout_ms: u64) -> Self {
+        let cfg = current_config();
+        if super::loopback::is_loopback_ip(dst) || (dst == cfg.ip && dst != [0; 4]) {
+            return Self {
+                state: PingState::Immediate(IcmpPingReply {
+                    received: true,
+                    seq,
+                    ttl: 64,
+                    rtt_us: 0,
+                }),
+            };
+        }
+        if !is_wire_host(cfg, dst) {
+            return Self {
+                state: PingState::Immediate(IcmpPingReply::timeout(seq)),
+            };
+        }
+        let state = match super::route::try_route_nonblocking(dst) {
+            super::route::NonBlockingRoute::Ready(route) => {
+                Self::launch_echo(&route, dst, seq, timeout_ms)
+            }
+            super::route::NonBlockingRoute::NeedArp {
+                epoch,
+                src_ip,
+                src_mac,
+                hop,
+            } => {
+                let _ = super::route::send_arp_probe(epoch, src_ip, src_mac, hop);
+                PingState::ResolvingArp {
+                    dst,
+                    seq,
+                    timeout_ms,
+                    epoch,
+                    src_ip,
+                    src_mac,
+                    hop,
+                    attempts_left: 2,
+                    deadline: tsc_deadline_ms(300),
+                }
+            }
+            super::route::NonBlockingRoute::Unavailable => {
+                PingState::Immediate(IcmpPingReply::timeout(seq))
+            }
+        };
+        Self { state }
+    }
+
+    /// Polls progress of this ICMP Echo without blocking or sleeping.
+    pub fn poll(&mut self) -> core::task::Poll<IcmpPingReply> {
+        use core::task::Poll;
+        let state = core::mem::replace(&mut self.state, PingState::Done);
+        match state {
+            PingState::Immediate(reply) => Poll::Ready(reply),
+            PingState::Done => Poll::Ready(IcmpPingReply::timeout(0)),
+            PingState::ResolvingArp {
+                dst,
+                seq,
+                timeout_ms,
+                epoch,
+                src_ip,
+                src_mac,
+                hop,
+                mut attempts_left,
+                mut deadline,
+            } => {
+                if config_epoch() != epoch {
+                    return Poll::Ready(IcmpPingReply::timeout(seq));
+                }
+                if let Some(dst_mac) = super::route::poll_arp_cache(hop, epoch) {
+                    let route = Route {
+                        epoch,
+                        src_ip,
+                        src_mac,
+                        dst_mac,
+                    };
+                    match Self::launch_echo(&route, dst, seq, timeout_ms) {
+                        PingState::Immediate(reply) => return Poll::Ready(reply),
+                        next_state => {
+                            self.state = next_state;
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                if tsc_expired(deadline) {
+                    if attempts_left > 0 {
+                        attempts_left -= 1;
+                        let _ = super::route::send_arp_probe(epoch, src_ip, src_mac, hop);
+                        deadline = tsc_deadline_ms(300);
+                    } else {
+                        super::route::record_arp_fail();
+                        return Poll::Ready(IcmpPingReply::timeout(seq));
+                    }
+                }
+                self.state = PingState::ResolvingArp {
+                    dst,
+                    seq,
+                    timeout_ms,
+                    epoch,
+                    src_ip,
+                    src_mac,
+                    hop,
+                    attempts_left,
+                    deadline,
+                };
+                Poll::Pending
+            }
+            PingState::WaitingReply {
+                route_epoch,
+                seq,
+                started,
+                deadline,
+                slot,
+            } => {
+                let received = PENDING.lock()[slot.0].and_then(|probe| probe.received);
+                if let Some((ttl, finished)) = received {
+                    if finished >= started && finished <= deadline && config_epoch() == route_epoch
+                    {
+                        let us = finished.saturating_sub(started) / (tsc_hz() / 1_000_000).max(1);
+                        return Poll::Ready(IcmpPingReply {
+                            received: true,
+                            seq,
+                            ttl,
+                            rtt_us: us.min(u32::MAX as u64) as u32,
+                        });
+                    }
+                    return Poll::Ready(IcmpPingReply::timeout(seq));
+                }
+                if config_epoch() != route_epoch || tsc_expired(deadline) {
+                    return Poll::Ready(IcmpPingReply::timeout(seq));
+                }
+                self.state = PingState::WaitingReply {
+                    route_epoch,
+                    seq,
+                    started,
+                    deadline,
+                    slot,
+                };
+                Poll::Pending
+            }
+        }
+    }
+}

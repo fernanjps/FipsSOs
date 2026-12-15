@@ -9,12 +9,13 @@ use kernel_objects::{KernelObject, Rights, Vmo, VmoUsage};
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 
 use crate::container::{
-    ContainerSlot, CONTAINERS, CTR_STATUS_CREATED, CTR_STATUS_EXITED,
-    CTR_STATUS_RUNNING,
+    ContainerSlot, CONTAINERS, CTR_STATUS_CREATED, CTR_STATUS_EXITED, CTR_STATUS_RUNNING,
+    CTR_STATUS_STOPPED,
 };
+use crate::container_cgroup;
 use crate::container_config::{checked_absolute_path, read_fixed, valid_name};
 use crate::syscall::GLOBAL_VFS;
-use crate::vfs::{normalize_path, set_process_container_id, CapabilityVfs, FIPSOS_IOCTL_CONTAINER_CTL};
+use crate::vfs::{normalize_path, CapabilityVfs, FIPSOS_IOCTL_CONTAINER_CTL};
 
 pub const CTR_OP_CREATE: u32 = 1;
 pub const CTR_OP_ATTACH_SELF: u32 = 2;
@@ -50,6 +51,25 @@ fn encode_info(c: &ContainerSlot) -> [u8; CTR_INFO_BYTES] {
     out
 }
 
+/// Picks a free slot or auto-prunes the oldest exited/stopped container when the table is full (`L12-32`).
+fn alloc_or_prune_slot(slots: &mut [ContainerSlot]) -> Option<usize> {
+    if let Some(pos) = slots.iter().position(|c| !c.active) {
+        return Some(pos);
+    }
+    let prune_pos = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.active && matches!(c.status, CTR_STATUS_EXITED | CTR_STATUS_STOPPED)
+        })
+        .min_by_key(|(_, c)| (c.finished_tick, c.created_tick, c.id))
+        .map(|(idx, _)| idx)?;
+    let old_cid = slots[prune_pos].id;
+    container_cgroup::release_cgroup_slot_by_cid(old_cid);
+    slots[prune_pos] = ContainerSlot::empty();
+    Some(prune_pos)
+}
+
 /// Dispatches `FIPSOS_IOCTL_CONTAINER_CTL` (`0xC010_5307`) for `/bin/docker`.
 pub fn dispatch_container_ioctl(arg: u64) -> i64 {
     let mut req = [0u8; CTL_REQ_BYTES];
@@ -70,8 +90,10 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
     let exit_code = i32::from_le_bytes(req[12..16].try_into().unwrap());
     let data_ptr = u64::from_le_bytes(req[16..24].try_into().unwrap());
     let (Ok(name), Ok(image), Ok(root), Ok(hostname)) = (
-        read_fixed(&req[24..56]), read_fixed(&req[56..88]),
-        read_fixed(&req[88..152]), read_fixed(&req[152..184]),
+        read_fixed(&req[24..56]),
+        read_fixed(&req[56..88]),
+        read_fixed(&req[88..152]),
+        read_fixed(&req[152..184]),
     ) else {
         return -22;
     };
@@ -94,25 +116,39 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
             if !GLOBAL_VFS.lock().is_directory(&root_path) {
                 return -2;
             }
+            crate::container_runtime::refresh_all_containers();
             let mut reg = CONTAINERS.lock();
-            let Some(pos) = reg.slots.iter().position(|c| !c.active) else {
-                return -12;
+            let active = |slots: &[ContainerSlot], value: &str| {
+                slots
+                    .iter()
+                    .any(|s| s.active && !s.pending_remove && (s.name == value || s.short_id == value))
             };
-            let active = |value: &str| reg.slots.iter()
-                .any(|slot| slot.active && (slot.name == value || slot.short_id == value));
-            if !name.is_empty() && active(name) {
+            if !name.is_empty() && active(&reg.slots, name) {
                 return -17;
             }
+            let Some(pos) = alloc_or_prune_slot(&mut reg.slots) else {
+                return -12;
+            };
             let mut cid = reg.next_id;
             let (name, short_id, next_id) = loop {
-                let Some(next) = cid.checked_add(1) else { return -28 };
+                let Some(next) = cid.checked_add(1) else {
+                    return -28;
+                };
                 let short_id = crate::container_runtime::make_short_id(cid);
-                let candidate = if name.is_empty() { format!("ctr-{}", cid) } else { String::from(name) };
-                if candidate != short_id && !active(&candidate) && !active(&short_id) {
+                let candidate = if name.is_empty() {
+                    format!("ctr-{}", cid)
+                } else {
+                    String::from(name)
+                };
+                if candidate != short_id
+                    && !active(&reg.slots, &candidate)
+                    && !active(&reg.slots, &short_id)
+                {
                     break (candidate, short_id, next);
                 }
                 cid = next;
             };
+            let mem_limit_pages = (mem_mb as u64) * 256;
             reg.next_id = next_id;
             reg.slots[pos] = ContainerSlot {
                 active: true,
@@ -126,57 +162,88 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
                 finished_tick: 0,
                 stopping: false,
                 kill_pending: false,
+                pending_remove: false,
                 detached: false,
                 allow_fb_devices: false,
-                mem_limit_pages: (mem_mb as u64) * 256,
+                mem_limit_pages,
                 used_pages: 0,
                 peak_pages: 0,
                 short_id,
                 name,
-                image: if image.is_empty() { String::from("fipsos/base:6.4") } else { String::from(image) },
+                image: if image.is_empty() {
+                    String::from("fipsos/base:6.4")
+                } else {
+                    String::from(image)
+                },
                 root_path,
-                hostname: if hostname.is_empty() { format!("ctr-{}", cid) } else { String::from(hostname) },
+                hostname: if hostname.is_empty() {
+                    format!("ctr-{}", cid)
+                } else {
+                    String::from(hostname)
+                },
                 cmd: String::new(),
                 log_path: String::new(),
                 env_blob: String::new(),
                 binds: alloc::vec::Vec::new(),
             };
+            container_cgroup::init_cgroup_slot(pos, cid, mem_limit_pages);
             cid as i64
         }
         CTR_OP_ATTACH_SELF => {
             let slot = ostd::scheduler::active_slot();
             let pid = ostd::scheduler::active_pid();
             let _vm = crate::vfs::page_cache::lock_vm_operations();
-            let mut reg = CONTAINERS.lock();
-            let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == id) else {
-                return -2;
+            // Validate & transition under CONTAINERS.lock(), then drop BEFORE touching PROCESS_FD_MAP.
+            let (root_path, hostname, detached) = {
+                let mut reg = CONTAINERS.lock();
+                let Some(c) = reg
+                    .slots
+                    .iter_mut()
+                    .find(|c| c.active && !c.pending_remove && c.id == id)
+                else {
+                    return -2;
+                };
+                if c.status != CTR_STATUS_CREATED {
+                    return -16;
+                }
+                if let Err(e) = crate::container_runtime::check_attach_resources(slot, c.allow_fb_devices) {
+                    return e;
+                }
+                c.status = CTR_STATUS_RUNNING;
+                c.init_pid = pid;
+                c.pgid = pid;
+                c.pid_count = 1;
+                (c.root_path.clone(), c.hostname.clone(), c.detached)
             };
-            if c.status != CTR_STATUS_CREATED {
-                return -16;
-            }
-            if let Err(e) = crate::container_runtime::check_attach_resources(slot, c.allow_fb_devices) {
-                return e;
-            }
-            set_process_container_id(slot, id);
-            let detached = c.detached;
-            c.status = CTR_STATUS_RUNNING;
-            c.init_pid = pid;
-            c.pgid = pid;
-            c.pid_count = 1;
-            drop(reg);
+            // Atomically set root, cwd, hostname, container_id; close host FDs > 2; clear CapTable (L12-30).
+            let closed_fds = crate::vfs::attach_process_to_container(
+                slot,
+                id,
+                root_path.clone(),
+                hostname,
+            );
+            drop(_vm);
+            crate::syscall::finish_orphan_nodes(closed_fds);
+            crate::syscall::cap_sys::clear_slot_caps(slot);
             if detached {
                 ostd::scheduler::set_slot_auto_reap(slot, true);
             }
+            if crate::ext2::split_ext2_path(&root_path).is_some() {
+                crate::vfs::sync_single_ext2_container_resolv(&root_path);
+            }
+            crate::container::refresh_current_container_pages();
             0
         }
         CTR_OP_FINISH => {
             crate::syscall::fs::reclaim_dead_process_fds();
+            crate::container_runtime::drain_deferred_container_exits();
             let mut reg = CONTAINERS.lock();
             if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == id) {
                 if c.status == CTR_STATUS_CREATED {
                     c.status = CTR_STATUS_EXITED;
                     c.last_exit_code = exit_code;
                     c.finished_tick = ostd::arch::x86_64::idt::timer_ticks();
+                    container_cgroup::release_cgroup_slot_by_cid(id);
                 } else if c.status == CTR_STATUS_RUNNING {
                     return -16;
                 }
@@ -191,10 +258,17 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
             }
             let items: alloc::vec::Vec<[u8; CTR_INFO_BYTES]> = {
                 let reg = CONTAINERS.lock();
-                reg.slots.iter().filter(|c| c.active).map(encode_info).collect()
+                reg.slots
+                    .iter()
+                    .filter(|c| c.active && !c.pending_remove)
+                    .map(encode_info)
+                    .collect()
             };
             for (i, raw) in items.iter().enumerate() {
-                if write_user_bytes(match data_ptr.checked_add((i * CTR_INFO_BYTES) as u64) { Some(ptr) => ptr, None => return -14 }, raw).is_err() {
+                let Some(ptr) = data_ptr.checked_add((i * CTR_INFO_BYTES) as u64) else {
+                    return -14;
+                };
+                if write_user_bytes(ptr, raw).is_err() {
                     return -14;
                 }
             }
@@ -208,18 +282,20 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
                 let reg = CONTAINERS.lock();
                 reg.slots
                     .iter()
-                    .find(|c| c.active && (c.id == id || (!name.is_empty() && c.name == name)))
+                    .find(|c| {
+                        c.active
+                            && !c.pending_remove
+                            && (c.id == id || (!name.is_empty() && c.name == name))
+                    })
                     .map(encode_info)
             };
             let Some(info) = raw else { return -2 };
             write_user_bytes(data_ptr, &info).map(|_| 0).unwrap_or(-14)
         }
-        CTR_OP_REMOVE => {
-            match crate::container_runtime::remove_container(id, name, mem_mb != 0) {
-                Ok(_) => 0,
-                Err(e) => e,
-            }
-        }
+        CTR_OP_REMOVE => match crate::container_runtime::remove_container(id, name, mem_mb != 0) {
+            Ok(_) => 0,
+            Err(e) => e,
+        },
         7..=9 => crate::container_img::dispatch_image_op(op, data_ptr, image, &normalize_path(root)),
         10..=16 => crate::container_runtime::dispatch_runtime_op(op, id, mem_mb, data_ptr, name),
         _ => -22,
@@ -247,7 +323,7 @@ pub fn seed_container_images(vfs: &mut CapabilityVfs) {
     let _ = FIPSOS_IOCTL_CONTAINER_CTL;
     vfs.add_directory("/containers");
     for &(root, is_ai) in &[("/containers/base-rootfs", false), ("/containers/ai-rootfs", true)] {
-        for sub in ["", "/bin", "/lib", "/etc", "/dev"] {
+        for sub in ["", "/bin", "/lib", "/etc", "/dev", "/tmp", "/proc"] {
             vfs.add_directory(&format!("{}{}", root, sub));
         }
         let release_text = if is_ai {
@@ -280,6 +356,7 @@ pub fn seed_container_images(vfs: &mut CapabilityVfs) {
             "/bin/sample_tool.elf",
             "/bin/dyn_hello.elf",
             "/bin/v97_hardening_probe.elf",
+            "/bin/v913_abi_closure_probe.elf",
         ] {
             if let Some(fname) = bin.rsplit('/').next() {
                 share_vfs_file(vfs, bin, &format!("{}/bin/{}", root, fname));

@@ -11,6 +11,10 @@ use super::super::netcfg_ctl::sync_network_vfs;
 const MAX_NETCFG_BODY_LEN: usize = 320;
 static PANEL_DHCP: SpinLock<Option<dhcp::Exchange>> = SpinLock::new(None);
 
+pub(in crate::syscall) fn has_pending_dhcp() -> bool {
+    PANEL_DHCP.try_lock().is_some_and(|g| g.is_some())
+}
+
 pub(in crate::syscall) fn poll_dhcp() {
     let exchange = PANEL_DHCP.lock().take();
     let Some(mut exchange) = exchange else {

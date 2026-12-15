@@ -324,6 +324,10 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
         .as_ref()
         .and_then(|inode| inode.stat().ok())
         .map(|st| st.size as usize)
+        .or_else(|| {
+            node.fat32_vol
+                .and_then(|_| crate::fat32::stat_path(&node.path).map(|(_, sz)| sz))
+        })
         .or_else(|| vfs.network_file_size(&node))
         .or_else(|| vfs.shared_vmo_state.get(&node.handle.raw()).map(|(sz, _)| *sz))
         .unwrap_or(node.file_size);

@@ -128,7 +128,7 @@ impl<'a> BootConfig<'a> {
                 "mask" => cfg.mask = ipv4().ok(),
                 "gw" => cfg.gateway = ipv4().ok(),
                 "dns" => cfg.dns = Some(ipv4().ok()),
-                "webpanel_token" if (6..=127).contains(&raw.len())
+                "webpanel_token" if (12..=127).contains(&raw.len())
                     && raw.bytes().all(|b| (0x21..=0x7e).contains(&b)) => cfg.web_token = Some(raw),
                 "webpanel_autostart" => cfg.web_autostart = parse_bool(value).or(cfg.web_autostart),
                 "webpanel_port" if value.bytes().all(|b| b.is_ascii_digit()) => {

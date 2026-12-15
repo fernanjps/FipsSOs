@@ -143,6 +143,11 @@ fn has_traversal_or_ctrl(path: &str) -> bool {
         })
 }
 
+pub(super) enum DispatchOutcome {
+    Response(Vec<u8>),
+    AsyncPing(web_panel_api::PingSpec),
+}
+
 pub(super) fn dispatch(
     raw: &[u8],
     framing: Framing,
@@ -150,21 +155,21 @@ pub(super) fn dispatch(
     active_conns: usize,
     total_reqs: u64,
     deferred: &mut Option<web_panel_api::DeferredAction>,
-) -> Vec<u8> {
+) -> DispatchOutcome {
     let headers = core::str::from_utf8(&raw[..framing.header_end]).unwrap_or_default();
     let Some((method, target, _)) = headers.split("\r\n").next().and_then(request_line) else {
-        return response("400 Bad Request", "text/plain", b"Bad Request\n");
+        return DispatchOutcome::Response(response("400 Bad Request", "text/plain", b"Bad Request\n"));
     };
     let (raw_path, query) = target.split_once('?').unwrap_or((target, ""));
     let Some(decoded_path) = percent_decode(raw_path) else {
-        return response("400 Bad Request", "text/plain", b"Invalid path\n");
+        return DispatchOutcome::Response(response("400 Bad Request", "text/plain", b"Invalid path\n"));
     };
     if has_traversal_or_ctrl(&decoded_path) {
-        return response(
+        return DispatchOutcome::Response(response(
             "403 Forbidden",
             "text/plain; charset=utf-8",
             b"Path traversal rejected\n",
-        );
+        ));
     }
     let body = &raw[framing.header_end..framing.total_len];
 
@@ -176,7 +181,7 @@ pub(super) fn dispatch(
             route.push('/');
             route.push_str(part);
         }
-        let (status, content_type, data) = web_panel_api::handle_api_request(
+        return match web_panel_api::handle_api_request(
             method,
             &route,
             headers,
@@ -184,21 +189,25 @@ pub(super) fn dispatch(
             port,
             (active_conns, total_reqs),
             deferred,
-        );
-        return response(status, content_type, &data);
+        ) {
+            web_panel_api::ApiOutcome::Ready(status, content_type, data) => {
+                DispatchOutcome::Response(response(status, content_type, &data))
+            }
+            web_panel_api::ApiOutcome::AsyncPing(spec) => DispatchOutcome::AsyncPing(spec),
+        };
     }
-    match (method, decoded_path.as_str()) {
+    let bytes = match (method, decoded_path.as_str()) {
         ("GET", "/" | "/index.html") => {
             response("200 OK", "text/html; charset=utf-8", PANEL_HTML.as_bytes())
         }
         ("GET", "/favicon.ico") => response("200 OK", "image/svg+xml", FAVICON_SVG),
         ("GET", rel) => {
             if !web_panel_api::is_authorized(headers) {
-                return response(
+                return DispatchOutcome::Response(response(
                     "401 Unauthorized",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"unauthorized\"}\n",
-                );
+                ));
             }
             let path = format!("/mnt/fat0/{}", rel.trim_start_matches('/'));
             match crate::fat32::try_read_http_file(&path) {
@@ -212,11 +221,11 @@ pub(super) fn dispatch(
         }
         ("POST", "/upload") => {
             if !web_panel_api::is_authorized(headers) {
-                return response(
+                return DispatchOutcome::Response(response(
                     "401 Unauthorized",
                     "application/json; charset=utf-8",
                     b"{\"error\":\"unauthorized\"}\n",
-                );
+                ));
             }
             upload(query, body)
         }
@@ -225,7 +234,8 @@ pub(super) fn dispatch(
             "text/plain",
             b"Method Not Allowed\n",
         ),
-    }
+    };
+    DispatchOutcome::Response(bytes)
 }
 
 fn upload(query: &str, body: &[u8]) -> Vec<u8> {

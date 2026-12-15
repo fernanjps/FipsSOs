@@ -97,3 +97,60 @@ impl CapabilityVfs {
         super::devfs_sysfs::invalidate_hwmon_cache();
     }
 }
+
+/// Propagates current DNS `/etc/resolv.conf` into one `ext2`-backed container root (`L12-30`).
+/// Must be called outside `GLOBAL_VFS.lock()`.
+pub fn sync_single_ext2_container_resolv(root_path: &str) {
+    if !crate::ext2::is_mounted() || crate::ext2::is_read_only() {
+        return;
+    }
+    if crate::ext2::split_ext2_path(root_path).is_none() {
+        return;
+    }
+    let (resolv, _) = network_file_text(ostd::net::current_config());
+    if resolv.len == 0 {
+        return;
+    }
+    let etc_dir = alloc::format!("{}/etc", root_path.trim_end_matches('/'));
+    if !crate::ext2::is_dir(&etc_dir) {
+        let _ = crate::ext2::mkdir(&etc_dir, 0o755);
+    }
+    let target = alloc::format!("{}/resolv.conf", etc_dir);
+    let _ = crate::ext2::write_file_with_mode(
+        &target,
+        0,
+        &resolv.bytes[..resolv.len],
+        true,
+        true,
+        0o644,
+    );
+}
+
+/// Propagates `/etc/resolv.conf` into all `ext2` containers under `/mnt/ext2/containers/*`
+/// and active container roots (`L12-30`). Must be called outside `GLOBAL_VFS.lock()`.
+pub fn sync_ext2_container_resolv_conf() {
+    if !crate::ext2::is_mounted() || crate::ext2::is_read_only() {
+        return;
+    }
+    let mut roots: alloc::vec::Vec<alloc::string::String> = {
+        let reg = crate::container::CONTAINERS.lock();
+        reg.slots
+            .iter()
+            .filter(|c| c.active && !c.pending_remove && crate::ext2::split_ext2_path(&c.root_path).is_some())
+            .map(|c| c.root_path.clone())
+            .collect()
+    };
+    if let Ok(entries) = crate::ext2::list_dir("/mnt/ext2/containers") {
+        for e in entries {
+            if e.name != "." && e.name != ".." && e.is_dir {
+                let p = alloc::format!("/mnt/ext2/containers/{}", e.name);
+                if !roots.contains(&p) {
+                    roots.push(p);
+                }
+            }
+        }
+    }
+    for root in roots {
+        sync_single_ext2_container_resolv(&root);
+    }
+}

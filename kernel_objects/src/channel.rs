@@ -347,6 +347,43 @@ impl Channel {
         Ok(None)
     }
 
+    /// Peeks the front inbound packet and pops it only if its payload and handle count fit within
+    /// `(max_data_len, max_handles)`. Leaves the packet intact on `PayloadTooLarge` / `TooManyHandles`.
+    pub fn try_pop_packet_checked(
+        &self,
+        max_data_len: usize,
+        max_handles: usize,
+    ) -> Result<Option<MessagePacket>, ChannelError> {
+        let mut guard = self.inbound_queue().lock();
+        let Some(front) = guard.messages.front() else {
+            if guard.peer_closed {
+                return Err(ChannelError::PeerClosed);
+            }
+            return Ok(None);
+        };
+        if front.data.len() > max_data_len {
+            return Err(ChannelError::PayloadTooLarge(front.data.len()));
+        }
+        if front.transferred.len() > max_handles {
+            return Err(ChannelError::TooManyHandles(front.transferred.len()));
+        }
+        let pkt = guard.messages.pop_front().unwrap();
+        release_global_bytes(pkt.data.len());
+        Ok(Some(pkt))
+    }
+
+    /// Re-enqueues a popped packet back at the front of the inbound queue on user-copy rollback (`-EFAULT`).
+    pub fn push_front_rollback(&self, packet: MessagePacket) {
+        let len = packet.data.len();
+        let mut guard = self.inbound_queue().lock();
+        if guard.messages.try_reserve(1).is_ok() {
+            if len != 0 {
+                GLOBAL_CHANNEL_BYTES.fetch_add(len, Ordering::AcqRel);
+            }
+            guard.messages.push_front(packet);
+        }
+    }
+
     /// Asynchronously waits for the next `MessagePacket` on this endpoint using the kernel `Waker`
     /// without blocking the CPU.
     pub fn read_msg_async(&self) -> ChannelReadFuture<'_> {

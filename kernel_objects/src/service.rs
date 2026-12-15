@@ -39,7 +39,7 @@ impl ServiceQueue {
     }
 }
 
-static SERVICE_REGISTRY: SpinLock<BTreeMap<String, Arc<SpinLock<ServiceQueue>>>> =
+static SERVICE_REGISTRY: SpinLock<BTreeMap<(u32, String), Arc<SpinLock<ServiceQueue>>>> =
     SpinLock::new(BTreeMap::new());
 
 fn is_valid_service_name(name: &str) -> bool {
@@ -53,6 +53,7 @@ fn is_valid_service_name(name: &str) -> bool {
 /// Named capability IPC listener enabling independent processes to rendezvous via `Channel` pairs.
 pub struct ServiceListener {
     koid: Koid,
+    namespace_id: u32,
     name: String,
     queue: Arc<SpinLock<ServiceQueue>>,
 }
@@ -67,45 +68,58 @@ impl ServiceListener {
         name.starts_with("fipsos.") || name.starts_with("sys.") || name.starts_with("kernel.")
     }
 
-    /// Registers a named IPC service listener enforcing `MAX_REGISTERED_SERVICES` and
-    /// namespace capability checks (`allow_reserved`).
-    pub fn register_with_authority(name: &str, allow_reserved: bool) -> Result<Arc<Self>, ServiceError> {
+    /// Registers a named IPC service listener isolated within `namespace_id` (0 = host, >0 = container).
+    pub fn register_in_namespace(
+        namespace_id: u32,
+        name: &str,
+        allow_reserved: bool,
+    ) -> Result<Arc<Self>, ServiceError> {
         if !is_valid_service_name(name) {
             return Err(ServiceError::InvalidName);
         }
-        if Self::is_reserved_namespace(name) && !allow_reserved {
+        if Self::is_reserved_namespace(name) && (!allow_reserved || namespace_id != 0) {
             return Err(ServiceError::AccessDenied);
         }
+        let key = (namespace_id, String::from(name));
         let mut reg = SERVICE_REGISTRY.lock();
-        if reg.contains_key(name) {
+        if reg.contains_key(&key) {
             return Err(ServiceError::AlreadyExists);
         }
         if reg.len() >= MAX_REGISTERED_SERVICES {
             return Err(ServiceError::RegistryFull);
         }
         let queue = Arc::new(SpinLock::new(ServiceQueue::new()));
-        reg.insert(String::from(name), Arc::clone(&queue));
+        reg.insert(key, Arc::clone(&queue));
         Ok(Arc::new(Self {
             koid: Koid::allocate(),
+            namespace_id,
             name: String::from(name),
             queue,
         }))
     }
 
-    /// Registers a named IPC service listener in the kernel namespace (privileged caller).
-    pub fn register(name: &str) -> Result<Arc<Self>, ServiceError> {
-        Self::register_with_authority(name, true)
+    /// Registers a named IPC service listener in host namespace 0 enforcing `allow_reserved`.
+    pub fn register_with_authority(name: &str, allow_reserved: bool) -> Result<Arc<Self>, ServiceError> {
+        Self::register_in_namespace(0, name, allow_reserved)
     }
 
-    /// Connects a client process (`peer_pid`) to a registered service, returning its `Channel` endpoint.
-    pub fn connect(name: &str, peer_pid: u64) -> Result<Arc<Channel>, ServiceError> {
+    /// Registers a named IPC service listener in the kernel namespace (privileged caller).
+    pub fn register(name: &str) -> Result<Arc<Self>, ServiceError> {
+        Self::register_in_namespace(0, name, true)
+    }
+
+    /// Connects a client process (`peer_pid`) to a service inside `namespace_id`.
+    pub fn connect_in_namespace(
+        namespace_id: u32,
+        name: &str,
+        peer_pid: u64,
+    ) -> Result<Arc<Channel>, ServiceError> {
         if !is_valid_service_name(name) {
             return Err(ServiceError::InvalidName);
         }
+        let key = (namespace_id, String::from(name));
         let registry = SERVICE_REGISTRY.lock();
-        let queue = registry
-            .get(name)
-            .ok_or(ServiceError::NotFound)?;
+        let queue = registry.get(&key).ok_or(ServiceError::NotFound)?;
         let mut q = queue.lock();
         if q.pending.len() >= MAX_SERVICE_BACKLOG || q.pending.try_reserve(1).is_err() {
             return Err(ServiceError::QueueFull);
@@ -113,6 +127,11 @@ impl ServiceListener {
         let (server_ch, client_ch) = Channel::create_service_pair(Self::is_gui_service(name));
         q.pending.push_back((server_ch, peer_pid));
         Ok(client_ch)
+    }
+
+    /// Connects a client process (`peer_pid`) to a registered service in host namespace 0.
+    pub fn connect(name: &str, peer_pid: u64) -> Result<Arc<Channel>, ServiceError> {
+        Self::connect_in_namespace(0, name, peer_pid)
     }
 
     pub(crate) fn visit_pending<E>(
@@ -130,6 +149,20 @@ impl ServiceListener {
         self.queue.lock().pending.pop_front()
     }
 
+    /// Re-enqueues an accepted connection at the front of the pending queue on rollback (`-EFAULT`/`-EMFILE`).
+    pub fn push_front_rollback(&self, conn: (Arc<Channel>, u64)) {
+        let mut q = self.queue.lock();
+        if q.pending.try_reserve(1).is_ok() {
+            q.pending.push_front(conn);
+        }
+    }
+
+    /// Namespace ID owning this service listener (`0` = host, `>0` = container).
+    #[inline]
+    pub fn namespace_id(&self) -> u32 {
+        self.namespace_id
+    }
+
     /// Registered service name.
     #[inline]
     pub fn name(&self) -> &str {
@@ -139,9 +172,10 @@ impl ServiceListener {
 
 impl Drop for ServiceListener {
     fn drop(&mut self) {
+        let key = (self.namespace_id, self.name.clone());
         let mut reg = SERVICE_REGISTRY.lock();
-        if reg.get(&self.name).is_some_and(|q| Arc::ptr_eq(q, &self.queue)) {
-            reg.remove(&self.name);
+        if reg.get(&key).is_some_and(|q| Arc::ptr_eq(q, &self.queue)) {
+            reg.remove(&key);
         }
         drop(reg);
         let pending = core::mem::take(&mut self.queue.lock().pending);

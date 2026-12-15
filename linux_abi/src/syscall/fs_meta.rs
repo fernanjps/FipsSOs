@@ -107,7 +107,9 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
     let res = GLOBAL_VFS.lock().truncate_node(&node, new_len);
     match res {
         Ok(()) => {
-            crate::vfs::sync_process_fd_size(slot, node.handle.raw(), new_len);
+            if node.handle != kernel_objects::HandleId::null() {
+                crate::vfs::sync_process_fd_size(slot, node.handle.raw(), new_len);
+            }
             0
         }
         Err(e) => e,

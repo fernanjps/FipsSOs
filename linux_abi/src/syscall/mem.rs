@@ -152,11 +152,11 @@ pub fn sys_mmap(
     }
 
     if fixed && !fixed_noreplace {
-        if let Err(e) =
-            crate::vfs::page_cache::unmap_shared_range(ostd::mm::active_vm_space_token(), addr, len)
-        {
+        let cr3 = ostd::mm::active_vm_space_token();
+        if let Err(e) = crate::vfs::page_cache::unmap_shared_range(cr3, addr, len) {
             return e;
         }
+        super::cap_ipc::on_munmap_range(cr3, addr, len);
         let _ = unmap_user_pages(addr, len);
     }
     match crate::vfs::CapabilityVfs::mmap(addr, len, prot, flags, fd, offset) {
@@ -242,6 +242,7 @@ pub fn sys_munmap(addr: u64, len: usize) -> i64 {
     }
     let _vm = crate::vfs::page_cache::lock_vm_operations();
     let cr3 = ostd::mm::active_vm_space_token();
+    super::cap_ipc::on_munmap_range(cr3, addr, len);
     match crate::vfs::page_cache::unmap_shared_range(cr3, addr, len) {
         Ok(false) => {}
         result => {

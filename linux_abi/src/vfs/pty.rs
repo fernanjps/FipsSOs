@@ -29,6 +29,7 @@ pub struct PtyEndpoint {
 
 struct PtySlot {
     allocated: bool,
+    owner_container_id: u32,
     generation: u64,
     last_input: u64,
     hangup: Option<(u64, u64)>,
@@ -49,6 +50,7 @@ impl PtySlot {
     const fn empty() -> Self {
         Self {
             allocated: false,
+            owner_container_id: 0,
             generation: 0,
             last_input: 0,
             hangup: None,
@@ -68,6 +70,7 @@ impl PtySlot {
 
     fn reset(&mut self) {
         self.allocated = false;
+        self.owner_container_id = 0;
         self.locked = true;
         self.master_refs = 0;
         self.slave_refs = 0;
@@ -89,16 +92,22 @@ static PTY_TABLE: SpinLock<[PtySlot; MAX_PTYS]> =
 
 /// Strips container chroot prefixes (`/mnt/ext2/containers/<name>` or `/containers/<name>`)
 /// to inspect whether a resolved path targets `/dev/ptmx`, `/dev/pts`, or `/dev/pts/<N>`.
-fn strip_container_prefix(path: &str) -> &str {
+fn strip_container_prefix(path: &str) -> String {
+    let root = super::get_process_root(ostd::scheduler::active_slot());
+    if !root.is_empty() && root != "/" {
+        if let Some(rel) = path.strip_prefix(root.as_str()) {
+            return if rel.is_empty() { String::from("/") } else { String::from(rel) };
+        }
+    }
     let rest = path
         .strip_prefix("/mnt/ext2/containers/")
         .or_else(|| path.strip_prefix("/containers/"));
     if let Some(after) = rest {
         if let Some(slash) = after.find('/') {
-            return &after[slash..];
+            return String::from(&after[slash..]);
         }
     }
-    path
+    String::from(path)
 }
 
 pub fn is_ptmx_path(path: &str) -> bool {
@@ -111,7 +120,8 @@ pub fn is_pts_dir_path(path: &str) -> bool {
 
 /// Parses `/dev/pts/<N>` (host or container-confined) returning `Some(id)` when `0 <= N < MAX_PTYS`.
 pub fn parse_pts_index(path: &str) -> Option<u8> {
-    let tail = strip_container_prefix(path).strip_prefix("/dev/pts/")?;
+    let stripped = strip_container_prefix(path);
+    let tail = stripped.strip_prefix("/dev/pts/")?;
     if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) || (tail.len() > 1 && tail.starts_with('0')) {
         return None;
     }
@@ -123,29 +133,34 @@ pub fn is_active_pts_path(path: &str) -> bool {
     let Some(id) = parse_pts_index(path) else {
         return false;
     };
+    let caller_cid = super::get_process_container_id(ostd::scheduler::active_slot());
     let tbl = PTY_TABLE.lock();
-    tbl[id as usize].allocated
+    let slot = &tbl[id as usize];
+    slot.allocated && slot.owner_container_id == caller_cid
 }
 
 pub fn active_pts_names() -> Vec<String> {
+    let caller_cid = super::get_process_container_id(ostd::scheduler::active_slot());
     let tbl = PTY_TABLE.lock();
     let mut out = Vec::new();
     for (idx, slot) in tbl.iter().enumerate() {
-        if slot.allocated {
+        if slot.allocated && slot.owner_container_id == caller_cid {
             out.push(format!("{}", idx));
         }
     }
     out
 }
 
-/// Allocates a new PTY slot (locked by default) with `master_refs = 1`.
+/// Allocates a new PTY slot (locked by default) tagged with the active `container_id` (`L12-20`).
 fn alloc_master() -> Result<PtyEndpoint, i64> {
+    let owner_cid = super::get_process_container_id(ostd::scheduler::active_slot());
     let mut tbl = PTY_TABLE.lock();
     for (idx, slot) in tbl.iter_mut().enumerate() {
         if !slot.allocated && slot.hangup.is_none() {
             slot.reset();
             slot.generation += 1;
             slot.allocated = true;
+            slot.owner_container_id = owner_cid;
             slot.locked = true;
             slot.master_refs = 1;
             return Ok(PtyEndpoint { id: idx as u8, is_master: true, generation: slot.generation });
@@ -154,8 +169,17 @@ fn alloc_master() -> Result<PtyEndpoint, i64> {
     Err(-28) // -ENOSPC
 }
 
-/// Opens slave endpoint `/dev/pts/<id>` if allocated and unlocked.
-fn open_slave(slot: &mut PtySlot, id: u8) -> Result<PtyEndpoint, i64> {
+/// Opens slave endpoint `/dev/pts/<id>` if allocated, unlocked, and owned by the caller's container.
+fn open_slave(slot: &mut PtySlot, id: u8, caller_cid: u32) -> Result<PtyEndpoint, i64> {
+    if !slot.allocated { return Err(-5); }
+    if slot.owner_container_id != caller_cid {
+        return Err(-13); // -EACCES: cross-container / host PTY access denied (L12-20)
+    }
+    open_controlling_slave(slot, id)
+}
+
+/// Opens the slave endpoint of a PTY already bound to the caller's own controlling session (`sid`).
+fn open_controlling_slave(slot: &mut PtySlot, id: u8) -> Result<PtyEndpoint, i64> {
     if !slot.allocated { return Err(-5); }
     if slot.locked {
         return Err(-5); // -EIO (locked until TIOCSPTLCK(0))
@@ -246,16 +270,20 @@ pub fn detach_session(sid: u64) {
 
 /// Attempts to open `/dev/ptmx`, `/dev/pts/<N>`, or controlling `/dev/tty` as a process-local PTY node.
 pub fn try_open_pty_node(path: &str, flags: u64) -> Option<Result<VfsDeviceNode, i64>> {
+    let caller_cid = super::get_process_container_id(ostd::scheduler::active_slot());
     let endpoint = if is_ptmx_path(path) {
         alloc_master()
     } else if strip_container_prefix(path).starts_with("/dev/pts/") {
         let Some(id) = parse_pts_index(path) else { return Some(Err(-5)); };
-        open_slave(&mut PTY_TABLE.lock()[id as usize], id)
+        open_slave(&mut PTY_TABLE.lock()[id as usize], id, caller_cid)
     } else if super::ext2_io::is_virtual_dev(path, super::devfs_sysfs::PATH_DEV_TTY) {
         let sid = ostd::scheduler::get_active_sid();
         let mut table = PTY_TABLE.lock();
-        let (id, slot) = table.iter_mut().enumerate().find(|(_, s)| sid != 0 && s.session_id == sid)?;
-        open_slave(slot, id as u8)
+        let (id, slot) = table
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| sid != 0 && s.session_id == sid)?;
+        open_controlling_slave(slot, id as u8)
     } else {
         return None;
     };
