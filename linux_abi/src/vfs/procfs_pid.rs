@@ -162,6 +162,14 @@ fn format_exe_target(target_slot: u64) -> String {
     }
 }
 
+/// Reopen the actual anonymous file, never its printable "(deleted)" link target.
+pub fn proc_memfd(path: &str) -> Option<alloc::sync::Arc<super::memfd::MemFd>> {
+    let virt = virtual_proc_path(path)?;
+    let (pid, fd) = virt.strip_prefix("/proc/")?.split_once("/fd/")?;
+    let (slot, _, _, _) = resolve_visible_pid(pid)?;
+    get_process_node(slot, fd.parse().ok()?)?.memfd
+}
+
 /// Resolves `readlink` on `/proc/self/exe`, `/proc/<pid>/exe`, `/proc/self/fd/<N>`, or `/proc/<pid>/fd/<N>`.
 /// Returns `Some(Ok(target))`, `Some(Err(errno))`, or `None` if not a dynamic procfs symlink.
 pub fn try_readlink_proc(phys_path: &str) -> Option<Result<String, i64>> {

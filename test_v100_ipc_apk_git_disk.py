@@ -2,7 +2,7 @@
 """
 FipSOs v10.0 End-to-End Verification Suite (Modern Linux IPC + Real apk & git on 512 MiB ext2):
   1. Boots QEMU SMP (PROFILE=release, 2 GiB RAM, 512 MiB NVMe ext2 volume) and verifies
-     `uname -r >= (10, 0, 0)` (`10.0.0-FipSOs`).
+     `uname -r >= (10, 0, 1)` (`10.0.1-FipSOs`).
   2. Executes warmup + steady-state `/bin/v100_ipc_modern_probe.elf`:
      - Wayland `wl_shm` / Firefox IPC: `memfd_create` + `/proc/self/fd/<N>` + `fallocate` +
        `F_ADD_SEALS` (`F_SEAL_SHRINK`, `F_SEAL_WRITE` `-EBUSY`/`-EPERM`) + `AF_UNIX`
@@ -42,7 +42,7 @@ import test_v88_git_posix_compat as v88
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 LOG_PREFIX = os.environ.get("FIPSOS_V100_LOG_PREFIX", "v100")
-MIN_VERSION = (10, 0, 0)
+MIN_VERSION = (10, 0, 1)
 
 SATA_IMG = os.path.join(BUILD_DIR, "test_v100_sata.img")
 NVME_IMG = os.path.join(BUILD_DIR, "test_v100_nvme_512m.img")
@@ -108,6 +108,11 @@ def build_nvme_512m_ext2(nvme_path: str) -> tuple[int, int]:
         with open(os.path.join(rootfs, "etc", "resolv.conf"), "w", encoding="utf-8") as rf:
             rf.write("nameserver 10.0.2.3\n")
 
+        subprocess.run([
+            "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-static", "-no-pie",
+            os.path.join(REPO_DIR, "c_std_userland", "v1001_container_ipc.c"),
+            "-o", os.path.join(rootfs, "bin", "v1001_container_ipc"),
+        ], check=True)
         ext2_part = os.path.join(tmpdir, "p2.ext2")
         subprocess.run(
             [
@@ -329,14 +334,14 @@ def main() -> int:
 
                 # Warmup + steady-state /bin/v100_ipc_modern_probe.elf
                 out1 = v73.run_cli_cmd(qmp, "/bin/v100_ipc_modern_probe.elf", "[v100_probe] ALL_PASS", timeout=60.0)
-                for tag in ("PASS 1/3:", "PASS 2/3:", "PASS 3/3:", "[v100_probe] ALL_PASS"):
+                for tag in ("[v1001] PASS", "PASS 1/3:", "PASS 2/3:", "PASS 3/3:", "[v100_probe] ALL_PASS"):
                     assert tag in out1, f"Warmup v100 probe missing '{tag}':\n{out1}"
                 print("[PASS] Warmup /bin/v100_ipc_modern_probe.elf passed (3/3)")
 
                 _ = v73.parse_used_frames(qmp)
                 used_before_probe = v73.parse_used_frames(qmp)
                 out2 = v73.run_cli_cmd(qmp, "/bin/v100_ipc_modern_probe.elf", "[v100_probe] ALL_PASS", timeout=60.0)
-                for tag in ("PASS 1/3:", "PASS 2/3:", "PASS 3/3:", "[v100_probe] ALL_PASS"):
+                for tag in ("[v1001] PASS", "PASS 1/3:", "PASS 2/3:", "PASS 3/3:", "[v100_probe] ALL_PASS"):
                     assert tag in out2, f"Steady-state v100 probe missing '{tag}':\n{out2}"
                 used_after_probe = v73.parse_used_frames(qmp)
                 delta_probe = used_after_probe - used_before_probe
@@ -346,6 +351,21 @@ def main() -> int:
 
                 # Real Alpine apk install + HTTP git clone inside ext2 container
                 used_before_work = v73.parse_used_frames(qmp)
+                v73.run_cli_cmd(
+                    qmp,
+                    "docker run --mem 8 /mnt/ext2/containers/alpine_v100-rootfs /bin/v1001_container_ipc",
+                    "V1001_QUOTA_WAITS_OK", timeout=30.0,
+                )
+                print("[PASS] fallocate quota and timerfd epoll/poll/select in 8 MiB cgroup")
+                private = v73.run_cli_cmd(
+                    qmp,
+                    'docker run /mnt/ext2/containers/alpine_v100-rootfs /bin/sh -c "'
+                    'set -e; test ! -e /dev/shm/io_ring; echo private > /dev/shm/v1001; '
+                    'echo private > /run/user/0/v1001; grep -q private /dev/shm/v1001; '
+                    'grep -q private /run/user/0/v1001; echo V1001_PRIVATE"',
+                    "V1001_PRIVATE", timeout=30.0,
+                )
+                assert "V1001_PRIVATE" in private.splitlines()
                 work_script = (
                     f"set -e; "
                     f"ls -ld /dev/shm /run /run/user/0; "
@@ -378,6 +398,14 @@ def main() -> int:
                     assert marker in work_out, f"Missing '{marker}' in Boot 1 apk+git output:\n{work_out[-2500:]}"
 
                 v73.run_cli_cmd(qmp, "sync", "fipsos:/#", timeout=20.0)
+                isolated = v73.run_cli_cmd(
+                    qmp,
+                    'docker run /mnt/ext2/containers/alpine_v100-rootfs /bin/sh -c "'
+                    'test ! -e /dev/shm/v1001 && test ! -e /run/user/0/v1001 && echo V1001_ISOLATED"',
+                    "V1001_ISOLATED", timeout=30.0,
+                )
+                assert "V1001_ISOLATED" in isolated.splitlines()
+                print("[PASS] Private /dev/shm and /run/user/0 across ext2 containers")
                 used_after_work = v73.parse_used_frames(qmp)
                 delta_work = used_after_work - used_before_work
                 assert_quarantine_zero(qmp, "apk_git_boot1")

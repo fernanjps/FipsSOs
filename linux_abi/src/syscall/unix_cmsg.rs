@@ -108,6 +108,7 @@ pub fn encode_cmsg_rights(fds: &[i32], user_controllen: usize, out: &mut [u8]) -
     }
     let clen = cmsg_len(fds.len() * 4);
     let written = cmsg_space(fds.len() * 4).min(user_controllen).min(out.len());
+    if written < clen { return (0, 0); }
     out[..written].fill(0);
     out[0..8].copy_from_slice(&(clen as u64).to_le_bytes());
     out[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
@@ -123,14 +124,13 @@ pub fn encode_cmsg_rights(fds: &[i32], user_controllen: usize, out: &mut [u8]) -
 mod kernel_bridge {
     use alloc::vec::Vec;
     use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
-    use ostd::mm::validate_user_buffer;
 
     use super::{
         encode_cmsg_rights, parse_cmsg_rights_bytes, plan_cmsg_rights_write, MAX_CONTROL_BYTES,
         MSG_CMSG_CLOEXEC, MSG_CTRUNC,
     };
     use crate::vfs::{
-        get_process_node, install_process_fds_batch, remove_process_fd, unix_sock, VfsDeviceNode,
+        install_process_fds_batch, stage_rights, unix_sock,
     };
 
     /// Reads and validates `msghdr.msg_control` from the sender, cloning and staging all FDs in-flight.
@@ -156,102 +156,34 @@ mod kernel_bridge {
         read_user_bytes(control_ptr, &mut raw).map_err(|_| -14i64)?;
 
         let fd_nums = parse_cmsg_rights_bytes(&raw)?;
-        if fd_nums.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut nodes: Vec<VfsDeviceNode> = Vec::new();
-        nodes.try_reserve_exact(fd_nums.len()).map_err(|_| -12i64)?;
-        for raw_fd in fd_nums {
-            let mut node = get_process_node(slot, raw_fd as u64).ok_or(-9i64)?;
-            if node.unix_sock_id == Some(sender_uid) {
-                return Err(-22); // Prevent direct self-referential AF_UNIX FD cycle
-            }
-            node.fd = 0;
-            node.flags &= !0x80000;
-            nodes.push(node);
-        }
-        unix_sock::register_inflight_fds(nodes)
+        stage_rights(slot, sender_uid, &fd_nums)
     }
 
-    /// Cleanly rolls back FDs already installed in `slot` during a failed `recvmsg`.
-    pub fn rollback_installed_fds(slot: u64, fds: &[u64]) {
-        for &fd in fds {
-            if let Some(node) = remove_process_fd(slot, fd) {
-                let _ = crate::syscall::release_closed_fd_node(node);
-            }
-        }
-    }
-
-    /// Installs received `SCM_RIGHTS` FDs into `slot`'s FD table and writes `cmsghdr` to `control_ptr`.
-    /// On `-EMFILE` or `-EFAULT`, returns `Err((errno, untouched_rights_ids))` so the caller can
-    /// requeue or cleanly discard without losing or leaking a single frame.
+    /// Receive uses private copies of the queued IDs. Publish only after both user writes
+    /// succeed, then release all remaining references, including the MSG_CTRUNC tail.
     pub fn deliver_recvmsg_rights(
         slot: u64,
-        rights_ids: Vec<u64>,
+        ids: &[u64],
         control_ptr: u64,
         controllen: u64,
         flags: u64,
-    ) -> Result<(usize, u32, Vec<u64>), (i64, Vec<u64>)> {
-        if rights_ids.is_empty() {
-            return Ok((0, 0, Vec::new()));
-        }
-        let user_cap = if control_ptr == 0 {
-            0usize
-        } else {
-            usize::try_from(controllen).unwrap_or(MAX_CONTROL_BYTES).min(MAX_CONTROL_BYTES)
-        };
-        let (deliver_count, written_len, ctrunc) =
-            plan_cmsg_rights_write(rights_ids.len(), user_cap);
-        let extra_flags = if ctrunc { MSG_CTRUNC } else { 0 };
-        if deliver_count == 0 {
-            unix_sock::discard_inflight_ids(&rights_ids);
-            return Ok((0, extra_flags, Vec::new()));
-        }
-        if validate_user_buffer(control_ptr, written_len, true).is_err() {
-            return Err((-14, rights_ids));
-        }
-
-        let mut i32_fds = Vec::new();
-        if i32_fds.try_reserve_exact(deliver_count).is_err() {
-            return Err((-12, rights_ids));
-        }
-        let mut out_buf = Vec::new();
-        if out_buf.try_reserve_exact(written_len).is_err() {
-            return Err((-12, rights_ids));
-        }
-        out_buf.resize(written_len, 0);
-
-        let nodes = unix_sock::snapshot_inflight_nodes(&rights_ids[..deliver_count]);
-        if nodes.len() != deliver_count {
-            return Err((-9, rights_ids));
-        }
-        let cloexec = (flags & MSG_CMSG_CLOEXEC) != 0;
-        let installed = match install_process_fds_batch(slot, nodes, cloexec) {
-            Ok(fds) => fds,
-            Err(e) => return Err((e, rights_ids)),
-        };
-
-        for &fd in &installed {
-            i32_fds.push(fd as i32);
-        }
-        let (actual_len, _) = encode_cmsg_rights(&i32_fds, user_cap, &mut out_buf);
-        if write_user_bytes(control_ptr, &out_buf[..actual_len]).is_err() {
-            // Detach delivered IDs from INFLIGHT_FDS before closing installed FDs so pipe/pty
-            // refcounts decrement exactly once.
-            unix_sock::detach_inflight_ids(&rights_ids[..deliver_count]);
-            rollback_installed_fds(slot, &installed);
-            unix_sock::discard_inflight_ids(&rights_ids[deliver_count..]);
-            return Err((-14, Vec::new()));
-        }
-
-        // Ownership of delivered FDs moved cleanly into receiver's ProcessFdTable; discard truncated tail.
-        unix_sock::detach_inflight_ids(&rights_ids[..deliver_count]);
-        if deliver_count < rights_ids.len() {
-            unix_sock::discard_inflight_ids(&rights_ids[deliver_count..]);
-        }
-        Ok((actual_len, extra_flags, installed))
+        finish: impl FnOnce(usize, u32) -> Result<(), i64>,
+    ) -> Result<(), i64> {
+        let cap = if control_ptr == 0 { 0 } else { controllen as usize };
+        let (count, len, truncated) = plan_cmsg_rights_write(ids.len(), cap);
+        let cloexec = flags & MSG_CMSG_CLOEXEC != 0;
+        let result = install_process_fds_batch(slot, &ids[..count], cloexec, |fds| {
+            if !fds.is_empty() {
+                let mut out = [0u8; super::cmsg_space(super::MAX_SCM_RIGHTS_FDS * 4)];
+                let (written, _) = encode_cmsg_rights(fds, cap, &mut out);
+                write_user_bytes(control_ptr, &out[..written]).map_err(|_| -14i64)?;
+            }
+            finish(len, if truncated { MSG_CTRUNC } else { 0 })
+        });
+        unix_sock::discard_inflight_ids(if result.is_ok() { &ids[count..] } else { ids });
+        result
     }
 }
 
 #[cfg(not(test))]
-pub use kernel_bridge::{deliver_recvmsg_rights, parse_sendmsg_rights, rollback_installed_fds};
+pub use kernel_bridge::{deliver_recvmsg_rights, parse_sendmsg_rights};

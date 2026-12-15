@@ -237,3 +237,83 @@ fn test_timerfd_oneshot_periodic_and_abstime() {
     assert_eq!(u32::from_le_bytes(si[0..4].try_into().unwrap()), 10);
     assert_eq!(u32::from_le_bytes(si[12..16].try_into().unwrap()), 42);
 }
+
+#[path = "linux_abi/src/vfs/unix_graph.rs"]
+mod unix_graph;
+
+#[test]
+fn unix_cycles_include_queued_fds_and_pending_children() {
+    let edges = [(1, 2), (2, 3), (2, 4), (4, 5)];
+    for fd in [1, 2, 4, 5] {
+        assert_eq!(unix_graph::check_transfer(5, vec![8, fd], edges.into_iter()), Err(-22));
+    }
+    assert_eq!(unix_graph::check_transfer(5, vec![3, 8], edges.into_iter()), Ok(()));
+    assert_eq!(unix_graph::check_transfer(5, vec![1], edges[..2].iter().copied()), Ok(()));
+}
+
+#[test]
+fn malformed_control_and_all_ctrunc_boundaries() {
+    let mut buf = [0u8; 48];
+    encode_cmsg_rights(&[1], 24, &mut buf);
+    encode_cmsg_rights(&[2], 24, &mut buf[24..]);
+    for len in [0, 15, 17, 25, u64::MAX - 6, u64::MAX] {
+        buf[24..32].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(parse_cmsg_rights_bytes(&buf), Err(-22));
+    }
+    assert_eq!(parse_cmsg_rights_bytes(&[0; unix_cmsg::MAX_CONTROL_BYTES + 1]), Err(-22));
+    for cap in 0..=32 {
+        let (n, size, trunc) = plan_cmsg_rights_write(3, cap);
+        assert_eq!(n, (cap.saturating_sub(16) / 4).min(3));
+        assert_eq!(trunc, n < 3);
+        let mut out = [0xa5; 32];
+        assert_eq!(encode_cmsg_rights(&[4, 5, 6][..n], cap, &mut out).0, size);
+        assert!(out[size..].iter().all(|b| *b == 0xa5));
+        assert_eq!(parse_cmsg_rights_bytes(&out[..size]).unwrap().len(), n);
+    }
+    assert_eq!(encode_cmsg_rights(&[1], 24, &mut [0; 19]), (0, 0));
+}
+
+#[test]
+fn mprotect_and_growth_guards() {
+    assert_eq!(memfd::check_mprotect(true, true, true), Err(-1));
+    assert_eq!(memfd::check_mprotect(true, false, true), Err(-1));
+    assert_eq!(memfd::check_mprotect(false, false, true), Err(-13));
+    assert_eq!(memfd::check_mprotect(true, true, false), Ok(()));
+    assert_eq!(memfd::check_mprotect(false, true, true), Ok(()));
+    assert_eq!(check_write_seals(F_SEAL_GROW, 4096, 4097), Err(-1));
+    assert_eq!(check_write_seals(F_SEAL_GROW, 4096, 4096), Ok(()));
+}
+
+#[test]
+fn timer_past_disarm_saturation_and_invalid_nsec() {
+    for clock in [CLOCK_MONOTONIC, CLOCK_REALTIME] {
+        let mut timer = TimerFdCore::new(clock);
+        let mut spec = ItimerSpecNs { interval_ns: 0, value_ns: 1 };
+        timer.settime_at(TFD_TIMER_ABSTIME, spec, 100, 200).unwrap();
+        assert_eq!(timer.try_read_at(100), Ok(1));
+        assert_eq!(timer.try_read_at(100), Err(-11));
+        spec.interval_ns = u64::MAX;
+        timer.settime_at(0, spec, 100, 200).unwrap();
+        assert_eq!(timer.try_read_at(101), Ok(1));
+        assert_eq!(timer.next_deadline_mono_ns_at(101), Some(u64::MAX));
+        assert_eq!(timer.try_read_at(u64::MAX), Ok(1));
+        assert_eq!(timer.try_read_at(u64::MAX), Err(-11));
+        timer.settime_at(0, spec, 100, 200).unwrap();
+        timer.settime_at(0, ItimerSpecNs::default(), 102, 202).unwrap();
+        assert_eq!(timer.next_deadline_mono_ns_at(103), None);
+    }
+    for off in [8, 24] {
+        let mut raw = [0; 32];
+        raw[off..off+8].copy_from_slice(&NS_PER_SEC.to_le_bytes());
+        assert_eq!(ItimerSpecNs::from_linux_bytes(&raw), Err(-22));
+    }
+}
+
+#[test]
+fn signalfd_mask_replaced_and_unmaskable_filtered() {
+    let fd = signalfd::SignalFd::new(1 << 9);
+    fd.set_mask((1 << 8) | (1 << 11) | (1 << 18));
+    assert_eq!(fd.mask(), 1 << 11);
+    fd.set_mask(0);
+    assert_eq!(fd.mask(), 0);
+}

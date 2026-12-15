@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Cooperative `AF_UNIX` I/O (`send_msg`, `recv_msg`, `requeue_packet_front`, `read`, `write`,
+//! Cooperative `AF_UNIX` I/O (`send_msg`, `recv_msg`, `receive reservations`, `read`, `write`,
 //! `peek`, `read_waitall`) supporting `SOCK_STREAM`, `SOCK_DGRAM`, and `SOCK_SEQPACKET`.
 
 use alloc::sync::Arc;
@@ -17,7 +17,8 @@ use super::unix_sock_rights::{clone_inflight_ids, discard_inflight_ids};
 /// Result of an `AF_UNIX` receive operation (`read`, `recvfrom`, or `recvmsg`).
 pub struct RecvUnixResult {
     pub bytes: usize,
-    pub truncated: bool,
+    pub packet_len: usize,
+    pub reservation: Option<Reservation>,
     pub rights_ids: Vec<u64>,
     pub sender_addr: Option<UnixAddrKey>,
 }
@@ -36,7 +37,7 @@ enum SendTarget {
     },
 }
 
-fn resolve_send_target(id: u64, dest: Option<&UnixAddrKey>) -> Result<SendTarget, i64> {
+fn resolve_send_target(id: u64, dest: Option<&UnixAddrKey>, ids: &[u64]) -> Result<SendTarget, i64> {
     let tbl = UNIX_SOCKETS.lock();
     let entry = tbl.get(&id).ok_or(-9i64)?;
     let nonblock = entry.nonblock;
@@ -45,6 +46,10 @@ fn resolve_send_target(id: u64, dest: Option<&UnixAddrKey>) -> Result<SendTarget
         UnixRole::Connected { pair, is_side_b } => {
             if dest.is_some() {
                 return Err(-106); // -EISCONN
+            }
+            if !ids.is_empty() {
+                let receiver = pair.lock().ids[usize::from(!*is_side_b)];
+                super::unix_sock_rights::bind_rights(&tbl, receiver, ids)?;
             }
             Ok(SendTarget::Connected {
                 pair: Arc::clone(pair),
@@ -74,6 +79,7 @@ fn resolve_send_target(id: u64, dest: Option<&UnixAddrKey>) -> Result<SendTarget
             if target.sock_type != UnixSockType::Dgram {
                 return Err(-91); // -EPROTOTYPE
             }
+            super::unix_sock_rights::bind_rights(&tbl, target_id, ids)?;
             match &target.role {
                 UnixRole::Dgram { inbox, .. } => Ok(SendTarget::DgramTarget {
                     target_inbox: Arc::clone(inbox),
@@ -126,7 +132,7 @@ pub fn send_msg(
     rights_ids: Vec<u64>,
     nonblock_override: bool,
 ) -> Result<usize, i64> {
-    let target = match resolve_send_target(id, dest) {
+    let target = match resolve_send_target(id, dest, &rights_ids) {
         Ok(t) => t,
         Err(e) => {
             discard_inflight_ids(&rights_ids);
@@ -204,7 +210,55 @@ pub fn send_msg(
     }
 }
 
-/// Receives payload + optional `SCM_RIGHTS` + sender address from an `AF_UNIX` endpoint.
+#[derive(Clone)]
+enum Endpoint {
+    Pair(Arc<SpinLock<UnixPair>>, bool),
+    Inbox(Arc<SpinLock<SideState>>),
+}
+
+/// Keep the original bytes and rights in the queue until all recvmsg copyouts succeed.
+/// Other readers retry while reserved. Writers can append, and close can still drain.
+pub struct Reservation {
+    endpoint: Endpoint,
+    bytes: usize,
+    consume: bool,
+}
+
+impl Reservation {
+    pub fn commit(mut self) { self.consume = true; }
+
+    fn finish(&self, me: &mut SideState, packet: bool) -> Vec<u64> {
+        me.receiving = false;
+        if !self.consume || me.closed { return Vec::new(); }
+        if packet {
+            return me.rx_dgrams.pop_front().map(|p| p.rights_ids).unwrap_or_default();
+        }
+        let ids = if me.rx_stream_rights.front().is_some_and(|p| p.0 == me.rx_read_seq) {
+            me.rx_stream_rights.pop_front().unwrap().1
+        } else { Vec::new() };
+        me.rx_buf.drain(..self.bytes);
+        me.rx_read_seq = me.rx_read_seq.wrapping_add(self.bytes as u64);
+        ids
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let ids = match &self.endpoint {
+            Endpoint::Inbox(inbox) => self.finish(&mut inbox.lock(), true),
+            Endpoint::Pair(pair, side) => {
+                let mut pair = pair.lock();
+                let packet = pair.sock_type.is_packet();
+                let (me, peer) = pair.split_mut(*side);
+                if self.consume { peer.tx_epoch.fetch_add(1, Ordering::Release); }
+                self.finish(me, packet)
+            }
+        };
+        discard_inflight_ids(&ids);
+        ostd::scheduler::wake_io_waiters();
+    }
+}
+
 pub fn recv_msg(
     id: u64,
     dst: &mut [u8],
@@ -213,204 +267,72 @@ pub fn recv_msg(
     waitall: bool,
     keep_rights: bool,
 ) -> Result<RecvUnixResult, i64> {
-    enum RecvEndpoint {
-        Connected {
-            pair: Arc<SpinLock<UnixPair>>,
-            is_side_b: bool,
-            nonblock: bool,
-        },
-        DgramInbox {
-            inbox: Arc<SpinLock<SideState>>,
-            nonblock: bool,
-        },
-    }
-    let ep = {
+    let (endpoint, nonblock, packet) = {
         let tbl = UNIX_SOCKETS.lock();
         let entry = tbl.get(&id).ok_or(-9i64)?;
-        match &entry.role {
-            UnixRole::Connected { pair, is_side_b } => RecvEndpoint::Connected {
-                pair: Arc::clone(pair),
-                is_side_b: *is_side_b,
-                nonblock: entry.nonblock,
-            },
-            UnixRole::Dgram { inbox, .. } => RecvEndpoint::DgramInbox {
-                inbox: Arc::clone(inbox),
-                nonblock: entry.nonblock,
-            },
-            UnixRole::Unbound | UnixRole::Listening { .. } => return Err(-107), // -ENOTCONN
-        }
+        let endpoint = match &entry.role {
+            UnixRole::Connected { pair, is_side_b } => Endpoint::Pair(pair.clone(), *is_side_b),
+            UnixRole::Dgram { inbox, .. } => Endpoint::Inbox(inbox.clone()),
+            _ => return Err(-107),
+        };
+        (endpoint, nonblock_override || entry.nonblock, entry.sock_type.is_packet())
     };
-
-    let mut discard_after: Vec<u64> = Vec::new();
-    let mut peek_rights_src: Vec<u64> = Vec::new();
-    let mut woke_peer = false;
-
-    let res: Result<RecvUnixResult, i64> = match ep {
-        RecvEndpoint::DgramInbox { inbox, nonblock } => {
-            let is_nb = nonblock || nonblock_override;
-            let mut guard = inbox.lock();
-            if let Some(pkt) = guard.rx_dgrams.front() {
-                let truncated = pkt.data.len() > dst.len();
-                let n = pkt.data.len().min(dst.len());
-                dst[..n].copy_from_slice(&pkt.data[..n]);
-                let sender_addr = pkt.sender_addr.clone();
-                let rights_ids = if peek {
-                    if keep_rights {
-                        peek_rights_src = pkt.rights_ids.clone();
-                    }
-                    Vec::new()
-                } else {
-                    let popped = guard.rx_dgrams.pop_front().unwrap();
-                    woke_peer = true;
-                    if keep_rights {
-                        popped.rights_ids
-                    } else {
-                        discard_after = popped.rights_ids;
-                        Vec::new()
-                    }
-                };
-                Ok(RecvUnixResult { bytes: n, truncated, rights_ids, sender_addr })
-            } else if guard.rd_shut || guard.closed {
-                Ok(RecvUnixResult { bytes: 0, truncated: false, rights_ids: Vec::new(), sender_addr: None })
-            } else {
-                Err(if is_nb { -11 } else { UNIX_RETRY_ERR })
+    let retry = if nonblock { -11 } else { UNIX_RETRY_ERR };
+    let mut out = RecvUnixResult {
+        bytes: 0, packet_len: 0, sender_addr: None, rights_ids: Vec::new(), reservation: None,
+    };
+    {
+        let mut pair_guard;
+        let mut inbox_guard;
+        let (me, peer_closed) = match &endpoint {
+            Endpoint::Pair(pair, side) => {
+                pair_guard = pair.lock();
+                let (me, peer) = pair_guard.split_mut(*side);
+                (me, peer.closed || peer.wr_shut)
+            }
+            Endpoint::Inbox(inbox) => {
+                inbox_guard = inbox.lock();
+                (&mut *inbox_guard, false)
+            }
+        };
+        if me.receiving { return Err(retry); }
+        let eof = me.closed || me.rd_shut || peer_closed;
+        if packet {
+            let Some(pkt) = me.rx_dgrams.front() else {
+                return if eof { Ok(out) } else { Err(retry) };
+            };
+            out.packet_len = pkt.data.len();
+            out.bytes = dst.len().min(out.packet_len);
+            dst[..out.bytes].copy_from_slice(&pkt.data[..out.bytes]);
+            out.sender_addr = pkt.sender_addr.clone();
+            if keep_rights { out.rights_ids = clone_inflight_ids(&pkt.rights_ids)?; }
+        } else {
+            if dst.is_empty() { return Ok(out); }
+            let rights = &me.rx_stream_rights;
+            let at_head = rights.front().is_some_and(|p| p.0 == me.rx_read_seq);
+            let boundary = rights.get(usize::from(at_head));
+            let avail = boundary.map_or(me.rx_buf.len(), |p| p.0.wrapping_sub(me.rx_read_seq) as usize);
+            if avail == 0 { return if eof { Ok(out) } else { Err(retry) }; }
+            if waitall && !peek && !nonblock && !eof && !at_head && boundary.is_none()
+                && avail < dst.len().min(UNIX_STREAM_BUF_CAP) {
+                return Err(UNIX_RETRY_ERR);
+            }
+            out.bytes = avail.min(dst.len());
+            out.packet_len = out.bytes;
+            for (byte, queued) in dst[..out.bytes].iter_mut().zip(&me.rx_buf) {
+                *byte = *queued;
+            }
+            if keep_rights && at_head {
+                out.rights_ids = clone_inflight_ids(&rights.front().unwrap().1)?;
             }
         }
-        RecvEndpoint::Connected { pair, is_side_b, nonblock } => {
-            let is_nb = nonblock || nonblock_override;
-            let mut guard = pair.lock();
-            let sock_type = guard.sock_type;
-            let (me, peer) = guard.split_mut(is_side_b);
-            let eof = me.rd_shut || me.closed || peer.wr_shut || peer.closed;
-            if sock_type.is_packet() {
-                if let Some(pkt) = me.rx_dgrams.front() {
-                    let truncated = pkt.data.len() > dst.len();
-                    let n = pkt.data.len().min(dst.len());
-                    dst[..n].copy_from_slice(&pkt.data[..n]);
-                    let sender_addr = pkt.sender_addr.clone();
-                    let rights_ids = if peek {
-                        if keep_rights {
-                            peek_rights_src = pkt.rights_ids.clone();
-                        }
-                        Vec::new()
-                    } else {
-                        let popped = me.rx_dgrams.pop_front().unwrap();
-                        peer.tx_epoch.fetch_add(1, Ordering::Release);
-                        woke_peer = true;
-                        if keep_rights {
-                            popped.rights_ids
-                        } else {
-                            discard_after = popped.rights_ids;
-                            Vec::new()
-                        }
-                    };
-                    Ok(RecvUnixResult { bytes: n, truncated, rights_ids, sender_addr })
-                } else if eof {
-                    Ok(RecvUnixResult { bytes: 0, truncated: false, rights_ids: Vec::new(), sender_addr: None })
-                } else {
-                    Err(if is_nb { -11 } else { UNIX_RETRY_ERR })
-                }
-            } else if dst.is_empty() {
-                Ok(RecvUnixResult { bytes: 0, truncated: false, rights_ids: Vec::new(), sender_addr: None })
-            } else {
-                let cur_seq = me.rx_read_seq;
-                let has_head_rights = me.rx_stream_rights.front().is_some_and(|(seq, _)| *seq == cur_seq);
-                let next_idx = usize::from(has_head_rights);
-                let boundary_cap = me
-                    .rx_stream_rights
-                    .get(next_idx)
-                    .map(|(seq, _)| seq.wrapping_sub(cur_seq) as usize)
-                    .unwrap_or(me.rx_buf.len());
-                let avail = me.rx_buf.len().min(boundary_cap);
-                let need = dst.len().min(UNIX_STREAM_BUF_CAP);
-                if waitall && !peek && !is_nb && !eof && !has_head_rights && avail < need && boundary_cap == me.rx_buf.len() {
-                    Err(UNIX_RETRY_ERR)
-                } else if avail > 0 {
-                    let n = dst.len().min(avail);
-                    for (byte, queued) in dst[..n].iter_mut().zip(&me.rx_buf) {
-                        *byte = *queued;
-                    }
-                    let rights_ids = if has_head_rights {
-                        if peek {
-                            if keep_rights {
-                                peek_rights_src = me.rx_stream_rights.front().unwrap().1.clone();
-                            }
-                            Vec::new()
-                        } else {
-                            let (_, ids) = me.rx_stream_rights.pop_front().unwrap();
-                            if keep_rights { ids } else { discard_after = ids; Vec::new() }
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    if !peek {
-                        me.rx_buf.drain(..n);
-                        me.rx_read_seq = me.rx_read_seq.wrapping_add(n as u64);
-                        peer.tx_epoch.fetch_add(1, Ordering::Release);
-                        woke_peer = true;
-                    }
-                    Ok(RecvUnixResult { bytes: n, truncated: false, rights_ids, sender_addr: None })
-                } else if eof {
-                    Ok(RecvUnixResult { bytes: 0, truncated: false, rights_ids: Vec::new(), sender_addr: None })
-                } else {
-                    Err(if is_nb { -11 } else { UNIX_RETRY_ERR })
-                }
-            }
-        }
-    };
-
-    if !discard_after.is_empty() {
-        discard_inflight_ids(&discard_after);
+        me.receiving = !peek;
     }
-    if woke_peer {
-        ostd::scheduler::wake_io_waiters();
-    }
-    let mut out = res?;
-    if !peek_rights_src.is_empty() {
-        out.rights_ids = clone_inflight_ids(&peek_rights_src)?;
+    if !peek {
+        let reservation = Reservation { endpoint, bytes: out.bytes, consume: false };
+        if keep_rights { out.reservation = Some(reservation); } else { reservation.commit(); }
     }
     Ok(out)
-}
-
-/// Restores a popped packet at the front of the receive queue on `recvmsg` rollback (`-EMFILE`/`-EFAULT`).
-pub fn requeue_packet_front(
-    id: u64,
-    data: Vec<u8>,
-    rights_ids: Vec<u64>,
-    sender_addr: Option<UnixAddrKey>,
-) -> bool {
-    let tbl = UNIX_SOCKETS.lock();
-    let Some(entry) = tbl.get(&id) else {
-        return false;
-    };
-    if !entry.sock_type.is_packet() {
-        return false;
-    }
-    match &entry.role {
-        UnixRole::Connected { pair, is_side_b } => {
-            let pair = Arc::clone(pair);
-            let side_b = *is_side_b;
-            drop(tbl);
-            let mut guard = pair.lock();
-            let (me, _) = guard.split_mut(side_b);
-            if me.closed {
-                return false;
-            }
-            me.rx_dgrams.push_front(UnixPacket { data, rights_ids, sender_addr });
-            true
-        }
-        UnixRole::Dgram { inbox, .. } => {
-            let inbox = Arc::clone(inbox);
-            drop(tbl);
-            let mut guard = inbox.lock();
-            if guard.closed {
-                return false;
-            }
-            guard.rx_dgrams.push_front(UnixPacket { data, rights_ids, sender_addr });
-            true
-        }
-        _ => false,
-    }
 }
 
 pub fn write(id: u64, data: &[u8], nonblock_override: bool) -> Result<usize, i64> {

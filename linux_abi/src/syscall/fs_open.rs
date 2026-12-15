@@ -21,6 +21,20 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
     if let Err(e) = super::sandbox::check_open_sandbox(resolved, flags) {
         return e;
     }
+    if let Some(mfd) = crate::vfs::procfs_pid::proc_memfd(resolved) {
+        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return -17; }
+        if flags & O_NOFOLLOW != 0 { return -40; }
+        if flags & 0x10000 != 0 { return -20; }
+        if flags & 0x200 != 0 {
+            if let Err(e) = mfd.truncate(0) { return e; }
+        }
+        let mut node = VfsDeviceNode::new_vmo(0, alloc::format!("/memfd:{}", mfd.name),
+            kernel_objects::HandleId::null(), mfd.size(), false);
+        node.memfd = Some(mfd);
+        node.flags = flags;
+        return install_lowest_process_fd(ostd::scheduler::active_slot(), node)
+            .map_or_else(|e| e, |fd| fd as i64);
+    }
     let caps_snapshot = (resolved == crate::vfs::devfs_sysfs::PATH_SYS_CAPS)
         .then(super::sandbox::build_sys_caps_text);
     let slot = ostd::scheduler::active_slot();

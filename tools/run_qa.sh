@@ -63,36 +63,53 @@ if [[ "${1:-}" == "--v9101-matrix" ]]; then
     exit 0
 fi
 
-# Includes v9131_host_san and the Rust production-module suite.
-make qa-fast > build/v9131_qa_fast.log 2>&1
-if [[ "${1:-}" == "--fast" ]]; then
-    tail -n 25 build/v9131_qa_fast.log
+run_v1001_matrix() {
+    run_matrix v1001 v100_ipc_apk_git_disk v913_layers12_closure v912_baremetal_hda_ipc \
+        v911_linux_concurrency_elf v910_net_tcp_posix v96_alpine_netsurf \
+        v88_git_posix_compat v84_pty_termios_interactive
+}
+
+if [[ "${1:-}" == "--v1001-matrix" ]]; then
+    run_v1001_matrix
     exit 0
 fi
 
-make -j4 PROFILE=release usb-slim > build/v9131_usb_slim.log 2>&1
-tar tf build/initramfs.tar > build/v9131_slim_entries.log
-if grep -E 'probe|sample_tool|avatar_cpp|fips_sdk_demo|c_std_app|benchmark_simd' build/v9131_slim_entries.log; then exit 1; fi
-make -j4 PROFILE=release usb > build/v9131_usb_release.log 2>&1
-tar tf build/initramfs.tar > build/v9131_full_entries.log
-grep -qx bin/v99_storage_vfs_probe.elf build/v9131_full_entries.log
-make netsurf_disk > build/v9131_netsurf_disk.log 2>&1
+# Includes v1001_host_san and the Rust production-module suite.
+make qa-fast > build/v1001_qa_fast.log 2>&1
+if [[ "${1:-}" == "--fast" ]]; then
+    tail -n 25 build/v1001_qa_fast.log
+    exit 0
+fi
+
+make -j4 PROFILE=release usb-slim > build/v1001_usb_slim.log 2>&1
+tar tf build/initramfs.tar > build/v1001_slim_entries.log
+if grep -E 'probe|sample_tool|avatar_cpp|fips_sdk_demo|c_std_app|benchmark_simd' build/v1001_slim_entries.log; then exit 1; fi
+make -j4 PROFILE=release usb > build/v1001_usb_release.log 2>&1
+tar tf build/initramfs.tar > build/v1001_full_entries.log
+grep -qx bin/v99_storage_vfs_probe.elf build/v1001_full_entries.log
+make netsurf_disk > build/v1001_netsurf_disk.log 2>&1
 export PROFILE=release
-grep -qx bin/v910_net_posix_probe.elf build/v9131_full_entries.log
+grep -qx bin/v910_net_posix_probe.elf build/v1001_full_entries.log
+if [[ "${1:-}" == "--v1001" ]]; then
+    grep -qx bin/v100_ipc_modern_probe.elf build/v1001_full_entries.log
+    run_v1001_matrix
+    echo "[PASS] v10.0.1 release matrix (8/8)"
+    exit 0
+fi
 if [[ "${1:-}" == "--v9131" ]]; then
-    grep -qx bin/v913_abi_closure_probe.elf build/v9131_full_entries.log
+    grep -qx bin/v913_abi_closure_probe.elf build/v1001_full_entries.log
     run_v9131_matrix
     echo "[PASS] v9.13.1 release matrix (9/9)"
     exit 0
 fi
 if [[ "${1:-}" == "--v9121" ]]; then
-    grep -qx bin/v912_baremetal_ipc_probe.elf build/v9131_full_entries.log
+    grep -qx bin/v912_baremetal_ipc_probe.elf build/v1001_full_entries.log
     run_v9121_matrix
     echo "[PASS] v9.12.1 release matrix (7/7)"
     exit 0
 fi
 if [[ "${1:-}" == "--v9111" ]]; then
-    grep -qx bin/v911_linux_concurrency_probe.elf build/v9131_full_entries.log
+    grep -qx bin/v911_linux_concurrency_probe.elf build/v1001_full_entries.log
     run_v9111_matrix
     echo "[PASS] v9.11.1 release matrix (9/9)"
     exit 0

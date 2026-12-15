@@ -16,7 +16,7 @@ fn is_tmpfs_rel(p: &str) -> bool {
 }
 
 fn is_tmpfs_path(path: &str) -> bool {
-    if is_tmpfs_rel(path) {
+    if is_tmpfs_rel(path) || path.starts_with("/.fips-tmpfs/") {
         return true;
     }
     let root = crate::vfs::get_process_root(ostd::scheduler::active_slot());

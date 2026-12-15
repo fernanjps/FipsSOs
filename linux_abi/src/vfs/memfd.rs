@@ -79,6 +79,12 @@ pub const fn check_mmap_seals(seals: u32, writable: bool, shared: bool) -> Resul
     Ok(())
 }
 
+pub fn check_mprotect(sealed: bool, may_write: bool, write: bool) -> Result<(), i64> {
+    if write && sealed { return Err(-1); }
+    if write && !may_write { return Err(-13); }
+    Ok(())
+}
+
 #[cfg(not(test))]
 mod kernel_impl {
     use alloc::string::String;
@@ -108,6 +114,8 @@ mod kernel_impl {
         len: usize,
         memfd_id: u64,
         writable: bool,
+        may_write: bool,
+        sealed: bool,
     }
 
     static MEMFD_MAPPINGS: SpinLock<Vec<MemFdMapping>> = SpinLock::new(Vec::new());
@@ -117,6 +125,49 @@ mod kernel_impl {
             .lock()
             .iter()
             .any(|m| m.memfd_id == memfd_id && m.writable)
+    }
+
+    // The caller holds the VM operation lock, also taken by fork, mmap and F_SEAL_WRITE.
+    pub fn protect_shared(addr: u64, len: usize, read: bool, write: bool, exec: bool) -> Result<(), i64> {
+        let cr3 = ostd::mm::active_vm_space_token();
+        let end = addr + len.next_multiple_of(PAGE_SIZE) as u64;
+        let mut maps = MEMFD_MAPPINGS.lock();
+        let mut extra = 0;
+        for m in maps.iter() {
+            let stop = m.vaddr + m.len as u64;
+            if m.cr3 != cr3 || m.vaddr >= end || stop <= addr { continue; }
+            super::check_mprotect(m.sealed, m.may_write, write)?;
+            if m.writable != write {
+                extra += usize::from(m.vaddr < addr) + usize::from(stop > end);
+            }
+        }
+        maps.try_reserve(extra).map_err(|_| -12i64)?;
+        drop(maps);
+        protect_user_segment(addr, len, read, write, exec).map_err(|err| {
+            if err == ostd::mm::vm_space::CAP_PROTECTION_DENIED { -13i64 } else { -12 }
+        })?;
+        let mut maps = MEMFD_MAPPINGS.lock();
+        for i in 0..maps.len() {
+            let m = maps[i];
+            let stop = m.vaddr + m.len as u64;
+            if m.cr3 != cr3 || m.vaddr >= end || stop <= addr || m.writable == write { continue; }
+            if m.vaddr < addr {
+                maps.push(MemFdMapping { len: (addr - m.vaddr) as usize, ..m });
+            }
+            if stop > end {
+                maps.push(MemFdMapping { vaddr: end, len: (stop - end) as usize, ..m });
+            }
+            let start = m.vaddr.max(addr);
+            maps[i] = MemFdMapping {
+                vaddr: start, len: (stop.min(end) - start) as usize, writable: write, ..m
+            };
+        }
+        Ok(())
+    }
+
+    pub fn overlaps(cr3: VmSpaceToken, addr: u64, len: usize) -> bool {
+        MEMFD_MAPPINGS.lock().iter().any(|m| m.cr3 == cr3
+            && m.vaddr < addr + len as u64 && addr < m.vaddr + m.len as u64)
     }
 
     /// Trims/splits tracked `memfd` shared mappings when `munmap` or `MAP_FIXED` unmaps `[addr, addr+len)`.
@@ -223,6 +274,11 @@ mod kernel_impl {
             let mut st = self.state.lock();
             let active_w = has_writable_shared_mapping(self.id);
             let next = validate_add_seals(st.seals, new_seals, active_w)?;
+            if next & F_SEAL_WRITE != 0 && st.seals & F_SEAL_WRITE == 0 {
+                for m in MEMFD_MAPPINGS.lock().iter_mut().filter(|m| m.memfd_id == self.id) {
+                    m.sealed = true;
+                }
+            }
             st.seals = next;
             Ok(())
         }
@@ -293,6 +349,7 @@ mod kernel_impl {
             writable: bool,
             executable: bool,
             shared: bool,
+            may_write: bool,
             offset: usize,
         ) -> Result<u64, i64> {
             let num_pages = len.div_ceil(PAGE_SIZE);
@@ -300,13 +357,17 @@ mod kernel_impl {
 
             if shared {
                 let start_page = offset / PAGE_SIZE;
-                let frames = {
+                let (frames, sealed) = {
                     let st = self.state.lock();
                     check_mmap_seals(st.seals, writable, true)?;
-                    self.vmo
+                    if start_page + num_pages > st.size.div_ceil(PAGE_SIZE) {
+                        return Err(-22);
+                    }
+                    let frames = self.vmo
                         .clone_dynamic_frames(start_page, num_pages)
                         .ok_or(-19i64)?
-                        .map_err(|_| -22i64)?
+                        .map_err(|_| -22i64)?;
+                    (frames, st.seals & F_SEAL_WRITE != 0)
                 };
                 let cr3 = ostd::mm::active_vm_space_token();
                 if target_vaddr != 0 {
@@ -318,10 +379,16 @@ mod kernel_impl {
                     &frames,
                     writable,
                     executable,
-                    writable,
+                    may_write && !sealed,
                 )
                 .map_err(|_| -12i64)?;
                 crate::syscall::cap_ipc::on_munmap_range(cr3, mapped, len);
+                if !readable && !writable && !executable
+                    && protect_user_segment(mapped, len, false, false, false).is_err()
+                {
+                    let _ = unmap_user_pages(mapped, len);
+                    return Err(-12);
+                }
                 let mut maps = MEMFD_MAPPINGS.lock();
                 if maps.try_reserve(1).is_err() {
                     drop(maps);
@@ -333,6 +400,8 @@ mod kernel_impl {
                     vaddr: mapped,
                     len: num_pages * PAGE_SIZE,
                     memfd_id: self.id,
+                    may_write,
+                    sealed,
                     writable,
                 });
                 return Ok(mapped);
@@ -396,4 +465,4 @@ mod kernel_impl {
 }
 
 #[cfg(not(test))]
-pub use kernel_impl::{on_destroy_vm, on_fork_vm, on_munmap_range, MemFd};
+pub use kernel_impl::{on_destroy_vm, on_fork_vm, on_munmap_range, overlaps, protect_shared, MemFd};

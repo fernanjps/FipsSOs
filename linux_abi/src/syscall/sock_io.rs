@@ -204,7 +204,9 @@ pub fn sys_recvfrom(
                     return e;
                 }
             }
-            return res.bytes as i64;
+            return if flags & u64::from(super::unix_cmsg::MSG_TRUNC) != 0 {
+                res.packet_len as i64
+            } else { res.bytes as i64 };
         }
     }
 

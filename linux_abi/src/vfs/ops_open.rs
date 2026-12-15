@@ -208,7 +208,7 @@ impl CapabilityVfs {
                     crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
                 }
                 if let Ok(vmo) = entry.as_vmo() {
-                    let keep = if path.starts_with("/dev/shm/") { 0 } else { INITIAL_RAM_FILE_BYTES };
+                    let keep = if path.starts_with("/dev/shm/") || path.starts_with("/.fips-tmpfs/") { 0 } else { INITIAL_RAM_FILE_BYTES };
                     vmo.shrink_paged_len(keep);
                 }
                 meta.file_size = 0;
@@ -255,7 +255,7 @@ impl CapabilityVfs {
                 );
             }
             let is_ram_file = !path.starts_with("/disk/");
-            let is_shm_file = path.starts_with("/dev/shm/");
+            let is_shm_file = path.starts_with("/dev/shm/") || path.starts_with("/.fips-tmpfs/");
             let file_vmo = if is_shm_file {
                 Vmo::new_dynamic_paged(VmoUsage::ProcessMemory)
             } else {

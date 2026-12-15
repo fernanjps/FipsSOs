@@ -231,7 +231,7 @@ pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
     if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) {
         return e;
     }
-    if (node.flags & 3) == 0 {
+    if !matches!(node.status_flags() & 3, 1 | 2) {
         return -9; // -EBADF (not open for writing)
     }
     if let Some(ref mfd) = node.memfd {

@@ -83,6 +83,13 @@ pub fn try_mmap_regular_file(
     }
     let target_vaddr = if is_fixed { addr } else { 0 };
 
+    if let Some(ref mfd) = node.memfd {
+        if is_shared && writable && access != 2 {
+            return Some(Err(-13)); // -EACCES
+        }
+        return Some(mfd.mmap(target_vaddr, len, readable, writable, executable, is_shared, access == 2, offset));
+    }
+
     // Lazy `PROT_NONE` reservation: allocate ZERO physical frames and copy ZERO bytes (`L12-07`).
     if !readable && !writable && !executable {
         if is_fixed && !is_fixed_noreplace {
@@ -95,13 +102,6 @@ pub fn try_mmap_regular_file(
             crate::vfs::memfd::on_munmap_range(cr3, addr, len);
         }
         return Some(reserve_user_prot_none_at(target_vaddr, len).map_err(|_| -12i64));
-    }
-
-    if let Some(ref mfd) = node.memfd {
-        if is_shared && writable && access != 2 {
-            return Some(Err(-13)); // -EACCES
-        }
-        return Some(mfd.mmap(target_vaddr, len, readable, writable, executable, is_shared, offset));
     }
 
     if is_shared {

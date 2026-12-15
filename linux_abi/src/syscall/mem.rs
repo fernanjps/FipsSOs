@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use ostd::mm::{
-    expand_user_brk, has_user_mapping_overlap, mremap_anonymous_user_memory, protect_user_segment,
+    expand_user_brk, has_user_mapping_overlap, mremap_anonymous_user_memory,
     unmap_user_pages,
 };
 
@@ -32,11 +32,8 @@ pub fn sys_mprotect(addr: u64, len: usize, prot: u64) -> i64 {
         return -12;
     }
     let _vm = crate::vfs::page_cache::lock_vm_operations();
-    match protect_user_segment(addr, len, readable, writable, executable) {
-        Ok(()) => 0,
-        Err(ostd::mm::vm_space::CAP_PROTECTION_DENIED) => -13,
-        Err(_) => -12, // -ENOMEM
-    }
+    crate::vfs::memfd::protect_shared(addr, len, readable, writable, executable)
+        .map_or_else(|e| e, |()| 0)
 }
 
 /// Linux `sys_brk` (syscall 12): queries (`new_addr == 0`) or expands the Ring 3 User Heap
@@ -199,7 +196,10 @@ pub fn sys_mremap(
 
     let _vm = crate::vfs::page_cache::lock_vm_operations();
     let _usage = crate::container::RefreshVmOnDrop;
+    let cr3 = ostd::mm::active_vm_space_token();
+    if crate::vfs::memfd::overlaps(cr3, old_addr, old_size) { return -22; }
     if let Some(dst) = fixed_target {
+        if crate::vfs::memfd::overlaps(cr3, dst, new_size) { return -22; }
         let old_end = old_addr + old_size as u64;
         if dst < old_end && old_addr < dst + new_size as u64 {
             return -22;

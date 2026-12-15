@@ -226,6 +226,7 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
             crate::container::refresh_current_container_pages();
             drop(_vm);
             crate::syscall::finish_orphan_nodes(closed_fds);
+            crate::vfs::links::mount_runtime(id);
             if detached {
                 ostd::scheduler::set_slot_auto_reap(slot, true);
             }

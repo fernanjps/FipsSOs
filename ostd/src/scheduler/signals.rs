@@ -261,35 +261,26 @@ pub fn get_pending_signals_for_slot(slot: u64) -> u64 {
     }
 }
 
-/// Monotonic signal delivery epoch for `slot` (used by `signalfd4` with `EPOLLET`).
-pub fn signal_delivery_epoch(slot: u64) -> u64 {
-    let idx = slot as usize;
-    if idx < MAX_PROCESSES {
-        SLOT_SIG_EPOCHS[idx].load(Ordering::Acquire)
-    } else {
-        0
-    }
-}
-
-/// Checks pending signals on `slot` (or process leader for threads) matching `mask` (`signalfd4`).
-pub fn peek_pending_signals_for_signalfd(slot: u64, mask: u64) -> u64 {
+/// Take the pending mask and its edge epoch under the same lock. Thread readers
+/// also observe new blocked signals delivered to their process leader.
+pub fn signalfd_readiness(slot: u64, mask: u64) -> (u64, u64) {
     let idx = slot as usize;
     let eff_mask = mask & !UNMASKABLE;
-    if idx >= MAX_PROCESSES || eff_mask == 0 {
-        return 0;
-    }
+    if idx >= MAX_PROCESSES || eff_mask == 0 { return (0, 0); }
     let table = SCHEDULER_LOCK.lock();
-    if table[idx].state == TaskSlotState::Free {
-        return 0;
-    }
+    if table[idx].state == TaskSlotState::Free { return (0, 0); }
     let mut hits = table[idx].pending_signals & eff_mask;
-    if hits == 0 && table[idx].is_thread {
+    let mut epoch = SLOT_SIG_EPOCHS[idx].load(Ordering::Acquire);
+    if table[idx].is_thread {
         let pid = table[idx].pid;
-        if let Some(leader) = table.iter().find(|e| e.pid == pid && !e.is_thread && e.state != TaskSlotState::Free) {
-            hits = leader.pending_signals & leader.blocked_signals & eff_mask;
+        if let Some((i, leader)) = table.iter().enumerate().find(|(_, e)| {
+            e.pid == pid && !e.is_thread && e.state != TaskSlotState::Free
+        }) {
+            hits |= leader.pending_signals & leader.blocked_signals & eff_mask;
+            epoch = epoch.wrapping_add(SLOT_SIG_EPOCHS[i].load(Ordering::Acquire));
         }
     }
-    hits
+    (hits, epoch)
 }
 
 /// Atomically pops the lowest pending signal matching `mask` for `signalfd4` `read(2)`.
@@ -319,7 +310,8 @@ pub fn pop_pending_signal_for_signalfd(slot: u64, mask: u64) -> Option<(u32, u32
     } else {
         return None;
     };
-    let avail = table[target_idx].pending_signals & eff_mask;
+    let mut avail = table[target_idx].pending_signals & eff_mask;
+    if target_idx != idx { avail &= table[target_idx].blocked_signals; }
     if avail == 0 {
         return None;
     }
@@ -508,11 +500,17 @@ fn deliver_to_table_index(
                 sl.deadline = 0;
             }
         }
-    } else if let Some(ref mut sl) = table[i].sleep {
-        if matches!(sl.kind, super::SleepKind::RetryIo { .. }) {
-            sl.deadline = 0;
-            super::sleep::bump_io_wake_epoch();
-            woke_signalfd_io = true;
+    } else {
+        // Publish before a concurrent park even if the leader is not asleep yet.
+        super::sleep::bump_io_wake_epoch();
+        let pid = table[i].pid;
+        for task in table.iter_mut().filter(|task| task.pid == pid) {
+            if let Some(sl) = task.sleep.as_mut() {
+                if matches!(sl.kind, super::SleepKind::RetryIo { .. }) && sl.deadline != 0 {
+                    sl.deadline = 0;
+                    woke_signalfd_io = true;
+                }
+            }
         }
     }
     let need_ipi = woke_signalfd_io

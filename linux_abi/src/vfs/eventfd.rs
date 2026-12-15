@@ -74,7 +74,6 @@ impl EventFdCore {
 
 #[cfg(not(test))]
 mod kernel_impl {
-    use core::sync::atomic::{AtomicU64, Ordering};
     use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
     use ostd::sync::SpinLock;
 
@@ -83,21 +82,18 @@ mod kernel_impl {
 
     pub struct EventFd {
         state: SpinLock<EventFdCore>,
-        event_epoch: AtomicU64,
     }
 
     impl EventFd {
         pub fn new(initval: u32, semaphore: bool) -> Self {
             Self {
                 state: SpinLock::new(EventFdCore::new(initval, semaphore)),
-                event_epoch: AtomicU64::new(0),
             }
         }
 
         pub fn readiness(&self) -> (u32, [u64; 2]) {
-            let (mask, [r_ep, w_ep]) = self.state.lock().readiness();
-            let _ = self.event_epoch.load(Ordering::Acquire);
-            (mask, [r_ep, w_ep])
+            // Directional epochs and readiness belong to a single counter snapshot.
+            self.state.lock().readiness()
         }
 
         pub fn read(&self, addr: u64, len: usize, nonblocking: bool) -> isize {
@@ -114,7 +110,6 @@ mod kernel_impl {
                     Err(_) => return if nonblocking { -11 } else { PIPE_RETRY_SENTINEL },
                 }
             };
-            self.event_epoch.fetch_add(1, Ordering::Release);
             ostd::scheduler::wake_io_waiters();
             if write_user_bytes(addr, &result.to_le_bytes()).is_ok() {
                 8
@@ -141,7 +136,6 @@ mod kernel_impl {
                 }
             }
             if value != 0 {
-                self.event_epoch.fetch_add(1, Ordering::Release);
                 ostd::scheduler::wake_io_waiters();
             }
             8

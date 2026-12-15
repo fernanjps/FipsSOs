@@ -49,6 +49,7 @@ pub mod sysfs_gen;
 pub mod telemetry;
 pub mod timerfd;
 pub mod unix_sock;
+mod unix_graph;
 mod unix_sock_io;
 mod unix_sock_rights;
 

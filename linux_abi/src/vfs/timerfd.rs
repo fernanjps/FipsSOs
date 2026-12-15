@@ -97,6 +97,7 @@ impl TimerFdCore {
                 self.next_exp_mono_ns = self
                     .next_exp_mono_ns
                     .saturating_add(fired.saturating_mul(self.interval_ns));
+                if self.next_exp_mono_ns <= now_mono_ns { self.armed = false; }
             }
             self.event_epoch = self.event_epoch.wrapping_add(1);
         }
@@ -205,15 +206,9 @@ mod kernel_impl {
         pub fn settime(&self, flags: u64, new_val: ItimerSpecNs) -> Result<ItimerSpecNs, i64> {
             let now_mono = ostd::time::monotonic_ns();
             let now_real = ostd::time::realtime_ns();
-            let (old, immediate) = {
-                let mut st = self.state.lock();
-                let old = st.settime_at(flags, new_val, now_mono, now_real)?;
-                let imm = st.advance_at(now_mono) > 0;
-                (old, imm)
-            };
-            if immediate {
-                ostd::scheduler::wake_io_waiters();
-            }
+            let old = self.state.lock().settime_at(flags, new_val, now_mono, now_real)?;
+            // Rearming can move a sleeping poller's earliest deadline in either direction.
+            ostd::scheduler::wake_io_waiters();
             Ok(old)
         }
 

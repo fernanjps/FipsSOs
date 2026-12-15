@@ -178,9 +178,6 @@ pub fn resolve_path_follow(
     let binds = crate::container_runtime::container_binds(cid, root_dir);
     let allow_fb = crate::container_runtime::container_allows_fb(cid, root_dir)
         && crate::syscall::sandbox::check_cap(kernel_objects::CAP_RAW_FB).is_ok();
-    let is_shared_tmpfs = |p: &str| {
-        p == "/dev/shm" || p.starts_with("/dev/shm/") || p == "/run" || p.starts_with("/run/")
-    };
     let map_bind = |virt: &str| -> Result<Option<String>, i64> {
         if cid != 0 && crate::container_runtime::is_fb_device_path(virt) {
             if !allow_fb {
@@ -196,11 +193,12 @@ pub fn resolve_path_follow(
         if let Some(bound) = crate::container_runtime::remap_container_bind(&binds, virt) {
             return Ok(Some(bound));
         }
-        if !root_dir.is_empty() && root_dir != "/" && is_shared_tmpfs(virt) {
-            if cid != 0 && virt == "/dev/shm/io_ring" {
-                return Err(-13); // -EACCES: host zero-syscall ring stays isolated from containers
-            }
-            return Ok(Some(String::from(virt)));
+        if cid != 0 && is_runtime_path(virt) {
+            if virt == "/dev/shm/io_ring" { return Err(-13); }
+            return Ok(Some(format!("/.fips-tmpfs/{cid}{virt}")));
+        }
+        if virt == "/.fips-tmpfs" || virt.starts_with("/.fips-tmpfs/") {
+            return Err(-13);
         }
         Ok(None)
     };
@@ -210,8 +208,8 @@ pub fn resolve_path_follow(
         let cwd = if let Some(guest) = bound_cwd {
             reject_symlink_ancestors(cwd_phys)?;
             guest
-        } else if is_shared_tmpfs(cwd_phys) {
-            String::from(cwd_phys)
+        } else if let Some(guest) = runtime_guest_path(cid, cwd_phys) {
+            String::from(guest)
         } else if (allow_fb && cwd_phys == "/dev/input")
             || crate::container::inside_root(root_dir, cwd_phys)
         {
@@ -486,4 +484,35 @@ pub fn list_ram_symlinks_in(dir_path: &str) -> Vec<String> {
         }
     }
     names
+}
+
+fn is_runtime_path(p: &str) -> bool {
+    p == "/dev/shm" || p.starts_with("/dev/shm/") || p == "/run" || p.starts_with("/run/")
+}
+
+pub fn runtime_guest_path(cid: u32, path: &str) -> Option<&str> {
+    if cid == 0 { return None; }
+    path.strip_prefix(&format!("/.fips-tmpfs/{cid}")).filter(|p| is_runtime_path(p))
+}
+
+/// Mount private RAM paths outside the ext2 root. No host directory or io_ring is aliased.
+pub(crate) fn mount_runtime(cid: u32) {
+    let mut vfs = crate::syscall::GLOBAL_VFS.lock();
+    for dir in ["/dev/shm", "/run", "/run/user", "/run/user/0"] {
+        vfs.directories.insert(format!("/.fips-tmpfs/{cid}{dir}"));
+    }
+}
+
+pub(crate) fn unmount_runtime(cid: u32) {
+    let prefix = format!("/.fips-tmpfs/{cid}/");
+    let mut vfs = crate::syscall::GLOBAL_VFS.lock();
+    let files: Vec<_> = vfs.registered_files.keys()
+        .filter(|p| p.starts_with(&prefix)).cloned().collect();
+    for file in files {
+        let _ = on_ram_unlink(&mut vfs, &file);
+    }
+    vfs.directories.retain(|p| !p.starts_with(&prefix));
+    let mut tbl = RAM_LINKS.lock();
+    tbl.symlinks.retain(|p, _| !p.starts_with(&prefix));
+    tbl.path_inodes.retain(|p, _| !p.starts_with(&prefix));
 }

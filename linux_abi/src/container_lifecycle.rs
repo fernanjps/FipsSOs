@@ -104,6 +104,9 @@ pub fn drain_deferred_container_exits() {
 fn reconcile_container_exit(cid: u32, exit_code: i32) {
     // Strictly outside CONTAINERS.lock(): inspect live process slots and CR3 page counts.
     let remaining_slots = collect_container_slots(cid);
+    if remaining_slots.is_empty() {
+        crate::vfs::links::unmount_runtime(cid);
+    }
     let (total_used, peak, pids) =
         container_cgroup::reconcile_usage(cid, || live_container_usage(cid));
     let mut reg = CONTAINERS.lock();
@@ -144,6 +147,9 @@ pub fn refresh_all_containers() {
     for cid in active_ids {
         // Compute live usage strictly OUTSIDE CONTAINERS.lock() (L12-29 lock order).
         let remaining_slots = collect_container_slots(cid);
+        if remaining_slots.is_empty() {
+            crate::vfs::links::unmount_runtime(cid);
+        }
         let (total_used, peak, pids) =
             container_cgroup::reconcile_usage(cid, || live_container_usage(cid));
         let mut reg = CONTAINERS.lock();

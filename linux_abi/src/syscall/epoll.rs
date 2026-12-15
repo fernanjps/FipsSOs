@@ -297,11 +297,11 @@ fn epoll_once(frame: &TrapFrame, has_sigmask: bool) -> SyscallAction {
         && earliest_timer_ns.is_some_and(|ns| ns <= ostd::time::monotonic_ns())
     {
         // A watched timerfd expired right during scan; re-scan immediately without sleeping.
-        let (rc2, _) = scan_epoll(frame.rdi, frame.rsi, frame.rdx as i32);
+        let (rc2, next) = scan_epoll(frame.rdi, frame.rsi, frame.rdx as i32);
         if rc2 < 0 {
             SyscallAction::Continue(rc2 as u64)
         } else {
-            finish_poll_with_timer(rc2 as u64, timeout, deadline, epoch, None)
+            finish_poll_with_timer(rc2 as u64, timeout, deadline, epoch, next)
         }
     } else {
         finish_poll_with_timer(rc as u64, timeout, deadline, epoch, earliest_timer_ns)
@@ -356,7 +356,9 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
     let mut stale_keys: Vec<WatchKey> = Vec::new();
     let mut next_cursor = start_cursor;
     let mut earliest_timer_ns: Option<u64> = None;
+    let mut needs_polling = false;
     for (index, (key @ (fd, desc_id, source), revision)) in snapshot.into_iter().enumerate() {
+        needs_polling |= matches!(source, WatchSource::Descriptor | WatchSource::Socket(_) | WatchSource::Input(_));
         let probed_opt = match source {
             WatchSource::Descriptor => poll_fd_checked(slot, fd, Some(desc_id), 0),
             WatchSource::Socket(sid) => Some(ostd::net::socket_poll_readiness(sid)),
@@ -383,7 +385,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
             let Some(readiness) = file.readiness(slot) else {
                 continue;
             };
-            if readiness.0 == 0 {
+            if readiness.0 == 0 && entry.events & POLLIN != 0 {
                 if let Some(t_ns) = file.next_timer_deadline_ns() {
                     earliest_timer_ns = Some(earliest_timer_ns.map_or(t_ns, |cur| cur.min(t_ns)));
                 }
@@ -446,6 +448,10 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
         return (ready.len() as i64, None);
     }
 
+    if needs_polling {
+        let tick = ostd::time::monotonic_ns().saturating_add(10_000_000);
+        earliest_timer_ns = Some(earliest_timer_ns.map_or(tick, |ns| ns.min(tick)));
+    }
     (0, earliest_timer_ns)
 }
 
@@ -481,7 +487,7 @@ fn finish_poll_with_timer(
     if let Some(t_ns) = earliest_timer_ns {
         let rem_ns = t_ns.saturating_sub(ostd::time::monotonic_ns());
         let timer_tick = now_tick.saturating_add(rem_ns.div_ceil(10_000_000).max(1));
-        next_probe = next_probe.min(timer_tick);
+        next_probe = deadline.min(timer_tick);
     }
     SyscallAction::Sleep(ostd::scheduler::Sleep::retry_poll(next_probe, epoch, deadline))
 }

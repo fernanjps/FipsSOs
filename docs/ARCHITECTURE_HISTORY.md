@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v9.9.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.0.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v9.9.1)
+## 3. Phase History (v6.0 – v10.0.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -777,6 +777,15 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 - **Verificación, Versión `10.0.0-FipSOs` y Validación `apk` + `git` en `ext2`:**
   - Versión sincronizada a `10.0.0-FipSOs` en kernel, framebuffer, escritorio, Panel Web, instalador y Limine; sonda `/bin/v100_ipc_modern_probe.elf` (condicionada a `WITH_PROBES=1`), pruebas unitarias host `test_v100_host.rs` (`v100_host_san` en `make qa-fast`) y suite E2E `test_v100_ipc_apk_git_disk.py` en QEMU SMP (2 GiB RAM, 512 MiB `ext2`) validando sonda IPC moderna, `apk` + `git clone` persistentes tras reinicio y `e2fsck -fn` limpio con `UsedFr delta = +0` y `QuarantinedFr = 0`.
 
+### FipSOs v10.0.1 — Cierre de auditoría de IPC Linux
+
+- **AF_UNIX.** El registro de `SCM_RIGHTS` rechaza ciclos directos e indirectos, incluidos los hijos pendientes de `accept`. El receptor conserva el mensaje original hasta completar la copia al usuario y publicar todos los descriptores. `MSG_PEEK` duplica referencias, `MSG_CTRUNC` libera el excedente y `MSG_TRUNC` permite consultar la longitud del paquete. Los límites son 4096 bytes de control y 16 descriptores por mensaje.
+- **Memoria compartida.** El seguimiento de `MAP_SHARED` abarca los espacios de direcciones de todos los procesos y separa los tramos afectados por `mprotect`. Un mapa compartido escribible impide añadir `F_SEAL_WRITE` con `EBUSY`. Una vez sellado, solicitar escritura devuelve `EPERM`. La reapertura por `/proc/self/fd` conserva los sellos. El crecimiento de los VMO se carga a la cuota del contenedor.
+- **Contenedores.** Cada contenedor dispone de rutas privadas en RAM para `/dev/shm` y `/run`, incluido `/run/user/0`. Se retiran al salir el último proceso. La prueba de Alpine verifica la separación entre dos ejecuciones sobre la misma raíz `ext2`. En un contenedor limitado a 8 MiB, `v1001_container_ipc` solicita 12 MiB mediante `fallocate` en un `memfd` y en ambas rutas privadas. Exige `ENOMEM`, comprueba el tamaño original y reintenta con una reserva menor.
+- **Eventos.** `epoll_wait` considera el primer vencimiento de los temporizadores armados y el plazo de la llamada, con resolución del tick del planificador. Rearmar un temporizador despierta a los lectores. Las señales bloqueadas actualizan la época de E/S antes de que un hilo pueda quedar dormido y los lectores de `signalfd` observan las señales bloqueadas pendientes del líder.
+- **Validación.** `make qa-fast` incluye `v1001_host_san` con ASan y UBSan y los módulos Rust de producción de `test_v100_host.rs`. La sonda ampliada se empaqueta solo con `WITH_PROBES=1`. Agota los 4096 descriptores y reintenta `recvmsg` tras liberar uno. También verifica la salida por `SIGKILL` con un mapeo activo y un mensaje sin leer. `bash tools/run_qa.sh --v1001` construye las imágenes de distribución y ejecuta ocho suites QEMU SMP. La opción `--v1001-matrix` reutiliza las imágenes de prueba existentes.
+- **Resultados del cierre.** Pasaron 20/20 suites de host y 8/8 suites QEMU SMP en `release` (v100, v913, v912, v911, v910, v96, v88 y v84). Todas registraron `UsedFr delta = +0 frames` y `QuarantinedFr = 0`. El volumen de 512 MiB conservó el paquete de `apk` y el clon de Git tras el reinicio. `e2fsck -fn` devolvió 0. El archivo `initramfs.tar` de `usb-slim` contiene cero sondas.
+
 ---
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
@@ -784,5 +793,5 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 1. **No IOMMU / VT-d DMA Isolation:** `TensorMacBuffer` + `FfiJail::run_tensor_mac` (`ostd/src/ffi_jail.rs`) provides exclusive Rust-borrowed staging buffers and XSAVE64 state save/restore for C FFI calls, but invoked C code and PCIe bus-mastering DMA devices remain inside the Layer 0 Trusted Computing Base (TCB).
 2. **Non-Preemptible SpinLocks in Ring 0:** Kernel subsystems synchronize with IRQ-safe spinlocks (`SpinLockIrqSave`) rather than adaptive sleep mutexes or epoch RCU; lock acquisition never crosses blocking I/O or scheduler yield boundaries.
 3. **No Disk Swap or OOM Eviction.** Pages awaiting a global TLB acknowledgement appear as `QuarantinedFr` in `/proc/meminfo`. The first 256 slots are preallocated. Larger bursts require kernel heap space. Disk swap-out is unavailable.
-4. **`SCM_RIGHTS` Scope:** `sys_sendmsg`/`sys_recvmsg` support `SOL_SOCKET`/`SCM_RIGHTS` FD passing (up to 16 FDs per `cmsg`) exclusively over `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) and reject ancillary control messages on non-`AF_UNIX` sockets with `-EOPNOTSUPP` (`-95`); native capability handle transfer continues to use `SYS_FIPS_CAP = 501`.
+4. **`SCM_RIGHTS` Scope:** `sys_sendmsg`/`sys_recvmsg` support `SOL_SOCKET`/`SCM_RIGHTS` FD passing (up to 16 FDs per message) exclusively over `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) and reject ancillary control messages on non-`AF_UNIX` sockets with `-EOPNOTSUPP` (`-95`); native capability handle transfer continues to use `SYS_FIPS_CAP = 501`.
 5. **`aarch64` Multi-Arch Parity:** `ostd/src/arch/aarch64` provides structural compilation parity stubs (`serial`, `syscall`, `topology`, `perf`, `entropy`), while active hardware execution (`MM`, `SMP`, `XSAVE64`, `PCIe/MSI`) targets `x86_64`.

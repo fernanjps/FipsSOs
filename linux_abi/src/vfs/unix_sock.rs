@@ -98,6 +98,7 @@ pub(super) struct UnixPacket {
 }
 
 pub(super) struct SideState {
+    pub receiving: bool,
     pub rx_buf: VecDeque<u8>,
     pub rx_read_seq: u64,
     pub rx_write_seq: u64,
@@ -113,6 +114,7 @@ pub(super) struct SideState {
 impl SideState {
     pub(super) fn new() -> Self {
         Self {
+            receiving: false,
             rx_buf: VecDeque::new(),
             rx_read_seq: 0,
             rx_write_seq: 0,
@@ -140,6 +142,7 @@ impl SideState {
 }
 
 pub(super) struct UnixPair {
+    pub ids: [u64; 2],
     pub sock_type: UnixSockType,
     pub side_a: SideState,
     pub side_b: SideState,
@@ -251,15 +254,16 @@ pub fn create_socket(sock_type: u64) -> Result<u64, i64> {
 pub fn create_pair(sock_type: u64) -> Result<(u64, u64), i64> {
     let (kind, nonblock) = parse_sock_type(sock_type)?;
     let cred = UnixCred::current();
+    let id0 = NEXT_UNIX_ID.fetch_add(1, Ordering::Relaxed);
+    let id1 = NEXT_UNIX_ID.fetch_add(1, Ordering::Relaxed);
     let pair = Arc::new(SpinLock::new(UnixPair {
         sock_type: kind,
+        ids: [id0, id1],
         side_a: SideState::new(),
         side_b: SideState::new(),
         cred_a: cred,
         cred_b: cred,
     }));
-    let id0 = NEXT_UNIX_ID.fetch_add(1, Ordering::Relaxed);
-    let id1 = NEXT_UNIX_ID.fetch_add(1, Ordering::Relaxed);
     let mut tbl = UNIX_SOCKETS.lock();
     tbl.insert(
         id0,
@@ -411,14 +415,15 @@ pub fn connect(id: u64, target: UnixAddrKey) -> Result<(), i64> {
         listener.cred
     };
 
+    let server_child_id = NEXT_UNIX_ID.fetch_add(1, Ordering::Relaxed);
     let pair = Arc::new(SpinLock::new(UnixPair {
         sock_type: client_type,
+        ids: [id, server_child_id],
         side_a: SideState::new(),
         side_b: SideState::new(),
         cred_a: client_cred,
         cred_b: listener_cred,
     }));
-    let server_child_id = NEXT_UNIX_ID.fetch_add(1, Ordering::Relaxed);
     tbl.insert(
         server_child_id,
         UnixSocketEntry {
@@ -530,7 +535,7 @@ pub fn peer_addr(id: u64) -> Option<UnixAddrKey> {
 }
 
 pub use super::unix_sock_io::{
-    peek, read, read_waitall, recv_msg, requeue_packet_front, send_msg, write, RecvUnixResult,
+    peek, read, read_waitall, recv_msg, send_msg, write, RecvUnixResult,
 };
 pub use super::unix_sock_rights::{
     any_inflight_fd, close, detach_inflight_ids, discard_inflight_ids, poll_mask, poll_readiness,

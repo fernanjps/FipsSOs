@@ -528,7 +528,10 @@ static int test_dev_shm_and_tmpfs_magic(void) {
     return 0;
 }
 
+#include "v1001_ipc_edges.h"
+
 int main(void) {
+    if (ipc_edges(1) != 0) return 1;
     if (test_wayland_wl_shm_and_scm_rights() != 0) return 1;
     if (test_modern_epoll_event_timer_signal() != 0) return 1;
     if (test_dev_shm_and_tmpfs_magic() != 0) return 1;

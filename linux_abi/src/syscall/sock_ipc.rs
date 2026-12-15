@@ -13,7 +13,7 @@ use ostd::mm::validate_user_buffer;
 
 use super::net_sys::{read_ipv4_sockaddr, read_unix_sockaddr};
 use super::unix_cmsg::{
-    deliver_recvmsg_rights, parse_sendmsg_rights, rollback_installed_fds, MSG_TRUNC,
+    deliver_recvmsg_rights, parse_sendmsg_rights, MSG_TRUNC,
 };
 use crate::vfs::{
     get_process_node, install_lowest_process_fd_pair,
@@ -301,7 +301,8 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         return -14;
     }
     if hdr.controllen > 0 {
-        let check_len = usize::try_from(hdr.controllen).unwrap_or(4096).min(4096);
+        if hdr.controllen > super::unix_cmsg::MAX_CONTROL_BYTES as u64 { return -22; }
+        let check_len = hdr.controllen as usize;
         if hdr.control_ptr == 0 || validate_user_buffer(hdr.control_ptr, check_len, true).is_err() {
             return -14; // -EFAULT before consuming message/FDs
         }
@@ -336,6 +337,8 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
     let waitall = (flags & MSG_WAITALL) != 0 && !nonblock && !peek;
 
     let mut msg_flags = 0u32;
+    let mut reservation = None;
+    let mut full_length = None;
     let mut rx_rights: Vec<u64> = Vec::new();
     let mut unix_src: Option<UnixAddrKey> = None;
 
@@ -343,7 +346,9 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         SocketBackend::Unix(uid) => {
             match unix_sock::recv_msg(uid, &mut kbuf, nonblock, peek, waitall, true) {
                 Ok(res) => {
-                    if res.truncated {
+                    reservation = res.reservation;
+                    if res.packet_len > res.bytes {
+                        if flags & u64::from(MSG_TRUNC) != 0 { full_length = Some(res.packet_len); }
                         msg_flags |= MSG_TRUNC;
                     }
                     rx_rights = res.rights_ids;
@@ -426,43 +431,17 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         }
     }
 
-    let (written_clen, installed_fds) = match deliver_recvmsg_rights(
-        slot,
-        rx_rights,
-        hdr.control_ptr,
-        hdr.controllen,
-        flags,
+    if let Err(e) = deliver_recvmsg_rights(
+        slot, &rx_rights, hdr.control_ptr, hdr.controllen, flags,
+        |written, extra| {
+            let mut tail = [0u8; 12];
+            tail[..8].copy_from_slice(&(written as u64).to_le_bytes());
+            tail[8..].copy_from_slice(&(msg_flags | extra).to_le_bytes());
+            write_user_bytes(msg_ptr + 40, &tail).map_err(|_| -14i64)
+        },
     ) {
-        Ok((clen, extra_flags, fds)) => {
-            msg_flags |= extra_flags;
-            (clen as u64, fds)
-        }
-        Err((errno, remaining_ids)) => {
-            if !remaining_ids.is_empty() {
-                let requeued = if !peek && is_unix_pkt {
-                    if let SocketBackend::Unix(uid) = backend {
-                        kbuf.truncate(recvd);
-                        unix_sock::requeue_packet_front(uid, kbuf, remaining_ids.clone(), unix_src)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if !requeued {
-                    unix_sock::discard_inflight_ids(&remaining_ids);
-                }
-            }
-            return errno;
-        }
-    };
-
-    let mut tail = [0u8; 12];
-    tail[0..8].copy_from_slice(&written_clen.to_le_bytes());
-    tail[8..12].copy_from_slice(&msg_flags.to_le_bytes());
-    if write_user_bytes(msg_ptr + 40, &tail).is_err() {
-        rollback_installed_fds(slot, &installed_fds);
-        return -14;
+        return e;
     }
-    copied as i64
+    if let Some(rx) = reservation { rx.commit(); }
+    full_length.unwrap_or(copied) as i64
 }

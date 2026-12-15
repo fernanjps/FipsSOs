@@ -17,14 +17,14 @@ use super::unix_sock::{
 
 static NEXT_INFLIGHT_ID: AtomicU64 = AtomicU64::new(1);
 static INFLIGHT_FD_COUNT: AtomicUsize = AtomicUsize::new(0);
-static INFLIGHT_FDS: SpinLock<BTreeMap<u64, VfsDeviceNode>> = SpinLock::new(BTreeMap::new());
+static INFLIGHT_FDS: SpinLock<BTreeMap<u64, (Option<u64>, VfsDeviceNode)>> = SpinLock::new(BTreeMap::new());
 
 /// Fast-path O(1) check for whether any in-flight `SCM_RIGHTS` descriptor satisfies `pred`.
 pub fn any_inflight_fd<F: Fn(&VfsDeviceNode) -> bool>(pred: F) -> bool {
     if INFLIGHT_FD_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
-    INFLIGHT_FDS.lock().values().any(pred)
+    INFLIGHT_FDS.lock().values().any(|(_, n)| pred(n))
 }
 
 /// Registers cloned `VfsDeviceNode`s as in-flight `SCM_RIGHTS` transfers, retaining manual refs only after reserve succeeds.
@@ -40,11 +40,34 @@ pub fn register_inflight_fds(nodes: Vec<VfsDeviceNode>) -> Result<Vec<u64>, i64>
     let mut tbl = INFLIGHT_FDS.lock();
     for node in nodes {
         let id = NEXT_INFLIGHT_ID.fetch_add(1, Ordering::Relaxed);
-        tbl.insert(id, node);
+        tbl.insert(id, (None, node));
         ids.push(id);
     }
     INFLIGHT_FD_COUNT.store(tbl.len(), Ordering::Release);
     Ok(ids)
+}
+
+/// Reserve all ownership edges atomically before publishing a message. Detach/discard
+/// removes the edges with their IDs. Lock order is socket table, then registry.
+pub(super) fn bind_rights(
+    sockets: &BTreeMap<u64, super::unix_sock::UnixSocketEntry>,
+    receiver: u64,
+    ids: &[u64],
+) -> Result<(), i64> {
+    if ids.is_empty() { return Ok(()); }
+    let mut tbl = INFLIGHT_FDS.lock();
+    let passed: Vec<_> = ids.iter().filter_map(|id| tbl.get(id)?.1.unix_sock_id).collect();
+    if passed.is_empty() { return Ok(()); }
+    let queued = tbl.values().filter_map(|(owner, node)| Some(((*owner)?, node.unix_sock_id?)));
+    let pending = sockets.iter().filter_map(|(&id, entry)| match &entry.role {
+        UnixRole::Listening { pending, .. } => Some(pending.iter().map(move |p| (id, p.0))),
+        _ => None,
+    }).flatten();
+    super::unix_graph::check_transfer(receiver, passed, queued.chain(pending))?;
+    for id in ids {
+        tbl.get_mut(id).ok_or(-9i64)?.0 = Some(receiver);
+    }
+    Ok(())
 }
 
 /// Snapshots in-flight descriptor nodes without removing them (keeping references alive across install).
@@ -55,7 +78,7 @@ pub fn snapshot_inflight_nodes(ids: &[u64]) -> Vec<VfsDeviceNode> {
     let tbl = INFLIGHT_FDS.lock();
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        if let Some(node) = tbl.get(id) {
+        if let Some((_, node)) = tbl.get(id) {
             out.push(node.clone());
         }
     }
@@ -83,7 +106,7 @@ pub fn discard_inflight_ids(ids: &[u64]) {
     {
         let mut tbl = INFLIGHT_FDS.lock();
         for id in ids {
-            if let Some(node) = tbl.remove(id) {
+            if let Some((_, node)) = tbl.remove(id) {
                 nodes.push(node);
             }
         }

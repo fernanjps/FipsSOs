@@ -51,10 +51,9 @@ impl SignalFd {
     #[cfg(not(test))]
     pub fn readiness(&self, slot: u64) -> (u32, [u64; 2]) {
         let mask = self.mask();
-        let pending = ostd::scheduler::peek_pending_signals_for_signalfd(slot, mask);
+        let (pending, epoch) = ostd::scheduler::signalfd_readiness(slot, mask);
         let ev = if pending != 0 { SFD_POLLIN } else { 0 };
-        let ep = ostd::scheduler::signal_delivery_epoch(slot)
-            .wrapping_add(self.mask_epoch.load(Ordering::Acquire));
+        let ep = epoch.wrapping_add(self.mask_epoch.load(Ordering::Acquire));
         (ev, [ep, 0])
     }
 
@@ -63,6 +62,8 @@ impl SignalFd {
         if len < SIGNALFD_SIGINFO_SIZE {
             return -22; // -EINVAL
         }
+        // Exclude concurrent munmap/mprotect between validation and consuming signals.
+        let _vm = crate::vfs::page_cache::lock_vm_operations();
         let max_records = (len / SIGNALFD_SIGINFO_SIZE).min(16);
         let check_bytes = max_records * SIGNALFD_SIGINFO_SIZE;
         if ostd::mm::validate_user_buffer(addr, check_bytes, true).is_err() {
