@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::arch::idt::{timer_ticks, RESCHED_IPI_VECTOR};
 use crate::arch::sigframe::{IrqTrapFrame, UserCpuContext};
 use crate::arch::smp::send_ipi_all_excluding_self;
-use crate::arch::syscall::{read_fs_base_raw, write_fs_base_raw};
+use crate::arch::syscall::{read_fs_base_raw, write_fs_base_raw, write_user_gs_base_raw};
 use crate::sync::SpinLock;
 use super::preempt::{pick_ready_index, AP_RING3_TASKS_RUN, SLOT_CONTEXTS, SMP_RING3_SWITCHES};
 use super::slots::{
@@ -261,9 +261,10 @@ pub fn run_ready_task_on_ap(cpu_id: usize) -> bool {
         super::active_slot_on(cpu_id),
         next_ctx.fs_base,
     );
-    // SAFETY: Setting incoming Ring 3 thread's TLS base on this AP core.
+    // SAFETY: Setting incoming Ring 3 thread's TLS FS/GS base on this AP core.
     unsafe {
         write_fs_base_raw(next_ctx.fs_base);
+        write_user_gs_base_raw(next_ctx.gs_base);
         AP_ENTRY_CTXS[cpu_id.min(MAX_CPUS - 1)].0 = next_ctx;
     }
     AP_RING3_TASKS_RUN.fetch_add(1, Ordering::Relaxed);

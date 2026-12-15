@@ -143,6 +143,7 @@ fn map_user_pages_with_preserve(
 
     // Exclude fork and CoW faults through rollback, including previously mapped leaves.
     let (map_result, retired) = super::page_table::edit_pages(|edits| {
+        edits.reserve(num_pages.saturating_add(num_pages / 512).saturating_add(8))?;
         for i in 0..num_pages {
             let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
             let (frame_paddr, reused_exclusive) =
@@ -321,49 +322,62 @@ fn unmap_user_pages_inner(
     let num_pages = total_aligned_bytes / PAGE_SIZE;
 
     const PTE_HUGE: u64 = 1 << 7;
+    const SPAN_PML4: u64 = 1u64 << 39;
+    const SPAN_PDPT: u64 = 1u64 << 30;
+    const SPAN_PD: u64 = 1u64 << 21;
     let cr3 = active_cr3();
     let pml4_ptr = phys_to_virt(cr3 & PTE_ADDR_MASK) as *mut u64;
     let mut frames_to_free = Vec::new();
+    let flush_each = num_pages <= 32;
 
     with_active_vm_space(|space| {
         let _pages = super::COW_PAGE_LOCK.lock();
-        for i in 0..num_pages {
-            let page_vaddr = page_aligned_start + ((i * PAGE_SIZE) as u64);
+        let mut page_vaddr = page_aligned_start;
+        while page_vaddr < page_aligned_end {
             let pml4_idx = ((page_vaddr >> 39) & 0x1FF) as usize;
             if pml4_idx >= 256 {
-                continue;
+                break;
             }
             let pml4_entry = unsafe { core::ptr::read_volatile(pml4_ptr.add(pml4_idx)) };
             if (pml4_entry & PTE_PRESENT) == 0 {
+                page_vaddr = ((page_vaddr & !(SPAN_PML4 - 1)) + SPAN_PML4).min(page_aligned_end);
                 continue;
             }
             let pdpt_ptr = phys_to_virt(pml4_entry & PTE_ADDR_MASK) as *mut u64;
             let pdpt_entry =
                 unsafe { core::ptr::read_volatile(pdpt_ptr.add(((page_vaddr >> 30) & 0x1FF) as usize)) };
             if (pdpt_entry & PTE_PRESENT) == 0 || (pdpt_entry & PTE_HUGE) != 0 {
+                page_vaddr = ((page_vaddr & !(SPAN_PDPT - 1)) + SPAN_PDPT).min(page_aligned_end);
                 continue;
             }
             let pd_ptr = phys_to_virt(pdpt_entry & PTE_ADDR_MASK) as *mut u64;
             let pd_entry =
                 unsafe { core::ptr::read_volatile(pd_ptr.add(((page_vaddr >> 21) & 0x1FF) as usize)) };
             if (pd_entry & PTE_PRESENT) == 0 || (pd_entry & PTE_HUGE) != 0 {
+                page_vaddr = ((page_vaddr & !(SPAN_PD - 1)) + SPAN_PD).min(page_aligned_end);
                 continue;
             }
             let pt_ptr = phys_to_virt(pd_entry & PTE_ADDR_MASK) as *mut u64;
-            let pt_idx = ((page_vaddr >> 12) & 0x1FF) as usize;
-            let pt_entry = unsafe { AtomicU64::from_ptr(pt_ptr.add(pt_idx)) }
-                .swap(0, Ordering::AcqRel);
-            if (pt_entry & (PTE_PRESENT | PTE_PROT_NONE)) != 0 {
-                if (pt_entry & super::PTE_DIRTY) != 0 {
-                    if let Some(dirty) = dirty.as_mut() {
-                        dirty.push(page_vaddr);
+            let pt_end = ((page_vaddr & !(SPAN_PD - 1)) + SPAN_PD).min(page_aligned_end);
+            while page_vaddr < pt_end {
+                let pt_idx = ((page_vaddr >> 12) & 0x1FF) as usize;
+                let pt_entry = unsafe { AtomicU64::from_ptr(pt_ptr.add(pt_idx)) }
+                    .swap(0, Ordering::AcqRel);
+                if (pt_entry & (PTE_PRESENT | PTE_PROT_NONE)) != 0 {
+                    if (pt_entry & super::PTE_DIRTY) != 0 {
+                        if let Some(dirty) = dirty.as_mut() {
+                            dirty.push(page_vaddr);
+                        }
+                    }
+                    let leaf_frame = pt_entry & PTE_ADDR_MASK;
+                    if flush_each {
+                        tlb::flush_local_page(page_vaddr);
+                    }
+                    if leaf_frame != 0 && (pt_entry & PTE_MMIO) == 0 {
+                        frames_to_free.push(leaf_frame);
                     }
                 }
-                let leaf_frame = pt_entry & PTE_ADDR_MASK;
-                tlb::flush_local_page(page_vaddr);
-                if leaf_frame != 0 && (pt_entry & PTE_MMIO) == 0 {
-                    frames_to_free.push(leaf_frame);
-                }
+                page_vaddr += PAGE_SIZE as u64;
             }
         }
         space.unmap_regions(page_aligned_start, total_aligned_bytes);
@@ -445,27 +459,40 @@ pub fn protect_user_segment(
     let cr3 = active_cr3();
     let mut replaced_cow_frames: Vec<PhysAddr> = Vec::new();
     let mut cow_oom = false;
+    let flush_each = num_pages <= 32;
 
     let check_res: Result<(), &'static str> = {
         let _pages = super::COW_PAGE_LOCK.lock();
-        let addresses = (0..num_pages).map(|i| page_aligned_start + (i * PAGE_SIZE) as u64);
         let mut res = Ok(());
-        for addr in addresses.clone() {
+        let mut addr = page_aligned_start;
+        while addr < page_aligned_end {
             if let Err(e) =
                 unsafe { super::page_table::check_user_page_protection(cr3, addr, writable, executable) }
             {
-                if !effective_readable
-                    && lazy_prot_none_ranges.iter().any(|&(s, e)| addr >= s && addr < e)
-                {
-                    continue;
+                if !effective_readable {
+                    if let Some(&(_, r_end)) =
+                        lazy_prot_none_ranges.iter().find(|&&(s, e)| addr >= s && addr < e)
+                    {
+                        let skip_end = r_end.min(page_aligned_end);
+                        if unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, addr) }.is_none() {
+                            const SPAN_PD: u64 = 1u64 << 21;
+                            let next_pd = (addr & !(SPAN_PD - 1)) + SPAN_PD;
+                            addr = next_pd.min(skip_end);
+                            continue;
+                        }
+                        addr += PAGE_SIZE as u64;
+                        continue;
+                    }
                 }
                 res = Err(e);
                 break;
             }
+            addr += PAGE_SIZE as u64;
         }
         if res.is_ok() && writable {
-            for addr in addresses.clone() {
-                match super::cow_fault::break_private_cow_for_mprotect_locked(cr3, addr) {
+            let mut waddr = page_aligned_start;
+            while waddr < page_aligned_end {
+                match super::cow_fault::break_private_cow_for_mprotect_locked(cr3, waddr) {
                     Some(super::cow_fault::CowChange::Replaced(old_frame)) => {
                         replaced_cow_frames.push(old_frame);
                     }
@@ -475,25 +502,35 @@ pub fn protect_user_segment(
                         break;
                     }
                 }
+                waddr += PAGE_SIZE as u64;
             }
         }
         if res.is_ok() && !cow_oom {
-            for addr in addresses {
-                if !effective_readable
-                    && unsafe { lookup_existing_user_4k_leaf(addr) }.is_none()
-                {
-                    continue;
+            let mut paddr = page_aligned_start;
+            while paddr < page_aligned_end {
+                if !effective_readable {
+                    if unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, paddr) }.is_none() {
+                        const SPAN_PD: u64 = 1u64 << 21;
+                        paddr = ((paddr & !(SPAN_PD - 1)) + SPAN_PD).min(page_aligned_end);
+                        continue;
+                    }
+                    if unsafe { lookup_existing_user_4k_leaf(paddr) }.is_none() {
+                        paddr += PAGE_SIZE as u64;
+                        continue;
+                    }
                 }
                 // SAFETY: Verified all leaves and resolved private CoW under the same lock.
                 unsafe {
                     super::page_table::protect_user_4k_page(
                         cr3,
-                        addr,
+                        paddr,
                         effective_readable,
                         writable,
                         executable,
+                        flush_each,
                     );
                 }
+                paddr += PAGE_SIZE as u64;
             }
         }
         res

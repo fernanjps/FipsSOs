@@ -75,8 +75,8 @@ impl From<DmaError> for VmoError {
 
 /// Defensive lower bound for dynamic paged-frame VMO limit (16 MiB).
 pub const MIN_PAGED_VMO_BYTES: usize = 16 * 1024 * 1024;
-/// Defensive upper cap per single paged-frame VMO allocation (256 MiB).
-pub const MAX_PAGED_VMO_BYTES: usize = 256 * 1024 * 1024;
+/// Defensive upper cap per single paged-frame VMO allocation (512 MiB; still clamped by RAM/2).
+pub const MAX_PAGED_VMO_BYTES: usize = 512 * 1024 * 1024;
 
 /// Computes the dynamic paged-frame VMO byte cap scaled to available physical RAM (`L0-10`).
 pub fn max_paged_vmo_bytes() -> usize {

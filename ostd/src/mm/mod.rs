@@ -50,7 +50,7 @@ static MM_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 fn select_initial_heap_bytes(free_bytes: usize) -> usize {
     let mib = 1024 * 1024;
-    if free_bytes >= 4096 * mib {
+    if free_bytes >= 3072 * mib {
         64 * mib
     } else if free_bytes >= 1024 * mib {
         32 * mib
@@ -75,7 +75,7 @@ pub fn init(hhdm_offset: u64, memory_map: &[&Entry]) {
 
     // 2. Dynamically scale and allocate contiguous frames for the initial Kernel Heap via HHDM
     let desired_heap = select_initial_heap_bytes(initial_stats.free_bytes());
-    let candidates = [desired_heap, 16 * 1024 * 1024, KERNEL_HEAP_SIZE, 4 * 1024 * 1024];
+    let candidates = [desired_heap, 32 * 1024 * 1024, 16 * 1024 * 1024, KERNEL_HEAP_SIZE, 4 * 1024 * 1024];
     let mut allocated_heap: Option<(PhysAddr, usize)> = None;
     for &bytes in &candidates {
         if bytes <= desired_heap {

@@ -14,13 +14,15 @@ pub use super::exec_stack::{
 };
 pub use super::sigframe::{IrqTrapFrame, UserCpuContext};
 pub(crate) use super::user_ctx::{
-    enter_ap_ring3, exit_ap_usermode, read_fs_base_raw, set_user_fs_base, write_fs_base_raw,
+    enter_ap_ring3, exit_ap_usermode, read_fs_base_raw, set_user_fs_base, set_user_gs_base,
+    write_fs_base_raw, write_user_gs_base_raw,
 };
 pub use super::user_ctx::{
-    enter_ring3_at, enter_ring3_sysv, get_user_fs_base, init, init_core, is_percpu_gs_ready,
-    read_user_bytes, set_user_fs_base_checked, write_user_bytes, CpuLocal, MSR_IA32_EFER,
-    MSR_IA32_FMASK, MSR_IA32_FS_BASE, MSR_IA32_GS_BASE, MSR_IA32_KERNEL_GS_BASE, MSR_IA32_LSTAR,
-    MSR_IA32_STAR, USER_CODE_BASE_VADDR, USER_STACK_BASE_VADDR, USER_STACK_PAGES,
+    enter_ring3_at, enter_ring3_sysv, get_user_fs_base, get_user_gs_base, init, init_core,
+    is_percpu_gs_ready, read_user_bytes, set_user_fs_base_checked, set_user_gs_base_checked,
+    write_user_bytes, CpuLocal, MSR_IA32_EFER, MSR_IA32_FMASK, MSR_IA32_FS_BASE, MSR_IA32_GS_BASE,
+    MSR_IA32_KERNEL_GS_BASE, MSR_IA32_LSTAR, MSR_IA32_STAR, USER_CODE_BASE_VADDR,
+    USER_STACK_BASE_VADDR, USER_STACK_PAGES,
 };
 use super::user_ctx::{
     read_saved_kernel_rsp, set_next_user_ctx, set_user_exit_code,
@@ -52,9 +54,10 @@ fn prepare_iretq_context(cpu_idx: usize, cr3_phys: u64, ctx: UserCpuContext) -> 
     crate::scheduler::signals::exit_if_fatal(ctx.tf.rip);
     let active_slot = crate::scheduler::active_slot_on(cpu_idx);
     super::exec_stack::record_slot_fs_base(active_slot, ctx.fs_base);
-    // SAFETY: Updating MSR_IA32_FS_BASE and per-CPU static `NEXT_USER_CTXS[cpu_idx]`.
+    // SAFETY: Updating MSR_IA32_FS_BASE, shadow GS base, and per-CPU static `NEXT_USER_CTXS[cpu_idx]`.
     unsafe {
         write_fs_base_raw(ctx.fs_base);
+        write_user_gs_base_raw(ctx.gs_base);
     }
     set_next_user_ctx(cpu_idx, ctx);
     2
@@ -71,6 +74,15 @@ pub fn recover_from_user_fault(fault_rip: u64, fault_addr: u64, signal_exit_code
         "[USER FAULT RECOVERY] Proceso Anillo 3 abortado con senal {} en RIP={:#x}, CR2={:#x} -> Kernel intacto (Total={})",
         signal_exit_code, fault_rip, fault_addr, count
     );
+    let mut code = [0u8; 32];
+    if fault_rip >= 16 && read_user_bytes(fault_rip - 16, &mut code).is_ok() {
+        crate::early_println!(
+            "[USER FAULT CODE] pid={} rip-16={:02x?} rip+0={:02x?}",
+            crate::scheduler::active_pid(),
+            &code[0..16],
+            &code[16..32]
+        );
+    }
     crate::fb_println!(
         "[USER FAULT RECOVERY] Anillo 3 abortado (Sig={}, RIP={:#x}, CR2={:#x}) -> Kernel intacto",
         signal_exit_code, fault_rip, fault_addr
@@ -135,6 +147,7 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
         crate::scheduler::set_slot_blocked(parent_ctx.parent_slot, false);
         parent_ctx.fpu_state.restore();
         set_user_fs_base(parent_ctx.user_fs_base);
+        set_user_gs_base(parent_ctx.user_gs_base);
         // SAFETY: Resuming saved Ring 3 parent `TrapFrame` after restoring its kernel stack pointer.
         unsafe {
             write_saved_kernel_rsp(parent_ctx.saved_kernel_rsp);
@@ -210,6 +223,7 @@ struct SavedParentContext {
     saved_kernel_rsp: u64,
     parent_cr3: u64,
     user_fs_base: u64,
+    user_gs_base: u64,
     parent_slot: u64,
 }
 
@@ -307,6 +321,7 @@ pub extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
             // SAFETY: Reading `CpuLocal.saved_kernel_rsp` on the executing CPU.
             let parent_kernel_rsp = unsafe { read_saved_kernel_rsp() };
             let parent_fs_base = get_user_fs_base();
+            let parent_gs_base = get_user_gs_base();
             let parent_slot = crate::scheduler::stacked_parent_slot();
             let mut parent_ctx = Box::new(SavedParentContext {
                 fpu_state: FpuState::new(),
@@ -314,12 +329,14 @@ pub extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 saved_kernel_rsp: parent_kernel_rsp,
                 parent_cr3: parent.phys_addr(),
                 user_fs_base: parent_fs_base,
+                user_gs_base: parent_gs_base,
                 parent_slot,
             });
             parent_ctx.fpu_state.save();
             PARENT_CONTEXT_STACKS[cpu].lock().push(parent_ctx);
             crate::scheduler::set_slot_blocked(parent_slot, true);
             set_user_fs_base(0);
+            set_user_gs_base(0);
             crate::arch::fpu::reset_clean_state();
             super::perf::inc_context_switch();
             *frame = TrapFrame::empty(entry_rip, user_rsp);
@@ -350,6 +367,7 @@ pub extern "C" fn __ostd_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                 frame.rax = (exit_code as i64) as u64;
                 parent_ctx.fpu_state.restore();
                 set_user_fs_base(parent_ctx.user_fs_base);
+                set_user_gs_base(parent_ctx.user_gs_base);
                 super::perf::inc_context_switch();
                 // SAFETY: Restoring parent's `saved_kernel_rsp` before returning to Ring 3.
                 unsafe {

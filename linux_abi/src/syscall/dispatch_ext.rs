@@ -2,9 +2,24 @@
 
 use ostd::arch::syscall::SyscallAction;
 
+use super::gecko_compat::{
+    sys_fadvise64, sys_getpriority, sys_inotify_add_watch, sys_inotify_init1,
+    sys_inotify_rm_watch, sys_ioprio_get, sys_ioprio_set, sys_mlock_range, sys_mlockall,
+    sys_prctl_ext, sys_sched_get_priority_max, sys_sched_get_priority_min, sys_sched_getparam,
+    sys_sched_getscheduler, sys_sched_setaffinity, sys_sched_setparam, sys_sched_setscheduler,
+    sys_setpriority, SYS_CLONE3, SYS_FADVISE64, SYS_GETPRIORITY, SYS_INOTIFY_ADD_WATCH,
+    SYS_INOTIFY_INIT, SYS_INOTIFY_INIT1, SYS_INOTIFY_RM_WATCH, SYS_IOPRIO_GET, SYS_IOPRIO_SET,
+    SYS_IO_URING_SETUP, SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_CREATE_RULESET,
+    SYS_LANDLOCK_RESTRICT_SELF, SYS_LISTMOUNT, SYS_MEMBARRIER, SYS_MLOCK, SYS_MLOCK2,
+    SYS_MLOCKALL, SYS_MUNLOCK, SYS_MUNLOCKALL, SYS_PREADV, SYS_PREADV2, SYS_PWRITEV, SYS_PWRITEV2,
+    SYS_SCHED_GETPARAM, SYS_SCHED_GETSCHEDULER, SYS_SCHED_GET_PRIORITY_MAX,
+    SYS_SCHED_GET_PRIORITY_MIN, SYS_SCHED_SETAFFINITY, SYS_SCHED_SETPARAM,
+    SYS_SCHED_SETSCHEDULER, SYS_SECCOMP, SYS_SETPRIORITY, SYS_STATMOUNT, SYS_WAITID,
+};
+use super::iovec_sys::{sys_preadv, sys_preadv2, sys_pwritev, sys_pwritev2};
 use super::musl_compat::{
     sys_chown_at, sys_faccessat, sys_fchdir, sys_fchown, sys_flock, sys_getresuid,
-    sys_gettimeofday, sys_madvise, sys_mknodat, sys_prctl, sys_setgroups, sys_statx, sys_umask,
+    sys_gettimeofday, sys_madvise, sys_mknodat, sys_setgroups, sys_statx, sys_umask,
     sys_utimensat, SYS_CHOWN, SYS_CLOCK_GETRES, SYS_FACCESSAT2, SYS_FCHDIR, SYS_FCHOWN,
     SYS_FCHOWNAT, SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FLOCK, SYS_FREMOVEXATTR, SYS_FSETXATTR,
     SYS_GETGROUPS, SYS_GETPGID, SYS_GETRESGID, SYS_GETRESUID, SYS_GETRLIMIT, SYS_GETRUSAGE,
@@ -157,7 +172,60 @@ pub fn dispatch_ext_syscall(
             SyscallAction::Continue(sys_faccessat(arg0 as i64, arg1, arg2, arg3) as u64)
         }
         SYS_MADVISE => SyscallAction::Continue(sys_madvise(arg0, arg1 as usize, arg2 as i32) as u64),
-        SYS_PRCTL => SyscallAction::Continue(sys_prctl(arg0, arg1) as u64),
+        SYS_PRCTL => SyscallAction::Continue(sys_prctl_ext(arg0, arg1, arg2, arg3, arg4) as u64),
+        SYS_GETPRIORITY => SyscallAction::Continue(sys_getpriority(arg0, arg1 as i64) as u64),
+        SYS_SETPRIORITY => SyscallAction::Continue(sys_setpriority(arg0, arg1 as i64, arg2 as i64) as u64),
+        SYS_SCHED_SETPARAM => SyscallAction::Continue(sys_sched_setparam(arg0 as i64, arg1) as u64),
+        SYS_SCHED_GETPARAM => SyscallAction::Continue(sys_sched_getparam(arg0 as i64, arg1) as u64),
+        SYS_SCHED_SETSCHEDULER => {
+            SyscallAction::Continue(sys_sched_setscheduler(arg0 as i64, arg1 as i64, arg2) as u64)
+        }
+        SYS_SCHED_GETSCHEDULER => SyscallAction::Continue(sys_sched_getscheduler(arg0 as i64) as u64),
+        SYS_SCHED_GET_PRIORITY_MAX => {
+            SyscallAction::Continue(sys_sched_get_priority_max(arg0 as i64) as u64)
+        }
+        SYS_SCHED_GET_PRIORITY_MIN => {
+            SyscallAction::Continue(sys_sched_get_priority_min(arg0 as i64) as u64)
+        }
+        SYS_SCHED_SETAFFINITY => {
+            SyscallAction::Continue(sys_sched_setaffinity(arg0 as i64, arg1 as usize, arg2) as u64)
+        }
+        SYS_MLOCK | SYS_MUNLOCK => {
+            SyscallAction::Continue(sys_mlock_range(arg0, arg1 as usize, 0) as u64)
+        }
+        SYS_MLOCK2 => SyscallAction::Continue(sys_mlock_range(arg0, arg1 as usize, arg2) as u64),
+        SYS_MLOCKALL => SyscallAction::Continue(sys_mlockall(arg0) as u64),
+        SYS_MUNLOCKALL => SyscallAction::Continue(0),
+        SYS_FADVISE64 => {
+            SyscallAction::Continue(sys_fadvise64(arg0, arg1 as i64, arg2 as i64, arg3) as u64)
+        }
+        SYS_WAITID => super::process::sys_waitid(arg0, arg1, arg2, arg3, arg4),
+        SYS_IOPRIO_SET => {
+            SyscallAction::Continue(sys_ioprio_set(arg0 as i32, arg1 as i32, arg2 as i32) as u64)
+        }
+        SYS_IOPRIO_GET => {
+            SyscallAction::Continue(sys_ioprio_get(arg0 as i32, arg1 as i32) as u64)
+        }
+        SYS_PREADV => {
+            SyscallAction::Continue(sys_preadv(arg0, arg1, arg2, arg3, arg4) as u64)
+        }
+        SYS_PWRITEV => {
+            SyscallAction::Continue(sys_pwritev(arg0, arg1, arg2, arg3, arg4) as u64)
+        }
+        SYS_PREADV2 => {
+            SyscallAction::Continue(sys_preadv2(arg0, arg1, arg2, arg3, arg4, arg5) as u64)
+        }
+        SYS_PWRITEV2 => {
+            SyscallAction::Continue(sys_pwritev2(arg0, arg1, arg2, arg3, arg4, arg5) as u64)
+        }
+        SYS_INOTIFY_INIT => SyscallAction::Continue(sys_inotify_init1(0) as u64),
+        SYS_INOTIFY_INIT1 => SyscallAction::Continue(sys_inotify_init1(arg0) as u64),
+        SYS_INOTIFY_ADD_WATCH => {
+            SyscallAction::Continue(sys_inotify_add_watch(arg0, arg1, arg2) as u64)
+        }
+        SYS_INOTIFY_RM_WATCH => {
+            SyscallAction::Continue(sys_inotify_rm_watch(arg0, arg1 as i32) as u64)
+        }
         SYS_UTIMENSAT => {
             SyscallAction::Continue(sys_utimensat(arg0 as i64, arg1, arg2, arg3) as u64)
         }
@@ -220,7 +288,9 @@ pub fn dispatch_ext_syscall(
         SYS_TKILL => SyscallAction::Continue(sys_tkill(arg0 as i64, arg1) as u64),
         SYS_TGKILL => SyscallAction::Continue(sys_tgkill(arg0 as i64, arg1 as i64, arg2) as u64),
         SYS_GETCPU => SyscallAction::Continue(sys_getcpu(arg0, arg1) as u64),
-        SYS_RSEQ => SyscallAction::Continue((-38i64) as u64),
+        SYS_RSEQ | SYS_CLONE3 | SYS_IO_URING_SETUP | SYS_SECCOMP | SYS_MEMBARRIER
+        | SYS_LANDLOCK_CREATE_RULESET | SYS_LANDLOCK_ADD_RULE | SYS_LANDLOCK_RESTRICT_SELF
+        | SYS_STATMOUNT | SYS_LISTMOUNT => SyscallAction::Continue((-38i64) as u64),
         SYS_FIPS_SANDBOX => SyscallAction::Continue(sys_fips_sandbox(arg0, arg1) as u64),
         _ => return None,
     };

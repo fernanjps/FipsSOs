@@ -39,24 +39,32 @@ pub fn validate_user_buffer(
         return Err("Direccion fuera del espacio Lower-Half de usuario");
     }
 
-    with_active_vm_space(|space| {
-        let mut cursor = user_vaddr;
-        while cursor < end {
-            let reg = space
-                .regions
-                .iter()
-                .find(|r| cursor >= r.start_vaddr && cursor < r.start_vaddr + r.size_bytes as u64)
-                .ok_or("Pagina sin region")?;
+    let mut cursor = user_vaddr;
+    while cursor < end {
+        let step = with_active_vm_space(|space| {
+            let Some(reg) = space.find_region_covering(cursor) else {
+                return Err(None);
+            };
             if !reg.readable {
-                return Err("Pagina sin permiso de lectura (PROT_NONE)");
+                return Err(Some("Pagina sin permiso de lectura (PROT_NONE)"));
             }
             if require_write && !reg.writable {
-                return Err("Pagina sin permiso de escritura");
+                return Err(Some("Pagina sin permiso de escritura"));
             }
-            cursor = reg.start_vaddr + reg.size_bytes as u64;
+            Ok(reg.start_vaddr + reg.size_bytes as u64)
+        });
+        match step {
+            Ok(next) => cursor = next,
+            Err(Some(msg)) => return Err(msg),
+            Err(None) => {
+                if cow_fault::try_grow_user_stack_for_uaccess(cursor) {
+                    continue;
+                }
+                return Err("Pagina sin region");
+            }
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// Safely reads bytes from any mapped Lower-Half User Space buffer into `dst`.

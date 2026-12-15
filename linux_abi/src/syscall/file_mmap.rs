@@ -56,6 +56,7 @@ pub fn try_mmap_regular_file(
         || node.eventfd.is_some()
         || node.timerfd.is_some()
         || node.signalfd.is_some()
+        || node.inotify.is_some()
         || node.epoll_id.is_some()
     {
         return None;
@@ -190,25 +191,60 @@ pub fn try_mmap_regular_file(
     let live_size = live_regular_file_size(node);
     let copy_limit = live_size.saturating_sub(offset).min(len);
     if copy_limit > 0 {
-        let mut reader = node.clone();
-        reader.positional_io(offset);
-        let mut kbuf = vec![0u8; 4096];
+        const MMAP_STREAM_CHUNK: usize = 64 * 1024;
+        let mut kbuf = vec![0u8; copy_limit.min(MMAP_STREAM_CHUNK)];
         let mut done = 0usize;
-        while done < copy_limit {
-            let step = (copy_limit - done).min(kbuf.len());
-            let read_res = GLOBAL_VFS.lock().read_node_vmo(&mut reader, &mut kbuf[..step]);
-            match read_res {
-                Ok(0) => break, // EOF: remaining bytes stay zero-filled
-                Ok(n) => {
-                    if write_user_bytes(mapped_vaddr + done as u64, &kbuf[..n]).is_err() {
-                        let _ = unmap_user_pages(mapped_vaddr, len);
-                        return Some(Err(-14));
+        if let Some(inode) = node.ext2_inode.as_ref() {
+            while done < copy_limit {
+                let step = (copy_limit - done).min(kbuf.len());
+                let file_off = offset + done;
+                let read_res = {
+                    let _coh = crate::vfs::page_cache::lock_io_coherence(
+                        crate::vfs::page_cache::DEV_EXT2,
+                        u64::from(inode.number()),
+                    );
+                    let res = inode.read(file_off, &mut kbuf[..step]);
+                    if let Ok(n) = res {
+                        if n > 0 {
+                            crate::vfs::page_cache::overlay_read_ext2(inode, file_off, &mut kbuf[..n]);
+                        }
                     }
-                    done += n;
+                    res
+                };
+                match read_res {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if write_user_bytes(mapped_vaddr + done as u64, &kbuf[..n]).is_err() {
+                            let _ = unmap_user_pages(mapped_vaddr, len);
+                            return Some(Err(-14));
+                        }
+                        done += n;
+                    }
+                    Err(e) => {
+                        let _ = unmap_user_pages(mapped_vaddr, len);
+                        return Some(Err(e));
+                    }
                 }
-                Err(e) => {
-                    let _ = unmap_user_pages(mapped_vaddr, len);
-                    return Some(Err(e));
+            }
+        } else {
+            let mut reader = node.clone();
+            reader.positional_io(offset);
+            while done < copy_limit {
+                let step = (copy_limit - done).min(kbuf.len());
+                let read_res = GLOBAL_VFS.lock().read_node_vmo(&mut reader, &mut kbuf[..step]);
+                match read_res {
+                    Ok(0) => break, // EOF: remaining bytes stay zero-filled
+                    Ok(n) => {
+                        if write_user_bytes(mapped_vaddr + done as u64, &kbuf[..n]).is_err() {
+                            let _ = unmap_user_pages(mapped_vaddr, len);
+                            return Some(Err(-14));
+                        }
+                        done += n;
+                    }
+                    Err(e) => {
+                        let _ = unmap_user_pages(mapped_vaddr, len);
+                        return Some(Err(e));
+                    }
                 }
             }
         }

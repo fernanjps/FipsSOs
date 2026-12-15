@@ -23,8 +23,8 @@ pub const SHUT_RD: u64 = 0;
 pub const SHUT_WR: u64 = 1;
 pub const SHUT_RDWR: u64 = 2;
 
-pub(super) const UNIX_STREAM_BUF_CAP: usize = 16 * 1024;
-pub(super) const UNIX_MAX_DGRAM_BYTES: usize = 64 * 1024;
+pub(super) const UNIX_STREAM_BUF_CAP: usize = 64 * 1024;
+pub(super) const UNIX_MAX_DGRAM_BYTES: usize = 128 * 1024;
 pub(super) const UNIX_MAX_DGRAM_QUEUE: usize = 64;
 pub(super) const UNIX_RETRY_ERR: i64 = PIPE_RETRY_SENTINEL as i64;
 
@@ -539,6 +539,19 @@ pub fn local_addr(id: u64) -> Option<UnixAddrKey> {
 
 pub fn peer_addr(id: u64) -> Option<UnixAddrKey> {
     UNIX_SOCKETS.lock().get(&id).and_then(|e| e.peer_addr.clone())
+}
+
+pub fn connected_peer_addr(id: u64) -> Result<Option<UnixAddrKey>, i64> {
+    let tbl = UNIX_SOCKETS.lock();
+    let Some(entry) = tbl.get(&id) else {
+        return Err(-9); // -EBADF
+    };
+    match &entry.role {
+        UnixRole::Connected { .. } | UnixRole::Dgram { peer_id: Some(_), .. } => {
+            Ok(entry.peer_addr.clone())
+        }
+        _ => Err(-107), // -ENOTCONN
+    }
 }
 
 pub use super::unix_sock_io::{

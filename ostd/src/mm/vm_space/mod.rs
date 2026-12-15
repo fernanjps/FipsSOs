@@ -111,16 +111,22 @@ impl ProcessVmSpace {
 
     pub(crate) fn overlaps_any_region(&self, start_vaddr: VirtAddr, size_bytes: usize) -> bool {
         let end_vaddr = start_vaddr.saturating_add(size_bytes as u64);
-        self.regions.iter().any(|r| {
-            let r_end = r.start_vaddr.saturating_add(r.size_bytes as u64);
-            r.start_vaddr < end_vaddr && start_vaddr < r_end
-        })
+        let idx = self
+            .regions
+            .partition_point(|r| r.start_vaddr.saturating_add(r.size_bytes as u64) <= start_vaddr);
+        self.regions
+            .get(idx)
+            .is_some_and(|r| r.start_vaddr < end_vaddr)
     }
 
     pub(crate) fn find_region_covering(&self, page_vaddr: VirtAddr) -> Option<UserVmRegion> {
-        self.regions.iter().copied().find(|r| {
-            page_vaddr >= r.start_vaddr && page_vaddr < r.start_vaddr.saturating_add(r.size_bytes as u64)
-        })
+        let idx = self
+            .regions
+            .partition_point(|r| r.start_vaddr.saturating_add(r.size_bytes as u64) <= page_vaddr);
+        self.regions
+            .get(idx)
+            .copied()
+            .filter(|r| page_vaddr >= r.start_vaddr)
     }
 
     pub(crate) fn upsert_region(
@@ -132,13 +138,19 @@ impl ProcessVmSpace {
         executable: bool,
     ) {
         self.unmap_regions(start_vaddr, size_bytes);
-        self.regions.push(UserVmRegion {
-            start_vaddr,
-            size_bytes,
-            readable,
-            writable,
-            executable,
-        });
+        let pos = self
+            .regions
+            .partition_point(|r| r.start_vaddr < start_vaddr);
+        self.regions.insert(
+            pos,
+            UserVmRegion {
+                start_vaddr,
+                size_bytes,
+                readable,
+                writable,
+                executable,
+            },
+        );
     }
 
     pub(crate) fn unmap_regions(&mut self, start_vaddr: VirtAddr, size_bytes: usize) {
@@ -162,7 +174,12 @@ impl ProcessVmSpace {
             region.size_bytes = (start_vaddr - region.start_vaddr) as usize;
             true
         });
-        self.regions.extend(right);
+        if let Some(tail) = right {
+            let pos = self
+                .regions
+                .partition_point(|r| r.start_vaddr < tail.start_vaddr);
+            self.regions.insert(pos, tail);
+        }
         self.vmo_cache.retain(|v| {
             let v_end = v.user_vaddr.saturating_add(v.aligned_size as u64);
             v_end <= start_vaddr || v.user_vaddr >= end_vaddr
@@ -170,38 +187,41 @@ impl ProcessVmSpace {
     }
 
     /// Finds the lowest free virtual gap `[base, base + aligned_size)` in `USER_MMAP_BASE_VADDR..USER_SPACE_MAX_VADDR`
-    /// avoiding collisions with `MAP_FIXED` mappings and reusing gaps freed by `munmap`.
+    /// in a single O(N) scan over sorted `regions`, reusing gaps freed by `munmap`.
     pub(crate) fn find_free_mmap_gap(&mut self, aligned_size: usize) -> Result<VirtAddr, &'static str> {
         let size_u64 = aligned_size as u64;
         if size_u64 == 0 {
             return Err("Tamano virtual cero en find_free_mmap_gap");
         }
         let mut candidate = USER_MMAP_BASE_VADDR;
-        loop {
+        let start_idx = self
+            .regions
+            .partition_point(|r| r.start_vaddr.saturating_add(r.size_bytes as u64) <= candidate);
+        for r in &self.regions[start_idx..] {
             let end = candidate
                 .checked_add(size_u64)
                 .filter(|&e| e <= USER_SPACE_MAX_VADDR)
                 .ok_or("Sin hueco virtual libre en espacio mmap")?;
-            let mut overlap_end: Option<VirtAddr> = None;
-            for r in &self.regions {
-                let r_start = r.start_vaddr;
-                let r_end = r_start.saturating_add(r.size_bytes as u64);
-                if r_start < end && candidate < r_end {
-                    overlap_end = Some(overlap_end.map_or(r_end, |cur| cur.max(r_end)));
-                }
+            if r.start_vaddr >= end {
+                self.next_mmap_vaddr = end;
+                return Ok(candidate);
             }
-            if let Some(next_start) = overlap_end {
+            let r_end = r.start_vaddr.saturating_add(r.size_bytes as u64);
+            if r_end > candidate {
                 let aligned_next =
-                    (next_start.saturating_add((PAGE_SIZE as u64) - 1)) & !((PAGE_SIZE as u64) - 1);
+                    (r_end.saturating_add((PAGE_SIZE as u64) - 1)) & !((PAGE_SIZE as u64) - 1);
                 if aligned_next <= candidate {
                     return Err("Overflow buscando hueco virtual mmap");
                 }
                 candidate = aligned_next;
-            } else {
-                self.next_mmap_vaddr = end;
-                return Ok(candidate);
             }
         }
+        let end = candidate
+            .checked_add(size_u64)
+            .filter(|&e| e <= USER_SPACE_MAX_VADDR)
+            .ok_or("Sin hueco virtual libre en espacio mmap")?;
+        self.next_mmap_vaddr = end;
+        Ok(candidate)
     }
 }
 

@@ -268,6 +268,14 @@ void process_mouse_events() noexcept {
     if (mraw < 0) return;
 
     const MousePacketState ms = unpack_mouse_state(static_cast<uint64_t>(mraw));
+    const int64_t wraw = sys_ioctl(static_cast<uint64_t>(g_ui.mouse_fd), MOUSE_IOCTL_POLL_WHEEL, 0ULL);
+    const int32_t wheel_delta = (wraw >= 0 && wraw <= 256) ? (static_cast<int32_t>(wraw) - 128) : 0;
+    if (wheel_delta != 0) {
+        const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
+        if (wl::wl_server_owns_wid(top_w) && g_ui.wins[top_w].open && !g_ui.wins[top_w].minimized) {
+            wl::wl_server_send_wheel(top_w, ms.x, ms.y, -wheel_delta);
+        }
+    }
     if (ms.event_seq == g_ui.mouse_seq && ms.buttons == g_ui.mouse_btns) return;
 
     const bool left_down  = (ms.buttons & MOUSE_BTN_LEFT) != 0U;
@@ -457,7 +465,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     quick_carousel_init();
     compose_all_to_backbuf();
     flip_full();
-    print_literal("[desktop_ui.elf] FipSOs v10.1.1 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v10.2.0 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -536,7 +544,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     if (g_ui.ctl_fd >= 0)   sys_close(static_cast<uint64_t>(g_ui.ctl_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.1.1:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.2.0:/$\n");
     sys_exit(0);
 }
 

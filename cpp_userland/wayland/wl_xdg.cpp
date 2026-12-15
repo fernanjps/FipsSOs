@@ -48,34 +48,6 @@ void unmap_surface_window(WlSurface& s) noexcept {
 
 } // namespace
 
-void wl_xdg_send_toplevel_configure(WlClient& c, WlSurface& s, int32_t w, int32_t h, bool activated) noexcept {
-    if (s.xdg_toplevel_id == 0U || s.xdg_surface_id == 0U) return;
-    const uint32_t serial = wl_next_serial();
-    s.xdg.configure_sent = true;
-    s.xdg.last_configure_serial = serial;
-
-    uint32_t states[1]{XDG_TOPLEVEL_STATE_ACTIVATED};
-    WlMsgBuilder b{};
-    b.begin(s.xdg_toplevel_id, XDG_TOPLEVEL_EV_CONFIGURE);
-    b.put_i32(w);
-    b.put_i32(h);
-    b.put_array(states, activated ? 4U : 0U);
-    (void)wl_client_queue_msg(c, b);
-
-    b.begin(s.xdg_surface_id, XDG_SURFACE_EV_CONFIGURE);
-    b.put_u32(serial);
-    (void)wl_client_queue_msg(c, b);
-}
-
-void wl_xdg_send_close(WlClient& c, WlSurface& s) noexcept {
-    if (s.xdg_toplevel_id == 0U) return;
-    s.close_sent = true;
-    WlMsgBuilder b{};
-    b.begin(s.xdg_toplevel_id, XDG_TOPLEVEL_EV_CLOSE);
-    (void)wl_client_queue_msg(c, b);
-    (void)wl_client_flush(c);
-}
-
 void wl_compositor_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept {
     WlClient& c = g_wl.clients[cidx];
     uint32_t new_id = 0U;
@@ -187,6 +159,10 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                 wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed frame");
                 return;
             }
+            if (c.frame_count >= kWlMaxClientFrames) {
+                wl_send_error(c, WL_DISPLAY_ID, WL_ERR_NO_MEMORY, "frame callback limit reached");
+                return;
+            }
             if (!wl_add_obj(c, cb_id, WlObjKind::Callback, 1, obj.slot)) {
                 wl_send_error(c, WL_DISPLAY_ID, WL_ERR_INVALID_OBJECT, "invalid frame callback id");
                 return;
@@ -259,16 +235,18 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                             s.wid = wl_alloc_ext_wid();
                         }
                         if (s.wid >= ui::CompositorState::kNativeWinCount) {
-                            const int idx   = s.wid - ui::CompositorState::kNativeWinCount;
-                            const int win_w = ui::clamp_i(buf.width, 64, 1280) + 2;
-                            const int win_h = ui::clamp_i(buf.height, 48, 900) + 35;
+                            const int idx = s.wid - ui::CompositorState::kNativeWinCount;
+                            int max_cw = 1264, max_ch = 704;
+                            wl_compute_max_client_dims(ui::g_ui.screen_w, ui::g_ui.screen_h, max_cw, max_ch);
+                            const int win_w = ui::clamp_i(buf.width, 64, max_cw) + 2;
+                            const int win_h = ui::clamp_i(buf.height, 48, max_ch) + 35;
                             const bool first_map = !s.xdg.mapped || !ui::g_ui.wins[s.wid].open;
                             (void)wl_xdg_commit_buffer(s.xdg, true);
                             if (first_map) {
-                                int wx = 196 + idx * 32;
-                                int wy = 88 + idx * 24;
-                                wx = ui::clamp_i(wx, 12, ui::max_i(12, ui::g_ui.screen_w - win_w - 12));
-                                wy = ui::clamp_i(wy, 12, ui::max_i(12, ui::g_ui.taskbar_y - win_h - 8));
+                                int wx = (win_w >= ui::g_ui.screen_w - 64) ? 8 : (196 + idx * 32);
+                                int wy = (win_h >= ui::g_ui.taskbar_y - 40) ? 8 : (88 + idx * 24);
+                                wx = ui::clamp_i(wx, 8, ui::max_i(8, ui::g_ui.screen_w - win_w - 8));
+                                wy = ui::clamp_i(wy, 8, ui::max_i(8, ui::g_ui.taskbar_y - win_h - 6));
                                 ui::g_ui.wins[s.wid] = ui::FloatingWindow{
                                     s.wid, wx, wy, win_w, win_h, true, false,
                                     0x38BDF8U, s.title, ui::g_ui.current_ws
@@ -303,6 +281,10 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                                 fw.x = ui::clamp_i(fw.x, 8, ui::max_i(8, ui::g_ui.screen_w - fw.w - 8));
                                 fw.y = ui::clamp_i(fw.y, 8, ui::max_i(8, ui::g_ui.taskbar_y - fw.h - 6));
                             }
+                            if ((buf.width > max_cw || buf.height > max_ch) &&
+                                (s.xdg.last_cfg_w != max_cw || s.xdg.last_cfg_h != max_ch)) {
+                                wl_xdg_send_toplevel_configure(c, s, max_cw, max_ch, true, s.xdg.maximized);
+                            }
                             need_compose = true;
                         }
                     }
@@ -320,59 +302,6 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
     }
 }
 
-void wl_xdg_base_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept {
-    WlClient& c = g_wl.clients[cidx];
-    if (op == XDG_WM_BASE_DESTROY) {
-        if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad xdg_wm_base destroy"); return; }
-        wl_remove_obj(c, obj.id, true);
-        return;
-    }
-    if (op == XDG_WM_BASE_CREATE_POS) {
-        uint32_t pid = 0U;
-        if (!rd.read_u32(pid) || !rd.at_end()) {
-            wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed create_positioner");
-            return;
-        }
-        if (!wl_add_obj(c, pid, WlObjKind::XdgPositioner, obj.version, -1)) {
-            wl_send_error(c, WL_DISPLAY_ID, WL_ERR_INVALID_OBJECT, "duplicate positioner id");
-        }
-        return;
-    }
-    if (op == XDG_WM_BASE_GET_XDG_SURFACE) {
-        uint32_t xid = 0U, sid = 0U;
-        if (!rd.read_u32(xid) || !rd.read_u32(sid) || !rd.at_end()) {
-            wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed get_xdg_surface");
-            return;
-        }
-        const WlObject* so = wl_find_obj(c, sid);
-        if (so == nullptr || so->kind != WlObjKind::Surface ||
-            so->slot < 0 || so->slot >= kWlMaxClientSurfaces || !c.surfaces[so->slot].active) {
-            wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "invalid surface for xdg_surface");
-            return;
-        }
-        WlSurface& s = c.surfaces[so->slot];
-        if (!wl_xdg_bind_surface(s.xdg)) {
-            wl_send_error(c, obj.id, 1U, "surface already has xdg_surface");
-            return;
-        }
-        if (!wl_add_obj(c, xid, WlObjKind::XdgSurface, obj.version, so->slot)) {
-            s.xdg.has_xdg_surface = false;
-            wl_send_error(c, WL_DISPLAY_ID, WL_ERR_INVALID_OBJECT, "duplicate xdg_surface id");
-            return;
-        }
-        s.xdg_surface_id = xid;
-        return;
-    }
-    if (op == XDG_WM_BASE_PONG) {
-        uint32_t serial = 0U;
-        if (!rd.read_u32(serial) || !rd.at_end()) {
-            wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed pong");
-        }
-        return;
-    }
-    wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "unknown xdg_wm_base opcode");
-}
-
 void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept {
     WlClient& c = g_wl.clients[cidx];
     if (obj.slot < 0 || obj.slot >= kWlMaxClientSurfaces || !c.surfaces[obj.slot].active) {
@@ -383,8 +312,8 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
 
     if (op == XDG_SURFACE_DESTROY) {
         if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad xdg_surface destroy"); return; }
-        if (s.xdg_toplevel_id) {
-            wl_send_error(c, obj.id, 6U, "destroy xdg_toplevel first");
+        if (s.xdg_toplevel_id || s.xdg_popup_id) {
+            wl_send_error(c, obj.id, 6U, "destroy xdg role first");
             return;
         }
         unmap_surface_window(s);
@@ -399,8 +328,8 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
             wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed get_toplevel");
             return;
         }
-        if (s.xdg.has_toplevel) {
-            wl_send_error(c, obj.id, 1U, "xdg_surface already has toplevel");
+        if (s.xdg.has_toplevel || s.xdg.has_popup) {
+            wl_send_error(c, obj.id, 1U, "xdg_surface already has role");
             return;
         }
         if (!wl_add_obj(c, tid, WlObjKind::XdgToplevel, obj.version, obj.slot)) {
@@ -409,18 +338,36 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
         }
         s.xdg_toplevel_id = tid;
         s.xdg.has_toplevel = true;
-        wl_xdg_send_toplevel_configure(c, s, 0, 0, true);
+        wl_xdg_send_toplevel_configure(c, s, 0, 0, true, false);
         return;
     }
     if (op == XDG_SURFACE_GET_POPUP) {
-        uint32_t pid = 0U, parent = 0U, pos = 0U;
-        if (!rd.read_u32(pid) || !rd.read_u32(parent) || !rd.read_u32(pos) || !rd.at_end()) {
+        uint32_t pid = 0U, parent = 0U, pos_id = 0U;
+        if (!rd.read_u32(pid) || !rd.read_u32(parent) || !rd.read_u32(pos_id) || !rd.at_end()) {
             wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed get_popup");
             return;
         }
-        if (!wl_add_obj(c, pid, WlObjKind::XdgPopup, obj.version, -1)) {
-            wl_send_error(c, WL_DISPLAY_ID, WL_ERR_INVALID_OBJECT, "duplicate popup id");
+        if (s.xdg.has_toplevel || s.xdg.has_popup) {
+            wl_send_error(c, obj.id, 1U, "xdg_surface already has role");
+            return;
         }
+        const WlObject* po = wl_find_obj(c, pos_id);
+        if (po == nullptr || po->kind != WlObjKind::XdgPositioner ||
+            po->slot < 0 || po->slot >= kWlMaxClientPositioners || !c.positioners[po->slot].active) {
+            wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "invalid positioner for get_popup");
+            return;
+        }
+        if (parent != 0U && !wl_is_obj(c, parent, WlObjKind::XdgSurface)) {
+            wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "invalid parent for get_popup");
+            return;
+        }
+        if (!wl_add_obj(c, pid, WlObjKind::XdgPopup, obj.version, obj.slot)) {
+            wl_send_error(c, WL_DISPLAY_ID, WL_ERR_INVALID_OBJECT, "duplicate popup id");
+            return;
+        }
+        s.xdg_popup_id = pid;
+        s.xdg.has_popup = true;
+        wl_xdg_send_popup_configure(c, s, &c.positioners[po->slot]);
         return;
     }
     if (op == XDG_SURFACE_SET_GEOMETRY) {
@@ -541,15 +488,43 @@ void wl_xdg_toplevel_handle_request(int cidx, const WlObject& obj, uint16_t op,
             return;
         }
 
-        case XDG_TOPLEVEL_SET_MAXIMIZED:
-        case XDG_TOPLEVEL_UNSET_MAXIMIZED:
-        case XDG_TOPLEVEL_UNSET_FULLSCREEN:
-            if (!rd.at_end()) wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad toplevel state");
+        case XDG_TOPLEVEL_SET_MAXIMIZED: {
+            if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad set_maximized"); return; }
+            if (!s.xdg.maximized && s.width > 0 && s.height > 0) {
+                s.xdg.saved_w = s.width;
+                s.xdg.saved_h = s.height;
+            }
+            s.xdg.maximized = true;
+            int max_cw = 1024, max_ch = 640;
+            wl_compute_max_client_dims(ui::g_ui.screen_w, ui::g_ui.screen_h, max_cw, max_ch);
+            wl_xdg_send_toplevel_configure(c, s, max_cw, max_ch, true, true);
             return;
+        }
+
+        case XDG_TOPLEVEL_UNSET_MAXIMIZED:
+        case XDG_TOPLEVEL_UNSET_FULLSCREEN: {
+            if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad toplevel state"); return; }
+            s.xdg.maximized = false;
+            const int rw = s.xdg.saved_w > 0 ? s.xdg.saved_w : 960;
+            const int rh = s.xdg.saved_h > 0 ? s.xdg.saved_h : 620;
+            wl_xdg_send_toplevel_configure(c, s, rw, rh, true, false);
+            return;
+        }
 
         case XDG_TOPLEVEL_SET_FULLSCREEN: {
             uint32_t out = 0U;
-            if (!rd.read_u32(out) || !rd.at_end()) wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad set_fullscreen");
+            if (!rd.read_u32(out) || !rd.at_end()) {
+                wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad set_fullscreen");
+                return;
+            }
+            if (!s.xdg.maximized && s.width > 0 && s.height > 0) {
+                s.xdg.saved_w = s.width;
+                s.xdg.saved_h = s.height;
+            }
+            s.xdg.maximized = true;
+            int max_cw = 1024, max_ch = 640;
+            wl_compute_max_client_dims(ui::g_ui.screen_w, ui::g_ui.screen_h, max_cw, max_ch);
+            wl_xdg_send_toplevel_configure(c, s, max_cw, max_ch, true, true);
             return;
         }
 

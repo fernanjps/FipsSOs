@@ -164,6 +164,7 @@ pub fn check_read_fd_sandbox(node: &crate::vfs::VfsDeviceNode) -> Result<(), i64
         || node.eventfd.is_some()
         || node.timerfd.is_some()
         || node.signalfd.is_some()
+        || node.inotify.is_some()
         || is_console_fd(node)
     {
         return Ok(());
@@ -180,8 +181,10 @@ pub fn check_write_fd_sandbox(node: &crate::vfs::VfsDeviceNode) -> Result<(), i6
         || node.eventfd.is_some()
         || node.timerfd.is_some()
         || node.signalfd.is_some()
+        || node.inotify.is_some()
         || is_console_fd(node)
         || crate::vfs::ext2_io::is_any_virtual_char_dev(&node.path)
+        || crate::vfs::procfs_task::is_writable_proc_file(&node.path)
     {
         return Ok(());
     }

@@ -71,11 +71,15 @@ impl CapabilityVfs {
             };
         }
 
-        if matches!(request, MOUSE_IOCTL_POLL_STATE | MOUSE_IOCTL_STEP_SYNTHETIC) {
+        if matches!(request, MOUSE_IOCTL_POLL_STATE | MOUSE_IOCTL_STEP_SYNTHETIC | MOUSE_IOCTL_POLL_WHEEL) {
             if node.path != PATH_MOUSE0 {
                 return Err(-25);
             }
             check_fb_device_path_sandbox(&node.path)?;
+            if request == MOUSE_IOCTL_POLL_WHEEL {
+                let delta = ostd::arch::mouse::take_wheel_delta().clamp(-128, 127);
+                return Ok((delta + 128) as u64);
+            }
             let obj = self.open_device_obj(node, None)?;
             let vmo = obj.as_vmo().ok_or(-19i64)?;
             return if request == MOUSE_IOCTL_POLL_STATE {

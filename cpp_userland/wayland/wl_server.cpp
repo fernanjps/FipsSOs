@@ -217,8 +217,10 @@ void dispatch_client_msg(int cidx, const WlMsgHeader& hdr, WlMsgReader& rd, bool
             if (hdr.opcode == WL_DDEV_RELEASE) wl_remove_obj(c, obj.id, true);
             return;
         case WlObjKind::XdgPositioner:
+            wl_xdg_positioner_handle_request(cidx, obj, hdr.opcode, rd);
+            return;
         case WlObjKind::XdgPopup:
-            if (hdr.opcode == 0U) wl_remove_obj(c, obj.id, true);
+            wl_xdg_popup_handle_request(cidx, obj, hdr.opcode, rd);
             return;
         default:
             wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "unhandled object kind");
@@ -437,7 +439,7 @@ bool wl_server_poll() noexcept {
             continue;
         }
         if (c.tx_len && !c.disconnecting) continue; // backpressure, retry on next poll
-        for (int r = 0; r < 4 && c.active && !c.disconnecting; ++r) {
+        for (int r = 0; r < 8 && c.active && !c.disconnecting; ++r) {
             const int rc = wl_client_recv(c);
             if (rc < 0) {
                 wl_disconnect_client(ci, "EOF");
@@ -449,7 +451,7 @@ bool wl_server_poll() noexcept {
         if (!c.active) continue;
 
         uint32_t consumed = 0U;
-        for (int m = 0; m < 32 && c.active && !c.disconnecting; ++m) {
+        for (int m = 0; m < 64 && c.active && !c.disconnecting; ++m) {
             WlMsgHeader hdr{};
             const int st = wl_parse_header(c.rx_buf + consumed, c.rx_len - consumed, hdr);
             if (st == 0) break;
@@ -530,7 +532,7 @@ void wl_server_send_configure(int wid, uint16_t new_w, uint16_t new_h) noexcept 
     WlClient& c = g_wl.clients[cidx];
     WlSurface& s = c.surfaces[sidx];
     const bool focused = (ui::g_ui.z_order[ui::CompositorState::kWinCount - 1] == wid);
-    wl_xdg_send_toplevel_configure(c, s, static_cast<int32_t>(new_w), static_cast<int32_t>(new_h), focused);
+    wl_xdg_send_toplevel_configure(c, s, static_cast<int32_t>(new_w), static_cast<int32_t>(new_h), focused, s.xdg.maximized);
     (void)wl_client_flush(c);
 }
 

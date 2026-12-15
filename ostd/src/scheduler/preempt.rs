@@ -6,7 +6,7 @@ use crate::arch::fpu::FpuState;
 use crate::arch::idt::RESCHED_IPI_VECTOR;
 use crate::arch::sigframe::{IrqTrapFrame, UserCpuContext};
 use crate::arch::smp::send_ipi_all_excluding_self;
-use crate::arch::syscall::{read_fs_base_raw, write_fs_base_raw, TrapFrame};
+use crate::arch::syscall::{read_fs_base_raw, write_fs_base_raw, write_user_gs_base_raw, TrapFrame};
 use crate::sync::SpinLock;
 use super::slots::{
     free_reaped_cr3s, reap_orphan_and_bg_zombies, FD_OWNER_SLOTS, IS_THREAD_FLAGS, MAX_PROCESSES,
@@ -382,8 +382,11 @@ pub(super) fn on_timer_preempt_ring3(
     drop(table);
 
     crate::arch::x86_64::exec_stack::record_slot_fs_base(next_slot, next_ctx.fs_base);
-    // SAFETY: Restoring incoming Ring 3 thread's MSR_IA32_FS_BASE in Ring 0.
-    unsafe { write_fs_base_raw(next_ctx.fs_base) };
+    // SAFETY: Restoring incoming Ring 3 thread's MSR_IA32_FS_BASE and shadow GS base in Ring 0.
+    unsafe {
+        write_fs_base_raw(next_ctx.fs_base);
+        write_user_gs_base_raw(next_ctx.gs_base);
+    }
     next_ctx.write_to_irq(tf, fpu_bytes);
 
     SMP_RING3_SWITCHES.fetch_add(1, Ordering::Relaxed);

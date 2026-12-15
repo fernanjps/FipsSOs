@@ -394,10 +394,13 @@ impl CapabilityVfs {
         if node.perf_id.is_some() {
             return Err(-9i64);
         }
+        if let Some(res) = super::procfs_task::try_write_proc_file(&node.path, src) {
+            return res;
+        }
         if node.path == super::devfs_sysfs::PATH_AUDIO {
             return ostd::arch::x86_64::audio::write_audio(src);
         }
-        if super::ext2_io::is_any_virtual_char_dev(&node.path) || crate::ext2::split_ext2_path(&node.path).is_some() {
+        if super::ext2_io::is_any_virtual_char_dev(&node.path) || node.ext2_inode.is_some() {
             return super::ext2_io::write_ext2_node(node, src);
         }
         if super::fat32_io::is_direct_fat32_node(node) {
@@ -484,7 +487,7 @@ impl CapabilityVfs {
         if node.path == super::devfs_sysfs::PATH_AUDIO {
             return ostd::arch::x86_64::audio::read_audio(dst);
         }
-        if super::ext2_io::is_any_virtual_char_dev(&node.path) || crate::ext2::split_ext2_path(&node.path).is_some() {
+        if super::ext2_io::is_any_virtual_char_dev(&node.path) || node.ext2_inode.is_some() {
             return super::ext2_io::read_ext2_node(node, dst);
         }
         if super::fat32_io::is_direct_fat32_node(node) {

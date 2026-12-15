@@ -29,6 +29,7 @@ mod fs_lifecycle;
 pub mod fs_meta;
 mod fs_open;
 pub mod futex_sig;
+pub mod gecko_compat;
 pub mod httpd_bg;
 pub mod iovec_sys;
 pub mod web_panel_api;

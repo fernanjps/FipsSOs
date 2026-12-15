@@ -313,16 +313,28 @@ pub fn read_block(
     block_size: usize,
     dst: &mut [u8],
 ) -> Result<(), &'static str> {
-    if dst.len() < block_size || block_size == 0 || (block_size % BLOCK_SECTOR_SIZE) != 0 {
+    read_blocks_contiguous(span, block_no, 1, block_size, dst)
+}
+
+pub fn read_blocks_contiguous(
+    span: &Ext2PartSpan,
+    start_block: u32,
+    block_count: usize,
+    block_size: usize,
+    dst: &mut [u8],
+) -> Result<(), &'static str> {
+    let total_bytes = block_count.checked_mul(block_size).ok_or("Tamano ext2 overflow")?;
+    if block_count == 0 || dst.len() < total_bytes || block_size == 0 || (block_size % BLOCK_SECTOR_SIZE) != 0 {
         return Err("Buffer o tamano de bloque ext2 invalido");
     }
     let sectors_per_blk = block_size / BLOCK_SECTOR_SIZE;
-    let rel_lba = u64::from(block_no).checked_mul(sectors_per_blk as u64).ok_or("LBA ext2 invalido")?;
+    let total_sectors = block_count.checked_mul(sectors_per_blk).ok_or("Sectores ext2 overflow")?;
+    let rel_lba = u64::from(start_block).checked_mul(sectors_per_blk as u64).ok_or("LBA ext2 invalido")?;
     read_device_sectors_cached(
         span.dev,
-        span.sector_lba(rel_lba, sectors_per_blk)?,
-        sectors_per_blk,
-        &mut dst[..block_size],
+        span.sector_lba(rel_lba, total_sectors)?,
+        total_sectors,
+        &mut dst[..total_bytes],
     )
 }
 

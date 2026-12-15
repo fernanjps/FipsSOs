@@ -333,6 +333,103 @@ pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, rusage_addr: u
     }
 }
 
+/// Linux `sys_waitid` (syscall 247): POSIX/Gecko child process reaping returning `siginfo_t`.
+pub fn sys_waitid(
+    idtype: u64,
+    id: u64,
+    infop_addr: u64,
+    options: u64,
+    rusage_addr: u64,
+) -> SyscallAction {
+    const P_ALL: u64 = 0;
+    const P_PID: u64 = 1;
+    const P_PGID: u64 = 2;
+    const WNOHANG: u64 = 1;
+    const WSTOPPED: u64 = 2;
+    const WEXITED: u64 = 4;
+    const WCONTINUED: u64 = 8;
+    const WNOWAIT: u64 = 0x0100_0000;
+    const VALID_OPTS: u64 = WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT;
+    const SIZEOF_SIGINFO: usize = 128;
+    const SIZEOF_LINUX_RUSAGE: usize = 144;
+
+    if (options & !VALID_OPTS) != 0 || (options & (WEXITED | WSTOPPED | WCONTINUED)) == 0 {
+        return SyscallAction::Continue((-22i64) as u64); // -EINVAL
+    }
+    let target_pid = match idtype {
+        P_ALL => -1i64,
+        P_PID => {
+            if id == 0 || id > i32::MAX as u64 {
+                return SyscallAction::Continue((-22i64) as u64);
+            }
+            id as i64
+        }
+        P_PGID => {
+            if id > i32::MAX as u64 {
+                return SyscallAction::Continue((-22i64) as u64);
+            }
+            if id == 0 { 0 } else { -(id as i64) }
+        }
+        _ => return SyscallAction::Continue((-22i64) as u64),
+    };
+    if infop_addr != 0
+        && ostd::mm::validate_user_buffer(infop_addr, SIZEOF_SIGINFO, true).is_err()
+    {
+        return SyscallAction::Continue((-14i64) as u64); // -EFAULT
+    }
+    if rusage_addr != 0
+        && ostd::mm::validate_user_buffer(rusage_addr, SIZEOF_LINUX_RUSAGE, true).is_err()
+    {
+        return SyscallAction::Continue((-14i64) as u64); // -EFAULT
+    }
+
+    let parent_pid = ostd::scheduler::active_pid();
+    super::fs::reclaim_dead_process_fds();
+    match ostd::scheduler::collect_zombie_child(parent_pid, target_pid) {
+        Ok((collected_pid, wait_status, _collected_slot, _residual_cr3)) => {
+            super::fs::reclaim_dead_process_fds();
+            if infop_addr != 0 {
+                let mut si = [0u8; SIZEOF_SIGINFO];
+                let exited = (wait_status & 0x7f) == 0;
+                let si_code: i32 = if exited { 1 } else { 2 }; // CLD_EXITED / CLD_KILLED
+                let si_status: i32 = if exited {
+                    ((wait_status >> 8) & 0xff) as i32
+                } else {
+                    (wait_status & 0x7f) as i32
+                };
+                si[0..4].copy_from_slice(&17i32.to_le_bytes()); // SIGCHLD
+                si[8..12].copy_from_slice(&si_code.to_le_bytes());
+                si[16..20].copy_from_slice(&(collected_pid as i32).to_le_bytes());
+                si[24..28].copy_from_slice(&si_status.to_le_bytes());
+                if write_user_bytes(infop_addr, &si).is_err() {
+                    return SyscallAction::Continue((-14i64) as u64);
+                }
+            }
+            if rusage_addr != 0 {
+                let zero_ru = [0u8; SIZEOF_LINUX_RUSAGE];
+                if write_user_bytes(rusage_addr, &zero_ru).is_err() {
+                    return SyscallAction::Continue((-14i64) as u64);
+                }
+            }
+            SyscallAction::Continue(0)
+        }
+        Err(0) => {
+            if (options & WNOHANG) != 0 {
+                if infop_addr != 0 {
+                    let zero_si = [0u8; SIZEOF_SIGINFO];
+                    if write_user_bytes(infop_addr, &zero_si).is_err() {
+                        return SyscallAction::Continue((-14i64) as u64);
+                    }
+                }
+                return SyscallAction::Continue(0);
+            }
+            let deadline = ostd::arch::idt::timer_ticks().saturating_add(5);
+            SyscallAction::Sleep(ostd::scheduler::Sleep::wait_child(deadline))
+        }
+        Err(errno) => SyscallAction::Continue((errno as i64) as u64),
+    }
+}
+
 /// Linux `sys_sched_yield` (syscall 24): voluntarily yields the active thread's CPU quantum
 /// to the preemptive Round-Robin scheduler and `simd-worker`.
 pub fn sys_sched_yield(user_rip: u64, user_rsp: u64) -> i64 {

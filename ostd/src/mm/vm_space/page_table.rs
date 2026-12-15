@@ -16,6 +16,10 @@ struct Edit {
 pub(super) struct PageEdits(Vec<Edit>);
 
 impl PageEdits {
+    pub(super) fn reserve(&mut self, additional: usize) -> Result<(), &'static str> {
+        self.0.try_reserve(additional).map_err(|_| "Sin memoria para registrar mapeo")
+    }
+
     /// Journal removal too, so a failed fixed move restores the destination.
     pub(super) fn clear_leaf(&mut self, cr3: PhysAddr, va: VirtAddr) -> Result<(), &'static str> {
         let Some(ptr) = (unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, va) }) else {
@@ -174,13 +178,16 @@ pub(super) unsafe fn map_user_4k_page_with_flags(
         on_commit: if reused { 0 } else { previous_frame },
     });
 
-    // SAFETY: Writing leaf PTE and invalidating TLB entry.
+    // SAFETY: Writing leaf PTE; only flush local TLB when replacing a previous mapping
+    // (x86_64 never caches non-present PTEs in the TLB).
     unsafe {
         core::ptr::write_volatile(
             table_ptr.add(pt_idx),
             (frame_paddr & PTE_ADDR_MASK) | leaf_flags,
         );
-        core::arch::asm!("invlpg [{}]", in(reg) user_vaddr, options(nostack, preserves_flags));
+        if previous_frame != 0 {
+            core::arch::asm!("invlpg [{}]", in(reg) user_vaddr, options(nostack, preserves_flags));
+        }
     }
     Ok(())
 }
@@ -217,6 +224,7 @@ pub(super) unsafe fn protect_user_4k_page(
     readable: bool,
     writable: bool,
     executable: bool,
+    flush_local: bool,
 ) {
     const PTE_WRITABLE: u64 = 1 << 1;
     const PTE_USER: u64 = 1 << 2;
@@ -253,5 +261,7 @@ pub(super) unsafe fn protect_user_4k_page(
             Err(actual) => entry = actual,
         }
     }
-    super::tlb::flush_local_page(user_vaddr);
+    if flush_local {
+        super::tlb::flush_local_page(user_vaddr);
+    }
 }

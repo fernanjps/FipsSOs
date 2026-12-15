@@ -246,7 +246,7 @@ void wl_server_send_focus(int wid, bool focused) noexcept {
         cw = c.buffers[s.cur_buf_idx].width;
         ch = c.buffers[s.cur_buf_idx].height;
     }
-    wl_xdg_send_toplevel_configure(c, s, cw, ch, focused);
+    wl_xdg_send_toplevel_configure(c, s, cw, ch, focused, s.xdg.maximized);
 
     if (c.keyboard_id != 0U) {
         if (focused) {
@@ -346,6 +346,41 @@ void wl_server_send_mouse(int wid, uint16_t kind, int mx, int my, uint8_t /*btns
         bb.put_u32(state);
         (void)wl_client_queue_msg(c, bb);
     }
+    send_pointer_frame(c);
+    (void)wl_client_flush(c);
+}
+
+void wl_server_send_wheel(int wid, int mx, int my, int32_t steps) noexcept {
+    if (steps == 0) return;
+    int cidx = -1, sidx = -1;
+    if (!wl_find_wid(wid, cidx, sidx)) return;
+    WlClient& c = g_wl.clients[cidx];
+    if (!c.active || c.disconnecting || c.pointer_id == 0U) return;
+    const ui::FloatingWindow& w = ui::g_ui.wins[wid];
+    const int rx = ui::clamp_i(mx - (w.x + 1), 0, ui::max_i(0, w.w - 3));
+    const int ry = ui::clamp_i(my - (w.y + 34), 0, ui::max_i(0, w.h - 36));
+    ensure_pointer_enter(cidx, sidx, rx, ry);
+
+    const uint32_t now = wl_now_ms();
+    if (c.pointer_ver >= 5U) {
+        WlMsgBuilder sb{};
+        sb.begin(c.pointer_id, WL_POINTER_EV_AXIS_SOURCE);
+        sb.put_u32(WL_POINTER_AXIS_SOURCE_WHEEL);
+        (void)wl_client_queue_msg(c, sb);
+
+        WlMsgBuilder db{};
+        db.begin(c.pointer_id, WL_POINTER_EV_AXIS_DISCRETE);
+        db.put_u32(WL_POINTER_AXIS_VERTICAL);
+        db.put_i32(steps);
+        (void)wl_client_queue_msg(c, db);
+    }
+    WlMsgBuilder ab{};
+    ab.begin(c.pointer_id, WL_POINTER_EV_AXIS);
+    ab.put_u32(now);
+    ab.put_u32(WL_POINTER_AXIS_VERTICAL);
+    ab.put_fixed_px(steps * 15);
+    (void)wl_client_queue_msg(c, ab);
+
     send_pointer_frame(c);
     (void)wl_client_flush(c);
 }

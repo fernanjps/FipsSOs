@@ -53,6 +53,8 @@ impl MouseSnapshot {
 struct MouseState {
     packet: [u8; 3],
     cycle: u8,
+    has_wheel: bool,
+    wheel_accum: i32,
     x: i32,
     y: i32,
     max_x: i32,
@@ -67,6 +69,8 @@ impl MouseState {
         Self {
             packet: [0; 3],
             cycle: 0,
+            has_wheel: false,
+            wheel_accum: 0,
             x: DEFAULT_MOUSE_X,
             y: DEFAULT_MOUSE_Y,
             max_x: DEFAULT_SCREEN_WIDTH - 1,
@@ -100,9 +104,9 @@ impl MouseState {
         }
     }
 
-    /// Processes a single byte from the 3-byte PS/2 mouse packet stream `[flags, dx, dy]`.
-    /// Returns the position, buttons and relative motion when a complete packet commits.
-    fn feed_byte(&mut self, byte: u8) -> Option<(usize, usize, u8, i32, i32)> {
+    /// Processes a single byte from the 3-byte (or 4-byte IntelliMouse) PS/2 mouse packet stream.
+    /// Returns `(x, y, buttons, dx, dy, wheel)` when a complete packet commits.
+    fn feed_byte(&mut self, byte: u8) -> Option<(usize, usize, u8, i32, i32, i8)> {
         match self.cycle {
             0 => {
                 // Bit 3 (0x08) must be 1 in a valid PS/2 byte-0 header; ignore X/Y overflow packets (0xC0)
@@ -117,8 +121,21 @@ impl MouseState {
                 self.cycle = 2;
                 None
             }
-            _ => {
+            2 if self.has_wheel => {
                 self.packet[2] = byte;
+                self.cycle = 3;
+                None
+            }
+            _ => {
+                let wheel: i8 = if self.has_wheel {
+                    // IntelliMouse byte 3: signed 4-bit Z delta (+1 = down, -1 = up); invert to REL_WHEEL (+1 = up).
+                    let z4 = (byte & 0x0F) as i8;
+                    let signed_z = if (z4 & 0x08) != 0 { z4 - 16 } else { z4 };
+                    signed_z.saturating_neg()
+                } else {
+                    self.packet[2] = byte;
+                    0
+                };
                 self.cycle = 0;
 
                 let flags = self.packet[0];
@@ -138,9 +155,12 @@ impl MouseState {
                     self.click_count = self.click_count.wrapping_add(1);
                 }
                 self.buttons = new_buttons;
+                if wheel != 0 {
+                    self.wheel_accum = (self.wheel_accum + i32::from(wheel)).clamp(-128, 127);
+                }
                 self.event_seq = self.event_seq.wrapping_add(1);
 
-                Some((self.x as usize, self.y as usize, self.buttons, dx, -dy_ps2))
+                Some((self.x as usize, self.y as usize, self.buttons, dx, -dy_ps2, wheel))
             }
         }
     }
@@ -205,8 +225,19 @@ pub fn init() {
         wait_ps2_write();
         outb(PS2_DATA_PORT, config);
 
-        // 3. Set Default Mouse Settings (0xD4 -> 0xF6) and Enable Packet Streaming (0xD4 -> 0xF4)
+        // 3. Set Default Mouse Settings (0xD4 -> 0xF6), probe IntelliMouse wheel, and Enable Streaming (0xF4)
         ack_defaults = send_mouse_command(0xF6);
+        let _ = send_mouse_command(0xF3);
+        let _ = send_mouse_command(200);
+        let _ = send_mouse_command(0xF3);
+        let _ = send_mouse_command(100);
+        let _ = send_mouse_command(0xF3);
+        let _ = send_mouse_command(80);
+        let _ = send_mouse_command(0xF2);
+        let mouse_id = if wait_ps2_read() { inb(PS2_DATA_PORT) } else { 0 };
+        if mouse_id == 3 || mouse_id == 4 {
+            MOUSE.lock().has_wheel = true;
+        }
         ack_enable = send_mouse_command(0xF4);
 
         drain_output_buffer();
@@ -234,8 +265,8 @@ pub fn init() {
 /// In text TTY console mode, does not repaint pixel overlays on VRAM to prevent bus contention with typing.
 pub(crate) fn process_packet_byte(byte: u8) {
     let mut mouse = MOUSE.lock();
-    if let Some((x, y, buttons, dx, dy)) = mouse.feed_byte(byte) {
-        let changed = super::input_events::push_mouse_event(dx, dy, 0, buttons);
+    if let Some((x, y, buttons, dx, dy, wheel)) = mouse.feed_byte(byte) {
+        let changed = super::input_events::push_mouse_event(dx, dy, wheel, buttons);
         drop(mouse);
         if changed {
             crate::scheduler::wake_io_waiters();
@@ -282,8 +313,22 @@ pub fn inject_synthetic_mouse_step(dx: i16, dy: i16, buttons: u8) -> MouseSnapsh
     snap
 }
 
+/// Atomically takes the accumulated vertical scroll wheel delta (`+1` = up, `-1` = down)
+/// after draining pending USB HID and PS/2 packets.
+pub fn take_wheel_delta() -> i32 {
+    crate::bus::usb::xhci::poll_xhci_events();
+    super::keyboard::drain_ps2(24);
+    let mut mouse = MOUSE.lock();
+    let delta = mouse.wheel_accum;
+    mouse.wheel_accum = 0;
+    delta
+}
+
 fn inject_relative(dx: i32, dy: i32, wheel: i8, buttons: u8) -> (usize, usize, u8, MouseSnapshot) {
     let mut mouse = MOUSE.lock();
+    if wheel != 0 {
+        mouse.wheel_accum = (mouse.wheel_accum + i32::from(wheel)).clamp(-128, 127);
+    }
     let result = mouse.apply_delta(dx, dy, buttons);
     let changed = super::input_events::push_mouse_event(dx, dy, wheel, result.2);
     drop(mouse);

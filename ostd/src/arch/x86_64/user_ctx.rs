@@ -298,6 +298,8 @@ pub fn enter_ring3_sysv(entry_rip: u64, user_rsp: u64) -> Result<i32, &'static s
     {
         return Err("Invalid Ring 3 entry frame");
     }
+    // SAFETY: Clearing user shadow GS base (MSR_IA32_KERNEL_GS_BASE) before fresh Ring 3 entry.
+    unsafe { write_user_gs_base_raw(0) };
     let exit_code = unsafe { __fipsos_enter_ring3(entry_rip, user_rsp) };
     Ok(exit_code)
 }
@@ -353,5 +355,33 @@ pub fn set_user_fs_base_checked(addr: u64) -> bool {
         return false;
     }
     set_user_fs_base(addr);
+    true
+}
+
+#[inline]
+pub(crate) fn read_user_gs_base_raw() -> u64 {
+    // SAFETY: In Ring 0 after `swapgs`, Ring 3's GS base resides in `MSR_IA32_KERNEL_GS_BASE`.
+    unsafe { rdmsr(MSR_IA32_KERNEL_GS_BASE) }
+}
+
+#[inline]
+pub(crate) unsafe fn write_user_gs_base_raw(addr: u64) {
+    wrmsr(MSR_IA32_KERNEL_GS_BASE, addr);
+}
+
+pub fn get_user_gs_base() -> u64 {
+    read_user_gs_base_raw()
+}
+
+pub(crate) fn set_user_gs_base(addr: u64) {
+    // SAFETY: Updating Ring 3's shadow GS base (`MSR_IA32_KERNEL_GS_BASE`) while in Ring 0.
+    unsafe { write_user_gs_base_raw(addr) };
+}
+
+pub fn set_user_gs_base_checked(addr: u64) -> bool {
+    if !super::exec_stack::is_canonical_user_addr(addr) {
+        return false;
+    }
+    set_user_gs_base(addr);
     true
 }

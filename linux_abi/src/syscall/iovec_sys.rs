@@ -5,9 +5,11 @@
 
 use ostd::arch::syscall::read_user_bytes;
 
+use super::file_pos_io::{sys_pread64, sys_pwrite64};
 use super::{sys_read, sys_write};
 
 const MAX_IOVCNT: u64 = 1024;
+const RWF_SUPPORTED_MASK: u64 = 0x1F; // HIPRI | DSYNC | SYNC | NOWAIT | APPEND
 
 #[inline]
 fn read_iovec_entry(iov_ptr: u64, idx: u64) -> Result<(u64, u64), i64> {
@@ -101,4 +103,119 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         }
     }
     total
+}
+
+fn decode_hilo_offset(pos_l: u64, pos_h: u64) -> i64 {
+    if pos_l == u64::MAX && (pos_h == u64::MAX || pos_h == 0) {
+        return -1;
+    }
+    (((pos_h & 0xFFFF_FFFF) << 32) | (pos_l & 0xFFFF_FFFF)) as i64
+}
+
+/// Linux `sys_preadv` (syscall 295): positional vectored read without moving the FD cursor.
+pub fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64) -> i64 {
+    let base_off = decode_hilo_offset(pos_l, pos_h);
+    if base_off < 0 {
+        return -22; // -EINVAL
+    }
+    if iovcnt == 0 {
+        return 0;
+    }
+    if iovcnt > MAX_IOVCNT {
+        return -22;
+    }
+    if iov_ptr == 0 {
+        return -14;
+    }
+    let mut total: i64 = 0;
+    let mut off = base_off;
+    for i in 0..iovcnt {
+        let (base, len) = match read_iovec_entry(iov_ptr, i) {
+            Ok(v) => v,
+            Err(e) => return if total > 0 { total } else { e },
+        };
+        if len == 0 {
+            continue;
+        }
+        let max_rem = (i64::MAX - total) as u64;
+        if max_rem == 0 {
+            break;
+        }
+        let step_len = len.min(max_rem) as usize;
+        let res = sys_pread64(fd, base, step_len, off);
+        if res < 0 {
+            return if total > 0 { total } else { res };
+        }
+        total = total.saturating_add(res);
+        off = off.saturating_add(res);
+        if (res as usize) < step_len {
+            break;
+        }
+    }
+    total
+}
+
+/// Linux `sys_pwritev` (syscall 296): positional vectored write without moving the FD cursor.
+pub fn sys_pwritev(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64) -> i64 {
+    let base_off = decode_hilo_offset(pos_l, pos_h);
+    if base_off < 0 {
+        return -22; // -EINVAL
+    }
+    if iovcnt == 0 {
+        return 0;
+    }
+    if iovcnt > MAX_IOVCNT {
+        return -22;
+    }
+    if iov_ptr == 0 {
+        return -14;
+    }
+    let mut total: i64 = 0;
+    let mut off = base_off;
+    for i in 0..iovcnt {
+        let (base, len) = match read_iovec_entry(iov_ptr, i) {
+            Ok(v) => v,
+            Err(e) => return if total > 0 { total } else { e },
+        };
+        if len == 0 {
+            continue;
+        }
+        let max_rem = (i64::MAX - total) as u64;
+        if max_rem == 0 {
+            break;
+        }
+        let step_len = len.min(max_rem) as usize;
+        let res = sys_pwrite64(fd, base, step_len, off);
+        if res < 0 {
+            return if total > 0 { total } else { res };
+        }
+        total = total.saturating_add(res);
+        off = off.saturating_add(res);
+        if (res as usize) < step_len {
+            break;
+        }
+    }
+    total
+}
+
+/// Linux `sys_preadv2` (syscall 327): vectored read with optional offset (`-1` = current FD offset).
+pub fn sys_preadv2(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64, flags: u64) -> i64 {
+    if (flags & !RWF_SUPPORTED_MASK) != 0 {
+        return -95; // -EOPNOTSUPP
+    }
+    if decode_hilo_offset(pos_l, pos_h) == -1 {
+        return sys_readv(fd, iov_ptr, iovcnt);
+    }
+    sys_preadv(fd, iov_ptr, iovcnt, pos_l, pos_h)
+}
+
+/// Linux `sys_pwritev2` (syscall 328): vectored write with optional offset (`-1` = current FD offset).
+pub fn sys_pwritev2(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64, flags: u64) -> i64 {
+    if (flags & !RWF_SUPPORTED_MASK) != 0 {
+        return -95; // -EOPNOTSUPP
+    }
+    if decode_hilo_offset(pos_l, pos_h) == -1 {
+        return sys_writev(fd, iov_ptr, iovcnt);
+    }
+    sys_pwritev(fd, iov_ptr, iovcnt, pos_l, pos_h)
 }

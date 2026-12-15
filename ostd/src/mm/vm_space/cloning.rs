@@ -474,11 +474,11 @@ fn walk_user_pages(token: super::VmSpaceToken, mut visit: impl FnMut(u64)) -> us
 }
 
 /// Snapshots contiguous Lower-Half user virtual memory mappings `(start, end, read, write, exec)`
-/// for `/proc/<pid>/maps` (capped at 256 merged ranges).
+/// for `/proc/<pid>/maps` (capped at 2048 merged ranges for heavy dynamic binaries like libxul.so).
 pub fn snapshot_user_vma_ranges(
     token: super::VmSpaceToken,
 ) -> alloc::vec::Vec<(u64, u64, bool, bool, bool)> {
-    const MAX_RANGES: usize = 256;
+    const MAX_RANGES: usize = 2048;
     const PTE_WRITABLE: u64 = 1 << 1;
     const PTE_NX: u64 = 1 << 63;
     let mut ranges: alloc::vec::Vec<(u64, u64, bool, bool, bool)> = alloc::vec::Vec::new();

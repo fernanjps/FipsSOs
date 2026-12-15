@@ -141,18 +141,18 @@ static void test_shm_bounds_and_resize(void) {
     assert(wl_host_validate_shm_buffer(1024, 0, 32, 32, 128, 1U) == 0);
     assert(wl_host_validate_shm_buffer(64 * 1024 * 1024, 0x7FFFFFF0, 32, 32, 128, 1U) == 0);
     assert(wl_host_validate_shm_buffer(64 * 1024 * 1024, 0, 4096, 4096, 0x40000000, 1U) == 0);
-    assert(wl_host_validate_shm_buffer(64 * 1024 * 1024 + 4, 0, 16, 16, 64, 1U) == 0);
+    assert(wl_host_validate_shm_buffer(128 * 1024 * 1024 + 4, 0, 16, 16, 64, 1U) == 0);
 
     assert(wl_host_validate_shm_buffer(84, 4, 4, 2, 64, 1U));
     assert(!wl_host_validate_shm_buffer(83, 4, 4, 2, 64, 1U));
     assert(!wl_host_validate_shm_buffer(4096, 8, 1, 3, INT32_MAX - 3, 1U));
     assert(!wl_host_validate_shm_resize(4096, -1, INT64_MAX));
-    /* Pool resize validation: forbid shrink, forbid > 64 MiB, forbid > fd_size */
+    /* Pool resize validation: forbid shrink, forbid > 128 MiB, forbid > fd_size */
     assert(wl_host_validate_shm_resize(4096, 8192, 8192) == 1);
     assert(wl_host_validate_shm_resize(4096, 4096, 4096) == 1);
     assert(wl_host_validate_shm_resize(8192, 4096, 8192) == 0);
     assert(wl_host_validate_shm_resize(4096, 8192, 4096) == 0);
-    assert(wl_host_validate_shm_resize(4096, 64 * 1024 * 1024 + 4096, 128LL * 1024 * 1024) == 0);
+    assert(wl_host_validate_shm_resize(4096, 128 * 1024 * 1024 + 4096, 256LL * 1024 * 1024) == 0);
 }
 
 static void test_xdg_and_xkb(void) {

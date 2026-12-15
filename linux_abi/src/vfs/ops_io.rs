@@ -40,7 +40,7 @@ impl CapabilityVfs {
         if let Some(res) = super::ext2_io::try_read_virtual_char_dev(&node.path, dst) {
             return res;
         }
-        if crate::ext2::split_ext2_path(&node.path).is_some() {
+        if node.ext2_inode.is_some() {
             return super::ext2_io::read_ext2_node(node, dst);
         }
         if super::fat32_io::is_direct_fat32_node(node) {
@@ -113,10 +113,13 @@ impl CapabilityVfs {
         if !node.is_device && (node.flags & 3) == 0 {
             return Err(-9i64); // -EBADF (O_RDONLY)
         }
+        if let Some(res) = super::procfs_task::try_write_proc_file(&node.path, src) {
+            return res;
+        }
         if super::ext2_io::is_any_virtual_char_dev(&node.path) {
             return Ok(src.len());
         }
-        if crate::ext2::split_ext2_path(&node.path).is_some() {
+        if node.ext2_inode.is_some() {
             return super::ext2_io::write_ext2_node(node, src);
         }
         if super::fat32_io::is_direct_fat32_node(node) {

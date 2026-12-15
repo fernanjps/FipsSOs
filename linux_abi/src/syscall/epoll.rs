@@ -183,6 +183,11 @@ pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: i32, event_ptr: u64) -> i64 {
             WatchSource::SignalFd(Arc::as_ptr(sigfd) as usize),
             Some(WatchFile::SignalFd(Arc::downgrade(sigfd))),
         )
+    } else if let Some(inotify) = node.inotify.as_ref() {
+        (
+            WatchSource::Inotify(Arc::as_ptr(inotify) as usize),
+            Some(WatchFile::Inotify(Arc::downgrade(inotify))),
+        )
     } else if let Some(input) = node.input_file.as_ref() {
         (
             WatchSource::Input(Arc::as_ptr(input) as usize),
@@ -365,6 +370,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
             WatchSource::EventFd(_)
             | WatchSource::TimerFd(_)
             | WatchSource::SignalFd(_)
+            | WatchSource::Inotify(_)
             | WatchSource::Input(_) => Some((0, [0, 0])),
         };
         let Some((raw_probed, epochs_probed)) = probed_opt else {

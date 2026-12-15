@@ -85,6 +85,8 @@ pub fn sys_socket(domain: u64, type_: u64, protocol: u64) -> i64 {
     const AF_UNSPEC: u64 = 0;
     const AF_UNIX: u64 = 1;
     const AF_INET: u64 = 2;
+    const AF_INET6: u64 = 10;
+    const AF_NETLINK: u64 = 16;
     const SOCK_STREAM: u64 = 1;
     const SOCK_DGRAM: u64 = 2;
 
@@ -92,6 +94,9 @@ pub fn sys_socket(domain: u64, type_: u64, protocol: u64) -> i64 {
     let base_type = type_ & 0x0F;
     let nonblock = (type_ & 0x800) != 0;
     let cloexec = (type_ & 0x80000) != 0;
+    if domain == AF_INET6 || domain == AF_NETLINK {
+        return -97; // -EAFNOSUPPORT (clean fallback for IPv6 / netlink interface queries)
+    }
     if domain == AF_UNIX {
         if protocol != 0 {
             return -93; // -EPROTONOSUPPORT
@@ -219,7 +224,10 @@ pub fn sys_getpeername(fd: u64, addr_user_vaddr: u64, addr_len_user: u64) -> i64
                 .map_or_else(|e| e, |()| 0)
         }
         Ok(SocketBackend::Unix(uid)) => {
-            let addr = unix_sock::peer_addr(uid);
+            let addr = match unix_sock::connected_peer_addr(uid) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
             SocketOutput::new(addr_user_vaddr, addr_len_user, 110)
                 .and_then(|out| out.write_sockaddr_un(addr.as_ref()))
                 .map_or_else(|e| e, |()| 0)

@@ -268,7 +268,9 @@ void wl_shm_drop_snapshot(WlSurface& s) noexcept {
 // content, independent of the pool and its object ID.
 bool wl_shm_snapshot(WlClient& c, WlSurface& s, const WlBuffer& buf) noexcept {
     const WlShmPool& pool = c.pools[buf.pool_idx];
-    const int width = ui::min_i(buf.width, 1280), height = ui::min_i(buf.height, 900);
+    int max_cw = 1264, max_ch = 704;
+    wl_compute_max_client_dims(ui::g_ui.screen_w, ui::g_ui.screen_h, max_cw, max_ch);
+    const int width = ui::min_i(buf.width, max_cw), height = ui::min_i(buf.height, max_ch);
     const size_t bytes = static_cast<size_t>(width) * height * 4U;
     if (bytes != s.pixel_bytes) {
         const auto map = wl_sys_mmap(nullptr, bytes, WL_PROT_READ | PROT_WRITE,
@@ -283,11 +285,13 @@ bool wl_shm_snapshot(WlClient& c, WlSurface& s, const WlBuffer& buf) noexcept {
     }
     s.width = width;
     s.height = height;
-    const uint32_t alpha = buf.format == WL_SHM_FORMAT_XRGB8888 ? 0xff000000U : 0U;
+    s.opaque = (buf.format == WL_SHM_FORMAT_XRGB8888);
+    const uint32_t alpha = s.opaque ? 0xff000000U : 0U;
     for (int y = 0; y < height; ++y) {
         const auto* row = reinterpret_cast<const uint32_t*>(
             pool.map_addr + buf.offset + static_cast<size_t>(y) * buf.stride);
-        for (int x = 0; x < width; ++x) s.pixels[y * width + x] = row[x] | alpha;
+        uint32_t* dst = s.pixels + static_cast<size_t>(y) * width;
+        for (int x = 0; x < width; ++x) dst[x] = row[x] | alpha;
     }
     return true;
 }
@@ -319,12 +323,22 @@ void wl_server_draw_window(int wid, bool focused) noexcept {
         const int y1 = ui::min_i(ui::g_ui.screen_h, ui::min_i(cy0 + draw_h, ui::g_ui.clip.y + ui::g_ui.clip.h));
         if (x0 < x1 && y0 < y1) {
             const int fb_stride = ui::g_ui.fb_pitch / 4;
-            for (int py = y0; py < y1; ++py) {
-                const auto* src_row = s.pixels + (py - cy0) * s.width;
-                uint32_t* dst_row = ui::g_ui.backbuf + py * fb_stride;
-                for (int px = x0; px < x1; ++px) {
-                    const uint32_t spx = src_row[px - cx0];
-                    dst_row[px] = premul_blend_px(dst_row[px], spx);
+            if (s.opaque) {
+                for (int py = y0; py < y1; ++py) {
+                    const auto* src_row = s.pixels + (py - cy0) * s.width;
+                    uint32_t* dst_row = ui::g_ui.backbuf + py * fb_stride;
+                    for (int px = x0; px < x1; ++px) {
+                        dst_row[px] = src_row[px - cx0] & 0x00FFFFFFU;
+                    }
+                }
+            } else {
+                for (int py = y0; py < y1; ++py) {
+                    const auto* src_row = s.pixels + (py - cy0) * s.width;
+                    uint32_t* dst_row = ui::g_ui.backbuf + py * fb_stride;
+                    for (int px = x0; px < x1; ++px) {
+                        const uint32_t spx = src_row[px - cx0];
+                        dst_row[px] = premul_blend_px(dst_row[px], spx);
+                    }
                 }
             }
         }

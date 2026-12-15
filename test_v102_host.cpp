@@ -1,0 +1,217 @@
+#include "cpp_userland/wayland/wl_server.hpp"
+#include <cassert>
+#include <cstring>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace fipsos::ui {
+CompositorState g_ui{};
+void focus_window(int wid) noexcept { (void)wid; }
+void set_cstr(char* dst, size_t cap, const char* src) noexcept {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = std::strlen(src);
+    if (n >= cap) n = cap - 1;
+    std::memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+}
+namespace ui = fipsos::ui;
+using namespace fipsos::wl;
+
+static void test_browser_geometry_and_shm_cap() {
+    int mw = 0, mh = 0;
+    wl_compute_max_client_dims(1280, 800, mw, mh);
+    assert(mw == 1264 && mh == 704);
+    assert(mw >= 1024 && mh >= 640);
+
+    wl_compute_max_client_dims(1920, 1080, mw, mh);
+    assert(mw == 1904 && mh == 984);
+
+    wl_compute_max_client_dims(0, 0, mw, mh);
+    assert(mw == 1008 && mh == 672);
+
+    /* Verify 128 MiB SHM pool ceiling accepted for large browser surfaces */
+    assert(wl_validate_shm_buffer(128 * 1024 * 1024, 0, 1024, 640, 4096, WL_SHM_FORMAT_XRGB8888));
+    assert(!wl_validate_shm_buffer(128 * 1024 * 1024 + 4, 0, 16, 16, 64, WL_SHM_FORMAT_XRGB8888));
+    assert(wl_validate_shm_pool_resize(4096, 128 * 1024 * 1024, 128LL * 1024 * 1024));
+    assert(!wl_validate_shm_pool_resize(4096, 128 * 1024 * 1024 + 4096, 256LL * 1024 * 1024));
+}
+
+static void test_positioner_popup_maximize_and_wheel() {
+    int sv[2]{-1, -1};
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) == 0);
+
+    std::memset(&g_wl, 0, sizeof(g_wl));
+    g_wl.listen_fd = -1;
+    g_wl.ptr_client = -1;
+    g_wl.ptr_surf = -1;
+    ui::g_ui.screen_w = 1280;
+    ui::g_ui.screen_h = 800;
+    ui::g_ui.taskbar_y = 740;
+
+    WlClient& c = g_wl.clients[0];
+    WlClient& peer = g_wl.clients[1];
+    c.active = true;
+    c.fd = sv[0];
+    for (auto& p : c.pools) p.fd = -1;
+    peer.active = true;
+    peer.fd = sv[1];
+
+    assert(wl_add_obj(c, WL_DISPLAY_ID, WlObjKind::Display, 1U, -1));
+    assert(wl_add_obj(c, 2U, WlObjKind::Compositor, 4U, -1));
+    assert(wl_add_obj(c, 3U, WlObjKind::XdgWmBase, 3U, -1));
+    assert(wl_add_obj(c, 4U, WlObjKind::Seat, 5U, -1));
+
+    WlMsgReader rd{};
+    bool compose = false;
+
+    /* Create main surface (10) -> xdg_surface (11) -> xdg_toplevel (12) */
+    uint32_t req_surf[] = {0, 0, 10};
+    rd.init(reinterpret_cast<uint8_t*>(req_surf), sizeof(req_surf));
+    wl_compositor_handle_request(0, *wl_find_obj(c, 2U), WL_COMPOSITOR_CREATE_SURFACE, rd);
+
+    uint32_t req_xs[] = {0, 0, 11, 10};
+    rd.init(reinterpret_cast<uint8_t*>(req_xs), sizeof(req_xs));
+    wl_xdg_base_handle_request(0, *wl_find_obj(c, 3U), XDG_WM_BASE_GET_XDG_SURFACE, rd);
+
+    uint32_t req_top[] = {0, 0, 12};
+    rd.init(reinterpret_cast<uint8_t*>(req_top), sizeof(req_top));
+    wl_xdg_surface_handle_request(0, *wl_find_obj(c, 11U), XDG_SURFACE_GET_TOPLEVEL, rd);
+    assert(!c.disconnecting && c.surfaces[0].xdg.has_toplevel);
+
+    /* Maximize -> expects configure (1264, 704) with MAXIMIZED | ACTIVATED states */
+    c.tx_len = 0;
+    c.surfaces[0].width = 960;
+    c.surfaces[0].height = 620;
+    rd.init(nullptr, 8U);
+    wl_xdg_toplevel_handle_request(0, *wl_find_obj(c, 12U), XDG_TOPLEVEL_SET_MAXIMIZED, rd, compose);
+    assert(!c.disconnecting && c.surfaces[0].xdg.maximized);
+    assert(wl_client_flush(c));
+    peer.rx_len = 0;
+    assert(wl_client_recv(peer) == 1);
+    WlMsgHeader h{};
+    assert(wl_parse_header(peer.rx_buf, peer.rx_len, h) == 1);
+    assert(h.obj_id == 12U && h.opcode == XDG_TOPLEVEL_EV_CONFIGURE);
+    rd.init(peer.rx_buf, h.size);
+    int32_t cw = 0, ch = 0;
+    const uint8_t* st_bytes = nullptr;
+    uint32_t st_len = 0U;
+    assert(rd.read_i32(cw) && rd.read_i32(ch) && rd.read_array(st_bytes, st_len) && rd.at_end());
+    assert(cw == 1264 && ch == 704 && st_len == 8U);
+    uint32_t s0 = 0, s1 = 0;
+    std::memcpy(&s0, st_bytes, 4);
+    std::memcpy(&s1, st_bytes + 4, 4);
+    assert(s0 == XDG_TOPLEVEL_STATE_MAXIMIZED && s1 == XDG_TOPLEVEL_STATE_ACTIVATED);
+
+    /* Unset maximized -> restores 960x620 with ACTIVATED only */
+    peer.rx_len = 0;
+    rd.init(nullptr, 8U);
+    wl_xdg_toplevel_handle_request(0, *wl_find_obj(c, 12U), XDG_TOPLEVEL_UNSET_MAXIMIZED, rd, compose);
+    assert(!c.disconnecting && !c.surfaces[0].xdg.maximized);
+    assert(wl_client_flush(c));
+    assert(wl_client_recv(peer) == 1);
+    assert(wl_parse_header(peer.rx_buf, peer.rx_len, h) == 1 && h.obj_id == 12U);
+    rd.init(peer.rx_buf, h.size);
+    assert(rd.read_i32(cw) && rd.read_i32(ch) && rd.read_array(st_bytes, st_len) && rd.at_end());
+    assert(cw == 960 && ch == 620 && st_len == 4U);
+
+    /* Create positioner (20), configure it, create popup surface (21) -> xdg_surface (22) -> xdg_popup (23) */
+    uint32_t req_pos[] = {0, 0, 20};
+    rd.init(reinterpret_cast<uint8_t*>(req_pos), sizeof(req_pos));
+    wl_xdg_base_handle_request(0, *wl_find_obj(c, 3U), XDG_WM_BASE_CREATE_POS, rd);
+    const WlObject pos_obj = *wl_find_obj(c, 20U);
+
+    uint32_t pos_sz[] = {0, 0, 240, 160};
+    rd.init(reinterpret_cast<uint8_t*>(pos_sz), sizeof(pos_sz));
+    wl_xdg_positioner_handle_request(0, pos_obj, XDG_POSITIONER_SET_SIZE, rd);
+    uint32_t pos_anc[] = {0, 0, 10, 20, 40, 30};
+    rd.init(reinterpret_cast<uint8_t*>(pos_anc), sizeof(pos_anc));
+    wl_xdg_positioner_handle_request(0, pos_obj, XDG_POSITIONER_SET_ANCHOR_RECT, rd);
+    uint32_t pos_off[] = {0, 0, 5, 4};
+    rd.init(reinterpret_cast<uint8_t*>(pos_off), sizeof(pos_off));
+    wl_xdg_positioner_handle_request(0, pos_obj, XDG_POSITIONER_SET_OFFSET, rd);
+    assert(!c.disconnecting);
+
+    uint32_t req_psurf[] = {0, 0, 21};
+    rd.init(reinterpret_cast<uint8_t*>(req_psurf), sizeof(req_psurf));
+    wl_compositor_handle_request(0, *wl_find_obj(c, 2U), WL_COMPOSITOR_CREATE_SURFACE, rd);
+    uint32_t req_pxs[] = {0, 0, 22, 21};
+    rd.init(reinterpret_cast<uint8_t*>(req_pxs), sizeof(req_pxs));
+    wl_xdg_base_handle_request(0, *wl_find_obj(c, 3U), XDG_WM_BASE_GET_XDG_SURFACE, rd);
+
+    peer.rx_len = 0;
+    uint32_t req_pop[] = {0, 0, 23, 11, 20};
+    rd.init(reinterpret_cast<uint8_t*>(req_pop), sizeof(req_pop));
+    wl_xdg_surface_handle_request(0, *wl_find_obj(c, 22U), XDG_SURFACE_GET_POPUP, rd);
+    assert(!c.disconnecting && wl_find_obj(c, 23U) != nullptr);
+    assert(wl_client_flush(c));
+    assert(wl_client_recv(peer) == 1);
+    assert(wl_parse_header(peer.rx_buf, peer.rx_len, h) == 1);
+    assert(h.obj_id == 23U && h.opcode == XDG_POPUP_EV_CONFIGURE);
+    rd.init(peer.rx_buf, h.size);
+    int32_t px = 0, py = 0, pw = 0, ph = 0;
+    assert(rd.read_i32(px) && rd.read_i32(py) && rd.read_i32(pw) && rd.read_i32(ph) && rd.at_end());
+    assert(px == 15 && py == 54 && pw == 240 && ph == 160);
+
+    /* Popup grab + reposition + destroy cleanly */
+    uint32_t grab_req[] = {0, 0, 4, 1};
+    rd.init(reinterpret_cast<uint8_t*>(grab_req), sizeof(grab_req));
+    wl_xdg_popup_handle_request(0, *wl_find_obj(c, 23U), XDG_POPUP_GRAB, rd);
+    uint32_t rep_req[] = {0, 0, 20, 77};
+    rd.init(reinterpret_cast<uint8_t*>(rep_req), sizeof(rep_req));
+    wl_xdg_popup_handle_request(0, *wl_find_obj(c, 23U), XDG_POPUP_REPOSITION, rd);
+    rd.init(nullptr, 8U);
+    wl_xdg_popup_handle_request(0, *wl_find_obj(c, 23U), XDG_POPUP_DESTROY, rd);
+    rd.init(nullptr, 8U);
+    wl_xdg_positioner_handle_request(0, pos_obj, XDG_POSITIONER_DESTROY, rd);
+    assert(!c.disconnecting && wl_find_obj(c, 23U) == nullptr && wl_find_obj(c, 20U) == nullptr);
+    assert(wl_client_flush(c));
+    while (wl_client_recv(peer) == 1) peer.rx_len = 0;
+
+    /* Pointer vertical scroll wheel sequence: enter -> axis_source -> axis_discrete -> axis -> frame */
+    c.pointer_id = 30U;
+    c.pointer_ver = 5U;
+    const int wid = ui::CompositorState::kNativeWinCount;
+    ui::g_ui.ext_owner[0] = 2U;
+    ui::g_ui.wins[wid] = ui::FloatingWindow{wid, 100, 50, 962, 655, true, false, 0, "FF", 0};
+    c.surfaces[0].wid = wid;
+    peer.rx_len = 0;
+    wl_server_send_wheel(wid, 300, 250, 2);
+    assert(wl_client_recv(peer) == 1);
+
+    uint32_t off = 0U;
+    int seen_source = 0, seen_discrete = 0, seen_axis = 0, seen_frame = 0;
+    while (off < peer.rx_len) {
+        assert(wl_parse_header(peer.rx_buf + off, peer.rx_len - off, h) == 1);
+        rd.init(peer.rx_buf + off, h.size);
+        if (h.obj_id == 30U && h.opcode == WL_POINTER_EV_AXIS_SOURCE) {
+            uint32_t src = 99U;
+            assert(rd.read_u32(src) && src == WL_POINTER_AXIS_SOURCE_WHEEL);
+            seen_source++;
+        } else if (h.obj_id == 30U && h.opcode == WL_POINTER_EV_AXIS_DISCRETE) {
+            uint32_t ax = 99U;
+            int32_t disc = 0;
+            assert(rd.read_u32(ax) && rd.read_i32(disc) && ax == WL_POINTER_AXIS_VERTICAL && disc == 2);
+            seen_discrete++;
+        } else if (h.obj_id == 30U && h.opcode == WL_POINTER_EV_AXIS) {
+            uint32_t tm = 0U, ax = 99U;
+            int32_t val = 0;
+            assert(rd.read_u32(tm) && rd.read_u32(ax) && rd.read_i32(val));
+            assert(ax == WL_POINTER_AXIS_VERTICAL && val == 30 * 256);
+            seen_axis++;
+        } else if (h.obj_id == 30U && h.opcode == WL_POINTER_EV_FRAME) {
+            seen_frame++;
+        }
+        off += h.size;
+    }
+    assert(seen_source == 1 && seen_discrete == 1 && seen_axis == 1 && seen_frame == 1);
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
+extern "C" void wl_v102_host_tests(void) {
+    test_browser_geometry_and_shm_cap();
+    test_positioner_popup_maximize_and_wheel();
+}

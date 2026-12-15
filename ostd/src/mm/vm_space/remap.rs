@@ -38,14 +38,17 @@ pub fn has_user_mapping_overlap(vaddr: VirtAddr, len: usize) -> bool {
             return true;
         }
         let _pages = COW_PAGE_LOCK.lock();
-        let num_pages = aligned_size / PAGE_SIZE;
-        for i in 0..num_pages {
-            let va = vaddr + (i * PAGE_SIZE) as u64;
+        const SPAN_PD: u64 = 1u64 << 21;
+        let mut va = vaddr;
+        while va < end {
             if let Some(ptr) = unsafe { lookup_user_leaf_pte_mut(cr3, va) } {
                 let leaf = unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire);
                 if (leaf & (PTE_PRESENT | PTE_PROT_NONE)) != 0 {
                     return true;
                 }
+                va += PAGE_SIZE as u64;
+            } else {
+                va = ((va & !(SPAN_PD - 1)) + SPAN_PD).min(end);
             }
         }
         false
@@ -160,27 +163,33 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
 
     let cr3 = active_cr3();
     let num_pages = aligned_size / PAGE_SIZE;
+    let end = addr + aligned_size as u64;
     let mut retired_frames: Vec<PhysAddr> = Vec::new();
     let mut oom = false;
 
     {
+        const SPAN_PD: u64 = 1u64 << 21;
         let _pages = COW_PAGE_LOCK.lock();
-        for i in 0..num_pages {
-            let va = addr + (i * PAGE_SIZE) as u64;
+        let mut va = addr;
+        while va < end {
             let Some(ptr) = (unsafe { lookup_user_leaf_pte_mut(cr3, va) }) else {
+                va = ((va & !(SPAN_PD - 1)) + SPAN_PD).min(end);
                 continue;
             };
             let atom = unsafe { AtomicU64::from_ptr(ptr) };
             let leaf = atom.load(Ordering::Acquire);
             if (leaf & (PTE_PRESENT | PTE_PROT_NONE)) == 0 {
+                va += PAGE_SIZE as u64;
                 continue;
             }
             // Per Linux semantics, MADV_DONTNEED never zeroes MAP_SHARED or MMIO pages.
             if (leaf & (PTE_SHARED | PTE_MMIO)) != 0 {
+                va += PAGE_SIZE as u64;
                 continue;
             }
             let old_frame = leaf & PTE_ADDR_MASK;
             if old_frame == 0 {
+                va += PAGE_SIZE as u64;
                 continue;
             }
             if (leaf & PTE_COW) != 0 || frame_refcount(old_frame) > 1 {
@@ -206,6 +215,7 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
                     core::ptr::write_bytes(phys_to_virt(old_frame) as *mut u8, 0, PAGE_SIZE);
                 }
             }
+            va += PAGE_SIZE as u64;
         }
     }
 

@@ -24,6 +24,7 @@ pub mod flock;
 pub mod gamepad_dev;
 pub mod input_dev;
 pub mod eventfd;
+pub mod inotify;
 pub mod ioctl;
 mod ioctl_host;
 mod ioctl_media;
@@ -41,6 +42,7 @@ pub mod pipe;
 pub mod proc_meta;
 pub mod procfs_extra;
 pub mod procfs_pid;
+pub mod procfs_task;
 pub mod pty;
 pub mod pty_ldisc;
 pub mod rename;
@@ -310,14 +312,19 @@ impl CapabilityVfs {
                 map_anonymous_user_memory_at(target_vaddr, len, true, false).map_err(|_| -12i64)?;
             let avail = node.file_size.saturating_sub(offset).min(len);
             if avail > 0 {
-                let mut tmp = alloc::vec![0u8; avail];
-                if vmo.read(offset, &mut tmp).is_err() {
-                    let _ = unmap_user_pages(mapped_vaddr, len);
-                    return Err(-22i64);
-                }
-                if write_user_bytes(mapped_vaddr, &tmp).is_err() {
-                    let _ = unmap_user_pages(mapped_vaddr, len);
-                    return Err(-14i64);
+                let mut tmp = alloc::vec![0u8; avail.min(64 * 1024)];
+                let mut done = 0usize;
+                while done < avail {
+                    let step = (avail - done).min(tmp.len());
+                    if vmo.read(offset + done, &mut tmp[..step]).is_err() {
+                        let _ = unmap_user_pages(mapped_vaddr, len);
+                        return Err(-22i64);
+                    }
+                    if write_user_bytes(mapped_vaddr + done as u64, &tmp[..step]).is_err() {
+                        let _ = unmap_user_pages(mapped_vaddr, len);
+                        return Err(-14i64);
+                    }
+                    done += step;
                 }
             }
             if !readable || !writable || executable {

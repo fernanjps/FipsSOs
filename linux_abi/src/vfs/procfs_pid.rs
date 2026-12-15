@@ -43,7 +43,7 @@ pub fn virtual_proc_path(phys_path: &str) -> Option<String> {
     None
 }
 
-fn parse_pid_segment(seg: &str) -> Option<u64> {
+pub(super) fn parse_pid_segment(seg: &str) -> Option<u64> {
     if seg.is_empty()
         || !seg.bytes().all(|b| b.is_ascii_digit())
         || (seg.len() > 1 && seg.starts_with('0'))
@@ -54,7 +54,7 @@ fn parse_pid_segment(seg: &str) -> Option<u64> {
 }
 
 /// Resolves `"self"` or numeric `<pid>` enforcing container isolation (`caller_cid == 0 || target_cid == caller_cid`).
-fn resolve_visible_pid(seg: &str) -> Option<(u64, u64, u64, String)> {
+pub(super) fn resolve_visible_pid(seg: &str) -> Option<(u64, u64, u64, String)> {
     let caller_slot = ostd::scheduler::active_slot();
     let caller_cid = get_process_container_id(caller_slot);
     let visible_parent = |pid: u64| {
@@ -125,6 +125,9 @@ fn format_fd_target(target_slot: u64, fd: u64) -> Option<String> {
     }
     if node.signalfd.is_some() {
         return Some(String::from("anon_inode:[signalfd]"));
+    }
+    if node.inotify.is_some() {
+        return Some(String::from("anon_inode:inotify"));
     }
     if node.epoll_id.is_some() {
         return Some(String::from("anon_inode:[eventpoll]"));
@@ -213,11 +216,11 @@ pub fn try_readlink_proc(phys_path: &str) -> Option<Result<String, i64>> {
 
 // Recheck after reading mutable slot data so a recycled scheduler slot cannot
 // expose the replacement process between pathname lookup and publication.
-fn same_process(seg: &str, slot: u64, pid: u64) -> bool {
+pub(super) fn same_process(seg: &str, slot: u64, pid: u64) -> bool {
     seg == "self" || resolve_visible_pid(seg).is_some_and(|(s, p, _, _)| s == slot && p == pid)
 }
 
-fn build_pid_status(target_slot: u64, pid: u64, ppid: u64, name: &str) -> String {
+pub(super) fn build_pid_status(target_slot: u64, pid: u64, ppid: u64, name: &str) -> String {
     let comm = name.rsplit('/').next().unwrap_or(name);
     let comm = if comm.is_empty() { "fipsos" } else { comm };
     let cr3s = ostd::scheduler::snapshot_slot_vm_spaces();
@@ -243,7 +246,7 @@ fn build_pid_status(target_slot: u64, pid: u64, ppid: u64, name: &str) -> String
     out
 }
 
-fn build_pid_stat(target_slot: u64, pid: u64, ppid: u64, name: &str) -> String {
+pub(super) fn build_pid_stat(target_slot: u64, pid: u64, ppid: u64, name: &str) -> String {
     let comm = name.rsplit('/').next().unwrap_or(name);
     let comm = if comm.is_empty() { "fipsos" } else { comm };
     let cr3s = ostd::scheduler::snapshot_slot_vm_spaces();
@@ -293,21 +296,30 @@ pub fn dynamic_proc_bytes(phys_path: &str) -> Result<Option<Vec<u8>>, i64> {
     };
     if let Some(tail) = vproc.strip_prefix("/proc/") {
         let mut parts = tail.split('/');
-        if let (Some(pid_seg), Some(leaf), None) = (parts.next(), parts.next(), parts.next()) {
-            if pid_seg == "self" || parse_pid_segment(pid_seg).is_some() {
-                let Some((target_slot, pid, ppid, name)) = resolve_visible_pid(pid_seg) else {
-                    return Err(-2); // -ENOENT (hidden or dead PID)
-                };
-                let result = match leaf {
-                    "cmdline" => Ok(Some(get_process_cmdline(target_slot))),
-                    "status" => Ok(Some(build_pid_status(target_slot, pid, ppid, &name).into_bytes())),
-                    "stat" => Ok(Some(build_pid_stat(target_slot, pid, ppid, &name).into_bytes())),
-                    "maps" => Ok(Some(build_pid_maps(target_slot).into_bytes())),
-                    "mounts" => Ok(Some(super::procfs_extra::build_mounts_text().into_bytes())),
-                    _ => Err(-2),
-                };
-                return if same_process(pid_seg, target_slot, pid) { result } else { Err(-2) };
+        match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(pid_seg), Some(leaf), None, None, None) => {
+                if pid_seg == "self" || parse_pid_segment(pid_seg).is_some() {
+                    let Some((target_slot, pid, ppid, name)) = resolve_visible_pid(pid_seg) else {
+                        return Err(-2); // -ENOENT (hidden or dead PID)
+                    };
+                    let result = match leaf {
+                        "cmdline" => Ok(Some(get_process_cmdline(target_slot))),
+                        "comm" => Ok(Some(super::procfs_task::build_pid_comm(target_slot, &name))),
+                        "status" => Ok(Some(build_pid_status(target_slot, pid, ppid, &name).into_bytes())),
+                        "stat" => Ok(Some(build_pid_stat(target_slot, pid, ppid, &name).into_bytes())),
+                        "statm" => Ok(Some(super::procfs_task::build_pid_statm(target_slot))),
+                        "oom_score_adj" => Ok(Some(super::procfs_task::build_pid_oom_score_adj(target_slot))),
+                        "maps" => Ok(Some(build_pid_maps(target_slot).into_bytes())),
+                        "mounts" => Ok(Some(super::procfs_extra::build_mounts_text().into_bytes())),
+                        _ => Err(-2),
+                    };
+                    return if same_process(pid_seg, target_slot, pid) { result } else { Err(-2) };
+                }
             }
+            (Some(pid_seg), Some("task"), Some(tid_seg), Some(leaf), None) => {
+                return super::procfs_task::dynamic_task_bytes(pid_seg, tid_seg, leaf);
+            }
+            _ => {}
         }
     }
     // Global `/proc/*` accessed either on host or inside an `ext2`/RAM container.
@@ -322,7 +334,7 @@ pub fn is_proc_dir(phys_path: &str) -> bool {
     let Some(vproc) = virtual_proc_path(phys_path) else {
         return false;
     };
-    if vproc == "/proc" || vproc == "/proc/net" {
+    if vproc == "/proc" || vproc == "/proc/net" || super::procfs_task::is_task_proc_dir(&vproc) {
         return true;
     }
     let Some(tail) = vproc.strip_prefix("/proc/") else {
@@ -409,6 +421,9 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
         push_file(&mut out, "arp", 123);
         return Some(out);
     }
+    if let Some(task_entries) = super::procfs_task::list_task_proc_dir(&vproc) {
+        return Some(task_entries);
+    }
     let tail = vproc.strip_prefix("/proc/")?;
     let mut parts = tail.split('/');
     match (parts.next(), parts.next(), parts.next()) {
@@ -418,12 +433,16 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
             push_dir(&mut out, ".", base);
             push_dir(&mut out, "..", 1);
             push_dir(&mut out, "fd", base + 1);
+            push_dir(&mut out, "task", base + 8);
             push_lnk(&mut out, "exe", base + 2);
             push_file(&mut out, "cmdline", base + 3);
             push_file(&mut out, "status", base + 4);
             push_file(&mut out, "stat", base + 5);
             push_file(&mut out, "maps", base + 6);
             push_file(&mut out, "mounts", base + 7);
+            push_file(&mut out, "comm", base + 9);
+            push_file(&mut out, "statm", base + 10);
+            push_file(&mut out, "oom_score_adj", base + 11);
             Some(out)
         }
         (Some(pid_seg), Some("fd"), None) => {
@@ -459,7 +478,10 @@ pub fn query_proc_stat(phys_path: &str, follow_final: bool) -> Option<Result<(u3
         });
     }
     match dynamic_proc_bytes(&vproc) {
-        Ok(Some(bytes)) => Some(Ok((0o100444, bytes.len() as i64, super::links::path_inode(&vproc), 1))),
+        Ok(Some(bytes)) => {
+            let mode = if super::procfs_task::is_writable_proc_file(&vproc) { 0o100644 } else { 0o100444 };
+            Some(Ok((mode, bytes.len() as i64, super::links::path_inode(&vproc), 1)))
+        }
         Ok(None) => Some(Err(-2)),
         Err(e) => Some(Err(e)),
     }

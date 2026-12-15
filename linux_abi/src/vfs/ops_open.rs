@@ -107,7 +107,8 @@ impl CapabilityVfs {
             if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
                 return Err(-17);
             }
-            if (flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC) != 0 {
+            let writable_proc = super::procfs_task::is_writable_proc_file(&path);
+            if !writable_proc && ((flags & O_ACCMODE) != O_RDONLY || (flags & O_TRUNC) != 0) {
                 return Err(-30); // -EROFS
             }
             let snap_len = proc_bytes.len();
@@ -115,9 +116,14 @@ impl CapabilityVfs {
             if snap_len > 0 {
                 vmo.write(0, &proc_bytes).map_err(|_| -5i64)?;
             }
+            let rights = if writable_proc {
+                Rights::READ | Rights::WRITE | Rights::TRANSFER
+            } else {
+                Rights::READ | Rights::TRANSFER
+            };
             let handle = self
                 .handle_table
-                .insert(vmo as Arc<dyn KernelObject>, Rights::READ | Rights::TRANSFER);
+                .insert(vmo as Arc<dyn KernelObject>, rights);
             let fd = self.alloc_fd();
             let mut node = VfsDeviceNode::new_vmo(fd, path, handle, snap_len, false);
             node.flags = flags;

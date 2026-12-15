@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use crate::vfs::eventfd::EventFd;
 use crate::vfs::get_process_node;
+use crate::vfs::inotify::InotifyFd;
 use crate::vfs::input_dev::InputFile;
 use crate::vfs::pipe::PIPE_CAPACITY;
 use crate::vfs::signalfd::SignalFd;
@@ -22,6 +23,7 @@ pub(super) enum WatchSource {
     EventFd(usize),
     TimerFd(usize),
     SignalFd(usize),
+    Inotify(usize),
     Input(usize),
 }
 
@@ -30,6 +32,7 @@ pub(super) enum WatchFile {
     EventFd(Weak<EventFd>),
     TimerFd(Weak<TimerFd>),
     SignalFd(Weak<SignalFd>),
+    Inotify(Weak<InotifyFd>),
     Input(Weak<InputFile>),
 }
 
@@ -39,6 +42,7 @@ impl WatchFile {
             Self::EventFd(file) => file.strong_count() != 0,
             Self::TimerFd(file) => file.strong_count() != 0,
             Self::SignalFd(file) => file.strong_count() != 0,
+            Self::Inotify(file) => file.strong_count() != 0,
             Self::Input(file) => file.strong_count() != 0,
         }
     }
@@ -48,6 +52,7 @@ impl WatchFile {
             Self::EventFd(file) => Some(file.upgrade()?.readiness()),
             Self::TimerFd(file) => Some(file.upgrade()?.readiness()),
             Self::SignalFd(file) => Some(file.upgrade()?.readiness(slot)),
+            Self::Inotify(file) => Some(file.upgrade()?.readiness()),
             Self::Input(file) => Some(file.upgrade()?.readiness()),
         }
     }
@@ -116,6 +121,9 @@ pub(super) fn poll_fd_checked(
     if let Some(sigfd) = &node.signalfd {
         return Some(sigfd.readiness(slot));
     }
+    if let Some(inotify) = &node.inotify {
+        return Some(inotify.readiness());
+    }
     if let Some(input) = &node.input_file {
         ostd::arch::x86_64::input_events::poll_hardware();
         return Some(input.readiness());
@@ -175,6 +183,7 @@ pub(super) fn poll_fd_checked(
                 WatchSource::EventFd(_)
                 | WatchSource::TimerFd(_)
                 | WatchSource::SignalFd(_)
+                | WatchSource::Inotify(_)
                 | WatchSource::Input(_) => {
                     file.and_then(|file| file.readiness(slot)).map_or(0, |(mask, _)| mask)
                 }

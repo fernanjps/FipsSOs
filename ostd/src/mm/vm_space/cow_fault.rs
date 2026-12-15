@@ -235,7 +235,12 @@ pub(super) fn retire_cow_frame(frame: PhysAddr, acked: bool) {
     }
 }
 
-fn try_grow_user_stack(fault_addr: VirtAddr, error_code: u64, user_rsp: VirtAddr) -> bool {
+fn try_grow_user_stack_inner(
+    fault_addr: VirtAddr,
+    error_code: u64,
+    user_rsp: VirtAddr,
+    max_below_low: Option<u64>,
+) -> bool {
     let page_vaddr = fault_addr & !((PAGE_SIZE as u64) - 1);
     if page_vaddr < USER_STACK_MIN_VADDR || page_vaddr >= USER_STACK_DEFAULT_BASE {
         return false;
@@ -291,6 +296,11 @@ fn try_grow_user_stack(fault_addr: VirtAddr, error_code: u64, user_rsp: VirtAddr
     if overlaps_other || page_vaddr >= cur_stack_low {
         return false;
     }
+    if let Some(limit) = max_below_low {
+        if page_vaddr < cur_stack_low.saturating_sub(limit) {
+            return false;
+        }
+    }
     let grow_bytes = (cur_stack_low - page_vaddr) as usize;
     if map_user_pages_raw(page_vaddr, grow_bytes, true, false).is_err() {
         return false;
@@ -310,6 +320,16 @@ fn try_grow_user_stack(fault_addr: VirtAddr, error_code: u64, user_rsp: VirtAddr
     let added_pages = (grow_bytes / PAGE_SIZE) as u64;
     DEMAND_STACK_PAGES.fetch_add(added_pages, Ordering::Relaxed);
     true
+}
+
+fn try_grow_user_stack(fault_addr: VirtAddr, error_code: u64, user_rsp: VirtAddr) -> bool {
+    try_grow_user_stack_inner(fault_addr, error_code, user_rsp, None)
+}
+
+/// Transparently grows the demand user stack when a syscall `uaccess` buffer lies on an
+/// untouched stack page within 256 KiB below the current stack bottom (e.g. `ld-musl` `ehdr`/`stat`).
+pub(super) fn try_grow_user_stack_for_uaccess(addr: VirtAddr) -> bool {
+    try_grow_user_stack_inner(addr, 0, 0, Some(256 * 1024))
 }
 
 /// Attempts to transparently resolve a Ring 3 / user `#PF` via Copy-on-Write or demand stack growth.

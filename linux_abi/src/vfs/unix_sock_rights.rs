@@ -119,6 +119,7 @@ pub fn discard_inflight_ids(ids: &[u64]) {
             || node.eventfd.is_some()
             || node.timerfd.is_some()
             || node.signalfd.is_some()
+            || node.inotify.is_some()
         {
             wake = true;
         }

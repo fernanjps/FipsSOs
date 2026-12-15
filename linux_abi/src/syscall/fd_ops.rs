@@ -23,6 +23,8 @@ pub const F_GETLK: u64 = 5;
 pub const F_SETLK: u64 = 6;
 pub const F_SETLKW: u64 = 7;
 pub const F_DUPFD_CLOEXEC: u64 = 1030;
+pub const F_SETPIPE_SZ: u64 = 1031;
+pub const F_GETPIPE_SZ: u64 = 1032;
 pub const F_ADD_SEALS: u64 = crate::vfs::memfd::F_ADD_SEALS;
 pub const F_GET_SEALS: u64 = crate::vfs::memfd::F_GET_SEALS;
 pub const FD_CLOEXEC: u64 = 1;
@@ -248,7 +250,7 @@ fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 
             super::epoll::on_desc_possibly_closed(prev.open_desc_id());
             ostd::scheduler::wake_io_waiters();
         } else {
-            if prev.eventfd.is_some() {
+            if prev.eventfd.is_some() || prev.inotify.is_some() {
                 ostd::scheduler::wake_io_waiters();
             }
             finish_orphan_nodes(alloc::vec![prev]);
@@ -329,6 +331,20 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> SyscallAction {
                 crate::vfs::unix_sock::set_nonblock(uid, (arg & 0x800) != 0);
             }
             0
+        }
+        F_GETPIPE_SZ => {
+            if node.pipe.is_some() {
+                crate::vfs::pipe::PIPE_CAPACITY as i64
+            } else {
+                -22 // -EINVAL
+            }
+        }
+        F_SETPIPE_SZ => {
+            if node.pipe.is_none() || arg == 0 || (arg as i64) < 0 {
+                -22 // -EINVAL
+            } else {
+                crate::vfs::pipe::PIPE_CAPACITY as i64
+            }
         }
         _ => -22,
     };

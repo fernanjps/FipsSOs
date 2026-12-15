@@ -6,7 +6,7 @@ namespace fipsos::wl {
 
 constexpr uint32_t kWlHeaderSize        = 8U;
 constexpr uint32_t kWlMaxMsgSize        = 4096U;
-constexpr int32_t  kWlMaxShmPoolBytes   = 64 * 1024 * 1024;
+constexpr int32_t  kWlMaxShmPoolBytes   = 128 * 1024 * 1024;
 constexpr int32_t  kWlMaxBufferDim      = 4096;
 constexpr uint32_t kWlClientMaxObjId    = 0xFEFFFFFFU;
 
@@ -101,7 +101,29 @@ constexpr uint16_t XDG_TOPLEVEL_UNSET_FULLSCREEN = 12U;
 constexpr uint16_t XDG_TOPLEVEL_SET_MINIMIZED   = 13U;
 constexpr uint16_t XDG_TOPLEVEL_EV_CONFIGURE    = 0U;
 constexpr uint16_t XDG_TOPLEVEL_EV_CLOSE        = 1U;
-constexpr uint32_t XDG_TOPLEVEL_STATE_ACTIVATED = 4U;
+constexpr uint32_t XDG_TOPLEVEL_STATE_MAXIMIZED  = 1U;
+constexpr uint32_t XDG_TOPLEVEL_STATE_FULLSCREEN = 2U;
+constexpr uint32_t XDG_TOPLEVEL_STATE_RESIZING   = 3U;
+constexpr uint32_t XDG_TOPLEVEL_STATE_ACTIVATED  = 4U;
+
+// xdg_positioner / xdg_popup (xdg-shell v1..v3)
+constexpr uint16_t XDG_POSITIONER_DESTROY              = 0U;
+constexpr uint16_t XDG_POSITIONER_SET_SIZE             = 1U;
+constexpr uint16_t XDG_POSITIONER_SET_ANCHOR_RECT      = 2U;
+constexpr uint16_t XDG_POSITIONER_SET_ANCHOR           = 3U;
+constexpr uint16_t XDG_POSITIONER_SET_GRAVITY          = 4U;
+constexpr uint16_t XDG_POSITIONER_SET_CONSTRAINT_ADJ   = 5U;
+constexpr uint16_t XDG_POSITIONER_SET_OFFSET           = 6U;
+constexpr uint16_t XDG_POSITIONER_SET_REACTIVE         = 7U;
+constexpr uint16_t XDG_POSITIONER_SET_PARENT_SIZE      = 8U;
+constexpr uint16_t XDG_POSITIONER_SET_PARENT_CONFIGURE = 9U;
+
+constexpr uint16_t XDG_POPUP_DESTROY          = 0U;
+constexpr uint16_t XDG_POPUP_GRAB             = 1U;
+constexpr uint16_t XDG_POPUP_REPOSITION       = 2U;
+constexpr uint16_t XDG_POPUP_EV_CONFIGURE     = 0U;
+constexpr uint16_t XDG_POPUP_EV_POPUP_DONE    = 1U;
+constexpr uint16_t XDG_POPUP_EV_REPOSITIONED  = 2U;
 
 // wl_seat / wl_pointer / wl_keyboard
 constexpr uint16_t WL_SEAT_GET_POINTER      = 0U;
@@ -119,8 +141,14 @@ constexpr uint16_t WL_POINTER_EV_ENTER      = 0U;
 constexpr uint16_t WL_POINTER_EV_LEAVE      = 1U;
 constexpr uint16_t WL_POINTER_EV_MOTION     = 2U;
 constexpr uint16_t WL_POINTER_EV_BUTTON     = 3U;
-constexpr uint16_t WL_POINTER_EV_AXIS       = 4U;
-constexpr uint16_t WL_POINTER_EV_FRAME      = 5U;
+constexpr uint16_t WL_POINTER_EV_AXIS         = 4U;
+constexpr uint16_t WL_POINTER_EV_FRAME        = 5U;
+constexpr uint16_t WL_POINTER_EV_AXIS_SOURCE  = 6U;
+constexpr uint16_t WL_POINTER_EV_AXIS_STOP    = 7U;
+constexpr uint16_t WL_POINTER_EV_AXIS_DISCRETE = 8U;
+constexpr uint32_t WL_POINTER_AXIS_VERTICAL     = 0U;
+constexpr uint32_t WL_POINTER_AXIS_HORIZONTAL   = 1U;
+constexpr uint32_t WL_POINTER_AXIS_SOURCE_WHEEL = 0U;
 constexpr uint32_t WL_BTN_LEFT              = 0x110U;
 constexpr uint32_t WL_BTN_RIGHT             = 0x111U;
 constexpr uint32_t WL_BTN_MIDDLE            = 0x112U;
@@ -228,9 +256,26 @@ struct WlMsgBuilder {
     uint32_t finish() noexcept;
 };
 
+struct WlXdgPosState {
+    bool     active;
+    int32_t  width;
+    int32_t  height;
+    int32_t  anchor_x;
+    int32_t  anchor_y;
+    int32_t  anchor_w;
+    int32_t  anchor_h;
+    int32_t  off_x;
+    int32_t  off_y;
+    uint32_t anchor;
+    uint32_t gravity;
+    uint32_t constraint_adj;
+};
+
 struct WlXdgState {
     bool     has_xdg_surface;
     bool     has_toplevel;
+    bool     has_popup;
+    bool     maximized;
     bool     configure_sent;
     bool     configure_acked;
     bool     mapped;
@@ -240,6 +285,10 @@ struct WlXdgState {
     int32_t  min_h;
     int32_t  max_w;
     int32_t  max_h;
+    int32_t  saved_w;
+    int32_t  saved_h;
+    int32_t  last_cfg_w;
+    int32_t  last_cfg_h;
 };
 
 // Pure wire and protocol validators (shared with host ASan/UBSan test suite)
@@ -251,5 +300,8 @@ bool wl_xdg_bind_surface(WlXdgState& st) noexcept;
 bool wl_xdg_bind_toplevel(WlXdgState& st, uint32_t serial) noexcept;
 bool wl_xdg_ack_configure(WlXdgState& st, uint32_t serial) noexcept;
 bool wl_xdg_commit_buffer(WlXdgState& st, bool has_buffer) noexcept;
+void wl_compute_max_client_dims(int screen_w, int screen_h, int& out_w, int& out_h) noexcept;
+void wl_compute_popup_rect(const WlXdgPosState& pos, int32_t& out_x, int32_t& out_y,
+                           int32_t& out_w, int32_t& out_h) noexcept;
 
 } // namespace fipsos::wl

@@ -131,7 +131,7 @@ pub(super) fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, _fd: u64) -> St
     if let Some(ref mfd) = node.memfd {
         return StatMeta::basic(DEV_RAM, 0o100777, mfd.size() as i64, mfd.ino(), 0, 1);
     }
-    if node.eventfd.is_some() || node.timerfd.is_some() || node.signalfd.is_some() {
+    if node.eventfd.is_some() || node.timerfd.is_some() || node.signalfd.is_some() || node.inotify.is_some() {
         return StatMeta::basic(DEV_DEVFS, 0o600, 0, node.open_desc_id() | (1 << 63), 0, 1);
     }
     if let Some((mode, ino)) = crate::vfs::procfs_pid::socket_info(node) {

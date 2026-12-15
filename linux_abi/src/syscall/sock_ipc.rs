@@ -28,8 +28,8 @@ pub(super) const MSG_NOSIGNAL: u64 = 0x4000;
 
 const MSGHDR_SIZE: usize = 56;
 const IOVEC_SIZE: usize = 16;
-const MAX_IOVECS: usize = 64;
-const MAX_MSG_TOTAL: usize = 64 * 1024;
+const MAX_IOVECS: usize = 256;
+const MAX_MSG_TOTAL: usize = 128 * 1024;
 
 #[derive(Clone, Copy)]
 struct ParsedMsgHdr {

@@ -254,7 +254,7 @@ pub fn mmap_ext2_private(
         ostd::mm::map_anonymous_user_memory_at(target_vaddr, len, true, false).map_err(|_| -12i64)?;
     let avail = file_size.saturating_sub(offset).min(len);
     if avail > 0 {
-        let mut chunk = alloc::vec![0u8; 4096];
+        let mut chunk = alloc::vec![0u8; avail.min(64 * 1024)];
         let mut done = 0usize;
         while done < avail {
             let step = (avail - done).min(chunk.len());

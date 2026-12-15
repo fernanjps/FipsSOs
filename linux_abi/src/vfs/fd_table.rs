@@ -227,6 +227,7 @@ pub fn insert_process_fd(slot: u64, fd: u64, node: VfsDeviceNode) -> Option<VfsD
                     || node.eventfd.is_some()
                     || node.timerfd.is_some()
                     || node.signalfd.is_some()
+                    || node.inotify.is_some()
             })
     {
         ostd::scheduler::wake_io_waiters();
@@ -336,7 +337,8 @@ pub(crate) fn close_process_pipes(owner_slot: u64) -> bool {
                 closed |= is_pipe
                     || node.eventfd.is_some()
                     || node.timerfd.is_some()
-                    || node.signalfd.is_some();
+                    || node.signalfd.is_some()
+                    || node.inotify.is_some();
                 is_pipe.then_some(fd)
             })
             .collect();
@@ -438,7 +440,8 @@ pub fn remove_process_fd(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
         let wake_pipe = close_pipe_end(&node)
             || node.eventfd.is_some()
             || node.timerfd.is_some()
-            || node.signalfd.is_some();
+            || node.signalfd.is_some()
+            || node.inotify.is_some();
         let released = super::flock::release_posix_locks_for_node(slot, &node)
             | super::flock::prune_closed_locks(&map);
         (node, wake_pipe || released)
@@ -517,7 +520,7 @@ pub fn close_cloexec_fds(slot: u64) -> Vec<VfsDeviceNode> {
     if wake_pipe
         || released
         || closed.iter().any(|node| {
-            node.eventfd.is_some() || node.timerfd.is_some() || node.signalfd.is_some()
+            node.eventfd.is_some() || node.timerfd.is_some() || node.signalfd.is_some() || node.inotify.is_some()
         })
     {
         ostd::scheduler::wake_io_waiters();

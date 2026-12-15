@@ -327,6 +327,7 @@ pub fn build_cpuinfo_text() -> String {
     let mhz = ostd::arch::x86_64::sensors::cpu_mhz();
     let bogomips = mhz.saturating_mul(2);
     let flags_str = build_cpuid_flags_string(&topo);
+    let online_cpus = ostd::scheduler::online_cpu_count().max(1);
     let mut out = String::new();
 
     for i in 0..ostd::scheduler::MAX_CPUS {
@@ -343,7 +344,10 @@ pub fn build_cpuinfo_text() -> String {
         if topo.l2_kib != 0 {
             let _ = writeln!(out, "cache size\t: {} KB", topo.l2_kib);
         }
-        let _ = writeln!(out, "siblings\t: {}", topo.logical_cores);
+        let _ = writeln!(out, "physical id\t: 0");
+        let _ = writeln!(out, "siblings\t: {}", online_cpus);
+        let _ = writeln!(out, "core id\t\t: {}", i);
+        let _ = writeln!(out, "cpu cores\t: {}", online_cpus);
         let _ = writeln!(out, "apicid\t\t: {}", apic);
         let _ = writeln!(out, "fpu\t\t: {}", if topo.leaf1_edx & 1 != 0 { "yes" } else { "no" });
         let _ = writeln!(out, "cpuid level\t: {}", topo.max_basic_leaf);

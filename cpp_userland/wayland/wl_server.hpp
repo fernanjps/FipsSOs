@@ -5,15 +5,17 @@
 
 namespace fipsos::wl {
 
-constexpr int      kWlMaxClients        = 8;
-constexpr int      kWlMaxClientObjs     = 128;
-constexpr int      kWlMaxClientPools    = 16;
-constexpr int      kWlMaxClientBuffers  = 32;
-constexpr int      kWlMaxClientSurfaces = 8;
-constexpr uint32_t kWlRxBufCap          = 8192U;
-constexpr uint32_t kWlTxBufCap          = 8192U;
-constexpr uint32_t kWlMaxRxFds          = 32U;
-constexpr uint32_t kWlMaxTxFds          = 16U;
+constexpr int      kWlMaxClients           = 4;
+constexpr int      kWlMaxClientObjs        = 384;
+constexpr int      kWlMaxClientFrames      = 128;
+constexpr int      kWlMaxClientPools       = 48;
+constexpr int      kWlMaxClientBuffers     = 96;
+constexpr int      kWlMaxClientSurfaces    = 24;
+constexpr int      kWlMaxClientPositioners = 24;
+constexpr uint32_t kWlRxBufCap             = 16384U;
+constexpr uint32_t kWlTxBufCap             = 16384U;
+constexpr uint32_t kWlMaxRxFds             = 64U;
+constexpr uint32_t kWlMaxTxFds             = 16U;
 
 struct WlObject {
     uint32_t  id;
@@ -47,12 +49,14 @@ struct WlSurface {
     uint32_t   obj_id;
     uint32_t   xdg_surface_id;
     uint32_t   xdg_toplevel_id;
+    uint32_t   xdg_popup_id;
     int16_t    cur_buf_idx;
     int16_t    pending_buf_idx;
     bool       has_pending_buf;
     bool       pending_damage;
     bool       pending_release;
     bool       close_sent;
+    bool       opaque;
     uint32_t*  pixels;
     size_t     pixel_bytes;
     int        width, height;
@@ -87,12 +91,13 @@ struct WlClient {
     uint32_t  kbd_focus_surf;
 
     struct Frame { uint32_t id; int16_t surface; bool committed; };
-    Frame     frames[kWlMaxClientObjs];
-    unsigned  frame_count;
-    WlObject  objs[kWlMaxClientObjs];
-    WlShmPool pools[kWlMaxClientPools];
-    WlBuffer  buffers[kWlMaxClientBuffers];
-    WlSurface surfaces[kWlMaxClientSurfaces];
+    Frame         frames[kWlMaxClientFrames];
+    unsigned      frame_count;
+    WlObject      objs[kWlMaxClientObjs];
+    WlShmPool     pools[kWlMaxClientPools];
+    WlBuffer      buffers[kWlMaxClientBuffers];
+    WlSurface     surfaces[kWlMaxClientSurfaces];
+    WlXdgPosState positioners[kWlMaxClientPositioners];
 };
 
 struct WlServerState {
@@ -112,6 +117,7 @@ void wl_server_shutdown() noexcept;
 bool wl_server_owns_wid(int wid) noexcept;
 void wl_server_draw_window(int wid, bool focused) noexcept;
 void wl_server_send_mouse(int wid, uint16_t kind, int mx, int my, uint8_t btns) noexcept;
+void wl_server_send_wheel(int wid, int mx, int my, int32_t steps) noexcept;
 void wl_server_send_key(int wid, uint8_t key) noexcept;
 void wl_server_send_focus(int wid, bool focused) noexcept;
 bool wl_server_can_resize(int wid) noexcept;
@@ -152,15 +158,19 @@ void wl_shm_pool_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMs
 void wl_buffer_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
 void wl_shm_release_all(WlClient& c) noexcept;
 
-// wl_xdg.cpp
+// wl_xdg.cpp & wl_xdg_popup.cpp
 void wl_compositor_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
 void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd, bool& need_compose) noexcept;
 void wl_xdg_base_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
 void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
 void wl_xdg_toplevel_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd, bool& need_compose) noexcept;
+void wl_xdg_positioner_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
+void wl_xdg_popup_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
+void wl_xdg_send_popup_configure(WlClient& c, WlSurface& s, const WlXdgPosState* pos) noexcept;
 void wl_xdg_after_flip() noexcept;
 void wl_xdg_teardown_client(int cidx) noexcept;
-void wl_xdg_send_toplevel_configure(WlClient& c, WlSurface& s, int32_t w, int32_t h, bool activated) noexcept;
+void wl_xdg_send_toplevel_configure(WlClient& c, WlSurface& s, int32_t w, int32_t h,
+                                    bool activated, bool maximized = false) noexcept;
 void wl_xdg_send_close(WlClient& c, WlSurface& s) noexcept;
 
 // wl_input.cpp

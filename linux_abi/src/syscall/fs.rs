@@ -33,6 +33,9 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     if let Some(sigfd) = &node.signalfd {
         return sigfd.read(slot, user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
     }
+    if let Some(inotify) = &node.inotify {
+        return inotify.read(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
+    }
     if let Some(input) = &node.input_file {
         return input.read(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
     }
@@ -146,8 +149,8 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     if let Some(event) = &node.eventfd {
         return event.write(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
     }
-    if node.timerfd.is_some() || node.signalfd.is_some() {
-        return -22; // -EINVAL: timerfd and signalfd are read-only
+    if node.timerfd.is_some() || node.signalfd.is_some() || node.inotify.is_some() {
+        return -22; // -EINVAL: timerfd, signalfd, and inotify are read-only
     }
     if let Some(input) = &node.input_file {
         return input.write(user_buf_vaddr, len);
@@ -286,6 +289,7 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
     if node.eventfd.is_some()
         || node.timerfd.is_some()
         || node.signalfd.is_some()
+        || node.inotify.is_some()
         || node.pipe.is_some()
         || node.pty.is_some()
         || node.socket_id.is_some()

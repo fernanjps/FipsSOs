@@ -364,59 +364,6 @@ pub fn sys_madvise(addr: u64, len: usize, advice: i32) -> i64 {
     0
 }
 
-pub fn sys_prctl(option: u64, arg2: u64) -> i64 {
-    const PR_GET_DUMPABLE: u64 = 3;
-    const PR_SET_NAME: u64 = 15;
-    const PR_GET_NAME: u64 = 16;
-    const PR_SET_NO_NEW_PRIVS: u64 = 38;
-    match option {
-        PR_GET_DUMPABLE => 1,
-        PR_SET_NO_NEW_PRIVS => -95,
-        PR_SET_NAME => {
-            if arg2 == 0 {
-                return -14;
-            }
-            let mut raw = [0u8; 16];
-            let mut len = 0usize;
-            while len < 15 {
-                let mut b = [0u8; 1];
-                if read_user_bytes(arg2 + (len as u64), &mut b).is_err() {
-                    return -14;
-                }
-                if b[0] == 0 {
-                    break;
-                }
-                raw[len] = b[0];
-                len += 1;
-            }
-            if let Ok(name) = core::str::from_utf8(&raw[..len]) {
-                ostd::scheduler::set_slot_name(ostd::scheduler::active_slot(), name);
-                0
-            } else {
-                -22
-            }
-        }
-        PR_GET_NAME => {
-            if arg2 == 0 {
-                return -14;
-            }
-            let (slot_name, slot_len) = ostd::scheduler::slot_name_bytes(ostd::scheduler::active_slot());
-            let mut buf = [0u8; 16];
-            if slot_len > 0 {
-                let n = slot_len.min(15);
-                buf[..n].copy_from_slice(&slot_name[..n]);
-            } else {
-                let pname = super::get_active_program_name();
-                let leaf = pname.rsplit('/').next().unwrap_or("fipsos");
-                let n = leaf.len().min(15);
-                buf[..n].copy_from_slice(&leaf.as_bytes()[..n]);
-            }
-            if write_user_bytes(arg2, &buf).is_err() { -14 } else { 0 }
-        }
-        _ => -22,
-    }
-}
-
 fn parse_utimens_pair(times_ptr: u64) -> Result<(Option<u32>, Option<u32>), i64> {
     const UTIME_NOW: i64 = 0x3FFF_FFFF;
     const UTIME_OMIT: i64 = 0x3FFF_FFFE;

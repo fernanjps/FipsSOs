@@ -16,6 +16,7 @@ fn is_non_seekable(node: &VfsDeviceNode) -> bool {
     node.eventfd.is_some()
         || node.timerfd.is_some()
         || node.signalfd.is_some()
+        || node.inotify.is_some()
         || node.epoll_id.is_some()
         || node.pipe.is_some()
         || node.socket_id.is_some()

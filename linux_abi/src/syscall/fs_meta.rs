@@ -47,6 +47,7 @@ pub fn sys_fsync(fd: u64) -> i64 {
         || pnode.eventfd.is_some()
         || pnode.timerfd.is_some()
         || pnode.signalfd.is_some()
+        || pnode.inotify.is_some()
         || (pnode.is_device && crate::vfs::resolve_block_device(&pnode.path).is_none())
     {
         return -22; // -EINVAL
@@ -102,6 +103,7 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
         || node.eventfd.is_some()
         || node.timerfd.is_some()
         || node.signalfd.is_some()
+        || node.inotify.is_some()
         || node.is_device
         || node.is_dir
     {
@@ -227,6 +229,7 @@ pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
         || node.eventfd.is_some()
         || node.timerfd.is_some()
         || node.signalfd.is_some()
+        || node.inotify.is_some()
         || node.epoll_id.is_some()
     {
         return -19; // -ENODEV

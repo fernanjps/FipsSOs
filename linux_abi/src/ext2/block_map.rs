@@ -9,7 +9,7 @@ pub use super::truncate::{truncate_inode_blocks, truncate_inode_to_len};
 use super::alloc::{alloc_block_deferred, free_block_deferred};
 use super::inode_raw::{write_inode, Ext2Inode};
 use super::superblock::{
-    ext2_now_secs, le32, put_le32, read_block, write_block, Ext2Fs,
+    ext2_now_secs, le32, put_le32, read_block, read_blocks_contiguous, write_block, Ext2Fs,
     EXT2_FEATURE_RO_COMPAT_LARGE_FILE,
 };
 
@@ -242,6 +242,73 @@ pub fn get_or_alloc_data_block(
     }
 }
 
+struct ReadBlockCache {
+    ind_buf: alloc::vec::Vec<u8>,
+    dind_l0: alloc::vec::Vec<u8>,
+    dind_l1_blk: u32,
+    dind_l1: alloc::vec::Vec<u8>,
+}
+
+impl ReadBlockCache {
+    fn new() -> Self {
+        Self {
+            ind_buf: alloc::vec::Vec::new(),
+            dind_l0: alloc::vec::Vec::new(),
+            dind_l1_blk: 0,
+            dind_l1: alloc::vec::Vec::new(),
+        }
+    }
+
+    fn resolve(&mut self, fs: &Ext2Fs, inode: &Ext2Inode, lblk: u32) -> Result<Option<u32>, i64> {
+        let bs = fs.block_size();
+        let p = (bs / 4) as u64;
+        let lb = u64::from(lblk);
+        if lb < 12 {
+            let blk = inode.i_block[lb as usize];
+            return Ok((blk != 0).then_some(blk));
+        }
+        let mut cur = lb - 12;
+        if cur < p {
+            let ind = inode.i_block[12];
+            if ind == 0 {
+                return Ok(None);
+            }
+            if self.ind_buf.is_empty() {
+                self.ind_buf.resize(bs, 0);
+                read_block(&fs.span, ind, bs, &mut self.ind_buf).map_err(|_| -5i64)?;
+            }
+            let dp = le32(&self.ind_buf, (cur as usize) * 4);
+            return Ok((dp != 0).then_some(dp));
+        }
+        cur -= p;
+        let p2 = p * p;
+        if cur < p2 {
+            let dind = inode.i_block[13];
+            if dind == 0 {
+                return Ok(None);
+            }
+            if self.dind_l0.is_empty() {
+                self.dind_l0.resize(bs, 0);
+                read_block(&fs.span, dind, bs, &mut self.dind_l0).map_err(|_| -5i64)?;
+            }
+            let l1 = le32(&self.dind_l0, ((cur / p) as usize) * 4);
+            if l1 == 0 {
+                return Ok(None);
+            }
+            if self.dind_l1_blk != l1 {
+                if self.dind_l1.is_empty() {
+                    self.dind_l1.resize(bs, 0);
+                }
+                read_block(&fs.span, l1, bs, &mut self.dind_l1).map_err(|_| -5i64)?;
+                self.dind_l1_blk = l1;
+            }
+            let dp = le32(&self.dind_l1, ((cur % p) as usize) * 4);
+            return Ok((dp != 0).then_some(dp));
+        }
+        map_data_block(fs, inode, lblk)
+    }
+}
+
 pub fn read_inode_data(
     fs: &Ext2Fs,
     inode: &Ext2Inode,
@@ -255,15 +322,44 @@ pub fn read_inode_data(
     }
     let avail = (file_size - off_u64).min(dst.len() as u64) as usize;
     let bs = fs.block_size();
-    let mut blk = vec![0u8; bs];
+    let mut cache = ReadBlockCache::new();
+    let mut blk = alloc::vec::Vec::new();
     let mut done = 0usize;
 
     while done < avail {
         let pos = off_u64 + done as u64;
         let lblk = u32::try_from(pos / bs as u64).map_err(|_| -27i64)?;
         let in_blk = (pos % bs as u64) as usize;
-        let take = (avail - done).min(bs - in_blk);
-        if let Some(pblk) = map_data_block(fs, inode, lblk)? {
+        let rem = avail - done;
+        if in_blk == 0 && rem >= bs {
+            if let Some(pblk) = cache.resolve(fs, inode, lblk)? {
+                let max_run = (rem / bs).min(16);
+                let mut run = 1usize;
+                while run < max_run {
+                    let Some(next_lblk) = lblk.checked_add(run as u32) else {
+                        break;
+                    };
+                    if cache.resolve(fs, inode, next_lblk)? == pblk.checked_add(run as u32) {
+                        run += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let bytes = run * bs;
+                read_blocks_contiguous(&fs.span, pblk, run, bs, &mut dst[done..done + bytes])
+                    .map_err(|_| -5i64)?;
+                done += bytes;
+            } else {
+                dst[done..done + bs].fill(0);
+                done += bs;
+            }
+            continue;
+        }
+        let take = rem.min(bs - in_blk);
+        if let Some(pblk) = cache.resolve(fs, inode, lblk)? {
+            if blk.is_empty() {
+                blk.resize(bs, 0);
+            }
             read_block(&fs.span, pblk, bs, &mut blk).map_err(|_| -5i64)?;
             dst[done..done + take].copy_from_slice(&blk[in_blk..in_blk + take]);
         } else {

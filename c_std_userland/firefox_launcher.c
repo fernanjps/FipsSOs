@@ -1,0 +1,198 @@
+/*
+ * FipSOs v10.2 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
+ * Installs Alpine Firefox + font-dejavu into /mnt/ext2 (never initramfs.tar),
+ * writes a software-WebRender user.js profile, and launches via `docker run --wayland`.
+ */
+#include "firefox_config.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int write_file_mode(const char *path, const char *buf, size_t len, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { close(fd); return -1; }
+        off += (size_t)w;
+    }
+    if (fchmod(fd, mode) < 0) {
+        close(fd);
+        return -1;
+    }
+    return close(fd);
+}
+
+static void mkdir_p_one(const char *path, mode_t mode) {
+    if (mkdir(path, mode) < 0 && errno != EEXIST) {
+        /* best effort; subsequent open will report exact error */
+    }
+}
+
+static int ensure_profile(const char *rootfs) {
+    char p1[200], p2[220], p3[240], p4[256];
+    snprintf(p1, sizeof(p1), "%s/root", rootfs);
+    mkdir_p_one(p1, 0755);
+    snprintf(p2, sizeof(p2), "%s/root/.mozilla", rootfs);
+    mkdir_p_one(p2, 0755);
+    snprintf(p3, sizeof(p3), "%s/root/.mozilla/firefox", rootfs);
+    mkdir_p_one(p3, 0755);
+    snprintf(p4, sizeof(p4), "%s/root/.mozilla/firefox/fipsos.default", rootfs);
+    mkdir_p_one(p4, 0755);
+
+    char user_js[2048];
+    int ulen = firefox_build_user_js(user_js, sizeof(user_js));
+    if (ulen < 0) return -1;
+    snprintf(p4, sizeof(p4), "%s/root/.mozilla/firefox/fipsos.default/user.js", rootfs);
+    if (write_file_mode(p4, user_js, (size_t)ulen, 0644) < 0) return -1;
+
+    char prof_ini[512];
+    int plen = firefox_build_profiles_ini(prof_ini, sizeof(prof_ini));
+    if (plen < 0) return -1;
+    snprintf(p4, sizeof(p4), "%s/root/.mozilla/firefox/profiles.ini", rootfs);
+    if (write_file_mode(p4, prof_ini, (size_t)plen, 0644) < 0) return -1;
+
+    snprintf(p1, sizeof(p1), "%s/tmp", rootfs);
+    mkdir_p_one(p1, 01777);
+    return 0;
+}
+
+static const char *find_firefox_rootfs(const struct firefox_config *cfg, int require_bin) {
+    static const char *const candidates[] = {
+        FIPS_FF_DEFAULT_ROOTFS,
+        FIPS_FF_FALLBACK_ROOTFS,
+        "/mnt/ext2/containers/alpine_v102-rootfs",
+        "/mnt/usb0/containers/alpine_firefox-rootfs",
+    };
+    char probe[200];
+    if (cfg->rootfs[0]) {
+        if (!require_bin) return cfg->rootfs;
+        snprintf(probe, sizeof(probe), "%s/usr/bin/firefox", cfg->rootfs);
+        return (access(probe, X_OK) == 0) ? cfg->rootfs : NULL;
+    }
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        snprintf(probe, sizeof(probe), "%s/%s", candidates[i],
+                 require_bin ? "usr/bin/firefox" : "sbin/apk");
+        if (access(probe, X_OK) == 0) return candidates[i];
+    }
+    return NULL;
+}
+
+static int run_docker(char *const argv_cmd[]) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("[fips_firefox] fork");
+        return 125;
+    }
+    if (pid == 0) {
+        execv("/bin/docker", argv_cmd);
+        perror("[fips_firefox] execv /bin/docker");
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 125;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return 1;
+}
+
+static void cleanup_container(const char *cname) {
+    char *rm_argv[] = { "/bin/docker", "rm", "-f", (char *)cname, NULL };
+    (void)run_docker(rm_argv);
+}
+
+int main(int argc, char **argv) {
+    struct firefox_config cfg;
+    if (!firefox_parse_args(&cfg, argc, argv)) {
+        fprintf(stderr,
+                "Uso: /bin/fips_firefox [--setup] [--headless] [--screenshot RUTA] "
+                "[--window-size W,H] [--rootfs DIR] [URL]\n");
+        return 1;
+    }
+
+    if (cfg.setup_mode) {
+        const char *rootfs = find_firefox_rootfs(&cfg, 0);
+        if (!rootfs) {
+            fprintf(stderr,
+                    "[fips_firefox] No se encontro un rootfs de Alpine con /sbin/apk en /mnt/ext2.\n"
+                    "Prepara el contenedor en %s (o usa --rootfs DIR) y reintenta.\n",
+                    FIPS_FF_DEFAULT_ROOTFS);
+            return 1;
+        }
+        char script[512];
+        int slen = firefox_build_setup_script(script, sizeof(script));
+        if (slen < 0) return 1;
+        char script_host[200];
+        snprintf(script_host, sizeof(script_host), "%s/tmp/fips_ff_setup.sh", rootfs);
+        if (write_file_mode(script_host, script, (size_t)slen, 0755) < 0) {
+            perror("[fips_firefox] write setup script");
+            return 1;
+        }
+        char cname[32];
+        snprintf(cname, sizeof(cname), "ff_setup_%d", (int)getpid());
+        char *run_argv[] = {
+            "/bin/docker", "run", "--name", cname, (char *)rootfs, "/tmp/fips_ff_setup.sh", NULL
+        };
+        int rc = run_docker(run_argv);
+        cleanup_container(cname);
+        if (rc == 0) {
+            (void)ensure_profile(rootfs);
+        }
+        return rc;
+    }
+
+    const char *rootfs = find_firefox_rootfs(&cfg, 1);
+    if (!rootfs) {
+        fprintf(stderr,
+                "[fips_firefox] Firefox oficial de Alpine no esta instalado en /mnt/ext2.\n"
+                "Ejecuta en la Terminal: fips_firefox --setup\n"
+                "(Instala 'apk add firefox font-dejavu' en %s sin inflar initramfs.tar.)\n",
+                FIPS_FF_DEFAULT_ROOTFS);
+        return 1;
+    }
+
+    if (ensure_profile(rootfs) < 0) {
+        fprintf(stderr, "[fips_firefox] Error al escribir perfil user.js en %s\n", rootfs);
+        return 1;
+    }
+
+    char script[1024];
+    int slen = firefox_build_launch_script(&cfg, script, sizeof(script));
+    if (slen < 0) {
+        fprintf(stderr, "[fips_firefox] Configuracion de lanzamiento invalida\n");
+        return 1;
+    }
+    char script_host[200];
+    snprintf(script_host, sizeof(script_host), "%s/tmp/fips_ff_launch.sh", rootfs);
+    if (write_file_mode(script_host, script, (size_t)slen, 0755) < 0) {
+        perror("[fips_firefox] write launch script");
+        return 1;
+    }
+
+    char cname[32];
+    snprintf(cname, sizeof(cname), "ff_%d", (int)getpid());
+    int rc;
+    if (cfg.headless_mode) {
+        char *run_argv[] = {
+            "/bin/docker", "run", "--name", cname, (char *)rootfs, "/tmp/fips_ff_launch.sh", NULL
+        };
+        rc = run_docker(run_argv);
+    } else {
+        char *run_argv[] = {
+            "/bin/docker", "run", "--wayland", "--name", cname, (char *)rootfs, "/tmp/fips_ff_launch.sh", NULL
+        };
+        rc = run_docker(run_argv);
+    }
+    cleanup_container(cname);
+    return rc;
+}

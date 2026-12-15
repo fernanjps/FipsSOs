@@ -8,7 +8,7 @@ use crate::mm::{read_user_bytes, write_user_bytes};
 use crate::scheduler::{SigActionSpec, SignalAltStack};
 use super::exec_stack::is_canonical_user_addr;
 use super::fpu::{FpuState, XSAVE_AREA_SIZE};
-use super::syscall::{get_user_fs_base, read_fs_base_raw, TrapFrame};
+use super::syscall::{get_user_fs_base, get_user_gs_base, read_fs_base_raw, TrapFrame};
 
 pub const SA_SIGINFO: u64 = 0x0000_0004;
 pub const SA_RESTORER: u64 = 0x0400_0000;
@@ -66,7 +66,8 @@ pub struct UserCpuContext {
     pub fpu: FpuState,
     pub tf: IrqTrapFrame,
     pub fs_base: u64,
-    pub _pad: [u64; 3],
+    pub gs_base: u64,
+    pub _pad: [u64; 2],
 }
 
 const _: () = assert!(size_of::<FpuState>() == XSAVE_AREA_SIZE);
@@ -80,7 +81,8 @@ impl UserCpuContext {
             fpu: FpuState::new(),
             tf: IrqTrapFrame::empty_ring3(rip, rsp),
             fs_base: 0,
-            _pad: [0; 3],
+            gs_base: 0,
+            _pad: [0; 2],
         }
     }
 
@@ -95,7 +97,8 @@ impl UserCpuContext {
                 rip: tf.user_rip, cs: 0x23, rflags, rsp: tf.user_rsp, ss: 0x1b,
             },
             fs_base,
-            _pad: [0; 3],
+            gs_base: get_user_gs_base(),
+            _pad: [0; 2],
         }
     }
 
@@ -108,7 +111,7 @@ impl UserCpuContext {
         } else {
             fpu.save();
         }
-        Self { fpu, tf: *tf, fs_base, _pad: [0; 3] }
+        Self { fpu, tf: *tf, fs_base, gs_base: get_user_gs_base(), _pad: [0; 2] }
     }
 
     pub fn write_to_irq(&self, tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
@@ -300,6 +303,7 @@ fn setup_sigframe(
     uc.uc_mcontext.fpregs = frame_addr + (offset_of!(LinuxRtSigFrame, fpstate) as u64);
     uc.uc_mcontext.reserved1[0] = orig_ctx.fs_base;
     uc.uc_mcontext.reserved1[1] = SIGFRAME_FS_TAG;
+    uc.uc_mcontext.reserved1[2] = orig_ctx.gs_base;
     uc.uc_sigmask = old_mask;
 
     let mut sigframe = LinuxRtSigFrame {
@@ -321,7 +325,8 @@ fn setup_sigframe(
         fpu: FpuState::new(),
         tf: orig_ctx.tf,
         fs_base: orig_ctx.fs_base,
-        _pad: [0; 3],
+        gs_base: orig_ctx.gs_base,
+        _pad: [0; 2],
     };
     next.tf.rip = spec.handler;
     next.tf.rsp = sig_rsp;
@@ -418,14 +423,15 @@ pub fn restore_rt_sigframe(user_rsp: u64) -> Result<Box<UserCpuContext>, i64> {
         }
     }
 
-    let fs_base = if uc.uc_mcontext.reserved1[1] == SIGFRAME_FS_TAG {
-        let saved = uc.uc_mcontext.reserved1[0];
-        if !is_canonical_user_addr(saved) {
+    let (fs_base, gs_base) = if uc.uc_mcontext.reserved1[1] == SIGFRAME_FS_TAG {
+        let saved_fs = uc.uc_mcontext.reserved1[0];
+        let saved_gs = uc.uc_mcontext.reserved1[2];
+        if !is_canonical_user_addr(saved_fs) || !is_canonical_user_addr(saved_gs) {
             return Err(-22);
         }
-        saved
+        (saved_fs, saved_gs)
     } else {
-        get_user_fs_base()
+        (get_user_fs_base(), get_user_gs_base())
     };
 
     let rflags = (g[REG_EFL] & 0x0024_0cd5) | 0x202;
@@ -454,5 +460,5 @@ pub fn restore_rt_sigframe(user_rsp: u64) -> Result<Box<UserCpuContext>, i64> {
 
     let slot = crate::scheduler::active_slot();
     crate::scheduler::restore_sigprocmask_for_slot(slot, uc.uc_sigmask);
-    Ok(Box::new(UserCpuContext { fpu, tf, fs_base, _pad: [0; 3] }))
+    Ok(Box::new(UserCpuContext { fpu, tf, fs_base, gs_base, _pad: [0; 2] }))
 }

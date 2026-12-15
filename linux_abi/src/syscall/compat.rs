@@ -15,8 +15,10 @@ pub use super::stat_sys::{sys_fstat, sys_newfstatat};
 pub const AT_FDCWD: i64 = -100;
 pub const AT_EMPTY_PATH: u64 = 0x1000;
 
+pub const ARCH_SET_GS: u64 = 0x1001;
 pub const ARCH_SET_FS: u64 = 0x1002;
 pub const ARCH_GET_FS: u64 = 0x1003;
+pub const ARCH_GET_GS: u64 = 0x1004;
 
 const TIMER_ABSTIME: u64 = 1;
 
@@ -25,9 +27,26 @@ pub fn sys_openat(dirfd: i64, pathname_addr: u64, flags: u64, mode: u64) -> i64 
     super::fs::open_at(dirfd, pathname_addr, flags, mode)
 }
 
-/// Linux `sys_arch_prctl` (syscall 158): sets or retrieves Thread-Local Storage `IA32_FS_BASE`.
+/// Linux `sys_arch_prctl` (syscall 158): sets or retrieves Thread-Local Storage `IA32_FS_BASE`
+/// and user-mode `IA32_GS_BASE` (used by Firefox RLBox / wasm2c Segue).
 pub fn sys_arch_prctl(code: u64, addr: u64) -> i64 {
     match code {
+        ARCH_SET_GS => {
+            if !ostd::arch::syscall::set_user_gs_base_checked(addr) {
+                return -22; // -EINVAL (non-canonical or kernel address)
+            }
+            0
+        }
+        ARCH_GET_GS => {
+            if addr == 0 {
+                return -14; // -EFAULT
+            }
+            let base = ostd::arch::syscall::get_user_gs_base();
+            if write_user_bytes(addr, &base.to_le_bytes()).is_err() {
+                return -14; // -EFAULT
+            }
+            0
+        }
         ARCH_SET_FS => {
             if !ostd::arch::syscall::set_user_fs_base_checked(addr) {
                 return -22; // -EINVAL (non-canonical or kernel address)
