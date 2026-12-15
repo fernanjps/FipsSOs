@@ -53,8 +53,9 @@ struct WlSurface {
     bool       pending_damage;
     bool       pending_release;
     bool       close_sent;
-    uint32_t   pending_frame_cb;
-    uint32_t   active_frame_cb;
+    uint32_t*  pixels;
+    size_t     pixel_bytes;
+    int        width, height;
     int32_t    scale;
     int        wid;
     WlXdgState xdg;
@@ -75,6 +76,7 @@ struct WlClient {
     uint8_t   tx_buf[kWlTxBufCap];
     int32_t   rx_fds[kWlMaxRxFds];
     int32_t   tx_fds[kWlMaxTxFds];
+    uint32_t  tx_fd_pos[kWlMaxTxFds];
 
     uint32_t  pointer_id;
     uint8_t   pointer_ver;
@@ -84,6 +86,9 @@ struct WlClient {
     uint32_t  ptr_focus_surf;
     uint32_t  kbd_focus_surf;
 
+    struct Frame { uint32_t id; int16_t surface; bool committed; };
+    Frame     frames[kWlMaxClientObjs];
+    unsigned  frame_count;
     WlObject  objs[kWlMaxClientObjs];
     WlShmPool pools[kWlMaxClientPools];
     WlBuffer  buffers[kWlMaxClientBuffers];
@@ -124,6 +129,10 @@ uint32_t wl_next_serial() noexcept;
 void     wl_log(const char* msg) noexcept;
 
 WlObject* wl_find_obj(WlClient& c, uint32_t id) noexcept;
+inline bool wl_is_obj(WlClient& c, uint32_t id, WlObjKind kind) noexcept {
+    const auto* obj = wl_find_obj(c, id);
+    return obj && obj->kind == kind;
+}
 bool      wl_add_obj(WlClient& c, uint32_t id, WlObjKind kind, uint8_t ver, int16_t slot) noexcept;
 void      wl_remove_obj(WlClient& c, uint32_t id, bool send_delete_id) noexcept;
 void      wl_send_error(WlClient& c, uint32_t obj_id, uint32_t code, const char* msg) noexcept;
@@ -134,6 +143,9 @@ void wl_release_ext_wid(int wid) noexcept;
 bool wl_find_wid(int wid, int& out_cidx, int& out_sidx) noexcept;
 
 // wl_shm.cpp
+bool wl_shm_snapshot(WlClient& c, WlSurface& s, const WlBuffer& buf) noexcept;
+void wl_shm_drop_snapshot(WlSurface& s) noexcept;
+void wl_shm_release_buffer(WlClient& c, WlSurface& s) noexcept;
 void wl_shm_send_formats(WlClient& c, uint32_t shm_id) noexcept;
 void wl_shm_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
 void wl_shm_pool_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;

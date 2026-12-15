@@ -139,6 +139,14 @@ impl CapabilityVfs {
             return proc_entries;
         }
 
+        let append_sockets = |entries: &mut alloc::vec::Vec<DirEntryInfo>| {
+            for (name, ino) in super::unix_sock::list_bound_in_dir(&norm_dir) {
+                entries.retain(|entry| entry.name != name);
+                entries.push(DirEntryInfo {
+                    name, ino, is_dir: false, is_chr: false, is_lnk: false, is_sock: true, size: 0,
+                });
+            }
+        };
         if crate::ext2::split_ext2_path(&norm_dir).is_some() {
             let self_ino = crate::ext2::stat_path(&norm_dir).map_or(2, |s| u64::from(s.ino));
             let par = path_parent(&norm_dir);
@@ -182,6 +190,7 @@ impl CapabilityVfs {
                     }
                 }
             }
+            append_sockets(&mut entries);
             return entries;
         }
 
@@ -239,6 +248,7 @@ impl CapabilityVfs {
                     });
                 }
             }
+            append_sockets(&mut entries);
             return entries;
         }
 
@@ -322,34 +332,22 @@ impl CapabilityVfs {
             }
         }
 
-        for sock_name in super::unix_sock::list_bound_in_dir(&norm_dir) {
-            if seen.insert(sock_name.clone()) {
-                let child_path = join_child(&norm_dir, &sock_name);
-                entries.push(DirEntryInfo {
-                    name: sock_name,
-                    ino: super::links::path_inode(&child_path),
-                    is_dir: false,
-                    is_chr: false,
-                    is_lnk: false,
-                    is_sock: true,
-                    size: 0,
-                });
-            }
-        }
-
+        append_sockets(&mut entries);
         if let Some(cid) = norm_dir
             .strip_prefix("/.fips-tmpfs/")
             .and_then(|s| s.strip_suffix("/run/user/0"))
             .and_then(|s| s.parse::<u32>().ok())
         {
-            if crate::container_runtime::container_id_allows_wayland(cid)
+            let path = crate::container_runtime::PATH_WAYLAND_SOCK;
+            if cid == super::get_process_container_id(ostd::scheduler::active_slot())
+                && crate::container_runtime::container_id_allows_wayland(cid)
                 && crate::syscall::sandbox::check_cap(kernel_objects::CAP_GUI).is_ok()
-                && super::unix_sock::is_bound_path(crate::container_runtime::PATH_WAYLAND_SOCK)
                 && seen.insert(String::from("wayland-0"))
             {
+                let Some((_, ino)) = super::unix_sock::bound_path_mode(path) else { return entries; };
                 entries.push(DirEntryInfo {
                     name: String::from("wayland-0"),
-                    ino: super::links::path_inode(crate::container_runtime::PATH_WAYLAND_SOCK),
+                    ino,
                     is_dir: false,
                     is_chr: false,
                     is_lnk: false,
@@ -377,7 +375,7 @@ impl CapabilityVfs {
             .iter()
             .any(|d| d != &norm && path_parent(d) == norm.as_str());
         let has_child_sym = !super::links::list_ram_symlinks_in(&norm).is_empty();
-        if has_child_file || has_child_dir || has_child_sym {
+        if has_child_file || has_child_dir || has_child_sym || !super::unix_sock::list_bound_in_dir(&norm).is_empty() {
             return false;
         }
         self.devices.retain(|_, n| n.path != norm);

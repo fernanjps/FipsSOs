@@ -302,8 +302,9 @@ v100_host_san:
 	rustc --edition=2021 -D warnings --test test_v100_host.rs -o $(BUILD_DIR)/test_v100_host && $(BUILD_DIR)/test_v100_host --test-threads=1
 v101_host_san:
 	mkdir -p $(BUILD_DIR)
-	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -c cpp_userland/wayland/wl_wire.cpp -o $(BUILD_DIR)/v101_wl_wire_host.o
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer test_v101_host.c $(BUILD_DIR)/v101_wl_wire_host.o -o $(BUILD_DIR)/test_v101_host
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -c test_v101_host.c -o $(BUILD_DIR)/v101_host.o
+	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx \
+		test_v101_host.cpp $(WAYLAND_SRCS) $(BUILD_DIR)/v101_host.o -l:libxkbcommon.so.0 -o $(BUILD_DIR)/test_v101_host
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v101_host
 
 c_user: sdk_libs $(SDL12_FBDEV_SO)
@@ -417,8 +418,8 @@ INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.1.0\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.1.0 Framekernel (x86_64 SMP | Wayland Compositor | SCM_RIGHTS | memfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.1.1\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.1.1 Framekernel (x86_64 SMP | Wayland Compositor | SCM_RIGHTS | memfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf

@@ -25,7 +25,8 @@ REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 DISK_PATH = os.path.join(REPO_DIR, "build", "test_v74_sata.img")
 NVME_PATH = os.path.join(REPO_DIR, "build", "nvme_v74_test.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v851_v74_serial.log")
+LOG_PREFIX = os.environ.get("FIPSOS_V74_LOG_PREFIX", "v851_v74")
+SERIAL_LOG = os.path.join(REPO_DIR, "build", f"{LOG_PREFIX}_serial.log")
 QMP_PORT = 4507
 ARTIFACT_DIR = os.path.join(REPO_DIR, "build")
 MINIMUM_VERSION = (7, 4, 0)
@@ -220,6 +221,10 @@ def main() -> int:
             f"Compositor shutdown incomplete:\n{base.read_serial()[off_exit:]}"
         )
         used_after = v73.parse_used_frames(qmp)
+        out = v73.run_cli_cmd(qmp, "cat /proc/meminfo", "QuarantinedFr:", timeout=15.0)
+        q = re.search(r"QuarantinedFr:\s+(\d+)", out)
+        assert q and int(q.group(1)) == 0, out
+        print("[PASS] QuarantinedFr = 0")
         delta = used_after - used_before
         print(f"[INFO] UsedFr after IPC compositor exit = {used_after} (delta={delta:+d} frames)")
         assert delta == 0, f"Physical frame leak across multi-process VMO GUI session! delta={delta}"

@@ -115,6 +115,26 @@ fn test_cmsg_truncation_and_rollback_plan() {
 }
 
 #[test]
+fn recvmsg_null_control_discards_all_rights() {
+    use alloc::sync::Arc;
+    let sender = Arc::new(());
+    for result in [Ok(()), Err(-14)] {
+        let mut inflight = [Some(sender.clone()), Some(sender.clone())];
+        let rc = unix_cmsg::with_recvmsg_rights(&[0, 1], 0, 64, |selected, len, flags| {
+            assert!(selected.is_empty());
+            assert_eq!((len, flags), (0, unix_cmsg::MSG_CTRUNC));
+            result
+        }, |ids| {
+            for &id in ids {
+                assert!(inflight[id as usize].take().is_some());
+            }
+        });
+        assert_eq!(rc, result);
+        assert_eq!(Arc::strong_count(&sender), 1);
+    }
+}
+
+#[test]
 fn test_memfd_seal_state_machine() {
     // Without MFD_ALLOW_SEALING: starts with F_SEAL_SEAL and rejects every F_ADD_SEALS with -EPERM
     let s0 = initial_seals(false);

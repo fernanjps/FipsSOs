@@ -31,7 +31,14 @@ static int packet_edges(int guest) {
     close(second);
     struct iovec iov = { .iov_base = buf, .iov_len = 1 };
     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+    /* A nonzero length with a null control pointer cannot install the writer.
+       MSG_PEEK keeps the packet alive. Consuming it must produce pipe EOF. */
+    msg.msg_controllen = CMSG_SPACE(sizeof(int));
+    CHECK(recvmsg(a[1], &msg, MSG_PEEK) == 1);
+    CHECK((msg.msg_flags & MSG_CTRUNC) && msg.msg_controllen == 0);
+    msg.msg_controllen = CMSG_SPACE(sizeof(int));
     CHECK(recvmsg(a[1], &msg, MSG_TRUNC) == 3);
+    CHECK(msg.msg_controllen == 0);
     CHECK((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == (MSG_TRUNC | MSG_CTRUNC));
     CHECK(fcntl(pipefd[0], F_SETFL, O_NONBLOCK) == 0);
     CHECK(read(pipefd[0], buf, 1) == 0);

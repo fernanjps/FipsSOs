@@ -134,6 +134,14 @@ pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
 }
 
 pub fn check_read_path_sandbox(path: &str) -> Result<(), i64> {
+    if path == crate::container_runtime::PATH_WAYLAND_SOCK {
+        check_gui_sandbox()?;
+        let slot = ostd::scheduler::active_slot();
+        let cid = crate::vfs::get_process_container_id(slot);
+        if cid != 0 && !crate::container_runtime::container_allows_wayland(cid, &crate::vfs::get_process_root(slot)) {
+            return Err(-13);
+        }
+    }
     if path == crate::vfs::devfs_sysfs::PATH_FIPSOS_CTL {
         return check_host_admin(CAP_FS_READ);
     }

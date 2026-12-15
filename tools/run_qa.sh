@@ -74,6 +74,12 @@ if [[ "${1:-}" == "--v1001-matrix" ]]; then
     exit 0
 fi
 
+if [[ "${1:-}" == "--v1011-matrix" ]]; then
+    run_matrix v1011 v101_wayland_compositor v100_ipc_apk_git_disk v913_layers12_closure \
+        v96_alpine_netsurf v76_libfipsos_v2_decouple v74_window_server_ipc
+    exit
+fi
+
 run_v101_matrix() {
     run_matrix v101 v101_wayland_compositor v100_ipc_apk_git_disk \
         v74_window_server_ipc v76_libfipsos_v2_decouple v96_alpine_netsurf

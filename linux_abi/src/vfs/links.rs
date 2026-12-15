@@ -196,6 +196,8 @@ pub fn resolve_path_follow(
             return Ok(Some(bound));
         }
         if cid != 0 && virt == crate::container_runtime::PATH_WAYLAND_SOCK && allow_wayland {
+            // Never expose an ordinary host file occupying the reserved socket name.
+            if !super::unix_sock::is_bound_path(virt) { return Err(-2); }
             return Ok(Some(String::from(virt)));
         }
         if cid != 0 && is_runtime_path(virt) {
@@ -288,6 +290,11 @@ pub fn resolve_path_follow(
             continue;
         }
         if let Some(bound) = map_bind(&virt)? {
+            if cid != 0 && bound == crate::container_runtime::PATH_WAYLAND_SOCK
+                && (!is_last || has_trailing_slash)
+            {
+                return Err(-20); // the bridge is a leaf, never a parent directory
+            }
             reject_symlink_ancestors(&bound)?;
             continue;
         }

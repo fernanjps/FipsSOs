@@ -120,14 +120,28 @@ pub fn encode_cmsg_rights(fds: &[i32], user_controllen: usize, out: &mut [u8]) -
     (written, clen)
 }
 
+/// The reservation owns the original packet. These IDs are private receive copies,
+/// including on MSG_PEEK. Transfer the installed prefix and release the rest once.
+pub fn with_recvmsg_rights(
+    ids: &[u64], control_ptr: u64, controllen: u64,
+    publish: impl FnOnce(&[u64], usize, u32) -> Result<(), i64>,
+    discard: impl FnOnce(&[u64]),
+) -> Result<(), i64> {
+    let cap = if control_ptr == 0 { 0 } else { controllen as usize };
+    let (count, len, truncated) = plan_cmsg_rights_write(ids.len(), cap);
+    let result = publish(&ids[..count], len, if truncated { MSG_CTRUNC } else { 0 });
+    discard(if result.is_ok() { &ids[count..] } else { ids });
+    result
+}
+
 #[cfg(not(test))]
 mod kernel_bridge {
     use alloc::vec::Vec;
     use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 
     use super::{
-        encode_cmsg_rights, parse_cmsg_rights_bytes, plan_cmsg_rights_write, MAX_CONTROL_BYTES,
-        MSG_CMSG_CLOEXEC, MSG_CTRUNC,
+        encode_cmsg_rights, parse_cmsg_rights_bytes, with_recvmsg_rights, MAX_CONTROL_BYTES,
+        MSG_CMSG_CLOEXEC,
     };
     use crate::vfs::{
         install_process_fds_batch, stage_rights, unix_sock,
@@ -169,19 +183,17 @@ mod kernel_bridge {
         flags: u64,
         finish: impl FnOnce(usize, u32) -> Result<(), i64>,
     ) -> Result<(), i64> {
-        let cap = if control_ptr == 0 { 0 } else { controllen as usize };
-        let (count, len, truncated) = plan_cmsg_rights_write(ids.len(), cap);
         let cloexec = flags & MSG_CMSG_CLOEXEC != 0;
-        let result = install_process_fds_batch(slot, &ids[..count], cloexec, |fds| {
-            if !fds.is_empty() {
-                let mut out = [0u8; super::cmsg_space(super::MAX_SCM_RIGHTS_FDS * 4)];
-                let (written, _) = encode_cmsg_rights(fds, cap, &mut out);
-                write_user_bytes(control_ptr, &out[..written]).map_err(|_| -14i64)?;
-            }
-            finish(len, if truncated { MSG_CTRUNC } else { 0 })
-        });
-        unix_sock::discard_inflight_ids(if result.is_ok() { &ids[count..] } else { ids });
-        result
+        with_recvmsg_rights(ids, control_ptr, controllen, |selected, len, extra| {
+            install_process_fds_batch(slot, selected, cloexec, |fds| {
+                if !fds.is_empty() {
+                    let mut out = [0u8; super::cmsg_space(super::MAX_SCM_RIGHTS_FDS * 4)];
+                    let (written, _) = encode_cmsg_rights(fds, len, &mut out);
+                    write_user_bytes(control_ptr, &out[..written]).map_err(|_| -14i64)?;
+                }
+                finish(len, extra)
+            })
+        }, unix_sock::discard_inflight_ids)
     }
 }
 

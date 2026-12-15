@@ -21,8 +21,16 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
     if let Err(e) = super::sandbox::check_open_sandbox(resolved, flags) {
         return e;
     }
+    if resolved == crate::container_runtime::PATH_WAYLAND_SOCK
+        && crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0
+    {
+        return -6;
+    }
     if crate::vfs::unix_sock::is_bound_path(resolved) {
         return -6; // -ENXIO: cannot open an AF_UNIX socket via open(2)
+    }
+    if crate::vfs::procfs_pid::proc_fd(resolved).is_some_and(|n| n.unix_sock_id.is_some() || n.socket_id.is_some()) {
+        return if flags & O_NOFOLLOW != 0 { -40 } else { -6 };
     }
     if let Some(mfd) = crate::vfs::procfs_pid::proc_memfd(resolved) {
         if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { return -17; }

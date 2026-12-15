@@ -168,6 +168,7 @@ constexpr uint32_t kGlobalDataDevMgr        = 7U;
 enum class WlObjKind : uint8_t {
     None = 0,
     Display,
+    Callback,
     Registry,
     Compositor,
     Region,

@@ -2,9 +2,7 @@
 #include "wl_abi.hpp"
 #include "wl_keymap.hpp"
 
-#ifndef FIPSOS_WL_HOST_TEST
 #include "wl_server.hpp"
-#endif
 
 namespace fipsos::wl {
 
@@ -37,7 +35,7 @@ void WlMsgReader::init(const uint8_t* buf, uint32_t msg_len) noexcept {
 }
 
 bool WlMsgReader::read_u32(uint32_t& out) noexcept {
-    if (pos + 4U > len || data == nullptr) return false;
+    if (pos > len || len - pos < 4U || data == nullptr) return false;
     out = load_le32(data + pos);
     pos += 4U;
     return true;
@@ -53,14 +51,11 @@ bool WlMsgReader::read_i32(int32_t& out) noexcept {
 bool WlMsgReader::read_str(const char*& out, uint32_t& out_str_len) noexcept {
     uint32_t n = 0U;
     if (!read_u32(n)) return false;
-    if (n == 0U) {
-        out = "";
-        out_str_len = 0U;
-        return true;
-    }
+    if (n == 0U) return false; // all supported request strings are non-nullable
     const uint32_t aligned = pad4(n);
-    if (aligned < n || pos + aligned > len) return false;
+    if (aligned < n || aligned > len - pos) return false;
     if (data[pos + n - 1U] != '\0') return false;
+    for (uint32_t i = 0; i + 1U < n; ++i) if (!data[pos + i]) return false;
     out = reinterpret_cast<const char*>(data + pos);
     out_str_len = n - 1U;
     pos += aligned;
@@ -71,7 +66,7 @@ bool WlMsgReader::read_array(const uint8_t*& out, uint32_t& out_len) noexcept {
     uint32_t n = 0U;
     if (!read_u32(n)) return false;
     const uint32_t aligned = pad4(n);
-    if (aligned < n || pos + aligned > len) return false;
+    if (aligned < n || aligned > len - pos) return false;
     out = data + pos;
     out_len = n;
     pos += aligned;
@@ -108,7 +103,7 @@ void WlMsgBuilder::put_str(const char* s) noexcept {
     while (slen < kWlMaxMsgSize && s[slen] != '\0') ++slen;
     const uint32_t with_nul = slen + 1U;
     const uint32_t aligned  = pad4(with_nul);
-    if (overflow || aligned < with_nul || pos + 4U + aligned > kWlMaxMsgSize) {
+    if (overflow || aligned < with_nul || pos > kWlMaxMsgSize - 4U || aligned > kWlMaxMsgSize - pos - 4U) {
         overflow = true;
         return;
     }
@@ -121,7 +116,7 @@ void WlMsgBuilder::put_str(const char* s) noexcept {
 
 void WlMsgBuilder::put_array(const void* data_ptr, uint32_t byte_len) noexcept {
     const uint32_t aligned = pad4(byte_len);
-    if (overflow || aligned < byte_len || pos + 4U + aligned > kWlMaxMsgSize) {
+    if (overflow || (byte_len && !data_ptr) || aligned < byte_len || pos > kWlMaxMsgSize - 4U || aligned > kWlMaxMsgSize - pos - 4U) {
         overflow = true;
         return;
     }
@@ -162,10 +157,9 @@ bool wl_validate_shm_buffer(int32_t pool_size, int32_t offset, int32_t width,
     if (stride <= 0 || (stride & 3) != 0) return false;
     const uint64_t min_stride = static_cast<uint64_t>(width) * 4ULL;
     if (static_cast<uint64_t>(stride) < min_stride) return false;
-    const uint64_t rows_bytes = static_cast<uint64_t>(stride) * static_cast<uint64_t>(height);
-    if (rows_bytes / static_cast<uint64_t>(height) != static_cast<uint64_t>(stride)) return false;
-    const uint64_t end = static_cast<uint64_t>(offset) + rows_bytes;
-    if (end < static_cast<uint64_t>(offset)) return false;
+    // All operands are positive int32_t. Only the first height-1 rows need padding.
+    const uint64_t end = static_cast<uint64_t>(offset)
+        + static_cast<uint64_t>(height - 1) * static_cast<uint64_t>(stride) + min_stride;
     return end <= static_cast<uint64_t>(pool_size);
 }
 
@@ -207,63 +201,55 @@ bool wl_xdg_commit_buffer(WlXdgState& st, bool has_buffer) noexcept {
     return true;
 }
 
-#ifndef FIPSOS_WL_HOST_TEST
 
 bool wl_client_queue_msg(WlClient& c, const WlMsgBuilder& b, int32_t attach_fd) noexcept {
-    if (!c.active || c.fd < 0) return false;
+    if (!c.active || c.disconnecting || c.fd < 0) return false;
     WlMsgBuilder tmp = b;
     const uint32_t sz = tmp.finish();
-    if (sz == 0U) return false;
-    if (attach_fd >= 0) {
-        // Flush any pending bytes first so SCM_RIGHTS aligns with this message's first byte.
-        if (c.tx_len > 0U && !wl_client_flush(c)) return false;
-        if (c.tx_fd_cnt >= kWlMaxTxFds) return false;
+    if (!sz || ((c.tx_len + sz > kWlTxBufCap || (attach_fd >= 0 && c.tx_fd_cnt == kWlMaxTxFds))
+        && (!wl_client_flush(c) || c.tx_len + sz > kWlTxBufCap ||
+            (attach_fd >= 0 && c.tx_fd_cnt == kWlMaxTxFds)))) {
+        c.disconnecting = true; // never silently drop a required event
+        return false;
     }
-    if (c.tx_len + sz > kWlTxBufCap) {
-        if (!wl_client_flush(c)) return false;
-        if (c.tx_len + sz > kWlTxBufCap) return false;
+    if (attach_fd >= 0) {
+        c.tx_fd_pos[c.tx_fd_cnt] = c.tx_len;
+        c.tx_fds[c.tx_fd_cnt++] = attach_fd;
     }
     for (uint32_t i = 0; i < sz; ++i) c.tx_buf[c.tx_len + i] = tmp.buf[i];
     c.tx_len += sz;
-    if (attach_fd >= 0) {
-        c.tx_fds[c.tx_fd_cnt++] = attach_fd;
-        (void)wl_client_flush(c);
-    }
     return true;
 }
 
 bool wl_client_flush(WlClient& c) noexcept {
     if (!c.active || c.fd < 0) return false;
     while (c.tx_len > 0U) {
-        IoVec iov{c.tx_buf, c.tx_len};
-        alignas(8) uint8_t cbuf[wl_cmsg_space(kWlMaxTxFds * sizeof(int32_t))]{};
+        // Stop before the next FD-bearing event, even after EAGAIN or a short write.
+        const bool with_fd = c.tx_fd_cnt && !c.tx_fd_pos[0];
+        const unsigned next = with_fd ? 1U : 0U;
+        IoVec iov{c.tx_buf, next < c.tx_fd_cnt ? c.tx_fd_pos[next] : c.tx_len};
+        struct Control { CMsgHdr hdr; int32_t fd; uint32_t pad; } ctrl{};
         MsgHdr mh{};
         mh.msg_iov = &iov;
         mh.msg_iovlen = 1U;
-        if (c.tx_fd_cnt > 0U) {
-            const size_t data_len = static_cast<size_t>(c.tx_fd_cnt) * sizeof(int32_t);
-            const size_t clen = wl_cmsg_len(data_len);
-            const size_t cspace = wl_cmsg_space(data_len);
-            auto* ch = reinterpret_cast<CMsgHdr*>(cbuf);
-            ch->cmsg_len   = clen;
-            ch->cmsg_level = WL_SOL_SOCKET;
-            ch->cmsg_type  = WL_SCM_RIGHTS;
-            auto* fd_dst = reinterpret_cast<int32_t*>(cbuf + sizeof(CMsgHdr));
-            for (uint32_t i = 0; i < c.tx_fd_cnt; ++i) fd_dst[i] = c.tx_fds[i];
-            mh.msg_control    = cbuf;
-            mh.msg_controllen = cspace;
+        if (with_fd) {
+            ctrl.hdr = {wl_cmsg_len(sizeof(int32_t)), WL_SOL_SOCKET, WL_SCM_RIGHTS};
+            ctrl.fd = c.tx_fds[0];
+            mh.msg_control = &ctrl;
+            mh.msg_controllen = sizeof(ctrl);
         }
         const int64_t n = wl_sys_sendmsg(c.fd, &mh, WL_MSG_DONTWAIT | WL_MSG_NOSIGNAL);
         if (n == -11) return true; // -EAGAIN: keep remaining bytes/fds queued
         if (n <= 0) return false;  // -EPIPE / disconnect
-        if (c.tx_fd_cnt > 0U) {
-            for (uint32_t i = 0; i < c.tx_fd_cnt; ++i) {
-                if (c.tx_fds[i] >= 0) fipsos::sys_close(static_cast<uint64_t>(c.tx_fds[i]));
-                c.tx_fds[i] = -1;
-            }
-            c.tx_fd_cnt = 0U;
-        }
         const uint32_t sent = static_cast<uint32_t>(n);
+        if (with_fd) {
+            fipsos::sys_close(static_cast<uint64_t>(c.tx_fds[0]));
+            --c.tx_fd_cnt;
+        }
+        for (uint32_t i = 0; i < c.tx_fd_cnt; ++i) {
+            c.tx_fds[i] = c.tx_fds[i + next];
+            c.tx_fd_pos[i] = c.tx_fd_pos[i + next] - sent;
+        }
         if (sent < c.tx_len) {
             const uint32_t rem = c.tx_len - sent;
             for (uint32_t i = 0; i < rem; ++i) c.tx_buf[i] = c.tx_buf[sent + i];
@@ -291,10 +277,12 @@ int wl_client_recv(WlClient& c) noexcept {
     if (n <= 0) return -1;  // EOF or error
     c.rx_len += static_cast<uint32_t>(n);
 
+    // Wayland FDs form a separate ordered stream. Only create_pool consumes one.
+    bool invalid = (mh.msg_flags & WL_MSG_CTRUNC) != 0;
     size_t off = 0U;
     while (off + sizeof(CMsgHdr) <= mh.msg_controllen) {
         const auto* ch = reinterpret_cast<const CMsgHdr*>(cbuf + off);
-        if (ch->cmsg_len < sizeof(CMsgHdr) || off + ch->cmsg_len > mh.msg_controllen) break;
+        if (ch->cmsg_len < sizeof(CMsgHdr) || ch->cmsg_len > mh.msg_controllen - off) return -1;
         if (ch->cmsg_level == WL_SOL_SOCKET && ch->cmsg_type == WL_SCM_RIGHTS) {
             const size_t cnt = (ch->cmsg_len - sizeof(CMsgHdr)) / sizeof(int32_t);
             const auto* fds = reinterpret_cast<const int32_t*>(cbuf + off + sizeof(CMsgHdr));
@@ -303,7 +291,7 @@ int wl_client_recv(WlClient& c) noexcept {
                     c.rx_fds[c.rx_fd_cnt++] = fds[i];
                 } else {
                     if (fds[i] >= 0) fipsos::sys_close(static_cast<uint64_t>(fds[i]));
-                    return -1;
+                    invalid = true;
                 }
             }
         }
@@ -311,7 +299,7 @@ int wl_client_recv(WlClient& c) noexcept {
         if (step == 0U) break;
         off += step;
     }
-    return 1;
+    return invalid ? -1 : 1;
 }
 
 int32_t wl_client_pop_fd(WlClient& c) noexcept {
@@ -322,7 +310,6 @@ int32_t wl_client_pop_fd(WlClient& c) noexcept {
     return fd;
 }
 
-#endif // !FIPSOS_WL_HOST_TEST
 
 } // namespace fipsos::wl
 

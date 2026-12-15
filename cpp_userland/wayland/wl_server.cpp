@@ -179,6 +179,8 @@ void dispatch_client_msg(int cidx, const WlMsgHeader& hdr, WlMsgReader& rd, bool
             if (hdr.opcode == WL_SUBCOMP_GET_SUBSURF) {
                 uint32_t sid = 0U, surf = 0U, par = 0U;
                 if (!rd.read_u32(sid) || !rd.read_u32(surf) || !rd.read_u32(par) || !rd.at_end() ||
+                    surf == par || !wl_is_obj(c, surf, WlObjKind::Surface) ||
+                    !wl_is_obj(c, par, WlObjKind::Surface) ||
                     !wl_add_obj(c, sid, WlObjKind::Subsurface, 1U, -1)) {
                     wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad get_subsurface");
                 }
@@ -200,6 +202,7 @@ void dispatch_client_msg(int cidx, const WlMsgHeader& hdr, WlMsgReader& rd, bool
             if (hdr.opcode == WL_DDM_GET_DEVICE) {
                 uint32_t did = 0U, seat = 0U;
                 if (!rd.read_u32(did) || !rd.read_u32(seat) || !rd.at_end() ||
+                    !wl_is_obj(c, seat, WlObjKind::Seat) ||
                     !wl_add_obj(c, did, WlObjKind::DataDevice, obj.version, -1)) {
                     wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad get_data_device");
                 }
@@ -261,12 +264,9 @@ bool wl_add_obj(WlClient& c, uint32_t id, WlObjKind kind, uint8_t ver, int16_t s
 }
 
 void wl_remove_obj(WlClient& c, uint32_t id, bool send_delete_id) noexcept {
-    for (int i = 0; i < kWlMaxClientObjs; ++i) {
-        if (c.objs[i].kind != WlObjKind::None && c.objs[i].id == id) {
-            c.objs[i] = WlObject{};
-            break;
-        }
-    }
+    auto* obj = wl_find_obj(c, id);
+    if (!obj) return;
+    *obj = WlObject{};
     if (send_delete_id && c.active && !c.disconnecting) {
         WlMsgBuilder b{};
         b.begin(WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID);
@@ -436,6 +436,7 @@ bool wl_server_poll() noexcept {
             need_compose = true;
             continue;
         }
+        if (c.tx_len && !c.disconnecting) continue; // backpressure, retry on next poll
         for (int r = 0; r < 4 && c.active && !c.disconnecting; ++r) {
             const int rc = wl_client_recv(c);
             if (rc < 0) {
@@ -460,6 +461,7 @@ bool wl_server_poll() noexcept {
             rd.init(c.rx_buf + consumed, hdr.size);
             consumed += hdr.size;
             dispatch_client_msg(ci, hdr, rd, need_compose);
+            if (c.tx_len > kWlTxBufCap / 2 || c.tx_fd_cnt == kWlMaxTxFds) break;
         }
         if (c.active && consumed > 0U) {
             const uint32_t rem = c.rx_len - consumed;

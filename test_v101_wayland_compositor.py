@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.1 End-to-End Wayland Compositor & Container `--wayland` Verification Suite:
+FipSOs v10.1.1 End-to-End Wayland Compositor & Container `--wayland` Verification Suite:
   1. Stages an Alpine v3.24 ext2 NVMe image with `wayland-libs-client`, a tiny real
      `libwayland-client.so.0` dynamic musl test client (`wl_display_connect(NULL)` +
      `wl_display_roundtrip`), and `/bin/v101_wayland_client_probe.elf`.
-  2. Boots QEMU SMP (`PROFILE=release`), verifies `uname -r >= (10, 1, 0)` (`10.1.0-FipSOs`),
+  2. Boots QEMU SMP (`PROFILE=release`), verifies `uname -r >= (10, 1, 1)` (`10.1.1-FipSOs`),
      and records baseline `UsedFr` and `QuarantinedFr == 0`.
   3. Launches `gui` compositor (`desktop_ui.elf`), verifies `/run/user/0/wayland-0` active.
   4. Runs `/bin/v101_wayland_client_probe.elf` in interactive mode:
@@ -22,7 +22,7 @@ FipSOs v10.1 End-to-End Wayland Compositor & Container `--wayland` Verification 
        `stat` returns `S_IFSOCK`, host `/dev/shm` canary is NOT visible (strict isolation),
        `unlink("/run/user/0/wayland-0")` is denied (`-EACCES`), creates a real Wayland window
        via `/bin/v101_wayland_client_probe.elf --smoke`, AND runs a real dynamic `libwayland-client.so.0`
-       handshake (`wl_display_connect(NULL)` + `wl_display_roundtrip`)!
+       client through three cycles of object creation, requests and destruction.
   7. Exits `gui` (`Super+Q`), verifies `/run/user/0/wayland-0` unlinked, `UsedFr delta == +0`,
      and `QuarantinedFr == 0`.
 """
@@ -47,50 +47,13 @@ import test_v88_git_posix_compat as v88
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 LOG_PREFIX = os.environ.get("FIPSOS_V101_LOG_PREFIX", "v101")
-MIN_VERSION = (10, 1, 0)
+MIN_VERSION = (10, 1, 1)
 
 SATA_IMG = os.path.join(BUILD_DIR, "test_v101_sata.img")
 NVME_IMG = os.path.join(BUILD_DIR, "test_v101_nvme.img")
 ALPINE_TAR = v88.ALPINE_TAR
 SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
 QMP_PORT = 4622
-
-LIBWL_CLIENT_SRC = r"""
-#include <stddef.h>
-#include <stdint.h>
-
-struct wl_display;
-struct wl_registry;
-
-extern struct wl_display *wl_display_connect(const char *name);
-extern int wl_display_roundtrip(struct wl_display *display);
-extern void wl_display_disconnect(struct wl_display *display);
-extern long write(int fd, const void *buf, size_t n);
-extern void _exit(int code);
-
-static void emit(const char *s) {
-    size_t n = 0;
-    while (s[n]) n++;
-    (void)write(1, s, n);
-}
-
-int main(void) {
-    struct wl_display *dpy = wl_display_connect(NULL);
-    if (!dpy) {
-        emit("ALPINE_LIBWAYLAND_FAIL connect\n");
-        return 1;
-    }
-    int r = wl_display_roundtrip(dpy);
-    wl_display_disconnect(dpy);
-    if (r < 0) {
-        emit("ALPINE_LIBWAYLAND_FAIL roundtrip\n");
-        return 2;
-    }
-    emit("ALPINE_LIBWAYLAND_OK\n");
-    return 0;
-}
-"""
-
 
 def parse_version_tuple(text: str) -> tuple[int, int, int]:
     m = re.search(r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b", text)
@@ -133,22 +96,17 @@ def sample_region_colors(rgb: bytes, fb_w: int, rx: int, ry: int, rw: int, rh: i
     return colors
 
 
-def build_alpine_wayland_nvme(nvme_path: str) -> bool:
-    """Builds GPT NVMe image with Alpine v3.24 + wayland-libs-client + probe binaries.
-    Returns True if dynamic libwayland-client.so.0 helper binary was staged."""
+def build_alpine_wayland_nvme(nvme_path: str) -> None:
+    """Stage the native probe and the dynamic Alpine libwayland client on ext2."""
     v73.inspect_and_unpack_alpine(ALPINE_TAR)
-    has_libwl = False
     apk_files: list[str] = []
-    try:
-        pkgs = v88.resolve_apk_closure(["wayland-libs-client"])
-        for name, ver in pkgs:
-            fname = f"{name}-{ver}.apk"
-            apk_files.append(
-                v88.fetch_cached(f"{v88.ALPINE_MAIN_URL}/{fname}", os.path.join(v88.CACHE_DIR, fname))
-            )
-        print(f"[PASS] Resolved & cached {len(apk_files)} Alpine packages for wayland-libs-client")
-    except Exception as exc:
-        print(f"[WARN] Could not fetch wayland-libs-client APKs ({exc}); continuing with native probe")
+    pkgs = v88.resolve_apk_closure(["wayland-libs-client"])
+    for name, ver in pkgs:
+        fname = f"{name}-{ver}.apk"
+        apk_files.append(
+            v88.fetch_cached(f"{v88.ALPINE_MAIN_URL}/{fname}", os.path.join(v88.CACHE_DIR, fname))
+        )
+    print(f"[PASS] Resolved & cached {len(apk_files)} Alpine packages for wayland-libs-client")
 
     os.makedirs(os.path.dirname(nvme_path), exist_ok=True)
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -168,6 +126,7 @@ def build_alpine_wayland_nvme(nvme_path: str) -> bool:
         shutil.copy2(probe_bin, os.path.join(rootfs, "bin", "v101_wayland_client_probe.elf"))
         os.chmod(os.path.join(rootfs, "bin", "v101_wayland_client_probe.elf"), 0o755)
 
+        os.symlink("/run/user/0/host_canary", os.path.join(rootfs, "tmp", "host_link"))
         iso_sh = os.path.join(rootfs, "bin", "ctr_iso_test.sh")
         with open(iso_sh, "w", encoding="utf-8") as fh:
             fh.write(
@@ -181,38 +140,24 @@ def build_alpine_wayland_nvme(nvme_path: str) -> bool:
 
         libwl_so = os.path.join(rootfs, "usr", "lib", "libwayland-client.so.0")
         musl_so = os.path.join(rootfs, "lib", "ld-musl-x86_64.so.1")
-        if os.path.exists(libwl_so) and os.path.exists(musl_so):
-            src_c = os.path.join(tmpdir, "libwl_check.c")
-            out_elf = os.path.join(rootfs, "bin", "libwl_check")
-            with open(src_c, "w", encoding="utf-8") as fh:
-                fh.write(LIBWL_CLIENT_SRC)
-            crt_s = os.path.join(tmpdir, "crt_min.S")
-            with open(crt_s, "w", encoding="utf-8") as fh:
-                fh.write(
-                    ".globl _start\n"
-                    "_start:\n"
-                    "  andq $-16, %rsp\n"
-                    "  call main\n"
-                    "  movl %eax, %edi\n"
-                    "  call _exit@PLT\n"
-                )
-            rc = subprocess.run(
-                [
-                    "gcc", "-std=c11", "-O2", "-fPIE", "-pie", "-nostdlib",
-                    "-fno-stack-protector", "-mno-red-zone",
-                    "-Wl,--dynamic-linker=/lib/ld-musl-x86_64.so.1",
-                    "-Wl,-rpath,/usr/lib:/lib",
-                    crt_s, src_c, libwl_so, musl_so, "-o", out_elf,
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if rc.returncode == 0:
-                os.chmod(out_elf, 0o755)
-                has_libwl = True
-                print("[PASS] Built real dynamic musl client linked against Alpine libwayland-client.so.0")
-            else:
-                print(f"[WARN] Could not link libwl_check: {rc.stderr.strip()}")
+        src_c = os.path.join(REPO_DIR, "test_v101_libwayland.c")
+        out_elf = os.path.join(rootfs, "bin", "libwl_check")
+        rc = subprocess.run(
+            [
+                "gcc", "-std=c11", "-O2", "-fPIC", "-pie", "-nostdlib",
+                "-fno-stack-protector", "-mno-red-zone",
+                "-Wl,--dynamic-linker=/lib/ld-musl-x86_64.so.1",
+                "-Wl,-rpath,/usr/lib:/lib",
+                "-Wall", "-Wextra", "-Werror", "-Wl,-e,_start",
+                "-Wl,-rpath-link," + os.path.dirname(libwl_so),
+                src_c, libwl_so, musl_so, "-o", out_elf,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert rc.returncode == 0, rc.stderr
+        os.chmod(out_elf, 0o755)
+        print("[PASS] Built real dynamic musl client linked against Alpine libwayland-client.so.0")
 
         wl_sh = os.path.join(rootfs, "bin", "ctr_wl_test.sh")
         with open(wl_sh, "w", encoding="utf-8") as fh:
@@ -227,8 +172,8 @@ def build_alpine_wayland_nvme(nvme_path: str) -> bool:
                 "if rm -f /run/user/0/wayland-0 2>/dev/null; then exit 9; fi\n"
                 "test -S /run/user/0/wayland-0\n"
                 "/bin/v101_wayland_client_probe.elf --smoke\n"
-                + ("/bin/libwl_check\n" if has_libwl else "")
-                + "echo CTR_WAYLAND_ALL_OK\n"
+                "/bin/libwl_check\n"
+                "echo CTR_WAYLAND_ALL_OK\n"
             )
         os.chmod(wl_sh, 0o755)
 
@@ -286,8 +231,7 @@ def build_alpine_wayland_nvme(nvme_path: str) -> bool:
             with open(ext2_part, "rb") as ef:
                 shutil.copyfileobj(ef, disk)
 
-    print(f"[PASS] Staged Alpine Wayland NVMe ext2 volume at {nvme_path} (libwayland-client={has_libwl})")
-    return has_libwl
+    print(f"[PASS] Staged Alpine Wayland NVMe ext2 volume at {nvme_path}")
 
 
 def run_term_cmd(qmp: base.QmpClient, cmd: str, needle: str, timeout: float = 25.0) -> str:
@@ -311,7 +255,7 @@ def main() -> int:
     base.SERIAL_LOG = SERIAL_LOG
 
     v73.create_raw_disk(SATA_IMG, 2048)
-    has_libwl = build_alpine_wayland_nvme(NVME_IMG)
+    build_alpine_wayland_nvme(NVME_IMG)
 
     ppm_files: list[str] = []
     proc = v73.launch_qemu("EPYC,+hypervisor,+avx2")
@@ -326,6 +270,9 @@ def main() -> int:
         assert ver >= MIN_VERSION, f"Expected >= {MIN_VERSION}, got {ver}:\n{uname_out}"
         print(f"[PASS] uname release verified: {ver}")
 
+        v73.run_cli_cmd(qmp, "/bin/v101_wayland_client_probe.elf --no-gui", "WAYLAND_CAP_DENIED_OK")
+        print("[PASS] CAP_GUI denied for Wayland metadata")
+        v73.run_cli_cmd(qmp, "sh -c 'echo PRIVATE > /run/user/0/host_canary && echo HOST_OK'", "HOST_OK")
         # Plant a host-only canary in /dev/shm so container isolation can be verified
         v73.run_cli_cmd(qmp, "sh -c 'echo HOST_SHM_SECRET > /dev/shm/host_canary && echo CANARY_OK'", "CANARY_OK")
 
@@ -457,9 +404,9 @@ def main() -> int:
             timeout=45.0,
         )
         assert "[v101_wl] SMOKE_OK" in ctr_out, f"Container Wayland window probe failed:\n{ctr_out}"
-        if has_libwl:
-            assert "ALPINE_LIBWAYLAND_OK" in ctr_out, f"Real Alpine libwayland-client failed:\n{ctr_out}"
-            print("[PASS] Real Alpine libwayland-client.so.0 wl_display_connect(NULL) + roundtrip verified!")
+        assert "ALPINE_LIBWAYLAND_OK" in ctr_out, f"Real Alpine libwayland-client failed:\n{ctr_out}"
+        print("[PASS] Real Alpine libwayland-client.so.0 connect, registry, cursor, transform, "
+              "subsurface, data source/device and roundtrips verified")
         run_term_cmd(qmp, "docker rm wl_yes > /dev/tty0", "eliminado", timeout=15.0)
         print("[PASS] Container --wayland bridge, S_IFSOCK, /dev/shm isolation, and unlink defense verified")
 
@@ -480,7 +427,7 @@ def main() -> int:
         print(f"[INFO] UsedFr after Wayland GUI + container session = {used_after} (delta={delta:+d} frames)")
         assert delta == 0, f"Physical frame leak detected! delta={delta:+d} frames"
         print("[PASS] Strict zero physical frame leak (UsedFr delta = +0 frames, QuarantinedFr = 0)")
-        v73.run_cli_cmd(qmp, "rm /dev/shm/host_canary", "fipsos:/#")
+        v73.run_cli_cmd(qmp, "rm /dev/shm/host_canary /run/user/0/host_canary", "fipsos:/#")
 
         full_log = base.strip_ansi(base.read_serial())
         assert (

@@ -1,8 +1,24 @@
 /*
  * FipSOs v10.1 Host ASan/UBSan Verification Suite (Wayland Wire, SHM, XDG FSM, XKB Keymap).
- * Links directly against production cpp_userland/wayland/wl_wire.cpp (-DFIPSOS_WL_HOST_TEST).
+ * Uses the production Wayland modules and the system libxkbcommon parser.
  */
+#define _GNU_SOURCE
 #include <assert.h>
+#include <sys/socket.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+extern void wl_host_stream(int, int, int, int);
+extern void wl_host_input(void);
+extern void wl_host_resize(int);
+extern void wl_host_destroy_attached(int);
+extern const char *wl_host_keymap(void);
+struct xkb_context;
+struct xkb_keymap;
+extern struct xkb_context *xkb_context_new(int);
+extern void xkb_context_unref(struct xkb_context *);
+extern struct xkb_keymap *xkb_keymap_new_from_string(struct xkb_context *, const char *, int, int);
+extern void xkb_keymap_unref(struct xkb_keymap *);
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -80,6 +96,29 @@ static void test_wire_framing(void) {
     assert(strcmp(out_s, "wl_shm") == 0);
     assert(out_arr_len == 5U && memcmp(out_arr, arr_in, 5U) == 0);
 
+    /* Every split, including in padding, followed by another complete message. */
+    uint8_t pair[512];
+    for (uint32_t split = 1; split < n; ++split) {
+        memcpy(pair, wire, split);
+        assert(wl_host_parse_header(pair, split, NULL, NULL, NULL) == 0);
+        memcpy(pair + split, wire + split, n - split);
+        memcpy(pair + n, wire, n);
+        assert(wl_host_parse_header(pair, n * 2, NULL, NULL, &sz) == 1 && sz == n);
+        assert(wl_host_parse_header(pair + sz, n, NULL, NULL, &sz) == 1 && sz == n);
+    }
+    for (uint32_t i = 0; i < n; ++i)
+        assert(!wl_host_decode_check(wire, i, NULL, NULL, NULL, 0, NULL, NULL));
+    for (uint32_t i = 0; i < 8; ++i) {
+        put_le32(pair + 16, UINT32_MAX - i);
+        assert(!wl_host_decode_check(pair, n, NULL, NULL, NULL, 0, NULL, NULL));
+        memcpy(pair, wire, n);
+        put_le32(pair + 28, UINT32_MAX - i);
+        assert(!wl_host_decode_check(pair, n, NULL, NULL, NULL, 0, NULL, NULL));
+        assert(!wl_host_encode_roundtrip(1, 0, 0, 0, "x", arr_in, UINT32_MAX - i, pair, sizeof(pair)));
+        memcpy(pair, wire, n);
+    }
+    pair[21] = 0;
+    assert(!wl_host_decode_check(pair, n, NULL, NULL, NULL, 0, NULL, NULL));
     /* Corrupt string NUL terminator -> decode must fail */
     wire[20 + 6] = 'X';
     assert(wl_host_decode_check(wire, n, &out_a, &out_b, out_s, sizeof(out_s), out_arr, &out_arr_len) == 0);
@@ -104,6 +143,10 @@ static void test_shm_bounds_and_resize(void) {
     assert(wl_host_validate_shm_buffer(64 * 1024 * 1024, 0, 4096, 4096, 0x40000000, 1U) == 0);
     assert(wl_host_validate_shm_buffer(64 * 1024 * 1024 + 4, 0, 16, 16, 64, 1U) == 0);
 
+    assert(wl_host_validate_shm_buffer(84, 4, 4, 2, 64, 1U));
+    assert(!wl_host_validate_shm_buffer(83, 4, 4, 2, 64, 1U));
+    assert(!wl_host_validate_shm_buffer(4096, 8, 1, 3, INT32_MAX - 3, 1U));
+    assert(!wl_host_validate_shm_resize(4096, -1, INT64_MAX));
     /* Pool resize validation: forbid shrink, forbid > 64 MiB, forbid > fd_size */
     assert(wl_host_validate_shm_resize(4096, 8192, 8192) == 1);
     assert(wl_host_validate_shm_resize(4096, 4096, 4096) == 1);
@@ -115,6 +158,12 @@ static void test_shm_bounds_and_resize(void) {
 static void test_xdg_and_xkb(void) {
     assert(wl_host_xdg_fsm_test() == 1);
     assert(wl_host_validate_keymap() == 1);
+    struct xkb_context *ctx = xkb_context_new(0);
+    assert(ctx);
+    struct xkb_keymap *map = xkb_keymap_new_from_string(ctx, wl_host_keymap(), 1, 0);
+    assert(map);
+    xkb_keymap_unref(map);
+    xkb_context_unref(ctx);
 
     uint32_t mods = 99U;
     assert(wl_host_map_key('a', &mods) == 30U && mods == 0U);
@@ -125,6 +174,19 @@ static void test_xdg_and_xkb(void) {
 }
 
 int main(void) {
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+    int a = memfd_create("a", 0), b = memfd_create("b", 0), pool = memfd_create("pool", 0);
+    assert(!ftruncate(a, 4096) && !ftruncate(b, 8192) && !ftruncate(pool, 8192));
+    wl_host_stream(pair[0], pair[1], a, b);
+    wl_host_input();
+    int frame = memfd_create("frame", 0);
+    uint32_t pixel = 0x123456;
+    assert(!ftruncate(frame, 4096) && write(frame, &pixel, sizeof(pixel)) == sizeof(pixel));
+    wl_host_destroy_attached(frame);
+    wl_host_resize(pool);
+    close(pair[0]);
+    close(pair[1]);
     test_wire_framing();
     test_shm_bounds_and_resize();
     test_xdg_and_xkb();

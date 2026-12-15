@@ -19,16 +19,23 @@ void sanitize_wl_text(char* dst, size_t cap, const char* src, const char* fallba
     }
 }
 
-void fire_callback_done(WlClient& c, uint32_t cb_id, uint32_t data) noexcept {
-    if (cb_id == 0U) return;
-    WlMsgBuilder b{};
-    b.begin(cb_id, WL_CALLBACK_EV_DONE);
-    b.put_u32(data);
-    (void)wl_client_queue_msg(c, b);
-
-    b.begin(WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID);
-    b.put_u32(cb_id);
-    (void)wl_client_queue_msg(c, b);
+void finish_frames(WlClient& c, int surface, bool destroy, uint32_t now) noexcept {
+    unsigned kept = 0;
+    for (unsigned i = 0; i < c.frame_count; ++i) {
+        const auto f = c.frames[i];
+        if (f.surface != surface || (!destroy && !f.committed)) {
+            c.frames[kept++] = f;
+            continue;
+        }
+        if (!destroy) {
+            WlMsgBuilder b{};
+            b.begin(f.id, WL_CALLBACK_EV_DONE);
+            b.put_u32(now);
+            (void)wl_client_queue_msg(c, b);
+        }
+        wl_remove_obj(c, f.id, true);
+    }
+    c.frame_count = kept;
 }
 
 void unmap_surface_window(WlSurface& s) noexcept {
@@ -125,6 +132,18 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                 unmap_surface_window(s);
                 need_compose = true;
             }
+            if (s.xdg_surface_id) {
+                wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "destroy xdg_surface first");
+                return;
+            }
+            finish_frames(c, obj.slot, true, 0);
+            wl_shm_release_buffer(c, s);
+            wl_shm_drop_snapshot(s);
+            if (c.ptr_focus_surf == s.obj_id) {
+                c.ptr_focus_surf = 0;
+                wl_input_on_client_teardown(cidx);
+            }
+            if (c.kbd_focus_surf == s.obj_id) c.kbd_focus_surf = 0;
             s.active = false;
             wl_remove_obj(c, obj.id, true);
             return;
@@ -168,14 +187,11 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                 wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed frame");
                 return;
             }
-            if (cb_id < 2U || cb_id > kWlClientMaxObjId || wl_find_obj(c, cb_id) != nullptr) {
+            if (!wl_add_obj(c, cb_id, WlObjKind::Callback, 1, obj.slot)) {
                 wl_send_error(c, WL_DISPLAY_ID, WL_ERR_INVALID_OBJECT, "invalid frame callback id");
                 return;
             }
-            if (s.pending_frame_cb != 0U) {
-                fire_callback_done(c, s.pending_frame_cb, wl_now_ms());
-            }
-            s.pending_frame_cb = cb_id;
+            c.frames[c.frame_count++] = {cb_id, obj.slot, false};
             return;
         }
 
@@ -197,7 +213,7 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
 
         case WL_SURFACE_SET_TRANSFORM: {
             int32_t tr = 0;
-            if (!rd.read_i32(tr) || !rd.at_end()) {
+            if (!rd.read_i32(tr) || !rd.at_end() || tr < 0 || tr > 7) {
                 wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed transform");
             }
             return;
@@ -218,18 +234,15 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                 wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed commit");
                 return;
             }
-            if (s.pending_frame_cb != 0U) {
-                if (s.active_frame_cb != 0U) {
-                    fire_callback_done(c, s.active_frame_cb, wl_now_ms());
-                }
-                s.active_frame_cb  = s.pending_frame_cb;
-                s.pending_frame_cb = 0U;
-            }
+            for (unsigned i = 0; i < c.frame_count; ++i)
+                if (c.frames[i].surface == obj.slot) c.frames[i].committed = true;
             if (s.has_pending_buf) {
+                wl_shm_release_buffer(c, s);
                 const int16_t nb = s.pending_buf_idx;
                 s.has_pending_buf = false;
                 s.pending_buf_idx = -1;
                 if (nb < 0) {
+                    wl_shm_drop_snapshot(s);
                     s.cur_buf_idx = -1;
                     (void)wl_xdg_commit_buffer(s.xdg, false);
                     if (s.wid >= ui::CompositorState::kNativeWinCount) {
@@ -241,6 +254,7 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                     s.pending_release = true;
                     if (s.xdg.has_toplevel) {
                         const WlBuffer& buf = c.buffers[nb];
+                        if (!wl_shm_snapshot(c, s, buf)) return;
                         if (s.wid < ui::CompositorState::kNativeWinCount) {
                             s.wid = wl_alloc_ext_wid();
                         }
@@ -294,7 +308,6 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                     }
                 }
             } else if (s.pending_damage && s.cur_buf_idx >= 0 && s.wid >= ui::CompositorState::kNativeWinCount) {
-                s.pending_release = true;
                 need_compose = true;
             }
             s.pending_damage = false;
@@ -370,6 +383,10 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
 
     if (op == XDG_SURFACE_DESTROY) {
         if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad xdg_surface destroy"); return; }
+        if (s.xdg_toplevel_id) {
+            wl_send_error(c, obj.id, 6U, "destroy xdg_toplevel first");
+            return;
+        }
         unmap_surface_window(s);
         s.xdg_surface_id = 0U;
         s.xdg.has_xdg_surface = false;
@@ -559,19 +576,9 @@ void wl_xdg_after_flip() noexcept {
         for (int si = 0; si < kWlMaxClientSurfaces; ++si) {
             WlSurface& s = c.surfaces[si];
             if (!s.active) continue;
-            if (s.pending_release && s.cur_buf_idx >= 0 && s.cur_buf_idx < kWlMaxClientBuffers &&
-                c.buffers[s.cur_buf_idx].active) {
-                WlMsgBuilder rb{};
-                rb.begin(c.buffers[s.cur_buf_idx].obj_id, WL_BUFFER_EV_RELEASE);
-                (void)wl_client_queue_msg(c, rb);
-                s.pending_release = false;
-                queued = true;
-            }
-            if (s.active_frame_cb != 0U) {
-                fire_callback_done(c, s.active_frame_cb, now);
-                s.active_frame_cb = 0U;
-                queued = true;
-            }
+            queued |= s.pending_release || c.frame_count != 0;
+            wl_shm_release_buffer(c, s);
+            finish_frames(c, si, false, now);
         }
         if (queued && !wl_client_flush(c)) {
             wl_disconnect_client(ci, "flush error after flip");
@@ -584,6 +591,7 @@ void wl_xdg_teardown_client(int cidx) noexcept {
     for (int si = 0; si < kWlMaxClientSurfaces; ++si) {
         if (!c.surfaces[si].active) continue;
         unmap_surface_window(c.surfaces[si]);
+        wl_shm_drop_snapshot(c.surfaces[si]);
         c.surfaces[si].active = false;
     }
 }

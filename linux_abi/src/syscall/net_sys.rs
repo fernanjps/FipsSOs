@@ -240,6 +240,9 @@ pub fn sys_bind(fd: u64, addr_user_vaddr: u64, addr_len: u64) -> i64 {
                 if let Err(e) = super::sandbox::check_write_path_sandbox(p) {
                     return e;
                 }
+                if super::stat_sys::query_stat_resolved(p, false).is_ok() {
+                    return -98; // EADDRINUSE: do not shadow an existing file or directory
+                }
             }
             unix_sock::bind(uid, addr).map_or_else(|e| e, |()| 0)
         }

@@ -2,9 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#ifndef FIPSOS_WL_HOST_TEST
 #include "../fipsos_abi.hpp"
-#endif
 
 namespace fipsos::wl {
 
@@ -33,6 +31,7 @@ constexpr int32_t  WL_SOL_SOCKET       = 1;
 constexpr int32_t  WL_SCM_RIGHTS       = 1;
 constexpr int32_t  WL_SO_PEERCRED      = 17;
 
+constexpr uint32_t WL_MSG_CTRUNC       = 0x08U;
 constexpr uint32_t WL_MSG_DONTWAIT     = 0x40U;
 constexpr uint32_t WL_MSG_NOSIGNAL     = 0x4000U;
 constexpr uint32_t WL_MSG_CMSG_CLOEXEC = 0x40000000U;
@@ -118,7 +117,6 @@ inline constexpr size_t wl_cmsg_space(size_t data_len) noexcept {
     return wl_cmsg_align(wl_cmsg_len(data_len));
 }
 
-#ifndef FIPSOS_WL_HOST_TEST
 
 inline int64_t wl_sys_socket(int32_t domain, int32_t type, int32_t proto) noexcept {
     return fipsos::syscall3(WL_SYS_SOCKET, static_cast<uint64_t>(domain),
@@ -210,6 +208,5 @@ inline uint32_t wl_now_ms() noexcept {
     return 0U;
 }
 
-#endif // !FIPSOS_WL_HOST_TEST
 
 } // namespace fipsos::wl

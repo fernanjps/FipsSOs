@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.1.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -796,6 +796,15 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
   - Globals anunciados: `wl_compositor` (v4), `wl_shm` (v1, `ARGB8888`/`XRGB8888`, `create_pool` validado con `fstat` + `mmap(PROT_READ, MAP_SHARED)` <= 64 MiB, `resize` sin fugas, `create_buffer` con aritmética segura, `wl_buffer::release` tras flip), `xdg_wm_base` (v3, `xdg_surface`, `xdg_toplevel`, `configure`/`ack_configure`/`set_title`/`move`/`close`), `wl_seat` (v5, `wl_pointer` en `wl_fixed` 24.8 + `wl_keyboard` con keymap XKB v1 real entregado por `memfd_create` sellado vía `SCM_RIGHTS` y keycodes evdev), `wl_output` (v3), `wl_subcompositor` (v1) y `wl_data_device_manager` (v3).
 - **Verificación, Versión `10.1.0-FipSOs` y Suite E2E (`test_v101_host.c`, `c_std_userland/v101_wayland_client_probe.c`, `test_v101_wayland_compositor.py`):**
   - Versión sincronizada a `10.1.0-FipSOs`; suite host ASan/UBSan `v101_host_san` (21/21 en `make qa-fast`), sonda nativa `/bin/v101_wayland_client_probe.elf` (condicionada a `WITH_PROBES=1`, excluida de `usb-slim`) y suite E2E QEMU SMP (`test_v101_wayland_compositor.py`) validando ventana Wayland renderizada en `desktop_ui.elf`, entrada de clic y teclado, rechazo `--bad-wire`, muerte por `SIGKILL`, puente `--wayland` + aislamiento `/dev/shm` desde Alpine y handshake real con `libwayland-client` (`wl_display_connect(NULL)`), todo con `UsedFr delta = +0 frames` y `QuarantinedFr = 0`.
+
+### FipSOs v10.1.1 — Cierre de Wayland y auditoría de Ring 0
+
+- **Puente de contenedores.** El kernel exige `CAP_GUI` para activar `--wayland` y para acceder al socket del host. La ruta compartida termina en `/run/user/0/wayland-0`. El resto de `/run` y `/dev/shm` permanece privado. La sonda comprueba enlaces, recorridos con `..`, permisos, `bind`, `unlink` y apertura de escritura.
+- **ABI de sockets.** El inodo de `socket:[N]` coincide con `fstat` y con `stat` al seguir `/proc/self/fd/N`. El listado usa `DT_SOCK` y la apertura de un socket devuelve `ENXIO`. Si `msg_control` es nulo, `recvmsg` descarta las referencias recibidas, devuelve longitud de control cero y marca `MSG_CTRUNC` cuando había descriptores. La prueba de EOF de un pipe cubre tanto `MSG_PEEK` como el consumo definitivo.
+- **Compositor.** El lector valida longitudes y alineación antes de acceder a cadenas y arrays. La cola de salida conserva la posición de cada descriptor ante escrituras parciales y `EAGAIN`. Los callbacks reservan sus IDs hasta su destrucción. El compositor conserva una copia del área visible de cada ventana para repintar después de `wl_buffer.release`. La comprobación de SHM incluye los píxeles de la última fila sin exigir relleno final.
+- **Alcance.** El servidor acepta las peticiones básicas de cursor, transformación, dispositivos de datos y subsuperficies. El cursor personalizado, la rotación, la transferencia de selecciones y la composición de subsuperficies quedan pendientes. El cliente de Alpine usa `libwayland-client.so.0` para enlazar los objetos del registro y repetir tres ciclos de creación, uso, destrucción y sincronización.
+- **Resultados.** Pasaron 21/21 suites de host y 6/6 regresiones QEMU SMP en `release` (Wayland, IPC con apk y Git, capas 1 y 2, NetSurf, SDK y servidor de ventanas). Todas registraron `UsedFr delta = +0 frames` y `QuarantinedFr = 0`. La sesión gráfica de Wayland comenzó y terminó con 14 301 frames en uso. El `initramfs.tar` de `usb-slim` contenía cero sondas.
+- **Reproducción.** `make qa-fast` ejecuta las pruebas de host con el analizador de `libxkbcommon.so.0`. Tras generar la imagen USB completa de tipo `release` y preparar el disco de NetSurf, `bash tools/run_qa.sh --v1011-matrix` ejecuta las seis regresiones SMP.
 
 ---
 

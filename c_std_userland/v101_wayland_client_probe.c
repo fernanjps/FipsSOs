@@ -24,6 +24,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include "v1011_wayland_checks.h"
 
 #ifndef SYS_memfd_create
 #define SYS_memfd_create 319
@@ -314,7 +315,7 @@ static int connect_wayland(char *sock_path, size_t cap) {
     if (d) {
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
-            if (!strcmp(de->d_name, disp)) { found_in_dir = 1; break; }
+            if (de->d_type == DT_SOCK && !strcmp(de->d_name, disp)) { found_in_dir = 1; break; }
         }
         closedir(d);
     }
@@ -405,6 +406,7 @@ static int run_bad_wire_checks(void) {
 int main(int argc, char **argv) {
     int mode_smoke = 0, mode_hold_kill = 0, mode_bad_wire = 0;
     for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--no-gui")) return check_no_gui();
         if (!strcmp(argv[i], "--smoke")) mode_smoke = 1;
         else if (!strcmp(argv[i], "--hold-kill")) mode_hold_kill = 1;
         else if (!strcmp(argv[i], "--bad-wire")) mode_bad_wire = 1;
@@ -417,6 +419,7 @@ int main(int argc, char **argv) {
     memset(&p, 0, sizeof(p));
     p.fd = connect_wayland(sock_path, sizeof(sock_path));
     if (p.fd < 0) return 1;
+    if (check_socket(p.fd, sock_path, mode_smoke && getenv("WAYLAND_DISPLAY"))) return 1;
 
     uint32_t reg_id = ID_REGISTRY;
     if (wl_send_msg(p.fd, ID_DISPLAY, 1U, &reg_id, 1U, -1) != 0 || wl_roundtrip(&p, ID_SYNC_INIT) != 0) {

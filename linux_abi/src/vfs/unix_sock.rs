@@ -314,18 +314,9 @@ pub fn bind(id: u64, addr: UnixAddrKey) -> Result<(), i64> {
         return Err(-22); // -EINVAL
     }
     let mode = 0o140000u32 | (0o777u32 & !u32::from(crate::syscall::musl_compat::current_umask()));
-    let path_for_ino = match &addr {
-        UnixAddrKey::Path(p) => Some(p.clone()),
-        UnixAddrKey::Abstract(_) => None,
-    };
     bound.insert(addr.clone(), id);
     entry.mode = mode;
     entry.bound_addr = Some(addr);
-    drop(bound);
-    drop(tbl);
-    if let Some(p) = path_for_ino {
-        crate::vfs::links::ensure_path_inode(&p);
-    }
     Ok(())
 }
 

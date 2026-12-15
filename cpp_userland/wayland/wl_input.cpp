@@ -25,8 +25,11 @@ int32_t create_sealed_xkb_memfd() noexcept {
         }
         written += static_cast<size_t>(n);
     }
-    (void)wl_sys_fcntl(fd, WL_F_ADD_SEALS,
-                       WL_F_SEAL_SHRINK | WL_F_SEAL_GROW | WL_F_SEAL_WRITE | WL_F_SEAL_SEAL);
+    if (wl_sys_fcntl(fd, WL_F_ADD_SEALS,
+                     WL_F_SEAL_SHRINK | WL_F_SEAL_GROW | WL_F_SEAL_WRITE | WL_F_SEAL_SEAL) != 0) {
+        fipsos::sys_close(static_cast<uint64_t>(fd));
+        return -1;
+    }
     return static_cast<int32_t>(fd);
 }
 
@@ -141,13 +144,17 @@ void wl_seat_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgRea
         c.keyboard_ver = obj.version;
 
         const int32_t km_fd = create_sealed_xkb_memfd();
-        if (km_fd >= 0) {
+        if (km_fd < 0) {
+            wl_send_error(c, WL_DISPLAY_ID, WL_ERR_NO_MEMORY, "cannot create XKB keymap");
+            return;
+        } else {
             WlMsgBuilder kb{};
             kb.begin(new_id, WL_KEYBOARD_EV_KEYMAP);
             kb.put_u32(WL_KEYBOARD_FMT_XKB_V1);
             kb.put_u32(kFipsosXkbKeymapSize);
             if (!wl_client_queue_msg(c, kb, km_fd)) {
                 fipsos::sys_close(static_cast<uint64_t>(km_fd));
+                return;
             }
         }
         if (obj.version >= 4U) {
@@ -187,7 +194,8 @@ void wl_pointer_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsg
     if (op == WL_POINTER_SET_CURSOR) {
         uint32_t ser = 0U, surf = 0U;
         int32_t hx = 0, hy = 0;
-        if (!rd.read_u32(ser) || !rd.read_u32(surf) || !rd.read_i32(hx) || !rd.read_i32(hy) || !rd.at_end()) {
+        if (!rd.read_u32(ser) || !rd.read_u32(surf) || !rd.read_i32(hx) || !rd.read_i32(hy) || !rd.at_end()
+            || (surf && !wl_is_obj(c, surf, WlObjKind::Surface))) {
             wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad set_cursor");
         }
         return;

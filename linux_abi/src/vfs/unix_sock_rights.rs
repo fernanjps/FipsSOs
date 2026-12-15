@@ -313,11 +313,11 @@ pub fn is_bound_path(path: &str) -> bool {
 }
 
 /// Returns the `S_IFSOCK` mode for a bound filesystem `AF_UNIX` path (lock order: `UNIX_SOCKETS` -> `UNIX_BOUND`).
-pub fn bound_path_mode(path: &str) -> Option<u32> {
+pub fn bound_path_mode(path: &str) -> Option<(u32, u64)> {
     let key = super::unix_sock::UnixAddrKey::Path(String::from(path));
     let tbl = UNIX_SOCKETS.lock();
     let id = UNIX_BOUND.lock().get(&key).copied()?;
-    Some(tbl.get(&id).map_or(0o140777, |e| e.mode))
+    Some((tbl.get(&id)?.mode, 0x5000_0000_0000_0000 | id))
 }
 
 /// Updates the permission bits of a bound filesystem `AF_UNIX` socket (`chmod`).
@@ -340,16 +340,16 @@ pub fn socket_mode(id: u64) -> u32 {
 }
 
 /// Lists direct child basenames of bound filesystem `AF_UNIX` sockets inside `dir_path`.
-pub fn list_bound_in_dir(dir_path: &str) -> Vec<String> {
+pub fn list_bound_in_dir(dir_path: &str) -> Vec<(String, u64)> {
     let norm = super::dir::normalize_path(dir_path);
     let bound = UNIX_BOUND.lock();
     let mut out = Vec::new();
-    for key in bound.keys() {
+    for (key, &id) in bound.iter() {
         if let super::unix_sock::UnixAddrKey::Path(p) = key {
             if super::dir::path_parent(p) == norm.as_str() {
                 let leaf = super::dir::path_basename(p);
                 if !leaf.is_empty() {
-                    out.push(String::from(leaf));
+                    out.push((String::from(leaf), 0x5000_0000_0000_0000 | id));
                 }
             }
         }

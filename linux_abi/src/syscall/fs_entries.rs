@@ -159,12 +159,30 @@ pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
     if let Some(inode) = &pnode.ext2_inode {
         let start_off = pnode.position() as u64;
         let max_batch = (count / 24).clamp(1, 256);
-        let batch = match inode.read_dir_from(start_off, max_batch) {
-            Ok(v) => v,
-            Err(e) => return e,
+        // Keep real disk offsets intact. In-memory socket entries follow on-disk EOF.
+        const SOCK_BASE: u64 = 1 << 62;
+        let batch = if start_off >= SOCK_BASE {
+            alloc::vec::Vec::new()
+        } else {
+            match inode.read_dir_from(start_off, max_batch) {
+                Ok(v) => v,
+                Err(e) => return e,
+            }
         };
         if batch.is_empty() {
-            return 0;
+            let mut written = 0;
+            let skip = start_off.saturating_sub(SOCK_BASE) as usize;
+            for (i, (name, ino)) in crate::vfs::unix_sock::list_bound_in_dir(&pnode.path)
+                .into_iter().enumerate().skip(skip)
+            {
+                let next = SOCK_BASE + i as u64 + 1;
+                match write_dirent64(dirp_addr, written, count, ino, next as i64, 12, &name) {
+                    Ok(Some(n)) => { written += n; pnode.seek_to(next as usize); }
+                    Ok(None) => break,
+                    Err(e) => return e,
+                }
+            }
+            return written as i64;
         }
         let mut written = 0usize;
         let mut next_off = start_off;

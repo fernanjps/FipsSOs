@@ -114,8 +114,8 @@ fn format_fd_target(target_slot: u64, fd: u64) -> Option<String> {
     if node.pipe.is_some() {
         return Some(format!("pipe:[{}]", node.open_desc_id()));
     }
-    if node.socket_id.is_some() || node.unix_sock_id.is_some() {
-        return Some(format!("socket:[{}]", node.open_desc_id()));
+    if let Some((_, ino)) = socket_info(&node) {
+        return Some(format!("socket:[{ino}]"));
     }
     if node.eventfd.is_some() {
         return Some(String::from("anon_inode:[eventfd]"));
@@ -162,12 +162,23 @@ fn format_exe_target(target_slot: u64) -> String {
     }
 }
 
-/// Reopen the actual anonymous file, never its printable "(deleted)" link target.
-pub fn proc_memfd(path: &str) -> Option<alloc::sync::Arc<super::memfd::MemFd>> {
+pub fn socket_info(node: &super::VfsDeviceNode) -> Option<(u32, u64)> {
+    if let Some(id) = node.unix_sock_id {
+        return Some((super::unix_sock::socket_mode(id), 0x5000_0000_0000_0000 | id));
+    }
+    node.socket_id.map(|id| (0o140777, 0x6000_0000_0000_0000 | id))
+}
+
+pub(crate) fn proc_fd(path: &str) -> Option<super::VfsDeviceNode> {
     let virt = virtual_proc_path(path)?;
     let (pid, fd) = virt.strip_prefix("/proc/")?.split_once("/fd/")?;
     let (slot, _, _, _) = resolve_visible_pid(pid)?;
-    get_process_node(slot, fd.parse().ok()?)?.memfd
+    get_process_node(slot, fd.parse().ok()?)
+}
+
+/// Reopen the actual anonymous file, never its printable "(deleted)" link target.
+pub fn proc_memfd(path: &str) -> Option<alloc::sync::Arc<super::memfd::MemFd>> {
+    proc_fd(path)?.memfd
 }
 
 /// Resolves `readlink` on `/proc/self/exe`, `/proc/<pid>/exe`, `/proc/self/fd/<N>`, or `/proc/<pid>/fd/<N>`.

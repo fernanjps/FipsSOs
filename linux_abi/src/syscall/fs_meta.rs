@@ -158,11 +158,11 @@ fn chmod_resolved(resolved: &str, mode: u64) -> i64 {
     if let Err(e) = super::sandbox::check_write_path_sandbox(resolved) {
         return e;
     }
-    if crate::ext2::split_ext2_path(resolved).is_some() && resolved != "/mnt/ext2" {
-        return crate::ext2::chmod(resolved, mode as u16).map_or_else(|e| e, |()| 0);
-    }
     if crate::vfs::unix_sock::set_bound_path_mode(resolved, (mode & 0o7777) as u16) {
         return 0;
+    }
+    if crate::ext2::split_ext2_path(resolved).is_some() && resolved != "/mnt/ext2" {
+        return crate::ext2::chmod(resolved, mode as u16).map_or_else(|e| e, |()| 0);
     }
     let mut vfs = GLOBAL_VFS.lock();
     if vfs.set_file_mode(resolved, (mode & 0o7777) as u16)
