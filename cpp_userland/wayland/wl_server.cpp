@@ -175,21 +175,8 @@ void dispatch_client_msg(int cidx, const WlMsgHeader& hdr, WlMsgReader& rd, bool
             }
             return;
         case WlObjKind::Subcompositor:
-            if (hdr.opcode == WL_SUBCOMP_DESTROY) { wl_remove_obj(c, obj.id, true); return; }
-            if (hdr.opcode == WL_SUBCOMP_GET_SUBSURF) {
-                uint32_t sid = 0U, surf = 0U, par = 0U;
-                if (!rd.read_u32(sid) || !rd.read_u32(surf) || !rd.read_u32(par) || !rd.at_end() ||
-                    surf == par || !wl_is_obj(c, surf, WlObjKind::Surface) ||
-                    !wl_is_obj(c, par, WlObjKind::Surface) ||
-                    !wl_add_obj(c, sid, WlObjKind::Subsurface, 1U, -1)) {
-                    wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad get_subsurface");
-                }
-                return;
-            }
-            wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "unknown subcompositor opcode");
-            return;
         case WlObjKind::Subsurface:
-            if (hdr.opcode == WL_SUBSURF_DESTROY) wl_remove_obj(c, obj.id, true);
+            wl_sub_request(c, obj, hdr.opcode, rd, need_compose);
             return;
         case WlObjKind::DataDeviceManager:
             if (hdr.opcode == WL_DDM_CREATE_SOURCE) {

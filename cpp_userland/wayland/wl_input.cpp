@@ -33,11 +33,38 @@ int32_t create_sealed_xkb_memfd() noexcept {
     return static_cast<int32_t>(fd);
 }
 
+// GTK and Gecko can bind the same seat independently. Keep serials and
+// frame boundaries identical on every live resource of that device.
+void queue_seat_event(WlClient& c, WlMsgBuilder& msg) noexcept {
+    const uint32_t target = msg.obj_id;
+    const bool pointer = target == c.pointer_id;
+    const WlObjKind kind = pointer ? WlObjKind::Pointer : WlObjKind::Keyboard;
+    const bool needs_v5 = pointer && msg.opcode >= WL_POINTER_EV_FRAME;
+    if (!needs_v5 || c.pointer_ver >= 5U) (void)wl_client_queue_msg(c, msg);
+    for (const auto& obj : c.objs) {
+        if (!obj.id || obj.id == target || obj.kind != kind || (needs_v5 && obj.version < 5U)) continue;
+        msg.obj_id = obj.id;
+        (void)wl_client_queue_msg(c, msg);
+    }
+    msg.obj_id = target;
+}
+
+bool select_remaining(WlClient& c, const WlObject& old, uint32_t& id, uint8_t& ver) noexcept {
+    for (const auto& obj : c.objs) {
+        if (obj.id && obj.id != old.id && obj.kind == old.kind) {
+            id = obj.id;
+            ver = obj.version;
+            return true;
+        }
+    }
+    return false;
+}
+
 void send_pointer_frame(WlClient& c) noexcept {
-    if (c.pointer_id == 0U || c.pointer_ver < 5U) return;
+    if (c.pointer_id == 0U) return;
     WlMsgBuilder b{};
     b.begin(c.pointer_id, WL_POINTER_EV_FRAME);
-    (void)wl_client_queue_msg(c, b);
+    queue_seat_event(c, b);
 }
 
 void send_pointer_leave_current() noexcept {
@@ -52,7 +79,7 @@ void send_pointer_leave_current() noexcept {
         b.begin(c.pointer_id, WL_POINTER_EV_LEAVE);
         b.put_u32(wl_next_serial());
         b.put_u32(c.ptr_focus_surf);
-        (void)wl_client_queue_msg(c, b);
+        queue_seat_event(c, b);
         send_pointer_frame(c);
         (void)wl_client_flush(c);
         c.ptr_focus_surf = 0U;
@@ -73,7 +100,7 @@ void ensure_pointer_enter(int cidx, int sidx, int rx, int ry) noexcept {
     b.put_u32(s.obj_id);
     b.put_fixed_px(rx);
     b.put_fixed_px(ry);
-    (void)wl_client_queue_msg(c, b);
+    queue_seat_event(c, b);
     c.ptr_focus_surf = s.obj_id;
     g_wl.ptr_client  = cidx;
     g_wl.ptr_surf    = sidx;
@@ -88,7 +115,7 @@ void send_keyboard_enter(WlClient& c, uint32_t surf_id) noexcept {
     b.put_u32(ser);
     b.put_u32(surf_id);
     b.put_array(nullptr, 0U);
-    (void)wl_client_queue_msg(c, b);
+    queue_seat_event(c, b);
 
     b.begin(c.keyboard_id, WL_KEYBOARD_EV_MODIFIERS);
     b.put_u32(wl_next_serial());
@@ -96,7 +123,7 @@ void send_keyboard_enter(WlClient& c, uint32_t surf_id) noexcept {
     b.put_u32(0U);
     b.put_u32(0U);
     b.put_u32(0U);
-    (void)wl_client_queue_msg(c, b);
+    queue_seat_event(c, b);
     c.kbd_focus_surf = surf_id;
 }
 
@@ -202,7 +229,7 @@ void wl_pointer_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsg
     }
     if (op == WL_POINTER_RELEASE) {
         if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad pointer release"); return; }
-        if (c.pointer_id == obj.id) {
+        if (c.pointer_id == obj.id && !select_remaining(c, obj, c.pointer_id, c.pointer_ver)) {
             c.pointer_id = 0U;
             c.ptr_focus_surf = 0U;
             if (g_wl.ptr_client == cidx) { g_wl.ptr_client = -1; g_wl.ptr_surf = -1; }
@@ -217,7 +244,7 @@ void wl_keyboard_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMs
     WlClient& c = g_wl.clients[cidx];
     if (op == WL_KEYBOARD_RELEASE) {
         if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad keyboard release"); return; }
-        if (c.keyboard_id == obj.id) {
+        if (c.keyboard_id == obj.id && !select_remaining(c, obj, c.keyboard_id, c.keyboard_ver)) {
             c.keyboard_id = 0U;
             c.kbd_focus_surf = 0U;
         }
@@ -256,7 +283,7 @@ void wl_server_send_focus(int wid, bool focused) noexcept {
             lb.begin(c.keyboard_id, WL_KEYBOARD_EV_LEAVE);
             lb.put_u32(wl_next_serial());
             lb.put_u32(s.obj_id);
-            (void)wl_client_queue_msg(c, lb);
+            queue_seat_event(c, lb);
             c.kbd_focus_surf = 0U;
         }
     }
@@ -297,7 +324,7 @@ void wl_server_update_pointer_hover(int mx, int my) noexcept {
             mb.put_u32(wl_now_ms());
             mb.put_fixed_px(rx);
             mb.put_fixed_px(ry);
-            (void)wl_client_queue_msg(c, mb);
+            queue_seat_event(c, mb);
         }
         send_pointer_frame(c);
         (void)wl_client_flush(c);
@@ -326,7 +353,7 @@ void wl_server_send_mouse(int wid, uint16_t kind, int mx, int my, uint8_t /*btns
         mb.put_u32(now);
         mb.put_fixed_px(rx);
         mb.put_fixed_px(ry);
-        (void)wl_client_queue_msg(c, mb);
+        queue_seat_event(c, mb);
     } else {
         uint32_t btn = WL_BTN_LEFT;
         uint32_t state = 1U;
@@ -344,7 +371,7 @@ void wl_server_send_mouse(int wid, uint16_t kind, int mx, int my, uint8_t /*btns
         bb.put_u32(now);
         bb.put_u32(btn);
         bb.put_u32(state);
-        (void)wl_client_queue_msg(c, bb);
+        queue_seat_event(c, bb);
     }
     send_pointer_frame(c);
     (void)wl_client_flush(c);
@@ -362,24 +389,24 @@ void wl_server_send_wheel(int wid, int mx, int my, int32_t steps) noexcept {
     ensure_pointer_enter(cidx, sidx, rx, ry);
 
     const uint32_t now = wl_now_ms();
-    if (c.pointer_ver >= 5U) {
+    {
         WlMsgBuilder sb{};
         sb.begin(c.pointer_id, WL_POINTER_EV_AXIS_SOURCE);
         sb.put_u32(WL_POINTER_AXIS_SOURCE_WHEEL);
-        (void)wl_client_queue_msg(c, sb);
+        queue_seat_event(c, sb);
 
         WlMsgBuilder db{};
         db.begin(c.pointer_id, WL_POINTER_EV_AXIS_DISCRETE);
         db.put_u32(WL_POINTER_AXIS_VERTICAL);
         db.put_i32(steps);
-        (void)wl_client_queue_msg(c, db);
+        queue_seat_event(c, db);
     }
     WlMsgBuilder ab{};
     ab.begin(c.pointer_id, WL_POINTER_EV_AXIS);
     ab.put_u32(now);
     ab.put_u32(WL_POINTER_AXIS_VERTICAL);
     ab.put_fixed_px(steps * 15);
-    (void)wl_client_queue_msg(c, ab);
+    queue_seat_event(c, ab);
 
     send_pointer_frame(c);
     (void)wl_client_flush(c);
@@ -405,7 +432,7 @@ void wl_server_send_key(int wid, uint8_t key) noexcept {
         mb.put_u32(0U);
         mb.put_u32(0U);
         mb.put_u32(0U);
-        (void)wl_client_queue_msg(c, mb);
+        queue_seat_event(c, mb);
     }
     for (uint32_t st = 1U; ; ) {
         WlMsgBuilder kb{};
@@ -414,7 +441,7 @@ void wl_server_send_key(int wid, uint8_t key) noexcept {
         kb.put_u32(now);
         kb.put_u32(km.evdev_code);
         kb.put_u32(st);
-        (void)wl_client_queue_msg(c, kb);
+        queue_seat_event(c, kb);
         if (st == 0U) break;
         st = 0U;
     }
@@ -426,7 +453,7 @@ void wl_server_send_key(int wid, uint8_t key) noexcept {
         mb.put_u32(0U);
         mb.put_u32(0U);
         mb.put_u32(0U);
-        (void)wl_client_queue_msg(c, mb);
+        queue_seat_event(c, mb);
     }
     (void)wl_client_flush(c);
 }

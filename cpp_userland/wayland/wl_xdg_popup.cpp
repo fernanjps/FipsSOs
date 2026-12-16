@@ -120,7 +120,7 @@ void wl_xdg_base_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMs
             return;
         }
         WlSurface& s = c.surfaces[so->slot];
-        if (!wl_xdg_bind_surface(s.xdg)) {
+        if (s.sub_id || !wl_xdg_bind_surface(s.xdg)) {
             wl_send_error(c, obj.id, 1U, "surface already has xdg_surface");
             return;
         }

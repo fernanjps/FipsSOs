@@ -257,7 +257,7 @@ void wl_shm_release_all(WlClient& c) noexcept {
     }
 }
 
-void wl_shm_drop_snapshot(WlSurface& s) noexcept {
+void wl_shm_drop_snapshot(WlSnapshot& s) noexcept {
     if (s.pixels) wl_sys_munmap(s.pixels, s.pixel_bytes);
     s.pixels = nullptr;
     s.pixel_bytes = 0;
@@ -266,7 +266,7 @@ void wl_shm_drop_snapshot(WlSurface& s) noexcept {
 
 // The owner may overwrite or destroy a released buffer. Retain only visible
 // content, independent of the pool and its object ID.
-bool wl_shm_snapshot(WlClient& c, WlSurface& s, const WlBuffer& buf) noexcept {
+bool wl_shm_snapshot(WlClient& c, WlSnapshot& s, const WlBuffer& buf) noexcept {
     const WlShmPool& pool = c.pools[buf.pool_idx];
     int max_cw = 1264, max_ch = 704;
     wl_compute_max_client_dims(ui::g_ui.screen_w, ui::g_ui.screen_h, max_cw, max_ch);
@@ -304,23 +304,19 @@ void wl_shm_release_buffer(WlClient& c, WlSurface& s) noexcept {
     s.pending_release = false;
 }
 
-void wl_server_draw_window(int wid, bool focused) noexcept {
-    int cidx = -1, sidx = -1;
-    if (!wl_find_wid(wid, cidx, sidx)) return;
-    const WlClient& c = g_wl.clients[cidx];
-    const WlSurface& s = c.surfaces[sidx];
-    const ui::FloatingWindow& w = ui::g_ui.wins[wid];
-    ui::draw_window_chrome(w, focused);
-
-    if (s.pixels) {
-        const int cx0 = w.x + 1;
-        const int cy0 = w.y + 34;
-        const int draw_w = ui::min_i(s.width, w.w - 2);
-        const int draw_h = ui::min_i(s.height, w.h - 35);
-        const int x0 = ui::max_i(0, ui::max_i(cx0, ui::g_ui.clip.x));
-        const int y0 = ui::max_i(0, ui::max_i(cy0, ui::g_ui.clip.y));
-        const int x1 = ui::min_i(ui::g_ui.screen_w, ui::min_i(cx0 + draw_w, ui::g_ui.clip.x + ui::g_ui.clip.w));
-        const int y1 = ui::min_i(ui::g_ui.screen_h, ui::min_i(cy0 + draw_h, ui::g_ui.clip.y + ui::g_ui.clip.h));
+// The child origin is signed and client-controlled. Keep it wide until
+// intersection with the window, so even nested INT_MIN offsets are safe.
+static void draw_snapshot(const WlSnapshot& s, const ui::FloatingWindow& w,
+                          int64_t x, int64_t y) noexcept {
+    if (x < w.w && y < w.h && x + s.width > 0 && y + s.height > 0) {
+        const int cx0 = w.x + 1 + static_cast<int>(x);
+        const int cy0 = w.y + 34 + static_cast<int>(y);
+        const int left = ui::max_i(0, ui::max_i(w.x + 1, ui::g_ui.clip.x));
+        const int top = ui::max_i(0, ui::max_i(w.y + 34, ui::g_ui.clip.y));
+        const int right = ui::min_i(w.x + w.w - 1, ui::min_i(ui::g_ui.screen_w, ui::g_ui.clip.x + ui::g_ui.clip.w));
+        const int bottom = ui::min_i(w.y + w.h - 1, ui::min_i(ui::g_ui.screen_h, ui::g_ui.clip.y + ui::g_ui.clip.h));
+        const int x0 = ui::max_i(cx0, left), y0 = ui::max_i(cy0, top);
+        const int x1 = ui::min_i(cx0 + s.width, right), y1 = ui::min_i(cy0 + s.height, bottom);
         if (x0 < x1 && y0 < y1) {
             const int fb_stride = ui::g_ui.fb_pitch / 4;
             if (s.opaque) {
@@ -344,6 +340,33 @@ void wl_server_draw_window(int wid, bool focused) noexcept {
         }
     }
 
+}
+
+static void draw_tree(const WlClient& c, const WlSurface& s, const ui::FloatingWindow& w,
+                      int64_t x, int64_t y) noexcept {
+    if (!s.pixels) return;
+    constexpr int n = kWlMaxClientSurfaces;
+    const WlSurface* layers[2 * n + 1]{};
+    for (const auto& child : c.surfaces) {
+        if (child.active && child.parent_id == s.obj_id && child.layer >= -n && child.layer <= n)
+            layers[n + child.layer] = &child;
+    }
+    for (int i = 0; i <= 2 * n; ++i) {
+        if (i == n) draw_snapshot(s, w, x, y);
+        else if (const auto* child = layers[i])
+            draw_tree(c, *child, w, x + child->sub_x, y + child->sub_y);
+    }
+}
+
+void wl_server_draw_window(int wid, bool focused) noexcept {
+    int cidx = -1, sidx = -1;
+    if (!wl_find_wid(wid, cidx, sidx)) return;
+    const WlClient& c = g_wl.clients[cidx];
+    const WlSurface& s = c.surfaces[sidx];
+    const ui::FloatingWindow& w = ui::g_ui.wins[wid];
+    ui::draw_window_chrome(w, focused);
+
+    draw_tree(c, s, w, 0, 0);
     const ui::UiThemePalette& pal = ui::current_theme();
     ui::stroke_round_rect(w.x, w.y, w.w, w.h, 10, focused ? pal.win_border_focused : pal.win_border_unfocused);
     if (ui::g_ui.resizing_win == wid && ui::g_ui.resize_preview_w > 0 && ui::g_ui.resize_preview_h > 0) {

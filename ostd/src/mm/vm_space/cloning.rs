@@ -397,7 +397,35 @@ pub fn count_user_pages(token: super::VmSpaceToken) -> usize {
 /// frame numbers private to ostd and allocate scratch space outside page locks.
 pub fn count_unique_user_pages(tokens: &[super::VmSpaceToken]) -> usize {
     if tokens.len() == 1 { return count_user_pages(tokens[0]); }
-    let upper: usize = tokens.iter().map(|&t| count_user_pages(t)).sum();
+    // Use one bit per physical frame for dense mappings. Keep the sorted
+    // fallback for sparse high addresses (e.g. MMIO) so scratch memory never
+    // exceeds the original one-word-per-mapping budget.
+    let mut highest = 0;
+    let upper: usize = tokens.iter().map(|&token| {
+        walk_user_pages(token, |frame| highest = highest.max(frame))
+    }).sum();
+    let words = highest as usize / PAGE_SIZE / 64 + 1;
+    if words <= upper {
+        let mut seen = Vec::<u64>::new();
+        if seen.try_reserve_exact(words).is_ok() {
+            seen.resize(words, 0);
+            let mut duplicates = 0;
+            let mut total = 0;
+            for &token in tokens {
+                total += walk_user_pages(token, |frame| {
+                    let index = frame as usize / PAGE_SIZE;
+                    // A concurrent CoW fault may introduce a higher frame.
+                    // Count it conservatively, just like an untracked page.
+                    if let Some(word) = seen.get_mut(index / 64) {
+                        let mask = 1u64 << (index % 64);
+                        duplicates += usize::from(*word & mask != 0);
+                        *word |= mask;
+                    }
+                });
+            }
+            return total - duplicates;
+        }
+    }
     let mut frames = alloc::vec::Vec::new();
     if frames.try_reserve_exact(upper).is_err() { return upper; }
     let mut total = 0;

@@ -108,6 +108,8 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                 wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "destroy xdg_surface first");
                 return;
             }
+            if (s.sub_id) need_compose = true;
+            wl_sub_detach(c, s);
             finish_frames(c, obj.slot, true, 0);
             wl_shm_release_buffer(c, s);
             wl_shm_drop_snapshot(s);
@@ -212,12 +214,25 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
             }
             for (unsigned i = 0; i < c.frame_count; ++i)
                 if (c.frames[i].surface == obj.slot) c.frames[i].committed = true;
+            const bool synced = wl_sub_synced(c, s);
+            if (!synced) wl_sub_apply_children(c, s, need_compose);
             if (s.has_pending_buf) {
                 wl_shm_release_buffer(c, s);
                 const int16_t nb = s.pending_buf_idx;
                 s.has_pending_buf = false;
                 s.pending_buf_idx = -1;
-                if (nb < 0) {
+                if (s.sub_id) {
+                    WlSnapshot& image = synced ? s.cache : static_cast<WlSnapshot&>(s);
+                    if (nb < 0) {
+                        wl_shm_drop_snapshot(image);
+                    } else if (nb < kWlMaxClientBuffers && c.buffers[nb].active) {
+                        if (!wl_shm_snapshot(c, image, c.buffers[nb])) return;
+                        s.pending_release = true;
+                    }
+                    s.cur_buf_idx = nb;
+                    s.cached = synced;
+                    if (!synced) need_compose = true;
+                } else if (nb < 0) {
                     wl_shm_drop_snapshot(s);
                     s.cur_buf_idx = -1;
                     (void)wl_xdg_commit_buffer(s.xdg, false);
@@ -281,7 +296,10 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                                 fw.x = ui::clamp_i(fw.x, 8, ui::max_i(8, ui::g_ui.screen_w - fw.w - 8));
                                 fw.y = ui::clamp_i(fw.y, 8, ui::max_i(8, ui::g_ui.taskbar_y - fw.h - 6));
                             }
-                            if ((buf.width > max_cw || buf.height > max_ch) &&
+                            // GTK buffers include drop shadows outside xdg window geometry.
+                            const int gw = s.geometry_w > 0 ? s.geometry_w : buf.width;
+                            const int gh = s.geometry_h > 0 ? s.geometry_h : buf.height;
+                            if ((gw > max_cw || gh > max_ch) &&
                                 (s.xdg.last_cfg_w != max_cw || s.xdg.last_cfg_h != max_ch)) {
                                 wl_xdg_send_toplevel_configure(c, s, max_cw, max_ch, true, s.xdg.maximized);
                             }
@@ -374,6 +392,9 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
         int32_t x = 0, y = 0, w = 0, h = 0;
         if (!rd.read_i32(x) || !rd.read_i32(y) || !rd.read_i32(w) || !rd.read_i32(h) || !rd.at_end() || w <= 0 || h <= 0) {
             wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "invalid window geometry");
+        } else {
+            s.geometry_w = w;
+            s.geometry_h = h;
         }
         return;
     }
@@ -567,6 +588,7 @@ void wl_xdg_teardown_client(int cidx) noexcept {
         if (!c.surfaces[si].active) continue;
         unmap_surface_window(c.surfaces[si]);
         wl_shm_drop_snapshot(c.surfaces[si]);
+        wl_shm_drop_snapshot(c.surfaces[si].cache);
         c.surfaces[si].active = false;
     }
 }

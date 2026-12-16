@@ -172,6 +172,8 @@ static void test_positioner_popup_maximize_and_wheel() {
     /* Pointer vertical scroll wheel sequence: enter -> axis_source -> axis_discrete -> axis -> frame */
     c.pointer_id = 30U;
     c.pointer_ver = 5U;
+    assert(wl_add_obj(c, 30, WlObjKind::Pointer, 5, -1));
+    assert(wl_add_obj(c, 31, WlObjKind::Pointer, 3, -1));
     const int wid = ui::CompositorState::kNativeWinCount;
     ui::g_ui.ext_owner[0] = 2U;
     ui::g_ui.wins[wid] = ui::FloatingWindow{wid, 100, 50, 962, 655, true, false, 0, "FF", 0};
@@ -182,10 +184,14 @@ static void test_positioner_popup_maximize_and_wheel() {
 
     uint32_t off = 0U;
     int seen_source = 0, seen_discrete = 0, seen_axis = 0, seen_frame = 0;
+    int legacy_axis = 0;
     while (off < peer.rx_len) {
         assert(wl_parse_header(peer.rx_buf + off, peer.rx_len - off, h) == 1);
         rd.init(peer.rx_buf + off, h.size);
-        if (h.obj_id == 30U && h.opcode == WL_POINTER_EV_AXIS_SOURCE) {
+        if (h.obj_id == 31U) {
+            assert(h.opcode < WL_POINTER_EV_FRAME);
+            if (h.opcode == WL_POINTER_EV_AXIS) ++legacy_axis;
+        } else if (h.obj_id == 30U && h.opcode == WL_POINTER_EV_AXIS_SOURCE) {
             uint32_t src = 99U;
             assert(rd.read_u32(src) && src == WL_POINTER_AXIS_SOURCE_WHEEL);
             seen_source++;
@@ -206,12 +212,54 @@ static void test_positioner_popup_maximize_and_wheel() {
         off += h.size;
     }
     assert(seen_source == 1 && seen_discrete == 1 && seen_axis == 1 && seen_frame == 1);
+    assert(legacy_axis == 1);
 
     close(sv[0]);
     close(sv[1]);
 }
 
+static void test_subsurface_roles() {
+    auto& c = g_wl.clients[0];
+    c = {};
+    c.active = true;
+    c.fd = -1;
+    assert(wl_add_obj(c, 2, WlObjKind::Compositor, 4, -1));
+    assert(wl_add_obj(c, 3, WlObjKind::Subcompositor, 1, -1));
+    WlMsgReader rd{};
+    bool compose = false;
+    for (uint32_t id = 10; id <= 12; ++id) {
+        uint32_t msg[] = {0, 0, id};
+        rd.init(reinterpret_cast<uint8_t*>(msg), sizeof(msg));
+        wl_compositor_handle_request(0, *wl_find_obj(c, 2), WL_COMPOSITOR_CREATE_SURFACE, rd);
+    }
+    auto bind = [&](uint32_t id, uint32_t child, uint32_t parent) {
+        uint32_t msg[] = {0, 0, id, child, parent};
+        rd.init(reinterpret_cast<uint8_t*>(msg), sizeof(msg));
+        wl_sub_request(c, *wl_find_obj(c, 3), WL_SUBCOMP_GET_SUBSURF, rd, compose);
+    };
+    bind(20, 11, 10);
+    bind(21, 12, 11);
+    auto& child = c.surfaces[1];
+    assert(child.parent_id == 10 && child.layer == 1 && wl_sub_synced(c, child));
+    uint32_t pos[] = {0, 0, 26, 60};
+    rd.init(reinterpret_cast<uint8_t*>(pos), sizeof(pos));
+    wl_sub_request(c, *wl_find_obj(c, 20), WL_SUBSURF_POSITION, rd, compose);
+    assert(!child.sub_x && !child.sub_y);
+    wl_sub_apply_children(c, c.surfaces[0], compose);
+    assert(child.sub_x == 26 && child.sub_y == 60);
+    rd.init(nullptr, 8);
+    wl_sub_request(c, *wl_find_obj(c, 21), WL_SUBSURF_DESYNC, rd, compose);
+    assert(wl_sub_synced(c, c.surfaces[2]));
+    wl_sub_request(c, *wl_find_obj(c, 20), WL_SUBSURF_DESYNC, rd, compose);
+    assert(!wl_sub_synced(c, c.surfaces[2]));
+    bind(22, 10, 12);
+    assert(c.disconnecting && !wl_find_obj(c, 22));
+    wl_sub_detach(c, child);
+    assert(!child.sub_id && !c.surfaces[2].parent_id && wl_find_obj(c, 20)->slot == -1);
+}
+
 extern "C" void wl_v102_host_tests(void) {
     test_browser_geometry_and_shm_cap();
     test_positioner_popup_maximize_and_wheel();
+    test_subsurface_roles();
 }

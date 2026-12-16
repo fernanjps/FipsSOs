@@ -174,6 +174,11 @@ constexpr uint32_t WL_OUTPUT_MODE_CURR_PREF = 0x3U;
 constexpr uint16_t WL_SUBCOMP_DESTROY       = 0U;
 constexpr uint16_t WL_SUBCOMP_GET_SUBSURF   = 1U;
 constexpr uint16_t WL_SUBSURF_DESTROY       = 0U;
+constexpr uint16_t WL_SUBSURF_POSITION      = 1U;
+constexpr uint16_t WL_SUBSURF_ABOVE         = 2U;
+constexpr uint16_t WL_SUBSURF_BELOW         = 3U;
+constexpr uint16_t WL_SUBSURF_SYNC          = 4U;
+constexpr uint16_t WL_SUBSURF_DESYNC        = 5U;
 
 constexpr uint16_t WL_DDM_CREATE_SOURCE     = 0U;
 constexpr uint16_t WL_DDM_GET_DEVICE        = 1U;

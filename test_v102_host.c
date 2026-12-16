@@ -28,7 +28,7 @@ static void test_firefox_config_helpers(void) {
     assert(strcmp(cfg.screenshot, "/tmp/ff_shot.png") == 0);
     assert(strcmp(cfg.url, "http://10.0.2.2:8080/index.html") == 0);
 
-    char script[1024];
+    char script[2048];
     assert(firefox_build_launch_script(&cfg, script, sizeof(script)) > 0);
     assert(strstr(script, "--headless") != NULL);
     assert(strstr(script, "--screenshot '/tmp/ff_shot.png'") != NULL);
@@ -41,17 +41,22 @@ static void test_firefox_config_helpers(void) {
     assert(firefox_build_launch_script(&cfg, script, sizeof(script)) > 0);
     assert(strstr(script, "MOZ_ENABLE_WAYLAND=1") != NULL);
     assert(strstr(script, "GDK_BACKEND=wayland") != NULL);
+    assert(strstr(script, "MOZ_DISABLE_WAYLAND_PROXY=1") != NULL);
+    assert(strstr(script, "MOZ_AVOID_OPENGL_ALTOGETHER=1") != NULL);
+    assert(strstr(script, "gtk-decoration-layout=:") != NULL);
     assert(strstr(script, "MOZ_DISABLE_RDD_SANDBOX=1") != NULL);
     assert(strstr(script, "MOZ_DISABLE_GMP_SANDBOX=1") != NULL);
     assert(strstr(script, "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1") != NULL);
     assert(strstr(script, "MOZ_DISABLE_UTILITY_SANDBOX=1") != NULL);
 
-    char user_js[2048];
+    char user_js[4096];
     assert(firefox_build_user_js(user_js, sizeof(user_js)) > 0);
     assert(strstr(user_js, "gfx.webrender.software") != NULL);
     assert(strstr(user_js, "layers.acceleration.disabled") != NULL);
     assert(strstr(user_js, "media.cubeb.sandbox") != NULL);
     assert(strstr(user_js, "toolkit.telemetry.enabled") != NULL);
+
+    assert(strstr(user_js, "user_pref(\"javascript.options.content_process_write_protect_code\", true);") != NULL);
 
     char ini[512];
     assert(firefox_build_profiles_ini(ini, sizeof(ini)) > 0);

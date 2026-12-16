@@ -74,15 +74,6 @@ pub fn recover_from_user_fault(fault_rip: u64, fault_addr: u64, signal_exit_code
         "[USER FAULT RECOVERY] Proceso Anillo 3 abortado con senal {} en RIP={:#x}, CR2={:#x} -> Kernel intacto (Total={})",
         signal_exit_code, fault_rip, fault_addr, count
     );
-    let mut code = [0u8; 32];
-    if fault_rip >= 16 && read_user_bytes(fault_rip - 16, &mut code).is_ok() {
-        crate::early_println!(
-            "[USER FAULT CODE] pid={} rip-16={:02x?} rip+0={:02x?}",
-            crate::scheduler::active_pid(),
-            &code[0..16],
-            &code[16..32]
-        );
-    }
     crate::fb_println!(
         "[USER FAULT RECOVERY] Anillo 3 abortado (Sig={}, RIP={:#x}, CR2={:#x}) -> Kernel intacto",
         signal_exit_code, fault_rip, fault_addr

@@ -44,7 +44,14 @@ struct WlBuffer {
     uint32_t format;
 };
 
-struct WlSurface {
+struct WlSnapshot {
+    bool       opaque;
+    uint32_t*  pixels;
+    size_t     pixel_bytes;
+    int        width, height;
+};
+
+struct WlSurface : WlSnapshot {
     bool       active;
     uint32_t   obj_id;
     uint32_t   xdg_surface_id;
@@ -56,10 +63,12 @@ struct WlSurface {
     bool       pending_damage;
     bool       pending_release;
     bool       close_sent;
-    bool       opaque;
-    uint32_t*  pixels;
-    size_t     pixel_bytes;
-    int        width, height;
+    uint32_t   sub_id, parent_id;
+    int32_t    sub_x, sub_y, next_x, next_y;
+    int        layer;
+    bool       desync, cached;
+    WlSnapshot cache;
+    int32_t    geometry_w, geometry_h;
     int32_t    scale;
     int        wid;
     WlXdgState xdg;
@@ -148,9 +157,15 @@ int  wl_alloc_ext_wid() noexcept;
 void wl_release_ext_wid(int wid) noexcept;
 bool wl_find_wid(int wid, int& out_cidx, int& out_sidx) noexcept;
 
+// wl_subsurface.cpp
+void wl_sub_request(WlClient& c, const WlObject& obj, uint16_t op, WlMsgReader& rd, bool& compose) noexcept;
+void wl_sub_detach(WlClient& c, WlSurface& s) noexcept;
+bool wl_sub_synced(WlClient& c, const WlSurface& s) noexcept;
+void wl_sub_apply_children(WlClient& c, WlSurface& s, bool& compose) noexcept;
+
 // wl_shm.cpp
-bool wl_shm_snapshot(WlClient& c, WlSurface& s, const WlBuffer& buf) noexcept;
-void wl_shm_drop_snapshot(WlSurface& s) noexcept;
+bool wl_shm_snapshot(WlClient& c, WlSnapshot& s, const WlBuffer& buf) noexcept;
+void wl_shm_drop_snapshot(WlSnapshot& s) noexcept;
 void wl_shm_release_buffer(WlClient& c, WlSurface& s) noexcept;
 void wl_shm_send_formats(WlClient& c, uint32_t shm_id) noexcept;
 void wl_shm_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;

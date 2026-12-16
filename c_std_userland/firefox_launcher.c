@@ -48,7 +48,7 @@ static int ensure_profile(const char *rootfs) {
     snprintf(p4, sizeof(p4), "%s/root/.mozilla/firefox/fipsos.default", rootfs);
     mkdir_p_one(p4, 0755);
 
-    char user_js[2048];
+    char user_js[4096];
     int ulen = firefox_build_user_js(user_js, sizeof(user_js));
     if (ulen < 0) return -1;
     snprintf(p4, sizeof(p4), "%s/root/.mozilla/firefox/fipsos.default/user.js", rootfs);
@@ -166,7 +166,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    char script[1024];
+    char script[2048];
     int slen = firefox_build_launch_script(&cfg, script, sizeof(script));
     if (slen < 0) {
         fprintf(stderr, "[fips_firefox] Configuracion de lanzamiento invalida\n");
@@ -194,5 +194,6 @@ int main(int argc, char **argv) {
         rc = run_docker(run_argv);
     }
     cleanup_container(cname);
+    printf("[fips_firefox] Firefox exit=%d\n", rc);
     return rc;
 }
