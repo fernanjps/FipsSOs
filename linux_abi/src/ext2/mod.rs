@@ -10,6 +10,7 @@ use ostd::sync::IoMutex;
 
 pub mod alloc;
 pub mod block_map;
+pub(crate) mod runs;
 pub mod dir;
 pub mod inode;
 pub mod inode_raw;

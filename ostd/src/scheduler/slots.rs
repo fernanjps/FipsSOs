@@ -573,6 +573,12 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
 
 /// Collects an exited non-thread child process in `Zombie` state and returns `Ok((pid, status, slot, cr3))`.
 pub fn collect_zombie_child(parent_pid: u64, target_pid: i64) -> Result<(u64, i32, u64, u64), i32> {
+    wait_zombie_child(parent_pid, target_pid, None, false)
+}
+
+pub fn wait_zombie_child(parent_pid: u64, target_pid: i64, group: Option<u64>, peek: bool)
+    -> Result<(u64, i32, u64, u64), i32>
+{
     let mut freed_cr3s = Vec::new();
     let result = {
         let mut table = SCHEDULER_LOCK.lock();
@@ -585,15 +591,16 @@ pub fn collect_zombie_child(parent_pid: u64, target_pid: i64) -> Result<(u64, i3
         if target_pid <= 0 {
             if let Some(idx) = table
                 .iter()
-                .position(|e| e.ppid == parent_pid && !e.is_thread && collectable(e))
+                .position(|e| e.ppid == parent_pid && !e.is_thread && group.is_none_or(|g| g == e.pgid) && collectable(e))
             {
                 let entry = &mut table[idx];
                 let (pid, code, slot, cr3) = (entry.pid, entry.exit_code, entry.slot, entry.cr3_phys);
+                if peek { return Ok((pid, code, slot, 0)); }
                 reset_slot_to_free(entry);
                 Ok((pid, code, slot, cr3))
             } else {
                 let has_running = table.iter().any(|e| {
-                    e.ppid == parent_pid
+                    e.ppid == parent_pid && group.is_none_or(|g| g == e.pgid)
                         && !e.is_thread
                         && matches!(
                             e.state,
@@ -616,6 +623,7 @@ pub fn collect_zombie_child(parent_pid: u64, target_pid: i64) -> Result<(u64, i3
                 if collectable(&table[idx]) {
                     let entry = &mut table[idx];
                     let (pid, code, slot, cr3) = (entry.pid, entry.exit_code, entry.slot, entry.cr3_phys);
+                    if peek { return Ok((pid, code, slot, 0)); }
                     reset_slot_to_free(entry);
                     Ok((pid, code, slot, cr3))
                 } else {
@@ -637,6 +645,15 @@ pub fn collect_zombie_child(parent_pid: u64, target_pid: i64) -> Result<(u64, i3
         }
     }
     result
+}
+
+/// Check ownership under the same lock as the update to reject reused slots.
+pub fn set_thread_comm(slot: u64, pid: u64, name: &str) -> bool {
+    let mut table = SCHEDULER_LOCK.lock();
+    let Some(entry) = table.get_mut(slot as usize) else { return false };
+    if entry.pid != pid || entry.state == TaskSlotState::Free { return false; }
+    entry.set_name(name);
+    true
 }
 
 pub fn set_slot_name(slot: u64, raw_path: &str) {

@@ -350,6 +350,23 @@ unsafe fn parse_hpet(phys: u64, info: &mut AcpiInfo) {
     }
 }
 
+// Legacy BIOS may omit the ROM window from E820. Accept only the small
+// Limine-supplied RSDP there, and never alias RAM or bootloader allocations.
+// Referenced SDTs still go through the full memory map and checksum checks.
+fn rsdp_bytes(phys: u64, len: usize) -> Option<&'static [u8]> {
+    if let Some(bytes) = firmware_bytes(phys, len) { return Some(bytes); }
+    let end = phys.checked_add(len as u64)?;
+    if len > 64 || phys < 0xe0000 || end > 0x100000 || phys % 16 != 0
+        || crate::boot::memory_map()?.iter().any(|entry|
+            entry.base < end && phys < entry.base.saturating_add(entry.length))
+    {
+        return None;
+    }
+    let vaddr = map_kernel_firmware(phys, len)?;
+    // SAFETY: bounded read-only firmware mapping within the PC BIOS ROM window.
+    Some(unsafe { core::slice::from_raw_parts(vaddr as *const u8, len) })
+}
+
 /// Discovers and parses ACPI RSDP, XSDT/RSDT, MADT, FADT, MCFG, and HPET tables from Limine.
 pub fn init() {
     let Some(raw_addr) = crate::boot::rsdp_addr() else {
@@ -357,7 +374,7 @@ pub fn init() {
         return;
     };
     let rsdp_phys = raw_addr.checked_sub(hhdm_offset()).unwrap_or(raw_addr);
-    let Some(rsdp) = firmware_bytes(rsdp_phys, core::mem::size_of::<RsdpV1>()) else { return; };
+    let Some(rsdp) = rsdp_bytes(rsdp_phys, core::mem::size_of::<RsdpV1>()) else { return; };
     if !rsdp.starts_with(b"RSD PTR ") || !checksum_ok(rsdp) {
         crate::early_println!("[ostd::acpi] RSDP invalido o checksum v1 fallido en {:#x}", rsdp_phys);
         return;
@@ -371,10 +388,10 @@ pub fn init() {
         info.revision = v1.revision;
         let xsdt = if v1.revision >= 2 {
             let min = core::mem::size_of::<RsdpV2>();
-            firmware_bytes(rsdp_phys, min).and_then(|head| {
+            rsdp_bytes(rsdp_phys, min).and_then(|head| {
                 let v2 = read_unaligned(head.as_ptr() as *const RsdpV2);
                 let len = v2.length as usize;
-                if !(min..=64).contains(&len) || !checksum_ok(firmware_bytes(rsdp_phys, len)?) {
+                if !(min..=64).contains(&len) || !checksum_ok(rsdp_bytes(rsdp_phys, len)?) {
                     return None;
                 }
                 sdt(v2.xsdt_address, b"XSDT", SDT_HEADER_LEN, 65536)
@@ -407,6 +424,28 @@ pub fn init() {
                 Some(b"MCFG") => parse_mcfg(tbl_phys, &mut info),
                 Some(b"HPET") => parse_hpet(tbl_phys, &mut info),
                 _ => {}
+            }
+        }
+        // Some firmware publishes an incomplete XSDT but a working legacy
+        // root. Retry only the MADT, without duplicating CPUs or overrides.
+        if entry_sz == 8 && info.ioapic_count == 0 {
+            if let Some(rsdt) = sdt(u64::from(v1.rsdt_address), b"RSDT", SDT_HEADER_LEN, 65536) {
+                for raw in rsdt[SDT_HEADER_LEN..].chunks_exact(4) {
+                    let mut alt = AcpiInfo::empty();
+                    parse_madt(u64::from(u32::from_le_bytes(raw.try_into().unwrap())), &mut alt);
+                    if alt.ioapic_count != 0 {
+                        info.madt_phys = alt.madt_phys;
+                        info.local_apic_addr = alt.local_apic_addr;
+                        info.local_apic_ids = alt.local_apic_ids;
+                        info.cpu_count = alt.cpu_count;
+                        info.has_x2apic_madt = alt.has_x2apic_madt;
+                        info.ioapics = alt.ioapics;
+                        info.ioapic_count = alt.ioapic_count;
+                        info.isos = alt.isos;
+                        info.iso_count = alt.iso_count;
+                        break;
+                    }
+                }
             }
         }
         info.valid = true;

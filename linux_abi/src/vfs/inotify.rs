@@ -37,7 +37,10 @@ impl InotifyFd {
         let mut watches = self.watches.lock();
         for (&wd, (existing_path, existing_mask)) in watches.iter_mut() {
             if existing_path == &path {
-                *existing_mask = mask;
+                if mask & 0x1000_0000 != 0 { return Err(-17); }
+                *existing_mask = if mask & 0x2000_0000 != 0 {
+                    *existing_mask | (mask & !0x2000_0000)
+                } else { mask };
                 return Ok(wd);
             }
         }
@@ -48,7 +51,7 @@ impl InotifyFd {
         if wd <= 0 {
             return Err(-28);
         }
-        watches.insert(wd, (path, mask));
+        watches.insert(wd, (path, mask & !0x1000_0000));
         Ok(wd)
     }
 

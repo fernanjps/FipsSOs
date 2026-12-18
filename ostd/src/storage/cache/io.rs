@@ -128,57 +128,44 @@ pub fn read_cached_sectors_batch(
     let dk = dev_key(dev);
     let mut done = 0usize;
     while done < sector_count {
-        let chunk = (sector_count - done).min(WRITE_BATCH_LEN);
+        // Split only at cached sectors (including dirty data), or 64 KiB.
+        // A single hit must not degrade the rest of a run to sector I/O.
+        let limit = (sector_count - done).min(65536 / BLOCK_SECTOR_SIZE);
         let cur_lba = lba + done as u64;
         let base_off = done * BLOCK_SECTOR_SIZE;
-
-        let (all_hit, any_hit) = {
+        let hits = {
             let mut cache = BLOCK_CACHE.lock();
-            let mut hits = 0usize;
-            for i in 0..chunk {
-                if let Some(idx) = cache.lookup(dk, cur_lba + i as u64) {
-                    cache.slots[idx].referenced = true;
-                    let off = base_off + i * BLOCK_SECTOR_SIZE;
-                    dst[off..off + BLOCK_SECTOR_SIZE].copy_from_slice(&cache.slots[idx].data);
-                    hits += 1;
-                }
+            let mut hits = 0;
+            while hits < limit {
+                let Some(idx) = cache.lookup(dk, cur_lba + hits as u64) else { break };
+                cache.slots[idx].referenced = true;
+                let off = base_off + hits * BLOCK_SECTOR_SIZE;
+                dst[off..off + BLOCK_SECTOR_SIZE].copy_from_slice(&cache.slots[idx].data);
+                hits += 1;
             }
-            (hits == chunk, hits > 0)
+            hits
         };
-        if all_hit {
-            CACHE_HITS.fetch_add(chunk as u64, Ordering::Relaxed);
-            done += chunk;
+        if hits != 0 {
+            CACHE_HITS.fetch_add(hits as u64, Ordering::Relaxed);
+            done += hits;
             continue;
         }
-        if !any_hit && chunk >= 2 {
-            let _io = CacheIoGuard::lock();
-            let still_none = {
-                let cache = BLOCK_CACHE.lock();
-                (0..chunk).all(|i| cache.lookup(dk, cur_lba + i as u64).is_none())
-            };
-            if still_none {
-                let bytes = chunk * BLOCK_SECTOR_SIZE;
-                CACHE_MISSES.fetch_add(chunk as u64, Ordering::Relaxed);
-                raw_read_device_sectors(dev, cur_lba, chunk, &mut dst[base_off..base_off + bytes])?;
-                for i in 0..chunk {
-                    let off = base_off + i * BLOCK_SECTOR_SIZE;
-                    let mut sec = [0u8; BLOCK_SECTOR_SIZE];
-                    sec.copy_from_slice(&dst[off..off + BLOCK_SECTOR_SIZE]);
-                    if let (_, Some(newer)) = ensure_slot_and_insert(dev, cur_lba + i as u64, &sec, false, false)? {
-                        dst[off..off + BLOCK_SECTOR_SIZE].copy_from_slice(&newer);
-                    }
-                }
-                done += chunk;
-                continue;
+        let _io = CacheIoGuard::lock();
+        let run = {
+            let cache = BLOCK_CACHE.lock();
+            (0..limit).take_while(|&i| cache.lookup(dk, cur_lba + i as u64).is_none()).count()
+        };
+        if run == 0 { continue; }
+        CACHE_MISSES.fetch_add(run as u64, Ordering::Relaxed);
+        let bytes = &mut dst[base_off..base_off + run * BLOCK_SECTOR_SIZE];
+        raw_read_device_sectors(dev, cur_lba, run, bytes)?;
+        for (i, sec) in bytes.chunks_exact_mut(BLOCK_SECTOR_SIZE).enumerate() {
+            let data = <&[u8; BLOCK_SECTOR_SIZE]>::try_from(&*sec).unwrap();
+            if let (_, Some(newer)) = ensure_slot_and_insert(dev, cur_lba + i as u64, data, false, false)? {
+                sec.copy_from_slice(&newer);
             }
         }
-        for i in 0..chunk {
-            let off = base_off + i * BLOCK_SECTOR_SIZE;
-            let mut sec = [0u8; BLOCK_SECTOR_SIZE];
-            read_cached_sector(dev, cur_lba + i as u64, &mut sec)?;
-            dst[off..off + BLOCK_SECTOR_SIZE].copy_from_slice(&sec);
-        }
-        done += chunk;
+        done += run;
     }
     Ok(())
 }

@@ -79,6 +79,10 @@ extern "C" void wl_host_input() {
     g_ui.wins[wid].w = g_ui.wins[wid].h = 100;
     s.wid = wid;
     s.obj_id = 17;
+    uint32_t pixels[98 * 65]{};
+    s.width = 98;
+    s.height = 65;
+    s.pixels = pixels;
     for (int i = 0; i < 64; ++i) {
         WlMsgReader rd{};
         uint32_t req[] = {0, 0, 13};
@@ -118,6 +122,8 @@ extern "C" void wl_host_input() {
     int32_t x, y;
     assert(rd.read_u32(serial) && rd.read_u32(surface) && surface == 17);
     assert(rd.read_i32(x) && rd.read_i32(y) && rd.at_end() && x == 7 * 256 && y == 9 * 256);
+    s.pixels = nullptr;
+    s.width = s.height = 0;
     s.active = false;
     g_ui.ext_owner[0] = 0;
 }

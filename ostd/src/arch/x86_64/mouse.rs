@@ -51,6 +51,11 @@ impl MouseSnapshot {
 }
 
 struct MouseState {
+    // Preserve button edges even when press and release arrive between two
+    // compositor polls. Motion-only packets can still be coalesced.
+    edges: [u64; 32],
+    head: usize,
+    queued: usize,
     packet: [u8; 3],
     cycle: u8,
     has_wheel: bool,
@@ -67,6 +72,9 @@ struct MouseState {
 impl MouseState {
     const fn new() -> Self {
         Self {
+            edges: [0; 32],
+            head: 0,
+            queued: 0,
             packet: [0; 3],
             cycle: 0,
             has_wheel: false,
@@ -79,6 +87,21 @@ impl MouseState {
             event_seq: 0,
             click_count: 0,
         }
+    }
+
+    fn commit_buttons(&mut self, buttons: u8) {
+        self.event_seq = self.event_seq.wrapping_add(1);
+        if self.buttons == buttons { return; }
+        if buttons & !self.buttons != 0 {
+            self.click_count = self.click_count.wrapping_add(1);
+        }
+        self.buttons = buttons;
+        if self.queued == self.edges.len() {
+            self.head = (self.head + 1) % self.edges.len();
+            self.queued -= 1;
+        }
+        self.edges[(self.head + self.queued) % self.edges.len()] = self.snapshot().pack_u64();
+        self.queued += 1;
     }
 
     fn set_bounds(&mut self, width: usize, height: usize) {
@@ -150,15 +173,10 @@ impl MouseState {
                 self.x = (self.x + dx).clamp(0, self.max_x);
                 self.y = (self.y - dy_ps2).clamp(0, self.max_y);
 
-                let new_buttons = flags & 0x07;
-                if (new_buttons & !self.buttons) != 0 {
-                    self.click_count = self.click_count.wrapping_add(1);
-                }
-                self.buttons = new_buttons;
+                self.commit_buttons(flags & 7);
                 if wheel != 0 {
                     self.wheel_accum = (self.wheel_accum + i32::from(wheel)).clamp(-128, 127);
                 }
-                self.event_seq = self.event_seq.wrapping_add(1);
 
                 Some((self.x as usize, self.y as usize, self.buttons, dx, -dy_ps2, wheel))
             }
@@ -170,12 +188,7 @@ impl MouseState {
         self.y = (self.y + dy).clamp(0, self.max_y);
 
         let clean_buttons = buttons & 0x07;
-        if (clean_buttons & !self.buttons) != 0 {
-            self.click_count = self.click_count.wrapping_add(1);
-        }
-        self.buttons = clean_buttons;
-        self.event_seq = self.event_seq.wrapping_add(1);
-
+        self.commit_buttons(clean_buttons);
         let snap = self.snapshot();
         (self.x as usize, self.y as usize, self.buttons, snap)
     }
@@ -289,6 +302,19 @@ pub fn poll_state() -> MouseSnapshot {
 
     super::keyboard::drain_ps2(24);
     snapshot()
+}
+
+/// Dedicated desktop stream. Reset discards input predating this session.
+/// The public snapshot ioctl keeps returning the current pointer unchanged.
+pub fn poll_desktop(reset: bool) -> u64 {
+    poll_state();
+    let mut mouse = MOUSE.lock();
+    if reset { mouse.queued = 0; }
+    if mouse.queued == 0 { return mouse.snapshot().pack_u64(); }
+    let event = mouse.edges[mouse.head];
+    mouse.head = (mouse.head + 1) % mouse.edges.len();
+    mouse.queued -= 1;
+    event
 }
 
 /// Reads the decoded pointer state without polling input or waking the scheduler.

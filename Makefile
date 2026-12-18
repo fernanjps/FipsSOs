@@ -313,6 +313,8 @@ v102_host_san:
 	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -c c_std_userland/firefox_config.c -o $(BUILD_DIR)/v102_ff_cfg.o
 	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx test_v102_host.cpp $(WAYLAND_SRCS) $(BUILD_DIR)/v102_host.o $(BUILD_DIR)/v102_ff_cfg.o -o $(BUILD_DIR)/test_v102_host
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v102_host
+	rustc --edition=2021 -D warnings --test test_v102_host.rs -o $(BUILD_DIR)/test_v102_rust
+	$(BUILD_DIR)/test_v102_rust
 
 c_user: sdk_libs $(SDL12_FBDEV_SO)
 	mkdir -p $(BUILD_DIR)
@@ -324,7 +326,9 @@ c_user: sdk_libs $(SDL12_FBDEV_SO)
 	$(CC) $(CFLAGS) c_std_userland/iwctl_fips.c -o $(IWCTL_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/docker_fips.c c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(DOCKER_ELF)
 	$(CC) $(CFLAGS) c_std_userland/netsurf_launcher.c $(NETSURF_CONFIG) c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(FIPS_NETSURF_ELF)
+ifeq ($(WITH_PROBES),1)
 	$(CC) $(CFLAGS) c_std_userland/firefox_launcher.c c_std_userland/firefox_config.c -o $(FIPS_FIREFOX_ELF)
+endif
 	$(CC) $(CFLAGS) -Werror c_std_userland/perf_cli.c -o $(PERF_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fips_fetch.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_FETCH_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/fips_cc.c -o $(FIPS_CC_ELF)
@@ -410,7 +414,7 @@ INITRAMFS_CORE_ENTRIES := home etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/c
 	bin/npu_infer.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_editor.elf bin/fips_c_demo.elf \
 	bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/docker bin/dyn_hello.elf \
 	bin/perf bin/fips_fetch.elf bin/fips_cc.elf bin/fips-cc bin/fips_browser.elf bin/fips_player.elf bin/fips_imgview.elf \
-	bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/fips_netsurf.elf bin/fips_firefox \
+	bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/fips_netsurf.elf $(if $(filter 1,$(WITH_PROBES)),bin/fips_firefox,) \
 	bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
 
 INITRAMFS_PROBE_ENTRIES := bin/avatar_cpp.elf bin/fips_sdk_demo.elf bin/c_std_app.elf bin/sandbox_probe \
@@ -426,11 +430,11 @@ INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.2.0\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.2.0 Framekernel (x86_64 SMP | Wayland Compositor | SCM_RIGHTS | memfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.2.1\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.2.1 Framekernel (x86_64 SMP | Wayland Compositor | SCM_RIGHTS | memfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
-	cp -v etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
+	$(if $(filter 1,$(WITH_PROBES)),cat,grep -v /bin/fips_firefox) etc/fipsos/apps.conf > $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
 	cp -v assets/certs/ca-bundle.pem $(INITRAMFS_ROOT)/etc/ssl/certs/ca-bundle.pem
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf
@@ -460,8 +464,8 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $
 	cp -v $(FIPS_INSTALL_ELF) $(INITRAMFS_ROOT)/bin/fips_install.elf
 	cp -v $(FIPS_INSTALLER_UI_ELF) $(INITRAMFS_ROOT)/bin/fips_installer_ui.elf
 	cp -v $(FIPS_NETSURF_ELF) $(INITRAMFS_ROOT)/bin/fips_netsurf.elf
-	cp -v $(FIPS_FIREFOX_ELF) $(INITRAMFS_ROOT)/bin/fips_firefox
 ifeq ($(WITH_PROBES),1)
+	cp -v $(FIPS_FIREFOX_ELF) $(INITRAMFS_ROOT)/bin/fips_firefox
 	cp -v $(AVATAR_CPP_ELF) $(INITRAMFS_ROOT)/bin/avatar_cpp.elf
 	cp -v $(FIPS_SDK_DEMO_ELF) $(INITRAMFS_ROOT)/bin/fips_sdk_demo.elf
 	cp -v $(C_STD_APP_ELF) $(INITRAMFS_ROOT)/bin/c_std_app.elf

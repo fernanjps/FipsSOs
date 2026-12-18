@@ -8,6 +8,7 @@ extern crate self as ostd;
 pub mod ext2 {
     pub mod alloc;
     pub mod block_map;
+    pub mod runs;
     pub mod dir;
     pub mod inode;
     pub mod inode_raw;

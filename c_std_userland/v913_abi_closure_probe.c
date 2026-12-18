@@ -568,7 +568,10 @@ static int test_partial_vmo_unmap(void) {
     return 0;
 }
 
+#include "v102_gs_wait.h"
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--gs-exec")) return check_gs(0) ? 0 : 1;
     if (argc >= 2 && strcmp(argv[1], "--hold") == 0) {
         struct timespec ts = {0, 100 * 1000 * 1000L};
         for (int i = 0; i < 200; i++) {
@@ -579,6 +582,7 @@ int main(int argc, char **argv) {
     if (argc >= 5 && strcmp(argv[1], "--in-container") == 0) {
         return run_in_container_checks(argv[2], argv[3], argv[4]);
     }
+    if (test_gs_wait()) return 1;
     if (test_1_fat32_direct_flock_lfn() != 0) return 1;
     if (test_2_procfs_evdev_blockdev() != 0) return 1;
     if (test_3_containers_cgroup_isolation() != 0) return 1;

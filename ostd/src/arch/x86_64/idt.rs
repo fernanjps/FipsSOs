@@ -331,7 +331,6 @@ pub fn init() {
 
         super::keyboard::init();
         super::mouse::init();
-        super::ioapic::init_interrupt_controllers();
     }
 
     crate::early_println!(

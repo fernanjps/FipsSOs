@@ -236,8 +236,8 @@ pub fn snapshot_usage(cid: u32) -> Option<(u64, u64)> {
 }
 
 /// Lock-free CoW fault charge hook registered with `ostd::mm::register_cow_cgroup_charge_hook`.
-/// Returns `true` if the active container has memory quota for 1 additional private CoW frame.
-pub fn cow_cgroup_charge_hook(slot: u64) -> bool {
+/// Reserve a CoW frame or an entire stack extension. Negative deltas roll back failed mappings.
+pub fn cow_cgroup_charge_hook(slot: u64, delta: i64) -> bool {
     let cid = get_slot_container_id_fast(slot);
     if cid == 0 {
         return true;
@@ -245,7 +245,14 @@ pub fn cow_cgroup_charge_hook(slot: u64) -> bool {
     let Some(cg) = find_cg(cid) else {
         return true;
     };
-    cg.try_charge(1, false).is_ok()
+    if delta < 0 {
+        cg.packed_pages.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            let (vm, extra) = AtomicCgroupSlot::unpack(cur);
+            Some(AtomicCgroupSlot::pack(vm.saturating_sub(delta.unsigned_abs()), extra))
+        }).is_ok()
+    } else {
+        cg.try_charge(delta as u64, false).is_ok()
+    }
 }
 
 /// Enqueues a container process exit event lock-freely (safe even inside ISR / spinlock contexts).

@@ -19,7 +19,7 @@ pub use init::init;
 pub use irq::{irq_wakeup_count, msi_irq_count, on_msi_irq};
 
 /// Size of the AHCI ABAR MMIO aperture mapped in Ring 0 (16 KiB = supports up to 32 ports).
-pub const AHCI_MMIO_SIZE: usize = 16 * 1024;
+pub const AHCI_MMIO_SIZE: usize = 64 * 1024;
 
 /// Bounce buffer size for DMA sector transfers (16 KiB = 32 sectors of 512 bytes).
 pub const AHCI_DMA_BUF_SIZE: usize = 16 * 1024;

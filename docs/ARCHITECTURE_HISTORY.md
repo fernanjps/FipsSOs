@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.1.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.2.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.1)
+## 3. Phase History (v6.0 – v10.2.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -805,6 +805,17 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 - **Alcance.** El servidor acepta las peticiones básicas de cursor, transformación, dispositivos de datos y subsuperficies. El cursor personalizado, la rotación, la transferencia de selecciones y la composición de subsuperficies quedan pendientes. El cliente de Alpine usa `libwayland-client.so.0` para enlazar los objetos del registro y repetir tres ciclos de creación, uso, destrucción y sincronización.
 - **Resultados.** Pasaron 21/21 suites de host y 6/6 regresiones QEMU SMP en `release` (Wayland, IPC con apk y Git, capas 1 y 2, NetSurf, SDK y servidor de ventanas). Todas registraron `UsedFr delta = +0 frames` y `QuarantinedFr = 0`. La sesión gráfica de Wayland comenzó y terminó con 14 301 frames en uso. El `initramfs.tar` de `usb-slim` contenía cero sondas.
 - **Reproducción.** `make qa-fast` ejecuta las pruebas de host con el analizador de `libxkbcommon.so.0`. Tras generar la imagen USB completa de tipo `release` y preparar el disco de NetSurf, `bash tools/run_qa.sh --v1011-matrix` ejecuta las seis regresiones SMP.
+
+---
+
+### FipSOs v10.2.1 — Firefox de Alpine en Wayland y auditoría de Ring 0
+
+- **Firefox 160.** El lanzador de la imagen completa ejecuta el paquete de Alpine desde un volumen ext2 externo. El perfil desactiva HTTP/3, comprobación de red cautiva y envíos de telemetría. El paquete y el perfil no forman parte de la imagen mínima. El perfil heredado de v10.2 mantiene desactivados el sandbox de contenido y varios sandboxes internos de Firefox. Las pruebas se limitan a contenido controlado.
+- **Lecturas de `libxul.so`.** `file_mmap`, ext2 y la caché de sectores agrupan hasta 64 KiB. Los huecos, la fragmentación y los sectores ya almacenados cortan la transferencia. AHCI usa un búfer de 64 KiB. NVMe respeta MDTS y reserva una página adicional para la lista PRP. El BSP consulta la finalización durante un máximo inicial de 75 µs y atiende las invalidaciones del TLB antes de esperar la interrupción.
+- **Arranque x86_64.** El BSP instala la IDT, habilita el LAPIC y programa los destinos del IOAPIC antes de arrancar los AP. Si falta el IOAPIC en la XSDT se consulta la RSDT. SMP informa del controlador configurado. Si ECAM no devuelve dispositivos válidos, el segmento cero pasa a CF8/CFC también para los accesos posteriores.
+- **Memoria y ABI.** La expansión de pila comprueba la región y la cuota del cgroup. El recuento de marcos compartidos trata de forma conservadora las direcciones fuera del bitmap. La sonda de ABI comprueba GS durante `fork`, `execve` y `rt_sigreturn`, así como `waitid` con `WNOWAIT`.
+- **Entrada.** El escritorio conserva las transiciones de botones entre sondeos. El compositor resuelve las subsuperficies en orden inverso al dibujo, convierte coordenadas locales y reconoce regiones de entrada vacías. Las regiones no vacías se aproximan al rectángulo de la superficie. La prueba espera carga, foco y movimiento DOM antes de una única pulsación. La variante `--phase2-only --kill-window` mide por separado la liberación tras SIGKILL.
+- **Verificación.** `make qa-fast` pasó los controles Rust de depuración y de lanzamiento, la auditoría estática y las 22 suites de host. En QEMU SMP, dos pasadas consecutivas de Firefox 160 en `release` comprobaron captura sin ventana, renderizado Wayland, clic, rueda y salida normal. Tras SIGKILL se verificó la salida 137. Firefox volvió a 23.010 marcos usados en los tres recorridos. Wayland v10.1, IPC v10.0, capas 1–2 v9.13, concurrencia v9.11 y NetSurf v9.6 también terminaron con `UsedFr delta = +0 frames` y `QuarantinedFr = 0`. La imagen mínima excluye las 32 sondas y el lanzador. Queda pendiente medir la latencia y verificar el arranque PIIX3 e ICH9 en VirtualBox.
 
 ---
 

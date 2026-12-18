@@ -341,36 +341,12 @@ pub fn sys_waitid(
     options: u64,
     rusage_addr: u64,
 ) -> SyscallAction {
-    const P_ALL: u64 = 0;
-    const P_PID: u64 = 1;
-    const P_PGID: u64 = 2;
-    const WNOHANG: u64 = 1;
-    const WSTOPPED: u64 = 2;
-    const WEXITED: u64 = 4;
-    const WCONTINUED: u64 = 8;
-    const WNOWAIT: u64 = 0x0100_0000;
-    const VALID_OPTS: u64 = WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT;
+    use super::waitid::{selector, siginfo, WNOHANG, WNOWAIT};
     const SIZEOF_SIGINFO: usize = 128;
     const SIZEOF_LINUX_RUSAGE: usize = 144;
-
-    if (options & !VALID_OPTS) != 0 || (options & (WEXITED | WSTOPPED | WCONTINUED)) == 0 {
-        return SyscallAction::Continue((-22i64) as u64); // -EINVAL
-    }
-    let target_pid = match idtype {
-        P_ALL => -1i64,
-        P_PID => {
-            if id == 0 || id > i32::MAX as u64 {
-                return SyscallAction::Continue((-22i64) as u64);
-            }
-            id as i64
-        }
-        P_PGID => {
-            if id > i32::MAX as u64 {
-                return SyscallAction::Continue((-22i64) as u64);
-            }
-            if id == 0 { 0 } else { -(id as i64) }
-        }
-        _ => return SyscallAction::Continue((-22i64) as u64),
+    let (target_pid, group) = match selector(idtype, id, options, ostd::scheduler::get_active_pgid()) {
+        Ok(target) => target,
+        Err(e) => return SyscallAction::Continue(e as u64),
     };
     if infop_addr != 0
         && ostd::mm::validate_user_buffer(infop_addr, SIZEOF_SIGINFO, true).is_err()
@@ -385,22 +361,11 @@ pub fn sys_waitid(
 
     let parent_pid = ostd::scheduler::active_pid();
     super::fs::reclaim_dead_process_fds();
-    match ostd::scheduler::collect_zombie_child(parent_pid, target_pid) {
+    match ostd::scheduler::wait_zombie_child(parent_pid, target_pid, group, options & WNOWAIT != 0) {
         Ok((collected_pid, wait_status, _collected_slot, _residual_cr3)) => {
             super::fs::reclaim_dead_process_fds();
             if infop_addr != 0 {
-                let mut si = [0u8; SIZEOF_SIGINFO];
-                let exited = (wait_status & 0x7f) == 0;
-                let si_code: i32 = if exited { 1 } else { 2 }; // CLD_EXITED / CLD_KILLED
-                let si_status: i32 = if exited {
-                    ((wait_status >> 8) & 0xff) as i32
-                } else {
-                    (wait_status & 0x7f) as i32
-                };
-                si[0..4].copy_from_slice(&17i32.to_le_bytes()); // SIGCHLD
-                si[8..12].copy_from_slice(&si_code.to_le_bytes());
-                si[16..20].copy_from_slice(&(collected_pid as i32).to_le_bytes());
-                si[24..28].copy_from_slice(&si_status.to_le_bytes());
+                let si = siginfo(collected_pid, wait_status);
                 if write_user_bytes(infop_addr, &si).is_err() {
                     return SyscallAction::Continue((-14i64) as u64);
                 }

@@ -161,7 +161,16 @@ void dispatch_client_msg(int cidx, const WlMsgHeader& hdr, WlMsgReader& rd, bool
         case WlObjKind::Keyboard:    wl_keyboard_handle_request(cidx, obj, hdr.opcode, rd); return;
         case WlObjKind::Region:
             if (hdr.opcode == WL_REGION_DESTROY) wl_remove_obj(c, obj.id, true);
-            else if (hdr.opcode != WL_REGION_ADD && hdr.opcode != WL_REGION_SUBTRACT) {
+            else if (hdr.opcode == WL_REGION_ADD || hdr.opcode == WL_REGION_SUBTRACT) {
+                int32_t x, y, width, height;
+                if (!rd.read_i32(x) || !rd.read_i32(y) || !rd.read_i32(width) ||
+                    !rd.read_i32(height) || !rd.at_end() || width <= 0 || height <= 0) {
+                    wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad region rectangle");
+                } else if (hdr.opcode == WL_REGION_ADD) {
+                    // A newly created (slot -1) region is empty until its first add.
+                    wl_find_obj(c, obj.id)->slot = 0;
+                }
+            } else {
                 wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "unknown wl_region opcode");
             }
             return;
@@ -464,6 +473,8 @@ bool wl_server_poll() noexcept {
     }
 
     if (need_compose) {
+        // A mapped surface can change the pointer target without mouse motion.
+        wl_server_update_pointer_hover(ui::g_ui.mouse_x, ui::g_ui.mouse_y, false);
         ui::compose_all_to_backbuf();
         ui::flip_full();
     }

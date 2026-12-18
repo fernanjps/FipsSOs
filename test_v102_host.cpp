@@ -178,6 +178,10 @@ static void test_positioner_popup_maximize_and_wheel() {
     ui::g_ui.ext_owner[0] = 2U;
     ui::g_ui.wins[wid] = ui::FloatingWindow{wid, 100, 50, 962, 655, true, false, 0, "FF", 0};
     c.surfaces[0].wid = wid;
+    uint32_t pixel = 0;
+    c.surfaces[0].pixels = &pixel;
+    c.surfaces[0].width = 960;
+    c.surfaces[0].height = 620;
     peer.rx_len = 0;
     wl_server_send_wheel(wid, 300, 250, 2);
     assert(wl_client_recv(peer) == 1);
@@ -213,6 +217,51 @@ static void test_positioner_popup_maximize_and_wheel() {
     }
     assert(seen_source == 1 && seen_discrete == 1 && seen_axis == 1 && seen_frame == 1);
     assert(legacy_axis == 1);
+
+    auto& sub = c.surfaces[1];
+    sub = {};
+    sub.active = true;
+    sub.obj_id = 40;
+    sub.parent_id = c.surfaces[0].obj_id;
+    sub.sub_id = 41;
+    sub.layer = 1;
+    sub.pixels = &pixel;
+    sub.width = sub.height = 100;
+    sub.sub_x = 150;
+    sub.sub_y = 140;
+    sub.wid = -1;
+    peer.rx_len = 0;
+    wl_server_send_mouse(wid, 2, 300, 250, 1);
+    wl_server_send_mouse(wid, 3, 300, 250, 0);
+    assert(wl_client_recv(peer) == 1);
+    int phase = 0;
+    for (off = 0; off < peer.rx_len; off += h.size) {
+        assert(wl_parse_header(peer.rx_buf + off, peer.rx_len - off, h) == 1);
+        if (h.obj_id != 30) continue;
+        rd.init(peer.rx_buf + off, h.size);
+        uint32_t serial, id, btn, state;
+        if (h.opcode == WL_POINTER_EV_LEAVE) {
+            assert(phase++ == 0 && rd.read_u32(serial) && rd.read_u32(id) && id == c.surfaces[0].obj_id);
+        } else if (h.opcode == WL_POINTER_EV_ENTER) {
+            int32_t x, y;
+            assert(phase++ == 1 && rd.read_u32(serial) && rd.read_u32(id) && id == 40);
+            assert(rd.read_i32(x) && rd.read_i32(y) && x == 49 * 256 && y == 26 * 256);
+        } else if (h.opcode == WL_POINTER_EV_BUTTON) {
+            assert(rd.read_u32(serial) && rd.read_u32(id) && rd.read_u32(btn) && rd.read_u32(state));
+            assert(btn == WL_BTN_LEFT && phase >= 2 && state == (phase == 2 ? 1U : 0U));
+            ++phase;
+        }
+    }
+    assert(phase == 4);
+    int x = 199, y = 166;
+    sub.input_empty = true;
+    assert(wl_sub_hit(c, 0, x, y) == 0);
+    sub.input_empty = false;
+    sub.sub_x = INT32_MIN;
+    assert(wl_sub_hit(c, 0, x, y) == 0);
+    sub.sub_x = INT32_MAX;
+    assert(wl_sub_hit(c, 0, x, y) == 0);
+    sub.pixels = c.surfaces[0].pixels = nullptr;
 
     close(sv[0]);
     close(sv[1]);

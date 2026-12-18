@@ -36,7 +36,6 @@ const X2APIC_MSR_TIMER_CURR: u32 = 0x839;
 const X2APIC_MSR_TIMER_DIV: u32 = 0x83E;
 
 const DEFAULT_LAPIC_PHYS: u64 = 0xFEE0_0000;
-const DEFAULT_IOAPIC_PHYS: u64 = 0xFEC0_0000;
 
 /// Returns whether architectural x2APIC MSR mode (`0x800..0x83F`) is active.
 #[inline]
@@ -193,23 +192,6 @@ unsafe fn calibrate_lapic_timer_10ms() -> u32 {
     if elapsed == 0 { 0x0008_0000 } else { elapsed.clamp(0x0001_0000, 0x1000_0000) }
 }
 
-unsafe fn probe_madt_ioapic() -> (u64, u32, u32) {
-    let acpi = super::acpi_tables::info();
-    let ioapic_phys = if acpi.valid && acpi.ioapic_count > 0 && acpi.ioapics[0].mmio_addr != 0 {
-        acpi.ioapics[0].mmio_addr as u64
-    } else {
-        DEFAULT_IOAPIC_PHYS
-    };
-    let virt = crate::mm::map_kernel_mmio(ioapic_phys, 4096);
-    let ioregsel = virt as *mut u32;
-    let iowin = (virt + 0x10) as *const u32;
-    core::ptr::write_volatile(ioregsel, 0x00);
-    let id_reg = core::ptr::read_volatile(iowin);
-    core::ptr::write_volatile(ioregsel, 0x01);
-    let ver_reg = core::ptr::read_volatile(iowin);
-    (ioapic_phys, id_reg, ver_reg)
-}
-
 fn publish_stack(buf: crate::mm::dma::DmaBuffer) -> u64 {
     let top = buf.vaddr() + buf.size_bytes() as u64;
     core::mem::forget(buf);
@@ -305,15 +287,13 @@ fn prepare_ap_slot(logical_idx: usize, lapic_id: u32) -> bool {
 /// Initializes SMP on the BSP, calibrates the AP LAPIC timer, allocates per-AP stacks up to `MAX_CPUS=64`,
 /// awakens APs guided by MADT (both Type 0 xAPIC and Type 9 x2APIC), and parks any excess CPUs safely.
 pub fn init() {
-    let (ioapic_phys, ioapic_id, ioapic_ver, cal_ticks) = unsafe {
-        init_local_apic();
+    let ioa = super::ioapic::snapshot();
+    let cal_ticks = unsafe {
         let cal = calibrate_lapic_timer_10ms();
         LAPIC_TIMER_10MS_TICKS.store(cal, Ordering::Release);
-        let (phys, id, ver) = probe_madt_ioapic();
-        (phys, id, ver, cal)
+        cal
     };
     let lapic_phys = madt_lapic_phys();
-    let max_redirs = ((ioapic_ver >> 16) & 0xFF) + 1;
     let acpi = super::acpi_tables::info();
 
     let Some(mp_response) = crate::boot::smp_response() else {
@@ -331,10 +311,10 @@ pub fn init() {
         lapic_phys,
         if is_x2apic_active() { "x2APIC" } else { "xAPIC" },
         cal_ticks,
-        ioapic_phys,
-        (ioapic_id >> 24) & 0xF,
-        ioapic_ver & 0xFF,
-        max_redirs,
+        ioa.mmio_phys,
+        ioa.ioapic_id,
+        ioa.ioapic_ver,
+        ioa.max_redirs,
         bsp_lapic_id,
         cpus.len(),
         MAX_CPUS

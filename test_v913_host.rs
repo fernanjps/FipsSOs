@@ -347,8 +347,11 @@ fn container_atomic_cgroup_accounting_and_cas_concurrency() {
 
     // Exact boundary charge (+19 + 1 via CoW fault hook -> 100) succeeds; next CoW fault fails.
     assert_eq!(charge_vm_pages_for(7, 19), Ok(99));
-    assert!(cow_cgroup_charge_hook(5));
-    assert!(!cow_cgroup_charge_hook(5));
+    assert!(!cow_cgroup_charge_hook(5, 2));
+    assert!(cow_cgroup_charge_hook(5, 1));
+    assert!(cow_cgroup_charge_hook(5, -1));
+    assert!(cow_cgroup_charge_hook(5, 1));
+    assert!(!cow_cgroup_charge_hook(5, 1));
     assert_eq!(charge_extra_pages_for(7, 1), Err(-12));
     assert_eq!(snapshot_usage(7), Some((100, 100)));
 

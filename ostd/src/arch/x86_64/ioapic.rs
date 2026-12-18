@@ -191,7 +191,7 @@ unsafe fn route_gsi_across_ioapics(
 /// Initializes the 8254 PIT, remaps & masks the legacy 8259 PICs when ACPI I/O APIC is available,
 /// initializes ALL MADT I/O APICs, routes Timer (`0x20`), PS/2 Keyboard (`0x21`) and PS/2 Mouse (`0x2C`)
 /// via MADT ISO + matching I/O APIC, and enables the HPET monotonic hardware counter.
-pub unsafe fn init_interrupt_controllers() {
+pub unsafe fn init_interrupt_controllers(bsp_apic: u8) {
     // 1. Remap Master & Slave 8259 PIC out of exception vectors (0x20..0x2F)
     outb(0x20, 0x11);
     outb(0xA0, 0x11);
@@ -229,7 +229,8 @@ pub unsafe fn init_interrupt_controllers() {
         let ver_reg = ioapic_read(virt, IOAPIC_REG_VER);
         let hw_id = ((id_reg >> 24) & 0x0F) as u8;
         let hw_ver = (ver_reg & 0xFF) as u8;
-        let max_redirs = (((ver_reg >> 16) & 0xFF) + 1).min(240) as u8;
+        if hw_ver == 0 || hw_ver == 0xff || id_reg == u32::MAX { continue; }
+        let max_redirs = (((ver_reg >> 16) & 0xFF) + 1).min(120) as u8;
         for r in 0..u32::from(max_redirs) {
             let reg_lo = IOAPIC_REG_REDTBL_BASE + r * 2;
             ioapic_write(virt, reg_lo, REDTBL_MASK);
@@ -248,10 +249,14 @@ pub unsafe fn init_interrupt_controllers() {
         }
     }
 
-    let bsp_apic = super::smp::ensure_bsp_lapic_ready();
     BSP_APIC_ID.store(bsp_apic, Ordering::Release);
     // Never alias a high x2APIC ID to another CPU or use broadcast ID 255.
-    if active_count > 0 && bsp_apic != u8::MAX {
+    let covered = [0, 1, 12].iter().all(|&irq| {
+        let (gsi, _) = resolve_isa_iso(&acpi, irq);
+        active[..active_count].iter().any(|ioa|
+            gsi >= ioa.gsi_base && gsi - ioa.gsi_base < u32::from(ioa.max_redirs))
+    });
+    if covered && bsp_apic != u8::MAX {
         // Mask ALL legacy 8259 PIC IRQs cleanly so delivery runs exclusively through APIC.
         outb(0x21, 0xFF);
         outb(0xA1, 0xFF);

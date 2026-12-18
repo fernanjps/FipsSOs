@@ -333,18 +333,9 @@ pub fn read_inode_data(
         let rem = avail - done;
         if in_blk == 0 && rem >= bs {
             if let Some(pblk) = cache.resolve(fs, inode, lblk)? {
-                let max_run = (rem / bs).min(16);
-                let mut run = 1usize;
-                while run < max_run {
-                    let Some(next_lblk) = lblk.checked_add(run as u32) else {
-                        break;
-                    };
-                    if cache.resolve(fs, inode, next_lblk)? == pblk.checked_add(run as u32) {
-                        run += 1;
-                    } else {
-                        break;
-                    }
-                }
+                let run = super::runs::contiguous_run(lblk, pblk, rem, bs, |next| {
+                    cache.resolve(fs, inode, next)
+                })?;
                 let bytes = run * bs;
                 read_blocks_contiguous(&fs.span, pblk, run, bs, &mut dst[done..done + bytes])
                     .map_err(|_| -5i64)?;

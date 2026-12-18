@@ -75,6 +75,7 @@ constexpr uint32_t GUI_EV_CTRL_SHIFT_C     = 0x1203U;
 constexpr uint32_t GUI_EV_CTRL_SHIFT_V     = 0x1216U;
 
 constexpr uint64_t ACCEL_IOCTL_RUN_INFERENCE  = 0xC0104102ULL;
+constexpr uint64_t MOUSE_IOCTL_DESKTOP        = 0xC0104D04ULL;
 constexpr uint64_t MOUSE_IOCTL_POLL_STATE     = 0xC0104D01ULL;
 constexpr uint64_t MOUSE_IOCTL_STEP_SYNTHETIC = 0xC0104D02ULL;
 constexpr uint64_t MOUSE_IOCTL_POLL_WHEEL     = 0xC0104D03ULL;

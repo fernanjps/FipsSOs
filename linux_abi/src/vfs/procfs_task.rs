@@ -275,7 +275,9 @@ pub fn try_write_proc_file(phys_path: &str, data: &[u8]) -> Option<Result<usize,
             let Ok(name) = core::str::from_utf8(&data[..end]) else {
                 return Some(Err(-22));
             };
-            ostd::scheduler::set_slot_name(target_slot, name);
+            if !ostd::scheduler::set_thread_comm(target_slot, ostd::scheduler::active_pid(), name) {
+                return Some(Err(-1));
+            }
             Some(Ok(data.len()))
         }
         WritableProcKind::OomScoreAdj => {

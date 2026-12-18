@@ -6,7 +6,7 @@ FipSOs v10.2 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + 
      `ca-certificates-bundle` + precompiled GLib GSettings schemas & GDK-Pixbuf loaders.
   2. Launches a local HTTP test server serving an HTML5 + CSS + JavaScript page whose
      inline JS dynamically paints vivid emerald/orange/cyan regions and fires `/js-ok`.
-  3. Boots QEMU SMP (`PROFILE=release`, `-m 4096M`, `-smp 2`), verifies `uname -r >= (10, 2, 0)`,
+  3. Boots QEMU SMP (`PROFILE=release`, `-m 4096M`, `-smp 2`), verifies `uname -r >= (10, 2, 1)`,
      checks ~4 GiB RAM in `/proc/meminfo`, and verifies `/bin/fips_firefox` reports a clean
      error when pointed at a missing rootfs.
   4. Phase 1 (Headless): runs `/bin/fips_firefox --headless --window-size 800,600
@@ -48,7 +48,7 @@ SATA_IMG = os.path.join(BUILD_DIR, "test_v102_sata.img")
 LOG_PREFIX = os.environ.get("FIPSOS_V102_LOG_PREFIX", "v102")
 SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
 QMP_PORT = 4632
-MIN_VERSION = (10, 2, 0)
+MIN_VERSION = (10, 2, 1)
 
 
 def parse_version_tuple(text: str) -> tuple[int, int, int]:
@@ -78,7 +78,12 @@ def start_test_http_server() -> tuple[http.server.ThreadingHTTPServer, int, list
         "<script>"
         "document.body.style.backgroundColor='#00cc66';"
         "document.getElementById('box').textContent='FIREFOX_JS_OK';"
-        "for (const ev of ['click','wheel']) window.addEventListener(ev,()=>{"
+        "window.addEventListener('load',()=>requestAnimationFrame(()=>{"
+        "const im=new Image();im.src='/js-ok/ready';}),{once:true});"
+        "function ready(e){if(!document.hasFocus()||document.readyState!=='complete')return;"
+        "window.removeEventListener('mousemove',ready);const im=new Image();im.src='/js-ok/focus';}"
+        "window.addEventListener('mousemove',ready);"
+        "for (const ev of ['mousedown','click','wheel']) window.addEventListener(ev,()=>{"
         "const im=new Image();im.src='/js-ok/'+ev;},{once:true});"
         "window.addEventListener('wheel',function(){document.getElementById('banner').style.backgroundColor='#aa00ff';});"
         "var img=new Image();img.src='/js-ok?t='+Date.now();"
@@ -272,6 +277,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage-only", action="store_true")
     ap.add_argument("--rebuild-disk", action="store_true")
+    ap.add_argument("--kill-window", action="store_true",
+                    help="Exercise SIGKILL after DOM verification instead of normal Ctrl+Q shutdown")
     phase = ap.add_mutually_exclusive_group()
     phase.add_argument("--phase1-only", action="store_true")
     phase.add_argument("--phase2-only", action="store_true")
@@ -394,35 +401,60 @@ def main() -> int:
         assert rendered, f"Firefox Wayland page did not paint JS colors! reqs={reqs[reqs_p2_start:]}"
         print("[PASS] Phase 2 real Firefox HTML+CSS+JS pixels verified in shot_v102_firefox_wayland.png!")
 
-        # Require delivery to DOM listeners, including a complete wheel event.
-        qmp.click_at(w // 2, h // 2)
-        time.sleep(0.6)
-        for down in (True, False):
-            qmp.cmd("input-send-event", {"events": [
-                {"type": "btn", "data": {"button": "wheel-down", "down": down}}
+        # The compositor polls the current button state. Under TCG, a complete
+        # short click can occur between polls. Synchronize each step with Gecko.
+        def button(name: str, down: bool) -> None:
+            response = qmp.cmd("input-send-event", {"events": [
+                {"type": "btn", "data": {"button": name, "down": down}}
             ]})
-            time.sleep(0.15)
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            hits = {p for p, ua in reqs[reqs_p2_start:] if "Firefox" in ua}
-            if {"/js-ok/click", "/js-ok/wheel"} <= hits:
-                break
-            time.sleep(0.2)
-        else:
-            raise AssertionError(f"Missing Firefox input callbacks: {hits}")
+            assert "error" not in response, response
+
+        def wait_for_dom(event: str) -> None:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if any(p == f"/js-ok/{event}" and "Firefox" in ua
+                       for p, ua in reqs[reqs_p2_start:]):
+                    return
+                time.sleep(0.2)
+            raise AssertionError(f"Missing Firefox {event} callback: {reqs[reqs_p2_start:]}")
+
+        wait_for_dom("ready")
+        # Require a real focused DOM motion after load, before a single press.
+        v72.move_mouse_to(qmp, w // 2 - 24, h // 2)
+        v72.move_mouse_to(qmp, w // 2, h // 2)
+        wait_for_dom("focus")
+        button("left", True)
+        try:
+            wait_for_dom("mousedown")
+        finally:
+            button("left", False)
+        wait_for_dom("click")
+        button("wheel-down", True)
+        button("wheel-down", False)
+        wait_for_dom("wheel")
         print("[PASS] Firefox DOM click and wheel verified")
 
         # A forced disconnect would conceal a failed shutdown.
         off_cls = len(base.read_serial())
-        qmp.send_combo(["ctrl", "q"])
-        disconnected = f"Cliente pid={window.group(1)} desconectado (EOF)"
-        assert base.wait_for_serial(disconnected, timeout=120, offset=off_cls)[0], (
+        pid = window.group(1)
+        if args.kill_window:
+            qmp.send_combo(["meta_l", "k"])
+            assert base.wait_for_serial(f"SIGKILL enviado a cliente Wayland pid={pid}",
+                                        timeout=20, offset=off_cls)[0]
+            disconnected = f"Cliente pid={pid} desconectado ("
+        else:
+            qmp.send_combo(["ctrl", "q"])
+            disconnected = f"Cliente pid={pid} desconectado (EOF)"
+        # Under TCG, reaping the content processes can take minutes before
+        # the browser itself drops its Wayland connection.
+        assert base.wait_for_serial(disconnected, timeout=300, offset=off_cls)[0], (
             f"Firefox client did not disconnect:\n{base.read_serial()[off_cls:][-2000:]}"
         )
-        assert base.wait_for_serial("[fips_firefox] Firefox exit=0", timeout=90, offset=off_cls)[0], (
+        status = 137 if args.kill_window else 0
+        assert base.wait_for_serial(f"[fips_firefox] Firefox exit={status}", timeout=120, offset=off_cls)[0], (
             f"Firefox failed to exit cleanly:\n{base.read_serial()[off_cls:][-2000:]}"
         )
-        print("[PASS] Firefox terminated normally (exit=0)")
+        print(f"[PASS] Firefox exit={status} verified")
 
         off_exit = len(base.read_serial())
         qmp.send_combo(["meta_l", "q"])
@@ -444,7 +476,7 @@ def main() -> int:
         if enosys_lines:
             print("[INFO] Observed [ENOSYS] traces:\n" + "\n".join(enosys_lines))
         assert (
-            "[USER FAULT" not in full_log and not enosys_lines
+            "[USER FAULT" not in full_log and not enosys_lines and "[ERROR neqo_glue]" not in full_log
             and "UNRECOVERABLE RING 0 EXCEPTION" not in full_log
             and "[FipSOs PANIC]" not in full_log
             and "Triple" not in full_log

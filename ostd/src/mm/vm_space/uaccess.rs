@@ -40,6 +40,7 @@ pub fn validate_user_buffer(
     }
 
     let mut cursor = user_vaddr;
+    let mut retried = false;
     while cursor < end {
         let step = with_active_vm_space(|space| {
             let Some(reg) = space.find_region_covering(cursor) else {
@@ -54,10 +55,16 @@ pub fn validate_user_buffer(
             Ok(reg.start_vaddr + reg.size_bytes as u64)
         });
         match step {
-            Ok(next) => cursor = next,
+            Ok(next) => {
+                cursor = next;
+                retried = false;
+            }
             Err(Some(msg)) => return Err(msg),
             Err(None) => {
-                if cow_fault::try_grow_user_stack_for_uaccess(cursor) {
+                // A concurrent unmap or a PTE without a region must not
+                // leave this syscall spinning forever at the same address.
+                if !retried && cow_fault::try_grow_user_stack_for_uaccess(cursor) {
+                    retried = true;
                     continue;
                 }
                 return Err("Pagina sin region");

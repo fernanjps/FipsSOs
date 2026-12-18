@@ -12,6 +12,11 @@ WlSurface* surface(WlClient& c, uint32_t id) noexcept {
 }
 
 void apply_cache(WlSurface& s, bool& compose) noexcept {
+    if (s.input_cached) {
+        compose |= s.input_empty != s.cached_input_empty;
+        s.input_empty = s.cached_input_empty;
+        s.input_cached = false;
+    }
     if (!s.cached) return;
     wl_shm_drop_snapshot(s);
     static_cast<WlSnapshot&>(s) = s.cache;
@@ -50,10 +55,56 @@ void place(WlClient& c, WlSurface& s, int relative, bool above) noexcept {
 
 } // namespace
 
+// Reverse the paint order, including children outside their parent's bounds.
+// Only convert to wl_fixed coordinates once the point is inside a snapshot.
+static int hit(const WlClient& c, int index, int64_t x, int64_t y,
+               int& rx, int& ry, int depth) noexcept {
+    constexpr int n = kWlMaxClientSurfaces;
+    if (depth >= n || index < 0 || index >= n) return -1;
+    const auto& s = c.surfaces[index];
+    if (!s.active || !s.pixels) return -1;
+    int layers[2*n+1]{};
+    for (int i = 0; i < n; ++i) {
+        const auto& child = c.surfaces[i];
+        if (child.active && child.parent_id == s.obj_id && child.layer >= -n && child.layer <= n)
+            layers[n + child.layer] = i + 1;
+    }
+    for (int i = 2*n; i >= 0; --i) {
+        if (i == n) {
+            if (!s.input_empty && x >= 0 && y >= 0 && x < s.width && y < s.height) {
+                rx = static_cast<int>(x);
+                ry = static_cast<int>(y);
+                return index;
+            }
+        } else if (layers[i]) {
+            const int child = layers[i] - 1;
+            int found = hit(c, child, x - c.surfaces[child].sub_x, y - c.surfaces[child].sub_y,
+                            rx, ry, depth + 1);
+            if (found >= 0) return found;
+        }
+    }
+    return -1;
+}
+
+int wl_sub_hit(const WlClient& c, int root, int& x, int& y) noexcept {
+    return hit(c, root, x, y, x, y, 0);
+}
+
 bool wl_sub_synced(WlClient& c, const WlSurface& s) noexcept {
     for (const WlSurface* p = &s; p && p->sub_id; p = surface(c, p->parent_id))
         if (!p->desync) return true;
     return false;
+}
+
+void wl_commit_input(WlClient& c, WlSurface& s, bool synced, bool& compose) noexcept {
+    if (synced) {
+        s.input_cached = true;
+        s.cached_input_empty = s.next_input_empty;
+    } else {
+        compose |= s.input_empty != s.next_input_empty;
+        s.input_empty = s.next_input_empty;
+        wl_sub_apply_children(c, s, compose);
+    }
 }
 
 void wl_sub_apply_children(WlClient& c, WlSurface& s, bool& compose) noexcept {
@@ -72,13 +123,22 @@ void wl_sub_apply_children(WlClient& c, WlSurface& s, bool& compose) noexcept {
 }
 
 void wl_sub_detach(WlClient& c, WlSurface& s) noexcept {
+    // Clear focus before IDs can be reused, even if the target is a descendant.
+    for (auto* target = surface(c, c.ptr_focus_surf); target; target = surface(c, target->parent_id)) {
+        if (target == &s) {
+            c.ptr_focus_surf = 0;
+            if (g_wl.ptr_client >= 0 && g_wl.ptr_client < kWlMaxClients &&
+                &g_wl.clients[g_wl.ptr_client] == &c) wl_input_on_client_teardown(g_wl.ptr_client);
+            break;
+        }
+    }
     // Destroying a wl_surface makes its role object inert. Do not let a
     // recycled object ID or surface slot inherit a previous association.
     if (s.sub_id) {
         if (auto* role = wl_find_obj(c, s.sub_id)) role->slot = -1;
         wl_shm_drop_snapshot(s.cache);
         s.sub_id = s.parent_id = 0;
-        s.cached = s.desync = false;
+        s.input_cached = s.cached = s.desync = false;
         s.next_x = s.next_y = s.sub_x = s.sub_y = s.layer = 0;
     }
     for (auto& child : c.surfaces)
@@ -124,6 +184,10 @@ void wl_sub_request(WlClient& c, const WlObject& obj, uint16_t op,
         return;
     }
     auto& s = c.surfaces[obj.slot];
+    if (!s.active || s.sub_id != obj.id) {
+        wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "stale subsurface");
+        return;
+    }
     if (op == WL_SUBSURF_DESTROY && rd.at_end()) {
         wl_sub_detach(c, s);
         wl_shm_drop_snapshot(s);
@@ -131,7 +195,12 @@ void wl_sub_request(WlClient& c, const WlObject& obj, uint16_t op,
         compose = true;
         return;
     }
-    if (op == WL_SUBSURF_POSITION && rd.read_i32(s.next_x) && rd.read_i32(s.next_y) && rd.at_end()) return;
+    int32_t x, y;
+    if (op == WL_SUBSURF_POSITION && rd.read_i32(x) && rd.read_i32(y) && rd.at_end()) {
+        s.next_x = x;
+        s.next_y = y;
+        return;
+    }
     if ((op == WL_SUBSURF_SYNC || op == WL_SUBSURF_DESYNC) && rd.at_end()) {
         s.desync = op == WL_SUBSURF_DESYNC;
         if (!wl_sub_synced(c, s)) apply_cache(s, compose);

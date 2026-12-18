@@ -113,10 +113,6 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
             finish_frames(c, obj.slot, true, 0);
             wl_shm_release_buffer(c, s);
             wl_shm_drop_snapshot(s);
-            if (c.ptr_focus_surf == s.obj_id) {
-                c.ptr_focus_surf = 0;
-                wl_input_on_client_teardown(cidx);
-            }
             if (c.kbd_focus_surf == s.obj_id) c.kbd_focus_surf = 0;
             s.active = false;
             wl_remove_obj(c, obj.id, true);
@@ -184,7 +180,11 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                 const WlObject* ro = wl_find_obj(c, reg_id);
                 if (ro == nullptr || ro->kind != WlObjKind::Region) {
                     wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "invalid region id");
+                    return;
                 }
+                if (op == WL_SURFACE_SET_INPUT) s.next_input_empty = ro->slot < 0;
+            } else if (op == WL_SURFACE_SET_INPUT) {
+                s.next_input_empty = false;
             }
             return;
         }
@@ -215,7 +215,7 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
             for (unsigned i = 0; i < c.frame_count; ++i)
                 if (c.frames[i].surface == obj.slot) c.frames[i].committed = true;
             const bool synced = wl_sub_synced(c, s);
-            if (!synced) wl_sub_apply_children(c, s, need_compose);
+            wl_commit_input(c, s, synced, need_compose);
             if (s.has_pending_buf) {
                 wl_shm_release_buffer(c, s);
                 const int16_t nb = s.pending_buf_idx;

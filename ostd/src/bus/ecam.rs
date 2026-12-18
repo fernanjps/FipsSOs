@@ -101,6 +101,16 @@ pub fn mcfg_segments() -> ([EcamSegment; MAX_MCFG_SEGMENTS], usize) {
     (t.segments, t.seg_count)
 }
 
+// Keep BAR, MSI and command-register accesses on the same backend as enumeration.
+pub(super) fn disable_ecam() {
+    let mut tables = ECAM_TABLES.lock();
+    tables.seg_count = 0;
+    ECAM_ACTIVE.store(false, Ordering::Release);
+    for addr in &BUS_ECAM_VIRT {
+        addr.store(0, Ordering::Release);
+    }
+}
+
 fn bus_ecam_virt_seg(segment: u16, bus: u8) -> u64 {
     if segment == 0 {
         let cached = BUS_ECAM_VIRT[bus as usize].load(Ordering::Acquire);

@@ -41,6 +41,7 @@ pub mod net_sys;
 pub mod netcfg_ctl;
 pub mod perf_sys;
 pub mod process;
+mod waitid;
 pub mod sandbox;
 mod sock_io;
 pub mod sock_ipc;

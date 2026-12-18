@@ -191,7 +191,7 @@ pub fn try_mmap_regular_file(
     let live_size = live_regular_file_size(node);
     let copy_limit = live_size.saturating_sub(offset).min(len);
     if copy_limit > 0 {
-        const MMAP_STREAM_CHUNK: usize = 64 * 1024;
+        const MMAP_STREAM_CHUNK: usize = crate::ext2::runs::READ_BYTES;
         let mut kbuf = vec![0u8; copy_limit.min(MMAP_STREAM_CHUNK)];
         let mut done = 0usize;
         if let Some(inode) = node.ext2_inode.as_ref() {

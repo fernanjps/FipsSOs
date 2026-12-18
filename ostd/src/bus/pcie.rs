@@ -122,14 +122,14 @@ fn scan_bus_recursive(segment: u16, root: u8, visited: &mut BusWalk, out: &mut V
 fn scan_one_bus(segment: u16, bus: u8, visited: &mut BusWalk, out: &mut Vec<PciDevice>) {
     for device in 0u8..32 {
         let vendor_f0 = super::ecam::cfg_read_u16_seg(segment, bus, device, 0, 0x00);
-        if vendor_f0 == 0xFFFF {
+        if !super::pci_policy::valid_vendor(vendor_f0) {
             continue;
         }
         let header_f0 = super::ecam::cfg_read_u8_seg(segment, bus, device, 0, 0x0E);
         let max_functions = if (header_f0 & 0x80) != 0 { 8 } else { 1 };
         for function in 0u8..max_functions {
             let vendor_id = super::ecam::cfg_read_u16_seg(segment, bus, device, function, 0x00);
-            if vendor_id == 0xFFFF {
+            if !super::pci_policy::valid_vendor(vendor_id) {
                 continue;
             }
             let device_id = super::ecam::cfg_read_u16_seg(segment, bus, device, function, 0x02);
@@ -165,19 +165,7 @@ fn cached_pci_devices() -> Vec<PciDevice> {
     }
     let mut devices = Vec::new();
     let (segments, seg_count) = super::ecam::mcfg_segments();
-    if seg_count == 0 {
-        let mut visited = BusWalk::new();
-        let root_hdr = pci_read_u8(0, 0, 0, 0x0E);
-        if (root_hdr & 0x80) == 0 {
-            scan_bus_recursive(0, 0, &mut visited, &mut devices);
-        } else {
-            for func in 0u8..8 {
-                if pci_read_u16(0, 0, func, 0x00) != 0xFFFF {
-                    scan_bus_recursive(0, func, &mut visited, &mut devices);
-                }
-            }
-        }
-    } else {
+    if seg_count != 0 {
         let mut walks: [_; super::ecam::MAX_MCFG_SEGMENTS] = core::array::from_fn(|_| BusWalk::new());
         for seg in &segments[..seg_count] {
             let index = segments[..seg_count].iter().position(|s| s.segment == seg.segment).unwrap();
@@ -191,6 +179,21 @@ fn cached_pci_devices() -> Vec<PciDevice> {
                 }
             } else {
                 scan_bus_recursive(seg.segment, seg.start_bus, visited, &mut devices);
+            }
+        }
+    }
+    if super::pci_policy::needs_legacy(seg_count, devices.len()) {
+        if seg_count != 0 {
+            crate::early_println!("[ostd::pcie] ECAM sin dispositivos, reintentando PCI CF8/CFC");
+            super::ecam::disable_ecam();
+        }
+        let mut visited = BusWalk::new();
+        scan_bus_recursive(0, 0, &mut visited, &mut devices);
+        if pci_read_u8(0, 0, 0, 0x0E) & 0x80 != 0 {
+            for func in 1u8..8 {
+                if super::pci_policy::valid_vendor(pci_read_u16(0, 0, func, 0x00)) {
+                    scan_bus_recursive(0, func, &mut visited, &mut devices);
+                }
             }
         }
     }

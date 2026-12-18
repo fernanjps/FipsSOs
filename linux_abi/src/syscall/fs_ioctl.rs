@@ -4,7 +4,7 @@ use super::{fs::reclaim_dead_process_fds, GLOBAL_VFS};
 use crate::vfs::{get_process_node, PATH_MOUSE0};
 use crate::vfs::devfs_sysfs::{
     FB_IOCTL_FLIP_BUFFER, FB_IOCTL_GET_VSCREENINFO, FB_IOCTL_POLL_KEY, FB_IOCTL_PRESENT_RECT,
-    FB_IOCTL_SET_DESKTOP_MODE, MOUSE_IOCTL_POLL_STATE, MOUSE_IOCTL_POLL_WHEEL,
+    FB_IOCTL_SET_DESKTOP_MODE, MOUSE_IOCTL_DESKTOP, MOUSE_IOCTL_POLL_STATE, MOUSE_IOCTL_POLL_WHEEL,
     MOUSE_IOCTL_STEP_SYNTHETIC, PATH_FIPSOS_CTL,
 };
 
@@ -73,7 +73,7 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         return crate::vfs::CapabilityVfs::mmap(0, aligned, 0x3, crate::vfs::MAP_SHARED, fd, 0)
             .map_or_else(|e| e, |v| v as i64);
     }
-    if matches!(request, MOUSE_IOCTL_POLL_STATE | MOUSE_IOCTL_STEP_SYNTHETIC | MOUSE_IOCTL_POLL_WHEEL) {
+    if matches!(request, MOUSE_IOCTL_DESKTOP | MOUSE_IOCTL_POLL_STATE | MOUSE_IOCTL_STEP_SYNTHETIC | MOUSE_IOCTL_POLL_WHEEL) {
         let Some(node) = get_process_node(slot, fd) else { return -9; };
         if node.path != PATH_MOUSE0 {
             return -25;

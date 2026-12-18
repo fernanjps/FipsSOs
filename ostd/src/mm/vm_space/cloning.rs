@@ -403,7 +403,7 @@ pub fn count_unique_user_pages(tokens: &[super::VmSpaceToken]) -> usize {
     let mut highest = 0;
     let upper: usize = tokens.iter().map(|&token| {
         walk_user_pages(token, |frame| highest = highest.max(frame))
-    }).sum();
+    }).fold(0, usize::saturating_add);
     let words = highest as usize / PAGE_SIZE / 64 + 1;
     if words <= upper {
         let mut seen = Vec::<u64>::new();
@@ -413,13 +413,8 @@ pub fn count_unique_user_pages(tokens: &[super::VmSpaceToken]) -> usize {
             let mut total = 0;
             for &token in tokens {
                 total += walk_user_pages(token, |frame| {
-                    let index = frame as usize / PAGE_SIZE;
-                    // A concurrent CoW fault may introduce a higher frame.
-                    // Count it conservatively, just like an untracked page.
-                    if let Some(word) = seen.get_mut(index / 64) {
-                        let mask = 1u64 << (index % 64);
-                        duplicates += usize::from(*word & mask != 0);
-                        *word |= mask;
+                    if super::frame_bitmap::duplicate(&mut seen, frame / PAGE_SIZE as u64) {
+                        duplicates += 1;
                     }
                 });
             }

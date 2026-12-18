@@ -247,7 +247,7 @@ pub fn sys_prctl_ext(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) ->
         }
         PR_GET_DUMPABLE => i64::from(SLOT_DUMPABLE[idx].load(Ordering::Acquire)),
         PR_SET_DUMPABLE => {
-            if arg2 <= 2 {
+            if arg2 <= 1 {
                 SLOT_DUMPABLE[idx].store(arg2 as u8, Ordering::Release);
                 0
             } else {
@@ -261,14 +261,13 @@ pub fn sys_prctl_ext(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) ->
             SLOT_NO_NEW_PRIVS[idx].store(1, Ordering::Release);
             0
         }
+        PR_GET_NO_NEW_PRIVS if arg2 | arg3 | arg4 | arg5 != 0 => -22,
         PR_GET_NO_NEW_PRIVS => i64::from(SLOT_NO_NEW_PRIVS[idx].load(Ordering::Acquire)),
         PR_CAPBSET_READ => {
-            if arg2 > 63 {
+            if arg2 > CAP_LAST_CAP {
                 -22
-            } else if arg2 <= CAP_LAST_CAP {
-                1
             } else {
-                0
+                1
             }
         }
         PR_SET_TIMERSLACK => {
@@ -350,6 +349,11 @@ pub fn sys_inotify_add_watch(fd: u64, pathname_ptr: u64, mask: u64) -> i64 {
     let Some(ref inotify) = node.inotify else {
         return -22; // -EINVAL
     };
+    // IN_ALL_EVENTS, ONLYDIR, DONT_FOLLOW, EXCL_UNLINK, MASK_CREATE, MASK_ADD, ONESHOT.
+    if mask & 0xfff == 0 || mask & !0xb700_0fff != 0 || mask & 0x3000_0000 == 0x3000_0000 {
+        return -22;
+    }
+    if pathname_ptr == 0 { return -14; }
     let path = match super::fs_dir::read_user_cstr_path(pathname_ptr) {
         Ok(p) => p,
         Err(e) => return e,
@@ -378,16 +382,22 @@ pub fn sys_inotify_rm_watch(fd: u64, wd: i32) -> i64 {
 }
 
 /// Linux `sys_ioprio_set` (syscall 251): validates scheduling scope and accepts standard I/O priority.
-pub fn sys_ioprio_set(which: i32, _who: i32, _ioprio: i32) -> i64 {
-    if !(1..=3).contains(&which) {
+pub fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> i64 {
+    let valid = match ioprio >> 13 {
+        0 => ioprio == 0,
+        1 | 2 => (ioprio & 0x1fff) < 8,
+        3 => true,
+        _ => false,
+    };
+    if !(1..=3).contains(&which) || who < 0 || !valid {
         return -22; // -EINVAL
     }
     0
 }
 
 /// Linux `sys_ioprio_get` (syscall 252): returns default best-effort I/O priority (`IOPRIO_CLASS_BE`, level 4).
-pub fn sys_ioprio_get(which: i32, _who: i32) -> i64 {
-    if !(1..=3).contains(&which) {
+pub fn sys_ioprio_get(which: i32, who: i32) -> i64 {
+    if !(1..=3).contains(&which) || who < 0 {
         return -22; // -EINVAL
     }
     (2 << 13) | 4

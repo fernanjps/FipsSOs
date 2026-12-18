@@ -99,9 +99,13 @@ pub fn wait_irq_epoch(
             // SAFETY: Close the check-to-halt window. The BSP timer also wakes HLT on a missing MSI.
             unsafe { core::arch::asm!("cli", options(nostack, preserves_flags)); }
         }
+        // Fast virtual disks often complete before the first wakeup. Poll for
+        // 75 us at most, still servicing remote TLB invalidations with IF clear.
+        let poll_until = crate::time::read_tsc()
+            .wrapping_add(crate::time::tsc_cycles_per_ms() * 75 / 1000);
         let mut observed = prev_epoch;
         while !is_done() && !crate::time::tsc_expired(deadline_tsc) {
-            if can_irq_wait {
+            if can_irq_wait && crate::time::tsc_expired(poll_until) {
                 // A shared MSI (e.g. HDA capture vs playback) may wake us for
                 // another stream. Recheck once and return to interruptible HLT.
                 let current = epoch.load(Ordering::Acquire);

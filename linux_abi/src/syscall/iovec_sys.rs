@@ -201,8 +201,9 @@ pub fn sys_pwritev(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64) -
 /// Linux `sys_preadv2` (syscall 327): vectored read with optional offset (`-1` = current FD offset).
 pub fn sys_preadv2(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64, flags: u64) -> i64 {
     if (flags & !RWF_SUPPORTED_MASK) != 0 {
-        return -95; // -EOPNOTSUPP
+        return -22; // -EINVAL
     }
+    if flags != 0 { return -95; } // No per-request I/O modes yet.
     if decode_hilo_offset(pos_l, pos_h) == -1 {
         return sys_readv(fd, iov_ptr, iovcnt);
     }
@@ -212,8 +213,9 @@ pub fn sys_preadv2(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64, f
 /// Linux `sys_pwritev2` (syscall 328): vectored write with optional offset (`-1` = current FD offset).
 pub fn sys_pwritev2(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64, flags: u64) -> i64 {
     if (flags & !RWF_SUPPORTED_MASK) != 0 {
-        return -95; // -EOPNOTSUPP
+        return -22; // -EINVAL
     }
+    if flags != 0 { return -95; } // No per-request I/O modes yet.
     if decode_hilo_offset(pos_l, pos_h) == -1 {
         return sys_writev(fd, iov_ptr, iovcnt);
     }

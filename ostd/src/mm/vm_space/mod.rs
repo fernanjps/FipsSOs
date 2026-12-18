@@ -21,6 +21,7 @@ pub mod mapping;
 pub mod mmio;
 mod page_table;
 pub mod remap;
+mod frame_bitmap;
 pub mod shared_map;
 pub mod tlb;
 pub mod uaccess;

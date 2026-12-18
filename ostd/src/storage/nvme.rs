@@ -23,8 +23,8 @@ pub const NVME_MMIO_SIZE: usize = 0x4000;
 pub const ADMIN_QUEUE_DEPTH: u16 = 64;
 pub const IO_QUEUE_DEPTH: u16 = 64;
 pub const NVME_SECTOR_SIZE: usize = 512;
-/// 8 KiB contiguous DMA bounce buffer (2 pages -> exercises PRP1 + PRP2 across page boundary).
-const NVME_BOUNCE_BYTES: usize = 2 * PAGE_SIZE;
+/// 64 KiB data plus a separate page for the PRP list, owned by the serialized I/O queue.
+const NVME_BOUNCE_BYTES: usize = 16 * PAGE_SIZE;
 
 // NVMe MMIO Register Offsets
 const REG_CAP: usize = 0x00;  // Controller Capabilities (64-bit)
@@ -153,7 +153,7 @@ pub fn init() {
         }
     }
 
-    // 2. Allocate Admin, I/O (QID=1), and 8 KiB (2-page) contiguous DMA bounce buffer
+    // 2. Allocate Admin, I/O (QID=1), and contiguous DMA bounce buffer and PRP list
     if unsafe { mmio_read32(mmio_base, REG_CSTS) } & 1 != 0 { return; }
     // Enable Bus Master DMA strictly after controller reset (`CSTS.RDY == 0`).
     let pci_cmd = enable_bus_master(pci_dev);
@@ -170,7 +170,7 @@ pub fn init() {
         crate::early_println!("[ostd::storage::nvme] Error: sin memoria fisica DMA para IOSQ/IOCQ.");
         return;
     };
-    let Ok(bounce_buf) = DmaBuffer::allocate(NVME_BOUNCE_BYTES) else {
+    let Ok(bounce_buf) = DmaBuffer::allocate(NVME_BOUNCE_BYTES + PAGE_SIZE) else {
         crate::early_println!("[ostd::storage::nvme] Error: sin memoria fisica DMA para buffer NVMe.");
         return;
     };
@@ -375,8 +375,17 @@ unsafe fn issue_native_io(
 ) -> Result<(), NvmeCmdError> {
     let cid = next_command_id(&mut ctx.next_cid);
     let prp1 = ctx.bounce_paddr;
-    let prp2 = if ((prp1 as usize & (PAGE_SIZE - 1)) + xfer_bytes) > PAGE_SIZE {
-        (prp1 & !(PAGE_SIZE as u64 - 1)) + PAGE_SIZE as u64
+    let prp2 = if xfer_bytes > 2 * PAGE_SIZE {
+        // PRP1 covers page zero. PRP2 points to the list for pages 1..N.
+        // SAFETY: DmaBuffer is page aligned, MDTS is capped at NVME_BOUNCE_BYTES
+        // and the final page lies outside the controller data transfer.
+        let list = (ctx.bounce_vaddr + NVME_BOUNCE_BYTES as u64) as *mut u64;
+        for page in 1..xfer_bytes.div_ceil(PAGE_SIZE) {
+            list.add(page - 1).write_volatile((prp1 + (page * PAGE_SIZE) as u64).to_le());
+        }
+        prp1 + NVME_BOUNCE_BYTES as u64
+    } else if xfer_bytes > PAGE_SIZE {
+        prp1 + PAGE_SIZE as u64
     } else {
         0
     };

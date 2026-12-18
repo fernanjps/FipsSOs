@@ -45,10 +45,7 @@ pub struct ExecStackParams {
     pub interp_base: u64,
 }
 
-#[inline]
-pub fn is_canonical_user_addr(addr: u64) -> bool {
-    addr < 0x0000_8000_0000_0000
-}
+pub use super::user_address::is_canonical_user_addr;
 
 #[inline]
 pub fn record_slot_fs_base(slot: u64, fs_base: u64) {

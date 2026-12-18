@@ -40,21 +40,21 @@ static COW_COPIES: AtomicU64 = AtomicU64::new(0);
 static DEMAND_STACK_PAGES: AtomicU64 = AtomicU64::new(0);
 static COW_CGROUP_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// Registers a lock-free cgroup page-charge hook `fn(slot: u64) -> bool` invoked before
+/// Registers a lock-free cgroup page-charge hook `fn(slot: u64, delta: i64) -> bool` invoked before
 /// CoW frame copies allocate a new physical frame (`L12-29`). Must never acquire locks.
-pub fn register_cow_cgroup_charge_hook(hook: fn(u64) -> bool) {
+pub fn register_cow_cgroup_charge_hook(hook: fn(u64, i64) -> bool) {
     COW_CGROUP_HOOK.store(hook as usize, Ordering::Release);
 }
 
 #[inline]
-fn cow_cgroup_allow_active_page() -> bool {
+fn charge_active_pages(delta: i64) -> bool {
     let raw = COW_CGROUP_HOOK.load(Ordering::Acquire);
     if raw == 0 {
         return true;
     }
-    // SAFETY: `raw` was stored from a valid `fn(u64) -> bool` in `register_cow_cgroup_charge_hook`.
-    let hook: fn(u64) -> bool = unsafe { core::mem::transmute(raw) };
-    hook(crate::scheduler::active_slot())
+    // SAFETY: `raw` was stored from a valid `fn(u64, i64) -> bool` in `register_cow_cgroup_charge_hook`.
+    let hook: fn(u64, i64) -> bool = unsafe { core::mem::transmute(raw) };
+    hook(crate::scheduler::active_slot(), delta)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -140,7 +140,7 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
             Some(CowChange::Promoted)
         } else {
             let new_frame = allocate_frame()?;
-            if !cow_cgroup_allow_active_page() {
+            if !charge_active_pages(1) {
                 deallocate_frame(new_frame);
                 return None;
             }
@@ -189,7 +189,7 @@ pub(super) fn break_private_cow_for_mprotect_locked(
             return Some(CowChange::Unchanged);
         }
         let new_frame = allocate_frame()?;
-        if !cow_cgroup_allow_active_page() {
+        if !charge_active_pages(1) {
             deallocate_frame(new_frame);
             return None;
         }
@@ -269,16 +269,16 @@ fn try_grow_user_stack_inner(
 
     let (cur_stack_low, stack_top, overlaps_other) = with_active_vm_space(|space| {
         let mut low = USER_STACK_DEFAULT_BASE;
-        let mut top = USER_STACK_TOP_VADDR;
+        let mut top = 0;
         let mut overlaps = false;
         for r in &space.regions {
             let r_end = r.start_vaddr.saturating_add(r.size_bytes as u64);
             if r.readable
                 && r.writable
                 && r.start_vaddr >= USER_STACK_MIN_VADDR
-                && r_end <= USER_STACK_TOP_VADDR + 4096
+                && r_end <= USER_STACK_TOP_VADDR + PAGE_SIZE as u64
                 && r.start_vaddr <= USER_STACK_DEFAULT_BASE
-                && r_end >= USER_STACK_DEFAULT_BASE
+                && r_end > USER_STACK_DEFAULT_BASE
             {
                 if r.start_vaddr < low {
                     low = r.start_vaddr;
@@ -293,7 +293,7 @@ fn try_grow_user_stack_inner(
         (low, top, overlaps)
     });
 
-    if overlaps_other || page_vaddr >= cur_stack_low {
+    if stack_top == 0 || overlaps_other || page_vaddr >= cur_stack_low {
         return false;
     }
     if let Some(limit) = max_below_low {
@@ -302,7 +302,10 @@ fn try_grow_user_stack_inner(
         }
     }
     let grow_bytes = (cur_stack_low - page_vaddr) as usize;
+    let pages = (grow_bytes / PAGE_SIZE) as i64;
+    if !charge_active_pages(pages) { return false; }
     if map_user_pages_raw(page_vaddr, grow_bytes, true, false).is_err() {
+        charge_active_pages(-pages);
         return false;
     }
 
@@ -312,7 +315,7 @@ fn try_grow_user_stack_inner(
                 && r.writable
                 && r.start_vaddr >= USER_STACK_MIN_VADDR
                 && r.start_vaddr <= USER_STACK_DEFAULT_BASE
-                && r.start_vaddr.saturating_add(r.size_bytes as u64) >= USER_STACK_DEFAULT_BASE)
+                && r.start_vaddr.saturating_add(r.size_bytes as u64) == stack_top)
         });
         space.upsert_region(page_vaddr, (stack_top - page_vaddr) as usize, true, true, false);
     });

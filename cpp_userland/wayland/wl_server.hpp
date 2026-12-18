@@ -67,6 +67,7 @@ struct WlSurface : WlSnapshot {
     int32_t    sub_x, sub_y, next_x, next_y;
     int        layer;
     bool       desync, cached;
+    bool       input_empty, next_input_empty, cached_input_empty, input_cached;
     WlSnapshot cache;
     int32_t    geometry_w, geometry_h;
     int32_t    scale;
@@ -133,7 +134,7 @@ bool wl_server_can_resize(int wid) noexcept;
 void wl_server_send_configure(int wid, uint16_t new_w, uint16_t new_h) noexcept;
 void wl_server_request_close(int wid) noexcept;
 void wl_server_kill_wid(int wid) noexcept;
-void wl_server_update_pointer_hover(int mx, int my) noexcept;
+void wl_server_update_pointer_hover(int mx, int my, bool motion = true) noexcept;
 
 // Internal wire / object / module helpers
 bool     wl_client_queue_msg(WlClient& c, const WlMsgBuilder& b, int32_t attach_fd = -1) noexcept;
@@ -159,8 +160,10 @@ bool wl_find_wid(int wid, int& out_cidx, int& out_sidx) noexcept;
 
 // wl_subsurface.cpp
 void wl_sub_request(WlClient& c, const WlObject& obj, uint16_t op, WlMsgReader& rd, bool& compose) noexcept;
+int wl_sub_hit(const WlClient& c, int root, int& x, int& y) noexcept;
 void wl_sub_detach(WlClient& c, WlSurface& s) noexcept;
 bool wl_sub_synced(WlClient& c, const WlSurface& s) noexcept;
+void wl_commit_input(WlClient& c, WlSurface& s, bool synced, bool& compose) noexcept;
 void wl_sub_apply_children(WlClient& c, WlSurface& s, bool& compose) noexcept;
 
 // wl_shm.cpp

@@ -290,7 +290,7 @@ void wl_server_send_focus(int wid, bool focused) noexcept {
     (void)wl_client_flush(c);
 }
 
-void wl_server_update_pointer_hover(int mx, int my) noexcept {
+void wl_server_update_pointer_hover(int mx, int my, bool motion) noexcept {
     if (ui::g_ui.start_open || ui::g_ui.quick_menu_open || ui::g_ui.tray_open ||
         ui::g_ui.dragging_win >= 0 || ui::g_ui.resizing_win >= 0) {
         send_pointer_leave_current();
@@ -306,8 +306,8 @@ void wl_server_update_pointer_hover(int mx, int my) noexcept {
             send_pointer_leave_current();
             return;
         }
-        const int rx = mx - (w.x + 1);
-        const int ry = my - (w.y + 34);
+        int rx = mx - (w.x + 1);
+        int ry = my - (w.y + 34);
         const int sw = w.w - 2;
         const int sh = w.h - 35;
         if (rx < 0 || ry < 0 || rx >= sw || ry >= sh) {
@@ -315,8 +315,13 @@ void wl_server_update_pointer_hover(int mx, int my) noexcept {
             return;
         }
         WlClient& c = g_wl.clients[cidx];
-        if (c.pointer_id == 0U) return;
+        sidx = wl_sub_hit(c, sidx, rx, ry);
+        if (sidx < 0 || !c.pointer_id || c.disconnecting) {
+            send_pointer_leave_current();
+            return;
+        }
         const bool entered_now = (g_wl.ptr_client != cidx || g_wl.ptr_surf != sidx || c.ptr_focus_surf != c.surfaces[sidx].obj_id);
+        if (!entered_now && !motion) return;
         ensure_pointer_enter(cidx, sidx, rx, ry);
         if (!entered_now) {
             WlMsgBuilder mb{};
@@ -339,13 +344,20 @@ void wl_server_send_mouse(int wid, uint16_t kind, int mx, int my, uint8_t /*btns
     WlClient& c = g_wl.clients[cidx];
     if (!c.active || c.disconnecting || c.pointer_id == 0U) return;
     const ui::FloatingWindow& w = ui::g_ui.wins[wid];
-    const int rx = mx - (w.x + 1);
-    const int ry = my - (w.y + 34);
+    int rx = mx - (w.x + 1);
+    int ry = my - (w.y + 34);
     const int sw = w.w - 2;
     const int sh = w.h - 35;
     if (rx < 0 || ry < 0 || rx >= sw || ry >= sh) return;
 
-    ensure_pointer_enter(cidx, sidx, rx, ry);
+    sidx = wl_sub_hit(c, sidx, rx, ry);
+    if (sidx < 0) return;
+    if (kind != 1U && (g_wl.ptr_client != cidx || g_wl.ptr_surf != sidx || !c.ptr_focus_surf)) {
+        ensure_pointer_enter(cidx, sidx, rx, ry);
+        send_pointer_frame(c);
+    } else {
+        ensure_pointer_enter(cidx, sidx, rx, ry);
+    }
     const uint32_t now = wl_now_ms();
     if (kind == 1U) {
         WlMsgBuilder mb{};
@@ -384,8 +396,10 @@ void wl_server_send_wheel(int wid, int mx, int my, int32_t steps) noexcept {
     WlClient& c = g_wl.clients[cidx];
     if (!c.active || c.disconnecting || c.pointer_id == 0U) return;
     const ui::FloatingWindow& w = ui::g_ui.wins[wid];
-    const int rx = ui::clamp_i(mx - (w.x + 1), 0, ui::max_i(0, w.w - 3));
-    const int ry = ui::clamp_i(my - (w.y + 34), 0, ui::max_i(0, w.h - 36));
+    int rx = ui::clamp_i(mx - (w.x + 1), 0, ui::max_i(0, w.w - 3));
+    int ry = ui::clamp_i(my - (w.y + 34), 0, ui::max_i(0, w.h - 36));
+    sidx = wl_sub_hit(c, sidx, rx, ry);
+    if (sidx < 0) return;
     ensure_pointer_enter(cidx, sidx, rx, ry);
 
     const uint32_t now = wl_now_ms();
