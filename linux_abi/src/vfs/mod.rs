@@ -5,8 +5,7 @@ use alloc::string::String;
 use kernel_objects::{HandleId, HandleTable, KernelObject, Rights};
 use ostd::mm::{
     has_user_mapping_overlap, map_anonymous_user_memory_at, map_shared_anonymous_user_memory_at,
-    map_vmo_to_user_at, protect_user_segment, reserve_user_prot_none_at, unmap_user_pages,
-    write_user_bytes, USER_SPACE_LOW_BASE,
+    map_vmo_to_user_at, reserve_user_prot_none_at, USER_SPACE_LOW_BASE,
 };
 
 pub mod audio_dev;
@@ -286,56 +285,16 @@ impl CapabilityVfs {
                 (node, Some(alloc::sync::Arc::clone(entry.object())))
             }
         };
-        if maybe_obj.is_none() {
-            if !is_shared && !node.is_device && crate::ext2::split_ext2_path(&node.path).is_some() {
-                let live_size = crate::ext2::stat_path(&node.path)
-                    .map(|s| s.size as usize)
-                    .unwrap_or(node.file_size);
-                return ext2_io::mmap_ext2_private(
-                    &node.path,
-                    target_vaddr,
-                    len,
-                    offset,
-                    live_size,
-                    readable,
-                    writable,
-                    executable,
-                );
+        // Regular files are dispatched by file_mmap before the device
+        // fallback. Keep any direct callers on the same immutable CoW path.
+        if is_private && !node.is_device {
+            if !readable && !writable && !executable {
+                return reserve_user_prot_none_at(target_vaddr, len).map_err(|_| -12i64);
             }
-            return Err(-19i64);
+            return page_cache::map_file_private(target_vaddr, len, writable, executable, &node, offset);
         }
-        let object = maybe_obj.unwrap();
+        let object = maybe_obj.ok_or(-19i64)?;
         let vmo = object.as_vmo().ok_or(-19i64)?;
-
-        if !is_shared && !node.is_device {
-            let mapped_vaddr =
-                map_anonymous_user_memory_at(target_vaddr, len, true, false).map_err(|_| -12i64)?;
-            let avail = node.file_size.saturating_sub(offset).min(len);
-            if avail > 0 {
-                let mut tmp = alloc::vec![0u8; avail.min(64 * 1024)];
-                let mut done = 0usize;
-                while done < avail {
-                    let step = (avail - done).min(tmp.len());
-                    if vmo.read(offset + done, &mut tmp[..step]).is_err() {
-                        let _ = unmap_user_pages(mapped_vaddr, len);
-                        return Err(-22i64);
-                    }
-                    if write_user_bytes(mapped_vaddr + done as u64, &tmp[..step]).is_err() {
-                        let _ = unmap_user_pages(mapped_vaddr, len);
-                        return Err(-14i64);
-                    }
-                    done += step;
-                }
-            }
-            if !readable || !writable || executable {
-                if protect_user_segment(mapped_vaddr, len, readable, writable, executable).is_err() {
-                    let _ = unmap_user_pages(mapped_vaddr, len);
-                    return Err(-12i64);
-                }
-            }
-            return Ok(mapped_vaddr);
-        }
-
         let buffer = vmo.try_dma_buffer().ok_or(-19i64)?;
         if offset.saturating_add(len) > vmo.size_bytes() {
             return Err(-22i64);

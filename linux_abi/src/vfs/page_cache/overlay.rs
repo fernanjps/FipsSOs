@@ -93,6 +93,7 @@ fn write_cached(
     offset: usize,
     src: &[u8],
 ) {
+    super::invalidate_private(dev_id, inode_id);
     let mut st = PAGE_CACHE.lock();
     let generation = fixed_gen.unwrap_or_else(|| st.fat_generation(dev_id, inode_id));
     let mut done = 0usize;
@@ -122,6 +123,7 @@ fn write_cached(
 
 /// Discard cached bytes after the preserved prefix when an `ext2` file is resized.
 pub fn resize_ext2(inode: &crate::ext2::OpenInode, preserved: usize) {
+    super::invalidate_private(DEV_EXT2, u64::from(inode.number()));
     let zeros = [0; PAGE_SIZE];
     let state = PAGE_CACHE.lock();
     for (key, entry) in &state.entries {

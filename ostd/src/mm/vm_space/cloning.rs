@@ -14,6 +14,14 @@ use super::{
 };
 use crate::sync::SpinLock;
 
+// Process and thread exits share a reaper. Notify the page cache only once
+// the last CPU has released the PTEs, including deferred SMP teardowns.
+static RETIRED_VM: AtomicBool = AtomicBool::new(false);
+
+pub fn take_retired_vm_notification() -> bool {
+    RETIRED_VM.swap(false, Ordering::AcqRel)
+}
+
 static DEFERRED_VM_DESTROY: SpinLock<Vec<PhysAddr>> = SpinLock::new(Vec::new());
 static DEFERRED_VM_PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -174,6 +182,8 @@ fn reclaim_pml4_tree(pml4_phys: PhysAddr) {
     }
 
     deallocate_frame(pml4_phys);
+    RETIRED_VM.store(true, Ordering::Release);
+    crate::scheduler::reap::set_deferred_reap_pending(true);
     crate::early_println!(
         "[ostd::mm::vm_space] destroy_process_vm_space({:#x}) -> PML4 y tablas Lower-Half liberadas exitosamente",
         pml4_phys
@@ -396,7 +406,7 @@ pub fn count_user_pages(token: super::VmSpaceToken) -> usize {
 /// Count shared fork pages once until a write actually breaks CoW. Keep the
 /// frame numbers private to ostd and allocate scratch space outside page locks.
 pub fn count_unique_user_pages(tokens: &[super::VmSpaceToken]) -> usize {
-    if tokens.len() == 1 { return count_user_pages(tokens[0]); }
+    // Even a single CR3 can alias a clean file page or a zero-filled tail.
     // Use one bit per physical frame for dense mappings. Keep the sorted
     // fallback for sparse high addresses (e.g. MMIO) so scratch memory never
     // exceeds the original one-word-per-mapping budget.
@@ -433,6 +443,20 @@ pub fn count_unique_user_pages(tokens: &[super::VmSpaceToken]) -> usize {
     frames.sort_unstable();
     frames.dedup();
     untracked + frames.len()
+}
+
+/// Number of distinct candidate frames already mapped by this cgroup.
+/// The input is sorted and contains one frame per distinct file page.
+pub fn resident_candidates(tokens: &[super::VmSpaceToken], candidates: &[u64]) -> usize {
+    let mut seen = Vec::new();
+    if seen.try_reserve_exact(candidates.len()).is_err() { return 0; }
+    seen.resize(candidates.len(), false);
+    for &token in tokens {
+        walk_user_pages(token, |frame| {
+            if let Ok(i) = candidates.binary_search(&frame) { seen[i] = true; }
+        });
+    }
+    seen.into_iter().filter(|&hit| hit).count()
 }
 
 fn walk_user_pages(token: super::VmSpaceToken, mut visit: impl FnMut(u64)) -> usize {

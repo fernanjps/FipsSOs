@@ -533,6 +533,7 @@ pub fn send_signal(pid: u64, sig: usize) -> Result<(), i64> {
         return Err(-22);
     }
     let bit = if sig > 0 { sig_bit(sig) } else { 0 };
+    let kill_group = (sig == 9 && pid != 0).then(|| Vec::with_capacity(MAX_PROCESSES));
     let table = SCHEDULER_LOCK.lock();
     let live = |e: &ProcessSlotDescriptor| !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited);
     let matches_proc = |e: &ProcessSlotDescriptor| {
@@ -555,6 +556,12 @@ pub fn send_signal(pid: u64, sig: usize) -> Result<(), i64> {
         }
         return Err(-3);
     };
+    if let Some(peers) = kill_group {
+        // kill(pid, SIGKILL) is process-directed. A sleeping leader can
+        // be retired by finish_pending_smp_signal without returning to user.
+        super::reap::terminate_group_locked(table, pid, None, 9, peers);
+        return Ok(());
+    }
     deliver_to_table_index(table, i, sig)
 }
 

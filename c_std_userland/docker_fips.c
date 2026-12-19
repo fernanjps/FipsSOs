@@ -118,12 +118,12 @@ static int cmd_run(int argc, char **argv) {
     }
     struct container_image_info img_info;
     memset(&img_info, 0, sizeof(img_info));
-    if (find_registered_image(image, &img_info) != 0) {
-        if (image[0] == '/') copy_field(img_info.root_path, sizeof(img_info.root_path), image);
-        else {
-            fprintf(stderr, "docker run: imagen desconocida '%s' (use 'docker images')\n", image);
-            return 1;
-        }
+    if (image[0] == '/') {
+        copy_field(img_info.root_path, sizeof(img_info.root_path), image);
+        img_info.default_mem_mb = 0; /* Directory rootfs: only -m imposes a quota. */
+    } else if (find_registered_image(image, &img_info) != 0) {
+        fprintf(stderr, "docker run: imagen desconocida '%s' (use 'docker images')\n", image);
+        return 1;
     }
 
     char cmd_buf[64];
@@ -323,7 +323,7 @@ static int cmd_run(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("FipSOs v10.2.1 Container Engine (/bin/docker)\n"
+        printf("FipSOs v10.2.2 Container Engine (/bin/docker)\n"
                "Uso: docker <images | import TAR IMG | build -t IMG PATH | run [OPTS] IMG [CMD]\n"
                "             | ps [-a] | logs ID | exec ID CMD... | stop ID | rm [-f] ID | inspect ID>\n");
         return 1;

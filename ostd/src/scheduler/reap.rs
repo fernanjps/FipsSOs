@@ -168,26 +168,37 @@ pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64, wait_status: i3
     if tgid == 0 || (except_slot as usize) >= MAX_PROCESSES {
         return;
     }
-    let mut peers: Vec<(u64, u64)> = Vec::with_capacity(MAX_PROCESSES);
-    {
-        let mut table = SCHEDULER_LOCK.lock();
-        let group_status = table[except_slot as usize].group_exit_status.unwrap_or(wait_status);
-        for entry in table.iter_mut().filter(|e| {
-            e.pid == tgid
-                && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
-        }) {
-            entry.group_exit_status = Some(group_status);
-            if entry.slot == except_slot {
-                continue;
-            }
-            super::signals::set_fatal_signal(entry.slot, 9);
-            entry.pending_signals |= 1u64 << 8;
-            if let Some(sleep) = entry.sleep.as_mut() {
-                sleep.deadline = 0;
-            }
-            peers.push((entry.slot, entry.tid));
+    let peers = Vec::with_capacity(MAX_PROCESSES);
+    let table = SCHEDULER_LOCK.lock();
+    let status = table[except_slot as usize].group_exit_status.unwrap_or(wait_status);
+    terminate_group_locked(table, tgid, Some(except_slot), status, peers);
+}
+
+/// Publish the fatal signal to the entire group before any CPU can
+/// discard its leader from the ready queue. Wake futex waiters unlocked.
+pub(super) fn terminate_group_locked(
+    mut table: crate::sync::SpinLockGuard<'_, [super::ProcessSlotDescriptor; MAX_PROCESSES]>,
+    tgid: u64,
+    except_slot: Option<u64>,
+    group_status: i32,
+    mut peers: Vec<(u64, u64)>,
+) {
+    for entry in table.iter_mut().filter(|e| {
+        e.pid == tgid
+            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+    }) {
+        entry.group_exit_status = Some(group_status);
+        if Some(entry.slot) == except_slot {
+            continue;
         }
+        super::signals::set_fatal_signal(entry.slot, 9);
+        entry.pending_signals |= 1u64 << 8;
+        if let Some(sleep) = entry.sleep.as_mut() {
+            sleep.deadline = 0;
+        }
+        peers.push((entry.slot, entry.tid));
     }
+    drop(table);
     for &(slot, tid) in &peers {
         super::futex::cancel_waiters_for_signal(slot, tid);
     }

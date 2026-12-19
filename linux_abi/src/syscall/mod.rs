@@ -233,6 +233,9 @@ pub(crate) fn try_resolve_path(path: &str) -> Result<alloc::string::String, i64>
 
 
 fn drain_layer12_deferred_reap() {
+    if ostd::mm::vm_space::take_retired_vm_notification() {
+        crate::vfs::page_cache::reclaim_private();
+    }
     crate::ext2::drain_deferred_open_inodes();
     crate::vfs::page_cache::drain_deferred_cleanups();
     crate::container_lifecycle::drain_deferred_container_exits();

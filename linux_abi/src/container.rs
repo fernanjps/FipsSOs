@@ -193,7 +193,7 @@ pub fn resolve_dirfd_confined(base_phys: &str, raw_path: &str) -> String {
     join_confined(&root_dir, &normalize_path(&full))
 }
 
-pub(crate) fn live_container_usage(cid: u32) -> (u64, u32) {
+fn container_spaces(cid: u32) -> (Vec<ostd::mm::VmSpaceToken>, u32) {
     let slots = collect_container_slots(cid);
     let cr3s = ostd::scheduler::snapshot_slot_vm_spaces();
     let mut tokens = Vec::new();
@@ -204,8 +204,26 @@ pub(crate) fn live_container_usage(cid: u32) -> (u64, u32) {
             pids += 1;
         }
     }
+    (tokens, pids)
+}
+
+pub(crate) fn live_container_usage(cid: u32) -> (u64, u32) {
+    let (tokens, pids) = container_spaces(cid);
     let pages = ostd::mm::vm_space::count_unique_user_pages(&tokens) as u64;
     (pages, pids)
+}
+
+/// Only discount frames already owned by *this* group. RefreshVmOnDrop
+/// reconciles the reservation with the committed PTEs, including MAP_FIXED.
+pub(crate) fn reserve_file_pages(pages: usize, hits: &mut [u64]) -> Result<(), i64> {
+    let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
+    // Unlimited groups are reconciled by the normal post-mmap page walk.
+    if cid == 0 || !container_cgroup::has_memory_limit(cid) { return Ok(()); }
+    let resident = if hits.is_empty() { 0 } else {
+        hits.sort_unstable();
+        ostd::mm::vm_space::resident_candidates(&container_spaces(cid).0, hits)
+    };
+    check_and_reserve_cgroup_pages(pages - resident)
 }
 
 /// Atomically enforces Memory Cgroup quota without TOCTOU (`brk`, `mmap`, `file_mmap`, `VMO_MAP`, `fork`).

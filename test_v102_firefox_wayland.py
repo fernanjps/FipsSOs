@@ -6,7 +6,7 @@ FipSOs v10.2 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + 
      `ca-certificates-bundle` + precompiled GLib GSettings schemas & GDK-Pixbuf loaders.
   2. Launches a local HTTP test server serving an HTML5 + CSS + JavaScript page whose
      inline JS dynamically paints vivid emerald/orange/cyan regions and fires `/js-ok`.
-  3. Boots QEMU SMP (`PROFILE=release`, `-m 4096M`, `-smp 2`), verifies `uname -r >= (10, 2, 1)`,
+  3. Boots QEMU SMP (`PROFILE=release`, `-m 4096M`, `-smp 2`), verifies `uname -r >= (10, 2, 2)`,
      checks ~4 GiB RAM in `/proc/meminfo`, and verifies `/bin/fips_firefox` reports a clean
      error when pointed at a missing rootfs.
   4. Phase 1 (Headless): runs `/bin/fips_firefox --headless --window-size 800,600
@@ -48,7 +48,7 @@ SATA_IMG = os.path.join(BUILD_DIR, "test_v102_sata.img")
 LOG_PREFIX = os.environ.get("FIPSOS_V102_LOG_PREFIX", "v102")
 SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
 QMP_PORT = 4632
-MIN_VERSION = (10, 2, 1)
+MIN_VERSION = (10, 2, 2)
 
 
 def parse_version_tuple(text: str) -> tuple[int, int, int]:
@@ -117,7 +117,7 @@ def start_test_http_server() -> tuple[http.server.ThreadingHTTPServer, int, list
     return srv, port, requests_log
 
 
-def launch_qemu_4g(nvme_path: str) -> subprocess.Popen:
+def launch_qemu(nvme_path: str, ram_mib: int) -> subprocess.Popen:
     if os.path.exists(SERIAL_LOG):
         os.remove(SERIAL_LOG)
     base.DISK_PATH = SATA_IMG
@@ -128,7 +128,7 @@ def launch_qemu_4g(nvme_path: str) -> subprocess.Popen:
         "-M", "q35",
         "-cpu", "EPYC,+hypervisor,+avx2",
         "-smp", "2",
-        "-m", "4096M",
+        "-m", f"{ram_mib}M",
         "-display", "none",
         "-no-reboot",
         "-no-shutdown",
@@ -254,6 +254,7 @@ def run_headless(qmp: base.QmpClient, url: str, reqs: list[tuple[str, str]]) -> 
     print("[INFO] Phase 1 output tail:\n" + p1_out[-1600:])
     assert "[USER FAULT" not in p1_out and "[ENOSYS]" not in p1_out
     assert "[fips_firefox] Firefox exit=0" in p1_out
+    check_firefox_sharing(p1_out)
     assert re.findall(r"\(exit=(\d+)\)", p1_out)[-1:] == ["0"], f"Phase 1 Firefox headless failed:\n{p1_out[-3000:]}"
 
     p1_reqs = reqs[reqs_start:]
@@ -273,10 +274,47 @@ def run_headless(qmp: base.QmpClient, url: str, reqs: list[tuple[str, str]]) -> 
     print("[PASS] Phase 1 zero physical frame leak (UsedFr delta = +0, QuarantinedFr = 0)")
 
 
+def check_private(qmp: base.QmpClient, force: bool) -> None:
+    before = v73.parse_used_frames(qmp)
+    cmd = "/bin/v102_private_probe.elf" + (" kill" if force else "")
+    out = v73.run_cli_cmd(qmp, cmd, "fipsos:/#", timeout=90.0)
+    how = "SIGKILL" if force else "exit"
+    assert f"private PASS {how}" in out, out[-2000:]
+    assert re.search(r"pages=2048 resident=2048 exec=true zero=0 file=.*libxul\.so", out), out[-2000:]
+    overhead = re.search(r"private aliases overhead=(-?\d+) KiB CoW=1", out)
+    assert overhead, out[-2000:]
+    assert "pages=2048 resident=1 exec=false zero=2047" in out, out[-2000:]
+    delta = v73.parse_used_frames(qmp) - before
+    assert_quarantine_zero(qmp, how)
+    assert delta == 0, f"private {how}: delta={delta:+d}"
+    print(f"[PASS] private {how}, 2048 RX frames shared, two aliases cost "
+          f"{overhead[1]} KiB, one CoW, UsedFr delta = +0 frames, QuarantinedFr = 0")
+
+
+def check_firefox_sharing(log: str) -> None:
+    maps = re.findall(r"\[mmap.private\] slot=(\d+) pages=(\d+) resident=(\d+) "
+                      r"exec=(?:true|false) zero=\d+ file=[^\r\n]*libxul\.so", log)
+    # Count only the first large mapping per address-space owner. The loader
+    # may later overlay the same pages at MAP_FIXED with different permissions.
+    first = {}
+    for slot, pages, resident in maps:
+        first.setdefault(slot, (int(pages), int(resident)))
+    assert "Out of memory" not in log and "Tab crash reporter" not in log
+    assert len(first) >= 2, f"Expected multiprocess libxul mappings: {maps}"
+    saved = max(n for _, n in list(first.values())[1:])
+    assert saved >= 2048, f"No large shared libxul segment: {maps}"
+    print(f"[PASS] Firefox libxul: {len(first)} slots, one child reused {saved} "
+          f"resident frames ({saved / 256:.2f} MiB) at mmap")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage-only", action="store_true")
-    ap.add_argument("--rebuild-disk", action="store_true")
+    ap.add_argument("--ram-mib", type=int, default=4096, choices=(3264, 4096))
+    disk = ap.add_mutually_exclusive_group()
+    disk.add_argument("--rebuild-disk", action="store_true")
+    disk.add_argument("--cached-only", action="store_true",
+                      help="Require the existing Firefox image and never stage a disk")
     ap.add_argument("--kill-window", action="store_true",
                     help="Exercise SIGKILL after DOM verification instead of normal Ctrl+Q shutdown")
     phase = ap.add_mutually_exclusive_group()
@@ -284,8 +322,12 @@ def main() -> int:
     phase.add_argument("--phase2-only", action="store_true")
     args = ap.parse_args()
 
-    print("=== FipSOs v10.2 Real Alpine Firefox + Wayland (4 GiB RAM) E2E Suite ===")
-    build_firefox_nvme_disk(NVME_IMG, force_rebuild=args.rebuild_disk)
+    print(f"=== FipSOs v10.2.2 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
+    if args.cached_only:
+        if not os.path.isfile(NVME_IMG) or os.path.getsize(NVME_IMG) <= 512 * 1024 * 1024:
+            raise FileNotFoundError(NVME_IMG)
+    else:
+        build_firefox_nvme_disk(NVME_IMG, force_rebuild=args.rebuild_disk)
     if args.stage_only:
         return 0
 
@@ -310,7 +352,7 @@ def main() -> int:
     if NVME_IMG.startswith("/mnt/") and "microsoft" in os.uname().release.lower():
         local_disk = tempfile.NamedTemporaryFile(suffix=".img", dir="/tmp")
         shutil.copyfile(NVME_IMG, local_disk.name)
-    proc = launch_qemu_4g(local_disk.name if local_disk else NVME_IMG)
+    proc = launch_qemu(local_disk.name if local_disk else NVME_IMG, args.ram_mib)
     qmp = None
     try:
         qmp = base.QmpClient(QMP_PORT)
@@ -324,8 +366,8 @@ def main() -> int:
 
         mem_out = assert_quarantine_zero(qmp, "boot")
         m_tot = re.search(r"MemTotal:\s+(\d+)\s+kB", mem_out)
-        assert m_tot and int(m_tot.group(1)) > 3_500_000, f"Expected ~4 GiB RAM:\n{mem_out}"
-        print(f"[PASS] 4 GiB physical memory active: MemTotal={int(m_tot.group(1)) // 1024} MiB")
+        assert m_tot and args.ram_mib - 256 < int(m_tot[1]) // 1024 <= args.ram_mib, mem_out
+        print(f"[PASS] MemTotal={int(m_tot[1]) // 1024} MiB")
 
         # Verify clean missing-rootfs message
         miss_out = v73.run_cli_cmd(
@@ -341,6 +383,7 @@ def main() -> int:
             "libxul.so",
             timeout=20.0,
         )
+        check_private(qmp, args.kill_window)
         if not args.phase2_only:
             run_headless(qmp, url, reqs)
         if args.phase1_only:
@@ -447,7 +490,9 @@ def main() -> int:
             disconnected = f"Cliente pid={pid} desconectado (EOF)"
         # Under TCG, reaping the content processes can take minutes before
         # the browser itself drops its Wayland connection.
-        assert base.wait_for_serial(disconnected, timeout=300, offset=off_cls)[0], (
+        if not base.wait_for_serial(disconnected, timeout=60, offset=off_cls)[0]:
+            v73._print_timeout_qmp_forensics(qmp)
+        assert base.wait_for_serial(disconnected, timeout=240, offset=off_cls)[0], (
             f"Firefox client did not disconnect:\n{base.read_serial()[off_cls:][-2000:]}"
         )
         status = 137 if args.kill_window else 0
@@ -471,6 +516,7 @@ def main() -> int:
         assert delta_p2 == 0, f"Phase 2 physical frame leak! delta={delta_p2:+d} frames"
         print("[PASS] Phase 2 zero physical frame leak (UsedFr delta = +0 frames, QuarantinedFr = 0)")
 
+        check_firefox_sharing(base.strip_ansi(base.read_serial()[off_ff:]))
         full_log = base.strip_ansi(base.read_serial())
         enosys_lines = [ln for ln in full_log.splitlines() if "[ENOSYS]" in ln]
         if enosys_lines:

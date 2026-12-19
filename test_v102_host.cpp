@@ -1,4 +1,7 @@
 #include "cpp_userland/wayland/wl_server.hpp"
+extern "C" {
+#include "c_std_userland/firefox_config.h"
+}
 #include <cassert>
 #include <cstring>
 #include <sys/socket.h>
@@ -308,6 +311,15 @@ static void test_subsurface_roles() {
 }
 
 extern "C" void wl_v102_host_tests(void) {
+    char js[4096];
+    int n = firefox_build_user_js(js, sizeof(js));
+    assert(n > 0 && static_cast<size_t>(n) == std::strlen(js));
+    assert(std::strstr(js, "user_pref(\"dom.ipc.processPrelaunch.enabled\", false);"));
+    assert(std::strstr(js, "user_pref(\"media.rdd-process.enabled\", false);"));
+    assert(std::strstr(js, "user_pref(\"browser.tabs.remote.warmup.enabled\", false);"));
+    assert(std::strstr(js, "user_pref(\"browser.ml.chat.enabled\", false);"));
+    assert(std::strstr(js, "user_pref(\"browser.cache.memory.capacity\", 65536);"));
+    assert(firefox_build_user_js(js, n) == -1);
     test_browser_geometry_and_shm_cap();
     test_positioner_popup_maximize_and_wheel();
     test_subsurface_roles();

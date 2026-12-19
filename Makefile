@@ -53,6 +53,7 @@ V911_PROBE_ELF := $(BUILD_DIR)/v911_linux_concurrency_probe.elf
 V912_PROBE_ELF := $(BUILD_DIR)/v912_baremetal_ipc_probe.elf
 V913_PROBE_ELF := $(BUILD_DIR)/v913_abi_closure_probe.elf
 V100_PROBE_ELF := $(BUILD_DIR)/v100_ipc_modern_probe.elf
+V102_PROBE_ELF := $(BUILD_DIR)/v102_private_probe.elf
 V101_PROBE_ELF := $(BUILD_DIR)/v101_wayland_client_probe.elf
 WAYLAND_SRCS   := cpp_userland/wayland/wl_wire.cpp cpp_userland/wayland/wl_server.cpp cpp_userland/wayland/wl_subsurface.cpp cpp_userland/wayland/wl_shm.cpp cpp_userland/wayland/wl_xdg.cpp cpp_userland/wayland/wl_xdg_popup.cpp cpp_userland/wayland/wl_input.cpp
 FIPS_FETCH_ELF := $(BUILD_DIR)/fips_fetch.elf
@@ -326,9 +327,7 @@ c_user: sdk_libs $(SDL12_FBDEV_SO)
 	$(CC) $(CFLAGS) c_std_userland/iwctl_fips.c -o $(IWCTL_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/docker_fips.c c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(DOCKER_ELF)
 	$(CC) $(CFLAGS) c_std_userland/netsurf_launcher.c $(NETSURF_CONFIG) c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(FIPS_NETSURF_ELF)
-ifeq ($(WITH_PROBES),1)
 	$(CC) $(CFLAGS) c_std_userland/firefox_launcher.c c_std_userland/firefox_config.c -o $(FIPS_FIREFOX_ELF)
-endif
 	$(CC) $(CFLAGS) -Werror c_std_userland/perf_cli.c -o $(PERF_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fips_fetch.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_FETCH_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/fips_cc.c -o $(FIPS_CC_ELF)
@@ -368,6 +367,7 @@ ifeq ($(WITH_PROBES),1)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v912_baremetal_ipc_probe.c -o $(V912_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v913_abi_closure_probe.c -o $(V913_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v100_ipc_modern_probe.c -o $(V100_PROBE_ELF)
+	$(CC) $(CFLAGS) c_std_userland/v102_private_probe.c -o $(V102_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v101_wayland_client_probe.c -o $(V101_PROBE_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -nostdlib c_std_userland/sample_tool.c -o $(SAMPLE_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -msse2 -nostdlib c_std_userland/benchmark_simd.c -o $(BENCHMARK_ELF)
@@ -414,7 +414,7 @@ INITRAMFS_CORE_ENTRIES := home etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/c
 	bin/npu_infer.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_editor.elf bin/fips_c_demo.elf \
 	bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/docker bin/dyn_hello.elf \
 	bin/perf bin/fips_fetch.elf bin/fips_cc.elf bin/fips-cc bin/fips_browser.elf bin/fips_player.elf bin/fips_imgview.elf \
-	bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/fips_netsurf.elf $(if $(filter 1,$(WITH_PROBES)),bin/fips_firefox,) \
+	bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/fips_netsurf.elf bin/fips_firefox \
 	bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
 
 INITRAMFS_PROBE_ENTRIES := bin/avatar_cpp.elf bin/fips_sdk_demo.elf bin/c_std_app.elf bin/sandbox_probe \
@@ -423,18 +423,18 @@ INITRAMFS_PROBE_ENTRIES := bin/avatar_cpp.elf bin/fips_sdk_demo.elf bin/c_std_ap
 	bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf \
 	bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf \
 	bin/v92_media_emu_probe.elf bin/v95_linux_bridge_probe.elf bin/v97_hardening_probe.elf bin/v98_mm_fd_probe.elf \
-	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/v911_linux_concurrency_probe.elf bin/v912_baremetal_ipc_probe.elf bin/v913_abi_closure_probe.elf bin/v100_ipc_modern_probe.elf bin/v101_wayland_client_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf
+	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/v911_linux_concurrency_probe.elf bin/v912_baremetal_ipc_probe.elf bin/v913_abi_closure_probe.elf bin/v100_ipc_modern_probe.elf bin/v101_wayland_client_probe.elf bin/v102_private_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf
 
 INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES)),$(INITRAMFS_PROBE_ENTRIES),)
 
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.2.1\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.2.1 Framekernel (x86_64 SMP | Wayland Compositor | SCM_RIGHTS | memfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.2.2\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.2.2 Framekernel (x86_64 SMP | Wayland Compositor | SCM_RIGHTS | memfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
-	$(if $(filter 1,$(WITH_PROBES)),cat,grep -v /bin/fips_firefox) etc/fipsos/apps.conf > $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
+	cp etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
 	cp -v assets/certs/ca-bundle.pem $(INITRAMFS_ROOT)/etc/ssl/certs/ca-bundle.pem
 	printf "FIPSOS_AI_MODEL_AVATAR_V1|ARCH=NPU_INT8_TENSOR|SHARD=ZERO_COPY_DMA|DIM=512x512\n" > $(INITRAMFS_ROOT)/models/avatar_v1.bin
 	cp -v $(NPU_INFER_ELF) $(INITRAMFS_ROOT)/bin/npu_infer.elf
@@ -464,8 +464,8 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $
 	cp -v $(FIPS_INSTALL_ELF) $(INITRAMFS_ROOT)/bin/fips_install.elf
 	cp -v $(FIPS_INSTALLER_UI_ELF) $(INITRAMFS_ROOT)/bin/fips_installer_ui.elf
 	cp -v $(FIPS_NETSURF_ELF) $(INITRAMFS_ROOT)/bin/fips_netsurf.elf
-ifeq ($(WITH_PROBES),1)
 	cp -v $(FIPS_FIREFOX_ELF) $(INITRAMFS_ROOT)/bin/fips_firefox
+ifeq ($(WITH_PROBES),1)
 	cp -v $(AVATAR_CPP_ELF) $(INITRAMFS_ROOT)/bin/avatar_cpp.elf
 	cp -v $(FIPS_SDK_DEMO_ELF) $(INITRAMFS_ROOT)/bin/fips_sdk_demo.elf
 	cp -v $(C_STD_APP_ELF) $(INITRAMFS_ROOT)/bin/c_std_app.elf
@@ -495,6 +495,7 @@ ifeq ($(WITH_PROBES),1)
 	cp -v $(V912_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v912_baremetal_ipc_probe.elf
 	cp -v $(V913_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v913_abi_closure_probe.elf
 	cp -v $(V100_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v100_ipc_modern_probe.elf
+	cp -v $(V102_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v102_private_probe.elf
 	cp -v $(V101_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v101_wayland_client_probe.elf
 	cp -v $(SAMPLE_ELF) $(INITRAMFS_ROOT)/bin/sample_tool.elf
 	cp -v $(BENCHMARK_ELF) $(INITRAMFS_ROOT)/bin/benchmark_simd.elf

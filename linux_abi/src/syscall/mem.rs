@@ -105,6 +105,9 @@ pub fn sys_mmap(
     let file_node = if anonymous {
         if !is_prot_none {
             let add_pages = len.div_ceil(4096);
+            if ostd::mm::memory_stats().free_frames < add_pages.saturating_add(2048) {
+                crate::vfs::page_cache::reclaim_private();
+            }
             if let Err(e) = crate::container::check_and_reserve_cgroup_pages(add_pages) {
                 return e;
             }

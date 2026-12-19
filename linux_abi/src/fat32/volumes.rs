@@ -285,8 +285,9 @@ pub fn is_usb_mounted() -> bool {
 pub fn unmount_device(dev: BlockDeviceId) {
     let _io = lock_fat32_io();
     let mut vols = FAT32_VOLUMES.lock();
-    for slot in vols.iter_mut() {
+    for (idx, slot) in vols.iter_mut().enumerate() {
         if slot.as_ref().is_some_and(|v| v.partition.dev == dev) {
+            crate::vfs::page_cache::clear_private_device(2 + idx as u32);
             *slot = None;
         }
     }

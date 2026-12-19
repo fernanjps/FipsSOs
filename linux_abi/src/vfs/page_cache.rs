@@ -149,6 +149,7 @@ pub(super) fn fat_raw_identity(path: &str) -> Option<(u32, u64)> {
 /// Truncate keeps the file identity and dirty prefix of existing shared mappings.
 pub(super) fn resize_fat(path: &str, preserved: usize) {
     let Some((dev, ino)) = fat_raw_identity(path) else { return; };
+    invalidate_private(dev, ino);
     let state = PAGE_CACHE.lock();
     let generation = state.fat_generation(dev, ino);
     let zeros = [0; PAGE_SIZE];
@@ -172,6 +173,7 @@ pub fn invalidate_fat_path(path: &str) {
         return;
     };
     let mut st = PAGE_CACHE.lock();
+    invalidate_private(dev_id, inode_id);
     let old_gen = st.fat_generation(dev_id, inode_id);
     st.fat_generations
         .insert((dev_id, inode_id), old_gen.saturating_add(1));
@@ -238,6 +240,8 @@ fn get_or_load_page(key: PageCacheKey, backing: &BackingFile) -> Result<Arc<VmFr
         return Ok(Arc::clone(&entry.frame));
     }
 
+    // A writable shared alias can change without another syscall.
+    invalidate_private(key.dev_id, key.inode_id);
     let mut bytes = [0; PAGE_SIZE];
     backing.read_page(key.page_index as usize * PAGE_SIZE, &mut bytes)?;
     let frame = Arc::new(VmFrame::allocate().map_err(|_| -12i64)?);
@@ -413,6 +417,10 @@ pub fn reclaim_orphans() {
     let mut st = PAGE_CACHE.lock();
     reclaim_unreferenced_clean_locked(&mut st);
 }
+
+mod private;
+mod private_range;
+pub(crate) use private::{map_file_private, reclaim_private, invalidate_private, clear_private_device};
 
 mod writeback;
 pub use writeback::{sync_all_dirty, sync_range};

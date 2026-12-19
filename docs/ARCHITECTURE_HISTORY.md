@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.2.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.2.2)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.2.1)
+## 3. Phase History (v6.0 – v10.2.2)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -816,6 +816,14 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 - **Memoria y ABI.** La expansión de pila comprueba la región y la cuota del cgroup. El recuento de marcos compartidos trata de forma conservadora las direcciones fuera del bitmap. La sonda de ABI comprueba GS durante `fork`, `execve` y `rt_sigreturn`, así como `waitid` con `WNOWAIT`.
 - **Entrada.** El escritorio conserva las transiciones de botones entre sondeos. El compositor resuelve las subsuperficies en orden inverso al dibujo, convierte coordenadas locales y reconoce regiones de entrada vacías. Las regiones no vacías se aproximan al rectángulo de la superficie. La prueba espera carga, foco y movimiento DOM antes de una única pulsación. La variante `--phase2-only --kill-window` mide por separado la liberación tras SIGKILL.
 - **Verificación.** `make qa-fast` pasó los controles Rust de depuración y de lanzamiento, la auditoría estática y las 22 suites de host. En QEMU SMP, dos pasadas consecutivas de Firefox 160 en `release` comprobaron captura sin ventana, renderizado Wayland, clic, rueda y salida normal. Tras SIGKILL se verificó la salida 137. Firefox volvió a 23.010 marcos usados en los tres recorridos. Wayland v10.1, IPC v10.0, capas 1–2 v9.13, concurrencia v9.11 y NetSurf v9.6 también terminaron con `UsedFr delta = +0 frames` y `QuarantinedFr = 0`. La imagen mínima excluye las 32 sondas y el lanzador. Queda pendiente medir la latencia y verificar el arranque PIIX3 e ICH9 en VirtualBox.
+
+### FipSOs v10.2.2 — Bibliotecas compartidas en Firefox y lanzador para USB
+
+- **Memoria.** Los mapeos privados de archivos regulares reutilizan marcos limpios de 4 KiB. El cargador agrupa los fallos de caché en lecturas de hasta 64 KiB y conserva los ceros tras el fin del archivo. Las páginas R y RX carecen de permiso de escritura. Las RW comienzan en solo lectura con CoW y NX. Cada PTE retiene su propia referencia física.
+- **Coherencia.** La caché privada mantiene instantáneas separadas de las páginas mutables de `MAP_SHARED`. Las escrituras y los truncados desacoplan las vistas previas. La referencia al inodo ext2 impide reutilizar su número tras `unlink` mientras siga en caché. El límite es un octavo de la RAM utilizable con un máximo de 98 304 páginas. La limpieza descarta los marcos sin usuarios al recuperar procesos y bajo presión.
+- **Escritorio.** El perfil de Firefox limita la caché en memoria a 64 MiB y desactiva la preparación anticipada de pestañas y el chat. Los directorios usados como rootfs local no tienen límite de memoria predeterminado. `usb-slim` incluye el lanzador y la entrada del menú. Alpine y Firefox permanecen en el volumen ext2 externo.
+- **Medición en QEMU SMP.** En la prueba de 8 MiB los procesos se crean antes de mapear el archivo. El hijo reutilizó los 2.048 marcos RX. Sus dos vistas adicionales costaron 36 KiB y dos escrituras sobre una misma página produjeron una copia. Tanto la salida normal como SIGKILL dejaron `UsedFr delta = +0 frames` y `QuarantinedFr = 0`. Con Firefox 160 en Wayland, un hijo reutilizó 38.745 marcos de `libxul.so` (151,35 MiB) al cargar la biblioteca. La cifra mide marcos residentes en el momento del mapeo y excluye los remapeos posteriores del mismo proceso. En `libscudo.so` se observaron reservas de 65.543 páginas completas tras el fin del archivo. Cada reserva utiliza un único marco de ceros hasta la primera escritura en cada página.
+- **Cuotas y salida SMP.** Los límites explícitos comprueban el compromiso de la cola escribible al admitir el mapeo. La contabilidad posterior deduplica los marcos incluso dentro de un único CR3. Al recibir `kill(pid, SIGKILL)`, el planificador marca al grupo completo antes de desbloquear la tabla de tareas. Esto cubre el caso en que una CPU retira al líder sin volver a Ring 3. Con 3.207 MiB utilizables, Firefox salió con estado 137 y el sistema volvió a los 22.796 marcos iniciales sin cuarentena.
 
 ---
 

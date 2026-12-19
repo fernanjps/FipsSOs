@@ -231,6 +231,10 @@ pub fn sync_live_vm_pages(cid: u32, live_vm: u64) -> (u64, u64) {
     (total, peak)
 }
 
+pub(crate) fn has_memory_limit(cid: u32) -> bool {
+    find_cg(cid).is_some_and(|cg| cg.limit_pages.load(Ordering::Acquire) != 0)
+}
+
 pub fn snapshot_usage(cid: u32) -> Option<(u64, u64)> {
     find_cg(cid).map(|cg| (cg.total_pages(), cg.peak_pages()))
 }

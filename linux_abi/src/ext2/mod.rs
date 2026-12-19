@@ -73,6 +73,7 @@ pub fn unmount_if_on(dev: BlockDeviceId) {
     let mut guard = EXT2_FS.lock();
     if guard.as_ref().is_some_and(|fs| fs.span.dev == dev) {
         *guard = None;
+        crate::vfs::page_cache::clear_private_device(crate::vfs::page_cache::DEV_EXT2);
     }
 }
 
@@ -240,6 +241,7 @@ pub fn write_file_with_mode(
     let perm = if mode == 0 { 0o644 } else { mode & 0o777 };
     let (ino, mut node) = match walk_ino(fs, rel) {
         Ok(existing_ino) => {
+            crate::vfs::page_cache::invalidate_private(crate::vfs::page_cache::DEV_EXT2, existing_ino.into());
             let mut n = read_inode(fs, existing_ino)?;
             if n.is_dir() {
                 return Err(-21);

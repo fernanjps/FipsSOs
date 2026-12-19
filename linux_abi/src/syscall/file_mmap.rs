@@ -3,11 +3,9 @@
 //! Private file mappings across the VFS, with page-cache shared mappings on ext2 and FAT32,
 //! lazy zero-frame `PROT_NONE`, `O_PATH` rejection, and `MAP_FIXED_NOREPLACE` (`L12-07`).
 
-use alloc::vec;
-use ostd::arch::syscall::write_user_bytes;
 use ostd::mm::{
-    has_user_mapping_overlap, map_anonymous_user_memory_at, map_shared_frames_to_user,
-    protect_user_segment, reserve_user_prot_none_at, unmap_user_pages, PAGE_SIZE,
+    has_user_mapping_overlap, map_shared_frames_to_user,
+    reserve_user_prot_none_at, unmap_user_pages, PAGE_SIZE,
 };
 
 use crate::vfs::{
@@ -17,23 +15,6 @@ use crate::vfs::{
 use super::GLOBAL_VFS;
 
 const O_PATH: u64 = 0x200000;
-
-fn live_regular_file_size(node: &VfsDeviceNode) -> usize {
-    if let Some(inode) = &node.ext2_inode {
-        if let Ok(st) = inode.stat() {
-            return st.size as usize;
-        }
-    }
-    if crate::fat32::is_fat32_path(&node.path) {
-        if let Some((_, sz)) = crate::fat32::stat_path(&node.path) {
-            return sz;
-        }
-    }
-    let vfs = GLOBAL_VFS.lock();
-    vfs.shared_vmo_state
-        .get(&node.handle.raw())
-        .map_or(node.file_size, |(sz, _)| *sz)
-}
 
 /// Attempts to map a regular file via `MAP_PRIVATE` or `MAP_SHARED`.
 /// Returns `Some(Ok(vaddr))` / `Some(Err(errno))` if handled, or `None` to fall back to VMO/device mmap.
@@ -168,93 +149,7 @@ pub fn try_mmap_regular_file(
         return None;
     }
 
-    // MAP_PRIVATE on any regular file (`ext2`, `fat32`, `tarfs`, `diskfs`, RAM VFS):
-    // allocate private zeroed pages, copy only up to `file_size`, and apply final W^X protections.
-    let add_pages = len.div_ceil(4096);
-    if let Err(e) = crate::container::check_and_reserve_cgroup_pages(add_pages) {
-        return Some(Err(e));
-    }
-    if is_fixed && !is_fixed_noreplace {
-        let cr3 = ostd::mm::active_vm_space_token();
-        if let Err(e) = crate::vfs::page_cache::unmap_shared_range(cr3, addr, len) {
-            return Some(Err(e));
-        }
-        if unmap_user_pages(addr, len).is_err() { return Some(Err(-22)); }
-        super::cap_ipc::on_munmap_range(cr3, addr, len);
-        crate::vfs::memfd::on_munmap_range(cr3, addr, len);
-    }
-    let mapped_vaddr = match map_anonymous_user_memory_at(target_vaddr, len, true, false) {
-        Ok(v) => v,
-        Err(_) => return Some(Err(-12)), // -ENOMEM
-    };
-
-    let live_size = live_regular_file_size(node);
-    let copy_limit = live_size.saturating_sub(offset).min(len);
-    if copy_limit > 0 {
-        const MMAP_STREAM_CHUNK: usize = crate::ext2::runs::READ_BYTES;
-        let mut kbuf = vec![0u8; copy_limit.min(MMAP_STREAM_CHUNK)];
-        let mut done = 0usize;
-        if let Some(inode) = node.ext2_inode.as_ref() {
-            while done < copy_limit {
-                let step = (copy_limit - done).min(kbuf.len());
-                let file_off = offset + done;
-                let read_res = {
-                    let _coh = crate::vfs::page_cache::lock_io_coherence(
-                        crate::vfs::page_cache::DEV_EXT2,
-                        u64::from(inode.number()),
-                    );
-                    let res = inode.read(file_off, &mut kbuf[..step]);
-                    if let Ok(n) = res {
-                        if n > 0 {
-                            crate::vfs::page_cache::overlay_read_ext2(inode, file_off, &mut kbuf[..n]);
-                        }
-                    }
-                    res
-                };
-                match read_res {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if write_user_bytes(mapped_vaddr + done as u64, &kbuf[..n]).is_err() {
-                            let _ = unmap_user_pages(mapped_vaddr, len);
-                            return Some(Err(-14));
-                        }
-                        done += n;
-                    }
-                    Err(e) => {
-                        let _ = unmap_user_pages(mapped_vaddr, len);
-                        return Some(Err(e));
-                    }
-                }
-            }
-        } else {
-            let mut reader = node.clone();
-            reader.positional_io(offset);
-            while done < copy_limit {
-                let step = (copy_limit - done).min(kbuf.len());
-                let read_res = GLOBAL_VFS.lock().read_node_vmo(&mut reader, &mut kbuf[..step]);
-                match read_res {
-                    Ok(0) => break, // EOF: remaining bytes stay zero-filled
-                    Ok(n) => {
-                        if write_user_bytes(mapped_vaddr + done as u64, &kbuf[..n]).is_err() {
-                            let _ = unmap_user_pages(mapped_vaddr, len);
-                            return Some(Err(-14));
-                        }
-                        done += n;
-                    }
-                    Err(e) => {
-                        let _ = unmap_user_pages(mapped_vaddr, len);
-                        return Some(Err(e));
-                    }
-                }
-            }
-        }
-    }
-
-    if !readable || !writable || executable {
-        if protect_user_segment(mapped_vaddr, len, readable, writable, executable).is_err() {
-            let _ = unmap_user_pages(mapped_vaddr, len);
-            return Some(Err(-12));
-        }
-    }
-    Some(Ok(mapped_vaddr))
+    Some(crate::vfs::page_cache::map_file_private(
+        target_vaddr, len, writable, executable, node, offset,
+    ))
 }

@@ -66,3 +66,18 @@ fn empty_ecam_requires_legacy() {
     assert!(needs_legacy(0, 0) && needs_legacy(2, 0));
     assert!(!needs_legacy(2, 1));
 }
+
+#[path = "linux_abi/src/vfs/page_cache/private_range.rs"]
+mod private_range;
+
+#[test]
+fn private_snapshot_tail_and_read_boundaries() {
+    use private_range::{missing_run, visible};
+    assert_eq!(visible(8193, 4096, 8192), (4097, 2));
+    assert_eq!(visible(8193, 0, 4097), (4097, 1));
+    assert_eq!(visible(4096, 4096, 4096), (0, 0));
+    assert_eq!(visible(10, usize::MAX, 8192), (0, 0));
+    assert_eq!(missing_run(4, 30, 16, |i| i == 7), 3);
+    assert_eq!(missing_run(4, 30, 16, |_| false), 16);
+    assert_eq!(missing_run(4, 30, 16, |_| true), 0);
+}

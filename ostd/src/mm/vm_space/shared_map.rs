@@ -23,13 +23,26 @@ pub fn map_shared_frames_to_user(
     executable: bool,
     may_write: bool,
 ) -> Result<VirtAddr, &'static str> {
-    map_shared_frames_at(target_vaddr, frames, writable, executable, may_write, 0)
+    map_frames_at(target_vaddr, frames, writable, executable, may_write, PTE_SHARED)
+}
+
+/// The page table owns a physical reference independently of the cache.
+/// Keep the logical write grant in the VMA, but never install a writable leaf.
+/// Unlike MAP_SHARED, fork, mprotect and kernel copyout must respect CoW.
+pub fn map_private_frames_to_user(
+    target_vaddr: VirtAddr,
+    frames: &[Arc<VmFrame>],
+    writable: bool,
+    executable: bool,
+) -> Result<VirtAddr, &'static str> {
+    let flags = if writable { super::PTE_COW } else { 0 };
+    map_frames_at(target_vaddr, frames, writable, executable, true, flags)
 }
 
 // Distinguish anonymous shared pages from page-cache, capability and device VMOs.
 pub(super) const PTE_SHARED_ANON: u64 = 1 << 55;
 
-fn map_shared_frames_at(
+fn map_frames_at(
     target_vaddr: VirtAddr,
     frames: &[Arc<VmFrame>],
     writable: bool,
@@ -77,7 +90,8 @@ fn map_shared_frames_at(
     let limits = kind | if may_write { 0 } else { PTE_CAP_RO };
     let (installed, replaced) = with_active_vm_space(|space| {
         let (installed, replaced) =
-            install_shared_pages(user_base, frames.iter().map(|f| f.paddr()), writable, executable, limits);
+            install_frames(user_base, frames.iter().map(|f| f.paddr()),
+                           writable && kind & PTE_SHARED != 0, executable, limits);
         if installed > 0 {
             space.upsert_region(user_base, installed, true, writable, executable);
         } else {
@@ -119,7 +133,7 @@ pub fn map_shared_anonymous_user_memory_at(
             .map_err(|_| "Sin marcos fisicos para MAP_SHARED|MAP_ANONYMOUS")?;
         frames.push(Arc::new(frame));
     }
-    map_shared_frames_at(target_vaddr, &frames, writable, executable, true, PTE_SHARED_ANON)
+    map_frames_at(target_vaddr, &frames, writable, executable, true, PTE_SHARED | PTE_SHARED_ANON)
 }
 
 // Software bits on 4 KiB leaf entries, copied intact for PTE_SHARED on fork.
@@ -253,6 +267,16 @@ pub(super) fn install_shared_pages(
     executable: bool,
     flags: u64,
 ) -> (usize, super::page_table::RetiredPages) {
+    install_frames(base, frames, writable, executable, PTE_SHARED | flags)
+}
+
+fn install_frames(
+    base: VirtAddr,
+    frames: impl Iterator<Item = PhysAddr>,
+    writable: bool,
+    executable: bool,
+    flags: u64,
+) -> (usize, super::page_table::RetiredPages) {
     let (result, retired) = super::page_table::edit_pages(|edits| {
         let is_mmio = (flags & PTE_MMIO) != 0;
         let mut installed = 0usize;
@@ -262,7 +286,7 @@ pub(super) fn install_shared_pages(
                 return Err("No se pudo retener el marco compartido");
             }
             if let Err(err) = unsafe {
-                map_user_4k_page_with_flags(edits, va, frame, writable, executable, PTE_SHARED | flags)
+                map_user_4k_page_with_flags(edits, va, frame, writable, executable, flags)
             } {
                 if !is_mmio {
                     deallocate_frame(frame);
