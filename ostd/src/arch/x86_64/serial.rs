@@ -98,9 +98,12 @@ impl SerialPort {
                 unsafe { outb(self.base_port, byte); }
                 return true;
             }
+            // A delayed virtual UART is not evidence that COM1 disappeared.
             if crate::time::tsc_expired(deadline) {
-                COM1_PRESENT.store(false, Ordering::Release);
                 return false;
+            }
+            if !emergency {
+                crate::mm::vm_space::service_pending_tlb_shootdown();
             }
             core::hint::spin_loop();
         }
@@ -119,20 +122,18 @@ fn initialized_port() -> SerialPort {
 }
 
 fn with_port(write: impl FnOnce(SerialPort)) {
-    // This lock is also used before an AP has installed its per-CPU GS base.
-    crate::arch::without_interrupts(|| {
-        // A trap can interrupt a writer even with maskable IRQs disabled.
-        // Keep SMP records serialized without waiting indefinitely on that CPU.
-        let deadline = crate::time::tsc_deadline_ms(100);
-        while PORT_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            if EMERGENCY.load(Ordering::Acquire) || crate::time::tsc_expired(deadline) {
-                return;
-            }
-            core::hint::spin_loop();
+    // Do not mask IPIs for the duration of a UART record. An interrupt
+    // nested in a writer must never wait for the interrupted owner.
+    let may_wait = super::interrupts_enabled();
+    let deadline = crate::time::tsc_deadline_ms(10);
+    while PORT_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if !may_wait || EMERGENCY.load(Ordering::Acquire) || crate::time::tsc_expired(deadline) {
+            return;
         }
-        write(initialized_port());
-        PORT_BUSY.store(false, Ordering::Release);
-    });
+        core::hint::spin_loop();
+    }
+    write(initialized_port());
+    PORT_BUSY.store(false, Ordering::Release);
 }
 
 /// Initializes the global COM1 UART 16550 serial port (or disables COM1 I/O if absent).
@@ -147,7 +148,7 @@ fn write_record(bytes: &[u8]) {
     if PORT_READY.load(Ordering::Acquire) && !COM1_PRESENT.load(Ordering::Acquire) {
         return;
     }
-    // IRQ-save keeps an interrupt logger from reentering while its CPU owns COM1.
+    // A contended IRQ writer leaves its copy in dmesg.
     with_port(|port| {
         if !COM1_PRESENT.load(Ordering::Acquire) {
             return;

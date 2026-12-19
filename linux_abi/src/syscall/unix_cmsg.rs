@@ -9,7 +9,7 @@ pub const SOL_SOCKET: i32 = 1;
 pub const SCM_RIGHTS: i32 = 1;
 pub const CMSG_ALIGN_BYTES: usize = 8;
 pub const CMSG_HDRLEN: usize = 16;
-pub const MAX_SCM_RIGHTS_FDS: usize = 16;
+pub const MAX_SCM_RIGHTS_FDS: usize = 64;
 pub const MAX_CONTROL_BYTES: usize = 4096;
 
 pub const MSG_CTRUNC: u32 = 0x08;
@@ -35,7 +35,7 @@ pub const fn cmsg_space(data_len: usize) -> usize {
 }
 
 /// Parses a raw Linux x86_64 `msg_control` buffer and extracts all `SOL_SOCKET`/`SCM_RIGHTS` FDs.
-/// Enforces alignment, bounds, and the 16-FD cap before any descriptor is touched.
+/// Enforces alignment, bounds, and the 64-FD cap before any descriptor is touched.
 pub fn parse_cmsg_rights_bytes(buf: &[u8]) -> Result<Vec<i32>, i64> {
     if buf.len() > MAX_CONTROL_BYTES {
         return Err(-22); // -EINVAL
@@ -187,7 +187,10 @@ mod kernel_bridge {
         with_recvmsg_rights(ids, control_ptr, controllen, |selected, len, extra| {
             install_process_fds_batch(slot, selected, cloexec, |fds| {
                 if !fds.is_empty() {
-                    let mut out = [0u8; super::cmsg_space(super::MAX_SCM_RIGHTS_FDS * 4)];
+                    // Keep control storage off the kernel stack even for 64 FDs.
+                    let mut out = Vec::new();
+                    out.try_reserve_exact(len).map_err(|_| -12i64)?;
+                    out.resize(len, 0);
                     let (written, _) = encode_cmsg_rights(fds, len, &mut out);
                     write_user_bytes(control_ptr, &out[..written]).map_err(|_| -14i64)?;
                 }

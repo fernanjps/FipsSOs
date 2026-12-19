@@ -302,6 +302,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
                         }
 
                         let parent_pt_ptr = phys_to_virt(parent_pd_e & PTE_ADDR_MASK) as *mut u64;
+                        super::service_pending_tlb_shootdown();
                         for pt_idx in 0..512 {
                             // SAFETY: Leaf slot inside live parent PT under `COW_PAGE_LOCK`.
                             let parent_atom = unsafe { AtomicU64::from_ptr(parent_pt_ptr.add(pt_idx)) };
@@ -507,6 +508,7 @@ fn walk_user_pages(token: super::VmSpaceToken, mut visit: impl FnMut(u64)) -> us
                     continue;
                 }
                 let pt = unsafe { &*(phys_to_virt(pt_phys) as *const [u64; 512]) };
+                super::service_pending_tlb_shootdown();
                 for &pt_e in pt.iter() {
                     if (pt_e & (PTE_PRESENT | PTE_PROT_NONE)) != 0 {
                         pages += 1;

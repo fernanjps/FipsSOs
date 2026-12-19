@@ -241,6 +241,12 @@ fn load(node: &VfsDeviceNode, offset: usize, len: usize) -> Result<Snapshot, i64
     Ok(out)
 }
 
+pub(crate) struct PrivateMapStats {
+    pub pages: usize,
+    pub resident: usize,
+    pub zero: usize,
+}
+
 pub(crate) fn map_file_private(
     target: u64,
     len: usize,
@@ -248,7 +254,7 @@ pub(crate) fn map_file_private(
     executable: bool,
     node: &VfsDeviceNode,
     offset: usize,
-) -> Result<u64, i64> {
+) -> Result<(u64, PrivateMapStats), i64> {
     let result = (|| {
         let mut snapshot = load(node, offset, len)?;
         // A capped group must be able to commit a writable zero tail.
@@ -269,18 +275,11 @@ pub(crate) fn map_file_private(
             executable,
         )
         .map_err(|_| -12i64)?;
-        if snapshot.frames.len() >= 2048 {
-            ostd::early_println!(
-                "[mmap.private] slot={} pages={} resident={} exec={} zero={} file={}",
-                ostd::scheduler::active_slot(),
-                snapshot.frames.len(),
-                snapshot.resident.len(),
-                executable,
-                snapshot.zero_pages,
-                node.path
-            );
-        }
-        Ok(va)
+        Ok((va, PrivateMapStats {
+            pages: snapshot.frames.len(),
+            resident: snapshot.resident.len(),
+            zero: snapshot.zero_pages,
+        }))
     })();
     if result.is_err() {
         reclaim_private();

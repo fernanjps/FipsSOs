@@ -6,7 +6,7 @@ FipSOs v10.2 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + 
      `ca-certificates-bundle` + precompiled GLib GSettings schemas & GDK-Pixbuf loaders.
   2. Launches a local HTTP test server serving an HTML5 + CSS + JavaScript page whose
      inline JS dynamically paints vivid emerald/orange/cyan regions and fires `/js-ok`.
-  3. Boots QEMU SMP (`PROFILE=release`, `-m 4096M`, `-smp 2`), verifies `uname -r >= (10, 2, 2)`,
+  3. Boots QEMU SMP (`PROFILE=release`, `-m 4096M`, `-smp 4`), verifies `uname -r >= (10, 2, 3)`,
      checks ~4 GiB RAM in `/proc/meminfo`, and verifies `/bin/fips_firefox` reports a clean
      error when pointed at a missing rootfs.
   4. Phase 1 (Headless): runs `/bin/fips_firefox --headless --window-size 800,600
@@ -48,7 +48,7 @@ SATA_IMG = os.path.join(BUILD_DIR, "test_v102_sata.img")
 LOG_PREFIX = os.environ.get("FIPSOS_V102_LOG_PREFIX", "v102")
 SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
 QMP_PORT = 4632
-MIN_VERSION = (10, 2, 2)
+MIN_VERSION = (10, 2, 3)
 
 
 def parse_version_tuple(text: str) -> tuple[int, int, int]:
@@ -65,6 +65,11 @@ def pick_free_port() -> int:
 
 def start_test_http_server() -> tuple[http.server.ThreadingHTTPServer, int, list[tuple[str, str]]]:
     requests_log: list[tuple[str, str]] = []
+    # Gate Wayland input on real decoding of a deterministic image >128 KiB.
+    pixels = bytes(range(256)) * (192 * 3)
+    bmp = (struct.pack("<2sIHHI", b"BM", 54 + len(pixels), 0, 0, 54)
+           + struct.pack("<IiiHHIIiiII", 40, 256, 192, 1, 24, 0, len(pixels), 0, 0, 0, 0)
+           + pixels)
     html_page = (
         "<!DOCTYPE html><html><head><meta charset='utf-8'><title>FipSOs v10.2 Firefox</title>"
         "<style>"
@@ -75,11 +80,14 @@ def start_test_http_server() -> tuple[http.server.ThreadingHTTPServer, int, list
         "</style></head><body>"
         "<div id='banner'>FipSOs v10.2 Real Alpine Firefox</div>"
         "<div id='box'>WAIT_JS</div>"
+        "<img id='large' src='/large.bmp' style='position:absolute;top:1600px'>"
         "<script>"
         "document.body.style.backgroundColor='#00cc66';"
         "document.getElementById('box').textContent='FIREFOX_JS_OK';"
         "window.addEventListener('load',()=>requestAnimationFrame(()=>{"
-        "const im=new Image();im.src='/js-ok/ready';}),{once:true});"
+        "const large=document.getElementById('large');"
+        "large.decode().then(()=>{if(large.naturalWidth===256&&large.naturalHeight===192)"
+        "new Image().src='/js-ok/ready';});}),{once:true});"
         "function ready(e){if(!document.hasFocus()||document.readyState!=='complete')return;"
         "window.removeEventListener('mousemove',ready);const im=new Image();im.src='/js-ok/focus';}"
         "window.addEventListener('mousemove',ready);"
@@ -94,7 +102,13 @@ def start_test_http_server() -> tuple[http.server.ThreadingHTTPServer, int, list
         def do_GET(self) -> None:
             ua = self.headers.get("User-Agent", "")
             requests_log.append((self.path, ua))
-            if self.path.startswith("/js-ok"):
+            if self.path == "/large.bmp":
+                self.send_response(200)
+                self.send_header("Content-Type", "image/bmp")
+                self.send_header("Content-Length", str(len(bmp)))
+                self.end_headers()
+                self.wfile.write(bmp)
+            elif self.path.startswith("/js-ok"):
                 self.send_response(200)
                 self.send_header("Content-Type", "image/gif")
                 gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
@@ -117,7 +131,7 @@ def start_test_http_server() -> tuple[http.server.ThreadingHTTPServer, int, list
     return srv, port, requests_log
 
 
-def launch_qemu(nvme_path: str, ram_mib: int) -> subprocess.Popen:
+def launch_qemu(nvme_path: str, ram_mib: int, smp: int) -> subprocess.Popen:
     if os.path.exists(SERIAL_LOG):
         os.remove(SERIAL_LOG)
     base.DISK_PATH = SATA_IMG
@@ -127,7 +141,7 @@ def launch_qemu(nvme_path: str, ram_mib: int) -> subprocess.Popen:
         "qemu-system-x86_64",
         "-M", "q35",
         "-cpu", "EPYC,+hypervisor,+avx2",
-        "-smp", "2",
+        "-smp", str(smp),
         "-m", f"{ram_mib}M",
         "-display", "none",
         "-no-reboot",
@@ -151,6 +165,8 @@ def assert_quarantine_zero(qmp: base.QmpClient, tag: str) -> str:
     out = v73.run_cli_cmd(qmp, "cat /proc/meminfo", "QuarantinedFr:", timeout=20.0)
     m = re.search(r"QuarantinedFr:\s+(\d+)", out)
     assert m is not None and int(m.group(1)) == 0, f"{tag}: QuarantinedFr != 0:\n{out}"
+    t = re.search(r"TlbTimeouts:\s+(\d+)", out)
+    assert t and int(t[1]) == 0, f"{tag}: TLB timeout:\n{out}"
     return out
 
 
@@ -279,6 +295,9 @@ def check_private(qmp: base.QmpClient, force: bool) -> None:
     cmd = "/bin/v102_private_probe.elf" + (" kill" if force else "")
     out = v73.run_cli_cmd(qmp, cmd, "fipsos:/#", timeout=90.0)
     how = "SIGKILL" if force else "exit"
+    marker = "IPC PASS stream=262181 rights=64 packet=262144"
+    assert marker in out, out[-2000:]
+    print(f"[PASS] {marker}")
     assert f"private PASS {how}" in out, out[-2000:]
     assert re.search(r"pages=2048 resident=2048 exec=true zero=0 file=.*libxul\.so", out), out[-2000:]
     overhead = re.search(r"private aliases overhead=(-?\d+) KiB CoW=1", out)
@@ -310,6 +329,7 @@ def check_firefox_sharing(log: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage-only", action="store_true")
+    ap.add_argument("--smp", type=int, default=4, choices=(2, 4))
     ap.add_argument("--ram-mib", type=int, default=4096, choices=(3264, 4096))
     disk = ap.add_mutually_exclusive_group()
     disk.add_argument("--rebuild-disk", action="store_true")
@@ -322,7 +342,7 @@ def main() -> int:
     phase.add_argument("--phase2-only", action="store_true")
     args = ap.parse_args()
 
-    print(f"=== FipSOs v10.2.2 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
+    print(f"=== FipSOs v10.2.3 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
     if args.cached_only:
         if not os.path.isfile(NVME_IMG) or os.path.getsize(NVME_IMG) <= 512 * 1024 * 1024:
             raise FileNotFoundError(NVME_IMG)
@@ -352,13 +372,16 @@ def main() -> int:
     if NVME_IMG.startswith("/mnt/") and "microsoft" in os.uname().release.lower():
         local_disk = tempfile.NamedTemporaryFile(suffix=".img", dir="/tmp")
         shutil.copyfile(NVME_IMG, local_disk.name)
-    proc = launch_qemu(local_disk.name if local_disk else NVME_IMG, args.ram_mib)
+    proc = launch_qemu(local_disk.name if local_disk else NVME_IMG, args.ram_mib, args.smp)
     qmp = None
     try:
         qmp = base.QmpClient(QMP_PORT)
         ok, _ = base.wait_for_serial("fipsos:/#", timeout=70.0)
         assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
+        cpus = v73.run_cli_cmd(qmp, "cat /proc/cpuinfo", "fipsos:/#", timeout=20.0)
+        assert re.findall(r"processor\s*:\s*(\d+)", cpus) == list(map(str, range(args.smp))), cpus
+        print(f"[PASS] QEMU -smp {args.smp}, all CPUs online")
         uname_out = v73.run_cli_cmd(qmp, "uname -a", "-FipSOs")
         ver = parse_version_tuple(uname_out)
         assert ver >= MIN_VERSION, f"Expected >= {MIN_VERSION}, got {ver}:\n{uname_out}"
@@ -462,6 +485,7 @@ def main() -> int:
             raise AssertionError(f"Missing Firefox {event} callback: {reqs[reqs_p2_start:]}")
 
         wait_for_dom("ready")
+        print("[PASS] Firefox decoded 256x192 BMP (147510 bytes)")
         # Require a real focused DOM motion after load, before a single press.
         v72.move_mouse_to(qmp, w // 2 - 24, h // 2)
         v72.move_mouse_to(qmp, w // 2, h // 2)
@@ -510,7 +534,12 @@ def main() -> int:
         time.sleep(1.5)
 
         used_after_p2 = v73.parse_used_frames(qmp)
-        assert_quarantine_zero(qmp, "post-phase2")
+        post = assert_quarantine_zero(qmp, "post-phase2")
+        def shootdowns(snapshot: str) -> int:
+            return int(re.search(r"TlbShootdowns:\s+(\d+)", snapshot)[1])
+        ipis = shootdowns(post) - shootdowns(mem_out)
+        assert ipis > 0, "No TLB shootdowns observed during Firefox workload"
+        print(f"[PASS] TlbShootdowns delta={ipis}, TlbTimeouts=0")
         delta_p2 = used_after_p2 - used_base_p2
         print(f"[INFO] Phase 2 UsedFr = {used_after_p2} (delta={delta_p2:+d} frames)")
         assert delta_p2 == 0, f"Phase 2 physical frame leak! delta={delta_p2:+d} frames"
@@ -525,11 +554,14 @@ def main() -> int:
             "[USER FAULT" not in full_log and not enosys_lines and "[ERROR neqo_glue]" not in full_log
             and "UNRECOVERABLE RING 0 EXCEPTION" not in full_log
             and "[FipSOs PANIC]" not in full_log
+            and "pipe error: Message too large" not in full_log
             and "Triple" not in full_log
         ), "Kernel panic/exception detected during v10.2 Firefox suite!"
     except Exception:
         try:
             print(f"[HTTP_REQS_ON_FAIL] {reqs}")
+            if qmp:
+                print(qmp.cmd("human-monitor-command", {"command-line": "info registers -a"}).get("return", ""))
             full = base.strip_ansi(base.read_serial())
             enosys = [ln for ln in full.splitlines() if "[ENOSYS]" in ln]
             if enosys:

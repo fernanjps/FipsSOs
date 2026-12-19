@@ -11,7 +11,7 @@ use crate::sync::SpinLock;
 use super::arp_ipv4::build_udp_payload_frame;
 use super::current_ipv4;
 
-const MAX_UDP_PAYLOAD: usize = 1472;
+pub const MAX_UDP_PAYLOAD: usize = 1472;
 const MAX_RX_DGRAMS: usize = 64;
 
 struct UdpSocket {

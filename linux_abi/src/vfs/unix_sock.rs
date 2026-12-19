@@ -17,14 +17,14 @@ pub const SOCK_STREAM: u64 = 1;
 pub const SOCK_DGRAM: u64 = 2;
 pub const SOCK_SEQPACKET: u64 = 5;
 pub const SOCK_NONBLOCK: u64 = 0x800;
-pub const MAX_SCM_RIGHTS_FDS: usize = 16;
+pub use crate::syscall::unix_cmsg::MAX_SCM_RIGHTS_FDS;
 
 pub const SHUT_RD: u64 = 0;
 pub const SHUT_WR: u64 = 1;
 pub const SHUT_RDWR: u64 = 2;
 
 pub(super) const UNIX_STREAM_BUF_CAP: usize = 64 * 1024;
-pub(super) const UNIX_MAX_DGRAM_BYTES: usize = 128 * 1024;
+pub const UNIX_MAX_DGRAM_BYTES: usize = 256 * 1024;
 pub(super) const UNIX_MAX_DGRAM_QUEUE: usize = 64;
 pub(super) const UNIX_RETRY_ERR: i64 = PIPE_RETRY_SENTINEL as i64;
 

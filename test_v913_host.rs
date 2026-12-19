@@ -559,3 +559,16 @@ fn reconciliation_retries_a_racing_charge() {
     assert_eq!(usage, (1, 1, 1));
     release_cgroup_slot_by_cid(32);
 }
+
+#[test]
+fn vm_sampling_never_delays_a_quota_check() {
+    use container_cgroup::*;
+    init_cgroup_slot(33, 33, 0);
+    assert_eq!((0..64).filter(|_| vm_refresh_due(33)).count(), 2);
+    assert_eq!(reconcile_usage(33, || (77, 2)), (77, 77, 2));
+    release_cgroup_slot_by_cid(33);
+    init_cgroup_slot(33, 33, 4);
+    assert!((0..64).all(|_| vm_refresh_due(33)));
+    assert_eq!(charge_vm_pages_for(33, 5), Err(-12));
+    release_cgroup_slot_by_cid(33);
+}

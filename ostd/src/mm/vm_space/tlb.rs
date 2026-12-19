@@ -116,7 +116,11 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
         }
         return true;
     }
-    if crate::sync::current_cpu_spinlock_depth() != 0 {
+    // Never wait for a remote IPI from a masked context. The caller
+    // retains displaced frames in quarantine until a full flush is ACKed.
+    if crate::sync::current_cpu_spinlock_depth() != 0
+        || !crate::arch::x86_64::interrupts_enabled()
+    {
         return shootdown_failed();
     }
 

@@ -2,7 +2,7 @@
 
 //! Host unit tests for FipSOs v10.0 modern Linux IPC primitives (direct production module coverage):
 //!   1. `linux_abi/src/syscall/unix_cmsg.rs`: `CMSG_ALIGN`/`CMSG_LEN`/`CMSG_SPACE` arithmetic,
-//!      `SCM_RIGHTS` parsing, 16-FD cap, `MSG_CTRUNC` planning, and rollback accounting.
+//!      `SCM_RIGHTS` parsing, 64-FD cap, `MSG_CTRUNC` planning, and rollback accounting.
 //!   2. `linux_abi/src/vfs/memfd.rs`: `memfd_create` seal state machine (`F_SEAL_SEAL`,
 //!      `F_SEAL_SHRINK`, `F_SEAL_GROW`, `F_SEAL_WRITE`, `-EBUSY` on active writable shared map).
 //!   3. `linux_abi/src/vfs/eventfd.rs`: counter/overflow/semaphore/`u64::MAX`/`EPOLLET` epoch logic.
@@ -85,18 +85,17 @@ fn test_cmsg_align_and_scm_rights_parse_encode() {
     bad_type[12..16].copy_from_slice(&(SCM_RIGHTS + 1).to_le_bytes());
     assert_eq!(parse_cmsg_rights_bytes(&bad_type), Err(-22));
 
-    // Enforce MAX_SCM_RIGHTS_FDS = 16 cap (16 OK, 17 -> -EINVAL)
-    let sixteen: Vec<i32> = (10..26).collect();
-    assert_eq!(sixteen.len(), MAX_SCM_RIGHTS_FDS);
-    let mut buf16 = vec![0u8; cmsg_space(16 * 4)];
-    let (w16, _) = encode_cmsg_rights(&sixteen, buf16.len(), &mut buf16);
-    assert_eq!(parse_cmsg_rights_bytes(&buf16[..w16]).unwrap(), sixteen);
-
-    let mut buf17 = vec![0u8; cmsg_space(17 * 4)];
-    buf17[0..8].copy_from_slice(&(cmsg_len(17 * 4) as u64).to_le_bytes());
-    buf17[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
-    buf17[12..16].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
-    assert_eq!(parse_cmsg_rights_bytes(&buf17), Err(-22));
+    assert_eq!(MAX_SCM_RIGHTS_FDS, 64);
+    for n in [17, 64, 65] {
+        let fds: Vec<i32> = (0..n as i32).collect();
+        let mut buf = vec![0u8; cmsg_space(n * 4)];
+        let (written, _) = encode_cmsg_rights(&fds, buf.len(), &mut buf);
+        let parsed = parse_cmsg_rights_bytes(&buf[..written]);
+        assert_eq!(parsed, if n <= 64 { Ok(fds) } else { Err(-22) });
+    }
+    let mut block = vec![0; cmsg_space(33 * 4)];
+    encode_cmsg_rights(&[1; 33], block.len(), &mut block);
+    assert_eq!(parse_cmsg_rights_bytes(&block.repeat(2)), Err(-22));
 }
 
 #[test]

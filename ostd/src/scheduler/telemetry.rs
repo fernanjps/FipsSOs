@@ -430,7 +430,18 @@ pub fn smp_sched_stats() -> SmpSchedStats {
 /// Returns a heap-allocated snapshot of live `VmSpaceToken` per scheduler slot (`null` when Free/Exited).
 pub fn snapshot_slot_vm_spaces() -> Vec<crate::mm::VmSpaceToken> {
     let mut out = alloc::vec![crate::mm::VmSpaceToken::null(); MAX_PROCESSES];
-    let table = SCHEDULER_LOCK.lock();
+    // Resolve the root and generation in the same snapshot (no CR3 reuse
+    // window). A futex may already own COW_PAGE_LOCK and need the scheduler,
+    // so never wait for the VM registry while holding the scheduler lock.
+    let (table, spaces) = loop {
+        let table = SCHEDULER_LOCK.lock();
+        if let Some(spaces) = crate::mm::vm_space::PROCESS_VM_SPACES.try_lock() {
+            break (table, spaces);
+        }
+        drop(table);
+        crate::mm::vm_space::service_pending_tlb_shootdown();
+        core::hint::spin_loop();
+    };
     let active_slot = super::active_slot();
     let active_cr3 = crate::mm::active_cr3();
     let master_cr3 = crate::mm::master_kernel_cr3();
@@ -443,7 +454,7 @@ pub fn snapshot_slot_vm_spaces() -> Vec<crate::mm::VmSpaceToken> {
             if cr3 == 0 && entry.slot == active_slot && active_cr3 != master_cr3 {
                 cr3 = active_cr3;
             }
-            out[idx] = crate::mm::VmSpaceToken::for_registered_cr3(cr3);
+            out[idx] = crate::mm::VmSpaceToken::from_registry(&spaces, cr3);
         }
     }
     out

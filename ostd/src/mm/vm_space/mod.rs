@@ -37,7 +37,10 @@ pub use uaccess::*;
 
 /// Services a pending shootdown while a syscall is waiting with interrupts masked.
 pub fn service_pending_tlb_shootdown() {
-    tlb::on_tlb_shootdown_ipi();
+    // Contention loops also run before the AP has a kernel GS base.
+    if crate::scheduler::is_boot_complete() {
+        tlb::on_tlb_shootdown_ipi();
+    }
 }
 pub(crate) use mmio::map_kernel_mmio;
 
@@ -270,9 +273,11 @@ pub struct VmSpaceToken {
 impl VmSpaceToken {
     #[inline]
     pub(crate) fn for_registered_cr3(pml4_phys: PhysAddr) -> Self {
-        PROCESS_VM_SPACES
-            .lock()
-            .iter()
+        Self::from_registry(&PROCESS_VM_SPACES.lock(), pml4_phys)
+    }
+
+    pub(crate) fn from_registry(spaces: &[ProcessVmSpace], pml4_phys: PhysAddr) -> Self {
+        spaces.iter()
             .find(|space| space.pml4_phys == pml4_phys)
             .map_or(Self::null(), |space| Self {
                 pml4_phys,

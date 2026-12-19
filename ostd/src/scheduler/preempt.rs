@@ -439,7 +439,11 @@ pub fn schedule_yield_or_block(
     let sleep = table[ni].sleep.take();
     drop(ctxs);
     if next_cr3 != 0 && next_cr3 != crate::mm::active_cr3() {
-        crate::mm::vm_space::switch_cr3(next_cr3);
+        // The Running slot pins this root until publication, as in timer
+        // preemption. Never take PROCESS_VM_SPACES under SCHEDULER_LOCK:
+        // a page walk takes PROCESS_VM_SPACES -> COW_PAGE_LOCK and futex
+        // takes COW_PAGE_LOCK -> SCHEDULER_LOCK. Deferred work runs unlocked.
+        crate::mm::vm_space::switch_cr3_irq_safe(next_cr3);
     }
     super::set_active_slot_on(cpu_id, next_slot);
     drop(table);

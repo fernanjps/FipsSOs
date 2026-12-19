@@ -420,7 +420,7 @@ pub fn reclaim_orphans() {
 
 mod private;
 mod private_range;
-pub(crate) use private::{map_file_private, reclaim_private, invalidate_private, clear_private_device};
+pub(crate) use private::{PrivateMapStats, map_file_private, reclaim_private, invalidate_private, clear_private_device};
 
 mod writeback;
 pub use writeback::{sync_all_dirty, sync_range};

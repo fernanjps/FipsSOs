@@ -136,9 +136,21 @@ pub fn sys_mmap(
                 Err(e) => e,
             };
         }
+        let mut report = None;
         if let Some(res) =
-            super::file_mmap::try_mmap_regular_file(node, addr, len, prot, flags, offset)
+            super::file_mmap::try_mmap_regular_file(node, addr, len, prot, flags, offset, &mut report)
         {
+            if let Some(stats) = report {
+                // Finish accounting before unlocking. Never serialize UART I/O
+                // with VM operations, page table edits or inode coherence.
+                drop(_usage);
+                drop(_vm);
+                ostd::early_println!(
+                    "[mmap.private] slot={} pages={} resident={} exec={} zero={} file={}",
+                    ostd::scheduler::active_slot(), stats.pages, stats.resident,
+                    prot & PROT_EXEC != 0, stats.zero, node.path.rsplit('/').next().unwrap_or(""),
+                );
+            }
             return match res {
                 Ok(vaddr) => vaddr as i64,
                 Err(e) => e,

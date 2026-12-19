@@ -55,6 +55,15 @@ pub fn halt_loop() -> ! {
     }
 }
 
+/// Read IF without changing the caller's interrupt state.
+#[inline]
+pub(crate) fn interrupts_enabled() -> bool {
+    let flags: u64;
+    // SAFETY: Balanced stack access reads only the local RFLAGS.
+    unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)); }
+    flags & (1 << 9) != 0
+}
+
 /// Disables hardware interrupts on the current CPU core while executing closure `f`,
 /// restoring the previous interrupt state (IF flag in RFLAGS) upon return.
 #[inline]

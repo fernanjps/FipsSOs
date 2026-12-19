@@ -196,6 +196,9 @@ impl<T, const IRQ: bool> KernelMutex<T, IRQ> {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            // No scheduler or allocator calls: a remote CPU may be waiting
+            // for this CPU's generation while we spin with IF cleared.
+            crate::mm::vm_space::service_pending_tlb_shootdown();
             core::hint::spin_loop();
         }
         SpinLockGuard {

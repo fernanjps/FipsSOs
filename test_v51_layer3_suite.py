@@ -19,7 +19,7 @@ import time
 import zlib
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
-ISO_PATH = os.path.join(REPO_DIR, "build", "fipsos-x86_64.iso")
+ISO_PATH = os.environ.get("FIPSOS_ISO_PATH", os.path.join(REPO_DIR, "build", "fipsos-x86_64.iso"))
 DISK_PATH = os.path.join(REPO_DIR, "build", "test_v51_fat32.img")
 SERIAL_LOG = os.path.join(REPO_DIR, "build", "test_v51_serial.log")
 QMP_PORT = 4471

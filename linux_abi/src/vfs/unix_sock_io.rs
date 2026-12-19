@@ -3,6 +3,7 @@
 //! Cooperative `AF_UNIX` I/O (`send_msg`, `recv_msg`, `receive reservations`, `read`, `write`,
 //! `peek`, `read_waitall`) supporting `SOCK_STREAM`, `SOCK_DGRAM`, and `SOCK_SEQPACKET`.
 
+use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -95,7 +96,7 @@ fn resolve_send_target(id: u64, dest: Option<&UnixAddrKey>, ids: &[u64]) -> Resu
 
 fn push_packet_into(
     target: &mut SideState,
-    data: &[u8],
+    data: Cow<'_, [u8]>,
     rights_ids: Vec<u64>,
     sender_addr: Option<UnixAddrKey>,
     is_nb: bool,
@@ -106,11 +107,20 @@ fn push_packet_into(
     if target.rx_dgrams.len() >= UNIX_MAX_DGRAM_QUEUE {
         return Err((if is_nb { -11 } else { UNIX_RETRY_ERR }, rights_ids));
     }
-    let mut pkt = Vec::new();
-    if pkt.try_reserve_exact(data.len()).is_err() {
-        return Err((-12, rights_ids)); // -ENOMEM
-    }
-    pkt.extend_from_slice(data);
+    let len = data.len();
+    // sendmsg/sendto have already copied the datagram. Move that allocation
+    // into the queue instead of copying up to 256 KiB under the pair lock.
+    let pkt = match data {
+        Cow::Owned(pkt) => pkt,
+        Cow::Borrowed(bytes) => {
+            let mut pkt = Vec::new();
+            if pkt.try_reserve_exact(len).is_err() {
+                return Err((-12, rights_ids));
+            }
+            pkt.extend_from_slice(bytes);
+            pkt
+        }
+    };
     if target.rx_dgrams.try_reserve(1).is_err() {
         return Err((-12, rights_ids));
     }
@@ -120,18 +130,19 @@ fn push_packet_into(
         sender_addr,
     });
     target.rx_epoch.fetch_add(1, Ordering::Release);
-    Ok(data.len())
+    Ok(len)
 }
 
 /// Sends payload bytes + optional in-flight `SCM_RIGHTS` over `AF_UNIX` (`Stream`/`Dgram`/`SeqPacket`).
 /// Releases `rights_ids` cleanly on any error so callers never leak descriptors.
-pub fn send_msg(
+pub fn send_msg<'a>(
     id: u64,
-    data: &[u8],
+    data: impl Into<Cow<'a, [u8]>>,
     dest: Option<&UnixAddrKey>,
     rights_ids: Vec<u64>,
     nonblock_override: bool,
 ) -> Result<usize, i64> {
+    let data = data.into();
     let target = match resolve_send_target(id, dest, &rights_ids) {
         Ok(t) => t,
         Err(e) => {

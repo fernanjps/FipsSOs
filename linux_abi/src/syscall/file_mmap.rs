@@ -18,13 +18,14 @@ const O_PATH: u64 = 0x200000;
 
 /// Attempts to map a regular file via `MAP_PRIVATE` or `MAP_SHARED`.
 /// Returns `Some(Ok(vaddr))` / `Some(Err(errno))` if handled, or `None` to fall back to VMO/device mmap.
-pub fn try_mmap_regular_file(
+pub(super) fn try_mmap_regular_file(
     node: &VfsDeviceNode,
     addr: u64,
     len: usize,
     prot: u64,
     flags: u64,
     offset: usize,
+    report: &mut Option<crate::vfs::page_cache::PrivateMapStats>,
 ) -> Option<Result<u64, i64>> {
     if (node.flags & O_PATH) != 0 || (node.status_flags() & O_PATH) != 0 {
         return Some(Err(-9)); // -EBADF: O_PATH descriptors cannot be mmapped
@@ -151,5 +152,12 @@ pub fn try_mmap_regular_file(
 
     Some(crate::vfs::page_cache::map_file_private(
         target_vaddr, len, writable, executable, node, offset,
-    ))
+    ).map(|(va, stats)| {
+        // Only the initial large view is useful for the reuse measurement.
+        // Skip segment overlays and huge near-empty BSS reservations.
+        if offset == 0 && !is_fixed && stats.pages >= 2048 && stats.zero < 2048 {
+            *report = Some(stats);
+        }
+        va
+    }))
 }

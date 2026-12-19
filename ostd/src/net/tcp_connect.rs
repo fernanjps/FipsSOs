@@ -60,8 +60,8 @@ pub(super) fn advance_syn_sent(socket_id: u64) {
 }
 
 fn check_connect_state(socket_id: u64) -> Result<(), i64> {
-    let registry = TCP_REGISTRY.lock();
-    match registry.get(&socket_id).map(|conn| conn.state) {
+    let state = TCP_REGISTRY.lock().get(&socket_id).map(|conn| conn.state);
+    match state {
         Some(
             TcpState::Established
             | TcpState::CloseWait
@@ -122,6 +122,7 @@ pub fn connect_with_mode(
                         return Err(-102);
                     }
                     let Some(conn) = registry.get_mut(&socket_id) else {
+                        drop(registry);
                         return Err(if super::loopback::is_loopback_socket(socket_id) {
                             -106
                         } else {
@@ -167,17 +168,18 @@ pub fn connect_with_mode(
 
     let _ = transmit_raw_frame(&syn_frame[..syn_len]);
 
+    // Nonblocking browsers open many connections. Leave the UART off
+    // that hot path, even though the registry and NIC locks are released.
+    if nonblock {
+        return Err(-115); // -EINPROGRESS
+    }
+
     crate::early_println!(
-        "[ostd::net::tcp] Handshake TCP ({}): {}.{}.{}.{}:{} -> {}.{}.{}.{}:{} (ISN={:#x})",
-        if nonblock { "nonblock" } else { "sync" },
+        "[ostd::net::tcp] Handshake TCP (sync): {}.{}.{}.{}:{} -> {}.{}.{}.{}:{} (ISN={:#x})",
         local_ip[0], local_ip[1], local_ip[2], local_ip[3], local_port,
         remote_ip[0], remote_ip[1], remote_ip[2], remote_ip[3], remote_port,
         isn
     );
-
-    if nonblock {
-        return Err(-115); // -EINPROGRESS
-    }
 
     while !crate::time::tsc_expired(total_dl) {
         let nic_ep = super::hal::irq_epoch();

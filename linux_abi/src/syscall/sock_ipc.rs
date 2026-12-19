@@ -29,7 +29,13 @@ pub(super) const MSG_NOSIGNAL: u64 = 0x4000;
 const MSGHDR_SIZE: usize = 56;
 const IOVEC_SIZE: usize = 16;
 const MAX_IOVECS: usize = 256;
-const MAX_MSG_TOTAL: usize = 128 * 1024;
+fn packet_limit(backend: SocketBackend) -> Option<usize> {
+    match backend {
+        SocketBackend::Unix(id) if unix_sock::is_packet_socket(id) => Some(unix_sock::UNIX_MAX_DGRAM_BYTES),
+        SocketBackend::Inet(id) if ostd::net::udp::is_udp_socket(id) => Some(ostd::net::udp::MAX_UDP_PAYLOAD),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ParsedMsgHdr {
@@ -103,9 +109,6 @@ fn read_iovecs(iov_ptr: u64, iovlen: usize) -> Result<Vec<(u64, usize)>, i64> {
         let base = u64::from_le_bytes(raw[0..8].try_into().unwrap());
         let len_u64 = u64::from_le_bytes(raw[8..16].try_into().unwrap());
         let len = usize::try_from(len_u64).map_err(|_| -22i64)?;
-        if len > 0 && base == 0 {
-            return Err(-14); // -EFAULT
-        }
         out.push((base, len));
     }
     Ok(out)
@@ -223,18 +226,17 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let mut total_len = 0usize;
-    for &(_, len) in &iovs {
-        total_len = total_len.saturating_add(len);
-        if total_len > MAX_MSG_TOTAL {
-            return -90; // -EMSGSIZE
-        }
-    }
+    let total_len = match super::msg_size::send_len(&iovs, packet_limit(backend)) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
     let mut payload = Vec::new();
     if payload.try_reserve_exact(total_len).is_err() {
         return -12; // -ENOMEM
     }
     for (base, len) in iovs {
+        if payload.len() == total_len { break; }
+        let len = len.min(total_len - payload.len());
         if len == 0 {
             continue;
         }
@@ -256,7 +258,7 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
                 Ok(ids) => ids,
                 Err(e) => return e,
             };
-            unix_sock::send_msg(uid, &payload, unix_dest.as_ref(), rights_ids, nonblock)
+            unix_sock::send_msg(uid, payload, unix_dest.as_ref(), rights_ids, nonblock)
                 .map_or_else(|e| e, |n| n as i64)
         }
         SocketBackend::Inet(sid) if ostd::net::udp::is_udp_socket(sid) => {
@@ -288,13 +290,16 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
+    let limit = packet_limit(backend).unwrap_or(super::msg_size::MAX_MSG_TOTAL);
     let mut total_cap = 0usize;
     for &(base, len) in &iovs {
+        if total_cap == limit { break; }
+        let len = len.min(limit - total_cap);
         if len > 0 {
             if validate_user_buffer(base, len, true).is_err() {
                 return -14; // -EFAULT
             }
-            total_cap = total_cap.saturating_add(len).min(MAX_MSG_TOTAL);
+            total_cap += len;
         }
     }
     if validate_user_buffer(msg_ptr, MSGHDR_SIZE, true).is_err() {

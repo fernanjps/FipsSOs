@@ -291,7 +291,7 @@ impl CapabilityVfs {
             if !readable && !writable && !executable {
                 return reserve_user_prot_none_at(target_vaddr, len).map_err(|_| -12i64);
             }
-            return page_cache::map_file_private(target_vaddr, len, writable, executable, &node, offset);
+            return page_cache::map_file_private(target_vaddr, len, writable, executable, &node, offset).map(|(va, _)| va);
         }
         let object = maybe_obj.ok_or(-19i64)?;
         let vmo = object.as_vmo().ok_or(-19i64)?;

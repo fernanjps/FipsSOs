@@ -116,7 +116,7 @@ pub fn build_hwmon_text() -> String {
     let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     let text = alloc::format!(
-        "[HWMON] FipSOs v10.2.2 Hardware Monitor & Sensores (BOOT_MODE={}):\n\
+        "[HWMON] FipSOs v10.2.3 Hardware Monitor & Sensores (BOOT_MODE={}):\n\
          CPU: {} (Family {}, Model {}, Stepping {}) @ {} MHz\n\
          Topology: {} nucleos fisicos / {} hilos logicos (SMT)\n\
          Interrupciones & Bus: IO-APIC={} (8259 Masked={}) | HPET={} Hz | PCIe ECAM={} ({:#x}) | MSI/MSI-X={} activos\n\

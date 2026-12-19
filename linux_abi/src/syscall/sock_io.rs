@@ -38,13 +38,13 @@ pub fn sys_sendto(
 
     match backend {
         SocketBackend::Inet(sid) if ostd::net::udp::is_udp_socket(sid) => {
-            if len > 1472 {
+            if len > ostd::net::udp::MAX_UDP_PAYLOAD {
                 return -90; // -EMSGSIZE
             }
             if validate_user_buffer(buf_user_vaddr, len, false).is_err() {
                 return -14;
             }
-            let mut dgram = [0u8; 1472];
+            let mut dgram = [0u8; ostd::net::udp::MAX_UDP_PAYLOAD];
             if read_user_bytes(buf_user_vaddr, &mut dgram[..len]).is_err() {
                 return -14;
             }
@@ -59,7 +59,7 @@ pub fn sys_sendto(
             ostd::net::udp::sendto(sid, &dgram[..len], dest).map_or_else(|e| e, |n| n as i64)
         }
         SocketBackend::Unix(uid) if unix_sock::is_packet_socket(uid) => {
-            if len > 64 * 1024 {
+            if len > unix_sock::UNIX_MAX_DGRAM_BYTES {
                 return -90;
             }
             if validate_user_buffer(buf_user_vaddr, len, false).is_err() {
@@ -88,7 +88,7 @@ pub fn sys_sendto(
             if read_user_bytes(buf_user_vaddr, &mut kbuf).is_err() {
                 return -14;
             }
-            unix_sock::send_msg(uid, &kbuf, dest.as_ref(), Vec::new(), nonblock)
+            unix_sock::send_msg(uid, kbuf, dest.as_ref(), Vec::new(), nonblock)
                 .map_or_else(|e| e, |n| n as i64)
         }
         _ => {
@@ -159,11 +159,11 @@ pub fn sys_recvfrom(
 
     if udp {
         let SocketBackend::Inet(sid) = backend else { unreachable!() };
-        let cap = len.min(1472);
+        let cap = len.min(ostd::net::udp::MAX_UDP_PAYLOAD);
         if cap > 0 && validate_user_buffer(buf_user_vaddr, cap, true).is_err() {
             return -14;
         }
-        let mut dgram = [0u8; 1472];
+        let mut dgram = [0u8; ostd::net::udp::MAX_UDP_PAYLOAD];
         let recv = if peek { ostd::net::udp::peek_from } else { ostd::net::udp::recvfrom };
         let (n, ip, port) = match recv(sid, &mut dgram[..cap], nonblock) {
             Ok(v) => v,
@@ -182,7 +182,7 @@ pub fn sys_recvfrom(
 
     if let SocketBackend::Unix(uid) = backend {
         if unix_sock::is_packet_socket(uid) {
-            let cap = len.min(64 * 1024);
+            let cap = len.min(unix_sock::UNIX_MAX_DGRAM_BYTES);
             if cap > 0 && validate_user_buffer(buf_user_vaddr, cap, true).is_err() {
                 return -14;
             }

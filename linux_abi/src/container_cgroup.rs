@@ -19,6 +19,7 @@ pub struct AtomicCgroupSlot {
     /// Low 32 bits = `vm_pages` (CR3 mapped pages), High 32 bits = `extra_pages` (VMOs + RAM/tmpfs).
     packed_pages: AtomicU64,
     peak_pages: AtomicU64,
+    vm_changes: AtomicU32,
 }
 
 impl AtomicCgroupSlot {
@@ -28,6 +29,7 @@ impl AtomicCgroupSlot {
             limit_pages: AtomicU64::new(0),
             packed_pages: AtomicU64::new(0),
             peak_pages: AtomicU64::new(0),
+            vm_changes: AtomicU32::new(0),
         }
     }
 
@@ -154,6 +156,7 @@ pub fn init_cgroup_slot(slot_idx: usize, cid: u32, limit_pages: u64) {
         let cg = &CGROUP_SLOTS[slot_idx];
         cg.packed_pages.store(0, Ordering::Release);
         cg.peak_pages.store(0, Ordering::Release);
+        cg.vm_changes.store(0, Ordering::Relaxed);
         cg.limit_pages.store(limit_pages, Ordering::Release);
         cg.cid.store(cid, Ordering::Release);
     }
@@ -233,6 +236,16 @@ pub fn sync_live_vm_pages(cid: u32, live_vm: u64) -> (u64, u64) {
 
 pub(crate) fn has_memory_limit(cid: u32) -> bool {
     find_cg(cid).is_some_and(|cg| cg.limit_pages.load(Ordering::Acquire) != 0)
+}
+
+/// Quotas require immediate reconciliation. For unbounded groups, amortize
+/// full page-table walks over bursts of VM edits. Inspection and process exit
+/// call reconcile_usage directly and always obtain a live measurement.
+pub(crate) fn vm_refresh_due(cid: u32) -> bool {
+    find_cg(cid).is_some_and(|cg| {
+        cg.limit_pages.load(Ordering::Acquire) != 0
+            || cg.vm_changes.fetch_add(1, Ordering::Relaxed) % 32 == 0
+    })
 }
 
 pub fn snapshot_usage(cid: u32) -> Option<(u64, u64)> {

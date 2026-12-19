@@ -217,7 +217,7 @@ pub(crate) fn live_container_usage(cid: u32) -> (u64, u32) {
 /// reconciles the reservation with the committed PTEs, including MAP_FIXED.
 pub(crate) fn reserve_file_pages(pages: usize, hits: &mut [u64]) -> Result<(), i64> {
     let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
-    // Unlimited groups are reconciled by the normal post-mmap page walk.
+    // Unlimited groups measure resident frames directly, without admission reservations.
     if cid == 0 || !container_cgroup::has_memory_limit(cid) { return Ok(()); }
     let resident = if hits.is_empty() { 0 } else {
         hits.sort_unstable();
@@ -232,7 +232,8 @@ pub fn check_and_reserve_cgroup_pages(add_pages: usize) -> Result<(), i64> {
         return Ok(());
     }
     let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
-    if cid == 0 {
+    // Avoid accumulating estimated mmap/fork reservations between samples.
+    if cid == 0 || !container_cgroup::has_memory_limit(cid) {
         return Ok(());
     }
     match container_cgroup::charge_vm_pages_for(cid, add_pages) {
@@ -303,7 +304,7 @@ pub fn uncharge_extra_cgroup_pages(pages: usize) {
 /// Refreshes live container memory usage and process count after execve/munmap (strict lock order).
 pub fn refresh_current_container_pages() {
     let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
-    if cid == 0 {
+    if cid == 0 || !container_cgroup::vm_refresh_due(cid) {
         return;
     }
     let (total_used, peak, pids) = container_cgroup::reconcile_usage(cid, || live_container_usage(cid));

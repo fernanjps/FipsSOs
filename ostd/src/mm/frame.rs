@@ -372,6 +372,7 @@ fn with_allocator<R>(f: impl FnOnce(&mut FrameAllocator) -> R) -> R {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            super::vm_space::service_pending_tlb_shootdown();
             core::hint::spin_loop();
         }
         let _guard = FrameLockGuard;

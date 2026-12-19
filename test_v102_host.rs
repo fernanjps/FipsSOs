@@ -81,3 +81,21 @@ fn private_snapshot_tail_and_read_boundaries() {
     assert_eq!(missing_run(4, 30, 16, |_| false), 16);
     assert_eq!(missing_run(4, 30, 16, |_| true), 0);
 }
+
+#[path = "linux_abi/src/syscall/msg_size.rs"]
+mod msg_size;
+
+#[test]
+fn stream_prefix_and_atomic_packet_limits() {
+    use msg_size::{send_len, MAX_MSG_TOTAL};
+    let chunk = 128 * 1024;
+    assert_eq!(MAX_MSG_TOTAL, chunk);
+    let packet = Some(2 * chunk);
+    for n in [0, chunk - 1, chunk, chunk + 1, 2 * chunk, 2 * chunk + 1, usize::MAX] {
+        let v = [(0, 0), (1, n / 3), (2, n - n / 3)];
+        assert_eq!(send_len(&v, None), Ok(n.min(chunk)));
+        assert_eq!(send_len(&v, packet), if n > 2 * chunk { Err(-90) } else { Ok(n) });
+    }
+    assert_eq!(send_len(&[(1, 1), (2, usize::MAX)], packet), Err(-90));
+    assert_eq!(send_len(&[(1, 1472), (2, 1)], Some(1472)), Err(-90));
+}

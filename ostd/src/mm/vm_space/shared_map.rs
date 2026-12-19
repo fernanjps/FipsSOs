@@ -281,6 +281,11 @@ fn install_frames(
         let is_mmio = (flags & PTE_MMIO) != 0;
         let mut installed = 0usize;
         for frame in frames {
+            // A large file mapping holds PROCESS_VM_SPACES and COW_PAGE_LOCK
+            // with IF=0. Service the lock-free mailbox once per 64 leaves.
+            if installed % (64 * PAGE_SIZE) == 0 {
+                super::service_pending_tlb_shootdown();
+            }
             let va = base + installed as u64;
             if !is_mmio && inc_frame_ref(frame) == 0 {
                 return Err("No se pudo retener el marco compartido");

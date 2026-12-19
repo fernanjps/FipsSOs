@@ -358,6 +358,7 @@ fn unmap_user_pages_inner(
                 continue;
             }
             let pt_ptr = phys_to_virt(pd_entry & PTE_ADDR_MASK) as *mut u64;
+            super::service_pending_tlb_shootdown();
             let pt_end = ((page_vaddr & !(SPAN_PD - 1)) + SPAN_PD).min(page_aligned_end);
             while page_vaddr < pt_end {
                 let pt_idx = ((page_vaddr >> 12) & 0x1FF) as usize;

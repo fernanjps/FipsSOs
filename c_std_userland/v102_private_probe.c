@@ -76,6 +76,8 @@ static int snapshots(void) {
     return 0;
 }
 
+int v1023_ipc(void);
+
 int main(int argc, char **argv) {
     int force = argc > 1 && !strcmp(argv[1], "kill");
     int gate[2], ack[2], status;
@@ -102,6 +104,7 @@ int main(int argc, char **argv) {
     CHECK(force ? WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL
                 : WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(rx[0] == 0x7f && snapshots() == 0);
+    CHECK(v1023_ipc() == 0);
     printf("private PASS %s\n", force ? "SIGKILL" : "exit");
     return 0;
 }

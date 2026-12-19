@@ -100,7 +100,7 @@ def main() -> int:
         "qemu-system-x86_64",
         "-M", "q35",
         "-cpu", "EPYC,+hypervisor,+avx2",
-        "-smp", "2",
+        "-smp", "4",
         "-m", "512M",
         "-boot", "d",
         "-cdrom", base.ISO_PATH,
@@ -123,7 +123,9 @@ def main() -> int:
         boot_log = base.strip_ansi(base.read_serial())
         banner_ver = v87.parse_banner_version(boot_log)
         assert banner_ver >= MIN_VERSION, f"Expected banner >= {MIN_VERSION}, got {banner_ver}"
-        print(f"[PASS] QEMU SMP booted cleanly to shell prompt (banner >= {banner_ver})")
+        cpus = v73.run_cli_cmd(qmp, "cat /proc/cpuinfo", "fipsos:/#", timeout=20.0)
+        assert re.findall(r"processor\s*:\s*(\d+)", cpus) == ["0", "1", "2", "3"], cpus
+        print(f"[PASS] QEMU -smp 4 booted with all CPUs online (banner >= {banner_ver})")
 
         # 1. Verify uname -r >= (9, 11, 1)
         uname_out = v73.run_cli_cmd(qmp, "uname -r", "-FipSOs", timeout=15.0)

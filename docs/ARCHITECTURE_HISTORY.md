@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.2.2)
+# FipSOs Architecture & Phase History (v0.1 – v10.2.3)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.2.2)
+## 3. Phase History (v6.0 – v10.2.3)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -827,10 +827,22 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 
 ---
 
+### FipSOs v10.2.3 — Escrituras parciales de Firefox y contención SMP
+
+- **Interbloqueo reproducido en QEMU con cuatro CPU.** Las muestras de registros y pilas durante el arranque de Firefox mostraron tres esperas circulares con IF desactivado. Un futex retenía `COW_PAGE_LOCK` y pedía `SCHEDULER_LOCK`. El cambio de tarea cooperativo retenía el planificador y pedía `PROCESS_VM_SPACES` al instalar CR3. El recuento de páginas de `mmap` retenía el registro de espacios y esperaba el bloqueo CoW. La cuarta CPU esperaba al planificador. La tarea entrante marcada como `Running` mantiene vivo su CR3, por lo que `schedule_yield_or_block` puede publicarlo con `switch_cr3_irq_safe`, igual que la ruta del temporizador. La telemetría conserva una instantánea coherente de raíz y generación mediante `try_lock` y suelta el planificador antes de reintentar.
+- **IPC.** En `10.2.3-FipSOs`, `sendmsg` sobre flujos UNIX y TCP copia como máximo 128 KiB por llamada y devuelve los bytes aceptados. El emisor reintenta el resto sin repetir los descriptores asociados al primer byte. Los datagramas UNIX y `SOCK_SEQPACKET` admiten 256 KiB por paquete. UDP conserva su límite de 1.472 bytes. Los paquetes que exceden su límite fallan íntegramente con `EMSGSIZE`. El máximo agregado de `SCM_RIGHTS` es 64 descriptores y el búfer de control se reserva en el heap.
+- **Memoria y bloqueos.** La caché privada libera su bloqueo antes de instalar las páginas. Los recorridos largos de tablas y las esperas por bloqueos atienden las generaciones pendientes de invalidación TLB sin adquirir otro bloqueo. Si hay destinos remotos con IF local desactivado se evita la espera síncrona. Los marcos desplazados quedan protegidos por la cuarentena hasta la confirmación de un vaciado completo.
+- **Contabilidad.** Los grupos con cuota conservan la reserva atómica y el recuento inmediato de páginas. En los grupos sin límite, el recorrido completo de las tablas bajo bloqueo se realiza en la primera actualización y luego cada 32 cambios de memoria. Las consultas de uso y las salidas de procesos mantienen el recuento directo. El pico de un grupo sin cuota es una medición por muestreo y puede omitir picos breves entre dos lecturas.
+- **Serie.** El diagnóstico de mapeos privados se emite tras liberar el bloqueo de memoria virtual. Se omiten las superposiciones fijas, las reservas grandes de ceros y los mensajes por conexión TCP no bloqueante. La UART conserva el estado de interrupciones del llamante y abandona de inmediato un puerto ocupado cuando IF está desactivado.
+- **Regresión.** La sonda de Ring 3 reensambla 262.181 bytes por `recvmsg`, comprueba la entrega única de 64 descriptores con `MSG_CMSG_CLOEXEC` y verifica los límites de ambos tipos de paquete UNIX. La prueba de Firefox en QEMU comprueba los cuatro núcleos activos, la decodificación de una imagen BMP local de 147.510 bytes, la actividad TLB y la recuperación de memoria al cerrar la ventana.
+- **Resultados con cuatro CPU.** En VirtualBox con 3.527 MiB útiles, Firefox 160 generó un PNG de 154.733 bytes y lo mostró en dos pestañas Wayland. Tras cerrar con Ctrl+Q y salir del escritorio se recuperaron los 22.537 marcos de partida. El contador acumulado registró 56.783 invalidaciones y cero esperas TLB agotadas. En QEMU se recuperaron los 23.110 marcos iniciales con 4.096 MiB y cierre normal y los 22.896 con 3.264 MiB y SIGKILL. En los tres casos se midieron `UsedFr delta = +0 frames` y `QuarantinedFr = 0`. Las pruebas usan imágenes locales. En una ejecución instrumentada de QEMU también se observó un aborto intermitente al cerrar SQLite (`Sqlite.sys.mjs:239`, salida 139).
+
+---
+
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 
 1. **No IOMMU / VT-d DMA Isolation:** `TensorMacBuffer` + `FfiJail::run_tensor_mac` (`ostd/src/ffi_jail.rs`) provides exclusive Rust-borrowed staging buffers and XSAVE64 state save/restore for C FFI calls, but invoked C code and PCIe bus-mastering DMA devices remain inside the Layer 0 Trusted Computing Base (TCB).
 2. **Non-Preemptible SpinLocks in Ring 0:** Kernel subsystems synchronize with IRQ-safe spinlocks (`SpinLockIrqSave`) rather than adaptive sleep mutexes or epoch RCU; lock acquisition never crosses blocking I/O or scheduler yield boundaries.
 3. **No Disk Swap or OOM Eviction.** Pages awaiting a global TLB acknowledgement appear as `QuarantinedFr` in `/proc/meminfo`. The first 256 slots are preallocated. Larger bursts require kernel heap space. Disk swap-out is unavailable.
-4. **`SCM_RIGHTS` Scope:** `sys_sendmsg`/`sys_recvmsg` support `SOL_SOCKET`/`SCM_RIGHTS` FD passing (up to 16 FDs per message) exclusively over `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) and reject ancillary control messages on non-`AF_UNIX` sockets with `-EOPNOTSUPP` (`-95`); native capability handle transfer continues to use `SYS_FIPS_CAP = 501`.
+4. **`SCM_RIGHTS` Scope:** `sys_sendmsg`/`sys_recvmsg` support `SOL_SOCKET`/`SCM_RIGHTS` FD passing (up to 64 FDs per message) exclusively over `AF_UNIX` (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`) and reject ancillary control messages on non-`AF_UNIX` sockets with `-EOPNOTSUPP` (`-95`); native capability handle transfer continues to use `SYS_FIPS_CAP = 501`.
 5. **`aarch64` Multi-Arch Parity:** `ostd/src/arch/aarch64` provides structural compilation parity stubs (`serial`, `syscall`, `topology`, `perf`, `entropy`), while active hardware execution (`MM`, `SMP`, `XSAVE64`, `PCIe/MSI`) targets `x86_64`.
