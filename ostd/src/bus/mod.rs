@@ -2,6 +2,7 @@ pub mod ecam;
 pub mod firmware_loader;
 pub mod intel_hda;
 pub mod intel_hda_pcm;
+mod intel_hda_ring;
 pub mod msi;
 pub mod pcie;
 mod pci_policy;

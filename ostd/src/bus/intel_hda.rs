@@ -13,6 +13,9 @@ use core::sync::atomic::{fence, AtomicU64, Ordering};
 use crate::mm::dma::DmaBuffer;
 use crate::mm::VirtAddr;
 use crate::sync::{IoMutex, SpinLock};
+use super::intel_hda_pcm::HdaOutput;
+use super::intel_hda_ring::RING_BYTES;
+pub use super::intel_hda_ring::PlaybackSession;
 
 const REG_GCAP: u64 = 0x00;
 const REG_GCTL: u64 = 0x08;
@@ -44,8 +47,6 @@ pub(super) const SD_OFF_BDLPU: u64 = 0x1C;
 const HDA_MMIO_SIZE: usize = 0x4000;
 const DMA32_LIMIT: u64 = 1u64 << 32;
 pub(super) const PCM_DMA_BYTES: usize = 16 * 1024;
-/// Immutable, zero-filled tail to cover playback stop latency after IOC.
-pub(super) const PCM_SILENCE_BYTES: usize = 8192;
 pub(super) const FMT_48KHZ_16BIT_2CH: u16 = 0x0011;
 
 static HDA_IRQ_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -99,6 +100,9 @@ pub struct HdaInfo {
     pub frames_captured: u64,
     pub last_lpib: u32,
     pub streams_played: u32,
+    pub output_resets: u32,
+    pub output_writes: u64,
+    pub output_running: bool,
 }
 
 impl HdaInfo {
@@ -120,6 +124,9 @@ impl HdaInfo {
             frames_captured: 0,
             last_lpib: 0,
             streams_played: 0,
+            output_resets: 0,
+            output_writes: 0,
+            output_running: false,
         }
     }
 }
@@ -155,7 +162,7 @@ static HDA_CTRL: IoMutex<HdaController> = IoMutex::new(HdaController {
     rirb_rp: 0,
 });
 
-pub(super) static HDA_OUT: IoMutex<Option<HdaStream>> = IoMutex::new(None);
+pub(super) static HDA_OUT: IoMutex<Option<HdaOutput>> = IoMutex::new(None);
 pub(super) static HDA_IN: IoMutex<Option<HdaStream>> = IoMutex::new(None);
 
 #[inline]
@@ -455,20 +462,21 @@ unsafe fn find_path_to_type(
     None
 }
 
-unsafe fn unmute_output_amp(ctl: &mut HdaController, codec: u8, nid: u8, wcaps: u32) {
-    let gain = if (wcaps & (1 << 2)) != 0 {
-        let amp_cap = send_verb(ctl, codec, nid, 0xF0012).unwrap_or(0);
-        let offset = amp_cap & 0x7F;
-        let steps = (amp_cap >> 8) & 0x7F;
-        if steps > 0 { offset.min(steps) } else { 0 }
-    } else {
-        0
-    };
-    let _ = send_verb(ctl, codec, nid, 0x3B000 | (gain & 0x7F));
+unsafe fn unmute_output_amp(ctl: &mut HdaController, codec: u8, afg: u8, nid: u8, wcaps: u32) {
+    // A pin without an amplifier can share the DAC's mixer in a hypervisor.
+    // Sending it an unmute at gain zero would also silence the actual DAC.
+    if wcaps & (1 << 2) == 0 { return; }
+    // Without Amp Override the widget inherits its 0 dB offset from the AFG.
+    let source = if wcaps & (1 << 3) != 0 { nid } else { afg };
+    let Some(cap) = send_verb(ctl, codec, source, 0xF0012) else { return; };
+    let gain = (cap & 0x7F).min((cap >> 8) & 0x7F);
+    let _ = send_verb(ctl, codec, nid, 0x3B000 | gain);
 }
 
-unsafe fn unmute_input_amp(ctl: &mut HdaController, codec: u8, nid: u8, idx: u8) {
-    let _ = send_verb(ctl, codec, nid, 0x37000 | ((u32::from(idx) & 0x0F) << 8));
+unsafe fn unmute_input_amp(ctl: &mut HdaController, codec: u8, widget: WidgetMeta, idx: u8) {
+    if widget.wcaps & (1 << 1) != 0 {
+        let _ = send_verb(ctl, codec, widget.nid, 0x37000 | ((u32::from(idx) & 0x0F) << 8));
+    }
 }
 
 unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8, u8) {
@@ -496,6 +504,7 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
     let mut w_len = 0usize;
     let (mut fallback_dac, mut fallback_adc) = (0u8, 0u8);
     let (mut best_out_pin, mut best_out_score) = (0u8, 0u8);
+    let mut best_out_config = 0u32;
     let (mut best_in_pin, mut best_in_score) = (0u8, 0u8);
 
     for nid in (w_start..=u8::MAX).take(usize::from(w_count).min(widgets.len())) {
@@ -523,9 +532,14 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
                         _ => 2,
                     }
                 };
-                if score > best_out_score {
+                // Within a multichannel association sequence 0 is the front
+                // stereo pair. The STAC9221 in VirtualBox lists CLFE first.
+                let same_group = cfg_def & 0xf0 == best_out_config & 0xf0;
+                let earlier = (cfg_def & 15) < (best_out_config & 15);
+                if score > best_out_score || (score == best_out_score && same_group && earlier) {
                     best_out_score = score;
                     best_out_pin = nid;
+                    best_out_config = cfg_def;
                 }
             }
             if (pcaps & 0x20) != 0 {
@@ -565,7 +579,7 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
         let _ = send_verb(ctl, codec, dac_nid, 0x70500); // D0
         let _ = send_verb(ctl, codec, dac_nid, 0x70610); // Stream 1, Ch 0
         let _ = send_verb(ctl, codec, dac_nid, 0x20000 | (FMT_48KHZ_16BIT_2CH as u32));
-        unmute_output_amp(ctl, codec, dac_nid, dac_caps);
+        unmute_output_amp(ctl, codec, afg_nid, dac_nid, dac_caps);
     }
 
     // Power up & route intermediate Mixers / Selectors along Pin <- ... <- DAC
@@ -575,8 +589,8 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
         if w.wtype != 0x2 {
             let _ = send_verb(ctl, codec, node_nid, 0x70100 | u32::from(conn_idx));
         }
-        unmute_input_amp(ctl, codec, node_nid, conn_idx);
-        unmute_output_amp(ctl, codec, node_nid, w.wcaps);
+        unmute_input_amp(ctl, codec, w, conn_idx);
+        unmute_output_amp(ctl, codec, afg_nid, node_nid, w.wcaps);
     }
 
     if best_out_pin != 0 {
@@ -585,7 +599,7 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
         let pin_ctrl = if dev_type == 0x2 { 0x707C0 } else { 0x70740 }; // OUT_EN (+ HP_EN for headphones)
         let _ = send_verb(ctl, codec, best_out_pin, 0x70500); // D0
         let _ = send_verb(ctl, codec, best_out_pin, pin_ctrl);
-        unmute_output_amp(ctl, codec, best_out_pin, w.wcaps);
+        unmute_output_amp(ctl, codec, afg_nid, best_out_pin, w.wcaps);
         if w.pcaps & (1 << 16) != 0 {
             let _ = send_verb(ctl, codec, best_out_pin, 0x70C02);
         }
@@ -622,12 +636,16 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
         let _ = send_verb(ctl, codec, adc_nid, 0x70500); // D0
         let _ = send_verb(ctl, codec, adc_nid, 0x70620); // Stream 2, Ch 0
         let _ = send_verb(ctl, codec, adc_nid, 0x20000 | (FMT_48KHZ_16BIT_2CH as u32));
-        let _ = send_verb(ctl, codec, adc_nid, 0x37000); // Unmute input amp
+        if let Some(w) = find_widget(active_widgets, adc_nid) {
+            unmute_input_amp(ctl, codec, w, 0);
+        }
     }
     if best_in_pin != 0 {
         let _ = send_verb(ctl, codec, best_in_pin, 0x70500); // D0
         let _ = send_verb(ctl, codec, best_in_pin, 0x70720); // Pin IN_EN
-        let _ = send_verb(ctl, codec, best_in_pin, 0x37000);
+        if let Some(w) = find_widget(active_widgets, best_in_pin) {
+            unmute_input_amp(ctl, codec, w, 0);
+        }
     }
 
     (dac_nid, best_out_pin, adc_nid, best_in_pin)
@@ -664,7 +682,7 @@ pub fn init() {
         DmaBuffer::allocate_below(4096, dma_limit, 1),
         DmaBuffer::allocate_below(4096, dma_limit, 1),
         DmaBuffer::allocate_below(4096, dma_limit, 1),
-        DmaBuffer::allocate_below(PCM_DMA_BYTES + PCM_SILENCE_BYTES, dma_limit, 1),
+        DmaBuffer::allocate_below(RING_BYTES, dma_limit, 1),
         DmaBuffer::allocate_below(4096, dma_limit, 1),
         DmaBuffer::allocate_below(PCM_DMA_BYTES, dma_limit, 1),
     ) else {
@@ -732,14 +750,14 @@ pub fn init() {
         }
 
         let out_sd_base = 0x80 + (iss as u64) * 0x20;
-        *HDA_OUT.lock() = Some(HdaStream {
+        *HDA_OUT.lock() = (found_codec && dac_nid != 0).then(|| HdaOutput::new(HdaStream {
             mmio,
             sd_base: out_sd_base,
             stream_tag: 1,
             bdl_dma: bdl,
             pcm_dma: pcm,
             msi_enabled,
-        });
+        }));
         *HDA_IN.lock() = if iss > 0 {
             Some(HdaStream {
                 mmio,
@@ -754,7 +772,7 @@ pub fn init() {
         };
 
         *HDA_INFO.lock() = HdaInfo {
-            present: true,
+            present: found_codec && dac_nid != 0,
             vendor_id: dev.vendor_id,
             device_id: dev.device_id,
             bar0_phys,
@@ -766,10 +784,7 @@ pub fn init() {
             pin_in_nid,
             iss,
             oss,
-            frames_played: 0,
-            frames_captured: 0,
-            last_lpib: 0,
-            streams_played: 0,
+            ..HdaInfo::empty()
         };
         crate::early_println!(
             "[ostd::hda] Intel HDA {:04x}:{:04x} BAR0={:#x} | GCAP={:#x} (64OK={}) CORB={} RIRB={} MSI={} | STATESTS={:#x} Codec={} DAC={} PinOut={} ADC={} PinIn={} (ISS={}, OSS={})",

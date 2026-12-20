@@ -234,6 +234,9 @@ impl CapabilityVfs {
             let fd = self.alloc_fd();
             let mut node = VfsDeviceNode::new_vmo(fd, path.clone(), meta.handle, meta.file_size, meta.is_device);
             node.flags = flags;
+            if path == super::audio_dev::PATH_DSP && flags & O_ACCMODE != O_RDONLY {
+                node.dsp_session = Some(Arc::new(super::audio_dev::DspSession::new(None)));
+            }
             if let Some(device) = super::input_dev::device_index(&path) {
                 node.input_file = Some(Arc::new(super::input_dev::InputFile::new(device, flags)));
             }

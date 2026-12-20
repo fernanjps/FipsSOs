@@ -1,5 +1,5 @@
 /* ALSA external PCM for Alpine/musl x86-64. cubeb negotiates float or S16.
- * The DMA queue always contains 48 kHz stereo S16_LE. Only the consumer thread may wait for an HDA IOC. */
+ * The worker submits 10 ms S16_LE blocks and retires only frames consumed by HDA. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -47,14 +47,16 @@ extern int snd_pcm_ioplug_delete(Plug *);
 extern int snd_pcm_ioplug_set_param_list(Plug *, int, unsigned, const unsigned *);
 extern int snd_pcm_ioplug_set_param_minmax(Plug *, int, unsigned, unsigned);
 
+#define DSP_IOCTL_OUTPUT_DELAY 0xc0105016UL
+#define DSP_IOCTL_OUTPUT_ACTIVE 0xc0105017UL
 enum { CAP = 16384, CHUNK = 480, S16_LE = 2, FLOAT_LE = 14 };
 typedef struct {
     Plug io;
     pthread_t worker;
-    int dsp, error, running, quit;
-    unsigned generation;
+    int dsp, error, running, quit, draining;
+    unsigned generation, waits;
     pthread_mutex_t lock;
-    Frames sent, done;
+    Frames sent, submitted, done;
     uint32_t ring[CAP];
 } Pcm;
 
@@ -63,53 +65,86 @@ static void notify(Pcm *p) {
     while (write(p->io.poll_fd, &one, sizeof one) < 0 && errno == EINTR) {}
 }
 
+/* Allow two blocks to collect before the first write. Bound the wait for
+ * small negotiated ALSA buffers and always flush the exact tail on drain. */
+static Frames next_block(Pcm *p, uint32_t *buf) {
+    Frames n = p->sent - p->submitted;
+    if (!p->running || p->error || !n) return 0;
+    Frames target = p->submitted ? CHUNK : CHUNK * 2;
+    if (!p->draining && n < target && p->waits++ < 4) return 0;
+    p->waits = 0;
+    if (n > CHUNK) n = CHUNK;
+    for (Frames i = 0; i < n; ++i) buf[i] = p->ring[(p->submitted + i) % CAP];
+    return n;
+}
+
+static void retire(Pcm *p, Frames backlog) {
+    /* Backlog can exceed submitted audio during the kernel's silence preroll. */
+    if (backlog < p->submitted - p->done) {
+        p->done = p->submitted - backlog;
+        notify(p);
+    }
+}
+
 static void *consume(void *arg) {
     Pcm *p = arg;
     uint32_t buf[CHUNK];
     for (;;) {
         pthread_mutex_lock(&p->lock);
         if (p->quit) { pthread_mutex_unlock(&p->lock); return NULL; }
-        Frames n = p->sent - p->done;
-        if (!n || !p->running || p->error) {
+        Frames n = next_block(p, buf);
+        if (!n && (p->submitted == p->done || p->error)) {
             pthread_mutex_unlock(&p->lock);
             usleep(2000);
             continue;
         }
-        if (n > CHUNK) n = CHUNK;
         unsigned epoch = p->generation;
-        for (Frames i = 0; i < n; ++i) buf[i] = p->ring[(p->done + i) % CAP];
         pthread_mutex_unlock(&p->lock);
-        ssize_t bytes = write(p->dsp, buf, n * 4);
-        int err = errno;
+        ssize_t bytes = n ? write(p->dsp, buf, n * 4) : 0;
+        int err = bytes < 0 ? errno : 0;
+        int backlog = ioctl(p->dsp, DSP_IOCTL_OUTPUT_DELAY, 0UL);
+        if (backlog < 0) err = errno;
         pthread_mutex_lock(&p->lock);
         if (epoch == p->generation) {
-            if (bytes > 0 && !(bytes % 4)) p->done += (Frames)bytes / 4;
-            else if (bytes >= 0) p->error = -EIO;
-            else if (err != EINTR && err != EAGAIN && err != EBUSY) p->error = -err;
-            notify(p);
+            if (bytes > 0 && !(bytes % 4)) p->submitted += (Frames)bytes / 4;
+            else if (n && bytes >= 0) p->error = -EIO;
+            if (err && err != EINTR && err != EAGAIN && err != EBUSY) p->error = -err;
+            if (p->error) notify(p);
+            else if (backlog >= 0) retire(p, (Frames)backlog);
         }
         pthread_mutex_unlock(&p->lock);
-        if (bytes < 0) usleep(2000);
+        if (bytes <= 0) usleep(2000);
     }
+}
+
+/* Called under lock. This only changes the file's playback state. The first
+ * successful write owns RUN, and the timer stops it after the last tail. */
+static int set_running(Pcm *p, int active) {
+    if (active == p->running) return 0;
+    if (ioctl(p->dsp, DSP_IOCTL_OUTPUT_ACTIVE, (unsigned long)active) < 0) return -errno;
+    p->running = active;
+    return 0;
 }
 
 static int pause_pcm(Plug *io, int pause) {
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
-    p->running = !pause;
+    int rc = set_running(p, !pause);
     pthread_mutex_unlock(&p->lock);
-    return 0;
+    return rc;
 }
 static int start(Plug *io) { return pause_pcm(io, 0); }
 static int reset(Plug *io) {
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
     ++p->generation;
-    p->sent = p->done = 0;
-    p->running = p->error = 0;
+    p->sent = p->submitted = p->done = 0;
+    p->draining = p->waits = 0;
+    p->error = set_running(p, 0);
+    int rc = p->error;
     notify(p);
     pthread_mutex_unlock(&p->lock);
-    return 0;
+    return rc;
 }
 static long position(Plug *io) {
     Pcm *p = (Pcm *)io;
@@ -173,10 +208,15 @@ static int revents(Plug *io, struct pollfd *fds, unsigned count, unsigned short 
     return 0;
 }
 static int drain(Plug *io) {
-    start(io);
+    Pcm *p = (Pcm *)io;
+    pthread_mutex_lock(&p->lock);
+    int rc = set_running(p, 1);
+    p->draining = !rc;
+    pthread_mutex_unlock(&p->lock);
+    if (rc) return rc;
     for (int i = 0; i < 1000; ++i) {
         long delay;
-        int rc = latency(io, &delay);
+        rc = latency(io, &delay);
         if (rc || !delay) return rc;
         usleep(1000);
     }

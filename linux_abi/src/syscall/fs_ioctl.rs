@@ -155,7 +155,8 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
             if node.flags & 3 == 0 { return -9; }
             super::sandbox::check_write_fd_sandbox(&node)
         };
-        return auth.and_then(|_| audio_dev::ioctl_dsp(request, arg)).map_or_else(|e| e, |v| v as i64);
+        return auth.and_then(|_| audio_dev::ioctl_dsp(request, arg, node.dsp_session.as_deref()))
+            .map_or_else(|e| e, |v| v as i64);
     }
     if request == crate::vfs::BLKRRPART {
         let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };

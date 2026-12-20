@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.3.0)
+# FipSOs Architecture & Phase History (v0.1 – v10.3.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.3.0)
+## 3. Phase History (v6.0 – v10.3.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -846,6 +846,14 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 - **Persistencia.** Firefox usa `/root/.mozilla/firefox/fipsos.default`. El lanzador monta `/mnt/ext2/Downloads` en `/root/Downloads` y sincroniza antes de eliminar el contenedor. El kernel admite las escrituras posicionales de musl con `pwritev2(RWF_NOAPPEND)` para los diarios de SQLite. `fsync` incluye los metadatos de ext2.
 - **Audio.** La imagen de Alpine contiene `libasound.so.2` y el backend cubeb ALSA de Firefox 160. El módulo PCM nativo usa la ABI ioplug 1.0.2 y convierte FLOAT_LE o S16_LE de uno o dos canales a estéreo de 16 bits. Un hilo envía bloques de hasta 480 frames estéreo S16_LE a 48 kHz por `/dev/dsp`. Solo las escrituras completadas por DMA adelantan la posición. Sin dispositivo se devuelve `-ENODEV`.
 - **Pruebas.** `make v103_host_san` ejecuta las pruebas de protocolo, XKB, PCM y topología. `PROFILE=release python3 test_v103_daily_driver.py` prueba una copia desechable del disco v10.2 con cuatro CPU y HDA.
+
+### FipSOs v10.3.1 — Salida Intel HDA continua en VirtualBox
+
+- **Códec.** El STAC9221 virtual enumera el canal central antes del par frontal. Entre pines equivalentes de la misma asociación se elige la secuencia más baja. Si el amplificador hereda las capacidades del grupo de audio, el controlador toma de ese grupo la ganancia de 0 dB. Solo se envían órdenes de ganancia a los amplificadores que el widget anuncia para evitar silenciar el DAC desde otro pin.
+- **OSD0.** Reiniciar el descriptor por cada bloque de 10 ms interrumpía la inicialización de WASAPI. Ahora cada ráfaga usa un solo `SRST` y un BDL circular de ocho periodos de 4096 bytes con IOC. El primer bloque se coloca tras 64 ms de silencio. El anillo y sus descriptores permanecen asignados mientras existe el controlador.
+- **Consumo.** `DMA_Bytes` acumula los deltas circulares de `LPIB`, incluido el silencio. El escritor y el temporizador del BSP limpian los tramos consumidos bajo el mismo `IoMutex`. El temporizador solo usa `try_lock` y solicita `RUN=0` tras 300 ms sin escrituras cuando no queda ninguna sesión activa. El productor espera espacio con `wait_irq_epoch` y verifica el cursor incluso sin MSI. La captura conserva su BDL independiente en ISD0.
+- **ALSA.** El productor agrupa hasta 480 frames estéreo S16_LE a 48 kHz y descuenta la cola del dispositivo mediante `DSP_IOCTL_OUTPUT_DELAY`. Con `DSP_IOCTL_OUTPUT_ACTIVE` mantiene la salida entre periodos aunque el planificador demore al productor. La pausa, la parada y el último cierre de la descripción de archivo compartida por `dup` o `fork` liberan la sesión. El ioctl de estado conserva sus 32 bytes y `streams_played` cuenta arranques de OSD0. Sin controladora o DAC activo, la salida devuelve `-ENODEV`.
+- **Verificación.** `make v103_host_san` cubre los cursores, la limpieza tras el consumo y la cola ALSA. `test_v103_daily_driver.py` comprueba el progreso durante 72 escrituras, la parada por inactividad y una segunda ráfaga desde Firefox en QEMU con `intel-hda` y `hda-duplex`. También busca la señal de 440 Hz en el WAV capturado a la salida de QEMU.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

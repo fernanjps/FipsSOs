@@ -65,6 +65,8 @@ def assert_quarantine_zero(qmp: base.QmpClient, tag: str) -> None:
     out = v73.run_cli_cmd(qmp, "cat /proc/meminfo", "QuarantinedFr:", timeout=15.0)
     m = re.search(r"QuarantinedFr:\s+(\d+)", out)
     assert m is not None and int(m.group(1)) == 0, f"{tag}: QuarantinedFr != 0:\n{out}"
+    timeouts = re.search(r"TlbTimeouts:\s+(\d+)", out)
+    assert timeouts and int(timeouts[1]) == 0, f"{tag}: TLB timeout:\n{out}"
 
 
 def left_click_at(qmp: base.QmpClient, x: int, y: int) -> None:
@@ -426,7 +428,7 @@ def main() -> int:
         assert_quarantine_zero(qmp, "post-wayland")
         print(f"[INFO] UsedFr after Wayland GUI + container session = {used_after} (delta={delta:+d} frames)")
         assert delta == 0, f"Physical frame leak detected! delta={delta:+d} frames"
-        print("[PASS] Strict zero physical frame leak (UsedFr delta = +0 frames, QuarantinedFr = 0)")
+        print("[PASS] Strict zero physical frame leak (UsedFr delta = +0 frames, QuarantinedFr = 0, TlbTimeouts = 0)")
         v73.run_cli_cmd(qmp, "rm /dev/shm/host_canary /run/user/0/host_canary", "fipsos:/#")
 
         full_log = base.strip_ansi(base.read_serial())

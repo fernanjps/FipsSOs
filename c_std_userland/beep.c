@@ -42,9 +42,9 @@ static int run_hda_status(void) {
     }
     close(fd);
     const char* label = !st.present ? "OFF" : (st.frames_played > 0 && st.last_lpib > 0 ? "PLAYED" : "READY");
-    printf("[audio] Intel HDA PCM: %s | %uHz S16LE 2ch | DAC=%u PinOut=%u | frames=%llu | LPIB=%u | DMA_Bytes=%llu\n",
+    printf("[audio] Intel HDA PCM: %s | %uHz S16LE 2ch | DAC=%u PinOut=%u | frames=%llu | LPIB=%u | DMA_Bytes=%llu | OSD0_Starts=%u\n",
            label, st.sample_rate, st.dac_nid, st.pin_nid,
-           (unsigned long long)st.frames_played, st.last_lpib, 4ULL * st.frames_played);
+           (unsigned long long)st.frames_played, st.last_lpib, 4ULL * st.frames_played, st.streams_played);
     return st.present ? 0 : 1;
 }
 
@@ -97,6 +97,20 @@ static int check_dsp(void) {
     ok = ok && ioctl(fd, DSP_IOCTL_SET_RATE, 44100UL) == -1 && errno == EINVAL;
     ok = ok && ioctl(fd, DSP_IOCTL_SET_RATE, 48000UL) == 48000;
     for (int i = 0; ok && i < 3; ++i) ok = write(fd, frame, sizeof(frame)) == sizeof(frame);
+    /* Sample the device while the writer crosses several full CBLs. */
+    int monitor = open("/dev/audio", O_RDONLY);
+    if (monitor < 0) ok = 0;
+    for (int i = 1; ok && i <= 72; ++i) {
+        const size_t block = 480 * 4;
+        ok = write(fd, oversized, block) == (ssize_t)block;
+        if (ok && i % 24 == 0) {
+            dsp_status_t st;
+            ok = ioctl(monitor, DSP_IOCTL_GET_STATUS, &st) == 0;
+            if (ok) printf("[audio] blocks=%d DMA_Bytes=%llu OSD0_Starts=%u\n",
+                           i, 4ULL * st.frames_played, st.streams_played);
+        }
+    }
+    if (monitor >= 0) close(monitor);
     close(fd);
     puts(ok ? "[audio] DSP checks passed" : "[audio] DSP checks failed");
     return ok ? 0 : 1;

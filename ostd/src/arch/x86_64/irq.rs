@@ -235,6 +235,7 @@ extern "C" fn __rust_timer_irq_handler(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8
     let _irq = crate::sync::IrqDepthGuard::enter();
     let ticks = TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     send_eoi_isa(false);
+    crate::bus::intel_hda_pcm::stop_output_if_idle();
     u64::from(crate::scheduler::on_bsp_timer_tick(tf, fpu_bytes, ticks))
 }
 

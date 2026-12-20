@@ -2,7 +2,44 @@
 #include <assert.h>
 
 extern int snd_pcm_set_params(void *, int, int, unsigned, unsigned, int, unsigned);
+static void test_blocks(void) {
+    Pcm p = {.io={.format=S16_LE,.channels=2,.rate=48000,.poll_fd=-1},
+             .lock=PTHREAD_MUTEX_INITIALIZER, .dsp=-1};
+    uint32_t frames[CHUNK * 2 + 3], block[CHUNK];
+    for (unsigned i=0; i<CHUNK*2+3; ++i) frames[i]=i+1;
+    Area a={frames,0,32};
+    assert(transfer(&p.io,&a,0,CHUNK)==CHUNK);
+    assert(!next_block(&p,block) && start(&p.io)==-EBADF && !p.running);
+    p.running=1;
+    assert(!next_block(&p,block)); /* first period waits for prebuffer */
+    assert(transfer(&p.io,&a,CHUNK,CHUNK+3)==CHUNK+3);
+    for (int i=0; i<2; ++i) {
+        assert(next_block(&p,block)==CHUNK);
+        assert(!memcmp(block,frames+i*CHUNK,sizeof block));
+        p.submitted+=CHUNK;
+        assert(p.running && !p.generation);
+    }
+    retire(&p,CHUNK*2+3072);
+    assert(!position(&p.io)); /* initial silence */
+    retire(&p,CHUNK);
+    assert(position(&p.io)==CHUNK);
+    assert(!next_block(&p,block));
+    p.draining=1;
+    assert(next_block(&p,block)==3 && block[2]==CHUNK*2+3);
+    p.submitted+=3;
+    retire(&p,0);
+    p.running=0;
+    assert(p.sent==p.done && !reset(&p.io));
+    assert(!p.running && !p.submitted && !p.draining && p.generation==1);
+    p.done=p.submitted=p.sent=CAP-10;
+    p.running=1;
+    assert(transfer(&p.io,&a,0,CHUNK)==CHUNK);
+    assert(next_block(&p,block)==CHUNK && !memcmp(block,frames,sizeof block));
+    assert(!pthread_mutex_destroy(&p.lock));
+}
+
 void test_pcm(void) {
+    test_blocks();
     // Exercise real libasound negotiation without submitting any PCM on host.
     struct Callbacks ops = callbacks;
     ops.close = NULL;

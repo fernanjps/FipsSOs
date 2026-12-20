@@ -3,6 +3,9 @@
 //! `/dev/dsp` PCM Audio Device (`#![forbid(unsafe_code)]`) backed by Intel HDA DMA (`ostd::bus::intel_hda`).
 
 use super::devfs_sysfs::invalidate_hwmon_cache;
+use ostd::bus::intel_hda::PlaybackSession;
+
+pub type DspSession = ostd::sync::SpinLock<Option<PlaybackSession>>;
 
 pub const PATH_DSP: &str = "/dev/dsp";
 
@@ -20,6 +23,10 @@ pub const FIPSOS_IOCTL_AUDIO_GET_VOL: u64 = 0xC010_5013;
 pub const FIPSOS_IOCTL_AUDIO_SET_VOL: u64 = 0xC010_5014;
 /// Sets deterministic PCM mixer mute (`0|1`).
 pub const FIPSOS_IOCTL_AUDIO_SET_MUTE: u64 = 0xC010_5015;
+/// Output backlog in 48 kHz stereo frames for a writable /dev/dsp.
+pub const DSP_IOCTL_OUTPUT_DELAY: u64 = 0xC010_5016;
+/// Keep the DMA timeline alive across producer scheduling gaps until pause/close.
+pub const DSP_IOCTL_OUTPUT_ACTIVE: u64 = 0xC010_5017;
 
 /// Returns `"PLAYED"`, `"READY"`, or `"OFF"` reflecting real Intel HDA PCM hardware state.
 pub fn hda_status_label() -> &'static str {
@@ -42,7 +49,7 @@ pub fn hda_hwmon_summary() -> alloc::string::String {
     let state = hda_status_label();
     let (vol, muted) = ostd::bus::intel_hda::mixer_state();
     alloc::format!(
-        "{} (48000Hz S16LE 2ch, vol={}%, mute={}, DAC={}, PinOut={}, frames={}, LPIB={}) MSI_IRQs={} DMA_Bytes={}",
+        "{} (48000Hz S16LE 2ch, vol={}%, mute={}, DAC={}, PinOut={}, frames={}, LPIB={}) MSI_IRQs={} DMA_Bytes={} OSD0_Starts={} OSD0_Resets={} OSD0_Writes={} OSD0_RUN={}",
         state,
         vol,
         if muted { "ON" } else { "OFF" },
@@ -50,7 +57,8 @@ pub fn hda_hwmon_summary() -> alloc::string::String {
         info.pin_nid,
         info.frames_played,
         info.last_lpib,
-        ostd::bus::intel_hda::msi_irq_count(), info.frames_played.saturating_mul(4)
+        ostd::bus::intel_hda::msi_irq_count(), info.frames_played.saturating_mul(4),
+        info.streams_played, info.output_resets, info.output_writes, u8::from(info.output_running)
     )
 }
 
@@ -97,6 +105,8 @@ pub fn is_dsp_ioctl(request: u64) -> bool {
         DSP_IOCTL_GET_STATUS
             | DSP_IOCTL_PLAY_TONE
             | DSP_IOCTL_SET_RATE
+            | DSP_IOCTL_OUTPUT_DELAY
+            | DSP_IOCTL_OUTPUT_ACTIVE
             | FIPSOS_IOCTL_AUDIO_GET_VOL
             | FIPSOS_IOCTL_AUDIO_SET_VOL
             | FIPSOS_IOCTL_AUDIO_SET_MUTE
@@ -104,9 +114,10 @@ pub fn is_dsp_ioctl(request: u64) -> bool {
 }
 
 /// Handles `/dev/dsp` ioctls (`DSP_IOCTL_*`, `FIPSOS_IOCTL_AUDIO_*`).
-pub fn ioctl_dsp(request: u64, arg: u64) -> Result<u64, i64> {
+pub fn ioctl_dsp(request: u64, arg: u64, session: Option<&DspSession>) -> Result<u64, i64> {
     if crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0
-        && !matches!(request, DSP_IOCTL_GET_STATUS | DSP_IOCTL_SET_RATE)
+        && !matches!(request, DSP_IOCTL_GET_STATUS | DSP_IOCTL_SET_RATE | DSP_IOCTL_OUTPUT_DELAY
+            | DSP_IOCTL_OUTPUT_ACTIVE)
     {
         return Err(-13);
     }
@@ -137,6 +148,16 @@ pub fn ioctl_dsp(request: u64, arg: u64) -> Result<u64, i64> {
     let info = ostd::bus::intel_hda::info();
     if !info.present || info.oss == 0 { return Err(-19); }
     match request {
+        DSP_IOCTL_OUTPUT_ACTIVE => {
+            let mut playing = session.ok_or(-9i64)?.lock();
+            match arg {
+                0 => *playing = None,
+                1 => { playing.get_or_insert_with(PlaybackSession::begin); }
+                _ => return Err(-22),
+            }
+            Ok(0)
+        }
+        DSP_IOCTL_OUTPUT_DELAY => ostd::bus::intel_hda_pcm::output_delay().map(|n| n as u64),
         DSP_IOCTL_GET_STATUS => {
             if arg == 0 {
                 return Err(-14); // -EFAULT
