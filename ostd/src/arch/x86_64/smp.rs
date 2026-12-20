@@ -436,18 +436,34 @@ pub fn acknowledge_lapic_eoi() {
 
 /// Sends a Fixed hardware IPI to all online remote cores (excluding self) via x2APIC or xAPIC.
 pub fn send_ipi_all_excluding_self(vector: u8) -> bool {
-    if X2APIC_ACTIVE.load(Ordering::Acquire) {
-        let cmd: u64 = (0b11u64 << 18) | (1u64 << 14) | u64::from(vector);
-        // SAFETY: x2APIC ICR MSR 0x830 issues IPIs atomically in a single 64-bit wrmsr.
-        unsafe { wrmsr(X2APIC_MSR_ICR, cmd) };
+    send_fixed_ipi(0, (0b11 << 18) | (1 << 14) | u32::from(vector))
+}
+
+/// Physical destination, no shorthand. Limine IDs need not equal CPU indices.
+pub(crate) fn send_ipi_to_cpu(cpu_idx: usize, vector: u8) -> bool {
+    let Some(entry) = AP_LAPIC_MAP.get(cpu_idx) else {
+        return false;
+    };
+    let lapic_id = entry.load(Ordering::Acquire);
+    if lapic_id == u32::MAX || !crate::scheduler::is_ap_online(cpu_idx as u32) {
+        return false;
+    }
+    send_fixed_ipi(lapic_id, (1 << 14) | u32::from(vector))
+}
+
+fn send_fixed_ipi(lapic_id: u32, cmd: u32) -> bool {
+    if is_x2apic_active() {
+        // SAFETY: x2APIC ICR issues the entire command in a single WRMSR.
+        unsafe { wrmsr(X2APIC_MSR_ICR, (u64::from(lapic_id) << 32) | u64::from(cmd)) };
         return true;
     }
     let base = LAPIC_VIRT.load(Ordering::Acquire);
-    if base == 0 {
+    if base == 0 || lapic_id >= 0xff {
         return false;
     }
-    // SAFETY: Accessing mapped xAPIC ICR registers (0x300/0x310) in Ring 0.
-    unsafe {
+    // Serialize both ICR halves against nested IPIs (including TLB shootdowns).
+    // SAFETY: local xAPIC MMIO mapping initialized by the BSP.
+    super::without_interrupts(|| unsafe {
         let icr_lo = (base + 0x300) as *mut u32;
         let icr_hi = (base + 0x310) as *mut u32;
         let dl = crate::time::tsc_deadline_ms(1);
@@ -457,11 +473,10 @@ pub fn send_ipi_all_excluding_self(vector: u8) -> bool {
             }
             core::hint::spin_loop();
         }
-        core::ptr::write_volatile(icr_hi, 0);
-        let cmd = (0b11u32 << 18) | (1u32 << 14) | (vector as u32);
+        core::ptr::write_volatile(icr_hi, lapic_id << 24);
         core::ptr::write_volatile(icr_lo, cmd);
-    }
-    true
+        true
+    })
 }
 
 /// Enables the AP Local APIC Timer in periodic mode on IDT vector `0x40` using the BSP-calibrated count.

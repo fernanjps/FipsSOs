@@ -320,7 +320,7 @@ pub fn release_vfork_parent(child_slot: u64) {
         wake_vfork_parent_locked(&mut table, idx)
     };
     if woke {
-        let _ = crate::arch::smp::send_ipi_all_excluding_self(crate::arch::idt::RESCHED_IPI_VECTOR as u8);
+        super::kick_one_idle_cpu();
     }
 }
 
@@ -566,7 +566,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
     super::terminal_exit::deliver_exit_hangups();
     free_reaped_cr3s(freed_cr3s);
     if wake_waiters {
-        let _ = crate::arch::smp::send_ipi_all_excluding_self(crate::arch::idt::RESCHED_IPI_VECTOR as u8);
+        super::kick_one_idle_cpu();
     }
     res
 }

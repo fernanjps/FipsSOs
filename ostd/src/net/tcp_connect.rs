@@ -5,7 +5,7 @@ use super::tcp_client::{
     generate_isn, next_ephemeral_port, service_tcp_timers, TcpConnection, TcpState,
     EPHEMERAL_END, EPHEMERAL_START, TCP_FLAG_SYN, TCP_REGISTRY,
 };
-use super::tcp_io::transmit_raw_frame;
+use super::tcp_io::Advertisement;
 use super::tcp_proto::{encode_syn_options, TCP_LOCAL_MSS, TCP_LOCAL_WSCALE};
 
 fn build_syn_frame(conn: &TcpConnection, out: &mut [u8; 128]) -> usize {
@@ -31,7 +31,7 @@ fn build_syn_frame(conn: &TcpConnection, out: &mut [u8; 128]) -> usize {
 /// Advances any in-progress non-blocking `SynSent` handshake (NIC RX drain, SYN retransmit, timeout).
 pub(super) fn advance_syn_sent(socket_id: u64) {
     let _ = super::rx_dispatch::drain_nic_frames(16);
-    let mut syn_pkt: Option<([u8; 128], usize)> = None;
+    let mut syn_pkt = None;
     let mut timed_out = false;
     {
         let mut registry = TCP_REGISTRY.lock();
@@ -47,12 +47,12 @@ pub(super) fn advance_syn_sent(socket_id: u64) {
         } else if conn.syn_next_tx_tsc != 0 && crate::time::tsc_expired(conn.syn_next_tx_tsc) {
             let mut frame = [0u8; 128];
             let len = build_syn_frame(conn, &mut frame);
-            syn_pkt = Some((frame, len));
+            syn_pkt = Some((frame, len, Advertisement::new(conn)));
             conn.syn_next_tx_tsc = crate::time::tsc_deadline_ms(600);
         }
     }
-    if let Some((frame, len)) = syn_pkt {
-        let _ = transmit_raw_frame(&frame[..len]);
+    if let Some((frame, len, window)) = syn_pkt {
+        window.send(&frame[..len]);
     }
     if timed_out {
         crate::scheduler::wake_io_waiters();
@@ -98,7 +98,7 @@ pub fn connect_with_mode(
     let next_syn = crate::time::tsc_deadline_ms(600);
 
     let mut syn_frame = [0u8; 128];
-    let (local_port, isn, syn_len) = {
+    let (local_port, isn, syn_len, window) = {
         let _ports = super::tcp_server::PORT_ASSIGNMENT.lock();
         let candidate = TCP_REGISTRY.lock().get(&socket_id).map(|conn| conn.local_port);
         let mut candidate = match candidate {
@@ -156,7 +156,7 @@ pub fn connect_with_mode(
                     conn.ooo.clear();
                     conn.tx.clear();
                     let flen = build_syn_frame(conn, &mut syn_frame);
-                    assigned = Some((candidate, isn, flen));
+                    assigned = Some((candidate, isn, flen, Advertisement::new(conn)));
                     break;
                 }
             }
@@ -166,7 +166,7 @@ pub fn connect_with_mode(
         assigned.ok_or(-99i64)? // -EADDRNOTAVAIL
     };
 
-    let _ = transmit_raw_frame(&syn_frame[..syn_len]);
+    window.send(&syn_frame[..syn_len]);
 
     // Nonblocking browsers open many connections. Leave the UART off
     // that hot path, even though the registry and NIC locks are released.

@@ -56,6 +56,7 @@ static void test_firefox_config_helpers(void) {
     assert(strstr(user_js, "media.cubeb.sandbox") != NULL);
     assert(strstr(user_js, "toolkit.telemetry.enabled") != NULL);
     assert(strstr(user_js, "network.http.http3.enable\", false") != NULL);
+    assert(strstr(user_js, "media.av1.enabled\", false") != NULL);
     assert(strstr(user_js, "network.captive-portal-service.enabled\", false") != NULL);
     assert(strstr(user_js, "toolkit.telemetry.unified\", false") != NULL);
 

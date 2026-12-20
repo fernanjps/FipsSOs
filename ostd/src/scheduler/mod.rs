@@ -34,6 +34,7 @@ pub mod slots;
 mod terminal_exit;
 pub use terminal_exit::{register_terminal_exit_hooks, TerminalExitHooks};
 pub(crate) use terminal_exit::finish_foreground_exit;
+mod idle_mask;
 pub mod smp_idle;
 pub mod telemetry;
 
@@ -395,7 +396,7 @@ pub fn on_exit_child(exit_rip: u64, wait_status: i32) -> (u64, u64) {
     drop(table);
     terminal_exit::deliver_exit_hangups();
     if wake_io {
-        let _ = crate::arch::smp::send_ipi_all_excluding_self(crate::arch::idt::RESCHED_IPI_VECTOR as u8);
+        kick_one_idle_cpu();
     }
     (prev_slot, resumed_parent)
 }

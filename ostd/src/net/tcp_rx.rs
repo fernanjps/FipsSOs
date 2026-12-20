@@ -7,7 +7,7 @@ use super::tcp_client::{
     tcp_now_ms, TcpConnection, TcpState, CLOSING_TIMEOUT_MS, TCP_FLAG_ACK, TCP_FLAG_FIN,
     TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_REGISTRY, TIME_WAIT_MS,
 };
-use super::tcp_io::transmit_raw_frame;
+use super::tcp_io::{Ack, Advertisement};
 use super::tcp_proto::{
     seq_ge, seq_gt, seq_lt, AckAction, TCP_DEFAULT_MSS, TCP_LOCAL_WSCALE,
 };
@@ -233,8 +233,8 @@ fn receive_segment(conn: &mut TcpConnection, segment: &TcpSegment<'_>, now_ms: u
 /// Dispatches a validated segment to its exact local and remote IPv4/port tuple.
 pub(super) fn feed_client_segment(segment: &TcpSegment<'_>) -> bool {
     let now_ms = tcp_now_ms();
-    let mut ack_pkt: Option<([u8; 64], usize)> = None;
-    let mut retx_pkt: Option<Vec<u8>> = None;
+    let mut ack_pkt = None;
+    let mut retx_pkt = None;
     let woke;
     {
         let mut registry = TCP_REGISTRY.lock();
@@ -244,37 +244,20 @@ pub(super) fn feed_client_segment(segment: &TcpSegment<'_>) -> bool {
         let outcome = receive_segment(conn, segment, now_ms);
         woke = outcome.woke;
         if outcome.fast_retx {
-            retx_pkt = build_head_retx_frame(conn);
+            retx_pkt = build_head_retx_frame(conn).map(|pkt| (Advertisement::new(conn), pkt));
         }
         if outcome.send_ack {
-            let win = conn.advertised_window_raw();
-            conn.window_closed = win == 0;
-            let mut frame = [0u8; 64];
-            let len = build_tcp_frame(
-                conn.local_mac,
-                conn.remote_mac,
-                conn.local_ip,
-                conn.remote_ip,
-                conn.local_port,
-                conn.remote_port,
-                conn.snd_nxt,
-                conn.rcv_nxt,
-                TCP_FLAG_ACK,
-                win,
-                &[],
-                &mut frame,
-            );
-            ack_pkt = Some((frame, len));
+            ack_pkt = Some(Ack::new(conn));
         }
         if conn.state == TcpState::Closed && conn.user_closed {
             registry.remove(&sid);
         }
     }
-    if let Some(pkt) = retx_pkt {
-        let _ = transmit_raw_frame(&pkt);
+    if let Some((window, pkt)) = retx_pkt {
+        window.send(&pkt);
     }
-    if let Some((frame, len)) = ack_pkt {
-        let _ = transmit_raw_frame(&frame[..len]);
+    if let Some(ack) = ack_pkt {
+        ack.send();
     }
     if woke {
         crate::scheduler::wake_io_waiters();

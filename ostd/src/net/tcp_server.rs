@@ -396,7 +396,7 @@ pub(super) fn feed_listener_segment(
     }
 
     if let Some((frame, len)) = reply_pkt {
-        let _ = transmit_raw_frame(&frame[..len]);
+        let _ = transmit_raw_frame(&frame[..len], None);
     }
     if accepted_feed {
         let _ = super::tcp_rx::feed_client_segment(segment);

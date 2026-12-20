@@ -8,12 +8,12 @@ use super::tcp_client::{
     tcp_now_ms, TcpConnection, TcpState, CLOSING_TIMEOUT_MS, TCP_FLAG_ACK, TCP_FLAG_FIN,
     TCP_FLAG_PSH, TCP_REGISTRY,
 };
-use super::tcp_io::transmit_raw_frame;
+use super::tcp_io::{Ack, Advertisement};
 use super::tcp_proto::RtoAction;
 
 const MAX_ORPHAN_SOCKETS: usize = 64;
 
-fn prepare_fin(conn: &mut TcpConnection, now_ms: u64) -> Option<([u8; 64], usize)> {
+fn prepare_fin(conn: &mut TcpConnection, now_ms: u64) -> Option<([u8; 64], usize, Advertisement)> {
     let mut frame = [0u8; 64];
     let seq = conn.snd_nxt;
     let len = build_tcp_frame(
@@ -42,7 +42,7 @@ fn prepare_fin(conn: &mut TcpConnection, now_ms: u64) -> Option<([u8; 64], usize
         other => other,
     };
     conn.bump_tx_epoch();
-    Some((frame, len))
+    Some((frame, len, Advertisement::new(conn)))
 }
 
 pub(super) fn shutdown(socket_id: u64, read: bool, write: bool) -> Result<(), i64> {
@@ -71,8 +71,8 @@ pub(super) fn shutdown(socket_id: u64, read: bool, write: bool) -> Result<(), i6
         }
         pkt
     };
-    if let Some((frame, len)) = fin_pkt {
-        let _ = transmit_raw_frame(&frame[..len]); // queued for RTO
+    if let Some((frame, len, window)) = fin_pkt {
+        window.send(&frame[..len]); // queued for RTO
     }
     crate::scheduler::wake_io_waiters();
     Ok(())
@@ -123,8 +123,8 @@ pub(super) fn close_transport(socket_id: u64) {
             return;
         }
     };
-    if let Some((frame, len)) = fin_pkt {
-        let _ = transmit_raw_frame(&frame[..len]);
+    if let Some((frame, len, window)) = fin_pkt {
+        window.send(&frame[..len]);
     }
     reap_connections();
 }
@@ -171,13 +171,19 @@ pub(super) fn reap_connections() {
 /// Services RFC 6298 RTO timers and `TIME_WAIT` timeouts across active connections.
 pub fn service_tcp_timers() {
     let now_ms = tcp_now_ms();
-    let mut retx_frames: Vec<Vec<u8>> = Vec::new();
+    let mut retx_frames = Vec::new();
+    let mut update = None;
     let mut woke_any = false;
     {
         let Some(mut registry) = TCP_REGISTRY.try_lock() else {
             return;
         };
         for conn in registry.values_mut() {
+            // Retry a failed enqueue or a small window that reached the NIC
+            // concurrently with recv(). Bound retries to one ACK per pass.
+            if update.is_none() && conn.window_update_due() {
+                update = Some(Ack::new(conn));
+            }
             if conn.state == TcpState::TimeWait && now_ms >= conn.close_deadline_ms {
                 conn.state = TcpState::Closed;
                 conn.bump_rx_epoch();
@@ -225,7 +231,7 @@ pub fn service_tcp_timers() {
                             );
                             frame.truncate(len);
                             if retx_frames.try_reserve(1).is_ok() {
-                                retx_frames.push(frame);
+                                retx_frames.push((Advertisement::new(conn), frame));
                             }
                         }
                     }
@@ -233,8 +239,11 @@ pub fn service_tcp_timers() {
             }
         }
     }
-    for frame in retx_frames {
-        let _ = transmit_raw_frame(&frame);
+    if let Some(ack) = update {
+        ack.send();
+    }
+    for (window, frame) in retx_frames {
+        window.send(&frame);
     }
     reap_connections();
     if woke_any {

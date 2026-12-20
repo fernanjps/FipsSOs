@@ -283,7 +283,7 @@ def parse_used_frames(qmp: base.QmpClient) -> int:
     return int(m.group(1))
 
 
-def launch_qemu(cpu="EPYC,+hypervisor,+avx2"):
+def launch_qemu(cpu="EPYC,+hypervisor,+avx2", *, smp=2, headless=False):
     if os.path.exists(SERIAL_LOG):
         os.remove(SERIAL_LOG)
     base.DISK_PATH = DISK_PATH
@@ -293,7 +293,8 @@ def launch_qemu(cpu="EPYC,+hypervisor,+avx2"):
         "qemu-system-x86_64",
         "-M", "q35",
         "-cpu", cpu,
-        "-smp", "2",
+        "-smp", str(smp),
+        *(["-display", "none"] if headless else []),
         "-m", "2048M",
         "-no-reboot",
         "-no-shutdown",

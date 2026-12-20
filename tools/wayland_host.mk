@@ -12,6 +12,8 @@ v103_host_san:
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/test_v103_host
 	rustc --edition=2021 -D warnings --test test_v103_host.rs -o build/test_v103_rust
 	build/test_v103_rust
+	rustc --edition=2021 -D warnings --test test_v1032_host.rs -o build/test_v1032_host
+	build/test_v1032_host
 
 v102_host_san:
 	mkdir -p $(BUILD_DIR)

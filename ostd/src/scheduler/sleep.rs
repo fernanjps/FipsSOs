@@ -7,9 +7,8 @@ use super::{
 };
 use crate::arch::{
     fpu::FpuState,
-    idt::{timer_ticks, RESCHED_IPI_VECTOR},
+    idt::timer_ticks,
     sigframe::UserCpuContext,
-    smp::send_ipi_all_excluding_self,
     syscall::TrapFrame,
 };
 use crate::sync::SpinLock;
@@ -327,7 +326,7 @@ pub(super) fn wake_io_waiters_locked(table: &mut [ProcessSlotDescriptor]) -> boo
 pub fn wake_io_waiters() {
     let woke = wake_io_waiters_locked(&mut *SCHEDULER_LOCK.lock());
     if woke {
-        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+        super::kick_one_idle_cpu();
     }
 }
 

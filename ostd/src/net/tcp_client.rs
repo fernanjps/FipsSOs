@@ -1,7 +1,8 @@
 //! FipSOs Ring 0 TCP State Machine & Socket Registry (`ostd::net::tcp_client`).
 
 use alloc::collections::{BTreeMap, VecDeque};
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
 use super::arp_ipv4::TcpSegment;
@@ -57,7 +58,8 @@ pub struct TcpConnection {
     pub(super) rst_received: bool,
     pub(super) last_error: i32,
     pub(super) rcv_timeout_ms: u64,
-    pub(super) window_closed: bool,
+    /// Bytes advertised at the last successful DMA enqueue, including piggyback ACKs.
+    pub(super) last_advertised_wnd: Arc<AtomicU32>,
     pub(super) read_shutdown: bool,
     pub(super) write_shutdown: bool,
     pub(super) user_closed: bool,
@@ -96,6 +98,17 @@ impl TcpConnection {
     #[inline]
     pub(super) fn rcv_window_bytes(&self) -> u32 {
         u32::from(self.advertised_window_raw()) << self.rcv_wscale
+    }
+
+    pub(super) fn window_update_due(&self) -> bool {
+        if !matches!(self.state, TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2) {
+            return false;
+        }
+        let last = self.last_advertised_wnd.load(Ordering::Acquire);
+        let current = self.rcv_window_bytes();
+        let mss = u32::from(super::tcp_proto::TCP_LOCAL_MSS);
+        (last < mss && current >= 2 * mss)
+            || current.saturating_sub(last) >= (self.rx_capacity() / 2) as u32
     }
 
     #[inline]
@@ -237,7 +250,7 @@ pub fn create_socket() -> Result<u64, i64> {
         rst_received: false,
         last_error: 0,
         rcv_timeout_ms: 15_000,
-        window_closed: false,
+        last_advertised_wnd: Arc::new(AtomicU32::new(u16::MAX.into())),
         read_shutdown: false,
         write_shutdown: false,
         user_closed: false,
@@ -293,7 +306,7 @@ pub(super) fn insert_accepted_connection(
         rst_received: false,
         last_error: 0,
         rcv_timeout_ms: 15_000,
-        window_closed: false,
+        last_advertised_wnd: Arc::new(AtomicU32::new(u16::MAX.into())),
         read_shutdown: false,
         write_shutdown: false,
         user_closed: false,

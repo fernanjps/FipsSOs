@@ -306,10 +306,12 @@ extern "C" fn __rust_tlb_shootdown_handler(_frame: &InterruptStackFrame) {
 #[no_mangle]
 extern "C" fn __rust_resched_ipi_handler(tf: &mut IrqTrapFrame, _fpu_bytes: *mut u8) -> u64 {
     let _irq = crate::sync::IrqDepthGuard::enter();
+    let cpu = super::current_cpu_index();
+    crate::scheduler::on_resched_ipi(cpu);
     RESCHED_IPI_IRQS.fetch_add(1, Ordering::Relaxed);
     super::smp::acknowledge_lapic_eoi();
     if (tf.cs & 0b11) == 3 {
-        let cur_slot = crate::scheduler::active_slot_on(super::current_cpu_index());
+        let cur_slot = crate::scheduler::active_slot_on(cpu);
         return u64::from(crate::scheduler::reap::needs_user_exit_work(cur_slot));
     }
     0

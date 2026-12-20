@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
 
+const LOOPBACK_RX_CAP: usize = 128 * 1024;
 static LOOPBACK_TX_PACKETS: AtomicU64 = AtomicU64::new(0);
 static LOOPBACK_RX_PACKETS: AtomicU64 = AtomicU64::new(0);
 static LOOPBACK_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -146,7 +147,7 @@ pub fn tcp_send(sid: u64, data: &[u8]) -> Result<usize, i64> {
     let peer = streams.get_mut(&peer_sid).ok_or(-32i64)?;
     let mut sent = data.len();
     if !peer.read_shutdown {
-        let room = super::tcp_proto::TCP_RX_BUF_CAP_SCALED.saturating_sub(peer.rx_buf.len());
+        let room = LOOPBACK_RX_CAP.saturating_sub(peer.rx_buf.len());
         sent = sent.min(room);
         if sent == 0 { return Ok(0); }
         peer.rx_buf.try_reserve(sent).map_err(|_| -12i64)?;
@@ -308,7 +309,7 @@ pub fn tcp_poll_readiness(sid: u64) -> (u32, [u64; 2]) {
         ev |= 0x0001; // POLLIN
     }
     if !end.peer_closed && !end.write_shutdown && streams.get(&end.peer_sid)
-        .is_some_and(|p| p.read_shutdown || p.rx_buf.len() < super::tcp_proto::TCP_RX_BUF_CAP_SCALED) {
+        .is_some_and(|p| p.read_shutdown || p.rx_buf.len() < LOOPBACK_RX_CAP) {
         ev |= 0x0004; // POLLOUT
     } else if end.peer_closed {
         ev |= 0x0010; // POLLHUP

@@ -1,16 +1,69 @@
 //! Blocking and Non-Blocking TCP Stream Read/Write I/O (`ostd::net::tcp_io`).
 
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, Ordering};
 use super::arp_ipv4::build_tcp_frame;
-use super::tcp_client::{TcpState, TCP_FLAG_ACK, TCP_REGISTRY};
+use super::tcp_client::{TcpConnection, TcpState, TCP_FLAG_ACK, TCP_REGISTRY};
 use super::NET_STACK;
 
 /// Transmits a pre-built raw Ethernet frame while holding `NET_STACK` ONLY for the DMA enqueue.
 #[inline]
-pub(super) fn transmit_raw_frame(frame: &[u8]) -> bool {
-    if frame.is_empty() {
+pub(super) fn transmit_raw_frame(frame: &[u8], window: Option<Advertisement>) -> bool {
+    let mut stack = NET_STACK.lock();
+    if frame.is_empty() || !stack.nic.transmit_frame(frame) {
         return false;
     }
-    NET_STACK.lock().nic.transmit_frame(frame)
+    if let Some(window) = window {
+        window.last.store(window.bytes, Ordering::Release);
+    }
+    true
+}
+
+/// Snapshot with the frame under TCP_REGISTRY. Commit under NET_STACK in
+/// actual NIC enqueue order, without ever nesting the two locks.
+pub(super) struct Advertisement {
+    last: Arc<AtomicU32>,
+    bytes: u32,
+}
+
+impl Advertisement {
+    pub(super) fn new(conn: &TcpConnection) -> Self {
+        Self {
+            last: conn.last_advertised_wnd.clone(),
+            // The SYN window is never scaled, including a reconnect.
+            bytes: if conn.state == TcpState::SynSent {
+                u32::from(u16::MAX)
+            } else {
+                conn.rcv_window_bytes()
+            },
+        }
+    }
+
+    pub(super) fn send(self, frame: &[u8]) -> bool {
+        transmit_raw_frame(frame, Some(self))
+    }
+}
+
+pub(super) struct Ack {
+    frame: [u8; 64],
+    len: usize,
+    window: Advertisement,
+}
+
+impl Ack {
+    pub(super) fn new(conn: &TcpConnection) -> Self {
+        let mut frame = [0; 64];
+        let len = build_tcp_frame(
+            conn.local_mac, conn.remote_mac, conn.local_ip, conn.remote_ip,
+            conn.local_port, conn.remote_port, conn.snd_nxt, conn.rcv_nxt,
+            TCP_FLAG_ACK, conn.advertised_window_raw(), &[], &mut frame,
+        );
+        Self { frame, len, window: Advertisement::new(conn) }
+    }
+
+    pub(super) fn send(self) {
+        self.window.send(&self.frame[..self.len]);
+    }
 }
 
 /// Transmits payload data over an established TCP connection (loopback or wire DMA).
@@ -81,46 +134,20 @@ fn recv_inner(socket_id: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Res
     };
     let mut drained_once = false;
     loop {
-        let mut window_ack: Option<([u8; 64], usize)> = None;
+        let mut window_ack = None;
         let res = {
             let mut registry = TCP_REGISTRY.lock();
             let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
             if !conn.rx_buffer.is_empty() {
                 let to_copy = core::cmp::min(out.len(), conn.rx_buffer.len());
-                if peek {
-                    for (slot, b) in out.iter_mut().zip(conn.rx_buffer.iter().copied()).take(to_copy)
-                    {
-                        *slot = b;
-                    }
-                } else {
-                    for slot in out.iter_mut().take(to_copy) {
-                        *slot = conn.rx_buffer.pop_front().unwrap();
-                    }
-                    let win = conn.advertised_window_raw();
-                    if conn.window_closed
-                        && win > 0
-                        && matches!(
-                            conn.state,
-                            TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
-                        )
-                    {
-                        conn.window_closed = false;
-                        let mut ack = [0u8; 64];
-                        let len = build_tcp_frame(
-                            conn.local_mac,
-                            conn.remote_mac,
-                            conn.local_ip,
-                            conn.remote_ip,
-                            conn.local_port,
-                            conn.remote_port,
-                            conn.snd_nxt,
-                            conn.rcv_nxt,
-                            TCP_FLAG_ACK,
-                            win,
-                            &[],
-                            &mut ack,
-                        );
-                        window_ack = Some((ack, len));
+                let (a, b) = conn.rx_buffer.as_slices();
+                let first = a.len().min(to_copy);
+                out[..first].copy_from_slice(&a[..first]);
+                out[first..to_copy].copy_from_slice(&b[..to_copy - first]);
+                if !peek {
+                    conn.rx_buffer.drain(..to_copy);
+                    if conn.window_update_due() {
+                        window_ack = Some(Ack::new(conn));
                     }
                 }
                 Some(Ok(to_copy))
@@ -136,8 +163,8 @@ fn recv_inner(socket_id: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Res
                 None
             }
         };
-        if let Some((ack, len)) = window_ack {
-            let _ = transmit_raw_frame(&ack[..len]);
+        if let Some(ack) = window_ack {
+            ack.send();
         }
         if let Some(r) = res {
             return r;

@@ -3,7 +3,7 @@
 //! Pops frames from the NIC DMA ring under a brief `RX_DISPATCH` lock and dispatches upper
 //! layers + TX responses strictly outside `RX_DISPATCH` with `IF=1` (`L0-25`).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::{IoMutex, SpinLock};
 use super::arp_ipv4::{
@@ -17,6 +17,17 @@ use super::{current_ipv4, NET_STACK};
 
 pub(super) static RX_DISPATCH: SpinLock<()> = SpinLock::new(());
 static RX_DRAIN_ORDER: IoMutex<()> = IoMutex::new(());
+// MSI is edge-triggered. An exhausted budget or a concurrent drain must leave
+// another poll scheduled even if the device never raises a second interrupt.
+static RX_RETRY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn poll_pending() {
+    let retry = RX_RETRY.swap(false, Ordering::AcqRel);
+    if super::hal::take_rx_pending() || retry {
+        drain_nic_frames(super::e1000::RX_RING_LEN);
+    }
+}
+
 static NET_IRQ_WAKEUPS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -75,6 +86,7 @@ fn deliver_udp(frame: &[u8], ip: &Ipv4Packet<'_>) {
 /// and executes upper-layer parsing, TCP state updates, and TX replies outside `RX_DISPATCH` (`IF=1`).
 pub fn drain_nic_frames(max_frames: usize) -> usize {
     let Some(_order) = RX_DRAIN_ORDER.try_lock() else {
+        RX_RETRY.store(true, Ordering::Release);
         return 0;
     };
     super::tcp_server::reap_listeners();
@@ -85,6 +97,7 @@ pub fn drain_nic_frames(max_frames: usize) -> usize {
     for _ in 0..max_frames {
         let popped = {
             let Some(_dispatch) = RX_DISPATCH.try_lock() else {
+                RX_RETRY.store(true, Ordering::Release);
                 break;
             };
             let mut guard = NET_STACK.lock();
@@ -105,6 +118,9 @@ pub fn drain_nic_frames(max_frames: usize) -> usize {
         };
         processed += 1;
         dispatch_frame(&rx_buf[..len], src_mac);
+    }
+    if processed == max_frames && processed != 0 {
+        RX_RETRY.store(true, Ordering::Release);
     }
     processed
 }

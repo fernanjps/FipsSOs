@@ -10,6 +10,38 @@ pub const MAX_CPUS: usize = 64;
 static BOOT_COMPLETE: AtomicBool = AtomicBool::new(false);
 pub(crate) static BSP_IDLE_HLT: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn kick_one_idle_cpu() {
+    super::idle_mask::kick(crate::arch::current_cpu_index(), |cpu| {
+        crate::arch::smp::send_ipi_to_cpu(cpu, crate::arch::idt::RESCHED_IPI_VECTOR as u8)
+    });
+}
+
+pub(crate) fn on_resched_ipi(cpu: usize) {
+    super::idle_mask::acknowledge(cpu);
+}
+
+/// Only workers able to dispatch a task advertise idle (never a sleeping syscall).
+pub(super) fn scheduler_idle_hlt(cpu: usize) -> bool {
+    crate::arch::without_interrupts(|| {
+        super::idle_mask::idle_once(cpu, || {
+            // A contended queue is a reason to retry, never to sleep or spin with IF=0.
+            super::slots::SCHEDULER_LOCK.try_lock().is_none_or(|table| {
+                table.iter().any(|e| super::preempt::slot_runnable_on_cpu(e, cpu))
+            })
+        }, || {
+            if cpu == 0 {
+                BSP_IDLE_HLT.store(true, Ordering::Release);
+            }
+            // SAFETY: IF=0 and no locks held. STI defers delivery through HLT.
+            // Mask again until idle publication is withdrawn and IF restored.
+            unsafe { core::arch::asm!("sti", "hlt", "cli", options(nostack)) };
+            if cpu == 0 {
+                BSP_IDLE_HLT.store(false, Ordering::Release);
+            }
+        })
+    })
+}
+
 /// Suspends Core 0 (BSP) cleanly in `hlt` while marking BSP as idle for live core accounting.
 pub fn bsp_idle_hlt() {
     BSP_IDLE_HLT.store(true, Ordering::Release);
@@ -212,13 +244,12 @@ pub fn ap_worker_loop(cpu_id: u32) -> ! {
             block.idle_ticks.fetch_add(1, Ordering::Relaxed);
             let pause_iters = crate::arch::x86_64::power_battery::idle_pause_iters();
             let hlt_cycles = crate::arch::x86_64::power_battery::idle_hlt_cycles();
-            // SAFETY: Low-power CPU pause and interrupt-enabled halt in Ring 0 (outside all locks).
-            unsafe {
-                for _ in 0..pause_iters {
-                    core::arch::x86_64::_mm_pause();
-                }
-                for _ in 0..hlt_cycles {
-                    core::arch::asm!("sti", "hlt", options(nomem, nostack));
+            for _ in 0..pause_iters {
+                core::arch::x86_64::_mm_pause();
+            }
+            for _ in 0..hlt_cycles {
+                if !scheduler_idle_hlt(idx) {
+                    break;
                 }
             }
         } else {

@@ -18,7 +18,9 @@ pub const TCP_MAX_MSS: u16 = 1460;
 pub const TCP_LOCAL_WSCALE: u8 = 2;
 
 pub const TCP_RX_BUF_CAP_BASE: usize = 65_535;
-pub const TCP_RX_BUF_CAP_SCALED: usize = 131_072;
+// Scale 2 represents up to 262140 bytes. Clamp the empty 256 KiB queue
+// to u16::MAX on the wire. Storage grows lazily as payload arrives.
+pub const TCP_RX_BUF_CAP_SCALED: usize = 256 * 1024;
 
 pub const MAX_OOO_SEGMENTS: usize = 32;
 pub const MAX_OOO_BYTES: usize = 64 * 1024;

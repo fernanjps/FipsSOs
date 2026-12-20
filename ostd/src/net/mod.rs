@@ -66,9 +66,7 @@ pub fn register_bg_net_poll_hook(cb: fn()) {
 pub fn poll_network_and_remote_console() {
     // HID input is delivered before entering the NIC and background-service lock paths.
     crate::bus::usb::xhci::poll_xhci_events();
-    if hal::take_rx_pending() {
-        let _ = rx_dispatch::drain_nic_frames(64);
-    }
+    rx_dispatch::poll_pending();
     tcp_client::service_tcp_timers();
     dhcp::poll_lease_renewal();
     remote_shell::poll_remote_console_tcp();

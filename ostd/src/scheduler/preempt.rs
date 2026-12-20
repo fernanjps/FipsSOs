@@ -3,9 +3,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::fpu::FpuState;
-use crate::arch::idt::RESCHED_IPI_VECTOR;
 use crate::arch::sigframe::{IrqTrapFrame, UserCpuContext};
-use crate::arch::smp::send_ipi_all_excluding_self;
 use crate::arch::syscall::{read_fs_base_raw, write_fs_base_raw, write_user_gs_base_raw, TrapFrame};
 use crate::sync::SpinLock;
 use super::slots::{
@@ -60,7 +58,7 @@ pub struct SpawnExecParams<'a> {
 }
 
 #[inline]
-fn slot_runnable_on_cpu(e: &super::slots::ProcessSlotDescriptor, cpu_id: usize) -> bool {
+pub(super) fn slot_runnable_on_cpu(e: &super::slots::ProcessSlotDescriptor, cpu_id: usize) -> bool {
     if e.state != TaskSlotState::Ready || e.pid == 0 || e.cr3_phys == 0 {
         return false;
     }
@@ -215,7 +213,7 @@ pub fn spawn_smp_clone_task(
         })?;
         child.state = TaskSlotState::Ready;
     }
-    let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+    super::kick_one_idle_cpu();
     Some((slot, tid))
 }
 
@@ -313,7 +311,7 @@ pub fn spawn_smp_exec_task(
         })?;
         child.state = TaskSlotState::Ready;
     }
-    let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+    super::kick_one_idle_cpu();
     Some((slot, pid, caps))
 }
 
@@ -393,6 +391,7 @@ pub(super) fn on_timer_preempt_ring3(
     crate::arch::perf::inc_context_switch();
     super::TOTAL_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
     CPU_CONTROLS[cpu_id].total_switches.fetch_add(1, Ordering::Relaxed);
+    super::idle_mask::acknowledge(cpu_id);
     (true, next_needs)
 }
 

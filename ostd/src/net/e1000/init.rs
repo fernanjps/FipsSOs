@@ -112,7 +112,7 @@ impl E1000Controller {
         self.write_reg(REG_RAL0, ral0);
         self.write_reg(REG_RAH0, rah0);
 
-        // 5. Allocate physical 4 KiB frames for `RxDesc` (64*16=1024 B) & `TxDesc` (32*16=512 B) rings + 2 KiB buffers
+        // 5. Allocate physical 4 KiB frames for `RxDesc` (128*16=2048 B) & `TxDesc` (32*16=512 B) rings + 2 KiB buffers
         let rx_ring_paddr = allocate_frame().expect("Sin frames fisicos para anillo DMA RxDesc e1000");
         let tx_ring_paddr = allocate_frame().expect("Sin frames fisicos para anillo DMA TxDesc e1000");
         self.rx_ring_phys = rx_ring_paddr;

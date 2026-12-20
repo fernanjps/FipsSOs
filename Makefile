@@ -53,6 +53,7 @@ V911_PROBE_ELF := $(BUILD_DIR)/v911_linux_concurrency_probe.elf
 V912_PROBE_ELF := $(BUILD_DIR)/v912_baremetal_ipc_probe.elf
 V913_PROBE_ELF := $(BUILD_DIR)/v913_abi_closure_probe.elf
 V100_PROBE_ELF := $(BUILD_DIR)/v100_ipc_modern_probe.elf
+V1032_PROBE_ELF := $(BUILD_DIR)/v1032_stability_probe.elf
 V102_PROBE_ELF := $(BUILD_DIR)/v102_private_probe.elf
 V101_PROBE_ELF := $(BUILD_DIR)/v101_wayland_client_probe.elf
 WAYLAND_SRCS   := cpp_userland/wayland/wl_clipboard.cpp cpp_userland/wayland/wl_wire.cpp cpp_userland/wayland/wl_server.cpp cpp_userland/wayland/wl_subsurface.cpp cpp_userland/wayland/wl_shm.cpp cpp_userland/wayland/wl_xdg.cpp cpp_userland/wayland/wl_xdg_popup.cpp cpp_userland/wayland/wl_input.cpp
@@ -355,6 +356,7 @@ ifeq ($(WITH_PROBES),1)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v912_baremetal_ipc_probe.c -o $(V912_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v913_abi_closure_probe.c -o $(V913_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v100_ipc_modern_probe.c -o $(V100_PROBE_ELF)
+	$(CC) $(CFLAGS) c_std_userland/v1032_stability_probe.c -o $(V1032_PROBE_ELF)
 	$(CC) $(CFLAGS) c_std_userland/v102_private_probe.c c_std_userland/v1023_ipc.c -o $(V102_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v101_wayland_client_probe.c -o $(V101_PROBE_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -nostdlib c_std_userland/sample_tool.c -o $(SAMPLE_ELF)
@@ -411,15 +413,15 @@ INITRAMFS_PROBE_ENTRIES := bin/avatar_cpp.elf bin/fips_sdk_demo.elf bin/c_std_ap
 	bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf \
 	bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf \
 	bin/v92_media_emu_probe.elf bin/v95_linux_bridge_probe.elf bin/v97_hardening_probe.elf bin/v98_mm_fd_probe.elf \
-	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/v911_linux_concurrency_probe.elf bin/v912_baremetal_ipc_probe.elf bin/v913_abi_closure_probe.elf bin/v100_ipc_modern_probe.elf bin/v101_wayland_client_probe.elf bin/v102_private_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf
+	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/v911_linux_concurrency_probe.elf bin/v912_baremetal_ipc_probe.elf bin/v913_abi_closure_probe.elf bin/v100_ipc_modern_probe.elf bin/v101_wayland_client_probe.elf bin/v102_private_probe.elf bin/v1032_stability_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf
 
 INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES)),$(INITRAMFS_PROBE_ENTRIES),)
 
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.3.1\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.3.1 Framekernel (x86_64 SMP | Wayland Compositor | SCM_RIGHTS | memfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.3.2\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.3.2 Framekernel (x86_64 SMP | Wayland Compositor | SCM_RIGHTS | memfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -484,6 +486,7 @@ ifeq ($(WITH_PROBES),1)
 	cp -v $(V912_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v912_baremetal_ipc_probe.elf
 	cp -v $(V913_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v913_abi_closure_probe.elf
 	cp -v $(V100_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v100_ipc_modern_probe.elf
+	cp -v $(V1032_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v1032_stability_probe.elf
 	cp -v $(V102_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v102_private_probe.elf
 	cp -v $(V101_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v101_wayland_client_probe.elf
 	cp -v $(SAMPLE_ELF) $(INITRAMFS_ROOT)/bin/sample_tool.elf

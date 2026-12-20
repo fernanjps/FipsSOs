@@ -2,9 +2,8 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use crate::arch::idt::{timer_ticks, RESCHED_IPI_VECTOR};
+use crate::arch::idt::timer_ticks;
 use crate::arch::sigframe::{IrqTrapFrame, UserCpuContext};
-use crate::arch::smp::send_ipi_all_excluding_self;
 use crate::arch::syscall::{read_fs_base_raw, write_fs_base_raw, write_user_gs_base_raw};
 use crate::sync::SpinLock;
 use super::preempt::{pick_ready_index, AP_RING3_TASKS_RUN, SLOT_CONTEXTS, SMP_RING3_SWITCHES};
@@ -203,7 +202,7 @@ pub(super) fn terminate_group_locked(
         super::futex::cancel_waiters_for_signal(slot, tid);
     }
     if !peers.is_empty() {
-        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+        super::kick_one_idle_cpu();
     }
 }
 
@@ -240,7 +239,7 @@ pub fn de_thread_for_exec(tgid: u64, except_slot: u64) {
     if peers.is_empty() {
         return;
     }
-    let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+    super::kick_one_idle_cpu();
     let start_ns = crate::time::monotonic_ns();
     loop {
         let alive = {
@@ -304,6 +303,6 @@ pub fn wait_for_bsp_runnable_context() -> (u64, UserCpuContext) {
         if let Some(next) = schedule_next_on_exit(0) {
             return next;
         }
-        super::smp_idle::bsp_idle_hlt();
+        super::smp_idle::scheduler_idle_hlt(0);
     }
 }

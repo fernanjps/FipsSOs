@@ -2,9 +2,7 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use crate::arch::idt::RESCHED_IPI_VECTOR;
 use crate::arch::sigframe::{SA_NODEFER, SA_RESETHAND};
-use crate::arch::smp::send_ipi_all_excluding_self;
 use crate::sync::SpinLock;
 use super::slots::{
     ProcessSlotDescriptor, SigActionSpec, SignalAltStack, TaskSlotState, MAX_PROCESSES,
@@ -444,7 +442,6 @@ fn deliver_to_table_index(
     let is_caught = (table[i].caught_sig_mask & bit) != 0;
     let is_ignored = (table[i].ignored_sig_mask & bit) != 0;
     let state = table[i].state;
-    let assigned_cpu = table[i].assigned_cpu as usize;
 
     if sig != 9 && sig != 19 && is_ignored {
         return Ok(());
@@ -487,7 +484,7 @@ fn deliver_to_table_index(
         }
         drop(table);
         super::futex::cancel_waiters_for_signal(target_slot, tid);
-        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+        super::kick_one_idle_cpu();
         return Ok(());
     }
 
@@ -513,16 +510,13 @@ fn deliver_to_table_index(
             }
         }
     }
-    let need_ipi = woke_signalfd_io
-        || (unblocked
-            && (was_sleeping
-                || (state == TaskSlotState::Running && assigned_cpu != crate::arch::current_cpu_index())));
+    let need_ipi = woke_signalfd_io || (unblocked && was_sleeping);
     drop(table);
 
     if unblocked && state == TaskSlotState::Blocked {
         super::futex::cancel_waiters_for_signal(target_slot, tid);
     } else if need_ipi {
-        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+        super::kick_one_idle_cpu();
     }
     Ok(())
 }

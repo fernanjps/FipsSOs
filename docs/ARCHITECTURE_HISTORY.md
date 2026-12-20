@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.3.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.3.2)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.3.1)
+## 3. Phase History (v6.0 – v10.3.2)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -854,6 +854,13 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 - **Consumo.** `DMA_Bytes` acumula los deltas circulares de `LPIB`, incluido el silencio. El escritor y el temporizador del BSP limpian los tramos consumidos bajo el mismo `IoMutex`. El temporizador solo usa `try_lock` y solicita `RUN=0` tras 300 ms sin escrituras cuando no queda ninguna sesión activa. El productor espera espacio con `wait_irq_epoch` y verifica el cursor incluso sin MSI. La captura conserva su BDL independiente en ISD0.
 - **ALSA.** El productor agrupa hasta 480 frames estéreo S16_LE a 48 kHz y descuenta la cola del dispositivo mediante `DSP_IOCTL_OUTPUT_DELAY`. Con `DSP_IOCTL_OUTPUT_ACTIVE` mantiene la salida entre periodos aunque el planificador demore al productor. La pausa, la parada y el último cierre de la descripción de archivo compartida por `dup` o `fork` liberan la sesión. El ioctl de estado conserva sus 32 bytes y `streams_played` cuenta arranques de OSD0. Sin controladora o DAC activo, la salida devuelve `-ENODEV`.
 - **Verificación.** `make v103_host_san` cubre los cursores, la limpieza tras el consumo y la cola ALSA. `test_v103_daily_driver.py` comprueba el progreso durante 72 escrituras, la parada por inactividad y una segunda ráfaga desde Firefox en QEMU con `intel-hda` y `hda-duplex`. También busca la señal de 440 Hz en el WAV capturado a la salida de QEMU.
+
+### FipSOs v10.3.2 — Despertares SMP y recepción TCP sostenida
+
+- **Planificador.** El BSP y los AP publican su bit en `IDLE_CPU_MASK` con interrupciones desactivadas, comprueban de nuevo la cola y ejecutan `sti; hlt` solo si pueden dormir. Cada aviso reserva como máximo un destino remoto en `RESCHED_PENDING_MASK`. El IPI usa el identificador físico del LAPIC en xAPIC y x2APIC. Con todos los núcleos ocupados, el siguiente cambio de contexto recoge el trabajo. La invalidación de TLB conserva el broadcast.
+- **TCP.** Cada conexión registra en bytes la ventana del último segmento aceptado por la NIC. Una lectura que recupere dos MSS tras anunciar menos de un MSS, o que recupere media capacidad, genera un ACK inmediato. El temporizador vuelve a intentarlo si la cola TX estaba llena. La recepción escalada crece bajo demanda hasta 256 KiB. Con escala 2 se anuncian como máximo 262 140 bytes. El anillo e1000 admite 128 descriptores y el sondeo continúa tras agotar un lote incluso sin otra MSI.
+- **Firefox.** El perfil desactiva AV1 por software y mantiene HTTP/3 desactivado. La ruta de audio Intel HDA conserva el anillo continuo de v10.3.1.
+- **Pruebas.** `make v103_host_san` incluye las carreras de publicación y el drenaje TCP con y sin escala. Con la ISO completa de `make -j4 PROFILE=release iso`, `test_v1032_stability.py` mide las IPIs y los despertares futex en cuatro CPU. El lector comprueba cada byte de 4 MiB en ocho ráfagas y la captura de red permite distinguir la reapertura espontánea de un ACK provocado por una sonda del emisor. La imagen `usb-slim` excluye las sondas de prueba.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

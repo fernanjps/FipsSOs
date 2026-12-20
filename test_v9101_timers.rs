@@ -25,7 +25,9 @@ use tcp_client::{TcpState, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_RST, TCP_REGISTR
 
 thread_local! {
     static NOW: Cell<u64> = const { Cell::new(0) };
-    static SENT: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    pub static TX_FULL: Cell<bool> = const { Cell::new(false) };
+    pub static WAKES: Cell<usize> = const { Cell::new(0) };
+    pub static SENT: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
 // Each host test thread owns a separate registry. Taking the map also detects
@@ -98,6 +100,7 @@ pub mod arch {
 }
 pub mod scheduler {
     pub fn wake_io_waiters() {
+        super::WAKES.set(super::WAKES.get() + 1);
         assert!(super::TCP_REGISTRY.try_lock().is_some());
     }
     pub fn has_pending_fatal_signal() -> bool {
@@ -117,6 +120,7 @@ pub mod hal {
             assert!(super::TCP_REGISTRY.try_lock().is_some());
             let frame = super::arp_ipv4::parse_tcp_segment(bytes).expect("invalid TX");
             assert_eq!(frame.header.flags & super::TCP_FLAG_RST, 0);
+            if super::TX_FULL.get() { return false; }
             super::SENT.with_borrow_mut(|frames| frames.push(bytes.to_vec()));
             true
         }
@@ -215,10 +219,24 @@ fn peer(seq: u32, ack: u32, flags: u8, window: u16) -> Vec<u8> {
     bytes
 }
 
+pub fn last_ack(next: u32) -> u16 {
+    SENT.with_borrow(|frames| {
+        let ack = arp_ipv4::parse_tcp_segment(frames.last().unwrap()).unwrap();
+        assert_eq!(ack.header.flags, tcp_client::TCP_FLAG_ACK);
+        assert_eq!((ack.header.seq_num, ack.header.ack_num), (u32::MAX, next));
+        assert!(ack.payload.is_empty());
+        ack.header.window
+    })
+}
+
 fn accepted() -> u64 {
+    accepted_with_scale(2)
+}
+
+pub fn accepted_with_scale(shift: u8) -> u64 {
     let packet = peer(u32::MAX, u32::MAX, TCP_FLAG_ACK, 4096);
     let segment = arp_ipv4::parse_tcp_segment(&packet).unwrap();
-    tcp_client::insert_accepted_connection(&segment, [4; 6], [2; 6], 1460, 2, 2).unwrap()
+    tcp_client::insert_accepted_connection(&segment, [4; 6], [2; 6], 1460, shift, shift).unwrap()
 }
 
 fn tick(ms: u64) {

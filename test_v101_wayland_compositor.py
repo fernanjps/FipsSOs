@@ -260,7 +260,7 @@ def main() -> int:
     build_alpine_wayland_nvme(NVME_IMG)
 
     ppm_files: list[str] = []
-    proc = v73.launch_qemu("EPYC,+hypervisor,+avx2")
+    proc = v73.launch_qemu("EPYC,+hypervisor,+avx2", smp=4, headless=True)
     qmp = None
     try:
         qmp = base.QmpClient(QMP_PORT)

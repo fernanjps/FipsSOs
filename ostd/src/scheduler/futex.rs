@@ -2,9 +2,7 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use crate::arch::idt::RESCHED_IPI_VECTOR;
 use crate::arch::sigframe::UserCpuContext;
-use crate::arch::smp::send_ipi_all_excluding_self;
 use crate::mm::frame::{deallocate_frame, inc_frame_ref};
 use crate::mm::vm_space::{
     ensure_writable_user_range, lookup_user_leaf_pte_mut, COW_PAGE_LOCK, PTE_ADDR_MASK, PTE_MMIO, PTE_SHARED,
@@ -362,7 +360,7 @@ pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> Result<usize,
 
     if woken > 0 {
         FUTEX_WOKEN_THREADS.fetch_add(woken as u64, Ordering::Relaxed);
-        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+        super::kick_one_idle_cpu();
     }
     Ok(woken)
 }
@@ -512,7 +510,7 @@ pub fn futex_requeue(
 
     if woken > 0 {
         FUTEX_WOKEN_THREADS.fetch_add(woken as u64, Ordering::Relaxed);
-        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+        super::kick_one_idle_cpu();
     }
     Ok(total)
 }
@@ -579,7 +577,7 @@ pub fn wake_expired_waiters(_now_tick: u64) {
 
     if woken > 0 {
         FUTEX_WOKEN_THREADS.fetch_add(woken as u64, Ordering::Relaxed);
-        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+        super::kick_one_idle_cpu();
     }
 }
 
@@ -625,7 +623,7 @@ pub(super) fn cancel_waiters_for_signal(slot: u64, tid: u64) {
     }
     drop(dropped);
     if woken {
-        let _ = send_ipi_all_excluding_self(RESCHED_IPI_VECTOR as u8);
+        super::kick_one_idle_cpu();
     }
 }
 

@@ -15,8 +15,9 @@ pub(super) static E1000_RX_PENDING: core::sync::atomic::AtomicBool =
 /// Size of the Intel `e1000`/`e1000e` `BAR0` MMIO register aperture (128 KiB).
 pub const E1000_MMIO_SIZE: usize = 128 * 1024;
 
-/// Number of descriptors per hardware ring (`64 * 16 B = 1024 B`, `32 * 16 B = 512 B`, multiple of 128 B).
-pub const RX_RING_LEN: usize = 64;
+/// Number of descriptors per hardware ring (`128 * 16 B = 2048 B`, `32 * 16 B = 512 B`, multiple of 128 B).
+pub const RX_RING_LEN: usize = 128;
+const _: () = assert!(RX_RING_LEN * core::mem::size_of::<E1000RxDesc>() <= 4096);
 pub const TX_RING_LEN: usize = 32;
 
 /// Size of each DMA packet buffer (`2048 B`, matching `RCTL.BSIZE = 00b`).

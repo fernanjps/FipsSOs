@@ -4,7 +4,7 @@ use super::arp_ipv4::build_tcp_frame;
 use super::tcp_client::{
     tcp_now_ms, TcpConnection, TcpState, TCP_FLAG_ACK, TCP_FLAG_PSH, TCP_REGISTRY,
 };
-use super::tcp_io::transmit_raw_frame;
+use super::tcp_io::Advertisement;
 
 /// TCP payload ceiling for Ethernet/IPv4 (1460-byte standard MSS; `TCP_SERVER_MSS` preserved for compat).
 pub const TCP_SERVER_MSS: usize = 1460;
@@ -53,7 +53,7 @@ pub fn send_segment_windowed(socket_id: u64, data: &[u8]) -> Result<usize, i64> 
 
     let now_ms = tcp_now_ms();
     let mut frame = [0u8; 54 + TCP_SERVER_MSS];
-    let (frame_len, payload_len) = {
+    let (frame_len, payload_len, window) = {
         let mut registry = TCP_REGISTRY.lock();
         let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
         check_write(conn)?;
@@ -68,12 +68,12 @@ pub fn send_segment_windowed(socket_id: u64, data: &[u8]) -> Result<usize, i64> 
         }
         let flen = build_data_frame(conn, seq, &data[..len], &mut frame);
         conn.snd_nxt = conn.snd_nxt.wrapping_add(len as u32);
-        (flen, len)
+        (flen, len, Advertisement::new(conn))
     };
 
     // Transmit outside `TCP_REGISTRY`. Even if the NIC TX ring is momentarily saturated,
     // the segment is safely queued in `conn.tx` and will be retransmitted by RTO / Fast Retransmit.
-    let _ = transmit_raw_frame(&frame[..frame_len]);
+    let _ = window.send(&frame[..frame_len]);
     Ok(payload_len)
 }
 
@@ -83,7 +83,7 @@ pub fn retransmit_segment(socket_id: u64, seq: u32, data: &[u8]) -> Result<bool,
         return Ok(false);
     }
     let mut frame = [0u8; 54 + TCP_SERVER_MSS];
-    let frame_len = {
+    let (frame_len, window) = {
         let registry = TCP_REGISTRY.lock();
         let conn = registry.get(&socket_id).ok_or(-9i64)?;
         check_write(conn)?;
@@ -97,9 +97,9 @@ pub fn retransmit_segment(socket_id: u64, seq: u32, data: &[u8]) -> Result<bool,
         if len == 0 {
             return Ok(false);
         }
-        build_data_frame(conn, seq, &data[..len], &mut frame)
+        (build_data_frame(conn, seq, &data[..len], &mut frame), Advertisement::new(conn))
     };
-    Ok(transmit_raw_frame(&frame[..frame_len]))
+    Ok(window.send(&frame[..frame_len]))
 }
 
 fn check_write(conn: &TcpConnection) -> Result<(), i64> {
