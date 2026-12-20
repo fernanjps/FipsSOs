@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.2.3)
+# FipSOs Architecture & Phase History (v0.1 – v10.3.0)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.2.3)
+## 3. Phase History (v6.0 – v10.3.0)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -838,6 +838,14 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 - **Resultados con cuatro CPU.** En VirtualBox con 3.527 MiB útiles, Firefox 160 generó un PNG de 154.733 bytes y lo mostró en dos pestañas Wayland. Tras cerrar con Ctrl+Q y salir del escritorio se recuperaron los 22.537 marcos de partida. El contador acumulado registró 56.783 invalidaciones y cero esperas TLB agotadas. En QEMU se recuperaron los 23.110 marcos iniciales con 4.096 MiB y cierre normal y los 22.896 con 3.264 MiB y SIGKILL. En los tres casos se midieron `UsedFr delta = +0 frames` y `QuarantinedFr = 0`. Las pruebas usan imágenes locales. En una ejecución instrumentada de QEMU también se observó un aborto intermitente al cerrar SQLite (`Sqlite.sys.mjs:239`, salida 139).
 
 ---
+
+### FipSOs v10.3.0 — Firefox, escritorio Wayland y audio Intel HDA
+
+- **SMP.** Cada apertura de `online`, `possible` y `present` consulta los procesadores activos. El contenedor Wayland accede a esas rutas y a `cpuinfo`, `meminfo` y `stat` sin montar todo el sysfs del host.
+- **Wayland.** El compositor transfiere texto por `wl_data_device_manager` v3 con `SCM_RIGHTS`. La copia local para Terminal admite 16 KiB. El botón de maximizar descuenta el dock de 64 píxeles, el marco y los márgenes. Super+L alterna entre la entrada física US y ES. El mapa XKB que recibe el cliente usa símbolos españoles.
+- **Persistencia.** Firefox usa `/root/.mozilla/firefox/fipsos.default`. El lanzador monta `/mnt/ext2/Downloads` en `/root/Downloads` y sincroniza antes de eliminar el contenedor. El kernel admite las escrituras posicionales de musl con `pwritev2(RWF_NOAPPEND)` para los diarios de SQLite. `fsync` incluye los metadatos de ext2.
+- **Audio.** La imagen de Alpine contiene `libasound.so.2` y el backend cubeb ALSA de Firefox 160. El módulo PCM nativo usa la ABI ioplug 1.0.2 y convierte FLOAT_LE o S16_LE de uno o dos canales a estéreo de 16 bits. Un hilo envía bloques de hasta 480 frames estéreo S16_LE a 48 kHz por `/dev/dsp`. Solo las escrituras completadas por DMA adelantan la posición. Sin dispositivo se devuelve `-ENODEV`.
+- **Pruebas.** `make v103_host_san` ejecuta las pruebas de protocolo, XKB, PCM y topología. `PROFILE=release python3 test_v103_daily_driver.py` prueba una copia desechable del disco v10.2 con cuatro CPU y HDA.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

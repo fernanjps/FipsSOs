@@ -131,12 +131,15 @@ def start_test_http_server() -> tuple[http.server.ThreadingHTTPServer, int, list
     return srv, port, requests_log
 
 
-def launch_qemu(nvme_path: str, ram_mib: int, smp: int) -> subprocess.Popen:
+def launch_qemu(nvme_path: str, ram_mib: int, smp: int, *, daily_copy: bool = False) -> subprocess.Popen:
     if os.path.exists(SERIAL_LOG):
         os.remove(SERIAL_LOG)
     base.DISK_PATH = SATA_IMG
     base.SERIAL_LOG = SERIAL_LOG
     base.QMP_PORT = QMP_PORT
+    if daily_copy and os.path.samefile(nvme_path, NVME_IMG):
+        raise ValueError("Refusing to modify the cached rootfs")
+    snapshot = "off" if daily_copy else "on"
     cmd = [
         "qemu-system-x86_64",
         "-M", "q35",
@@ -150,7 +153,7 @@ def launch_qemu(nvme_path: str, ram_mib: int, smp: int) -> subprocess.Popen:
         "-qmp", f"tcp:127.0.0.1:{QMP_PORT},server,nowait",
         "-drive", f"id=satadisk,file={SATA_IMG},format=raw,if=none",
         "-device", "ide-hd,drive=satadisk,bus=ide.0",
-        "-drive", f"id=nvmedisk,file={nvme_path},format=raw,if=none,snapshot=on",
+        "-drive", f"id=nvmedisk,file={nvme_path},format=raw,if=none,snapshot={snapshot}",
         "-device", "nvme,serial=FIPS102NVME,drive=nvmedisk",
         "-device", "qemu-xhci,id=xhci0",
         "-netdev", "user,id=net0",
@@ -158,6 +161,9 @@ def launch_qemu(nvme_path: str, ram_mib: int, smp: int) -> subprocess.Popen:
         "-boot", "d",
         "-cdrom", base.ISO_PATH,
     ]
+    if daily_copy:
+        cmd.extend(["-audiodev", "none,id=audio0", "-device", "intel-hda",
+                    "-device", "hda-duplex,audiodev=audio0"])
     return subprocess.Popen(cmd)
 
 
@@ -342,7 +348,7 @@ def main() -> int:
     phase.add_argument("--phase2-only", action="store_true")
     args = ap.parse_args()
 
-    print(f"=== FipSOs v10.2.3 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
+    print(f"=== FipSOs v10.3.0 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
     if args.cached_only:
         if not os.path.isfile(NVME_IMG) or os.path.getsize(NVME_IMG) <= 512 * 1024 * 1024:
             raise FileNotFoundError(NVME_IMG)

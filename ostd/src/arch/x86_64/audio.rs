@@ -27,7 +27,7 @@ pub fn status_summary() -> String {
     if hda.present {
         format!(
             "FipSOs /dev/audio | Controller=Intel-HDA ({:#06x}:{:#06x}) | Codec={} DAC={} Pin={} | DMA_Bytes={}\n",
-            hda.vendor_id, hda.device_id, hda.active_codec, hda.dac_nid, hda.pin_nid, hda.frames_played
+            hda.vendor_id, hda.device_id, hda.active_codec, hda.dac_nid, hda.pin_nid, hda.frames_played.saturating_mul(4)
         )
     } else {
         String::from("FipSOs /dev/audio | Controller=NotPresent (-ENODEV)\n")

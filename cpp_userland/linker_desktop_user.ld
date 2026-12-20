@@ -33,6 +33,8 @@ SECTIONS
         *(.bss .bss.*)
     } :data
 
+    ASSERT(. <= 0x600000, "desktop overlaps USER_STACK_MIN_VADDR")
+
     /DISCARD/ : {
         *(.eh_frame*)
         *(.note .note.*)

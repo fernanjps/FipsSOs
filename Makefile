@@ -5,7 +5,7 @@ PROFILE        ?= debug
 WITH_PROBES    ?= 1
 CARGO_FLAGS    := $(if $(filter release,$(PROFILE)),--release,)
 QA_PATH        := $(HOME)/.cargo/bin:/sbin:/usr/sbin:$(PATH)
-HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san v9111_host_san v9_11_host_san v912_host_san v9121_host_san v913_host_san v9131_host_san v100_host_san v1001_host_san v101_host_san v102_host_san
+HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san v9111_host_san v9_11_host_san v912_host_san v9121_host_san v913_host_san v9131_host_san v100_host_san v1001_host_san v101_host_san v102_host_san v103_host_san
 KERNEL_ELF     := target/$(TARGET)/$(PROFILE)/fipsos-kernel
 NPU_INFER_ELF  := target/$(TARGET)/$(PROFILE)/npu_infer
 
@@ -55,7 +55,7 @@ V913_PROBE_ELF := $(BUILD_DIR)/v913_abi_closure_probe.elf
 V100_PROBE_ELF := $(BUILD_DIR)/v100_ipc_modern_probe.elf
 V102_PROBE_ELF := $(BUILD_DIR)/v102_private_probe.elf
 V101_PROBE_ELF := $(BUILD_DIR)/v101_wayland_client_probe.elf
-WAYLAND_SRCS   := cpp_userland/wayland/wl_wire.cpp cpp_userland/wayland/wl_server.cpp cpp_userland/wayland/wl_subsurface.cpp cpp_userland/wayland/wl_shm.cpp cpp_userland/wayland/wl_xdg.cpp cpp_userland/wayland/wl_xdg_popup.cpp cpp_userland/wayland/wl_input.cpp
+WAYLAND_SRCS   := cpp_userland/wayland/wl_clipboard.cpp cpp_userland/wayland/wl_wire.cpp cpp_userland/wayland/wl_server.cpp cpp_userland/wayland/wl_subsurface.cpp cpp_userland/wayland/wl_shm.cpp cpp_userland/wayland/wl_xdg.cpp cpp_userland/wayland/wl_xdg_popup.cpp cpp_userland/wayland/wl_input.cpp
 FIPS_FETCH_ELF := $(BUILD_DIR)/fips_fetch.elf
 FIPS_CC_ELF    := $(BUILD_DIR)/fips_cc.elf
 FIPS_BROWSER_ELF := $(BUILD_DIR)/fips_browser.elf
@@ -302,20 +302,7 @@ v1001_host_san:
 v100_host_san:
 	mkdir -p $(BUILD_DIR)
 	rustc --edition=2021 -D warnings --test test_v100_host.rs -o $(BUILD_DIR)/test_v100_host && $(BUILD_DIR)/test_v100_host --test-threads=1
-v101_host_san:
-	mkdir -p $(BUILD_DIR)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -c test_v101_host.c -o $(BUILD_DIR)/v101_host.o
-	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx \
-		test_v101_host.cpp $(WAYLAND_SRCS) $(BUILD_DIR)/v101_host.o -l:libxkbcommon.so.0 -o $(BUILD_DIR)/test_v101_host
-	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v101_host
-v102_host_san:
-	mkdir -p $(BUILD_DIR)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -c test_v102_host.c -o $(BUILD_DIR)/v102_host.o
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -c c_std_userland/firefox_config.c -o $(BUILD_DIR)/v102_ff_cfg.o
-	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx test_v102_host.cpp $(WAYLAND_SRCS) $(BUILD_DIR)/v102_host.o $(BUILD_DIR)/v102_ff_cfg.o -o $(BUILD_DIR)/test_v102_host
-	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v102_host
-	rustc --edition=2021 -D warnings --test test_v102_host.rs -o $(BUILD_DIR)/test_v102_rust
-	$(BUILD_DIR)/test_v102_rust
+include tools/wayland_host.mk
 
 c_user: sdk_libs $(SDL12_FBDEV_SO)
 	mkdir -p $(BUILD_DIR)
@@ -327,6 +314,7 @@ c_user: sdk_libs $(SDL12_FBDEV_SO)
 	$(CC) $(CFLAGS) c_std_userland/iwctl_fips.c -o $(IWCTL_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/docker_fips.c c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(DOCKER_ELF)
 	$(CC) $(CFLAGS) c_std_userland/netsurf_launcher.c $(NETSURF_CONFIG) c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(FIPS_NETSURF_ELF)
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -shared -fPIC -nostdlib -fno-stack-protector -O2 -Wall -Wextra -Werror c_std_userland/fips_pcm.c -l:libasound.so.2 -o $(BUILD_DIR)/fips_pcm.so
 	$(CC) $(CFLAGS) c_std_userland/firefox_launcher.c c_std_userland/firefox_config.c -o $(FIPS_FIREFOX_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/perf_cli.c -o $(PERF_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fips_fetch.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_FETCH_ELF)
@@ -410,7 +398,7 @@ goose_user: goose_userland/sys_mon.gen.c goose_userland/disk_audit.gen.c goose_u
 	$(CC) $(CFLAGS) -msse2 -Igoose_userland -Ic_std_userland goose_userland/ai_infer.gen.c -o $(FIPS_AI)
 
 INITRAMFS_CORE_ENTRIES := home etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/ca-bundle.pem models/avatar_v1.bin \
-	lib/ld-fipsos.so lib/libfips_dyn.so \
+	lib/ld-fipsos.so lib/libfips_dyn.so lib/fips_pcm.so \
 	bin/npu_infer.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_editor.elf bin/fips_c_demo.elf \
 	bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/docker bin/dyn_hello.elf \
 	bin/perf bin/fips_fetch.elf bin/fips_cc.elf bin/fips-cc bin/fips_browser.elf bin/fips_player.elf bin/fips_imgview.elf \
@@ -430,8 +418,8 @@ INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.2.3\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.2.3 Framekernel (x86_64 SMP | Wayland Compositor | SCM_RIGHTS | memfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.3.0\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.3.0 Framekernel (x86_64 SMP | Wayland Compositor | SCM_RIGHTS | memfd | /dev/shm)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -451,6 +439,7 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $
 	cp -v $(IWCTL_ELF) $(INITRAMFS_ROOT)/bin/iwctl_fips
 	cp -v $(DOCKER_ELF) $(INITRAMFS_ROOT)/bin/docker
 	cp -v $(DYN_HELLO_ELF) $(INITRAMFS_ROOT)/bin/dyn_hello.elf
+	cp -v $(BUILD_DIR)/fips_pcm.so $(INITRAMFS_ROOT)/lib/
 	cp -v $(LD_FIPSOS_SO) $(INITRAMFS_ROOT)/lib/ld-fipsos.so
 	cp -v $(DYN_LIB_SO) $(INITRAMFS_ROOT)/lib/libfips_dyn.so
 	cp -v $(PERF_ELF) $(INITRAMFS_ROOT)/bin/perf

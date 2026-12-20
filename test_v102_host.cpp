@@ -3,6 +3,7 @@ extern "C" {
 #include "c_std_userland/firefox_config.h"
 }
 #include <cassert>
+#include <initializer_list>
 #include <cstring>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -25,14 +26,14 @@ using namespace fipsos::wl;
 static void test_browser_geometry_and_shm_cap() {
     int mw = 0, mh = 0;
     wl_compute_max_client_dims(1280, 800, mw, mh);
-    assert(mw == 1264 && mh == 704);
+    assert(mw == 1262 && mh == 687);
     assert(mw >= 1024 && mh >= 640);
 
     wl_compute_max_client_dims(1920, 1080, mw, mh);
-    assert(mw == 1904 && mh == 984);
+    assert(mw == 1902 && mh == 967);
 
     wl_compute_max_client_dims(0, 0, mw, mh);
-    assert(mw == 1008 && mh == 672);
+    assert(mw == 1006 && mh == 655);
 
     /* Verify 128 MiB SHM pool ceiling accepted for large browser surfaces */
     assert(wl_validate_shm_buffer(128 * 1024 * 1024, 0, 1024, 640, 4096, WL_SHM_FORMAT_XRGB8888));
@@ -83,7 +84,7 @@ static void test_positioner_popup_maximize_and_wheel() {
     wl_xdg_surface_handle_request(0, *wl_find_obj(c, 11U), XDG_SURFACE_GET_TOPLEVEL, rd);
     assert(!c.disconnecting && c.surfaces[0].xdg.has_toplevel);
 
-    /* Maximize -> expects configure (1264, 704) with MAXIMIZED | ACTIVATED states */
+    /* Maximize -> expects configure (1262, 687) with MAXIMIZED | ACTIVATED states */
     c.tx_len = 0;
     c.surfaces[0].width = 960;
     c.surfaces[0].height = 620;
@@ -101,7 +102,7 @@ static void test_positioner_popup_maximize_and_wheel() {
     const uint8_t* st_bytes = nullptr;
     uint32_t st_len = 0U;
     assert(rd.read_i32(cw) && rd.read_i32(ch) && rd.read_array(st_bytes, st_len) && rd.at_end());
-    assert(cw == 1264 && ch == 704 && st_len == 8U);
+    assert(cw == 1262 && ch == 687 && st_len == 8U);
     uint32_t s0 = 0, s1 = 0;
     std::memcpy(&s0, st_bytes, 4);
     std::memcpy(&s1, st_bytes + 4, 4);
@@ -118,6 +119,23 @@ static void test_positioner_popup_maximize_and_wheel() {
     rd.init(peer.rx_buf, h.size);
     assert(rd.read_i32(cw) && rd.read_i32(ch) && rd.read_array(st_bytes, st_len) && rd.at_end());
     assert(cw == 960 && ch == 620 && st_len == 4U);
+
+    // The compositor's title-bar button must also drive both configure events.
+    constexpr int main_wid = ui::CompositorState::kNativeWinCount;
+    ui::g_ui.ext_owner[0] = 2;
+    c.surfaces[0].wid = main_wid;
+    for (bool maximize : {true, false}) {
+        peer.rx_len = 0;
+        wl_toggle_maximize(main_wid);
+        assert(!c.disconnecting && c.surfaces[0].xdg.maximized == maximize);
+        assert(wl_client_recv(peer) == 1);
+        assert(wl_parse_header(peer.rx_buf, peer.rx_len, h) == 1 && h.obj_id == 12U);
+        rd.init(peer.rx_buf, h.size);
+        assert(rd.read_i32(cw) && rd.read_i32(ch));
+        assert(cw == (maximize ? 1262 : 960) && ch == (maximize ? 687 : 620));
+    }
+    c.surfaces[0].wid = -1;
+    ui::g_ui.ext_owner[0] = 0;
 
     /* Create positioner (20), configure it, create popup surface (21) -> xdg_surface (22) -> xdg_popup (23) */
     uint32_t req_pos[] = {0, 0, 20};

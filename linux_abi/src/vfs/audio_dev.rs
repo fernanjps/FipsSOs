@@ -42,7 +42,7 @@ pub fn hda_hwmon_summary() -> alloc::string::String {
     let state = hda_status_label();
     let (vol, muted) = ostd::bus::intel_hda::mixer_state();
     alloc::format!(
-        "{} (48000Hz S16LE 2ch, vol={}%, mute={}, DAC={}, PinOut={}, frames={}, LPIB={}) MSI_IRQs={}",
+        "{} (48000Hz S16LE 2ch, vol={}%, mute={}, DAC={}, PinOut={}, frames={}, LPIB={}) MSI_IRQs={} DMA_Bytes={}",
         state,
         vol,
         if muted { "ON" } else { "OFF" },
@@ -50,7 +50,7 @@ pub fn hda_hwmon_summary() -> alloc::string::String {
         info.pin_nid,
         info.frames_played,
         info.last_lpib,
-        ostd::bus::intel_hda::msi_irq_count()
+        ostd::bus::intel_hda::msi_irq_count(), info.frames_played.saturating_mul(4)
     )
 }
 
@@ -105,6 +105,11 @@ pub fn is_dsp_ioctl(request: u64) -> bool {
 
 /// Handles `/dev/dsp` ioctls (`DSP_IOCTL_*`, `FIPSOS_IOCTL_AUDIO_*`).
 pub fn ioctl_dsp(request: u64, arg: u64) -> Result<u64, i64> {
+    if crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0
+        && !matches!(request, DSP_IOCTL_GET_STATUS | DSP_IOCTL_SET_RATE)
+    {
+        return Err(-13);
+    }
     if request == FIPSOS_IOCTL_AUDIO_GET_VOL {
         let (vol, muted) = ostd::bus::intel_hda::mixer_state();
         if arg != 0 {

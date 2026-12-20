@@ -137,9 +137,17 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         return auth.and_then(|_| gamepad_dev::ioctl_js0(request, arg)).map_or_else(|e| e, |v| v as i64);
     }
     use crate::vfs::audio_dev::{self, DSP_IOCTL_GET_STATUS, FIPSOS_IOCTL_AUDIO_GET_VOL};
-    if audio_dev::is_dsp_ioctl(request) {
+    // musl sign-extends ioctl(int request), including DSP_IOCTL_SET_RATE.
+    if audio_dev::is_dsp_ioctl(request & 0xffff_ffff) {
+        let request = request & 0xffff_ffff;
         let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };
-        if node.path != audio_dev::PATH_DSP { return -25; }
+        // /dev/audio keeps its PCM read/write ABI. Query counters without
+        // consuming the capture stream or exposing mixer controls.
+        if node.path != audio_dev::PATH_DSP
+            && !(node.path == crate::vfs::devfs_sysfs::PATH_AUDIO && request == DSP_IOCTL_GET_STATUS)
+        {
+            return -25;
+        }
         let auth = if matches!(request, DSP_IOCTL_GET_STATUS | FIPSOS_IOCTL_AUDIO_GET_VOL) {
             if node.flags & 3 == 1 { return -9; }
             super::sandbox::check_read_fd_sandbox(&node)

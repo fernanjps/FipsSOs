@@ -190,7 +190,7 @@ void dispatch_client_msg(int cidx, const WlMsgHeader& hdr, WlMsgReader& rd, bool
         case WlObjKind::DataDeviceManager:
             if (hdr.opcode == WL_DDM_CREATE_SOURCE) {
                 uint32_t sid = 0U;
-                if (!rd.read_u32(sid) || !rd.at_end() || !wl_add_obj(c, sid, WlObjKind::DataSource, obj.version, -1)) {
+                if (!rd.read_u32(sid) || !rd.at_end() || !wl_add_obj(c, sid, WlObjKind::DataSource, obj.version, 0)) {
                     wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad create_data_source");
                 }
                 return;
@@ -201,16 +201,15 @@ void dispatch_client_msg(int cidx, const WlMsgHeader& hdr, WlMsgReader& rd, bool
                     !wl_is_obj(c, seat, WlObjKind::Seat) ||
                     !wl_add_obj(c, did, WlObjKind::DataDevice, obj.version, -1)) {
                     wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad get_data_device");
-                }
+                } else wl_data_focus(c, did);
                 return;
             }
             wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "unknown data_device_manager opcode");
             return;
         case WlObjKind::DataSource:
-            if (hdr.opcode == WL_DSRC_DESTROY) wl_remove_obj(c, obj.id, true);
-            return;
+        case WlObjKind::DataOffer:
         case WlObjKind::DataDevice:
-            if (hdr.opcode == WL_DDEV_RELEASE) wl_remove_obj(c, obj.id, true);
+            wl_data_request(c, obj, hdr.opcode, rd);
             return;
         case WlObjKind::XdgPositioner:
             wl_xdg_positioner_handle_request(cidx, obj, hdr.opcode, rd);
@@ -250,11 +249,11 @@ WlObject* wl_find_obj(WlClient& c, uint32_t id) noexcept {
 }
 
 bool wl_add_obj(WlClient& c, uint32_t id, WlObjKind kind, uint8_t ver, int16_t slot) noexcept {
-    if (id == 0U || (kind != WlObjKind::Display && (id == 1U || id > kWlClientMaxObjId))) return false;
+    if (kind != WlObjKind::DataOffer && (id == 0U || (kind != WlObjKind::Display && (id == 1U || id > kWlClientMaxObjId)))) return false;
     if (wl_find_obj(c, id) != nullptr) return false;
     for (int i = 0; i < kWlMaxClientObjs; ++i) {
         if (c.objs[i].kind == WlObjKind::None) {
-            c.objs[i] = WlObject{id, kind, ver, slot};
+            c.objs[i] = WlObject{id, kind, ver, slot, 0};
             return true;
         }
     }
@@ -342,6 +341,7 @@ void wl_disconnect_client(int cidx, const char* reason) noexcept {
     if (!c.active) return;
 
     const uint64_t pid = c.peer_pid;
+    wl_data_disconnect(c);
     wl_input_on_client_teardown(cidx);
     wl_xdg_teardown_client(cidx);
     wl_shm_release_all(c);
@@ -366,6 +366,9 @@ void wl_disconnect_client(int cidx, const char* reason) noexcept {
 }
 
 void wl_server_init() noexcept {
+    // A paste target can close its pipe before the next compositor tick.
+    const uint64_t ignore_pipe[4] = {1, 0, 0, 0};
+    (void)fipsos::syscall6(13, 13, reinterpret_cast<uint64_t>(ignore_pipe), 0, 8, 0, 0);
     zero_mem(&g_wl, sizeof(g_wl));
     g_wl.listen_fd  = -1;
     g_wl.serial     = 1U;
@@ -402,6 +405,7 @@ bool wl_server_poll() noexcept {
     if (g_wl.listen_fd < 0) return false;
     bool need_compose = false;
 
+    wl_data_poll();
     for (int a = 0; a < 4; ++a) {
         const int64_t cfd = wl_sys_accept4(g_wl.listen_fd, nullptr, nullptr, WL_SOCK_NONBLOCK | WL_SOCK_CLOEXEC);
         if (cfd < 0) break;
@@ -524,13 +528,30 @@ bool wl_server_can_resize(int wid) noexcept {
     return wl_find_wid(wid, cidx, sidx) && g_wl.clients[cidx].surfaces[sidx].xdg_toplevel_id != 0U;
 }
 
+void wl_toggle_maximize(int wid) noexcept {
+    int ci, si;
+    if (!wl_find_wid(wid, ci, si)) return;
+    auto& c = g_wl.clients[ci];
+    auto& s = c.surfaces[si];
+    auto* obj = wl_find_obj(c, s.xdg_toplevel_id);
+    if (!obj) return;
+    WlMsgReader empty{};
+    bool compose = false;
+    wl_xdg_toplevel_handle_request(ci, *obj, s.xdg.maximized ?
+        XDG_TOPLEVEL_UNSET_MAXIMIZED : XDG_TOPLEVEL_SET_MAXIMIZED, empty, compose);
+    (void)wl_client_flush(c);
+}
+
 void wl_server_send_configure(int wid, uint16_t new_w, uint16_t new_h) noexcept {
     int cidx = -1, sidx = -1;
     if (!wl_find_wid(wid, cidx, sidx)) return;
     WlClient& c = g_wl.clients[cidx];
     WlSurface& s = c.surfaces[sidx];
     const bool focused = (ui::g_ui.z_order[ui::CompositorState::kWinCount - 1] == wid);
-    wl_xdg_send_toplevel_configure(c, s, static_cast<int32_t>(new_w), static_cast<int32_t>(new_h), focused, s.xdg.maximized);
+    int mw, mh;
+    wl_compute_max_client_dims(ui::g_ui.screen_w, ui::g_ui.screen_h, mw, mh);
+    s.xdg.maximized = false;
+    wl_xdg_send_toplevel_configure(c, s, ui::min_i(new_w, mw), ui::min_i(new_h, mh), focused, false);
     (void)wl_client_flush(c);
 }
 

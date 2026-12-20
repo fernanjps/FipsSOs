@@ -181,6 +181,11 @@ pub fn resolve_path_follow(
     let allow_wayland = crate::container_runtime::container_allows_wayland(cid, root_dir)
         && crate::syscall::sandbox::check_cap(kernel_objects::CAP_GUI).is_ok();
     let map_bind = |virt: &str| -> Result<Option<String>, i64> {
+        if cid != 0 && allow_wayland && (crate::vfs::dev_consts::is_cpu_or_memory_info(virt)
+            || virt == super::audio_dev::PATH_DSP)
+        {
+            return Ok(Some(String::from(virt)));
+        }
         if cid != 0 && crate::container_runtime::is_fb_device_path(virt) {
             if !allow_fb {
                 return Err(-13);
@@ -290,7 +295,8 @@ pub fn resolve_path_follow(
             continue;
         }
         if let Some(bound) = map_bind(&virt)? {
-            if cid != 0 && bound == crate::container_runtime::PATH_WAYLAND_SOCK
+            if cid != 0 && (bound == crate::container_runtime::PATH_WAYLAND_SOCK
+                || bound == super::audio_dev::PATH_DSP || crate::vfs::dev_consts::is_cpu_or_memory_info(&bound))
                 && (!is_last || has_trailing_slash)
             {
                 return Err(-20); // the bridge is a leaf, never a parent directory

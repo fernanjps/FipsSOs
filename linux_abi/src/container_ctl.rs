@@ -239,6 +239,12 @@ pub fn dispatch_container_ioctl(arg: u64) -> i64 {
         CTR_OP_FINISH => {
             crate::syscall::fs::reclaim_dead_process_fds();
             crate::container_runtime::drain_deferred_container_exits();
+            // Finish the shared-mapping writeback and metadata barrier without
+            // holding the registry lock, before the launcher removes this guest.
+            if crate::container_binds::container_id_allows_wayland(id) {
+                let rc = crate::syscall::process::sync_all_filesystems();
+                if rc < 0 { return rc; }
+            }
             let mut reg = CONTAINERS.lock();
             if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == id) {
                 if c.status == CTR_STATUS_CREATED {

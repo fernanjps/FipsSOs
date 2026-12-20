@@ -31,8 +31,8 @@ static int copy_checked(char *dst, size_t cap, const char *src) {
 int firefox_parse_args(struct firefox_config *cfg, int argc, char **argv) {
     if (!cfg) return 0;
     memset(cfg, 0, sizeof(*cfg));
-    cfg->width = 960;
-    cfg->height = 620;
+    cfg->width = 1024;
+    cfg->height = 640;
     memcpy(cfg->url, FIPS_FF_DEFAULT_URL, sizeof(FIPS_FF_DEFAULT_URL));
 
     for (int i = 1; i < argc; i++) {
@@ -69,21 +69,22 @@ int firefox_build_user_js(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     int n = snprintf(
         out, cap,
-        "// FipSOs v10.2 preconfigured Firefox profile\n"
+        "// FipSOs v10.3 preconfigured Firefox profile\n"
         "user_pref(\"gfx.webrender.software\", true);\n"
         "user_pref(\"layers.acceleration.disabled\", true);\n"
+        "user_pref(\"browser.download.folderList\", 2);\n"
+        "user_pref(\"browser.download.dir\", \"/root/Downloads\");\n"
+        "user_pref(\"media.cubeb.backend\", \"alsa\");\n"
+        "user_pref(\"media.cubeb.force_sample_rate\", 48000);\n"
         "user_pref(\"media.cubeb.sandbox\", false);\n"
         "user_pref(\"toolkit.telemetry.enabled\", false);\n"
         "user_pref(\"datareporting.healthreport.uploadEnabled\", false);\n"
         "user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);\n"
-        "user_pref(\"browser.shell.checkDefaultBrowser\", false);\n"
         "user_pref(\"browser.tabs.inTitlebar\", 0);\n"
-        "user_pref(\"browser.aboutwelcome.enabled\", false);\n"
-        "user_pref(\"browser.newtabpage.enabled\", false);\n"
-        "user_pref(\"browser.startup.page\", 0);\n"
-        "user_pref(\"browser.tabs.warnOnClose\", false);\n"
         "user_pref(\"browser.warnOnQuitShortcut\", false);\n"
-        "user_pref(\"browser.startup.homepage_override.mstone\", \"ignore\");\n"
+        "user_pref(\"browser.tabs.warnOnClose\", false);\n"
+        "user_pref(\"browser.shell.checkDefaultBrowser\", false);\n"
+        "user_pref(\"browser.aboutwelcome.enabled\", false);\n"
         "user_pref(\"security.sandbox.content.level\", 0);\n"
         "user_pref(\"dom.ipc.forkserver.enable\", false);\n"
         "user_pref(\"dom.ipc.processPrelaunch.enabled\", false);\n"
@@ -96,31 +97,14 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"browser.cache.memory.capacity\", 65536);\n"
         "user_pref(\"media.utility-process.enabled\", false);\n"
         "user_pref(\"browser.tabs.remote.autostart\", false);\n"
-        "user_pref(\"browser.sessionstore.resume_from_crash\", false);\n"
         "user_pref(\"toolkit.startup.max_resumed_crashes\", -1);\n"
         "user_pref(\"gfx.x11-egl.force-disabled\", true);\n"
         "user_pref(\"network.http.http3.enable\", false);\n"
         "user_pref(\"network.http.http3.enable_0rtt\", false);\n"
-        "user_pref(\"network.dns.disablePrefetch\", true);\n"
-        "user_pref(\"network.prefetch-next\", false);\n"
-        "user_pref(\"network.predictor.enabled\", false);\n"
         "user_pref(\"toolkit.telemetry.unified\", false);\n"
-        "user_pref(\"toolkit.telemetry.archive.enabled\", false);\n"
-        "user_pref(\"toolkit.telemetry.shutdownPingSender.enabled\", false);\n"
-        "user_pref(\"app.normandy.enabled\", false);\n"
-        "user_pref(\"browser.ping-centre.telemetry\", false);\n"
-        "user_pref(\"browser.newtabpage.activity-stream.feeds.telemetry\", false);\n"
-        "user_pref(\"browser.newtabpage.activity-stream.telemetry\", false);\n"
-        "user_pref(\"toolkit.telemetry.server\", \"\");\n"
         "user_pref(\"captivedetect.canonicalURL\", \"\");\n"
         "user_pref(\"network.captive-portal-service.enabled\", false);\n"
         "user_pref(\"network.connectivity-service.enabled\", false);\n"
-        "user_pref(\"browser.safebrowsing.malware.enabled\", false);\n"
-        "user_pref(\"browser.safebrowsing.phishing.enabled\", false);\n"
-        "user_pref(\"extensions.getAddons.cache.enabled\", false);\n"
-        "user_pref(\"app.update.enabled\", false);\n"
-        "user_pref(\"browser.region.network.url\", \"\");\n"
-        "user_pref(\"services.settings.server\", \"\");\n"
         /* Firefox 160 uses a separate W^X preference for SpiderMonkey in tabs. */
         "user_pref(\"javascript.options.content_process_write_protect_code\", true);\n"
         "user_pref(\"javascript.options.baselinejit\", false);\n"
@@ -228,6 +212,7 @@ int firefox_build_launch_script(const struct firefox_config *cfg, char *out, siz
             "export MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1\n"
             "export MOZ_DISABLE_UTILITY_SANDBOX=1\n"
             "export LIBGL_ALWAYS_SOFTWARE=1\n"
+            "export ALSA_CONFIG_PATH=/tmp/fips_alsa.conf\n"
             "export GDK_BACKEND=wayland\n"
             "export XDG_RUNTIME_DIR=/run/user/0\n"
             "export WAYLAND_DISPLAY=wayland-0\n"

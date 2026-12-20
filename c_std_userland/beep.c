@@ -28,9 +28,9 @@ static int send_note(int fd, const char* note, size_t len) {
 }
 
 static int run_hda_status(void) {
-    int fd = open("/dev/dsp", O_RDWR);
+    int fd = open("/dev/audio", O_RDONLY);
     if (fd < 0) {
-        printf("[audio] Intel HDA PCM: OFF (open /dev/dsp failed errno=%d)\n", errno);
+        printf("[audio] Intel HDA PCM: OFF (open /dev/audio failed errno=%d)\n", errno);
         return 1;
     }
     dsp_status_t st;
@@ -42,9 +42,9 @@ static int run_hda_status(void) {
     }
     close(fd);
     const char* label = !st.present ? "OFF" : (st.frames_played > 0 && st.last_lpib > 0 ? "PLAYED" : "READY");
-    printf("[audio] Intel HDA PCM: %s | %uHz S16LE 2ch | DAC=%u PinOut=%u | frames=%llu | LPIB=%u\n",
+    printf("[audio] Intel HDA PCM: %s | %uHz S16LE 2ch | DAC=%u PinOut=%u | frames=%llu | LPIB=%u | DMA_Bytes=%llu\n",
            label, st.sample_rate, st.dac_nid, st.pin_nid,
-           (unsigned long long)st.frames_played, st.last_lpib);
+           (unsigned long long)st.frames_played, st.last_lpib, 4ULL * st.frames_played);
     return st.present ? 0 : 1;
 }
 

@@ -81,7 +81,13 @@ void draw_window_chrome(const FloatingWindow& w, bool focused) noexcept {
     stroke_round_rect(w.x, w.y, w.w, w.h, theme_metrics::kRadiusWindow, focused ? t.border_focus : t.border_subtle);
 
     fill_round_rect(w.x + 12, w.y + 11, 10, 10, 3, focused ? w.accent_rgb : pal.text_secondary);
-    draw_text(w.title, w.x + 28, w.y + 13, focused ? pal.text_primary : pal.text_secondary, w.x + w.w - 68);
+    draw_text(w.title, w.x + 28, w.y + 13, focused ? pal.text_primary : pal.text_secondary, w.x + w.w - (wl::wl_server_owns_wid(w.id) ? 96 : 68));
+    if (wl::wl_server_owns_wid(w.id)) {
+        const int x = w.x + w.w - 86;
+        const bool hover = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, x, w.y + 6, 24, 20);
+        fill_round_rect(x, w.y + 6, 24, 20, 5, hover ? t.bg_hover : t.bg_card);
+        stroke_round_rect(x + 7, w.y + 11, 10, 10, 1, pal.text_primary);
+    }
 
     const int min_x = w.x + w.w - 58;
     const int btn_y = w.y + 6;
@@ -287,6 +293,10 @@ void wm_handle_left_press(int mx, int my) noexcept {
         focus_window(wid);
         if (z_changed && wid == 4) terminal_flush_keys();
 
+        if (wl::wl_server_owns_wid(wid) && pt_in_rect(mx, my, w.x + w.w - 86, w.y + 6, 24, 20)) {
+            wl::wl_toggle_maximize(wid);
+            return;
+        }
         if (pt_in_rect(mx, my, w.x + w.w - 58, w.y + 6, 24, 20)) {
             w.minimized = true;
             compose_all_to_backbuf();
@@ -526,7 +536,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v10.2.3 (Super=Inicio | 1-8 | Q TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v10.3.0 (Super=Inicio | 1-8 | Q TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;

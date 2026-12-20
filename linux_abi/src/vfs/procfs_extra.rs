@@ -96,7 +96,9 @@ pub fn build_net_sysfs_text() -> String {
 
 /// Dispatches dynamic `/proc/*` and `/sys/*` virtual file text generation.
 pub(super) fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
-    if path == PATH_SYS_HWMON {
+    if matches!(path, PATH_SYS_CPU_ONLINE | PATH_SYS_CPU_POSSIBLE | PATH_SYS_CPU_PRESENT) {
+        Ok(Some(super::cpu_range::online_list()))
+    } else if path == PATH_SYS_HWMON {
         Ok(Some(build_hwmon_text()))
     } else if path == PATH_SYS_NET {
         Ok(Some(build_net_sysfs_text()))

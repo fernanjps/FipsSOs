@@ -93,6 +93,10 @@ pub fn hid_keycode_to_ascii(modifier: u8, keycode: u8) -> Option<u8> {
 pub fn decode_hid_boot_keycode_with_locks(modifier: u8, keycode: u8, caps_lock: bool, num_lock: bool) {
     let has_ctrl = (modifier & 0x11) != 0;
     let has_shift = (modifier & 0x22) != 0;
+    if modifier & 0x40 != 0 && keycode == 0x1f {
+        crate::arch::x86_64::keyboard::push_gui_event(0x90);
+        return;
+    }
     if has_ctrl && has_shift && (keycode == 0x06 || keycode == 0x19) {
         use crate::arch::x86_64::keyboard::{GUI_EV_CTRL_SHIFT_C, GUI_EV_CTRL_SHIFT_V, push_gui_event};
         push_gui_event(if keycode == 0x06 { GUI_EV_CTRL_SHIFT_C } else { GUI_EV_CTRL_SHIFT_V });

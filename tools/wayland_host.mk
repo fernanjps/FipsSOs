@@ -1,0 +1,23 @@
+v101_host_san:
+	mkdir -p $(BUILD_DIR)
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -c test_v101_host.c -o $(BUILD_DIR)/v101_host.o
+	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx \
+		test_v101_host.cpp $(WAYLAND_SRCS) $(BUILD_DIR)/v101_host.o -l:libxkbcommon.so.0 -o $(BUILD_DIR)/test_v101_host
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v101_host
+V103_SAN := -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer
+v103_host_san:
+	mkdir -p $(BUILD_DIR)
+	$(CC) -std=c11 -D_DEFAULT_SOURCE $(V103_SAN) -c test_v103_pcm.c -o build/v103_pcm.o
+	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST $(V103_SAN) -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx test_v103_host.cpp $(WAYLAND_SRCS) build/v103_pcm.o -l:libxkbcommon.so.0 -l:libasound.so.2 -o build/test_v103_host
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/test_v103_host
+	rustc --edition=2021 -D warnings --test test_v103_host.rs -o build/test_v103_rust
+	build/test_v103_rust
+
+v102_host_san:
+	mkdir -p $(BUILD_DIR)
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -c test_v102_host.c -o $(BUILD_DIR)/v102_host.o
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -c c_std_userland/firefox_config.c -o $(BUILD_DIR)/v102_ff_cfg.o
+	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx test_v102_host.cpp $(WAYLAND_SRCS) $(BUILD_DIR)/v102_host.o $(BUILD_DIR)/v102_ff_cfg.o -o $(BUILD_DIR)/test_v102_host
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v102_host
+	rustc --edition=2021 -D warnings --test test_v102_host.rs -o $(BUILD_DIR)/test_v102_rust
+	$(BUILD_DIR)/test_v102_rust

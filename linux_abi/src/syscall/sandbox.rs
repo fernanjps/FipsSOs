@@ -117,6 +117,13 @@ pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
         check_host_admin(CAP_FS_READ)?;
     }
     check_fb_device_path_sandbox(resolved)?;
+    if resolved == crate::vfs::audio_dev::PATH_DSP
+        && crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0
+    {
+        // Playback only. Never expose microphone capture or allow unlink/truncate.
+        if flags & (3 | 0x40 | 0x200) != 1 { return Err(-13); }
+        return check_cap(CAP_FS_WRITE);
+    }
     let acc = flags & 3;
     if acc == 3 || (acc == 0 && flags & 0x200 != 0) {
         return Err(-13);
@@ -188,6 +195,9 @@ pub fn check_write_fd_sandbox(node: &crate::vfs::VfsDeviceNode) -> Result<(), i6
     {
         return Ok(());
     }
+    if node.path == crate::vfs::audio_dev::PATH_DSP {
+        return check_cap(CAP_FS_WRITE);
+    }
     check_fb_device_path_sandbox(&node.path)?;
     check_write_path_sandbox(&node.path)
 }
@@ -206,7 +216,8 @@ pub fn check_write_path_sandbox(path: &str) -> Result<(), i64> {
     {
         return Err(-13); // -EACCES
     }
-    if path == crate::container_runtime::PATH_WAYLAND_SOCK
+    if (path == crate::container_runtime::PATH_WAYLAND_SOCK
+        || path == crate::vfs::audio_dev::PATH_DSP || crate::vfs::dev_consts::is_cpu_or_memory_info(path))
         && crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0
     {
         return Err(-13); // -EACCES: container cannot mutate/unlink/bind host Wayland socket

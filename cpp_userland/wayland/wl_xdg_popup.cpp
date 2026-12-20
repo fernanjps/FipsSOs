@@ -5,8 +5,8 @@ namespace fipsos::wl {
 void wl_compute_max_client_dims(int screen_w, int screen_h, int& out_w, int& out_h) noexcept {
     const int sw = screen_w > 0 ? screen_w : 1024;
     const int sh = screen_h > 0 ? screen_h : 768;
-    const int avail_w = sw - 16;
-    const int avail_h = sh - 96;
+    const int avail_w = sw - 18;
+    const int avail_h = sh - 113;
     out_w = ui::clamp_i(avail_w, 320, kWlMaxBufferDim);
     out_h = ui::clamp_i(avail_h, 200, kWlMaxBufferDim);
 }

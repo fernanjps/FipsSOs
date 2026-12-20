@@ -65,10 +65,8 @@ pub fn sys_fsync(fd: u64) -> i64 {
         return e;
     }
     if crate::ext2::split_ext2_path(p).is_some() {
-        let ext2_dev = crate::ext2::mounted_block_device().unwrap_or(ostd::storage::BlockDeviceId::Nvme0n1);
-        if ostd::storage::flush_device_cache(ext2_dev).is_err() {
-            return -5;
-        }
+        // Include dirty superblock/group counters before the device barrier.
+        if crate::ext2::flush().is_err() { return -5; }
     } else if let Some(bdev) = crate::fat32::device_for_path(p) {
         if ostd::storage::flush_device_cache(bdev).is_err() {
             return -5;

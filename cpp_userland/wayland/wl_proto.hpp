@@ -223,6 +223,7 @@ enum class WlObjKind : uint8_t {
     Subsurface,
     DataDeviceManager,
     DataSource,
+    DataOffer,
     DataDevice,
 };
 

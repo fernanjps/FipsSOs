@@ -253,8 +253,11 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                             const int idx = s.wid - ui::CompositorState::kNativeWinCount;
                             int max_cw = 1264, max_ch = 704;
                             wl_compute_max_client_dims(ui::g_ui.screen_w, ui::g_ui.screen_h, max_cw, max_ch);
-                            const int win_w = ui::clamp_i(buf.width, 64, max_cw) + 2;
-                            const int win_h = ui::clamp_i(buf.height, 48, max_ch) + 35;
+                            // GTK buffers include drop shadows outside xdg window geometry.
+                            const int gw = s.geometry_w > 0 ? s.geometry_w : buf.width;
+                            const int gh = s.geometry_h > 0 ? s.geometry_h : buf.height;
+                            const int win_w = ui::clamp_i(gw, 64, max_cw) + 2;
+                            const int win_h = ui::clamp_i(gh, 48, max_ch) + 35;
                             const bool first_map = !s.xdg.mapped || !ui::g_ui.wins[s.wid].open;
                             (void)wl_xdg_commit_buffer(s.xdg, true);
                             if (first_map) {
@@ -296,9 +299,6 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                                 fw.x = ui::clamp_i(fw.x, 8, ui::max_i(8, ui::g_ui.screen_w - fw.w - 8));
                                 fw.y = ui::clamp_i(fw.y, 8, ui::max_i(8, ui::g_ui.taskbar_y - fw.h - 6));
                             }
-                            // GTK buffers include drop shadows outside xdg window geometry.
-                            const int gw = s.geometry_w > 0 ? s.geometry_w : buf.width;
-                            const int gh = s.geometry_h > 0 ? s.geometry_h : buf.height;
                             if ((gw > max_cw || gh > max_ch) &&
                                 (s.xdg.last_cfg_w != max_cw || s.xdg.last_cfg_h != max_ch)) {
                                 wl_xdg_send_toplevel_configure(c, s, max_cw, max_ch, true, s.xdg.maximized);
@@ -393,6 +393,8 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
         if (!rd.read_i32(x) || !rd.read_i32(y) || !rd.read_i32(w) || !rd.read_i32(h) || !rd.at_end() || w <= 0 || h <= 0) {
             wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "invalid window geometry");
         } else {
+            s.geometry_x = ui::clamp_i(x, 0, 256);
+            s.geometry_y = ui::clamp_i(y, 0, 256);
             s.geometry_w = w;
             s.geometry_h = h;
         }
@@ -512,8 +514,8 @@ void wl_xdg_toplevel_handle_request(int cidx, const WlObject& obj, uint16_t op,
         case XDG_TOPLEVEL_SET_MAXIMIZED: {
             if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad set_maximized"); return; }
             if (!s.xdg.maximized && s.width > 0 && s.height > 0) {
-                s.xdg.saved_w = s.width;
-                s.xdg.saved_h = s.height;
+                s.xdg.saved_w = s.geometry_w > 0 ? s.geometry_w : s.width;
+                s.xdg.saved_h = s.geometry_h > 0 ? s.geometry_h : s.height;
             }
             s.xdg.maximized = true;
             int max_cw = 1024, max_ch = 640;
@@ -539,8 +541,8 @@ void wl_xdg_toplevel_handle_request(int cidx, const WlObject& obj, uint16_t op,
                 return;
             }
             if (!s.xdg.maximized && s.width > 0 && s.height > 0) {
-                s.xdg.saved_w = s.width;
-                s.xdg.saved_h = s.height;
+                s.xdg.saved_w = s.geometry_w > 0 ? s.geometry_w : s.width;
+                s.xdg.saved_h = s.geometry_h > 0 ? s.geometry_h : s.height;
             }
             s.xdg.maximized = true;
             int max_cw = 1024, max_ch = 640;

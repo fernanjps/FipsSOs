@@ -317,13 +317,17 @@ static int cmd_run(int argc, char **argv) {
     if (use_tty) signal(SIGINT, old_sigint);
     int exit_code = waited < 0 ? 125 : WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : (WIFSIGNALED(wstatus) ? (128 + WTERMSIG(wstatus)) : 1);
     req.exit_code = exit_code;
-    ctl_call(&req, CTR_OP_FINISH, (uint32_t)cid);
+    long finish = ctl_call(&req, CTR_OP_FINISH, (uint32_t)cid);
+    if (wayland_mode && finish == -EIO) {
+        fprintf(stderr, "docker run: error de sincronizacion del disco\n");
+        return 125;
+    }
     return exit_code;
 }
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("FipSOs v10.2.3 Container Engine (/bin/docker)\n"
+        printf("FipSOs v10.3.0 Container Engine (/bin/docker)\n"
                "Uso: docker <images | import TAR IMG | build -t IMG PATH | run [OPTS] IMG [CMD]\n"
                "             | ps [-a] | logs ID | exec ID CMD... | stop ID | rm [-f] ID | inspect ID>\n");
         return 1;

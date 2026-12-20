@@ -212,11 +212,19 @@ pub fn sys_preadv2(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64, f
 
 /// Linux `sys_pwritev2` (syscall 328): vectored write with optional offset (`-1` = current FD offset).
 pub fn sys_pwritev2(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64, flags: u64) -> i64 {
-    if (flags & !RWF_SUPPORTED_MASK) != 0 {
-        return -22; // -EINVAL
+    // Alpine musl implements pwrite via pwritev2(RWF_NOAPPEND). The positional
+    // path already clears O_APPEND on its private cursor, leaving the shared
+    // open description and its offset unchanged.
+    const RWF_NOAPPEND: u64 = 0x20;
+    if flags & !(RWF_SUPPORTED_MASK | RWF_NOAPPEND) != 0 {
+        return -22;
     }
-    if flags != 0 { return -95; } // No per-request I/O modes yet.
+    if flags & !RWF_NOAPPEND != 0 {
+        return -95;
+    }
     if decode_hilo_offset(pos_l, pos_h) == -1 {
+        // writev uses the shared cursor and cannot override append atomically.
+        if flags != 0 { return -95; }
         return sys_writev(fd, iov_ptr, iovcnt);
     }
     sys_pwritev(fd, iov_ptr, iovcnt, pos_l, pos_h)

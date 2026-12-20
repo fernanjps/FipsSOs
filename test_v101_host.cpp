@@ -87,7 +87,7 @@ extern "C" void wl_host_input() {
         WlMsgReader rd{};
         uint32_t req[] = {0, 0, 13};
         rd.init(reinterpret_cast<uint8_t*>(req), sizeof(req));
-        wl_seat_handle_request(0, {4, WlObjKind::Seat, 5, -1}, WL_SEAT_GET_KEYBOARD, rd);
+        wl_seat_handle_request(0, {4, WlObjKind::Seat, 5, -1, 0}, WL_SEAT_GET_KEYBOARD, rd);
         assert(!c.disconnecting && c.tx_fd_cnt == 1);
         const int fd = c.tx_fds[0];
         assert(wl_sys_fcntl(fd, 1034, 0) == 15); // F_GET_SEALS
@@ -134,7 +134,7 @@ extern "C" void wl_host_destroy_attached(int fd) {
     uint32_t words[] = {0, 0, 11, 4096, 1, 1, 4, WL_SHM_FORMAT_XRGB8888};
     rd.init(reinterpret_cast<uint8_t*>(words), 16);
     c.rx_fds[c.rx_fd_cnt++] = fd;
-    wl_shm_handle_request(0, {2, WlObjKind::Shm, 1, -1}, WL_SHM_CREATE_POOL, rd);
+    wl_shm_handle_request(0, {2, WlObjKind::Shm, 1, -1, 0}, WL_SHM_CREATE_POOL, rd);
     WlObject pool = *wl_find_obj(c, 11);
     words[2] = 12;
     words[3] = 0;
@@ -166,7 +166,7 @@ extern "C" void wl_host_resize(int fd) {
     uint32_t words[] = {0, 0, 11, 4096};
     rd.init(reinterpret_cast<uint8_t*>(words), sizeof(words));
     c.rx_fds[c.rx_fd_cnt++] = fd;
-    wl_shm_handle_request(0, {2, WlObjKind::Shm, 1, -1}, WL_SHM_CREATE_POOL, rd);
+    wl_shm_handle_request(0, {2, WlObjKind::Shm, 1, -1, 0}, WL_SHM_CREATE_POOL, rd);
     assert(!c.disconnecting && !c.rx_fd_cnt && c.pools[0].active);
     WlObject pool = *wl_find_obj(c, 11);
     for (int size : {8192, 4096}) {

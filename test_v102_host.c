@@ -11,7 +11,7 @@ static void test_firefox_config_helpers(void) {
     char *argv_default[] = { "fips_firefox" };
     assert(firefox_parse_args(&cfg, 1, argv_default) == 1);
     assert(cfg.setup_mode == 0 && cfg.headless_mode == 0);
-    assert(cfg.width == 960 && cfg.height == 620);
+    assert(cfg.width == 1024 && cfg.height == 640);
     assert(strcmp(cfg.url, "about:blank") == 0);
 
     char *argv_setup[] = { "fips_firefox", "--setup", "--rootfs", "/mnt/ext2/containers/alpine_ff" };

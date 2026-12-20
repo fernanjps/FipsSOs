@@ -1,0 +1,254 @@
+/* ALSA external PCM for Alpine/musl x86-64. cubeb negotiates float or S16.
+ * The DMA queue always contains 48 kHz stereo S16_LE. Only the consumer thread may wait for an HDA IOC. */
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+/* Public alsa-lib pcm_ioplug.h 1.0.2 ABI. No dependency on host libasound-dev. */
+typedef struct Plug Plug;
+typedef unsigned long Frames;
+typedef struct { void *addr; unsigned first, step; } Area;
+struct Callbacks {
+    int (*start)(Plug *), (*stop)(Plug *);
+    long (*pointer)(Plug *);
+    long (*transfer)(Plug *, const Area *, Frames, Frames);
+    int (*close)(Plug *);
+    void (*params[3])(void);
+    int (*prepare)(Plug *), (*drain)(Plug *), (*pause)(Plug *, int);
+    void (*optional[3])(void);
+    int (*revents)(Plug *, struct pollfd *, unsigned, unsigned short *);
+    void (*dump)(void);
+    int (*delay)(Plug *, long *);
+    void (*maps[3])(void);
+};
+struct Plug {
+    unsigned version;
+    const char *name;
+    unsigned flags;
+    int poll_fd;
+    unsigned poll_events, mmap_rw;
+    const struct Callbacks *cb;
+    void *private_data, *pcm;
+    int stream, state;
+    volatile Frames appl_ptr, hw_ptr;
+    int nonblock, access, format;
+    unsigned channels, rate;
+    Frames period, size;
+};
+extern int snd_pcm_ioplug_create(Plug *, const char *, int, int);
+extern int snd_pcm_ioplug_delete(Plug *);
+extern int snd_pcm_ioplug_set_param_list(Plug *, int, unsigned, const unsigned *);
+extern int snd_pcm_ioplug_set_param_minmax(Plug *, int, unsigned, unsigned);
+
+enum { CAP = 16384, CHUNK = 480, S16_LE = 2, FLOAT_LE = 14 };
+typedef struct {
+    Plug io;
+    pthread_t worker;
+    int dsp, error, running, quit;
+    unsigned generation;
+    pthread_mutex_t lock;
+    Frames sent, done;
+    uint32_t ring[CAP];
+} Pcm;
+
+static void notify(Pcm *p) {
+    uint64_t one = 1;
+    while (write(p->io.poll_fd, &one, sizeof one) < 0 && errno == EINTR) {}
+}
+
+static void *consume(void *arg) {
+    Pcm *p = arg;
+    uint32_t buf[CHUNK];
+    for (;;) {
+        pthread_mutex_lock(&p->lock);
+        if (p->quit) { pthread_mutex_unlock(&p->lock); return NULL; }
+        Frames n = p->sent - p->done;
+        if (!n || !p->running || p->error) {
+            pthread_mutex_unlock(&p->lock);
+            usleep(2000);
+            continue;
+        }
+        if (n > CHUNK) n = CHUNK;
+        unsigned epoch = p->generation;
+        for (Frames i = 0; i < n; ++i) buf[i] = p->ring[(p->done + i) % CAP];
+        pthread_mutex_unlock(&p->lock);
+        ssize_t bytes = write(p->dsp, buf, n * 4);
+        int err = errno;
+        pthread_mutex_lock(&p->lock);
+        if (epoch == p->generation) {
+            if (bytes > 0 && !(bytes % 4)) p->done += (Frames)bytes / 4;
+            else if (bytes >= 0) p->error = -EIO;
+            else if (err != EINTR && err != EAGAIN && err != EBUSY) p->error = -err;
+            notify(p);
+        }
+        pthread_mutex_unlock(&p->lock);
+        if (bytes < 0) usleep(2000);
+    }
+}
+
+static int pause_pcm(Plug *io, int pause) {
+    Pcm *p = (Pcm *)io;
+    pthread_mutex_lock(&p->lock);
+    p->running = !pause;
+    pthread_mutex_unlock(&p->lock);
+    return 0;
+}
+static int start(Plug *io) { return pause_pcm(io, 0); }
+static int reset(Plug *io) {
+    Pcm *p = (Pcm *)io;
+    pthread_mutex_lock(&p->lock);
+    ++p->generation;
+    p->sent = p->done = 0;
+    p->running = p->error = 0;
+    notify(p);
+    pthread_mutex_unlock(&p->lock);
+    return 0;
+}
+static long position(Plug *io) {
+    Pcm *p = (Pcm *)io;
+    pthread_mutex_lock(&p->lock);
+    long pos = p->error ? p->error : (long)p->done;
+    pthread_mutex_unlock(&p->lock);
+    return pos;
+}
+static int latency(Plug *io, long *frames) {
+    Pcm *p = (Pcm *)io;
+    pthread_mutex_lock(&p->lock);
+    *frames = (long)(p->sent - p->done);
+    int err = p->error;
+    pthread_mutex_unlock(&p->lock);
+    return err;
+}
+static int16_t sample(const char *src, int format) {
+    if (format == S16_LE) {
+        int16_t value;
+        memcpy(&value, src, sizeof value);
+        return value;
+    }
+    float value;
+    memcpy(&value, src, sizeof value);
+    if (value != value) return 0;
+    if (value >= 1.0f) return INT16_MAX;
+    if (value <= -1.0f) return INT16_MIN;
+    return (int16_t)(value * 32768.0f);
+}
+
+static long transfer(Plug *io, const Area *a, Frames offset, Frames n) {
+    Pcm *p = (Pcm *)io;
+    unsigned bytes = io->format == S16_LE ? 2 : 4;
+    unsigned stride = bytes * io->channels;
+    if ((io->format != S16_LE && io->format != FLOAT_LE) || io->rate != 48000 ||
+        !io->channels || io->channels > 2 || a->step != stride * 8 ||
+        a->first % 8 || !a->addr) return -EINVAL;
+    const char *data = (const char *)a->addr + a->first / 8 + offset * stride;
+    pthread_mutex_lock(&p->lock);
+    Frames free_frames = CAP - (p->sent - p->done);
+    if (n > free_frames) n = free_frames;
+    int err = p->error;
+    if (!err) {
+        for (Frames i = 0; i < n; ++i, data += stride) {
+            uint16_t left = (uint16_t)sample(data, io->format);
+            uint16_t right = io->channels == 1 ? left : (uint16_t)sample(data + bytes, io->format);
+            p->ring[p->sent++ % CAP] = (uint32_t)left | ((uint32_t)right << 16);
+        }
+    }
+    pthread_mutex_unlock(&p->lock);
+    return err ? err : n ? (long)n : -EAGAIN;
+}
+static int revents(Plug *io, struct pollfd *fds, unsigned count, unsigned short *out) {
+    if (!count) return -EINVAL;
+    *out = fds[0].revents & (POLLERR | POLLHUP | POLLNVAL);
+    if (fds[0].revents & POLLIN) {
+        uint64_t v;
+        while (read(io->poll_fd, &v, sizeof v) < 0 && errno == EINTR) {}
+        *out |= POLLOUT;
+    }
+    return 0;
+}
+static int drain(Plug *io) {
+    start(io);
+    for (int i = 0; i < 1000; ++i) {
+        long delay;
+        int rc = latency(io, &delay);
+        if (rc || !delay) return rc;
+        usleep(1000);
+    }
+    return -ETIMEDOUT;
+}
+static int release(Plug *io) {
+    Pcm *p = (Pcm *)io;
+    pthread_mutex_lock(&p->lock);
+    p->quit = 1;
+    pthread_mutex_unlock(&p->lock);
+    pthread_join(p->worker, NULL);
+    pthread_mutex_destroy(&p->lock);
+    close(p->dsp);
+    close(io->poll_fd);
+    free(p);
+    return 0;
+}
+static const struct Callbacks callbacks = {
+    .start=start, .stop=reset, .pointer=position, .transfer=transfer, .close=release,
+    .prepare=reset, .pause=pause_pcm, .drain=drain, .revents=revents, .delay=latency
+};
+
+static int configure(Plug *io) {
+    const unsigned limits[][2] = {
+        {3,3}, {S16_LE,FLOAT_LE}, {1,2}, {48000,48000}, {256,16384}, {1024,CAP*2}, {2,16}
+    };
+    for (int i = 0; i < 7; ++i) {
+        int rc = i < 2 ? snd_pcm_ioplug_set_param_list(io, i, i + 1, limits[i])
+                       : snd_pcm_ioplug_set_param_minmax(io, i, limits[i][0], limits[i][1]);
+        if (rc < 0) return rc;
+    }
+    return 0;
+}
+
+char __snd_pcm_fips_open_dlsym_pcm_001;
+int _snd_pcm_fips_open(void **pcm, const char *name, void *root, void *conf, int stream, int mode) {
+    (void)root;
+    (void)conf;
+    if (stream) return -ENODEV;
+    int dsp = open("/dev/dsp", O_WRONLY | O_CLOEXEC);
+    if (dsp < 0) return -ENODEV;
+    if (ioctl(dsp, 0xc0105012UL, 48000UL) < 0) {
+        int rc = -errno;
+        close(dsp);
+        return rc;
+    }
+    Pcm *p = calloc(1, sizeof *p);
+    if (!p) { close(dsp); return -ENOMEM; }
+    p->dsp = dsp;
+    Plug *io = &p->io;
+    io->version = 0x10002;
+    io->name = "FipSOs Intel HDA";
+    io->flags = 6; /* monotonic, absolute pointer up to ALSA boundary */
+    io->poll_fd = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    io->poll_events = POLLIN;
+    io->cb = &callbacks;
+    if (io->poll_fd < 0 || pthread_mutex_init(&p->lock, NULL)) goto fail;
+    if (pthread_create(&p->worker, NULL, consume, p)) {
+        pthread_mutex_destroy(&p->lock);
+        goto fail;
+    }
+    int rc = snd_pcm_ioplug_create(io, name, stream, mode);
+    if (rc < 0) { release(io); return rc; }
+    rc = configure(io);
+    if (rc < 0) { snd_pcm_ioplug_delete(io); return rc; }
+    static const char ready[] = "[alsa] FipSOs Intel HDA PCM open\n";
+    if (write(STDERR_FILENO, ready, sizeof ready - 1) < 0) { /* optional diagnostic */ }
+    *pcm = io->pcm;
+    return 0;
+fail:
+    if (io->poll_fd >= 0) close(io->poll_fd);
+    close(dsp);
+    free(p);
+    return -EAGAIN;
+}

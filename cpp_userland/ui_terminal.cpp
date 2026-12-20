@@ -144,7 +144,7 @@ void terminal_init() noexcept {
     g_ui.term_input_len  = 0;
     g_ui.term_line_count = 0;
     g_ui.term_scroll     = 0;
-    terminal_append_line("FipSOs v10.2.3 Terminal Integrada (PTY /dev/ptmx | fips-cc | /mnt/fat0 | /mnt/ext2)");
+    terminal_append_line("FipSOs v10.3.0 Terminal Integrada (PTY /dev/ptmx | fips-cc | /mnt/fat0 | /mnt/ext2)");
     terminal_append_line("Escribe 'help' para comandos o 'lua'/'tcc'/'ls'/'theme'.");
 }
 
@@ -333,7 +333,7 @@ void terminal_clipboard_paste() noexcept {
     size_t plen = 0;
     for (size_t i = 0; i < clen && plen + 1 < sizeof(paste_buf); ++i) {
         const uint8_t ch = static_cast<uint8_t>(clip[i]);
-        if (ch >= 0x20U && ch < 0x7FU) {
+        if (ch >= 0x20U && ch != 0x7FU) {
             paste_buf[plen++] = static_cast<char>(ch);
         } else if (ch == '\t' || ch == '\n') {
             paste_buf[plen++] = (ch == '\n' && !pty_term_is_active()) ? ' ' : static_cast<char>(ch);
@@ -356,11 +356,15 @@ void terminal_clipboard_paste() noexcept {
 
 void terminal_handle_key(uint8_t key) noexcept {
     if (pty_term_is_active()) {
+        if (key == 0x03U) terminal_clipboard_copy(); // Keep PTY SIGINT as well.
         if (key == 0x16U) { // Ctrl+V: pegar en el PTY
             terminal_clipboard_paste();
             return;
         }
-        pty_term_send_key(key);
+        if (key >= 0xa0U) {
+            char utf8[] = {static_cast<char>(0xc0 | (key >> 6)), static_cast<char>(0x80 | (key & 63)), 0};
+            pty_term_send_str(utf8);
+        } else pty_term_send_key(key);
         return;
     }
     if (key == 0x03U) { // Ctrl+C (fallback sin PTY): copiar entrada/linea

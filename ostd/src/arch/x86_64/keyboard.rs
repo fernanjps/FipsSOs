@@ -307,6 +307,10 @@ impl KeyboardState {
             }
             code if (code & 0x80) != 0 => None, // Key release (break code)
             code => {
+                if self.right_alt && code == 0x03 {
+                    self.push_gui_ev(0x90); // AltGr + 2, independent of Shift + 2
+                    return None;
+                }
                 if self.left_alt || self.right_alt {
                     // Spanish/Latam keyboard Alt shortcuts:
                     // Alt + 1 -> '|'

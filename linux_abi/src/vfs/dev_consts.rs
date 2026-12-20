@@ -123,3 +123,9 @@ pub const FB_WIDGET_DEFAULT_H: usize = 80;
 pub const PROT_READ: u64 = 0x1;
 pub const PROT_WRITE: u64 = 0x2;
 pub const PROT_EXEC: u64 = 0x4;
+
+/// Only these read-only leaves may resolve outside the guest root.
+pub(crate) fn is_cpu_or_memory_info(path: &str) -> bool {
+    matches!(path, PATH_SYS_CPU_ONLINE | PATH_SYS_CPU_POSSIBLE | PATH_SYS_CPU_PRESENT
+        | PATH_PROC_CPUINFO | PATH_PROC_MEMINFO | PATH_PROC_STAT)
+}

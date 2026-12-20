@@ -186,6 +186,9 @@ impl CapabilityVfs {
             PATH_PROC_INTERRUPTS,
             PATH_PROC_CPUINFO,
             PATH_PROC_STAT,
+            PATH_SYS_CPU_ONLINE,
+            PATH_SYS_CPU_POSSIBLE,
+            PATH_SYS_CPU_PRESENT,
             PATH_PROC_PARTITIONS,
             PATH_PROC_NET_DEV,
             PATH_PROC_NET_ARP,
@@ -212,22 +215,6 @@ impl CapabilityVfs {
             Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
         );
         self.register_file(String::from("/etc/hosts"), hosts_handle, hosts_text.len, false);
-
-        let n_cpus = ostd::scheduler::online_cpu_count().max(1);
-        let online_str = if n_cpus <= 1 {
-            String::from("0\n")
-        } else {
-            alloc::format!("0-{}\n", n_cpus - 1)
-        };
-        let online_vmo = Vmo::new(4096, VmoUsage::InitramfsFile).expect("VMO sys cpu online fail");
-        let _ = online_vmo.write(0, online_str.as_bytes());
-        let online_handle = self.handle_table.insert(
-            Arc::clone(&online_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::MAP | Rights::TRANSFER,
-        );
-        for p in [PATH_SYS_CPU_ONLINE, PATH_SYS_CPU_POSSIBLE, PATH_SYS_CPU_PRESENT] {
-            self.register_file(String::from(p), online_handle, online_str.len(), false);
-        }
 
         let fault_elf = build_fault_test_elf();
         let fault_vmo = Vmo::new(fault_elf.len().div_ceil(4096) * 4096, VmoUsage::InitramfsFile)

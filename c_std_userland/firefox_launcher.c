@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.2 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
+ * FipSOs v10.3 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
  * Installs Alpine Firefox + font-dejavu into /mnt/ext2 (never initramfs.tar),
  * writes a software-WebRender user.js profile, and launches via `docker run --wayland`.
  */
@@ -24,7 +24,7 @@ static int write_file_mode(const char *path, const char *buf, size_t len, mode_t
         if (w <= 0) { close(fd); return -1; }
         off += (size_t)w;
     }
-    if (fchmod(fd, mode) < 0) {
+    if (fchmod(fd, mode) < 0 || fsync(fd) < 0) {
         close(fd);
         return -1;
     }
@@ -48,6 +48,9 @@ static int ensure_profile(const char *rootfs) {
     snprintf(p4, sizeof(p4), "%s/root/.mozilla/firefox/fipsos.default", rootfs);
     mkdir_p_one(p4, 0755);
 
+    mkdir_p_one("/mnt/ext2/Downloads", 0755);
+    snprintf(p1, sizeof(p1), "%s/root/Downloads", rootfs);
+    mkdir_p_one(p1, 0755);
     char user_js[4096];
     int ulen = firefox_build_user_js(user_js, sizeof(user_js));
     if (ulen < 0) return -1;
@@ -58,11 +61,38 @@ static int ensure_profile(const char *rootfs) {
     int plen = firefox_build_profiles_ini(prof_ini, sizeof(prof_ini));
     if (plen < 0) return -1;
     snprintf(p4, sizeof(p4), "%s/root/.mozilla/firefox/profiles.ini", rootfs);
-    if (write_file_mode(p4, prof_ini, (size_t)plen, 0644) < 0) return -1;
+    if (access(p4, F_OK) != 0 && write_file_mode(p4, prof_ini, (size_t)plen, 0644) < 0) return -1;
 
     snprintf(p1, sizeof(p1), "%s/tmp", rootfs);
     mkdir_p_one(p1, 01777);
     return 0;
+}
+
+// Install only the native ALSA module and its private configuration in the guest.
+static int prepare_audio(const char *rootfs) {
+    static char module[65536];
+    static const char config[] =
+        "pcm_type.fips { lib \"/tmp/fips_pcm.so\" }\n"
+        "pcm.default { type fips }\n";
+    int fd = open("/lib/fips_pcm.so", O_RDONLY);
+    if (fd < 0) return -1;
+    size_t used = 0;
+    while (used < sizeof(module)) {
+        ssize_t n = read(fd, module + used, sizeof(module) - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n < 0) used = 0;
+            break;
+        }
+        used += (size_t)n;
+    }
+    close(fd);
+    if (!used || used == sizeof(module)) return -1;
+    char path[256];
+    snprintf(path, sizeof(path), "%s/tmp/fips_pcm.so", rootfs);
+    if (write_file_mode(path, module, used, 0755)) return -1;
+    snprintf(path, sizeof(path), "%s/tmp/fips_alsa.conf", rootfs);
+    return write_file_mode(path, config, sizeof(config) - 1, 0644);
 }
 
 static const char *find_firefox_rootfs(const struct firefox_config *cfg, int require_bin) {
@@ -166,6 +196,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (!cfg.headless_mode && prepare_audio(rootfs)) {
+        perror("[fips_firefox] ALSA");
+        return 1;
+    }
+
     char script[2048];
     int slen = firefox_build_launch_script(&cfg, script, sizeof(script));
     if (slen < 0) {
@@ -184,15 +219,16 @@ int main(int argc, char **argv) {
     int rc;
     if (cfg.headless_mode) {
         char *run_argv[] = {
-            "/bin/docker", "run", "--name", cname, (char *)rootfs, "/tmp/fips_ff_launch.sh", NULL
+            "/bin/docker", "run", "--name", cname, "-v", "/mnt/ext2/Downloads:/root/Downloads", (char *)rootfs, "/tmp/fips_ff_launch.sh", NULL
         };
         rc = run_docker(run_argv);
     } else {
         char *run_argv[] = {
-            "/bin/docker", "run", "--wayland", "--name", cname, (char *)rootfs, "/tmp/fips_ff_launch.sh", NULL
+            "/bin/docker", "run", "--wayland", "--name", cname, "-v", "/mnt/ext2/Downloads:/root/Downloads", (char *)rootfs, "/tmp/fips_ff_launch.sh", NULL
         };
         rc = run_docker(run_argv);
     }
+    if (cfg.headless_mode) sync();
     cleanup_container(cname);
     printf("[fips_firefox] Firefox exit=%d\n", rc);
     return rc;

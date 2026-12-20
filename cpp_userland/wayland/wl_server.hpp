@@ -22,6 +22,7 @@ struct WlObject {
     WlObjKind kind;
     uint8_t   version;
     int16_t   slot;
+    uint32_t generation;
 };
 
 struct WlShmPool {
@@ -69,7 +70,7 @@ struct WlSurface : WlSnapshot {
     bool       desync, cached;
     bool       input_empty, next_input_empty, cached_input_empty, input_cached;
     WlSnapshot cache;
-    int32_t    geometry_w, geometry_h;
+    int32_t    geometry_x, geometry_y, geometry_w, geometry_h;
     int32_t    scale;
     int        wid;
     WlXdgState xdg;
@@ -97,6 +98,7 @@ struct WlClient {
     uint32_t  keyboard_id;
     uint8_t   keyboard_ver;
     uint32_t  output_id;
+    uint32_t next_offer;
     uint32_t  ptr_focus_surf;
     uint32_t  kbd_focus_surf;
 
@@ -190,6 +192,12 @@ void wl_xdg_teardown_client(int cidx) noexcept;
 void wl_xdg_send_toplevel_configure(WlClient& c, WlSurface& s, int32_t w, int32_t h,
                                     bool activated, bool maximized = false) noexcept;
 void wl_xdg_send_close(WlClient& c, WlSurface& s) noexcept;
+
+void wl_data_request(WlClient&, const WlObject&, uint16_t, WlMsgReader&) noexcept;
+void wl_data_focus(WlClient&, uint32_t device = 0) noexcept;
+void wl_data_poll() noexcept;
+void wl_data_disconnect(WlClient&) noexcept;
+void wl_toggle_maximize(int wid) noexcept;
 
 // wl_input.cpp
 void wl_seat_send_announce(WlClient& c, uint32_t seat_id, uint8_t ver) noexcept;

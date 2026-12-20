@@ -8,6 +8,7 @@
 #include "ui_live_monitor.hpp"
 #include "ui_terminal.hpp"
 #include "ui_pty_term.hpp"
+#include "ui_keyboard_es.hpp"
 #include "ui_login.hpp"
 #include "ui_security.hpp"
 #include "ui_ipc_server.hpp"
@@ -43,7 +44,11 @@ void handle_key_event(uint32_t ev) noexcept {
     if ((ev & 0xFF00U) == fipsos::GUI_EV_SUPER_COMBO_BASE) {
         s_esc_state = 0;
         const uint8_t ch = static_cast<uint8_t>(ev & 0xFFU);
-        if (ch == 'e' || ch == 'E')      open_explorer_at("/mnt/ext2");
+        if (ch == 'l' || ch == 'L') {
+            spanish_layout = !spanish_layout;
+            set_cstr(g_ui.last_action, sizeof(g_ui.last_action), spanish_layout ? "Teclado ES" : "Teclado US");
+        }
+        else if (ch == 'e' || ch == 'E')      open_explorer_at("/mnt/ext2");
         else if (ch == 'u' || ch == 'U') open_explorer_at("/mnt/usb0");
         else if (ch == 't' || ch == 'T') open_window_instant(4);
         else if (ch == 'm' || ch == 'M') open_window_instant(0);
@@ -58,7 +63,9 @@ void handle_key_event(uint32_t ev) noexcept {
         else if (ch == 'q' || ch == 'Q') g_ui.should_exit = true;
         return;
     }
-    const uint8_t key = static_cast<uint8_t>(ev & 0xFFU);
+    uint8_t key = desktop_key(static_cast<uint8_t>(ev & 0xFFU));
+    if (!key) return;
+    if (key == 0x90) key = '@';
     if (s_esc_state == 0) {
         if (key == 0x1BU) {
             s_esc_state = 1;
@@ -465,7 +472,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     quick_carousel_init();
     compose_all_to_backbuf();
     flip_full();
-    print_literal("[desktop_ui.elf] FipSOs v10.2.3 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v10.3.0 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -544,7 +551,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     if (g_ui.ctl_fd >= 0)   sys_close(static_cast<uint64_t>(g_ui.ctl_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.2.3:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.3.0:/$\n");
     sys_exit(0);
 }
 

@@ -125,6 +125,7 @@ void send_keyboard_enter(WlClient& c, uint32_t surf_id) noexcept {
     b.put_u32(0U);
     queue_seat_event(c, b);
     c.kbd_focus_surf = surf_id;
+    wl_data_focus(c);
 }
 
 } // namespace
@@ -273,6 +274,8 @@ void wl_server_send_focus(int wid, bool focused) noexcept {
         cw = c.buffers[s.cur_buf_idx].width;
         ch = c.buffers[s.cur_buf_idx].height;
     }
+    if (s.xdg.maximized) wl_compute_max_client_dims(ui::g_ui.screen_w, ui::g_ui.screen_h, cw, ch);
+    else if (s.geometry_w > 0 && s.geometry_h > 0) { cw = s.geometry_w; ch = s.geometry_h; }
     wl_xdg_send_toplevel_configure(c, s, cw, ch, focused, s.xdg.maximized);
 
     if (c.keyboard_id != 0U) {
@@ -315,6 +318,8 @@ void wl_server_update_pointer_hover(int mx, int my, bool motion) noexcept {
             return;
         }
         WlClient& c = g_wl.clients[cidx];
+        rx += c.surfaces[sidx].geometry_x;
+        ry += c.surfaces[sidx].geometry_y;
         sidx = wl_sub_hit(c, sidx, rx, ry);
         if (sidx < 0 || !c.pointer_id || c.disconnecting) {
             send_pointer_leave_current();
@@ -350,6 +355,8 @@ void wl_server_send_mouse(int wid, uint16_t kind, int mx, int my, uint8_t /*btns
     const int sh = w.h - 35;
     if (rx < 0 || ry < 0 || rx >= sw || ry >= sh) return;
 
+    rx += c.surfaces[sidx].geometry_x;
+    ry += c.surfaces[sidx].geometry_y;
     sidx = wl_sub_hit(c, sidx, rx, ry);
     if (sidx < 0) return;
     if (kind != 1U && (g_wl.ptr_client != cidx || g_wl.ptr_surf != sidx || !c.ptr_focus_surf)) {
@@ -398,6 +405,8 @@ void wl_server_send_wheel(int wid, int mx, int my, int32_t steps) noexcept {
     const ui::FloatingWindow& w = ui::g_ui.wins[wid];
     int rx = ui::clamp_i(mx - (w.x + 1), 0, ui::max_i(0, w.w - 3));
     int ry = ui::clamp_i(my - (w.y + 34), 0, ui::max_i(0, w.h - 36));
+    rx += c.surfaces[sidx].geometry_x;
+    ry += c.surfaces[sidx].geometry_y;
     sidx = wl_sub_hit(c, sidx, rx, ry);
     if (sidx < 0) return;
     ensure_pointer_enter(cidx, sidx, rx, ry);

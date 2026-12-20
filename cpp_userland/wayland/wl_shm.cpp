@@ -270,7 +270,7 @@ bool wl_shm_snapshot(WlClient& c, WlSnapshot& s, const WlBuffer& buf) noexcept {
     const WlShmPool& pool = c.pools[buf.pool_idx];
     int max_cw = 1264, max_ch = 704;
     wl_compute_max_client_dims(ui::g_ui.screen_w, ui::g_ui.screen_h, max_cw, max_ch);
-    const int width = ui::min_i(buf.width, max_cw), height = ui::min_i(buf.height, max_ch);
+    const int width = ui::min_i(buf.width, max_cw + 256), height = ui::min_i(buf.height, max_ch + 256);
     const size_t bytes = static_cast<size_t>(width) * height * 4U;
     if (bytes != s.pixel_bytes) {
         const auto map = wl_sys_mmap(nullptr, bytes, WL_PROT_READ | PROT_WRITE,
@@ -366,7 +366,7 @@ void wl_server_draw_window(int wid, bool focused) noexcept {
     const ui::FloatingWindow& w = ui::g_ui.wins[wid];
     ui::draw_window_chrome(w, focused);
 
-    draw_tree(c, s, w, 0, 0);
+    draw_tree(c, s, w, -s.geometry_x, -s.geometry_y);
     const ui::UiThemePalette& pal = ui::current_theme();
     ui::stroke_round_rect(w.x, w.y, w.w, w.h, 10, focused ? pal.win_border_focused : pal.win_border_unfocused);
     if (ui::g_ui.resizing_win == wid && ui::g_ui.resize_preview_w > 0 && ui::g_ui.resize_preview_h > 0) {
