@@ -17,6 +17,7 @@ impl CapabilityVfs {
             return crate::syscall::perf_sys::read_perf_counter(pid, dst);
         }
         if let Some(sock_id) = node.socket_id {
+            node.check_socket_namespace()?;
             return ostd::net::socket_read(sock_id, dst);
         }
         if let Some(uid) = node.unix_sock_id {
@@ -94,6 +95,7 @@ impl CapabilityVfs {
             return Err(-9i64);
         }
         if let Some(sock_id) = node.socket_id {
+            node.check_socket_namespace()?;
             return ostd::net::socket_write(sock_id, src);
         }
         if let Some(uid) = node.unix_sock_id {
@@ -113,7 +115,7 @@ impl CapabilityVfs {
         if !node.is_device && (node.flags & 3) == 0 {
             return Err(-9i64); // -EBADF (O_RDONLY)
         }
-        if let Some(res) = super::procfs_task::try_write_proc_file(&node.path, src) {
+        if let Some(res) = super::procfs_task::try_write_proc_file(&node.path, node.position(), src) {
             return res;
         }
         if super::ext2_io::is_any_virtual_char_dev(&node.path) {

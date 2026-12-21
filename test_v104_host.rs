@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! FipSOs v10.4.0 Host Tests: Verified cBPF seccomp verifier/interpreter, filter chains,
+//! FipSOs v10.4.1 Host Tests: Verified cBPF seccomp verifier/interpreter, filter chains,
 //! TSYNC ancestry, and ordered wait4/SIGCHLD zombie publication state machine.
 
 extern crate alloc;
@@ -258,15 +258,22 @@ struct ChildGroup {
     exit_status: i32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    Caught,
+    Ignored,
+    CaughtNoWait,
+}
+
 struct WaitModel {
-    sigchld_ignored_or_nocldwait: bool,
+    disposition: Disposition,
     sigchld_delivered: usize,
     children: Vec<ChildGroup>,
 }
 
 impl WaitModel {
-    fn new(sigchld_ignored_or_nocldwait: bool) -> Self {
-        Self { sigchld_ignored_or_nocldwait, sigchld_delivered: 0, children: Vec::new() }
+    fn new(disposition: Disposition) -> Self {
+        Self { disposition, sigchld_delivered: 0, children: Vec::new() }
     }
 
     fn spawn(&mut self, pid: u64, workers: usize) {
@@ -280,25 +287,26 @@ impl WaitModel {
 
     fn leader_exit(&mut self, pid: u64, status: i32) {
         let c = self.children.iter_mut().find(|c| c.pid == pid).unwrap();
+        if c.leader != SlotState::Running { return; }
         c.exit_status = status;
-        if self.sigchld_ignored_or_nocldwait && c.live_workers == 0 {
-            c.leader = SlotState::Free;
-            return;
-        }
         c.leader = SlotState::Zombie;
-        if c.live_workers == 0 {
-            self.sigchld_delivered += 1;
-        }
+        self.publish(pid);
     }
 
     fn worker_exit(&mut self, pid: u64) {
         let c = self.children.iter_mut().find(|c| c.pid == pid).unwrap();
         c.live_workers -= 1;
+        self.publish(pid);
+    }
+
+    fn publish(&mut self, pid: u64) {
+        let c = self.children.iter_mut().find(|c| c.pid == pid).unwrap();
         if c.live_workers == 0 && c.leader == SlotState::Zombie {
-            if self.sigchld_ignored_or_nocldwait {
-                c.leader = SlotState::Free;
-            } else {
+            if self.disposition != Disposition::Ignored {
                 self.sigchld_delivered += 1;
+            }
+            if self.disposition != Disposition::Caught {
+                c.leader = SlotState::Free;
             }
         }
     }
@@ -319,7 +327,7 @@ impl WaitModel {
 #[test]
 fn wait4_sigchld_never_returns_premature_echild() {
     // 1. Multi-threaded child exits leader first, then last worker -> SIGCHLD only after worker exits.
-    let mut m = WaitModel::new(false);
+    let mut m = WaitModel::new(Disposition::Caught);
     m.spawn(2050, 2);
     m.leader_exit(2050, 42 << 8);
     assert_eq!(m.sigchld_delivered, 0, "must not fire SIGCHLD while worker threads live");
@@ -330,15 +338,117 @@ fn wait4_sigchld_never_returns_premature_echild() {
     assert_eq!(m.waitpid_wnohang(2050), Ok(None));
 
     m.worker_exit(2050);
+    m.leader_exit(2050, 13);
     assert_eq!(m.sigchld_delivered, 1, "SIGCHLD must fire once all workers finish");
     assert_eq!(m.waitpid_wnohang(2050), Ok(Some((2050, 42 << 8))));
     assert_eq!(m.waitpid_wnohang(2050), Err(-10), "only after reaping does ECHILD return");
 
     // 2. Explicit SIG_IGN or SA_NOCLDWAIT auto-reaps cleanly.
-    let mut ign = WaitModel::new(true);
-    ign.spawn(2060, 1);
-    ign.leader_exit(2060, 0);
-    ign.worker_exit(2060);
-    assert_eq!(ign.sigchld_delivered, 0);
-    assert_eq!(ign.waitpid_wnohang(2060), Err(-10));
+    for (action, signals) in [(Disposition::Ignored, 0), (Disposition::CaughtNoWait, 1)] {
+        let mut auto = WaitModel::new(action);
+        auto.spawn(2060, 1);
+        auto.leader_exit(2060, 0);
+        assert_eq!(auto.waitpid_wnohang(2060), Ok(None));
+        auto.worker_exit(2060);
+        assert_eq!(auto.sigchld_delivered, signals);
+        assert_eq!(auto.waitpid_wnohang(2060), Err(-10));
+    }
+}
+
+#[path = "ostd/src/arch/x86_64/user_address.rs"]
+mod user_address;
+#[path = "ostd/src/arch/x86_64/sig_policy.rs"]
+mod sig_policy;
+#[path = "linux_abi/src/seccomp/id_map.rs"]
+mod id_map;
+
+#[test]
+fn signal_return_user_bounds_and_forced_iret_state() {
+    let low = 0x400000;
+    for ptr in [0, low - 1, 1 << 47, 0xffff_ffff_8000_0000, u64::MAX] {
+        assert_eq!(sig_policy::signal_return(ptr, low, 0, low), None);
+        assert_eq!(sig_policy::signal_return(low, ptr, 0, low), None);
+    }
+    for raw in [0, 0x3000 | 0x4000 | 0x20000, u64::MAX, u64::MAX & !0x200] {
+        let (cs, ss, flags) = sig_policy::signal_return(low, (1 << 47) - 1, raw, low).unwrap();
+        assert_eq!((cs, ss), (0x23, 0x1b));
+        assert_ne!(cs, 0x08);
+        assert_eq!(flags & 0x202, 0x202);
+        assert_eq!(flags & !0x0020_0ed7, 0);
+    }
+}
+
+#[test]
+fn maps_reject_overlaps_truncation_and_reserved_ids() {
+    for bad in [
+        "", "0 0 0", "0 0 1\n\n", "0 0 +1", "0 1 1\0", "0 1 1 extra",
+        "0 4294967295 1", "4294967294 0 2", "0 0 4\n3 4 2", "0 0 4\n4 3 2",
+        "0 0 1\n1 1 1\n2 2 1\n3 3 1\n4 4 1\n5 5 1", "0 0 1\r\n",
+    ] {
+        assert_eq!(id_map::parse_id_map_text(bad).unwrap_err(), -22);
+    }
+    let map = id_map::parse_id_map_text("0 10 2\n2 12 2\n").unwrap();
+    assert_eq!(map.map_outside_to_inside(13), Some(3));
+    assert_eq!(map.map_outside_to_inside(14), None);
+    assert_eq!(map.format(false).lines().count(), 2);
+    assert!(id_map::valid_capset(7, 3, 1, 3, 2));
+    for (eff, prm, inh) in [(4, 3, 0), (0, 7, 0), (0, 1, 2), (0, 1 << 63, 0)] {
+        assert!(!id_map::valid_capset(7, 3, eff, prm, inh));
+    }
+    assert!(!id_map::valid_capset(0, 7, 0, 1, 0));
+}
+
+#[test]
+fn verified_paths_zero_divisors_and_scratch_intersections() {
+    let ret = SockFilter::new(BPF_RET, 0, 0, SECCOMP_RET_ALLOW);
+    for op in [BPF_DIV, BPF_MOD] {
+        let filter = SeccompFilter::new(vec![
+            SockFilter::new(BPF_LD | BPF_ABS, 0, 0, 0),
+            SockFilter::new(BPF_MISC | BPF_TAX, 0, 0, 0),
+            SockFilter::new(BPF_ALU | op | BPF_X, 0, 0, 0),
+            ret,
+        ], None).unwrap();
+        assert_eq!(filter.instruction_count(), 4);
+        assert_eq!(evaluate_chain(&filter, &base_data(0)), SECCOMP_RET_KILL_THREAD);
+        assert_eq!(evaluate_chain(&filter, &base_data(1)), SECCOMP_RET_ALLOW);
+    }
+    for (jt, jf) in [(255, 0), (0, 255)] {
+        let branch = SockFilter::new(BPF_JMP | BPF_JEQ, jt, jf, 0);
+        assert_eq!(verify_filter(&[branch, ret]), Err(BpfError::InvalidJump));
+    }
+    let mut diamond = [
+        SockFilter::new(BPF_JMP | BPF_JEQ, 1, 0, 0),
+        SockFilter::new(BPF_ST, 0, 0, 15),
+        SockFilter::new(BPF_LDX | BPF_MEM, 0, 0, 15),
+        ret,
+    ];
+    assert_eq!(verify_filter(&diamond), Err(BpfError::UninitializedScratch));
+    diamond[0] = SockFilter::new(BPF_STX, 0, 0, 15);
+    assert_eq!(verify_filter(&diamond), Ok(()));
+}
+
+#[test]
+fn maximum_chain_drops_iteratively_without_weakening_ancestor() {
+    let ret = SockFilter::new(BPF_RET, 0, 0, SECCOMP_RET_ALLOW);
+    let denied = SockFilter::new(BPF_RET, 0, 0, SECCOMP_RET_ERRNO | 13);
+    let mut head = SeccompFilter::new(vec![denied], None).unwrap();
+    for _ in 1..(MAX_INSNS_PER_PATH + 4) / 5 {
+        head = SeccompFilter::new(vec![ret], Some(head)).unwrap();
+    }
+    assert_eq!(evaluate_chain(&head, &base_data(1)), SECCOMP_RET_ERRNO | 13);
+    assert_eq!(SeccompFilter::new(vec![ret], Some(head)).unwrap_err(), BpfError::ChainLimitExceeded);
+}
+
+#[test]
+fn chain_accepts_exact_linux_budget_and_rejects_one_more() {
+    let allow = SockFilter::new(BPF_RET, 0, 0, SECCOMP_RET_ALLOW);
+    let mut prev = None;
+    for _ in 0..7 {
+        prev = Some(SeccompFilter::new(vec![allow; 4096], prev).unwrap());
+    }
+    let remaining = MAX_INSNS_PER_PATH - 7 * (4096 + 4);
+    let tail = SeccompFilter::new(vec![allow; remaining], prev.clone()).unwrap();
+    assert_eq!(tail.depth, 8);
+    assert_eq!(SeccompFilter::new(vec![allow; remaining + 1], prev).unwrap_err(),
+               BpfError::ChainLimitExceeded);
 }

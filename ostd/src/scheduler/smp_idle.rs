@@ -66,7 +66,7 @@ pub fn bsp_idle_hlt() {
 pub fn on_ap_timer_irq(
     _lapic_id: u32,
     tf: &mut crate::arch::sigframe::IrqTrapFrame,
-    fpu_bytes: *mut u8,
+    fpu: &mut crate::arch::fpu::FpuState,
 ) -> bool {
     let cpu_idx = crate::arch::current_cpu_index();
     if cpu_idx == 0 || cpu_idx >= MAX_CPUS {
@@ -79,7 +79,7 @@ pub fn on_ap_timer_irq(
         blk.compute_ticks.fetch_add(1, Ordering::Relaxed);
         super::RING3_TICKS.fetch_add(1, Ordering::Relaxed);
         super::telemetry::bump_slot_tick(blk.active_proc_slot.load(Ordering::Relaxed));
-        let (_, needs_user_exit) = super::preempt::on_timer_preempt_ring3(cpu_idx, tf, fpu_bytes);
+        let (_, needs_user_exit) = super::preempt::on_timer_preempt_ring3(cpu_idx, tf, fpu);
         return needs_user_exit;
     }
     false

@@ -235,7 +235,7 @@ fn update_legacy_slot_stats(
 
 /// Invoked on every hardware BSP `IRQ0` Timer Interrupt (`Vector 0x20`).
 /// Returns `true` if safe post-ISR user-return handling (`__rust_finish_return_to_user`) is required.
-pub fn on_bsp_timer_tick(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8, total_ticks: u64) -> bool {
+pub(crate) fn on_bsp_timer_tick(tf: &mut IrqTrapFrame, fpu: &mut crate::arch::fpu::FpuState, total_ticks: u64) -> bool {
     CPU_CONTROLS[0].irq_ticks.fetch_add(1, Ordering::Relaxed);
     if BSP_IDLE_HLT.load(Ordering::Relaxed) {
         CPU_CONTROLS[0].idle_ticks.fetch_add(1, Ordering::Relaxed);
@@ -271,7 +271,7 @@ pub fn on_bsp_timer_tick(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8, total_ticks:
     futex::wake_expired_waiters(total_ticks);
 
     if is_ring3 {
-        let (_, needs_user_exit) = preempt::on_timer_preempt_ring3(0, tf, fpu_bytes);
+        let (_, needs_user_exit) = preempt::on_timer_preempt_ring3(0, tf, fpu);
         needs_user_exit
     } else {
         false
@@ -279,8 +279,8 @@ pub fn on_bsp_timer_tick(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8, total_ticks:
 }
 
 /// Dispatches hardware AP LAPIC timer interrupt (`Vector 0x40`) into the SMP preemptive scheduler.
-pub fn on_ap_timer_tick(lapic_id: u32, tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) -> bool {
-    smp_idle::on_ap_timer_irq(lapic_id, tf, fpu_bytes)
+pub(crate) fn on_ap_timer_tick(lapic_id: u32, tf: &mut IrqTrapFrame, fpu: &mut crate::arch::fpu::FpuState) -> bool {
+    smp_idle::on_ap_timer_irq(lapic_id, tf, fpu)
 }
 
 /// Switches foreground slot upon `sys_execve`, pushing the caller's slot onto `PARENT_SLOT_STACK`.

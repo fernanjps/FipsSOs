@@ -79,10 +79,12 @@ pub fn drain_deferred_work() {
     }
 }
 
-/// Safe Ring 3 return trampoline invoked by IRQ/IPI ASM stubs with `IF=1` after EOI.
+/// Ring 3 return trampoline invoked by IRQ/IPI ASM stubs with `IF=1` after EOI.
 /// Performs deferred reaping, fatal signal exit, sleep finalization, and signal frame setup.
+/// SAFETY: both stubs reserve, zero and save 832 bytes at a 64-byte aligned
+/// RSP below the disjoint trap frame. Neither reference escapes this call.
 #[no_mangle]
-pub extern "C" fn __rust_finish_return_to_user(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
+extern "C" fn __rust_finish_return_to_user(tf: &mut IrqTrapFrame, fpu: &mut crate::arch::fpu::FpuState) {
     if (tf.cs & 0b11) != 3 {
         return;
     }
@@ -90,11 +92,11 @@ pub extern "C" fn __rust_finish_return_to_user(tf: &mut IrqTrapFrame, fpu_bytes:
     super::signals::exit_if_fatal(tf.rip);
     if let Some(sleep) = super::sleep::take_active_sleep() {
         let cur_fs = read_fs_base_raw();
-        let mut ctx = UserCpuContext::capture_from_irq(tf, fpu_bytes as *const u8, cur_fs);
+        let mut ctx = UserCpuContext::capture_from_irq(tf, fpu, cur_fs);
         super::sleep::finish(Some(sleep), &mut ctx);
-        ctx.write_to_irq(tf, fpu_bytes);
+        ctx.write_to_irq(tf, fpu);
     } else {
-        crate::arch::x86_64::sigframe::deliver_signal_on_user_return(tf, fpu_bytes);
+        crate::arch::x86_64::sigframe::deliver_signal_on_user_return(tf, fpu);
     }
     super::signals::exit_if_fatal(tf.rip);
 }
@@ -278,6 +280,7 @@ pub fn run_ready_task_on_ap(cpu_id: usize) -> bool {
         AP_ENTRY_CTXS[cpu_id.min(MAX_CPUS - 1)].0 = next_ctx;
     }
     AP_RING3_TASKS_RUN.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: this AP owns its initialized per-CPU context until Ring 3 returns.
     let _ = crate::arch::x86_64::syscall::enter_ap_ring3(unsafe {
         &raw const AP_ENTRY_CTXS[cpu_id.min(MAX_CPUS - 1)].0
     });

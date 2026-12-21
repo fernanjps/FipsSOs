@@ -7,6 +7,7 @@ use core::mem::{offset_of, size_of};
 use crate::mm::{read_user_bytes, write_user_bytes};
 use crate::scheduler::{SigActionSpec, SignalAltStack};
 use super::exec_stack::is_canonical_user_addr;
+use super::sig_policy::{signal_return, user_flags};
 use super::fpu::{FpuState, XSAVE_AREA_SIZE};
 use super::syscall::{get_user_fs_base, get_user_gs_base, read_fs_base_raw, TrapFrame};
 
@@ -88,7 +89,7 @@ impl UserCpuContext {
     }
 
     pub fn from_syscall_trap(tf: &TrapFrame, fpu: &FpuState, fs_base: u64) -> Self {
-        let rflags = (tf.user_rflags & 0x0024_0cd5) | 0x202;
+        let rflags = user_flags(tf.user_rflags);
         Self {
             fpu: *fpu,
             tf: IrqTrapFrame {
@@ -103,28 +104,16 @@ impl UserCpuContext {
         }
     }
 
-    pub fn capture_from_irq(tf: &IrqTrapFrame, fpu_bytes: *const u8, fs_base: u64) -> Self {
-        let mut fpu = FpuState::new();
-        if !fpu_bytes.is_null() {
-            // SAFETY: `fpu_bytes` points to the 832-byte XSAVE64 area saved on the IRQ stack.
-            let dst = (&mut fpu as *mut FpuState) as *mut u8;
-            unsafe { core::ptr::copy_nonoverlapping(fpu_bytes, dst, XSAVE_AREA_SIZE); }
-        } else {
-            fpu.save();
-        }
-        Self { fpu, tf: *tf, fs_base, gs_base: get_user_gs_base(), _pad: [0; 2] }
+    pub(crate) fn capture_from_irq(tf: &IrqTrapFrame, fpu: &FpuState, fs_base: u64) -> Self {
+        Self { fpu: *fpu, tf: *tf, fs_base, gs_base: get_user_gs_base(), _pad: [0; 2] }
     }
 
-    pub fn write_to_irq(&self, tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
+    pub(crate) fn write_to_irq(&self, tf: &mut IrqTrapFrame, fpu: &mut FpuState) {
         *tf = self.tf;
         tf.cs = 0x23;
         tf.ss = 0x1b;
-        tf.rflags = (tf.rflags & 0x0024_0cd5) | 0x202;
-        if !fpu_bytes.is_null() {
-            // SAFETY: `fpu_bytes` points to the 832-byte XRSTOR64 area on the IRQ stack.
-            let src = (&self.fpu as *const FpuState) as *const u8;
-            unsafe { core::ptr::copy_nonoverlapping(src, fpu_bytes, XSAVE_AREA_SIZE); }
-        }
+        tf.rflags = user_flags(tf.rflags);
+        *fpu = self.fpu;
     }
 }
 
@@ -263,6 +252,9 @@ fn setup_sigframe_with_info(
     } else {
         orig_rsp.checked_sub(128)? // Skip 128-byte SysV AMD64 Red Zone
     };
+    if !is_canonical_user_addr(orig_rsp) || !is_canonical_user_addr(stack_top) {
+        return None;
+    }
     let frame_addr = stack_top.checked_sub(frame_size as u64)? & !0x3Fu64;
     let sig_rsp = frame_addr.checked_sub(8)?;
     if (use_alt || alt_stack.contains_sp(orig_rsp)) && sig_rsp < alt_stack.sp {
@@ -331,9 +323,14 @@ fn setup_sigframe_with_info(
         fpstate: orig_ctx.fpu,
     };
 
+    // SAFETY: repr(C), initialized fields including explicit padding, no tail padding.
+    const _: () = assert!(size_of::<LinuxRtSigFrame>() == 576 + XSAVE_AREA_SIZE);
     let frame_bytes: &[u8] = unsafe {
         core::slice::from_raw_parts((&sigframe as *const LinuxRtSigFrame) as *const u8, frame_size)
     };
+    // Check both pages including pretcode before modifying either. The copies
+    // still recheck each PTE under the CoW lock against concurrent unmaps.
+    crate::mm::validate_user_buffer(sig_rsp, frame_size + 8, true).ok()?;
     write_user_bytes(frame_addr, frame_bytes).ok()?;
     write_user_bytes(sig_rsp, &restorer.to_le_bytes()).ok()?;
 
@@ -351,7 +348,7 @@ fn setup_sigframe_with_info(
     next.tf.rsi = frame_addr + (offset_of!(LinuxRtSigFrame, info) as u64);
     next.tf.rdx = frame_addr; // &ucontext_t
     next.tf.rax = 0;
-    next.tf.rflags = (orig_ctx.tf.rflags | 0x202) & !(1u64 << 10); // Clear DF per SysV AMD64 ABI
+    next.tf.rflags = user_flags(orig_ctx.tf.rflags) & !(1u64 << 10); // Clear DF per SysV AMD64 ABI
     Some(next)
 }
 
@@ -416,7 +413,7 @@ pub fn deliver_sync_sigsys(
 }
 
 /// Builds a `LinuxRtSigFrame` when returning to Ring 3 outside interrupt context (`IF=1`).
-pub(crate) fn deliver_signal_on_user_return(tf: &mut IrqTrapFrame, fpu_bytes: *mut u8) {
+pub(crate) fn deliver_signal_on_user_return(tf: &mut IrqTrapFrame, fpu: &mut FpuState) {
     if (tf.cs & 0b11) != 3 {
         return;
     }
@@ -427,9 +424,9 @@ pub(crate) fn deliver_signal_on_user_return(tf: &mut IrqTrapFrame, fpu_bytes: *m
         return;
     };
     let cur_fs = read_fs_base_raw();
-    let orig_ctx = UserCpuContext::capture_from_irq(tf, fpu_bytes as *const u8, cur_fs);
+    let orig_ctx = UserCpuContext::capture_from_irq(tf, fpu, cur_fs);
     if let Some(new_ctx) = setup_sigframe(spec, sig, old_mask, alt_stack, &orig_ctx) {
-        new_ctx.write_to_irq(tf, fpu_bytes);
+        new_ctx.write_to_irq(tf, fpu);
     } else {
         crate::scheduler::force_fatal_signal(slot, 11);
     }
@@ -438,6 +435,7 @@ pub(crate) fn deliver_signal_on_user_return(tf: &mut IrqTrapFrame, fpu_bytes: *m
 /// Reads and validates Linux x86_64 `ucontext_t` (+ `fpstate`) at `user_rsp` for `SYS_RT_SIGRETURN (15)`.
 pub fn restore_rt_sigframe(user_rsp: u64) -> Result<Box<UserCpuContext>, i64> {
     let mut uc = LinuxUContext64::zeroed();
+    // SAFETY: exclusive view of an initialized integer-only ABI record. All bit patterns are valid.
     let uc_bytes: &mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(
             (&mut uc as *mut LinuxUContext64) as *mut u8,
@@ -449,13 +447,8 @@ pub fn restore_rt_sigframe(user_rsp: u64) -> Result<Box<UserCpuContext>, i64> {
     let g = &uc.uc_mcontext.gregs;
     let rip = g[REG_RIP];
     let rsp = g[REG_RSP];
-    if rip < crate::mm::USER_SPACE_LOW_BASE
-        || !is_canonical_user_addr(rip)
-        || rsp < crate::mm::USER_SPACE_LOW_BASE
-        || !is_canonical_user_addr(rsp)
-    {
-        return Err(-14); // -EFAULT
-    }
+    let (cs, ss, rflags) = signal_return(rip, rsp, g[REG_EFL], crate::mm::USER_SPACE_LOW_BASE)
+        .ok_or(-14i64)?;
 
     let mut fpu = FpuState::new();
     let fpregs_ptr = uc.uc_mcontext.fpregs;
@@ -465,6 +458,7 @@ pub fn restore_rt_sigframe(user_rsp: u64) -> Result<Box<UserCpuContext>, i64> {
         {
             return Err(-14);
         }
+        // SAFETY: FpuState is an exclusively borrowed byte array validated before XRSTOR.
         let fpu_raw: &mut [u8] = unsafe {
             core::slice::from_raw_parts_mut((&mut fpu as *mut FpuState) as *mut u8, XSAVE_AREA_SIZE)
         };
@@ -485,7 +479,6 @@ pub fn restore_rt_sigframe(user_rsp: u64) -> Result<Box<UserCpuContext>, i64> {
         (get_user_fs_base(), get_user_gs_base())
     };
 
-    let rflags = (g[REG_EFL] & 0x0024_0cd5) | 0x202;
     let tf = IrqTrapFrame {
         rax: g[REG_RAX],
         rcx: g[REG_RCX],
@@ -503,10 +496,10 @@ pub fn restore_rt_sigframe(user_rsp: u64) -> Result<Box<UserCpuContext>, i64> {
         r14: g[REG_R14],
         r15: g[REG_R15],
         rip,
-        cs: 0x23,
+        cs,
         rflags,
         rsp,
-        ss: 0x1b,
+        ss,
     };
 
     let slot = crate::scheduler::active_slot();

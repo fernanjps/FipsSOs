@@ -5,6 +5,7 @@
 
 pub mod bpf;
 pub mod ns;
+mod id_map;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -14,7 +15,7 @@ use ostd::arch::syscall::{read_user_bytes, SyscallAction, TrapFrame};
 use ostd::sync::SpinLock;
 
 use bpf::{
-    evaluate_chain, is_ancestor, verify_filter, SeccompData, SeccompFilter, SockFilter,
+    evaluate_chain, is_ancestor, SeccompData, SeccompFilter, SockFilter,
     AUDIT_ARCH_X86_64, BPF_MAXINSNS, SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ALLOW, SECCOMP_RET_DATA,
     SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG,
     SECCOMP_RET_TRAP,
@@ -64,7 +65,7 @@ static SECCOMP_TABLE: SpinLock<[SlotSeccomp; MAX_SLOTS]> =
 static SECCOMP_INSTALLS: AtomicU64 = AtomicU64::new(0);
 static SECCOMP_TSYNC_INSTALLS: AtomicU64 = AtomicU64::new(0);
 static SECCOMP_TRAPS: AtomicU64 = AtomicU64::new(0);
-static SECCOMP_NONOPEN_TRAPS: AtomicU64 = AtomicU64::new(0);
+static SLOT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SECCOMP_ERRNOS: AtomicU64 = AtomicU64::new(0);
 static SECCOMP_KILLS: AtomicU64 = AtomicU64::new(0);
 
@@ -129,21 +130,8 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
             Some(SyscallAction::Continue(ret as u64))
         }
         SECCOMP_RET_TRAP => {
-            let n = SECCOMP_TRAPS.fetch_add(1, Ordering::Relaxed) + 1;
+            SECCOMP_TRAPS.fetch_add(1, Ordering::Relaxed);
             let si_errno = (raw & SECCOMP_RET_DATA) as i32;
-            let log_nonopen = data.nr != 2 && data.nr != 257 && SECCOMP_NONOPEN_TRAPS.fetch_add(1, Ordering::Relaxed) < 32;
-            if n <= 8 || log_nonopen {
-                ostd::early_println!(
-                    "[seccomp] SIGSYS trap #{} pid={} nr={} data={} a0=0x{:x} a1=0x{:x} a2=0x{:x}",
-                    n,
-                    ostd::scheduler::active_pid(),
-                    data.nr,
-                    si_errno,
-                    data.args[0],
-                    data.args[1],
-                    data.args[2]
-                );
-            }
             match ostd::arch::sigframe::deliver_sync_sigsys(
                 frame,
                 si_errno,
@@ -153,7 +141,7 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
                 Some(ctx) => Some(SyscallAction::RestoreContext(ctx)),
                 None => {
                     ostd::early_println!(
-                        "[seccomp] SIGSYS trap fatal pid={} nr={} data={}",
+                        "[seccomp] SIGSYS fatal pid={} nr={} data={}",
                         ostd::scheduler::active_pid(),
                         data.nr,
                         si_errno
@@ -232,7 +220,6 @@ fn read_user_fprog(uargs: u64) -> Result<Vec<SockFilter>, i64> {
         }
         done += take;
     }
-    verify_filter(&insns).map_err(|e| e.to_errno())?;
     Ok(insns)
 }
 
@@ -258,7 +245,7 @@ fn set_mode_filter(slot: u64, flags: u64, uargs: u64) -> i64 {
         return -22; // -EINVAL
     }
 
-    // Read & verify user sock_fprog BEFORE checking no_new_privs so NULL probe returns -EFAULT.
+    // Preserve -EFAULT for Gecko's NULL probe. No user access under the table lock.
     let insns = match read_user_fprog(uargs) {
         Ok(v) => v,
         Err(e) => return e,
@@ -266,25 +253,43 @@ fn set_mode_filter(slot: u64, flags: u64, uargs: u64) -> i64 {
 
     let tsync = (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0;
     let tsync_esrch = (flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0;
-    let siblings = if tsync {
-        ostd::scheduler::process_thread_slots(ostd::scheduler::active_pid())
-    } else {
-        Vec::new()
-    };
-
     let idx = slot_idx(slot);
     let has_sys_admin = ns::has_linux_cap(slot, CAP_SYS_ADMIN);
-    let mut tbl = SECCOMP_TABLE.lock();
-
-    if !tbl[idx].no_new_privs && !has_sys_admin {
-        return -13; // -EACCES
+    if !has_sys_admin && !SECCOMP_TABLE.lock()[idx].no_new_privs {
+        return -13;
     }
+    let program = match bpf::VerifiedProgram::verify(insns) {
+        Ok(p) => p,
+        Err(e) => return e.to_errno(),
+    };
+    // Do not nest scheduler and seccomp locks. A concurrent clone either
+    // inherits after publication, or changes SLOT_EPOCH and forces a rescan.
+    // Exit and slot migration use the same protocol to exclude recycled TIDs.
+    let mut retries = 0;
+    let (siblings, mut tbl) = loop {
+        let before = SLOT_EPOCH.load(Ordering::Acquire);
+        let siblings = if tsync {
+            ostd::scheduler::process_thread_slots(ostd::scheduler::active_pid())
+        } else {
+            Vec::new()
+        };
+        let tbl = SECCOMP_TABLE.lock();
+        if !tsync || before == SLOT_EPOCH.load(Ordering::Acquire) {
+            break (siblings, tbl);
+        }
+        drop(tbl);
+        retries += 1;
+        if retries == 32 {
+            return -11; // EAGAIN under continuous slot churn
+        }
+    };
+
     if tbl[idx].mode == SECCOMP_MODE_STRICT {
         return -22; // -EINVAL
     }
 
     let prev = tbl[idx].filter.clone();
-    let new_filter = match SeccompFilter::new(insns, prev.clone()) {
+    let new_filter = match program.attach(prev.clone()) {
         Ok(f) => f,
         Err(e) => return e.to_errno(),
     };
@@ -320,7 +325,7 @@ fn set_mode_filter(slot: u64, flags: u64, uargs: u64) -> i64 {
         tbl[idx].filter = Some(new_filter);
         SLOT_SECCOMP_MODE[idx].store(SECCOMP_MODE_FILTER, Ordering::Release);
     }
-    let insn_count = tbl[idx].filter.as_ref().map_or(0, |f| f.insns.len());
+    let insn_count = tbl[idx].filter.as_ref().map_or(0, |f| f.instruction_count());
     let depth = tbl[idx].filter.as_ref().map_or(0, |f| f.depth);
     drop(tbl);
     SECCOMP_INSTALLS.fetch_add(1, Ordering::Relaxed);
@@ -417,11 +422,12 @@ pub fn status_fields(slot: u64) -> (u8, u8, usize) {
 }
 
 /// Inherits seccomp filters, `no_new_privs`, and namespace state on `fork`/`vfork`/`clone`/`spawn`.
-pub fn on_fork_slot(parent_slot: u64, child_slot: u64, clone_flags: u64) {
+pub fn on_fork_slot(parent_slot: u64, child_slot: u64, clone_flags: u64, child_pid: u64) {
     let pi = slot_idx(parent_slot);
     let ci = slot_idx(child_slot);
     {
         let mut tbl = SECCOMP_TABLE.lock();
+        SLOT_EPOCH.fetch_add(1, Ordering::Release);
         let mode = tbl[pi].mode;
         let nnp = tbl[pi].no_new_privs;
         let filt = tbl[pi].filter.clone();
@@ -430,7 +436,7 @@ pub fn on_fork_slot(parent_slot: u64, child_slot: u64, clone_flags: u64) {
         tbl[ci].filter = filt;
         SLOT_SECCOMP_MODE[ci].store(mode, Ordering::Release);
     }
-    ns::on_fork_slot(parent_slot, child_slot, clone_flags);
+    ns::on_fork_slot(parent_slot, child_slot, clone_flags, child_pid);
 }
 
 /// Preserves seccomp filters and `no_new_privs` across `execve` (when slot changes in foreground exec).
@@ -439,6 +445,7 @@ pub fn on_exec_slot(from_slot: u64, to_slot: u64) {
         let fi = slot_idx(from_slot);
         let ti = slot_idx(to_slot);
         let mut tbl = SECCOMP_TABLE.lock();
+        SLOT_EPOCH.fetch_add(1, Ordering::Release);
         let mode = tbl[fi].mode;
         let nnp = tbl[fi].no_new_privs;
         let filt = tbl[fi].filter.clone();
@@ -455,8 +462,11 @@ pub fn on_exit_slot(slot: u64) {
     let idx = slot_idx(slot);
     {
         let mut tbl = SECCOMP_TABLE.lock();
-        tbl[idx] = SlotSeccomp::empty();
+        SLOT_EPOCH.fetch_add(1, Ordering::Release);
+        let old = core::mem::replace(&mut tbl[idx], SlotSeccomp::empty());
         SLOT_SECCOMP_MODE[idx].store(SECCOMP_MODE_DISABLED, Ordering::Release);
+        drop(tbl);
+        drop(old);
     }
     ns::on_exit_slot(slot);
 }

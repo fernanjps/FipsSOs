@@ -297,11 +297,23 @@ pub fn tlb_shootdown_count() -> u64 {
     TOTAL_SHOOTDOWNS.load(Ordering::Relaxed)
 }
 
+/// CLONE_VM shares one registration set. Fork snapshots it with the VM and
+/// exec creates a fresh set. Release the VM lock before initiating any IPI.
+pub fn membarrier_registrations(add: u32) -> u32 {
+    super::with_active_vm_space(|vm| {
+        vm.membarrier_registrations |= add;
+        vm.membarrier_registrations
+    })
+}
+
 /// Executes a process-wide (`private_cr3 = true`) or global SMP memory and core-serializing barrier
 /// for Linux `sys_membarrier(324)` (used by musl `install_new_tls` and Gecko JIT/GC).
-pub fn smp_membarrier(private_cr3: bool) {
+#[must_use]
+pub fn smp_membarrier(private_cr3: bool) -> bool {
     core::sync::atomic::fence(Ordering::SeqCst);
     let target = if private_cr3 { active_cr3() } else { 0 };
-    let _ = shootdown_tlb(target, 0, 1);
+    // A full CR3 reload serializes the instruction stream for SYNC_CORE too.
+    let completed = shootdown_tlb(target, 0, 0);
     core::sync::atomic::fence(Ordering::SeqCst);
+    completed
 }

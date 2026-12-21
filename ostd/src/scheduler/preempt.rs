@@ -320,7 +320,7 @@ pub fn spawn_smp_exec_task(
 pub(super) fn on_timer_preempt_ring3(
     cpu_id: usize,
     tf: &mut IrqTrapFrame,
-    fpu_bytes: *mut u8,
+    fpu: &mut FpuState,
 ) -> (bool, bool) {
     let cur_slot = super::active_slot_on(cpu_id);
     if super::signals::fatal_signal(cur_slot) != 0 {
@@ -349,7 +349,7 @@ pub(super) fn on_timer_preempt_ring3(
 
     if let Some(ci) = cur_idx {
         let cur_fs = read_fs_base_raw();
-        ctxs[ci] = UserCpuContext::capture_from_irq(tf, fpu_bytes as *const u8, cur_fs);
+        ctxs[ci] = UserCpuContext::capture_from_irq(tf, fpu, cur_fs);
         table[ci].rip = tf.rip;
         table[ci].rsp = tf.rsp;
         table[ci].switches = table[ci].switches.saturating_add(1);
@@ -385,7 +385,7 @@ pub(super) fn on_timer_preempt_ring3(
         write_fs_base_raw(next_ctx.fs_base);
         write_user_gs_base_raw(next_ctx.gs_base);
     }
-    next_ctx.write_to_irq(tf, fpu_bytes);
+    next_ctx.write_to_irq(tf, fpu);
 
     SMP_RING3_SWITCHES.fetch_add(1, Ordering::Relaxed);
     crate::arch::perf::inc_context_switch();

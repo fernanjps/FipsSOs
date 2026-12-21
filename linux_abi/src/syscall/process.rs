@@ -71,7 +71,7 @@ fn spawn_async_cow_child(
             clone_process_fds(p_owner, child_slot);
             super::musl_compat::clone_slot_umask(p_owner, child_slot);
             super::cap_sys::on_fork_slot(p_owner, child_slot);
-            crate::seccomp::on_fork_slot(parent_slot, child_slot, flags);
+            crate::seccomp::on_fork_slot(parent_slot, child_slot, flags, child_tid);
             super::gecko_compat::on_fork_slot_prctl(parent_slot, child_slot);
             crate::container::on_process_fork(crate::vfs::get_process_container_id(child_slot), child_tid);
             if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
@@ -162,7 +162,7 @@ fn spawn_shared_vm_task(
                 let pcid = crate::vfs::get_process_container_id(p_owner);
                 crate::container_cgroup::set_slot_container_id(child_slot, pcid);
             }
-            crate::seccomp::on_fork_slot(parent_slot, child_slot, flags);
+            crate::seccomp::on_fork_slot(parent_slot, child_slot, flags, if is_thread { parent_pid } else { child_tid });
             super::gecko_compat::on_fork_slot_prctl(parent_slot, child_slot);
             crate::container::on_process_fork(
                 crate::vfs::get_process_container_id(child_slot),
@@ -315,6 +315,12 @@ pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, rusage_addr: u
         (target_pid, None)
     };
 
+    // A bad output pointer must not consume a waitable child.
+    if (status_addr != 0 && ostd::mm::validate_user_buffer(status_addr, 4, true).is_err())
+        || (rusage_addr != 0 && ostd::mm::validate_user_buffer(rusage_addr, SIZEOF_LINUX_RUSAGE, true).is_err())
+    {
+        return SyscallAction::Continue((-14i64) as u64);
+    }
     reclaim_before_wait(parent_pid);
     match ostd::scheduler::wait_zombie_child(parent_pid, sel_pid, sel_group, false) {
         Ok((collected_pid, wait_status, _collected_slot, _residual_cr3)) => {

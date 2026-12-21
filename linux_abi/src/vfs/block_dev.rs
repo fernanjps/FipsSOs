@@ -210,6 +210,7 @@ pub fn try_unlocked_sock_or_block_rw(
     }
 
     if let Some(sid) = sock_opt {
+        if let Err(e) = pnode.check_socket_namespace() { return Some(e as isize); }
         let mut done = 0usize;
         let mut kbuf = [0u8; 4096];
         while done < len {

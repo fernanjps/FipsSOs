@@ -60,6 +60,7 @@ pub(super) fn resolve_socket_backend(fd: u64) -> Result<SocketBackend, i64> {
             return Ok(SocketBackend::Unix(uid));
         }
         if let Some(sid) = node.socket_id {
+            node.check_socket_namespace()?;
             return Ok(SocketBackend::Inet(sid));
         }
         return Err(-88); // -ENOTSOCK

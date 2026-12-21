@@ -169,9 +169,11 @@ pub fn sys_fchdir(fd: u64) -> i64 {
     0
 }
 
-pub fn sys_getresuid(ruid_ptr: u64, euid_ptr: u64, suid_ptr: u64) -> i64 {
-    for ptr in [ruid_ptr, euid_ptr, suid_ptr] {
-        if ptr == 0 || write_user_bytes(ptr, &0u32.to_le_bytes()).is_err() {
+pub fn sys_getresid(real: u64, effective: u64, saved: u64, group: bool) -> i64 {
+    let slot = ostd::scheduler::active_slot();
+    let id = if group { crate::seccomp::ns::mapped_gid(slot) } else { crate::seccomp::ns::mapped_uid(slot) };
+    for ptr in [real, effective, saved] {
+        if ptr == 0 || write_user_bytes(ptr, &(id as u32).to_le_bytes()).is_err() {
             return -14; // -EFAULT
         }
     }
@@ -284,6 +286,7 @@ pub fn sys_mknodat(dirfd: i64, path_addr: u64, mode: u64, _dev: u64) -> i64 {
 }
 
 pub fn sys_setgroups(size: usize, list_ptr: u64) -> i64 {
+    if !crate::seccomp::ns::can_setgroups(ostd::scheduler::active_slot()) { return -1; }
     if size > 65536 {
         return -22; // -EINVAL
     }

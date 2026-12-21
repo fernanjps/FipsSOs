@@ -577,10 +577,10 @@ core::arch::global_asm!(
 #[no_mangle]
 extern "C" fn __rust_ap_timer_irq_handler(
     tf: &mut super::sigframe::IrqTrapFrame,
-    fpu_bytes: *mut u8,
+    fpu: &mut super::fpu::FpuState,
 ) -> u64 {
     let _irq = crate::sync::IrqDepthGuard::enter();
     let lapic = current_lapic_id();
     acknowledge_lapic_eoi();
-    u64::from(crate::scheduler::on_ap_timer_tick(lapic, tf, fpu_bytes))
+    u64::from(crate::scheduler::on_ap_timer_tick(lapic, tf, fpu))
 }

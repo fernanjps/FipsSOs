@@ -44,6 +44,7 @@ pub struct VfsDeviceNode {
     pub pipe: Option<Arc<SpinLock<KernelPipe>>>,
     pub is_pipe_write: bool,
     pub socket_id: Option<u64>,
+    pub netns: u64,
     pub epoll_id: Option<u64>,
     pub perf_id: Option<u64>,
     pub unix_sock_id: Option<u64>,
@@ -73,6 +74,16 @@ impl core::fmt::Debug for VfsDeviceNode {
 }
 
 impl VfsDeviceNode {
+    /// Socket descriptors can cross namespace boundaries via fork and SCM_RIGHTS.
+    pub fn check_socket_namespace(&self) -> Result<(), i64> {
+        if self.socket_id.is_some()
+            && self.netns != crate::seccomp::ns::net_namespace(ostd::scheduler::active_slot())
+        {
+            return Err(-101);
+        }
+        Ok(())
+    }
+
     pub(super) fn matches_fat_generation(&self, generation: u64) -> bool {
         self.fat_generation.as_ref().is_none_or(|g| g.load(Ordering::Acquire) == generation)
     }
@@ -169,6 +180,7 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
+            netns: 0,
             epoll_id: None,
             perf_id: None,
             unix_sock_id: None,
@@ -205,6 +217,7 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
+            netns: 0,
             epoll_id: None,
             perf_id: None,
             unix_sock_id: None,
@@ -241,6 +254,7 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: false,
             socket_id: Some(socket_id),
+            netns: crate::seccomp::ns::net_namespace(ostd::scheduler::active_slot()),
             epoll_id: None,
             perf_id: None,
             unix_sock_id: None,
@@ -277,6 +291,7 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
+            netns: 0,
             epoll_id: Some(epoll_id),
             perf_id: None,
             unix_sock_id: None,
@@ -313,6 +328,7 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
+            netns: 0,
             epoll_id: None,
             perf_id: Some(perf_id),
             unix_sock_id: None,
@@ -349,6 +365,7 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
+            netns: 0,
             epoll_id: None,
             perf_id: None,
             unix_sock_id: Some(unix_sock_id),
@@ -385,6 +402,7 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: false,
             socket_id: None,
+            netns: 0,
             epoll_id: None,
             perf_id: None,
             unix_sock_id: None,
@@ -421,6 +439,7 @@ impl VfsDeviceNode {
             pipe: None,
             is_pipe_write: fd != FD_STDIN,
             socket_id: None,
+            netns: 0,
             epoll_id: None,
             perf_id: None,
             unix_sock_id: None,
@@ -457,6 +476,7 @@ impl VfsDeviceNode {
             pipe: Some(pipe),
             is_pipe_write,
             socket_id: None,
+            netns: 0,
             epoll_id: None,
             perf_id: None,
             unix_sock_id: None,

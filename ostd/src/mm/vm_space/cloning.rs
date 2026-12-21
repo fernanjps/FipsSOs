@@ -219,7 +219,8 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
 
     // Hand-over-hand lock acquisition (`PROCESS_VM_SPACES -> COW_PAGE_LOCK`) snapshots metadata
     // atomically against concurrent `mmap`/`munmap` on the parent before walking its page tables.
-    let (regions, vmo_cache, brk_base, current_brk, mapped_brk_end, next_mmap_vaddr, walk_res) = {
+    let (regions, vmo_cache, brk_base, current_brk, mapped_brk_end, next_mmap_vaddr,
+        membarrier_registrations, walk_res) = {
         let spaces = PROCESS_VM_SPACES.lock();
         let meta = if let Some(parent_space) = spaces.iter().find(|s| s.pml4_phys == parent_cr3) {
             (
@@ -229,6 +230,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
                 parent_space.current_brk,
                 parent_space.mapped_brk_end,
                 parent_space.next_mmap_vaddr,
+                parent_space.membarrier_registrations,
             )
         } else {
             (
@@ -238,6 +240,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
                 USER_HEAP_BASE_VADDR,
                 USER_HEAP_BASE_VADDR,
                 USER_MMAP_BASE_VADDR,
+                0,
             )
         };
         let _cow_guard = COW_PAGE_LOCK.lock();
@@ -354,7 +357,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
             }
             Ok(())
         })();
-        (meta.0, meta.1, meta.2, meta.3, meta.4, meta.5, walk_res)
+        (meta.0, meta.1, meta.2, meta.3, meta.4, meta.5, meta.6, walk_res)
     };
 
     // L0-02: Complete full parent TLB shootdown across BSP + APs before registering the child space.
@@ -383,6 +386,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
             pml4_phys: child_pml4,
             regions,
             vmo_cache,
+            membarrier_registrations,
             brk_base,
             current_brk,
             mapped_brk_end,

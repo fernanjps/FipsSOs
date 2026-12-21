@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.4.0 End-to-End Firefox 160 Sandbox & Seccomp-BPF Verification Suite (4 CPU SMP):
+FipSOs v10.4.1 End-to-End Firefox 160 Sandbox & Seccomp-BPF Verification Suite (4 CPU SMP):
   1. Boots QEMU SMP (`-smp 4`, `-m 4096M`, `PROFILE=release`) on a disposable copy of the cached
      Alpine Firefox disk image (`build/v102_firefox_disk.img`, never modified/regenerated).
-  2. Verifies `uname -a` reports `10.4.0-FipSOs` and 4 online CPUs.
+  2. Verifies `uname -a` reports `10.4.1-FipSOs` and 4 online CPUs.
   3. Runs `/bin/v104_seccomp_probe.elf`: verifies cBPF verifier rejections, `SECCOMP_RET_ERRNO`,
      `SECCOMP_RET_TRAP` (`SIGSYS`/`ucontext_t` + `rt_sigreturn`), multithreaded `TSYNC`,
      `SECCOMP_RET_KILL_PROCESS` (0 leaked frames), namespaces + `/proc/self/{uid_map,gid_map,setgroups}`,
@@ -11,7 +11,7 @@ FipSOs v10.4.0 End-to-End Firefox 160 Sandbox & Seccomp-BPF Verification Suite (
   4. Launches real Firefox 160 in Wayland (`desktop_ui.elf` + `/bin/fips_firefox`) with the real
      Linux content sandbox active (`security.sandbox.content.level = 4`, no `MOZ_DISABLE_*_SANDBOX`):
        - Verifies `[seccomp::ns]` user/PID namespace probes + `[seccomp] filter installed ... tsync=true`
-         + `[seccomp] SIGSYS trap` broker emulation in kernel logs.
+         + a positive delta of the SIGSYS broker counter in /proc/perf.
        - Verifies HTML5+CSS+JS rendering + `shot_v104_firefox_sandbox.png` with NO yellow disabled-sandbox bar.
        - Verifies zero `Tab crash reporter`, zero unhandled `SIGSYS`, zero `waiting for process ... failed with error 10`,
          zero `[ENOSYS]`, zero `[USER FAULT]`.
@@ -51,7 +51,7 @@ def has_yellow_sandbox_banner(rgb: bytes, w: int, h: int) -> bool:
 
 
 def main() -> int:
-    print("=== FipSOs v10.4.0 Real Firefox 160 Sandbox + Seccomp-BPF E2E Suite ===")
+    print("=== FipSOs v10.4.1 Real Firefox 160 Sandbox + Seccomp-BPF E2E Suite ===")
     if not os.path.isfile(ff.NVME_IMG) or os.path.getsize(ff.NVME_IMG) <= 512 * 1024 * 1024:
         raise FileNotFoundError(f"Missing cached Firefox disk image: {ff.NVME_IMG}")
     assert os.path.exists(base.ISO_PATH), f"Missing {base.ISO_PATH}"
@@ -61,7 +61,7 @@ def main() -> int:
         shutil.copyfile(ff.NVME_IMG, disk)
         ff.SATA_IMG = os.path.join(tmp, "v104_sata.img")
         ff.QMP_PORT = 4634
-        ff.SERIAL_LOG = os.path.join(ff.BUILD_DIR, "v104_sandbox_serial.log")
+        ff.SERIAL_LOG = os.path.join(ff.BUILD_DIR, "v1041_sandbox_serial.log")
         v73.SERIAL_LOG = ff.SERIAL_LOG
         v73.QMP_PORT = ff.QMP_PORT
         v73.DISK_PATH = ff.SATA_IMG
@@ -80,12 +80,12 @@ def main() -> int:
             ok, _ = base.wait_for_serial("fipsos:/#", timeout=90.0)
             assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
-            uname_out = v73.run_cli_cmd(qmp, "uname -a", "10.4.0-FipSOs", timeout=20.0)
-            assert "10.4.0-FipSOs" in uname_out, uname_out
+            uname_out = v73.run_cli_cmd(qmp, "uname -a", "10.4.1-FipSOs", timeout=20.0)
+            assert "10.4.1-FipSOs" in uname_out, uname_out
             cpus = v73.run_cli_cmd(qmp, "cat /proc/cpuinfo", "fipsos:/#", timeout=20.0)
             assert re.findall(r"processor\s*:\s*(\d+)", cpus) == ["0", "1", "2", "3"], cpus
             ff.assert_quarantine_zero(qmp, "boot")
-            print("[PASS] Booted 10.4.0-FipSOs on 4 CPUs")
+            print("[PASS] Booted 10.4.1-FipSOs on 4 CPUs")
 
             # --- 1. Native Linux seccomp-bpf + SIGSYS + TSYNC + namespaces + wait4/SIGCHLD probe ---
             used_probe_base = v73.parse_used_frames(qmp)
@@ -115,6 +115,13 @@ def main() -> int:
             assert base.wait_for_serial("fipsos:/#", timeout=25.0, offset=off_we)[0]
             time.sleep(0.5)
 
+            def trap_count() -> int:
+                report = v73.run_cli_cmd(qmp, "cat /proc/perf", "fipsos:/#", timeout=20.0)
+                match = re.search(r"seccomp_traps:\s+(\d+)", report)
+                assert match, report[-1000:]
+                return int(match[1])
+
+            traps_before = trap_count()
             used_ff_base = v73.parse_used_frames(qmp)
             ff.assert_quarantine_zero(qmp, "pre-firefox")
 
@@ -144,7 +151,7 @@ def main() -> int:
             rendered = False
             rgb_ff = b""
             while time.time() < deadline:
-                if any(p.startswith("/js-ok?") and "Firefox" in ua for p, ua in reqs[reqs_start:]):
+                if any(p.startswith("/js-ok?") and "Firefox/160." in ua for p, ua in reqs[reqs_start:]):
                     time.sleep(2.5)
                     _, _, rgb_ff = ff.dump_rgb(qmp, "shot_v104_firefox_sandbox", ppm_files, save_png=True)
                     em, org, cy = ff.has_firefox_page_colors(rgb_ff, w, h)
@@ -180,8 +187,7 @@ def main() -> int:
                 "fipsos:/#",
                 timeout=20.0,
             )
-            assert "MOZ_DISABLE_CONTENT_SANDBOX" not in launch_cat, launch_cat
-            assert "MOZ_DISABLE_RDD_SANDBOX" not in launch_cat, launch_cat
+            assert not re.search(r"MOZ_DISABLE_\w*SANDBOX", launch_cat), launch_cat
 
             used_ff_after = v73.parse_used_frames(qmp)
             ff.assert_quarantine_zero(qmp, "post-firefox")
@@ -201,7 +207,12 @@ def main() -> int:
             assert "The security sandbox is disabled" not in ff_log, ff_log[-2000:]
 
             full_log = base.strip_ansi(base.read_serial())
-            assert "[seccomp] SIGSYS trap" in full_log, "No SIGSYS seccomp trap observed"
+            traps = trap_count() - traps_before
+            assert traps > 0, "No broker SIGSYS while Firefox was running"
+            assert "[seccomp] SIGSYS trap #" not in full_log
+            assert "[seccomp] SIGSYS fatal" not in ff_log and "SIGSYS undeliverable" not in ff_log
+            assert "[seccomp] KILL_" not in ff_log
+            print(f"[PASS] Firefox SIGSYS delta={traps}, routine serial traps=0")
             assert "[ENOSYS]" not in full_log and "[USER FAULT" not in full_log, full_log[-2500:]
             assert "[FipSOs PANIC]" not in full_log and "UNRECOVERABLE RING 0" not in full_log
             print("[PASS] Real Firefox 160 seccomp-bpf (TSYNC + SIGSYS broker + namespaces) & zero ECHILD verified")
@@ -223,8 +234,14 @@ def main() -> int:
         )
         subprocess.run(["e2fsck", "-fn", part], check=True)
         print("[PASS] e2fsck -fn clean on ext2 volume after sandboxed Firefox session")
+        profile = "/containers/alpine_firefox-rootfs/root/.mozilla/firefox/fipsos.default/user.js"
+        prefs = subprocess.run(["debugfs", "-R", f"cat {profile}", part],
+                               check=True, capture_output=True, text=True).stdout
+        levels = re.findall(r'user_pref\("security\.sandbox\.content\.level",\s*(\d+)\)', prefs)
+        assert levels == ["4"], levels
+        print("[PASS] Firefox 160 profile has content sandbox level 4")
 
-    print("=== ALL FipSOs v10.4.0 FIREFOX SANDBOX & SECCOMP-BPF E2E TESTS PASSED ===")
+    print("=== ALL FipSOs v10.4.1 FIREFOX SANDBOX & SECCOMP-BPF E2E TESTS PASSED ===")
     return 0
 
 

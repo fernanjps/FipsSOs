@@ -5,7 +5,7 @@
 //! and clean silent `-ENOSYS` fallbacks (`clone3`, `io_uring_setup`, `seccomp`, `landlock_*`, `statmount`).
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicI8, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI8, AtomicU64, AtomicU8, Ordering};
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
 use ostd::mm::{validate_user_buffer, USER_SPACE_LOW_BASE};
 
@@ -58,7 +58,6 @@ static SLOT_NICE: [AtomicI8; MAX_SLOTS] = [const { AtomicI8::new(0) }; MAX_SLOTS
 static SLOT_DUMPABLE: [AtomicU8; MAX_SLOTS] = [const { AtomicU8::new(1) }; MAX_SLOTS];
 static SLOT_TIMERSLACK: [AtomicU64; MAX_SLOTS] =
     [const { AtomicU64::new(DEFAULT_TIMERSLACK_NS) }; MAX_SLOTS];
-static SLOT_MEMBARRIER_REG: [AtomicU32; MAX_SLOTS] = [const { AtomicU32::new(0) }; MAX_SLOTS];
 
 pub fn on_fork_slot_prctl(parent_slot: u64, child_slot: u64) {
     let pi = (parent_slot as usize).min(MAX_SLOTS - 1);
@@ -66,7 +65,6 @@ pub fn on_fork_slot_prctl(parent_slot: u64, child_slot: u64) {
     SLOT_NICE[ci].store(SLOT_NICE[pi].load(Ordering::Acquire), Ordering::Release);
     SLOT_DUMPABLE[ci].store(SLOT_DUMPABLE[pi].load(Ordering::Acquire), Ordering::Release);
     SLOT_TIMERSLACK[ci].store(SLOT_TIMERSLACK[pi].load(Ordering::Acquire), Ordering::Release);
-    SLOT_MEMBARRIER_REG[ci].store(SLOT_MEMBARRIER_REG[pi].load(Ordering::Acquire), Ordering::Release);
 }
 
 pub fn on_exit_slot_prctl(slot: u64) {
@@ -74,7 +72,6 @@ pub fn on_exit_slot_prctl(slot: u64) {
     SLOT_NICE[idx].store(0, Ordering::Release);
     SLOT_DUMPABLE[idx].store(1, Ordering::Release);
     SLOT_TIMERSLACK[idx].store(DEFAULT_TIMERSLACK_NS, Ordering::Release);
-    SLOT_MEMBARRIER_REG[idx].store(0, Ordering::Release);
 }
 
 #[inline]
@@ -297,11 +294,12 @@ pub fn sys_prctl_ext(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) ->
             _ => -22,
         },
         PR_GET_SPECULATION_CTRL | PR_SET_SPECULATION_CTRL => 0,
+        24 => crate::seccomp::ns::drop_bounding(slot, arg2), // PR_CAPBSET_DROP
         PR_CAPBSET_READ => {
             if arg2 > CAP_LAST_CAP {
                 -22
             } else {
-                1
+                ((crate::seccomp::ns::cap_status_words(slot).3 >> arg2) & 1) as i64
             }
         }
         PR_SET_TIMERSLACK => {
@@ -460,43 +458,27 @@ pub fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> i64 {
     if flags != 0 {
         return -22; // -EINVAL
     }
-    let idx = active_slot_idx();
+    use ostd::mm::vm_space::membarrier_registrations;
     match cmd {
         CMD_QUERY => i64::from(SUPPORTED),
-        CMD_GET_REGISTRATIONS => i64::from(SLOT_MEMBARRIER_REG[idx].load(Ordering::Acquire)),
+        CMD_GET_REGISTRATIONS => i64::from(membarrier_registrations(0)),
         CMD_REG_GLOBAL_EXPEDITED | CMD_REG_PRIV_EXPEDITED | CMD_REG_PRIV_EXPEDITED_SYNC_CORE => {
-            let bit = cmd as u32;
-            let slots = ostd::scheduler::process_thread_slots(ostd::scheduler::active_pid());
-            if slots.is_empty() {
-                SLOT_MEMBARRIER_REG[idx].fetch_or(bit, Ordering::AcqRel);
-            } else {
-                for (s, _) in slots {
-                    let si = (s as usize).min(MAX_SLOTS - 1);
-                    SLOT_MEMBARRIER_REG[si].fetch_or(bit, Ordering::AcqRel);
-                }
-            }
+            membarrier_registrations(cmd as u32);
             0
         }
         CMD_GLOBAL | CMD_GLOBAL_EXPEDITED => {
-            ostd::mm::smp_membarrier(false);
-            0
+            if ostd::mm::smp_membarrier(false) { 0 } else { -11 }
         }
-        CMD_PRIV_EXPEDITED => {
-            if (SLOT_MEMBARRIER_REG[idx].load(Ordering::Acquire) & (CMD_REG_PRIV_EXPEDITED as u32)) == 0 {
+        CMD_PRIV_EXPEDITED | CMD_PRIV_EXPEDITED_SYNC_CORE => {
+            let required = if cmd == CMD_PRIV_EXPEDITED {
+                CMD_REG_PRIV_EXPEDITED
+            } else {
+                CMD_REG_PRIV_EXPEDITED_SYNC_CORE
+            };
+            if membarrier_registrations(0) & required as u32 == 0 {
                 return -1; // -EPERM
             }
-            ostd::mm::smp_membarrier(true);
-            0
-        }
-        CMD_PRIV_EXPEDITED_SYNC_CORE => {
-            if (SLOT_MEMBARRIER_REG[idx].load(Ordering::Acquire)
-                & (CMD_REG_PRIV_EXPEDITED_SYNC_CORE as u32))
-                == 0
-            {
-                return -1; // -EPERM
-            }
-            ostd::mm::smp_membarrier(true);
-            0
+            if ostd::mm::smp_membarrier(true) { 0 } else { -11 }
         }
         _ => -22, // -EINVAL
     }

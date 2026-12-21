@@ -45,60 +45,13 @@ const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
 const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
-const MAX_ID_EXTENTS: usize = 5;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IdExtent {
-    pub inside: u32,
-    pub outside: u32,
-    pub count: u32,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct IdMap {
-    written: bool,
-    len: usize,
-    extents: [IdExtent; MAX_ID_EXTENTS],
-}
-
-impl IdMap {
-    const fn empty() -> Self {
-        Self {
-            written: false,
-            len: 0,
-            extents: [IdExtent { inside: 0, outside: 0, count: 0 }; MAX_ID_EXTENTS],
-        }
-    }
-
-    fn format(&self, is_initial_ns: bool) -> String {
-        if !self.written {
-            if is_initial_ns {
-                return String::from("         0          0 4294967295\n");
-            }
-            return String::new();
-        }
-        let mut out = String::new();
-        for e in &self.extents[..self.len] {
-            out.push_str(&format!("{:10} {:10} {:10}\n", e.inside, e.outside, e.count));
-        }
-        out
-    }
-
-    fn map_outside_to_inside(&self, outside: u32) -> Option<u32> {
-        if !self.written {
-            return None;
-        }
-        for e in &self.extents[..self.len] {
-            if outside >= e.outside && (outside - e.outside) < e.count {
-                return Some(e.inside + (outside - e.outside));
-            }
-        }
-        None
-    }
-}
+use super::id_map::{IdMap, parse_id_map_text, valid_capset};
 
 #[derive(Clone, Copy)]
 struct SlotNs {
+    pid: u64,
+    creator: u64,
+    groups_written: bool,
     user_ns_id: u64,
     net_ns_id: u64,
     ipc_ns_id: u64,
@@ -120,6 +73,9 @@ struct SlotNs {
 impl SlotNs {
     const fn initial() -> Self {
         Self {
+            pid: 0,
+            creator: 0,
+            groups_written: false,
             user_ns_id: 0,
             net_ns_id: 0,
             ipc_ns_id: 0,
@@ -159,15 +115,15 @@ fn alloc_ns_id() -> u64 {
     NEXT_NS_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-fn apply_ns_flags(ns: &mut SlotNs, flags: u64, is_clone: bool) {
+fn apply_ns_flags(ns: &mut SlotNs, flags: u64, is_clone: bool, creator: u64) {
     if (flags & CLONE_NEWUSER) != 0 {
         ns.user_ns_id = alloc_ns_id();
         ns.uid_map = IdMap::empty();
         ns.gid_map = IdMap::empty();
-        ns.setgroups_denied = false;
-        ns.cap_effective = ALL_LINUX_CAPS;
-        ns.cap_permitted = ALL_LINUX_CAPS;
-        ns.cap_bounding = ALL_LINUX_CAPS;
+        ns.creator = creator;
+        ns.groups_written = ns.setgroups_denied;
+        ns.cap_effective = ns.cap_bounding;
+        ns.cap_permitted = ns.cap_bounding;
         ns.cap_inheritable = 0;
         ns.cap_ambient = 0;
     }
@@ -210,7 +166,8 @@ pub fn sys_unshare(flags: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
     let idx = slot_idx(slot);
     let mut tbl = NS_TABLE.lock();
-    apply_ns_flags(&mut tbl[idx], flags, false);
+    tbl[idx].pid = pid;
+    apply_ns_flags(&mut tbl[idx], flags, false, pid);
     drop(tbl);
     if (flags & CLONE_SUPPORTED_NS_MASK) != 0 {
         let n = NS_UNSHARE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -221,15 +178,17 @@ pub fn sys_unshare(flags: u64) -> i64 {
     0
 }
 
-pub fn on_fork_slot(parent_slot: u64, child_slot: u64, clone_flags: u64) {
+pub fn on_fork_slot(parent_slot: u64, child_slot: u64, clone_flags: u64, child_pid: u64) {
     let pi = slot_idx(parent_slot);
     let ci = slot_idx(child_slot);
+    let creator = ostd::scheduler::active_pid();
     let mut tbl = NS_TABLE.lock();
     let mut child = tbl[pi];
     if child.children_pid_ns_id != child.pid_ns_id {
         child.pid_ns_id = child.children_pid_ns_id;
     }
-    apply_ns_flags(&mut child, clone_flags, true);
+    child.pid = child_pid;
+    apply_ns_flags(&mut child, clone_flags, true, creator);
     tbl[ci] = child;
     drop(tbl);
     if (clone_flags & CLONE_SUPPORTED_NS_MASK) != 0 {
@@ -246,8 +205,10 @@ pub fn on_fork_slot(parent_slot: u64, child_slot: u64, clone_flags: u64) {
 
 pub fn on_exec_slot(from_slot: u64, to_slot: u64) {
     if from_slot != to_slot {
+        let pid = ostd::scheduler::active_pid();
         let mut tbl = NS_TABLE.lock();
         tbl[slot_idx(to_slot)] = tbl[slot_idx(from_slot)];
+        tbl[slot_idx(to_slot)].pid = pid;
     }
 }
 
@@ -260,9 +221,9 @@ pub fn in_user_namespace(slot: u64) -> bool {
     NS_TABLE.lock()[slot_idx(slot)].user_ns_id != 0
 }
 
-/// Returns `true` if `slot` is in an isolated network namespace (`CLONE_NEWNET`).
-pub fn in_isolated_net_ns(slot: u64) -> bool {
-    NS_TABLE.lock()[slot_idx(slot)].net_ns_id != 0
+/// Network namespace ID, zero for the host (`CLONE_NEWNET`).
+pub fn net_namespace(slot: u64) -> u64 {
+    NS_TABLE.lock()[slot_idx(slot)].net_ns_id
 }
 
 /// Returns `true` if `slot` holds effective Linux capability `cap` (`0..=40`).
@@ -344,77 +305,67 @@ pub fn read_setgroups(slot: u64) -> Vec<u8> {
     }
 }
 
-fn parse_id_map_text(text: &str) -> Result<IdMap, i64> {
-    let mut map = IdMap::empty();
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if map.len >= MAX_ID_EXTENTS {
-            return Err(-22); // -EINVAL
-        }
-        let mut parts = line.split_ascii_whitespace();
-        let (Some(a), Some(b), Some(c), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(-22);
-        };
-        let inside = a.parse::<u32>().map_err(|_| -22i64)?;
-        let outside = b.parse::<u32>().map_err(|_| -22i64)?;
-        let count = c.parse::<u32>().map_err(|_| -22i64)?;
-        if count == 0 || inside.checked_add(count).is_none() || outside.checked_add(count).is_none()
-        {
-            return Err(-22);
-        }
-        map.extents[map.len] = IdExtent { inside, outside, count };
-        map.len += 1;
+// Resolve the PID again against the namespace snapshot under NS_TABLE.
+// Only the target or the parent that created its user namespace may initialize it.
+fn writable_ns(tbl: &[SlotNs; MAX_SLOTS], target: (u64, u64), caller: u64) -> Result<SlotNs, i64> {
+    let ns = tbl[slot_idx(target.0)];
+    if ns.user_ns_id == 0 || ns.pid != target.1 || (caller != ns.pid && caller != ns.creator) {
+        return Err(-1);
     }
-    if map.len == 0 {
-        return Err(-22);
-    }
-    map.written = true;
-    Ok(map)
+    Ok(ns)
 }
 
-/// Handles `write(2)` to `/proc/<pid|self>/uid_map` or `gid_map`.
-pub fn write_id_map(target_slot: u64, is_gid: bool, data: &[u8]) -> Result<usize, i64> {
-    let text = core::str::from_utf8(data).map_err(|_| -22i64)?;
-    let parsed = parse_id_map_text(text)?;
+pub fn write_id_map(target: (u64, u64), is_gid: bool, data: &[u8]) -> Result<usize, i64> {
+    let parsed = parse_id_map_text(core::str::from_utf8(data).map_err(|_| -22i64)?)?;
+    let caller = ostd::scheduler::active_pid();
     let mut tbl = NS_TABLE.lock();
-    let ns = &mut tbl[slot_idx(target_slot)];
-    if ns.user_ns_id == 0 {
-        return Err(-1); // -EPERM: initial namespace map is immutable
+    let ns = writable_ns(&tbl, target, caller)?;
+    if (if is_gid { ns.gid_map } else { ns.uid_map }).written {
+        return Err(-1);
     }
-    let dst = if is_gid { &mut ns.gid_map } else { &mut ns.uid_map };
-    if dst.written {
-        return Err(-1); // -EPERM: uid_map/gid_map may only be written once per userns
+    // fork/clone copy SlotNs. Commit to every member in the same critical
+    // section as inheritance so all views have one write-once state.
+    for member in tbl.iter_mut().filter(|n| n.user_ns_id == ns.user_ns_id) {
+        if is_gid { member.gid_map = parsed; } else { member.uid_map = parsed; }
     }
-    *dst = parsed;
     Ok(data.len())
 }
 
-/// Handles `write(2)` to `/proc/<pid|self>/setgroups`.
-pub fn write_setgroups(target_slot: u64, data: &[u8]) -> Result<usize, i64> {
-    let text = core::str::from_utf8(data).map_err(|_| -22i64)?.trim();
+pub fn write_setgroups(target: (u64, u64), data: &[u8]) -> Result<usize, i64> {
+    let deny = match data.strip_suffix(b"\n").unwrap_or(data) {
+        b"deny" => true,
+        b"allow" => false,
+        _ => return Err(-22),
+    };
+    let caller = ostd::scheduler::active_pid();
     let mut tbl = NS_TABLE.lock();
-    let ns = &mut tbl[slot_idx(target_slot)];
-    match text {
-        "deny" => {
-            if ns.gid_map.written {
-                return Err(-1); // -EPERM
-            }
-            ns.setgroups_denied = true;
-            Ok(data.len())
-        }
-        "allow" => {
-            if ns.setgroups_denied {
-                return Err(-1); // -EPERM
-            }
-            Ok(data.len())
-        }
-        _ => Err(-22), // -EINVAL
+    let ns = writable_ns(&tbl, target, caller)?;
+    if ns.groups_written || ns.gid_map.written || (ns.setgroups_denied && !deny) {
+        return Err(-1);
     }
+    for member in tbl.iter_mut().filter(|n| n.user_ns_id == ns.user_ns_id) {
+        member.groups_written = true;
+        member.setgroups_denied = deny;
+    }
+    Ok(data.len())
+}
+
+pub fn can_setgroups(slot: u64) -> bool {
+    let ns = NS_TABLE.lock()[slot_idx(slot)];
+    !ns.setgroups_denied && ns.cap_effective & (1 << 6) != 0
+}
+
+pub fn drop_bounding(slot: u64, cap: u64) -> i64 {
+    if cap > 40 { return -22; }
+    let mut tbl = NS_TABLE.lock();
+    let ns = &mut tbl[slot_idx(slot)];
+    if ns.cap_effective & (1 << 8) == 0 { return -1; } // CAP_SETPCAP
+    ns.cap_bounding &= !(1 << cap);
+    ns.cap_permitted &= ns.cap_bounding;
+    ns.cap_effective &= ns.cap_bounding;
+    ns.cap_inheritable &= ns.cap_bounding;
+    ns.cap_ambient &= ns.cap_bounding;
+    0
 }
 
 fn read_cap_header(hdrp: u64) -> Result<(u32, i32), i64> {
@@ -517,14 +468,14 @@ pub fn sys_capset(hdrp: u64, datap: u64) -> i64 {
     } else {
         (0, 0, 0)
     };
-    let new_eff = (u64::from(eff_lo) | (u64::from(eff_hi) << 32)) & ALL_LINUX_CAPS;
-    let new_prm = (u64::from(prm_lo) | (u64::from(prm_hi) << 32)) & ALL_LINUX_CAPS;
-    let new_inh = (u64::from(inh_lo) | (u64::from(inh_hi) << 32)) & ALL_LINUX_CAPS;
+    let new_eff = u64::from(eff_lo) | (u64::from(eff_hi) << 32);
+    let new_prm = u64::from(prm_lo) | (u64::from(prm_hi) << 32);
+    let new_inh = u64::from(inh_lo) | (u64::from(inh_hi) << 32);
 
     let slot = ostd::scheduler::active_slot();
     let mut tbl = NS_TABLE.lock();
     let ns = &mut tbl[slot_idx(slot)];
-    if (new_eff & !new_prm) != 0 || (new_prm & !ns.cap_permitted) != 0 {
+    if !valid_capset(ns.cap_permitted, ns.cap_bounding, new_eff, new_prm, new_inh) {
         return -1; // -EPERM
     }
     ns.cap_effective = new_eff;

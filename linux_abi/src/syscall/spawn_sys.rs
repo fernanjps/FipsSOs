@@ -186,7 +186,7 @@ pub fn sys_fips_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, flags: u64) -
         set_process_program_name(slot, resolved.clone());
         crate::vfs::set_process_cmdline_bytes(slot, &args);
         super::musl_compat::clone_slot_umask(parent_slot, slot);
-        crate::seccomp::on_fork_slot(parent_slot, slot, 0);
+        crate::seccomp::on_fork_slot(parent_slot, slot, 0, pid);
         super::gecko_compat::on_fork_slot_prctl(parent_slot, slot);
         crate::container::on_process_fork(parent_cid, pid);
     }) else {

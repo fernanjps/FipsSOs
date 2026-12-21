@@ -151,6 +151,7 @@ pub enum BpfError {
     OutOfBoundsData,
     UnalignedData,
     OutOfBoundsScratch,
+    UninitializedScratch,
     DivisionByZero,
     InvalidShift,
     InvalidJump,
@@ -180,7 +181,18 @@ pub fn verify_filter(insns: &[SockFilter]) -> Result<(), BpfError> {
         return Err(BpfError::MissingReturn);
     }
 
+    // Forward-only CFG: an M[] slot must be initialized on every incoming edge.
+    // Unreachable paths contribute the identity mask to intersections.
+    let mut incoming = alloc::vec![u16::MAX; len];
+    let mut initialized = 0u16;
     for (pc, insn) in insns.iter().enumerate() {
+        initialized &= incoming[pc];
+        let target = |delta: u32| {
+            pc.checked_add(1)
+                .and_then(|next| next.checked_add(delta as usize))
+                .filter(|&dest| dest < len)
+                .ok_or(BpfError::InvalidJump)
+        };
         let k = insn.k;
         match insn.code {
             c if c == (BPF_LD | BPF_W | BPF_ABS) => {
@@ -200,6 +212,12 @@ pub fn verify_filter(insns: &[SockFilter]) -> Result<(), BpfError> {
             {
                 if (k as usize) >= BPF_MEMWORDS {
                     return Err(BpfError::OutOfBoundsScratch);
+                }
+                let bit = 1u16 << k;
+                if matches!(c, BPF_ST | BPF_STX) {
+                    initialized |= bit;
+                } else if initialized & bit == 0 {
+                    return Err(BpfError::UninitializedScratch);
                 }
             }
             c if c == (BPF_ALU | BPF_ADD | BPF_K)
@@ -229,14 +247,8 @@ pub fn verify_filter(insns: &[SockFilter]) -> Result<(), BpfError> {
             c if c == (BPF_ALU | BPF_LSH | BPF_X) || c == (BPF_ALU | BPF_RSH | BPF_X) => {}
             c if c == (BPF_JMP | BPF_JA) => {
                 // Reject wraparound/backwards jumps and out-of-range targets.
-                let valid = (k as usize) < len
-                    && pc
-                        .checked_add(1)
-                        .and_then(|n| n.checked_add(k as usize))
-                        .is_some_and(|target| target > pc && target < len);
-                if !valid {
-                    return Err(BpfError::InvalidJump);
-                }
+                incoming[target(k)?] &= initialized;
+                initialized = u16::MAX;
             }
             c if c == (BPF_JMP | BPF_JEQ | BPF_K)
                 || c == (BPF_JMP | BPF_JEQ | BPF_X)
@@ -247,15 +259,12 @@ pub fn verify_filter(insns: &[SockFilter]) -> Result<(), BpfError> {
                 || c == (BPF_JMP | BPF_JSET | BPF_K)
                 || c == (BPF_JMP | BPF_JSET | BPF_X) =>
             {
-                let jt_ok = pc + 1 + usize::from(insn.jt) < len;
-                let jf_ok = pc + 1 + usize::from(insn.jf) < len;
-                if !jt_ok || !jf_ok {
-                    return Err(BpfError::InvalidJump);
-                }
+                incoming[target(u32::from(insn.jt))?] &= initialized;
+                incoming[target(u32::from(insn.jf))?] &= initialized;
+                initialized = u16::MAX;
             }
-            c if c == (BPF_RET | BPF_K)
-                || c == (BPF_RET | BPF_A)
-                || c == (BPF_MISC | BPF_TAX)
+            c if c == (BPF_RET | BPF_K) || c == (BPF_RET | BPF_A) => initialized = u16::MAX,
+            c if c == (BPF_MISC | BPF_TAX)
                 || c == (BPF_MISC | BPF_TXA) => {}
             _ => return Err(BpfError::InvalidOpcode),
         }
@@ -267,25 +276,55 @@ pub fn verify_filter(insns: &[SockFilter]) -> Result<(), BpfError> {
 /// Immutable, reference-counted node in a process/thread's stacked seccomp-bpf filter chain.
 #[derive(Debug)]
 pub struct SeccompFilter {
-    pub insns: Vec<SockFilter>,
-    pub prev: Option<Arc<SeccompFilter>>,
-    pub total_insns: usize,
+    insns: Vec<SockFilter>,
+    prev: Option<Arc<SeccompFilter>>,
+    total_insns: usize,
     pub depth: usize,
 }
 
-impl SeccompFilter {
-    pub fn new(
-        insns: Vec<SockFilter>,
-        prev: Option<Arc<SeccompFilter>>,
-    ) -> Result<Arc<Self>, BpfError> {
+// Thousands of tiny filters fit within the budget. Release unique tails
+// iteratively even when two CPUs concurrently release the last references.
+impl Drop for SeccompFilter {
+    fn drop(&mut self) {
+        let mut next = self.prev.take();
+        while let Some(mut node) = next.and_then(Arc::into_inner) {
+            next = node.prev.take();
+        }
+    }
+}
+
+/// Verification can allocate and walk 4096 instructions. Do this before
+/// serializing TSYNC. Only this module can construct a verified program.
+pub(super) struct VerifiedProgram(Vec<SockFilter>);
+
+impl VerifiedProgram {
+    pub(super) fn verify(insns: Vec<SockFilter>) -> Result<Self, BpfError> {
         verify_filter(&insns)?;
-        let prev_total = prev.as_ref().map_or(0, |p| p.total_insns);
-        let total_insns = prev_total.saturating_add(insns.len()).saturating_add(4);
+        Ok(Self(insns))
+    }
+
+    pub(super) fn attach(self, prev: Option<Arc<SeccompFilter>>) -> Result<Arc<SeccompFilter>, BpfError> {
+        // Linux charges four instructions per *previous* program in the path.
+        let prev_total = prev.as_ref().map_or(0, |p| p.total_insns + 4);
+        let total_insns = prev_total + self.0.len();
         if total_insns > MAX_INSNS_PER_PATH {
             return Err(BpfError::ChainLimitExceeded);
         }
         let depth = prev.as_ref().map_or(1, |p| p.depth + 1);
-        Ok(Arc::new(Self { insns, prev, total_insns, depth }))
+        Ok(Arc::new(SeccompFilter { insns: self.0, prev, total_insns, depth }))
+    }
+}
+
+impl SeccompFilter {
+    pub fn instruction_count(&self) -> usize {
+        self.insns.len()
+    }
+
+    pub fn new(
+        insns: Vec<SockFilter>,
+        prev: Option<Arc<SeccompFilter>>,
+    ) -> Result<Arc<Self>, BpfError> {
+        VerifiedProgram::verify(insns)?.attach(prev)
     }
 
     /// Evaluates this single verified cBPF filter against `data`.

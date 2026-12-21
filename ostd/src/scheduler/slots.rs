@@ -335,7 +335,11 @@ pub fn is_slot_vfork_child(slot: u64) -> bool {
 
 pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     let slot = entry.slot;
-    mark_slot_reclaimed_external(slot);
+    // A zombie queued cleanup at exit. Reaping must not enqueue it again,
+    // even if another CPU has already claimed (or finished) that cleanup.
+    if entry.state != TaskSlotState::Zombie {
+        mark_slot_reclaimed_external(slot);
+    }
     reset_slot_ticks(slot);
     super::sleep::clear_poll_retry(slot);
     super::signals::clear_slot_sig_actions(slot);
@@ -549,13 +553,13 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         let child_pid = table[idx].pid;
         let is_thread = table[idx].is_thread;
         let slot = table[idx].slot;
-        if slot < 2 {
+        // Reject duplicate completion and stale slot indices after PID reuse.
+        if slot < 2 || child_pid != pid
+            || matches!(table[idx].state, TaskSlotState::Exited | TaskSlotState::Zombie)
+        {
             return None;
         }
         wake_waiters |= wake_vfork_parent_locked(&mut table, idx);
-        let parent_auto_reap =
-            !is_thread && ppid > 1 && super::sig_ext::parent_auto_reaps_children_locked(&table, ppid);
-        let auto_reap = table[idx].auto_reap || is_thread || ppid <= 1 || parent_auto_reap;
         let old_cr3 = table[idx].cr3_phys;
         table[idx].cr3_phys = 0;
         if old_cr3 != 0
@@ -568,53 +572,26 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         }
         table[idx].exit_code = table[idx].group_exit_status.unwrap_or(wait_status);
         wake_waiters |= super::terminal_exit::close_last_pipe_table(&mut *table, slot);
-        mark_slot_reclaimed_external(slot);
-        if auto_reap {
+        if is_thread || table[idx].auto_reap || ppid <= 1 {
             reset_slot_to_free(&mut table[idx]);
-            // If this was the last worker thread of an already-Zombie leader, publish SIGCHLD now.
-            if is_thread {
-                let live_peers = table.iter().any(|peer| {
-                    peer.is_thread
-                        && peer.pid == child_pid
-                        && !matches!(
-                            peer.state,
-                            TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie
-                        )
-                });
-                if !live_peers {
-                    if let Some(li) = table.iter().position(|e| {
-                        e.pid == child_pid && !e.is_thread && e.state == TaskSlotState::Zombie
-                    }) {
-                        let l_ppid = table[li].ppid;
-                        if l_ppid > 1
-                            && !table[li].auto_reap
-                            && !super::sig_ext::parent_auto_reaps_children_locked(&table, l_ppid)
-                        {
-                            let (fw, wi) = super::sig_ext::notify_parent_sigchld_locked(
-                                &mut table,
-                                l_ppid,
-                                child_pid,
-                            );
-                            futex_sig_wake = fw;
-                            wake_waiters |= wi;
-                        }
-                    }
-                }
-            }
         } else {
+            mark_slot_reclaimed_external(slot);
             table[idx].state = TaskSlotState::Zombie;
             table[idx].is_running = false;
-            let live_peers = table.iter().any(|peer| {
-                peer.is_thread
-                    && peer.pid == child_pid
-                    && !matches!(
-                        peer.state,
-                        TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie
-                    )
-            });
-            if !live_peers {
-                let (fw, wi) =
-                    super::sig_ext::notify_parent_sigchld_locked(&mut table, ppid, child_pid);
+        }
+        // Exactly one exit observes a zombie leader and no workers. Notify
+        // caught SIGCHLD even for SA_NOCLDWAIT, then reap under the same lock.
+        let live_workers = table.iter().any(|e| {
+            e.pid == child_pid && e.is_thread
+                && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+        });
+        if !live_workers {
+            if let Some(parent) = table.iter().find(|e| {
+                e.pid == child_pid && !e.is_thread && e.state == TaskSlotState::Zombie
+            }).map(|e| e.ppid) {
+                let (fw, wi) = super::sig_ext::notify_parent_sigchld_locked(
+                    &mut table, parent, child_pid,
+                );
                 futex_sig_wake = fw;
                 wake_waiters |= wi;
             }

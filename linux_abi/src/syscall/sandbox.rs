@@ -65,7 +65,8 @@ pub fn check_cap(required: u64) -> Result<(), i64> {
 #[inline]
 pub fn check_host_admin(required: u64) -> Result<(), i64> {
     let slot = ostd::scheduler::active_slot();
-    if crate::vfs::get_process_container_id(slot) != 0 || crate::vfs::get_process_root(slot) != "/" {
+    if crate::seccomp::ns::in_user_namespace(slot)
+        || crate::vfs::get_process_container_id(slot) != 0 || crate::vfs::get_process_root(slot) != "/" {
         return Err(-1); // -EPERM
     }
     check_cap(required)
@@ -166,6 +167,7 @@ pub fn check_read_path_sandbox(path: &str) -> Result<(), i64> {
 }
 
 pub fn check_read_fd_sandbox(node: &crate::vfs::VfsDeviceNode) -> Result<(), i64> {
+    node.check_socket_namespace()?;
     if node.socket_id.is_some() || node.unix_sock_id.is_some() {
         return check_net_sandbox();
     }
@@ -183,6 +185,7 @@ pub fn check_read_fd_sandbox(node: &crate::vfs::VfsDeviceNode) -> Result<(), i64
 }
 
 pub fn check_write_fd_sandbox(node: &crate::vfs::VfsDeviceNode) -> Result<(), i64> {
+    node.check_socket_namespace()?;
     if node.socket_id.is_some() || node.unix_sock_id.is_some() {
         return check_net_sandbox();
     }

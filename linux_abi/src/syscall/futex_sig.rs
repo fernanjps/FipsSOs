@@ -245,7 +245,13 @@ pub fn sys_sigaltstack(ss_ptr: u64, old_ss_ptr: u64, user_rsp: u64) -> i64 {
 pub fn sys_rt_sigreturn(frame: &TrapFrame) -> SyscallAction {
     match ostd::arch::sigframe::restore_rt_sigframe(frame.user_rsp) {
         Ok(ctx) => SyscallAction::RestoreContext(ctx),
-        Err(errno) => SyscallAction::Continue(errno as u64),
+        Err(_) => {
+            // The restorer has no valid continuation on a malformed signal frame.
+            let slot = ostd::scheduler::active_slot();
+            ostd::scheduler::terminate_thread_group_peers(ostd::scheduler::active_pid(), slot, 11);
+            ostd::scheduler::force_fatal_signal(slot, 11);
+            SyscallAction::Continue(0)
+        }
     }
 }
 

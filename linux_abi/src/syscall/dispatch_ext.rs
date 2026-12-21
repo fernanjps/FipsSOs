@@ -20,7 +20,7 @@ use super::gecko_compat::{
 };
 use super::iovec_sys::{sys_preadv, sys_preadv2, sys_pwritev, sys_pwritev2};
 use super::musl_compat::{
-    sys_chown_at, sys_faccessat, sys_fchdir, sys_fchown, sys_flock, sys_getresuid,
+    sys_chown_at, sys_faccessat, sys_fchdir, sys_fchown, sys_flock, sys_getresid,
     sys_gettimeofday, sys_madvise, sys_mknodat, sys_setgroups, sys_statx, sys_umask,
     sys_utimensat, SYS_CHOWN, SYS_CLOCK_GETRES, SYS_FACCESSAT2, SYS_FCHDIR, SYS_FCHOWN,
     SYS_FCHOWNAT, SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FLOCK, SYS_FREMOVEXATTR, SYS_FSETXATTR,
@@ -171,7 +171,7 @@ pub fn dispatch_ext_syscall(
             SyscallAction::Continue(0)
         }
         SYS_GETRESUID | SYS_GETRESGID => {
-            SyscallAction::Continue(sys_getresuid(arg0, arg1, arg2) as u64)
+            SyscallAction::Continue(sys_getresid(arg0, arg1, arg2, syscall_num == SYS_GETRESGID) as u64)
         }
         SYS_FCHDIR => SyscallAction::Continue(sys_fchdir(arg0) as u64),
         SYS_STATX => SyscallAction::Continue(sys_statx(arg0 as i64, arg1, arg2, arg3, arg4) as u64),

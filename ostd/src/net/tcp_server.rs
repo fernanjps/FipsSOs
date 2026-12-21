@@ -40,7 +40,7 @@ const HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
 const ACCEPT_TIMEOUT_MS: u64 = 10_000;
 
 pub(super) static PORT_ASSIGNMENT: SpinLock<()> = SpinLock::new(());
-static LISTENERS: SpinLock<BTreeMap<BindKey, ListenerState>> = SpinLock::new(BTreeMap::new());
+static LISTENERS: SpinLock<BTreeMap<(u64, BindKey), ListenerState>> = SpinLock::new(BTreeMap::new());
 
 fn ip_conflicts(a: [u8; 4], b: [u8; 4]) -> bool {
     a == [0; 4] || b == [0; 4] || a == b
@@ -52,7 +52,11 @@ fn valid_bind_ip(ip: [u8; 4]) -> bool {
 
 /// Binds `socket_id` to `local_ip:port` (`0.0.0.0` = all interfaces, `127.x.x.x` = loopback only).
 pub fn bind_addr(socket_id: u64, local_ip: [u8; 4], req_port: u16) -> Result<(), i64> {
-    if !valid_bind_ip(local_ip) {
+    bind_in_namespace(0, socket_id, local_ip, req_port)
+}
+
+pub fn bind_in_namespace(netns: u64, socket_id: u64, local_ip: [u8; 4], req_port: u16) -> Result<(), i64> {
+    if !valid_bind_ip(local_ip) || (netns != 0 && local_ip != [0; 4] && local_ip[0] != 127) {
         return Err(-99); // -EADDRNOTAVAIL
     }
     let _ports = PORT_ASSIGNMENT.lock();
@@ -65,7 +69,7 @@ pub fn bind_addr(socket_id: u64, local_ip: [u8; 4], req_port: u16) -> Result<(),
         let mut cand = next_ephemeral_port();
         for _ in EPHEMERAL_START..=EPHEMERAL_END {
             let busy = cand == super::remote_shell::REMOTE_CONSOLE_PORT
-                || listeners.keys().any(|&(ip, p)| p == cand && ip_conflicts(ip, local_ip))
+                || listeners.keys().any(|&(ns, (ip, p))| ns == netns && p == cand && ip_conflicts(ip, local_ip))
                 || connected_on_port(cand);
             if !busy {
                 chosen = Some(cand);
@@ -76,7 +80,7 @@ pub fn bind_addr(socket_id: u64, local_ip: [u8; 4], req_port: u16) -> Result<(),
         chosen.ok_or(-98i64)?
     } else {
         if req_port == super::remote_shell::REMOTE_CONSOLE_PORT
-            || listeners.keys().any(|&(ip, p)| p == req_port && ip_conflicts(ip, local_ip))
+            || listeners.keys().any(|&(ns, (ip, p))| ns == netns && p == req_port && ip_conflicts(ip, local_ip))
             || connected_on_port(req_port)
         {
             return Err(-98); // -EADDRINUSE
@@ -85,7 +89,7 @@ pub fn bind_addr(socket_id: u64, local_ip: [u8; 4], req_port: u16) -> Result<(),
     };
 
     listeners.insert(
-        (local_ip, port),
+        (netns, (local_ip, port)),
         ListenerState {
             socket_id,
             bind_ip: local_ip,
@@ -141,31 +145,31 @@ pub fn listen(socket_id: u64) -> Result<(), i64> {
 }
 
 pub(super) fn bound_address(id: u64) -> Option<BindKey> {
-    LISTENERS.lock().iter().find_map(|(&key, l)| (l.socket_id == id).then_some(key))
+    LISTENERS.lock().iter().find_map(|(&key, l)| (l.socket_id == id).then_some(key.1))
 }
 
 pub(super) fn is_bound_port(port: u16) -> bool {
-    LISTENERS.lock().keys().any(|&(_, p)| p == port)
+    LISTENERS.lock().keys().any(|&(ns, (_, p))| ns == 0 && p == port)
 }
 
 pub fn is_listening_for(dst_ip: [u8; 4], port: u16) -> bool {
     let listeners = LISTENERS.lock();
-    listeners.iter().any(|(&(bind_ip, p), l)| {
-        p == port
+    listeners.iter().any(|(&(ns, (bind_ip, p)), l)| {
+        ns == 0 && p == port
             && l.listening
             && (bind_ip == [0; 4] || bind_ip == dst_ip)
     })
 }
 
 pub fn is_listening_port(port: u16) -> bool {
-    LISTENERS.lock().iter().any(|(&(_, p), l)| p == port && l.listening)
+    LISTENERS.lock().iter().any(|(&(ns, (_, p)), l)| ns == 0 && p == port && l.listening)
 }
 
 pub fn listener_port(socket_id: u64) -> Option<u16> {
     LISTENERS
         .lock()
         .iter()
-        .find_map(|(&(_, port), l)| (l.socket_id == socket_id && l.listening).then_some(port))
+        .find_map(|(&(_, (_, port)), l)| (l.socket_id == socket_id && l.listening).then_some(port))
 }
 
 pub fn is_listener_socket(socket_id: u64) -> bool {
@@ -173,6 +177,12 @@ pub fn is_listener_socket(socket_id: u64) -> bool {
 }
 
 pub(super) fn connect_loopback(socket_id: u64, dst_ip: [u8; 4], port: u16) -> Result<(), i64> {
+    connect_local_in_namespace(0, socket_id, dst_ip, port)
+}
+
+/// Only local socket pairs are possible outside the host network stack.
+pub fn connect_local_in_namespace(netns: u64, socket_id: u64, dst_ip: [u8; 4], port: u16) -> Result<(), i64> {
+    if netns != 0 && !super::loopback::is_loopback_ip(dst_ip) { return Err(-101); }
     let mut listeners = LISTENERS.lock();
     let mut registry = TCP_REGISTRY.lock();
     let Some(conn) = registry.get(&socket_id) else {
@@ -191,8 +201,8 @@ pub(super) fn connect_loopback(socket_id: u64, dst_ip: [u8; 4], port: u16) -> Re
     let src_ip = listeners.values().find(|l| l.socket_id == socket_id)
         .map(|l| l.bind_ip).filter(|ip| *ip != [0; 4])
         .unwrap_or(if super::loopback::is_loopback_ip(dst_ip) { [127, 0, 0, 1] } else { dst_ip });
-    let Some(listener) = listeners.iter_mut().find_map(|(&(bind_ip, p), l)| {
-        (p == port
+    let Some(listener) = listeners.iter_mut().find_map(|(&(ns, (bind_ip, p)), l)| {
+        (ns == netns && p == port
             && l.listening
             && (bind_ip == [0; 4] || bind_ip == dst_ip))
             .then_some(l)
@@ -273,13 +283,13 @@ pub(super) fn feed_listener_segment(
         let mut listeners = LISTENERS.lock();
         // Honor sin_addr: exact wire IP first, then wildcard 0.0.0.0; NEVER expose 127.x to LAN!
         let listener = if listeners
-            .get(&(local_ip, port))
+            .get(&(0, (local_ip, port)))
             .is_some_and(|l| l.listening)
         {
-            listeners.get_mut(&(local_ip, port))
+            listeners.get_mut(&(0, (local_ip, port)))
         } else {
             listeners
-                .get_mut(&([0; 4], port))
+                .get_mut(&(0, ([0; 4], port)))
                 .filter(|l| l.listening && l.bind_ip == [0; 4])
         };
         let Some(listener) = listener else {

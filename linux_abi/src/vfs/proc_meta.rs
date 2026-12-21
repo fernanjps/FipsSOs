@@ -23,6 +23,20 @@ pub fn get_process_root(slot: u64) -> String {
         .unwrap_or_else(|| String::from("/"))
 }
 
+/// Commit chroot and cwd together. A losing concurrent chroot must resolve again.
+pub(crate) fn confine_root(slot: u64, expected: &str, target: &str) -> Result<(), i64> {
+    if !crate::container::inside_root(expected, target) {
+        return Err(-13);
+    }
+    let mut map = PROCESS_FD_MAP.lock();
+    let table = map.entry(owner(slot)).or_insert_with(ProcessFdTable::new);
+    let current = if table.root_dir.is_empty() { "/" } else { &table.root_dir };
+    if current != expected { return Err(-11); }
+    table.root_dir = String::from(target);
+    table.cwd = String::from(target);
+    Ok(())
+}
+
 /// Updates the Mount namespace root directory for process `slot`.
 pub fn set_process_root(slot: u64, new_root: String) {
     let slot = owner(slot);

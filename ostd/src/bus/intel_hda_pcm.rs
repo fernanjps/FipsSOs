@@ -93,6 +93,8 @@ fn sine_sample_u8(phase: u8) -> i16 {
     }
 }
 
+/// # Safety
+/// The stream descriptor must lie inside the pinned HDA BAR owned by the caller.
 unsafe fn wait_ctl(mmio: VirtAddr, sd: u64, mask: u32, expected: u32) -> Result<(), i64> {
     let deadline = crate::time::tsc_deadline_ms(25);
     while mmio_r32(mmio, sd + SD_OFF_CTL) & mask != expected {
@@ -106,6 +108,9 @@ unsafe fn wait_ctl(mmio: VirtAddr, sd: u64, mask: u32, expected: u32) -> Result<
 
 /// Captures a single BDL DMA transfer on stream descriptor `sd_base` with `IF=1`, awaiting
 /// completion cooperatively through `wait_irq_epoch`, then stops the stream cleanly (`RUN=0`).
+/// # Safety
+/// The input owner holds HDA_IN with interrupts enabled and keeps the stream,
+/// BDL and capture buffer pinned through the final RUN acknowledgement.
 unsafe fn run_capture_dma(
     mmio: VirtAddr,
     sd_base: u64,

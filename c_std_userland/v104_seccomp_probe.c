@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.4.0 Ring 3 Seccomp-BPF, SIGSYS/ucontext Broker, TSYNC,
+ * FipSOs v10.4.1 Ring 3 Seccomp-BPF, SIGSYS/ucontext Broker, TSYNC,
  * Namespaces and wait4/SIGCHLD Verification Probe (WITH_PROBES=1 only).
  */
 #define _GNU_SOURCE
@@ -9,6 +9,7 @@
 #include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/futex.h>
+#include <linux/membarrier.h>
 #include <linux/seccomp.h>
 #include <sched.h>
 #include <signal.h>
@@ -53,6 +54,11 @@
             return 1;                                                        \
         }                                                                    \
     } while (0)
+
+int v104_check_boundaries(void);
+int v104_check_network(void);
+int v104_check_exec(void);
+int v104_check_chroot(void);
 
 static long do_seccomp(unsigned int op, unsigned int flags, void *args) {
     return syscall(SYS_seccomp, op, flags, args);
@@ -143,6 +149,9 @@ static int test_probes_and_verifier(void) {
     errno = 0;
     CHECK(do_seccomp(SECCOMP_SET_MODE_FILTER, 0, &p_div0) == -1 && errno == EINVAL);
 
+    div0[1].code = BPF_ALU | BPF_MOD | BPF_K;
+    CHECK(do_seccomp(SECCOMP_SET_MODE_FILTER, 0, &p_div0) == -1 && errno == EINVAL);
+
     /* Reject jump past end and missing RET at end. */
     struct sock_filter bad_jmp[] = {
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 5, 0),
@@ -150,6 +159,11 @@ static int test_probes_and_verifier(void) {
     };
     struct sock_fprog p_jmp = { .len = 2, .filter = bad_jmp };
     errno = 0;
+    CHECK(do_seccomp(SECCOMP_SET_MODE_FILTER, 0, &p_jmp) == -1 && errno == EINVAL);
+
+    bad_jmp[0] = (struct sock_filter)BPF_STMT(BPF_JMP | BPF_JA, UINT32_MAX);
+    CHECK(do_seccomp(SECCOMP_SET_MODE_FILTER, 0, &p_jmp) == -1 && errno == EINVAL);
+    bad_jmp[0] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ, 0, 0, 255);
     CHECK(do_seccomp(SECCOMP_SET_MODE_FILTER, 0, &p_jmp) == -1 && errno == EINVAL);
 
     struct sock_filter no_ret[] = {
@@ -207,6 +221,7 @@ static int test_errno_stacking_and_fork(void) {
     CHECK(strstr(buf, "Seccomp_filters:\t2") != NULL);
 
     /* Fork grandchild and confirm inheritance of full filter chain. */
+    CHECK(syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0);
     pid_t gc = fork();
     CHECK(gc >= 0);
     if (gc == 0) {
@@ -215,7 +230,10 @@ static int test_errno_stacking_and_fork(void) {
         if (syscall(SYS_getuid) != -1 || errno != EPERM) ok = 0;
         errno = 0;
         if (syscall(SYS_getgid) != -1 || errno != EACCES) ok = 0;
-        _exit(ok ? 0 : 2);
+        if (syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0)) ok = 0;
+        if (!ok) _exit(2);
+        execl("/bin/v104_seccomp_probe.elf", "v104_seccomp_probe", "--inherited", (char *)NULL);
+        _exit(3);
     }
     int st = 0;
     CHECK(waitpid(gc, &st, 0) == gc && WIFEXITED(st) && WEXITSTATUS(st) == 0);
@@ -241,6 +259,11 @@ static void sigsys_broker_handler(int sig, siginfo_t *info, void *uctx_raw) {
         g_sigsys_ok = 0;
         return;
     }
+    /* Ignore the frame selectors and keep IF set on both returns. */
+    if ((uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffff) != 0x23 ||
+        (uc->uc_mcontext.gregs[REG_EFL] & 0x27200) != 0x200) g_sigsys_ok = 0;
+    uc->uc_mcontext.gregs[REG_CSGSFS] = 0x08;
+    uc->uc_mcontext.gregs[REG_EFL] = 0x27000; /* IF clear, IOPL=3, NT and VM */
     long arg0 = (long)uc->uc_mcontext.gregs[REG_RDI];
     uc->uc_mcontext.gregs[REG_RAX] = 0x1040L + arg0;
     g_sigsys_hits++;
@@ -291,10 +314,17 @@ static int tsync_worker(void *arg) {
         syscall(SYS_futex, &g_tsync_go, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
     }
     /* After TSYNC: getgid must fail with EPERM and PR_GET_SECCOMP == 2. */
+    if (syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0)) return 1;
     errno = 0;
     long r = syscall(SYS_getgid);
     int mode = prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
-    if (r == -1 && errno == EPERM && mode == 2) {
+    if (r != -1 || errno != EPERM || mode != 2) return 1;
+    struct sock_filter allow[] = { BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW) };
+    struct sock_fprog prog = { .len = 1, .filter = allow };
+    for (int n = 0; n < 4; n++) {
+        if (do_seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog)) return 1;
+    }
+    if (syscall(SYS_getgid) == -1 && errno == EPERM) {
         atomic_fetch_add(&g_tsync_pass, 1);
     }
     return 0;
@@ -312,6 +342,7 @@ static int test_tsync_multithread(void) {
                     &g_tsync_tids[i], NULL, &g_tsync_tids[i]) > 0);
     }
     while (atomic_load(&g_tsync_ready) < TSYNC_THREADS) sched_yield();
+    CHECK(syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0);
 
     CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
     struct sock_filter filt[] = {
@@ -325,6 +356,14 @@ static int test_tsync_multithread(void) {
 
     atomic_store(&g_tsync_go, 1);
     syscall(SYS_futex, &g_tsync_go, FUTEX_WAKE_PRIVATE, TSYNC_THREADS, NULL, NULL, 0);
+    for (int j = 0; j < 8; j++) {
+        pid_t child = (pid_t)syscall(SYS_fork);
+        CHECK(child >= 0);
+        if (!child) _exit(syscall(SYS_getgid) == -1 && errno == EPERM ? 0 : 1);
+        int st;
+        CHECK(waitpid(child, &st, 0) == child && WIFEXITED(st) && !WEXITSTATUS(st));
+        CHECK(waitpid(child, &st, WNOHANG) == -1 && errno == ECHILD);
+    }
     for (int i = 0; i < TSYNC_THREADS; ++i) {
         while (atomic_load(&g_tsync_tids[i]) != 0) sched_yield();
     }
@@ -391,9 +430,19 @@ static int test_namespaces_and_caps(void) {
     ssize_t l1 = readlink("/proc/self/ns/user", ns_after, sizeof(ns_after) - 1);
     CHECK(l1 > 0 && strncmp(ns_after, "user:[", 6) == 0 && strcmp(ns_before, ns_after) != 0);
 
+    CHECK(write_proc_str("/proc/self/uid_map", "0 0 2\n1 3 1\n") < 0 && errno == EINVAL);
+    CHECK(write_proc_str("/proc/self/gid_map", "0 4294967295 1\n") < 0 && errno == EINVAL);
     CHECK(write_proc_str("/proc/self/setgroups", "deny") == 0);
+    CHECK(write_proc_str("/proc/self/setgroups", "deny") < 0 && errno == EPERM);
+    CHECK(write_proc_str("/proc/self/setgroups", "allow") < 0 && errno == EPERM);
+    CHECK(syscall(SYS_setgroups, 0, NULL) < 0 && errno == EPERM);
     CHECK(write_proc_str("/proc/self/uid_map", "0 0 1\n") == 0);
     CHECK(write_proc_str("/proc/self/gid_map", "0 0 1\n") == 0);
+
+    CHECK(write_proc_str("/proc/self/gid_map", "0 0 1\n") < 0 && errno == EPERM);
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/uid_map", getpid());
+    CHECK(write_proc_str(path, "0 0 1\n") < 0 && errno == EPERM);
 
     /* Second write to uid_map must be rejected with EPERM. */
     errno = 0;
@@ -426,6 +475,12 @@ static int test_namespaces_and_caps(void) {
     CHECK(syscall(SYS_capset, &hdr, dat) == 0);
     CHECK(syscall(SYS_capget, &hdr, dat) == 0);
     CHECK(dat[0].effective == 0 && dat[1].effective == 0);
+    dat[0].permitted = dat[0].effective = 1U << CAP_SYS_ADMIN;
+    CHECK(syscall(SYS_capset, &hdr, dat) < 0 && errno == EPERM);
+    dat[0].permitted = dat[0].effective = 0;
+    dat[0].inheritable = 1U << CAP_SYS_ADMIN;
+    CHECK(syscall(SYS_capset, &hdr, dat) < 0 && errno == EPERM);
+    CHECK(chroot("/tmp") < 0 && errno == EPERM);
     return 0;
 }
 
@@ -461,8 +516,8 @@ static int test_wait4_sigchld_race(void) {
                       | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
             for (int t = 0; t < 2; ++t) {
                 atomic_store(&g_wait_tids[t], 0);
-                (void)clone(wait_child_worker, g_wait_stacks[t] + sizeof(g_wait_stacks[t]),
-                            flags, NULL, &g_wait_tids[t], NULL, &g_wait_tids[t]);
+                if (clone(wait_child_worker, g_wait_stacks[t] + sizeof(g_wait_stacks[t]),
+                            flags, NULL, &g_wait_tids[t], NULL, &g_wait_tids[t]) < 0) _exit(99);
             }
             /* Exit group while worker threads are active, reproducing Firefox/Chromium race. */
             usleep((useconds_t)((iter % 3) * 1000));
@@ -476,9 +531,13 @@ static int test_wait4_sigchld_race(void) {
         CHECK(g_sigchld_count > before);
         int st = 0;
         errno = 0;
+        siginfo_t info = {0};
+        CHECK(waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == pid);
+        CHECK(syscall(SYS_wait4, pid, (void *)(uintptr_t)1, WNOHANG, NULL) < 0 && errno == EFAULT);
         pid_t rc = waitpid(pid, &st, WNOHANG);
         /* Must NEVER return -1/ECHILD, and must already be reapable on WNOHANG! */
         CHECK(rc == pid);
+        CHECK(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD);
         CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 40 + (iter % 10));
     }
 
@@ -495,11 +554,27 @@ static int test_wait4_sigchld_race(void) {
     errno = 0;
     CHECK(waitpid(ign_pid, &st2, 0) == -1 && errno == ECHILD);
 
+    /* Linux still notifies a caught SIGCHLD when the status is discarded. */
+    sa.sa_flags = SA_RESTART | SA_NOCLDWAIT;
+    CHECK(sigaction(SIGCHLD, &sa, NULL) == 0);
+    sig_atomic_t before = g_sigchld_count;
+    pid_t auto_pid = fork();
+    CHECK(auto_pid >= 0);
+    if (!auto_pid) _exit(8);
+    for (int n = 0; n < 2000 && before == g_sigchld_count; ++n) usleep(1000);
+    CHECK(g_sigchld_count == before + 1);
+    CHECK(waitpid(auto_pid, &st2, WNOHANG) == -1 && errno == ECHILD);
+
     CHECK(sigaction(SIGCHLD, &old_sa, NULL) == 0);
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--inherited")) return v104_check_exec();
+    CHECK(v104_check_boundaries() == 0);
+    CHECK(run_in_child(v104_check_network) == 0);
+    CHECK(run_in_child(v104_check_chroot) == 0);
+    puts("[v104_probe] signal boundaries, X=0, network, chroot OK");
     CHECK(run_in_child(test_probes_and_verifier) == 0);
     printf("[v104_probe] verifier+probes OK\n");
     CHECK(run_in_child(test_errno_stacking_and_fork) == 0);

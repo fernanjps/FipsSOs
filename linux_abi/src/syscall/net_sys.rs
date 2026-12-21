@@ -130,7 +130,7 @@ pub fn sys_socket(domain: u64, type_: u64, protocol: u64) -> i64 {
     }
 
     let sock_id = match if base_type == SOCK_DGRAM {
-        ostd::net::udp::create_socket()
+        ostd::net::udp::create_in_namespace(crate::seccomp::ns::net_namespace(ostd::scheduler::active_slot()))
     } else {
         ostd::net::tcp::create_socket()
     } {
@@ -182,14 +182,16 @@ pub fn sys_connect(fd: u64, addr_user_vaddr: u64, addr_len: u64) -> i64 {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            if crate::seccomp::ns::in_isolated_net_ns(ostd::scheduler::active_slot())
-                && sin_addr[0] != 127
+            let netns = crate::seccomp::ns::net_namespace(ostd::scheduler::active_slot());
+            if netns != 0 && sin_addr[0] != 127
             {
                 return -101; // -ENETUNREACH in isolated CLONE_NEWNET namespace
             }
             let nonblock = node_is_nonblock(fd);
             let res = if ostd::net::udp::is_udp_socket(sock_id) {
                 ostd::net::udp::connect(sock_id, sin_addr, sin_port)
+            } else if netns != 0 {
+                ostd::net::tcp::connect_local_in_namespace(netns, sock_id, sin_addr, sin_port)
             } else {
                 ostd::net::tcp::connect_with_mode(sock_id, sin_addr, sin_port, nonblock)
             };
@@ -270,7 +272,9 @@ pub fn sys_bind(fd: u64, addr_user_vaddr: u64, addr_len: u64) -> i64 {
             let res = if ostd::net::udp::is_udp_socket(sock_id) {
                 ostd::net::udp::bind(sock_id, sin_addr, sin_port)
             } else {
-                ostd::net::tcp::bind_addr(sock_id, sin_addr, sin_port)
+                ostd::net::tcp::bind_in_namespace(
+                    crate::seccomp::ns::net_namespace(ostd::scheduler::active_slot()), sock_id, sin_addr, sin_port,
+                )
             };
             res.map_or_else(|e| e, |()| 0)
         }

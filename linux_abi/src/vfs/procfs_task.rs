@@ -229,9 +229,9 @@ pub(super) fn list_task_proc_dir(vproc: &str) -> Option<Vec<DirEntryInfo>> {
 enum WritableProcKind {
     Comm,
     OomScoreAdj,
-    UidMap,
-    GidMap,
-    Setgroups,
+    UidMap(u64),
+    GidMap(u64),
+    Setgroups(u64),
 }
 
 fn resolve_writable_proc(phys_path: &str) -> Option<(u64, WritableProcKind)> {
@@ -248,16 +248,16 @@ fn resolve_writable_proc(phys_path: &str) -> Option<(u64, WritableProcKind)> {
             Some((slot, WritableProcKind::OomScoreAdj))
         }
         (Some(pid_seg), Some("uid_map"), None, None, None) => {
-            let (slot, _, _, _) = resolve_visible_pid(pid_seg)?;
-            Some((slot, WritableProcKind::UidMap))
+            let (slot, pid, _, _) = resolve_visible_pid(pid_seg)?;
+            Some((slot, WritableProcKind::UidMap(pid)))
         }
         (Some(pid_seg), Some("gid_map"), None, None, None) => {
-            let (slot, _, _, _) = resolve_visible_pid(pid_seg)?;
-            Some((slot, WritableProcKind::GidMap))
+            let (slot, pid, _, _) = resolve_visible_pid(pid_seg)?;
+            Some((slot, WritableProcKind::GidMap(pid)))
         }
         (Some(pid_seg), Some("setgroups"), None, None, None) => {
-            let (slot, _, _, _) = resolve_visible_pid(pid_seg)?;
-            Some((slot, WritableProcKind::Setgroups))
+            let (slot, pid, _, _) = resolve_visible_pid(pid_seg)?;
+            Some((slot, WritableProcKind::Setgroups(pid)))
         }
         (Some(pid_seg), Some("task"), Some(tid_seg), Some("comm"), None) => {
             let (slot, _, _, _, _) = resolve_visible_task(pid_seg, tid_seg)?;
@@ -276,10 +276,13 @@ pub fn is_writable_proc_file(phys_path: &str) -> bool {
     resolve_writable_proc(phys_path).is_some()
 }
 
-/// Handles `write(2)` to `/proc/<pid|self>/comm`, `/proc/<pid|self>/task/<tid>/comm`,
-/// and `/proc/<pid|self>/oom_score_adj`.
-pub fn try_write_proc_file(phys_path: &str, data: &[u8]) -> Option<Result<usize, i64>> {
+/// Map initialization requires one complete record starting at offset zero.
+pub fn try_write_proc_file(phys_path: &str, offset: usize, data: &[u8]) -> Option<Result<usize, i64>> {
     let (target_slot, kind) = resolve_writable_proc(phys_path)?;
+    if offset != 0 && matches!(kind, WritableProcKind::UidMap(_) | WritableProcKind::GidMap(_)
+        | WritableProcKind::Setgroups(_)) {
+        return Some(Err(-22));
+    }
     match kind {
         WritableProcKind::Comm => {
             let end = data
@@ -309,8 +312,8 @@ pub fn try_write_proc_file(phys_path: &str, data: &[u8]) -> Option<Result<usize,
             set_slot_oom_score_adj(target_slot, val as i16);
             Some(Ok(data.len()))
         }
-        WritableProcKind::UidMap => Some(crate::seccomp::ns::write_id_map(target_slot, false, data)),
-        WritableProcKind::GidMap => Some(crate::seccomp::ns::write_id_map(target_slot, true, data)),
-        WritableProcKind::Setgroups => Some(crate::seccomp::ns::write_setgroups(target_slot, data)),
+        WritableProcKind::UidMap(pid) => Some(crate::seccomp::ns::write_id_map((target_slot, pid), false, data)),
+        WritableProcKind::GidMap(pid) => Some(crate::seccomp::ns::write_id_map((target_slot, pid), true, data)),
+        WritableProcKind::Setgroups(pid) => Some(crate::seccomp::ns::write_setgroups((target_slot, pid), data)),
     }
 }

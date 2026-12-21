@@ -12,7 +12,7 @@ from pathlib import Path
 from test_v102_firefox_wayland import assert_quarantine_zero, base, pick_free_port, v73
 
 PROBE = "/bin/v1032_stability_probe.elf"
-SERIAL = "build/v1032_stress_serial.log"
+SERIAL = "build/v1041_stress_serial.log"
 CHUNK = 512 * 1024
 BURSTS = 8
 
@@ -93,7 +93,7 @@ def run(tmp, listener):
     try:
         q = base.QmpClient(qmp_port)
         assert base.wait_for_serial("fipsos:/#", timeout=60)[0]
-        v73.run_cli_cmd(q, "uname -a", "10.4.0-FipSOs")
+        v73.run_cli_cmd(q, "uname -a", "10.4.1-FipSOs")
         cpus = v73.run_cli_cmd(q, "cat /proc/cpuinfo")
         assert re.findall(r"processor\s*:\s*(\d+)", cpus) == ["0", "1", "2", "3"]
         assert_quarantine_zero(q, "boot")

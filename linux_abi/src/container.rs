@@ -13,7 +13,7 @@ use crate::container_cgroup;
 use crate::syscall::GLOBAL_VFS;
 use crate::vfs::{
     collect_container_slots, get_process_container_id, get_process_root, normalize_path,
-    set_process_cwd, set_process_hostname, set_process_root,
+    set_process_hostname,
 };
 
 pub use crate::container_ctl::{dispatch_container_ioctl, seed_container_images};
@@ -376,8 +376,7 @@ pub fn sys_chroot(path_addr: u64) -> i64 {
     if !is_dir {
         return -2; // -ENOENT
     }
-    set_process_root(slot, target.clone());
-    set_process_cwd(slot, target.clone());
+    if let Err(e) = crate::vfs::proc_meta::confine_root(slot, &root, &target) { return e; }
     let pid = ostd::scheduler::active_pid();
     ostd::early_println!(
         "[container] sys_chroot(PID={}, slot={}) -> root=\"{}\"",

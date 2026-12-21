@@ -15,6 +15,7 @@ pub const MAX_UDP_PAYLOAD: usize = 1472;
 const MAX_RX_DGRAMS: usize = 64;
 
 struct UdpSocket {
+    netns: u64,
     local_ip: [u8; 4],
     bound: bool,
     local_port: u16,
@@ -52,6 +53,10 @@ fn udp_ip_conflicts(a: [u8; 4], b: [u8; 4]) -> bool {
 }
 
 pub fn create_socket() -> Result<u64, i64> {
+    create_in_namespace(0)
+}
+
+pub fn create_in_namespace(netns: u64) -> Result<u64, i64> {
     let sid = super::tcp_client::alloc_socket_id();
     let mut map = UDP_SOCKETS.lock();
     let mut chosen = None;
@@ -61,13 +66,14 @@ pub fn create_socket() -> Result<u64, i64> {
             NEXT_UDP_EPH_PORT.store(40_001, Ordering::Relaxed);
             port = 40_000;
         }
-        if !map.values().any(|s| s.local_port == port) {
+        if !map.values().any(|s| s.netns == netns && s.local_port == port) {
             chosen = Some(port);
             break;
         }
     }
     let port = chosen.ok_or(-99i64)?; // -EADDRNOTAVAIL
     let sock = UdpSocket {
+        netns,
         local_ip: [0; 4],
         bound: false,
         local_port: port,
@@ -89,13 +95,15 @@ pub fn bind(sid: u64, ip: [u8; 4], port: u16) -> Result<(), i64> {
         return Err(-99);
     }
     let mut map = UDP_SOCKETS.lock();
-    if map.get(&sid).ok_or(-9i64)?.bound {
+    let sock = map.get(&sid).ok_or(-9i64)?;
+    if sock.netns != 0 && ip != [0; 4] && ip[0] != 127 { return Err(-99); }
+    if sock.bound {
         return Err(-22);
     }
     if port != 0
         && map
             .iter()
-            .any(|(&id, s)| id != sid && s.local_port == port && udp_ip_conflicts(s.local_ip, ip))
+            .any(|(&id, s)| id != sid && s.netns == sock.netns && s.local_port == port && udp_ip_conflicts(s.local_ip, ip))
     {
         return Err(-98); // -EADDRINUSE
     }
@@ -111,6 +119,7 @@ pub fn bind(sid: u64, ip: [u8; 4], port: u16) -> Result<(), i64> {
 pub fn connect(sid: u64, remote_ip: [u8; 4], remote_port: u16) -> Result<(), i64> {
     let mut map = UDP_SOCKETS.lock();
     let s = map.get_mut(&sid).ok_or(-88i64)?;
+    if s.netns != 0 && remote_ip[0] != 127 { return Err(-101); }
     s.remote_ip = Some(remote_ip);
     s.remote_port = remote_port;
     Ok(())
@@ -120,7 +129,7 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
     if data.len() > MAX_UDP_PAYLOAD {
         return Err(-90); // -EMSGSIZE
     }
-    let (bound_ip, src_port, dst_ip, dst_port) = {
+    let (netns, bound_ip, src_port, dst_ip, dst_port) = {
         let map = UDP_SOCKETS.lock();
         let s = map.get(&sid).ok_or(-88i64)?;
         if s.write_shutdown { return Err(-32); }
@@ -131,7 +140,8 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
         if port == 0 {
             return Err(-22);
         }
-        (s.local_ip, s.local_port, ip, port)
+        if s.netns != 0 && !super::loopback::is_loopback_ip(ip) { return Err(-101); }
+        (s.netns, s.local_ip, s.local_port, ip, port)
     };
 
     if super::loopback::is_loopback_ip(dst_ip)
@@ -142,7 +152,7 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
         } else {
             current_ipv4()
         };
-        deliver_udp_packet(src_ip, src_port, dst_ip, dst_port, data);
+        deliver_in_namespace(netns, src_ip, src_port, dst_ip, dst_port, data);
         super::loopback::record_loopback_packet(data.len() + 28);
         UDP_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
         return Ok(data.len());
@@ -176,19 +186,25 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
 }
 
 fn has_bound_port(port: u16) -> bool {
-    UDP_SOCKETS.lock().values().any(|s| s.local_port == port)
+    UDP_SOCKETS.lock().values().any(|s| s.netns == 0 && s.local_port == port)
 }
 
 /// Enqueues a received UDP datagram into the matching destination port socket (safe outside `NET_STACK`).
 pub(super) fn deliver_udp_packet(
     src_ip: [u8; 4], src_port: u16, dst_ip: [u8; 4], dst_port: u16, payload: &[u8],
 ) {
+    deliver_in_namespace(0, src_ip, src_port, dst_ip, dst_port, payload);
+}
+
+fn deliver_in_namespace(
+    netns: u64, src_ip: [u8; 4], src_port: u16, dst_ip: [u8; 4], dst_port: u16, payload: &[u8],
+) {
     if payload.len() > MAX_UDP_PAYLOAD {
         return;
     }
     let mut map = UDP_SOCKETS.lock();
     for s in map.values_mut() {
-        if s.local_port == dst_port && !s.read_shutdown
+        if s.netns == netns && s.local_port == dst_port && !s.read_shutdown
             && (s.local_ip == [0; 4] || s.local_ip == dst_ip)
             && s.remote_ip.is_none_or(|peer| peer == src_ip && s.remote_port == src_port)
         {

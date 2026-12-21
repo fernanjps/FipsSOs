@@ -394,7 +394,7 @@ impl CapabilityVfs {
         if node.perf_id.is_some() {
             return Err(-9i64);
         }
-        if let Some(res) = super::procfs_task::try_write_proc_file(&node.path, src) {
+        if let Some(res) = super::procfs_task::try_write_proc_file(&node.path, node.position(), src) {
             return res;
         }
         if node.path == super::devfs_sysfs::PATH_AUDIO {

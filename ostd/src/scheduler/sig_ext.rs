@@ -30,6 +30,8 @@ pub(crate) fn take_sync_sigsys_action(slot: u64) -> Option<(SigActionSpec, u64, 
     let blocked = (table[idx].blocked_signals & bit) != 0;
     let caught = (table[idx].caught_sig_mask & bit) != 0;
     if blocked || !caught {
+        set_fatal_signal(slot, SIGSYS as u8);
+        super::reap::terminate_group_locked(table, pid, Some(slot), SIGSYS as i32, peers);
         crate::early_println!(
             "[seccomp] SIGSYS undeliverable pid={} slot={} blocked={} caught={}",
             pid,
@@ -37,8 +39,6 @@ pub(crate) fn take_sync_sigsys_action(slot: u64) -> Option<(SigActionSpec, u64, 
             blocked,
             caught
         );
-        set_fatal_signal(slot, SIGSYS as u8);
-        super::reap::terminate_group_locked(table, pid, Some(slot), SIGSYS as i32, peers);
         return None;
     }
     let mut actions = SLOT_SIG_ACTIONS.lock();
