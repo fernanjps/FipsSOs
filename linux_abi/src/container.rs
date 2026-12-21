@@ -348,26 +348,32 @@ pub fn on_process_exit(cid: u32, exit_code: i32) {
     }
 }
 
-/// Linux `sys_chroot` (161): requires host administrative capability (`CAP_SPAWN | CAP_FS_WRITE`, `L12-30`).
+/// Linux `sys_chroot` (161): allowed for host admins or confined user-namespace processes with `CAP_SYS_CHROOT`.
 pub fn sys_chroot(path_addr: u64) -> i64 {
-    if let Err(e) = crate::syscall::sandbox::check_host_admin(
+    let slot = ostd::scheduler::active_slot();
+    let host_ok = crate::syscall::sandbox::check_host_admin(
         kernel_objects::CAP_SPAWN | kernel_objects::CAP_FS_WRITE,
-    ) {
-        return e;
+    )
+    .is_ok();
+    let userns_ok = crate::seccomp::ns::in_user_namespace(slot)
+        && crate::seccomp::ns::has_linux_cap(slot, crate::seccomp::ns::CAP_SYS_CHROOT)
+        && crate::syscall::sandbox::check_cap(kernel_objects::CAP_FS_READ).is_ok();
+    if !host_ok && !userns_ok {
+        return -1; // -EPERM
     }
     let raw = match crate::syscall::fs_dir::read_user_cstr_path(path_addr) {
         Ok(p) if !p.is_empty() => p,
         Ok(_) => return -2,
         Err(e) => return e,
     };
-    let slot = ostd::scheduler::active_slot();
     let root = get_process_root(slot);
     let cwd = crate::vfs::get_process_cwd(slot);
     let target = match crate::vfs::links::resolve_path_follow(&root, &cwd, &raw, true) {
         Ok(path) => path,
         Err(errno) => return errno,
     };
-    if !GLOBAL_VFS.lock().is_directory(&target) {
+    let is_dir = GLOBAL_VFS.lock().is_directory(&target) || crate::vfs::procfs_pid::is_proc_dir(&target);
+    if !is_dir {
         return -2; // -ENOENT
     }
     set_process_root(slot, target.clone());

@@ -20,6 +20,7 @@ mod futex_hash;
 pub mod futex;
 pub mod preempt;
 pub mod reap;
+pub(crate) mod sig_ext;
 pub mod signals;
 mod sleep;
 pub(crate) use sleep::park as park_sleep;

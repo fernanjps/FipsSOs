@@ -296,3 +296,12 @@ pub(crate) fn on_tlb_shootdown_ipi() {
 pub fn tlb_shootdown_count() -> u64 {
     TOTAL_SHOOTDOWNS.load(Ordering::Relaxed)
 }
+
+/// Executes a process-wide (`private_cr3 = true`) or global SMP memory and core-serializing barrier
+/// for Linux `sys_membarrier(324)` (used by musl `install_new_tls` and Gecko JIT/GC).
+pub fn smp_membarrier(private_cr3: bool) {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let target = if private_cr3 { active_cr3() } else { 0 };
+    let _ = shootdown_tlb(target, 0, 1);
+    core::sync::atomic::fence(Ordering::SeqCst);
+}

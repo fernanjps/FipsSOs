@@ -32,7 +32,11 @@ static void test_firefox_config_helpers(void) {
     assert(firefox_build_launch_script(&cfg, script, sizeof(script)) > 0);
     assert(strstr(script, "--headless") != NULL);
     assert(strstr(script, "--screenshot '/tmp/ff_shot.png'") != NULL);
-    assert(strstr(script, "MOZ_DISABLE_CONTENT_SANDBOX=1") != NULL);
+    assert(strstr(script, "MOZ_DISABLE_CONTENT_SANDBOX") == NULL);
+    assert(strstr(script, "MOZ_DISABLE_RDD_SANDBOX") == NULL);
+    assert(strstr(script, "MOZ_DISABLE_GMP_SANDBOX") == NULL);
+    assert(strstr(script, "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX") == NULL);
+    assert(strstr(script, "MOZ_DISABLE_UTILITY_SANDBOX") == NULL);
     assert(strstr(script, "LIBGL_ALWAYS_SOFTWARE=1") != NULL);
 
     char *argv_wl[] = { "fips_firefox", "http://10.0.2.2:9000/" };
@@ -44,14 +48,16 @@ static void test_firefox_config_helpers(void) {
     assert(strstr(script, "MOZ_DISABLE_WAYLAND_PROXY=1") != NULL);
     assert(strstr(script, "MOZ_AVOID_OPENGL_ALTOGETHER=1") != NULL);
     assert(strstr(script, "gtk-decoration-layout=:") != NULL);
-    assert(strstr(script, "MOZ_DISABLE_RDD_SANDBOX=1") != NULL);
-    assert(strstr(script, "MOZ_DISABLE_GMP_SANDBOX=1") != NULL);
-    assert(strstr(script, "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1") != NULL);
-    assert(strstr(script, "MOZ_DISABLE_UTILITY_SANDBOX=1") != NULL);
+    assert(strstr(script, "MOZ_DISABLE_CONTENT_SANDBOX") == NULL);
+    assert(strstr(script, "MOZ_DISABLE_RDD_SANDBOX") == NULL);
+    assert(strstr(script, "MOZ_DISABLE_GMP_SANDBOX") == NULL);
+    assert(strstr(script, "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX") == NULL);
+    assert(strstr(script, "MOZ_DISABLE_UTILITY_SANDBOX") == NULL);
 
     char user_js[4096];
     assert(firefox_build_user_js(user_js, sizeof(user_js)) > 0);
     assert(strstr(user_js, "gfx.webrender.software") != NULL);
+    assert(strstr(user_js, "user_pref(\"security.sandbox.content.level\", 4);") != NULL);
     assert(strstr(user_js, "layers.acceleration.disabled") != NULL);
     assert(strstr(user_js, "media.cubeb.sandbox") != NULL);
     assert(strstr(user_js, "toolkit.telemetry.enabled") != NULL);

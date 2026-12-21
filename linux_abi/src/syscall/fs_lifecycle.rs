@@ -66,6 +66,8 @@ pub fn reclaim_dead_process_fds() {
             finish_orphan_nodes(crate::vfs::cleanup_process_fds(slot));
             super::musl_compat::reset_slot_umask(slot);
             let _ = super::cap_sys::on_exit_slot(slot);
+            crate::seccomp::on_exit_slot(slot);
+            super::gecko_compat::on_exit_slot_prctl(slot);
             if cid != 0 {
                 let status = ostd::scheduler::reclaimed_slot_wait_status(slot);
                 let signal = status & 0x7f;

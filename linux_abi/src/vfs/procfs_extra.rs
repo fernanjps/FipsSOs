@@ -141,6 +141,10 @@ pub(super) fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
         Ok(Some(build_bat0_boost_text()))
     } else if path == PATH_WLAN0_OPERSTATE {
         Ok(Some(build_wlan0_operstate_text()))
+    } else if path == "/proc/sys/kernel/unprivileged_userns_clone" {
+        Ok(Some(String::from("1\n")))
+    } else if path == "/proc/sys/user/max_user_namespaces" {
+        Ok(Some(String::from("65536\n")))
     } else {
         Ok(None)
     }

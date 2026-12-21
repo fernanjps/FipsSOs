@@ -10,6 +10,7 @@ use super::exec_stack::is_canonical_user_addr;
 use super::fpu::{FpuState, XSAVE_AREA_SIZE};
 use super::syscall::{get_user_fs_base, get_user_gs_base, read_fs_base_raw, TrapFrame};
 
+pub const SA_NOCLDWAIT: u64 = 0x0000_0002;
 pub const SA_SIGINFO: u64 = 0x0000_0004;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SA_ONSTACK: u64 = 0x0800_0000;
@@ -181,8 +182,9 @@ impl LinuxUContext64 {
 #[derive(Clone, Copy)]
 pub struct LinuxRtSigFrame {
     pub uc: LinuxUContext64,
+    pub _sigmask_ext: [u8; 120],
+    pub _pad_info: [u8; 24],
     pub info: [u8; 128],
-    pub _pad_fp: [u8; 16],
     pub fpstate: FpuState,
 }
 
@@ -193,8 +195,8 @@ const _: () = assert!(offset_of!(LinuxUContext64, uc_stack) == 16);
 const _: () = assert!(offset_of!(LinuxUContext64, uc_mcontext) == 40);
 const _: () = assert!(offset_of!(LinuxUContext64, uc_sigmask) == 296);
 const _: () = assert!(size_of::<LinuxUContext64>() == 304);
-const _: () = assert!(offset_of!(LinuxRtSigFrame, info) == 304);
-const _: () = assert!(offset_of!(LinuxRtSigFrame, fpstate) == 448);
+const _: () = assert!(offset_of!(LinuxRtSigFrame, info) == 448);
+const _: () = assert!(offset_of!(LinuxRtSigFrame, fpstate) == 576);
 const _: () = assert!(offset_of!(LinuxRtSigFrame, fpstate) % 64 == 0);
 
 // Linux x86_64 gregset_t indices (`REG_R8..REG_CR2`).
@@ -225,6 +227,17 @@ fn setup_sigframe(
     old_mask: u64,
     alt_stack: SignalAltStack,
     orig_ctx: &UserCpuContext,
+) -> Option<UserCpuContext> {
+    setup_sigframe_with_info(spec, sig, old_mask, alt_stack, orig_ctx, None)
+}
+
+fn setup_sigframe_with_info(
+    spec: SigActionSpec,
+    sig: usize,
+    old_mask: u64,
+    alt_stack: SignalAltStack,
+    orig_ctx: &UserCpuContext,
+    custom_info: Option<[u8; 128]>,
 ) -> Option<UserCpuContext> {
     if spec.handler <= 1 || !is_canonical_user_addr(spec.handler) || spec.handler < crate::mm::USER_SPACE_LOW_BASE {
         return None;
@@ -306,13 +319,17 @@ fn setup_sigframe(
     uc.uc_mcontext.reserved1[2] = orig_ctx.gs_base;
     uc.uc_sigmask = old_mask;
 
-    let mut sigframe = LinuxRtSigFrame {
+    let mut info = custom_info.unwrap_or([0u8; 128]);
+    if custom_info.is_none() {
+        info[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+    }
+    let sigframe = LinuxRtSigFrame {
         uc,
-        info: [0u8; 128],
-        _pad_fp: [0u8; 16],
+        _sigmask_ext: [0u8; 120],
+        _pad_info: [0u8; 24],
+        info,
         fpstate: orig_ctx.fpu,
     };
-    sigframe.info[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
 
     let frame_bytes: &[u8] = unsafe {
         core::slice::from_raw_parts((&sigframe as *const LinuxRtSigFrame) as *const u8, frame_size)
@@ -362,6 +379,40 @@ pub fn deliver_signal_on_syscall(frame: &TrapFrame) -> Option<UserCpuContext> {
         crate::scheduler::force_fatal_signal(slot, 11);
     }
     next
+}
+
+/// Synchronously delivers `SIGSYS (31)` (`SECCOMP_RET_TRAP`) with `SYS_SECCOMP` `siginfo_t`
+/// and full `ucontext_t` (preserving `syscall_nr` in `gregs[REG_RAX]` and args in `RDI..R9`).
+pub fn deliver_sync_sigsys(
+    frame: &TrapFrame,
+    si_errno: i32,
+    syscall_nr: i32,
+    arch: u32,
+) -> Option<Box<UserCpuContext>> {
+    let slot = crate::scheduler::active_slot();
+    let (spec, old_mask, alt_stack) = crate::scheduler::sig_ext::take_sync_sigsys_action(slot)?;
+    let mut fpu = FpuState::new();
+    fpu.save();
+    let orig_ctx = UserCpuContext::from_syscall_trap(frame, &fpu, get_user_fs_base());
+    let mut info = [0u8; 128];
+    info[0..4].copy_from_slice(&31i32.to_le_bytes());
+    info[4..8].copy_from_slice(&si_errno.to_le_bytes());
+    info[8..12].copy_from_slice(&1i32.to_le_bytes()); // SYS_SECCOMP
+    info[16..24].copy_from_slice(&frame.user_rip.to_le_bytes());
+    info[24..28].copy_from_slice(&syscall_nr.to_le_bytes());
+    info[28..32].copy_from_slice(&arch.to_le_bytes());
+    match setup_sigframe_with_info(spec, 31, old_mask, alt_stack, &orig_ctx, Some(info)) {
+        Some(next) => Some(Box::new(next)),
+        None => {
+            crate::scheduler::terminate_thread_group_peers(
+                crate::scheduler::active_pid(),
+                slot,
+                11,
+            );
+            crate::scheduler::force_fatal_signal(slot, 11);
+            None
+        }
+    }
 }
 
 /// Builds a `LinuxRtSigFrame` when returning to Ring 3 outside interrupt context (`IF=1`).

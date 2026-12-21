@@ -209,6 +209,10 @@ pub fn try_readlink_proc(phys_path: &str) -> Option<Result<String, i64>> {
                 None => Some(Err(-2)),
             }
         }
+        ("ns", Some(kind), None) => match crate::seccomp::ns::readlink_ns(target_slot, kind) {
+            Some(t) => Some(Ok(t)),
+            None => Some(Err(-2)),
+        },
         _ => None,
     };
     if same_process(pid_seg, target_slot, pid) { result } else { Some(Err(-2)) }
@@ -230,18 +234,30 @@ pub(super) fn build_pid_status(target_slot: u64, pid: u64, ppid: u64, name: &str
         .map_or(0, |t| ostd::mm::count_user_pages(*t));
     let fd_count = list_process_fds(target_slot).len();
     let cid = get_process_container_id(target_slot);
+    let uid = crate::seccomp::ns::mapped_uid(target_slot);
+    let gid = crate::seccomp::ns::mapped_gid(target_slot);
+    let (nnp, sc_mode, sc_filters) = crate::seccomp::status_fields(target_slot);
+    let (cap_inh, cap_prm, cap_eff, cap_bnd, cap_amb) = crate::seccomp::ns::cap_status_words(target_slot);
     let mut out = String::new();
     let _ = writeln!(out, "Name:\t{}", comm);
     let _ = writeln!(out, "State:\tR (running)");
     let _ = writeln!(out, "Tgid:\t{}", pid);
     let _ = writeln!(out, "Pid:\t{}", pid);
     let _ = writeln!(out, "PPid:\t{}", ppid);
-    let _ = writeln!(out, "Uid:\t0\t0\t0\t0");
-    let _ = writeln!(out, "Gid:\t0\t0\t0\t0");
+    let _ = writeln!(out, "Uid:\t{}\t{}\t{}\t{}", uid, uid, uid, uid);
+    let _ = writeln!(out, "Gid:\t{}\t{}\t{}\t{}", gid, gid, gid, gid);
     let _ = writeln!(out, "FDSize:\t{}", fd_count.max(16));
     let _ = writeln!(out, "VmSize:\t{} kB", rss_pages * 4);
     let _ = writeln!(out, "VmRSS:\t{} kB", rss_pages * 4);
     let _ = writeln!(out, "Threads:\t1");
+    let _ = writeln!(out, "CapInh:\t{:016x}", cap_inh);
+    let _ = writeln!(out, "CapPrm:\t{:016x}", cap_prm);
+    let _ = writeln!(out, "CapEff:\t{:016x}", cap_eff);
+    let _ = writeln!(out, "CapBnd:\t{:016x}", cap_bnd);
+    let _ = writeln!(out, "CapAmb:\t{:016x}", cap_amb);
+    let _ = writeln!(out, "NoNewPrivs:\t{}", nnp);
+    let _ = writeln!(out, "Seccomp:\t{}", sc_mode);
+    let _ = writeln!(out, "Seccomp_filters:\t{}", sc_filters);
     let _ = writeln!(out, "ContainerId:\t{}", cid);
     out
 }
@@ -311,6 +327,9 @@ pub fn dynamic_proc_bytes(phys_path: &str) -> Result<Option<Vec<u8>>, i64> {
                         "oom_score_adj" => Ok(Some(super::procfs_task::build_pid_oom_score_adj(target_slot))),
                         "maps" => Ok(Some(build_pid_maps(target_slot).into_bytes())),
                         "mounts" => Ok(Some(super::procfs_extra::build_mounts_text().into_bytes())),
+                        "uid_map" => Ok(Some(crate::seccomp::ns::read_id_map(target_slot, false))),
+                        "gid_map" => Ok(Some(crate::seccomp::ns::read_id_map(target_slot, true))),
+                        "setgroups" => Ok(Some(crate::seccomp::ns::read_setgroups(target_slot))),
                         _ => Err(-2),
                     };
                     return if same_process(pid_seg, target_slot, pid) { result } else { Err(-2) };
@@ -334,7 +353,13 @@ pub fn is_proc_dir(phys_path: &str) -> bool {
     let Some(vproc) = virtual_proc_path(phys_path) else {
         return false;
     };
-    if vproc == "/proc" || vproc == "/proc/net" || super::procfs_task::is_task_proc_dir(&vproc) {
+    if vproc == "/proc"
+        || vproc == "/proc/net"
+        || vproc == "/proc/sys"
+        || vproc == "/proc/sys/kernel"
+        || vproc == "/proc/sys/user"
+        || super::procfs_task::is_task_proc_dir(&vproc)
+    {
         return true;
     }
     let Some(tail) = vproc.strip_prefix("/proc/") else {
@@ -342,7 +367,10 @@ pub fn is_proc_dir(phys_path: &str) -> bool {
     };
     let mut parts = tail.split('/');
     match (parts.next(), parts.next(), parts.next()) {
-        (Some(pid_seg), None, None) | (Some(pid_seg), Some("fd"), None) => {
+        (Some(pid_seg), None, None)
+        | (Some(pid_seg), Some("fd"), None)
+        | (Some(pid_seg), Some("fdinfo"), None)
+        | (Some(pid_seg), Some("ns"), None) => {
             (pid_seg == "self" || parse_pid_segment(pid_seg).is_some())
                 && resolve_visible_pid(pid_seg).is_some()
         }
@@ -433,6 +461,8 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
             push_dir(&mut out, ".", base);
             push_dir(&mut out, "..", 1);
             push_dir(&mut out, "fd", base + 1);
+            push_dir(&mut out, "fdinfo", base + 12);
+            push_dir(&mut out, "ns", base + 16);
             push_dir(&mut out, "task", base + 8);
             push_lnk(&mut out, "exe", base + 2);
             push_file(&mut out, "cmdline", base + 3);
@@ -443,7 +473,17 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
             push_file(&mut out, "comm", base + 9);
             push_file(&mut out, "statm", base + 10);
             push_file(&mut out, "oom_score_adj", base + 11);
+            push_file(&mut out, "uid_map", base + 13);
+            push_file(&mut out, "gid_map", base + 14);
+            push_file(&mut out, "setgroups", base + 15);
             Some(out)
+        }
+        (Some(pid_seg), Some("fdinfo"), None) => {
+            let (target_slot, pid, _, _) = resolve_visible_pid(pid_seg)?;
+            let base = 10_000 + pid * 16;
+            push_dir(&mut out, ".", base + 12);
+            push_dir(&mut out, "..", base);
+            same_process(pid_seg, target_slot, pid).then_some(out)
         }
         (Some(pid_seg), Some("fd"), None) => {
             let (target_slot, pid, _, _) = resolve_visible_pid(pid_seg)?;
@@ -452,6 +492,19 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
             push_dir(&mut out, "..", base);
             for fd in list_process_fds(target_slot) {
                 push_lnk(&mut out, &format!("{}", fd), 100_000 + pid * 1024 + fd);
+            }
+            same_process(pid_seg, target_slot, pid).then_some(out)
+        }
+        (Some(pid_seg), Some("ns"), None) => {
+            let (target_slot, pid, _, _) = resolve_visible_pid(pid_seg)?;
+            let base = 10_000 + pid * 16;
+            push_dir(&mut out, ".", base + 16);
+            push_dir(&mut out, "..", base);
+            for (i, name) in ["user", "mnt", "uts", "ipc", "pid", "pid_for_children", "net"]
+                .iter()
+                .enumerate()
+            {
+                push_lnk(&mut out, name, 300_000 + pid * 16 + i as u64);
             }
             same_process(pid_seg, target_slot, pid).then_some(out)
         }

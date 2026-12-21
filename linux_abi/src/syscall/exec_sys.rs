@@ -261,6 +261,7 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
         set_active_program_name(resolved);
         crate::vfs::set_process_cmdline_bytes(pre_exec_slot, &args);
         let _ = super::cap_sys::on_exec_slot(pre_exec_slot, pre_exec_slot);
+        crate::seccomp::on_exec_slot(pre_exec_slot, pre_exec_slot);
         crate::container::refresh_current_container_pages();
         return SyscallAction::RestoreContext(alloc::boxed::Box::new(
             ostd::arch::syscall::UserCpuContext::new_entry(image.entry_point, child_rsp),
@@ -275,8 +276,10 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
         clone_process_fds(pre_owner, exec_slot);
         super::musl_compat::clone_slot_umask(pre_owner, exec_slot);
         let _ = super::cap_sys::on_exec_slot(pre_owner, exec_slot);
+        crate::seccomp::on_exec_slot(pre_exec_slot, exec_slot);
     } else {
         let _ = super::cap_sys::on_exec_slot(pre_exec_slot, exec_slot);
+        crate::seccomp::on_exec_slot(pre_exec_slot, exec_slot);
     }
     super::fs::finish_orphan_nodes(close_cloexec_fds(exec_slot));
     ostd::scheduler::reset_sigactions_for_exec(exec_slot);

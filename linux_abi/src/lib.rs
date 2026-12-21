@@ -20,6 +20,7 @@ pub mod elf;
 pub mod ext2;
 pub mod fat32;
 pub mod net_80211;
+pub mod seccomp;
 pub mod syscall;
 pub mod tarfs;
 pub mod vfs;

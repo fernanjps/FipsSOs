@@ -16,15 +16,8 @@ const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
-/// Unsupported Linux namespace clone flags (`CLONE_NEW*`) — must explicitly return `-EINVAL`.
-const CLONE_UNSUPPORTED_NS_MASK: u64 = 0x0000_0080 // CLONE_NEWTIME
-    | 0x0002_0000 // CLONE_NEWNS
-    | 0x0200_0000 // CLONE_NEWCGROUP
-    | 0x0400_0000 // CLONE_NEWUTS
-    | 0x0800_0000 // CLONE_NEWIPC
-    | 0x1000_0000 // CLONE_NEWUSER
-    | 0x2000_0000 // CLONE_NEWPID
-    | 0x4000_0000; // CLONE_NEWNET
+/// Unsupported Linux namespace clone flags (`CLONE_NEWTIME`) — must explicitly return `-EINVAL`.
+const CLONE_UNSUPPORTED_NS_MASK: u64 = 0x0000_0080; // CLONE_NEWTIME
 
 fn spawn_async_cow_child(
     frame: &TrapFrame,
@@ -78,6 +71,8 @@ fn spawn_async_cow_child(
             clone_process_fds(p_owner, child_slot);
             super::musl_compat::clone_slot_umask(p_owner, child_slot);
             super::cap_sys::on_fork_slot(p_owner, child_slot);
+            crate::seccomp::on_fork_slot(parent_slot, child_slot, flags);
+            super::gecko_compat::on_fork_slot_prctl(parent_slot, child_slot);
             crate::container::on_process_fork(crate::vfs::get_process_container_id(child_slot), child_tid);
             if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
                 let _ = write_user_bytes(parent_tidptr, &(child_tid as i32).to_le_bytes());
@@ -167,6 +162,8 @@ fn spawn_shared_vm_task(
                 let pcid = crate::vfs::get_process_container_id(p_owner);
                 crate::container_cgroup::set_slot_container_id(child_slot, pcid);
             }
+            crate::seccomp::on_fork_slot(parent_slot, child_slot, flags);
+            super::gecko_compat::on_fork_slot_prctl(parent_slot, child_slot);
             crate::container::on_process_fork(
                 crate::vfs::get_process_container_id(child_slot),
                 child_tid,
@@ -221,7 +218,16 @@ pub fn sys_clone(
     let _ = (CLONE_FS, CLONE_SIGHAND);
 
     if (flags & CLONE_UNSUPPORTED_NS_MASK) != 0 {
-        return SyscallAction::Continue((-22i64) as u64); // -EINVAL: namespaces unsupported
+        return SyscallAction::Continue((-22i64) as u64); // -EINVAL: unsupported namespace
+    }
+    let has_newuser = (flags & crate::seccomp::ns::CLONE_NEWUSER) != 0;
+    let has_newpid = (flags & crate::seccomp::ns::CLONE_NEWPID) != 0;
+    let has_newns = (flags & crate::seccomp::ns::CLONE_NEWNS) != 0;
+    if (has_newuser && (flags & (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND | CLONE_FS)) != 0)
+        || (has_newpid && (flags & CLONE_THREAD) != 0)
+        || (has_newns && (flags & CLONE_FS) != 0)
+    {
+        return SyscallAction::Continue((-22i64) as u64); // -EINVAL
     }
     if let Err(e) = super::sandbox::check_spawn_sandbox() {
         return SyscallAction::Continue(e as u64);
@@ -281,15 +287,36 @@ pub fn sys_clone(
     )
 }
 
+fn reclaim_before_wait(parent_pid: u64) {
+    super::fs::reclaim_dead_process_fds();
+    let start = ostd::time::monotonic_ns();
+    while ostd::scheduler::parent_has_cleaning_zombie(parent_pid) {
+        super::fs::reclaim_dead_process_fds();
+        if ostd::time::monotonic_ns().saturating_sub(start) >= 50_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// Linux `sys_wait4` (syscall 61): cooperatively waits for child termination without blocking
 /// the CPU, supports `WNOHANG`, fills zeroed `struct rusage` (144 B) when non-null, and recycles slots.
 pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, rusage_addr: u64) -> SyscallAction {
     const WNOHANG: u64 = 1;
     const SIZEOF_LINUX_RUSAGE: usize = 144;
     let parent_pid = ostd::scheduler::active_pid();
+    let (sel_pid, sel_group) = if target_pid == -1 {
+        (-1, None)
+    } else if target_pid == 0 {
+        (-1, Some(ostd::scheduler::get_active_pgid()))
+    } else if target_pid < -1 {
+        (-1, Some(target_pid.unsigned_abs()))
+    } else {
+        (target_pid, None)
+    };
 
-    super::fs::reclaim_dead_process_fds();
-    match ostd::scheduler::collect_zombie_child(parent_pid, target_pid) {
+    reclaim_before_wait(parent_pid);
+    match ostd::scheduler::wait_zombie_child(parent_pid, sel_pid, sel_group, false) {
         Ok((collected_pid, wait_status, _collected_slot, _residual_cr3)) => {
             super::fs::reclaim_dead_process_fds();
             if status_addr != 0 && write_user_bytes(status_addr, &wait_status.to_le_bytes()).is_err() {
@@ -360,7 +387,7 @@ pub fn sys_waitid(
     }
 
     let parent_pid = ostd::scheduler::active_pid();
-    super::fs::reclaim_dead_process_fds();
+    reclaim_before_wait(parent_pid);
     match ostd::scheduler::wait_zombie_child(parent_pid, target_pid, group, options & WNOWAIT != 0) {
         Ok((collected_pid, wait_status, _collected_slot, _residual_cr3)) => {
             super::fs::reclaim_dead_process_fds();

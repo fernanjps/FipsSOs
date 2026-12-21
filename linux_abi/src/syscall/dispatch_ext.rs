@@ -4,7 +4,8 @@ use ostd::arch::syscall::SyscallAction;
 
 use super::gecko_compat::{
     sys_fadvise64, sys_getpriority, sys_inotify_add_watch, sys_inotify_init1,
-    sys_inotify_rm_watch, sys_ioprio_get, sys_ioprio_set, sys_mlock_range, sys_mlockall,
+    sys_inotify_rm_watch, sys_ioprio_get, sys_ioprio_set, sys_membarrier, sys_mlock_range,
+    sys_mlockall,
     sys_prctl_ext, sys_sched_get_priority_max, sys_sched_get_priority_min, sys_sched_getparam,
     sys_sched_getscheduler, sys_sched_setaffinity, sys_sched_setparam, sys_sched_setscheduler,
     sys_setpriority, SYS_CLONE3, SYS_FADVISE64, SYS_GETPRIORITY, SYS_INOTIFY_ADD_WATCH,
@@ -15,6 +16,7 @@ use super::gecko_compat::{
     SYS_SCHED_GETPARAM, SYS_SCHED_GETSCHEDULER, SYS_SCHED_GET_PRIORITY_MAX,
     SYS_SCHED_GET_PRIORITY_MIN, SYS_SCHED_SETAFFINITY, SYS_SCHED_SETPARAM,
     SYS_SCHED_SETSCHEDULER, SYS_SECCOMP, SYS_SETPRIORITY, SYS_STATMOUNT, SYS_WAITID,
+    SYS_GET_MEMPOLICY,
 };
 use super::iovec_sys::{sys_preadv, sys_preadv2, sys_pwritev, sys_pwritev2};
 use super::musl_compat::{
@@ -134,7 +136,12 @@ pub fn dispatch_ext_syscall(
         SYS_GETSOCKOPT => {
             SyscallAction::Continue(sys_getsockopt(arg0, arg1, arg2, arg3, arg4) as u64)
         }
-        SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => SyscallAction::Continue(0),
+        SYS_GETUID | SYS_GETEUID => {
+            SyscallAction::Continue(crate::seccomp::ns::mapped_uid(ostd::scheduler::active_slot()))
+        }
+        SYS_GETGID | SYS_GETEGID => {
+            SyscallAction::Continue(crate::seccomp::ns::mapped_gid(ostd::scheduler::active_slot()))
+        }
         SYS_GETPPID => SyscallAction::Continue(ostd::scheduler::get_active_ppid()),
         SYS_GETPGRP => SyscallAction::Continue(sys_getpgrp() as u64),
         SYS_UMASK => SyscallAction::Continue(sys_umask(arg0) as u64),
@@ -288,7 +295,22 @@ pub fn dispatch_ext_syscall(
         SYS_TKILL => SyscallAction::Continue(sys_tkill(arg0 as i64, arg1) as u64),
         SYS_TGKILL => SyscallAction::Continue(sys_tgkill(arg0 as i64, arg1 as i64, arg2) as u64),
         SYS_GETCPU => SyscallAction::Continue(sys_getcpu(arg0, arg1) as u64),
-        SYS_RSEQ | SYS_CLONE3 | SYS_IO_URING_SETUP | SYS_SECCOMP | SYS_MEMBARRIER
+        crate::seccomp::ns::SYS_CAPGET => {
+            SyscallAction::Continue(crate::seccomp::ns::sys_capget(arg0, arg1) as u64)
+        }
+        crate::seccomp::ns::SYS_CAPSET => {
+            SyscallAction::Continue(crate::seccomp::ns::sys_capset(arg0, arg1) as u64)
+        }
+        crate::seccomp::ns::SYS_UNSHARE => {
+            SyscallAction::Continue(crate::seccomp::ns::sys_unshare(arg0) as u64)
+        }
+        SYS_SECCOMP => {
+            SyscallAction::Continue(crate::seccomp::sys_seccomp(arg0, arg1, arg2) as u64)
+        }
+        SYS_MEMBARRIER => {
+            SyscallAction::Continue(sys_membarrier(arg0 as i32, arg1 as u32, arg2 as i32) as u64)
+        }
+        SYS_RSEQ | SYS_CLONE3 | SYS_IO_URING_SETUP | SYS_GET_MEMPOLICY
         | SYS_LANDLOCK_CREATE_RULESET | SYS_LANDLOCK_ADD_RULE | SYS_LANDLOCK_RESTRICT_SELF
         | SYS_STATMOUNT | SYS_LISTMOUNT => SyscallAction::Continue((-38i64) as u64),
         SYS_FIPS_SANDBOX => SyscallAction::Continue(sys_fips_sandbox(arg0, arg1) as u64),

@@ -303,6 +303,10 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
         fs::reclaim_dead_process_fds();
     }
 
+    if let Some(action) = crate::seccomp::check_syscall(frame) {
+        return action;
+    }
+
     let needs_fd = matches!(syscall_num, SYS_READ | SYS_WRITE | SYS_CLOSE | SYS_FSTAT | SYS_LSEEK
         | SYS_IOCTL | SYS_PREAD64 | SYS_PWRITE64 | SYS_READV | SYS_WRITEV | SYS_FSYNC
         | SYS_FDATASYNC | SYS_FTRUNCATE | SYS_FCHMOD | SYS_GETDENTS64 | SYS_SENDFILE

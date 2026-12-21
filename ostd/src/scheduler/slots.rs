@@ -395,7 +395,20 @@ pub(crate) fn reap_orphan_and_bg_zombies(
                         && p.state != TaskSlotState::Zombie
                         && p.state != TaskSlotState::Exited
                 });
-            if table[i].auto_reap || table[i].is_thread || !parent_alive {
+            let parent_ignores = parent_alive
+                && super::sig_ext::parent_auto_reaps_children_locked(table, ppid);
+            let child_pid = table[i].pid;
+            let has_live_peers = table.iter().any(|peer| {
+                peer.is_thread
+                    && peer.pid == child_pid
+                    && !matches!(
+                        peer.state,
+                        TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie
+                    )
+            });
+            if !has_live_peers
+                && (table[i].auto_reap || table[i].is_thread || !parent_alive || parent_ignores)
+            {
                 let _ = wake_vfork_parent_locked(table, i);
                 let cr3 = table[i].cr3_phys;
                 let still_shared = cr3 != 0
@@ -515,23 +528,34 @@ pub fn mark_slot_exit(target_slot: u64, pid: u64, raw_status: i32) -> Option<(u6
 }
 
 /// Marks a specific terminating slot as `Zombie`/`Free` with pre-encoded POSIX `wait_status`
-/// (`(code & 0xff) << 8` for `WIFEXITED`, or `sig & 0x7f` for `WIFSIGNALED`) and wakes waiting parent.
+/// (`(code & 0xff) << 8` for `WIFEXITED`, or `sig & 0x7f` for `WIFSIGNALED`) and delivers
+/// `SIGCHLD` strictly after the zombie is published and all sibling threads have exited.
 pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) -> Option<(u64, u64)> {
     let mut freed_cr3s = Vec::new();
     let mut wake_waiters = false;
+    let mut futex_sig_wake: Option<(u64, u64)> = None;
     let res = {
         let mut table = SCHEDULER_LOCK.lock();
-        let idx = table
-            .iter()
-            .position(|e| e.slot == target_slot && e.state != TaskSlotState::Free)
-            .or_else(|| table.iter().position(|e| e.pid == pid && e.state != TaskSlotState::Free))?;
+        let idx = if (target_slot as usize) < MAX_PROCESSES
+            && table[target_slot as usize].state != TaskSlotState::Free
+        {
+            target_slot as usize
+        } else if target_slot >= MAX_PROCESSES as u64 {
+            table.iter().position(|e| e.pid == pid && !e.is_thread && e.state != TaskSlotState::Free)?
+        } else {
+            return None;
+        };
         let ppid = table[idx].ppid;
+        let child_pid = table[idx].pid;
+        let is_thread = table[idx].is_thread;
         let slot = table[idx].slot;
         if slot < 2 {
             return None;
         }
         wake_waiters |= wake_vfork_parent_locked(&mut table, idx);
-        let auto_reap = table[idx].auto_reap || table[idx].is_thread || ppid <= 1;
+        let parent_auto_reap =
+            !is_thread && ppid > 1 && super::sig_ext::parent_auto_reaps_children_locked(&table, ppid);
+        let auto_reap = table[idx].auto_reap || is_thread || ppid <= 1 || parent_auto_reap;
         let old_cr3 = table[idx].cr3_phys;
         table[idx].cr3_phys = 0;
         if old_cr3 != 0
@@ -547,17 +571,52 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         mark_slot_reclaimed_external(slot);
         if auto_reap {
             reset_slot_to_free(&mut table[idx]);
+            // If this was the last worker thread of an already-Zombie leader, publish SIGCHLD now.
+            if is_thread {
+                let live_peers = table.iter().any(|peer| {
+                    peer.is_thread
+                        && peer.pid == child_pid
+                        && !matches!(
+                            peer.state,
+                            TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie
+                        )
+                });
+                if !live_peers {
+                    if let Some(li) = table.iter().position(|e| {
+                        e.pid == child_pid && !e.is_thread && e.state == TaskSlotState::Zombie
+                    }) {
+                        let l_ppid = table[li].ppid;
+                        if l_ppid > 1
+                            && !table[li].auto_reap
+                            && !super::sig_ext::parent_auto_reaps_children_locked(&table, l_ppid)
+                        {
+                            let (fw, wi) = super::sig_ext::notify_parent_sigchld_locked(
+                                &mut table,
+                                l_ppid,
+                                child_pid,
+                            );
+                            futex_sig_wake = fw;
+                            wake_waiters |= wi;
+                        }
+                    }
+                }
+            }
         } else {
             table[idx].state = TaskSlotState::Zombie;
             table[idx].is_running = false;
-            for parent in table.iter_mut().filter(|e| e.pid == ppid && e.state != TaskSlotState::Free) {
-                if !parent.is_thread && (parent.caught_sig_mask & (1u64 << 16)) != 0 {
-                    parent.pending_signals |= 1u64 << 16; // SIGCHLD (only when caught; SIG_DFL is ignored)
-                }
-                if let Some(sleep) = parent.sleep.as_mut().filter(|s| s.kind == super::SleepKind::WaitChild) {
-                    sleep.deadline = 0;
-                    wake_waiters = true;
-                }
+            let live_peers = table.iter().any(|peer| {
+                peer.is_thread
+                    && peer.pid == child_pid
+                    && !matches!(
+                        peer.state,
+                        TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie
+                    )
+            });
+            if !live_peers {
+                let (fw, wi) =
+                    super::sig_ext::notify_parent_sigchld_locked(&mut table, ppid, child_pid);
+                futex_sig_wake = fw;
+                wake_waiters |= wi;
             }
         }
         reap_orphan_and_bg_zombies(&mut table, &mut freed_cr3s);
@@ -565,10 +624,32 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
     };
     super::terminal_exit::deliver_exit_hangups();
     free_reaped_cr3s(freed_cr3s);
+    if let Some((p_slot, p_tid)) = futex_sig_wake {
+        super::futex::cancel_waiters_for_signal(p_slot, p_tid);
+    }
     if wake_waiters {
         super::kick_one_idle_cpu();
     }
     res
+}
+
+/// Returns `true` if `parent_pid` has a `Zombie` child whose FD cleanup is currently in progress on another CPU.
+pub fn parent_has_cleaning_zombie(parent_pid: u64) -> bool {
+    let table = SCHEDULER_LOCK.lock();
+    table.iter().any(|e| {
+        e.ppid == parent_pid
+            && !e.is_thread
+            && e.state == TaskSlotState::Zombie
+            && super::telemetry::is_slot_reclaim_pending(e.slot)
+            && !table.iter().any(|peer| {
+                peer.is_thread
+                    && peer.pid == e.pid
+                    && !matches!(
+                        peer.state,
+                        TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie
+                    )
+            })
+    })
 }
 
 /// Collects an exited non-thread child process in `Zombie` state and returns `Ok((pid, status, slot, cr3))`.
@@ -753,4 +834,31 @@ pub fn occupied_slots_snapshot() -> Vec<ProcessSlotDescriptor> {
     let table = SCHEDULER_LOCK.lock();
     occupied.extend(table.iter().copied().filter(|e| e.state != TaskSlotState::Free && e.pid != 0));
     occupied
+}
+
+/// Returns `(slot, tid)` for every live or starting thread in thread group `pid` (used by seccomp `TSYNC`).
+pub fn process_thread_slots(pid: u64) -> Vec<(u64, u64)> {
+    let table = SCHEDULER_LOCK.lock();
+    let mut out = Vec::new();
+    for e in table.iter() {
+        if e.pid == pid
+            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+        {
+            let tid = if e.tid != 0 { e.tid } else { e.pid };
+            out.push((e.slot, tid));
+        }
+    }
+    out
+}
+
+/// Returns the number of live threads in thread group `pid` (for `unshare(CLONE_NEWUSER)` checks).
+pub fn process_thread_count(pid: u64) -> usize {
+    let table = SCHEDULER_LOCK.lock();
+    table
+        .iter()
+        .filter(|e| {
+            e.pid == pid
+                && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+        })
+        .count()
 }

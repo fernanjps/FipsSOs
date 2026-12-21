@@ -1,4 +1,4 @@
-"""v10.3.2 — exercise cyclic HDA and Gecko against a disposable copy of the v102 fixture."""
+"""v10.4.0 — exercise cyclic HDA and Gecko against a disposable copy of the v102 fixture."""
 import http.server
 import io
 import math
@@ -153,7 +153,7 @@ def boot(disk, port, reopen=False, audio_path=None):
             ff.assert_quarantine_zero(q, "after reopening")
             print("[PASS] profile, HTTP cookie and Downloads after reboot")
             return
-        assert "10.3.2-FipSOs" in cli("uname -a")
+        assert "10.4.0-FipSOs" in cli("uname -a")
         run = "/bin/docker run --wayland " + ROOT + " /bin/busybox "
         cpus = cli(run + "nproc")
         assert re.search(r"(?m)^\s*4\s*$", cpus), cpus

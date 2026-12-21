@@ -182,6 +182,11 @@ pub fn sys_connect(fd: u64, addr_user_vaddr: u64, addr_len: u64) -> i64 {
                 Ok(v) => v,
                 Err(e) => return e,
             };
+            if crate::seccomp::ns::in_isolated_net_ns(ostd::scheduler::active_slot())
+                && sin_addr[0] != 127
+            {
+                return -101; // -ENETUNREACH in isolated CLONE_NEWNET namespace
+            }
             let nonblock = node_is_nonblock(fd);
             let res = if ostd::net::udp::is_udp_socket(sock_id) {
                 ostd::net::udp::connect(sock_id, sin_addr, sin_port)

@@ -129,8 +129,11 @@ pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
         return Err(-13);
     }
     let creates_or_truncates = flags & (0x40 | 0x200) != 0;
-    if creates_or_truncates || (matches!(acc, 1 | 2)
-        && !matches!(resolved, "/dev/null" | "/dev/tty" | "/dev/console"))
+    let writable_proc = crate::vfs::procfs_task::is_writable_proc_file(resolved);
+    if !writable_proc
+        && (creates_or_truncates
+            || (matches!(acc, 1 | 2)
+                && !matches!(resolved, "/dev/null" | "/dev/tty" | "/dev/console")))
     {
         check_write_path_sandbox(resolved)?;
     }

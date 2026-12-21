@@ -16,15 +16,16 @@ use super::{
 
 /// Per-slot signal disposition table (`256 * 64 * 32 = 512 KiB` in `.bss`).
 /// Lock order invariant: ALWAYS acquire `SCHEDULER_LOCK` before `SLOT_SIG_ACTIONS`.
-static SLOT_SIG_ACTIONS: SpinLock<[[SigActionSpec; MAX_SIGNALS]; MAX_PROCESSES]> =
+pub(super) static SLOT_SIG_ACTIONS: SpinLock<[[SigActionSpec; MAX_SIGNALS]; MAX_PROCESSES]> =
     SpinLock::new([[SigActionSpec::empty(); MAX_SIGNALS]; MAX_PROCESSES]);
 
 /// Per-slot last sender PID per signal (`256 * 64 * 4 = 64 KiB` in `.bss`, `SCHEDULER_LOCK` before lock).
-static SLOT_SIG_SENDERS: SpinLock<[[u32; MAX_SIGNALS]; MAX_PROCESSES]> =
+pub(super) static SLOT_SIG_SENDERS: SpinLock<[[u32; MAX_SIGNALS]; MAX_PROCESSES]> =
     SpinLock::new([[0u32; MAX_SIGNALS]; MAX_PROCESSES]);
 
 /// Per-slot monotonic signal delivery epoch for `signalfd4` `EPOLLET` edge detection.
-static SLOT_SIG_EPOCHS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
+pub(super) static SLOT_SIG_EPOCHS: [AtomicU64; MAX_PROCESSES] =
+    [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
 // Linux sigset_t numbers signal N (1..=64) at bit (N - 1). SIGKILL=9 (bit 8), SIGSTOP=19 (bit 18).
 pub(super) const UNMASKABLE: u64 = (1u64 << 8) | (1u64 << 18);
@@ -42,7 +43,7 @@ pub const fn is_default_ignored_signal(sig: usize) -> bool {
 }
 
 #[inline]
-fn sig_bit(sig: usize) -> u64 {
+pub(super) fn sig_bit(sig: usize) -> u64 {
     debug_assert!((1..=MAX_SIGNALS).contains(&sig));
     1u64 << (sig - 1)
 }
