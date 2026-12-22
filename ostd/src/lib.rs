@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod arch;
+pub mod audit;
 pub mod boot;
 pub mod bus;
 pub mod dmesg;

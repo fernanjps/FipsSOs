@@ -245,6 +245,7 @@ fn drain_layer12_deferred_reap() {
 
 /// Initializes the capability VFS and registers the Linux `x86_64` syscall dispatcher with `ostd`.
 pub fn init() {
+    ostd::audit::register(crate::security_audit::from_kernel);
     GLOBAL_VFS.lock().mount_default_nodes();
     ostd::mm::register_cow_cgroup_charge_hook(crate::container_cgroup::cow_cgroup_charge_hook);
     ostd::scheduler::reap::register_deferred_reap_hook(drain_layer12_deferred_reap);
@@ -290,13 +291,6 @@ pub fn dispatch_syscall(frame: &mut TrapFrame) -> SyscallAction {
 
 fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
     let syscall_num = frame.rax;
-    let arg0 = frame.rdi;
-    let arg1 = frame.rsi;
-    let arg2 = frame.rdx;
-    let arg3 = frame.r10;
-    let arg4 = frame.r8;
-    let arg5 = frame.r9;
-
     ostd::scheduler::record_syscall_frame(frame.user_rip, frame.user_rsp);
 
     if ostd::scheduler::has_reclaimed_slots() {
@@ -307,6 +301,32 @@ fn dispatch_inner(frame: &mut TrapFrame) -> SyscallAction {
         return action;
     }
 
+    // Attribute EFAULT only to an actual syscall, never a synthetic seccomp ERRNO.
+    let result = dispatch_allowed(frame);
+    if let SyscallAction::Continue(value) = &result {
+        use crate::security_audit::{record, Category::*};
+        let errno = *value as i64;
+        match (syscall_num, errno) {
+            (_, -14) => record(MemoryAbi, "EFAULT", syscall_num as i64),
+            (crate::container::SYS_CHROOT, -1 | -13) => record(Isolation, "CHROOT", errno),
+            (SYS_OPEN | SYS_OPENAT, -13) => record(Isolation, "OPENAT", errno),
+            (crate::seccomp::ns::SYS_CAPSET, -1) => record(Isolation, "CAPSET", errno),
+            (_, -101 | -99) if crate::seccomp::ns::net_namespace(ostd::scheduler::active_slot()) != 0 =>
+                record(Isolation, "NEWNET", errno),
+            _ => {}
+        }
+    }
+    result
+}
+
+fn dispatch_allowed(frame: &mut TrapFrame) -> SyscallAction {
+    let syscall_num = frame.rax;
+    let arg0 = frame.rdi;
+    let arg1 = frame.rsi;
+    let arg2 = frame.rdx;
+    let arg3 = frame.r10;
+    let arg4 = frame.r8;
+    let arg5 = frame.r9;
     let needs_fd = matches!(syscall_num, SYS_READ | SYS_WRITE | SYS_CLOSE | SYS_FSTAT | SYS_LSEEK
         | SYS_IOCTL | SYS_PREAD64 | SYS_PWRITE64 | SYS_READV | SYS_WRITEV | SYS_FSYNC
         | SYS_FDATASYNC | SYS_FTRUNCATE | SYS_FCHMOD | SYS_GETDENTS64 | SYS_SENDFILE

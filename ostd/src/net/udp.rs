@@ -185,7 +185,7 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
     Ok(data.len())
 }
 
-fn has_bound_port(port: u16) -> bool {
+pub(super) fn has_bound_port(port: u16) -> bool {
     UDP_SOCKETS.lock().values().any(|s| s.netns == 0 && s.local_port == port)
 }
 

@@ -350,7 +350,7 @@ def main() -> int:
     phase.add_argument("--phase2-only", action="store_true")
     args = ap.parse_args()
 
-    print(f"=== FipSOs v10.4.1 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
+    print(f"=== FipSOs v10.5.0 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
     if args.cached_only:
         if not os.path.isfile(NVME_IMG) or os.path.getsize(NVME_IMG) <= 512 * 1024 * 1024:
             raise FileNotFoundError(NVME_IMG)
@@ -383,10 +383,11 @@ def main() -> int:
     proc = launch_qemu(local_disk.name if local_disk else NVME_IMG, args.ram_mib, args.smp)
     qmp = None
     try:
-        qmp = base.QmpClient(QMP_PORT)
+        # The QMP greeting can stall while TCG is mapping the 4 GiB VM.
         ok, _ = base.wait_for_serial("fipsos:/#", timeout=70.0)
         assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
+        qmp = base.QmpClient(QMP_PORT)
         cpus = v73.run_cli_cmd(qmp, "cat /proc/cpuinfo", "fipsos:/#", timeout=20.0)
         assert re.findall(r"processor\s*:\s*(\d+)", cpus) == list(map(str, range(args.smp))), cpus
         print(f"[PASS] QEMU -smp {args.smp}, all CPUs online")
@@ -458,9 +459,9 @@ def main() -> int:
         print("[PASS] Real Alpine Firefox mapped native Wayland window in desktop_ui.elf!")
 
         # Wait for HTTP + JS execution + rendered frame
-        deadline = time.time() + 240.0
+        deadline = time.monotonic() + 240.0
         rendered = False
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             p2_reqs = reqs[reqs_p2_start:]
             js_hit = any(p.startswith("/js-ok?") and "Firefox" in ua for p, ua in p2_reqs)
             if js_hit:

@@ -1,0 +1,141 @@
+#![forbid(unsafe_code)]
+//! Fixed-size audit history. Producers never format, allocate or access user memory.
+//! Readers copy a bounded tail under the same lock and format it after unlocking.
+
+pub const CAPACITY: usize = 256;
+pub const RECENT: usize = 24;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Category {
+    Seccomp,
+    SigreturnAbi,
+    Isolation,
+    MemoryAbi,
+    Firewall,
+}
+
+const NAMES: [&str; 5] = ["SECCOMP", "SIGRETURN_ABI", "ISOLATION", "MEMORY_ABI", "FIREWALL"];
+
+#[derive(Debug, Copy, Clone)]
+pub struct Entry {
+    pub seq: u64,
+    pub tick: u64,
+    pub pid: u64,
+    pub category: Category,
+    // Only fixed kernel labels, never user text or pointer values.
+    pub action: &'static str,
+    pub code: i64,
+}
+
+const EMPTY: Entry = Entry {
+    seq: 0, tick: 0, pid: 0, category: Category::Seccomp, action: "", code: 0,
+};
+
+pub struct Ring {
+    entries: [Entry; CAPACITY],
+    next: usize,
+    len: usize,
+    seq: u64,
+    counts: [u64; NAMES.len()],
+}
+
+impl Ring {
+    pub const fn new() -> Self {
+        Self {
+            entries: [EMPTY; CAPACITY], next: 0, len: 0, seq: 0, counts: [0; NAMES.len()],
+        }
+    }
+
+    pub fn push(&mut self, tick: u64, pid: u64, category: Category, action: &'static str, code: i64) {
+        self.seq = self.seq.wrapping_add(1);
+        let count = &mut self.counts[category as usize];
+        *count = count.saturating_add(1);
+        self.entries[self.next] = Entry { seq: self.seq, tick, pid, category, action, code };
+        self.next = (self.next + 1) % CAPACITY;
+        self.len = (self.len + 1).min(CAPACITY);
+    }
+
+    pub fn tail<const N: usize>(&self) -> Snapshot<N> {
+        let len = self.len.min(N);
+        let start = (self.next + CAPACITY - len) % CAPACITY;
+        let mut entries = [EMPTY; N];
+        let first = len.min(CAPACITY - start);
+        entries[..first].copy_from_slice(&self.entries[start..start + first]);
+        entries[first..len].copy_from_slice(&self.entries[..len - first]);
+        Snapshot { seq: self.seq, counts: self.counts, entries, len }
+    }
+}
+
+pub struct Snapshot<const N: usize> {
+    pub seq: u64,
+    pub counts: [u64; NAMES.len()],
+    entries: [Entry; N],
+    len: usize,
+}
+
+impl<const N: usize> Snapshot<N> {
+    pub fn recent(&self) -> &[Entry] {
+        &self.entries[..self.len]
+    }
+}
+
+#[cfg(not(test))]
+static HISTORY: ostd::sync::SpinLock<Ring> = ostd::sync::SpinLock::new(Ring::new());
+
+#[cfg(not(test))]
+pub(crate) fn record(category: Category, action: &'static str, code: i64) {
+    // Network polling may run in any process. Never attribute RX to that process.
+    let pid = if category == Category::Firewall { 0 } else { ostd::scheduler::active_pid() };
+    let mut history = HISTORY.lock();
+    history.push(ostd::arch::idt::timer_ticks(), pid, category, action, code);
+}
+
+#[cfg(not(test))]
+pub(crate) fn from_kernel(event: ostd::audit::Event, code: i64) {
+    use ostd::audit::Event::*;
+    use Category::*;
+    let (category, action) = match event {
+        InvalidStack => (SigreturnAbi, "INVALID_STACK"),
+        SanitizedContext => (SigreturnAbi, "SANITIZED"),
+        UserNx => (MemoryAbi, "NX"),
+        UserWrite => (MemoryAbi, "READ_ONLY"),
+        UserPageFault => (MemoryAbi, "PAGE_FAULT"),
+        RuleDrop => (Firewall, "RULE_DROP"),
+        ClosedPort => (Firewall, "CLOSED_PORT"),
+        AutoBan => (Firewall, "AUTO_BAN"),
+        RateDrop => (Firewall, "RATE_DROP"),
+    };
+    record(category, action, code);
+}
+
+#[cfg(not(test))]
+pub(crate) fn totals() -> [u64; NAMES.len()] {
+    HISTORY.lock().counts
+}
+
+#[cfg(not(test))]
+pub(crate) fn report() -> alloc::string::String {
+    use core::fmt::Write;
+    let tail = HISTORY.lock().tail::<RECENT>();
+    let fw = ostd::net::firewall::snapshot();
+    let (installs, tsync, traps, errnos, kills, rejects) = crate::seccomp::telemetry_counts();
+    let mut out = alloc::format!("{{\n  \"seq\":{},\"capacity\":{CAPACITY},\n  \"categories\":{{", tail.seq);
+    for (idx, name) in NAMES.iter().enumerate() {
+        if idx > 0 { out.push(','); }
+        let _ = write!(out, "\"{name}\":{}", tail.counts[idx]);
+    }
+    let _ = write!(out, "}},\n  \"firewall\":{{\"rules\":{},\"drops\":{},\"auto_bans\":{},\
+        \"rate_drops\":{},\"active_bans\":{},\"threshold\":{},\"window_ticks\":{},\"ban_ticks\":{}}},\n  \
+        \"seccomp\":{{\"installs\":{installs},\"tsync\":{tsync},\"traps\":{traps},\
+        \"errnos\":{errnos},\"kills\":{kills},\"verifier_rejects\":{rejects}}},\n  \"events\":[",
+        fw.rule_count, fw.rx_dropped, fw.auto_bans, fw.rate_drops, fw.active_bans,
+        fw.threshold, fw.window_ticks, fw.ban_ticks);
+    for (idx, e) in tail.recent().iter().enumerate() {
+        if idx > 0 { out.push(','); }
+        let _ = write!(out, "\n    {{\"seq\":{},\"tick\":{},\"pid\":{},\"category\":\"{}\",\
+            \"action\":\"{}\",\"code\":{}}}", e.seq, e.tick, e.pid,
+            NAMES[e.category as usize], e.action, e.code);
+    }
+    out.push_str("\n  ]\n}\n");
+    out
+}

@@ -81,6 +81,10 @@ pub mod arp_ipv4 {
 pub mod hid;
 
 #[allow(dead_code)]
+#[path = "ostd/src/audit.rs"]
+pub mod audit;
+
+#[allow(dead_code)]
 #[path = "ostd/src/net/firewall.rs"]
 pub mod firewall;
 
@@ -204,6 +208,41 @@ fn usb_hid_mouse_3_to_8_bytes_and_keyboard_caps_num_lock() {
 }
 
 // ================================ 3. Firewall default_deny + conntrack ================================
+
+#[test]
+fn rate_limit_closed_ports_preserves_services_and_tracked_replies() {
+    let local = [10, 0, 2, 15];
+    let peer = [10, 0, 2, 2];
+    firewall::reset_rules();
+    arch::idt::MOCK_TICKS.store(10, Ordering::Release);
+    let initial = firewall::snapshot();
+    firewall::configure_rate(2, 50, 100).unwrap();
+    firewall::add_rule(FwAction::Allow, FwProto::Tcp, peer, 32, 8080).unwrap();
+    let incoming = |port, closed| {
+        firewall::evaluate_packet(IPPROTO_TCP, peer, local, Some(443), Some(port), closed)
+    };
+    for _ in 0..2 {
+        assert!(!incoming(1111, true));
+        assert!(incoming(8081, false));
+    }
+    assert!(!incoming(1112, true));
+    assert!(!incoming(8081, false));
+    assert!(incoming(8080, false));
+    assert!(firewall::evaluate_ipv4_tx(IPPROTO_TCP, local, peer, Some(49152), Some(443)));
+    assert!(incoming(49152, false));
+    firewall::add_rule(FwAction::Deny, FwProto::Tcp, peer, 32, 49152).unwrap();
+    assert!(!incoming(49152, false));
+    let banned = firewall::snapshot();
+    assert_eq!(banned.active_bans, 1);
+    assert_eq!(banned.auto_bans - initial.auto_bans, 1);
+    assert_eq!(banned.rate_drops - initial.rate_drops, 2);
+    assert_eq!(banned.rx_dropped - initial.rx_dropped, 5);
+    arch::idt::MOCK_TICKS.store(110, Ordering::Release);
+    assert!(incoming(8081, false));
+    assert_eq!(firewall::snapshot().active_bans, 0);
+    firewall::configure_rate(initial.threshold, initial.window_ticks, initial.ban_ticks).unwrap();
+    firewall::reset_rules();
+}
 
 #[test]
 fn firewall_default_deny_stateful_conntrack_and_ttl() {

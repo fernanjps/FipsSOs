@@ -354,6 +354,7 @@ pub fn is_proc_dir(phys_path: &str) -> bool {
         return false;
     };
     if vproc == "/proc"
+        || vproc == "/proc/fipsos"
         || vproc == "/proc/net"
         || vproc == "/proc/sys"
         || vproc == "/proc/sys/kernel"
@@ -416,6 +417,12 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
         });
     };
 
+    if vproc == "/proc/fipsos" {
+        push_dir(&mut out, ".", 124);
+        push_dir(&mut out, "..", 1);
+        push_file(&mut out, "security", 125);
+        return Some(out);
+    }
     if vproc == "/proc" {
         push_dir(&mut out, ".", 1);
         push_dir(&mut out, "..", 2);
@@ -429,6 +436,7 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
             push_file(&mut out, name, 100 + i as u64);
         }
         push_dir(&mut out, "net", 120);
+        push_dir(&mut out, "fipsos", 124);
         push_dir(&mut out, "self", 121);
         let caller_cid = get_process_container_id(ostd::scheduler::active_slot());
         for s in ostd::scheduler::occupied_slots_snapshot() {

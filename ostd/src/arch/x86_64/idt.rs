@@ -236,6 +236,16 @@ extern "C" fn __rust_exception_dispatcher(
     let is_user_fault = (frame.code_segment & 0b11) == 3 || (vector == 14 && (error_code & 4) != 0);
 
     if is_user_fault {
+        if vector == PAGE_FAULT_VECTOR as u64 {
+            use crate::audit::Event;
+            // Only terminal user faults reach here. COW and demand paging returned above.
+            let event = match error_code & 0x13 {
+                0x11 => Event::UserNx,
+                0x03 => Event::UserWrite,
+                _ => Event::UserPageFault,
+            };
+            crate::audit::emit(event, (error_code & 0x1f) as i64);
+        }
         // Fault occurred in Ring 3 User Space: Kernel GS was already restored conditionally by the ASM stub
         let sig = unsafe { c_lookup_posix_signal(vector) };
         super::syscall::recover_from_user_fault(frame.instruction_pointer, fault_addr, sig);

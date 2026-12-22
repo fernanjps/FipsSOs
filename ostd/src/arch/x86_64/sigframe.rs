@@ -217,7 +217,11 @@ fn setup_sigframe(
     alt_stack: SignalAltStack,
     orig_ctx: &UserCpuContext,
 ) -> Option<UserCpuContext> {
-    setup_sigframe_with_info(spec, sig, old_mask, alt_stack, orig_ctx, None)
+    let next = setup_sigframe_with_info(spec, sig, old_mask, alt_stack, orig_ctx, None);
+    if next.is_none() {
+        crate::audit::emit(crate::audit::Event::InvalidStack, sig as i64);
+    }
+    next
 }
 
 fn setup_sigframe_with_info(
@@ -401,6 +405,7 @@ pub fn deliver_sync_sigsys(
     match setup_sigframe_with_info(spec, 31, old_mask, alt_stack, &orig_ctx, Some(info)) {
         Some(next) => Some(Box::new(next)),
         None => {
+            crate::audit::emit(crate::audit::Event::InvalidStack, 31);
             crate::scheduler::terminate_thread_group_peers(
                 crate::scheduler::active_pid(),
                 slot,
@@ -503,6 +508,9 @@ pub fn restore_rt_sigframe(user_rsp: u64) -> Result<Box<UserCpuContext>, i64> {
     };
 
     let slot = crate::scheduler::active_slot();
+    if g[REG_CSGSFS] != (cs | (ss << 48)) || g[REG_EFL] != rflags {
+        crate::audit::emit(crate::audit::Event::SanitizedContext, 15);
+    }
     crate::scheduler::restore_sigprocmask_for_slot(slot, uc.uc_sigmask);
     Ok(Box::new(UserCpuContext { fpu, tf, fs_base, gs_base, _pad: [0; 2] }))
 }

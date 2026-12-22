@@ -203,8 +203,9 @@ def read_serial() -> str:
 
 
 def wait_for_serial(pattern: str, timeout: float = 20.0, offset: int = 0) -> tuple[bool, int]:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    # WSL can resynchronize the wall clock while a guest is running.
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         txt = read_serial()
         idx = txt.find(pattern, offset)
         if idx != -1:

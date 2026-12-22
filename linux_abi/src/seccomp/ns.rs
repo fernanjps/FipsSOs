@@ -321,6 +321,9 @@ pub fn write_id_map(target: (u64, u64), is_gid: bool, data: &[u8]) -> Result<usi
     let mut tbl = NS_TABLE.lock();
     let ns = writable_ns(&tbl, target, caller)?;
     if (if is_gid { ns.gid_map } else { ns.uid_map }).written {
+        drop(tbl);
+        crate::security_audit::record(crate::security_audit::Category::Isolation,
+            if is_gid { "GID_MAP" } else { "UID_MAP" }, -1);
         return Err(-1);
     }
     // fork/clone copy SlotNs. Commit to every member in the same critical

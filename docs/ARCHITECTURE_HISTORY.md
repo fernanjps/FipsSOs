@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.4.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.5.0)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -890,6 +890,34 @@ El [informe de auditoría](AUDIT_v9.11.1.md) detalla los cambios y el alcance de
 **Verificación de v10.4.1.** Pasaron `qa-fast` (24 suites), `v103_host_san` y `v104_host_san`. En QEMU con cuatro CPU y perfil release, Firefox registró 29 llamadas interceptadas y cero mensajes rutinarios de SIGSYS en COM1. La prueba diaria verificó la señal de 440 Hz de HDA y la persistencia tras reiniciar. La prueba de estabilidad registró 202 IPI de reprogramación y la reapertura de 24 de 24 ventanas TCP cerradas. Firefox sobre Wayland pasó con el disco en caché. La primera ejecución del compositor agotó el tiempo esperando `CTR_WAYLAND_ALL_OK`. Dos repeticiones con la misma ISO y las mismas aserciones pasaron. La causa del fallo inicial sigue sin determinarse.
 
 La ISO y la imagen USB de `usb-slim` contienen el mismo kernel que la ISO de pruebas, incluyen `/bin/fips_firefox` y omiten las 35 sondas. El arranque USB xHCI en QEMU y las sesiones completas de Firefox y del compositor terminaron con `UsedFr delta = +0 frames`, `QuarantinedFr = 0` y `TlbTimeouts = 0`.
+
+### FipSOs v10.5.0 — Telemetría de aislamiento y control de ráfagas IPv4
+
+**Registro de integridad.** `linux_abi/src/security_audit.rs` mantiene un anillo estático de 256 entradas. La secuencia, los totales acumulados y la entrada se publican bajo el mismo bloqueo. Al llenarse se reemplaza la entrada más antigua. La escritura no reserva memoria ni imprime en COM1. `ostd::audit` comunica las decisiones de Ring 0 sin depender de la personalidad Linux. Cada apertura de `/proc/fipsos/security` crea una instantánea JSON legible con los últimos 24 registros en orden cronológico. El formateo y la creación del archivo virtual ocurren fuera del bloqueo del anillo. Los contadores de seccomp y del firewall se muestrean por separado. `/proc/perf` conserva sus campos anteriores y añade totales de auditoría, filtros rechazados y descartes.
+
+Cada registro incluye `seq`, `tick`, `pid`, `category`, `action` y `code`. El PID 0 identifica recepción de red. Los eventos de memoria omiten las direcciones de usuario.
+
+| Categoría | Decisión registrada | Significado de `code` |
+|---|---|---|
+| `SECCOMP` | `ERRNO`, terminación o filtro rechazado | Número de syscall o error del verificador |
+| `SIGRETURN_ABI` | Saneamiento del contexto, rechazo o fallo al entregar el marco | Syscall 15, error o señal |
+| `ISOLATION` | Denegación de ruta, reescritura de mapas, capacidades o red aislada | Error de la ABI |
+| `MEMORY_ABI` | W^X, EFAULT o fallo de página de usuario sin resolver | Error, syscall o bits de la falta de página |
+| `FIREWALL` | Regla, puerto cerrado, bloqueo automático o descarte durante el bloqueo | Puerto de destino o, en `AUTO_BAN`, IPv4 de origen en orden de red como entero |
+
+**Límite de tasa.** `fw rate 8 200 500` fija la configuración predeterminada. El noveno rechazo de un origen en una ventana deslizante de 200 ticks activa un bloqueo de 500 ticks. Los descartes posteriores no prolongan el bloqueo. El umbral admite de 1 a 32 y cada intervalo de 1 a 360 000 ticks. Cambiar la configuración o ejecutar `fw reset` limpia las ventanas y los bloqueos activos, conservando los contadores acumulados. El ioctl administrativo usa la operación 6 en los 40 bytes existentes. Los tres parámetros son enteros de 32 bits en los desplazamientos 4, 8 y 12.
+
+La tabla fija de 32 orígenes reemplaza primero las entradas libres y luego el origen inactivo más antiguo. Nunca expulsa un bloqueo vigente. Con 32 bloqueos activos se sigue aplicando la denegación original a los demás orígenes. Las reglas conservan su orden. El tráfico de loopback queda fuera del cómputo automático. Los servicios abiertos con permiso explícito y las respuestas verificadas por `conntrack` conservan conectividad, salvo denegación explícita. Los intentos TCP SYN y datagramas UDP unicast dirigidos a puertos cerrados también cuentan.
+
+**Consulta y pruebas.** El servidor de archivos `fipsos_httpd` en primer plano sirve `GET /api/security` desde el mismo archivo virtual y muestra un resumen en `/`. Su interfaz de lectura es pública para quien alcance el puerto. El panel administrativo iniciado con `webpanel start` exige su token habitual para las API. La pestaña de seguridad presenta los totales y los cinco eventos más recientes.
+
+`make v105_host_san` prueba el anillo, la concurrencia, la ventana exacta, la saturación y la expiración. Para ejecutar el laboratorio se genera una ISO release con `WITH_PROBES=1` y se lanza `PROFILE=release python3 test_v105_security_lab.py`. El controlador usa QEMU de cuatro CPU y reenvíos locales. Los hijos comprueban W^X, NX, punteros y señales, seccomp, namespaces, la tabla de 4096 descriptores y la recolección de procesos. El bloque E espera un datagrama del controlador para comprobar las cinco categorías con un descarte real. Después se verifica una ráfaga, la disponibilidad de HTTP y la expiración. `usb-slim` excluye la sonda.
+
+**Verificación de v10.5.0.** Pasaron `qa-fast` (25 suites de host), `v103_host_san`, `v104_host_san`, `v105_host_san` y las seis suites en QEMU con cuatro CPU y perfil release. Con `fw rate 7 200 500`, el laboratorio registró 13 descartes, cuatro de ellos durante el bloqueo automático. Comprobó su expiración y la disponibilidad de ambas API. Firefox 160 mantuvo el nivel 4 de aislamiento. La prueba diaria detectó 440 Hz en 194 ventanas de 50 ms y verificó la descarga, el historial y la cookie tras reiniciar. La prueba de estabilidad observó 112 IPI de reprogramación y la reapertura de 23 de 23 ventanas TCP.
+
+Se ajustó el inicio de QMP para esperar al intérprete del invitado y se usó un reloj monotónico para los tiempos de espera. Una ejecución agotó el plazo del audio HTML5 y otra no recibió `CTR_WAYLAND_ALL_OK`. Ambas pasaron al repetirlas con la misma ISO y los mismos plazos. Al cerrar Firefox sobre Wayland se observó un aviso `ECHILD` que no reapareció al repetir la fase gráfica. La causa de esos fallos intermitentes queda pendiente de confirmar.
+
+La ISO y la imagen USB de `usb-slim` incluyen `/bin/fips_firefox`, omiten las 36 sondas y contienen el mismo kernel que la ISO de pruebas. El laboratorio y el arranque USB xHCI en QEMU terminaron con `UsedFr delta = +0 frames`, `QuarantinedFr = 0` y `TlbTimeouts = 0`. La huella SHA-256 del disco original de Firefox se mantuvo intacta.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

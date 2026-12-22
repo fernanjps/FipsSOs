@@ -21,6 +21,7 @@ pub mod ext2;
 pub mod fat32;
 pub mod net_80211;
 pub mod seccomp;
+mod security_audit;
 pub mod syscall;
 pub mod tarfs;
 pub mod vfs;

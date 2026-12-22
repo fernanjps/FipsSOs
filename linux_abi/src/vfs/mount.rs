@@ -32,6 +32,7 @@ impl CapabilityVfs {
             "/etc",
             "/models",
             "/proc",
+            "/proc/fipsos",
             "/proc/self",
             "/run",
             "/run/user",

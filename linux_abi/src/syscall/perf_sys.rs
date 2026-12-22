@@ -90,7 +90,7 @@ pub fn build_proc_perf_text() -> String {
     let cpus = ostd::arch::perf::per_cpu_counts();
     let (pmu_v, pmu_gp, pmu_fix) = ostd::arch::perf::pmu_caps();
     let mut out = format!(
-        "FipSOs v10.4.1 Kernel Performance Counters\n\
+        "FipSOs v10.5.0 Kernel Performance Counters\n\
          syscalls:          {}\n\
          context_switches:  {}\n\
          page_faults:       {}\n\
@@ -130,9 +130,17 @@ pub fn build_proc_perf_text() -> String {
         s.pmu_inst_retired,
         s.pmu_cpu_cycles
     );
-    let (installs, tsync, traps, errnos, kills) = crate::seccomp::telemetry_counts();
+    let (installs, tsync, traps, errnos, kills, rejects) = crate::seccomp::telemetry_counts();
     out.push_str(&format!(
-        "seccomp_installs: {installs}\nseccomp_tsync: {tsync}\nseccomp_traps: {traps}\nseccomp_errnos: {errnos}\nseccomp_kills: {kills}\n"
+        "seccomp_installs: {installs}\nseccomp_tsync: {tsync}\nseccomp_traps: {traps}\nseccomp_errnos: {errnos}\nseccomp_kills: {kills}\nseccomp_verifier_rejects: {rejects}\n"
+    ));
+    let [sec, sig, iso, mem, net] = crate::security_audit::totals();
+    let fw = ostd::net::firewall::snapshot();
+    out.push_str(&format!(
+        "audit_seccomp: {sec}\naudit_sigreturn_abi: {sig}\naudit_isolation: {iso}\n\
+         audit_memory_abi: {mem}\naudit_firewall: {net}\nfirewall_drops: {}\n\
+         firewall_auto_bans: {}\nfirewall_rate_drops: {}\nfirewall_active_bans: {}\n",
+        fw.rx_dropped, fw.auto_bans, fw.rate_drops, fw.active_bans
     ));
     let online = ostd::scheduler::online_cpu_count().min(16);
     for (idx, &(sc, cs, pf, irq)) in cpus.iter().take(online).enumerate() {

@@ -21,6 +21,7 @@
 #define FW_OP_DEL        3U
 #define FW_OP_RESET      4U
 #define FW_OP_SET_POLICY 5U
+#define FW_OP_SET_RATE   6U
 
 #define FW_ACT_ALLOW 0U
 #define FW_ACT_DENY  1U
@@ -143,6 +144,7 @@ static void print_fw_usage(void) {
     printf("Uso:\n"
            "  fw status\n"
            "  fw policy <allow|deny>\n"
+           "  fw rate <umbral 1..32> <ventana ticks> <bloqueo ticks>\n"
            "  fw add <allow|deny> <tcp|udp|icmp|any> <src_ip[/prefix]|any> <port|any>\n"
            "  fw del <id>\n"
            "  fw reset\n");
@@ -194,6 +196,27 @@ static void fw_status(void) {
 void cmd_fw(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "status") == 0) {
         fw_status();
+        return;
+    }
+    if (strcmp(argv[1], "rate") == 0) {
+        if (argc != 5) { print_fw_usage(); return; }
+        /* Same 40-byte control envelope, three unsigned parameters after op. */
+        uint32_t req[10] = {FW_OP_SET_RATE};
+        for (int i = 1; i <= 3; ++i) {
+            char *end;
+            const char *s = argv[i + 1];
+            unsigned long v = strtoul(s, &end, 10);
+            if (*s < '0' || *s > '9' || *end || v == 0 || v > (i == 1 ? 32UL : 360000UL)) {
+                print_fw_usage();
+                return;
+            }
+            req[i] = (uint32_t)v;
+        }
+        if (sh_ctl_ioctl(FIPSOS_IOCTL_FIREWALL_CTL, req) < 0) {
+            fprintf(stderr, "fw rate: fallo (errno=%d)\n", errno);
+            return;
+        }
+        printf("[fw] threshold=%u window_ticks=%u ban_ticks=%u\n", req[1], req[2], req[3]);
         return;
     }
     if (strcmp(argv[1], "add") == 0) {

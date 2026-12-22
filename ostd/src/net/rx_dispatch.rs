@@ -11,6 +11,7 @@ use super::arp_ipv4::{
     ETHERTYPE_ARP, ETHERTYPE_IPV4, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
 };
 use super::config;
+use super::tcp_client::{TCP_FLAG_SYN, TCP_FLAG_RST, TCP_FLAG_ACK, TCP_FLAG_FIN};
 use super::e1000::PKT_BUF_SIZE;
 use super::hal::{irq_epoch, irq_epoch_ref};
 use super::{current_ipv4, NET_STACK};
@@ -67,12 +68,13 @@ fn deliver_udp(frame: &[u8], ip: &Ipv4Packet<'_>) {
             return;
         }
     }
-    if !super::firewall::evaluate_ipv4_rx_flow(
+    if !super::firewall::evaluate_packet(
         IPPROTO_UDP,
         ip.src_ip,
         ip.dst_ip,
         Some(src_port),
         Some(dst_port),
+        ip.dst_ip == current_ipv4() && !super::udp::has_bound_port(dst_port),
     ) {
         return;
     }
@@ -164,12 +166,17 @@ pub(super) fn dispatch_frame(frame: &[u8], local_mac: [u8; 6]) {
                     super::firewall::record_rx(false);
                     return;
                 };
-                if !super::firewall::evaluate_ipv4_rx_flow(
+                let closed = segment.header.flags & (TCP_FLAG_SYN | TCP_FLAG_RST | TCP_FLAG_ACK | TCP_FLAG_FIN) == TCP_FLAG_SYN
+                    && segment.dst_ip == current_ipv4()
+                    && segment.dst_port != super::remote_shell::REMOTE_CONSOLE_PORT
+                    && !super::tcp_server::is_listening_for(segment.dst_ip, segment.dst_port);
+                if !super::firewall::evaluate_packet(
                     IPPROTO_TCP,
                     ip.src_ip,
                     ip.dst_ip,
                     Some(segment.src_port),
                     Some(segment.dst_port),
+                    closed,
                 ) {
                     return;
                 }

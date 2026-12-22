@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Authenticated REST API for the FipSOs v9.2.1 Hybrid Node Web Panel.
-//! Endpoints: `/api/status`, `/api/caps`, `/api/apps`, `/api/exec`, `/api/netcfg`, `/api/power`.
+//! Endpoints: `/api/security`, `/api/status`, `/api/caps`, `/api/apps`, `/api/exec`, `/api/netcfg`, `/api/power`.
 
 use alloc::format;
 use alloc::string::String;
@@ -168,7 +168,7 @@ fn build_status_json(port: u16, active_conns: usize, total_reqs: u64) -> String 
     let (ctr_total, ctr_running) = crate::container_runtime::container_counts();
 
     format!(
-        "{{\"version\":\"{}\",\"banner\":\"FipSOs v10.4.1 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
+        "{{\"version\":\"{}\",\"banner\":\"FipSOs v10.5.0 Hybrid Node\",\"mode\":\"{}\",\"net_mode\":\"{}\",\
          \"uptime_sec\":{},\"memory\":{{\"total_kib\":{},\"used_kib\":{},\"free_kib\":{},\
          \"total_frames\":{},\"used_frames\":{},\"free_frames\":{}}},\
          \"thermal\":{{\"available\":{},\"celsius\":{},\"tj_max\":{},\"label\":\"{}\"}},\
@@ -299,7 +299,7 @@ pub(super) fn handle_api_request(
     }
 
     match clean_uri {
-        "/api/status" => {
+        "/api/status" | "/api/security" => {
             if method != "GET" {
                 return ready(
                     "405 Method Not Allowed",
@@ -307,7 +307,11 @@ pub(super) fn handle_api_request(
                     b"{\"error\":\"method_not_allowed\"}\n".to_vec(),
                 );
             }
-            let json = build_status_json(port, connections.0, connections.1);
+            let json = if clean_uri == "/api/security" {
+                crate::security_audit::report()
+            } else {
+                build_status_json(port, connections.0, connections.1)
+            };
             ready("200 OK", "application/json; charset=utf-8", json.into_bytes())
         }
         "/api/caps" => {

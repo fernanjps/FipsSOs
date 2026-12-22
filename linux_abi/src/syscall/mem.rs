@@ -26,6 +26,7 @@ pub fn sys_mprotect(addr: u64, len: usize, prot: u64) -> i64 {
     let writable = (prot & PROT_WRITE) != 0;
     let executable = (prot & PROT_EXEC) != 0;
     if writable && executable {
+        crate::security_audit::record(crate::security_audit::Category::MemoryAbi, "MPROTECT_WX", -13);
         return -13; // -EACCES (strict W^X enforcement)
     }
     if addr.checked_add(len as u64).is_none_or(|end| end > USER_END) {
@@ -92,6 +93,7 @@ pub fn sys_mmap(
         return -22; // -EINVAL
     }
     if prot & (PROT_WRITE | PROT_EXEC) == PROT_WRITE | PROT_EXEC {
+        crate::security_audit::record(crate::security_audit::Category::MemoryAbi, "MMAP_WX", -13);
         return -13; // -EACCES (W^X)
     }
 

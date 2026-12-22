@@ -16,6 +16,7 @@ const FW_OP_ADD: u32 = 2;
 const FW_OP_DEL: u32 = 3;
 const FW_OP_RESET: u32 = 4;
 const FW_OP_SET_POLICY: u32 = 5;
+const FW_OP_SET_RATE: u32 = 6;
 
 /// Dispatches `FIPSOS_IOCTL_FIREWALL_CTL` (`0xC010_530C`).
 pub fn handle_firewall_ioctl(user_arg: u64) -> Result<u64, i64> {
@@ -84,6 +85,13 @@ pub fn handle_firewall_ioctl(user_arg: u64) -> Result<u64, i64> {
         FW_OP_RESET => {
             firewall::reset_rules();
             crate::vfs::devfs_sysfs::invalidate_hwmon_cache();
+            Ok(0)
+        }
+        // op 6 reuses the 40-byte request. No change to the existing status ABI.
+        FW_OP_SET_RATE => {
+            let window = u32::from_le_bytes(req[8..12].try_into().unwrap());
+            let duration = u32::from_le_bytes(req[12..16].try_into().unwrap());
+            firewall::configure_rate(id as usize, window.into(), duration.into())?;
             Ok(0)
         }
         FW_OP_SET_POLICY => {

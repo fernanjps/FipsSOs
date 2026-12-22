@@ -104,6 +104,7 @@ pub(super) fn cmd_map_vmo(owner: u64, vmo_raw: u64, prot: u64, offset: usize, le
     let writable = (prot & PROT_WRITE) != 0;
     let executable = (prot & PROT_EXEC) != 0;
     if executable || prot & !3 != 0 {
+        crate::security_audit::record(crate::security_audit::Category::MemoryAbi, "VMO_WX", -13);
         return -13; // -EACCES (strict W^X)
     }
     let req_rights = if writable {

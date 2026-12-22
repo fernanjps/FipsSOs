@@ -7,6 +7,19 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
+use crate::audit::{self, Event};
+
+#[path = "firewall/rate.rs"]
+mod rate;
+use rate::{Decision, Limiter};
+
+static LIMITER: SpinLock<Limiter> = SpinLock::new(Limiter::new());
+
+/// Change policy atomically. Start fresh windows while retaining lifetime totals.
+pub fn configure_rate(threshold: usize, window: u64, duration: u64) -> Result<(), i64> {
+    LIMITER.lock().configure(threshold, window, duration)
+}
+
 use super::arp_ipv4::{ETHERTYPE_IPV4, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP};
 
 pub const MAX_FW_RULES: usize = 32;
@@ -109,6 +122,12 @@ pub struct FwSnapshot {
     pub default_allow: bool,
     pub rx_allowed: u64,
     pub rx_dropped: u64,
+    pub auto_bans: u64,
+    pub rate_drops: u64,
+    pub active_bans: usize,
+    pub threshold: usize,
+    pub window_ticks: u64,
+    pub ban_ticks: u64,
     pub tx_allowed: u64,
     pub conntrack_hits: u64,
     pub conntrack_entries: usize,
@@ -290,6 +309,7 @@ pub fn reset_rules() {
             *entry = ConntrackEntry::empty();
         }
     }
+    LIMITER.lock().clear();
     FW_DEFAULT_ALLOW.store(true, Ordering::Release);
 }
 
@@ -309,7 +329,14 @@ pub fn snapshot() -> FwSnapshot {
             .filter(|e| e.active && now.saturating_sub(e.last_tick) <= CONNTRACK_TTL_TICKS)
             .count()
     };
+    let rate = LIMITER.lock();
     FwSnapshot {
+        auto_bans: rate.auto_bans,
+        rate_drops: rate.rate_drops,
+        active_bans: rate.active_bans(now_ticks()),
+        threshold: rate.threshold,
+        window_ticks: rate.window,
+        ban_ticks: rate.duration,
         default_allow: FW_DEFAULT_ALLOW.load(Ordering::Acquire),
         rx_allowed: FW_RX_ALLOWED.load(Ordering::Relaxed),
         rx_dropped: FW_RX_DROPPED.load(Ordering::Relaxed),
@@ -468,6 +495,14 @@ pub fn evaluate_ipv4_rx_flow(
     src_port: Option<u16>,
     dst_port: Option<u16>,
 ) -> bool {
+    evaluate_packet(ip_proto, src_ip, dst_ip, src_port, dst_port, false)
+}
+
+/// Only wire dispatch knows whether a SYN or a UDP datagram targets a closed port.
+pub(super) fn evaluate_packet(
+    ip_proto: u8, src_ip: [u8; 4], dst_ip: [u8; 4], src_port: Option<u16>,
+    dst_port: Option<u16>, closed: bool,
+) -> bool {
     let explicit = {
         let mut table = FW_TABLE.lock();
         let count = table.count;
@@ -483,26 +518,41 @@ pub fn evaluate_ipv4_rx_flow(
                 rule.action == FwAction::Allow
             })
     };
-    let allowed = match explicit {
-        Some(verdict) => verdict,
-        None => {
-            if FW_DEFAULT_ALLOW.load(Ordering::Acquire) {
-                true
-            } else if src_port.is_some() && dst_port.is_some() && matches_conntrack_reply(
-                ip_proto,
-                src_ip,
-                dst_ip,
-                src_port.unwrap_or(0),
-                dst_port.unwrap_or(0),
-            ) {
-                FW_CONNTRACK_HITS.fetch_add(1, Ordering::Relaxed);
-                true
-            } else {
-                false
+    let allowed = explicit.unwrap_or_else(default_allow);
+    if !closed {
+        // Preserve explicit services and established replies even behind a shared NAT.
+        if explicit == Some(true) {
+            return record_rx(true);
+        }
+        if explicit.is_none() {
+            // Keep the 128-entry conntrack scan off the normal default-allow path.
+            if allowed && !LIMITER.lock().is_banned(src_ip, now_ticks()) {
+                return record_rx(true);
+            }
+            if let (Some(src), Some(dst)) = (src_port, dst_port) {
+                if matches_conntrack_reply(ip_proto, src_ip, dst_ip, src, dst) {
+                    FW_CONNTRACK_HITS.fetch_add(1, Ordering::Relaxed);
+                    return record_rx(true);
+                }
             }
         }
+    }
+    let decision = {
+        let mut rate = LIMITER.lock();
+        rate.check(src_ip, now_ticks(), closed || !allowed)
     };
-    record_rx(allowed)
+    let port = i64::from(dst_port.unwrap_or(0));
+    match decision {
+        Decision::Pass => return record_rx(true),
+        Decision::RateDrop => audit::emit(Event::RateDrop, port),
+        Decision::Deny | Decision::Ban => {
+            audit::emit(if allowed { Event::ClosedPort } else { Event::RuleDrop }, port);
+            if decision == Decision::Ban {
+                audit::emit(Event::AutoBan, i64::from(u32::from_be_bytes(src_ip)));
+            }
+        }
+    }
+    record_rx(false)
 }
 
 /// Backward-compatible inbound IPv4 evaluation helper (stateless fallback when peer tuple is omitted).

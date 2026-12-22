@@ -4,6 +4,7 @@
 //! `TSYNC`, immutable filter-chain inheritance, and `SECCOMP_RET_TRAP` synchronous `SIGSYS` broker.
 
 pub mod bpf;
+use crate::security_audit::{record, Category::Seccomp};
 pub mod ns;
 mod id_map;
 
@@ -68,15 +69,23 @@ static SECCOMP_TRAPS: AtomicU64 = AtomicU64::new(0);
 static SLOT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SECCOMP_ERRNOS: AtomicU64 = AtomicU64::new(0);
 static SECCOMP_KILLS: AtomicU64 = AtomicU64::new(0);
+static SECCOMP_REJECTS: AtomicU64 = AtomicU64::new(0);
 
-/// Returns `(installs, tsync_installs, traps, errnos, kills)` telemetry counters.
-pub fn telemetry_counts() -> (u64, u64, u64, u64, u64) {
+fn rejected_filter(errno: i64) -> i64 {
+    SECCOMP_REJECTS.fetch_add(1, Ordering::Relaxed);
+    record(Seccomp, "VERIFY", errno);
+    errno
+}
+
+/// Returns `(installs, tsync_installs, traps, errnos, kills, verifier_rejects)` telemetry counters.
+pub fn telemetry_counts() -> (u64, u64, u64, u64, u64, u64) {
     (
         SECCOMP_INSTALLS.load(Ordering::Relaxed),
         SECCOMP_TSYNC_INSTALLS.load(Ordering::Relaxed),
         SECCOMP_TRAPS.load(Ordering::Relaxed),
         SECCOMP_ERRNOS.load(Ordering::Relaxed),
         SECCOMP_KILLS.load(Ordering::Relaxed),
+        SECCOMP_REJECTS.load(Ordering::Relaxed),
     )
 }
 
@@ -104,6 +113,8 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
         if matches!(frame.rax, 0 | 1 | 15 | 60) {
             return None;
         }
+        SECCOMP_KILLS.fetch_add(1, Ordering::Relaxed);
+        record(Seccomp, "KILL_STRICT", frame.rax as i64);
         ostd::scheduler::force_fatal_signal(slot, 9); // SIGKILL
         return Some(SyscallAction::Continue(0));
     }
@@ -124,6 +135,7 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
     match raw & SECCOMP_RET_ACTION_FULL {
         SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => None,
         SECCOMP_RET_ERRNO => {
+            record(Seccomp, "ERRNO", i64::from(data.nr));
             SECCOMP_ERRNOS.fetch_add(1, Ordering::Relaxed);
             let err = i64::from(raw & SECCOMP_RET_DATA);
             let ret = if err == 0 { 0 } else { -(err.min(4095)) };
@@ -151,6 +163,7 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
             }
         }
         SECCOMP_RET_KILL_THREAD => {
+            record(Seccomp, "KILL_THREAD", i64::from(data.nr));
             let k = SECCOMP_KILLS.fetch_add(1, Ordering::Relaxed) + 1;
             if k <= 16 {
                 ostd::early_println!(
@@ -165,6 +178,7 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
             Some(SyscallAction::Continue(0))
         }
         SECCOMP_RET_KILL_PROCESS | _ => {
+            record(Seccomp, "KILL_PROCESS", i64::from(data.nr));
             let k = SECCOMP_KILLS.fetch_add(1, Ordering::Relaxed) + 1;
             if k <= 16 {
                 ostd::early_println!(
@@ -197,7 +211,7 @@ fn read_user_fprog(uargs: u64) -> Result<Vec<SockFilter>, i64> {
     let len = usize::from(u16::from_le_bytes([fprog[0], fprog[1]]));
     let filter_ptr = u64::from_le_bytes(fprog[8..16].try_into().unwrap());
     if len == 0 || len > BPF_MAXINSNS {
-        return Err(-22); // -EINVAL
+        return Err(rejected_filter(-22)); // -EINVAL
     }
     if filter_ptr == 0 {
         return Err(-14); // -EFAULT
@@ -260,7 +274,9 @@ fn set_mode_filter(slot: u64, flags: u64, uargs: u64) -> i64 {
     }
     let program = match bpf::VerifiedProgram::verify(insns) {
         Ok(p) => p,
-        Err(e) => return e.to_errno(),
+        Err(e) => {
+            return rejected_filter(e.to_errno());
+        }
     };
     // Do not nest scheduler and seccomp locks. A concurrent clone either
     // inherits after publication, or changes SLOT_EPOCH and forces a rescan.
@@ -291,7 +307,10 @@ fn set_mode_filter(slot: u64, flags: u64, uargs: u64) -> i64 {
     let prev = tbl[idx].filter.clone();
     let new_filter = match program.attach(prev.clone()) {
         Ok(f) => f,
-        Err(e) => return e.to_errno(),
+        Err(e) => {
+            drop(tbl);
+            return rejected_filter(e.to_errno());
+        }
     };
 
     if tsync {

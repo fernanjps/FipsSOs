@@ -45,11 +45,11 @@ fn parse_cidr_strict(s: &str) -> Option<([u8; 4], u8)> {
 pub(super) fn build_firewall_json() -> String {
     let snap = firewall::snapshot();
     let mut out = format!(
-        "{{\"policy\":\"{}\",\"rx_allowed\":{},\"rx_dropped\":{},\"rule_count\":{},\"rules\":[",
+        "{{\"policy\":\"{}\",\"rx_allowed\":{},\"rx_dropped\":{},\"rule_count\":{},\"auto_bans\":{},\"rate_drops\":{},\"active_bans\":{},\"rules\":[",
         if snap.default_allow { "ALLOW" } else { "DENY" },
         snap.rx_allowed,
         snap.rx_dropped,
-        snap.rule_count
+        snap.rule_count, snap.auto_bans, snap.rate_drops, snap.active_bans
     );
     for i in 0..snap.rule_count {
         let r = &snap.rules[i];

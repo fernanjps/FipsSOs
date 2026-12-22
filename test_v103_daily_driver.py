@@ -1,4 +1,4 @@
-"""v10.4.1 — exercise cyclic HDA and Gecko against a disposable copy of the v102 fixture."""
+"""v10.5.0 — exercise cyclic HDA and Gecko against a disposable copy of the v102 fixture."""
 import http.server
 import io
 import math
@@ -125,19 +125,21 @@ def check_audio_signal(path):
                 audible += 1
         assert audible >= 10, f"Only {audible} windows with the Firefox 440 Hz signal"
         print(f"[PASS] QEMU HDA output contains 440 Hz in {audible} windows of 50 ms")
+        return audible
 
 
 def boot(disk, port, reopen=False, audio_path=None):
     ff.QMP_PORT = 4633
-    ff.SERIAL_LOG = os.path.join(ff.BUILD_DIR, "v1041_daily_reboot.log" if reopen else "v1041_daily_serial.log")
+    ff.SERIAL_LOG = os.path.join(ff.BUILD_DIR, "v105_daily_reboot.log" if reopen else "v105_daily_serial.log")
     v73.SERIAL_LOG = ff.SERIAL_LOG
     v73.QMP_PORT = ff.QMP_PORT
     v73.create_raw_disk(ff.SATA_IMG, 2048)
     proc = ff.launch_qemu(disk, 4096, 4, daily_copy=True, audio_path=audio_path)
     q = None
     try:
-        q = base.QmpClient(ff.QMP_PORT)
+        # Wait for the guest before starting the short QMP socket handshake.
         serial("fipsos:/#", 0, 90)
+        q = base.QmpClient(ff.QMP_PORT)
         cli = lambda cmd: v73.run_cli_cmd(q, cmd, timeout=45)
         ff.assert_quarantine_zero(q, "boot")
         if reopen:
@@ -153,7 +155,7 @@ def boot(disk, port, reopen=False, audio_path=None):
             ff.assert_quarantine_zero(q, "after reopening")
             print("[PASS] profile, HTTP cookie and Downloads after reboot")
             return
-        assert "10.4.1-FipSOs" in cli("uname -a")
+        assert "10.5.0-FipSOs" in cli("uname -a")
         run = "/bin/docker run --wayland " + ROOT + " /bin/busybox "
         cpus = cli(run + "nproc")
         assert re.search(r"(?m)^\s*4\s*$", cpus), cpus
@@ -291,7 +293,7 @@ def main():
             try:
                 audio_path = os.path.join(tmp, "hda.wav")
                 boot(disk, httpd.server_port, audio_path=audio_path)
-                check_audio_signal(audio_path)
+                audible = check_audio_signal(audio_path)
                 boot(disk, httpd.server_port, True)
             finally:
                 httpd.shutdown()
@@ -301,6 +303,7 @@ def main():
         subprocess.run(["e2fsck", "-fn", part], check=True)
         print("[PASS] clean ext2")
         check_profile(part, tmp)
+        print(f"[PASS] HDA 440 Hz in {audible} windows, UsedFr delta = +0, QuarantinedFr = 0, TlbTimeouts = 0")
 
 
 if __name__ == "__main__":

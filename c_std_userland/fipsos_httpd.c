@@ -1,6 +1,6 @@
 /*
  * FipSOs - fipsos_httpd.c
- * Userland HTTP/1.0 File & Telemetry Server for FipSOs v5.5 (/bin/httpd, /bin/fipsos_httpd)
+ * Userland HTTP/1.0 File & Telemetry Server for FipSOs v10.5.0 (/bin/httpd, /bin/fipsos_httpd)
  */
 
 #include <arpa/inet.h>
@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include "simd_nn_rt.h"
 
@@ -49,8 +50,7 @@ static int ai_guard_eval(const char *uri, int is_trav, int is_err) {
         if (afd >= 0) { ssize_t r = write(afd, "alert", 5); (void)r; close(afd); }
         if (!g_sandboxed) {
             g_sandboxed = 1;
-            long ret;
-            __asm__ volatile("syscall" : "=a"(ret) : "a"(450L), "D"(0x05L), "S"(0L) : "rcx", "r11", "memory");
+            (void)syscall(450L, 0x05L, 0L);
         }
         return 2;
     }
@@ -85,6 +85,43 @@ static void send_http_error(int cli, const char *status, const char *msg) {
     if (hlen > 0) {
         send_all(cli, hdr, (size_t)hlen);
     }
+}
+
+/* Each open of /proc/fipsos/security pins one complete kernel JSON snapshot.
+ * Never mix generations by reopening after a short read or returning a prefix. */
+static void serve_metrics(int cli, int security) {
+    char body[8192];
+    size_t len = 0;
+    if (security) {
+        int fd = open("/proc/fipsos/security", O_RDONLY);
+        if (fd < 0) goto unavailable;
+        ssize_t got = 0;
+        while (len < sizeof(body) && (got = read(fd, body + len, sizeof(body) - len)) > 0)
+            len += (size_t)got;
+        close(fd);
+        if (got < 0 || len == sizeof(body) || len < 3 || body[0] != '{' ||
+            body[len - 2] != '}' || body[len - 1] != '\n') goto unavailable;
+    } else {
+        struct utsname u;
+        struct timespec ts;
+        if (uname(&u) || clock_gettime(CLOCK_MONOTONIC, &ts)) goto unavailable;
+        int n = snprintf(body, sizeof(body),
+            "{\"ok\":true,\"version\":\"%s\",\"uptime_sec\":%lld,"
+            "\"webpanel\":{\"total_requests\":%lld},\"guard_blocks\":%d}\n",
+            u.release, (long long)ts.tv_sec, (long long)g_http_reqs, g_guard_blocks);
+        if (n < 0 || (size_t)n >= sizeof(body)) goto unavailable;
+        len = (size_t)n;
+    }
+    char hdr[192];
+    int n = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
+        "Content-Length: %zu\r\nConnection: close\r\n\r\n", len);
+    if (n <= 0 || (size_t)n >= sizeof(hdr)) goto unavailable;
+    send_all(cli, hdr, (size_t)n);
+    send_all(cli, body, len);
+    return;
+unavailable:
+    send_http_error(cli, "503 Service Unavailable", "Telemetry unavailable\n");
 }
 
 static int has_dotdot(const char *p) {
@@ -233,6 +270,12 @@ static void handle_client(int cli) {
         return;
     }
 
+    if (!strcmp(rel, "/api/security") || !strcmp(rel, "/api/status")) {
+        serve_metrics(cli, !strcmp(rel, "/api/security"));
+        close(cli);
+        return;
+    }
+
     if (strcmp(rel, "/") == 0 || strcmp(rel, "/index.html") == 0) {
         char hwmon[512];
         memset(hwmon, 0, sizeof(hwmon));
@@ -246,15 +289,35 @@ static void handle_client(int cli) {
         } else {
             snprintf(hwmon, sizeof(hwmon), "hwmon unavailable");
         }
-        char body[1024];
+        char body[3072];
         int blen = snprintf(
             body,
             sizeof(body),
-            "<html><body><h1>FipSOs v5.5 HTTP File Server</h1>"
+            "<!doctype html><html lang=es><meta charset=utf-8><title>FipSOs v10.5.0</title>"
+            "<style>body{max-width:58rem;margin:3rem auto;padding:0 1rem;background:#121621;color:#edf2f8;"
+            "font:16px system-ui}section{padding:1rem;background:#1c2636;border-left:4px solid #6bd3bc}"
+            "pre{white-space:pre-wrap}h2{margin:0}a{color:#6bd3bc}</style>"
+            "<body><h1>FipSOs v10.5.0 HTTP File Server</h1>"
+            "<section><h2>Integridad y aislamiento</h2><p id=counts>Consultando eventos…</p>"
+            "<pre id=events></pre><a href=/api/security>Ver informe JSON</a></section>"
+            "<script>async function refresh(){const c=document.getElementById('counts'),"
+            "e=document.getElementById('events');try{const r=await fetch('/api/security');"
+            "if(!r.ok)throw Error();const a=await r.json(),f=a.firewall;"
+            "c.textContent=Object.entries(a.categories).map(([k,v])=>k+' '+v).join(' · ')+"
+            "' | Reglas '+f.rules+' · Descartes '+f.drops+' · Bloqueos activos '+f.active_bans+"
+            "' · Filtros seccomp '+a.seccomp.installs;"
+            "e.textContent=a.events.slice(-5).reverse().map(x=>'#'+x.seq+'  PID '+x.pid+"
+            "'  '+x.category+' / '+x.action+'  ('+x.code+')').join('\\n')||'Sin eventos';"
+            "}catch{c.textContent='Telemetría no disponible';e.textContent='';}}refresh()</script>"
             "<p>Root: <code>/mnt/fat0/</code> (e.g. <code>GET /hello.lua</code>)</p>"
             "<pre>%s</pre></body></html>\n",
             hwmon
         );
+        if (blen < 0 || (size_t)blen >= sizeof(body)) {
+            send_http_error(cli, "500 Internal Server Error", "Panel unavailable\n");
+            close(cli);
+            return;
+        }
         char hdr[256];
         int hlen = snprintf(
             hdr,
@@ -363,7 +426,7 @@ static int serve_http(int port, int max_req) {
 
 int main(int argc, char **argv) {
     printf("\n======================================================================\n");
-    printf("  FipSOs v5.5 HTTP File & Telemetry Server (/mnt/fat0)\n");
+    printf("  FipSOs v10.5.0 HTTP File & Telemetry Server (/mnt/fat0)\n");
     printf("  Uso: httpd serve [puerto] | httpd status\n");
     printf("======================================================================\n");
 
