@@ -1,9 +1,10 @@
 /*
  * FipSOs - fipsos_httpd.c
- * Userland HTTP/1.0 File & Telemetry Server for FipSOs v10.5.0 (/bin/httpd, /bin/fipsos_httpd)
+ * Userland HTTP/1.0 File & Telemetry Server for FipSOs v10.5.1 (/bin/httpd, /bin/fipsos_httpd)
  */
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -64,7 +65,8 @@ static int ai_guard_eval(const char *uri, int is_trav, int is_err) {
 static void send_all(int fd, const char *buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = send(fd, buf + sent, len - sent, 0);
+        ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             break;
         }
@@ -82,29 +84,55 @@ static void send_http_error(int cli, const char *status, const char *msg) {
         strlen(msg),
         msg
     );
-    if (hlen > 0) {
+    if (hlen > 0 && (size_t)hlen < sizeof(hdr)) {
         send_all(cli, hdr, (size_t)hlen);
     }
 }
 
 /* Each open of /proc/fipsos/security pins one complete kernel JSON snapshot.
  * Never mix generations by reopening after a short read or returning a prefix. */
+static ssize_t read_security(int fd, char *body, size_t capacity) {
+    static const char end[] = "\n  ]\n}\n";
+    size_t len = 0;
+    if (!capacity) return -1;
+    body[0] = '\0';
+    for (;;) {
+        char extra;
+        size_t room = capacity - 1 - len;
+        ssize_t got = read(fd, room ? body + len : &extra, room ? room : 1);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0 || (size_t)got > room) return -1;
+        if (!got) break;
+        if (memchr(body + len, '\0', (size_t)got)) return -1;
+        len += (size_t)got;
+        body[len] = '\0';
+    }
+    /* An event or a nested object may also end in a closing brace. */
+    if (len < sizeof end || body[0] != '{' ||
+        memcmp(body + len - (sizeof end - 1), end, sizeof end - 1)) return -1;
+    return (ssize_t)len;
+}
+
 static void serve_metrics(int cli, int security) {
     char body[8192];
     size_t len = 0;
     if (security) {
-        int fd = open("/proc/fipsos/security", O_RDONLY);
+        int fd;
+        do { fd = open("/proc/fipsos/security", O_RDONLY | O_CLOEXEC); }
+        while (fd < 0 && errno == EINTR);
         if (fd < 0) goto unavailable;
-        ssize_t got = 0;
-        while (len < sizeof(body) && (got = read(fd, body + len, sizeof(body) - len)) > 0)
-            len += (size_t)got;
+        ssize_t got = read_security(fd, body, sizeof body);
         close(fd);
-        if (got < 0 || len == sizeof(body) || len < 3 || body[0] != '{' ||
-            body[len - 2] != '}' || body[len - 1] != '\n') goto unavailable;
+        if (got < 0) goto unavailable;
+        len = (size_t)got;
     } else {
         struct utsname u;
         struct timespec ts;
         if (uname(&u) || clock_gettime(CLOCK_MONOTONIC, &ts)) goto unavailable;
+        size_t release_len = strnlen(u.release, sizeof u.release);
+        if (release_len == sizeof u.release ||
+            strspn(u.release, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-_+") != release_len)
+            goto unavailable;
         int n = snprintf(body, sizeof(body),
             "{\"ok\":true,\"version\":\"%s\",\"uptime_sec\":%lld,"
             "\"webpanel\":{\"total_requests\":%lld},\"guard_blocks\":%d}\n",
@@ -220,7 +248,8 @@ static void handle_upload(int cli, const char *req, ssize_t req_len, const char 
 
 static void handle_client(int cli) {
     char req[2048];
-    ssize_t n = recv(cli, req, sizeof(req) - 1, 0);
+    ssize_t n;
+    do { n = recv(cli, req, sizeof(req) - 1, 0); } while (n < 0 && errno == EINTR);
     if (n <= 0) {
         close(cli);
         return;
@@ -238,7 +267,11 @@ static void handle_client(int cli) {
     const char *uri = req + (is_post ? 5 : 4);
     size_t ulen = strcspn(uri, " \r\n\t");
     char raw_uri[256];
-    if (ulen >= sizeof(raw_uri)) ulen = sizeof(raw_uri) - 1;
+    if (ulen >= sizeof(raw_uri) || uri[ulen] == '\0') {
+        send_http_error(cli, "400 Bad Request", "Invalid request target\n");
+        close(cli);
+        return;
+    }
     memcpy(raw_uri, uri, ulen);
     raw_uri[ulen] = '\0';
 
@@ -293,11 +326,11 @@ static void handle_client(int cli) {
         int blen = snprintf(
             body,
             sizeof(body),
-            "<!doctype html><html lang=es><meta charset=utf-8><title>FipSOs v10.5.0</title>"
+            "<!doctype html><html lang=es><meta charset=utf-8><title>FipSOs v10.5.1</title>"
             "<style>body{max-width:58rem;margin:3rem auto;padding:0 1rem;background:#121621;color:#edf2f8;"
             "font:16px system-ui}section{padding:1rem;background:#1c2636;border-left:4px solid #6bd3bc}"
             "pre{white-space:pre-wrap}h2{margin:0}a{color:#6bd3bc}</style>"
-            "<body><h1>FipSOs v10.5.0 HTTP File Server</h1>"
+            "<body><h1>FipSOs v10.5.1 HTTP File Server</h1>"
             "<section><h2>Integridad y aislamiento</h2><p id=counts>Consultando eventos…</p>"
             "<pre id=events></pre><a href=/api/security>Ver informe JSON</a></section>"
             "<script>async function refresh(){const c=document.getElementById('counts'),"
@@ -426,7 +459,7 @@ static int serve_http(int port, int max_req) {
 
 int main(int argc, char **argv) {
     printf("\n======================================================================\n");
-    printf("  FipSOs v10.5.0 HTTP File & Telemetry Server (/mnt/fat0)\n");
+    printf("  FipSOs v10.5.1 HTTP File & Telemetry Server (/mnt/fat0)\n");
     printf("  Uso: httpd serve [puerto] | httpd status\n");
     printf("======================================================================\n");
 

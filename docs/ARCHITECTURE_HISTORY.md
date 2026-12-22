@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.5.0)
+# FipSOs Architecture & Phase History (v0.1 – v10.5.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -918,6 +918,32 @@ La tabla fija de 32 orígenes reemplaza primero las entradas libres y luego el o
 Se ajustó el inicio de QMP para esperar al intérprete del invitado y se usó un reloj monotónico para los tiempos de espera. Una ejecución agotó el plazo del audio HTML5 y otra no recibió `CTR_WAYLAND_ALL_OK`. Ambas pasaron al repetirlas con la misma ISO y los mismos plazos. Al cerrar Firefox sobre Wayland se observó un aviso `ECHILD` que no reapareció al repetir la fase gráfica. La causa de esos fallos intermitentes queda pendiente de confirmar.
 
 La ISO y la imagen USB de `usb-slim` incluyen `/bin/fips_firefox`, omiten las 36 sondas y contienen el mismo kernel que la ISO de pruebas. El laboratorio y el arranque USB xHCI en QEMU terminaron con `UsedFr delta = +0 frames`, `QuarantinedFr = 0` y `TlbTimeouts = 0`. La huella SHA-256 del disco original de Firefox se mantuvo intacta.
+
+### FipSOs v10.5.1 — Auditoría de Ring 0, salida de procesos y telemetría
+
+**Wayland y COM1.** En los fallos de v10.4.1 y v10.5.0 constaban `SMOKE_OK`, `CLEAN_EXIT`, `ALPINE_LIBWAYLAND_OK` y la salida 0 del intérprete. Faltaba el último `echo` a `/dev/tty0` mientras el compositor imprimía la desconexión. La revisión de `AF_UNIX` confirmó que `connect` publica ambos extremos y la cola antes del despertar. La entrega de `SCM_RIGHTS` conserva los datos hasta completar la copia y `poll` y `epoll` comprueban la generación de E/S al dormir. Ambos clientes habían completado sus intercambios.
+
+En `serial.rs`, una escritura que encontraba COM1 ocupado podía abandonar el registro con IF desactivado o al vencer el plazo de arbitraje. La syscall devolvía el tamaño íntegro. `serial_tx.rs` asigna turnos FIFO a los escritores de terminal y atiende invalidaciones TLB durante la espera. Las IRQ anidadas solo intentan adquirir el puerto y los diagnósticos de emergencia conservan su vía directa. La prueba de host retiene el primer turno y simula una IRQ antes y después de liberarlo. Se mantienen los plazos y las comprobaciones del compositor.
+
+**Procesos.** El barrido de huérfanos volvía a leer la disposición de `SIGCHLD` en cada pasada. Si el padre instalaba `SIG_IGN` o `SA_NOCLDWAIT` después de la publicación, podía perder incluso un estado ya observado con `WNOWAIT`. Además, durante `de_thread` podía existir un grupo vivo sin líder visible. La sonda de Ring 3 fuerza el primer orden mediante `waitid`, cambio de disposición y dos llamadas a `waitpid`. Solo la segunda debe devolver `ECHILD`. El registro histórico de Firefox no identifica qué hilo cambió la disposición o consumió el estado.
+
+El último miembro publica una sola vez el estado del líder y la notificación bajo `SCHEDULER_LOCK`. La limpieza de descriptores reserva el índice hasta completarse independientemente del consumo del estado. Se elimina el sondeo activo de 50 ms. Los dos tipos de espera reconocen al grupo durante la promoción de líder y verifican una generación al suspenderse para detectar una salida entre consulta y suspensión. Un segundo recolector sigue recibiendo el error POSIX correspondiente.
+
+**Auditoría y API.** Los productores solo copian campos de tamaño fijo y etiquetas estáticas. RX registra PID 0 tras soltar las tablas de reglas, conexiones y tasa. El receptor de eventos se copia antes de invocarlo. La consulta copia hasta 24 de las 256 entradas y suelta el bloqueo antes de consultar otros subsistemas o formatear. La posición del anillo es independiente de la secuencia modular. Las etiquetas se limitan a 16 caracteres completos y se escapan para JSON. El informe cabe en 8191 bytes incluso con controles escapados. El servidor lee una sola instantánea hasta EOF, reintenta `EINTR` y rechaza datos excesivos, incompletos o con NUL interior. La API administrativa conserva la verificación previa del token.
+
+**Red y audio.** El limitador conserva las prohibiciones vigentes y prioriza las entradas libres, después las caducadas y por último la de mayor antigüedad, con desempate por índice. `conntrack` toma el tiempo dentro de su bloqueo y calcula la antigüedad mediante resta modular. La política de tasa sigue sin usar el heap. En PCM la comprobación de generación posterior a la escritura permitía enviar un bloque preparado antes de una pausa o reinicio. El mutex ahora cubre el envío de un bloque de 10 ms como máximo. El cierre espera al trabajador y el controlador conserva la exclusión de `HDA_OUT` entre el escritor y el temporizador.
+
+**Reproducción.** Conservar una copia de la ISO de pruebas antes de generar `usb-slim`. El siguiente comando usa el mismo initramfs de 10.5.1 para ambos kernels en imágenes temporales. Se puede omitir `--baseline` para verificar solo el candidato.
+
+```sh
+PROFILE=release python3 test_v1051_smp.py --iso build/v1051_probes.iso --baseline build/v105_probes.iso >build/v1051_smp.log 2>&1
+```
+
+Cuatro procesos esperan en una tubería y escriben 40 líneas identificables de 240 bytes cada uno. En dos ejecuciones, 10.5.0 aceptó todas las escrituras pero solo llegaron 25 y 71 registros completos. En 10.5.1 llegaron 160 de 160 en ambas. El kernel anterior devolvió `errno=10` al intentar recoger el estado 37 después de `WNOWAIT` y `SIG_IGN`. El nuevo entregó el estado 37 una vez. Esta comparación reproduce los defectos de COM1 y recolección en el invitado. El orden exacto del aviso de Firefox y del fallo histórico de audio no quedó registrado.
+
+**Verificación de v10.5.1.** Pasaron `make qa-fast` (25 suites, debug y release con `-D warnings`), las ejecuciones individuales de `v103_host_san`, `v104_host_san` y `v105_host_san`, y la auditoría de 662 archivos. Las ocho ejecuciones QEMU release de cuatro CPU terminaron al primer intento. Las tres de Wayland (75, 67 y 68 s) recibieron los dos marcadores de cada sesión. Security Lab A–E confirmó 13 descartes, cuatro durante el bloqueo, expiración y autenticación 401/200. La prueba SMP observó 229 IPI para 5971 despertares y 22 reaperturas de 22 ventanas TCP a cero.
+
+Firefox 160 mantuvo el nivel 4, TSYNC y namespaces sin barra de aviso. La prueba de aislamiento contó 27 eventos de broker sin trazas rutinarias. La prueba diaria detectó 440 Hz en 197 ventanas de 50 ms y recuperó perfil, cookie e historial tras reiniciar. En `--cached-only`, ambas fases terminaron con 23 141 frames usados y la gráfica registró 36 466 invalidaciones TLB. La matriz completó `UsedFr delta = +0 frames`, `QuarantinedFr = 0`, `TlbTimeouts = 0`, cero avisos `ECHILD` y cero fallos de kernel. La huella SHA-256 del disco de Firefox permaneció intacta. La ISO y el USB finales son idénticos (31 602 688 bytes), incluyen `/bin/fips_firefox` y omiten las 36 sondas. También pasó el arranque USB xHCI en QEMU.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

@@ -99,9 +99,11 @@ static void *consume(void *arg) {
             continue;
         }
         unsigned epoch = p->generation;
-        pthread_mutex_unlock(&p->lock);
+        /* Serialize one bounded block with pause/reset. Checking the generation
+         * after write alone allowed an old block to restart a stopped stream. */
         ssize_t bytes = n ? write(p->dsp, buf, n * 4) : 0;
         int err = bytes < 0 ? errno : 0;
+        pthread_mutex_unlock(&p->lock);
         int backlog = ioctl(p->dsp, DSP_IOCTL_OUTPUT_DELAY, 0UL);
         if (backlog < 0) err = errno;
         pthread_mutex_lock(&p->lock);
@@ -121,7 +123,10 @@ static void *consume(void *arg) {
  * successful write owns RUN, and the timer stops it after the last tail. */
 static int set_running(Pcm *p, int active) {
     if (active == p->running) return 0;
-    if (ioctl(p->dsp, DSP_IOCTL_OUTPUT_ACTIVE, (unsigned long)active) < 0) return -errno;
+    int rc;
+    do { rc = ioctl(p->dsp, DSP_IOCTL_OUTPUT_ACTIVE, (unsigned long)active); }
+    while (rc < 0 && errno == EINTR);
+    if (rc < 0) return -errno;
     p->running = active;
     return 0;
 }

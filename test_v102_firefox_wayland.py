@@ -350,7 +350,7 @@ def main() -> int:
     phase.add_argument("--phase2-only", action="store_true")
     args = ap.parse_args()
 
-    print(f"=== FipSOs v10.5.0 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
+    print(f"=== FipSOs v10.5.1 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
     if args.cached_only:
         if not os.path.isfile(NVME_IMG) or os.path.getsize(NVME_IMG) <= 512 * 1024 * 1024:
             raise FileNotFoundError(NVME_IMG)
@@ -556,6 +556,7 @@ def main() -> int:
 
         check_firefox_sharing(base.strip_ansi(base.read_serial()[off_ff:]))
         full_log = base.strip_ansi(base.read_serial())
+        assert "failed with error 10" not in full_log, "Firefox process watcher ECHILD"
         enosys_lines = [ln for ln in full_log.splitlines() if "[ENOSYS]" in ln]
         if enosys_lines:
             print("[INFO] Observed [ENOSYS] traces:\n" + "\n".join(enosys_lines))

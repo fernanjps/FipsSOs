@@ -20,7 +20,7 @@ pub enum SleepKind {
         /// Subtract tick rounding when reporting a relative EINTR remainder.
         padding_ns: u32,
     },
-    WaitChild,
+    WaitChild { epoch: u64 },
     VforkWait {
         child_slot: u64,
         child_pid: u64,
@@ -51,10 +51,10 @@ impl Sleep {
         }
     }
 
-    pub const fn wait_child(deadline: u64) -> Self {
+    pub const fn wait_child(deadline: u64, epoch: u64) -> Self {
         Self {
             deadline,
-            kind: SleepKind::WaitChild,
+            kind: SleepKind::WaitChild { epoch },
         }
     }
 
@@ -190,6 +190,11 @@ pub(crate) fn park(cpu: usize, frame: &TrapFrame, mut sleep: Sleep) {
         if epoch != io_wake_epoch() {
             sleep.deadline = 0;
         }
+    } else if let SleepKind::WaitChild { epoch } = sleep.kind {
+        // Close the scan-to-park gap even for default or blocked SIGCHLD.
+        if epoch != super::child_exit_epoch() {
+            sleep.deadline = 0;
+        }
     } else if let SleepKind::VforkWait { child_slot, child_pid } = sleep.kind {
         let ci = child_slot as usize;
         let still_vforking = ci < MAX_PROCESSES
@@ -272,9 +277,9 @@ pub(super) fn finish(sleep: Option<Sleep>, ctx: &mut UserCpuContext) {
             SleepKind::SigSuspend => {
                 ctx.tf.rax = (-4i64) as u64; // -EINTR
             }
-            SleepKind::WaitChild | SleepKind::RetryIo { .. } => {
+            SleepKind::WaitChild { .. } | SleepKind::RetryIo { .. } => {
                 let interrupted = has_pending_caught_signal();
-                let restartable = matches!(sleep.kind, SleepKind::WaitChild
+                let restartable = matches!(sleep.kind, SleepKind::WaitChild { .. }
                     | SleepKind::RetryIo { restartable: true, .. });
                 let restart = interrupted && restartable
                     && super::signals::peek_caught_signal_flags(super::active_slot())

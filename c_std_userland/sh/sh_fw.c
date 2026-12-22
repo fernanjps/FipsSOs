@@ -144,7 +144,7 @@ static void print_fw_usage(void) {
     printf("Uso:\n"
            "  fw status\n"
            "  fw policy <allow|deny>\n"
-           "  fw rate <umbral 1..32> <ventana ticks> <bloqueo ticks>\n"
+           "  fw rate <umbral 1..32> <ventana 1..360000 ticks> <bloqueo 1..360000 ticks>\n"
            "  fw add <allow|deny> <tcp|udp|icmp|any> <src_ip[/prefix]|any> <port|any>\n"
            "  fw del <id>\n"
            "  fw reset\n");
@@ -205,8 +205,9 @@ void cmd_fw(int argc, char **argv) {
         for (int i = 1; i <= 3; ++i) {
             char *end;
             const char *s = argv[i + 1];
+            errno = 0;
             unsigned long v = strtoul(s, &end, 10);
-            if (*s < '0' || *s > '9' || *end || v == 0 || v > (i == 1 ? 32UL : 360000UL)) {
+            if (errno || *s < '0' || *s > '9' || *end || v == 0 || v > (i == 1 ? 32UL : 360000UL)) {
                 print_fw_usage();
                 return;
             }

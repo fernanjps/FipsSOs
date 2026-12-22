@@ -97,7 +97,25 @@ static int negative_child(enum fault_case which) {
     return 82;
 }
 
+/* Changing the disposition after publication cannot revoke a WNOWAIT status.
+ * The subsequent wait4 forces a fresh cleanup sweep on the old implementation. */
+static int check_published_child(void) {
+    struct sigaction old, ignore = {.sa_handler = SIG_IGN};
+    pid_t pid = fork();
+    REQUIRE(pid >= 0);
+    if (!pid) _exit(37);
+    siginfo_t info = {0};
+    REQUIRE(waitid(P_PID, pid, &info, WEXITED | WNOWAIT) == 0 && info.si_pid == pid);
+    REQUIRE(sigaction(SIGCHLD, &ignore, &old) == 0);
+    int status;
+    REQUIRE(waitpid(pid, &status, WNOHANG) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 37);
+    REQUIRE(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD);
+    REQUIRE(sigaction(SIGCHLD, &old, NULL) == 0);
+    return 0;
+}
+
 int v104_check_boundaries(void) {
+    REQUIRE(check_published_child() == 0);
     stack_t invalid = {.ss_sp = (void *)UINT64_C(0x7ffffffff000), .ss_size = 65536};
     REQUIRE(sigaltstack(&invalid, NULL) < 0 && errno == EFAULT);
     for (int i = DIV_ZERO; i <= BLOCKED; ++i) {

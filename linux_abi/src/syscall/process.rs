@@ -287,18 +287,6 @@ pub fn sys_clone(
     )
 }
 
-fn reclaim_before_wait(parent_pid: u64) {
-    super::fs::reclaim_dead_process_fds();
-    let start = ostd::time::monotonic_ns();
-    while ostd::scheduler::parent_has_cleaning_zombie(parent_pid) {
-        super::fs::reclaim_dead_process_fds();
-        if ostd::time::monotonic_ns().saturating_sub(start) >= 50_000_000 {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-}
-
 /// Linux `sys_wait4` (syscall 61): cooperatively waits for child termination without blocking
 /// the CPU, supports `WNOHANG`, fills zeroed `struct rusage` (144 B) when non-null, and recycles slots.
 pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, rusage_addr: u64) -> SyscallAction {
@@ -321,7 +309,8 @@ pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, rusage_addr: u
     {
         return SyscallAction::Continue((-14i64) as u64);
     }
-    reclaim_before_wait(parent_pid);
+    super::fs::reclaim_dead_process_fds();
+    let epoch = ostd::scheduler::child_exit_epoch();
     match ostd::scheduler::wait_zombie_child(parent_pid, sel_pid, sel_group, false) {
         Ok((collected_pid, wait_status, _collected_slot, _residual_cr3)) => {
             super::fs::reclaim_dead_process_fds();
@@ -360,7 +349,7 @@ pub fn sys_wait4(target_pid: i64, status_addr: u64, options: u64, rusage_addr: u
             }
             // Handle SA_RESTART in the same path for pre-existing and later signals.
             let deadline = ostd::arch::idt::timer_ticks().saturating_add(5);
-            SyscallAction::Sleep(ostd::scheduler::Sleep::wait_child(deadline))
+            SyscallAction::Sleep(ostd::scheduler::Sleep::wait_child(deadline, epoch))
         }
         Err(errno) => SyscallAction::Continue((errno as i64) as u64),
     }
@@ -393,7 +382,8 @@ pub fn sys_waitid(
     }
 
     let parent_pid = ostd::scheduler::active_pid();
-    reclaim_before_wait(parent_pid);
+    super::fs::reclaim_dead_process_fds();
+    let epoch = ostd::scheduler::child_exit_epoch();
     match ostd::scheduler::wait_zombie_child(parent_pid, target_pid, group, options & WNOWAIT != 0) {
         Ok((collected_pid, wait_status, _collected_slot, _residual_cr3)) => {
             super::fs::reclaim_dead_process_fds();
@@ -422,7 +412,7 @@ pub fn sys_waitid(
                 return SyscallAction::Continue(0);
             }
             let deadline = ostd::arch::idt::timer_ticks().saturating_add(5);
-            SyscallAction::Sleep(ostd::scheduler::Sleep::wait_child(deadline))
+            SyscallAction::Sleep(ostd::scheduler::Sleep::wait_child(deadline, epoch))
         }
         Err(errno) => SyscallAction::Continue((errno as i64) as u64),
     }

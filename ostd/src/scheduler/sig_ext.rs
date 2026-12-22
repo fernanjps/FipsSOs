@@ -86,7 +86,7 @@ pub(super) fn notify_parent_sigchld_locked(
     const SIGCHLD_BIT: u64 = 1u64 << 16;
     let mut wake_ipi = false;
     for p in table.iter_mut().filter(|e| e.pid == ppid && e.state != TaskSlotState::Free) {
-        if let Some(sl) = p.sleep.as_mut().filter(|s| s.kind == super::SleepKind::WaitChild) {
+        if let Some(sl) = p.sleep.as_mut().filter(|s| matches!(s.kind, super::SleepKind::WaitChild { .. })) {
             sl.deadline = 0;
             wake_ipi = true;
         }

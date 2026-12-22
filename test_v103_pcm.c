@@ -1,5 +1,31 @@
-#include "c_std_userland/fips_pcm.c"
 #include <assert.h>
+#include <unistd.h>
+
+static ssize_t check_submit(int fd, const void *buf, size_t bytes);
+#define write check_submit
+#include "c_std_userland/fips_pcm.c"
+#undef write
+
+static Pcm *active;
+static ssize_t check_submit(int fd, const void *buf, size_t bytes) {
+    if (!active || fd != active->dsp) return write(fd, buf, bytes);
+    /* Exactly at submission, a pause/reset must not pass the worker. */
+    assert(pthread_mutex_trylock(&active->lock) == EBUSY);
+    assert(active->running && bytes == CHUNK * 4);
+    active->quit = 1;
+    return (ssize_t)bytes;
+}
+
+static void test_stop_order(void) {
+    Pcm p = {.io={.poll_fd=-1}, .dsp=-2, .running=1, .sent=2*CHUNK,
+             .lock=PTHREAD_MUTEX_INITIALIZER};
+    active = &p;
+    assert(consume(&p) == NULL && p.quit && p.submitted == CHUNK);
+    active = NULL;
+    p.running = 0;
+    assert(!reset(&p.io) && !p.submitted && !p.sent);
+    assert(!pthread_mutex_destroy(&p.lock));
+}
 
 extern int snd_pcm_set_params(void *, int, int, unsigned, unsigned, int, unsigned);
 static void test_blocks(void) {
@@ -39,6 +65,7 @@ static void test_blocks(void) {
 }
 
 void test_pcm(void) {
+    test_stop_order();
     test_blocks();
     // Exercise real libasound negotiation without submitting any PCM on host.
     struct Callbacks ops = callbacks;

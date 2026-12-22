@@ -313,7 +313,8 @@ pub fn reset_rules() {
     FW_DEFAULT_ALLOW.store(true, Ordering::Release);
 }
 
-/// Returns a consistent snapshot of firewall policy, counters, conntrack stats, and active rules.
+/// Snapshot each table independently. RX, control and reporting must never
+/// nest the rules, conntrack, limiter or audit locks.
 pub fn snapshot() -> FwSnapshot {
     let tbl = FW_TABLE.lock();
     let mut rules = [FwRule::empty(); MAX_FW_RULES];
@@ -322,11 +323,11 @@ pub fn snapshot() -> FwSnapshot {
         rules[i] = tbl.rules[i];
     }
     drop(tbl);
-    let now = now_ticks();
     let active_ct = {
         let ct = CONNTRACK.lock();
+        let now = now_ticks();
         ct.iter()
-            .filter(|e| e.active && now.saturating_sub(e.last_tick) <= CONNTRACK_TTL_TICKS)
+            .filter(|e| e.active && now.wrapping_sub(e.last_tick) <= CONNTRACK_TTL_TICKS)
             .count()
     };
     let rate = LIMITER.lock();
@@ -365,14 +366,14 @@ fn track_outbound_flow(
     if remote_ip == [0; 4] || remote_ip == [255; 4] {
         return;
     }
-    let now = now_ticks();
     let mut ct = CONNTRACK.lock();
+    let now = now_ticks();
     let mut empty_or_expired: Option<usize> = None;
     // Rotate ties when a burst fills the table in a single timer tick.
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let start = NEXT.load(Ordering::Relaxed) as usize % MAX_CONNTRACK_ENTRIES;
     let mut oldest_idx = start;
-    let mut oldest_tick = u64::MAX;
+    let mut oldest_age = 0;
 
     for step in 0..MAX_CONNTRACK_ENTRIES {
         let idx = (start + step) % MAX_CONNTRACK_ENTRIES;
@@ -387,12 +388,12 @@ fn track_outbound_flow(
             e.last_tick = now;
             return;
         }
-        if !e.active || now.saturating_sub(e.last_tick) > CONNTRACK_TTL_TICKS {
+        if !e.active || now.wrapping_sub(e.last_tick) > CONNTRACK_TTL_TICKS {
             if empty_or_expired.is_none() {
                 empty_or_expired = Some(idx);
             }
-        } else if e.last_tick < oldest_tick {
-            oldest_tick = e.last_tick;
+        } else if now.wrapping_sub(e.last_tick) > oldest_age {
+            oldest_age = now.wrapping_sub(e.last_tick);
             oldest_idx = idx;
         }
     }
@@ -417,13 +418,13 @@ fn matches_conntrack_reply(
     src_port: u16,
     dst_port: u16,
 ) -> bool {
-    let now = now_ticks();
     let mut ct = CONNTRACK.lock();
+    let now = now_ticks();
     for e in ct.iter_mut() {
         if !e.active {
             continue;
         }
-        if now.saturating_sub(e.last_tick) > CONNTRACK_TTL_TICKS {
+        if now.wrapping_sub(e.last_tick) > CONNTRACK_TTL_TICKS {
             e.active = false;
             continue;
         }

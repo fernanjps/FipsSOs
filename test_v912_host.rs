@@ -280,6 +280,14 @@ fn firewall_default_deny_stateful_conntrack_and_ttl() {
     arch::idt::MOCK_TICKS.store(1_000 + CONNTRACK_TTL_TICKS + 10, Ordering::Release);
     assert!(!firewall::evaluate_ipv4_rx_flow(IPPROTO_TCP, peer, local, Some(443), Some(49152)));
 
+    arch::idt::MOCK_TICKS.store(u64::MAX - 1, Ordering::Release);
+    assert!(firewall::evaluate_ipv4_tx(IPPROTO_TCP, local, peer, Some(49152), Some(443)));
+    arch::idt::MOCK_TICKS.store(CONNTRACK_TTL_TICKS - 2, Ordering::Release);
+    assert_eq!(firewall::snapshot().conntrack_entries, 1);
+    arch::idt::MOCK_TICKS.store(CONNTRACK_TTL_TICKS - 1, Ordering::Release);
+    assert_eq!(firewall::snapshot().conntrack_entries, 0);
+    assert!(!firewall::evaluate_ipv4_rx_flow(IPPROTO_TCP, peer, local, Some(443), Some(49152)));
+
     firewall::reset_rules();
     assert!(firewall::default_allow());
 }

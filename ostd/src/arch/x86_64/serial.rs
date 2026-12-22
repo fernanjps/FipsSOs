@@ -5,7 +5,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 pub const COM1_BASE_PORT: u16 = 0x3F8;
 
 const RECORD_BYTES: usize = 256;
-static PORT_BUSY: AtomicBool = AtomicBool::new(false);
+#[path = "serial_tx.rs"]
+mod serial_tx;
+static PORT: serial_tx::TxGate = serial_tx::TxGate::new();
 static PORT_READY: AtomicBool = AtomicBool::new(false);
 static COM1_PRESENT: AtomicBool = AtomicBool::new(false);
 static EMERGENCY: AtomicBool = AtomicBool::new(false);
@@ -121,27 +123,25 @@ fn initialized_port() -> SerialPort {
     port
 }
 
-fn with_port(write: impl FnOnce(SerialPort)) {
-    // Do not mask IPIs for the duration of a UART record. An interrupt
-    // nested in a writer must never wait for the interrupted owner.
-    let may_wait = super::interrupts_enabled();
-    let deadline = crate::time::tsc_deadline_ms(10);
-    while PORT_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        if !may_wait || EMERGENCY.load(Ordering::Acquire) || crate::time::tsc_expired(deadline) {
-            return;
-        }
-        core::hint::spin_loop();
-    }
+fn with_port(tty: bool, write: impl FnOnce(SerialPort)) {
+    // A syscall can have IF clear without being a nested IRQ. A busy port
+    // must not silently discard a successful tty write in either case.
+    let _owner = if (tty || super::interrupts_enabled()) && crate::sync::current_cpu_irq_depth() == 0 {
+        PORT.acquire(crate::mm::vm_space::service_pending_tlb_shootdown)
+    } else if let Some(owner) = PORT.try_acquire() {
+        owner
+    } else {
+        return;
+    };
     write(initialized_port());
-    PORT_BUSY.store(false, Ordering::Release);
 }
 
 /// Initializes the global COM1 UART 16550 serial port (or disables COM1 I/O if absent).
 pub fn init() {
-    with_port(|_| {});
+    with_port(false, |_| {});
 }
 
-fn write_record(bytes: &[u8]) {
+fn write_record(bytes: &[u8], tty: bool) {
     if EMERGENCY.load(Ordering::Acquire) {
         return;
     }
@@ -149,7 +149,7 @@ fn write_record(bytes: &[u8]) {
         return;
     }
     // A contended IRQ writer leaves its copy in dmesg.
-    with_port(|port| {
+    with_port(tty, |port| {
         if !COM1_PRESENT.load(Ordering::Acquire) {
             return;
         }
@@ -166,7 +166,7 @@ pub fn write_bytes_atomic(mut bytes: &[u8]) {
     while !bytes.is_empty() {
         let limit = bytes.len().min(RECORD_BYTES);
         let len = bytes[..limit].iter().position(|&b| b == b'\n').map_or(limit, |i| i + 1);
-        write_record(&bytes[..len]);
+        write_record(&bytes[..len], true);
         bytes = &bytes[len..];
     }
 }
@@ -194,7 +194,7 @@ impl RecordWriter {
                     }
                 }
             } else {
-                write_record(bytes);
+                write_record(bytes, false);
             }
             self.len = 0;
         }
@@ -231,11 +231,10 @@ fn record_fmt(args: fmt::Arguments<'_>, emergency: bool) {
 /// Fatal Ring 0 diagnostics bypass ownership and suspend normal writers.
 pub fn write_emergency(args: fmt::Arguments<'_>) {
     if !EMERGENCY.swap(true, Ordering::AcqRel) {
-        if !PORT_READY.load(Ordering::Acquire)
-            && PORT_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
-        {
-            initialized_port();
-            PORT_BUSY.store(false, Ordering::Release);
+        if !PORT_READY.load(Ordering::Acquire) {
+            if let Some(_owner) = PORT.try_acquire() {
+                initialized_port();
+            }
         }
         record_fmt(args, true);
     }

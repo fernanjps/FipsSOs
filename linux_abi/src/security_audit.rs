@@ -4,6 +4,26 @@
 
 pub const CAPACITY: usize = 256;
 pub const RECENT: usize = 24;
+// Bound complete JSON records, including six bytes per escaped control.
+// The fixed header (decimal counters and labels) fits in 1024 bytes.
+const ACTION_CHARS: usize = 16;
+const _: () = assert!(1024 + RECENT * (192 + 6 * ACTION_CHARS) < 8192);
+
+struct Label(&'static str);
+
+impl core::fmt::Display for Label {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use core::fmt::Write;
+        for ch in self.0.chars().take(ACTION_CHARS) {
+            match ch {
+                '"' | '\\' => write!(f, "\\{ch}")?,
+                '\0'..='\x1f' => write!(f, "\\u{:04x}", ch as u32)?,
+                _ => f.write_char(ch)?,
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Category {
@@ -74,6 +94,16 @@ pub struct Snapshot<const N: usize> {
 }
 
 impl<const N: usize> Snapshot<N> {
+    pub fn write_events(&self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        for (idx, e) in self.recent().iter().enumerate() {
+            if idx > 0 { out.write_char(',')?; }
+            write!(out, "\n    {{\"seq\":{},\"tick\":{},\"pid\":{},\"category\":\"{}\",\
+                \"action\":\"{}\",\"code\":{}}}", e.seq, e.tick, e.pid,
+                NAMES[e.category as usize], Label(e.action), e.code)?;
+        }
+        Ok(())
+    }
+
     pub fn recent(&self) -> &[Entry] {
         &self.entries[..self.len]
     }
@@ -116,7 +146,8 @@ pub(crate) fn totals() -> [u64; NAMES.len()] {
 #[cfg(not(test))]
 pub(crate) fn report() -> alloc::string::String {
     use core::fmt::Write;
-    let tail = HISTORY.lock().tail::<RECENT>();
+    // Copy the tail and release HISTORY before touching other subsystems or allocating.
+    let tail = { HISTORY.lock().tail::<RECENT>() };
     let fw = ostd::net::firewall::snapshot();
     let (installs, tsync, traps, errnos, kills, rejects) = crate::seccomp::telemetry_counts();
     let mut out = alloc::format!("{{\n  \"seq\":{},\"capacity\":{CAPACITY},\n  \"categories\":{{", tail.seq);
@@ -130,12 +161,14 @@ pub(crate) fn report() -> alloc::string::String {
         \"errnos\":{errnos},\"kills\":{kills},\"verifier_rejects\":{rejects}}},\n  \"events\":[",
         fw.rule_count, fw.rx_dropped, fw.auto_bans, fw.rate_drops, fw.active_bans,
         fw.threshold, fw.window_ticks, fw.ban_ticks);
-    for (idx, e) in tail.recent().iter().enumerate() {
-        if idx > 0 { out.push(','); }
-        let _ = write!(out, "\n    {{\"seq\":{},\"tick\":{},\"pid\":{},\"category\":\"{}\",\
-            \"action\":\"{}\",\"code\":{}}}", e.seq, e.tick, e.pid,
-            NAMES[e.category as usize], e.action, e.code);
-    }
+    let _ = tail.write_events(&mut out);
     out.push_str("\n  ]\n}\n");
     out
+}
+
+#[cfg(test)]
+impl Ring {
+    pub fn near_rollover() -> Self {
+        Self { seq: u64::MAX - 1, ..Self::new() }
+    }
 }

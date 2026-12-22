@@ -1,4 +1,4 @@
-"""v10.5.0 — exercise cyclic HDA and Gecko against a disposable copy of the v102 fixture."""
+"""v10.5.1 — exercise cyclic HDA and Gecko against a disposable copy of the v102 fixture."""
 import http.server
 import io
 import math
@@ -130,7 +130,7 @@ def check_audio_signal(path):
 
 def boot(disk, port, reopen=False, audio_path=None):
     ff.QMP_PORT = 4633
-    ff.SERIAL_LOG = os.path.join(ff.BUILD_DIR, "v105_daily_reboot.log" if reopen else "v105_daily_serial.log")
+    ff.SERIAL_LOG = os.path.join(ff.BUILD_DIR, "v1051_daily_reboot.log" if reopen else "v1051_daily_serial.log")
     v73.SERIAL_LOG = ff.SERIAL_LOG
     v73.QMP_PORT = ff.QMP_PORT
     v73.create_raw_disk(ff.SATA_IMG, 2048)
@@ -151,11 +151,12 @@ def boot(disk, port, reopen=False, audio_path=None):
                    f"--screenshot /tmp/reopen.png http://10.0.2.2:{port}/reopen")
             out = v73.run_cli_cmd(q, cmd, timeout=300)
             assert "[fips_firefox] Firefox exit=0" in out, out[-1400:]
+            assert "failed with error 10" not in base.read_serial()
             wait("cookie-restored", 3)
             ff.assert_quarantine_zero(q, "after reopening")
             print("[PASS] profile, HTTP cookie and Downloads after reboot")
             return
-        assert "10.5.0-FipSOs" in cli("uname -a")
+        assert "10.5.1-FipSOs" in cli("uname -a")
         run = "/bin/docker run --wayland " + ROOT + " /bin/busybox "
         cpus = cli(run + "nproc")
         assert re.search(r"(?m)^\s*4\s*$", cpus), cpus
@@ -249,6 +250,7 @@ def boot(disk, port, reopen=False, audio_path=None):
         q.send_combo(["meta_l", "q"])
         serial("fipsos:/#", off, 60)
         time.sleep(2)
+        assert "failed with error 10" not in base.read_serial()
         dma, writes = audio_snapshot(cli, 2)
         assert dma - initial_dma >= 48000 * 4 and writes - initial_writes >= 100, (dma, writes)
         print(f"[PASS] Firefox /dev/audio DMA_Bytes=+{dma-initial_dma}, "

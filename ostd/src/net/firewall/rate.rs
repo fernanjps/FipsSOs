@@ -97,12 +97,15 @@ impl Limiter {
         }
         if !denied { return Decision::Pass; }
 
-        // Prefer free slots, then the least recently seen non-banned source.
-        // If all 32 are banned, enforce the original denial without evicting a ban.
+        // Never displace a live ban. Reuse expired bans/windows before
+        // evicting a partially filled window. Equal ages pick the lowest slot.
         let index = existing.or_else(|| self.sources.iter().position(|s| s.count == 0))
-            .or_else(|| self.sources.iter().enumerate()
+            .or_else(|| self.sources.iter().enumerate().rev()
                 .filter(|(_, s)| !s.active(now, self.duration))
-                .max_by_key(|(_, s)| now.wrapping_sub(s.last))
+                .max_by_key(|(_, s)| {
+                    let age = now.wrapping_sub(s.last);
+                    (s.banned || age >= self.window, age)
+                })
                 .map(|(i, _)| i));
         let Some(index) = index else { return Decision::Deny };
         let s = &mut self.sources[index];
