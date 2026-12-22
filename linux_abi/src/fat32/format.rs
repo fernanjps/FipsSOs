@@ -6,11 +6,9 @@
 
 use alloc::vec;
 use ostd::storage::{
-    device_total_sectors, flush_device_cache, is_device_ready, read_device_sectors_cached,
-    write_device_sectors_writeback, BlockDeviceId, BlockPartition,
+    device_total_sectors, flush_device_cache, read_device_sectors_cached,
+    write_device_sectors_writeback, BlockDeviceId,
 };
-
-use super::partition::is_fat32_boot_sector;
 
 pub const FAT32_DEFAULT_START_LBA: u64 = 2048;
 const MIN_FORMAT_TOTAL_SECTORS: u64 = 16384; // >= 8 MiB
@@ -22,17 +20,6 @@ fn write_zero_span_on(dev: BlockDeviceId, abs_lba: u64, total_sectors: u64) -> R
         write_device_sectors_writeback(dev, abs_lba + s, 1, &zero_sec)?;
     }
     Ok(())
-}
-
-#[inline]
-fn primary_fat0_device() -> Option<BlockDeviceId> {
-    if is_device_ready(BlockDeviceId::Sata0) {
-        Some(BlockDeviceId::Sata0)
-    } else if is_device_ready(BlockDeviceId::Nvme0n1) {
-        Some(BlockDeviceId::Nvme0n1)
-    } else {
-        None
-    }
 }
 
 /// Formats a clean FAT32 volume inside `[start_lba, start_lba + part_sectors)` on `dev`
@@ -122,23 +109,23 @@ pub fn format_fat32_on_span(
 
 /// Formats a clean FAT32 volume starting at `LBA 2048` on `/dev/sda` when safe to initialize.
 pub fn auto_format_fat32_at_lba2048() -> Result<(), &'static str> {
-    let dev = primary_fat0_device().ok_or("Almacenamiento SATA/NVMe no listo")?;
-    if crate::diskfs::is_protected_mode() {
-        return Err("Modo protegido activo: disco externo no se formatea");
+    let dev = BlockDeviceId::Sata0;
+    if !ostd::boot::internal_rw() || !crate::diskfs::fresh_sata()
+        || crate::diskfs::is_protected_mode()
+    {
+        return Err("Se necesita DiskFS nuevo y permiso de escritura");
     }
 
     let mut lba0 = [0u8; 512];
     let mut lba1 = [0u8; 512];
     read_device_sectors_cached(dev, 0, 1, &mut lba0)?;
-    let _ = read_device_sectors_cached(dev, 1, 1, &mut lba1);
+    read_device_sectors_cached(dev, 1, 1, &mut lba1)?;
 
     if crate::diskfs::is_external_gpt_or_mbr(&lba0, &lba1) {
         return Err("Tabla GPT/MBR externa detectada: formateo FAT32 omitido");
     }
-    let is_diskfs = lba0.starts_with(b"FIPSOS_DISKFS_V2");
-    let is_blank = lba0.iter().all(|&b| b == 0);
-    if !is_diskfs && !is_blank {
-        return Err("Firma desconocida en LBA 0: formateo FAT32 omitido");
+    if !lba0.starts_with(b"FIPSOS_DISKFS_V2") {
+        return Err("Firma DiskFS ausente");
     }
 
     let total_sectors = device_total_sectors(dev);
@@ -146,13 +133,13 @@ pub fn auto_format_fat32_at_lba2048() -> Result<(), &'static str> {
         return Err("Disco demasiado pequeno para particion FAT32 auto-inicializada");
     }
 
-    let mut existing_vbr = [0u8; 512];
-    if read_device_sectors_cached(dev, FAT32_DEFAULT_START_LBA, 1, &mut existing_vbr).is_ok()
-        && is_fat32_boot_sector(&existing_vbr)
-    {
-        return Ok(());
+    // Verify the full FAT metadata area and root before provisioning. A
+    // zero VBR alone cannot rule out a damaged filesystem.
+    let mut buf = vec![0u8; 64 * 512];
+    for offset in (0..640).step_by(64) {
+        read_device_sectors_cached(dev, FAT32_DEFAULT_START_LBA + offset, 64, &mut buf)?;
+        if buf.iter().any(|&b| b != 0) { return Err("Area FAT32 ocupada"); }
     }
-
     let part_sectors = (total_sectors - FAT32_DEFAULT_START_LBA).min(MAX_AUTO_FAT32_SECTORS) as u32;
     format_fat32_on_span(dev, FAT32_DEFAULT_START_LBA, part_sectors, b"FIPSOS_FAT0")?;
     ostd::early_println!(
@@ -161,23 +148,6 @@ pub fn auto_format_fat32_at_lba2048() -> Result<(), &'static str> {
         (part_sectors as u64 * 512) / (1024 * 1024)
     );
     Ok(())
-}
-
-/// Safely initializes FAT32 inside GPT Partition 1 on `Nvme0n1` only if blank (never overwrites non-FAT32 data).
-pub fn auto_format_nvme_gpt_fat32(part: &BlockPartition) -> Result<(), &'static str> {
-    if part.dev != BlockDeviceId::Nvme0n1 || part.total_sectors < 4096 {
-        return Err("Particion GPT NVMe invalida");
-    }
-    let mut existing_vbr = [0u8; 512];
-    read_device_sectors_cached(BlockDeviceId::Nvme0n1, part.start_lba, 1, &mut existing_vbr)?;
-    if is_fat32_boot_sector(&existing_vbr) {
-        return Ok(());
-    }
-    if !existing_vbr.iter().all(|&b| b == 0) {
-        return Err("Particion NVMe contiene datos no-FAT32: formateo omitido");
-    }
-    let part_sectors = part.total_sectors.min(MAX_AUTO_FAT32_SECTORS) as u32;
-    format_fat32_on_span(BlockDeviceId::Nvme0n1, part.start_lba, part_sectors, b"FIPSOS_NVME")
 }
 
 /// Seeds `/mnt/fat0/{fipsos.txt, hello.lua, seq_model.fnn}` when absent (skipped on installed ESP).
@@ -202,18 +172,4 @@ pub fn seed_default_files() {
         }
         let _ = super::write_file("/mnt/fat0/seq_model.fnn", &model);
     }
-}
-
-/// Seeds `/mnt/nvme0/nvme_ready.txt` and flushes the NVMe cache cleanly.
-pub fn seed_nvme_default_files() {
-    if !super::is_nvme_mounted() {
-        return;
-    }
-    if super::stat_path("/mnt/nvme0/nvme_ready.txt").is_none() {
-        let _ = super::write_file(
-            "/mnt/nvme0/nvme_ready.txt",
-            b"FipSOs v7.5 NVMe GPT FAT32 Volume OK\n",
-        );
-    }
-    let _ = flush_device_cache(BlockDeviceId::Nvme0n1);
 }

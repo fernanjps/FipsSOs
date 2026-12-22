@@ -76,6 +76,7 @@ fn rename_entry(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Resu
         return Err(-18); // -EXDEV
     }
 
+    if crate::fat32::read_only(&old_p) || crate::fat32::read_only(&new_p) { return Err(-30); }
     let old_fat_vol = crate::fat32::volume_index_for_path(&old_p);
     let new_fat_vol = crate::fat32::volume_index_for_path(&new_p);
     if old_fat_vol.is_some() || new_fat_vol.is_some() {

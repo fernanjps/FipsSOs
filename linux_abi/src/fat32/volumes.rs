@@ -9,9 +9,8 @@ use ostd::sync::{IoMutex, SpinLock, SpinLockGuard};
 use super::format;
 use super::partition::{self, Fat32Partition, PartitionScheme};
 
-pub const FAT32_MOUNT_POINT: &str = "/mnt/fat0";
-pub const NVME_MOUNT_POINT: &str = "/mnt/nvme0";
-pub const USB_MOUNT_POINT: &str = "/mnt/usb0";
+pub use super::paths::{FAT32_MOUNT_POINT, NVME_MOUNT_POINT, USB_MOUNT_POINT};
+pub(super) use super::paths::split_mount_path;
 
 /// Parámetros BPB calculados para un volumen FAT32 montado.
 #[derive(Debug, Clone, Copy)]
@@ -90,25 +89,6 @@ fn parse_bpb(partition: Fat32Partition) -> Result<Fat32Volume, &'static str> {
 }
 
 #[inline]
-pub(super) fn split_mount_path(vfs_path: &str) -> Option<(usize, &str)> {
-    if vfs_path == FAT32_MOUNT_POINT {
-        Some((0, ""))
-    } else if let Some(rel) = vfs_path.strip_prefix("/mnt/fat0/") {
-        Some((0, rel))
-    } else if vfs_path == NVME_MOUNT_POINT {
-        Some((1, ""))
-    } else if let Some(rel) = vfs_path.strip_prefix("/mnt/nvme0/") {
-        Some((1, rel))
-    } else if vfs_path == USB_MOUNT_POINT {
-        Some((2, ""))
-    } else if let Some(rel) = vfs_path.strip_prefix("/mnt/usb0/") {
-        Some((2, rel))
-    } else {
-        None
-    }
-}
-
-#[inline]
 pub fn is_fat32_path(vfs_path: &str) -> bool {
     split_mount_path(vfs_path).is_some()
 }
@@ -163,7 +143,7 @@ fn mount_fat32(boot_disk: Option<BlockDeviceId>) -> Option<Fat32Volume> {
     }
     let part = match boot_disk {
         Some(dev) => partition::detect_fat32_partition_on(dev),
-        None => partition::detect_fat32_partition(),
+        None => partition::detect_fat32_partition_on(BlockDeviceId::Sata0),
     };
     let Some(part) = part else {
         ostd::early_println!("[FAT32] Sin particion FAT32 valida en disco, omitiendo /mnt/fat0.");
@@ -205,11 +185,15 @@ pub fn mount_or_init(boot_disk: Option<BlockDeviceId>) -> Option<Fat32Volume> {
     if let Some(vol) = mount_fat32(boot_disk) {
         return Some(vol);
     }
-    if boot_disk.is_some() || !ostd::storage::is_storage_ready() || crate::diskfs::is_protected_mode() {
+    if boot_disk.is_some() || !crate::diskfs::fresh_sata() {
         return None;
     }
     match format::auto_format_fat32_at_lba2048() {
-        Ok(()) => mount_fat32(None),
+        Ok(()) => {
+            let vol = mount_fat32(None)?;
+            format::seed_default_files();
+            Some(vol)
+        }
         Err(reason) => {
             ostd::early_println!("[FAT32] Auto-inicializacion omitida: {}", reason);
             None
@@ -217,57 +201,31 @@ pub fn mount_or_init(boot_disk: Option<BlockDeviceId>) -> Option<Fat32Volume> {
     }
 }
 
-/// Inicializa/monta la partición GPT #1 del SSD PCIe NVMe en `/mnt/nvme0` de forma segura.
+/// Discovery must never provision an existing disk, even with rw_internal.
 pub fn mount_or_init_nvme_gpt() -> Option<Fat32Volume> {
-    if !ostd::storage::is_device_ready(BlockDeviceId::Nvme0n1) {
-        return None;
-    }
-    let part = match ostd::storage::gpt::find_partition(BlockDeviceId::Nvme0n1, 1) {
-        Some(existing) => existing,
-        None => match ostd::storage::gpt::init_gpt_single_partition_if_blank(BlockDeviceId::Nvme0n1) {
-            Ok(Some(created)) => created,
-            Ok(None) => {
-                ostd::early_println!("[FAT32] NVMe GPT omitido: disco no esta en blanco o sin particion 1");
-                return None;
-            }
-            Err(e) => {
-                ostd::early_println!("[FAT32] NVMe init GPT fallo: {}", e);
-                return None;
-            }
-        },
-    };
-    if let Err(e) = format::auto_format_nvme_gpt_fat32(&part) {
-        ostd::early_println!("[FAT32] NVMe GPT #{} omitido: {}", part.index, e);
-        return None;
-    }
-    let Some(fat_part) = partition::validate_fat32_candidate(
-        BlockDeviceId::Nvme0n1,
-        PartitionScheme::Gpt,
-        part.index,
-        part.start_lba,
-        part.total_sectors,
-    ) else {
-        ostd::early_println!("[FAT32] NVMe GPT #{}: VBR FAT32 no valido tras formateo", part.index);
-        return None;
-    };
-    let vol = match parse_bpb(fat_part) {
-        Ok(v) => v,
-        Err(e) => {
-            ostd::early_println!("[FAT32] NVMe GPT #{} BPB error: {}", part.index, e);
-            return None;
-        }
-    };
-    let mib = (vol.partition.total_sectors.saturating_mul(512)) / (1024 * 1024);
-    ostd::early_println!(
-        "[FAT32] Particion GPT NVMe #{} (LBA={}, {} MiB) montada en {}",
-        part.index,
-        vol.partition.start_lba,
-        mib,
-        NVME_MOUNT_POINT
-    );
-    ostd::fb_println!("[FAT32] GPT NVMe #{} montada en {} ({} MiB)", part.index, NVME_MOUNT_POINT, mib);
+    let part = partition::detect_fat32_partition_on(BlockDeviceId::Nvme0n1)?;
+    let vol = parse_bpb(part).ok()?;
+    ostd::early_println!("[FAT32] NVMe #{} (LBA={}) montada en {} ({})",
+        part.index, part.start_lba, NVME_MOUNT_POINT, mount_mode());
     FAT32_VOLUMES.lock()[1] = Some(vol);
     Some(vol)
+}
+
+fn mount_mode() -> &'static str {
+    if ostd::boot::internal_rw() { "rw" } else { "ro" }
+}
+
+pub fn mount_line(idx: usize) -> alloc::string::String {
+    let Some(vol) = volume_at(idx) else { return alloc::string::String::new() };
+    let p = vol.partition;
+    let (base, sep, mode) = match p.dev {
+        BlockDeviceId::Sata0 => ("/dev/sda", "", mount_mode()),
+        BlockDeviceId::Nvme0n1 => ("/dev/nvme0n1", "p", mount_mode()),
+        BlockDeviceId::Usb0 => ("/dev/usb0", "p", "rw"),
+    };
+    let suffix = if p.index == 0 { alloc::string::String::new() } else { alloc::format!("{}{}", sep, p.index) };
+    alloc::format!("{}{} {} vfat {} 0 0\n", base, suffix,
+        [FAT32_MOUNT_POINT, NVME_MOUNT_POINT, USB_MOUNT_POINT][idx], mode)
 }
 
 pub fn is_mounted() -> bool {
@@ -302,7 +260,9 @@ pub fn mount_usb_fat32() -> Option<Fat32Volume> {
     let total_usb = ostd::storage::device_total_sectors(BlockDeviceId::Usb0);
     let mut candidates = alloc::vec::Vec::new();
     for p in ostd::storage::gpt::list_partitions() {
-        if p.dev == BlockDeviceId::Usb0 && p.total_sectors >= 64 {
+        if p.dev == BlockDeviceId::Usb0 && p.total_sectors >= 64
+            && p.type_guid == ostd::storage::gpt::GUID_MS_BASIC_DATA
+        {
             candidates.push((
                 if p.is_gpt { PartitionScheme::Gpt } else { PartitionScheme::Mbr },
                 p.index,

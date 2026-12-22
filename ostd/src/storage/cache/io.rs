@@ -179,6 +179,7 @@ pub fn write_cached_sectors_batch(
     src: &[u8],
     write_through: bool,
 ) -> Result<(), &'static str> {
+    crate::storage::check_write(dev).map_err(|_| "EROFS")?;
     check_sector_io(dev, lba, sector_count, src.len())?;
     if sector_count == 0 {
         return Ok(());

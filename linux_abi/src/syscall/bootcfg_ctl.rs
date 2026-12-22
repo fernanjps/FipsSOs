@@ -50,9 +50,9 @@ static PERSIST: SpinLock<PersistState> = SpinLock::new(PersistState {
 
 /// Returns the active writable persistent config file path, if any persistent volume is mounted.
 pub fn active_persist_path() -> Option<&'static str> {
-    if crate::ext2::is_mounted() {
+    if crate::ext2::is_mounted() && !crate::ext2::is_read_only() {
         Some(PERSIST_PATHS[0])
-    } else if crate::fat32::is_mounted() {
+    } else if crate::fat32::is_mounted() && ostd::boot::internal_rw() {
         Some(PERSIST_PATHS[1])
     } else if crate::fat32::is_usb_mounted() {
         Some(PERSIST_PATHS[2])

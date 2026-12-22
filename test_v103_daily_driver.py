@@ -1,4 +1,4 @@
-"""v10.5.1 — exercise cyclic HDA and Gecko against a disposable copy of the v102 fixture."""
+"""v10.6.0 — exercise cyclic HDA and Gecko against a disposable copy of the v102 fixture."""
 import http.server
 import io
 import math
@@ -130,7 +130,7 @@ def check_audio_signal(path):
 
 def boot(disk, port, reopen=False, audio_path=None):
     ff.QMP_PORT = 4633
-    ff.SERIAL_LOG = os.path.join(ff.BUILD_DIR, "v1051_daily_reboot.log" if reopen else "v1051_daily_serial.log")
+    ff.SERIAL_LOG = os.path.join(ff.BUILD_DIR, "v106_daily_reboot.log" if reopen else "v106_daily_serial.log")
     v73.SERIAL_LOG = ff.SERIAL_LOG
     v73.QMP_PORT = ff.QMP_PORT
     v73.create_raw_disk(ff.SATA_IMG, 2048)
@@ -156,7 +156,7 @@ def boot(disk, port, reopen=False, audio_path=None):
             ff.assert_quarantine_zero(q, "after reopening")
             print("[PASS] profile, HTTP cookie and Downloads after reboot")
             return
-        assert "10.5.1-FipSOs" in cli("uname -a")
+        assert "10.6.0-FipSOs" in cli("uname -a")
         run = "/bin/docker run --wayland " + ROOT + " /bin/busybox "
         cpus = cli(run + "nproc")
         assert re.search(r"(?m)^\s*4\s*$", cpus), cpus

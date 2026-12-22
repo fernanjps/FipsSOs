@@ -8,13 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const BLOCK_SECTOR_SIZE: usize = 512;
 
-/// Logical identifier for an independent physical block device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockDeviceId {
-    Sata0,
-    Nvme0n1,
-    Usb0,
-}
+pub use super::policy::BlockDeviceId;
 
 /// Consolidated live snapshot of a physical block device.
 #[derive(Debug, Clone, Copy)]

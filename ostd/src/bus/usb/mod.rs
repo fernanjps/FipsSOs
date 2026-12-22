@@ -13,6 +13,7 @@ pub mod hid;
 pub mod hid_gamepad;
 pub mod msc;
 pub mod ohci;
+mod descriptors;
 pub mod xhci;
 pub mod xhci_enum;
 pub mod xhci_regs;
@@ -135,7 +136,7 @@ pub fn summary_text() -> String {
                 xhci_tel.hid_mouse_events
             ));
         } else if c.kind == UsbControllerKind::Xhci {
-            parts.push(format!("{} OFF: {} puertos", c.kind.as_str(), c.max_ports));
+            parts.push(format!("{} {}: {} puertos", c.kind.as_str(), if c.halted { "OFF" } else { "ON" }, c.max_ports));
         } else {
             parts.push(format!(
                 "{}: {} puertos ({} activos)",

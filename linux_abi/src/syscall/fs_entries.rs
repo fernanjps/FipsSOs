@@ -62,6 +62,7 @@ pub(super) fn create_dir_resolved(resolved: &str, mode: u64) -> i64 {
     if crate::ext2::split_ext2_path(resolved).is_some() && resolved != "/mnt/ext2" {
         return crate::ext2::mkdir(resolved, effective_mode as u16).map_or_else(|e| e, |()| 0);
     }
+    if crate::fat32::read_only(resolved) { return -30; }
     if crate::fat32::is_fat32_path(resolved)
         && resolved != "/mnt/fat0"
         && resolved != "/mnt/nvme0"
@@ -298,6 +299,7 @@ pub(super) fn unlink_resolved(resolved: &str) -> i64 {
         };
     }
 
+    if crate::fat32::read_only(resolved) { return -30; }
     if crate::fat32::is_fat32_path(resolved)
         && resolved != "/mnt/fat0"
         && resolved != "/mnt/nvme0"
@@ -367,6 +369,7 @@ pub(super) fn rmdir_resolved(resolved: &str) -> i64 {
         };
     }
 
+    if crate::fat32::read_only(resolved) { return -30; }
     if crate::fat32::is_fat32_path(resolved) {
         if let Err(e) = crate::fat32::rmdir(resolved) {
             if e.contains("no vacio") {

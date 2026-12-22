@@ -1,4 +1,5 @@
 pub mod acpi_tables;
+mod apic_ids;
 pub mod audio;
 pub mod entropy;
 pub mod exec_stack;

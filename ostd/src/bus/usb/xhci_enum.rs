@@ -8,40 +8,33 @@ use crate::mm::VirtAddr;
 use super::msc::{alloc_msc_dma, parse_msc_endpoints, MscDevice, MscEndpoints};
 use super::xhci_regs::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HidDeviceKind {
-    Keyboard,
-    Mouse,
-    Gamepad,
-}
+use super::descriptors::{parse_boot_endpoints, BootEndpoint};
+pub use super::descriptors::HidDeviceKind;
 
-impl HidDeviceKind {
-    pub const fn usage_id(self) -> u8 {
-        match self {
-            Self::Keyboard => 0x06,
-            Self::Mouse => 0x02,
-            Self::Gamepad => 0x05,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Keyboard => "Teclado USB HID",
-            Self::Mouse => "Raton USB HID",
-            Self::Gamepad => "Gamepad USB HID",
-        }
-    }
-}
-
-struct BootEndpoint {
-    configuration: u8,
-    interface: u8,
-    kind: HidDeviceKind,
-    is_boot: bool,
-    report_len: u16,
+pub struct HidPipe {
+    pub kind: HidDeviceKind,
     dci: u8,
     max_packet: u16,
-    interval: u8,
+    frame: VmFrame,
+    ring: ProducerRing,
+    pending: Option<u64>,
+    pub prev_kbd_keys: [u8; 6],
+    pub prev_kbd_mod: u8,
+    pub super_combo_used: bool,
+    pub caps_lock: bool,
+    pub num_lock: bool,
+}
+
+impl HidPipe {
+    fn new(ep: BootEndpoint, limit: u64) -> Result<Self, &'static str> {
+        let frame = VmFrame::allocate_below(limit).map_err(|_| "sin DMA para HID")?;
+        let ring = ProducerRing::new(frame.vaddr(), frame.paddr(), EP_RING_USABLE);
+        Ok(Self {
+            kind: ep.kind, dci: ep.dci, max_packet: ep.max_packet, frame, ring, pending: None,
+            prev_kbd_keys: [0; 6], prev_kbd_mod: 0, super_combo_used: false,
+            caps_lock: false, num_lock: true,
+        })
+    }
 }
 
 pub struct XhciHidSlot {
@@ -51,15 +44,8 @@ pub struct XhciHidSlot {
     input: VmFrame,
     buffers: VmFrame,
     ep0: ProducerRing,
-    interrupt: ProducerRing,
-    endpoint: Option<BootEndpoint>,
-    pending_trb: Option<u64>,
+    pub(super) pipes: Vec<HidPipe>,
     pub retiring: bool,
-    pub prev_kbd_keys: [u8; 6],
-    pub prev_kbd_mod: u8,
-    pub super_combo_used: bool,
-    pub caps_lock: bool,
-    pub num_lock: bool,
 }
 
 impl XhciHidSlot {
@@ -69,41 +55,36 @@ impl XhciHidSlot {
         let output = alloc()?;
         let input = alloc()?;
         let buffers = alloc()?;
-        // Two transfer segments and the data buffer are inside one aligned 4 KiB page.
+        // EP0 and the descriptor buffer are inside one aligned 4 KiB page.
         let ep0 = ProducerRing::new(buffers.vaddr(), buffers.paddr(), EP_RING_USABLE);
-        let interrupt = ProducerRing::new(buffers.vaddr() + 0x400, buffers.paddr() + 0x400, EP_RING_USABLE);
         Ok(Self {
-            slot_id: 0, port_num: port, output, input, buffers, ep0, interrupt,
-            endpoint: None, pending_trb: None, retiring: false,
-            prev_kbd_keys: [0; 6], prev_kbd_mod: 0, super_combo_used: false,
-            caps_lock: false, num_lock: true,
+            slot_id: 0, port_num: port, output, input, buffers, ep0,
+            pipes: Vec::new(), retiring: false,
         })
     }
 
     fn data_phys(&self) -> u64 { self.buffers.paddr() + 0x800 }
     fn data_virt(&self) -> VirtAddr { self.buffers.vaddr() + 0x800 }
-    pub(super) fn kind(&self) -> Option<HidDeviceKind> { self.endpoint.as_ref().map(|ep| ep.kind) }
-
-    pub(super) unsafe fn arm(&mut self, dbbase: VirtAddr) {
-        let Some(ep) = &self.endpoint else { return; };
-        if self.retiring || self.pending_trb.is_some() {
-            return;
-        }
-        let dci = ep.dci;
-        let max_packet = ep.max_packet;
-        let trb = self.interrupt.push(self.data_phys(), u32::from(max_packet),
-            (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2));
-        self.pending_trb = Some(trb);
-        ring_doorbell(dbbase, self.slot_id, u32::from(dci));
+    pub(super) fn has(&self, kind: HidDeviceKind) -> bool {
+        self.pipes.iter().any(|pipe| pipe.kind == kind)
     }
 
-    /// Accepts only the completion of the currently armed interrupt IN TRB.
-    pub(super) unsafe fn finish_report(&mut self, event: &Event, out: &mut [u8; 64]) -> Option<usize> {
-        let ep = self.endpoint.as_ref()?;
-        if self.retiring || event.endpoint() != ep.dci || self.pending_trb != Some(event.parameter) {
-            return None;
+    pub(super) unsafe fn arm(&mut self, dbbase: VirtAddr) {
+        if self.retiring { return; }
+        for ep in &mut self.pipes {
+            if ep.pending.is_some() { continue; }
+            ep.pending = Some(ep.ring.push(ep.frame.paddr() + 0x400, u32::from(ep.max_packet),
+                (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2)));
+            ring_doorbell(dbbase, self.slot_id, u32::from(ep.dci));
         }
-        self.pending_trb = None;
+    }
+
+    pub(super) unsafe fn finish_report(&mut self, event: &Event, out: &mut [u8; 64]) -> Option<(usize, usize)> {
+        if self.retiring { return None; }
+        let idx = self.pipes.iter().position(|ep|
+            ep.dci == event.endpoint() && ep.pending == Some(event.parameter))?;
+        let ep = &mut self.pipes[idx];
+        ep.pending = None;
         let residual = (event.status & 0x00ff_ffff) as usize;
         if !matches!(event.code(), COMP_SUCCESS | COMP_SHORT_PACKET) || residual > usize::from(ep.max_packet) {
             self.retiring = true;
@@ -112,8 +93,8 @@ impl XhciHidSlot {
         let len = usize::from(ep.max_packet) - residual;
         if len > out.len() { self.retiring = true; return None; }
         fence(Ordering::Acquire);
-        core::ptr::copy_nonoverlapping(self.data_virt() as *const u8, out.as_mut_ptr(), len);
-        Some(len)
+        core::ptr::copy_nonoverlapping((ep.frame.vaddr() + 0x400) as *const u8, out.as_mut_ptr(), len);
+        Some((idx, len))
     }
 }
 
@@ -262,76 +243,6 @@ unsafe fn control(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, setup: u64, dat
     Ok(())
 }
 
-fn parse_boot_endpoint(buf: &[u8]) -> Option<BootEndpoint> {
-    if buf.len() < 9 || buf[0] < 9 || buf[1] != 2 || buf[5] == 0 {
-        return None;
-    }
-    let mut i = 0;
-    let mut interface: Option<(u8, HidDeviceKind, bool)> = None;
-    let mut gamepad_fallback: Option<BootEndpoint> = None;
-    let mut report_len = 0;
-    while i + 2 <= buf.len() {
-        let len = usize::from(buf[i]);
-        if len < 2 || i + len > buf.len() {
-            break;
-        }
-        match buf[i + 1] {
-            4 => {
-                interface = None;
-                report_len = 0;
-                if len >= 9 && buf[i + 3] == 0 && buf[i + 5] == 3 {
-                    if buf[i + 6] == 1 {
-                        interface = match buf[i + 7] {
-                            1 => Some((buf[i + 2], HidDeviceKind::Keyboard, true)),
-                            2 => Some((buf[i + 2], HidDeviceKind::Mouse, true)),
-                            _ => None,
-                        };
-                    } else if buf[i + 6] == 0 && buf[i + 7] == 0 {
-                        interface = Some((buf[i + 2], HidDeviceKind::Gamepad, false));
-                    }
-                }
-            }
-            0x21 if len >= 6 => {
-                let entries = usize::from(buf[i + 5]);
-                if entries <= (len - 6) / 3 {
-                    for entry in buf[i + 6..i + 6 + entries * 3].chunks_exact(3) {
-                        if entry[0] == 0x22 { report_len = u16::from_le_bytes([entry[1], entry[2]]); }
-                    }
-                }
-            }
-            5 if len >= 7 => {
-                if let Some((iface, kind, is_boot)) = interface {
-                    let address = buf[i + 2];
-                    let number = address & 0xf;
-                    let max_packet = u16::from_le_bytes([buf[i + 4], buf[i + 5]]) & 0x7ff;
-                    let min = match kind {
-                        HidDeviceKind::Keyboard => 8,
-                        HidDeviceKind::Mouse => 3,
-                        HidDeviceKind::Gamepad => 4,
-                    };
-                    if address & 0x80 != 0 && number != 0 && buf[i + 3] & 3 == 3
-                        && (min..=64).contains(&max_packet) && buf[i + 6] != 0
-                        && (is_boot || (1..=2048).contains(&report_len))
-                    {
-                        let ep = BootEndpoint {
-                            configuration: buf[5], interface: iface, kind, is_boot, report_len,
-                            dci: number * 2 + 1, max_packet, interval: buf[i + 6],
-                        };
-                        if is_boot {
-                            return Some(ep);
-                        } else if gamepad_fallback.is_none() {
-                            gamepad_fallback = Some(ep);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += len;
-    }
-    gamepad_fallback
-}
-
 unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u8) -> Result<Option<MscEndpoints>, &'static str> {
     let cs = ctx.ctx_size as u64;
     let input = slot.input.vaddr();
@@ -372,44 +283,58 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
     control(ctx, slot, (u64::from(total) << 48) | 0x0200_0680, total)?;
     fence(Ordering::Acquire);
     let descriptor = core::slice::from_raw_parts(slot.data_virt() as *const u8, usize::from(total));
-    if let Some(endpoint) = parse_boot_endpoint(descriptor) {
+    let endpoints = parse_boot_endpoints(descriptor);
+    if let Some(endpoint) = endpoints.first() {
+        slot.pipes.try_reserve_exact(endpoints.len()).map_err(|_| "sin memoria HID")?;
         control(ctx, slot, (u64::from(endpoint.configuration) << 16) | 0x0900, 0)?;
-        if endpoint.is_boot {
-            control(ctx, slot, (u64::from(endpoint.interface) << 32) | 0x0b21, 0)?;
+        for endpoint in &endpoints {
+            let mut boot = endpoint.is_boot;
+            let mouse = endpoint.kind == HidDeviceKind::Mouse;
+            if !boot || (mouse && endpoint.max_packet >= 4 && (1..=2048).contains(&endpoint.report_len)) {
+                let setup = (u64::from(endpoint.report_len) << 48) | (u64::from(endpoint.interface) << 32) | 0x2200_0681;
+                control(ctx, slot, setup, endpoint.report_len)?;
+                fence(Ordering::Acquire);
+                let report = core::slice::from_raw_parts(slot.data_virt() as *const u8, usize::from(endpoint.report_len));
+                if mouse {
+                    boot = !super::descriptors::wheel_layout(report);
+                } else if !super::hid_gamepad::is_gamepad_report_descriptor(report) {
+                    return Err("HID sin uso de gamepad o joystick");
+                }
+            }
+            if boot {
+                control(ctx, slot, (u64::from(endpoint.interface) << 32) | 0x0b21, 0)?;
+            }
+            slot.pipes.push(HidPipe::new(*endpoint, ctx.dma_limit)?);
         }
-        if endpoint.kind == HidDeviceKind::Gamepad {
-            let setup = (u64::from(endpoint.report_len) << 48) | (u64::from(endpoint.interface) << 32) | 0x2200_0681;
-            control(ctx, slot, setup, endpoint.report_len)?;
-            fence(Ordering::Acquire);
-            let report = core::slice::from_raw_parts(slot.data_virt() as *const u8, usize::from(endpoint.report_len));
-            if !super::hid_gamepad::is_gamepad_report_descriptor(report) { return Err("HID sin uso de gamepad o joystick"); }
-        }
-
         core::ptr::write_bytes(input as *mut u8, 0, slot.input.size_bytes());
-        core::ptr::write_volatile((input + 4) as *mut u32, 1 | (1 << endpoint.dci));
+        let mask = endpoints.iter().fold(1u32, |mask, ep| mask | (1 << ep.dci));
+        core::ptr::write_volatile((input + 4) as *mut u32, mask);
         fence(Ordering::Acquire);
         core::ptr::copy_nonoverlapping(slot.output.vaddr() as *const u8, slot_ctx as *mut u8, ctx.ctx_size);
         let dw0 = core::ptr::read_volatile(slot_ctx as *const u32);
-        core::ptr::write_volatile(slot_ctx as *mut u32, (dw0 & !(0x1f << 27)) | (u32::from(endpoint.dci) << 27));
-        let interval = if speed >= 3 {
-            u32::from(endpoint.interval.clamp(1, 16) - 1)
-        } else {
-            (u32::from(endpoint.interval) * 8).ilog2().min(10)
-        };
-        let ep = input + (u64::from(endpoint.dci) + 1) * cs;
-        let mps = u32::from(endpoint.max_packet);
-        core::ptr::write_volatile(ep as *mut u32, interval << 16);
-        core::ptr::write_volatile((ep + 4) as *mut u32, (3 << 1) | (7 << 3) | (mps << 16));
-        write_mmio_u64(ep + 8, (slot.buffers.paddr() + 0x400) | 1);
-        core::ptr::write_volatile((ep + 16) as *mut u32, mps | (mps << 16));
+        core::ptr::write_volatile(slot_ctx as *mut u32, (dw0 & !(0x1f << 27)) | ((31 - mask.leading_zeros()) << 27));
+        for (endpoint, pipe) in endpoints.iter().zip(&slot.pipes) {
+            let interval = if speed >= 3 {
+                u32::from(endpoint.interval.clamp(1, 16) - 1)
+            } else {
+                (u32::from(endpoint.interval) * 8).ilog2().min(10)
+            };
+            let ep = input + (u64::from(endpoint.dci) + 1) * cs;
+            let mps = u32::from(endpoint.max_packet);
+            core::ptr::write_volatile(ep as *mut u32, interval << 16);
+            core::ptr::write_volatile((ep + 4) as *mut u32, (3 << 1) | (7 << 3) | (mps << 16));
+            write_mmio_u64(ep + 8, pipe.ring.dequeue_ptr());
+            core::ptr::write_volatile((ep + 16) as *mut u32, mps | (mps << 16));
+        }
         ctx.command(slot.input.paddr(), TRB_TYPE_CONFIGURE_ENDPOINT, slot.slot_id)?;
-        if endpoint.kind == HidDeviceKind::Gamepad { super::hid_gamepad::set_connected(true); }
-        crate::early_println!(
-            "[ostd::bus::xhci::hid] Puerto {} -> Slot {} (Speed={}) enumerado: {} (Usage={:#04x}, DCI={}, MaxPkt={})",
-            slot.port_num, slot.slot_id, speed, endpoint.kind.label(), endpoint.kind.usage_id(),
-            endpoint.dci, endpoint.max_packet
-        );
-        slot.endpoint = Some(endpoint);
+        for endpoint in endpoints {
+            if endpoint.kind == HidDeviceKind::Gamepad { super::hid_gamepad::set_connected(true); }
+            crate::early_println!(
+                "[ostd::bus::xhci::hid] Puerto {} -> Slot {} (Speed={}) enumerado: {} (Usage={:#04x}, DCI={}, MaxPkt={})",
+                slot.port_num, slot.slot_id, speed, endpoint.kind.label(), endpoint.kind.usage_id(),
+                endpoint.dci, endpoint.max_packet
+            );
+        }
         return Ok(None);
     }
 
@@ -492,7 +417,7 @@ pub(super) unsafe fn enumerate_port(
             slots.push(slot);
             Ok(())
         }
-        Ok(Some(msc_ep)) if msc_slot.is_none() => {
+        Ok(Some(msc_ep)) if msc_slot.is_none() && !super::msc::is_msc_ready() => {
             let (bulk_frame, dma) = match alloc_msc_dma(ctx.dma_limit) {
                 Ok(dma) => dma,
                 Err(error) => {

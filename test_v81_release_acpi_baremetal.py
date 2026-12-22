@@ -2,7 +2,7 @@
 """
 FipSOs v8.1.1 End-to-End Verification Suite (`PROFILE=release`):
   1. Boots the `PROFILE=release` hybrid image in QEMU with xHCI HID + USB Mass Storage + e1000e hostfwd.
-  2. Verifies `uname -a == 8.1.1-FipSOs`, `r8169_self_test` (7/7 covering RTL8168 + RTL8125),
+  2. Verifies `uname -a == 8.1.1-FipSOs`, `r8169_self_test` (10/10 covering RTL8168 + RTL8125),
      `bot_self_test` (5/5 covering USB BOT Phase Error recovery), thermal telemetry (`N/A (VM Hypervisor)`),
      and `webpanel` open/close with `UsedFr delta = +0 frames`.
   3. Rejects invalid reboot arguments and valid power requests from a GUI-only process.
@@ -27,8 +27,8 @@ REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 SATA_DISK = os.path.join(REPO_DIR, "build", "v81_test_sata.img")
 USB_DISK = os.path.join(REPO_DIR, "build", "v81_usb_stick.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v811_v81_serial.log")
-QEMU_LOG = os.path.join(REPO_DIR, "build", "v811_v81_qemu.log")
+SERIAL_LOG = os.path.join(REPO_DIR, "build", "v106_v81_serial.log")
+QEMU_LOG = os.path.join(REPO_DIR, "build", "v106_v81_qemu.log")
 MINIMUM_VERSION = (8, 1, 0)
 BANNER_VERSION_PATTERN = r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))? Framekernel"
 UNAME_VERSION_PATTERN = r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b"
@@ -175,17 +175,17 @@ def main() -> int:
         assert _version_at_least(uname_output, UNAME_VERSION_PATTERN, MINIMUM_VERSION), uname_output
         print(f"[v8.1] uname -a PASS: {uname_output.strip()}")
 
-        # 2. Verify /sys/fipsos/hwmon reports r8169_self_test=PASS 7/7, bot_self_test=PASS 5/5, and thermal label
+        # 2. Verify /sys/fipsos/hwmon reports r8169_self_test=PASS 10/10, bot_self_test=PASS 5/5, and thermal label
         pos = len(read_log())
         qmp.send_text("cat /sys/fipsos/hwmon\n")
         time.sleep(0.6)
         qmp.send_text("echo V81_HW_END\n")
         end_pos = wait_log("V81_HW_END", timeout=15.0, start_pos=pos)
         hw = read_log()[pos:end_pos]
-        assert "r8169_self_test=PASS 7/7" in hw, f"r8169_self_test 7/7 missing in hwmon:\n{hw}"
+        assert "r8169_self_test=PASS 10/10" in hw, f"r8169_self_test 10/10 missing in hwmon:\n{hw}"
         assert "bot_self_test=PASS 5/5" in hw, f"bot_self_test 5/5 missing in hwmon:\n{hw}"
         assert "N/A (VM Hypervisor)" in hw, f"Thermal VM label missing in hwmon:\n{hw}"
-        print("[v8.1] hwmon PASS: r8169_self_test=PASS 7/7, bot_self_test=PASS 5/5, thermal=N/A (VM Hypervisor).")
+        print("[v8.1] hwmon PASS: r8169_self_test=PASS 10/10, bot_self_test=PASS 5/5, thermal=N/A (VM Hypervisor).")
 
         pos = len(read_log())
         qmp.send_text("/bin/v77_caps_probe.elf --power-caps\n")
@@ -219,7 +219,7 @@ def main() -> int:
         ), js
         assert js["thermal"]["label"] == "N/A (VM Hypervisor)", js["thermal"]
         drv = js["drivers"]
-        assert drv["r8169_self_test"] == {"passed": True, "checks": 7, "total": 7}, drv
+        assert drv["r8169_self_test"] == {"passed": True, "checks": 10, "total": 10}, drv
         assert drv["bot_self_test"] == {"passed": True, "checks": 5, "total": 5}, drv
         assert drv["usb_msc"]["mounted"] is True and drv["usb_msc"]["mount_point"] == "/mnt/usb0", drv
 
@@ -229,7 +229,7 @@ def main() -> int:
         for body in (b'{"action":"invalid"}', b'{"action":"poweroff","action":"reboot"}'):
             st_bad, _ = http_req(host_port, "POST", "/api/power", auth, body=body)
             assert st_bad == 400, f"Expected 400 on invalid /api/power action, got {st_bad}"
-        print("[v8.1] API PASS: /api/status (r8169 7/7, bot 5/5, thermal) & /api/power auth/validation verified.")
+        print("[v8.1] API PASS: /api/status (r8169 10/10, bot 5/5, thermal) & /api/power auth/validation verified.")
 
         pos = len(read_log())
         qmp.send_text("webpanel stop\n")

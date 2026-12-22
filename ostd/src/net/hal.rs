@@ -52,6 +52,7 @@ impl ActiveNic {
 
         let mut gbe = R8169Controller::uninitialized();
         if gbe.init_hardware() {
+            PENDING_GBE.store(0, Ordering::Release);
             *self = Self::R8169(gbe);
             ACTIVE_KIND.store(ACTIVE_R8169, Ordering::Release);
             return true;
@@ -181,7 +182,7 @@ pub fn active_driver_name() -> &'static str {
     }
 }
 
-/// Returns the identified RTL8125 that is deferred until its register layout is supported.
+/// Returns a detected Realtek NIC that was not selected or failed to initialize.
 pub fn pending_realtek_gbe() -> Option<(u16, &'static str)> {
     let device = PENDING_GBE.load(Ordering::Acquire);
     crate::bus::pcie::realtek_gbe_pending_label(0x10ec, device).map(|label| (device, label))

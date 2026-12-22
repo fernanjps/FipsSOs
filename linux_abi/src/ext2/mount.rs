@@ -10,7 +10,7 @@ use ::alloc::vec::Vec;
 use ostd::storage::{read_device_sectors_cached, BlockDeviceId, BLOCK_SECTOR_SIZE};
 
 use super::superblock::{
-    mkfs_ext2, read_block, Ext2Fs, Ext2GroupDesc, Ext2PartSpan, Ext2Superblock, EXT2_MAGIC,
+    read_block, Ext2Fs, Ext2GroupDesc, Ext2PartSpan, Ext2Superblock, EXT2_MAGIC,
     EXT2_VALID_FS,
 };
 use super::{EXT2_FS, EXT2_MOUNT_POINT};
@@ -76,27 +76,13 @@ pub(super) fn try_mount_span(span: Ext2PartSpan) -> Result<Ext2Fs, &'static str>
         }
     }
 
-    let read_only = sb.has_unsupported_ro_compat();
+    let read_only = sb.has_unsupported_ro_compat() || ostd::storage::check_write(span.dev).is_err();
     Ok(Ext2Fs {
         span,
         sb,
         groups,
         read_only,
     })
-}
-
-fn is_blank_sector_pair(span: &Ext2PartSpan) -> bool {
-    let mut s = [0u8; BLOCK_SECTOR_SIZE];
-    for rel in [0u64, 2u64, 3u64] {
-        let Ok(lba) = span.sector_lba(rel, 1) else { return false };
-        if read_device_sectors_cached(span.dev, lba, 1, &mut s).is_err() {
-            return false;
-        }
-        if !s.iter().all(|&b| b == 0) {
-            return false;
-        }
-    }
-    true
 }
 
 pub(super) fn part_dev_path(dev: BlockDeviceId, index: u8) -> String {
@@ -107,101 +93,17 @@ pub(super) fn part_dev_path(dev: BlockDeviceId, index: u8) -> String {
     }
 }
 
-fn try_mount_or_format_part(part: ostd::storage::gpt::BlockPartition, allow_mkfs: bool) -> Option<Ext2Fs> {
-    let span = Ext2PartSpan {
-        dev: part.dev,
-        part_index: part.index,
-        start_lba: part.start_lba,
-        total_sectors: part.total_sectors,
-    };
-    let dev_path = part_dev_path(part.dev, part.index);
-    match try_mount_span(span) {
-        Ok(existing) => {
-            ostd::early_println!(
-                "[ext2] Superbloque existente 0x{:04X} detectado en {} (groups={}, ro_compat={:#x})",
-                existing.sb.s_magic,
-                dev_path,
-                existing.groups.len(),
-                existing.sb.s_feature_ro_compat
-            );
-            Some(existing)
-        }
-        Err(_) if allow_mkfs => {
-            if !is_blank_sector_pair(&span) {
-                ostd::early_println!(
-                    "[ext2] Particion {} contiene datos no-ext2: formateo omitido",
-                    dev_path
-                );
-                return None;
-            }
-            if let Err(e) = mkfs_ext2(&span) {
-                ostd::early_println!("[ext2] mkfs_ext2 error en {}: {}", dev_path, e);
-                return None;
-            }
-            match try_mount_span(span) {
-                Ok(created) => Some(created),
-                Err(e) => {
-                    ostd::early_println!("[ext2] Fallo al montar {} tras mkfs_ext2: {}", dev_path, e);
-                    None
-                }
-            }
-        }
-        Err(_) => None,
-    }
-}
-
-/// Initializes/mounts a Linux `ext2` partition (GPT or MBR) from PCIe NVMe or SATA AHCI at `/mnt/ext2`.
+/// Only Linux filesystem GUIDs (including MBR 0x83) are eligible. Discovery
+/// never calls mkfs or edits the GPT, even on a failed or short read.
 pub fn init_ext2_mount(boot_disk: Option<BlockDeviceId>) -> bool {
-    let all_parts = ostd::storage::gpt::list_partitions();
-    let mut mounted: Option<Ext2Fs> = None;
-
-    'outer: for dev in [BlockDeviceId::Nvme0n1, BlockDeviceId::Sata0] {
-        if boot_disk.is_some_and(|boot| boot != dev) || !ostd::storage::is_device_ready(dev) {
-            continue;
-        }
-        for part in all_parts
-            .iter()
-            .copied()
-            .filter(|p| p.dev == dev && p.type_guid == ostd::storage::gpt::GUID_LINUX_FS)
-        {
-            if let Some(fs) = try_mount_or_format_part(part, boot_disk.is_none()) {
-                mounted = Some(fs);
-                break 'outer;
-            }
-        }
-    }
-
-    if mounted.is_none() && boot_disk.is_none() {
-        'probe: for dev in [BlockDeviceId::Nvme0n1, BlockDeviceId::Sata0] {
-            if !ostd::storage::is_device_ready(dev) {
-                continue;
-            }
-            for part in all_parts
-                .iter()
-                .copied()
-                .filter(|p| p.dev == dev && p.type_guid != ostd::storage::gpt::GUID_LINUX_FS)
-            {
-                if let Some(fs) = try_mount_or_format_part(part, false) {
-                    mounted = Some(fs);
-                    break 'probe;
-                }
-            }
-        }
-    }
-
-    if mounted.is_none() && boot_disk.is_none() {
-        for dev in [BlockDeviceId::Nvme0n1, BlockDeviceId::Sata0] {
-            if !ostd::storage::is_device_ready(dev) {
-                continue;
-            }
-            if let Ok(Some(part)) = ostd::storage::gpt::ensure_linux_fs_partition(dev) {
-                if let Some(fs) = try_mount_or_format_part(part, true) {
-                    mounted = Some(fs);
-                    break;
-                }
-            }
-        }
-    }
+    let parts = ostd::storage::gpt::list_partitions();
+    let mounted = ostd::storage::policy::find_linux_fs(&parts, boot_disk, |part| {
+        if !ostd::storage::is_device_ready(part.dev) { return None; }
+        try_mount_span(Ext2PartSpan {
+            dev: part.dev, part_index: part.index,
+            start_lba: part.start_lba, total_sectors: part.total_sectors,
+        }).ok()
+    });
 
     let Some(fs) = mounted else {
         return false;
@@ -221,7 +123,7 @@ pub fn init_ext2_mount(boot_disk: Option<BlockDeviceId>) -> bool {
     };
     let mode_str = if fs.read_only {
         ostd::early_println!(
-            "[ext2] AVISO: s_feature_ro_compat={:#x} no soportado para escritura -> montado SOLO LECTURA (RO)",
+            "[ext2] Solo lectura por politica o compatibilidad (ro_compat={:#x})",
             fs.sb.s_feature_ro_compat
         );
         "RO"

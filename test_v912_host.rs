@@ -57,7 +57,11 @@ mod test_v9121_dhcp;
 #[path = "ostd/src/net/dhcp/lease.rs"]
 mod dhcp_lease;
 
+#[path = "ostd/src/bus/usb/descriptors.rs"]
+pub mod descriptors;
+
 pub mod xhci_enum {
+    pub type HidPipe = XhciHidSlot;
     #[derive(Default)]
     pub struct XhciHidSlot {
         pub prev_kbd_mod: u8,

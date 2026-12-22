@@ -250,41 +250,24 @@ pub(crate) unsafe fn clear_irq_pending(opbase: VirtAddr, ir0: VirtAddr) {
 
 /// Performs xHCI BIOS-to-OS Legacy Support Handoff via Extended Capabilities (`xECP` in BAR0).
 pub(crate) fn perform_bios_handoff(capbase: u64, xecp_dwords: u16, mmio_size: usize) -> bool {
-    if xecp_dwords == 0 {
-        return true;
+    use super::descriptors::{legacy_offset, disable_smi, BIOS_OWNED, OS_OWNED};
+    let read = |offset: usize| unsafe {
+        core::ptr::read_volatile((capbase + offset as u64) as *const u32)
+    };
+    let off = match legacy_offset(xecp_dwords, mmio_size, read) {
+        Ok(None) => return true,
+        Ok(Some(off)) => off,
+        Err(()) => return false,
+    };
+    // Write only the OS semaphore byte. Firmware concurrently owns byte 2.
+    unsafe { core::ptr::write_volatile((capbase + off as u64 + 3) as *mut u8, 1); }
+    let deadline = crate::time::tsc_deadline_ms(1000);
+    while read(off) & (BIOS_OWNED | OS_OWNED) != OS_OWNED {
+        if crate::time::tsc_expired(deadline) { return false; }
+        core::hint::spin_loop();
     }
-    let mut rel_offset = (xecp_dwords as usize) * 4;
-    for _ in 0..256 {
-        if rel_offset + 8 > mmio_size {
-            return false;
-        }
-        let cap_addr = capbase + (rel_offset as u64);
-        let cap_dword = unsafe { core::ptr::read_volatile(cap_addr as *const u32) };
-        let cap_id = (cap_dword & 0xFF) as u8;
-        let next_dwords = ((cap_dword >> 8) & 0xFF) as usize;
-        if cap_id == 1 {
-            unsafe {
-                core::ptr::write_volatile(cap_addr as *mut u32, cap_dword | (1 << 24));
-                let ho_deadline = crate::time::tsc_deadline_ms(1_000);
-                while !crate::time::tsc_expired(ho_deadline) {
-                    if (core::ptr::read_volatile(cap_addr as *const u32) & (1 << 16)) == 0 {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
-                if core::ptr::read_volatile(cap_addr as *const u32) & (1 << 16) != 0 {
-                    return false;
-                }
-                // Disable legacy SMI sources and acknowledge their W1C status bits.
-                let ctlsts = core::ptr::read_volatile((cap_addr + 4) as *const u32);
-                core::ptr::write_volatile((cap_addr + 4) as *mut u32, ctlsts & 0xE01F_0000);
-            }
-            return true;
-        }
-        if next_dwords == 0 {
-            return true;
-        }
-        rel_offset = rel_offset.saturating_add(next_dwords * 4);
+    unsafe {
+        core::ptr::write_volatile((capbase + off as u64 + 4) as *mut u32, disable_smi(read(off + 4)));
     }
-    false
+    read(off + 4) & 0xe011 == 0
 }

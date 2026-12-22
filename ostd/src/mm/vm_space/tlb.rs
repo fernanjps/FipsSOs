@@ -150,9 +150,17 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
         GENERATION.store(req_gen, Ordering::SeqCst);
         ACKS[cpu].fetch_max(req_gen, Ordering::Release);
 
-        if !crate::arch::x86_64::smp::send_ipi_all_excluding_self(
-            crate::arch::x86_64::irq::TLB_SHOOTDOWN_VECTOR as u8,
-        ) {
+        let vector = crate::arch::x86_64::irq::TLB_SHOOTDOWN_VECTOR as u8;
+        // A filtered shootdown must use the same dense CPU mask as ACKS.
+        // Never broadcast into parked firmware CPUs outside the online set.
+        let all_running = crate::arch::x86_64::smp::all_running();
+        let sent = if targets == all_remote && all_running {
+            crate::arch::x86_64::smp::send_ipi_all_excluding_self(vector)
+        } else {
+            (0..MAX_CPUS).filter(|&i| targets & (1u64 << i) != 0)
+                .all(|i| crate::arch::x86_64::smp::send_ipi_to_cpu(i, vector))
+        };
+        if !sent {
             return shootdown_failed();
         }
         TOTAL_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);

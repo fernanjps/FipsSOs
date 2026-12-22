@@ -565,6 +565,7 @@ pub fn read_sectors(lba: u64, sector_count: usize, dst: &mut [u8]) -> Result<(),
 }
 
 pub fn write_sectors(lba: u64, sector_count: usize, src: &[u8]) -> Result<(), &'static str> {
+    if !crate::boot::internal_rw() { return Err("EROFS"); }
     transfer_sectors_internal(lba, sector_count, None, Some(src))
 }
 

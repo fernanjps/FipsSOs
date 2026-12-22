@@ -1,10 +1,10 @@
 //! Realtek `r8169` / `RTL8125` (2.5GbE) Register Maps, 64-Bit Descriptors & Self-Test (`ostd::net::r8169_regs`).
 
-use core::sync::atomic::{fence, Ordering};
-use crate::bus::pcie::{decode_mmio_bar, r8169_legacy_device, realtek_gbe_pending_label};
+use crate::bus::realtek_ids::{r8169_legacy_device, realtek_gbe_pending_label};
+use crate::bus::pcie_ids::decode_bar;
 
-pub const R8169_MMIO_SIZE: usize = 0x1000;
-pub const RING_LEN: usize = 32;
+pub const R8169_MMIO_SIZE: usize = 0x100;
+pub const RING_LEN: usize = 128;
 pub const PKT_STRIDE: usize = 2048;
 pub const RING_ALIGNMENT: u64 = 256;
 
@@ -47,11 +47,14 @@ pub const DESC_LEN_MASK: u32 = 0x3FFF;
 pub enum R8169Variant {
     Legacy8168,
     Rtl8125,
+    Rtl8126,
 }
 
 impl R8169Variant {
     pub const fn from_device_id(device_id: u16) -> Self {
-        if device_id == 0x8125 {
+        if device_id == 0x8126 {
+            Self::Rtl8126
+        } else if device_id == 0x8125 {
             Self::Rtl8125
         } else {
             Self::Legacy8168
@@ -61,6 +64,7 @@ impl R8169Variant {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Legacy8168 => "r8169-gbe",
+            Self::Rtl8126 => "rtl8126-5gbe",
             Self::Rtl8125 => "rtl8125-2.5gbe",
         }
     }
@@ -88,7 +92,7 @@ impl R8169RegMap {
                 isr_32bit: false,
                 phy_2500_mask: 0,
             },
-            R8169Variant::Rtl8125 => Self {
+            R8169Variant::Rtl8125 | R8169Variant::Rtl8126 => Self {
                 tx_poll: 0x90,
                 tx_poll_npq: 1 << 0,
                 imr: 0x38,
@@ -143,15 +147,6 @@ pub const fn ring_aligned(phys: u64) -> bool {
     phys & (RING_ALIGNMENT - 1) == 0
 }
 
-/// Publishes OWN only after buffer address, length metadata, and payload are visible to DMA.
-pub unsafe fn publish_desc(ptr: *mut R8169Desc, desc: R8169Desc) {
-    core::ptr::write_volatile(&raw mut (*ptr).opts2, desc.opts2);
-    core::ptr::write_volatile(&raw mut (*ptr).addr_lo, desc.addr_lo);
-    core::ptr::write_volatile(&raw mut (*ptr).addr_hi, desc.addr_hi);
-    fence(Ordering::Release);
-    core::ptr::write_volatile(&raw mut (*ptr).opts1, desc.opts1);
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct R8169SelfTestReport {
     pub passed: bool,
@@ -159,13 +154,25 @@ pub struct R8169SelfTestReport {
     pub checks_total: u8,
 }
 
+const _: () = assert!(RING_LEN * core::mem::size_of::<R8169Desc>() <= 4096);
+
+/// Single complete frame with FCS, no RxRES, RxRUNT or CRC failure.
+pub fn payload_len(opts: u32, capacity: usize) -> Option<usize> {
+    let len = (opts & DESC_LEN_MASK) as usize;
+    if opts & (DESC_OWN | DESC_FS | DESC_LS | (7 << 19)) != DESC_FS | DESC_LS
+        || !(18..=1536).contains(&len) || len - 4 > capacity {
+        return None;
+    }
+    Some(len - 4)
+}
+
 /// Deterministic hardware-free self-test verifying both RTL8168/8111 and RTL8125 2.5GbE.
 pub fn run_self_test() -> R8169SelfTestReport {
     let mut passed = 0u8;
-    let total = 7u8;
+    let total = 10u8;
 
     // 1. PCI ID matching (8168, 8111, 8136, 8125, 8169 accepted; 8139 & Intel rejected)
-    if [0x8168u16, 0x8111, 0x8136, 0x8125, 0x8169]
+    if [0x8168u16, 0x8111, 0x8136, 0x8125, 0x8169, 0x8161, 0x8126]
         .iter()
         .all(|&d| realtek_gbe_pending_label(0x10EC, d).is_some())
         && realtek_gbe_pending_label(0x10EC, 0x8139).is_none()
@@ -206,9 +213,9 @@ pub fn run_self_test() -> R8169SelfTestReport {
     // 5. 256-byte DMA ring alignment + 32/64-bit MMIO BAR decoding
     if ring_aligned(0x1_0000_0100)
         && !ring_aligned(0x1_0000_0080)
-        && decode_mmio_bar(0x0000_0004, 1) == Some(0x1_0000_0000)
-        && decode_mmio_bar(0xf000_0000, 0) == Some(0xf000_0000)
-        && decode_mmio_bar(0x0000_0002, 0).is_none()
+        && decode_bar(0, 0x0000_0004, Some(1)) == Some(0x1_0000_0000)
+        && decode_bar(0, 0xf000_0000, Some(0)) == Some(0xf000_0000)
+        && decode_bar(0, 0x0000_0002, Some(0)).is_none()
     {
         passed += 1;
     }
@@ -238,6 +245,18 @@ pub fn run_self_test() -> R8169SelfTestReport {
     {
         passed += 1;
     }
+
+    if R8169Variant::from_device_id(0x8126) == R8169Variant::Rtl8126
+        && R8169RegMap::for_variant(R8169Variant::Rtl8126) == r25
+        && r8169_legacy_device(0x8161) && !r8169_legacy_device(0x8126)
+    { passed += 1; }
+    if RING_LEN >= 128 && RING_LEN.is_power_of_two() && core::mem::size_of::<R8169Desc>() == 16
+        && RING_ALIGNMENT == 256 && PKT_STRIDE >= 1536
+    { passed += 1; }
+    let frame = DESC_FS | DESC_LS | 1518;
+    if payload_len(frame, 1514) == Some(1514) && payload_len(frame, 512).is_none()
+        && payload_len(frame | (1 << 21), 2048).is_none() && payload_len(DESC_LS | 64, 2048).is_none()
+    { passed += 1; }
 
     R8169SelfTestReport {
         passed: passed == total,

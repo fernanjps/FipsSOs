@@ -134,6 +134,9 @@ pub(super) fn flush_for_eviction(requesting_dev: BlockDeviceId, budget: usize) -
 }
 
 fn flush_to_media(dev: BlockDeviceId) -> Result<usize, &'static str> {
+    // A read-only controller cannot have dirty entries. Do not send a
+    // hardware FLUSH to an internal device on sync or cache invalidation.
+    if crate::storage::check_write(dev).is_err() { return Ok(0); }
     // Eviction of another device must not consume this notification.
     let result = flush_single_device(dev, None);
     if dev == BlockDeviceId::Usb0 && USB_DIRTY_LOST.swap(false, Ordering::AcqRel) {

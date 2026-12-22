@@ -204,16 +204,10 @@ unsafe fn parse_madt(phys: u64, info: &mut AcpiInfo) {
             break;
         }
         match rec_type {
-            0 if rec_len >= 8 => {
-                let apic_id = u32::from(*base.add(off + 3));
-                let flags = read_unaligned(base.add(off + 4) as *const u32);
-                let count = info.cpu_count as usize;
-                let duplicate = info.local_apic_ids[..count].contains(&apic_id);
-                if (flags & 0x03) != 0 && !duplicate && count < info.local_apic_ids.len() {
-                    info.local_apic_ids[count] = apic_id;
-                    info.cpu_count += 1;
-                }
-            }
+            0 | 9 => super::apic_ids::add_processor(
+                &table[off..off + rec_len], &mut info.local_apic_ids,
+                &mut info.cpu_count, &mut info.has_x2apic_madt,
+            ),
             1 if rec_len >= 12 => {
                 let id = *base.add(off + 2);
                 let mmio_addr = read_unaligned(base.add(off + 4) as *const u32);
@@ -233,25 +227,10 @@ unsafe fn parse_madt(phys: u64, info: &mut AcpiInfo) {
                 if idx < info.isos.len() {
                     info.isos[idx] = IsoEntry { bus, irq_source, gsi, flags };
                 }
-                info.iso_count = info.iso_count.saturating_add(1);
+                info.iso_count = info.iso_count.saturating_add(1).min(info.isos.len() as u8);
             }
             5 if rec_len >= 12 => {
                 info.local_apic_addr = read_unaligned(base.add(off + 4) as *const u64);
-            }
-            9 if rec_len >= 16 => {
-                // ACPI MADT Type 9: Processor Local x2APIC (32-bit x2APIC ID)
-                let x2apic_id = read_unaligned(base.add(off + 4) as *const u32);
-                let flags = read_unaligned(base.add(off + 8) as *const u32);
-                if (flags & 0x03) != 0 {
-                    info.has_x2apic_madt = true;
-                    let count = info.cpu_count as usize;
-                    if !info.local_apic_ids[..count].contains(&x2apic_id)
-                        && count < info.local_apic_ids.len()
-                    {
-                        info.local_apic_ids[count] = x2apic_id;
-                        info.cpu_count += 1;
-                    }
-                }
             }
             _ => {}
         }

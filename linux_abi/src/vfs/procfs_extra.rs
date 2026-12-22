@@ -224,35 +224,23 @@ pub fn build_meminfo_text() -> String {
 
 /// Builds the mount table text for `/proc/mounts`, `/proc/self/mounts`, and `/etc/mtab`.
 pub fn build_mounts_text() -> String {
-    let fat_line = if crate::fat32::is_mounted() {
-        "/dev/sda /mnt/fat0 vfat rw 0 0\n"
-    } else {
-        ""
-    };
-    let nvme_line = if crate::fat32::is_nvme_mounted() {
-        "/dev/nvme0n1p1 /mnt/nvme0 vfat rw 0 0\n"
-    } else {
-        ""
-    };
-    let usb_line = if crate::fat32::is_usb_mounted() {
-        "/dev/usb0 /mnt/usb0 vfat rw 0 0\n"
-    } else {
-        ""
-    };
+    let [fat_line, nvme_line, usb_line] = [0, 1, 2].map(crate::fat32::volumes::mount_line);
     let ext2_line = if crate::ext2::is_mounted() {
-        alloc::format!("{} /mnt/ext2 ext2 rw,relatime 0 0\n", crate::ext2::mount_dev_name())
+        alloc::format!("{} /mnt/ext2 ext2 {},relatime 0 0\n", crate::ext2::mount_dev_name(), if crate::ext2::is_read_only() { "ro" } else { "rw" })
     } else {
         String::new()
     };
     alloc::format!(
         "rootfs / rootfs rw 0 0\n\
-         /dev/sata0 /disk diskfs rw 0 0\n\
+         {} /disk {} rw 0 0\n\
          {}\
          {}\
          {}\
          {}\
          proc /proc proc rw 0 0\n\
          devtmpfs /dev devtmpfs rw 0 0\n",
+        if crate::diskfs::is_protected_mode() { "tmpfs" } else { "/dev/sata0" },
+        if crate::diskfs::is_protected_mode() { "tmpfs" } else { "diskfs" },
         fat_line,
         nvme_line,
         usb_line,

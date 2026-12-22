@@ -15,6 +15,12 @@ use crate::scheduler::MAX_CPUS;
 pub const AP_STACK_SIZE: usize = 32 * 1024;
 
 static LAPIC_VIRT: AtomicU64 = AtomicU64::new(0);
+static ALL_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn all_running() -> bool {
+    ALL_RUNNING.load(Ordering::Acquire)
+}
+
 static X2APIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAPIC_TIMER_10MS_TICKS: AtomicU32 = AtomicU32::new(0x0008_0000);
 
@@ -129,6 +135,13 @@ pub unsafe fn init_local_apic() {
         }
     }
 
+    // Never access xAPIC MMIO on a CPU already in x2APIC mode, or
+    // start an AP in a mode incompatible with the BSP's IPI/EOI path.
+    if (!use_x2apic && (want_x2apic || apic_base & APIC_BASE_X2APIC != 0))
+        || (use_x2apic && LAPIC_VIRT.load(Ordering::Acquire) != 0)
+    {
+        super::halt_loop();
+    }
     if use_x2apic {
         X2APIC_ACTIVE.store(true, Ordering::Release);
         wrmsr(X2APIC_MSR_SVR, 0x1FF);
@@ -252,6 +265,7 @@ unsafe extern "C" fn ap_startup_continue(cpu_id: usize, lapic_id: u64) -> ! {
 
     super::syscall::init_core(cpu_id);
     init_local_apic();
+    if current_lapic_id() != lapic_id as u32 { super::halt_loop(); }
     init_ap_lapic_timer();
 
     crate::scheduler::register_ap_online(cpu_id as u32, lapic_id as u32);
@@ -320,26 +334,25 @@ pub fn init() {
         MAX_CPUS
     );
 
-    let mut woken_limine = [false; 256];
+    let mut stalled = false;
+    let startup_deadline = crate::time::tsc_deadline_ms(2000);
     let mut next_logical = 1usize;
-    let mut parked_excess = 0usize;
 
-    let mut wake_cpu = |idx: usize, cpu: &limine::mp::Cpu, via_madt: bool| {
-        if idx >= woken_limine.len() || woken_limine[idx] || cpu.lapic_id == bsp_lapic_id {
+    let mut wake_cpu = |cpu: &limine::mp::Cpu, via_madt: bool| {
+        if stalled || cpu.lapic_id == bsp_lapic_id {
             return;
         }
-        woken_limine[idx] = true;
         if cpu.lapic_id == u32::MAX || lookup_logical_cpu_by_lapic(cpu.lapic_id).is_some()
             || (!is_x2apic_active() && cpu.lapic_id >= 255)
         {
             return;
         }
         if next_logical >= MAX_CPUS {
-            parked_excess += 1;
             return;
         }
         let logical_id = next_logical;
         if !prepare_ap_slot(logical_id, cpu.lapic_id) {
+            stalled = true;
             crate::early_println!(
                 "[ostd::smp] Sin memoria de pila para AP #{} (LAPIC {}); aparcado de forma segura.",
                 logical_id, cpu.lapic_id
@@ -354,6 +367,16 @@ pub fn init() {
             cpu.lapic_id
         );
         cpu.goto_address.write(ap_entry);
+        // Do not publish a higher CPU index across a failed or timed-out AP.
+        // A late AP still owns its stack and can occupy only this last slot.
+        while !crate::scheduler::is_ap_online(logical_id as u32) {
+            if crate::time::tsc_expired(startup_deadline) {
+                stalled = true;
+                crate::early_println!("[ostd::smp] Timeout AP #{}; fin de arranque SMP", logical_id);
+                break;
+            }
+            core::hint::spin_loop();
+        }
     };
 
     if acpi.valid && acpi.cpu_count > 0 {
@@ -362,19 +385,20 @@ pub fn init() {
             if madt_apic_id == bsp_lapic_id {
                 continue;
             }
-            for (idx, cpu) in cpus.iter().enumerate() {
+            for cpu in cpus {
                 if cpu.lapic_id == madt_apic_id {
-                    wake_cpu(idx, cpu, true);
+                    wake_cpu(cpu, true);
                     break;
                 }
             }
         }
     }
 
-    for (idx, cpu) in cpus.iter().enumerate() {
-        wake_cpu(idx, cpu, false);
+    for cpu in cpus {
+        wake_cpu(cpu, false);
     }
 
+    let parked_excess = cpus.len().saturating_sub(MAX_CPUS);
     if parked_excess > 0 {
         crate::early_println!(
             "[ostd::smp] {} CPUs excedentes sobre MAX_CPUS={} aparcados de forma segura.",
@@ -382,13 +406,8 @@ pub fn init() {
         );
     }
 
-    let target_online = next_logical;
-    let ap_deadline = crate::time::tsc_deadline_ms(500);
-    while crate::scheduler::online_cpu_count() < target_online && !crate::time::tsc_expired(ap_deadline) {
-        core::hint::spin_loop();
-    }
-
     let active_cores = crate::scheduler::online_cpu_count();
+    ALL_RUNNING.store(active_cores == cpus.len(), Ordering::Release);
     crate::early_println!(
         "[ostd::smp] Inicializacion SMP completada: {} nucleos activos (modo {}).",
         active_cores,
@@ -452,13 +471,15 @@ pub(crate) fn send_ipi_to_cpu(cpu_idx: usize, vector: u8) -> bool {
 }
 
 fn send_fixed_ipi(lapic_id: u32, cmd: u32) -> bool {
-    if is_x2apic_active() {
+    let x2 = is_x2apic_active();
+    let Some(icr) = super::apic_ids::icr(lapic_id, cmd, x2) else { return false; };
+    if x2 {
         // SAFETY: x2APIC ICR issues the entire command in a single WRMSR.
-        unsafe { wrmsr(X2APIC_MSR_ICR, (u64::from(lapic_id) << 32) | u64::from(cmd)) };
+        unsafe { wrmsr(X2APIC_MSR_ICR, icr) };
         return true;
     }
     let base = LAPIC_VIRT.load(Ordering::Acquire);
-    if base == 0 || lapic_id >= 0xff {
+    if base == 0 {
         return false;
     }
     // Serialize both ICR halves against nested IPIs (including TLB shootdowns).
@@ -473,8 +494,8 @@ fn send_fixed_ipi(lapic_id: u32, cmd: u32) -> bool {
             }
             core::hint::spin_loop();
         }
-        core::ptr::write_volatile(icr_hi, lapic_id << 24);
-        core::ptr::write_volatile(icr_lo, cmd);
+        core::ptr::write_volatile(icr_hi, (icr >> 32) as u32);
+        core::ptr::write_volatile(icr_lo, icr as u32);
         true
     })
 }

@@ -15,6 +15,7 @@ pub mod fat_table;
 pub mod format;
 pub mod lfn;
 pub mod partition;
+mod paths;
 pub mod volumes;
 
 pub use dir_ops::Fat32Entry;
@@ -150,11 +151,20 @@ pub(crate) fn try_read_http_file(vfs_path: &str) -> Result<Vec<u8>, &'static str
     dir_walk::read_file_bytes(&vol, rel, true)
 }
 
+pub fn read_only(path: &str) -> bool {
+    device_for_path(path).is_some_and(|dev| ostd::storage::check_write(dev).is_err())
+}
+
+fn writable(vol: Fat32Volume) -> Result<Fat32Volume, &'static str> {
+    ostd::storage::check_write(vol.partition.dev).map_err(|_| "EROFS")?;
+    Ok(vol)
+}
+
 /// Crea un archivo vacío (0 bytes) bajo `FAT32_IO_LOCK`. Devuelve `(first_cluster, volume_idx)`.
 pub fn create_empty_file(vfs_path: &str) -> Result<(u32, usize), &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
-    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
+    let vol = writable(volume_at(idx).ok_or("Volumen FAT32 no montado")?)?;
     let entry = dir_mut::create_empty_file(&vol, rel)?;
     Ok((entry.first_cluster, idx))
 }
@@ -168,7 +178,7 @@ pub fn write_range(
 ) -> Result<(usize, u32, usize), &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
-    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
+    let vol = writable(volume_at(idx).ok_or("Volumen FAT32 no montado")?)?;
     dir_mut::write_file_range(&vol, rel, offset, src, false)
 }
 
@@ -176,7 +186,7 @@ pub fn write_range(
 pub fn truncate_file(vfs_path: &str, new_len: usize) -> Result<u32, &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
-    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
+    let vol = writable(volume_at(idx).ok_or("Volumen FAT32 no montado")?)?;
     dir_mut::truncate_file_size(&vol, rel, new_len)
 }
 
@@ -187,48 +197,48 @@ pub(super) fn write_mapped_range(
 ) -> Result<(), &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
-    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
+    let vol = writable(volume_at(idx).ok_or("Volumen FAT32 no montado")?)?;
     dir_mut::write_file_range(&vol, rel, offset, data, true).map(|_| ())
 }
 
 pub fn write_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
-    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
+    let vol = writable(volume_at(idx).ok_or("Volumen FAT32 no montado")?)?;
     dir_mut::write_file_bytes(&vol, rel, data, false)
 }
 
 pub fn try_write_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
-    let vol = try_volume_at(idx)?;
+    let vol = writable(try_volume_at(idx)?)?;
     dir_mut::write_file_bytes(&vol, rel, data, false)
 }
 
 pub(crate) fn try_write_http_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
-    let vol = try_volume_at(idx)?;
+    let vol = writable(try_volume_at(idx)?)?;
     dir_mut::write_file_bytes(&vol, rel, data, true)
 }
 
 pub fn mkdir(vfs_path: &str) -> Result<(), &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
-    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
+    let vol = writable(volume_at(idx).ok_or("Volumen FAT32 no montado")?)?;
     dir_mut::create_directory(&vol, rel)
 }
 
 pub fn unlink(vfs_path: &str) -> Result<(), &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
-    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
+    let vol = writable(volume_at(idx).ok_or("Volumen FAT32 no montado")?)?;
     dir_mut::remove_entry(&vol, rel, false)
 }
 
 pub fn rmdir(vfs_path: &str) -> Result<(), &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
-    let vol = volume_at(idx).ok_or("Volumen FAT32 no montado")?;
+    let vol = writable(volume_at(idx).ok_or("Volumen FAT32 no montado")?)?;
     dir_mut::remove_entry(&vol, rel, true)
 }

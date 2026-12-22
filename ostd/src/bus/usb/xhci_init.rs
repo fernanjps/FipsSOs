@@ -146,8 +146,6 @@ impl Controller {
         if !wait_until(1_000, || core::ptr::read_volatile(cmd) & RESET == 0 && status(op) & CNR == 0) {
             return Err("timeout de reset HCRST/CNR");
         }
-        // Enable Bus Master DMA strictly after HCRST completes.
-        if pci_set_command(self.usb.dev, 6, 0) & 6 != 6 { return Err("xHCI PCI DMA"); }
         if read(caplen + REG_PAGESIZE) & 1 == 0 {
             return Err("xHCI no admite paginas DMA de 4 KiB");
         }
@@ -177,6 +175,11 @@ impl Controller {
             commands: ProducerRing::new(command.vaddr(), command.paddr(), CMD_RING_USABLE),
             events: EventRing::new(event.vaddr(), event.paddr())?, stalled: false,
         };
+        // A failed allocation must leave the device unable to initiate DMA.
+        if pci_set_command(self.usb.dev, 6, 0) & 6 != 6 {
+            pci_set_command(self.usb.dev, 0, 4);
+            return Err("xHCI PCI DMA");
+        }
         fence(Ordering::SeqCst);
         core::ptr::write_volatile((op + REG_CONFIG) as *mut u32, u32::from(self.max_slots));
         write_mmio_u64(op + REG_DCBAAP, dcbaa.paddr());

@@ -122,14 +122,12 @@ impl CapabilityVfs {
         if crate::fat32::mount_or_init(boot_disk).is_some() {
             self.add_directory("/mnt");
             self.add_directory("/mnt/fat0");
-            crate::fat32::format::seed_default_files();
         }
         if boot_disk != Some(ostd::storage::BlockDeviceId::Nvme0n1)
             && crate::fat32::mount_or_init_nvme_gpt().is_some()
         {
             self.add_directory("/mnt");
             self.add_directory("/mnt/nvme0");
-            crate::fat32::format::seed_nvme_default_files();
         }
         if crate::ext2::init_ext2_mount(boot_disk) {
             self.add_directory("/mnt");

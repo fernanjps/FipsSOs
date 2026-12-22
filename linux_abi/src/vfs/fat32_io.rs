@@ -15,6 +15,7 @@ use super::CapabilityVfs;
 
 #[inline]
 fn map_fat32_err(err: &'static str) -> i64 {
+    if err == "EROFS" { return -30; }
     if err.contains("no encontrado") || err.contains("no montado") || err.contains("desconectado") {
         -2 // -ENOENT
     } else if err.contains("Es un directorio") {

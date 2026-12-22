@@ -5,7 +5,7 @@ PROFILE        ?= debug
 WITH_PROBES    ?= 1
 CARGO_FLAGS    := $(if $(filter release,$(PROFILE)),--release,)
 QA_PATH        := $(HOME)/.cargo/bin:/sbin:/usr/sbin:$(PATH)
-HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san v9111_host_san v9_11_host_san v912_host_san v9121_host_san v913_host_san v9131_host_san v100_host_san v1001_host_san v101_host_san v102_host_san v103_host_san v104_host_san v105_host_san
+HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san v9111_host_san v9_11_host_san v912_host_san v9121_host_san v913_host_san v9131_host_san v100_host_san v1001_host_san v101_host_san v102_host_san v103_host_san v104_host_san v105_host_san v106_host_san
 KERNEL_ELF     := target/$(TARGET)/$(PROFILE)/fipsos-kernel
 NPU_INFER_ELF  := target/$(TARGET)/$(PROFILE)/npu_infer
 
@@ -296,7 +296,7 @@ v1001_host_san:
 	mkdir -p $(BUILD_DIR)
 	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer test_v1001_host.c -o $(BUILD_DIR)/test_v1001_host
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1001_host
-v912_host_san v913_host_san v100_host_san v104_host_san v105_host_san: %_host_san: test_%_host.rs
+v912_host_san v913_host_san v100_host_san v104_host_san v105_host_san v106_host_san: %_host_san: test_%_host.rs
 	mkdir -p $(BUILD_DIR)
 	rustc --edition=2021 -D warnings --test $< -o $(BUILD_DIR)/test_$*_host
 	$(BUILD_DIR)/test_$*_host --test-threads=1
@@ -427,8 +427,8 @@ INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.5.1\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.5.1 Framekernel (x86_64 SMP | Wayland Compositor | seccomp-bpf | Namespaces)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.6.0\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.6.0 Framekernel (x86_64 SMP | Wayland Compositor | seccomp-bpf | Namespaces)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -530,23 +530,7 @@ $(LIMINE_DIR)/limine:
 	git clone $(LIMINE_REPO) --branch=$(LIMINE_TAG) --depth=1 $(LIMINE_DIR)
 	$(MAKE) -C $(LIMINE_DIR)
 
-iso: build initramfs $(DISK_IMAGE) $(LIMINE_DIR)/limine
-	rm -rf $(ISO_ROOT)
-	mkdir -p $(ISO_ROOT)/boot/limine
-	mkdir -p $(ISO_ROOT)/EFI/BOOT
-	cp -v $(KERNEL_ELF) $(ISO_ROOT)/boot/fipsos-kernel
-	cp -v $(INITRAMFS_TAR) $(ISO_ROOT)/boot/initramfs.tar
-	cp -v limine.conf $(ISO_ROOT)/boot/limine/
-	cp -v $(LIMINE_DIR)/limine-bios.sys $(ISO_ROOT)/boot/limine/
-	cp -v $(LIMINE_DIR)/limine-bios-cd.bin $(ISO_ROOT)/boot/limine/
-	cp -v $(LIMINE_DIR)/limine-uefi-cd.bin $(ISO_ROOT)/boot/limine/
-	cp -v $(LIMINE_DIR)/BOOTX64.EFI $(ISO_ROOT)/EFI/BOOT/
-	xorriso -as mkisofs -b boot/limine/limine-bios-cd.bin \
-		-no-emul-boot -boot-load-size 4 -boot-info-table \
-		--efi-boot boot/limine/limine-uefi-cd.bin \
-		-efi-boot-part --efi-boot-image --protective-msdos-label \
-		$(ISO_ROOT) -o $(ISO_IMAGE)
-	$(LIMINE_DIR)/limine bios-install $(ISO_IMAGE)
+include tools/iso.mk
 
 usb: iso
 	cp -v $(ISO_IMAGE) $(USB_IMAGE)

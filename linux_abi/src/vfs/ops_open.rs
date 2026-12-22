@@ -36,6 +36,14 @@ impl CapabilityVfs {
         const O_APPEND: u64 = 0x400;
         const O_DIRECTORY: u64 = 0x10000;
 
+        if flags & (O_ACCMODE | O_CREAT | O_TRUNC) != 0 {
+            if let Some(dev) = crate::fat32::device_for_path(&path)
+                .or_else(|| super::block_dev::resolve_block_device(&path))
+            {
+                ostd::storage::check_write(dev)?;
+            }
+        }
+
         if path == PATH_PROC_DMESG && self.registered_files.contains_key(&path) {
             if (flags & O_DIRECTORY) != 0 {
                 return Err(-20);

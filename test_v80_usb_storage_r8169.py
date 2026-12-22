@@ -4,7 +4,7 @@ FipSOs v8.0.1 End-to-End Verification Suite:
   - Simultaneous xHCI 3.0 coexistence: usb-kbd + usb-mouse + usb-storage (BOT/SCSI)
   - Auto-mount of USB Mass Storage at /mnt/usb0 (read seed file, write new file + sync)
   - Multi-sector write and host-side raw disk persistence after QEMU shutdown
-  - DMA reclamation on detach and rejection of a 4096-byte logical sector device
+  - DMA reclamation on detach, native 4 KiB sectors and rejection above 4 KiB
   - Unified telemetry (/sys/fipsos/hwmon & GET /api/status) for usb_msc, xhci_hid, and r8169_self_test
   - Strict physical memory accounting: UsedFr delta = +0 frames
 """
@@ -24,9 +24,9 @@ REPO_DIR = base.REPO_DIR
 ISO_PATH = base.ISO_PATH
 SATA_DISK = os.path.join(REPO_DIR, "build", "v80_test_sata.img")
 USB_DISK = os.path.join(REPO_DIR, "build", "v80_usb_stick.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "v801_e2e_serial.log")
-QEMU_LOG = os.path.join(REPO_DIR, "build", "v801_e2e_qemu.log")
-BAD_SECTOR_LOG = os.path.join(REPO_DIR, "build", "v801_e2e_bad_sector_serial.log")
+SERIAL_LOG = os.path.join(REPO_DIR, "build", "v106_v801_e2e_serial.log")
+QEMU_LOG = os.path.join(REPO_DIR, "build", "v106_v801_e2e_qemu.log")
+BAD_SECTOR_LOG = os.path.join(REPO_DIR, "build", "v106_v801_e2e_bad_sector_serial.log")
 MINIMUM_VERSION = (8, 0, 1)
 BANNER_VERSION_PATTERN = r"FipSOs v(\d+)\.(\d+)(?:\.(\d+))? Framekernel"
 UNAME_VERSION_PATTERN = r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b"
@@ -377,7 +377,7 @@ def main() -> int:
         qmp.cmd("input-send-event", {"events": [{"type": "rel", "data": {"axis": "x", "value": 16}}]})
         time.sleep(0.2)
 
-        # 5. Check /sys/fipsos/hwmon for [USB-MSC] and r8169_self_test=PASS 6/6
+        # 5. Check /sys/fipsos/hwmon for [USB-MSC] and r8169_self_test=PASS 10/10
         pos = len(read_log())
         qmp.send_text("cat /sys/fipsos/hwmon\n")
         time.sleep(0.6)
@@ -385,8 +385,8 @@ def main() -> int:
         end_pos = wait_log("V80_HW_END", timeout=15.0, start_pos=pos)
         hw = read_log()[pos:end_pos]
         assert "[USB-MSC]" in hw and "/mnt/usb0" in hw, f"USB-MSC missing in hwmon:\n{hw}"
-        assert "r8169_self_test=PASS 6/6" in hw, f"r8169_self_test missing/failed in hwmon:\n{hw}"
-        print("[v8.0.1] hwmon PASS: [USB-MSC] (/mnt/usb0) and r8169_self_test=PASS 6/6 verified.")
+        assert "r8169_self_test=PASS 10/10" in hw, f"r8169_self_test missing/failed in hwmon:\n{hw}"
+        print("[v8.0.1] hwmon PASS: [USB-MSC] (/mnt/usb0) and r8169_self_test=PASS 10/10 verified.")
 
         # 6. Warmup UsedFr, start webpanel, verify GET /api/status, stop webpanel, check UsedFr delta = +0
         _ = query_used_frames(qmp, "V80_WARMUP")
@@ -418,7 +418,7 @@ def main() -> int:
             status_version, STATUS_VERSION_PATTERN, MINIMUM_VERSION
         ), js
         drv = js["drivers"]
-        assert drv["r8169_self_test"]["passed"] is True and drv["r8169_self_test"]["checks"] == 6, drv
+        assert drv["r8169_self_test"] == {"passed": True, "checks": 10, "total": 10}, drv
         msc = drv["usb_msc"]
         assert msc["present"] is True and msc["mounted"] is True and msc["mount_point"] == "/mnt/usb0", msc
         assert msc["capacity_mib"] >= 30, msc
@@ -426,7 +426,7 @@ def main() -> int:
         assert hid["kbd"] >= 1 and hid["mouse"] >= 1 and hid["events"] > 0, hid
         print(
             f"[v8.0.1] GET /api/status PASS: usb_msc={msc['vendor']} {msc['product']} "
-            f"({msc['capacity_mib']} MiB @ {msc['mount_point']}), r8169_self_test=PASS (6/6), "
+            f"({msc['capacity_mib']} MiB @ {msc['mount_point']}), r8169_self_test=PASS (10/10), "
             f"xhci_hid=kbd:{hid['kbd']}/mouse:{hid['mouse']}/ev:{hid['events']}"
         )
 
@@ -464,10 +464,30 @@ def main() -> int:
     assert host_files.get("bulk_out.bin") == BULK_PAYLOAD, "Multi-sector copy corrupted on disk"
     print("[v8.0.1] Host Persistence PASS: 8 KiB binary copy verified after shutdown.")
 
+    def with_sectors(size: int, log: str) -> list[str]:
+        command = [
+            arg + f",logical_block_size={size},physical_block_size={size}"
+            if arg.startswith("usb-storage,") else arg for arg in qemu_cmd
+        ]
+        command[command.index("-serial") + 1] = f"file:{log}"
+        return command
+
+    native_log = os.path.join(REPO_DIR, "build", "v106_v801_4k_serial.log")
+
+    def check_native_4k(qmp: base.QmpClient) -> None:
+        pos = wait_log("fipsos:/#", timeout=45.0, path=native_log)
+        boot = read_log(native_log)
+        assert "blk x 4096 B" in boot and "montado en /mnt/usb0" in boot, boot[-1200:]
+        qmp.send_text("cat /mnt/usb0/fipsos_v80_written.txt\n")
+        wait_log(WRITTEN_TEXT, timeout=15.0, start_pos=pos, path=native_log)
+
+    run_qemu(with_sectors(4096, native_log), qmp_port, check_native_4k, serial_log=native_log)
+    print("[v8.0.1] Read back the persisted file using native 4 KiB sectors.")
+
     def reject_unsupported_sector_size(qmp: base.QmpClient) -> None:
         wait_log("fipsos:/#", timeout=45.0, path=BAD_SECTOR_LOG)
         boot = read_log(BAD_SECTOR_LOG)
-        assert "se requiere 512B/sector" in boot, boot[-1200:]
+        assert "tamano de bloque SCSI no soportado" in boot, boot[-1200:]
         assert "Disable Slot completado durante enumeracion" in boot, boot[-1200:]
         assert "montado en /mnt/usb0" not in boot, "Unsupported disk was mounted"
         assert "Teclado USB HID" in boot and "Raton USB HID" in boot
@@ -477,13 +497,9 @@ def main() -> int:
         uname_output = read_log(BAD_SECTOR_LOG)[pos:end_pos]
         assert _version_at_least(uname_output, UNAME_VERSION_PATTERN, MINIMUM_VERSION), uname_output
 
-    unsupported_cmd = [
-        arg + ",logical_block_size=4096,physical_block_size=4096" if arg.startswith("usb-storage,") else arg
-        for arg in qemu_cmd
-    ]
-    unsupported_cmd[unsupported_cmd.index("-serial") + 1] = f"file:{BAD_SECTOR_LOG}"
+    unsupported_cmd = with_sectors(8192, BAD_SECTOR_LOG)
     run_qemu(unsupported_cmd, qmp_port, reject_unsupported_sector_size, serial_log=BAD_SECTOR_LOG)
-    print("[v8.0.1] Unsupported 4 KiB sectors rejected and slot disabled. HID stayed available.")
+    print("[v8.0.1] Unsupported 8 KiB sectors rejected and slot disabled. HID stayed available.")
 
     print("\n=== FipSOs v8.0.1 E2E Suite (xHCI USB MSC + HID + r8169 Self-Test): ALL PASS ===")
     return 0

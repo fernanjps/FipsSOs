@@ -35,6 +35,12 @@ static QUIET_BOOT: AtomicBool = AtomicBool::new(false);
 static BOOT_TARGET: AtomicU8 = AtomicU8::new(BootTarget::Shell as u8);
 static CMDLINE_OVERRIDES: AtomicU8 = AtomicU8::new(0);
 static INSTALLED_MODE: AtomicBool = AtomicBool::new(false);
+static RW_INTERNAL: AtomicBool = AtomicBool::new(false);
+
+pub fn internal_rw() -> bool {
+    is_installed_mode() || RW_INTERNAL.load(Ordering::Acquire)
+}
+
 const TARGET_OVERRIDE: u8 = 1;
 const SPLASH_OVERRIDE: u8 = 2;
 
@@ -87,6 +93,7 @@ fn parse_boot_cmdline() {
     let Some(cmdline) = kernel_cmdline() else {
         return;
     };
+    RW_INTERNAL.store(crate::storage::policy::allow_internal(cmdline), Ordering::Release);
     for token in cmdline.split_ascii_whitespace() {
         let target = match token {
             "quiet" | "verbose" => {
@@ -141,7 +148,12 @@ static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
 /// Requests Symmetric Multi-Processing (SMP / MP) topology and AP startup from Limine.
 #[used]
 #[link_section = ".limine_requests"]
-static MP_REQUEST: MpRequest = MpRequest::new();
+static MP_REQUEST: MpRequest = {
+    #[cfg(target_arch = "x86_64")]
+    { MpRequest::new().with_flags(limine::mp::RequestFlags::X2APIC) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { MpRequest::new() }
+};
 
 /// Requests the kernel executable file and cmdline from the Limine bootloader.
 #[used]

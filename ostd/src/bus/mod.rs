@@ -7,5 +7,6 @@ pub mod msi;
 pub mod pcie;
 mod pci_policy;
 pub mod pcie_ids;
+pub mod realtek_ids;
 pub mod usb;
 pub use usb as xhci;

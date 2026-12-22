@@ -1,6 +1,7 @@
 //! Serialized xHCI event draining and USB HID input delivery.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bus::pcie::DiscoveredUsbDevice;
 use crate::mm::PhysAddr;
@@ -22,7 +23,6 @@ use super::hid::{handle_hid_kbd_report, HidMouseReport};
 const DRAIN_BUDGET: usize = 16;
 const HID_BUFFER_CAPACITY: usize = 256;
 
-static CLAIMED: AtomicBool = AtomicBool::new(false);
 static MSI_IRQS: AtomicU64 = AtomicU64::new(0);
 static XHCI_IRQ_EPOCH: AtomicU64 = AtomicU64::new(0);
 static HOTPLUG_EVENTS: AtomicU64 = AtomicU64::new(0);
@@ -64,7 +64,7 @@ struct Driver {
     pending_hotplug_mask: u64,
 }
 
-static DRIVER: IoMutex<Option<Driver>> = IoMutex::new(None);
+static DRIVERS: IoMutex<Vec<Driver>> = IoMutex::new(Vec::new());
 // Serialize publishing input as well as reading events, so two CPUs cannot reorder reports.
 static DRAIN: IoMutex<()> = IoMutex::new(());
 
@@ -96,12 +96,15 @@ pub fn hotplug_events() -> u64 {
 
 pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
     let mut controller = Controller::new(usb);
-    let claimed = CLAIMED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok();
-    if claimed {
-        // SAFETY: The PCI probe enabled MMIO and this CPU owns the controller through init.
-        if let Err(reason) = unsafe { controller.start() } {
-            crate::early_println!("[ostd::bus::xhci] Inicializacion detenida: {}", reason);
-        }
+    // Keep independent DCBAA, command/event rings and slot namespaces per PCI function.
+    let mut drivers = DRIVERS.lock();
+    if drivers.iter().any(|d| {
+        let bdf = d.controller.usb.dev;
+        (bdf.bus, bdf.device, bdf.function) == (usb.dev.bus, usb.dev.device, usb.dev.function)
+    }) || drivers.try_reserve(1).is_err() {
+        crate::early_println!("[ostd::bus::xhci] Controlador duplicado o sin memoria");
+    } else if let Err(reason) = unsafe { controller.start() } {
+        crate::early_println!("[ostd::bus::xhci] Inicializacion detenida: {}", reason);
     }
 
     let telemetry = UsbControllerTelemetry {
@@ -117,10 +120,9 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
         active_ports: controller.active_ports,
         halted: controller.halted,
     };
-    if claimed {
-        let release = controller.halted && controller.dma.is_none();
+    if controller.dma.is_some() {
         let msc_ready = !controller.halted && controller.dma.as_ref().is_some_and(|dma| dma.msc.is_some());
-        *DRIVER.lock() = Some(Driver {
+        drivers.push(Driver {
             controller,
             disable: None,
             disable_event: None,
@@ -128,9 +130,6 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
         });
         if msc_ready {
             msc::publish_online();
-        }
-        if release {
-            CLAIMED.store(false, Ordering::Release);
         }
     }
     telemetry
@@ -225,27 +224,7 @@ impl Driver {
                     }
                 }
                 TRB_TYPE_TRANSFER_EVENT => {
-                    let Some(slot) = dma.slots.iter_mut().find(|slot| slot.slot_id == event.slot()) else { continue; };
-                    let mut report = [0; 64];
-                    let Some(len) = slot.finish_report(&event, &mut report) else { continue; };
-                    slot.arm(dma.rings.dbbase);
-                    match slot.kind() {
-                        Some(HidDeviceKind::Keyboard) if len == 8 => {
-                            KBD_EVENTS.fetch_add(1, Ordering::Relaxed);
-                            handle_hid_kbd_report(slot, &report[..len], &mut input.keys,
-                                &mut input.key_count, &mut input.gui, &mut input.gui_count);
-                        }
-                        Some(HidDeviceKind::Mouse) => {
-                            if let Some(mouse) = parse_hid_mouse_report(&report[..len]) {
-                                MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed);
-                                input.mouse(mouse);
-                            }
-                        }
-                        Some(HidDeviceKind::Gamepad) => {
-                            super::hid_gamepad::on_usb_hid_report(&report[..len]);
-                        }
-                        _ => {}
-                    }
+                    dispatch_other_event(&mut dma.slots, dma.rings.dbbase, &event, input);
                 }
                 TRB_TYPE_PORT_STATUS_CHANGE => {
                     let port_id = ((event.parameter >> 24) & 0xFF) as u8;
@@ -289,7 +268,6 @@ impl Driver {
                 dma.quarantined_slots.push(s);
             }
             if dma.msc.as_ref().is_some_and(|m| m.slot_id == bad_slot) {
-                msc::set_offline();
                 if let Some(mut m) = dma.msc.take() {
                     m.retiring = true;
                     dma.quarantined_msc.push(m);
@@ -306,19 +284,17 @@ impl Driver {
             }
         }
         if let Some(msc) = dma.msc.as_mut() {
-            if port_status(op, msc.port_num) & PORTSC_CCS == 0 {
+            if !msc.retiring && port_status(op, msc.port_num) & PORTSC_CCS == 0 {
                 msc.retiring = true;
-            }
-            if msc.retiring {
                 msc::set_offline();
             }
         }
         if fault {
-            if dma.slots.iter().any(|slot| slot.kind() == Some(HidDeviceKind::Mouse)) {
+            if dma.slots.iter().any(|slot| slot.has(HidDeviceKind::Mouse)) {
                 input.mouse(HidMouseReport::default());
             }
-            msc::set_offline();
-            if dma.slots.iter().any(|slot| slot.kind() == Some(HidDeviceKind::Gamepad)) {
+            if dma.msc.as_ref().is_some_and(|m| !m.retiring) { msc::set_offline(); }
+            if dma.slots.iter().any(|slot| slot.has(HidDeviceKind::Gamepad)) {
                 super::hid_gamepad::set_connected(false);
             }
             request_halt(op);
@@ -338,11 +314,11 @@ impl Driver {
                 if port_status(op, slot.port_num) & PORTSC_CCS == 0 {
                     controller.active_ports = controller.active_ports.saturating_sub(1);
                 }
-                if slot.kind() == Some(HidDeviceKind::Mouse) {
+                if slot.has(HidDeviceKind::Mouse) {
                     input.mouse(HidMouseReport::default());
                 }
-                if slot.kind() == Some(HidDeviceKind::Gamepad)
-                    && !dma.slots.iter().any(|other| !other.retiring && other.kind() == Some(HidDeviceKind::Gamepad))
+                if slot.has(HidDeviceKind::Gamepad)
+                    && !dma.slots.iter().any(|other| !other.retiring && other.has(HidDeviceKind::Gamepad))
                 {
                     super::hid_gamepad::set_connected(false);
                 }
@@ -398,8 +374,8 @@ impl Driver {
 pub(crate) fn service_hotplug() {
     if !USB_INITIALIZED.load(Ordering::Acquire) { return; }
     let Some(_drain) = DRAIN.try_lock() else { return; };
-    if let Some(mut guard) = DRIVER.try_lock() {
-        if let Some(driver) = guard.as_mut() {
+    if let Some(mut guard) = DRIVERS.try_lock() {
+        for driver in guard.iter_mut() {
             unsafe { driver.service_hotplug(); }
         }
     }
@@ -412,18 +388,23 @@ pub fn poll_xhci_events() {
         return;
     }
     let Some(_drain) = DRAIN.try_lock() else { return; };
-    let mut input = InputBatch::new();
-    if let Some(mut guard) = DRIVER.try_lock() {
-        if let Some(driver) = guard.as_mut() {
-            unsafe { driver.drain(&mut input); }
+    // MSI is a hint. Poll every ring with its own budget, even when a
+    // different controller delivered the interrupt or a ring is busy.
+    let Some(guard) = DRIVERS.try_lock() else { return; };
+    let count = guard.len();
+    drop(guard);
+    for index in 0..count {
+        let mut input = InputBatch::new();
+        if let Some(mut guard) = DRIVERS.try_lock() {
+            unsafe { guard[index].drain(&mut input); }
         }
+        input.emit();
     }
-    input.emit();
 }
 
 pub fn poll_ports() -> (u8, u8) {
-    DRIVER.lock().as_ref().map_or((0, 0), |driver| {
-        (driver.controller.max_ports, driver.controller.active_ports)
+    DRIVERS.lock().iter().fold((0u8, 0u8), |(max, active), d| {
+        (max.saturating_add(d.controller.max_ports), active.saturating_add(d.controller.active_ports))
     })
 }
 
@@ -463,13 +444,14 @@ unsafe fn dispatch_other_event(
     }
     let Some(slot) = slots.iter_mut().find(|s| s.slot_id == ev.slot()) else { return; };
     let mut report = [0u8; 64];
-    let Some(len) = slot.finish_report(ev, &mut report) else { return; };
+    let Some((index, len)) = slot.finish_report(ev, &mut report) else { return; };
     slot.arm(dbbase);
-    match slot.kind() {
-        Some(HidDeviceKind::Keyboard) if len == 8 => {
+    let pipe = &mut slot.pipes[index];
+    match pipe.kind {
+        HidDeviceKind::Keyboard if len == 8 => {
             KBD_EVENTS.fetch_add(1, Ordering::Relaxed);
             handle_hid_kbd_report(
-                slot,
+                pipe,
                 &report[..len],
                 &mut input.keys,
                 &mut input.key_count,
@@ -477,7 +459,7 @@ unsafe fn dispatch_other_event(
                 &mut input.gui_count,
             );
         }
-        Some(HidDeviceKind::Mouse) => {
+        HidDeviceKind::Mouse => {
             if let Some(mouse) = parse_hid_mouse_report(&report[..len]) {
                 if input.mouse_count < input.mouse.len() {
                     MOUSE_EVENTS.fetch_add(1, Ordering::Relaxed);
@@ -485,7 +467,7 @@ unsafe fn dispatch_other_event(
                 }
             }
         }
-        Some(HidDeviceKind::Gamepad) => {
+        HidDeviceKind::Gamepad => {
             super::hid_gamepad::on_usb_hid_report(&report[..len]);
         }
         _ => {}
@@ -499,8 +481,10 @@ fn with_msc(
     let _drain = DRAIN.lock();
     let mut input = InputBatch::new();
     let result = {
-        let mut guard = DRIVER.lock();
-        let driver = guard.as_mut().ok_or("xHCI no inicializado")?;
+        let mut guard = DRIVERS.lock();
+        let driver = guard.iter_mut().find(|d| !d.controller.halted && d.controller.dma.as_ref()
+            .is_some_and(|dma| dma.msc.as_ref().is_some_and(|m| !m.retiring)))
+            .ok_or("USB Mass Storage no presente")?;
         if driver.controller.halted {
             return Err("xHCI detenido");
         }
@@ -544,18 +528,22 @@ pub(super) fn msc_synchronize_cache() -> Result<(), &'static str> {
 }
 
 pub fn snapshot() -> XhciTelemetry {
-    let guard = DRIVER.lock();
-    let Some(driver) = guard.as_ref() else {
+    let guard = DRIVERS.lock();
+    let Some(driver) = guard.iter().max_by_key(|d| (!d.controller.halted, d.controller.active_ports)) else {
         return XhciTelemetry { halted: true, ..XhciTelemetry::default() };
     };
     let ctrl = &driver.controller;
-    let (mut kbd, mut mouse) = (0, 0);
-    if let Some(dma) = ctrl.dma.as_ref().filter(|_| !ctrl.halted) {
-        for slot in &dma.slots {
-            match slot.kind().filter(|_| !slot.retiring) {
-                Some(HidDeviceKind::Keyboard) => kbd += 1,
-                Some(HidDeviceKind::Mouse) => mouse += 1,
-                Some(HidDeviceKind::Gamepad) | None => {}
+    let (mut kbd, mut mouse) = (0u8, 0u8);
+    for d in guard.iter().filter(|d| !d.controller.halted) {
+        if let Some(dma) = &d.controller.dma {
+            for slot in dma.slots.iter().filter(|s| !s.retiring) {
+                for pipe in &slot.pipes {
+                    match pipe.kind {
+                        HidDeviceKind::Keyboard => kbd = kbd.saturating_add(1),
+                        HidDeviceKind::Mouse => mouse = mouse.saturating_add(1),
+                        HidDeviceKind::Gamepad => {}
+                    }
+                }
             }
         }
     }

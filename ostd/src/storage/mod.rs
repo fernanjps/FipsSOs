@@ -3,6 +3,11 @@ pub mod block;
 pub mod cache;
 pub mod gpt;
 pub mod nvme;
+pub mod policy;
+
+pub fn check_write(dev: BlockDeviceId) -> Result<(), i64> {
+    policy::check_write(dev, crate::boot::internal_rw())
+}
 pub(crate) mod nvme_queue;
 
 pub use ahci::{ahci_snapshot, is_ahci_ready, AhciHardwareSnapshot};

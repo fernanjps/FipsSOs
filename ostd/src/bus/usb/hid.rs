@@ -4,29 +4,8 @@
 //! Translates 8-byte Boot Keyboard reports (with `CapsLock` / `NumLock` state) and
 //! `>= 3`-byte Boot/Extended Mouse reports into the shared kernel input queues.
 
-use super::xhci_enum::XhciHidSlot;
-
-/// Decoded USB HID Boot Mouse report (`buttons`, signed `dx`, `dy`, `wheel`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct HidMouseReport {
-    pub buttons: u8,
-    pub dx: i8,
-    pub dy: i8,
-    pub wheel: i8,
-}
-
-/// Accepts any Boot/Extended HID mouse report of `>= 3` bytes, taking the first 3 bytes
-/// (`buttons`, `dx`, `dy`) and optional 4th byte (`wheel`) for compatibility with 5–8 byte mice.
-pub fn parse_hid_mouse_report(rep: &[u8]) -> Option<HidMouseReport> {
-    if rep.len() < 3 {
-        return None;
-    }
-    let buttons = rep[0] & 7;
-    let dx = rep[1] as i8;
-    let dy = rep[2] as i8;
-    let wheel = if rep.len() >= 4 { rep[3] as i8 } else { 0 };
-    Some(HidMouseReport { buttons, dx, dy, wheel })
-}
+use super::xhci_enum::HidPipe;
+pub use super::descriptors::{parse_hid_mouse_report, HidMouseReport};
 
 /// Translates a USB HID Keyboard Usage ID + modifier bitmask + lock LED state into an ASCII byte.
 #[inline]
@@ -141,7 +120,7 @@ pub fn decode_hid_boot_keycode(modifier: u8, keycode: u8) {
 /// Decodes an 8-byte boot USB HID keyboard report, tracking `CapsLock`/`NumLock`
 /// and separating `Super` taps/combos from TTY keys.
 pub fn handle_hid_kbd_report(
-    slot: &mut XhciHidSlot,
+    slot: &mut HidPipe,
     rep: &[u8],
     kbd_keys: &mut [(u8, u8, bool, bool)],
     kbd_count: &mut usize,

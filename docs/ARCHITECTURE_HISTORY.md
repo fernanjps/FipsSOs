@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.5.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.6.0)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.3.2)
+## 3. Phase History (v6.0 – v10.6.0)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -944,6 +944,28 @@ Cuatro procesos esperan en una tubería y escriben 40 líneas identificables de 
 **Verificación de v10.5.1.** Pasaron `make qa-fast` (25 suites, debug y release con `-D warnings`), las ejecuciones individuales de `v103_host_san`, `v104_host_san` y `v105_host_san`, y la auditoría de 662 archivos. Las ocho ejecuciones QEMU release de cuatro CPU terminaron al primer intento. Las tres de Wayland (75, 67 y 68 s) recibieron los dos marcadores de cada sesión. Security Lab A–E confirmó 13 descartes, cuatro durante el bloqueo, expiración y autenticación 401/200. La prueba SMP observó 229 IPI para 5971 despertares y 22 reaperturas de 22 ventanas TCP a cero.
 
 Firefox 160 mantuvo el nivel 4, TSYNC y namespaces sin barra de aviso. La prueba de aislamiento contó 27 eventos de broker sin trazas rutinarias. La prueba diaria detectó 440 Hz en 197 ventanas de 50 ms y recuperó perfil, cookie e historial tras reiniciar. En `--cached-only`, ambas fases terminaron con 23 141 frames usados y la gráfica registró 36 466 invalidaciones TLB. La matriz completó `UsedFr delta = +0 frames`, `QuarantinedFr = 0`, `TlbTimeouts = 0`, cero avisos `ECHILD` y cero fallos de kernel. La huella SHA-256 del disco de Firefox permaneció intacta. La ISO y el USB finales son idénticos (31 602 688 bytes), incluyen `/bin/fips_firefox` y omiten las 36 sondas. También pasó el arranque USB xHCI en QEMU.
+
+### FipSOs v10.6.0 — Arranque Live y preparación para hardware físico
+
+**Discos internos.** En `BOOT_MODE=LIVE`, SATA y NVMe quedan en solo lectura desde la primera E/S. El VFS devuelve `-EROFS` al abrir archivos FAT32 para escritura o al intentar escribir a través de un dispositivo de bloque. El control también se aplica antes de ensuciar la caché y en los controladores. `/disk` usa RAM. El montaje de NVMe ya no crea `nvme_ready.txt` ni inicializa la GPT. Las particiones EFI FAT32 internas se pueden leer. `/proc/mounts` indica el modo efectivo.
+
+**Permiso explícito.** Para una instalación deliberada o una máquina virtual con discos desechables, añadir `fipsos.rw_internal=1` a la línea `cmdline` de la entrada de Limine. El permiso afecta a todos los discos internos y también habilita la inicialización de DiskFS en SATA con cabeceras y área de trabajo vacías. Solo un DiskFS recién creado puede inicializar FAT32 en LBA 2048. Las imágenes Live de distribución omiten el permiso.
+
+**Contenedores.** En Live, `/mnt/ext2` busca primero USB, luego NVMe y finalmente SATA. Solo prueba particiones Linux (GUID de sistema de archivos Linux o MBR 0x83). Valida superbloque, geometría y descriptores de grupo sin ejecutar `mkfs` ni editar tablas de particiones. En modo instalado se mantiene la selección del disco de arranque. `/mnt/usb0` admite escritura en una partición de datos FAT32 o un volumen FAT32 sin tabla. Para Firefox con un perfil persistente en Live se necesita una partición ext2 escribible en el USB.
+
+**USB.** Cada función PCI xHCI conserva sus anillos y ranuras. El sondeo cooperativo atiende todos los controladores aunque falte una MSI. La cesión de firmware recorre xECP con límites de BAR, reclama el byte del SO, espera hasta un segundo y desactiva las SMI heredadas. En un dispositivo compuesto, las interfaces HID Boot comparten una ranura con anillos, reportes y estado de teclado independientes. Se conserva el protocolo de reporte para ratones con ejes de ocho bits y rueda en el cuarto byte. El sistema publica un único dispositivo de almacenamiento `/dev/usb0`.
+
+**Red.** El controlador Realtek reconoce 8161, 8168, 8169, 8111, 8136, 8125 y 8126 del fabricante 10EC. Usa 128 descriptores por anillo, alineación de 256 bytes y confirmación del estado de interrupciones antes de consumir RX. Descarta tramas incompletas o con errores antes del despacho común de DHCP, TCP y cortafuegos. La comprobación de host cubre registros y descriptores. Queda pendiente comprobar negociación del PHY y tráfico sostenido en cada revisión física.
+
+**SMP.** Limine solicita x2APIC. La MADT admite registros 0 y 9, elimina duplicados y conserva los ID de 32 bits. El arranque espera a que cada AP publique su índice antes de iniciar el siguiente, con un plazo total de dos segundos y un máximo de 64 CPU. Los IPI dirigidos traducen índice a ID físico. Las invalidaciones TLB parciales usan la misma máscara que los acuses de recibo. Solo se usa difusión si todas las CPU entregadas por Limine están activas y se necesita invalidar todas las remotas.
+
+**Reproducción.** `make -j4 PROFILE=release qa-rw-iso` genera la ISO Live y una segunda ISO `build/v106_qa_rw.iso` limitada a pruebas con discos desechables. Ejecutar `PROFILE=release python3 test_v106_baremetal_readiness.py` con la Live. Para las regresiones que escriben en copias de discos virtuales, usar `FIPSOS_ISO_PATH=build/v106_qa_rw.iso` únicamente en esas ejecuciones y pasar `--cached-only` a `test_v102_firefox_wayland.py`. `make qa-fast` incluye `v106_host_san`. `make -j4 PROFILE=release usb-slim` vuelve a generar los dos medios de distribución sin sondas.
+
+**Comprobaciones.** La prueba Live arranca dos veces sobre las mismas imágenes desechables. Con USB conectado comprueba dos controladores xHCI, entrada de teclado y ratón, lectura de la EFI, rechazo de escritura con `EROFS` y persistencia en USB. Sin USB comprueba el montaje interno ext2 en solo lectura. Tras cada apagado ACPI S5 compara los SHA-256 completos de SATA y NVMe. La prueba de memoria repite el trabajo con la caché caliente e invalida páginas mientras otro hilo usa el mismo espacio de direcciones. Se exige `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`.
+
+**Arranques adicionales.** Tras generar `usb-slim`, `PROFILE=release python3 test_v106_baremetal_readiness.py --uefi-usb` arranca la imagen USB con OVMF de 4 MiB, una copia temporal de sus variables y una capa de escritura desechable. Con `--smp-limit` se ofrecen 65 CPU a Limine y se exige que el núcleo publique exactamente `0-63`. Ambos casos comprueban la memoria y terminan mediante ACPI S5.
+
+**Alcance.** La validación de red en QEMU usa e1000e. El autotest de Realtek cubre diez comprobaciones de PCI, registros y descriptores. La cadena de capacidades de firmware, los dispositivos HID compuestos y las topologías con ID de más de ocho bits se prueban con datos sintéticos. El arranque y los periféricos en HP 14, Ryzen 4500U y AM5/X870 requieren comprobación física.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

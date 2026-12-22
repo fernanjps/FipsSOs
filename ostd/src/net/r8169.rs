@@ -1,23 +1,32 @@
-//! Realtek Gigabit (`RTL8168/8111/8136/8169`) & 2.5GbE (`RTL8125`) PCIe MMIO + 64-Bit DMA Driver.
+//! Realtek Gigabit (`RTL8168/8111/8136/8169`) & 2.5/5GbE (`RTL8125/8126`) PCIe MMIO + 64-Bit DMA Driver.
 
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use crate::bus::pcie::{pci_set_command, probe_r8169_nic, PciDevice};
 use crate::mm::dma::{DmaBuffer, VmFrame};
-use crate::mm::{map_kernel_mmio, PhysAddr, VirtAddr};
+use crate::mm::{PhysAddr, VirtAddr};
 use super::e1000::NicHardwareSnapshot;
 pub use super::r8169_regs::{
     run_self_test, R8169Desc, R8169RegMap, R8169SelfTestReport, R8169Variant, DESC_EOR, DESC_FS,
     DESC_LS, DESC_OWN,
 };
 use super::r8169_regs::{
-    publish_desc, ring_aligned, CMD_RE, CMD_RST, CMD_TE, DESC_LEN_MASK, PCI_BUS_MASTER,
+    ring_aligned, CMD_RE, CMD_RST, CMD_TE, payload_len, PCI_BUS_MASTER,
     PCI_MEMORY_SPACE, PHY_LINK_STATUS, PKT_STRIDE, R8169_MMIO_SIZE, REG_CFG9346, REG_CHIP_CMD,
     REG_CPLUS_CMD, REG_IDR0, REG_MTPS, REG_PHYSTATUS, REG_RCR, REG_RDSAR_HI, REG_RDSAR_LO,
     REG_RMS, REG_TCR, REG_TNPDS_HI, REG_TNPDS_LO, RING_LEN,
 };
 
+/// Publishes OWN only after buffer address, length metadata, and payload are visible to DMA.
+unsafe fn publish_desc(ptr: *mut R8169Desc, desc: R8169Desc) {
+    core::ptr::write_volatile(&raw mut (*ptr).opts2, desc.opts2);
+    core::ptr::write_volatile(&raw mut (*ptr).addr_lo, desc.addr_lo);
+    core::ptr::write_volatile(&raw mut (*ptr).addr_hi, desc.addr_hi);
+    fence(Ordering::Release);
+    core::ptr::write_volatile(&raw mut (*ptr).opts1, desc.opts1);
+}
+
 static R8169_MMIO_VIRT: AtomicU64 = AtomicU64::new(0);
-static R8169_IS_8125: AtomicBool = AtomicBool::new(false);
+static R8169_WIDE_ISR: AtomicBool = AtomicBool::new(false);
 static R8169_POLL_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub fn has_rx_pending() -> bool {
@@ -25,12 +34,12 @@ pub fn has_rx_pending() -> bool {
     if mmio == 0 {
         return false;
     }
-    let rx_ok = if R8169_IS_8125.load(Ordering::Acquire) {
+    let rx_ok = if R8169_WIDE_ISR.load(Ordering::Acquire) {
         let isr = unsafe { core::ptr::read_volatile((mmio as usize + 0x3C) as *const u32) };
-        (isr & 0x0001) != 0
+        isr != 0 && isr != u32::MAX
     } else {
         let isr = unsafe { core::ptr::read_volatile((mmio as usize + 0x3E) as *const u16) };
-        (isr & 0x0001) != 0
+        isr != 0 && isr != u16::MAX
     };
     if rx_ok {
         R8169_POLL_EPOCH.fetch_add(1, Ordering::Release);
@@ -138,7 +147,8 @@ impl R8169Controller {
 
         let variant = R8169Variant::from_device_id(dev.device_id);
         let regs = R8169RegMap::for_variant(variant);
-        let mmio_virt = map_kernel_mmio(mmio_phys, R8169_MMIO_SIZE);
+        let Some(mmio_virt) = crate::mm::vm_space::mmio::try_map_kernel_mmio(mmio_phys, R8169_MMIO_SIZE)
+            else { return false; };
         let Ok(rx_ring) = VmFrame::allocate() else { return false; };
         let Ok(tx_ring) = VmFrame::allocate() else { return false; };
         let Ok(rx_bufs) = DmaBuffer::allocate(RING_LEN * PKT_STRIDE) else { return false; };
@@ -210,7 +220,7 @@ impl R8169Controller {
             self.w32(REG_TNPDS_LO, tx_ring.paddr() as u32);
 
             // Disable promiscuous mode (`AAP` bit 0 cleared -> APM | AM | AB + DMA/FIFO thresholds).
-            self.w32(REG_RCR, 0x0000_E70E);
+            self.w32(REG_RCR, if regs.isr_32bit { (8 << 27) | 0x70e } else { 0xe70e });
             self.w32(REG_TCR, 0x0300_0700);
             self.w8(REG_CFG9346, 0x00);
             fence(Ordering::SeqCst);
@@ -224,7 +234,7 @@ impl R8169Controller {
         }
 
         let physts = unsafe {
-            if variant == R8169Variant::Rtl8125 {
+            if regs.isr_32bit {
                 self.r16(REG_PHYSTATUS)
             } else {
                 u16::from(self.r8(REG_PHYSTATUS))
@@ -243,7 +253,7 @@ impl R8169Controller {
         self.tx_ring = Some(tx_ring);
         self.rx_bufs = Some(rx_bufs);
         self.tx_bufs = Some(tx_bufs);
-        R8169_IS_8125.store(variant == R8169Variant::Rtl8125, Ordering::Release);
+        R8169_WIDE_ISR.store(regs.isr_32bit, Ordering::Release);
         R8169_MMIO_VIRT.store(mmio_virt, Ordering::Release);
 
         crate::early_println!(
@@ -266,7 +276,7 @@ impl R8169Controller {
         }
         // SAFETY: `mmio_virt` maps the Realtek MMIO register aperture initialized during probe.
         let physts = unsafe {
-            if self.variant == R8169Variant::Rtl8125 {
+            if self.regs.isr_32bit {
                 self.r16(REG_PHYSTATUS)
             } else {
                 u16::from(self.r8(REG_PHYSTATUS))
@@ -288,12 +298,13 @@ impl R8169Controller {
         };
         let slot = self.tx_cur;
         let desc_ptr = unsafe { (tx_ring.vaddr() as *mut R8169Desc).add(slot) };
-        let cur_opts = unsafe { core::ptr::read_volatile(&(*desc_ptr).opts1) };
+        let cur_opts = unsafe { core::ptr::read_volatile(&raw const (*desc_ptr).opts1) };
         if (cur_opts & DESC_OWN) != 0 {
             self.tx_drops = self.tx_drops.wrapping_add(1);
             return false;
         }
 
+        fence(Ordering::Acquire);
         let tx_len = frame.len().max(60);
         let dst_v = tx_bufs.vaddr() + (slot * PKT_STRIDE) as u64;
         let dst_p = tx_bufs.paddr() + (slot * PKT_STRIDE) as u64;
@@ -304,7 +315,7 @@ impl R8169Controller {
             }
             publish_desc(desc_ptr, R8169Desc::pack_tx(dst_p, tx_len as u16, slot == RING_LEN - 1));
             fence(Ordering::SeqCst);
-            if self.variant == R8169Variant::Rtl8125 {
+            if self.regs.isr_32bit {
                 self.w16(self.regs.tx_poll, u16::from(self.regs.tx_poll_npq));
             } else {
                 self.w8(self.regs.tx_poll, self.regs.tx_poll_npq);
@@ -320,21 +331,37 @@ impl R8169Controller {
         if !self.present {
             return None;
         }
+        // W1C before reading ownership. An arrival after this ACK must leave
+        // a new pending bit even if the ring was empty at the last poll.
+        unsafe {
+            if self.regs.isr_32bit {
+                let bits = self.r32(self.regs.isr);
+                if bits == u32::MAX { return None; }
+                if bits != 0 { self.w32(self.regs.isr, bits); }
+            } else {
+                let bits = self.r16(self.regs.isr);
+                if bits == u16::MAX { return None; }
+                if bits != 0 { self.w16(self.regs.isr, bits); }
+            }
+        }
+        let up = self.link_up();
+        if up != self.link_up {
+            self.link_up = up;
+            crate::early_println!("[ostd::net::r8169] Link {}", if up { "UP" } else { "DOWN" });
+        }
         let (rx_ring, rx_bufs) = (self.rx_ring.as_ref()?, self.rx_bufs.as_ref()?);
         for _ in 0..RING_LEN {
             let slot = self.rx_cur;
             let desc_ptr = unsafe { (rx_ring.vaddr() as *mut R8169Desc).add(slot) };
-            let desc = unsafe { core::ptr::read_volatile(desc_ptr) };
-            if (desc.opts1 & DESC_OWN) != 0 {
+            let opts = unsafe { core::ptr::read_volatile(&raw const (*desc_ptr).opts1) };
+            if (opts & DESC_OWN) != 0 {
                 return None;
             }
             fence(Ordering::Acquire);
 
-            let raw_len = (desc.opts1 & DESC_LEN_MASK) as usize;
             let src_v = rx_bufs.vaddr() + (slot * PKT_STRIDE) as u64;
             let src_p = rx_bufs.paddr() + (slot * PKT_STRIDE) as u64;
-            let payload_len = if (18..=1536).contains(&raw_len) {
-                let n = (raw_len - 4).min(out_buf.len());
+            let payload_len = if let Some(n) = payload_len(opts, out_buf.len()) {
                 unsafe { core::ptr::copy_nonoverlapping(src_v as *const u8, out_buf.as_mut_ptr(), n); }
                 Some(n)
             } else {
@@ -344,13 +371,6 @@ impl R8169Controller {
 
             unsafe {
                 publish_desc(desc_ptr, R8169Desc::pack_rx(src_p, PKT_STRIDE as u16, slot == RING_LEN - 1));
-                if self.regs.isr_32bit {
-                    let isr = self.r32(self.regs.isr);
-                    if isr != 0 { self.w32(self.regs.isr, isr); }
-                } else {
-                    let isr = self.r16(self.regs.isr);
-                    if isr != 0 { self.w16(self.regs.isr, isr); }
-                }
             }
             self.rx_cur = (slot + 1) % RING_LEN;
             if let Some(n) = payload_len {

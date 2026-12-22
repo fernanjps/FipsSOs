@@ -1,4 +1,4 @@
-/* FipSOs v10.5.1. Run with test_v105_security_lab.py for the wire stimulus in E. */
+/* FipSOs v10.6.0. Run with test_v105_security_lab.py for the wire stimulus in E. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>

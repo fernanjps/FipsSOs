@@ -106,10 +106,6 @@ impl PciDevice {
 
 pub use super::pcie_ids::{decode_bar, is_supported_e1000_device};
 
-pub(crate) const fn decode_mmio_bar(low: u32, high: u32) -> Option<u64> {
-    decode_bar(0, low, Some(high))
-}
-
 use super::pcie_ids::BusWalk;
 
 fn scan_bus_recursive(segment: u16, root: u8, visited: &mut BusWalk, out: &mut Vec<PciDevice>) {
@@ -381,20 +377,7 @@ pub fn probe_e1000_nic() -> Option<(PciDevice, u64, u16)> {
     found
 }
 
-/// Identifies bare-metal Realtek Gigabit/2.5GbE PCIe NICs (`0x10EC:0x8168/0x8111/0x8136/0x8125/0x8169`).
-pub const fn realtek_gbe_pending_label(vendor_id: u16, device_id: u16) -> Option<&'static str> {
-    if vendor_id != 0x10EC {
-        return None;
-    }
-    match device_id {
-        0x8168 => Some("Realtek RTL8168/8111 GbE (r8169)"),
-        0x8111 => Some("Realtek RTL8111 GbE (r8169)"),
-        0x8136 => Some("Realtek RTL810xE FE (r8169)"),
-        0x8125 => Some("Realtek RTL8125 2.5GbE (r8169)"),
-        0x8169 => Some("Realtek RTL8169 GbE (r8169)"),
-        _ => None,
-    }
-}
+pub use super::realtek_ids::realtek_gbe_pending_label;
 
 fn realtek_mmio_bar(dev: PciDevice) -> Option<u64> {
     let mut bars = [None; 3];
@@ -407,7 +390,14 @@ fn realtek_mmio_bar(dev: PciDevice) -> Option<u64> {
         bars[index] = decode_bar(index as u8, low, if wide { Some(read(offset + 4)) } else { None });
         index += if wide { 2 } else { 1 };
     }
-    bars[2].or(bars[1]).or(bars[0])
+    for idx in [2, 1, 0] {
+        let Some(base) = bars[idx] else { continue };
+        let Some(size) = probe_mmio_bar_size(dev.bus, dev.device, dev.function, idx as u8) else { continue };
+        if size >= 0x100 && base & (size as u64 - 1) == 0 && base.checked_add(size as u64).is_some() {
+            return Some(base);
+        }
+    }
+    None
 }
 
 /// Finds a supported Realtek `r8169`/`rtl8125` PCI NIC without changing PCI command or MMIO registers.
@@ -415,8 +405,7 @@ pub(crate) fn probe_r8169_nic() -> Option<(PciDevice, u64)> {
     let mut found = None;
     for_each_pci_func(|dev| {
         if dev.class_code == 2 && dev.subclass == 0
-            && dev.vendor_id == 0x10ec
-            && (r8169_legacy_device(dev.device_id) || dev.device_id == 0x8125)
+            && realtek_gbe_pending_label(dev.vendor_id, dev.device_id).is_some()
         {
             if let Some(phys) = realtek_mmio_bar(dev) {
                 found = Some((dev, phys));
@@ -426,10 +415,6 @@ pub(crate) fn probe_r8169_nic() -> Option<(PciDevice, u64)> {
         false
     });
     found
-}
-
-pub(crate) const fn r8169_legacy_device(device: u16) -> bool {
-    matches!(device, 0x8168 | 0x8111 | 0x8136 | 0x8169)
 }
 
 /// Finds a Realtek RTL8139 with a usable I/O aperture. DMA is enabled by the driver after reset.
@@ -455,7 +440,7 @@ pub fn probe_rtl8139_nic() -> Option<(PciDevice, u16)> {
 pub fn probe_realtek_gbe_pending() -> Option<(PciDevice, &'static str)> {
     let mut found = None;
     for_each_pci_func(|dev| {
-        if dev.vendor_id == 0x10ec && dev.device_id == 0x8125 {
+        if dev.class_code == 2 && dev.subclass == 0 && realtek_gbe_pending_label(dev.vendor_id, dev.device_id).is_some() {
             found = realtek_gbe_pending_label(dev.vendor_id, dev.device_id).map(|label| (dev, label));
             return found.is_some();
         }

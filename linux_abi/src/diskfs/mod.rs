@@ -17,6 +17,12 @@ use ::alloc::vec;
 use ::alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+static FRESH_SATA: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn fresh_sata() -> bool {
+    FRESH_SATA.load(Ordering::Acquire)
+}
+
 static PROTECTED_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` when an external GPT/MBR partition table or non-FipSOs disk header
@@ -58,6 +64,17 @@ fn protected_ram_entries() -> Vec<DiskFsFile> {
     ]
 }
 
+// Also reject a backup GPT or data in the area DiskFS would overwrite.
+fn blank_diskfs_region() -> bool {
+    let Some(last) = ostd::storage::total_sectors().checked_sub(1) else { return false };
+    let mut buf = vec![0u8; 64 * 512];
+    let mut blank = |lba, n| {
+        let bytes = &mut buf[..n * 512];
+        ostd::storage::read_sectors(lba, n, bytes).is_ok() && bytes.iter().all(|&b| b == 0)
+    };
+    last >= 2048 && blank(last, 1) && (0..2048).step_by(64).all(|lba| blank(lba, 64))
+}
+
 /// Initializes `DiskFS v2`: mounts existing `"FIPSOS_DISKFS_V2"` disks, protects any
 /// external GPT/MBR or non-empty disks in RAM-only mode, and only formats completely zeroed disks.
 pub fn init_or_mount() -> Vec<DiskFsFile> {
@@ -65,6 +82,12 @@ pub fn init_or_mount() -> Vec<DiskFsFile> {
         ops::verify_anti_wipe_on_read_error(),
         "DiskFS anti-wipe guard invariant failed"
     );
+    FRESH_SATA.store(false, Ordering::Release);
+    if !ostd::boot::internal_rw() {
+        PROTECTED_MODE.store(true, Ordering::Release);
+        ostd::early_println!("[DiskFS] LIVE: /disk en RAM, discos internos ro");
+        return protected_ram_entries();
+    }
     if !ostd::storage::is_storage_ready() {
         ostd::early_println!("[DiskFS] Controlador SATA AHCI/NVMe no disponible, omitiendo montaje de disco.");
         ostd::fb_println!("[DiskFS] Controlador AHCI/NVMe no disponible.");
@@ -195,7 +218,11 @@ pub fn init_or_mount() -> Vec<DiskFsFile> {
             return protected_ram_entries();
         }
 
-        if !ops::should_auto_format_initial(true, &sb_buf, lba1_ok, &lba1_buf) {
+        if !ops::should_auto_format_initial(true, &sb_buf, lba1_ok, &lba1_buf)
+            || !ostd::storage::is_ahci_ready()
+            || !ostd::storage::gpt::list_partitions().iter().all(|p| p.dev != ostd::storage::BlockDeviceId::Sata0)
+            || !blank_diskfs_region()
+        {
             PROTECTED_MODE.store(true, Ordering::Release);
             ostd::early_println!(
                 "[DiskFS] Datos externos en LBA 0/1 (no ceros) - Modo Protegido (Sin formateo)"
@@ -207,7 +234,9 @@ pub fn init_or_mount() -> Vec<DiskFsFile> {
         }
 
         PROTECTED_MODE.store(false, Ordering::Release);
-        format_and_create_initial_locked()
+        let files = format_and_create_initial_locked();
+        FRESH_SATA.store(!files.is_empty(), Ordering::Release);
+        files
     }
 }
 
