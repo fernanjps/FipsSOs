@@ -236,5 +236,6 @@ pub fn write_sectors(lba: u64, sector_count: usize, src: &[u8]) -> Result<(), &'
 
 /// Issues `ATA FLUSH CACHE EXT (0xEA)` on the active SATA AHCI disk.
 pub fn flush() -> Result<(), &'static str> {
+    if !crate::boot::internal_rw() { return Ok(()); }
     cmd::flush_cache_ext()
 }

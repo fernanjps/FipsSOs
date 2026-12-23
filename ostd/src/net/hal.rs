@@ -35,7 +35,7 @@ impl ActiveNic {
     }
 
     /// Probes supported NICs in priority order (`e1000e` -> `r8169` -> `rtl8139`).
-    pub fn init_hardware(&mut self) -> bool {
+    pub(super) fn init_hardware(&mut self) -> bool {
         if self.is_present() {
             return true;
         }

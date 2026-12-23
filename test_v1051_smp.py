@@ -34,7 +34,7 @@ def check(tmp, root, version):
         "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table",
         "--efi-boot", "boot/limine/limine-uefi-cd.bin", "-efi-boot-part", "--efi-boot-image",
         "--protective-msdos-label", root, "-o", iso)
-    run("build/limine/limine", "bios-install", iso)
+    run("build/limine-ro/limine", "bios-install", iso)
     port = pick_free_port()
     serial = f"build/v1051_smp_{version}_serial.log"
     Path(serial).write_bytes(b"")
@@ -75,13 +75,13 @@ def check(tmp, root, version):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--iso", default=base.ISO_PATH, help="v10.6.0 ISO with probes")
+    parser.add_argument("--iso", default=base.ISO_PATH, help="v10.6.1 ISO with probes")
     parser.add_argument("--baseline", help="optional v10.5.0 ISO for comparison")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
         root = prepare(tmp, args.iso)
-        check(tmp, root, "10.6.0")
+        check(tmp, root, "10.6.1")
         if args.baseline:
             kernel = root / "boot/fipsos-kernel"
             kernel.parent.chmod(0o755)

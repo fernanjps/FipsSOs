@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.6.0 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
+ * FipSOs v10.6.1 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
  * Installs Alpine Firefox + font-dejavu into /mnt/ext2 (never initramfs.tar),
  * writes a software-WebRender user.js profile, and launches via `docker run --wayland`.
  */
@@ -148,6 +148,24 @@ int main(int argc, char **argv) {
                 "Uso: /bin/fips_firefox [--setup] [--headless] [--screenshot RUTA] "
                 "[--window-size W,H] [--rootfs DIR] [URL]\n");
         return 1;
+    }
+
+    // Both setup and launch need a writable rootfs for the profile and ALSA.
+    // Check the mounted filesystem before creating directories or starting Docker.
+    if (!cfg.rootfs[0] || !strncmp(cfg.rootfs, "/mnt/ext2/", sizeof("/mnt/ext2/") - 1)) {
+        FILE *mounts = fopen("/proc/mounts", "r");
+        if (mounts) {
+            char line[512];
+            while (fgets(line, sizeof(line), mounts)) {
+                if (strstr(line, " /mnt/ext2 ext2 ro,")) {
+                    fclose(mounts);
+                    fprintf(stderr, "[fips_firefox] /mnt/ext2 de solo lectura. "
+                                    "Usa un volumen ext2 USB grabable para el perfil.\n");
+                    return 1;
+                }
+            }
+            fclose(mounts);
+        }
     }
 
     if (cfg.setup_mode) {

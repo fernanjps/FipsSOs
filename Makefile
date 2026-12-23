@@ -106,9 +106,7 @@ USB_IMAGE      := $(BUILD_DIR)/fipsos-baremetal-usb.img
 DISK_IMAGE     := $(BUILD_DIR)/fipsos_disk.img
 INITRAMFS_ROOT := $(BUILD_DIR)/initramfs_root
 INITRAMFS_TAR  := $(BUILD_DIR)/initramfs.tar
-LIMINE_DIR     := $(BUILD_DIR)/limine
-LIMINE_REPO    := https://github.com/limine-bootloader/limine.git
-LIMINE_TAG     := v8.x-binary
+LIMINE_DIR     := $(BUILD_DIR)/limine-ro
 
 CC             := gcc
 CFLAGS         := -std=c11 -D_DEFAULT_SOURCE -static -O2 -fno-stack-protector -no-pie -Wall -Wextra -Werror
@@ -424,11 +422,11 @@ INITRAMFS_PROBE_ENTRIES := bin/avatar_cpp.elf bin/fips_sdk_demo.elf bin/c_std_ap
 
 INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES)),$(INITRAMFS_PROBE_ENTRIES),)
 
-initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/limine
+initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/.ready
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.6.0\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.6.0 Framekernel (x86_64 SMP | Wayland Compositor | seccomp-bpf | Namespaces)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.6.1\nUsa Super para buscar apps o Ctrl+Shift+C/V en Terminal. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.6.1 Framekernel (x86_64 SMP | Wayland Compositor | seccomp-bpf | Namespaces)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -524,11 +522,10 @@ build/busybox_bin/busybox:
 	curl -fsSL https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox -o $(BUILD_DIR)/busybox_bin/busybox
 	chmod +x $(BUILD_DIR)/busybox_bin/busybox
 
-$(LIMINE_DIR)/limine:
-	mkdir -p $(BUILD_DIR)
-	rm -rf $(LIMINE_DIR)
-	git clone $(LIMINE_REPO) --branch=$(LIMINE_TAG) --depth=1 $(LIMINE_DIR)
-	$(MAKE) -C $(LIMINE_DIR)
+# Stock Limine probes media by writing LBA 0 before the kernel can enforce Live RO.
+$(LIMINE_DIR)/.ready: tools/build_limine_ro.py
+	python3 $< $(LIMINE_DIR)
+	touch $@
 
 include tools/iso.mk
 

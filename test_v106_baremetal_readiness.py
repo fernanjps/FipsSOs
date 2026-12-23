@@ -14,12 +14,14 @@ import test_v73_alpine_musl_container as cli
 import test_v80_usb_storage_r8169 as usb
 from test_v102_firefox_wayland import assert_quarantine_zero
 
-SERIAL = "build/v106_live_serial.log"
+SERIAL = "build/v1061_live_serial.log"
 # The guest must reject opens before the first dirty page or device write.
 LIVE_CHECK = r"""
 #define _GNU_SOURCE
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/ioctl.h>
 #include <stdatomic.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -53,7 +55,21 @@ static int shared_vm(void) {
     return status;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) {
+        const char *origin = "/mnt/ext2/origin";
+        if (open(origin, O_WRONLY | O_TRUNC) != -1 || errno != EROFS) return 14;
+        if (open("/mnt/ext2/new", O_CREAT | O_RDWR, 0644) != -1 || errno != EROFS) return 15;
+        if (mkdir("/mnt/ext2/dir", 0755) != -1 || errno != EROFS) return 16;
+        if (truncate(origin, 1) != -1 || errno != EROFS) return 17;
+        if (rename(origin, "/mnt/ext2/new") != -1 || errno != EROFS) return 18;
+        if (unlink(origin) != -1 || errno != EROFS) return 19;
+        int fd = open(origin, O_RDONLY);
+        if (fd < 0 || fsync(fd) || close(fd)) return 20;
+        puts("EXT2_EROFS_OK");
+        return 0;
+    }
     if (shared_vm()) return 4;
     const char *paths[] = {
         "/mnt/nvme0/blocked", "/mnt/fat0/blocked", "/mnt/nvme0/usb_seed.txt",
@@ -68,6 +84,17 @@ int main(void) {
         }
     }
     if (open("/mnt/nvme0/nvme_ready.txt", O_RDONLY) >= 0 || errno != ENOENT) return 2;
+    if (mkdir("/mnt/fat0/new", 0755) != -1 || errno != EROFS) return 7;
+    if (mkdir("/mnt/nvme0/new", 0755) != -1 || errno != EROFS) return 8;
+    if (truncate("/mnt/nvme0/usb_seed.txt", 1) != -1 || errno != EROFS) return 9;
+    if (unlink("/mnt/fat0/usb_seed.txt") != -1 || errno != EROFS) return 10;
+    if (rename("/mnt/nvme0/usb_seed.txt", "/mnt/nvme0/no") != -1 || errno != EROFS) return 11;
+    int fd = open("/mnt/nvme0/usb_seed.txt", O_RDONLY);
+    if (fd < 0 || fsync(fd) || close(fd)) return 12;
+    for (int i = 3; i <= 5; ++i) {
+        fd = open(paths[i], O_RDONLY);
+        if (fd < 0 || ioctl(fd, 0x1261, 0) != -1 || errno != EBADF || fsync(fd) || close(fd)) return 13;
+    }
     int out = open("/mnt/usb0/live.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (out < 0 || write(out, "FIPS106-USB", 11) != 11 || close(out)) return 3;
     puts("LIVE_EROFS_OK");
@@ -86,9 +113,8 @@ def add_linux_partition(path, tmp, name):
     root = tmp / name
     root.mkdir()
     (root / "origin").write_text(name + "\n")
-    if name == "usb-root":
-        subprocess.run(["gcc", "-std=c11", "-Werror", "-Wall", "-Wextra", "-static", "-Os",
-                        "-x", "c", "-", "-o", root / "livecheck"], input=LIVE_CHECK, text=True, check=True)
+    subprocess.run(["gcc", "-std=c11", "-Werror", "-Wall", "-Wextra", "-static", "-Os",
+                    "-x", "c", "-", "-o", root / "livecheck"], input=LIVE_CHECK, text=True, check=True)
     ext = tmp / (name + ".ext2")
     subprocess.run(["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "128",
                     "-O", "none,filetype,sparse_super,large_file", "-d", root, ext, "16M"], check=True)
@@ -102,14 +128,24 @@ def add_linux_partition(path, tmp, name):
         f.truncate(f.tell() + 1024 * 1024)
 
 
+def no_internal_writes(q, drives=("a", "b")):
+    stats = {item["device"]: item["stats"] for item in q.cmd("query-blockstats")["return"]}
+    for drive in drives:
+        s = stats[drive]
+        assert s["rd_bytes"] and not s["wr_bytes"] and not s["wr_operations"], (drive, s)
+        assert not s["flush_operations"] and not s.get("unmap_operations", 0), (drive, s)
+    print("[PASS] QMP internal write, discard and flush counts = 0", drives)
+
+
 def exercise(q):
     assert base.wait_for_serial("fipsos:/#", timeout=90)[0], "No prompt"
     boot = base.read_serial()
     for token in ("BOOT_MODE=LIVE", "x2APIC activo", "Teclado USB HID",
-                  "Raton USB HID", "montado en /mnt/usb0"):
+                  "Raton USB HID", "montado en /mnt/usb0",
+                  "Inicializacion detenida: registros de capacidad invalidos"):
         assert token in boot, token
     run = lambda cmd, token=None: cli.run_cli_cmd(q, cmd, token)
-    run("uname -a", "10.6.0-FipSOs")
+    run("uname -a", "10.6.1-FipSOs")
     run("cat /sys/devices/system/cpu/online", "0-7")
     mounts = run("cat /proc/mounts")
     for line in ("/mnt/nvme0 vfat ro", "/mnt/fat0 vfat ro", "/mnt/usb0 vfat rw",
@@ -119,18 +155,19 @@ def exercise(q):
     run("cat /mnt/nvme0/usb_seed.txt", "EFI-CANARY")
     first = assert_quarantine_zero(q, "boot")
     run("/mnt/ext2/livecheck", "LIVE_EROFS_OK")
-    run("sync")
+    run("sync", "/disk en RAM temporal")
     run("cat /mnt/usb0/live.txt", "FIPS106-USB")
     assert "return" in q.cmd("input-send-event", {"events": [
         {"type": "rel", "data": {"axis": "x", "value": 16}}]})
     time.sleep(0.25)
     hw = run("cat /sys/fipsos/hwmon", "r8169_self_test=PASS 10/10")
     assert re.search(r"HID kbd=1 mouse=1, ev=[1-9]\d*/[1-9]\d*", hw), hw
-    print("[PASS] 8 x2APIC CPUs, two xHCI controllers, HID input, MSC, USB ext2 priority, EROFS")
+    no_internal_writes(q)
+    print("[PASS] 8 x2APIC CPUs, two xHCI controllers + one rejected, HID input, MSC, USB ext2 priority, EROFS")
     before = cli.parse_used_frames(q)
     # Recheck the whole workload with warm caches, including thread teardown.
     run("/mnt/ext2/livecheck", "LIVE_EROFS_OK")
-    run("sync")
+    run("sync", "/disk en RAM temporal")
     for _ in range(3):
         run("cat /mnt/ext2/origin", "usb-root")
     stats = assert_quarantine_zero(q, "LIVE")
@@ -147,7 +184,11 @@ def fallback(q):
     assert "xAPIC activo" in base.read_serial()
     cli.run_cli_cmd(q, "cat /sys/devices/system/cpu/online", "0-7")
     cli.run_cli_cmd(q, "cat /proc/mounts", "/dev/nvme0n1p2 /mnt/ext2 ext2 ro")
+    cli.run_cli_cmd(q, "/mnt/ext2/livecheck ro", "EXT2_EROFS_OK")
     cli.run_cli_cmd(q, "cat /mnt/ext2/origin", "internal-root")
+    cli.run_cli_cmd(q, "/bin/fips_firefox", "/mnt/ext2 de solo lectura")
+    cli.run_cli_cmd(q, "sync", "/disk en RAM temporal")
+    no_internal_writes(q)
     assert_quarantine_zero(q, "xAPIC")
     print("[PASS] xAPIC and read-only internal ext2 fallback")
 
@@ -175,7 +216,7 @@ def boot(command, port, serial, check):
 def extra_boot(uefi):
     """Optional OVMF boot from a disposable USB overlay, or SMP table saturation."""
     port = usb.pick_free_port()
-    serial = "build/v106_uefi_serial.log" if uefi else "build/v106_smp65_serial.log"
+    serial = "build/v1061_uefi_serial.log" if uefi else "build/v1061_smp65_serial.log"
 
     def check(q):
         assert base.wait_for_serial("fipsos:/#", timeout=130)[0]
@@ -183,6 +224,8 @@ def extra_boot(uefi):
         assert "BOOT_MODE=LIVE" in log and "x2APIC activo" in log
         if uefi:
             assert "Teclado USB HID" in log and "Raton USB HID" in log
+            cli.run_cli_cmd(q, "sync", "/disk en RAM temporal")
+            no_internal_writes(q)
         else:
             assert "Limine CPUs=65" in log
         online = "0-7" if uefi else "0-63"
@@ -198,11 +241,17 @@ def extra_boot(uefi):
     ]
     with tempfile.TemporaryDirectory() as tmp:
         if uefi:
+            sata, nvme = Path(tmp) / "sata.img", Path(tmp) / "nvme.img"
+            usb.create_fat32_usb_image(sata, b"SATA-OVMF-CANARY\n")
+            usb.create_fat32_usb_image(nvme, b"NVME-OVMF-CANARY\n")
+            hashes = [digest(sata), digest(nvme)]
             variables = Path(tmp) / "vars.fd"
             shutil.copyfile("/usr/share/OVMF/OVMF_VARS_4M.fd", variables)
             command += [
                 "-drive", "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
                 "-drive", f"if=pflash,format=raw,unit=1,file={variables}",
+                "-drive", f"id=a,file={sata},format=raw,if=none", "-device", "ide-hd,drive=a,bus=ide.0",
+                "-drive", f"id=b,file={nvme},format=raw,if=none", "-device", "nvme,serial=ovmf1061,drive=b",
                 "-device", "qemu-xhci,id=active", "-device", "usb-kbd,bus=active.0",
                 "-device", "usb-mouse,bus=active.0",
                 "-drive", "id=u,file=build/fipsos-baremetal-usb.img,format=raw,if=none,snapshot=on",
@@ -211,6 +260,8 @@ def extra_boot(uefi):
         else:
             command += ["-boot", "d", "-cdrom", base.ISO_PATH]
         boot(command, port, serial, check)
+        if uefi:
+            assert hashes == [digest(sata), digest(nvme)]
 
 
 def main():
@@ -234,7 +285,8 @@ def main():
             "-drive", f"id=b,file={nvme},format=raw,if=none", "-device", "nvme,serial=live106,drive=b",
         ]
         command = common + [
-            "-device", "qemu-xhci,id=empty", "-device", "qemu-xhci,id=active",
+            "-device", "qemu-xhci,id=empty", "-device", "qemu-xhci,id=invalid,p2=0,p3=0",
+            "-device", "qemu-xhci,id=active",
             "-device", "usb-kbd,bus=active.0", "-device", "usb-mouse,bus=active.0",
             "-drive", f"id=u,file={stick},format=raw,if=none",
             "-device", "usb-storage,bus=active.0,drive=u",
@@ -244,7 +296,7 @@ def main():
             for path, sha in original.items():
                 assert digest(path) == sha, f"MODIFIED after USB boot: {path.name}"
             # Remove the USB device and explicitly turn off x2APIC for the second boot.
-            serial = "build/v106_fallback_serial.log"
+            serial = "build/v1061_fallback_serial.log"
             second = common.copy()
             second[second.index("max,+x2apic")] = "max,-x2apic"
             second[second.index("file:" + SERIAL)] = "file:" + serial

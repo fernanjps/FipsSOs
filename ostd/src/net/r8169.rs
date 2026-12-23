@@ -16,13 +16,11 @@ use super::r8169_regs::{
     REG_RMS, REG_TCR, REG_TNPDS_HI, REG_TNPDS_LO, RING_LEN,
 };
 
-/// Publishes OWN only after buffer address, length metadata, and payload are visible to DMA.
-unsafe fn publish_desc(ptr: *mut R8169Desc, desc: R8169Desc) {
-    core::ptr::write_volatile(&raw mut (*ptr).opts2, desc.opts2);
-    core::ptr::write_volatile(&raw mut (*ptr).addr_lo, desc.addr_lo);
-    core::ptr::write_volatile(&raw mut (*ptr).addr_hi, desc.addr_hi);
-    fence(Ordering::Release);
-    core::ptr::write_volatile(&raw mut (*ptr).opts1, desc.opts1);
+use super::r8169_regs::{cpu_owned, engine_action, packet_slot, publish, EngineAction};
+
+/// SAFETY: caller has acquired this aligned, CPU-owned 16-byte descriptor.
+unsafe fn publish_desc(ptr: *mut R8169Desc, desc: R8169Desc, notify: Option<impl FnOnce()>) {
+    publish(desc, |word, value| core::ptr::write_volatile(ptr.cast::<u32>().add(word), value), notify);
 }
 
 static R8169_MMIO_VIRT: AtomicU64 = AtomicU64::new(0);
@@ -34,10 +32,16 @@ pub fn has_rx_pending() -> bool {
     if mmio == 0 {
         return false;
     }
-    let rx_ok = if R8169_WIDE_ISR.load(Ordering::Acquire) {
+    // SAFETY: the mapping stays live after publication. A reset can clear ISR
+    // entirely, so schedule recovery even if no receive interrupt is pending.
+    let cmd = unsafe { core::ptr::read_volatile((mmio as usize + REG_CHIP_CMD) as *const u8) };
+    if cmd == u8::MAX { return false; }
+    let rx_ok = cmd & (CMD_RE | CMD_TE | CMD_RST) != CMD_RE | CMD_TE || if R8169_WIDE_ISR.load(Ordering::Acquire) {
+        // SAFETY: width is selected before publishing the permanent MMIO base.
         let isr = unsafe { core::ptr::read_volatile((mmio as usize + 0x3C) as *const u32) };
         isr != 0 && isr != u32::MAX
     } else {
+        // SAFETY: width is selected before publishing the permanent MMIO base.
         let isr = unsafe { core::ptr::read_volatile((mmio as usize + 0x3E) as *const u16) };
         isr != 0 && isr != u16::MAX
     };
@@ -71,6 +75,7 @@ pub struct R8169Controller {
     tx_ring: Option<VmFrame>,
     rx_bufs: Option<DmaBuffer>,
     tx_bufs: Option<DmaBuffer>,
+    reset_deadline: Option<u64>,
     rx_cur: usize,
     tx_cur: usize,
     mac: [u8; 6],
@@ -98,6 +103,7 @@ impl R8169Controller {
             tx_ring: None,
             rx_bufs: None,
             tx_bufs: None,
+            reset_deadline: None,
             rx_cur: 0,
             tx_cur: 0,
             mac: [0; 6],
@@ -137,7 +143,7 @@ impl R8169Controller {
         core::ptr::write_volatile((self.mmio_virt as usize + off) as *mut u32, v);
     }
 
-    pub fn init_hardware(&mut self) -> bool {
+    pub(super) fn init_hardware(&mut self) -> bool {
         if self.present {
             return true;
         }
@@ -165,8 +171,8 @@ impl R8169Controller {
         self.regs = regs;
         self.mmio_phys = mmio_phys;
         self.mmio_virt = mmio_virt;
-        let pci_cmd;
-
+        // SAFETY: BAR size validated by probe, PCI mastering disabled. None
+        // of the new allocations is visible to the device before program_dma.
         unsafe {
             self.w8(REG_CHIP_CMD, CMD_RST);
             let dl = crate::time::tsc_deadline_ms(100);
@@ -186,53 +192,11 @@ impl R8169Controller {
             if self.mac == [0; 6] || self.mac[0] & 1 != 0 {
                 return false;
             }
-
-            core::ptr::write_bytes(rx_ring.vaddr() as *mut u8, 0, 4096);
-            core::ptr::write_bytes(tx_ring.vaddr() as *mut u8, 0, 4096);
-            let rx_ptr = rx_ring.vaddr() as *mut R8169Desc;
-            let tx_ptr = tx_ring.vaddr() as *mut R8169Desc;
-            for i in 0..RING_LEN {
-                let rx_p = rx_bufs.paddr() + (i * PKT_STRIDE) as u64;
-                publish_desc(rx_ptr.add(i), R8169Desc::pack_rx(rx_p, PKT_STRIDE as u16, i == RING_LEN - 1));
-                let tx_p = tx_bufs.paddr() + (i * PKT_STRIDE) as u64;
-                let eor = if i == RING_LEN - 1 { DESC_EOR } else { 0 };
-                core::ptr::write_volatile(tx_ptr.add(i), R8169Desc {
-                    opts1: eor, opts2: 0, addr_lo: tx_p as u32, addr_hi: (tx_p >> 32) as u32,
-                });
-            }
-            fence(Ordering::SeqCst);
-
-            self.w8(REG_CFG9346, 0xC0);
-            if regs.isr_32bit {
-                self.w32(regs.imr, 0x0000_0000);
-                self.w32(regs.isr, 0xFFFF_FFFF);
-            } else {
-                self.w16(regs.imr, 0x0000);
-                self.w16(regs.isr, 0xFFFF);
-            }
-            self.w16(REG_CPLUS_CMD, 0x0000);
-            self.w16(REG_RMS, PKT_STRIDE as u16);
-            self.w8(REG_MTPS, 0x3F);
-
-            self.w32(REG_RDSAR_HI, (rx_ring.paddr() >> 32) as u32);
-            self.w32(REG_RDSAR_LO, rx_ring.paddr() as u32);
-            self.w32(REG_TNPDS_HI, (tx_ring.paddr() >> 32) as u32);
-            self.w32(REG_TNPDS_LO, tx_ring.paddr() as u32);
-
-            // Disable promiscuous mode (`AAP` bit 0 cleared -> APM | AM | AB + DMA/FIFO thresholds).
-            self.w32(REG_RCR, if regs.isr_32bit { (8 << 27) | 0x70e } else { 0xe70e });
-            self.w32(REG_TCR, 0x0300_0700);
-            self.w8(REG_CFG9346, 0x00);
-            fence(Ordering::SeqCst);
-            pci_cmd = pci_set_command(dev, PCI_BUS_MASTER | PCI_MEMORY_SPACE, 0);
-            if pci_cmd & (PCI_MEMORY_SPACE | PCI_BUS_MASTER) != (PCI_MEMORY_SPACE | PCI_BUS_MASTER) {
-                self.w8(REG_CHIP_CMD, 0);
-                pci_set_command(dev, 0, PCI_BUS_MASTER);
-                return false;
-            }
-            self.w8(REG_CHIP_CMD, CMD_RE | CMD_TE);
         }
-
+        let Some(pci_cmd) = self.program_dma(dev, &rx_ring, &tx_ring, &rx_bufs, &tx_bufs) else {
+            return false;
+        };
+        // SAFETY: the mapped PHY register is 16 bits only on the wide variants.
         let physts = unsafe {
             if regs.isr_32bit {
                 self.r16(REG_PHYSTATUS)
@@ -265,6 +229,113 @@ impl R8169Controller {
         true
     }
 
+    fn program_dma(&self, dev: PciDevice, rx_ring: &VmFrame, tx_ring: &VmFrame,
+                   rx_bufs: &DmaBuffer, tx_bufs: &DmaBuffer) -> Option<u16> {
+        let regs = self.regs;
+        // SAFETY: reset complete, DMA disabled. Both page-aligned rings hold
+        // RING_LEN descriptors. All four owners survive through bus mastering.
+        unsafe {
+            core::ptr::write_bytes(rx_ring.vaddr() as *mut u8, 0, 4096);
+            core::ptr::write_bytes(tx_ring.vaddr() as *mut u8, 0, 4096);
+            let rx_ptr = rx_ring.vaddr() as *mut R8169Desc;
+            let tx_ptr = tx_ring.vaddr() as *mut R8169Desc;
+            for i in 0..RING_LEN {
+                let rx_p = packet_slot(rx_bufs.paddr(), rx_bufs.size_bytes(), i)?.1;
+                publish_desc(rx_ptr.add(i), R8169Desc::pack_rx(rx_p, PKT_STRIDE as u16, i == RING_LEN - 1), None::<fn()>);
+                let tx_p = packet_slot(tx_bufs.paddr(), tx_bufs.size_bytes(), i)?.1;
+                let eor = if i == RING_LEN - 1 { DESC_EOR } else { 0 };
+                core::ptr::write_volatile(tx_ptr.add(i), R8169Desc {
+                    opts1: eor, opts2: 0, addr_lo: tx_p as u32, addr_hi: (tx_p >> 32) as u32,
+                });
+            }
+            fence(Ordering::SeqCst);
+
+            self.w8(REG_CFG9346, 0xC0);
+            if regs.isr_32bit {
+                self.w32(regs.imr, 0x0000_0000);
+                self.w32(regs.isr, 0xFFFF_FFFF);
+            } else {
+                self.w16(regs.imr, 0x0000);
+                self.w16(regs.isr, 0xFFFF);
+            }
+            self.w16(REG_CPLUS_CMD, 0x0000);
+            self.w16(REG_RMS, PKT_STRIDE as u16);
+            self.w8(REG_MTPS, 0x3F);
+
+            self.w32(REG_RDSAR_HI, (rx_ring.paddr() >> 32) as u32);
+            self.w32(REG_RDSAR_LO, rx_ring.paddr() as u32);
+            self.w32(REG_TNPDS_HI, (tx_ring.paddr() >> 32) as u32);
+            self.w32(REG_TNPDS_LO, tx_ring.paddr() as u32);
+
+            // Disable promiscuous mode (`AAP` bit 0 cleared -> APM | AM | AB + DMA/FIFO thresholds).
+            self.w32(REG_RCR, if regs.isr_32bit { (8 << 27) | 0x70e } else { 0xe70e });
+            self.w32(REG_TCR, 0x0300_0700);
+            self.w8(REG_CFG9346, 0x00);
+            fence(Ordering::SeqCst);
+            let pci_cmd = pci_set_command(dev, PCI_BUS_MASTER | PCI_MEMORY_SPACE, 0);
+            if pci_cmd & (PCI_MEMORY_SPACE | PCI_BUS_MASTER) != (PCI_MEMORY_SPACE | PCI_BUS_MASTER) {
+                self.w8(REG_CHIP_CMD, 0);
+                pci_set_command(dev, 0, PCI_BUS_MASTER);
+                return None;
+            }
+            self.w8(REG_CHIP_CMD, CMD_RE | CMD_TE);
+            Some(pci_cmd)
+        }
+
+    }
+
+    /// A reset can erase both ring base registers. Advance recovery one poll
+    /// at a time, with no MMIO wait under NET_STACK or RX_DISPATCH.
+    fn engine_ready(&mut self) -> bool {
+        if !self.present { return false; }
+        let Some(dev) = self.pci_dev else { return false; };
+        // SAFETY: the live controller owns the mapped command register.
+        let cmd = unsafe { self.r8(REG_CHIP_CMD) };
+        let expired = self.reset_deadline.is_some_and(crate::time::tsc_expired);
+        match engine_action(cmd, self.reset_deadline.is_some(), expired) {
+            EngineAction::Running => return true,
+            EngineAction::Wait => return false,
+            EngineAction::Reset => {
+                if pci_set_command(dev, PCI_MEMORY_SPACE, PCI_BUS_MASTER) & 6 == PCI_MEMORY_SPACE {
+                    self.reset_deadline = Some(crate::time::tsc_deadline_ms(100));
+                    if cmd & CMD_RST == 0 {
+                        // SAFETY: bus mastering is off. Keep every mapping pinned until reset completes.
+                        unsafe { self.w8(REG_CHIP_CMD, CMD_RST); }
+                    }
+                    return false;
+                }
+            }
+            EngineAction::Restore => {
+                if let (Some(rx), Some(tx), Some(rb), Some(tb)) =
+                    (&self.rx_ring, &self.tx_ring, &self.rx_bufs, &self.tx_bufs)
+                {
+                    if let Some(cmd) = self.program_dma(dev, rx, tx, rb, tb) {
+                        self.pci_cmd = cmd;
+                        self.reset_deadline = None;
+                        self.rx_cur = 0;
+                        self.tx_cur = 0;
+                        return true;
+                    }
+                }
+            }
+            EngineAction::Offline => {}
+        }
+        // A vanished/wedged device cannot certify completion. Keep its one
+        // allocation set pinned instead of freeing or allocating replacements.
+        R8169_MMIO_VIRT.store(0, Ordering::Release);
+        pci_set_command(dev, 0, PCI_BUS_MASTER);
+        self.present = false;
+        false
+    }
+
+    unsafe fn notify_tx(&self) {
+        if self.regs.isr_32bit {
+            self.w16(self.regs.tx_poll, u16::from(self.regs.tx_poll_npq));
+        } else {
+            self.w8(self.regs.tx_poll, self.regs.tx_poll_npq);
+        }
+    }
+
     #[inline]
     pub const fn is_present(&self) -> bool { self.present }
     #[inline]
@@ -282,7 +353,7 @@ impl R8169Controller {
                 u16::from(self.r8(REG_PHYSTATUS))
             }
         };
-        (physts & PHY_LINK_STATUS) != 0
+        physts != if self.regs.isr_32bit { u16::MAX } else { 0xff } && (physts & PHY_LINK_STATUS) != 0
     }
 
     pub fn pci_loc(&self) -> (u8, u8, u8) {
@@ -290,37 +361,32 @@ impl R8169Controller {
     }
 
     pub fn transmit_frame(&mut self, frame: &[u8]) -> bool {
-        if !self.present || frame.is_empty() || frame.len() > 1518 {
+        if frame.is_empty() || frame.len() > 1518 || !self.engine_ready() || !self.link_up() {
             return false;
         }
         let (Some(tx_ring), Some(tx_bufs)) = (self.tx_ring.as_ref(), self.tx_bufs.as_ref()) else {
             return false;
         };
         let slot = self.tx_cur;
-        let desc_ptr = unsafe { (tx_ring.vaddr() as *mut R8169Desc).add(slot) };
-        let cur_opts = unsafe { core::ptr::read_volatile(&raw const (*desc_ptr).opts1) };
-        if (cur_opts & DESC_OWN) != 0 {
+        let Some((offset, phys)) = packet_slot(tx_bufs.paddr(), tx_bufs.size_bytes(), slot) else {
+            return false;
+        };
+        // SAFETY: packet_slot bounds the index in the single-page TX ring.
+        let ptr = unsafe { (tx_ring.vaddr() as *mut R8169Desc).add(slot) };
+        // SAFETY: only the aligned status DWORD is read before acquiring ownership.
+        if !cpu_owned(unsafe { core::ptr::read_volatile(&raw const (*ptr).opts1) }) {
             self.tx_drops = self.tx_drops.wrapping_add(1);
             return false;
         }
-
-        fence(Ordering::Acquire);
         let tx_len = frame.len().max(60);
-        let dst_v = tx_bufs.vaddr() + (slot * PKT_STRIDE) as u64;
-        let dst_p = tx_bufs.paddr() + (slot * PKT_STRIDE) as u64;
-        unsafe {
-            core::ptr::copy_nonoverlapping(frame.as_ptr(), dst_v as *mut u8, frame.len());
-            if tx_len > frame.len() {
-                core::ptr::write_bytes((dst_v as *mut u8).add(frame.len()), 0, tx_len - frame.len());
-            }
-            publish_desc(desc_ptr, R8169Desc::pack_tx(dst_p, tx_len as u16, slot == RING_LEN - 1));
-            fence(Ordering::SeqCst);
-            if self.regs.isr_32bit {
-                self.w16(self.regs.tx_poll, u16::from(self.regs.tx_poll_npq));
-            } else {
-                self.w8(self.regs.tx_poll, self.regs.tx_poll_npq);
-            }
+        if tx_bufs.write_bytes(offset, frame).is_err()
+            || (tx_len > frame.len() && tx_bufs.write_bytes(offset + frame.len(), &[0; 60][..tx_len - frame.len()]).is_err())
+        {
+            return false;
         }
+        let desc = R8169Desc::pack_tx(phys, tx_len as u16, slot == RING_LEN - 1);
+        // SAFETY: OWN is clear and held exclusively until publish releases the completed slot.
+        unsafe { publish_desc(ptr, desc, Some(|| self.notify_tx())); }
         self.tx_cur = (slot + 1) % RING_LEN;
         self.tx_packets = self.tx_packets.wrapping_add(1);
         self.tx_bytes = self.tx_bytes.wrapping_add(tx_len as u64);
@@ -328,50 +394,57 @@ impl R8169Controller {
     }
 
     pub fn receive_frame(&mut self, out_buf: &mut [u8]) -> Option<usize> {
-        if !self.present {
+        if !self.engine_ready() {
             return None;
         }
         // W1C before reading ownership. An arrival after this ACK must leave
         // a new pending bit even if the ring was empty at the last poll.
+        // SAFETY: W1C and readback use the mapped variant-specific ISR width.
         unsafe {
             if self.regs.isr_32bit {
                 let bits = self.r32(self.regs.isr);
                 if bits == u32::MAX { return None; }
-                if bits != 0 { self.w32(self.regs.isr, bits); }
+                if bits != 0 {
+                    self.w32(self.regs.isr, bits);
+                    let _ = self.r32(self.regs.isr);
+                }
             } else {
                 let bits = self.r16(self.regs.isr);
                 if bits == u16::MAX { return None; }
-                if bits != 0 { self.w16(self.regs.isr, bits); }
+                if bits != 0 {
+                    self.w16(self.regs.isr, bits);
+                    let _ = self.r16(self.regs.isr);
+                }
             }
         }
         let up = self.link_up();
         if up != self.link_up {
             self.link_up = up;
+            if up {
+                // SAFETY: re-kick queued TX after carrier loss without rewriting owned descriptors.
+                fence(Ordering::SeqCst);
+                unsafe { self.notify_tx(); }
+            }
             crate::early_println!("[ostd::net::r8169] Link {}", if up { "UP" } else { "DOWN" });
         }
         let (rx_ring, rx_bufs) = (self.rx_ring.as_ref()?, self.rx_bufs.as_ref()?);
         for _ in 0..RING_LEN {
             let slot = self.rx_cur;
-            let desc_ptr = unsafe { (rx_ring.vaddr() as *mut R8169Desc).add(slot) };
-            let opts = unsafe { core::ptr::read_volatile(&raw const (*desc_ptr).opts1) };
-            if (opts & DESC_OWN) != 0 {
-                return None;
-            }
-            fence(Ordering::Acquire);
-
-            let src_v = rx_bufs.vaddr() + (slot * PKT_STRIDE) as u64;
-            let src_p = rx_bufs.paddr() + (slot * PKT_STRIDE) as u64;
-            let payload_len = if let Some(n) = payload_len(opts, out_buf.len()) {
-                unsafe { core::ptr::copy_nonoverlapping(src_v as *const u8, out_buf.as_mut_ptr(), n); }
-                Some(n)
-            } else {
-                self.rx_drops = self.rx_drops.wrapping_add(1);
-                None
+            let (offset, phys) = packet_slot(rx_bufs.paddr(), rx_bufs.size_bytes(), slot)?;
+            // SAFETY: slot is bounded. Read the aligned ownership word before touching data.
+            let (ptr, opts) = unsafe {
+                let ptr = (rx_ring.vaddr() as *mut R8169Desc).add(slot);
+                (ptr, core::ptr::read_volatile(&raw const (*ptr).opts1))
             };
-
-            unsafe {
-                publish_desc(desc_ptr, R8169Desc::pack_rx(src_p, PKT_STRIDE as u16, slot == RING_LEN - 1));
+            if !cpu_owned(opts) { return None; }
+            let payload_len = payload_len(opts, out_buf.len())
+                .filter(|&n| rx_bufs.read_bytes(offset, &mut out_buf[..n]).is_ok());
+            if payload_len.is_none() {
+                self.rx_drops = self.rx_drops.wrapping_add(1);
             }
+            // SAFETY: only the CPU owns this slot, and all packet loads have completed.
+            let next = R8169Desc::pack_rx(phys, PKT_STRIDE as u16, slot == RING_LEN - 1);
+            unsafe { publish_desc(ptr, next, None::<fn()>); }
             self.rx_cur = (slot + 1) % RING_LEN;
             if let Some(n) = payload_len {
                 self.rx_packets = self.rx_packets.wrapping_add(1);

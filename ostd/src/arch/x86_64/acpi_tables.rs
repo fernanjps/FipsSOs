@@ -190,28 +190,23 @@ fn sdt(phys: u64, signature: &[u8; 4], min: usize, max: usize) -> Option<&'stati
     checksum_ok(table).then_some(table)
 }
 
-unsafe fn parse_madt(phys: u64, info: &mut AcpiInfo) {
+fn parse_madt(phys: u64, info: &mut AcpiInfo) {
     let Some(table) = sdt(phys, b"APIC", 44, 65536) else { return; };
-    let (base, len) = (table.as_ptr(), table.len());
+    let Some(records) = super::apic_ids::madt_records(&table[44..]) else { return; };
     info.madt_phys = phys;
-    info.local_apic_addr = read_unaligned(base.add(36) as *const u32) as u64;
+    info.local_apic_addr = u64::from(u32::from_le_bytes(table[36..40].try_into().unwrap()));
 
-    let mut off = 44usize;
-    while off + 2 <= len {
-        let rec_type = *base.add(off);
-        let rec_len = *base.add(off + 1) as usize;
-        if rec_len < 2 || off + rec_len > len {
-            break;
-        }
-        match rec_type {
+    for record in records {
+        let rec_len = record.len();
+        match record[0] {
             0 | 9 => super::apic_ids::add_processor(
-                &table[off..off + rec_len], &mut info.local_apic_ids,
+                record, &mut info.local_apic_ids,
                 &mut info.cpu_count, &mut info.has_x2apic_madt,
             ),
             1 if rec_len >= 12 => {
-                let id = *base.add(off + 2);
-                let mmio_addr = read_unaligned(base.add(off + 4) as *const u32);
-                let gsi_base = read_unaligned(base.add(off + 8) as *const u32);
+                let id = record[2];
+                let mmio_addr = u32::from_le_bytes(record[4..8].try_into().unwrap());
+                let gsi_base = u32::from_le_bytes(record[8..12].try_into().unwrap());
                 if (info.ioapic_count as usize) < info.ioapics.len() {
                     let idx = info.ioapic_count as usize;
                     info.ioapics[idx] = IoApicInfo { id, mmio_addr, gsi_base };
@@ -219,10 +214,10 @@ unsafe fn parse_madt(phys: u64, info: &mut AcpiInfo) {
                 }
             }
             2 if rec_len >= 10 => {
-                let bus = *base.add(off + 2);
-                let irq_source = *base.add(off + 3);
-                let gsi = read_unaligned(base.add(off + 4) as *const u32);
-                let flags = read_unaligned(base.add(off + 8) as *const u16);
+                let bus = record[2];
+                let irq_source = record[3];
+                let gsi = u32::from_le_bytes(record[4..8].try_into().unwrap());
+                let flags = u16::from_le_bytes(record[8..10].try_into().unwrap());
                 let idx = info.iso_count as usize;
                 if idx < info.isos.len() {
                     info.isos[idx] = IsoEntry { bus, irq_source, gsi, flags };
@@ -230,11 +225,10 @@ unsafe fn parse_madt(phys: u64, info: &mut AcpiInfo) {
                 info.iso_count = info.iso_count.saturating_add(1).min(info.isos.len() as u8);
             }
             5 if rec_len >= 12 => {
-                info.local_apic_addr = read_unaligned(base.add(off + 4) as *const u64);
+                info.local_apic_addr = u64::from_le_bytes(record[4..12].try_into().unwrap());
             }
             _ => {}
         }
-        off += rec_len;
     }
 }
 

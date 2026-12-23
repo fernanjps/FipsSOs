@@ -346,7 +346,11 @@ static void cmd_sync(void) {
     if (sh_ctl_ioctl(DISK_IOCTL_SAVE_NOTE, (void *)1UL) >= 0) {
         printf("sync: Cache de bloques LRU volcada y nota persistente guardada en disco.\n");
     } else {
-        printf("sync: cache de bloques volcada a hardware.\n");
+        if (errno == EROFS) {
+            printf("sync: Cache de bloques LRU volcada. /disk en RAM temporal.\n");
+        } else {
+            perror("sync: nota de DiskFS");
+        }
     }
 }
 

@@ -195,16 +195,11 @@ pub(crate) fn discard_usb_cache() {
         discard_cached_device_locked(BlockDeviceId::Usb0);
         return;
     }
-    if crate::sync::current_cpu_spinlock_depth() == 0 {
-        let _io = CacheIoGuard::lock();
-        discard_cached_device_locked(BlockDeviceId::Usb0);
-        return;
-    }
-    if let Some(_io) = CacheIoGuard::try_lock() {
-        discard_cached_device_locked(BlockDeviceId::Usb0);
-    } else {
-        USB_DISCARD_PENDING.store(true, Ordering::Release);
-    }
+    // A disconnect can run under the xHCI driver while another CPU owns
+    // CACHE_IO and needs the same controller. Never wait in the reverse order.
+    USB_DISCARD_PENDING.store(true, Ordering::Release);
+    // Both acquisition and release drain the pending bit, including a lost race.
+    drop(CacheIoGuard::try_lock());
 }
 
 pub(super) fn discard_cached_device_locked(dev: BlockDeviceId) -> usize {

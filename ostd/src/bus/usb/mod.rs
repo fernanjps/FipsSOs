@@ -76,7 +76,9 @@ pub(crate) static USB_CONTROLLERS: SpinLock<Vec<UsbControllerTelemetry>> = SpinL
 
 /// Probes and initializes all standard USB controllers on the PCIe bus (xHCI, EHCI, OHCI).
 pub fn init() {
-    if USB_INITIALIZED.load(Ordering::Acquire) {
+    // PCI BAR sizing disables decode temporarily. A second probe would disturb live DMA.
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
     let controllers = probe_all_usb_controllers();

@@ -56,7 +56,8 @@ pub const COMP_STALL: u8 = 6;
 pub const COMP_SHORT_PACKET: u8 = 13;
 
 pub const XHCI_TX_TIMEOUT_MS: u64 = 150;
-pub const EVENT_RING_ENTRIES: usize = 64;
+pub const EVENT_RING_ENTRIES: usize = 256;
+const _: () = assert!(EVENT_RING_ENTRIES * 16 <= 4096);
 pub const CMD_RING_USABLE: usize = 63;
 pub const EP_RING_USABLE: usize = 31;
 
@@ -85,6 +86,8 @@ pub unsafe fn ring_doorbell(dbbase: VirtAddr, slot_id: u8, target: u32) {
     fence(Ordering::SeqCst);
     let ptr = (dbbase + (slot_id as u64) * 4) as *mut u32;
     core::ptr::write_volatile(ptr, target);
+    // Drain posted PCI writes before another CPU can take over this ring.
+    let _ = core::ptr::read_volatile(ptr);
 }
 
 /// Writes a Link TRB with Toggle Cycle (`TC = 1`) wrapping a ring back to `ring_paddr`.
@@ -177,9 +180,9 @@ pub(super) struct EventRing {
 
 impl EventRing {
     pub fn new(virt: VirtAddr, phys: u64) -> Result<Self, &'static str> {
-        // One outstanding HID TRB per port and one coalesced change per port.
+        // Up to 15 distinct interrupt IN endpoints and one change per root port.
         let mut deferred = alloc::collections::VecDeque::new();
-        deferred.try_reserve_exact(128).map_err(|_| "sin cola de eventos xHCI")?;
+        deferred.try_reserve_exact(64 * 16).map_err(|_| "sin cola de eventos xHCI")?;
         Ok(Self { virt, phys, index: 0, cycle: 1, deferred })
     }
 
@@ -190,7 +193,7 @@ impl EventRing {
                 e.kind() == ev.kind() && (e.parameter >> 24) & 255 == port
             }) { return; }
         }
-        if self.deferred.len() < 128 { self.deferred.push_back(ev); }
+        if self.deferred.len() < 64 * 16 { self.deferred.push_back(ev); }
     }
 
     pub unsafe fn next_for_drain(&mut self) -> Option<Event> {
@@ -249,25 +252,28 @@ pub(crate) unsafe fn clear_irq_pending(opbase: VirtAddr, ir0: VirtAddr) {
 }
 
 /// Performs xHCI BIOS-to-OS Legacy Support Handoff via Extended Capabilities (`xECP` in BAR0).
-pub(crate) fn perform_bios_handoff(capbase: u64, xecp_dwords: u16, mmio_size: usize) -> bool {
-    use super::descriptors::{legacy_offset, disable_smi, BIOS_OWNED, OS_OWNED};
+pub(super) unsafe fn perform_bios_handoff(
+    capbase: u64, xecp_dwords: u16, mmio_size: usize, windows: &super::descriptors::RegisterWindows,
+) -> bool {
+    use super::descriptors::{legacy_offset, disable_smi, wait_owned};
+    // SAFETY: legacy_offset bounds each DWORD and both semaphore registers in BAR0.
     let read = |offset: usize| unsafe {
         core::ptr::read_volatile((capbase + offset as u64) as *const u32)
     };
-    let off = match legacy_offset(xecp_dwords, mmio_size, read) {
+    let off = match legacy_offset(xecp_dwords, mmio_size, |off| {
+        if windows.extended(off, 4) { read(off) } else { u32::MAX }
+    }) {
         Ok(None) => return true,
         Ok(Some(off)) => off,
         Err(()) => return false,
     };
-    // Write only the OS semaphore byte. Firmware concurrently owns byte 2.
-    unsafe { core::ptr::write_volatile((capbase + off as u64 + 3) as *mut u8, 1); }
+    if !windows.extended(off, 8) { return false; }
+    // SAFETY: validated 8-byte capability. Only byte 3 belongs to the OS.
+    core::ptr::write_volatile((capbase + off as u64 + 3) as *mut u8, 1);
     let deadline = crate::time::tsc_deadline_ms(1000);
-    while read(off) & (BIOS_OWNED | OS_OWNED) != OS_OWNED {
-        if crate::time::tsc_expired(deadline) { return false; }
-        core::hint::spin_loop();
-    }
-    unsafe {
-        core::ptr::write_volatile((capbase + off as u64 + 4) as *mut u32, disable_smi(read(off + 4)));
-    }
+    if !wait_owned(|| read(off), || crate::time::tsc_expired(deadline)) { return false; }
+    let ctl = read(off + 4);
+    if ctl == u32::MAX { return false; }
+    core::ptr::write_volatile((capbase + off as u64 + 4) as *mut u32, disable_smi(ctl));
     read(off + 4) & 0xe011 == 0
 }

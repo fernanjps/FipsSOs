@@ -116,7 +116,7 @@ def iso_for_target(target):
                 "--efi-boot", "boot/limine/limine-uefi-cd.bin", "-efi-boot-part",
                 "--efi-boot-image", "--protective-msdos-label", stage, "-o", output,
             ], check=True, stdout=log, stderr=subprocess.STDOUT)
-            subprocess.run([os.path.join(BUILD, "limine", "limine"), "bios-install", output],
+            subprocess.run([os.path.join(BUILD, "limine-ro", "limine"), "bios-install", output],
                            check=True, stdout=log, stderr=subprocess.STDOUT)
     return output
 

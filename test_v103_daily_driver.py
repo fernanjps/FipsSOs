@@ -1,4 +1,4 @@
-"""v10.6.0 — exercise cyclic HDA and Gecko against a disposable copy of the v102 fixture."""
+"""v10.6.1 — exercise cyclic HDA and Gecko against a disposable copy of the v102 fixture."""
 import http.server
 import io
 import math
@@ -25,6 +25,8 @@ page = b"""<!doctype html><meta charset="utf-8"><body style="min-height:100vh">
 <script>
 function report(x){new Image().src='/event/'+x}
 document.cookie='fips103=ok; max-age=86400';
+document.addEventListener('DOMContentLoaded',()=>report('dom-ready'));
+song.onplaying=()=>report('playing');
 song.onended=()=>report('ended');
 song.onerror=()=>report('audio-error');
 document.onclick=()=>{
@@ -68,7 +70,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def wait(event, seconds=60):
     end = time.monotonic() + seconds
     while time.monotonic() < end and event not in events:
-        if event == "ended" and "audio-error" in events: break
+        if event in ("cpu-4", "playing", "ended") and "audio-error" in events: break
         time.sleep(.2)
     assert event in events, (event, events)
 
@@ -130,7 +132,7 @@ def check_audio_signal(path):
 
 def boot(disk, port, reopen=False, audio_path=None):
     ff.QMP_PORT = 4633
-    ff.SERIAL_LOG = os.path.join(ff.BUILD_DIR, "v106_daily_reboot.log" if reopen else "v106_daily_serial.log")
+    ff.SERIAL_LOG = os.path.join(ff.BUILD_DIR, "v1061_daily_reboot.log" if reopen else "v1061_daily_serial.log")
     v73.SERIAL_LOG = ff.SERIAL_LOG
     v73.QMP_PORT = ff.QMP_PORT
     v73.create_raw_disk(ff.SATA_IMG, 2048)
@@ -156,7 +158,7 @@ def boot(disk, port, reopen=False, audio_path=None):
             ff.assert_quarantine_zero(q, "after reopening")
             print("[PASS] profile, HTTP cookie and Downloads after reboot")
             return
-        assert "10.6.0-FipSOs" in cli("uname -a")
+        assert "10.6.1-FipSOs" in cli("uname -a")
         run = "/bin/docker run --wayland " + ROOT + " /bin/busybox "
         cpus = cli(run + "nproc")
         assert re.search(r"(?m)^\s*4\s*$", cpus), cpus
@@ -183,6 +185,9 @@ def boot(disk, port, reopen=False, audio_path=None):
         while "[wayland] Ventana Wayland wid=" not in base.read_serial()[off:]:
             assert time.monotonic() < deadline and "Firefox exit=" not in base.read_serial()[off:], base.read_serial()[-1800:]
             time.sleep(1)
+        # TCG can spend minutes initializing Gecko and its sandboxed decoder.
+        # Track DOM readiness separately from window.onload (includes WAV preload).
+        wait("dom-ready", 240)
         wait("cpu-4", 240)
         time.sleep(3)
         def click_page(x):
@@ -199,6 +204,8 @@ def boot(disk, port, reopen=False, audio_path=None):
         off = len(base.read_serial())
         q.send_combo(["ctrl", "c"])
         serial("[ui_clipboard] set len=7", off)
+        # Require both HTMLMediaElement events and verify the captured PCM below.
+        wait("playing", 300)
         wait("ended", 300)
         # Round-trip via the native terminal and shell. A Gecko-local paste
         # cannot supply the suffix added in the other process.

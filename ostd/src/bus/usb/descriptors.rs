@@ -11,17 +11,82 @@ pub fn legacy_offset(first: u16, size: usize, mut read: impl FnMut(usize) -> u32
     if first == 0 { return Ok(None); }
     let mut off = usize::from(first) * 4;
     for _ in 0..256 {
-        if off < 0x20 || off + 4 > size { return Err(()); }
+        if off < 0x20 || off.checked_add(4).is_none_or(|end| end > size) { return Err(()); }
         let header = read(off);
         if header == u32::MAX { return Err(()); }
         if header & 0xff == 1 {
-            return if off + 8 <= size { Ok(Some(off)) } else { Err(()) };
+            // A next capability must not alias USBLEGCTLSTS.
+            if header & 0xff00 == 0x100 || off.checked_add(8).is_none_or(|end| end > size) {
+                return Err(());
+            }
+            return Ok(Some(off));
         }
         let next = ((header >> 8) & 0xff) as usize;
         if next == 0 { return Ok(None); }
-        off += next * 4;
+        // Unsigned relative links cannot go backwards without wrapping.
+        off = off.checked_add(next * 4).ok_or(())?;
     }
     Err(())
+}
+
+/// Disjoint operational, doorbell and runtime register ranges within BAR0.
+pub struct RegisterWindows(pub [(usize, usize); 3]);
+
+impl RegisterWindows {
+    pub fn valid(&self, size: usize) -> bool {
+        self.0.iter().enumerate().all(|(i, &(start, end))| {
+            start >= 0x20 && start < end && end <= size &&
+                self.0[..i].iter().all(|&(lo, hi)| end <= lo || start >= hi)
+        })
+    }
+
+    pub fn extended(&self, off: usize, bytes: usize) -> bool {
+        off.checked_add(bytes).is_some_and(|end|
+            self.0.iter().all(|&(lo, hi)| end <= lo || off >= hi))
+    }
+}
+
+/// A stuck semaphore, vanished function or changed capability ID is fatal
+/// to this controller only. An iteration cap also covers a frozen clock.
+pub fn wait_owned(mut read: impl FnMut() -> u32, mut expired: impl FnMut() -> bool) -> bool {
+    for _ in 0..50_000_000 {
+        let header = read();
+        if header & 0xff != 1 { return false; }
+        if header & (BIOS_OWNED | OS_OWNED) == OS_OWNED { return true; }
+        if expired() { break; }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Validate the complete configuration before accepting any interface,
+/// including MSC fallback after an invalid composite HID descriptor.
+pub fn valid_config(buf: &[u8]) -> bool {
+    if buf.len() < 9 || buf[0] != 9 || buf[1] != 2 || buf[5] == 0
+        || usize::from(u16::from_le_bytes([buf[2], buf[3]])) != buf.len() {
+        return false;
+    }
+    let mut rest = &buf[9..];
+    let mut hid = false;
+    while !rest.is_empty() {
+        let n = usize::from(rest[0]);
+        if n < 2 || n > rest.len() { return false; }
+        match rest[1] {
+            2 => return false,
+            4 if n < 9 => return false,
+            4 => hid = rest[5] == 3,
+            5 if n < 7 => return false,
+            0x21 if hid && (n < 9 || rest[5] == 0 || n != 6 + 3 * usize::from(rest[5])) => return false,
+            _ => {}
+        }
+        rest = &rest[n..];
+    }
+    true
+}
+
+pub fn report_bytes(packet: u16, residual: u32) -> Option<usize> {
+    if packet == 0 || packet > 64 { return None; }
+    usize::from(packet).checked_sub(residual as usize)
 }
 
 pub fn disable_smi(ctl: u32) -> u32 {
@@ -68,7 +133,7 @@ pub struct BootEndpoint {
 
 pub fn parse_boot_endpoints(buf: &[u8]) -> Vec<BootEndpoint> {
     let mut endpoints: Vec<BootEndpoint> = Vec::new();
-    if buf.len() < 9 || buf[0] < 9 || buf[1] != 2 || buf[5] == 0 || usize::from(u16::from_le_bytes([buf[2], buf[3]])) != buf.len() {
+    if !valid_config(buf) {
         return endpoints;
     }
     let mut i = 0;
@@ -84,7 +149,7 @@ pub fn parse_boot_endpoints(buf: &[u8]) -> Vec<BootEndpoint> {
             4 => {
                 interface = None;
                 report_len = 0;
-                if len >= 9 && buf[i + 3] == 0 && buf[i + 5] == 3 {
+                if buf[i + 3] == 0 && buf[i + 4] != 0 && buf[i + 5] == 3 {
                     if buf[i + 6] == 1 {
                         interface = match buf[i + 7] {
                             1 => Some((buf[i + 2], HidDeviceKind::Keyboard, true)),
@@ -198,10 +263,10 @@ pub struct HidMouseReport {
     pub wheel: i8,
 }
 
-/// Accepts any Boot/Extended HID mouse report of `>= 3` bytes, taking the first 3 bytes
+/// Accepts any Boot/Extended HID mouse report of 3 to 8 bytes, taking the first 3 bytes
 /// (`buttons`, `dx`, `dy`) and optional 4th byte (`wheel`) for compatibility with 5–8 byte mice.
 pub fn parse_hid_mouse_report(rep: &[u8]) -> Option<HidMouseReport> {
-    if rep.len() < 3 {
+    if !(3..=8).contains(&rep.len()) {
         return None;
     }
     let buttons = rep[0] & 7;

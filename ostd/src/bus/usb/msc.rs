@@ -75,7 +75,7 @@ pub(super) struct MscEndpoints {
 /// Parses a USB Configuration Descriptor for a Mass Storage Bulk-Only Transport SCSI interface
 /// (`bInterfaceClass = 0x08`, `bInterfaceSubClass = 0x06`, `bInterfaceProtocol = 0x50`).
 pub(super) fn parse_msc_endpoints(buf: &[u8]) -> Option<MscEndpoints> {
-    if buf.len() < 9 || buf[0] < 9 || buf[1] != 2 || buf[5] == 0 {
+    if !super::descriptors::valid_config(buf) {
         return None;
     }
     let cfg = buf[5];
@@ -111,7 +111,7 @@ pub(super) fn parse_msc_endpoints(buf: &[u8]) -> Option<MscEndpoints> {
                 let addr = buf[i + 2];
                 let num = addr & 0x0f;
                 let attrs = buf[i + 3] & 0x03;
-                let mps = u16::from_le_bytes([buf[i + 4], buf[i + 5]]) & 0x7ff;
+                let mps = u16::from_le_bytes([buf[i + 4], buf[i + 5]]);
                 if attrs == 2 && num != 0 && addr & 0x70 == 0 && matches!(mps, 8 | 16 | 32 | 64 | 512 | 1024) {
                     if (addr & 0x80) != 0 {
                         in_ep = Some((num * 2 + 1, addr, mps));

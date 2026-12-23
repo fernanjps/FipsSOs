@@ -154,6 +154,7 @@ pub fn init() {
     }
 
     // 2. Allocate Admin, I/O (QID=1), and contiguous DMA bounce buffer and PRP list
+    // SAFETY: CSTS lies in the mapped controller BAR used for the reset above.
     if unsafe { mmio_read32(mmio_base, REG_CSTS) } & 1 != 0 { return; }
     // Enable Bus Master DMA strictly after controller reset (`CSTS.RDY == 0`).
     let pci_cmd = enable_bus_master(pci_dev);
@@ -489,6 +490,7 @@ fn transfer_sectors_internal(
                         take_bytes,
                     );
                 }
+                // SAFETY: _io still owns the same native block and bounce buffer read above.
                 if let Err(e) = unsafe { issue_native_io(&mut ctx, NVM_OPC_WRITE, native_lba, 1, native_bytes) } {
                     transfer_res = Err(e);
                     break;
@@ -529,6 +531,7 @@ fn transfer_sectors_internal(
 
 /// Issues `NVM FLUSH (0x00)` to commit volatile controller write cache to non-volatile media.
 pub fn flush() -> Result<(), &'static str> {
+    if !crate::boot::internal_rw() { return Ok(()); }
     let _io = super::block::BlockIoGuard::lock(&NVME_IO_BUSY);
     let mut ctx = acquire_io_ctx(0, 0)?;
     let cid = next_command_id(&mut ctx.next_cid);

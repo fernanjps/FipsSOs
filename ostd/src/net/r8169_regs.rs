@@ -156,11 +156,11 @@ pub struct R8169SelfTestReport {
 
 const _: () = assert!(RING_LEN * core::mem::size_of::<R8169Desc>() <= 4096);
 
-/// Single complete frame with FCS, no RxRES, RxRUNT or CRC failure.
+/// Single complete frame with FCS, no RxRWT, RxRES, RxRUNT or CRC failure.
 pub fn payload_len(opts: u32, capacity: usize) -> Option<usize> {
     let len = (opts & DESC_LEN_MASK) as usize;
-    if opts & (DESC_OWN | DESC_FS | DESC_LS | (7 << 19)) != DESC_FS | DESC_LS
-        || !(18..=1536).contains(&len) || len - 4 > capacity {
+    if opts & (DESC_OWN | DESC_FS | DESC_LS | (15 << 19)) != DESC_FS | DESC_LS
+        || len > PKT_STRIDE || !(18..=1536).contains(&len) || len - 4 > capacity {
         return None;
     }
     Some(len - 4)
@@ -263,4 +263,53 @@ pub fn run_self_test() -> R8169SelfTestReport {
         checks_passed: passed,
         checks_total: total,
     }
+}
+
+const _: () = assert!(PKT_STRIDE >= 1536 && PKT_STRIDE <= DESC_LEN_MASK as usize);
+const _: () = assert!(core::mem::size_of::<R8169Desc>() == 16);
+
+/// One fixed-size buffer per descriptor, never a cross-slot transfer.
+pub fn packet_slot(base: u64, capacity: usize, slot: usize) -> Option<(usize, u64)> {
+    if slot >= RING_LEN { return None; }
+    let offset = slot.checked_mul(PKT_STRIDE)?;
+    let end = offset.checked_add(PKT_STRIDE)?;
+    if end > capacity { return None; }
+    base.checked_add((end - 1) as u64)?;
+    Some((offset, base + offset as u64))
+}
+
+/// The device sees OWN only after all payload and address stores. A posted
+/// doorbell must follow descriptor publication, including on the wrap slot.
+#[inline]
+pub fn publish(desc: R8169Desc, mut write: impl FnMut(usize, u32), notify: Option<impl FnOnce()>) {
+    use core::sync::atomic::{fence, Ordering};
+    write(1, desc.opts2);
+    write(2, desc.addr_lo);
+    write(3, desc.addr_hi);
+    fence(Ordering::Release);
+    write(0, desc.opts1);
+    if let Some(ring) = notify {
+        fence(Ordering::SeqCst);
+        ring();
+    }
+}
+
+#[inline]
+pub fn cpu_owned(opts: u32) -> bool {
+    if opts & DESC_OWN != 0 { return false; }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineAction { Running, Wait, Reset, Restore, Offline }
+
+pub fn engine_action(cmd: u8, resetting: bool, expired: bool) -> EngineAction {
+    use EngineAction::*;
+    if cmd == u8::MAX { return Offline; }
+    if resetting {
+        if cmd & (CMD_RE | CMD_TE | CMD_RST) == 0 { return Restore; }
+        return if expired { Offline } else { Wait };
+    }
+    if cmd & (CMD_RE | CMD_TE | CMD_RST) == CMD_RE | CMD_TE { Running } else { Reset }
 }

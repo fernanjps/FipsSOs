@@ -15,6 +15,14 @@ pub fn check_write(dev: BlockDeviceId, internal_rw: bool) -> Result<(), i64> {
     if dev == BlockDeviceId::Usb0 || internal_rw { Ok(()) } else { Err(-30) }
 }
 
+/// Final dispatch shared by direct writes, cache eviction and writeback.
+/// The device operation must remain lazy so rejection cannot submit a command.
+pub fn submit_write(dev: BlockDeviceId, internal_rw: bool,
+                    issue: impl FnOnce() -> Result<(), &'static str>) -> Result<(), &'static str> {
+    check_write(dev, internal_rw).map_err(|_| "EROFS")?;
+    issue()
+}
+
 pub const LIVE_ORDER: [BlockDeviceId; 3] = [
     BlockDeviceId::Usb0, BlockDeviceId::Nvme0n1, BlockDeviceId::Sata0,
 ];

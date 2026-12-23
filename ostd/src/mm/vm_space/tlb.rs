@@ -80,7 +80,7 @@ pub fn flush_local_range(start_vaddr: VirtAddr, num_pages: usize) {
 }
 
 /// Invalidates `[start_vaddr, start_vaddr + num_pages * PAGE_SIZE)` locally if `target_cr3` matches,
-/// broadcasts vector `0x45`, and waits using monotonic 64-bit per-CPU generations (`ack_gen[cpu] >= req_gen`).
+/// unicasts vector `0x45`, and waits using monotonic 64-bit per-CPU generations (`ack_gen[cpu] >= req_gen`).
 /// When frames are waiting in quarantine, upgrades to a full all-CPU flush and drains them on ACK.
 pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pages: usize) -> bool {
     debug_assert_eq!(crate::sync::current_cpu_irq_depth(), 0, "TLB shootdown in IRQ");
@@ -153,13 +153,9 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
         let vector = crate::arch::x86_64::irq::TLB_SHOOTDOWN_VECTOR as u8;
         // A filtered shootdown must use the same dense CPU mask as ACKS.
         // Never broadcast into parked firmware CPUs outside the online set.
-        let all_running = crate::arch::x86_64::smp::all_running();
-        let sent = if targets == all_remote && all_running {
-            crate::arch::x86_64::smp::send_ipi_all_excluding_self(vector)
-        } else {
-            (0..MAX_CPUS).filter(|&i| targets & (1u64 << i) != 0)
-                .all(|i| crate::arch::x86_64::smp::send_ipi_to_cpu(i, vector))
-        };
+        let sent = crate::arch::x86_64::apic_ids::send_mask(targets, |i| {
+            crate::arch::x86_64::smp::send_ipi_to_cpu(i, vector)
+        });
         if !sent {
             return shootdown_failed();
         }

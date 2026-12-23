@@ -34,6 +34,7 @@ impl Scratchpads {
         pages.try_reserve_exact(count as usize).map_err(|_| "sin memoria para Scratchpad")?;
         for i in 0..count as usize {
             let page = VmFrame::allocate_below(limit).map_err(|_| "sin DMA para pagina Scratchpad")?;
+            // SAFETY: the array has count aligned u64 entries, still CPU-owned.
             unsafe { core::ptr::write_volatile((array.vaddr() as *mut u64).add(i), page.paddr()); }
             pages.push(page);
         }
@@ -72,6 +73,7 @@ pub(super) unsafe fn request_halt(opbase: VirtAddr) {
 }
 
 pub(super) fn status(opbase: VirtAddr) -> u32 {
+    // SAFETY: callers use the validated USBSTS address of a mapped controller.
     unsafe { core::ptr::read_volatile((opbase + REG_USBSTS) as *const u32) }
 }
 
@@ -123,18 +125,27 @@ impl Controller {
         self.version = (capver >> 16) as u16;
         self.max_slots = hcs1 as u8;
         self.max_ports = ((hcs1 >> 24) as u8).min(64);
-        if self.version == u16::MAX || caplen < 0x20 || caplen % 4 != 0 || self.max_slots == 0
-            || caplen + REG_PORT_BASE + u64::from(self.max_ports) * PORT_REG_STRIDE > mmio_size as u64
-            || dboff < caplen || dboff + u64::from(self.max_slots) * 4 + 4 > mmio_size as u64
-            || rtsoff < caplen || rtsoff + 0x40 > mmio_size as u64
+        let interrupters = ((hcs1 >> 8) & 0x7ff) as usize;
+        let windows = super::descriptors::RegisterWindows([
+            (caplen as usize, (caplen + REG_PORT_BASE + u64::from(hcs1 >> 24) * PORT_REG_STRIDE) as usize),
+            (dboff as usize, dboff as usize + (usize::from(self.max_slots) + 1) * 4),
+            (rtsoff as usize, rtsoff as usize + 0x20 * (1 + interrupters)),
+        ]);
+        if matches!(self.version, 0 | u16::MAX) || caplen % 4 != 0 || self.max_slots == 0
+            || self.max_ports == 0 || !(1..=1024).contains(&interrupters)
+            || hcc1 == u32::MAX || hcs2 == u32::MAX
+            || dboff < caplen || rtsoff < caplen || !windows.valid(mmio_size)
         {
             return Err("registros de capacidad invalidos");
         }
         let op = cap + caplen;
         let db = cap + dboff;
         let ir0 = cap + rtsoff + 0x20;
-        if !perform_bios_handoff(cap, (hcc1 >> 16) as u16, mmio_size) {
+        if !perform_bios_handoff(cap, (hcc1 >> 16) as u16, mmio_size, &windows) {
             return Err("timeout de cesion BIOS/OS");
+        }
+        if !wait_until(1000, || status(op) & CNR == 0) {
+            return Err("timeout CNR antes de detener xHCI");
         }
         request_halt(op);
         if !wait_until(HALT_TIMEOUT_MS, || halt_confirmed(op)) {
@@ -163,7 +174,7 @@ impl Controller {
         quarantined_slots.try_reserve_exact(self.max_slots as usize).map_err(|_| "sin reserva HID")?;
         quarantined_msc.try_reserve_exact(self.max_slots as usize).map_err(|_| "sin reserva MSC")?;
         // Each ring, ERST and DCBAA resides in its own 4-KiB page. Segment sizes
-        // are <= 1 KiB, so every segment is aligned and stays within a 64-KiB region.
+        // are <= 4 KiB, so every segment is aligned and stays within a 64-KiB region.
         if let Some(sp) = &scratch {
             core::ptr::write_volatile(dcbaa.vaddr() as *mut u64, sp.array.paddr());
         }
@@ -243,11 +254,19 @@ impl Controller {
             let opbase = dma.rings.opbase;
             request_halt(opbase);
             if wait_until(HALT_TIMEOUT_MS, || halt_confirmed(opbase)) {
-                self.dma = None;
+                self.release_halted();
             } else {
                 self.quarantine_dma();
             }
         }
+    }
+
+    pub fn release_halted(&mut self) {
+        // HCH was observed after requesting a halt. Revoke DMA before RAII drop.
+        pci_set_command(self.usb.dev, 0, 4);
+        fence(Ordering::SeqCst);
+        self.dma = None;
+        self.halting = None;
     }
 
     pub fn quarantine_dma(&self) {

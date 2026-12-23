@@ -1,5 +1,5 @@
 # Live and disposable-disk QA media share the exact same kernel and initramfs.
-iso: build initramfs $(DISK_IMAGE) $(LIMINE_DIR)/limine
+iso: build initramfs $(DISK_IMAGE) $(LIMINE_DIR)/.ready
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine
 	mkdir -p $(ISO_ROOT)/EFI/BOOT

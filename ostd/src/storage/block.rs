@@ -234,11 +234,11 @@ pub fn raw_read_device_sectors(dev: BlockDeviceId, lba: u64, sector_count: usize
 
 #[inline]
 pub fn raw_write_device_sectors(dev: BlockDeviceId, lba: u64, sector_count: usize, src: &[u8]) -> Result<(), &'static str> {
-    match dev {
+    super::policy::submit_write(dev, crate::boot::internal_rw(), || match dev {
         BlockDeviceId::Sata0 => super::ahci::write_sectors(lba, sector_count, src),
         BlockDeviceId::Nvme0n1 => super::nvme::write_sectors(lba, sector_count, src),
         BlockDeviceId::Usb0 => crate::bus::usb::msc::write_sectors(lba, sector_count, src),
-    }
+    })
 }
 
 pub fn read_device_sectors_cached(dev: BlockDeviceId, lba: u64, sector_count: usize, dst: &mut [u8]) -> Result<(), &'static str> {
@@ -309,6 +309,7 @@ pub fn read_device_bytes(dev: BlockDeviceId, byte_offset: u64, dst: &mut [u8]) -
 /// Writes arbitrary byte ranges (`byte_offset..byte_offset+src.len()`) to block device `dev`
 /// with writeback sector caching and read-modify-write for partial 512-byte sectors.
 pub fn write_device_bytes(dev: BlockDeviceId, byte_offset: u64, src: &[u8]) -> Result<usize, &'static str> {
+    super::check_write(dev).map_err(|_| "EROFS")?;
     if !is_device_ready(dev) {
         return Err("Dispositivo de bloques no disponible");
     }

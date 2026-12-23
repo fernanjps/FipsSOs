@@ -158,10 +158,13 @@ impl NetPingResult {
 
 /// Initializes the active PCIe NIC driver and runs bounded RFC 2131 DHCPv4.
 pub fn init() {
-    let present = {
-        let mut guard = NET_STACK.lock();
-        guard.nic.init_hardware()
-    };
+    // Single boot owner. Hardware reset may take 100 ms, so publish only
+    // the initialized controller under NET_STACK, never wait under that lock.
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) { return; }
+    let mut nic = ActiveNic::uninitialized();
+    let present = nic.init_hardware();
+    NET_STACK.lock().nic = nic;
     if present {
         dhcp::discover_and_configure();
     } else {

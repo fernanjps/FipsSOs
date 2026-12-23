@@ -85,15 +85,13 @@ impl XhciHidSlot {
             ep.dci == event.endpoint() && ep.pending == Some(event.parameter))?;
         let ep = &mut self.pipes[idx];
         ep.pending = None;
-        let residual = (event.status & 0x00ff_ffff) as usize;
-        if !matches!(event.code(), COMP_SUCCESS | COMP_SHORT_PACKET) || residual > usize::from(ep.max_packet) {
+        let len = super::descriptors::report_bytes(ep.max_packet, event.status & 0x00ff_ffff);
+        let Some(len) = len.filter(|_| matches!(event.code(), COMP_SUCCESS | COMP_SHORT_PACKET)) else {
             self.retiring = true;
             return None;
-        }
-        let len = usize::from(ep.max_packet) - residual;
-        if len > out.len() { self.retiring = true; return None; }
-        fence(Ordering::Acquire);
-        core::ptr::copy_nonoverlapping((ep.frame.vaddr() + 0x400) as *const u8, out.as_mut_ptr(), len);
+        };
+        // Completion transferred ownership. VmFrame bounds the volatile copy and acquires DMA.
+        ep.frame.read_bytes(0x400, &mut out[..len]).ok()?;
         Some((idx, len))
     }
 }
@@ -146,9 +144,9 @@ impl XhciRingCtx {
             }
         });
         let Some(event) = event else {
-            // Disable owns only the retiring slot. Keep its DMA pinned and
-            // leave active HID/MSC transfer rings running on a missing reply.
-            if opcode != TRB_TYPE_DISABLE_SLOT { self.stalled = true; }
+            // A missing completion leaves the command TRB hardware-owned.
+            // Do not wrap into it or accept a late completion for a reused slot.
+            self.stalled = true;
             return Err("timeout esperando Command Completion");
         };
         let returned = event.slot();
@@ -156,7 +154,7 @@ impl XhciRingCtx {
             return Err("comando rechazado por xHCI");
         }
         if returned == 0 || returned > self.max_slots || (slot != 0 && returned != slot) {
-            if opcode != TRB_TYPE_DISABLE_SLOT { self.stalled = true; }
+            self.stalled = true;
             return Err("Command Completion con Slot ID invalido");
         }
         Ok(returned)
@@ -187,6 +185,7 @@ unsafe fn wait_event(ctx: &mut XhciRingCtx, mut matches: impl FnMut(&Event) -> b
 }
 
 pub(super) fn port_status(opbase: VirtAddr, port: u8) -> u32 {
+    // SAFETY: port comes from a validated 1-based root port in the mapped BAR.
     unsafe { core::ptr::read_volatile((opbase + REG_PORT_BASE + u64::from(port - 1) * PORT_REG_STRIDE) as *const u32) }
 }
 
@@ -243,7 +242,7 @@ unsafe fn control(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, setup: u64, dat
     Ok(())
 }
 
-unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u8) -> Result<Option<MscEndpoints>, &'static str> {
+unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u8, hid_budget: usize) -> Result<Option<MscEndpoints>, &'static str> {
     let cs = ctx.ctx_size as u64;
     let input = slot.input.vaddr();
     let ep0 = input + 2 * cs;
@@ -285,6 +284,7 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
     let descriptor = core::slice::from_raw_parts(slot.data_virt() as *const u8, usize::from(total));
     let endpoints = parse_boot_endpoints(descriptor);
     if let Some(endpoint) = endpoints.first() {
+        if endpoints.len() > hid_budget { return Err("sin espacio para eventos HID"); }
         slot.pipes.try_reserve_exact(endpoints.len()).map_err(|_| "sin memoria HID")?;
         control(ctx, slot, (u64::from(endpoint.configuration) << 16) | 0x0900, 0)?;
         for endpoint in &endpoints {
@@ -408,11 +408,16 @@ pub(super) unsafe fn enumerate_port(
     if slots.iter().chain(quarantined_slots.iter()).any(|s| s.slot_id == id)
         || msc_slot.iter().chain(quarantined_msc.iter()).any(|m| m.slot_id == id)
     {
+        ctx.stalled = true;
         return Err("Slot ID en uso o aislado");
     }
     slot.slot_id = id;
     core::ptr::write_volatile((ctx.dcbaa_vaddr + u64::from(id) * 8) as *mut u64, slot.output.paddr());
-    match configure_slot(ctx, &mut slot, speed) {
+    // One outstanding TRB per HID pipe. Leave room for port changes,
+    // command/control completions and BOT on this same interrupter.
+    let armed: usize = slots.iter().chain(quarantined_slots.iter()).map(|s| s.pipes.len()).sum();
+    let budget = (EVENT_RING_ENTRIES - 64 - 8).saturating_sub(armed);
+    match configure_slot(ctx, &mut slot, speed, budget) {
         Ok(None) => {
             slots.push(slot);
             Ok(())

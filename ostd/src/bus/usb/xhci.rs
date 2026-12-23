@@ -1,7 +1,7 @@
 //! Serialized xHCI event draining and USB HID input delivery.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::bus::pcie::DiscoveredUsbDevice;
 use crate::mm::PhysAddr;
@@ -64,7 +64,10 @@ struct Driver {
     pending_hotplug_mask: u64,
 }
 
-static DRIVERS: IoMutex<Vec<Driver>> = IoMutex::new(Vec::new());
+// Append only during single-owner boot. Take the entire controller out for
+// sleeping operations. Pollers skip the vacant index and drain other rings.
+static DRIVERS: IoMutex<Vec<Option<Driver>>> = IoMutex::new(Vec::new());
+static HOTPLUG_BUSY: AtomicBool = AtomicBool::new(false);
 // Serialize publishing input as well as reading events, so two CPUs cannot reorder reports.
 static DRAIN: IoMutex<()> = IoMutex::new(());
 
@@ -94,17 +97,27 @@ pub fn hotplug_events() -> u64 {
     HOTPLUG_EVENTS.load(Ordering::Relaxed)
 }
 
-pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
+pub(super) fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
     let mut controller = Controller::new(usb);
     // Keep independent DCBAA, command/event rings and slot namespaces per PCI function.
-    let mut drivers = DRIVERS.lock();
-    if drivers.iter().any(|d| {
-        let bdf = d.controller.usb.dev;
-        (bdf.bus, bdf.device, bdf.function) == (usb.dev.bus, usb.dev.device, usb.dev.function)
-    }) || drivers.try_reserve(1).is_err() {
+    let reserved = {
+        let mut drivers = DRIVERS.lock();
+        !drivers.iter().flatten().any(|d| {
+            let other = d.controller.usb;
+            let bdf = other.dev;
+            (bdf.bus, bdf.device, bdf.function) == (usb.dev.bus, usb.dev.device, usb.dev.function)
+                || (usb.bar0_phys < other.bar0_phys.saturating_add(other.bar0_size as u64)
+                    && other.bar0_phys < usb.bar0_phys.saturating_add(usb.bar0_size as u64))
+        }) && drivers.try_reserve(1).is_ok()
+    };
+    if !reserved {
         crate::early_println!("[ostd::bus::xhci] Controlador duplicado o sin memoria");
-    } else if let Err(reason) = unsafe { controller.start() } {
-        crate::early_println!("[ostd::bus::xhci] Inicializacion detenida: {}", reason);
+    } else {
+        // SAFETY: USB init is single-owner and the BAR is exclusive. start
+        // validates register bounds and retains DMA until a confirmed halt.
+        if let Err(reason) = unsafe { controller.start() } {
+            crate::early_println!("[ostd::bus::xhci] Inicializacion detenida: {}", reason);
+        }
     }
 
     let telemetry = UsbControllerTelemetry {
@@ -122,12 +135,12 @@ pub fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
     };
     if controller.dma.is_some() {
         let msc_ready = !controller.halted && controller.dma.as_ref().is_some_and(|dma| dma.msc.is_some());
-        drivers.push(Driver {
+        DRIVERS.lock().push(Some(Driver {
             controller,
             disable: None,
             disable_event: None,
             pending_hotplug_mask: 0,
-        });
+        }));
         if msc_ready {
             msc::publish_online();
         }
@@ -169,8 +182,10 @@ impl InputBatch {
     }
 
     fn mouse(&mut self, mouse: HidMouseReport) {
-        self.mouse[self.mouse_count] = mouse;
-        self.mouse_count += 1;
+        if let Some(dst) = self.mouse.get_mut(self.mouse_count) {
+            *dst = mouse;
+            self.mouse_count += 1;
+        }
     }
 }
 
@@ -181,8 +196,7 @@ impl Driver {
         let op = dma.rings.opbase;
         if let Some(deadline) = controller.halting {
             if halt_confirmed(op) {
-                controller.dma = None;
-                controller.halting = None;
+                controller.release_halted();
             } else if crate::time::tsc_expired(deadline) {
                 controller.halting = None;
                 controller.quarantine_dma();
@@ -190,6 +204,8 @@ impl Driver {
             return;
         }
         if controller.halted {
+            // A late halt can release a previously quarantined startup allocation.
+            if halt_confirmed(op) { controller.release_halted(); }
             return;
         }
 
@@ -197,7 +213,7 @@ impl Driver {
         let op_status = status(op);
         clear_irq_pending(op, ir0);
 
-        let fault = dma.rings.stalled || op_status & (FATAL_STATUS | 1) != 0;
+        let mut fault = dma.rings.stalled || op_status & (FATAL_STATUS | 1) != 0;
         let mut isolated_disable_slot: Option<u8> = None;
         for _ in 0..DRAIN_BUDGET {
             if fault {
@@ -258,6 +274,9 @@ impl Driver {
             && self.disable.as_ref().is_some_and(|p| crate::time::tsc_expired(p.deadline))
         {
             if let Some(p) = self.disable.take() {
+                // The command may still be in flight. Never recycle its TRB.
+                dma.rings.stalled = true;
+                fault = true;
                 isolated_disable_slot = Some(p.slot);
             }
         }
@@ -274,7 +293,7 @@ impl Driver {
                 }
             }
             crate::early_println!(
-                "[ostd::bus::xhci] Disable Slot fallo/timeout (Slot={}); slot aislado sin detener el controlador.",
+                "[ostd::bus::xhci] Disable Slot fallo/timeout (Slot={}); DMA del slot aislado.",
                 bad_slot
             );
         }
@@ -373,12 +392,21 @@ impl Driver {
 /// context, never from the bounded keyboard/mouse/network event drain.
 pub(crate) fn service_hotplug() {
     if !USB_INITIALIZED.load(Ordering::Acquire) { return; }
-    let Some(_drain) = DRAIN.try_lock() else { return; };
-    if let Some(mut guard) = DRIVERS.try_lock() {
-        for driver in guard.iter_mut() {
-            unsafe { driver.service_hotplug(); }
-        }
+    if HOTPLUG_BUSY.swap(true, Ordering::AcqRel) { return; }
+    let count = DRIVERS.lock().len();
+    for index in 0..count {
+        let mut driver = {
+            let mut drivers = DRIVERS.lock();
+            let Some(entry) = drivers.get_mut(index) else { continue; };
+            if !entry.as_ref().is_some_and(|d| d.pending_hotplug_mask != 0) { continue; }
+            let Some(driver) = entry.take() else { continue; };
+            driver
+        };
+        // SAFETY: exclusive controller ownership, no table lock during port waits.
+        unsafe { driver.service_hotplug(); }
+        DRIVERS.lock()[index] = Some(driver);
     }
+    HOTPLUG_BUSY.store(false, Ordering::Release);
 }
 
 /// Try-lock from all pollers. Hardware events are drained in bounded batches,
@@ -396,14 +424,17 @@ pub fn poll_xhci_events() {
     for index in 0..count {
         let mut input = InputBatch::new();
         if let Some(mut guard) = DRIVERS.try_lock() {
-            unsafe { guard[index].drain(&mut input); }
+            if let Some(Some(driver)) = guard.get_mut(index) {
+                // SAFETY: the table owns this controller. drain does not wait for MMIO.
+                unsafe { driver.drain(&mut input); }
+            }
         }
         input.emit();
     }
 }
 
 pub fn poll_ports() -> (u8, u8) {
-    DRIVERS.lock().iter().fold((0u8, 0u8), |(max, active), d| {
+    DRIVERS.lock().iter().flatten().fold((0u8, 0u8), |(max, active), d| {
         (max.saturating_add(d.controller.max_ports), active.saturating_add(d.controller.active_ports))
     })
 }
@@ -478,63 +509,69 @@ fn with_msc(
     f: impl FnOnce(&mut MscDevice, &mut super::xhci_enum::XhciRingCtx, &mut dyn FnMut(&super::xhci_regs::Event))
         -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
-    let _drain = DRAIN.lock();
-    let mut input = InputBatch::new();
-    let result = {
-        let mut guard = DRIVERS.lock();
-        let driver = guard.iter_mut().find(|d| !d.controller.halted && d.controller.dma.as_ref()
-            .is_some_and(|dma| dma.msc.as_ref().is_some_and(|m| !m.retiring)))
-            .ok_or("USB Mass Storage no presente")?;
-        if driver.controller.halted {
-            return Err("xHCI detenido");
-        }
+    let deadline = crate::time::tsc_deadline_ms(1000);
+    let (index, mut driver) = loop {
+        if !msc::is_msc_ready() { return Err("USB Mass Storage no presente"); }
+        let found = DRIVERS.lock().iter_mut().enumerate().find_map(|(index, entry)| {
+            let d = entry.as_ref()?;
+            if d.controller.halted || d.controller.dma.as_ref()?.msc.as_ref()?.retiring {
+                return None;
+            }
+            Some((index, entry.take()?))
+        });
+        if let Some(pair) = found { break pair; }
+        if crate::time::tsc_expired(deadline) { return Err("xHCI ocupado"); }
+        crate::mm::vm_space::service_pending_tlb_shootdown();
+        core::hint::spin_loop();
+    };
+    // No early return can discard the live DMA. BOT defers HID and port
+    // events to the ordered drain, forwarding only command completions here.
+    let result = (|| {
         let dma = driver.controller.dma.as_mut().ok_or("xHCI DMA no disponible")?;
-        let msc = dma.msc.as_mut().filter(|msc| !msc.retiring).ok_or("USB Mass Storage no presente")?;
-        if port_status(dma.rings.opbase, msc.port_num) & PORTSC_CCS == 0 {
+        let msc = dma.msc.as_mut().ok_or("USB Mass Storage no presente")?;
+        if dma.rings.stalled || port_status(dma.rings.opbase, msc.port_num) & PORTSC_CCS == 0 {
             msc.retiring = true;
             msc::set_offline();
             return Err("USB Mass Storage desconectado");
         }
-        let dbbase = dma.rings.dbbase;
         let mut on_event = |ev: &super::xhci_regs::Event| {
             if ev.kind() == TRB_TYPE_CMD_COMPLETION
-                && driver.disable.as_ref().is_some_and(|pending| pending.trb == ev.parameter)
+                && driver.disable.as_ref().is_some_and(|p| p.trb == ev.parameter)
             {
                 driver.disable_event = Some(*ev);
-            } else {
-                unsafe { dispatch_other_event(&mut dma.slots, dbbase, ev, &mut input); }
             }
         };
         let result = f(msc, &mut dma.rings, &mut on_event);
-        if msc.retiring {
-            msc::set_offline();
-        }
+        if msc.retiring { msc::set_offline(); }
         result
-    };
-    input.emit();
+    })();
+    DRIVERS.lock()[index] = Some(driver);
     result
 }
 
 pub(super) fn msc_read_sectors(lba: u64, count: usize, dst: &mut [u8]) -> Result<(), &'static str> {
+    // SAFETY: with_msc grants exclusive access to the live slot and its DMA rings.
     with_msc(|msc, ctx, mut on_event| unsafe { msc.read_sectors_inner(ctx, lba, count, dst, &mut on_event) })
 }
 
 pub(super) fn msc_write_sectors(lba: u64, count: usize, src: &[u8]) -> Result<(), &'static str> {
+    // SAFETY: with_msc grants exclusive access to the live slot and its DMA rings.
     with_msc(|msc, ctx, mut on_event| unsafe { msc.write_sectors_inner(ctx, lba, count, src, &mut on_event) })
 }
 
 pub(super) fn msc_synchronize_cache() -> Result<(), &'static str> {
+    // SAFETY: with_msc grants exclusive access to the live slot and its DMA rings.
     with_msc(|msc, ctx, mut on_event| unsafe { msc.synchronize_cache_inner(ctx, &mut on_event) })
 }
 
 pub fn snapshot() -> XhciTelemetry {
     let guard = DRIVERS.lock();
-    let Some(driver) = guard.iter().max_by_key(|d| (!d.controller.halted, d.controller.active_ports)) else {
+    let Some(driver) = guard.iter().flatten().max_by_key(|d| (!d.controller.halted, d.controller.active_ports)) else {
         return XhciTelemetry { halted: true, ..XhciTelemetry::default() };
     };
     let ctrl = &driver.controller;
     let (mut kbd, mut mouse) = (0u8, 0u8);
-    for d in guard.iter().filter(|d| !d.controller.halted) {
+    for d in guard.iter().flatten().filter(|d| !d.controller.halted) {
         if let Some(dma) = &d.controller.dma {
             for slot in dma.slots.iter().filter(|s| !s.retiring) {
                 for pipe in &slot.pipes {

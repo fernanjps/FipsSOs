@@ -1,5 +1,5 @@
 pub mod acpi_tables;
-mod apic_ids;
+pub(crate) mod apic_ids;
 pub mod audio;
 pub mod entropy;
 pub mod exec_stack;
@@ -74,6 +74,7 @@ where
     F: FnOnce() -> R,
 {
     let saved_rflags: u64;
+    // SAFETY: Ring 0, balanced stack access. CLI only masks interrupts on this CPU.
     unsafe {
         core::arch::asm!(
             "pushfq",
@@ -85,6 +86,7 @@ where
     }
     let res = f();
     if (saved_rflags & (1 << 9)) != 0 {
+        // SAFETY: Restore IF only if this invocation disabled it on entry.
         unsafe {
             core::arch::asm!("sti", options(nostack, preserves_flags));
         }
@@ -96,6 +98,7 @@ where
 #[inline]
 pub fn current_cpu_id() -> usize {
     let ebx: u32;
+    // SAFETY: CPUID leaf 1 exists on x86_64. Save RBX and declare the remaining clobbers.
     unsafe {
         core::arch::asm!(
             "push rbx",

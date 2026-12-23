@@ -173,3 +173,161 @@ fn madt_dense_indices_and_icr_width() {
     assert_eq!(apic::icr(255, 0x4045, false), None);
     assert_eq!(apic::icr(u32::MAX, 0x4045, true), None);
 }
+
+#[test]
+fn madt_rejects_partial_stream_and_routes_sparse_mask() {
+    let mut bytes = vec![0, 8, 0, 9, 1, 0, 0, 0];
+    bytes.extend([9, 16, 0, 0, 0x67, 0x45, 0x23, 0x81, 1, 0, 0, 0, 3, 0, 0, 0]);
+    bytes.extend([0, 8, 9, 9, 1, 0, 0, 0, 0, 8, 9, 72, 1, 0, 0, 0]);
+    let (mut ids, mut count, mut x2) = ([0; 64], 0, false);
+    for rec in apic::madt_records(&bytes).unwrap() {
+        apic::add_processor(rec, &mut ids, &mut count, &mut x2);
+    }
+    assert_eq!(&ids[..count as usize], &[9, 0x8123_4567, 72]);
+    for tail in [&[0][..], &[0, 0], &[9, 1], &[9, 16, 3], &[0, 8, 1, 2, 1, 0, 0]] {
+        assert!(apic::madt_records(&[&bytes[..], tail].concat()).is_none());
+    }
+    for n in 9..24 { assert!(apic::madt_records(&bytes[..n]).is_none()); }
+    for (kind, min) in [(0, 8), (1, 12), (2, 10), (5, 12), (9, 16)] {
+        for len in 2..min {
+            let mut record = vec![0; usize::from(len)];
+            record[..2].copy_from_slice(&[kind, len]);
+            assert!(apic::madt_records(&[&bytes[..], &record].concat()).is_none());
+        }
+    }
+    assert_eq!(apic::madt_records(&[0xfe, 2]).unwrap().count(), 1);
+    ids[63] = 0xabcd;
+    let mut sent = Vec::new();
+    assert!(apic::send_mask((1 << 63) | 6, |i| {
+        sent.push(apic::icr(ids[i], 0x4045, x2).unwrap() >> 32);
+        true
+    }));
+    assert_eq!(sent, [0x8123_4567, 72, 0xabcd]);
+    assert!(!apic::send_mask(2, |i| apic::icr(ids[i], 0x4045, false).is_some()));
+    let mut polls = 0;
+    assert!(!apic::wait_idle(|| 1 << 12, || { polls += 1; polls == 4 }));
+    assert_eq!(polls, 4);
+    assert!(apic::wait_idle(|| 0, || panic!()));
+    assert!(!apic::wait_idle(|| u32::MAX, || false));
+}
+
+#[test]
+fn xecp_bounds_aliases_and_stuck_firmware() {
+    use usb::*;
+    let windows = RegisterWindows([(64, 1104), (2048, 2112), (3072, 3136)]);
+    assert!(windows.valid(4096));
+    assert!(!windows.valid(3135));
+    assert!(!RegisterWindows([(64, 1104), (1024, 1300), (3000, 3200)]).valid(4096));
+    assert!(windows.extended(56, 8));
+    assert!(!windows.extended(60, 8));
+    assert!(!windows.extended(2048, 4));
+    assert!(!windows.extended(usize::MAX, 4));
+    assert_eq!(legacy_offset(7, 4096, |_| panic!()), Err(()));
+    assert_eq!(legacy_offset(u16::MAX, 4096, |_| panic!()), Err(()));
+    assert_eq!(legacy_offset(8, 40, |_| 0x101), Err(()));
+    // next is relative and unsigned. A device repeating the same link
+    // (including a putative negative offset) must never wrap the cursor.
+    let mut reads = 0;
+    assert_eq!(legacy_offset(8, usize::MAX, |off| {
+        assert_eq!(off, 32 + reads * 1020);
+        reads += 1;
+        0xff02
+    }), Err(()));
+    assert_eq!(reads, 256);
+    let mut waits = 0;
+    assert!(!wait_owned(|| BIOS_OWNED | OS_OWNED | 1, || { waits += 1; waits == 8 }));
+    assert_eq!(waits, 8);
+    assert!(wait_owned(|| OS_OWNED | 1, || panic!()));
+    assert!(!wait_owned(|| u32::MAX, || panic!()));
+}
+
+#[test]
+fn hid_rejects_bad_tail_even_after_valid_endpoint() {
+    use usb::*;
+    let mut config = vec![9, 2, 25, 0, 1, 1, 0, 0x80, 10,
+        9, 4, 1, 0, 1, 3, 1, 2, 0, 7, 5, 0x8f, 3, 8, 0, 1];
+    assert_eq!(parse_boot_endpoints(&config)[0].dci, 31);
+    for n in 0..config.len() {
+        assert!(parse_boot_endpoints(&config[..n]).is_empty());
+    }
+    for tail in [&[1][..], &[0, 5], &[1, 4], &[8, 4, 0], &[2, 4], &[6, 5, 0, 0, 0, 0],
+                 &[9, 0x21, 0, 0, 0, 2, 0, 0, 0]] {
+        let mut malformed = [&config[..], tail].concat();
+        malformed[2] = malformed.len() as u8;
+        assert!(!valid_config(&malformed));
+        assert!(parse_boot_endpoints(&malformed).is_empty());
+    }
+    config[18] = 0;
+    assert!(!valid_config(&config));
+    for n in 3..=8 {
+        assert_eq!(report_bytes(8, 8 - n), Some(n as usize));
+        let r = parse_hid_mouse_report(&[0xff, 128, 127, 128, 0, 0, 0, 0][..n as usize]).unwrap();
+        assert_eq!((r.dx, r.dy, r.buttons), (-128, 127, 7));
+    }
+    assert_eq!(report_bytes(8, 9), None);
+    assert_eq!(report_bytes(65, 0), None);
+    assert_eq!(report_bytes(64, 0xffffff), None);
+    assert!(parse_hid_mouse_report(&[0; 9]).is_none());
+}
+
+#[test]
+fn rtl_dma_ownership_order_and_reset() {
+    use rtl::*;
+    use core::cell::RefCell;
+    let size = RING_LEN * PKT_STRIDE;
+    assert!(ring_aligned(0xffff_ff00));
+    for low in 1..256 { assert!(!ring_aligned(0x1_0000_0000 + low)); }
+    assert_eq!(packet_slot(0, size, RING_LEN), None);
+    assert_eq!(packet_slot(u64::MAX, size, 0), None);
+    assert_eq!(packet_slot(0, size - 1, RING_LEN - 1), None);
+    for dev in [0x8168, 0x8125, 0x8126] {
+        let regs = R8169RegMap::for_variant(R8169Variant::from_device_id(dev));
+        for i in 0..RING_LEN {
+            let (offset, phys) = packet_slot(0xffff_f800, size, i).unwrap();
+            assert_eq!(offset, i * PKT_STRIDE);
+            let tx = R8169Desc::pack_tx(phys, 1518, i == RING_LEN - 1);
+            assert_eq!(tx.addr64(), phys);
+            assert!(!cpu_owned(tx.opts1));
+            assert!(cpu_owned(tx.opts1 & !DESC_OWN));
+            assert_eq!(tx.opts1 & DESC_EOR != 0, i == RING_LEN - 1);
+            let trace = RefCell::new(Vec::new());
+            publish(tx, |field, val| trace.borrow_mut().push((field, val)),
+                Some(|| trace.borrow_mut().push((regs.tx_poll, regs.tx_poll_npq as u32))));
+            assert_eq!(trace.into_inner(), [(1, 0), (2, phys as u32), (3, (phys >> 32) as u32),
+                (0, tx.opts1), if dev == 0x8168 { (0x38, 0x40) } else { (0x90, 1) }]);
+        }
+    }
+    let ok = DESC_FS | DESC_LS | 1518;
+    for bit in [19, 20, 21, 22, 31] { assert_eq!(payload_len(ok | (1 << bit), size), None); }
+    assert_eq!(payload_len(ok, 1513), None);
+    assert_eq!(payload_len(DESC_FS | DESC_LS | 2049, size), None);
+    assert_eq!(engine_action(CMD_RE | CMD_TE, false, false), EngineAction::Running);
+    assert_eq!(engine_action(CMD_RE, false, false), EngineAction::Reset);
+    assert_eq!(engine_action(CMD_RST, true, false), EngineAction::Wait);
+    assert_eq!(engine_action(CMD_RST, true, true), EngineAction::Offline);
+    assert_eq!(engine_action(0, true, false), EngineAction::Restore);
+    assert_eq!(engine_action(255, false, false), EngineAction::Offline);
+}
+
+#[test]
+fn live_rejection_never_submits_a_write() {
+    for dev in [Sata0, Nvme0n1, Usb0] {
+        for args in ["", "x=fipsos.rw_internal=1", "fipsos.rw_internal=10", "fipsos.rw_internal=1"] {
+            let mut calls = 0;
+            let mut sector = [0xa5u8; 512];
+            let result = submit_write(dev, allow_internal(args), || {
+                calls += 1;
+                sector.fill(0);
+                Err("media failure")
+            });
+            if dev == Usb0 || args == "fipsos.rw_internal=1" {
+                assert_eq!(calls, 1);
+                assert_eq!(result, Err("media failure"));
+            } else {
+                assert_eq!(calls, 0);
+                assert_eq!(sector, [0xa5; 512]);
+                assert_eq!(result, Err("EROFS"));
+            }
+        }
+    }
+}

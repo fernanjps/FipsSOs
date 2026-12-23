@@ -127,12 +127,17 @@ impl CapabilityVfs {
     }
 
     fn disk_save_note_ioctl(&mut self) -> Result<u64, i64> {
+        // A RAM-only DiskFS has no persistent backing. Do not create a
+        // synthetic success note or issue a second device flush in Live RO.
+        if crate::diskfs::is_protected_mode() || !ostd::boot::internal_rw() {
+            return Err(-30);
+        }
         let ticks = ostd::arch::idt::timer_ticks();
         crate::diskfs::save_persistent_note(ticks).map_err(|_| -5i64)?;
-        let _ = ostd::storage::flush_all_caches();
+        ostd::storage::flush_all_caches().map_err(|_| -5i64)?;
         let ahci = ostd::storage::ahci_snapshot();
         let note_text = alloc::format!(
-            "[DiskFS] Nota persistente de usuario FipSOs v10.6.0\n\
+            "[DiskFS] Nota persistente de usuario FipSOs v10.6.1\n\
              Timestamp IRQ0: {} ticks\n\
              Dispositivo: Intel ICH9 SATA AHCI 00:1f.2 (Port {})\n\
              LBA Lecturas: {} sectores | LBA Escrituras: {} sectores\n\

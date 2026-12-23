@@ -15,12 +15,6 @@ use crate::scheduler::MAX_CPUS;
 pub const AP_STACK_SIZE: usize = 32 * 1024;
 
 static LAPIC_VIRT: AtomicU64 = AtomicU64::new(0);
-static ALL_RUNNING: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn all_running() -> bool {
-    ALL_RUNNING.load(Ordering::Acquire)
-}
-
 static X2APIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAPIC_TIMER_10MS_TICKS: AtomicU32 = AtomicU32::new(0x0008_0000);
 
@@ -302,6 +296,7 @@ fn prepare_ap_slot(logical_idx: usize, lapic_id: u32) -> bool {
 /// awakens APs guided by MADT (both Type 0 xAPIC and Type 9 x2APIC), and parks any excess CPUs safely.
 pub fn init() {
     let ioa = super::ioapic::snapshot();
+    // SAFETY: BSP LAPIC is mapped or enabled in MSR mode before SMP startup.
     let cal_ticks = unsafe {
         let cal = calibrate_lapic_timer_10ms();
         LAPIC_TIMER_10MS_TICKS.store(cal, Ordering::Release);
@@ -315,7 +310,12 @@ pub fn init() {
         return;
     };
 
-    let bsp_lapic_id = mp_response.bsp_lapic_id();
+    let bsp_lapic_id = current_lapic_id();
+    if mp_response.bsp_lapic_id() != bsp_lapic_id {
+        crate::early_println!("[ostd::smp] ID BSP incoherente con Limine, omitiendo APs");
+        crate::scheduler::register_bsp(bsp_lapic_id);
+        return;
+    }
     AP_LAPIC_MAP[0].store(bsp_lapic_id, Ordering::Release);
     crate::scheduler::register_bsp(bsp_lapic_id);
 
@@ -335,7 +335,6 @@ pub fn init() {
     );
 
     let mut stalled = false;
-    let startup_deadline = crate::time::tsc_deadline_ms(2000);
     let mut next_logical = 1usize;
 
     let mut wake_cpu = |cpu: &limine::mp::Cpu, via_madt: bool| {
@@ -367,6 +366,9 @@ pub fn init() {
             cpu.lapic_id
         );
         cpu.goto_address.write(ap_entry);
+        // Only this AP consumes its startup budget. Prior APs may already
+        // have taken seconds on large systems with serialized bring-up.
+        let startup_deadline = crate::time::tsc_deadline_ms(2000);
         // Do not publish a higher CPU index across a failed or timed-out AP.
         // A late AP still owns its stack and can occupy only this last slot.
         while !crate::scheduler::is_ap_online(logical_id as u32) {
@@ -407,7 +409,6 @@ pub fn init() {
     }
 
     let active_cores = crate::scheduler::online_cpu_count();
-    ALL_RUNNING.store(active_cores == cpus.len(), Ordering::Release);
     crate::early_println!(
         "[ostd::smp] Inicializacion SMP completada: {} nucleos activos (modo {}).",
         active_cores,
@@ -474,8 +475,16 @@ fn send_fixed_ipi(lapic_id: u32, cmd: u32) -> bool {
     let x2 = is_x2apic_active();
     let Some(icr) = super::apic_ids::icr(lapic_id, cmd, x2) else { return false; };
     if x2 {
-        // SAFETY: x2APIC ICR issues the entire command in a single WRMSR.
-        unsafe { wrmsr(X2APIC_MSR_ICR, icr) };
+        // SAFETY: x2APIC is enabled. WRMSR to ICR is weakly ordered. Keep
+        // both fences and the write together with a compiler memory clobber
+        // so remote CPUs observe the published PTEs/request before the IPI.
+        unsafe {
+            core::arch::asm!(
+                "mfence", "lfence", "wrmsr",
+                in("ecx") X2APIC_MSR_ICR, in("eax") icr as u32, in("edx") (icr >> 32) as u32,
+                options(nostack, preserves_flags)
+            );
+        }
         return true;
     }
     let base = LAPIC_VIRT.load(Ordering::Acquire);
@@ -488,15 +497,13 @@ fn send_fixed_ipi(lapic_id: u32, cmd: u32) -> bool {
         let icr_lo = (base + 0x300) as *mut u32;
         let icr_hi = (base + 0x310) as *mut u32;
         let dl = crate::time::tsc_deadline_ms(1);
-        while (core::ptr::read_volatile(icr_lo) & (1 << 12)) != 0 {
-            if crate::time::tsc_expired(dl) {
-                return false;
-            }
-            core::hint::spin_loop();
-        }
+        let idle = || super::apic_ids::wait_idle(
+            || core::ptr::read_volatile(icr_lo), || crate::time::tsc_expired(dl),
+        );
+        if !idle() { return false; }
         core::ptr::write_volatile(icr_hi, (icr >> 32) as u32);
         core::ptr::write_volatile(icr_lo, icr as u32);
-        true
+        idle()
     })
 }
 
