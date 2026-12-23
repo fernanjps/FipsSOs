@@ -61,7 +61,7 @@ pub struct MscTelemetry {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct MscEndpoints {
+pub(super) struct BulkEndpoints {
     pub configuration: u8,
     pub interface: u8,
     pub bulk_in_dci: u8,
@@ -74,7 +74,7 @@ pub(super) struct MscEndpoints {
 
 /// Parses a USB Configuration Descriptor for a Mass Storage Bulk-Only Transport SCSI interface
 /// (`bInterfaceClass = 0x08`, `bInterfaceSubClass = 0x06`, `bInterfaceProtocol = 0x50`).
-pub(super) fn parse_msc_endpoints(buf: &[u8]) -> Option<MscEndpoints> {
+pub(super) fn parse_msc_endpoints(buf: &[u8]) -> Option<BulkEndpoints> {
     if !super::descriptors::valid_config(buf) {
         return None;
     }
@@ -94,7 +94,7 @@ pub(super) fn parse_msc_endpoints(buf: &[u8]) -> Option<MscEndpoints> {
                 if let (Some(interface), Some((in_dci, in_addr, in_mps)), Some((out_dci, out_addr, out_mps))) =
                     (active_iface, in_ep, out_ep)
                 {
-                    return Some(MscEndpoints {
+                    return Some(BulkEndpoints {
                         configuration: cfg, interface,
                         bulk_in_dci: in_dci, bulk_in_addr: in_addr, bulk_in_mps: in_mps,
                         bulk_out_dci: out_dci, bulk_out_addr: out_addr, bulk_out_mps: out_mps,
@@ -128,7 +128,7 @@ pub(super) fn parse_msc_endpoints(buf: &[u8]) -> Option<MscEndpoints> {
     if let (Some(interface), Some((in_dci, in_addr, in_mps)), Some((out_dci, out_addr, out_mps))) =
         (active_iface, in_ep, out_ep)
     {
-        return Some(MscEndpoints {
+        return Some(BulkEndpoints {
             configuration: cfg, interface,
             bulk_in_dci: in_dci, bulk_in_addr: in_addr, bulk_in_mps: in_mps,
             bulk_out_dci: out_dci, bulk_out_addr: out_addr, bulk_out_mps: out_mps,
@@ -148,7 +148,7 @@ pub(super) struct MscDevice {
     ep0: ProducerRing,
     bulk_out: ProducerRing,
     bulk_in: ProducerRing,
-    ep: MscEndpoints,
+    ep: BulkEndpoints,
     next_tag: u32,
     pub total_sectors: u64,
     pub sector_size: u32,
@@ -168,7 +168,7 @@ impl MscDevice {
         ep0: ProducerRing,
         bulk_frame: VmFrame,
         dma: DmaBuffer,
-        ep: MscEndpoints,
+        ep: BulkEndpoints,
     ) -> Self {
         let bulk_out = ProducerRing::new(bulk_frame.vaddr(), bulk_frame.paddr(), EP_RING_USABLE);
         let bulk_in = ProducerRing::new(bulk_frame.vaddr() + 0x400, bulk_frame.paddr() + 0x400, EP_RING_USABLE);

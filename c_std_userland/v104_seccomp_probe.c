@@ -11,6 +11,7 @@
 #include <linux/futex.h>
 #include <linux/membarrier.h>
 #include <linux/seccomp.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -299,47 +300,43 @@ static int test_sigsys_trap_broker(void) {
 }
 
 enum { TSYNC_THREADS = 3 };
-static _Alignas(16) unsigned char g_tsync_stacks[TSYNC_THREADS][32768];
-static _Atomic int g_tsync_tids[TSYNC_THREADS];
 static _Atomic int g_tsync_ready;
 static _Atomic int g_tsync_go;
 static _Atomic int g_tsync_pass;
 
-static int tsync_worker(void *arg) {
+static void *tsync_worker(void *arg) {
     (void)arg;
     /* Before TSYNC: getgid must succeed. */
-    if (syscall(SYS_getgid) < 0) return 1;
+    int initial = syscall(SYS_getgid) >= 0;
     atomic_fetch_add(&g_tsync_ready, 1);
     while (atomic_load(&g_tsync_go) == 0) {
         syscall(SYS_futex, &g_tsync_go, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
     }
     /* After TSYNC: getgid must fail with EPERM and PR_GET_SECCOMP == 2. */
-    if (syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0)) return 1;
+    if (!initial || syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0)) return NULL;
     errno = 0;
     long r = syscall(SYS_getgid);
-    int mode = prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
-    if (r != -1 || errno != EPERM || mode != 2) return 1;
+    if (r != -1 || errno != EPERM || prctl(PR_GET_SECCOMP, 0, 0, 0, 0) != 2) return NULL;
     struct sock_filter allow[] = { BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW) };
     struct sock_fprog prog = { .len = 1, .filter = allow };
     for (int n = 0; n < 4; n++) {
-        if (do_seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog)) return 1;
+        if (do_seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog)) return NULL;
     }
     if (syscall(SYS_getgid) == -1 && errno == EPERM) {
         atomic_fetch_add(&g_tsync_pass, 1);
     }
-    return 0;
+    return NULL;
 }
 
 static int test_tsync_multithread(void) {
     atomic_store(&g_tsync_ready, 0);
     atomic_store(&g_tsync_go, 0);
     atomic_store(&g_tsync_pass, 0);
-    int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
-              | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+    /* Each worker needs its own libc TLS. Bare clone shared errno with
+       sibling EPERM checks and the parent's concurrent waitpid/ECHILD. */
+    pthread_t workers[TSYNC_THREADS];
     for (int i = 0; i < TSYNC_THREADS; ++i) {
-        atomic_store(&g_tsync_tids[i], 0);
-        CHECK(clone(tsync_worker, g_tsync_stacks[i] + sizeof(g_tsync_stacks[i]), flags, NULL,
-                    &g_tsync_tids[i], NULL, &g_tsync_tids[i]) > 0);
+        CHECK(pthread_create(&workers[i], NULL, tsync_worker, NULL) == 0);
     }
     while (atomic_load(&g_tsync_ready) < TSYNC_THREADS) sched_yield();
     CHECK(syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0) == 0);
@@ -365,7 +362,7 @@ static int test_tsync_multithread(void) {
         CHECK(waitpid(child, &st, WNOHANG) == -1 && errno == ECHILD);
     }
     for (int i = 0; i < TSYNC_THREADS; ++i) {
-        while (atomic_load(&g_tsync_tids[i]) != 0) sched_yield();
+        CHECK(pthread_join(workers[i], NULL) == 0);
     }
     CHECK(atomic_load(&g_tsync_pass) == TSYNC_THREADS);
     return 0;

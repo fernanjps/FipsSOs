@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.6.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.7.0)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.6.1)
+## 3. Phase History (v6.0 – v10.7.0)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -992,6 +992,34 @@ Base auditada en `b72b850`. El núcleo, el escritorio, el Panel Web, el instalad
 La ISO y la imagen USB de `usb-slim` se compararon por SHA-256. Se extrajo la ISO con `xorriso` para comparar kernel, configuración, cargadores e initramfs. Se verificaron cero sondas y el ELF `/bin/fips_firefox`. La sesión Wayland de Firefox en modo `--cached-only` completó 35 016 invalidaciones TLB sin timeout y recuperó todos los frames. La prueba de sandbox verificó Firefox 160 con nivel de contenido 4 y seccomp-BPF. `test_v1061_live_firefox.py` comprobó el rechazo de inicio y de `--setup` en NVMe de solo lectura y la ejecución de JavaScript en USB. Ambos casos pasaron `e2fsck -fn` tras ACPI S5.
 
 **Límites de la evidencia.** QEMU TCG emula el transporte NVMe con una copia GPT del contenido de Firefox. El caso reproduce la disposición prevista para `fipsos_firefox.vdi`, sin usar VirtualBox. Las comprobaciones de firmware defectuoso y de los anillos Realtek son sintéticas. Quedan por comprobar la NIC Realtek y las barreras DMA en una plataforma Zen física.
+
+### v10.7.0 — Ethernet USB, Firefox Live en RAM, HDA y energía ACPI
+
+**Ethernet por xHCI.** El arranque enumera USB antes de negociar DHCP. La HAL conserva los anillos DMA de la NIC PCIe y la selecciona mientras tenga enlace. Cuando cambia la interfaz, el trabajador de red renegocia DHCP o conserva la configuración IPv4 estática. El despacho Ethernet común entrega los paquetes a ARP, al firewall y a la pila IPv4, DNS y TCP.
+
+El enumerador recorre hasta ocho configuraciones y asocia control y datos por el descriptor Union o la interfaz contigua. En CDC-ECM obtiene la MAC del string USB indicado por el descriptor funcional Ethernet y activa el alternate setting con los dos endpoints Bulk. En RNDIS valida identificador, longitud y estado de cada respuesta a INIT, QUERY de la MAC y SET del filtro. Por defecto elige la primera configuración compatible. El parámetro opcional de Limine `fipsos.usb_net=ecm` da preferencia a ECM cuando el dispositivo ofrece ambos protocolos.
+
+La función Ethernet reserva tres páginas DMA adicionales, una para los dos anillos Bulk y una por dirección de datos. Las colas de software tienen 16 posiciones por dirección. El ISR solo señala actividad. El trabajador de conexión recupera STALL mediante Reset Endpoint, CLEAR_FEATURE y Set TR Dequeue. El slot retiene la memoria hasta confirmar la desactivación.
+
+**Firefox 160.** La ABI publica ST_RDONLY en statfs de ext2. El lanzador consulta el volumen del rootfs elegido. Con ext2 protegido crea un directorio privado por proceso en RAM y lo monta en el contenedor como `/tmp`. Allí residen el script, el perfil `/tmp/fips_live_profile`, HOME, la caché y configuración XDG, TMPDIR y los archivos del puente ALSA hacia `/dev/dsp`. Descargas se monta desde ese mismo espacio efímero. Al cerrar se elimina el directorio, incluidas las descargas y capturas guardadas allí. La instalación mediante `--setup` sigue requiriendo escritura. Un volumen grabable conserva el perfil `/root/.mozilla/firefox/fipsos.default` y Descargas persistentes. Ambas rutas generan el mismo user.js con sandbox de contenido nivel 4.
+
+**Audio y diagnóstico.** El recorrido inverso parte de DAC analógicos y conserva el índice de cada conexión hasta un pin alcanzable. Se acotan los ciclos y se programan D0, los selectores, los amplificadores de entrada y salida con la ganancia de 0 dB limitada a sus pasos disponibles y EAPD en los pines compatibles. La captura evita reprogramar la salida de un conector bidireccional. La prueba host modela un pin, un selector, un mezclador con ciclo y dos salidas de tipo Realtek.
+
+En la primera ejecución fallida de v10.6.1 pasaron 169 s entre la petición de `pcm.wav` y `cpu-4`. Llegó el clic y faltó `ended`. En la segunda se pidió el WAV y faltó `cpu-4`, que depende de la carga de la página y precede al clic. Los dos registros históricos carecen de datos suficientes para atribuir ambos fallos a una causa única. La prueba de v10.7 conserva los avisos HTTP hasta su envío y registra también metadatos, `canplay`, `waiting` y los últimos diagnósticos de audio en caso de error. Bajo TCG se midieron 97 y 98 s desde los metadatos hasta `canplay`. Se mantienen los plazos por hito, la detección de 440 Hz y las comprobaciones del perfil.
+
+Durante la investigación se reprodujo una espera con `Sandbox: bad read ... EAGAIN` al cargar bibliotecas del decodificador, antes de abrir ALSA. En la ABI, un `open` concurrente podía ocupar un descriptor previsto por `recvmsg` durante la copia de SCM_RIGHTS. Ahora se recalculan los descriptores con el mensaje reservado y se conservan las referencias hasta publicar o cancelar el lote. En caso de contención sostenida la recepción bloqueante vuelve al planificador. La prueba host fuerza la colisión, la saturación del límite de reintentos y un error de copia. El temporizador HDA espera al consumo de la cola antes de detener el flujo por inactividad. El drenado de ALSA toma la generación y el objetivo de frames al entrar, se cancela ante reset y controla la falta de avance.
+
+**Energía.** La ruta privilegiada de reboot sincroniza los sistemas de archivos. El lector de FADT y DSDT verifica las tablas y acota el paquete AML estático `\_S5`, sus longitudes y cada entero. Los comandos `poweroff` y `shutdown` programan SLP_TYP y SLP_EN en los bloques de control PM1 de E/S anunciados. El respaldo de puertos virtuales solo se utiliza si falta S5. El reinicio valida RESET_REG_SUP, el registro de un byte en E/S o MMIO y RESET_VALUE. Si el equipo sigue activo, espera al 8042 con plazo, prueba el puerto 0xCF9 y por último solicita un triple fault.
+
+**Reproducción de las pruebas.** Con `PROFILE=release`, `make qa-rw-iso` prepara el medio de pruebas para discos desechables. Las pruebas Live usan la ISO sin `fipsos.rw_internal=1`. `test_v107_baremetal_connectivity.py` copia la imagen existente de Firefox y permite a QEMU escribir en esa copia para comprobar la protección del propio SO. Primero arranca con cuatro CPU y solo USB Ethernet. Exige DHCP, respuestas del firewall bajo política DENY, Firefox con JavaScript e imagen BMP, eliminación del perfil temporal, contadores de escritura nulos en QMP, apagado S5 y el mismo SHA-256 tras salir. Un segundo arranque desconecta y reconecta e1000e mediante QMP y verifica la transición entre dos subredes DHCP, HTTP sobre USB y reinicio. Para ejercitar CDC-ECM en el dispositivo dual de QEMU se usa una copia de la ISO Live con `fipsos.usb_net=ecm`.
+
+**Resultados.** Pasaron `make qa-fast` con 27 suites, los cinco objetivos host de v103 a v107 y las ocho pruebas QEMU SMP en release. La auditoría revisó 673 archivos, incluidos 194 fuentes Rust fuera de `ostd` con la prohibición de código inseguro en primera línea. Se verificó HTTP por RNDIS y por CDC-ECM. El caso Live con Firefox registró 669 respuestas reconocidas por conntrack, cero escrituras en NVMe y SHA-256 intacto. El arranque USB con OVMF y ocho CPU conservó los discos internos. La ISO y la imagen USB de `usb-slim` resultaron idénticas, con 31 739 904 bytes, Limine RO, cero sondas y el ELF `/bin/fips_firefox`.
+
+La prueba diaria detectó 440 Hz en 198 ventanas de 50 ms y recuperó la descarga, el historial y la cookie después de reiniciar. Se registraron 202 IPI de reprogramación y 23 reaperturas de 23 ventanas TCP cerradas. Security Lab A–E y Wayland mantuvieron `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`. La regresión Wayland con `--cached-only` completó 34 627 invalidaciones TLB.
+
+Una ejecución de v104 falló en la sonda TSYNC. Los hilos creados con `clone` compartían el almacenamiento de `errno` durante comprobaciones concurrentes de EPERM y ECHILD. La sonda usa ahora pthreads con TLS independiente. Completó ocho repeticiones de los 13 filtros y la prueba completa de Firefox con sandbox de nivel 4. Esta sonda solo se incluye en el medio de pruebas.
+
+**Alcance.** El controlador atiende una función Ethernet USB a la vez. Las pruebas de HDA utilizan un grafo sintético de tipo Realtek y el códec de QEMU. Quedan pendientes las comprobaciones con teléfonos Android, adaptadores físicos, equipos con códecs ALC y firmware ACPI de fabricantes.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

@@ -446,6 +446,9 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
             write_user_bytes(msg_ptr + 40, &tail).map_err(|_| -14i64)
         },
     ) {
+        // Sustained FD contention must not abort a blocking broker recvmsg.
+        // Dropping the reservation leaves the packet queued for syscall retry.
+        if e == -11 && !nonblock { return super::fs::PIPE_RETRY_SENTINEL as i64; }
         return e;
     }
     if let Some(rx) = reservation { rx.commit(); }

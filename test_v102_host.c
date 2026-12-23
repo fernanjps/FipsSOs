@@ -54,6 +54,15 @@ static void test_firefox_config_helpers(void) {
     assert(strstr(script, "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX") == NULL);
     assert(strstr(script, "MOZ_DISABLE_UTILITY_SANDBOX") == NULL);
 
+    assert(strstr(script, FIPS_FF_PROFILE_DIR));
+    cfg.ephemeral = 1;
+    for (int headless = 0; headless <= 1; headless++) {
+        cfg.headless_mode = headless;
+        assert(firefox_build_launch_script(&cfg, script, sizeof(script)) > 0);
+        assert(strstr(script, FIPS_FF_LIVE_PROFILE) && !strstr(script, FIPS_FF_PROFILE_DIR));
+        assert(strstr(script, "TMPDIR=/tmp") && strstr(script, "HOME=/tmp/"));
+        assert(headless || strstr(script, "ALSA_CONFIG_PATH=/tmp/fips_alsa.conf"));
+    }
     char user_js[4096];
     assert(firefox_build_user_js(user_js, sizeof(user_js)) > 0);
     assert(strstr(user_js, "gfx.webrender.software") != NULL);

@@ -6,9 +6,11 @@
 #define FIPS_FF_DEFAULT_ROOTFS "/mnt/ext2/containers/alpine_firefox-rootfs"
 #define FIPS_FF_FALLBACK_ROOTFS "/mnt/ext2/containers/alpine-rootfs"
 #define FIPS_FF_PROFILE_DIR "/root/.mozilla/firefox/fipsos.default"
+#define FIPS_FF_LIVE_PROFILE "/tmp/fips_live_profile"
 #define FIPS_FF_DEFAULT_URL "about:blank"
 
 struct firefox_config {
+    int ephemeral;
     int setup_mode;
     int headless_mode;
     int width;

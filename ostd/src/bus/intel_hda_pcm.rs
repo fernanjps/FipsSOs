@@ -279,7 +279,7 @@ impl HdaOutput {
             (ctl, lpib)
         };
         let fatal = (ctl >> 24) & 0x18 != 0 || ctl & 2 == 0 || lpib > RING_BYTES;
-        let stop = fatal || (tick && self.ring.idle(crate::time::read_tsc()));
+
         let mut info = if tick {
             let Some(info) = HDA_INFO.try_lock() else { return Ok(()); };
             info
@@ -292,6 +292,9 @@ impl HdaOutput {
         if delta != 0 && lpib != 0 {
             info.last_lpib = lpib as u32;
         }
+        // The idle deadline can expire before a delayed last LPIB update.
+        // Only stop an empty stream. Never discard a pending tail on a timer tick.
+        let stop = fatal || (tick && self.ring.queued == 0 && self.ring.idle(crate::time::read_tsc()));
         info.output_running = !stop;
         drop(info);
         if stop {

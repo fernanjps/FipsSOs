@@ -528,7 +528,7 @@ int handle_builtin(int argc, char** argv) {
     if (strcmp(cmd, "lsblk") == 0) { cmd_cat("/proc/partitions"); return 1; }
     if (strcmp(cmd, "ringtest") == 0) { cmd_ringtest(); return 1; }
     if (strcmp(cmd, "clear") == 0) { printf("\033[2J\033[H"); return 1; }
-    if (strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "reboot") == 0) {
+    if (strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "shutdown") == 0 || strcmp(cmd, "reboot") == 0) {
         const int restarting = cmd[0] == 'r';
         puts(restarting ? "Sincronizando discos y reiniciando..." :
                          "Sincronizando discos y apagando ACPI S5...");

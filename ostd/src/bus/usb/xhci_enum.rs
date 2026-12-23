@@ -5,7 +5,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use crate::mm::dma::VmFrame;
 use crate::mm::VirtAddr;
-use super::msc::{alloc_msc_dma, parse_msc_endpoints, MscDevice, MscEndpoints};
+use super::msc::{alloc_msc_dma, parse_msc_endpoints, MscDevice, BulkEndpoints};
 use super::xhci_regs::*;
 
 use super::descriptors::{parse_boot_endpoints, BootEndpoint};
@@ -46,6 +46,7 @@ pub struct XhciHidSlot {
     ep0: ProducerRing,
     pub(super) pipes: Vec<HidPipe>,
     pub retiring: bool,
+    pub(super) net: Option<super::net::Device>,
 }
 
 impl XhciHidSlot {
@@ -59,18 +60,19 @@ impl XhciHidSlot {
         let ep0 = ProducerRing::new(buffers.vaddr(), buffers.paddr(), EP_RING_USABLE);
         Ok(Self {
             slot_id: 0, port_num: port, output, input, buffers, ep0,
-            pipes: Vec::new(), retiring: false,
+            pipes: Vec::new(), retiring: false, net: None,
         })
     }
 
     fn data_phys(&self) -> u64 { self.buffers.paddr() + 0x800 }
-    fn data_virt(&self) -> VirtAddr { self.buffers.vaddr() + 0x800 }
+    pub(super) fn data_virt(&self) -> VirtAddr { self.buffers.vaddr() + 0x800 }
     pub(super) fn has(&self, kind: HidDeviceKind) -> bool {
         self.pipes.iter().any(|pipe| pipe.kind == kind)
     }
 
     pub(super) unsafe fn arm(&mut self, dbbase: VirtAddr) {
         if self.retiring { return; }
+        if let Some(net) = &mut self.net { net.pump(dbbase, self.slot_id); }
         for ep in &mut self.pipes {
             if ep.pending.is_some() { continue; }
             ep.pending = Some(ep.ring.push(ep.frame.paddr() + 0x400, u32::from(ep.max_packet),
@@ -172,7 +174,7 @@ unsafe fn wait_event(ctx: &mut XhciRingCtx, mut matches: impl FnMut(&Event) -> b
             if matches(&event) {
                 return Some(event);
             }
-            if matches!(event.kind(), TRB_TYPE_PORT_STATUS_CHANGE | TRB_TYPE_TRANSFER_EVENT) {
+            if event.kind() == TRB_TYPE_PORT_STATUS_CHANGE || (event.kind() == TRB_TYPE_TRANSFER_EVENT && event.endpoint() != 1) {
                 ctx.events.defer(event);
             }
             continue;
@@ -219,30 +221,41 @@ unsafe fn reset_root_port(opbase: VirtAddr, port: u8) -> Result<u8, &'static str
     Err("timeout esperando reset de puerto")
 }
 
-unsafe fn control(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, setup: u64, data_len: u16) -> Result<(), &'static str> {
-    if data_len > 2048 { return Err("datos de control demasiado largos"); }
-    let data = slot.data_phys();
-    let trt = if data_len > 0 { 3 << 16 } else { 0 };
+pub(super) unsafe fn control(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, setup: u64, data_len: u16) -> Result<usize, &'static str> {
+    if data_len > 2048 || setup >> 48 != u64::from(data_len) { return Err("longitud de control invalida"); }
+    let read = data_len != 0 && setup & 0x80 != 0;
+    let trt = if read { 3 << 16 } else if data_len != 0 { 2 << 16 } else { 0 };
     let setup_trb = slot.ep0.stage(setup, 8, (TRB_TYPE_SETUP << 10) | trt | (1 << 6));
+    let mut actual = usize::from(data_len);
+    let mut data_trb = None;
     if data_len > 0 {
-        core::ptr::write_bytes(slot.data_virt() as *mut u8, 0, usize::from(data_len));
-        slot.ep0.push(data, u32::from(data_len), (TRB_TYPE_DATA << 10) | (1 << 16));
+        if read { core::ptr::write_bytes(slot.data_virt() as *mut u8, 0, actual); }
+        let flags = if read { (1 << 16) | (1 << 2) } else { 0 };
+        data_trb = Some(slot.ep0.push(slot.data_phys(), u32::from(data_len), (TRB_TYPE_DATA << 10) | flags));
     }
-    let direction = if data_len > 0 { 0 } else { 1 << 16 };
+    let direction = if read { 0 } else { 1 << 16 };
     let status_trb = slot.ep0.push(0, 0, (TRB_TYPE_STATUS << 10) | direction | (1 << 5));
     setup_trb.publish();
     ring_doorbell(ctx.dbbase, slot.slot_id, 1);
-    let event = wait_event(ctx, |ev| ev.kind() == TRB_TYPE_TRANSFER_EVENT
-        && ev.slot() == slot.slot_id && ev.endpoint() == 1
-        && (ev.parameter == status_trb || !matches!(ev.code(), COMP_SUCCESS | COMP_SHORT_PACKET)))
-        .ok_or("timeout en transferencia de control")?;
-    if event.parameter != status_trb || !matches!(event.code(), COMP_SUCCESS | COMP_SHORT_PACKET) {
+    let event = wait_event(ctx, |ev| {
+        if ev.kind() != TRB_TYPE_TRANSFER_EVENT || ev.slot() != slot.slot_id || ev.endpoint() != 1 {
+            return false;
+        }
+        if read && Some(ev.parameter) == data_trb && ev.code() == COMP_SHORT_PACKET {
+            actual = actual.saturating_sub((ev.status & 0xffffff) as usize);
+            // Consume the short Data Stage here, then await the Status Stage.
+            return false;
+        }
+        true
+    }).ok_or("timeout en transferencia de control")?;
+    if event.parameter != status_trb || event.code() != COMP_SUCCESS {
         return Err("transferencia de control rechazada");
     }
-    Ok(())
+    fence(Ordering::Acquire);
+    Ok(actual)
 }
 
-unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u8, hid_budget: usize) -> Result<Option<MscEndpoints>, &'static str> {
+unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u8, hid_budget: usize) -> Result<Option<BulkEndpoints>, &'static str> {
     let cs = ctx.ctx_size as u64;
     let input = slot.input.vaddr();
     let ep0 = input + 2 * cs;
@@ -257,7 +270,9 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
     core::ptr::write_volatile((ep0 + 16) as *mut u32, 8);
     ctx.command(slot.input.paddr(), TRB_TYPE_ADDRESS_DEVICE, slot.slot_id)?;
 
-    control(ctx, slot, (8u64 << 48) | 0x0100_0680, 8)?;
+    if control(ctx, slot, (8u64 << 48) | 0x0100_0680, 8)? != 8 {
+        return Err("descriptor inicial USB truncado");
+    }
     if speed == 1 {
         fence(Ordering::Acquire);
         let packet = u32::from(core::ptr::read_volatile((slot.data_virt() + 7) as *const u8));
@@ -271,18 +286,36 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
             ctx.command(slot.input.paddr(), TRB_TYPE_EVALUATE_CONTEXT, slot.slot_id)?;
         }
     }
-    control(ctx, slot, (9u64 << 48) | 0x0200_0680, 9)?;
-    fence(Ordering::Acquire);
-    let descriptor = slot.data_virt() as *const u8;
-    let total = u16::from_le_bytes([core::ptr::read_volatile(descriptor.add(2)),
-        core::ptr::read_volatile(descriptor.add(3))]);
-    if !(9..=2048).contains(&total) {
-        return Err("longitud invalida del descriptor USB");
+    // A dual-mode gadget can offer RNDIS and ECM in separate configurations.
+    // Preserve the first usable HID/MSC configuration and bound control traffic.
+    if control(ctx, slot, (18u64 << 48) | 0x0100_0680, 18)? != 18 {
+        return Err("descriptor de dispositivo USB truncado");
     }
-    control(ctx, slot, (u64::from(total) << 48) | 0x0200_0680, total)?;
-    fence(Ordering::Acquire);
-    let descriptor = core::slice::from_raw_parts(slot.data_virt() as *const u8, usize::from(total));
-    let endpoints = parse_boot_endpoints(descriptor);
+    let configs = core::ptr::read_volatile((slot.data_virt() + 17) as *const u8).min(8);
+    let mut net = None;
+    let mut endpoints = Vec::new();
+    for index in 0..configs {
+        let setup = 0x0200_0680 | (u64::from(index) << 16);
+        if control(ctx, slot, (9u64 << 48) | setup, 9)? != 9 { return Err("configuracion USB truncada"); }
+        let descriptor = slot.data_virt() as *const u8;
+        let total = u16::from_le_bytes([core::ptr::read_volatile(descriptor.add(2)),
+            core::ptr::read_volatile(descriptor.add(3))]);
+        if !(9..=2048).contains(&total) { continue; }
+        if control(ctx, slot, (u64::from(total) << 48) | setup, total)? != usize::from(total) {
+            return Err("configuracion USB incompleta");
+        }
+        let descriptor = core::slice::from_raw_parts(descriptor, usize::from(total));
+        if net.is_none() {
+            endpoints = parse_boot_endpoints(descriptor);
+            if !endpoints.is_empty() { break; }
+            if let Some(msc_ep) = parse_msc_endpoints(descriptor) { return Ok(Some(msc_ep)); }
+        }
+        if let Some(function) = super::net_wire::parse(descriptor) {
+            net = Some(function);
+            if !super::PREFER_ECM.load(Ordering::Acquire)
+                || matches!(function.protocol, super::net_wire::Protocol::Ecm(_)) { break; }
+        }
+    }
     if let Some(endpoint) = endpoints.first() {
         if endpoints.len() > hid_budget { return Err("sin espacio para eventos HID"); }
         slot.pipes.try_reserve_exact(endpoints.len()).map_err(|_| "sin memoria HID")?;
@@ -338,17 +371,19 @@ unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u
         return Ok(None);
     }
 
-    if let Some(msc_ep) = parse_msc_endpoints(descriptor) {
-        return Ok(Some(msc_ep));
+    if let Some(function) = net {
+        if hid_budget < 2 { return Err("sin espacio para eventos Bulk"); }
+        super::net::configure(ctx, slot, function)?;
+        return Ok(None);
     }
-    Err("interfaz sin HID Boot ni Mass Storage BOT")
+    Err("interfaz sin HID Boot, Mass Storage BOT ni Ethernet USB")
 }
 
-unsafe fn configure_msc_endpoints(
+pub(super) unsafe fn configure_bulk_endpoints(
     ctx: &mut XhciRingCtx,
     slot: &mut XhciHidSlot,
-    msc_ep: MscEndpoints,
-    bulk_frame: &VmFrame,
+    msc_ep: BulkEndpoints,
+    ring_phys: u64,
 ) -> Result<u8, &'static str> {
     control(ctx, slot, (u64::from(msc_ep.configuration) << 16) | 0x0900, 0)?;
 
@@ -370,13 +405,13 @@ unsafe fn configure_msc_endpoints(
     // Bulk OUT Endpoint Context (EP Type = 2)
     let ep_out = input + (u64::from(msc_ep.bulk_out_dci) + 1) * cs;
     core::ptr::write_volatile((ep_out + 4) as *mut u32, (3 << 1) | (2 << 3) | (u32::from(msc_ep.bulk_out_mps) << 16));
-    write_mmio_u64(ep_out + 8, bulk_frame.paddr() | 1);
+    write_mmio_u64(ep_out + 8, ring_phys | 1);
     core::ptr::write_volatile((ep_out + 16) as *mut u32, 512);
 
     // Bulk IN Endpoint Context (EP Type = 6)
     let ep_in = input + (u64::from(msc_ep.bulk_in_dci) + 1) * cs;
     core::ptr::write_volatile((ep_in + 4) as *mut u32, (3 << 1) | (6 << 3) | (u32::from(msc_ep.bulk_in_mps) << 16));
-    write_mmio_u64(ep_in + 8, (bulk_frame.paddr() + 0x400) | 1);
+    write_mmio_u64(ep_in + 8, (ring_phys + 0x400) | 1);
     core::ptr::write_volatile((ep_in + 16) as *mut u32, 512);
 
     ctx.command(slot.input.paddr(), TRB_TYPE_CONFIGURE_ENDPOINT, slot.slot_id)
@@ -415,7 +450,7 @@ pub(super) unsafe fn enumerate_port(
     core::ptr::write_volatile((ctx.dcbaa_vaddr + u64::from(id) * 8) as *mut u64, slot.output.paddr());
     // One outstanding TRB per HID pipe. Leave room for port changes,
     // command/control completions and BOT on this same interrupter.
-    let armed: usize = slots.iter().chain(quarantined_slots.iter()).map(|s| s.pipes.len()).sum();
+    let armed: usize = slots.iter().chain(quarantined_slots.iter()).map(|s| s.pipes.len() + 2 * usize::from(s.net.is_some())).sum();
     let budget = (EVENT_RING_ENTRIES - 64 - 8).saturating_sub(armed);
     match configure_slot(ctx, &mut slot, speed, budget) {
         Ok(None) => {
@@ -433,7 +468,7 @@ pub(super) unsafe fn enumerate_port(
                     return Err(error);
                 }
             };
-            let configured = configure_msc_endpoints(ctx, &mut slot, msc_ep, &bulk_frame);
+            let configured = configure_bulk_endpoints(ctx, &mut slot, msc_ep, bulk_frame.paddr());
             let mut msc = MscDevice::new(
                 id, port, slot.output, slot.input, slot.buffers, slot.ep0, bulk_frame, dma, msc_ep,
             );

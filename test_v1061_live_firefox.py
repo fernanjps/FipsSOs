@@ -18,7 +18,7 @@ def check_partition(disk):
 
 def run(disk, usb):
     mode = "usb" if usb else "nvme"
-    serial = f"build/v1061_firefox_{mode}_serial.log"
+    serial = f"build/v107_firefox_{mode}_serial.log"
     port = firefox.pick_free_port()
     command = [
         "qemu-system-x86_64", "-M", "q35,usb=off", "-cpu", "EPYC,+hypervisor,+avx2",
@@ -48,8 +48,17 @@ def run(disk, usb):
                 server.shutdown()
                 server.server_close()
         else:
-            for option in ("", " --setup"):
-                live.cli.run_cli_cmd(q, "/bin/fips_firefox" + option, "/mnt/ext2 de solo lectura")
+            live.cli.run_cli_cmd(q, "/bin/fips_firefox --setup", "/mnt/ext2 de solo lectura")
+            server, http_port, requests = firefox.start_test_http_server()
+            try:
+                cmd = ("/bin/fips_firefox --headless --window-size 800,600 "
+                       f"--screenshot /tmp/ro.png http://10.0.2.2:{http_port}/")
+                output = live.cli.run_cli_cmd(q, cmd, "fipsos:/#", timeout=300)
+                assert "Live RO perfil RAM" in output and "[fips_firefox] Firefox exit=0" in output
+                assert any(p.startswith("/js-ok") and "Firefox/160." in ua for p, ua in requests)
+            finally:
+                server.shutdown()
+                server.server_close()
             live.cli.run_cli_cmd(q, "sync")
             live.no_internal_writes(q, ("ff",))
         firefox.assert_quarantine_zero(q, mode)

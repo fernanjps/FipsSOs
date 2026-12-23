@@ -204,7 +204,7 @@ pub fn system_shutdown() {
     }
 
     // These compatibility ports belong to emulated machines.
-    if hypervisor {
+    if hypervisor && s5.is_none() {
         unsafe {
             write_pm1(0x604, 0x2000);
             write_pm1(0xB004, 0x2000);
@@ -245,13 +245,26 @@ pub fn system_reboot() -> ! {
                     core::ptr::write_volatile(virt as *mut u8, val);
                 }
             }
+            crate::time::tsc_delay_us(50_000);
         }
-        // PS/2 8042 Controller pulse reset line
-        core::arch::asm!("out dx, al", in("dx") 0x64u16, in("al") 0xFEu8, options(nomem, nostack));
+        // Wait for the 8042 input buffer to empty. Missing controllers often read 0xff.
+        let deadline = crate::time::tsc_deadline_ms(25);
+        while !crate::time::tsc_expired(deadline) {
+            let status: u8;
+            core::arch::asm!("in al, dx", in("dx") 0x64u16, out("al") status, options(nomem, nostack));
+            if status == 0xff { break; }
+            if status & 2 == 0 {
+                core::arch::asm!("out dx, al", in("dx") 0x64u16, in("al") 0xFEu8, options(nomem, nostack));
+                crate::time::tsc_delay_us(50_000);
+                break;
+            }
+            core::hint::spin_loop();
+        }
         // PCI Reset Control Register: 0x02 then 0x06
         core::arch::asm!("out dx, al", in("dx") 0xCF9u16, in("al") 0x02u8, options(nomem, nostack));
         core::arch::asm!("out dx, al", in("dx") 0xCF9u16, in("al") 0x06u8, options(nomem, nostack));
 
+        crate::time::tsc_delay_us(50_000);
         // Fallback: Triple fault via null IDT
         let null_idt = [0u8; 10];
         core::arch::asm!("lidt [{}]", "int 3", in(reg) null_idt.as_ptr(), options(noreturn));

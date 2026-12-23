@@ -65,7 +65,8 @@ pub fn fill_statfs(path: &str, buf_addr: u64) -> i64 {
     let ffree = ext2_ffree;
     let namelen = 255i64;
     let frsize = bsize;
-    let flags = 0i64;
+    // Linux ST_RDONLY refers to the resolved filesystem, including bind mounts.
+    let flags = i64::from(f_type == 0xef53 && crate::ext2::is_read_only());
 
     buf[0..8].copy_from_slice(&f_type.to_le_bytes());
     buf[8..16].copy_from_slice(&bsize.to_le_bytes());

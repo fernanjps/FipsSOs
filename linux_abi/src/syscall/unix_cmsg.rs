@@ -124,12 +124,20 @@ pub fn encode_cmsg_rights(fds: &[i32], user_controllen: usize, out: &mut [u8]) -
 /// including on MSG_PEEK. Transfer the installed prefix and release the rest once.
 pub fn with_recvmsg_rights(
     ids: &[u64], control_ptr: u64, controllen: u64,
-    publish: impl FnOnce(&[u64], usize, u32) -> Result<(), i64>,
+    mut publish: impl FnMut(&[u64], usize, u32) -> Result<(), i64>,
     discard: impl FnOnce(&[u64]),
 ) -> Result<(), i64> {
     let cap = if control_ptr == 0 { 0 } else { controllen as usize };
     let (count, len, truncated) = plan_cmsg_rights_write(ids.len(), cap);
-    let result = publish(&ids[..count], len, if truncated { MSG_CTRUNC } else { 0 });
+    // An open on another CPU can claim a predicted FD during copyout. EAGAIN
+    // from install_process_fds_batch means nothing was published. Recompute
+    // the numbers with the original packet reserved and the private IDs pinned.
+    let flags = if truncated { MSG_CTRUNC } else { 0 };
+    let mut result = publish(&ids[..count], len, flags);
+    for _ in 1..8 {
+        if count == 0 || result != Err(-11) { break; }
+        result = publish(&ids[..count], len, flags);
+    }
     discard(if result.is_ok() { &ids[count..] } else { ids });
     result
 }
@@ -181,7 +189,7 @@ mod kernel_bridge {
         control_ptr: u64,
         controllen: u64,
         flags: u64,
-        finish: impl FnOnce(usize, u32) -> Result<(), i64>,
+        mut finish: impl FnMut(usize, u32) -> Result<(), i64>,
     ) -> Result<(), i64> {
         let cloexec = flags & MSG_CMSG_CLOEXEC != 0;
         with_recvmsg_rights(ids, control_ptr, controllen, |selected, len, extra| {

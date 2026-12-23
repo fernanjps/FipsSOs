@@ -64,7 +64,36 @@ static void test_blocks(void) {
     assert(!pthread_mutex_destroy(&p.lock));
 }
 
+static void *cancel_drain(void *arg) {
+    Pcm *p = arg;
+    for (;;) {
+        pthread_mutex_lock(&p->lock);
+        if (p->draining) {
+            p->running = 0; /* No host DSP ioctl in reset. */
+            pthread_mutex_unlock(&p->lock);
+            assert(!reset(&p->io));
+            return NULL;
+        }
+        pthread_mutex_unlock(&p->lock);
+        usleep(100);
+    }
+}
+
+static void test_generation_change(void) {
+    Pcm p = {.io={.poll_fd=-1}, .dsp=-1, .lock=PTHREAD_MUTEX_INITIALIZER};
+    assert(!drain(&p.io) && !p.running && !p.draining);
+    p.running = 1;
+    p.sent = CHUNK;
+    pthread_t stop;
+    assert(!pthread_create(&stop, NULL, cancel_drain, &p));
+    assert(drain(&p.io) == -ECANCELED);
+    assert(!pthread_join(stop, NULL));
+    assert(!p.draining && !p.sent && !p.done && p.generation == 1);
+    assert(!pthread_mutex_destroy(&p.lock));
+}
+
 void test_pcm(void) {
+    test_generation_change();
     test_stop_order();
     test_blocks();
     // Exercise real libasound negotiation without submitting any PCM on host.

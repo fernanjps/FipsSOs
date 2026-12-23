@@ -285,11 +285,11 @@ pub fn init() {
     #[cfg(target_arch = "x86_64")]
     crate::arch::fpu::init();
     crate::arch::init();
-    crate::fb_console::update_boot_splash(55, "Configurando red DHCPv4...");
-    crate::net::init();
-    crate::fb_console::update_boot_splash(72, "Inicializando almacenamiento y USB xHCI...");
+    crate::fb_console::update_boot_splash(55, "Inicializando almacenamiento y USB xHCI...");
     crate::storage::init();
     crate::bus::xhci::init();
+    crate::fb_console::update_boot_splash(72, "Configurando red DHCPv4...");
+    crate::net::init();
     if crate::bus::usb::msc::is_msc_ready() {
         let _ = crate::storage::gpt::scan_all_partitions();
     }

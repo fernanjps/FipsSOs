@@ -1,13 +1,27 @@
-fn decode_sleep_type(aml: &[u8]) -> Option<(u8, &[u8])> {
+/// FADT revision-independent byte accesses, after SDT length/checksum validation.
+pub(super) fn reset_register(fadt: &[u8]) -> Option<(u8, u64, u8)> {
+    let flags = u32::from_le_bytes(fadt.get(112..116)?.try_into().ok()?);
+    let gas = fadt.get(116..128)?;
+    if flags & (1 << 10) == 0 || gas[1] != 8 || gas[2] != 0 || gas[3] > 1 { return None; }
+    let addr = u64::from_le_bytes(gas[4..].try_into().ok()?);
+    match gas[0] {
+        1 if (1..=0xffff).contains(&addr) => (),
+        0 if (4096..(1 << 52)).contains(&addr) => (),
+        _ => return None,
+    }
+    Some((gas[0], addr, *fadt.get(128)?))
+}
+
+fn integer(aml: &[u8]) -> Option<(u64, &[u8])> {
     let (&op, tail) = aml.split_first()?;
-    let (value, rest) = match op {
-        0x00 => (0, tail),
-        0x01 => (1, tail),
-        0x0a => (u16::from(*tail.first()?), tail.get(1..)?),
-        0x0b => (u16::from_le_bytes(tail.get(..2)?.try_into().ok()?), tail.get(2..)?),
+    let len = match op {
+        0x00 | 0x01 => return Some((u64::from(op), tail)),
+        0x0a => 1, 0x0b => 2, 0x0c => 4, 0x0e => 8,
         _ => return None,
     };
-    (value <= 7).then_some((value as u8, rest))
+    let mut bytes = [0; 8];
+    bytes[..len].copy_from_slice(tail.get(..len)?);
+    Some((u64::from_le_bytes(bytes), &tail[len..]))
 }
 
 /// PkgLength includes its own encoding and is measured from the lead byte.
@@ -39,11 +53,16 @@ pub(super) fn parse_s5(aml: &[u8]) -> Option<(u8, u8)> {
         if count < 2 {
             continue;
         }
-        let Some((a, tail)) = decode_sleep_type(elements) else { continue; };
-        if let Some((b, rest)) = decode_sleep_type(tail) {
-            if count > 2 || rest.is_empty() {
-                return Some((a, b));
-            }
+        let Some((a, tail)) = integer(elements) else { continue; };
+        let Some((b, mut rest)) = integer(tail) else { continue; };
+        if a > 7 || b > 7 { continue; }
+        // Validate the declared trailing elements as well, including reserved fields.
+        if (2..count).all(|_| {
+            let Some((_, tail)) = integer(rest) else { return false; };
+            rest = tail;
+            true
+        }) && rest.is_empty() {
+            return Some((a as u8, b as u8));
         }
     }
     None

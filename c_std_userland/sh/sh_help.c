@@ -4,7 +4,7 @@
 void print_banner(void) {
     static const char banner_msg[] =
         "\n\033[1;36m======================================================================\033[0m\n"
-        "\033[1;32m  FipSOs v10.6.1 Framekernel (x86_64 SMP | Wayland Compositor | Direct FAT32 | CoW DiskFS | Cgroups | /proc)\033[0m\n"
+        "\033[1;32m  FipSOs v10.7.0 Framekernel (x86_64 SMP | Wayland Compositor | Direct FAT32 | CoW DiskFS | Cgroups | /proc)\033[0m\n"
         "\033[1;33m  Polyglot Kernel: ASM + C11 + Rust + C++20 | System V ABI | Modular Shell\033[0m\n"
         "\033[1;35m  Boot: UEFI/BIOS Hybrid Bare-Metal Ready\033[0m\n"
         "\033[1;36m======================================================================\033[0m\n"
@@ -50,7 +50,7 @@ void cmd_help(void) {
         "  \033[1;37mpkg <url>\033[0m          - Gestor de paquetes: descarga a /disk/bin y registra binario\n"
         "  \033[1;37mringtest\033[0m            - Prueba de canal IPC Zero-Syscall sobre /dev/shm/io_ring\n"
         "  \033[1;37msync\033[0m               - Persiste una nota con timestamp en sectores LBA de SATA\n"
-        "  \033[1;37mpoweroff\033[0m           - Apagado seguro ACPI S5 del equipo\n"
+        "  \033[1;37mpoweroff, shutdown\033[0m - Apagado seguro ACPI S5 del equipo\n"
         "  \033[1;37mreboot\033[0m             - Reinicio por hardware de la CPU\n"
         "  \033[1;37mexit\033[0m               - Sale del shell interactivo\n\n";
     if (write(1, help_msg, sizeof(help_msg) - 1) < 0) {}

@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """
 FipSOs v10.2 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + Wayland):
-  1. Stages an out-of-Git 2 GiB GPT/ext2 NVMe volume (`build/v102_firefox_disk.img`) with
-     official Alpine Linux v3.24 `firefox` (`libxul.so` ~180 MiB) + `font-dejavu` +
-     `ca-certificates-bundle` + precompiled GLib GSettings schemas & GDK-Pixbuf loaders.
+  1. Uses the existing Alpine Firefox GPT/ext2 volume with `--cached-only`.
+     The default mode can also stage `build/v102_firefox_disk.img`.
   2. Launches a local HTTP test server serving an HTML5 + CSS + JavaScript page whose
      inline JS dynamically paints vivid emerald/orange/cyan regions and fires `/js-ok`.
-  3. Boots QEMU SMP (`PROFILE=release`, `-m 4096M`, `-smp 4`), verifies `uname -r >= (10, 2, 3)`,
-     checks ~4 GiB RAM in `/proc/meminfo`, and verifies `/bin/fips_firefox` reports a clean
-     error when pointed at a missing rootfs.
+  3. Boots QEMU SMP (`PROFILE=release`, `-m 4096M`, `-smp 4`) and checks the kernel
+     version, available memory and the launcher's handling of a missing rootfs.
   4. Phase 1 (Headless): runs `/bin/fips_firefox --headless --window-size 800,600
      --screenshot /tmp/ff_<nonce>.png http://10.0.2.2:<port>/`, verifies real Firefox User-Agent
      loaded `/` and executed JS (`/js-ok`), verifies valid non-empty PNG rendered with the
@@ -350,7 +348,7 @@ def main() -> int:
     phase.add_argument("--phase2-only", action="store_true")
     args = ap.parse_args()
 
-    print(f"=== FipSOs v10.6.1 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
+    print(f"=== FipSOs v10.7.0 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
     if args.cached_only:
         if not os.path.isfile(NVME_IMG) or os.path.getsize(NVME_IMG) <= 512 * 1024 * 1024:
             raise FileNotFoundError(NVME_IMG)

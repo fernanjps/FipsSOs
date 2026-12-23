@@ -87,6 +87,9 @@ fn deliver_udp(frame: &[u8], ip: &Ipv4Packet<'_>) {
 /// Drains up to `max_frames` frames from the NIC DMA RX ring under a brief `RX_DISPATCH` lock
 /// and executes upper-layer parsing, TCP state updates, and TX replies outside `RX_DISPATCH` (`IF=1`).
 pub fn drain_nic_frames(max_frames: usize) -> usize {
+    // ARP and blocking TCP may be running on the network worker itself.
+    // Submit queued USB TX and reap RX before acquiring any network locks.
+    if super::hal::usb_active() { crate::bus::usb::xhci::poll_xhci_events(); }
     let Some(_order) = RX_DRAIN_ORDER.try_lock() else {
         RX_RETRY.store(true, Ordering::Release);
         return 0;

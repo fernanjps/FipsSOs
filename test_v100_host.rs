@@ -134,6 +134,24 @@ fn recvmsg_null_control_discards_all_rights() {
 }
 
 #[test]
+fn recvmsg_fd_collision_replans_without_double_release() {
+    for (failures, error, attempts, expected) in [
+        (1, -11, 2, Ok(())), (9, -11, 8, Err(-11)), (1, -14, 1, Err(-14)),
+    ] {
+        let mut calls = 0;
+        let mut released = Vec::new();
+        let result = unix_cmsg::with_recvmsg_rights(&[7, 8], 1, 20, |selected, len, flags| {
+            assert_eq!(selected, &[7]);
+            assert_eq!((len, flags), (20, unix_cmsg::MSG_CTRUNC));
+            calls += 1;
+            if calls <= failures { Err(error) } else { Ok(()) }
+        }, |ids| released.extend_from_slice(ids));
+        assert_eq!((result, calls), (expected, attempts));
+        assert_eq!(released, if result.is_ok() { vec![8] } else { vec![7, 8] });
+    }
+}
+
+#[test]
 fn test_memfd_seal_state_machine() {
     // Without MFD_ALLOW_SEALING: starts with F_SEAL_SEAL and rejects every F_ADD_SEALS with -EPERM
     let s0 = initial_seals(false);

@@ -261,7 +261,9 @@ impl Driver {
                                     msc::set_offline();
                                 }
                             }
-                        } else if port_id <= 64 {
+                        } else if port_id <= 64 && ps & (1 << 17) != 0 {
+                            // Only CSC signals a new attach. A port reset completion
+                            // must not re-probe an unsupported or failed function.
                             self.pending_hotplug_mask |= 1u64 << (port_id - 1);
                         }
                     }
@@ -300,6 +302,10 @@ impl Driver {
         for slot in &mut dma.slots {
             if !slot.retiring && port_status(op, slot.port_num) & PORTSC_CCS == 0 {
                 slot.retiring = true;
+            }
+            if let Some(net) = &mut slot.net {
+                if fault || slot.retiring { net.offline(); }
+                else { net.pump(dma.rings.dbbase, slot.slot_id); }
             }
         }
         if let Some(msc) = dma.msc.as_mut() {
@@ -359,6 +365,13 @@ impl Driver {
             return;
         }
         let op = dma.rings.opbase;
+        for slot in &mut dma.slots {
+            if slot.net.as_ref().is_some_and(|n| n.stalled != 0)
+                && super::net::recover(&mut dma.rings, slot).is_err() {
+                slot.retiring = true;
+                return;
+            }
+        }
         if self.pending_hotplug_mask != 0 {
             let bit = self.pending_hotplug_mask.trailing_zeros() as u8;
             self.pending_hotplug_mask &= !(1u64 << bit);
@@ -398,7 +411,9 @@ pub(crate) fn service_hotplug() {
         let mut driver = {
             let mut drivers = DRIVERS.lock();
             let Some(entry) = drivers.get_mut(index) else { continue; };
-            if !entry.as_ref().is_some_and(|d| d.pending_hotplug_mask != 0) { continue; }
+            if !entry.as_ref().is_some_and(|d| d.pending_hotplug_mask != 0 ||
+                d.controller.dma.as_ref().is_some_and(|dma|
+                    dma.slots.iter().any(|s| s.net.as_ref().is_some_and(|n| n.stalled != 0)))) { continue; }
             let Some(driver) = entry.take() else { continue; };
             driver
         };
@@ -474,6 +489,11 @@ unsafe fn dispatch_other_event(
         return;
     }
     let Some(slot) = slots.iter_mut().find(|s| s.slot_id == ev.slot()) else { return; };
+    if slot.retiring { return; }
+    if let Some(net) = &mut slot.net {
+        if !net.finish(ev, dbbase, slot.slot_id) { slot.retiring = true; }
+        return;
+    }
     let mut report = [0u8; 64];
     let Some((index, len)) = slot.finish_report(ev, &mut report) else { return; };
     slot.arm(dbbase);

@@ -12,6 +12,8 @@ pub mod ehci;
 pub mod hid;
 pub mod hid_gamepad;
 pub mod msc;
+pub(crate) mod net;
+mod net_wire;
 pub mod ohci;
 mod descriptors;
 pub mod xhci;
@@ -71,6 +73,7 @@ pub struct UsbControllerTelemetry {
 }
 
 /// Backward-compatible telemetry state snapshot for `/sys/fipsos/hwmon` and `sensors`.
+static PREFER_ECM: AtomicBool = AtomicBool::new(false);
 pub(crate) static USB_INITIALIZED: AtomicBool = AtomicBool::new(false);
 pub(crate) static USB_CONTROLLERS: SpinLock<Vec<UsbControllerTelemetry>> = SpinLock::new(Vec::new());
 
@@ -81,6 +84,9 @@ pub fn init() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    let prefer_ecm = crate::boot::kernel_cmdline().is_some_and(|args|
+        args.split_ascii_whitespace().any(|arg| arg == "fipsos.usb_net=ecm"));
+    PREFER_ECM.store(prefer_ecm, Ordering::Release);
     let controllers = probe_all_usb_controllers();
     if controllers.is_empty() {
         crate::early_println!("[ostd::bus::usb] No se detectaron controladoras USB en bus PCIe.");

@@ -241,13 +241,10 @@ unsafe fn parse_fadt(phys: u64, info: &mut AcpiInfo) {
         info.pm1a_cnt_blk = pm1_port(table, 196, 64);
         info.pm1b_cnt_blk = pm1_port(table, 208, 68);
     }
-    if table.len() >= 129 && flags & (1 << 10) != 0 {
-        let gas = read_unaligned(base.add(116) as *const GenericAddress);
-        if gas.bit_width == 8 && gas.bit_offset == 0 && matches!(gas.access_size, 0 | 1) {
-            info.reset_reg_space = gas.address_space;
-            info.reset_reg_addr = gas.address;
-            info.reset_value = table[128];
-        }
+    if let Some((space, address, value)) = aml::reset_register(table) {
+        info.reset_reg_space = space;
+        info.reset_reg_addr = address;
+        info.reset_value = value;
     }
     let dsdt = read_unaligned(base.add(40) as *const u32) as u64;
     let x_dsdt = table.get(140..148)

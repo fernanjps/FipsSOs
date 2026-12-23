@@ -66,6 +66,7 @@ pub fn register_bg_net_poll_hook(cb: fn()) {
 pub fn poll_network_and_remote_console() {
     // HID input is delivered before entering the NIC and background-service lock paths.
     crate::bus::usb::xhci::poll_xhci_events();
+    hal::poll_link();
     rx_dispatch::poll_pending();
     tcp_client::service_tcp_timers();
     dhcp::poll_lease_renewal();
@@ -156,7 +157,7 @@ impl NetPingResult {
     }
 }
 
-/// Initializes the active PCIe NIC driver and runs bounded RFC 2131 DHCPv4.
+/// Initializes the active PCIe or USB NIC driver and runs bounded RFC 2131 DHCPv4.
 pub fn init() {
     // Single boot owner. Hardware reset may take 100 ms, so publish only
     // the initialized controller under NET_STACK, never wait under that lock.

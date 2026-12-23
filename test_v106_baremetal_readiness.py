@@ -14,7 +14,7 @@ import test_v73_alpine_musl_container as cli
 import test_v80_usb_storage_r8169 as usb
 from test_v102_firefox_wayland import assert_quarantine_zero
 
-SERIAL = "build/v1061_live_serial.log"
+SERIAL = "build/v107_live_serial.log"
 # The guest must reject opens before the first dirty page or device write.
 LIVE_CHECK = r"""
 #define _GNU_SOURCE
@@ -145,7 +145,7 @@ def exercise(q):
                   "Inicializacion detenida: registros de capacidad invalidos"):
         assert token in boot, token
     run = lambda cmd, token=None: cli.run_cli_cmd(q, cmd, token)
-    run("uname -a", "10.6.1-FipSOs")
+    run("uname -a", "10.7.0-FipSOs")
     run("cat /sys/devices/system/cpu/online", "0-7")
     mounts = run("cat /proc/mounts")
     for line in ("/mnt/nvme0 vfat ro", "/mnt/fat0 vfat ro", "/mnt/usb0 vfat rw",
@@ -186,14 +186,14 @@ def fallback(q):
     cli.run_cli_cmd(q, "cat /proc/mounts", "/dev/nvme0n1p2 /mnt/ext2 ext2 ro")
     cli.run_cli_cmd(q, "/mnt/ext2/livecheck ro", "EXT2_EROFS_OK")
     cli.run_cli_cmd(q, "cat /mnt/ext2/origin", "internal-root")
-    cli.run_cli_cmd(q, "/bin/fips_firefox", "/mnt/ext2 de solo lectura")
+    cli.run_cli_cmd(q, "/bin/fips_firefox", "no esta instalado")
     cli.run_cli_cmd(q, "sync", "/disk en RAM temporal")
     no_internal_writes(q)
     assert_quarantine_zero(q, "xAPIC")
     print("[PASS] xAPIC and read-only internal ext2 fallback")
 
 
-def boot(command, port, serial, check):
+def boot(command, port, serial, check, *, reboot=False):
     base.SERIAL_LOG = cli.SERIAL_LOG = serial
     Path(serial).write_bytes(b"")
     with open(serial.replace("_serial", "_qemu"), "wb") as console:
@@ -202,9 +202,10 @@ def boot(command, port, serial, check):
             q = base.QmpClient(port, timeout=30)
             try:
                 check(q)
-                cli.send_text_ext(q, "poweroff\n")
+                cli.send_text_ext(q, "reboot\n" if reboot else "poweroff\n")
                 assert proc.wait(timeout=30) == 0
-                assert "apagando ACPI S5" in base.read_serial()
+                marker = "Reiniciando el equipo (ACPI FADT" if reboot else "apagando ACPI S5"
+                assert marker in base.read_serial()
             finally:
                 q.close()
         finally:
@@ -216,7 +217,7 @@ def boot(command, port, serial, check):
 def extra_boot(uefi):
     """Optional OVMF boot from a disposable USB overlay, or SMP table saturation."""
     port = usb.pick_free_port()
-    serial = "build/v1061_uefi_serial.log" if uefi else "build/v1061_smp65_serial.log"
+    serial = "build/v107_uefi_serial.log" if uefi else "build/v107_smp65_serial.log"
 
     def check(q):
         assert base.wait_for_serial("fipsos:/#", timeout=130)[0]
@@ -296,7 +297,7 @@ def main():
             for path, sha in original.items():
                 assert digest(path) == sha, f"MODIFIED after USB boot: {path.name}"
             # Remove the USB device and explicitly turn off x2APIC for the second boot.
-            serial = "build/v1061_fallback_serial.log"
+            serial = "build/v107_fallback_serial.log"
             second = common.copy()
             second[second.index("max,+x2apic")] = "max,-x2apic"
             second[second.index("file:" + SERIAL)] = "file:" + serial

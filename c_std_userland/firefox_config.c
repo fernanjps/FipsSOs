@@ -69,7 +69,7 @@ int firefox_build_user_js(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     int n = snprintf(
         out, cap,
-        "// FipSOs v10.6.1 preconfigured Firefox profile\n"
+        "// FipSOs v10.7.0 preconfigured Firefox profile\n"
         "user_pref(\"gfx.webrender.software\", true);\n"
         "user_pref(\"layers.acceleration.disabled\", true);\n"
         "user_pref(\"browser.download.folderList\", 2);\n"
@@ -140,12 +140,14 @@ int firefox_build_launch_script(const struct firefox_config *cfg, char *out, siz
     if (!firefox_safe_token(cfg->url, sizeof(cfg->url))) return -1;
     if (cfg->screenshot[0] && !firefox_safe_token(cfg->screenshot, sizeof(cfg->screenshot))) return -1;
 
+    const char *profile = cfg->ephemeral ? FIPS_FF_LIVE_PROFILE : FIPS_FF_PROFILE_DIR;
+    const char *tmp = cfg->ephemeral ? "export TMPDIR=/tmp\n" : "";
     int n = 0;
     if (cfg->headless_mode) {
         if (cfg->screenshot[0]) {
             n = snprintf(
                 out, cap,
-                "#!/bin/sh\n"
+                "#!/bin/sh\n%s"
                 "mkdir -p /tmp/fips_ff_home/.config /tmp/fips_ff_home/.cache\n"
                 "export HOME=/tmp/fips_ff_home\n"
                 "export XDG_CONFIG_HOME=/tmp/fips_ff_home/.config\n"
@@ -158,12 +160,12 @@ int firefox_build_launch_script(const struct firefox_config *cfg, char *out, siz
                 "export MOZ_HEADLESS_WIDTH=%d\n"
                 "export MOZ_HEADLESS_HEIGHT=%d\n"
                 "exec /usr/bin/firefox --no-remote --profile '%s' --headless --window-size %d,%d --screenshot '%s' '%s'\n",
-                cfg->width, cfg->height, FIPS_FF_PROFILE_DIR, cfg->width, cfg->height, cfg->screenshot, cfg->url
+                tmp, cfg->width, cfg->height, profile, cfg->width, cfg->height, cfg->screenshot, cfg->url
             );
         } else {
             n = snprintf(
                 out, cap,
-                "#!/bin/sh\n"
+                "#!/bin/sh\n%s"
                 "mkdir -p /tmp/fips_ff_home/.config /tmp/fips_ff_home/.cache\n"
                 "export HOME=/tmp/fips_ff_home\n"
                 "export XDG_CONFIG_HOME=/tmp/fips_ff_home/.config\n"
@@ -174,13 +176,13 @@ int firefox_build_launch_script(const struct firefox_config *cfg, char *out, siz
                 "export MOZ_AVOID_OPENGL_ALTOGETHER=1\n"
                 "export MOZ_HEADLESS=1\n"
                 "exec /usr/bin/firefox --no-remote --profile '%s' --headless '%s'\n",
-                FIPS_FF_PROFILE_DIR, cfg->url
+                tmp, profile, cfg->url
             );
         }
     } else {
         n = snprintf(
             out, cap,
-            "#!/bin/sh\n"
+            "#!/bin/sh\n%s"
             "mkdir -p /tmp/fips_ff_home/.config /tmp/fips_ff_home/.cache\n"
             "export HOME=/tmp/fips_ff_home\n"
             "export XDG_CONFIG_HOME=/tmp/fips_ff_home/.config\n"
@@ -203,7 +205,7 @@ int firefox_build_launch_script(const struct firefox_config *cfg, char *out, siz
             "export XDG_RUNTIME_DIR=/run/user/0\n"
             "export WAYLAND_DISPLAY=wayland-0\n"
             "exec /usr/bin/firefox --no-remote --profile '%s' --width %d --height %d '%s'\n",
-            FIPS_FF_PROFILE_DIR, cfg->width, cfg->height, cfg->url
+            tmp, profile, cfg->width, cfg->height, cfg->url
         );
     }
     return (n > 0 && (size_t)n < cap) ? n : -1;

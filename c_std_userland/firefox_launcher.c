@@ -1,16 +1,18 @@
 /*
- * FipSOs v10.6.1 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
+ * FipSOs v10.7.0 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
  * Installs Alpine Firefox + font-dejavu into /mnt/ext2 (never initramfs.tar),
  * writes a software-WebRender user.js profile, and launches via `docker run --wayland`.
  */
 #include "firefox_config.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -69,7 +71,7 @@ static int ensure_profile(const char *rootfs) {
 }
 
 // Install only the native ALSA module and its private configuration in the guest.
-static int prepare_audio(const char *rootfs) {
+static int prepare_audio(const char *tmp) {
     static char module[65536];
     static const char config[] =
         "pcm_type.fips { lib \"/tmp/fips_pcm.so\" }\n"
@@ -89,9 +91,9 @@ static int prepare_audio(const char *rootfs) {
     close(fd);
     if (!used || used == sizeof(module)) return -1;
     char path[256];
-    snprintf(path, sizeof(path), "%s/tmp/fips_pcm.so", rootfs);
+    snprintf(path, sizeof(path), "%s/fips_pcm.so", tmp);
     if (write_file_mode(path, module, used, 0755)) return -1;
-    snprintf(path, sizeof(path), "%s/tmp/fips_alsa.conf", rootfs);
+    snprintf(path, sizeof(path), "%s/fips_alsa.conf", tmp);
     return write_file_mode(path, config, sizeof(config) - 1, 0644);
 }
 
@@ -141,6 +143,49 @@ static void cleanup_container(const char *cname) {
     (void)run_docker(rm_argv);
 }
 
+static int prepare_live_profile(const char *tmp) {
+    char path[200], js[4096];
+    snprintf(path, sizeof(path), "%s/Downloads", tmp);
+    if (mkdir(path, 0700)) return -1;
+    snprintf(path, sizeof(path), "%s/fips_live_profile", tmp);
+    if (mkdir(path, 0700)) return -1;
+    int len = firefox_build_user_js(js, sizeof(js));
+    snprintf(path, sizeof(path), "%s/fips_live_profile/user.js", tmp);
+    return len < 0 ? -1 : write_file_mode(path, js, (size_t)len, 0600);
+}
+
+// The container is stopped. Walk only our private tmpfs tree by directory
+// descriptor. A guest-created symlink must never redirect cleanup elsewhere.
+static int remove_live_tree(int parent, const char *name, unsigned depth) {
+    if (depth > 48) { errno = ELOOP; return -1; }
+    int fd = openat(parent, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return -1; }
+    int err = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *item = readdir(dir);
+        if (!item) { err = errno; break; }
+        const char *leaf = item->d_name;
+        if (!strcmp(leaf, ".") || !strcmp(leaf, "..")) continue;
+        if (unlinkat(fd, leaf, 0) == 0) continue;
+        if (errno != EISDIR || remove_live_tree(fd, leaf, depth + 1) < 0) {
+            err = errno;
+            break;
+        }
+    }
+    closedir(dir);
+    if (err) { errno = err; return -1; }
+    return unlinkat(parent, name, AT_REMOVEDIR);
+}
+
+static int cleanup_live(const char *tmp) {
+    if (remove_live_tree(AT_FDCWD, tmp, 0) == 0) return 0;
+    perror("[fips_firefox] No se pudo liberar el perfil RAM");
+    return -1;
+}
+
 int main(int argc, char **argv) {
     struct firefox_config cfg;
     if (!firefox_parse_args(&cfg, argc, argv)) {
@@ -150,26 +195,19 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    // Both setup and launch need a writable rootfs for the profile and ALSA.
-    // Check the mounted filesystem before creating directories or starting Docker.
-    if (!cfg.rootfs[0] || !strncmp(cfg.rootfs, "/mnt/ext2/", sizeof("/mnt/ext2/") - 1)) {
-        FILE *mounts = fopen("/proc/mounts", "r");
-        if (mounts) {
-            char line[512];
-            while (fgets(line, sizeof(line), mounts)) {
-                if (strstr(line, " /mnt/ext2 ext2 ro,")) {
-                    fclose(mounts);
-                    fprintf(stderr, "[fips_firefox] /mnt/ext2 de solo lectura. "
-                                    "Usa un volumen ext2 USB grabable para el perfil.\n");
-                    return 1;
-                }
-            }
-            fclose(mounts);
-        }
+    const char *rootfs = find_firefox_rootfs(&cfg, !cfg.setup_mode);
+    struct statvfs fs;
+    if (rootfs && statvfs(rootfs, &fs) < 0) {
+        perror("[fips_firefox] statvfs");
+        return 1;
+    }
+    cfg.ephemeral = rootfs && (fs.f_flag & ST_RDONLY);
+    if (cfg.setup_mode && cfg.ephemeral) {
+        fprintf(stderr, "[fips_firefox] /mnt/ext2 de solo lectura. --setup requiere escritura.\n");
+        return 1;
     }
 
     if (cfg.setup_mode) {
-        const char *rootfs = find_firefox_rootfs(&cfg, 0);
         if (!rootfs) {
             fprintf(stderr,
                     "[fips_firefox] No se encontro un rootfs de Alpine con /sbin/apk en /mnt/ext2.\n"
@@ -199,7 +237,6 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    const char *rootfs = find_firefox_rootfs(&cfg, 1);
     if (!rootfs) {
         fprintf(stderr,
                 "[fips_firefox] Firefox oficial de Alpine no esta instalado en /mnt/ext2.\n"
@@ -209,45 +246,67 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (ensure_profile(rootfs) < 0) {
+    char tmp[144], volume[160];
+    if (cfg.ephemeral) {
+        // Never reuse a directory supplied by another process.
+        snprintf(tmp, sizeof(tmp), "/tmp/ff_live_%d", (int)getpid());
+        if (mkdir(tmp, 0700) < 0) { perror("[fips_firefox] tmpfs"); return 1; }
+        snprintf(volume, sizeof(volume), "%s:/tmp", tmp);
+        if (prepare_live_profile(tmp)) { perror("[fips_firefox] perfil RAM"); goto failed; }
+        printf("[fips_firefox] Live RO perfil RAM " FIPS_FF_LIVE_PROFILE " (%s)\n", tmp);
+        fflush(stdout);
+    } else {
+        snprintf(tmp, sizeof(tmp), "%s/tmp", rootfs);
+        strcpy(volume, "/mnt/ext2/Downloads:/root/Downloads");
+    }
+    if (!cfg.ephemeral && ensure_profile(rootfs) < 0) {
         fprintf(stderr, "[fips_firefox] Error al escribir perfil user.js en %s\n", rootfs);
         return 1;
     }
 
-    if (!cfg.headless_mode && prepare_audio(rootfs)) {
+    if (!cfg.headless_mode && prepare_audio(tmp)) {
         perror("[fips_firefox] ALSA");
-        return 1;
+        goto failed;
     }
 
     char script[2048];
     int slen = firefox_build_launch_script(&cfg, script, sizeof(script));
     if (slen < 0) {
         fprintf(stderr, "[fips_firefox] Configuracion de lanzamiento invalida\n");
-        return 1;
+        goto failed;
     }
     char script_host[200];
-    snprintf(script_host, sizeof(script_host), "%s/tmp/fips_ff_launch.sh", rootfs);
+    snprintf(script_host, sizeof(script_host), "%s/fips_ff_launch.sh", tmp);
     if (write_file_mode(script_host, script, (size_t)slen, 0755) < 0) {
         perror("[fips_firefox] write launch script");
-        return 1;
+        goto failed;
     }
 
     char cname[32];
     snprintf(cname, sizeof(cname), "ff_%d", (int)getpid());
-    int rc;
-    if (cfg.headless_mode) {
-        char *run_argv[] = {
-            "/bin/docker", "run", "--name", cname, "-v", "/mnt/ext2/Downloads:/root/Downloads", (char *)rootfs, "/tmp/fips_ff_launch.sh", NULL
-        };
-        rc = run_docker(run_argv);
-    } else {
-        char *run_argv[] = {
-            "/bin/docker", "run", "--wayland", "--name", cname, "-v", "/mnt/ext2/Downloads:/root/Downloads", (char *)rootfs, "/tmp/fips_ff_launch.sh", NULL
-        };
-        rc = run_docker(run_argv);
+    char *args[16] = { "/bin/docker", "run" };
+    int n = 2;
+    if (!cfg.headless_mode) args[n++] = "--wayland";
+    args[n++] = "--name";
+    args[n++] = cname;
+    args[n++] = "-v";
+    args[n++] = volume;
+    char downloads[184];
+    if (cfg.ephemeral) {
+        snprintf(downloads, sizeof(downloads), "%s/Downloads:/root/Downloads", tmp);
+        args[n++] = "-v";
+        args[n++] = downloads;
     }
-    if (cfg.headless_mode) sync();
+    args[n++] = (char *)rootfs;
+    if (cfg.ephemeral) args[n++] = "/bin/sh";
+    args[n++] = "/tmp/fips_ff_launch.sh";
+    int rc = run_docker(args);
+    if (cfg.headless_mode && !cfg.ephemeral) sync();
     cleanup_container(cname);
+    if (cfg.ephemeral && cleanup_live(tmp) && rc == 0) rc = 1;
     printf("[fips_firefox] Firefox exit=%d\n", rc);
     return rc;
+failed:
+    if (cfg.ephemeral) cleanup_live(tmp);
+    return 1;
 }

@@ -215,17 +215,26 @@ static int revents(Plug *io, struct pollfd *fds, unsigned count, unsigned short 
 static int drain(Plug *io) {
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
-    int rc = set_running(p, 1);
+    unsigned epoch = p->generation;
+    Frames target = p->sent;
+    int rc = p->error;
+    if (!rc && p->done < target) rc = set_running(p, 1);
     p->draining = !rc;
-    pthread_mutex_unlock(&p->lock);
-    if (rc) return rc;
-    for (int i = 0; i < 1000; ++i) {
-        long delay;
-        rc = latency(io, &delay);
-        if (rc || !delay) return rc;
+    // A prepare/stop cancels this drain. Never wait on a new generation.
+    Frames progress = p->done;
+    unsigned stalled = 0;
+    while (!rc && p->done < target) {
+        pthread_mutex_unlock(&p->lock);
         usleep(1000);
+        pthread_mutex_lock(&p->lock);
+        if (p->generation != epoch) { rc = -ECANCELED; break; }
+        rc = p->error;
+        if (p->done != progress) { progress = p->done; stalled = 0; }
+        else if (++stalled >= 1000 && !rc) rc = -ETIMEDOUT;
     }
-    return -ETIMEDOUT;
+    if (p->generation == epoch) p->draining = 0;
+    pthread_mutex_unlock(&p->lock);
+    return rc;
 }
 static int release(Plug *io) {
     Pcm *p = (Pcm *)io;

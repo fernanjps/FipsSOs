@@ -343,20 +343,9 @@ unsafe fn send_verb(ctl: &mut HdaController, codec: u8, nid: u8, verb: u32) -> O
     None
 }
 
-#[derive(Clone, Copy)]
-struct WidgetMeta {
-    nid: u8,
-    wtype: u8,
-    wcaps: u32,
-    pcaps: u32,
-    cfg_def: u32,
-}
-
-impl WidgetMeta {
-    const fn empty() -> Self {
-        Self { nid: 0, wtype: 0xFF, wcaps: 0, pcaps: 0, cfg_def: 0 }
-    }
-}
+#[path = "intel_hda_path.rs"]
+mod path;
+use path::Widget as WidgetMeta;
 
 unsafe fn read_conn_list(ctl: &mut HdaController, codec: u8, nid: u8, out: &mut [u8; 16]) -> usize {
     let raw = send_verb(ctl, codec, nid, 0xF000E).unwrap_or(0);
@@ -416,63 +405,6 @@ fn find_widget(widgets: &[WidgetMeta], nid: u8) -> Option<WidgetMeta> {
     widgets.iter().copied().find(|w| w.nid == nid)
 }
 
-unsafe fn find_path_to_type(
-    ctl: &mut HdaController,
-    codec: u8,
-    widgets: &[WidgetMeta],
-    cur_nid: u8,
-    target_wtype: u8,
-    depth: usize,
-    path: &mut [(u8, u8); 5],
-    path_len: &mut usize,
-) -> Option<u8> {
-    if depth >= 4 || path[..*path_len].iter().any(|&(n, _)| n == cur_nid) {
-        return None;
-    }
-    let w = find_widget(widgets, cur_nid)?;
-    if (w.wcaps & (1 << 8)) == 0 {
-        return None;
-    }
-    let mut conns = [0u8; 16];
-    let n = read_conn_list(ctl, codec, cur_nid, &mut conns);
-    for (idx, &upstream) in conns[..n].iter().enumerate() {
-        let Some(uw) = find_widget(widgets, upstream) else { continue; };
-        if uw.wtype == target_wtype {
-            if *path_len < path.len() {
-                path[*path_len] = (cur_nid, idx as u8);
-                *path_len += 1;
-            }
-            return Some(upstream);
-        }
-    }
-    for (idx, &upstream) in conns[..n].iter().enumerate() {
-        let Some(uw) = find_widget(widgets, upstream) else { continue; };
-        if matches!(uw.wtype, 0x2 | 0x3) {
-            let saved = *path_len;
-            if *path_len < path.len() {
-                path[*path_len] = (cur_nid, idx as u8);
-                *path_len += 1;
-            }
-            if let Some(found) = find_path_to_type(ctl, codec, widgets, upstream, target_wtype, depth + 1, path, path_len) {
-                return Some(found);
-            }
-            *path_len = saved;
-        }
-    }
-    None
-}
-
-unsafe fn unmute_output_amp(ctl: &mut HdaController, codec: u8, afg: u8, nid: u8, wcaps: u32) {
-    // A pin without an amplifier can share the DAC's mixer in a hypervisor.
-    // Sending it an unmute at gain zero would also silence the actual DAC.
-    if wcaps & (1 << 2) == 0 { return; }
-    // Without Amp Override the widget inherits its 0 dB offset from the AFG.
-    let source = if wcaps & (1 << 3) != 0 { nid } else { afg };
-    let Some(cap) = send_verb(ctl, codec, source, 0xF0012) else { return; };
-    let gain = (cap & 0x7F).min((cap >> 8) & 0x7F);
-    let _ = send_verb(ctl, codec, nid, 0x3B000 | gain);
-}
-
 unsafe fn unmute_input_amp(ctl: &mut HdaController, codec: u8, widget: WidgetMeta, idx: u8) {
     if widget.wcaps & (1 << 1) != 0 {
         let _ = send_verb(ctl, codec, widget.nid, 0x37000 | ((u32::from(idx) & 0x0F) << 8));
@@ -500,11 +432,9 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
     let w_start = ((wsub >> 16) & 0xFF) as u8;
     let w_count = (wsub & 0xFF) as u8;
 
-    let mut widgets = [WidgetMeta::empty(); 64];
+    let mut widgets = [WidgetMeta::default(); path::LIMIT];
     let mut w_len = 0usize;
     let (mut fallback_dac, mut fallback_adc) = (0u8, 0u8);
-    let (mut best_out_pin, mut best_out_score) = (0u8, 0u8);
-    let mut best_out_config = 0u32;
     let (mut best_in_pin, mut best_in_score) = (0u8, 0u8);
 
     for nid in (w_start..=u8::MAX).take(usize::from(w_count).min(widgets.len())) {
@@ -521,27 +451,6 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
             cfg_def = send_verb(ctl, codec, nid, 0xF1C00).unwrap_or(0);
             let conn = (cfg_def >> 30) & 0x3;
             let dev_type = (cfg_def >> 20) & 0xF;
-            if (pcaps & 0x10) != 0 {
-                let score = if conn == 1 {
-                    1
-                } else {
-                    match dev_type {
-                        0x1 => 5, // Internal Speaker
-                        0x2 => 4, // Headphones
-                        0x0 => 3, // Line Out
-                        _ => 2,
-                    }
-                };
-                // Within a multichannel association sequence 0 is the front
-                // stereo pair. The STAC9221 in VirtualBox lists CLFE first.
-                let same_group = cfg_def & 0xf0 == best_out_config & 0xf0;
-                let earlier = (cfg_def & 15) < (best_out_config & 15);
-                if score > best_out_score || (score == best_out_score && same_group && earlier) {
-                    best_out_score = score;
-                    best_out_pin = nid;
-                    best_out_config = cfg_def;
-                }
-            }
             if (pcaps & 0x20) != 0 {
                 let score = if conn == 1 {
                     1
@@ -559,72 +468,35 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
             }
         }
         if w_len < widgets.len() {
-            widgets[w_len] = WidgetMeta { nid, wtype, wcaps, pcaps, cfg_def };
+            let mut inputs = [0; 16];
+            if matches!(wtype, 1..=4) && wcaps & (1 << 8) != 0 {
+                read_conn_list(ctl, codec, nid, &mut inputs);
+            }
+            widgets[w_len] = WidgetMeta { nid, wtype, wcaps, pcaps, cfg_def, inputs };
             w_len += 1;
         }
     }
 
     let active_widgets = &widgets[..w_len];
-    let mut out_path = [(0u8, 0u8); 5];
-    let mut out_path_len = 0usize;
-    let dac_nid = if best_out_pin != 0 {
-        find_path_to_type(ctl, codec, active_widgets, best_out_pin, 0x0, 0, &mut out_path, &mut out_path_len)
-            .unwrap_or(fallback_dac)
-    } else {
-        fallback_dac
-    };
-
-    if dac_nid != 0 {
-        let dac_caps = find_widget(active_widgets, dac_nid).map_or(0, |w| w.wcaps);
-        let _ = send_verb(ctl, codec, dac_nid, 0x70500); // D0
-        let _ = send_verb(ctl, codec, dac_nid, 0x70610); // Stream 1, Ch 0
-        let _ = send_verb(ctl, codec, dac_nid, 0x20000 | (FMT_48KHZ_16BIT_2CH as u32));
-        unmute_output_amp(ctl, codec, afg_nid, dac_nid, dac_caps);
-    }
-
-    // Power up & route intermediate Mixers / Selectors along Pin <- ... <- DAC
-    for &(node_nid, conn_idx) in &out_path[..out_path_len] {
-        let Some(w) = find_widget(active_widgets, node_nid) else { continue; };
-        let _ = send_verb(ctl, codec, node_nid, 0x70500); // D0
-        if w.wtype != 0x2 {
-            let _ = send_verb(ctl, codec, node_nid, 0x70100 | u32::from(conn_idx));
+    let (dac_nid, best_out_pin) = path::route(active_widgets, afg_nid, FMT_48KHZ_16BIT_2CH,
+        |nid, cmd| send_verb(ctl, codec, nid, cmd)).unwrap_or_else(|| {
+        // Older codecs may lack a discoverable pin connection list.
+        if fallback_dac != 0 {
+            let _ = send_verb(ctl, codec, fallback_dac, 0x70500);
+            let _ = send_verb(ctl, codec, fallback_dac, 0x70610);
+            let _ = send_verb(ctl, codec, fallback_dac, 0x20000 | u32::from(FMT_48KHZ_16BIT_2CH));
         }
-        unmute_input_amp(ctl, codec, w, conn_idx);
-        unmute_output_amp(ctl, codec, afg_nid, node_nid, w.wcaps);
-    }
-
-    if best_out_pin != 0 {
-        let w = find_widget(active_widgets, best_out_pin).unwrap_or(WidgetMeta::empty());
-        let dev_type = (w.cfg_def >> 20) & 0xF;
-        let pin_ctrl = if dev_type == 0x2 { 0x707C0 } else { 0x70740 }; // OUT_EN (+ HP_EN for headphones)
-        let _ = send_verb(ctl, codec, best_out_pin, 0x70500); // D0
-        let _ = send_verb(ctl, codec, best_out_pin, pin_ctrl);
-        unmute_output_amp(ctl, codec, afg_nid, best_out_pin, w.wcaps);
-        if w.pcaps & (1 << 16) != 0 {
-            let _ = send_verb(ctl, codec, best_out_pin, 0x70C02);
-        }
-    }
-
-    // Activate EAPD on any additional connected speaker/headphone pins advertising EAPD capability.
-    for w in active_widgets {
-        if w.wtype == 0x4 && w.nid != best_out_pin && (w.pcaps & (1 << 16)) != 0 {
-            let conn = (w.cfg_def >> 30) & 0x3;
-            let dev_type = (w.cfg_def >> 20) & 0xF;
-            if conn != 1 && matches!(dev_type, 0x0 | 0x1 | 0x2) {
-                let _ = send_verb(ctl, codec, w.nid, 0x70500);
-                let _ = send_verb(ctl, codec, w.nid, 0x70C02);
-            }
-        }
-    }
+        (fallback_dac, 0)
+    });
+    // A bidirectional jack chosen for output must never be switched back to IN_EN.
+    if best_in_pin == best_out_pin { best_in_pin = 0; }
 
     // Input path: ADC -> Pin In
     let mut adc_nid = fallback_adc;
     if best_in_pin != 0 {
         for w in active_widgets {
             if w.wtype == 0x1 {
-                let mut conns = [0u8; 16];
-                let n = read_conn_list(ctl, codec, w.nid, &mut conns);
-                if let Some(pos) = conns[..n].iter().position(|&c| c == best_in_pin) {
+                if let Some(pos) = w.inputs.iter().position(|&c| c == best_in_pin) {
                     adc_nid = w.nid;
                     let _ = send_verb(ctl, codec, adc_nid, 0x70100 | (pos as u32));
                     break;
