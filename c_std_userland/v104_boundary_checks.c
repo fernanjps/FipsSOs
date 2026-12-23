@@ -5,6 +5,9 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/filter.h>
+#include <linux/futex.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <linux/membarrier.h>
 #include <linux/seccomp.h>
 #include <sched.h>
@@ -114,7 +117,47 @@ static int check_published_child(void) {
     return 0;
 }
 
+/* The child's copy must retain the original TID. Keep it alive while the
+ * parent clears the word on exit, forcing a genuine private page copy. */
+static _Alignas(4096) _Atomic int clear_tid[1024];
+static _Atomic int exit_allowed;
+static _Alignas(16) unsigned char exit_stack[16384];
+
+static int clear_worker(void *unused) {
+    (void)unused;
+    while (!atomic_load(&exit_allowed)) sched_yield();
+    return 0;
+}
+
+static int check_clear_tid_cow(void) {
+    int gate[2];
+    REQUIRE(pipe(gate) == 0);
+    int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
+              | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+    int tid = clone(clear_worker, exit_stack + sizeof(exit_stack), flags, NULL,
+                    &clear_tid[0], NULL, &clear_tid[0]);
+    REQUIRE(tid > 0 && atomic_load(clear_tid) == tid);
+    pid_t child = (pid_t)syscall(SYS_fork);
+    REQUIRE(child >= 0);
+    if (!child) {
+        close(gate[1]);
+        char byte;
+        _exit(read(gate[0], &byte, 1) == 1 && atomic_load(clear_tid) == tid ? 0 : 1);
+    }
+    close(gate[0]);
+    atomic_store(&exit_allowed, 1);
+    struct timespec limit = {.tv_sec = 5};
+    long rc = syscall(SYS_futex, clear_tid, FUTEX_WAIT, tid, &limit, NULL, 0);
+    REQUIRE((rc == 0 || (rc == -1 && errno == EAGAIN)) && atomic_load(clear_tid) == 0);
+    REQUIRE(write(gate[1], "x", 1) == 1);
+    close(gate[1]);
+    int status;
+    REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    return 0;
+}
+
 int v104_check_boundaries(void) {
+    REQUIRE(check_clear_tid_cow() == 0);
     REQUIRE(check_published_child() == 0);
     stack_t invalid = {.ss_sp = (void *)UINT64_C(0x7ffffffff000), .ss_size = 65536};
     REQUIRE(sigaltstack(&invalid, NULL) < 0 && errno == EFAULT);

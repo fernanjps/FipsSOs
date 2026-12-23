@@ -1,10 +1,71 @@
-#include "c_std_userland/firefox_config.h"
-
 #include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/statvfs.h>
+
+static unsigned mount_queries;
+static int interrupt_directory;
+
+static int mock_mount(const char *path, struct statvfs *fs) {
+    int downloads = !strcmp(path, "/mnt/ext2");
+    assert(downloads || !strcmp(path, "/mnt/usb0/test-root"));
+    *fs = (struct statvfs){.f_flag = downloads ? ST_RDONLY : 0};
+    mount_queries |= downloads ? 2 : 1;
+    return 0;
+}
+
+static struct dirent *read_directory(DIR *dir) {
+    if (interrupt_directory) {
+        interrupt_directory = 0;
+        errno = EINTR;
+        return NULL;
+    }
+    return readdir(dir);
+}
+
+#define main firefox_launcher_entry
+#define statvfs(path, fs) mock_mount(path, fs)
+#define readdir read_directory
+// --setup on a mixed mount must fail before the first file write.
+#define open(...) (assert(!mount_queries), open(__VA_ARGS__))
+#include "c_std_userland/firefox_launcher.c"
+#undef open
+#undef readdir
+#undef statvfs
+#undef main
 
 extern void wl_v102_host_tests(void);
+
+static void test_live_tree(void) {
+    // Use two private siblings so that a followed symlink fails the test.
+    char root[] = "/tmp/fips1071.XXXXXX";
+    assert(mkdtemp(root));
+    int dir = open(root, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    assert(dir >= 0 && !mkdirat(dir, "outside", 0700));
+    int sentinel = openat(dir, "outside/keep", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(sentinel >= 0 && !close(sentinel));
+    assert(!mkdirat(dir, "session", 0700));
+    char session[100];
+    snprintf(session, sizeof(session), "%s/session", root);
+    assert(!prepare_live_profile(session));
+    assert(!symlinkat("../../outside", dir, "session/Downloads/link"));
+    assert(!mkdirat(dir, "session/cache", 0700));
+    for (int i = 0; i < 1200; ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "session/cache/firefox-cache-entry-%04d", i);
+        int fd = openat(dir, name, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        assert(fd >= 0 && !close(fd));
+    }
+    interrupt_directory = 1;
+    assert(!cleanup_live(session) && !interrupt_directory);
+    assert(faccessat(dir, "session", F_OK, 0) == -1 && errno == ENOENT);
+    assert(!unlinkat(dir, "outside/keep", 0));
+    assert(!unlinkat(dir, "outside", AT_REMOVEDIR));
+    assert(!close(dir) && !rmdir(root));
+}
 
 static void test_firefox_config_helpers(void) {
     struct firefox_config cfg;
@@ -63,6 +124,12 @@ static void test_firefox_config_helpers(void) {
         assert(strstr(script, "TMPDIR=/tmp") && strstr(script, "HOME=/tmp/"));
         assert(headless || strstr(script, "ALSA_CONFIG_PATH=/tmp/fips_alsa.conf"));
     }
+    strcpy(cfg.screenshot, "/mnt/ext2/shot.png");
+    assert(firefox_build_launch_script(&cfg, script, sizeof(script)) < 0);
+    strcpy(cfg.screenshot, "/tmp/a/../../shot.png");
+    assert(firefox_build_launch_script(&cfg, script, sizeof(script)) < 0);
+    strcpy(cfg.screenshot, "/root/Downloads/shot.png");
+    assert(firefox_build_launch_script(&cfg, script, sizeof(script)) > 0);
     char user_js[4096];
     assert(firefox_build_user_js(user_js, sizeof(user_js)) > 0);
     assert(strstr(user_js, "gfx.webrender.software") != NULL);
@@ -97,7 +164,11 @@ static void test_firefox_config_helpers(void) {
 }
 
 int main(void) {
+    char *setup[] = {"fips_firefox", "--setup", "--rootfs", "/mnt/usb0/test-root", NULL};
+    assert(firefox_launcher_entry(4, setup) == 1 && mount_queries == 3);
+    mount_queries = 0;
     test_firefox_config_helpers();
+    test_live_tree();
     wl_v102_host_tests();
     printf("[PASS] test_v102_host (Wayland geometry/maximize/popup/wheel + fips_firefox config)\n");
     return 0;

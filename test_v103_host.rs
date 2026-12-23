@@ -45,6 +45,8 @@ fn one_start_per_burst_and_real_backpressure() {
     assert!(!ring.running && !ring.idle(321));
     assert_eq!((ring.lpib, ring.queued), (0, 0));
     assert_eq!(ring.write_offset(), 3 * PERIOD_BYTES);
+    // Both cases use the driver's global player count. Run on the same test thread.
+    last_close_waits_for_tail_but_not_for_a_stuck_cursor();
 }
 
 #[test]
@@ -85,4 +87,20 @@ fn cpu_list_changes_after_ap_startup() {
         scheduler::ONLINE.store(n, core::sync::atomic::Ordering::Release);
         assert_eq!(cpu_range::online_list(), expected);
     }
+}
+
+fn last_close_waits_for_tail_but_not_for_a_stuck_cursor() {
+    let mut ring = OutputRing::default();
+    let player = PlaybackSession::begin();
+    ring.commit(480, 300);
+    assert!(!ring.should_stop(1300, 0, 1000));
+    drop(player);
+    assert!(!ring.should_stop(1301, 0, 1000));
+    assert!(!ring.should_stop(2300, 4, 1000));
+    assert!(!ring.should_stop(3299, 0, 1000));
+    assert!(ring.should_stop(3300, 0, 1000));
+    ring.stop();
+    ring.commit(480, 3600);
+    let delta = ring.consume(3 * PERIOD_BYTES + 480);
+    assert!(ring.should_stop(3600, delta, 1000));
 }

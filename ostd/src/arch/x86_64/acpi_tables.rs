@@ -187,7 +187,7 @@ fn sdt(phys: u64, signature: &[u8; 4], min: usize, max: usize) -> Option<&'stati
         return None;
     }
     let table = firmware_bytes(phys, len)?;
-    checksum_ok(table).then_some(table)
+    aml::valid_sdt(table, signature).then_some(table)
 }
 
 fn parse_madt(phys: u64, info: &mut AcpiInfo) {
@@ -232,26 +232,30 @@ fn parse_madt(phys: u64, info: &mut AcpiInfo) {
     }
 }
 
-unsafe fn parse_fadt(phys: u64, info: &mut AcpiInfo) {
+fn parse_fadt(phys: u64, info: &mut AcpiInfo) {
+    // Do not combine power ports and sleep types from duplicate FADTs.
+    if info.fadt_phys != 0 { return; }
     let Some(table) = sdt(phys, b"FACP", 116, 65536) else { return; };
-    let base = table.as_ptr();
-    let flags = read_unaligned(base.add(112) as *const u32);
+    if table[8] == 0 { return; }
     info.fadt_phys = phys;
-    if flags & (1 << 20) == 0 && table[89] == 2 {
-        info.pm1a_cnt_blk = pm1_port(table, 196, 64);
-        info.pm1b_cnt_blk = pm1_port(table, 208, 68);
+    if table[114] & 0x10 == 0 && table[89] == 2 { // HW_REDUCED_ACPI clear
+        info.pm1a_cnt_blk = aml::pm1_port(table, false);
+        info.pm1b_cnt_blk = aml::pm1_port(table, true);
     }
     if let Some((space, address, value)) = aml::reset_register(table) {
-        info.reset_reg_space = space;
-        info.reset_reg_addr = address;
-        info.reset_value = value;
+        // Never turn a RAM/firmware page into a writable MMIO alias for reset.
+        let mmio = space == 0 && crate::boot::memory_map().is_some_and(|map| {
+            !map.iter().any(|e| e.entry_type != EntryType::RESERVED
+                && e.base < (address | 4095) + 1
+                && e.base.saturating_add(e.length) > (address & !4095))
+        });
+        if space == 1 || mmio {
+            info.reset_reg_space = space;
+            info.reset_reg_addr = address;
+            info.reset_value = value;
+        }
     }
-    let dsdt = read_unaligned(base.add(40) as *const u32) as u64;
-    let x_dsdt = table.get(140..148)
-        .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap_or_default()))
-        .unwrap_or(0);
-    // Support modern large UEFI DSDT tables without truncating at 512 KiB (up to 16 MiB).
-    for addr in [x_dsdt, dsdt] {
+    for addr in aml::dsdt_addresses(table) {
         if let Some(dsdt_table) = sdt(addr, b"DSDT", SDT_HEADER_LEN, 16 * 1024 * 1024) {
             info.dsdt_phys = addr;
             if let Some((a, b)) = parse_s5(&dsdt_table[SDT_HEADER_LEN..]) {
@@ -261,19 +265,6 @@ unsafe fn parse_fadt(phys: u64, info: &mut AcpiInfo) {
             break;
         }
     }
-}
-
-fn pm1_port(table: &[u8], extended: usize, legacy: usize) -> u32 {
-    if let Some(gas) = table.get(extended..extended + 12) {
-        let address = u64::from_le_bytes(gas[4..].try_into().unwrap_or_default());
-        if gas[0] == 1 && gas[1] == 16 && gas[2] == 0 && matches!(gas[3], 0 | 2)
-            && (1..u16::MAX as u64).contains(&address)
-        {
-            return address as u32;
-        }
-    }
-    let address = u32::from_le_bytes(table[legacy..legacy + 4].try_into().unwrap_or_default());
-    if address < u16::MAX as u32 { address } else { 0 }
 }
 
 unsafe fn parse_mcfg(phys: u64, info: &mut AcpiInfo) {

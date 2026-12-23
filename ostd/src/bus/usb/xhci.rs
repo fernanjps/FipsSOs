@@ -304,6 +304,8 @@ impl Driver {
                 slot.retiring = true;
             }
             if let Some(net) = &mut slot.net {
+                // Retire via Disable Slot. A deadline never transfers DMA ownership.
+                if net.tx_expired() { slot.retiring = true; }
                 if fault || slot.retiring { net.offline(); }
                 else { net.pump(dma.rings.dbbase, slot.slot_id); }
             }
@@ -369,6 +371,7 @@ impl Driver {
             if slot.net.as_ref().is_some_and(|n| n.stalled != 0)
                 && super::net::recover(&mut dma.rings, slot).is_err() {
                 slot.retiring = true;
+                if let Some(net) = &mut slot.net { net.offline(); }
                 return;
             }
         }

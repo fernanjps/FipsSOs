@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.7.0 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
+ * FipSOs v10.7.1 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
  * Installs Alpine Firefox + font-dejavu into /mnt/ext2 (never initramfs.tar),
  * writes a software-WebRender user.js profile, and launches via `docker run --wayland`.
  */
@@ -166,6 +166,7 @@ static int remove_live_tree(int parent, const char *name, unsigned depth) {
     for (;;) {
         errno = 0;
         struct dirent *item = readdir(dir);
+        if (!item && errno == EINTR) continue;
         if (!item) { err = errno; break; }
         const char *leaf = item->d_name;
         if (!strcmp(leaf, ".") || !strcmp(leaf, "..")) continue;
@@ -202,6 +203,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     cfg.ephemeral = rootfs && (fs.f_flag & ST_RDONLY);
+    // Downloads is a distinct host bind even with a custom writable rootfs.
+    if (rootfs && !cfg.ephemeral && statvfs("/mnt/ext2", &fs) == 0 && (fs.f_flag & ST_RDONLY)) {
+        cfg.ephemeral = 1;
+    }
     if (cfg.setup_mode && cfg.ephemeral) {
         fprintf(stderr, "[fips_firefox] /mnt/ext2 de solo lectura. --setup requiere escritura.\n");
         return 1;

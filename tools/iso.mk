@@ -28,3 +28,9 @@ QA_RW_ISO ?= $(BUILD_DIR)/v106_qa_rw.iso
 qa-rw-iso: iso
 	sed '0,/kernel_path:/s|kernel_path:|cmdline: fipsos.rw_internal=1\n    kernel_path:|' limine.conf > $(BUILD_DIR)/v106_rw.conf
 	$(call pack_iso,$(QA_RW_ISO),-graft-points $(ISO_ROOT) /boot/limine/limine.conf=$(BUILD_DIR)/v106_rw.conf)
+
+# QEMU usb-net offers RNDIS first. Exercise its second configuration on a Live copy.
+.PHONY: qa-ecm-iso
+qa-ecm-iso: iso
+	sed '0,/kernel_path:/s|kernel_path:|cmdline: fipsos.usb_net=ecm\n    kernel_path:|' limine.conf > $(BUILD_DIR)/v1071_ecm.conf
+	$(call pack_iso,$(BUILD_DIR)/v1071_ecm.iso,-graft-points $(ISO_ROOT) /boot/limine/limine.conf=$(BUILD_DIR)/v1071_ecm.conf)

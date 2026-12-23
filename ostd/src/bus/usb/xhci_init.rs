@@ -250,7 +250,10 @@ impl Controller {
     }
 
     unsafe fn stop_after_start_failure(&mut self) {
-        if let Some(dma) = &self.dma {
+        if let Some(dma) = &mut self.dma {
+            for slot in &mut dma.slots {
+                if let Some(net) = &mut slot.net { net.offline(); }
+            }
             let opbase = dma.rings.opbase;
             request_halt(opbase);
             if wait_until(HALT_TIMEOUT_MS, || halt_confirmed(opbase)) {

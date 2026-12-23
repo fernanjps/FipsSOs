@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.7.0)
+# FipSOs Architecture & Phase History (v0.1 – v10.7.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.7.0)
+## 3. Phase History (v6.0 – v10.7.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -1020,6 +1020,42 @@ La prueba diaria detectó 440 Hz en 198 ventanas de 50 ms y recuperó la descarg
 Una ejecución de v104 falló en la sonda TSYNC. Los hilos creados con `clone` compartían el almacenamiento de `errno` durante comprobaciones concurrentes de EPERM y ECHILD. La sonda usa ahora pthreads con TLS independiente. Completó ocho repeticiones de los 13 filtros y la prueba completa de Firefox con sandbox de nivel 4. Esta sonda solo se incluye en el medio de pruebas.
 
 **Alcance.** El controlador atiende una función Ethernet USB a la vez. Las pruebas de HDA utilizan un grafo sintético de tipo Realtek y el códec de QEMU. Quedan pendientes las comprobaciones con teléfonos Android, adaptadores físicos, equipos con códecs ALC y firmware ACPI de fabricantes.
+
+### v10.7.1 — Auditoría de Ring 0 sobre v10.7.0
+
+**USB Ethernet y DMA.** En `net_wire.rs` (alta), un descriptor funcional de dos bytes no contenía subtipo y un agregado RNDIS podía entregar su prefijo antes de detectar una segunda trama dañada. Se comprueban el tamaño de cada descriptor, LANGID, índice y MAC UTF-16 unicast. Se exige que la respuesta coincida con la longitud declarada y quepa en los 1024 bytes de control. Cada suma de desplazamientos se valida antes de cortar los 4096 bytes de RX. Se comprueba el lote completo antes de encolarlo, permitiendo un único cero final. Los avisos y respuestas vacías se reintentan con plazo.
+
+En `xhci_enum.rs`, `xhci_transfer.rs`, `net.rs` y `xhci.rs` (alta), un residual imposible o repetido en EP0 podía confundirse con una lectura corta. Ahora invalida la transferencia. Se limita la recuperación a tres STALL seguidos por dirección. Bulk OUT y su ZLP tienen cada uno un plazo de dos segundos. Un NAK en Bulk IN puede persistir mientras no haya tráfico. Al retirar el enlace se conserva el DMA hasta que el controlador confirme Disable Slot o su parada. Una desactivación sin confirmar deja la memoria aislada para impedir su reutilización prematura. Se revisaron la publicación de TRB con Release, la barrera SeqCst y lectura de retorno del doorbell y la adquisición del evento antes de leer la página. La IRQ MSI solo señaliza actividad y las colas se reservan de antemano.
+
+En `net/hal.rs` y `usb/net.rs` (media), la selección de interfaz y la generación se leían por separado. Ahora se toman bajo el mismo lock, se purgan ambas colas en los cambios de portadora y RX/TX comprueban la generación. El despacho toma el lock de la pila antes del enlace USB. El controlador no llama al firewall con el lock del enlace tomado. La sonda host fuerza residuales, vencimientos y STALL. `test_v1071_usb_hotplug.py` comprueba tres desconexiones y reconexiones, DHCP y HTTP bajo DENY. Para ECM se usa `make PROFILE=release qa-ecm-iso` y `FIPSOS_ISO_PATH=build/v1071_ecm.iso python3 test_v1071_usb_hotplug.py --ecm`.
+
+**ACPI (alta).** `acpi_tables.rs` y `acpi_tables/aml.rs` confundían las posiciones 196 y 208 de PM2 y PM_TMR con los GAS de control PM1. Los campos correctos empiezan en 172 y 184. El ensayo introduce datos plausibles en los cuatro campos y comprueba truncamientos antes de cada límite. Se valida de nuevo la firma, la longitud y el checksum de la tabla completa tras mapearla. La FADT se procesa con slices y se evita combinar tablas duplicadas. Los campos extendidos requieren revisión ≥ 2 y longitud suficiente. Se valida el ancho del acceso y se rechazan puertos de 16 bits que crucen el límite. RESET_REG requiere un byte de E/S o MMIO fuera de RAM y de las páginas de firmware identificadas en el mapa. PCI Config se descarta y queda disponible la secuencia de respaldo 8042 y 0xCF9.
+
+La prueba de solo lectura sobre tablas HP comprobó una DSDT de 88 828 bytes y una FADT revisión 6 de 276 bytes. El parser devolvió `_S5_ = (5, 0)` y `PM1a = 0x804`, incluso al anular los puertos heredados en una copia de prueba. Se validó RESET_REG sin escribir en el equipo. La regresión conserva solo la pequeña secuencia AML del paquete. Se ensayan NameOp con y sin prefijo raíz, PkgLength de uno a cuatro bytes, ZeroOp, OneOp, enteros hasta QWord y paquetes truncados. El lector reconoce paquetes estáticos y no ejecuta métodos AML.
+
+**HDA y ALSA.** En `intel_hda_path.rs` e `intel_hda.rs` (alta), omitir un NID nulo o truncar un rango cambiaba los índices que el selector debía programar. Se descarta la lista entera si tiene huecos, rangos inválidos o más de 16 entradas expandidas. La búsqueda inversa limita el grafo a 128 widgets y descarta rutas desconectadas. Un error DMA, un desbordamiento de RIRB o un verbo sin respuesta en 50 ms invalida el intercambio hasta reiniciar los anillos, pues las respuestas no tienen identificador de petición. Las pruebas usan formatos corto y largo, un ciclo de 128 nodos y fallos de verbos.
+
+En `fips_pcm.c` (alta) y `intel_hda_{pcm,ring}.rs` (media), el cierre podía destruir el mutex con un drenado dormido y un cursor LPIB bloqueado dejaba una cola pendiente indefinidamente. El cierre cancela y espera los drenados activos. Se rechazan un segundo drenado y las sumas de puntero que desborden. Después del último cierre, al vencer la inactividad, un segundo sin avance permite detener OSD0. Si hay progreso se respeta la cola pendiente. Se prueban reset, cierre concurrente y cursor detenido, además del audio de Firefox bajo QEMU.
+
+**Descriptores y concurrencia.** En `sock_ipc.rs`, `unix_cmsg.rs` y `unix_sock_rights.rs` (alta), retirar un lote de alias antes de cerrarlos ocultaba referencias a la comprobación de último cierre. Se descartan uno por uno fuera del lock del registro, se exige una instantánea completa y se libera un lote excesivo. Una recepción de longitud cero en stream limpia los campos de control sin consumir derechos. Una copia fallida con el mensaje reservado devuelve EFAULT y revierte la reserva para evitar una segunda entrega de un prefijo comunicado como éxito. Se prueban colisiones de publicación, controles de 0 a 32 bytes, rollback, EOF, MSG_PEEK, MSG_CTRUNC, CLOEXEC, dos copias del mismo extremo de tubería y cierre con derechos sin leer.
+
+La primera ejecución de v104 agotó el plazo tras instalar 13 filtros TSYNC y recoger ocho hijos. La traza no identifica por sí sola el punto de bloqueo. La revisión de `futex.rs` y `cow_fault.rs` (alta) encontró una ventana en la que fork podía volver a proteger la página de clear_child_tid antes de escribir el cero. La resolución de CoW, la retención de la página y la escritura ahora comparten el lock. Tras soltarlo se invalidan las traducciones y se despierta mediante la clave capturada, aunque cambie el marco físico. `v104_boundary_checks.c` mantiene vivo al hijo con una tubería y comprueba con espera acotada que el padre ve cero mientras el hijo conserva el TID original.
+
+**Firefox Live (media).** En `firefox_launcher.c` y `firefox_config.c` la decisión de persistencia podía omitir el montaje independiente de Descargas al elegir otro rootfs. También se comprueba el estado RO de ext2, se restringen las capturas efímeras a los directorios de RAM y se rechaza la subida por componentes de ruta. El borrado tolera EINTR en readdir. La prueba host recorre una caché de 1200 archivos y un enlace simbólico a un destino externo. La prueba Live exige eliminación del perfil y la caché, contadores nulos de escritura y conservación del contenido del volumen.
+
+**Verificación de la versión.** Se sincronizó `10.7.1-FipSOs` en uname, los banners, el escritorio, el Panel Web, las configuraciones de Limine y las pruebas del instalador. Pasaron `make qa-fast` (debug y release con `-D warnings`, auditoría y 27 suites), los objetivos `v103_host_san` a `v107_host_san` y las 15 pruebas de v107. La compilación C11 y C++20 usó `-Werror`. La revisión estática contó 674 fuentes, 194 archivos Rust con la prohibición de código inseguro en primera línea fuera de ostd y ocho avisos informativos de tamaño en ostd. Ningún archivo superó el límite duro.
+
+En QEMU SMP release se usaron medios Live y una ISO de pruebas separada con escritura autorizada únicamente sobre copias desechables. La sonda de CoW y TSYNC completó ocho repeticiones en cuatro CPU con `UsedFr delta = +0` en cada una. Firefox 160 en Wayland ejecutó JS con seccomp y espacios de nombres tanto en RAM como en el volumen persistente. El perfil común fija el nivel 4. La sesión persistente registró 29 intervenciones del broker SIGSYS y ext2 limpio. La sesión Live registró 680 coincidencias de conntrack, eliminó el perfil privado y conservó el SHA-256 de NVMe. QMP confirmó cero escrituras, descartes y vaciados internos en las pruebas Live. Pasaron S5 y el cambio e1000e → USB → e1000e con DHCP en dos subredes, HTTP y reinicio.
+
+Cada protocolo USB completó tres ciclos de desconexión y reconexión. Cada retirada liberó seis frames. Se recuperaron DHCP y la línea base de memoria en cada ciclo. Al final de cada serie, HTTP funcionó con el firewall en DENY. El medio final arrancó bajo OVMF con ocho CPU y dispositivos HID sin escrituras en SATA ni NVMe.
+
+La prueba diaria verificó una sola secuencia SRST/RUN por reproducción, el fin del audio HTML5, señal de 440 Hz en 206 ventanas de 50 ms y persistencia de historial, cookie y descarga tras reiniciar. La prueba SMP registró 6019 despertares, 307 IPI de reprogramación y 21 reaperturas de 21 ventanas TCP cerradas, con 4 MiB íntegros. Pasaron Security Lab A–E y la autenticación del Panel Web. Wayland rechazó un mensaje inválido y limpió los recursos tras SIGKILL del cliente sin perder frames.
+
+La matriz final pasó las ocho suites SMP v107, v106, v105, v104, v103, v1032, v102 y v101. La ejecución de `test_v102_firefox_wayland.py --cached-only` comprobó las transferencias SCM_RIGHTS con tuberías, el renderizado de Firefox y las entradas de ratón. Ambas fases terminaron en 23 141 frames usados, con 52 254 invalidaciones TLB desde la lectura inicial del arranque. Los controles de memoria y TLB mantuvieron `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`.
+
+`make -j4 PROFILE=release usb-slim` produjo una ISO y una imagen USB idénticas de 31 744 000 bytes con Limine RO, 84 entradas en el initramfs, ninguna de las 36 entradas de prueba y el ejecutable `/bin/fips_firefox`. Se comparó el kernel extraído de la imagen final con el ELF release y con los de las tres ISO de prueba. El disco original de Firefox conservó el SHA-256 `3542638177b0d52f3c6452fffaa14cc2c168532c680eef7d5315727194d0f839`.
+
+**Alcance.** Los casos STALL y los plazos se inyectaron en la lógica de producción mediante pruebas host. Los ensayos de señal y reproducción usan el códec emulado y los de rutas Realtek, grafos sintéticos. QEMU TCG avisa de funciones CPUID no emuladas y de la falta de captura ADC en el backend WAV. La prueba mide salida de audio y no certifica latencia en tiempo real. Quedan pendientes la validación eléctrica en adaptadores y códecs físicos y el reinicio de un equipo real.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

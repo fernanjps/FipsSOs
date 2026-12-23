@@ -33,6 +33,7 @@ pub struct OutputRing {
     pub lpib: usize,
     pub queued: usize,
     idle_deadline: u64,
+    stalled_until: Option<u64>,
 }
 
 /// Up to two linear transfers, in playback order, including the wrap at CBL.
@@ -79,6 +80,7 @@ impl OutputRing {
         self.queued = self.lead() + len;
         self.running = true;
         self.idle_deadline = deadline;
+        self.stalled_until = None;
     }
 
     /// Retire complete stereo frames only. BCIS alone cannot quantify progress.
@@ -92,6 +94,15 @@ impl OutputRing {
 
     pub fn idle(&self, now: u64) -> bool {
         self.running && now >= self.idle_deadline && ACTIVE_PLAYERS.load(Ordering::Acquire) == 0
+    }
+
+    /// After the last close, allow a pending tail to drain as long as
+    /// the hardware progresses. A wedged cursor must not keep RUN set forever.
+    pub fn should_stop(&mut self, now: u64, delta: usize, grace: u64) -> bool {
+        let idle = self.idle(now);
+        if !idle || delta != 0 { self.stalled_until = None; }
+        if !idle { return false; }
+        self.queued == 0 || now >= *self.stalled_until.get_or_insert(now.saturating_add(grace))
     }
 
     pub fn stop(&mut self) {

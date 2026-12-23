@@ -206,25 +206,27 @@ pub(super) fn break_private_cow_for_mprotect_locked(
 }
 
 fn try_resolve_cow_write(fault_addr: VirtAddr) -> bool {
-    let page_vaddr = fault_addr & !((PAGE_SIZE as u64) - 1);
+    with_writable_user_page(fault_addr, || ()).is_some()
+}
+
+/// Run a short, nonblocking operation on the current leaf before fork can
+/// write-protect it again. Invalidate translations only after dropping the
+/// page lock and retain any replaced frame until the shootdown completes.
+pub(crate) fn with_writable_user_page<T>(addr: VirtAddr, op: impl FnOnce() -> T) -> Option<T> {
+    if !(USER_SPACE_LOW_BASE..USER_SPACE_MAX_VADDR).contains(&addr) { return None; }
+    let page = addr & !((PAGE_SIZE as u64) - 1);
     let cr3 = active_cr3();
-    let change = {
+    let (change, result) = {
         let _guard = COW_PAGE_LOCK.lock();
-        resolve_cow_page_locked(cr3, page_vaddr)
+        let change = resolve_cow_page_locked(cr3, page)?;
+        if matches!(change, CowChange::Unchanged) { return None; }
+        (change, op())
     };
-    match change {
-        Some(CowChange::AlreadyWritable) => true,
-        Some(CowChange::Promoted) => {
-            tlb::shootdown_tlb(cr3, page_vaddr, 1);
-            true
-        }
-        Some(CowChange::Replaced(old_frame)) => {
-            let acked = tlb::shootdown_tlb(cr3, page_vaddr, 1);
-            retire_cow_frame(old_frame, acked);
-            true
-        }
-        _ => false,
+    if !matches!(change, CowChange::AlreadyWritable) {
+        let acked = tlb::shootdown_tlb(cr3, page, 1);
+        if let CowChange::Replaced(frame) = change { retire_cow_frame(frame, acked); }
     }
+    Some(result)
 }
 
 pub(super) fn retire_cow_frame(frame: PhysAddr, acked: bool) {

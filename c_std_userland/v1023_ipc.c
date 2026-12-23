@@ -87,7 +87,50 @@ static int packets(int kind) {
     return 0;
 }
 
+/* EOF on a nonblocking pipe proves that neither the queue nor an installed
+ * descriptor retains a writer after truncation, peeking or peer close. */
+static int truncated_rights(int unread) {
+    int sv[2], pipefd[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) == 0);
+    CHECK(pipe(pipefd) == 0);
+    CHECK(fcntl(pipefd[0], F_SETFL, O_NONBLOCK) == 0);
+    union control buf = {0};
+    struct iovec io = {tx, 2};
+    struct msghdr msg = {.msg_control = buf.bytes, .msg_controllen = CMSG_SPACE(8),
+                         .msg_iov = &io, .msg_iovlen = 1};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(8);
+    int writers[2] = {pipefd[1], pipefd[1]};
+    memcpy(CMSG_DATA(c), writers, sizeof(writers));
+    CHECK(sendmsg(sv[0], &msg, 0) == 2);
+    CHECK(!close(pipefd[1]) && !close(sv[0]));
+    if (!unread) {
+        io.iov_base = rx;
+        io.iov_len = 0;
+        CHECK(recvmsg(sv[1], &msg, 0) == 0 && !msg.msg_controllen);
+        io.iov_len = 1;
+        for (int peek = 1; peek >= 0; --peek) {
+            msg.msg_controllen = CMSG_LEN(4);
+            CHECK(recvmsg(sv[1], &msg, (peek ? MSG_PEEK : 0) | MSG_CMSG_CLOEXEC) == 1);
+            CHECK((msg.msg_flags & MSG_CTRUNC) && msg.msg_controllen == CMSG_LEN(4));
+            int installed;
+            memcpy(&installed, CMSG_DATA(c), sizeof(installed));
+            CHECK(fcntl(installed, F_GETFD) == FD_CLOEXEC && !close(installed));
+            if (peek) CHECK(read(pipefd[0], rx, 1) == -1 && errno == EAGAIN);
+        }
+        CHECK(recvmsg(sv[1], &msg, 0) == 1 && !msg.msg_controllen && !msg.msg_flags);
+        CHECK(recvmsg(sv[1], &msg, 0) == 0 && !msg.msg_controllen);
+        CHECK(read(pipefd[0], rx, 1) == 0);
+    }
+    CHECK(!close(sv[1]));
+    CHECK(read(pipefd[0], rx, 1) == 0 && !close(pipefd[0]));
+    return 0;
+}
+
 int v1023_ipc(void) {
+    CHECK(!truncated_rights(0) && !truncated_rights(1));
     for (size_t i = 0; i < sizeof(tx); ++i) tx[i] = (i * 29u + (i >> 13)) & 255;
     CHECK(stream() == 0);
     CHECK(packets(SOCK_DGRAM) == 0 && packets(SOCK_SEQPACKET) == 0);

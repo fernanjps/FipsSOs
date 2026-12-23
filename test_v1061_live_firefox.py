@@ -18,7 +18,7 @@ def check_partition(disk):
 
 def run(disk, usb):
     mode = "usb" if usb else "nvme"
-    serial = f"build/v107_firefox_{mode}_serial.log"
+    serial = f"build/v1071_firefox_{mode}_serial.log"
     port = firefox.pick_free_port()
     command = [
         "qemu-system-x86_64", "-M", "q35,usb=off", "-cpu", "EPYC,+hypervisor,+avx2",

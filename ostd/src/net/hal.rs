@@ -52,7 +52,6 @@ impl ActiveNic {
 
     /// Called at boot and by the network worker, never by the MSI handler.
     fn refresh(&mut self) -> bool {
-        let generation = usb::generation();
         let pci = match &self.pci {
             PciNic::E1000(c) if c.driver_name() == "e1000e" => ACTIVE_E1000E,
             PciNic::E1000(_) => ACTIVE_E1000,
@@ -60,7 +59,7 @@ impl ActiveNic {
             PciNic::Rtl8139(_) => ACTIVE_RTL8139,
             PciNic::None => ACTIVE_NONE,
         };
-        let selected = usb::snapshot().link_up && !self.pci_link();
+        let (selected, generation) = usb::select(self.pci_link(), self.usb);
         let changed = selected != self.usb || (selected && generation != self.usb_generation);
         self.usb = selected;
         self.usb_generation = generation;
@@ -161,7 +160,7 @@ impl ActiveNic {
     pub fn send_frame(&mut self, frame: &[u8]) -> bool {
         // Publish state only for accepted TX, before releasing the NIC lock.
         let sent = if self.usb {
-            usb::send(frame)
+            usb::send(self.usb_generation, frame)
         } else {
             match &mut self.pci {
                 PciNic::None => false,
@@ -180,7 +179,7 @@ impl ActiveNic {
 
     #[inline]
     pub fn poll_rx(&mut self, out_buf: &mut [u8]) -> Option<usize> {
-        if self.usb { return usb::receive(out_buf); }
+        if self.usb { return usb::receive(self.usb_generation, out_buf); }
         match &mut self.pci {
             PciNic::None => None,
             PciNic::E1000(c) => c.receive_frame(out_buf),

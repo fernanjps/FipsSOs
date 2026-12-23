@@ -34,6 +34,14 @@ static void test_blocks(void) {
     uint32_t frames[CHUNK * 2 + 3], block[CHUNK];
     for (unsigned i=0; i<CHUNK*2+3; ++i) frames[i]=i+1;
     Area a={frames,0,32};
+    Area wrap={(void *)UINTPTR_MAX,8,32};
+    assert(transfer(&p.io,NULL,0,1)==-EINVAL);
+    assert(transfer(&p.io,&wrap,0,1)==-EINVAL);
+    assert(transfer(&p.io,&a,(Frames)-1,1)==-EINVAL);
+    assert(transfer(&p.io,&a,1,(Frames)-1)==-EINVAL);
+    assert(!p.sent);
+    assert(transfer(&p.io,NULL,0,1)==-EINVAL);
+    assert(transfer(&p.io,&a,UINTPTR_MAX,CHUNK)==-EINVAL);
     assert(transfer(&p.io,&a,0,CHUNK)==CHUNK);
     assert(!next_block(&p,block) && start(&p.io)==-EBADF && !p.running);
     p.running=1;
@@ -59,6 +67,8 @@ static void test_blocks(void) {
     assert(!p.running && !p.submitted && !p.draining && p.generation==1);
     p.done=p.submitted=p.sent=CAP-10;
     p.running=1;
+    assert(transfer(&p.io,NULL,0,1)==-EINVAL);
+    assert(transfer(&p.io,&a,UINTPTR_MAX,CHUNK)==-EINVAL);
     assert(transfer(&p.io,&a,0,CHUNK)==CHUNK);
     assert(next_block(&p,block)==CHUNK && !memcmp(block,frames,sizeof block));
     assert(!pthread_mutex_destroy(&p.lock));
@@ -88,11 +98,54 @@ static void test_generation_change(void) {
     assert(!pthread_create(&stop, NULL, cancel_drain, &p));
     assert(drain(&p.io) == -ECANCELED);
     assert(!pthread_join(stop, NULL));
-    assert(!p.draining && !p.sent && !p.done && p.generation == 1);
+    assert(!p.drains && !p.draining && !p.sent && !p.done && p.generation == 1);
+    p.draining = 1;
+    assert(drain(&p.io) == -EBUSY && p.draining);
+    p.quit = 1;
+    assert(drain(&p.io) == -ECANCELED && !p.drains);
     assert(!pthread_mutex_destroy(&p.lock));
 }
 
+static void *wait_for_quit(void *arg) {
+    Pcm *p = arg;
+    for (;;) {
+        pthread_mutex_lock(&p->lock);
+        int quit = p->quit;
+        pthread_mutex_unlock(&p->lock);
+        if (quit) return NULL;
+        usleep(100);
+    }
+}
+
+static void *close_during_drain(void *arg) {
+    Pcm *p = arg;
+    for (;;) {
+        pthread_mutex_lock(&p->lock);
+        int active_drain = p->draining;
+        pthread_mutex_unlock(&p->lock);
+        if (active_drain) {
+            assert(!release(&p->io));
+            return NULL;
+        }
+        usleep(100);
+    }
+}
+
+static void test_close_during_drain(void) {
+    Pcm *p = calloc(1, sizeof(*p));
+    assert(p && !pthread_mutex_init(&p->lock, NULL));
+    p->io.poll_fd = p->dsp = -1;
+    p->running = 1;
+    p->sent = CHUNK;
+    pthread_t closer;
+    assert(!pthread_create(&p->worker, NULL, wait_for_quit, p));
+    assert(!pthread_create(&closer, NULL, close_during_drain, p));
+    assert(drain(&p->io) == -ECANCELED);
+    assert(!pthread_join(closer, NULL));
+}
+
 void test_pcm(void) {
+    test_close_during_drain();
     test_generation_change();
     test_stop_order();
     test_blocks();
@@ -111,6 +164,12 @@ void test_pcm(void) {
              .lock=PTHREAD_MUTEX_INITIALIZER, .dsp=-1};
     uint32_t frames[4] = {0x12345678, 2, 3, 4};
     Area a={frames,0,32};
+    Area wrap={(void *)UINTPTR_MAX,8,32};
+    assert(transfer(&p.io,NULL,0,1)==-EINVAL);
+    assert(transfer(&p.io,&wrap,0,1)==-EINVAL);
+    assert(transfer(&p.io,&a,(Frames)-1,1)==-EINVAL);
+    assert(transfer(&p.io,&a,1,(Frames)-1)==-EINVAL);
+    assert(!p.sent);
     p.done=p.sent=CAP-2;
     assert(transfer(&p.io,&a,0,4)==4 && p.ring[0]==3 && p.ring[CAP-2]==frames[0]);
     long delay;

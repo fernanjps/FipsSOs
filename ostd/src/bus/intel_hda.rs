@@ -148,6 +148,7 @@ struct HdaController {
     rirb_entries: u16,
     corb_wp: u16,
     rirb_rp: u16,
+    verb_failed: bool,
 }
 
 pub(super) static HDA_INFO: SpinLock<HdaInfo> = SpinLock::new(HdaInfo::empty());
@@ -160,6 +161,7 @@ static HDA_CTRL: IoMutex<HdaController> = IoMutex::new(HdaController {
     rirb_entries: 256,
     corb_wp: 0,
     rirb_rp: 0,
+    verb_failed: false,
 });
 
 pub(super) static HDA_OUT: IoMutex<Option<HdaOutput>> = IoMutex::new(None);
@@ -303,6 +305,7 @@ unsafe fn setup_corb_rirb(ctl: &mut HdaController) -> bool {
     mmio_w16(mmio, REG_RINTCNT, (rirb_entries / 2).clamp(1, 0xFF));
     mmio_w8(mmio, REG_RIRBSTS, 0x05);
     ctl.rirb_rp = 0;
+    ctl.verb_failed = false;
 
     mmio_w8(mmio, REG_CORBCTL, 0x02);
     mmio_w8(mmio, REG_RIRBCTL, 0x02);
@@ -310,32 +313,38 @@ unsafe fn setup_corb_rirb(ctl: &mut HdaController) -> bool {
 }
 
 unsafe fn send_verb(ctl: &mut HdaController, codec: u8, nid: u8, verb: u32) -> Option<u32> {
+    // Responses carry a codec ID but no request ID. After a lost response
+    // no later verb can safely consume this RIRB until the rings are reset.
+    if ctl.verb_failed { return None; }
+    ctl.verb_failed = true;
     let corb = ctl.corb_dma.as_ref()?;
     let rirb = ctl.rirb_dma.as_ref()?;
     let corb_mask = ctl.corb_entries.saturating_sub(1);
     let rirb_mask = ctl.rirb_entries.saturating_sub(1);
     let next_wp = (ctl.corb_wp + 1) & corb_mask;
     let cmd: u32 = ((codec as u32) << 28) | ((nid as u32) << 20) | (verb & 0xF_FFFF);
-    let _ = corb.write_bytes((next_wp as usize) * 4, &cmd.to_le_bytes());
+    corb.write_bytes((next_wp as usize) * 4, &cmd.to_le_bytes()).ok()?;
     fence(Ordering::SeqCst);
     ctl.corb_wp = next_wp;
     mmio_w16(ctl.mmio, REG_CORBWP, next_wp);
 
     let deadline = crate::time::tsc_deadline_ms(50);
     while !crate::time::tsc_expired(deadline) {
+        if mmio_r8(ctl.mmio, REG_RIRBSTS) & 4 != 0 { return None; }
         let wp = mmio_r16(ctl.mmio, REG_RIRBWP) & rirb_mask;
         if wp != ctl.rirb_rp {
             ctl.rirb_rp = (ctl.rirb_rp + 1) & rirb_mask;
-            mmio_w8(ctl.mmio, REG_RIRBSTS, 0x05);
+            mmio_w8(ctl.mmio, REG_RIRBSTS, 1);
             fence(Ordering::Acquire);
             let mut buf = [0u8; 8];
-            let _ = rirb.read_bytes((ctl.rirb_rp as usize) * 8, &mut buf);
+            rirb.read_bytes((ctl.rirb_rp as usize) * 8, &mut buf).ok()?;
             let resp = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
             let resp_ex = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
             // Intel HDA Spec 3.6.2: discard unsolicited responses (bit 4) or mismatched codec IDs.
             if (resp_ex & (1 << 4)) != 0 || ((resp_ex & 0x0F) as u8) != codec {
                 continue;
             }
+            ctl.verb_failed = false;
             return Some(resp);
         }
         core::hint::spin_loop();
@@ -346,60 +355,6 @@ unsafe fn send_verb(ctl: &mut HdaController, codec: u8, nid: u8, verb: u32) -> O
 #[path = "intel_hda_path.rs"]
 mod path;
 use path::Widget as WidgetMeta;
-
-unsafe fn read_conn_list(ctl: &mut HdaController, codec: u8, nid: u8, out: &mut [u8; 16]) -> usize {
-    let raw = send_verb(ctl, codec, nid, 0xF000E).unwrap_or(0);
-    let long_form = (raw & 0x80) != 0;
-    let len = (raw & 0x7F) as usize;
-    if len == 0 {
-        return 0;
-    }
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < len && count < out.len() {
-        let entry = send_verb(ctl, codec, nid, 0xF0200 | (i as u32)).unwrap_or(0);
-        if long_form {
-            for shift in [0u32, 16u32] {
-                if i >= len || count >= out.len() { break; }
-                let v = ((entry >> shift) & 0xFFFF) as u16;
-                let Ok(target) = u8::try_from(v & 0x7FFF) else { return 0; };
-                if (v & 0x8000) != 0 {
-                    if count == 0 || target <= out[count - 1] { return 0; }
-                    let prev = out[count - 1];
-                    for n in prev.saturating_add(1)..=target {
-                        if count >= out.len() { break; }
-                        out[count] = n;
-                        count += 1;
-                    }
-                } else if target != 0 {
-                    out[count] = target;
-                    count += 1;
-                }
-                i += 1;
-            }
-        } else {
-            for shift in [0u32, 8u32, 16u32, 24u32] {
-                if i >= len || count >= out.len() { break; }
-                let v = ((entry >> shift) & 0xFF) as u8;
-                let target = v & 0x7F;
-                if (v & 0x80) != 0 {
-                    if count == 0 || target <= out[count - 1] { return 0; }
-                    let prev = out[count - 1];
-                    for n in prev.saturating_add(1)..=target {
-                        if count >= out.len() { break; }
-                        out[count] = n;
-                        count += 1;
-                    }
-                } else if target != 0 {
-                    out[count] = target;
-                    count += 1;
-                }
-                i += 1;
-            }
-        }
-    }
-    count
-}
 
 fn find_widget(widgets: &[WidgetMeta], nid: u8) -> Option<WidgetMeta> {
     widgets.iter().copied().find(|w| w.nid == nid)
@@ -442,7 +397,7 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
         let Some(wcaps) = send_verb(ctl, codec, nid, 0xF0009) else { continue; };
         let wtype = ((wcaps >> 20) & 0xF) as u8;
         let (mut pcaps, mut cfg_def) = (0u32, 0u32);
-        if wtype == 0x0 && fallback_dac == 0 {
+        if wtype == 0x0 && wcaps & (1 << 9) == 0 && fallback_dac == 0 {
             fallback_dac = nid;
         } else if wtype == 0x1 && fallback_adc == 0 {
             fallback_adc = nid;
@@ -470,7 +425,10 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
         if w_len < widgets.len() {
             let mut inputs = [0; 16];
             if matches!(wtype, 1..=4) && wcaps & (1 << 8) != 0 {
-                read_conn_list(ctl, codec, nid, &mut inputs);
+                if let Some(raw) = send_verb(ctl, codec, nid, 0xF000E) {
+                    inputs = path::connections(raw, |i| send_verb(ctl, codec, nid, 0xF0200 | i))
+                        .unwrap_or_default();
+                }
             }
             widgets[w_len] = WidgetMeta { nid, wtype, wcaps, pcaps, cfg_def, inputs };
             w_len += 1;
@@ -481,6 +439,9 @@ unsafe fn configure_codec_io(ctl: &mut HdaController, codec: u8) -> (u8, u8, u8,
     let (dac_nid, best_out_pin) = path::route(active_widgets, afg_nid, FMT_48KHZ_16BIT_2CH,
         |nid, cmd| send_verb(ctl, codec, nid, cmd)).unwrap_or_else(|| {
         // Older codecs may lack a discoverable pin connection list.
+        if active_widgets.iter().any(|w| w.wtype == 4 && w.pcaps & 16 != 0 && w.wcaps & 256 != 0) {
+            return (0, 0);
+        }
         if fallback_dac != 0 {
             let _ = send_verb(ctl, codec, fallback_dac, 0x70500);
             let _ = send_verb(ctl, codec, fallback_dac, 0x70610);
@@ -598,7 +559,11 @@ pub fn init() {
             }
         }
         let (dac_nid, pin_nid, adc_nid, pin_in_nid) = if found_codec {
-            configure_codec_io(&mut ctl, active_codec)
+            let route = configure_codec_io(&mut ctl, active_codec);
+            if ctl.verb_failed {
+                crate::early_println!("[ostd::hda] CORB/RIRB fuera de sincronizacion");
+                (0, 0, 0, 0)
+            } else { route }
         } else {
             (0, 0, 0, 0)
         };

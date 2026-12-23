@@ -326,6 +326,8 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
     let is_udp = matches!(backend, SocketBackend::Inet(sid) if ostd::net::udp::is_udp_socket(sid));
     let is_unix_pkt = matches!(backend, SocketBackend::Unix(uid) if unix_sock::is_packet_socket(uid));
     if total_cap == 0 && !is_udp && !is_unix_pkt {
+        // Do not consume the head rights, or report stale control bytes.
+        if write_user_bytes(msg_ptr + 40, &[0; 12]).is_err() { return -14; }
         return 0;
     }
 
@@ -414,7 +416,9 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         let n = len.min(recvd - copied);
         if write_user_bytes(base, &kbuf[copied..copied + n]).is_err() {
             unix_sock::discard_inflight_ids(&rx_rights);
-            return if copied > 0 { copied as i64 } else { -14 };
+            // A reserved UNIX packet remains queued on rollback. Reporting
+            // a successful prefix here would deliver those bytes twice.
+            return if reservation.is_none() && copied > 0 { copied as i64 } else { -14 };
         }
         copied += n;
     }

@@ -69,7 +69,7 @@ int firefox_build_user_js(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     int n = snprintf(
         out, cap,
-        "// FipSOs v10.7.0 preconfigured Firefox profile\n"
+        "// FipSOs v10.7.1 preconfigured Firefox profile\n"
         "user_pref(\"gfx.webrender.software\", true);\n"
         "user_pref(\"layers.acceleration.disabled\", true);\n"
         "user_pref(\"browser.download.folderList\", 2);\n"
@@ -139,6 +139,14 @@ int firefox_build_launch_script(const struct firefox_config *cfg, char *out, siz
     if (!cfg || !out || cap == 0) return -1;
     if (!firefox_safe_token(cfg->url, sizeof(cfg->url))) return -1;
     if (cfg->screenshot[0] && !firefox_safe_token(cfg->screenshot, sizeof(cfg->screenshot))) return -1;
+
+    if (cfg->ephemeral && cfg->screenshot[0]) {
+        const char *path = cfg->screenshot;
+        if (strncmp(path, "/tmp/", 5) && strncmp(path, "/root/Downloads/", 16)) return -1;
+        for (const char *part = path; (part = strchr(part, '/')); ++part) {
+            if (!strncmp(part, "/..", 3) && (!part[3] || part[3] == '/')) return -1;
+        }
+    }
 
     const char *profile = cfg->ephemeral ? FIPS_FF_LIVE_PROFILE : FIPS_FF_PROFILE_DIR;
     const char *tmp = cfg->ephemeral ? "export TMPDIR=/tmp\n" : "";

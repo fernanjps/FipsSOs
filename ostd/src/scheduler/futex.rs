@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::arch::sigframe::UserCpuContext;
 use crate::mm::frame::{deallocate_frame, inc_frame_ref};
 use crate::mm::vm_space::{
-    ensure_writable_user_range, lookup_user_leaf_pte_mut, COW_PAGE_LOCK, PTE_ADDR_MASK, PTE_MMIO, PTE_SHARED,
+    with_writable_user_page, lookup_user_leaf_pte_mut, COW_PAGE_LOCK, PTE_ADDR_MASK, PTE_MMIO, PTE_SHARED,
 };
 use crate::mm::{active_vm_space_token, validate_user_buffer, VmSpaceToken, PAGE_SIZE};
 use crate::sync::SpinLock;
@@ -95,11 +95,18 @@ impl FutexWord {
             return Err(-22);
         }
         validate_user_buffer(addr, 4, clear).map_err(|_| -14i64)?;
-        if clear {
-            ensure_writable_user_range(addr, 4).map_err(|_| -14i64)?;
-        }
         let vm = active_vm_space_token();
+        let pin = || Self::pin_locked(vm, addr, private, clear);
+        if clear {
+            // A separate ensure-writable pass loses the clear if fork marks
+            // the TID page CoW between that pass and the atomic store.
+            return with_writable_user_page(addr, pin).ok_or(-14i64)?;
+        }
         let _pages = COW_PAGE_LOCK.lock();
+        pin()
+    }
+
+    fn pin_locked(vm: VmSpaceToken, addr: u64, private: bool, clear: bool) -> Result<Self, i64> {
         // SAFETY: The active VM and page-table lock protect this traversal from unmap and CoW.
         let pte = unsafe { lookup_user_leaf_pte_mut(vm.phys_addr(), addr) }.ok_or(-14i64)?;
         let entry = unsafe { AtomicU64::from_ptr(pte) };
@@ -219,7 +226,9 @@ pub(crate) fn clear_child_tid(addr: u64) {
         return;
     }
     if let Ok(word) = FutexWord::resolve(addr, false, true) {
-        let _ = futex_wake(&word, 1, FUTEX_BITSET_MATCH_ANY);
+        // Wake the exact key captured at the store. A later CoW can change
+        // the PFN, but not the private (VM, address) key of a sleeping joiner.
+        let _ = wake_key(word.key, 1, FUTEX_BITSET_MATCH_ANY, None);
     }
 }
 
@@ -296,6 +305,10 @@ pub fn futex_prepare_wait(
 
 /// Wakes up to `max_wake` threads blocked on `word` matching `bitset`.
 pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> Result<usize, i64> {
+    wake_key(word.key, max_wake, bitset, Some(word))
+}
+
+fn wake_key(key: FutexKey, max_wake: u32, bitset: u32, validate: Option<&FutexWord>) -> Result<usize, i64> {
     drain_deferred_futex_frames();
     if bitset == 0 {
         return Ok(0);
@@ -305,14 +318,14 @@ pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> Result<usize,
         return Ok(0);
     }
 
-    let b_idx = word.bucket_index();
+    let b_idx = key.bucket_index();
     let mut inline_drop: [Option<FutexWord>; 8] = [const { None }; 8];
     let mut inline_len = 0usize;
     let mut spill_drop: Vec<FutexWord> = Vec::new();
     let woken = {
         let mut bucket = FUTEX_BUCKETS[b_idx].lock();
         let _pages = COW_PAGE_LOCK.lock();
-        word.check_mapping_locked()?;
+        if let Some(word) = validate { word.check_mapping_locked()?; }
         if bucket.waiters.is_empty() {
             0
         } else {
@@ -324,7 +337,7 @@ pub fn futex_wake(word: &FutexWord, max_wake: u32, bitset: u32) -> Result<usize,
             let mut woken_cnt = 0usize;
             let mut i = 0usize;
             while i < bucket.waiters.len() && woken_cnt < max_wake as usize {
-                if bucket.waiters[i].word.key == word.key
+                if bucket.waiters[i].word.key == key
                     && (bucket.waiters[i].bitset & bitset) != 0
                 {
                     let w = bucket.waiters.remove(i);

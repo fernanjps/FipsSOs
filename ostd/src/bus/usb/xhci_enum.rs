@@ -226,10 +226,11 @@ pub(super) unsafe fn control(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, setu
     let read = data_len != 0 && setup & 0x80 != 0;
     let trt = if read { 3 << 16 } else if data_len != 0 { 2 << 16 } else { 0 };
     let setup_trb = slot.ep0.stage(setup, 8, (TRB_TYPE_SETUP << 10) | trt | (1 << 6));
-    let mut actual = usize::from(data_len);
+    let requested = usize::from(data_len);
+    let mut actual = None;
     let mut data_trb = None;
     if data_len > 0 {
-        if read { core::ptr::write_bytes(slot.data_virt() as *mut u8, 0, actual); }
+        if read { core::ptr::write_bytes(slot.data_virt() as *mut u8, 0, requested); }
         let flags = if read { (1 << 16) | (1 << 2) } else { 0 };
         data_trb = Some(slot.ep0.push(slot.data_phys(), u32::from(data_len), (TRB_TYPE_DATA << 10) | flags));
     }
@@ -242,17 +243,17 @@ pub(super) unsafe fn control(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, setu
             return false;
         }
         if read && Some(ev.parameter) == data_trb && ev.code() == COMP_SHORT_PACKET {
-            actual = actual.saturating_sub((ev.status & 0xffffff) as usize);
-            // Consume the short Data Stage here, then await the Status Stage.
-            return false;
+            // Abort EP0 on duplicate or impossible residual, otherwise wait for Status.
+            let residual = (ev.status & 0xffffff) as usize;
+            return !super::xhci_transfer::short_data(&mut actual, requested, residual);
         }
         true
     }).ok_or("timeout en transferencia de control")?;
-    if event.parameter != status_trb || event.code() != COMP_SUCCESS {
+    if event.parameter != status_trb || event.code() != COMP_SUCCESS || event.status & 0xffffff != 0 {
         return Err("transferencia de control rechazada");
     }
     fence(Ordering::Acquire);
-    Ok(actual)
+    Ok(actual.unwrap_or(requested))
 }
 
 unsafe fn configure_slot(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, speed: u8, hid_budget: usize) -> Result<Option<BulkEndpoints>, &'static str> {

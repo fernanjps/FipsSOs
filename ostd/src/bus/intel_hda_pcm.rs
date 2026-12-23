@@ -292,9 +292,9 @@ impl HdaOutput {
         if delta != 0 && lpib != 0 {
             info.last_lpib = lpib as u32;
         }
-        // The idle deadline can expire before a delayed last LPIB update.
-        // Only stop an empty stream. Never discard a pending tail on a timer tick.
-        let stop = fatal || (tick && self.ring.queued == 0 && self.ring.idle(crate::time::read_tsc()));
+        let stop = fatal || (tick && self.ring.should_stop(
+            crate::time::read_tsc(), delta, crate::time::tsc_cycles_per_ms().saturating_mul(1000),
+        ));
         info.output_running = !stop;
         drop(info);
         if stop {

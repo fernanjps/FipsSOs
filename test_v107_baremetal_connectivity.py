@@ -46,7 +46,7 @@ def firefox(q, url, requests, tmp):
         log = base.read_serial()[start:]
         assert "Firefox exit=" not in log and "[USER FAULT" not in log, log[-1800:]
         if any(p == "/js-ok/ready" and "Firefox/160." in ua for p, ua in requests):
-            w, h, rgb = ff.dump_rgb(q, str(tmp / "v107_gui"), [])
+            w, h, rgb = ff.dump_rgb(q, str(tmp / "v1071_gui"), [])
             if all(ff.has_firefox_page_colors(rgb, w, h)):
                 assert not has_yellow_sandbox_banner(rgb, w, h)
                 break
@@ -74,7 +74,7 @@ def firefox(q, url, requests, tmp):
 
 def failover():
     """Use separate DHCP subnets so a stale lease cannot pass the handoff."""
-    serial = "build/v107_failover_serial.log"
+    serial = "build/v1071_failover_serial.log"
     port = ff.pick_free_port()
     command = [
         "qemu-system-x86_64", "-M", "q35,usb=off", "-cpu", "max", "-smp", "4",
@@ -112,7 +112,7 @@ def failover():
 
 
 def main():
-    serial = "build/v107_usbnet_serial.log"
+    serial = "build/v1071_usbnet_serial.log"
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         disk = tmp / "alpine.img"
@@ -137,7 +137,7 @@ def main():
             assert "BOOT_MODE=LIVE" in log
             assert re.search(r"USB Ethernet activo: (rndis|cdc-ecm)", log)
             assert "DHCPACK confirmado: IP=10.0.2.15" in log and "FALLBACK_STATIC" not in log
-            cli.run_cli_cmd(q, "uname -a", "10.7.0-FipSOs")
+            cli.run_cli_cmd(q, "uname -a", "10.7.1-FipSOs")
             cli.run_cli_cmd(q, "cat /sys/devices/system/cpu/online", "0-3")
             cli.run_cli_cmd(q, "cat /proc/mounts", "/dev/nvme0n1p2 /mnt/ext2 ext2 ro")
             cli.run_cli_cmd(q, "/bin/fips_firefox --setup", "solo lectura")

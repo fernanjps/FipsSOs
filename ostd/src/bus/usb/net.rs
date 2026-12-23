@@ -57,6 +57,18 @@ static LINK: SpinLock<Link> = SpinLock::new(Link {
 });
 
 pub(crate) fn snapshot() -> NicHardwareSnapshot { LINK.lock().info }
+/// NET_STACK -> LINK. Never call back into the stack/firewall while holding LINK.
+/// A carrier change invalidates queued traffic, even if the USB device stayed plugged in.
+pub(crate) fn select(pci_up: bool, was_usb: bool) -> (bool, u64) {
+    let mut link = LINK.lock();
+    let selected = link.info.link_up && !pci_up;
+    if selected != was_usb {
+        link.rx.count = 0;
+        link.tx.count = 0;
+    }
+    (selected, generation())
+}
+
 pub(crate) fn name() -> &'static str {
     match LINK.lock().protocol {
         Some(Protocol::Ecm(_)) => "cdc-ecm",
@@ -65,16 +77,17 @@ pub(crate) fn name() -> &'static str {
     }
 }
 pub(crate) fn pending() -> bool { LINK.lock().rx.count != 0 }
-pub(crate) fn send(frame: &[u8]) -> bool {
+pub(crate) fn send(expected: u64, frame: &[u8]) -> bool {
     let mut link = LINK.lock();
-    if !link.info.link_up || !link.tx.push(frame) {
+    if generation() != expected || !link.info.link_up || !link.tx.push(frame) {
         link.info.tx_drops += 1;
         return false;
     }
     true
 }
-pub(crate) fn receive(buf: &mut [u8]) -> Option<usize> {
+pub(crate) fn receive(expected: u64, buf: &mut [u8]) -> Option<usize> {
     let mut link = LINK.lock();
+    if generation() != expected { return None; }
     let frame = link.rx.pop()?;
     let len = frame.len();
     if len > buf.len() { link.info.rx_drops += 1; return None; }
@@ -87,7 +100,9 @@ pub(crate) fn receive(buf: &mut [u8]) -> Option<usize> {
 unsafe fn get(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, setup: u64, buf: &mut [u8])
     -> Result<usize, &'static str>
 {
-    let len = control(ctx, slot, setup | ((buf.len() as u64) << 48), buf.len() as u16)?;
+    let size = u16::try_from(buf.len()).map_err(|_| "control USB demasiado grande")?;
+    let len = control(ctx, slot, setup | (u64::from(size) << 48), size)?;
+    if len > buf.len() { return Err("respuesta USB demasiado grande"); }
     // Status completed, EP0 owns no data until the next control request.
     core::ptr::copy_nonoverlapping(slot.data_virt() as *const u8, buf.as_mut_ptr(), len);
     Ok(len)
@@ -103,8 +118,7 @@ unsafe fn initialize(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, f: Function)
     if let Protocol::Ecm(index) = f.protocol {
         let mut string = [0; 255];
         let size = get(ctx, slot, 0x03000680, &mut string)?;
-        if size < 4 || string[1] != 3 || usize::from(string[0]) != size { return Err("LANGID invalido"); }
-        let lang = u16::from_le_bytes([string[2], string[3]]);
+        let lang = wire::language(&string[..size]).ok_or("LANGID invalido")?;
         let setup = (u64::from(lang) << 32) | (u64::from(index) << 16) | 0x03000680;
         let size = get(ctx, slot, setup, &mut string)?;
         let mac = wire::mac_string(&string[..size]).ok_or("MAC CDC-ECM invalida")?;
@@ -117,7 +131,7 @@ unsafe fn initialize(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, f: Function)
         let cmd = wire::request(op, id, &mut out).ok_or("comando RNDIS invalido")?;
         core::ptr::copy_nonoverlapping(cmd.as_ptr(), slot.data_virt() as *mut u8, cmd.len());
         control(ctx, slot, iface | 0x21 | ((cmd.len() as u64) << 48), cmd.len() as u16)?;
-        let mut data = [0; 1024];
+        let mut data = [0; wire::CONTROL_BYTES];
         let deadline = crate::time::tsc_deadline_ms(500);
         loop {
             if crate::time::tsc_expired(deadline) { return Err("timeout respuesta RNDIS"); }
@@ -145,6 +159,7 @@ pub(super) struct Device {
     rx_trb: Option<u64>,
     tx_trb: Option<u64>,
     tx_size: usize,
+    progress: super::xhci_transfer::BulkProgress,
     zlp: bool,
     pub stalled: u32,
     active: bool,
@@ -167,7 +182,7 @@ pub(super) unsafe fn configure(ctx: &mut XhciRingCtx, slot: &mut XhciHidSlot, f:
         input: ProducerRing::new(rings.vaddr() + 0x400, phys + 0x400, EP_RING_USABLE),
         output: ProducerRing::new(rings.vaddr(), phys, EP_RING_USABLE),
         _rings: rings, rx: alloc()?, tx: alloc()?, ep, rndis: f.protocol == Protocol::Rndis,
-        rx_trb: None, tx_trb: None, tx_size: 0, zlp: false, stalled: 0, active: false,
+        rx_trb: None, tx_trb: None, tx_size: 0, progress: Default::default(), zlp: false, stalled: 0, active: false,
     });
     configure_bulk_endpoints(ctx, slot, ep, phys)?;
     let mac = initialize(ctx, slot, f)?;
@@ -197,6 +212,11 @@ impl Device {
         }
     }
 
+    // Bulk IN may NAK indefinitely on an idle network. Only time out OUT.
+    pub fn tx_expired(&self) -> bool {
+        self.tx_trb.is_some() && self.progress.expired(crate::time::read_tsc())
+    }
+
     pub unsafe fn pump(&mut self, db: VirtAddr, id: u8) {
         if !self.active || self.stalled != 0 { return; }
         if self.rx_trb.is_none() {
@@ -218,6 +238,7 @@ impl Device {
         drop(link);
         let len = off + self.tx_size;
         self.zlp = !self.rndis && len % usize::from(self.ep.bulk_out_mps) == 0;
+        self.progress.arm_tx(crate::time::tsc_deadline_ms(2000));
         self.tx_trb = Some(self.output.push(self.tx.paddr(), len as u32, (TRB_TYPE_NORMAL << 10) | (1 << 5)));
         ring_doorbell(db, id, self.ep.bulk_out_dci.into());
     }
@@ -234,21 +255,23 @@ impl Device {
         if ev.code() != COMP_SUCCESS && !(rx && ev.code() == COMP_SHORT_PACKET) {
             let mut link = LINK.lock();
             if rx { link.info.rx_drops += 1; } else { link.info.tx_drops += 1; }
-            if ev.code() != COMP_STALL { return false; }
+            if ev.code() != COMP_STALL || !self.progress.complete(rx, true) { return false; }
             self.stalled |= 1 << dci;
             return true;
         }
+        self.progress.complete(rx, false);
         if rx {
             let Some(len) = wire::RX_BYTES.checked_sub(residual) else { return false; };
             // Ownership returned by the matching event. No DMA writes until rearm.
             let mut bytes = core::slice::from_raw_parts(self.rx.vaddr() as *const u8, len);
+            if self.rndis && !bytes.is_empty() && !wire::valid_batch(bytes) {
+                LINK.lock().info.rx_drops += 1;
+                bytes = &[];
+            }
             let mut link = LINK.lock();
             while !bytes.is_empty() {
                 let (frame, rest) = if self.rndis {
-                    let Some(parts) = wire::packet(bytes) else {
-                        if bytes != [0] { link.info.rx_drops += 1; }
-                        break;
-                    };
+                    let Some(parts) = wire::packet(bytes) else { break; };
                     parts
                 } else { (bytes, &[][..]) };
                 if !link.rx.push(frame) { link.info.rx_drops += 1; }
@@ -259,6 +282,7 @@ impl Device {
             return false;
         } else if self.zlp {
             self.zlp = false;
+            self.progress.arm_tx(crate::time::tsc_deadline_ms(2000));
             self.tx_trb = Some(self.output.push(self.tx.paddr(), 0, (TRB_TYPE_NORMAL << 10) | (1 << 5)));
             ring_doorbell(db, id, dci.into());
         } else {

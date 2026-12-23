@@ -54,7 +54,7 @@ typedef struct {
     Plug io;
     pthread_t worker;
     int dsp, error, running, quit, draining;
-    unsigned generation, waits;
+    unsigned generation, waits, drains;
     pthread_mutex_t lock;
     Frames sent, submitted, done;
     uint32_t ring[CAP];
@@ -185,9 +185,14 @@ static long transfer(Plug *io, const Area *a, Frames offset, Frames n) {
     unsigned bytes = io->format == S16_LE ? 2 : 4;
     unsigned stride = bytes * io->channels;
     if ((io->format != S16_LE && io->format != FLOAT_LE) || io->rate != 48000 ||
-        !io->channels || io->channels > 2 || a->step != stride * 8 ||
+        !io->channels || io->channels > 2 || !a || a->step != stride * 8 ||
         a->first % 8 || !a->addr) return -EINVAL;
-    const char *data = (const char *)a->addr + a->first / 8 + offset * stride;
+    uintptr_t base = (uintptr_t)a->addr;
+    if (a->first / 8 > UINTPTR_MAX - base) return -EINVAL;
+    base += a->first / 8;
+    Frames available = (UINTPTR_MAX - base) / stride;
+    if (offset > available || n > available - offset) return -EINVAL;
+    const char *data = (const char *)(base + offset * stride);
     pthread_mutex_lock(&p->lock);
     Frames free_frames = CAP - (p->sent - p->done);
     if (n > free_frames) n = free_frames;
@@ -215,6 +220,12 @@ static int revents(Plug *io, struct pollfd *fds, unsigned count, unsigned short 
 static int drain(Plug *io) {
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
+    if (p->quit || p->draining) {
+        int err = p->quit ? -ECANCELED : -EBUSY;
+        pthread_mutex_unlock(&p->lock);
+        return err;
+    }
+    ++p->drains;
     unsigned epoch = p->generation;
     Frames target = p->sent;
     int rc = p->error;
@@ -233,6 +244,7 @@ static int drain(Plug *io) {
         else if (++stalled >= 1000 && !rc) rc = -ETIMEDOUT;
     }
     if (p->generation == epoch) p->draining = 0;
+    --p->drains;
     pthread_mutex_unlock(&p->lock);
     return rc;
 }
@@ -240,6 +252,13 @@ static int release(Plug *io) {
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
     p->quit = 1;
+    ++p->generation;
+    /* A sleeping drain must observe cancellation before its lock is destroyed. */
+    while (p->drains) {
+        pthread_mutex_unlock(&p->lock);
+        usleep(1000);
+        pthread_mutex_lock(&p->lock);
+    }
     pthread_mutex_unlock(&p->lock);
     pthread_join(p->worker, NULL);
     pthread_mutex_destroy(&p->lock);

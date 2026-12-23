@@ -127,6 +127,10 @@ pub fn with_recvmsg_rights(
     mut publish: impl FnMut(&[u64], usize, u32) -> Result<(), i64>,
     discard: impl FnOnce(&[u64]),
 ) -> Result<(), i64> {
+    if ids.len() > MAX_SCM_RIGHTS_FDS {
+        discard(ids);
+        return Err(-22);
+    }
     let cap = if control_ptr == 0 { 0 } else { controllen as usize };
     let (count, len, truncated) = plan_cmsg_rights_write(ids.len(), cap);
     // An open on another CPU can claim a predicted FD during copyout. EAGAIN

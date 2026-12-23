@@ -103,18 +103,16 @@ pub fn discard_inflight_ids(ids: &[u64]) {
     if ids.is_empty() {
         return;
     }
-    let mut nodes = Vec::with_capacity(ids.len());
-    {
-        let mut tbl = INFLIGHT_FDS.lock();
-        for id in ids {
-            if let Some((_, node)) = tbl.remove(id) {
-                nodes.push(node);
-            }
-        }
-        INFLIGHT_FD_COUNT.store(tbl.len(), Ordering::Release);
-    }
+    // Keep later aliases visible to last-close checks (notably a repeated
+    // dirty file handle). Release outside the registry lock: close can recurse.
     let mut wake = false;
-    for node in nodes {
+    for id in ids {
+        let node = {
+            let mut tbl = INFLIGHT_FDS.lock();
+            let Some((_, node)) = tbl.remove(id) else { continue; };
+            INFLIGHT_FD_COUNT.store(tbl.len(), Ordering::Release);
+            node
+        };
         if close_pipe_end_pub(&node)
             || node.eventfd.is_some()
             || node.timerfd.is_some()
@@ -135,6 +133,7 @@ pub(super) fn clone_inflight_ids(ids: &[u64]) -> Result<Vec<u64>, i64> {
         return Ok(Vec::new());
     }
     let nodes = snapshot_inflight_nodes(ids);
+    if nodes.len() != ids.len() { return Err(-9); }
     register_inflight_fds(nodes)
 }
 

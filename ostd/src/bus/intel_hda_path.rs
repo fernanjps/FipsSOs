@@ -11,6 +11,33 @@ pub struct Widget {
 
 pub const LIMIT: usize = 128;
 
+/// Decode all or none. Silently skipping a zero or truncating a range
+/// would program a different selector/amp index from the one in the codec.
+pub fn connections(raw: u32, mut read: impl FnMut(u32) -> Option<u32>) -> Option<[u8; 16]> {
+    let len = raw & 0x7f;
+    if raw > 0xff || len > 16 { return None; }
+    let width = if raw & 0x80 != 0 { 16 } else { 8 };
+    let range = 1u32 << (width - 1);
+    let mut out = [0u8; 16];
+    let mut count = 0;
+    let mut word = 0;
+    for i in 0..len {
+        if i % (32 / width) == 0 { word = read(i)?; }
+        let target = u8::try_from(word & (range - 1)).ok()?;
+        if target == 0 { return None; }
+        let start = if word & range != 0 {
+            if count == 0 || target <= out[count - 1] { return None; }
+            out[count - 1] + 1
+        } else { target };
+        for n in start..=target {
+            *out.get_mut(count)? = n;
+            count += 1;
+        }
+        word >>= width;
+    }
+    Some(out)
+}
+
 fn rank(pin: Widget) -> (u8, u8) {
     let kind = (pin.cfg_def >> 20) & 15;
     let score = match kind { 1 => 5, 2 => 4, 0 => 3, _ => 2 };
@@ -39,8 +66,10 @@ pub fn route(nodes: &[Widget], afg: u8, format: u16, mut verb: impl FnMut(u8, u3
     let mut queue = [0usize; LIMIT];
     let mut tail = 0;
     if nodes.len() > LIMIT { return None; }
+    let mut seen = [false; 256];
     for (i, w) in nodes.iter().enumerate() {
-        if w.nid != 0 && w.wtype == 0 && w.wcaps & (1 << 9) == 0 {
+        if w.nid == 0 || core::mem::replace(&mut seen[usize::from(w.nid)], true) { return None; }
+        if w.wtype == 0 && w.wcaps & (1 << 9) == 0 {
             queue[tail] = i;
             tail += 1;
         }
@@ -61,7 +90,7 @@ pub fn route(nodes: &[Widget], afg: u8, format: u16, mut verb: impl FnMut(u8, u3
         }
     }
     let mut cur = nodes.iter().enumerate()
-        .filter(|(i, w)| w.wtype == 4 && w.pcaps & 16 != 0 && next[*i].is_some())
+        .filter(|(i, w)| w.wtype == 4 && w.cfg_def >> 30 != 1 && w.pcaps & 16 != 0 && next[*i].is_some())
         .max_by_key(|(_, w)| (rank(**w), u8::MAX - w.nid))?.0;
     let pin = nodes[cur];
     loop {

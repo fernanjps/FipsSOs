@@ -43,7 +43,8 @@ pub fn parse(buf: &[u8]) -> Option<Function> {
                 [_, 0x24, 6, master, data, ..] if *master == control && *data != control => {
                     if slave.replace(*data).is_some() { return None; }
                 }
-                [13, 0x24, 15, mac, ..] if protocol == Protocol::Ecm(0) => protocol = Protocol::Ecm(*mac),
+                [2, 0x24] | [3..=4, 0x24, 0 | 1, ..] | [3, 0x24, 2] => return None,
+                [13, 0x24, 15, mac, ..] if protocol == Protocol::Ecm(0) && *mac != 0 => protocol = Protocol::Ecm(*mac),
                 [_, 0x24, 6 | 15, ..] => return None,
                 _ => (),
             }
@@ -68,6 +69,14 @@ pub fn parse(buf: &[u8]) -> Option<Function> {
     None
 }
 
+pub fn language(d: &[u8]) -> Option<u16> {
+    if d.len() < 4 || d.len() % 2 != 0 || d[1] != 3 || usize::from(d[0]) != d.len() {
+        return None;
+    }
+    let lang = u16::from_le_bytes([d[2], d[3]]);
+    (lang != 0).then_some(lang)
+}
+
 fn unicast(mac: [u8; 6]) -> Option<[u8; 6]> {
     (mac[0] & 1 == 0 && mac != [0; 6]).then_some(mac)
 }
@@ -87,6 +96,7 @@ pub const QUERY: u32 = 4;
 pub const SET: u32 = 5;
 const ADDRESS: u32 = 0x01010102;
 const FILTER: u32 = 0x0001010e;
+pub const CONTROL_BYTES: usize = 1024;
 pub const RX_BYTES: usize = 4096;
 pub const HEADER: usize = 44;
 
@@ -110,7 +120,8 @@ pub fn request(op: u32, id: u32, buffer: &mut [u8; 32]) -> Option<&[u8]> {
 }
 
 pub fn completion(op: u32, id: u32, bytes: &[u8]) -> Option<Option<[u8; 6]>> {
-    let msg = bytes.get(..word(bytes, 4)? as usize)?;
+    if bytes.len() > CONTROL_BYTES || word(bytes, 4)? as usize != bytes.len() { return None; }
+    let msg = bytes;
     if word(msg, 0)? != (op | 0x80000000) || word(msg, 8)? != id || word(msg, 12)? != 0 {
         return None;
     }
@@ -138,10 +149,21 @@ pub fn packet_header(len: usize) -> Option<[u8; HEADER]> {
 }
 
 pub fn packet(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    if bytes.len() > RX_BYTES { return None; }
     let (msg, rest) = bytes.split_at_checked(word(bytes, 4)? as usize)?;
     let off = (word(msg, 8)? as usize).checked_add(8)?;
     let len = word(msg, 12)? as usize;
     if word(msg, 0)? != 1 || off < HEADER || off % 4 != 0 || !(14..=1514).contains(&len)
         || msg.get(16..HEADER)?.iter().any(|&v| v != 0) { return None; }
-    Some((msg.get(off..)?.get(..len)?, rest))
+    Some((msg.get(off..off.checked_add(len)?)?, rest))
+}
+
+/// Validate the whole USB transfer before exposing its first frame. One
+/// trailing zero is allowed for devices avoiding a zero-length USB packet.
+pub fn valid_batch(mut bytes: &[u8]) -> bool {
+    loop {
+        let Some((_, rest)) = packet(bytes) else { return false; };
+        if rest.is_empty() || rest == [0] { return true; }
+        bytes = rest;
+    }
 }

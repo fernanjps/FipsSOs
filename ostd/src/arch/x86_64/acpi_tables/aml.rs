@@ -1,7 +1,40 @@
-/// FADT revision-independent byte accesses, after SDT length/checksum validation.
+/// Validate the exact mapped range, including a second check of the header.
+pub(super) fn valid_sdt(bytes: &[u8], signature: &[u8; 4]) -> bool {
+    bytes.len() >= 36 && bytes.starts_with(signature)
+        && bytes[4..8] == (bytes.len() as u32).to_le_bytes()
+        && bytes.iter().copied().fold(0u8, u8::wrapping_add) == 0
+}
+
+fn extended(fadt: &[u8], offset: usize, size: usize) -> Option<&[u8]> {
+    if *fadt.get(8)? < 2 { return None; }
+    fadt.get(offset..offset.checked_add(size)?)
+}
+
+pub(super) fn dsdt_addresses(fadt: &[u8]) -> [u64; 2] {
+    let x = extended(fadt, 140, 8).and_then(|v| v.try_into().ok()).map(u64::from_le_bytes);
+    let legacy = fadt.get(40..44).and_then(|v| v.try_into().ok()).map(u32::from_le_bytes);
+    [x.unwrap_or(0), u64::from(legacy.unwrap_or(0))]
+}
+
+pub(super) fn pm1_port(fadt: &[u8], second: bool) -> u32 {
+    // X_PM1a/b_CNT_BLK follow the two X_PM1_EVT blocks. The next GAS
+    // entries (196 and 208) describe PM2_CNT and PM_TMR, never SLP_EN.
+    let (ext, legacy) = if second { (184, 68) } else { (172, 64) };
+    if let Some(gas) = extended(fadt, ext, 12) {
+        let address = u64::from_le_bytes(gas[4..].try_into().unwrap_or_default());
+        if gas[0] == 1 && gas[1] == 16 && gas[2] == 0 && matches!(gas[3], 0 | 2)
+            && (1..u16::MAX as u64).contains(&address) {
+            return address as u32;
+        }
+    }
+    fadt.get(legacy..legacy + 4).and_then(|v| v.try_into().ok()).map(u32::from_le_bytes)
+        .filter(|&addr| addr < u32::from(u16::MAX)).unwrap_or(0)
+}
+
+/// Only byte I/O and MMIO are supported. PCI Config must use the fallback.
 pub(super) fn reset_register(fadt: &[u8]) -> Option<(u8, u64, u8)> {
     let flags = u32::from_le_bytes(fadt.get(112..116)?.try_into().ok()?);
-    let gas = fadt.get(116..128)?;
+    let gas = extended(fadt, 116, 12)?;
     if flags & (1 << 10) == 0 || gas[1] != 8 || gas[2] != 0 || gas[3] > 1 { return None; }
     let addr = u64::from_le_bytes(gas[4..].try_into().ok()?);
     match gas[0] {

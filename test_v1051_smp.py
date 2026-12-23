@@ -75,13 +75,13 @@ def check(tmp, root, version):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--iso", default=base.ISO_PATH, help="v10.7.0 ISO with probes")
+    parser.add_argument("--iso", default=base.ISO_PATH, help="v10.7.1 ISO with probes")
     parser.add_argument("--baseline", help="optional v10.5.0 ISO for comparison")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
         root = prepare(tmp, args.iso)
-        check(tmp, root, "10.7.0")
+        check(tmp, root, "10.7.1")
         if args.baseline:
             kernel = root / "boot/fipsos-kernel"
             kernel.parent.chmod(0o755)

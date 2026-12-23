@@ -14,7 +14,7 @@ import test_v73_alpine_musl_container as cli
 import test_v80_usb_storage_r8169 as usb
 from test_v102_firefox_wayland import assert_quarantine_zero
 
-SERIAL = "build/v107_live_serial.log"
+SERIAL = "build/v1071_live_serial.log"
 # The guest must reject opens before the first dirty page or device write.
 LIVE_CHECK = r"""
 #define _GNU_SOURCE
@@ -145,7 +145,7 @@ def exercise(q):
                   "Inicializacion detenida: registros de capacidad invalidos"):
         assert token in boot, token
     run = lambda cmd, token=None: cli.run_cli_cmd(q, cmd, token)
-    run("uname -a", "10.7.0-FipSOs")
+    run("uname -a", "10.7.1-FipSOs")
     run("cat /sys/devices/system/cpu/online", "0-7")
     mounts = run("cat /proc/mounts")
     for line in ("/mnt/nvme0 vfat ro", "/mnt/fat0 vfat ro", "/mnt/usb0 vfat rw",
@@ -217,7 +217,7 @@ def boot(command, port, serial, check, *, reboot=False):
 def extra_boot(uefi):
     """Optional OVMF boot from a disposable USB overlay, or SMP table saturation."""
     port = usb.pick_free_port()
-    serial = "build/v107_uefi_serial.log" if uefi else "build/v107_smp65_serial.log"
+    serial = "build/v1071_uefi_serial.log" if uefi else "build/v1071_smp65_serial.log"
 
     def check(q):
         assert base.wait_for_serial("fipsos:/#", timeout=130)[0]
@@ -297,7 +297,7 @@ def main():
             for path, sha in original.items():
                 assert digest(path) == sha, f"MODIFIED after USB boot: {path.name}"
             # Remove the USB device and explicitly turn off x2APIC for the second boot.
-            serial = "build/v107_fallback_serial.log"
+            serial = "build/v1071_fallback_serial.log"
             second = common.copy()
             second[second.index("max,+x2apic")] = "max,-x2apic"
             second[second.index("file:" + SERIAL)] = "file:" + serial

@@ -20,6 +20,7 @@ pub mod xhci;
 pub mod xhci_enum;
 pub mod xhci_regs;
 mod xhci_init;
+mod xhci_transfer;
 
 pub use ehci::*;
 pub use ohci::*;
