@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.7.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.8.0)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.7.1)
+## 3. Phase History (v6.0 – v10.8.0)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -1056,6 +1056,22 @@ La matriz final pasó las ocho suites SMP v107, v106, v105, v104, v103, v1032, v
 `make -j4 PROFILE=release usb-slim` produjo una ISO y una imagen USB idénticas de 31 744 000 bytes con Limine RO, 84 entradas en el initramfs, ninguna de las 36 entradas de prueba y el ejecutable `/bin/fips_firefox`. Se comparó el kernel extraído de la imagen final con el ELF release y con los de las tres ISO de prueba. El disco original de Firefox conservó el SHA-256 `3542638177b0d52f3c6452fffaa14cc2c168532c680eef7d5315727194d0f839`.
 
 **Alcance.** Los casos STALL y los plazos se inyectaron en la lógica de producción mediante pruebas host. Los ensayos de señal y reproducción usan el códec emulado y los de rutas Realtek, grafos sintéticos. QEMU TCG avisa de funciones CPUID no emuladas y de la falta de captura ADC en el backend WAV. La prueba mide salida de audio y no certifica latencia en tiempo real. Quedan pendientes la validación eléctrica en adaptadores y códecs físicos y el reinicio de un equipo real.
+
+### v10.8.0 — Menús Wayland anidados en el escritorio
+
+El compositor de Ring 3 conserva una copia de las reglas de `xdg_positioner` al crear o reposicionar cada menú. Calcula ancla, gravedad y desplazamiento con enteros de 64 bits respecto a la geometría del padre, que puede ser otra ventana emergente. Prueba la inversión, el desplazamiento y la reducción por eje en ese orden. El límite final es el área de trabajo por encima del Split Dock. Con xdg-shell v3, `set_reactive` permite recalcular la posición al mover el padre. Una petición `reposition` genera `repositioned(token)`, `xdg_popup.configure` y `xdg_surface.configure`. La nueva posición se aplica al confirmar el serial y hacer `commit`.
+
+Cada cliente mantiene el orden de creación de los menús y una pila de capturas explícitas. Las superficies se dibujan sobre su ventana en ese orden y se buscan en orden inverso al recibir entrada. El recorte, el cálculo de coordenadas locales y la invalidación de las áreas anterior y nueva usan los mismos límites. El teclado sigue al último menú con captura. El clic exterior, Escape, la pérdida de foco y el cierre del padre descartan los menús desde las hojas. El compositor retira los vínculos y libera las imágenes SHM antes de reutilizar los índices.
+
+La versión `10.8.0-FipSOs` figura en uname, los banners, el escritorio, el Panel Web, Limine y el instalador. Los cambios en `ostd/`, `linux_abi/` y `kernel_main/` se limitan a los literales de versión.
+
+**Verificación del compositor.** La suite ASan/UBSan cubre los cuatro bordes, desplazamientos extremos, seriales, foco, cierre por clic exterior y Escape, destrucción del padre antes del hijo y desconexión abrupta. Comprueba el orden visual al reutilizar un índice inferior para el submenú y limita el repintado a una franja fuera de la ventana. En QEMU, v101 comprobó los colores de ambos menús superpuestos, un clic en el submenú fuera del marco, la secuencia inversa de `popup_done` y la restauración del fondo. La sesión Live empezó y terminó con 14 448 frames usados. QMP registró cero escrituras, descartes y vaciados en SATA y NVMe.
+
+**Firefox 160.** En una primera prueba, retirar el menú con `popup_done` restauraba los píxeles pero la página no recibió la rueda. Ahora el cliente recibe la pulsación y la liberación de Escape antes de cambiar el foco. La prueba v102 abrió el menú contextual sobre un BMP de 256 × 192, situó el puntero sobre «Save Image As…», cerró con Escape y confirmó mediante eventos DOM que el primer clic volvió a la imagen y la rueda llegó a la página. Ambas fases terminaron en 23 141 frames. La prueba v104 verificó el sandbox de contenido de nivel 4, TSYNC, SIGSYS, namespaces, salida normal y ext2 íntegro. Las tres suites mantuvieron `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`.
+
+**Reproducción.** Ejecutar `make qa-fast` y `make v101_host_san`. Para las pruebas SMP de cuatro CPU, generar las dos ISO con `make -j4 PROFILE=release QA_RW_ISO=build/v108_qa_rw.iso qa-rw-iso`. Ejecutar en serie `test_v101_wayland_compositor.py` con la ISO Live y después `test_v102_firefox_wayland.py --cached-only` y `test_v104_firefox_sandbox.py` con `FIPSOS_ISO_PATH=build/v108_qa_rw.iso`. La sonda de mapeos privados de v102 necesita crear un archivo en el ext2 desechable. Para distribución, `make -j4 PROFILE=release usb-slim` vuelve a generar la ISO Live y la imagen USB sin sondas.
+
+**Distribución.** Pasaron las 27 suites de `make qa-fast`, los chequeos Rust debug y release con `-D warnings`, la auditoría estática y `make v101_host_san`. La compilación de C11 y C++20 usó `-Werror`. La ISO y la imagen USB resultaron idénticas, de 31 754 240 bytes cada una. Al extraer la ISO final se verificaron la configuración Live RO, el kernel y el escritorio idénticos a los de QA y un initramfs de 84 entradas con `/bin/fips_firefox` ejecutable y ninguna de las 36 sondas. El disco en caché conservó el SHA-256 `3542638177b0d52f3c6452fffaa14cc2c168532c680eef7d5315727194d0f839`.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

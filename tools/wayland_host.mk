@@ -2,7 +2,7 @@ v101_host_san:
 	mkdir -p $(BUILD_DIR)
 	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -c test_v101_host.c -o $(BUILD_DIR)/v101_host.o
 	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx \
-		test_v101_host.cpp $(WAYLAND_SRCS) $(BUILD_DIR)/v101_host.o -l:libxkbcommon.so.0 -o $(BUILD_DIR)/test_v101_host
+		test_v101_host.cpp cpp_userland/ui_renderer.cpp $(WAYLAND_SRCS) $(BUILD_DIR)/v101_host.o -l:libxkbcommon.so.0 -o $(BUILD_DIR)/test_v101_host
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v101_host
 V103_SAN := -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer
 v103_host_san:

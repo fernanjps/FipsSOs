@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.2 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + Wayland):
+FipSOs v10.8.0 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + Wayland):
   1. Uses the existing Alpine Firefox GPT/ext2 volume with `--cached-only`.
      The default mode can also stage `build/v102_firefox_disk.img`.
   2. Launches a local HTTP test server serving an HTML5 + CSS + JavaScript page whose
@@ -13,8 +13,8 @@ FipSOs v10.2 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + 
      JS-mutated colors, and asserts `UsedFr delta == +0` and `QuarantinedFr == 0`.
   5. Phase 2 (Graphical Wayland Window): starts `desktop_ui.elf`, launches real Firefox
      via `/bin/fips_firefox` (`docker run --wayland`), captures `shot_v102_firefox_wayland.png`,
-     verifies vivid rendered browser pixels on the FipSOs desktop, injects pointer click,
-     scroll wheel (`wheel-down`) and clean close (`Ctrl+Q`), exits `gui`, and
+     checks the image context menu and Escape, verifies the next click, scroll wheel
+     (`wheel-down`) and clean close (`Ctrl+Q`), exits `gui`, and
      asserts `UsedFr delta == +0 frames` and `QuarantinedFr == 0`.
 """
 
@@ -40,14 +40,14 @@ import test_v51_layer3_suite as base
 import test_v72_split_dock_fps_super as v72
 import test_v73_alpine_musl_container as v73
 
+from v108_firefox_popup import IMAGE_MENU_JS, check_image_menu
 from v102_firefox_disk import BUILD_DIR, NVME_IMG, build_firefox_nvme_disk
 
 SATA_IMG = os.path.join(BUILD_DIR, "test_v102_sata.img")
 LOG_PREFIX = os.environ.get("FIPSOS_V102_LOG_PREFIX", "v102")
 SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
 QMP_PORT = 4632
-MIN_VERSION = (10, 2, 3)
-
+MIN_VERSION = (10, 8, 0)
 
 def parse_version_tuple(text: str) -> tuple[int, int, int]:
     m = re.search(r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b", text)
@@ -79,7 +79,7 @@ def start_test_http_server() -> tuple[http.server.ThreadingHTTPServer, int, list
         "<div id='banner'>FipSOs v10.2 Real Alpine Firefox</div>"
         "<div id='box'>WAIT_JS</div>"
         "<img id='large' src='/large.bmp' style='position:absolute;top:1600px'>"
-        "<script>"
+        "<script>" + IMAGE_MENU_JS +
         "document.body.style.backgroundColor='#00cc66';"
         "document.getElementById('box').textContent='FIREFOX_JS_OK';"
         "window.addEventListener('load',()=>requestAnimationFrame(()=>{"
@@ -185,7 +185,6 @@ def dump_rgb(qmp: base.QmpClient, name: str, ppm_files: list[str], save_png: boo
         out_png = v73.save_ppm_as_png(ppm, f"{name}.png")
         print(f"[PASS] Screenshot captured: {out_png}")
     return v72.load_ppm_rgb(ppm)
-
 
 def has_firefox_page_colors(rgb: bytes, w: int, h: int) -> tuple[bool, bool, bool]:
     has_emerald = False
@@ -348,7 +347,7 @@ def main() -> int:
     phase.add_argument("--phase2-only", action="store_true")
     args = ap.parse_args()
 
-    print(f"=== FipSOs v10.7.1 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
+    print(f"=== FipSOs v10.8.0 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
     if args.cached_only:
         if not os.path.isfile(NVME_IMG) or os.path.getsize(NVME_IMG) <= 512 * 1024 * 1024:
             raise FileNotFoundError(NVME_IMG)
@@ -503,6 +502,7 @@ def main() -> int:
         finally:
             button("left", False)
         wait_for_dom("click")
+        check_image_menu(qmp, button, wait_for_dom, dump_rgb, ppm_files, v72.move_mouse_to)
         button("wheel-down", True)
         button("wheel-down", False)
         wait_for_dom("wheel")

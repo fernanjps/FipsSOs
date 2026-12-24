@@ -52,6 +52,20 @@ struct WlSnapshot {
     int        width, height;
 };
 
+struct PopupConfig {
+    uint32_t serial;
+    ui::Rect relative;
+};
+
+struct WlPopup {
+    int parent, root;  // Surface slots owned by this client, detached before slot reuse.
+    WlXdgPosState positioner;
+    bool dismissed, grabbed;
+    PopupConfig pending[16];
+    int count;
+    ui::Rect acknowledged, current, bounds;
+};
+
 struct WlSurface : WlSnapshot {
     bool       active;
     uint32_t   obj_id;
@@ -74,6 +88,8 @@ struct WlSurface : WlSnapshot {
     int32_t    scale;
     int        wid;
     WlXdgState xdg;
+    WlPopup    popup;
+    ui::Rect   next_geometry;
     char       title[48];
     char       app_id[48];
 };
@@ -101,6 +117,10 @@ struct WlClient {
     uint32_t next_offer;
     uint32_t  ptr_focus_surf;
     uint32_t  kbd_focus_surf;
+    uint32_t  button_serial, key_serial, grab_serial;
+    int       action_root;
+    int       popup_count, grab_count;
+    int       popup_order[kWlMaxClientSurfaces], grab_stack[kWlMaxClientSurfaces];
 
     struct Frame { uint32_t id; int16_t surface; bool committed; };
     Frame         frames[kWlMaxClientFrames];
@@ -117,6 +137,8 @@ struct WlServerState {
     uint32_t serial;
     int      ptr_client;
     int      ptr_surf;
+    bool     popup_dirty;
+    unsigned consumed_buttons;
     WlClient clients[kWlMaxClients];
 };
 
@@ -186,7 +208,18 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
 void wl_xdg_toplevel_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd, bool& need_compose) noexcept;
 void wl_xdg_positioner_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
 void wl_xdg_popup_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
-void wl_xdg_send_popup_configure(WlClient& c, WlSurface& s, const WlXdgPosState* pos) noexcept;
+void wl_popup_create(WlClient& c, WlSurface& s, WlMsgReader& rd) noexcept;
+void wl_popup_configure(WlClient& c, WlSurface& s, bool reactive = false) noexcept;
+bool wl_popup_ack(WlSurface& s, uint32_t serial) noexcept;
+void wl_popup_commit(WlClient& c, WlSurface& s) noexcept;
+void wl_popup_refresh() noexcept;
+void wl_popup_dismiss(WlClient& c, WlSurface& s, bool notify = true) noexcept;
+int wl_popup_hit(const WlClient& c, int root, int mx, int my, int& x, int& y) noexcept;
+void wl_popup_draw(int wid) noexcept;
+bool wl_popup_button(uint16_t kind, int mx, int my) noexcept;
+bool wl_popup_escape() noexcept;
+void wl_input_keyboard_focus(WlClient& c, uint32_t surface) noexcept;
+void wl_input_leave_tree(WlClient& c, const WlSurface& s) noexcept;
 void wl_xdg_after_flip() noexcept;
 void wl_xdg_teardown_client(int cidx) noexcept;
 void wl_xdg_send_toplevel_configure(WlClient& c, WlSurface& s, int32_t w, int32_t h,

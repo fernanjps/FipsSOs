@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.7.1 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
+ * FipSOs v10.8.0 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
  * Installs Alpine Firefox + font-dejavu into /mnt/ext2 (never initramfs.tar),
  * writes a software-WebRender user.js profile, and launches via `docker run --wayland`.
  */

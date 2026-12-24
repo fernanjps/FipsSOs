@@ -145,7 +145,7 @@ def exercise(q):
                   "Inicializacion detenida: registros de capacidad invalidos"):
         assert token in boot, token
     run = lambda cmd, token=None: cli.run_cli_cmd(q, cmd, token)
-    run("uname -a", "10.7.1-FipSOs")
+    run("uname -a", "10.8.0-FipSOs")
     run("cat /sys/devices/system/cpu/online", "0-7")
     mounts = run("cat /proc/mounts")
     for line in ("/mnt/nvme0 vfat ro", "/mnt/fat0 vfat ro", "/mnt/usb0 vfat rw",

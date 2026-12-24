@@ -306,15 +306,15 @@ void wl_shm_release_buffer(WlClient& c, WlSurface& s) noexcept {
 
 // The child origin is signed and client-controlled. Keep it wide until
 // intersection with the window, so even nested INT_MIN offsets are safe.
-static void draw_snapshot(const WlSnapshot& s, const ui::FloatingWindow& w,
+static void draw_snapshot(const WlSnapshot& s, const ui::Rect& w,
                           int64_t x, int64_t y) noexcept {
     if (x < w.w && y < w.h && x + s.width > 0 && y + s.height > 0) {
-        const int cx0 = w.x + 1 + static_cast<int>(x);
-        const int cy0 = w.y + 34 + static_cast<int>(y);
-        const int left = ui::max_i(0, ui::max_i(w.x + 1, ui::g_ui.clip.x));
-        const int top = ui::max_i(0, ui::max_i(w.y + 34, ui::g_ui.clip.y));
-        const int right = ui::min_i(w.x + w.w - 1, ui::min_i(ui::g_ui.screen_w, ui::g_ui.clip.x + ui::g_ui.clip.w));
-        const int bottom = ui::min_i(w.y + w.h - 1, ui::min_i(ui::g_ui.screen_h, ui::g_ui.clip.y + ui::g_ui.clip.h));
+        const int cx0 = w.x + static_cast<int>(x);
+        const int cy0 = w.y + static_cast<int>(y);
+        const int left = ui::max_i(0, ui::max_i(w.x, ui::g_ui.clip.x));
+        const int top = ui::max_i(0, ui::max_i(w.y, ui::g_ui.clip.y));
+        const int right = ui::min_i(w.x + w.w, ui::min_i(ui::g_ui.screen_w, ui::g_ui.clip.x + ui::g_ui.clip.w));
+        const int bottom = ui::min_i(w.y + w.h, ui::min_i(ui::g_ui.screen_h, ui::g_ui.clip.y + ui::g_ui.clip.h));
         const int x0 = ui::max_i(cx0, left), y0 = ui::max_i(cy0, top);
         const int x1 = ui::min_i(cx0 + s.width, right), y1 = ui::min_i(cy0 + s.height, bottom);
         if (x0 < x1 && y0 < y1) {
@@ -342,7 +342,7 @@ static void draw_snapshot(const WlSnapshot& s, const ui::FloatingWindow& w,
 
 }
 
-static void draw_tree(const WlClient& c, const WlSurface& s, const ui::FloatingWindow& w,
+static void draw_tree(const WlClient& c, const WlSurface& s, const ui::Rect& w,
                       int64_t x, int64_t y) noexcept {
     if (!s.pixels) return;
     constexpr int n = kWlMaxClientSurfaces;
@@ -358,6 +358,19 @@ static void draw_tree(const WlClient& c, const WlSurface& s, const ui::FloatingW
     }
 }
 
+// Draw independently of the toplevel's shadow rectangle: the only damaged
+// pixels may belong to a submenu entirely outside the decorated window.
+void wl_popup_draw(int wid) noexcept {
+    int ci, root;
+    if (!wl_find_wid(wid, ci, root)) return;
+    const auto& c = g_wl.clients[ci];
+    for (int i = 0; i < c.popup_count; ++i) {
+        const auto& s = c.surfaces[c.popup_order[i]];
+        if (s.popup.root == root && s.xdg.mapped && ui::rects_intersect(ui::g_ui.clip, s.popup.bounds))
+            draw_tree(c, s, s.popup.bounds, -s.geometry_x, -s.geometry_y);
+    }
+}
+
 void wl_server_draw_window(int wid, bool focused) noexcept {
     int cidx = -1, sidx = -1;
     if (!wl_find_wid(wid, cidx, sidx)) return;
@@ -366,7 +379,7 @@ void wl_server_draw_window(int wid, bool focused) noexcept {
     const ui::FloatingWindow& w = ui::g_ui.wins[wid];
     ui::draw_window_chrome(w, focused);
 
-    draw_tree(c, s, w, -s.geometry_x, -s.geometry_y);
+    draw_tree(c, s, {w.x + 1, w.y + 34, w.w - 2, w.h - 35}, -s.geometry_x, -s.geometry_y);
     const ui::UiThemePalette& pal = ui::current_theme();
     ui::stroke_round_rect(w.x, w.y, w.w, w.h, 10, focused ? pal.win_border_focused : pal.win_border_unfocused);
     if (ui::g_ui.resizing_win == wid && ui::g_ui.resize_preview_w > 0 && ui::g_ui.resize_preview_h > 0) {

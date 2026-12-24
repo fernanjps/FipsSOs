@@ -11,14 +11,57 @@ void wl_compute_max_client_dims(int screen_w, int screen_h, int& out_w, int& out
     out_h = ui::clamp_i(avail_h, 200, kWlMaxBufferDim);
 }
 
-void wl_compute_popup_rect(const WlXdgPosState& pos, int32_t& out_x, int32_t& out_y,
-                           int32_t& out_w, int32_t& out_h) noexcept {
-    out_w = (pos.width > 0 && pos.width <= kWlMaxBufferDim) ? pos.width : 200;
-    out_h = (pos.height > 0 && pos.height <= kWlMaxBufferDim) ? pos.height : 120;
-    out_x = pos.anchor_x + pos.off_x;
-    out_y = pos.anchor_y + pos.anchor_h + pos.off_y;
-    if (out_x < 0) out_x = 0;
-    if (out_y < 0) out_y = 0;
+namespace {
+// Work in signed 64-bit coordinates through placement and constraint resolution.
+// axis=1 for X and 2 for Y, matching the pairs of xdg_positioner flag bits.
+int place_axis(int origin, int start, int span, int offset, int anchor, int gravity,
+               uint32_t flags, unsigned axis, int limit, int& size) noexcept {
+    const int64_t base = static_cast<int64_t>(origin) + start + offset;
+    auto position = [&](int a, int g) {
+        return base + (a < 0 ? 0 : a > 0 ? span : span / 2)
+                    - (g < 0 ? size : g > 0 ? 0 : size / 2);
+    };
+    auto fits = [&](int64_t x) { return x >= 0 && x + size <= limit; };
+    int64_t x = position(anchor, gravity);
+    if (!fits(x) && (flags & (axis << 2))) {
+        const int64_t flipped = position(-anchor, -gravity);
+        if (fits(flipped)) x = flipped;
+    }
+    if (!fits(x) && (flags & axis)) {
+        x = x < 0 ? 0 : ui::max_i(0, limit - size);
+    }
+    if (!fits(x) && (flags & (axis << 4)) && x < limit && x + size > 0) {
+        const int64_t end = x + size;
+        if (x < 0) x = 0;
+        size = static_cast<int>((end > limit ? limit : end) - x);
+    }
+    // Keep even oversized menus and clients omitting adjustment hints reachable.
+    size = ui::clamp_i(size, 1, ui::min_i(limit, kWlMaxBufferDim));
+    if (x < 0) x = 0;
+    if (x > limit - size) x = limit - size;
+    return static_cast<int>(x) - origin;
+}
+
+const WlXdgPosState* positioner(WlClient& c, uint32_t id) noexcept {
+    const auto* obj = wl_find_obj(c, id);
+    if (!obj || obj->kind != WlObjKind::XdgPositioner ||
+        obj->slot < 0 || obj->slot >= kWlMaxClientPositioners) return nullptr;
+    const auto& p = c.positioners[obj->slot];
+    return p.active && p.width && p.height && p.anchor_w && p.anchor_h ? &p : nullptr;
+}
+} // namespace
+
+void wl_compute_popup_rect(const WlXdgPosState& p, int& x, int& y, int& w, int& h,
+                           int parent_x, int parent_y, int screen_w, int work_h) noexcept {
+    // none, top, bottom, left, right, top_left, bottom_left, top_right, bottom_right
+    constexpr int dx[] = {0, 0, 0,-1, 1,-1,-1, 1, 1};
+    constexpr int dy[] = {0,-1, 1, 0, 0,-1, 1,-1, 1};
+    w = p.width;
+    h = p.height;
+    x = place_axis(parent_x, p.anchor_x, p.anchor_w, p.off_x, dx[p.anchor], dx[p.gravity],
+                   p.constraint_adj, 1, screen_w, w);
+    y = place_axis(parent_y, p.anchor_y, p.anchor_h, p.off_y, dy[p.anchor], dy[p.gravity],
+                   p.constraint_adj, 2, work_h, h);
 }
 
 void wl_xdg_send_toplevel_configure(WlClient& c, WlSurface& s, int32_t w, int32_t h,
@@ -48,6 +91,7 @@ void wl_xdg_send_toplevel_configure(WlClient& c, WlSurface& s, int32_t w, int32_
 
 void wl_xdg_send_close(WlClient& c, WlSurface& s) noexcept {
     if (s.xdg_toplevel_id == 0U) return;
+    wl_popup_dismiss(c, s);
     s.close_sent = true;
     WlMsgBuilder b{};
     b.begin(s.xdg_toplevel_id, XDG_TOPLEVEL_EV_CLOSE);
@@ -55,27 +99,50 @@ void wl_xdg_send_close(WlClient& c, WlSurface& s) noexcept {
     (void)wl_client_flush(c);
 }
 
-void wl_xdg_send_popup_configure(WlClient& c, WlSurface& s, const WlXdgPosState* pos) noexcept {
-    if (s.xdg_popup_id == 0U || s.xdg_surface_id == 0U) return;
-    int32_t x = 0, y = 0, w = 200, h = 120;
-    if (pos != nullptr) {
-        wl_compute_popup_rect(*pos, x, y, w, h);
+void wl_popup_create(WlClient& c, WlSurface& s, WlMsgReader& rd) noexcept {
+    uint32_t id, parent, pos_id;
+    if (!rd.read_u32(id) || !rd.read_u32(parent) || !rd.read_u32(pos_id) || !rd.at_end()) {
+        wl_send_error(c, s.xdg_surface_id, WL_ERR_INVALID_METHOD, "malformed get_popup");
+        return;
     }
-    const uint32_t serial = wl_next_serial();
-    s.xdg.configure_sent = true;
-    s.xdg.last_configure_serial = serial;
-
-    WlMsgBuilder b{};
-    b.begin(s.xdg_popup_id, XDG_POPUP_EV_CONFIGURE);
-    b.put_i32(x);
-    b.put_i32(y);
-    b.put_i32(w);
-    b.put_i32(h);
-    (void)wl_client_queue_msg(c, b);
-
-    b.begin(s.xdg_surface_id, XDG_SURFACE_EV_CONFIGURE);
-    b.put_u32(serial);
-    (void)wl_client_queue_msg(c, b);
+    const auto* po = wl_find_obj(c, parent);
+    const auto* pos = positioner(c, pos_id);
+    if (s.xdg.has_toplevel || s.xdg.has_popup || !pos || !po || po->kind != WlObjKind::XdgSurface ||
+        po->slot < 0 || po->slot >= kWlMaxClientSurfaces) {
+        wl_send_error(c, s.xdg_surface_id, WL_ERR_INVALID_OBJECT, "invalid popup role, parent or positioner");
+        return;
+    }
+    auto& ps = c.surfaces[po->slot];
+    const bool closing = ps.close_sent || (ps.xdg.has_popup && ps.popup.dismissed);
+    if (!ps.active || ps.xdg_surface_id != parent || (!ps.xdg.mapped && !closing) ||
+        (!ps.xdg.has_toplevel && !ps.xdg.has_popup)) {
+        wl_send_error(c, s.xdg_surface_id, WL_ERR_INVALID_OBJECT, "unmapped popup parent");
+        return;
+    }
+    const int slot = static_cast<int>(&s - c.surfaces);
+    const auto* xs = wl_find_obj(c, s.xdg_surface_id);
+    if (!xs || !wl_add_obj(c, id, WlObjKind::XdgPopup, xs->version, static_cast<int16_t>(slot))) {
+        wl_send_error(c, WL_DISPLAY_ID, WL_ERR_INVALID_OBJECT, "duplicate popup id");
+        return;
+    }
+    s.xdg_popup_id = id;
+    s.xdg.has_popup = true;
+    s.popup = {};
+    if (closing) {
+        // A submenu request can cross the parent's popup_done on the wire.
+        // Keep only the inert role for the client's subsequent destroy.
+        s.popup.dismissed = true;
+        s.popup.root = s.popup.parent = -1;
+        WlMsgBuilder done{};
+        done.begin(id, XDG_POPUP_EV_POPUP_DONE);
+        (void)wl_client_queue_msg(c, done);
+        return;
+    }
+    s.popup.parent = po->slot;
+    s.popup.root = ps.xdg.has_popup ? ps.popup.root : po->slot;
+    s.popup.positioner = *pos; // GTK may destroy the positioner immediately.
+    c.popup_order[c.popup_count++] = slot;
+    wl_popup_configure(c, s);
 }
 
 void wl_xdg_base_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept {
@@ -150,6 +217,10 @@ void wl_xdg_positioner_handle_request(int cidx, const WlObject& obj, uint16_t op
     }
     WlXdgPosState& pos = c.positioners[obj.slot];
 
+    if (op >= XDG_POSITIONER_SET_REACTIVE && obj.version < 3) {
+        wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "positioner requires v3");
+        return;
+    }
     switch (op) {
         case XDG_POSITIONER_DESTROY:
             if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad positioner destroy"); return; }
@@ -169,7 +240,7 @@ void wl_xdg_positioner_handle_request(int cidx, const WlObject& obj, uint16_t op
         case XDG_POSITIONER_SET_ANCHOR_RECT: {
             int32_t x = 0, y = 0, w = 0, h = 0;
             if (!rd.read_i32(x) || !rd.read_i32(y) || !rd.read_i32(w) || !rd.read_i32(h) ||
-                !rd.at_end() || w < 0 || h < 0) {
+                !rd.at_end() || w <= 0 || h <= 0) {
                 wl_send_error(c, obj.id, 0U, "invalid anchor rect");
                 return;
             }
@@ -199,7 +270,7 @@ void wl_xdg_positioner_handle_request(int cidx, const WlObject& obj, uint16_t op
         }
         case XDG_POSITIONER_SET_CONSTRAINT_ADJ: {
             uint32_t adj = 0U;
-            if (!rd.read_u32(adj) || !rd.at_end()) {
+            if (!rd.read_u32(adj) || !rd.at_end() || adj > 63U) {
                 wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad constraint adjustment");
                 return;
             }
@@ -218,10 +289,11 @@ void wl_xdg_positioner_handle_request(int cidx, const WlObject& obj, uint16_t op
         }
         case XDG_POSITIONER_SET_REACTIVE:
             if (!rd.at_end()) wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad set_reactive");
+            else pos.reactive = true;
             return;
         case XDG_POSITIONER_SET_PARENT_SIZE: {
             int32_t pw = 0, ph = 0;
-            if (!rd.read_i32(pw) || !rd.read_i32(ph) || !rd.at_end()) {
+            if (!rd.read_i32(pw) || !rd.read_i32(ph) || !rd.at_end() || pw <= 0 || ph <= 0) {
                 wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad set_parent_size");
             }
             return;
@@ -241,45 +313,59 @@ void wl_xdg_positioner_handle_request(int cidx, const WlObject& obj, uint16_t op
 
 void wl_xdg_popup_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept {
     WlClient& c = g_wl.clients[cidx];
-    WlSurface* surf = (obj.slot >= 0 && obj.slot < kWlMaxClientSurfaces && c.surfaces[obj.slot].active)
-        ? &c.surfaces[obj.slot]
-        : nullptr;
-
-    if (op == XDG_POPUP_DESTROY) {
-        if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad popup destroy"); return; }
-        if (surf != nullptr && surf->xdg_popup_id == obj.id) {
-            surf->xdg_popup_id = 0U;
-            surf->xdg.has_popup = false;
-        }
+    if (obj.slot < 0 || obj.slot >= kWlMaxClientSurfaces || !c.surfaces[obj.slot].active ||
+        c.surfaces[obj.slot].xdg_popup_id != obj.id) {
+        wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "stale popup");
+        return;
+    }
+    auto& s = c.surfaces[obj.slot];
+    if (op == XDG_POPUP_DESTROY && rd.at_end()) {
+        wl_popup_dismiss(c, s, false);
+        s.xdg_popup_id = 0;
+        s.xdg = {};
+        s.xdg.has_xdg_surface = true;
         wl_remove_obj(c, obj.id, true);
         return;
     }
     if (op == XDG_POPUP_GRAB) {
-        uint32_t seat = 0U, ser = 0U;
-        if (!rd.read_u32(seat) || !rd.read_u32(ser) || !rd.at_end() || !wl_is_obj(c, seat, WlObjKind::Seat)) {
-            wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad popup grab");
+        uint32_t seat, serial;
+        if (!rd.read_u32(seat) || !rd.read_u32(serial) || !rd.at_end() ||
+            !wl_is_obj(c, seat, WlObjKind::Seat) || s.xdg.mapped || s.popup.grabbed) {
+            wl_send_error(c, obj.id, 0, "invalid popup grab");
+            return;
         }
+        if (s.popup.dismissed) return;
+        const auto& root = c.surfaces[s.popup.root];
+        const int expected = c.grab_count ? c.grab_stack[c.grab_count - 1] : s.popup.root;
+        if (s.popup.parent != expected || c.action_root != s.popup.root || !serial ||
+            (serial != c.button_serial && serial != c.key_serial && serial != c.grab_serial) ||
+            root.wid != ui::g_ui.z_order[ui::CompositorState::kWinCount - 1]) {
+            wl_popup_dismiss(c, s);
+            return;
+        }
+        if (!c.grab_count) c.grab_serial = serial;
+        c.grab_stack[c.grab_count++] = obj.slot;
+        s.popup.grabbed = true;
         return;
     }
-    if (op == XDG_POPUP_REPOSITION) {
-        uint32_t pos_id = 0U, token = 0U;
+    if (op == XDG_POPUP_REPOSITION && obj.version >= 3) {
+        uint32_t pos_id, token;
         if (!rd.read_u32(pos_id) || !rd.read_u32(token) || !rd.at_end()) {
             wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad popup reposition");
             return;
         }
-        const WlObject* po = wl_find_obj(c, pos_id);
-        if (po == nullptr || po->kind != WlObjKind::XdgPositioner ||
-            po->slot < 0 || po->slot >= kWlMaxClientPositioners || !c.positioners[po->slot].active) {
+        if (s.popup.dismissed) return;
+        const auto* pos = positioner(c, pos_id);
+        if (!pos) {
             wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "invalid positioner for reposition");
             return;
         }
-        WlMsgBuilder rb{};
-        rb.begin(obj.id, XDG_POPUP_EV_REPOSITIONED);
-        rb.put_u32(token);
-        (void)wl_client_queue_msg(c, rb);
-        if (surf != nullptr) {
-            wl_xdg_send_popup_configure(c, *surf, &c.positioners[po->slot]);
-        }
+        s.popup.positioner = *pos;
+        WlMsgBuilder b{};
+        b.begin(obj.id, XDG_POPUP_EV_REPOSITIONED);
+        b.put_u32(token);
+        (void)wl_client_queue_msg(c, b);
+        wl_popup_configure(c, s);
         return;
     }
     wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "unknown xdg_popup opcode");

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.1.1 End-to-End Wayland Compositor & Container `--wayland` Verification Suite:
+FipSOs v10.8.0 End-to-End Wayland Compositor & Container `--wayland` Verification Suite:
   1. Stages an Alpine v3.24 ext2 NVMe image with `wayland-libs-client`, a tiny real
      `libwayland-client.so.0` dynamic musl test client (`wl_display_connect(NULL)` +
      `wl_display_roundtrip`), and `/bin/v101_wayland_client_probe.elf`.
-  2. Boots QEMU SMP (`PROFILE=release`), verifies `uname -r >= (10, 1, 1)` (`10.1.1-FipSOs`),
+  2. Boots QEMU SMP (`PROFILE=release`), verifies `uname -r >= (10, 8, 0)`,
      and records baseline `UsedFr` and `QuarantinedFr == 0`.
   3. Launches `gui` compositor (`desktop_ui.elf`), verifies `/run/user/0/wayland-0` active.
   4. Runs `/bin/v101_wayland_client_probe.elf` in interactive mode:
@@ -13,7 +13,8 @@ FipSOs v10.1.1 End-to-End Wayland Compositor & Container `--wayland` Verificatio
      - Captures `shot_v101_wayland_phase1.png` and verifies vivid rendered pixels + Split Dock.
      - Sends real mouse click (`BTN_LEFT=0x110`) and key `'a'` (`evdev=30`), verifies
        `INPUT_VERIFIED`, captures `shot_v101_wayland_phase2.png` (gold/emerald updated frame),
-       clicks window `x` button and verifies `xdg_toplevel::close` -> `GOT_CLOSE` + `CLEAN_EXIT`.
+       opens overlapping popups, clicks the submenu outside the window, checks Escape and repaint,
+       then clicks the window close button and checks `GOT_CLOSE` and `CLEAN_EXIT`.
   5. Verifies `--bad-wire` defensive rejection (`wl_display::error` + clean disconnect) and
      `--hold-kill` abrupt `SIGKILL` (`Super+K`) cleanup without crashing compositor.
   6. Tests Alpine container isolation & `--wayland` bridge:
@@ -47,7 +48,7 @@ import test_v88_git_posix_compat as v88
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 LOG_PREFIX = os.environ.get("FIPSOS_V101_LOG_PREFIX", "v101")
-MIN_VERSION = (10, 1, 1)
+MIN_VERSION = (10, 8, 0)
 
 SATA_IMG = os.path.join(BUILD_DIR, "test_v101_sata.img")
 NVME_IMG = os.path.join(BUILD_DIR, "test_v101_nvme.img")
@@ -246,7 +247,7 @@ def run_term_cmd(qmp: base.QmpClient, cmd: str, needle: str, timeout: float = 25
 
 
 def main() -> int:
-    print("=== FipSOs v10.1 Wayland Compositor & Container --wayland E2E Suite ===")
+    print("=== FipSOs v10.8.0 Wayland Compositor & Container --wayland E2E Suite ===")
     assert os.path.exists(base.ISO_PATH), f"Missing {base.ISO_PATH}"
     v72.ARTIFACT_DIR = BUILD_DIR
     v73.ARTIFACT_DIR = BUILD_DIR
@@ -356,6 +357,31 @@ def main() -> int:
         assert has_gold and has_emerald, f"Phase 2 updated frame pixels missing! colors={list(cols_p2)[:12]}"
         print("[PASS] Wayland pointer + keyboard input verified & Phase 2 frame (gold + emerald) rendered")
 
+        # A right click opens a menu at (457,222) and a submenu at (557,250).
+        # Their overlap and most of the submenu are outside the toplevel.
+        off_popup = len(base.read_serial())
+        for down in (True, False):
+            qmp.cmd("input-send-event", {"events": [
+                {"type": "btn", "data": {"button": "right", "down": down}}]})
+            time.sleep(0.18)
+        assert base.wait_for_serial("[v108_wl] POPUPS_MAPPED", timeout=12, offset=off_popup)[0]
+        _, _, menus = dump_rgb(qmp, "shot_v108_popups", ppm_files, save_png=True)
+
+        def pixel(image, x, y):
+            i = (y * w + x) * 3
+            return image[i:i + 3]
+
+        probes = [(490, 235), (534, 280), (578, 280), (624, 284)]
+        assert [pixel(menus, *p) for p in probes] == [bytes.fromhex("e05a14")] * 2 + [
+            bytes.fromhex("612cd6")] * 2
+        left_click_at(qmp, 593, 279)
+        assert base.wait_for_serial("[v108_wl] SUBMENU_CLICK", timeout=10, offset=off_popup)[0]
+        qmp.send_key("esc")
+        assert base.wait_for_serial("[v108_wl] POPUPS_CLOSED", timeout=10, offset=off_popup)[0]
+        _, _, restored = dump_rgb(qmp, "shot_v108_restored", ppm_files)
+        assert all(pixel(restored, *p) == pixel(rgb_p2, *p) for p in probes)
+        print("[PASS] Nested popup Z order, submenu click outside the frame, Escape, reverse done and repaint")
+
         # Click window close button (x) at (wx + w - 18, wy + 16) = (196 + 322 - 18, 88 + 16) = (500, 104)
         off_cls = len(base.read_serial())
         left_click_at(qmp, 500, 104)
@@ -431,6 +457,12 @@ def main() -> int:
         print("[PASS] Strict zero physical frame leak (UsedFr delta = +0 frames, QuarantinedFr = 0, TlbTimeouts = 0)")
         v73.run_cli_cmd(qmp, "rm /dev/shm/host_canary /run/user/0/host_canary", "fipsos:/#")
 
+        # The default ISO is Live RO. Dedicated writable QA media are
+        # explicitly selected through FIPSOS_ISO_PATH for other regressions.
+        if "FIPSOS_ISO_PATH" not in os.environ:
+            from test_v106_baremetal_readiness import no_internal_writes
+            no_internal_writes(qmp, ("satadisk", "nvmedisk"))
+
         full_log = base.strip_ansi(base.read_serial())
         assert (
             "UNRECOVERABLE RING 0 EXCEPTION" not in full_log
@@ -452,7 +484,7 @@ def main() -> int:
                 except OSError:
                     pass
 
-    print("=== ALL FipSOs v10.1 WAYLAND COMPOSITOR & CONTAINER TESTS PASSED ===")
+    print("=== ALL FipSOs v10.8.0 WAYLAND COMPOSITOR & CONTAINER TESTS PASSED ===")
     return 0
 
 

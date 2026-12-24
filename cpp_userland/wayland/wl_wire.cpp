@@ -192,7 +192,7 @@ bool wl_xdg_ack_configure(WlXdgState& st, uint32_t serial) noexcept {
 }
 
 bool wl_xdg_commit_buffer(WlXdgState& st, bool has_buffer) noexcept {
-    if (!st.has_toplevel) return false;
+    if (!st.has_toplevel && !st.has_popup) return false;
     if (!has_buffer) {
         st.mapped = false;
         return true;

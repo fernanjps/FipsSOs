@@ -137,7 +137,7 @@ def main():
             assert "BOOT_MODE=LIVE" in log
             assert re.search(r"USB Ethernet activo: (rndis|cdc-ecm)", log)
             assert "DHCPACK confirmado: IP=10.0.2.15" in log and "FALLBACK_STATIC" not in log
-            cli.run_cli_cmd(q, "uname -a", "10.7.1-FipSOs")
+            cli.run_cli_cmd(q, "uname -a", "10.8.0-FipSOs")
             cli.run_cli_cmd(q, "cat /sys/devices/system/cpu/online", "0-3")
             cli.run_cli_cmd(q, "cat /proc/mounts", "/dev/nvme0n1p2 /mnt/ext2 ext2 ro")
             cli.run_cli_cmd(q, "/bin/fips_firefox --setup", "solo lectura")

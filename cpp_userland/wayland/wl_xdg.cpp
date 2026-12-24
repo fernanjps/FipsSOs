@@ -101,6 +101,7 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
         case WL_SURFACE_DESTROY:
             if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad destroy"); return; }
             if (s.wid >= ui::CompositorState::kNativeWinCount) {
+                wl_popup_dismiss(c, s);
                 unmap_surface_window(s);
                 need_compose = true;
             }
@@ -216,6 +217,19 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                 if (c.frames[i].surface == obj.slot) c.frames[i].committed = true;
             const bool synced = wl_sub_synced(c, s);
             wl_commit_input(c, s, synced, need_compose);
+            if (s.next_geometry.w > 0) {
+                s.geometry_x = s.next_geometry.x;
+                s.geometry_y = s.next_geometry.y;
+                s.geometry_w = s.next_geometry.w;
+                s.geometry_h = s.next_geometry.h;
+                s.next_geometry = {};
+                s.pending_damage = true;
+            }
+            if (s.xdg.has_popup) {
+                wl_popup_commit(c, s);
+                s.pending_damage = false;
+                return;
+            }
             if (s.has_pending_buf) {
                 wl_shm_release_buffer(c, s);
                 const int16_t nb = s.pending_buf_idx;
@@ -233,6 +247,7 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                     s.cached = synced;
                     if (!synced) need_compose = true;
                 } else if (nb < 0) {
+                    if (s.xdg.has_toplevel) wl_popup_dismiss(c, s);
                     wl_shm_drop_snapshot(s);
                     s.cur_buf_idx = -1;
                     (void)wl_xdg_commit_buffer(s.xdg, false);
@@ -336,7 +351,9 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
         }
         unmap_surface_window(s);
         s.xdg_surface_id = 0U;
-        s.xdg.has_xdg_surface = false;
+        s.xdg = {};
+        s.next_geometry = {};
+        s.geometry_x = s.geometry_y = s.geometry_w = s.geometry_h = 0;
         wl_remove_obj(c, obj.id, true);
         return;
     }
@@ -360,32 +377,7 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
         return;
     }
     if (op == XDG_SURFACE_GET_POPUP) {
-        uint32_t pid = 0U, parent = 0U, pos_id = 0U;
-        if (!rd.read_u32(pid) || !rd.read_u32(parent) || !rd.read_u32(pos_id) || !rd.at_end()) {
-            wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed get_popup");
-            return;
-        }
-        if (s.xdg.has_toplevel || s.xdg.has_popup) {
-            wl_send_error(c, obj.id, 1U, "xdg_surface already has role");
-            return;
-        }
-        const WlObject* po = wl_find_obj(c, pos_id);
-        if (po == nullptr || po->kind != WlObjKind::XdgPositioner ||
-            po->slot < 0 || po->slot >= kWlMaxClientPositioners || !c.positioners[po->slot].active) {
-            wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "invalid positioner for get_popup");
-            return;
-        }
-        if (parent != 0U && !wl_is_obj(c, parent, WlObjKind::XdgSurface)) {
-            wl_send_error(c, obj.id, WL_ERR_INVALID_OBJECT, "invalid parent for get_popup");
-            return;
-        }
-        if (!wl_add_obj(c, pid, WlObjKind::XdgPopup, obj.version, obj.slot)) {
-            wl_send_error(c, WL_DISPLAY_ID, WL_ERR_INVALID_OBJECT, "duplicate popup id");
-            return;
-        }
-        s.xdg_popup_id = pid;
-        s.xdg.has_popup = true;
-        wl_xdg_send_popup_configure(c, s, &c.positioners[po->slot]);
+        wl_popup_create(c, s, rd);
         return;
     }
     if (op == XDG_SURFACE_SET_GEOMETRY) {
@@ -393,10 +385,7 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
         if (!rd.read_i32(x) || !rd.read_i32(y) || !rd.read_i32(w) || !rd.read_i32(h) || !rd.at_end() || w <= 0 || h <= 0) {
             wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "invalid window geometry");
         } else {
-            s.geometry_x = ui::clamp_i(x, 0, 256);
-            s.geometry_y = ui::clamp_i(y, 0, 256);
-            s.geometry_w = w;
-            s.geometry_h = h;
+            s.next_geometry = {ui::clamp_i(x, 0, 256), ui::clamp_i(y, 0, 256), w, h};
         }
         return;
     }
@@ -406,7 +395,7 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
             wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed ack_configure");
             return;
         }
-        if (!wl_xdg_ack_configure(s.xdg, serial)) {
+        if (!(s.xdg.has_popup ? wl_popup_ack(s, serial) : wl_xdg_ack_configure(s.xdg, serial))) {
             wl_send_error(c, obj.id, 3U, "invalid configure serial");
         }
         return;
@@ -427,9 +416,11 @@ void wl_xdg_toplevel_handle_request(int cidx, const WlObject& obj, uint16_t op,
         case XDG_TOPLEVEL_DESTROY:
             if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad toplevel destroy"); return; }
             if (s.wid >= ui::CompositorState::kNativeWinCount) {
+                wl_popup_dismiss(c, s);
                 unmap_surface_window(s);
                 need_compose = true;
             }
+            s.close_sent = false;
             s.xdg_toplevel_id = 0U;
             s.xdg.has_toplevel = false;
             wl_remove_obj(c, obj.id, true);

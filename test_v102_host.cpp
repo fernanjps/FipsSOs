@@ -134,8 +134,9 @@ static void test_positioner_popup_maximize_and_wheel() {
         assert(rd.read_i32(cw) && rd.read_i32(ch));
         assert(cw == (maximize ? 1262 : 960) && ch == (maximize ? 687 : 620));
     }
-    c.surfaces[0].wid = -1;
-    ui::g_ui.ext_owner[0] = 0;
+    c.surfaces[0].xdg.mapped = true;
+    ui::g_ui.wins[main_wid] = ui::FloatingWindow{main_wid, 100, 50, 962, 655, true, false, 0, "FF", 0};
+    ui::g_ui.z_order[ui::CompositorState::kWinCount - 1] = main_wid;
 
     /* Create positioner (20), configure it, create popup surface (21) -> xdg_surface (22) -> xdg_popup (23) */
     uint32_t req_pos[] = {0, 0, 20};
@@ -149,6 +150,12 @@ static void test_positioner_popup_maximize_and_wheel() {
     uint32_t pos_anc[] = {0, 0, 10, 20, 40, 30};
     rd.init(reinterpret_cast<uint8_t*>(pos_anc), sizeof(pos_anc));
     wl_xdg_positioner_handle_request(0, pos_obj, XDG_POSITIONER_SET_ANCHOR_RECT, rd);
+    uint32_t edge[] = {0, 0, 6}; // bottom_left anchor, bottom_right gravity
+    rd.init(reinterpret_cast<uint8_t*>(edge), sizeof(edge));
+    wl_xdg_positioner_handle_request(0, pos_obj, XDG_POSITIONER_SET_ANCHOR, rd);
+    edge[2] = 8;
+    rd.init(reinterpret_cast<uint8_t*>(edge), sizeof(edge));
+    wl_xdg_positioner_handle_request(0, pos_obj, XDG_POSITIONER_SET_GRAVITY, rd);
     uint32_t pos_off[] = {0, 0, 5, 4};
     rd.init(reinterpret_cast<uint8_t*>(pos_off), sizeof(pos_off));
     wl_xdg_positioner_handle_request(0, pos_obj, XDG_POSITIONER_SET_OFFSET, rd);
@@ -176,9 +183,11 @@ static void test_positioner_popup_maximize_and_wheel() {
     assert(px == 15 && py == 54 && pw == 240 && ph == 160);
 
     /* Popup grab + reposition + destroy cleanly */
-    uint32_t grab_req[] = {0, 0, 4, 1};
+    c.button_serial = wl_next_serial();
+    uint32_t grab_req[] = {0, 0, 4, c.button_serial};
     rd.init(reinterpret_cast<uint8_t*>(grab_req), sizeof(grab_req));
     wl_xdg_popup_handle_request(0, *wl_find_obj(c, 23U), XDG_POPUP_GRAB, rd);
+    assert(c.grab_count == 1);
     uint32_t rep_req[] = {0, 0, 20, 77};
     rd.init(reinterpret_cast<uint8_t*>(rep_req), sizeof(rep_req));
     wl_xdg_popup_handle_request(0, *wl_find_obj(c, 23U), XDG_POPUP_REPOSITION, rd);

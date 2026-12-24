@@ -10,6 +10,7 @@
 
 extern void wl_host_stream(int, int, int, int);
 extern void wl_host_input(void);
+extern void wl_host_popups(void);
 extern void wl_host_resize(int);
 extern void wl_host_destroy_attached(int);
 extern const char *wl_host_keymap(void);
@@ -187,9 +188,10 @@ int main(void) {
     wl_host_resize(pool);
     close(pair[0]);
     close(pair[1]);
+    wl_host_popups();
     test_wire_framing();
     test_shm_bounds_and_resize();
     test_xdg_and_xkb();
-    puts("[PASS] test_v101_host (Wayland wire + SHM bounds + XDG FSM + XKB keymap)");
+    puts("[PASS] test_v101_host (Wayland wire + SHM bounds + XDG FSM + XKB keymap + nested popup grabs)");
     return 0;
 }

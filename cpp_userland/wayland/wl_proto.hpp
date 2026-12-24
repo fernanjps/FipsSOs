@@ -275,6 +275,7 @@ struct WlXdgPosState {
     uint32_t anchor;
     uint32_t gravity;
     uint32_t constraint_adj;
+    bool     reactive;
 };
 
 struct WlXdgState {
@@ -308,6 +309,7 @@ bool wl_xdg_ack_configure(WlXdgState& st, uint32_t serial) noexcept;
 bool wl_xdg_commit_buffer(WlXdgState& st, bool has_buffer) noexcept;
 void wl_compute_max_client_dims(int screen_w, int screen_h, int& out_w, int& out_h) noexcept;
 void wl_compute_popup_rect(const WlXdgPosState& pos, int32_t& out_x, int32_t& out_y,
-                           int32_t& out_w, int32_t& out_h) noexcept;
+                           int32_t& out_w, int32_t& out_h, int parent_x, int parent_y,
+                           int screen_w, int work_h) noexcept;
 
 } // namespace fipsos::wl

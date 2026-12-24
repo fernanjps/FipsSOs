@@ -80,6 +80,7 @@ typedef struct {
     int      got_error;
     uint32_t last_err_code;
     int      sync_hit[32];
+    uint32_t focus, px, py, right, selected, configured, popup_serial, done;
 } WlProbe;
 
 static void put32(uint8_t *p, uint32_t v) {
@@ -163,7 +164,12 @@ static int pop_fd(WlProbe *p) {
     return fd;
 }
 
+static int wl_pump(WlProbe *, int);
+static int wl_roundtrip(WlProbe *, uint32_t);
+#include "v108_wayland_popup.h"
+
 static void handle_event(WlProbe *p, uint32_t id, uint16_t op, const uint8_t *pay, uint32_t plen) {
+    if (id == ID_POINTER || id >= MENU) popup_event(p, id, op, pay, plen);
     if (id == ID_DISPLAY && op == 0U && plen >= 8U) {
         p->got_error = 1;
         p->last_err_code = get32(pay + 4);
@@ -565,6 +571,7 @@ int main(int argc, char **argv) {
         }
         printf("[v101_wl] INPUT_VERIFIED btn=0x%x key=%u\n", p.last_btn, p.last_key);
         fflush(stdout);
+        if (popup_session(&p, pixels)) return 1;
         for (int i = 0; i < 80 && !p.got_close; ++i) {
             if (wl_pump(&p, 100) < 0) break;
         }

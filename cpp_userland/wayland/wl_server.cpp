@@ -341,6 +341,7 @@ void wl_disconnect_client(int cidx, const char* reason) noexcept {
     if (!c.active) return;
 
     const uint64_t pid = c.peer_pid;
+    c.disconnecting = true;
     wl_data_disconnect(c);
     wl_input_on_client_teardown(cidx);
     wl_xdg_teardown_client(cidx);
@@ -476,6 +477,12 @@ bool wl_server_poll() noexcept {
         }
     }
 
+    wl_popup_refresh();
+    if (g_wl.popup_dirty && !need_compose) {
+        wl_server_update_pointer_hover(ui::g_ui.mouse_x, ui::g_ui.mouse_y, false);
+        ui::flush_dirty_regions();
+    }
+    g_wl.popup_dirty = false;
     if (need_compose) {
         // A mapped surface can change the pointer target without mouse motion.
         wl_server_update_pointer_hover(ui::g_ui.mouse_x, ui::g_ui.mouse_y, false);

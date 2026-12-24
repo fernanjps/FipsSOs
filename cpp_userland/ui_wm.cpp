@@ -189,6 +189,7 @@ void compose_region_to_backbuf(int rx, int ry, int rw, int rh) noexcept {
                 if (rects_intersect(g_ui.clip, wbounds)) {
                     draw_floating_window(wid, wid == top_id && !g_ui.start_open && !g_ui.quick_menu_open && !g_ui.tray_open);
                 }
+                if (wl::wl_server_owns_wid(wid)) wl::wl_popup_draw(wid);
             }
         }
         if (g_ui.start_open)      draw_start_menu();
@@ -536,7 +537,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v10.7.1 (Super=Inicio | 1-8 | Q TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v10.8.0 (Super=Inicio | 1-8 | Q TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;

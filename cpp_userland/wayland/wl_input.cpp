@@ -106,7 +106,7 @@ void ensure_pointer_enter(int cidx, int sidx, int rx, int ry) noexcept {
     g_wl.ptr_surf    = sidx;
 }
 
-void send_keyboard_enter(WlClient& c, uint32_t surf_id) noexcept {
+void send_keyboard_enter(WlClient& c, uint32_t surf_id, bool offer = true) noexcept {
     if (c.keyboard_id == 0U || surf_id == 0U) return;
     if (c.kbd_focus_surf == surf_id) return;
     const uint32_t ser = wl_next_serial();
@@ -125,7 +125,7 @@ void send_keyboard_enter(WlClient& c, uint32_t surf_id) noexcept {
     b.put_u32(0U);
     queue_seat_event(c, b);
     c.kbd_focus_surf = surf_id;
-    wl_data_focus(c);
+    if (offer) wl_data_focus(c);
 }
 
 } // namespace
@@ -141,6 +141,8 @@ void wl_seat_send_announce(WlClient& c, uint32_t seat_id, uint8_t ver) noexcept 
         (void)wl_client_queue_msg(c, b);
     }
 }
+
+static uint32_t keyboard_target(const WlClient& c, int root) noexcept;
 
 void wl_seat_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept {
     WlClient& c = g_wl.clients[cidx];
@@ -204,7 +206,7 @@ void wl_seat_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgRea
         const int top_w = ui::g_ui.z_order[ui::CompositorState::kWinCount - 1];
         int fc = -1, fs = -1;
         if (wl_find_wid(top_w, fc, fs) && fc == cidx && ui::g_ui.wins[top_w].open) {
-            send_keyboard_enter(c, c.surfaces[fs].obj_id);
+            send_keyboard_enter(c, keyboard_target(c, fs));
         }
         return;
     }
@@ -262,6 +264,41 @@ void wl_input_on_client_teardown(int cidx) noexcept {
     }
 }
 
+void wl_input_keyboard_focus(WlClient& c, uint32_t surface) noexcept {
+    if (!c.keyboard_id || c.kbd_focus_surf == surface) return;
+    const bool new_client = !c.kbd_focus_surf;
+    if (c.kbd_focus_surf) {
+        WlMsgBuilder b{};
+        b.begin(c.keyboard_id, WL_KEYBOARD_EV_LEAVE);
+        b.put_u32(wl_next_serial());
+        b.put_u32(c.kbd_focus_surf);
+        queue_seat_event(c, b);
+        c.kbd_focus_surf = 0;
+    }
+    send_keyboard_enter(c, surface, new_client);
+}
+
+void wl_input_leave_tree(WlClient& c, const WlSurface& s) noexcept {
+    if (g_wl.ptr_client < 0 || &g_wl.clients[g_wl.ptr_client] != &c) return;
+    for (uint32_t id = c.ptr_focus_surf; id;) {
+        if (id == s.obj_id) {
+            send_pointer_leave_current();
+            return;
+        }
+        auto* obj = wl_find_obj(c, id);
+        if (!obj || obj->kind != WlObjKind::Surface || obj->slot < 0) break;
+        id = c.surfaces[obj->slot].parent_id;
+    }
+}
+
+static uint32_t keyboard_target(const WlClient& c, int root) noexcept {
+    for (int i = c.grab_count - 1; i >= 0; --i) {
+        const auto& s = c.surfaces[c.grab_stack[i]];
+        if (s.popup.root == root && s.xdg.mapped) return s.obj_id;
+    }
+    return c.surfaces[root].obj_id;
+}
+
 void wl_server_send_focus(int wid, bool focused) noexcept {
     int cidx = -1, sidx = -1;
     if (!wl_find_wid(wid, cidx, sidx)) return;
@@ -278,19 +315,26 @@ void wl_server_send_focus(int wid, bool focused) noexcept {
     else if (s.geometry_w > 0 && s.geometry_h > 0) { cw = s.geometry_w; ch = s.geometry_h; }
     wl_xdg_send_toplevel_configure(c, s, cw, ch, focused, s.xdg.maximized);
 
-    if (c.keyboard_id != 0U) {
-        if (focused) {
-            send_keyboard_enter(c, s.obj_id);
-        } else if (c.kbd_focus_surf == s.obj_id) {
-            WlMsgBuilder lb{};
-            lb.begin(c.keyboard_id, WL_KEYBOARD_EV_LEAVE);
-            lb.put_u32(wl_next_serial());
-            lb.put_u32(s.obj_id);
-            queue_seat_event(c, lb);
-            c.kbd_focus_surf = 0U;
-        }
-    }
+    if (focused) wl_input_keyboard_focus(c, keyboard_target(c, sidx));
+    else wl_popup_dismiss(c, s);
     (void)wl_client_flush(c);
+}
+
+static int hit_window(const WlClient& c, int root, int mx, int my, int& x, int& y,
+                      bool wheel = false) noexcept {
+    const int hit = wl_popup_hit(c, root, mx, my, x, y);
+    if (hit >= 0) return hit;
+    const auto& s = c.surfaces[root];
+    const auto& w = ui::g_ui.wins[s.wid];
+    x = mx - w.x - 1;
+    y = my - w.y - 34;
+    if (wheel && !c.grab_count) {
+        x = ui::clamp_i(x, 0, ui::max_i(0, w.w - 3));
+        y = ui::clamp_i(y, 0, ui::max_i(0, w.h - 36));
+    } else if (!ui::pt_in_rect(x, y, 0, 0, w.w - 2, w.h - 35)) return -1;
+    x += s.geometry_x;
+    y += s.geometry_y;
+    return wl_sub_hit(c, root, x, y);
 }
 
 void wl_server_update_pointer_hover(int mx, int my, bool motion) noexcept {
@@ -303,24 +347,16 @@ void wl_server_update_pointer_hover(int mx, int my, bool motion) noexcept {
         const int wid = ui::g_ui.z_order[z];
         const ui::FloatingWindow& w = ui::g_ui.wins[wid];
         if (!w.open || w.minimized || w.workspace != ui::g_ui.current_ws) continue;
-        if (!ui::pt_in_rect(mx, my, w.x, w.y, w.w, w.h)) continue;
-        int cidx = -1, sidx = -1;
+        const bool inside = ui::pt_in_rect(mx, my, w.x, w.y, w.w, w.h);
+        int cidx, sidx;
         if (!wl_find_wid(wid, cidx, sidx)) {
-            send_pointer_leave_current();
-            return;
-        }
-        int rx = mx - (w.x + 1);
-        int ry = my - (w.y + 34);
-        const int sw = w.w - 2;
-        const int sh = w.h - 35;
-        if (rx < 0 || ry < 0 || rx >= sw || ry >= sh) {
-            send_pointer_leave_current();
-            return;
+            if (!inside) continue;
+            break;
         }
         WlClient& c = g_wl.clients[cidx];
-        rx += c.surfaces[sidx].geometry_x;
-        ry += c.surfaces[sidx].geometry_y;
-        sidx = wl_sub_hit(c, sidx, rx, ry);
+        int rx, ry;
+        sidx = hit_window(c, sidx, mx, my, rx, ry);
+        if (sidx < 0 && !inside && !c.grab_count) continue;
         if (sidx < 0 || !c.pointer_id || c.disconnecting) {
             send_pointer_leave_current();
             return;
@@ -347,17 +383,17 @@ void wl_server_send_mouse(int wid, uint16_t kind, int mx, int my, uint8_t /*btns
     int cidx = -1, sidx = -1;
     if (!wl_find_wid(wid, cidx, sidx)) return;
     WlClient& c = g_wl.clients[cidx];
-    if (!c.active || c.disconnecting || c.pointer_id == 0U) return;
-    const ui::FloatingWindow& w = ui::g_ui.wins[wid];
-    int rx = mx - (w.x + 1);
-    int ry = my - (w.y + 34);
-    const int sw = w.w - 2;
-    const int sh = w.h - 35;
-    if (rx < 0 || ry < 0 || rx >= sw || ry >= sh) return;
-
-    rx += c.surfaces[sidx].geometry_x;
-    ry += c.surfaces[sidx].geometry_y;
-    sidx = wl_sub_hit(c, sidx, rx, ry);
+    const int root = sidx;
+    int rx, ry;
+    if (c.grab_count && (kind == 2 || kind == 4 || kind == 6) &&
+        wl_popup_hit(c, root, mx, my, rx, ry) < 0) {
+        wl_popup_dismiss(c, c.surfaces[c.grab_stack[0]]);
+        wl_server_update_pointer_hover(mx, my, false);
+        (void)wl_client_flush(c);
+        return;
+    }
+    if (!c.active || c.disconnecting || !c.pointer_id) return;
+    sidx = hit_window(c, root, mx, my, rx, ry);
     if (sidx < 0) return;
     if (kind != 1U && (g_wl.ptr_client != cidx || g_wl.ptr_surf != sidx || !c.ptr_focus_surf)) {
         ensure_pointer_enter(cidx, sidx, rx, ry);
@@ -386,7 +422,12 @@ void wl_server_send_mouse(int wid, uint16_t kind, int mx, int my, uint8_t /*btns
 
         WlMsgBuilder bb{};
         bb.begin(c.pointer_id, WL_POINTER_EV_BUTTON);
-        bb.put_u32(wl_next_serial());
+        const auto serial = wl_next_serial();
+        if (state) {
+            c.action_root = root;
+            c.button_serial = serial;
+        }
+        bb.put_u32(serial);
         bb.put_u32(now);
         bb.put_u32(btn);
         bb.put_u32(state);
@@ -402,12 +443,8 @@ void wl_server_send_wheel(int wid, int mx, int my, int32_t steps) noexcept {
     if (!wl_find_wid(wid, cidx, sidx)) return;
     WlClient& c = g_wl.clients[cidx];
     if (!c.active || c.disconnecting || c.pointer_id == 0U) return;
-    const ui::FloatingWindow& w = ui::g_ui.wins[wid];
-    int rx = ui::clamp_i(mx - (w.x + 1), 0, ui::max_i(0, w.w - 3));
-    int ry = ui::clamp_i(my - (w.y + 34), 0, ui::max_i(0, w.h - 36));
-    rx += c.surfaces[sidx].geometry_x;
-    ry += c.surfaces[sidx].geometry_y;
-    sidx = wl_sub_hit(c, sidx, rx, ry);
+    int rx, ry;
+    sidx = hit_window(c, sidx, mx, my, rx, ry, true);
     if (sidx < 0) return;
     ensure_pointer_enter(cidx, sidx, rx, ry);
 
@@ -435,17 +472,32 @@ void wl_server_send_wheel(int wid, int mx, int my, int32_t steps) noexcept {
     (void)wl_client_flush(c);
 }
 
-void wl_server_send_key(int wid, uint8_t key) noexcept {
-    int cidx = -1, sidx = -1;
-    if (!wl_find_wid(wid, cidx, sidx)) return;
-    WlClient& c = g_wl.clients[cidx];
-    WlSurface& s = c.surfaces[sidx];
-    if (!c.active || c.disconnecting || c.keyboard_id == 0U || !s.active) return;
+// Run before native titlebar, dock and desktop hit tests. Swallow the matching
+// release of an outside press, even though that press already ended the grab.
+bool wl_popup_button(uint16_t kind, int mx, int my) noexcept {
+    if (kind < 2 || kind > 7) return false;
+    const unsigned mask = 1U << (kind / 2);
+    if (g_wl.consumed_buttons & mask) {
+        g_wl.consumed_buttons &= ~mask;
+        if (kind & 1U) return true;
+    }
+    const int wid = ui::g_ui.z_order[ui::CompositorState::kWinCount - 1];
+    int ci, root, x, y;
+    if (!wl_find_wid(wid, ci, root)) return false;
+    auto& c = g_wl.clients[ci];
+    if (!c.grab_count && wl_popup_hit(c, root, mx, my, x, y) < 0) return false;
+    const int before = c.grab_count;
+    wl_server_send_mouse(wid, kind, mx, my, ui::g_ui.mouse_btns);
+    if (before && !c.grab_count && !(kind & 1U)) g_wl.consumed_buttons |= mask;
+    return true;
+}
 
+static void deliver_key(WlClient& c, int sidx, uint8_t key) noexcept {
+    if (!c.keyboard_id || c.disconnecting) return;
     const EvdevKeyMapping km = map_key_to_evdev(key);
     if (km.evdev_code == 0U) return;
 
-    send_keyboard_enter(c, s.obj_id);
+    wl_input_keyboard_focus(c, keyboard_target(c, sidx));
     const uint32_t now = wl_now_ms();
     if (km.mods_depressed != 0U) {
         WlMsgBuilder mb{};
@@ -460,7 +512,12 @@ void wl_server_send_key(int wid, uint8_t key) noexcept {
     for (uint32_t st = 1U; ; ) {
         WlMsgBuilder kb{};
         kb.begin(c.keyboard_id, WL_KEYBOARD_EV_KEY);
-        kb.put_u32(wl_next_serial());
+        const auto serial = wl_next_serial();
+        if (st) {
+            c.action_root = sidx;
+            c.key_serial = serial;
+        }
+        kb.put_u32(serial);
         kb.put_u32(now);
         kb.put_u32(km.evdev_code);
         kb.put_u32(st);
@@ -479,6 +536,33 @@ void wl_server_send_key(int wid, uint8_t key) noexcept {
         queue_seat_event(c, mb);
     }
     (void)wl_client_flush(c);
+}
+
+bool wl_popup_escape() noexcept {
+    const int wid = ui::g_ui.z_order[ui::CompositorState::kWinCount - 1];
+    int ci, root;
+    if (!wl_find_wid(wid, ci, root)) return false;
+    auto& c = g_wl.clients[ci];
+    for (int i = 0; i < c.popup_count; ++i) {
+        auto& s = c.surfaces[c.popup_order[i]];
+        if (s.popup.root != root || (c.grab_count && c.popup_order[i] != c.grab_stack[0])) continue;
+        // GTK also tracks menus inside the client. Deliver the actual key to
+        // the current focus before popup_done and the keyboard focus change.
+        deliver_key(c, root, 0x1b);
+        wl_popup_dismiss(c, s);
+        wl_server_update_pointer_hover(ui::g_ui.mouse_x, ui::g_ui.mouse_y, false);
+        (void)wl_client_flush(c);
+        return true;
+    }
+    return false;
+}
+
+void wl_server_send_key(int wid, uint8_t key) noexcept {
+    int ci, root;
+    if (!wl_find_wid(wid, ci, root)) return;
+    if (key == 0x1b && wid == ui::g_ui.z_order[ui::CompositorState::kWinCount - 1] &&
+        wl_popup_escape()) return;
+    deliver_key(g_wl.clients[ci], root, key);
 }
 
 } // namespace fipsos::wl
