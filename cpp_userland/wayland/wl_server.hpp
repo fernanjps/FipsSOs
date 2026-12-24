@@ -61,6 +61,8 @@ struct WlPopup {
     int parent, root;  // Surface slots owned by this client, detached before slot reuse.
     WlXdgPosState positioner;
     bool dismissed, grabbed;
+    bool reposition_pending;
+    uint32_t reposition_token;
     PopupConfig pending[16];
     int count;
     ui::Rect acknowledged, current, bounds;
@@ -210,7 +212,7 @@ void wl_xdg_positioner_handle_request(int cidx, const WlObject& obj, uint16_t op
 void wl_xdg_popup_handle_request(int cidx, const WlObject& obj, uint16_t op, WlMsgReader& rd) noexcept;
 void wl_popup_create(WlClient& c, WlSurface& s, WlMsgReader& rd) noexcept;
 void wl_popup_configure(WlClient& c, WlSurface& s, bool reactive = false) noexcept;
-bool wl_popup_ack(WlSurface& s, uint32_t serial) noexcept;
+bool wl_popup_ack(WlClient& c, WlSurface& s, uint32_t serial) noexcept;
 void wl_popup_commit(WlClient& c, WlSurface& s) noexcept;
 void wl_popup_refresh() noexcept;
 void wl_popup_dismiss(WlClient& c, WlSurface& s, bool notify = true) noexcept;

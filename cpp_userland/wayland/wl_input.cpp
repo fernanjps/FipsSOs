@@ -425,6 +425,7 @@ void wl_server_send_mouse(int wid, uint16_t kind, int mx, int my, uint8_t /*btns
         const auto serial = wl_next_serial();
         if (state) {
             c.action_root = root;
+            c.key_serial = c.grab_serial = 0;
             c.button_serial = serial;
         }
         bb.put_u32(serial);
@@ -515,6 +516,7 @@ static void deliver_key(WlClient& c, int sidx, uint8_t key) noexcept {
         const auto serial = wl_next_serial();
         if (st) {
             c.action_root = sidx;
+            c.button_serial = c.grab_serial = 0;
             c.key_serial = serial;
         }
         kb.put_u32(serial);

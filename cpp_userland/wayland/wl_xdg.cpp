@@ -252,7 +252,7 @@ void wl_surface_handle_request(int cidx, const WlObject& obj, uint16_t op,
                     s.cur_buf_idx = -1;
                     (void)wl_xdg_commit_buffer(s.xdg, false);
                     if (s.wid >= ui::CompositorState::kNativeWinCount) {
-                        ui::g_ui.wins[s.wid].open = false;
+                        unmap_surface_window(s);
                         need_compose = true;
                     }
                 } else if (nb < kWlMaxClientBuffers && c.buffers[nb].active) {
@@ -395,7 +395,7 @@ void wl_xdg_surface_handle_request(int cidx, const WlObject& obj, uint16_t op, W
             wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "malformed ack_configure");
             return;
         }
-        if (!(s.xdg.has_popup ? wl_popup_ack(s, serial) : wl_xdg_ack_configure(s.xdg, serial))) {
+        if (!(s.xdg.has_popup ? wl_popup_ack(c, s, serial) : wl_xdg_ack_configure(s.xdg, serial))) {
             wl_send_error(c, obj.id, 3U, "invalid configure serial");
         }
         return;
@@ -415,14 +415,18 @@ void wl_xdg_toplevel_handle_request(int cidx, const WlObject& obj, uint16_t op,
     switch (op) {
         case XDG_TOPLEVEL_DESTROY:
             if (!rd.at_end()) { wl_send_error(c, obj.id, WL_ERR_INVALID_METHOD, "bad toplevel destroy"); return; }
+            wl_popup_dismiss(c, s);
             if (s.wid >= ui::CompositorState::kNativeWinCount) {
-                wl_popup_dismiss(c, s);
                 unmap_surface_window(s);
                 need_compose = true;
             }
+            wl_shm_release_buffer(c, s);
+            wl_shm_drop_snapshot(s);
+            s.cur_buf_idx = -1;
             s.close_sent = false;
             s.xdg_toplevel_id = 0U;
-            s.xdg.has_toplevel = false;
+            s.xdg = {};
+            s.xdg.has_xdg_surface = true;
             wl_remove_obj(c, obj.id, true);
             return;
 

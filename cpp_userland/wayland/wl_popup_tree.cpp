@@ -62,10 +62,11 @@ void wl_popup_configure(WlClient& c, WlSurface& s, bool reactive) noexcept {
     wl_compute_popup_rect(p.positioner, r.x, r.y, r.w, r.h, parent.x, parent.y,
                           ui::g_ui.screen_w, work_height());
     const auto& last = p.count ? p.pending[p.count - 1].relative : p.acknowledged;
-    if (reactive && same(last, r)) return;
+    if (reactive && !p.reposition_pending && same(last, r)) return;
     if (p.count == static_cast<int>(sizeof(p.pending) / sizeof(p.pending[0]))) {
-        if (!reactive) wl_send_error(c, s.xdg_popup_id, WL_ERR_NO_MEMORY, "popup configure backlog");
-        return; // Coalesce continuous moves until the client acknowledges one.
+        // Keep the newest positioner and token until an ack frees space.
+        // Never send a repositioned event without its configure pair.
+        return;
     }
     const auto serial = wl_next_serial();
     p.pending[p.count++] = {serial, r};
@@ -73,6 +74,12 @@ void wl_popup_configure(WlClient& c, WlSurface& s, bool reactive) noexcept {
     s.xdg.last_configure_serial = serial;
 
     WlMsgBuilder b{};
+    if (p.reposition_pending) {
+        b.begin(s.xdg_popup_id, XDG_POPUP_EV_REPOSITIONED);
+        b.put_u32(p.reposition_token);
+        (void)wl_client_queue_msg(c, b);
+        p.reposition_pending = false;
+    }
     b.begin(s.xdg_popup_id, XDG_POPUP_EV_CONFIGURE);
     b.put_i32(r.x);
     b.put_i32(r.y);
@@ -84,7 +91,7 @@ void wl_popup_configure(WlClient& c, WlSurface& s, bool reactive) noexcept {
     (void)wl_client_queue_msg(c, b);
 }
 
-bool wl_popup_ack(WlSurface& s, uint32_t serial) noexcept {
+bool wl_popup_ack(WlClient& c, WlSurface& s, uint32_t serial) noexcept {
     auto& p = s.popup;
     for (int i = 0; i < p.count; ++i) {
         if (p.pending[i].serial != serial) continue;
@@ -93,6 +100,7 @@ bool wl_popup_ack(WlSurface& s, uint32_t serial) noexcept {
         for (int j = 0; j < p.count; ++j) p.pending[j] = p.pending[j + i + 1];
         s.xdg.configure_acked = true;
         s.xdg.acked_serial = serial;
+        if (p.reposition_pending && !p.dismissed) wl_popup_configure(c, s);
         return true;
     }
     return false;
@@ -149,7 +157,10 @@ void wl_popup_dismiss(WlClient& c, WlSurface& s, bool notify) noexcept {
         if (p.grabbed) {
             --c.grab_count;
             c.grab_stack[c.grab_count] = -1;
-            if (!c.grab_count) c.grab_serial = 0;
+            if (!c.grab_count) {
+                c.button_serial = c.key_serial = c.grab_serial = 0;
+                c.action_root = -1;
+            }
         }
         damage(p.bounds);
         wl_shm_release_buffer(c, child);
@@ -157,6 +168,7 @@ void wl_popup_dismiss(WlClient& c, WlSurface& s, bool notify) noexcept {
         child.cur_buf_idx = -1;
         child.xdg.mapped = false;
         p.dismissed = true;
+        p.reposition_pending = false;
         p.grabbed = false;
         p.root = p.parent = -1;
         for (int j = i + 1; j < c.popup_count; ++j) c.popup_order[j - 1] = c.popup_order[j];
@@ -169,7 +181,10 @@ void wl_popup_dismiss(WlClient& c, WlSurface& s, bool notify) noexcept {
     }
     if (root) {
         wl_input_leave_tree(c, s);
-        if (c.action_root == root_slot) c.button_serial = c.key_serial = 0;
+        if (c.action_root == root_slot) {
+            c.button_serial = c.key_serial = c.grab_serial = 0;
+            c.action_root = -1;
+        }
         if (restore || c.kbd_focus_surf == s.obj_id) wl_input_keyboard_focus(c, 0);
     } else if (restore) {
         const int target = c.grab_count ? c.grab_stack[c.grab_count - 1] : root_slot;

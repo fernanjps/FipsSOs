@@ -59,7 +59,7 @@ def wait(marker, offset, timeout=45):
 
 def run(q, tcp_port, udp_port):
     wait("fipsos:/#", 0, 90)
-    v73.run_cli_cmd(q, "uname -a", "10.8.0-FipSOs")
+    v73.run_cli_cmd(q, "uname -a", "10.8.1-FipSOs")
     cpus = v73.run_cli_cmd(q, "cat /proc/cpuinfo")
     assert re.findall(r"processor\s*:\s*(\d+)", cpus) == ["0", "1", "2", "3"]
     assert_quarantine_zero(q, "boot")
@@ -100,7 +100,7 @@ def run(q, tcp_port, udp_port):
         assert fw["rate_drops"] > fw0["rate_drops"] and fw["drops"] > fw0["drops"]
         assert {"RULE_DROP", "AUTO_BAN", "RATE_DROP"} <= {e["action"] for e in during["events"]}
         status = http_get(tcp_port, "/api/status")
-        assert status["version"] == "10.8.0-FipSOs" and status["ok"] is True
+        assert status["version"] == "10.8.1-FipSOs" and status["ok"] is True
         # FipSOs uses 100 Hz ticks. Leave margin for the emulated timer.
         time.sleep(fw["ban_ticks"] / 100 + 2)
         after = check_report(http_get(tcp_port, "/api/security"))
@@ -118,7 +118,7 @@ def run(q, tcp_port, udp_port):
         admin = check_report(http_get(tcp_port, "/api/security", token))
         assert admin["auto_bans"] == after["auto_bans"]
         assert http_get(tcp_port, "/api/firewall", token)["rate_drops"] == admin["rate_drops"]
-        assert http_get(tcp_port, "/api/status", token)["version"] == "10.8.0-FipSOs"
+        assert http_get(tcp_port, "/api/status", token)["version"] == "10.8.1-FipSOs"
     finally:
         v73.run_cli_cmd(q, "webpanel stop", "detenido")
     print("[PASS] Administrative panel 401/200 and firewall counters")
@@ -157,7 +157,7 @@ def main():
             run(q, tcp_port, udp_port)
         finally:
             v73.stop_qemu(proc, q)
-    print("=== FipSOs v10.8.0 SECURITY LAB PASSED ===")
+    print("=== FipSOs v10.8.1 SECURITY LAB PASSED ===")
 
 
 if __name__ == "__main__":

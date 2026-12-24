@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.8.0 End-to-End Wayland Compositor & Container `--wayland` Verification Suite:
+FipSOs v10.8.1 End-to-End Wayland Compositor & Container `--wayland` Verification Suite:
   1. Stages an Alpine v3.24 ext2 NVMe image with `wayland-libs-client`, a tiny real
      `libwayland-client.so.0` dynamic musl test client (`wl_display_connect(NULL)` +
      `wl_display_roundtrip`), and `/bin/v101_wayland_client_probe.elf`.
-  2. Boots QEMU SMP (`PROFILE=release`), verifies `uname -r >= (10, 8, 0)`,
+  2. Boots QEMU SMP (`PROFILE=release`), verifies `uname -r >= (10, 8, 1)`,
      and records baseline `UsedFr` and `QuarantinedFr == 0`.
   3. Launches `gui` compositor (`desktop_ui.elf`), verifies `/run/user/0/wayland-0` active.
   4. Runs `/bin/v101_wayland_client_probe.elf` in interactive mode:
@@ -48,7 +48,7 @@ import test_v88_git_posix_compat as v88
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 LOG_PREFIX = os.environ.get("FIPSOS_V101_LOG_PREFIX", "v101")
-MIN_VERSION = (10, 8, 0)
+MIN_VERSION = (10, 8, 1)
 
 SATA_IMG = os.path.join(BUILD_DIR, "test_v101_sata.img")
 NVME_IMG = os.path.join(BUILD_DIR, "test_v101_nvme.img")
@@ -247,7 +247,7 @@ def run_term_cmd(qmp: base.QmpClient, cmd: str, needle: str, timeout: float = 25
 
 
 def main() -> int:
-    print("=== FipSOs v10.8.0 Wayland Compositor & Container --wayland E2E Suite ===")
+    print("=== FipSOs v10.8.1 Wayland Compositor & Container --wayland E2E Suite ===")
     assert os.path.exists(base.ISO_PATH), f"Missing {base.ISO_PATH}"
     v72.ARTIFACT_DIR = BUILD_DIR
     v73.ARTIFACT_DIR = BUILD_DIR
@@ -484,7 +484,7 @@ def main() -> int:
                 except OSError:
                     pass
 
-    print("=== ALL FipSOs v10.8.0 WAYLAND COMPOSITOR & CONTAINER TESTS PASSED ===")
+    print("=== ALL FipSOs v10.8.1 WAYLAND COMPOSITOR & CONTAINER TESTS PASSED ===")
     return 0
 
 

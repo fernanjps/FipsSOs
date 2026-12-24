@@ -308,7 +308,8 @@ void wl_release_ext_wid(int wid) noexcept {
     ui::g_ui.wins[wid].minimized = false;
     ui::g_ui.wins[wid].title = "";
     ui::g_ui.ext_owner[idx] = 0U;
-    if (!ui::g_ui.should_exit) {
+    // Closing a background parent must leave the foreground dialog alone.
+    if (!ui::g_ui.should_exit && ui::g_ui.z_order[ui::CompositorState::kWinCount - 1] == wid) {
         for (int z = ui::CompositorState::kWinCount - 1; z >= 0; --z) {
             const int cand = ui::g_ui.z_order[z];
             if (cand != wid && ui::g_ui.wins[cand].open && !ui::g_ui.wins[cand].minimized &&

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.8.0 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + Wayland):
+FipSOs v10.8.1 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + Wayland):
   1. Uses the existing Alpine Firefox GPT/ext2 volume with `--cached-only`.
      The default mode can also stage `build/v102_firefox_disk.img`.
   2. Launches a local HTTP test server serving an HTML5 + CSS + JavaScript page whose
@@ -47,7 +47,7 @@ SATA_IMG = os.path.join(BUILD_DIR, "test_v102_sata.img")
 LOG_PREFIX = os.environ.get("FIPSOS_V102_LOG_PREFIX", "v102")
 SERIAL_LOG = os.path.join(BUILD_DIR, f"{LOG_PREFIX}_serial.log")
 QMP_PORT = 4632
-MIN_VERSION = (10, 8, 0)
+MIN_VERSION = (10, 8, 1)
 
 def parse_version_tuple(text: str) -> tuple[int, int, int]:
     m = re.search(r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b", text)
@@ -259,6 +259,43 @@ def verify_headless_png(qmp: base.QmpClient, name: str) -> None:
     print(f"[PASS] Firefox PNG {w}x{h}, {len(png)} bytes, CRC, scanlines and JS colors verified")
 
 
+def verify_wayland_input(qmp, w, h, reqs, reqs_p2_start, ppm_files):
+    # The compositor polls the current button state. Under TCG, a complete
+    # short click can occur between polls. Synchronize each step with Gecko.
+    def button(name: str, down: bool) -> None:
+        response = qmp.cmd("input-send-event", {"events": [
+            {"type": "btn", "data": {"button": name, "down": down}}
+        ]})
+        assert "error" not in response, response
+
+    def wait_for_dom(event: str) -> None:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if any(p == f"/js-ok/{event}" and "Firefox" in ua
+                   for p, ua in reqs[reqs_p2_start:]):
+                return
+            time.sleep(0.2)
+        raise AssertionError(f"Missing Firefox {event} callback: {reqs[reqs_p2_start:]}")
+
+    wait_for_dom("ready")
+    print("[PASS] Firefox decoded 256x192 BMP (147510 bytes)")
+    # Require a real focused DOM motion after load, before a single press.
+    v72.move_mouse_to(qmp, w // 2 - 24, h // 2)
+    v72.move_mouse_to(qmp, w // 2, h // 2)
+    wait_for_dom("focus")
+    button("left", True)
+    try:
+        wait_for_dom("mousedown")
+    finally:
+        button("left", False)
+    wait_for_dom("click")
+    check_image_menu(qmp, button, wait_for_dom, dump_rgb, ppm_files, v72.move_mouse_to)
+    button("wheel-down", True)
+    button("wheel-down", False)
+    wait_for_dom("wheel")
+    print("[PASS] Firefox DOM click and wheel verified")
+
+
 def run_headless(qmp: base.QmpClient, url: str, reqs: list[tuple[str, str]]) -> None:
     used_base_p1 = v73.parse_used_frames(qmp)
     print(f"[INFO] Phase 1 baseline UsedFr = {used_base_p1}")
@@ -347,7 +384,7 @@ def main() -> int:
     phase.add_argument("--phase2-only", action="store_true")
     args = ap.parse_args()
 
-    print(f"=== FipSOs v10.8.0 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
+    print(f"=== FipSOs v10.8.1 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
     if args.cached_only:
         if not os.path.isfile(NVME_IMG) or os.path.getsize(NVME_IMG) <= 512 * 1024 * 1024:
             raise FileNotFoundError(NVME_IMG)
@@ -473,40 +510,7 @@ def main() -> int:
         assert rendered, f"Firefox Wayland page did not paint JS colors! reqs={reqs[reqs_p2_start:]}"
         print("[PASS] Phase 2 real Firefox HTML+CSS+JS pixels verified in shot_v102_firefox_wayland.png!")
 
-        # The compositor polls the current button state. Under TCG, a complete
-        # short click can occur between polls. Synchronize each step with Gecko.
-        def button(name: str, down: bool) -> None:
-            response = qmp.cmd("input-send-event", {"events": [
-                {"type": "btn", "data": {"button": name, "down": down}}
-            ]})
-            assert "error" not in response, response
-
-        def wait_for_dom(event: str) -> None:
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline:
-                if any(p == f"/js-ok/{event}" and "Firefox" in ua
-                       for p, ua in reqs[reqs_p2_start:]):
-                    return
-                time.sleep(0.2)
-            raise AssertionError(f"Missing Firefox {event} callback: {reqs[reqs_p2_start:]}")
-
-        wait_for_dom("ready")
-        print("[PASS] Firefox decoded 256x192 BMP (147510 bytes)")
-        # Require a real focused DOM motion after load, before a single press.
-        v72.move_mouse_to(qmp, w // 2 - 24, h // 2)
-        v72.move_mouse_to(qmp, w // 2, h // 2)
-        wait_for_dom("focus")
-        button("left", True)
-        try:
-            wait_for_dom("mousedown")
-        finally:
-            button("left", False)
-        wait_for_dom("click")
-        check_image_menu(qmp, button, wait_for_dom, dump_rgb, ppm_files, v72.move_mouse_to)
-        button("wheel-down", True)
-        button("wheel-down", False)
-        wait_for_dom("wheel")
-        print("[PASS] Firefox DOM click and wheel verified")
+        verify_wayland_input(qmp, w, h, reqs, reqs_p2_start, ppm_files)
 
         # A forced disconnect would conceal a failed shutdown.
         off_cls = len(base.read_serial())

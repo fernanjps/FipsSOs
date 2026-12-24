@@ -336,14 +336,24 @@ void wl_xdg_popup_handle_request(int cidx, const WlObject& obj, uint16_t op, WlM
         }
         if (s.popup.dismissed) return;
         const auto& root = c.surfaces[s.popup.root];
-        const int expected = c.grab_count ? c.grab_stack[c.grab_count - 1] : s.popup.root;
-        if (s.popup.parent != expected || c.action_root != s.popup.root || !serial ||
+        // GTK can request a sibling before destroying the preceding branch.
+        // Authenticate first: a denied grab must never pop a live sibling.
+        int keep = 0;
+        if (s.popup.parent != s.popup.root) {
+            while (keep < c.grab_count && c.grab_stack[keep] != s.popup.parent) ++keep;
+            ++keep; // Retain the parent itself. A missing parent fails below.
+        }
+        if (keep > c.grab_count || c.action_root != s.popup.root || !serial ||
             (serial != c.button_serial && serial != c.key_serial && serial != c.grab_serial) ||
+            (c.grab_count && c.surfaces[c.grab_stack[0]].popup.root != s.popup.root) ||
             root.wid != ui::g_ui.z_order[ui::CompositorState::kWinCount - 1]) {
             wl_popup_dismiss(c, s);
             return;
         }
-        if (!c.grab_count) c.grab_serial = serial;
+        if (keep < c.grab_count) wl_popup_dismiss(c, c.surfaces[c.grab_stack[keep]]);
+        c.action_root = s.popup.root;
+        c.grab_serial = serial;
+        c.button_serial = c.key_serial = 0;
         c.grab_stack[c.grab_count++] = obj.slot;
         s.popup.grabbed = true;
         return;
@@ -361,10 +371,8 @@ void wl_xdg_popup_handle_request(int cidx, const WlObject& obj, uint16_t op, WlM
             return;
         }
         s.popup.positioner = *pos;
-        WlMsgBuilder b{};
-        b.begin(obj.id, XDG_POPUP_EV_REPOSITIONED);
-        b.put_u32(token);
-        (void)wl_client_queue_msg(c, b);
+        s.popup.reposition_token = token;
+        s.popup.reposition_pending = true;
         wl_popup_configure(c, s);
         return;
     }

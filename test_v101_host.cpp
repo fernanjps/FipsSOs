@@ -10,7 +10,17 @@
 
 namespace fipsos::ui {
 CompositorState g_ui{};
-void focus_window(int wid) noexcept { g_ui.z_order[CompositorState::kWinCount - 1] = wid; }
+void focus_window(int wid) noexcept {
+    constexpr int top = CompositorState::kWinCount - 1;
+    const int prev = g_ui.z_order[top];
+    if (prev == wid) return;
+    int i = 0;
+    while (i < top && g_ui.z_order[i] != wid) ++i;
+    for (; i < top; ++i) g_ui.z_order[i] = g_ui.z_order[i + 1];
+    g_ui.z_order[top] = wid;
+    wl::wl_server_send_focus(prev, false);
+    wl::wl_server_send_focus(wid, true);
+}
 }
 namespace ui = fipsos::ui;
 using namespace fipsos::wl;
@@ -249,6 +259,7 @@ void request(uint32_t id, uint16_t op, std::initializer_list<uint32_t> args = {}
     case WlObjKind::Surface: wl_surface_handle_request(0, obj, op, rd, redraw); break;
     case WlObjKind::XdgWmBase: wl_xdg_base_handle_request(0, obj, op, rd); break;
     case WlObjKind::XdgSurface: wl_xdg_surface_handle_request(0, obj, op, rd); break;
+    case WlObjKind::XdgToplevel: wl_xdg_toplevel_handle_request(0, obj, op, rd, redraw); break;
     case WlObjKind::XdgPositioner: wl_xdg_positioner_handle_request(0, obj, op, rd); break;
     case WlObjKind::XdgPopup: wl_xdg_popup_handle_request(0, obj, op, rd); break;
     default: assert(false);
@@ -309,10 +320,27 @@ void open_menu(uint32_t id, uint32_t parent, uint32_t serial) {
     request(id, WL_SURFACE_COMMIT);
 }
 
-void destroy_menu(uint32_t id) {
-    request(id + 2, XDG_POPUP_DESTROY);
+void place_main_window() {
+    ui::g_ui.wins[wid].x = 99;
+    ui::g_ui.wins[wid].y = 46;
+}
+
+void destroy_role(uint32_t id, uint16_t op = XDG_POPUP_DESTROY) {
+    request(id + 2, op);
     request(id + 1, XDG_SURFACE_DESTROY);
     request(id, WL_SURFACE_DESTROY);
+}
+
+void map_window(uint32_t id) {
+    request(2, WL_COMPOSITOR_CREATE_SURFACE, {id});
+    request(3, XDG_WM_BASE_GET_XDG_SURFACE, {id + 1, id});
+    request(id + 1, XDG_SURFACE_GET_TOPLEVEL, {id + 2});
+    if (id != 10) request(id + 2, XDG_TOPLEVEL_SET_PARENT, {12});
+    const auto& s = client.surfaces[wl_find_obj(client, id)->slot];
+    request(id + 1, XDG_SURFACE_ACK_CONFIGURE, {s.xdg.last_configure_serial});
+    request(id, WL_SURFACE_ATTACH, {7, 0, 0});
+    request(id, WL_SURFACE_COMMIT);
+    if (id == 10) place_main_window();
 }
 
 void nested_menus() {
@@ -339,9 +367,51 @@ void verify_dismissal(bool escape = false) {
     assert(!client.grab_count && !client.popup_count && client.kbd_focus_surf == 10);
     assert(client.ptr_focus_surf == 10 && g_wl.ptr_surf == 0);
     assert(!client.surfaces[1].pixels && !client.surfaces[2].pixels);
-    destroy_menu(30);
-    destroy_menu(20);
+    destroy_role(30);
+    destroy_role(20);
     drain();
+}
+
+void check_menu_switches() {
+    nested_menus();
+    wl_server_update_pointer_hover(330, 212);
+    const auto stale = client.grab_serial;
+    wl_server_send_key(wid, 'a');
+    const auto fresh = client.key_serial;
+    open_menu(40, 21, stale);
+    assert(event(42, XDG_POPUP_EV_POPUP_DONE) < peer.rx_len && client.grab_count == 2);
+    assert(client.kbd_focus_surf == 30 && client.ptr_focus_surf == 30 && client.grab_stack[1] == 2);
+    destroy_role(40);
+    open_menu(40, 21, fresh);
+    assert(event(32, XDG_POPUP_EV_POPUP_DONE) < peer.rx_len && client.kbd_focus_surf == 40);
+    assert(client.grab_count == 2 && client.grab_stack[0] == 1 && client.grab_stack[1] == 3);
+    assert(!client.ptr_focus_surf && g_wl.ptr_surf == -1);
+    destroy_role(30);
+    open_menu(30, 11, fresh); // Toolbar switches the whole branch, reusing the old child slot.
+    assert(event(42, XDG_POPUP_EV_POPUP_DONE) < event(22, XDG_POPUP_EV_POPUP_DONE));
+    destroy_role(40);
+    destroy_role(20);
+    assert(client.grab_count == 1 && client.grab_stack[0] == 2 && client.kbd_focus_surf == 30);
+    position(0, 0);
+    for (unsigned i = 1; i <= 32; ++i) {
+        request(8, XDG_POSITIONER_SET_OFFSET, {i, 10});
+        request(32, XDG_POPUP_REPOSITION, {8, i});
+    }
+    request(8, XDG_POSITIONER_DESTROY);
+    drain();
+    auto& s = client.surfaces[2];
+    assert(s.popup.reposition_pending && s.popup.bounds.x == 240);
+    request(31, XDG_SURFACE_ACK_CONFIGURE, {s.xdg.last_configure_serial});
+    drain();
+    const auto last = event(32, XDG_POPUP_EV_REPOSITIONED);
+    assert(word(last + 8) == 32 && event(32, XDG_POPUP_EV_CONFIGURE) == last + 12);
+    request(31, XDG_SURFACE_ACK_CONFIGURE, {word(event(31, XDG_SURFACE_EV_CONFIGURE) + 8)});
+    request(30, WL_SURFACE_COMMIT);
+    assert(!s.popup.count && s.popup.bounds.x == 132 && s.popup.bounds.y == 90);
+    destroy_role(30);
+    open_menu(20, 11, fresh);
+    assert(event(22, XDG_POPUP_EV_POPUP_DONE) < peer.rx_len && !client.grab_count);
+    destroy_role(20);
 }
 } // namespace
 
@@ -359,6 +429,7 @@ extern "C" void wl_host_popups() {
     ui_state.screen_w = 640;
     ui_state.screen_h = 480;
     ui_state.taskbar_y = 440;
+    for (int i = 0; i < ui::CompositorState::kWinCount; ++i) ui_state.z_order[i] = i;
     ui_state.dragging_win = ui_state.resizing_win = -1;
     ui_state.mouse_x = 150;
     ui_state.mouse_y = 140;
@@ -377,14 +448,7 @@ extern "C" void wl_host_popups() {
     assert(addr > 0);
     client.pools[0] = {true, false, -1, reinterpret_cast<uint8_t*>(addr), bytes, 1};
     client.buffers[0] = {true, 7, 0, 0, 192, 140, 768, WL_SHM_FORMAT_XRGB8888};
-    request(2, WL_COMPOSITOR_CREATE_SURFACE, {10});
-    request(3, XDG_WM_BASE_GET_XDG_SURFACE, {11, 10});
-    request(11, XDG_SURFACE_GET_TOPLEVEL, {12});
-    request(11, XDG_SURFACE_ACK_CONFIGURE, {client.surfaces[0].xdg.last_configure_serial});
-    request(10, WL_SURFACE_ATTACH, {7, 0, 0});
-    request(10, WL_SURFACE_COMMIT);
-    ui_state.wins[wid].x = 99;
-    ui_state.wins[wid].y = 46;
+    map_window(10);
     drain();
 
     // Reserve a lower slot, then reuse it for the child. Force the dirty clip
@@ -409,11 +473,11 @@ extern "C" void wl_host_popups() {
     wl_popup_draw(wid);
     assert(!row[295] && row[296] == 0x224466 && row[299] == 0x224466);
     assert(row[300] == 0x337755 && row[307] == 0x337755 && !row[308]);
-    destroy_menu(30);
+    destroy_role(30);
     assert(client.grab_count == 1 && client.kbd_focus_surf == 20);
     wl_popup_draw(wid);
     assert(row[300] == 0x224466);
-    destroy_menu(20);
+    destroy_role(20);
     assert(!client.grab_count && client.kbd_focus_surf == 10);
 
     nested_menus();
@@ -462,10 +526,10 @@ extern "C" void wl_host_popups() {
     verify_dismissal(true);
 
     nested_menus();
-    destroy_menu(20); // Out-of-order parent destruction, then immediate slot reuse.
+    destroy_role(20); // Out-of-order parent destruction, then immediate slot reuse.
     assert(!client.popup_count && !client.grab_count && !client.surfaces[2].pixels);
     request(2, WL_COMPOSITOR_CREATE_SURFACE, {20});
-    destroy_menu(30);
+    destroy_role(30);
     request(20, WL_SURFACE_DESTROY);
     nested_menus();
     wl_server_send_focus(wid, false);
@@ -477,28 +541,50 @@ extern "C" void wl_host_popups() {
     request(8, XDG_POSITIONER_DESTROY);
     drain();
     assert(event(42, XDG_POPUP_EV_POPUP_DONE) < peer.rx_len && !client.popup_count);
-    destroy_menu(40);
-    destroy_menu(30);
-    destroy_menu(20);
+    destroy_role(40);
+    destroy_role(30);
+    destroy_role(20);
     wl_server_send_focus(wid, true);
     // A denied grab is inert even if the client already queued a commit.
     open_menu(20, 11, 0);
     drain();
     assert(!client.popup_count && !client.grab_count && !client.surfaces[1].pixels);
     wl_xdg_after_flip();
-    destroy_menu(20);
+    destroy_role(20);
     nested_menus();
     request(10, WL_SURFACE_ATTACH, {0, 0, 0});
     request(10, WL_SURFACE_COMMIT);
     drain();
     assert(event(32, XDG_POPUP_EV_POPUP_DONE) < event(22, XDG_POPUP_EV_POPUP_DONE));
     assert(!client.grab_count && !client.popup_count && !client.kbd_focus_surf && !client.ptr_focus_surf);
-    destroy_menu(30);
-    destroy_menu(20);
+    destroy_role(30);
+    destroy_role(20);
     request(10, WL_SURFACE_ATTACH, {7, 0, 0});
     request(10, WL_SURFACE_COMMIT);
-    ui_state.wins[wid].x = 99;
-    ui_state.wins[wid].y = 46;
+    place_main_window();
+    check_menu_switches();
+    nested_menus();
+    wl_server_update_pointer_hover(330, 212);
+    map_window(40); // GTK save dialog takes focus from a grabbed submenu.
+    drain();
+    assert(event(32, XDG_POPUP_EV_POPUP_DONE) < event(22, XDG_POPUP_EV_POPUP_DONE));
+    assert(!client.grab_count && !client.ptr_focus_surf && client.kbd_focus_surf == 40);
+    destroy_role(20);
+    destroy_role(30);
+    request(40, WL_SURFACE_ATTACH, {0, 0, 0});
+    request(40, WL_SURFACE_COMMIT);
+    assert(client.kbd_focus_surf == 10 && !ui_state.ext_owner[1]);
+    destroy_role(40, XDG_TOPLEVEL_DESTROY);
+    nested_menus();
+    wl_server_update_pointer_hover(330, 212);
+    destroy_role(10, XDG_TOPLEVEL_DESTROY);
+    drain();
+    assert(event(32, XDG_POPUP_EV_POPUP_DONE) < event(22, XDG_POPUP_EV_POPUP_DONE));
+    assert(!client.grab_count && !client.popup_count && !client.kbd_focus_surf && !client.ptr_focus_surf);
+    assert(g_wl.ptr_surf == -1 && client.grab_stack[0] == -1 && client.grab_stack[1] == -1);
+    map_window(10);
+    destroy_role(30);
+    destroy_role(20);
     nested_menus();
     wl_server_update_pointer_hover(330, 212);
     assert(g_wl.ptr_surf == 2);

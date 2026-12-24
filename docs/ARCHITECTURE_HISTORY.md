@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.8.0)
+# FipSOs Architecture & Phase History (v0.1 – v10.8.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.8.0)
+## 3. Phase History (v6.0 – v10.8.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -1072,6 +1072,39 @@ La versión `10.8.0-FipSOs` figura en uname, los banners, el escritorio, el Pane
 **Reproducción.** Ejecutar `make qa-fast` y `make v101_host_san`. Para las pruebas SMP de cuatro CPU, generar las dos ISO con `make -j4 PROFILE=release QA_RW_ISO=build/v108_qa_rw.iso qa-rw-iso`. Ejecutar en serie `test_v101_wayland_compositor.py` con la ISO Live y después `test_v102_firefox_wayland.py --cached-only` y `test_v104_firefox_sandbox.py` con `FIPSOS_ISO_PATH=build/v108_qa_rw.iso`. La sonda de mapeos privados de v102 necesita crear un archivo en el ext2 desechable. Para distribución, `make -j4 PROFILE=release usb-slim` vuelve a generar la ISO Live y la imagen USB sin sondas.
 
 **Distribución.** Pasaron las 27 suites de `make qa-fast`, los chequeos Rust debug y release con `-D warnings`, la auditoría estática y `make v101_host_san`. La compilación de C11 y C++20 usó `-Werror`. La ISO y la imagen USB resultaron idénticas, de 31 754 240 bytes cada una. Al extraer la ISO final se verificaron la configuración Live RO, el kernel y el escritorio idénticos a los de QA y un initramfs de 84 entradas con `/bin/fips_firefox` ejecutable y ninguna de las 36 sondas. El disco en caché conservó el SHA-256 `3542638177b0d52f3c6452fffaa14cc2c168532c680eef7d5315727194d0f839`.
+
+### v10.8.1 — Auditoría de menús Wayland y modularización de Ring 0
+
+**Menús GTK3.** El compositor comprueba el serial de la última pulsación y la raíz enfocada antes de sustituir una rama. El grab sigue autorizando submenús y cambios de hermano hasta la siguiente pulsación o el cierre de la pila. Una petición obsoleta recibe `popup_done` y mantiene intactos el foco y los grabs válidos. Al cambiar de hermano se retiran los descendientes en orden inverso y se conserva el padre común.
+
+**Reposicionamiento.** Cada petición copia el `xdg_positioner`. Si las 16 configuraciones pendientes siguen sin confirmar, el compositor conserva el último token y su posición. El siguiente `ack_configure` libera espacio para enviar juntos `repositioned`, `xdg_popup.configure` y `xdg_surface.configure`. La geometría confirmada se aplica en el commit. El cierre cancela la petición diferida.
+
+**Foco y vida útil.** Al destruir el toplevel se retiran primero los menús y se liberan el buffer y la copia de píxeles. Un diálogo que adjunta un buffer nulo devuelve su ventana al compositor y cede el foco a la ventana visible anterior. Destruir una ventana en segundo plano conserva el foco actual. La prueba host usa el socket, los manejadores y la memoria compartida del compositor para comprobar dos niveles de hermanos, 32 reposicionamientos, seriales caducados, un diálogo secundario y la reutilización inmediata de la superficie padre.
+
+**Ring 0.** Los módulos originales reexportan sus funciones. La separación conserva los cuerpos de las funciones, los comentarios `SAFETY`, el orden de los locks, las barreras de memoria y la propiedad de los buffers DMA. Se mantienen `RESCHED_IPI` unicast y TCP Window Update.
+
+| Archivo en `ostd/src/` | Líneas antes → después | Submódulos nuevos y líneas |
+|---|---:|---|
+| `scheduler/signals.rs` | 871 → 511 | `delivery` 269, `groups` 112 |
+| `scheduler/slots.rs` | 809 → 496 | `lifecycle` 332 |
+| `scheduler/futex.rs` | 676 → 529 | `requeue` 160 |
+| `bus/intel_hda.rs` | 643 → 516 | `codec` 132 |
+| `bus/usb/xhci.rs` | 621 → 565 | `mass_storage` 67 |
+| `storage/nvme.rs` | 615 → 323 | `io` 309 |
+| `arch/x86_64/smp.rs` | 614 → 565 | `ipi` 58 |
+| `mm/vm_space/cloning.rs` | 603 → 409 | `accounting` 207 |
+
+**Reproducción.** La versión `10.8.1-FipSOs` se refleja en uname, los banners, el escritorio, el Panel Web, Limine y el instalador. Ejecutar `make qa-fast`, `make v101_host_san` y `make v107_host_san`. Preparar ambos medios con `make -j4 PROFILE=release QA_RW_ISO=build/v1081_qa_rw.iso qa-rw-iso`. Ejecutar en serie con cuatro CPU v101 en Live, v104 y v103 con `FIPSOS_ISO_PATH=build/v1081_qa_rw.iso` sobre copias desechables del disco de Firefox, y v107 en Live sin esa variable. Generar los medios de distribución con `make -j4 PROFILE=release usb-slim`.
+
+**Verificación host.** Pasaron los dos chequeos Rust con `-D warnings`, las 27 suites de `qa-fast` y las ejecuciones independientes de v101 y v107. La compilación C11 y C++20 usa `-Werror`. ASan, UBSan y la detección de fugas de v101 finalizaron sin incidencias. La auditoría estática revisó 685 fuentes con cero infracciones y cero avisos, incluidas 194 fuentes Rust fuera de `ostd/` con la directiva obligatoria en la primera línea.
+
+**Wayland y Firefox.** v101 verificó el orden visual, el clic en un submenú fuera del marco, Escape y el repintado. Los 14 448 frames iniciales se recuperaron y QMP registró cero escrituras, descartes y vaciados en SATA y NVMe. En v104, Firefox 160 con sandbox de contenido de nivel 4 abrió el menú contextual del BMP. Escape restauró los píxeles y el DOM recibió el siguiente clic y la rueda. Se verificaron TSYNC, namespaces, 29 eventos SIGSYS gestionados, salida normal y ext2 limpio. El cambio de hermano, las ráfagas de reposicionamiento de desplegables y el diálogo secundario se comprobaron a nivel de protocolo en host.
+
+**Audio y persistencia.** v103 comprobó un solo ciclo SRST/RUN de OSD0 por reproducción, sin timeout de DMA, y recibió `playing` y `ended`. La captura WAV de QEMU TCG superó el umbral de 440 Hz en 199 ventanas de 50 ms. Una medición adicional contó 1 116 ventanas entre la primera y la última detección y un máximo de cuatro detecciones consecutivas. Se confirmó la continuidad del anillo DMA. La señal de 440 Hz fue intermitente en la captura. Pasaron el portapapeles entre Firefox y la terminal, la descarga, la recuperación del perfil, la cookie y el historial tras reiniciar y `e2fsck -fn`.
+
+**Conectividad Live.** v107 verificó DHCP y HTTP por USB Ethernet, Firefox 160 con perfil RAM y sandbox activo, eliminación del perfil temporal, apagado ACPI S5 y el recorrido e1000e → USB → e1000e entre dos subredes. QMP registró cero escrituras, descartes y vaciados en NVMe. La copia conservó el SHA-256 original tras el apagado. Las cuatro suites SMP release terminaron con `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`.
+
+**Distribución.** La ISO Live y la imagen USB son idénticas, de 31 756 288 bytes, con SHA-256 `d895802b5efdcb3498922f536d41f1ae8015afbd0e8dc7693276d73b7a967809`. Al extraer la ISO se verificaron las 84 entradas de initramfs, `/bin/fips_firefox` con modo 0755 y cero de las 36 sondas de QA. El kernel y el escritorio coinciden byte a byte con los probados. El disco original `build/v102_firefox_disk.img` conservó el SHA-256 `3542638177b0d52f3c6452fffaa14cc2c168532c680eef7d5315727194d0f839`.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 
