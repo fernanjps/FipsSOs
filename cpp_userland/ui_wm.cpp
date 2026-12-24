@@ -21,29 +21,6 @@ Rect win_shadow_rect(const FloatingWindow& w) noexcept {
     return Rect{w.x - 6, w.y - 4, w.w + 14, w.h + 16};
 }
 
-void focus_window(int wid) noexcept {
-    if (wid < 0 || wid >= CompositorState::kWinCount) return;
-    const int prev_top = g_ui.z_order[CompositorState::kWinCount - 1];
-    g_ui.wins[wid].open      = true;
-    g_ui.wins[wid].minimized = false;
-    g_ui.wins[wid].workspace = g_ui.current_ws;
-    int pos = 0;
-    for (int i = 0; i < CompositorState::kWinCount; ++i) {
-        if (g_ui.z_order[i] == wid) {
-            pos = i;
-            break;
-        }
-    }
-    for (int i = pos; i < CompositorState::kWinCount - 1; ++i) {
-        g_ui.z_order[i] = g_ui.z_order[i + 1];
-    }
-    g_ui.z_order[CompositorState::kWinCount - 1] = wid;
-    if (prev_top != wid) {
-        if (prev_top >= CompositorState::kNativeWinCount) ipc_server_send_focus(prev_top, false);
-        if (wid >= CompositorState::kNativeWinCount) ipc_server_send_focus(wid, true);
-    }
-}
-
 void wm_toggle_show_desktop() noexcept {
     quick_carousel_close();
     g_ui.start_open = false;
@@ -537,7 +514,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v10.8.1 (Super=Inicio | 1-8 | Q TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v10.9.0 (Super=Inicio | 1-8 | Q TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;

@@ -1,6 +1,6 @@
 /*
  * FipSOs - fipsos_httpd.c
- * Userland HTTP/1.0 File & Telemetry Server for FipSOs v10.8.1 (/bin/httpd, /bin/fipsos_httpd)
+ * Userland HTTP/1.0 File & Telemetry Server for FipSOs v10.9.0 (/bin/httpd, /bin/fipsos_httpd)
  */
 
 #include <arpa/inet.h>
@@ -326,11 +326,11 @@ static void handle_client(int cli) {
         int blen = snprintf(
             body,
             sizeof(body),
-            "<!doctype html><html lang=es><meta charset=utf-8><title>FipSOs v10.8.1</title>"
+            "<!doctype html><html lang=es><meta charset=utf-8><title>FipSOs v10.9.0</title>"
             "<style>body{max-width:58rem;margin:3rem auto;padding:0 1rem;background:#121621;color:#edf2f8;"
             "font:16px system-ui}section{padding:1rem;background:#1c2636;border-left:4px solid #6bd3bc}"
             "pre{white-space:pre-wrap}h2{margin:0}a{color:#6bd3bc}</style>"
-            "<body><h1>FipSOs v10.8.1 HTTP File Server</h1>"
+            "<body><h1>FipSOs v10.9.0 HTTP File Server</h1>"
             "<section><h2>Integridad y aislamiento</h2><p id=counts>Consultando eventos…</p>"
             "<pre id=events></pre><a href=/api/security>Ver informe JSON</a></section>"
             "<script>async function refresh(){const c=document.getElementById('counts'),"
@@ -459,7 +459,7 @@ static int serve_http(int port, int max_req) {
 
 int main(int argc, char **argv) {
     printf("\n======================================================================\n");
-    printf("  FipSOs v10.8.1 HTTP File & Telemetry Server (/mnt/fat0)\n");
+    printf("  FipSOs v10.9.0 HTTP File & Telemetry Server (/mnt/fat0)\n");
     printf("  Uso: httpd serve [puerto] | httpd status\n");
     printf("======================================================================\n");
 

@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.8.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.9.0)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.8.1)
+## 3. Phase History (v6.0 – v10.9.0)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -1105,6 +1105,20 @@ La versión `10.8.0-FipSOs` figura en uname, los banners, el escritorio, el Pane
 **Conectividad Live.** v107 verificó DHCP y HTTP por USB Ethernet, Firefox 160 con perfil RAM y sandbox activo, eliminación del perfil temporal, apagado ACPI S5 y el recorrido e1000e → USB → e1000e entre dos subredes. QMP registró cero escrituras, descartes y vaciados en NVMe. La copia conservó el SHA-256 original tras el apagado. Las cuatro suites SMP release terminaron con `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`.
 
 **Distribución.** La ISO Live y la imagen USB son idénticas, de 31 756 288 bytes, con SHA-256 `d895802b5efdcb3498922f536d41f1ae8015afbd0e8dc7693276d73b7a967809`. Al extraer la ISO se verificaron las 84 entradas de initramfs, `/bin/fips_firefox` con modo 0755 y cero de las 36 sondas de QA. El kernel y el escritorio coinciden byte a byte con los probados. El disco original `build/v102_firefox_disk.img` conservó el SHA-256 `3542638177b0d52f3c6452fffaa14cc2c168532c680eef7d5315727194d0f839`.
+
+### v10.9.0 — Atajos de escritorio y edición interactiva
+
+**Ventanas.** `Super+T` recupera la Terminal única y `Super+F` busca la ventana de Firefox o inicia `/bin/fips_firefox`. El compositor comprueba el PID del lanzador durante el arranque. `Alt+Tab` y `Alt+Shift+Tab` recorren en sentidos opuestos las ventanas del escritorio virtual actual, incluidas las minimizadas, las de IPC nativo y las de Wayland. Al perder el foco, la ventana saliente descarta los menús anidados con `popup_done` desde el hijo hacia el padre. El compositor activa el teclado de la nueva ventana y vuelve a calcular la superficie bajo el puntero. `Alt+F4` usa el cierre de la aplicación, incluido `xdg_toplevel.close`.
+
+**Teclado y Terminal.** En Ring 0 solo cambian los literales de versión y los mapas de entrada. PS/2 distingue Tab de espacio y emite la misma secuencia Delete que USB. Ambos controladores separan las combinaciones Alt de los bytes de texto. En Ring 3, la TTY y la PTY comparten el editor de `fipsos_sh`. La PTY desactiva el eco y la edición canónica mientras lee y restablece los atributos antes de ejecutar un programa. Las flechas verticales conservan el borrador y el cursor. Las horizontales, Home, End, Backspace y Delete editan la línea. `Ctrl+L` limpia la pantalla y `Ctrl+C` cancela la entrada.
+
+**Historial y Tab.** La shell consulta `/proc/mounts` para elegir, por orden, `/mnt/ext2/root/.fips_history` en ext2 RW, `/mnt/usb0/.fips_history` en FAT32 RW y `/tmp/.fips_history` en RAM. Conserva hasta 256 comandos sin duplicados consecutivos, recarga al navegar y comparte el archivo entre sesiones. Tab busca comandos internos, alias y ejecutables de `/bin` y `/usr/bin`, o completa rutas absolutas y relativas con `/` para los directorios. Con varias coincidencias inserta el prefijo común y una segunda pulsación muestra la lista ordenada.
+
+**Pruebas.** `make v109_host_san` cubre el editor, los archivos de historial y la selección de volumen. `make v101_host_san` ejercita el despacho real y los mensajes Wayland sobre sockets. Para la ISO release con sondas se ejecutan en serie `test_v101_wayland_compositor.py`, `test_v109_interactive_shell.py` y `test_v107_baremetal_connectivity.py`. La prueba interactiva usa imágenes desechables y comprueba el historial ext2 tras apagar y volver a arrancar.
+
+**Resultados de v10.9.0.** `qa-fast` superó 28 suites host y la auditoría de 690 archivos con cero infracciones y avisos. En QEMU release de cuatro CPU, Wayland verificó el cierre de dos menús anidados tanto con Escape como al cambiar de ventana. La prueba interactiva recuperó el historial de ext2 en USB tras el apagado y compartió el historial en RAM entre la Terminal y la consola. Firefox 160 mantuvo el sandbox de nivel 4 y recuperó el foco con `Super+F`. Las sesiones de Wayland y Firefox terminaron con `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`. QMP registró cero bytes escritos en los discos SATA y NVMe internos en Live.
+
+**Distribución.** El enlace del escritorio descarta secciones sin uso para respetar el límite de pila `0x600000`. La ISO Live y la imagen USB idénticas ocupan 31 909 888 bytes y tienen SHA-256 `0bcdbec895f99aec1c1ef1ac34384de92cd48229da15e7aa99b5fe4818e5657b`. El initramfs extraído contiene 84 entradas, `/bin/fips_firefox` con modo 0755 y cero de las 36 sondas. El kernel, el escritorio y la shell coinciden byte a byte con los probados en QEMU.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

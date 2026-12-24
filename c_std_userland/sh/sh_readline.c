@@ -1,121 +1,163 @@
-/*
- * FipSOs - sh_readline.c
- * ANSI Byte-by-Byte Line Reader & 32-Entry Circular Command History
- */
-
+/* Interactive TTY and PTY line editor. Restore the slave's line discipline
+ * before executing any command (including interactive children). */
 #include "sh_readline.h"
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 
-static char s_cmd_history[CMD_HISTORY_MAX][CMD_HISTORY_LINE_LEN];
-static int s_history_count = 0;
+enum { UP = 256, DOWN, LEFT, RIGHT, HOME, END, DELETE_KEY };
 
-void add_history(const char* cmd) {
-    if (!cmd || strlen(cmd) == 0) return;
-    if (s_history_count > 0) {
-        int last_slot = (s_history_count - 1) % CMD_HISTORY_MAX;
-        if (strcmp(s_cmd_history[last_slot], cmd) == 0) {
-            return;
-        }
-    }
-    int slot = s_history_count % CMD_HISTORY_MAX;
-    size_t clen = strlen(cmd);
-    if (clen >= CMD_HISTORY_LINE_LEN) {
-        clen = CMD_HISTORY_LINE_LEN - 1;
-    }
-    memcpy(s_cmd_history[slot], cmd, clen);
-    s_cmd_history[slot][clen] = '\0';
-    s_history_count++;
+static int get_byte(void) {
+    unsigned char ch;
+    ssize_t n = read(STDIN_FILENO, &ch, 1);
+    if (n < 0 && errno == EINTR) return 3;
+    return n == 1 ? ch : EOF;
 }
 
-int read_shell_line(char* buf, size_t max_len, const char* prompt) {
-    size_t pos = 0;
-    buf[0] = '\0';
-    int hist_idx = s_history_count;
+static int get_key(void) {
+    int ch = get_byte();
+    if (ch != 27) return ch;
+    int intro = get_byte();
+    if (intro != '[' && intro != 'O') return intro;
+    int param = 0;
+    while ((ch = get_byte()) >= 0x20 && ch < 0x40) {
+        if (ch >= '0' && ch <= '9' && param < 100) param = param * 10 + ch - '0';
+    }
+    switch (ch) {
+    case 'A': return UP;
+    case 'B': return DOWN;
+    case 'C': return RIGHT;
+    case 'D': return LEFT;
+    case 'H': return HOME;
+    case 'F': return END;
+    case '~':
+        if (param == 1 || param == 7) return HOME;
+        if (param == 4 || param == 8) return END;
+        if (param == 3) return DELETE_KEY;
+        return 0;
+    default: return ch < 32 ? ch : 0;
+    }
+}
 
-    while (1) {
-        char c = 0;
-        int n = read(0, &c, 1);
-        if (n < 0) {
-            if (errno == EINTR) {
-                pos = 0;
-                buf[0] = '\0';
-                printf("\n%s", prompt);
+static size_t visible_width(const char *prompt) {
+    size_t width = 0;
+    for (; *prompt; ++prompt) {
+        if (*prompt == 27) {
+            while (prompt[1] && *prompt != 'm') ++prompt;
+        } else ++width;
+    }
+    return width;
+}
+
+static int edit(char *buf, size_t cap, const char *prompt) {
+    struct winsize ws = {0};
+    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) || !ws.ws_col) ws.ws_col = 80;
+    size_t cols = ws.ws_col, width = visible_width(prompt);
+    if (width + 4 >= cols) { prompt = "# "; width = 2; }
+    size_t room = cols > width + 1 ? cols - width - 1 : 1;
+    size_t pos = 0, len = 0, depth = 0, saved_pos = 0, left = 0;
+    char draft[CMD_HISTORY_LINE_LEN] = {0};
+    int again = 0;
+    buf[0] = 0;
+    fputs(prompt, stdout);
+    fflush(stdout);
+    for (;;) {
+        int key = get_key();
+        if (key == EOF || (key == 4 && !len)) return len ? (int)len : -1;
+        if (key == '\n' || key == '\r') {
+            putchar('\n');
+            fflush(stdout);
+            return (int)len;
+        }
+        if (key != '\t') again = 0;
+        if (key == 3) {
+            fputs("^C\n", stdout);
+            pos = len = depth = left = 0;
+            buf[0] = 0;
+        } else if (key == 12) {
+            fputs("\033[2J\033[H", stdout);
+        } else if (key == UP || key == DOWN) {
+            if (key == UP) {
+                if (!depth) {
+                    history_load();
+                    memcpy(draft, buf, len + 1);
+                    saved_pos = pos;
+                }
+                if (depth >= history_count()) continue;
+                ++depth;
+            } else {
+                if (!depth) continue;
+                --depth;
+            }
+            const char *src = depth ? history_at(history_count() - depth) : draft;
+            len = strlen(src);
+            if (len >= cap) len = cap - 1;
+            memcpy(buf, src, len);
+            buf[len] = 0;
+            pos = depth ? len : saved_pos;
+        } else if (key == LEFT) {
+            if (pos) --pos;
+        } else if (key == RIGHT) {
+            if (pos < len) ++pos;
+        } else if (key == HOME || key == 1) {
+            pos = 0;
+        } else if (key == END || key == 5) {
+            pos = len;
+        } else if (key == 8 || key == 127 || key == DELETE_KEY || key == 4) {
+            if (key == 8 || key == 127) {
+                if (!pos) continue;
+                --pos;
+            }
+            if (pos == len) continue;
+            memmove(buf + pos, buf + pos + 1, len - pos);
+            --len;
+        } else if (key == '\t') {
+            again = shell_complete(buf, cap, &pos, again);
+            len = strlen(buf);
+        } else if (key >= 32 && key <= 126 && len + 1 < cap) {
+            memmove(buf + pos + 1, buf + pos, len - pos + 1);
+            buf[pos++] = (char)key;
+            ++len;
+            if (pos == len && pos <= left + room) {
+                putchar(key);
                 fflush(stdout);
                 continue;
             }
-            return -1;
-        }
-        if (n == 0) {
-            if (pos > 0) {
-                buf[pos] = '\0';
-                return (int)pos;
-            }
-            return -1;
-        }
+        } else continue;
 
-        if (c == '\x1b') {
-            char seq[2] = {0, 0};
-            if (read(0, &seq[0], 1) > 0 && seq[0] == '[') {
-                if (read(0, &seq[1], 1) > 0) {
-                    if (seq[1] == 'A') {
-                        /* Arrow Up: navigate backward in history */
-                        int min_idx = (s_history_count > CMD_HISTORY_MAX) ? (s_history_count - CMD_HISTORY_MAX) : 0;
-                        if (hist_idx > min_idx) {
-                            hist_idx--;
-                            int slot = hist_idx % CMD_HISTORY_MAX;
-                            snprintf(buf, max_len, "%s", s_cmd_history[slot]);
-                            pos = strlen(buf);
-                            printf("\r\033[K%s%s", prompt, buf);
-                            fflush(stdout);
-                        }
-                    } else if (seq[1] == 'B') {
-                        /* Arrow Down: navigate forward in history */
-                        if (hist_idx < s_history_count) {
-                            hist_idx++;
-                            if (hist_idx == s_history_count) {
-                                buf[0] = '\0';
-                                pos = 0;
-                            } else {
-                                int slot = hist_idx % CMD_HISTORY_MAX;
-                                snprintf(buf, max_len, "%s", s_cmd_history[slot]);
-                                pos = strlen(buf);
-                            }
-                            printf("\r\033[K%s%s", prompt, buf);
-                            fflush(stdout);
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
-        if (c == '\n' || c == '\r') {
-            if (write(1, "\n", 1) < 0) {}
-            buf[pos] = '\0';
-            if (pos > 0) {
-                add_history(buf);
-            }
-            return (int)pos;
-        }
-
-        if (c == '\b' || c == 0x7F) {
-            if (pos > 0) {
-                pos--;
-                buf[pos] = '\0';
-                if (write(1, "\b \b", 3) < 0) {}
-            }
-            continue;
-        }
-
-        if ((unsigned char)c >= 0x20 && (unsigned char)c <= 0x7E) {
-            if (pos < max_len - 1) {
-                buf[pos++] = c;
-                buf[pos] = '\0';
-                if (write(1, &c, 1) < 0) {}
-            }
-        }
+        /* Keep one editable screen row even for a 511-byte command. */
+        if (len <= room) left = 0;
+        if (pos < left) left = pos;
+        if (pos > left + room) left = pos - room;
+        size_t shown = len - left < room ? len - left : room;
+        printf("\r\033[K%s%.*s", prompt, (int)shown, buf + left);
+        if (left + shown > pos) printf("\033[%zuD", left + shown - pos);
+        fflush(stdout);
     }
+}
+
+int read_shell_line(char *buf, size_t cap, const char *prompt) {
+    if (!buf || !cap || !prompt) return -1;
+    if (cap > CMD_HISTORY_LINE_LEN) cap = CMD_HISTORY_LINE_LEN;
+    struct termios saved;
+    int restore = 0;
+    if (!tcgetattr(STDIN_FILENO, &saved) && (saved.c_lflag & (ICANON | ECHO | ISIG))) {
+        struct termios mode = saved;
+        mode.c_lflag &= ~(ICANON | ECHO | ISIG);
+        mode.c_cc[VMIN] = 1;
+        mode.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &mode)) return -1;
+        restore = 1;
+    }
+    int n = edit(buf, cap, prompt);
+    if (restore) {
+        int rc;
+        do { rc = tcsetattr(STDIN_FILENO, TCSANOW, &saved); } while (rc && errno == EINTR);
+        if (rc) return -1;
+    }
+    if (n > 0) history_save(buf);
+    return n;
 }

@@ -172,6 +172,8 @@ void apply_csi(char final_ch) noexcept {
                 s_pty.fg = sgr_color(v - 90, true);
             }
         }
+    } else if (final_ch == 'D') {
+        s_pty.cur_col = max_i(0, s_pty.cur_col - max_i(1, s_pty.csi_params[0]));
     } else if (final_ch == 'J') {
         const int mode = (s_pty.csi_count > 0) ? s_pty.csi_params[0] : 0;
         if (mode == 2 || mode == 3) {
@@ -423,8 +425,8 @@ void pty_term_send_key(uint8_t key) noexcept {
         fipsos::print_literal("[ui_pty_term] sent Ctrl+C (SIGINT)\n");
         return;
     }
-    if (key == 0x04U) {
-        const char ch = 0x04;
+    if (key == 0x04U || key == '\t' || key == 0x0cU) {
+        const char ch = static_cast<char>(key);
         fipsos::sys_write(static_cast<uint64_t>(s_pty.master_fd), &ch, 1);
         return;
     }
@@ -458,7 +460,7 @@ void pty_term_send_key(uint8_t key) noexcept {
 
 void pty_term_send_arrow(char dir) noexcept {
     if (!pty_term_is_active()) return;
-    if (dir < 'A' || dir > 'D') return;
+    if ((dir < 'A' || dir > 'D') && dir != 'H' && dir != 'F') return;
     const char seq[3] = {0x1B, '[', dir};
     fipsos::sys_write(static_cast<uint64_t>(s_pty.master_fd), seq, 3);
 }
@@ -544,7 +546,7 @@ void pty_term_draw(const FloatingWindow& w, bool focused) noexcept {
         if (focused && idx == s_pty.cur_row) {
             const int cx = bx + 10 + clamp_i(s_pty.cur_col, 0, s_pty.cols - 1) * 8;
             if (cx + 7 <= clip_r) {
-                fill_rect(cx, ry - 1, 7, 12, 0xF59E0B);
+                fill_rect(cx, ry + 12, 7, 2, 0xF59E0B);
             }
         }
     }

@@ -37,6 +37,9 @@ pub mod arch {
             pub const GUI_EV_SUPER_COMBO_BASE: u16 = 0x0200;
             pub const GUI_EV_CTRL_SHIFT_C: u16 = 0x0301;
             pub const GUI_EV_CTRL_SHIFT_V: u16 = 0x0302;
+            pub const GUI_EV_ALT_TAB: u16 = 0x1301;
+            pub const GUI_EV_ALT_SHIFT_TAB: u16 = 0x1302;
+            pub const GUI_EV_ALT_F4: u16 = 0x1303;
             pub fn push_gui_event(_ev: u16) {}
         }
         pub mod input_events {

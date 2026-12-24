@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.8.1 End-to-End Wayland Compositor & Container `--wayland` Verification Suite:
+FipSOs v10.9.0 End-to-End Wayland Compositor & Container `--wayland` Verification Suite:
   1. Stages an Alpine v3.24 ext2 NVMe image with `wayland-libs-client`, a tiny real
      `libwayland-client.so.0` dynamic musl test client (`wl_display_connect(NULL)` +
      `wl_display_roundtrip`), and `/bin/v101_wayland_client_probe.elf`.
-  2. Boots QEMU SMP (`PROFILE=release`), verifies `uname -r >= (10, 8, 1)`,
+  2. Boots QEMU SMP (`PROFILE=release`), verifies `uname -r >= (10, 9, 0)`,
      and records baseline `UsedFr` and `QuarantinedFr == 0`.
   3. Launches `gui` compositor (`desktop_ui.elf`), verifies `/run/user/0/wayland-0` active.
   4. Runs `/bin/v101_wayland_client_probe.elf` in interactive mode:
@@ -48,7 +48,7 @@ import test_v88_git_posix_compat as v88
 REPO_DIR = base.REPO_DIR
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 LOG_PREFIX = os.environ.get("FIPSOS_V101_LOG_PREFIX", "v101")
-MIN_VERSION = (10, 8, 1)
+MIN_VERSION = (10, 9, 0)
 
 SATA_IMG = os.path.join(BUILD_DIR, "test_v101_sata.img")
 NVME_IMG = os.path.join(BUILD_DIR, "test_v101_nvme.img")
@@ -76,6 +76,16 @@ def left_click_at(qmp: base.QmpClient, x: int, y: int) -> None:
     time.sleep(0.09)
     qmp.cmd("input-send-event", {"events": [{"type": "btn", "data": {"button": "left", "down": False}}]})
     time.sleep(0.18)
+
+
+def open_nested_menus(qmp: base.QmpClient) -> int:
+    start = len(base.read_serial())
+    for down in (True, False):
+        qmp.cmd("input-send-event", {"events": [
+            {"type": "btn", "data": {"button": "right", "down": down}}]})
+        time.sleep(0.18)
+    assert base.wait_for_serial("[v108_wl] POPUPS_MAPPED", timeout=12, offset=start)[0]
+    return start
 
 
 def dump_rgb(qmp: base.QmpClient, name: str, ppm_files: list[str], save_png: bool = False) -> tuple[int, int, bytes]:
@@ -247,7 +257,7 @@ def run_term_cmd(qmp: base.QmpClient, cmd: str, needle: str, timeout: float = 25
 
 
 def main() -> int:
-    print("=== FipSOs v10.8.1 Wayland Compositor & Container --wayland E2E Suite ===")
+    print("=== FipSOs v10.9.0 Wayland Compositor & Container --wayland E2E Suite ===")
     assert os.path.exists(base.ISO_PATH), f"Missing {base.ISO_PATH}"
     v72.ARTIFACT_DIR = BUILD_DIR
     v73.ARTIFACT_DIR = BUILD_DIR
@@ -275,15 +285,23 @@ def main() -> int:
 
         v73.run_cli_cmd(qmp, "/bin/v101_wayland_client_probe.elf --no-gui", "WAYLAND_CAP_DENIED_OK")
         print("[PASS] CAP_GUI denied for Wayland metadata")
-        v73.run_cli_cmd(qmp, "sh -c 'echo PRIVATE > /run/user/0/host_canary && echo HOST_OK'", "HOST_OK")
-        # Plant a host-only canary in /dev/shm so container isolation can be verified
-        v73.run_cli_cmd(qmp, "sh -c 'echo HOST_SHM_SECRET > /dev/shm/host_canary && echo CANARY_OK'", "CANARY_OK")
+        # The interactive shell does not implement sh -c. Read back the
+        # files separately so a matching command echo cannot pass the test.
+        canaries = {"/run/user/0/host_canary": "PRIVATE", "/dev/shm/host_canary": "HOST_SHM_SECRET"}
+        for path, secret in canaries.items():
+            v73.run_cli_cmd(qmp, f"echo {secret} > {path}", "salida redirigida")
+            assert secret in v73.run_cli_cmd(qmp, f"cat {path}").splitlines()
 
         # Warmup GUI + Alpine ext2 BlockCache once before steady-state UsedFr delta == +0 audits
         off_warm = len(base.read_serial())
         v73.send_text_ext(qmp, "gui\n")
         assert base.wait_for_serial("Servidor Wayland nativo", timeout=15.0, offset=off_warm)[0]
         time.sleep(0.4)
+        # This disposable Alpine root contains libwayland but no Gecko.
+        qmp.send_combo(["meta_l", "f"])
+        assert base.wait_for_serial("[fips_firefox] Firefox oficial de Alpine no esta instalado",
+                                    timeout=12, offset=off_warm)[0]
+        print("[PASS] Super+F invoked the official launcher on the minimal fixture")
         qmp.send_combo(["meta_l", "t"])
         time.sleep(0.5)
         run_term_cmd(
@@ -359,12 +377,7 @@ def main() -> int:
 
         # A right click opens a menu at (457,222) and a submenu at (557,250).
         # Their overlap and most of the submenu are outside the toplevel.
-        off_popup = len(base.read_serial())
-        for down in (True, False):
-            qmp.cmd("input-send-event", {"events": [
-                {"type": "btn", "data": {"button": "right", "down": down}}]})
-            time.sleep(0.18)
-        assert base.wait_for_serial("[v108_wl] POPUPS_MAPPED", timeout=12, offset=off_popup)[0]
+        off_popup = open_nested_menus(qmp)
         _, _, menus = dump_rgb(qmp, "shot_v108_popups", ppm_files, save_png=True)
 
         def pixel(image, x, y):
@@ -390,6 +403,35 @@ def main() -> int:
         )
         assert base.wait_for_serial("[v101_wl] CLEAN_EXIT", timeout=10.0, offset=off_cls)[0]
         print("[PASS] xdg_toplevel::close on frame button (x) -> clean client exit verified")
+
+        # Repeat the menu interaction with a keyboard focus change instead
+        # of Escape. The probe requires both popup_done events in LIFO order.
+        qmp.send_combo(["meta_l", "t"])
+        time.sleep(0.35)
+        off_keys = len(base.read_serial())
+        run_term_cmd(qmp, "/bin/v101_wayland_client_probe.elf & > /dev/tty0", "[v101_wl] READY_FOR_INPUT")
+        left_click_at(qmp, 357, 222)
+        qmp.send_key("a")
+        assert base.wait_for_serial("[v101_wl] INPUT_VERIFIED", timeout=10, offset=off_keys)[0]
+        open_nested_menus(qmp)
+        left_click_at(qmp, 593, 279)
+        assert base.wait_for_serial("[v108_wl] SUBMENU_CLICK", timeout=10, offset=off_keys)[0]
+        qmp.send_combo(["alt", "tab"])
+        assert base.wait_for_serial("[v108_wl] POPUPS_CLOSED", timeout=10, offset=off_keys)[0]
+        _, _, terminal = dump_rgb(qmp, "shot_v109_terminal", ppm_files)
+        points = [(250, 175), (350, 215), (430, 262)]
+        assert all(pixel(terminal, *p) != pixel(rgb_p2, *p) for p in points)
+        qmp.send_combo(["meta_l", "t"])
+        time.sleep(0.3)
+        assert base.read_serial()[off_gui:].count("PTY active on") == 1
+        qmp.send_combo(["alt", "shift", "tab"])
+        time.sleep(0.4)
+        _, _, raised = dump_rgb(qmp, "shot_v109_raised", ppm_files)
+        assert all(pixel(raised, *p) == pixel(rgb_p2, *p) for p in points)
+        qmp.send_combo(["alt", "f4"])
+        assert base.wait_for_serial("[v101_wl] GOT_CLOSE", timeout=10, offset=off_keys)[0]
+        assert base.wait_for_serial("[v101_wl] CLEAN_EXIT", timeout=10, offset=off_keys)[0]
+        print("[PASS] Alt+Tab dismissed nested grabs, single PTY, Alt+Shift+Tab and Alt+F4 clean exit")
 
         # 3. Malformed wire framing (--bad-wire) must emit wl_display::error and keep compositor alive
         qmp.send_combo(["meta_l", "t"])
@@ -455,7 +497,9 @@ def main() -> int:
         print(f"[INFO] UsedFr after Wayland GUI + container session = {used_after} (delta={delta:+d} frames)")
         assert delta == 0, f"Physical frame leak detected! delta={delta:+d} frames"
         print("[PASS] Strict zero physical frame leak (UsedFr delta = +0 frames, QuarantinedFr = 0, TlbTimeouts = 0)")
-        v73.run_cli_cmd(qmp, "rm /dev/shm/host_canary /run/user/0/host_canary", "fipsos:/#")
+        for path, secret in canaries.items():
+            assert secret in v73.run_cli_cmd(qmp, f"cat {path}").splitlines()
+            v73.run_cli_cmd(qmp, f"rm {path}", "eliminado correctamente")
 
         # The default ISO is Live RO. Dedicated writable QA media are
         # explicitly selected through FIPSOS_ISO_PATH for other regressions.
@@ -484,7 +528,7 @@ def main() -> int:
                 except OSError:
                     pass
 
-    print("=== ALL FipSOs v10.8.1 WAYLAND COMPOSITOR & CONTAINER TESTS PASSED ===")
+    print("=== ALL FipSOs v10.9.0 WAYLAND COMPOSITOR & CONTAINER TESTS PASSED ===")
     return 0
 
 

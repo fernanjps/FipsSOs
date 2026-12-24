@@ -1,6 +1,7 @@
 // Exercise the production x86_64 Linux ABI on a local socket pair.
 #include "cpp_userland/wayland/wl_server.hpp"
 #include "cpp_userland/wayland/wl_keymap.hpp"
+#include "cpp_userland/ui_wm.hpp"
 #include <cassert>
 #include <initializer_list>
 
@@ -10,17 +11,13 @@
 
 namespace fipsos::ui {
 CompositorState g_ui{};
-void focus_window(int wid) noexcept {
-    constexpr int top = CompositorState::kWinCount - 1;
-    const int prev = g_ui.z_order[top];
-    if (prev == wid) return;
-    int i = 0;
-    while (i < top && g_ui.z_order[i] != wid) ++i;
-    for (; i < top; ++i) g_ui.z_order[i] = g_ui.z_order[i + 1];
-    g_ui.z_order[top] = wid;
-    wl::wl_server_send_focus(prev, false);
-    wl::wl_server_send_focus(wid, true);
-}
+int launches;
+void quick_carousel_close() noexcept {}
+void pty_term_shutdown() noexcept {}
+void open_window_instant(int wid) noexcept { assert(wid == 4); focus_window(wid); }
+int64_t spawn_firefox() noexcept { ++launches; return getpid(); }
+void ipc_server_send_focus(int wid, bool on) noexcept { wl::wl_server_send_focus(wid, on); }
+void ipc_server_request_close(int, bool) noexcept { assert(false); }
 }
 namespace ui = fipsos::ui;
 using namespace fipsos::wl;
@@ -356,6 +353,8 @@ void nested_menus() {
     drain();
 }
 
+#include "test_v109_shortcuts.hpp"
+
 void verify_dismissal(bool escape = false) {
     drain();
     if (escape) {
@@ -450,6 +449,7 @@ extern "C" void wl_host_popups() {
     client.buffers[0] = {true, 7, 0, 0, 192, 140, 768, WL_SHM_FORMAT_XRGB8888};
     map_window(10);
     drain();
+    check_shortcuts();
 
     // Reserve a lower slot, then reuse it for the child. Force the dirty clip
     // entirely outside the toplevel, with a four-pixel overlap at the menu edge.

@@ -26,6 +26,7 @@ inline constexpr char kFipsosXkbKeymap[] =
 "  <AB06> = 57; <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61;\n"
 "  <RTSH> = 62; <LALT> = 64; <SPCE> = 65; <CAPS> = 66;\n"
 "  <LSGT> = 94; <RALT> = 108; <UP>   = 111; <LEFT> = 113; <RGHT> = 114; <DOWN> = 116;\n"
+"  <HOME> = 110; <END> = 115; <DELE> = 119;\n"
 "};\n"
 "xkb_types \"(unnamed)\" {\n"
 "  virtual_modifiers NumLock,Alt,LevelThree;\n"
@@ -66,6 +67,7 @@ inline constexpr char kFipsosXkbKeymap[] =
 "  key <SPCE> { [ space ] };   key <CAPS> { [ Caps_Lock ] };\n"
 "  key <UP>   { [ Up ] };      key <DOWN> { [ Down ] };\n"
 "  key <LEFT> { [ Left ] };    key <RGHT> { [ Right ] };\n"
+"  key <HOME> { [ Home ] }; key <END> { [ End ] }; key <DELE> { [ Delete ] };\n"
 "  key <LSGT> { [ less, greater ] }; key <RALT> { [ ISO_Level3_Shift ] };\n"
 "  modifier_map Mod5 { <RALT> };\n"
 "  modifier_map Shift   { <LFSH>, <RTSH> };\n"
@@ -130,6 +132,9 @@ inline EvdevKeyMapping map_key_to_evdev(uint8_t key) noexcept {
         case 0x81U: return {108U, 0U}; // KEY_DOWN
         case 0x82U: return {106U, 0U}; // KEY_RIGHT
         case 0x83U: return {105U, 0U}; // KEY_LEFT
+        case 0x86U: return {102U, 0U}; // KEY_HOME
+        case 0x87U: return {107U, 0U}; // KEY_END
+        case 0x88U: return {111U, 0U}; // KEY_DELETE
         default: break;
     }
     if (key >= 1U && key <= 26U) {

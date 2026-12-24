@@ -331,11 +331,17 @@ void ipc_server_send_configure(int wid, uint16_t new_w, uint16_t new_h) noexcept
                           static_cast<uint32_t>(wid), &ev, sizeof(ev));
 }
 
-void ipc_server_request_close(int wid) noexcept {
-    if (wl::wl_server_owns_wid(wid)) { wl::wl_server_request_close(wid); return; }
+void ipc_server_request_close(int wid, bool force_repeat) noexcept {
+    if (wl::wl_server_owns_wid(wid)) {
+        int ci, si;
+        if (!force_repeat && wl::wl_find_wid(wid, ci, si) && wl::g_wl.clients[ci].surfaces[si].close_sent) return;
+        wl::wl_server_request_close(wid);
+        return;
+    }
     const int idx = ext_idx_from_wid(wid);
     if (idx < 0 || !g_ext[idx].active) return;
     if (g_ext[idx].close_pending) {
+        if (!force_repeat) return;
         teardown_slot(idx, "forzado por doble clic");
         compose_all_to_backbuf();
         flip_full();

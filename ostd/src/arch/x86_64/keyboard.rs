@@ -12,6 +12,9 @@ pub const GUI_EV_SUPER_TAP: u16 = 0x1001;
 pub const GUI_EV_SUPER_COMBO_BASE: u16 = 0x1100;
 pub const GUI_EV_CTRL_SHIFT_C: u16 = 0x1203;
 pub const GUI_EV_CTRL_SHIFT_V: u16 = 0x1216;
+pub const GUI_EV_ALT_TAB: u16 = 0x1301;
+pub const GUI_EV_ALT_SHIFT_TAB: u16 = 0x1302;
+pub const GUI_EV_ALT_F4: u16 = 0x1303;
 
 const KEY_RING_CAPACITY: usize = 256;
 const GUI_EV_CAPACITY: usize = 64;
@@ -19,7 +22,7 @@ const GUI_EV_CAPACITY: usize = 64;
 /// Scancode Set 1 unshifted lookup table for make codes `0x00..0x5D` (`0x5B`/`0x5C` handled as extended Super).
 static SCANCODE_SET1_NORMAL: [u8; 93] = [
     0,    0x1B, b'1', b'2', b'3', b'4', b'5', b'6', // 0x00..0x07
-    b'7', b'8', b'9', b'0', b'-', b'=', 0x08, b' ', // 0x08..0x0F (0x0E = Backspace, 0x0F = Tab->Space)
+    b'7', b'8', b'9', b'0', b'-', b'=', 0x08, b'\t', // 0x08..0x0F
     b'q', b'w', b'e', b'r', b't', b'y', b'u', b'i', // 0x10..0x17
     b'o', b'p', b'[', b']', b'\n', 0,   b'a', b's', // 0x18..0x1F (0x1C = Enter, 0x1D = LCtrl)
     b'd', b'f', b'g', b'h', b'j', b'k', b'l', b';', // 0x20..0x27
@@ -35,7 +38,7 @@ static SCANCODE_SET1_NORMAL: [u8; 93] = [
 /// Scancode Set 1 shifted lookup table for make codes `0x00..0x5D`.
 static SCANCODE_SET1_SHIFTED: [u8; 93] = [
     0,    0x1B, b'!', b'@', b'#', b'$', b'%', b'^', // 0x00..0x07
-    b'&', b'*', b'(', b')', b'_', b'+', 0x08, b' ', // 0x08..0x0F
+    b'&', b'*', b'(', b')', b'_', b'+', 0x08, b'\t', // 0x08..0x0F
     b'Q', b'W', b'E', b'R', b'T', b'Y', b'U', b'I', // 0x10..0x17
     b'O', b'P', b'{', b'}', b'\n', 0,   b'A', b'S', // 0x18..0x1F
     b'D', b'F', b'G', b'H', b'J', b'K', b'L', b':', // 0x20..0x27
@@ -249,10 +252,10 @@ impl KeyboardState {
                     let w3 = self.push_byte(b'F');
                     w1.or(w2).or(w3)
                 }
-                // Delete -> 0x7F (ASCII DEL)
+                // Match HID Delete, distinct from a PTY's DEL backspace.
                 0x53 => {
                     crate::fb_console::reset_scroll();
-                    self.push_byte(0x7F)
+                    b"\x1b[3~".iter().fold(None, |wake, &b| wake.or(self.push_byte(b)))
                 }
                 // Keypad Enter (0x1C with E0)
                 0x1C => {
@@ -312,6 +315,14 @@ impl KeyboardState {
                     return None;
                 }
                 if self.left_alt || self.right_alt {
+                    if code == 0x0F || code == 0x3E {
+                        self.push_gui_ev(match code {
+                            0x3E => GUI_EV_ALT_F4,
+                            _ if self.left_shift || self.right_shift => GUI_EV_ALT_SHIFT_TAB,
+                            _ => GUI_EV_ALT_TAB,
+                        });
+                        return None;
+                    }
                     // Spanish/Latam keyboard Alt shortcuts:
                     // Alt + 1 -> '|'
                     // Alt + 2 -> '>'

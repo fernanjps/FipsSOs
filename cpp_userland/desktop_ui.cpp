@@ -26,6 +26,10 @@ int s_esc_state = 0;
 uint32_t s_esc_idle = 0;
 
 void handle_key_event(uint32_t ev) noexcept {
+    if (dispatch_window_shortcut(ev)) {
+        s_esc_state = 0;
+        return;
+    }
     if (ev == fipsos::GUI_EV_SUPER_TAP) {
         s_esc_state = 0;
         start_menu_toggle();
@@ -50,7 +54,6 @@ void handle_key_event(uint32_t ev) noexcept {
         }
         else if (ch == 'e' || ch == 'E')      open_explorer_at("/mnt/ext2");
         else if (ch == 'u' || ch == 'U') open_explorer_at("/mnt/usb0");
-        else if (ch == 't' || ch == 'T') open_window_instant(4);
         else if (ch == 'm' || ch == 'M') open_window_instant(0);
         else if (ch == 'i' || ch == 'I') open_window_instant(7);
         else if (ch == 'b' || ch == 'B') tray_popup_toggle();
@@ -63,7 +66,7 @@ void handle_key_event(uint32_t ev) noexcept {
         else if (ch == 'q' || ch == 'Q') g_ui.should_exit = true;
         return;
     }
-    uint8_t key = desktop_key(static_cast<uint8_t>(ev & 0xFFU));
+    uint8_t key = s_esc_state ? static_cast<uint8_t>(ev) : desktop_key(static_cast<uint8_t>(ev));
     if (!key) return;
     if (key == 0x90) key = '@';
     if (s_esc_state == 0) {
@@ -91,7 +94,12 @@ void handle_key_event(uint32_t ev) noexcept {
             g_ui.should_exit = true;
         }
         return;
-    } else if (s_esc_state == 2) {
+    } else if (s_esc_state >= 2) {
+        if (key >= '0' && key <= '9') {
+            s_esc_state = (s_esc_state == 2 && key == '3') ? 3 : 4;
+            return;
+        }
+        const bool del = s_esc_state == 3 && key == '~';
         s_esc_state = 0;
         if (quick_carousel_handle_arrow(key)) return;
         if (g_ui.start_open && start_menu_handle_arrow(static_cast<char>(key))) return;
@@ -100,11 +108,15 @@ void handle_key_event(uint32_t ev) noexcept {
             !g_ui.wins[top_w].minimized && g_ui.wins[top_w].workspace == g_ui.current_ws) {
             if (key == 'A' || key == 'B' || key == 'C' || key == 'D') {
                 ipc_server_send_key(top_w, static_cast<uint8_t>(0x80U + (key - 'A')));
+            } else if (del || key == 'H' || key == 'F') {
+                ipc_server_send_key(top_w, del ? 0x88 : key == 'H' ? 0x86 : 0x87);
             }
             return;
         }
         if (top_w == 4 && g_ui.wins[4].open && !g_ui.wins[4].minimized && g_ui.wins[4].workspace == g_ui.current_ws) {
-            if (pty_term_is_active() && key >= 'A' && key <= 'D') {
+            if (pty_term_is_active() && del) {
+                pty_term_send_str("\033[3~");
+            } else if (pty_term_is_active() && ((key >= 'A' && key <= 'D') || key == 'H' || key == 'F')) {
                 pty_term_send_arrow(static_cast<char>(key));
             } else if (key == 'A' || key == 'B') {
                 terminal_scroll(key == 'A' ? -2 : 2);
@@ -343,6 +355,10 @@ void process_mouse_events() noexcept {
 
 } // namespace
 
+int64_t spawn_firefox() noexcept {
+    return sys_fips_spawn("/bin/fips_firefox");
+}
+
 void open_window_instant(int wid) noexcept {
     if (wid == 5) {
         g_ui.start_open = false;
@@ -370,7 +386,6 @@ void open_window_instant(int wid) noexcept {
     } else if (wid == 2) {
         explorer_load_directory(g_ui.exp_dir);
     } else if (wid == 4) {
-        terminal_flush_keys();
         pty_term_start(g_ui.wins[4].w, g_ui.wins[4].h);
     } else if (wid == 6) {
         security_refresh_state();
@@ -478,7 +493,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     quick_carousel_init();
     compose_all_to_backbuf();
     flip_full();
-    print_literal("[desktop_ui.elf] FipSOs v10.8.1 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v10.9.0 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -557,7 +572,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     if (g_ui.ctl_fd >= 0)   sys_close(static_cast<uint64_t>(g_ui.ctl_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.8.1:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.9.0:/$\n");
     sys_exit(0);
 }
 

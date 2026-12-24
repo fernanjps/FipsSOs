@@ -73,6 +73,9 @@ constexpr uint32_t GUI_EV_SUPER_TAP        = 0x1001U;
 constexpr uint32_t GUI_EV_SUPER_COMBO_BASE = 0x1100U;
 constexpr uint32_t GUI_EV_CTRL_SHIFT_C     = 0x1203U;
 constexpr uint32_t GUI_EV_CTRL_SHIFT_V     = 0x1216U;
+constexpr uint32_t GUI_EV_ALT_TAB          = 0x1301U;
+constexpr uint32_t GUI_EV_ALT_SHIFT_TAB    = 0x1302U;
+constexpr uint32_t GUI_EV_ALT_F4           = 0x1303U;
 
 constexpr uint64_t ACCEL_IOCTL_RUN_INFERENCE  = 0xC0104102ULL;
 constexpr uint64_t MOUSE_IOCTL_DESKTOP        = 0xC0104D04ULL;

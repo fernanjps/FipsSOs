@@ -60,11 +60,20 @@ def firefox(q, url, requests, tmp):
     assert "The security sandbox is disabled" not in log
     assert "Tab crash reporter" not in log
     print("[PASS] Firefox 160 Live RAM, userns + seccomp TSYNC, Wayland HTML/CSS/JS + BMP")
+    q.send_combo(["meta_l", "t"])
+    time.sleep(0.6)
+    refocus = len(base.read_serial())
+    q.send_combo(["meta_l", "f"])
+    time.sleep(0.7)
+    assert 'sys_fips_spawn("/bin/fips_firefox")' not in base.read_serial()[refocus:]
     q.send_combo(["ctrl", "q"])
     assert base.wait_for_serial("[fips_firefox] Firefox exit=0", timeout=240, offset=start)[0]
     time.sleep(2)
     leave_desktop(q)
     assert "No se pudo liberar" not in base.read_serial()[start:]
+    history = cli.run_cli_cmd(q, "cat /tmp/.fips_history")
+    assert f"/bin/fips_firefox --window-size 960,620 {url}" in history, history
+    print("[PASS] Super+F refocused Firefox, TTY and PTY share Live RAM history")
     private = re.search(r"/tmp/(ff_live_\d+)", log)
     assert private and private[1] not in cli.run_cli_cmd(q, "ls /tmp", "fipsos:/#")
     after = cli.parse_used_frames(q)
@@ -74,7 +83,7 @@ def firefox(q, url, requests, tmp):
 
 def failover():
     """Use separate DHCP subnets so a stale lease cannot pass the handoff."""
-    serial = "build/v1081_failover_serial.log"
+    serial = "build/v109_failover_serial.log"
     port = ff.pick_free_port()
     command = [
         "qemu-system-x86_64", "-M", "q35,usb=off", "-cpu", "max", "-smp", "4",
@@ -112,7 +121,7 @@ def failover():
 
 
 def main():
-    serial = "build/v1081_usbnet_serial.log"
+    serial = "build/v109_usbnet_serial.log"
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         disk = tmp / "alpine.img"
@@ -137,7 +146,7 @@ def main():
             assert "BOOT_MODE=LIVE" in log
             assert re.search(r"USB Ethernet activo: (rndis|cdc-ecm)", log)
             assert "DHCPACK confirmado: IP=10.0.2.15" in log and "FALLBACK_STATIC" not in log
-            cli.run_cli_cmd(q, "uname -a", "10.8.1-FipSOs")
+            cli.run_cli_cmd(q, "uname -a", "10.9.0-FipSOs")
             cli.run_cli_cmd(q, "cat /sys/devices/system/cpu/online", "0-3")
             cli.run_cli_cmd(q, "cat /proc/mounts", "/dev/nvme0n1p2 /mnt/ext2 ext2 ro")
             cli.run_cli_cmd(q, "/bin/fips_firefox --setup", "solo lectura")
@@ -156,6 +165,7 @@ def main():
             assert new_allowed > allowed and new_hits > hits, (allowed, hits, new_allowed, new_hits)
             print("[PASS] HTTP over USB TCP, firewall", new_allowed, new_hits)
             ff.assert_quarantine_zero(q, "v107")
+            print("[PASS] QuarantinedFr = 0, TlbTimeouts = 0")
             cli.run_cli_cmd(q, "sync")
             no_internal_writes(q, ("ff",))
 

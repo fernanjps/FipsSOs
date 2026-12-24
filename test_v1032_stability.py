@@ -93,7 +93,7 @@ def run(tmp, listener):
     try:
         q = base.QmpClient(qmp_port)
         assert base.wait_for_serial("fipsos:/#", timeout=60)[0]
-        v73.run_cli_cmd(q, "uname -a", "10.8.1-FipSOs")
+        v73.run_cli_cmd(q, "uname -a", "10.9.0-FipSOs")
         cpus = v73.run_cli_cmd(q, "cat /proc/cpuinfo")
         assert re.findall(r"processor\s*:\s*(\d+)", cpus) == ["0", "1", "2", "3"]
         assert_quarantine_zero(q, "boot")

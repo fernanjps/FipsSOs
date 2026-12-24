@@ -28,7 +28,7 @@ def run(protocol):
         wait("fipsos:/#")
         wait("USB Ethernet activo: " + protocol)
         wait("DHCPACK confirmado: IP=10.0.2.15")
-        cli.run_cli_cmd(q, "uname -a", "10.8.1-FipSOs")
+        cli.run_cli_cmd(q, "uname -a", "10.9.0-FipSOs")
         baseline = cli.parse_used_frames(q)
         for cycle in range(3):
             off = len(base.read_serial())

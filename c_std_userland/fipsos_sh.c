@@ -34,7 +34,7 @@ static void sh_on_sigwinch(int sig) {
     g_sh_winch = 1;
 }
 
-#define MAX_LINE 512
+#define MAX_LINE CMD_HISTORY_LINE_LEN
 #define MAX_ARGS 32
 #define SYS_FIPS_SANDBOX 450
 
@@ -152,7 +152,7 @@ static int execute_command(int argc, char** argv) {
         snprintf(binary_path, sizeof(binary_path), "/bin/fips_ai");
     } else if (strcmp(cmd, "docker") == 0) {
         snprintf(binary_path, sizeof(binary_path), "/bin/docker");
-    } else if (cmd[0] == '/' || cmd[0] == '.') {
+    } else if (strchr(cmd, '/') || cmd[0] == '.') {
         snprintf(binary_path, sizeof(binary_path), "%s", cmd);
     } else if (strstr(cmd, ".elf") != NULL) {
         snprintf(binary_path, sizeof(binary_path), "/bin/%s", cmd);
@@ -191,8 +191,9 @@ static int execute_command(int argc, char** argv) {
             }
         }
         int ret = execve(binary_path, argv, envp);
-        if (ret < 0 && cmd[0] != '/' && cmd[0] != '.') {
+        if (ret < 0 && !strchr(cmd, '/') && cmd[0] != '.') {
             const char* candidate_formats[] = {
+                "/usr/bin/%s",
                 "/disk/bin/%s",
                 "/bin/%s.elf",
                 "/disk/bin/%s.elf",
@@ -307,7 +308,7 @@ int main(int argc, char** argv) {
     if (pty_mode) {
         signal(SIGINT, sh_on_sigint);
         signal(SIGWINCH, sh_on_sigwinch);
-        printf("FipSOs v8.5.1 PTY Terminal Ready\n");
+        printf("FipSOs v10.9.0 PTY Terminal Ready\n");
         fflush(stdout);
     } else {
         if (argc == 2 && strcmp(argv[1], "--boot-desktop") == 0) {
@@ -319,6 +320,7 @@ int main(int argc, char** argv) {
 
     char line[MAX_LINE];
     char* cmd_args[MAX_ARGS];
+    history_load();
 
     while (1) {
         while (waitpid(-1, NULL, 1) > 0) {}
@@ -330,9 +332,6 @@ int main(int argc, char** argv) {
         /* Interactive Shell Prompt */
         char prompt[256];
         snprintf(prompt, sizeof(prompt), "\033[1;32mfipsos\033[0m:\033[1;34m%s\033[0m# ", cwd);
-        printf("%s", prompt);
-        fflush(stdout);
-
         clearerr(stdin);
         if (read_shell_line(line, sizeof(line), prompt) < 0) {
             break;
