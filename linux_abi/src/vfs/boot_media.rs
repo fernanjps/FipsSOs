@@ -59,30 +59,32 @@ pub fn mount_boot_media_nodes(vfs: &mut CapabilityVfs) {
 
     if let Some(kernel_bytes) = ostd::boot::kernel_elf_slice() {
         let vmo = Vmo::from_static_slice(kernel_bytes, VmoUsage::InitramfsFile);
-        let handle = vfs.register_raw_vmo_handle(
+        if let Ok(handle) = vfs.try_register_raw_vmo_handle(
             vmo as Arc<dyn KernelObject>,
             Rights::READ | Rights::MAP | Rights::TRANSFER,
-        );
-        vfs.register_file(
-            String::from(PATH_SYS_BOOT_KERNEL),
-            handle,
-            kernel_bytes.len(),
-            false,
-        );
+        ) {
+            vfs.register_file(
+                String::from(PATH_SYS_BOOT_KERNEL),
+                handle,
+                kernel_bytes.len(),
+                false,
+            );
+        }
     }
 
     if let Some(initramfs_bytes) = ostd::boot::initramfs_slice() {
         let vmo = Vmo::from_static_slice(initramfs_bytes, VmoUsage::InitramfsFile);
-        let handle = vfs.register_raw_vmo_handle(
+        if let Ok(handle) = vfs.try_register_raw_vmo_handle(
             vmo as Arc<dyn KernelObject>,
             Rights::READ | Rights::MAP | Rights::TRANSFER,
-        );
-        vfs.register_file(
-            String::from(PATH_SYS_BOOT_INITRAMFS),
-            handle,
-            initramfs_bytes.len(),
-            false,
-        );
+        ) {
+            vfs.register_file(
+                String::from(PATH_SYS_BOOT_INITRAMFS),
+                handle,
+                initramfs_bytes.len(),
+                false,
+            );
+        }
     }
 
     vfs.record_parent_dirs(PATH_SYS_DISKS);

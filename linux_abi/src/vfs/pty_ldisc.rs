@@ -44,7 +44,7 @@ pub const VSTOP: usize = 9;
 pub const VSUSP: usize = 10;
 pub const VEOL: usize = 11;
 
-/// Linux x86_64 `struct termios` (36 bytes: 4x u32 + u8 + [u8; 19]).
+/// Linux x86_64 `struct termios` (36 bytes) / `struct termios2` (44 bytes with speeds).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Termios {
     pub c_iflag: u32,
@@ -53,6 +53,8 @@ pub struct Termios {
     pub c_lflag: u32,
     pub c_line: u8,
     pub c_cc: [u8; 19],
+    pub c_ispeed: u32,
+    pub c_ospeed: u32,
 }
 
 impl Termios {
@@ -75,6 +77,23 @@ impl Termios {
             c_lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN,
             c_line: 0,
             c_cc: cc,
+            c_ispeed: 38400,
+            c_ospeed: 38400,
+        }
+    }
+
+    pub const fn default_console() -> Self {
+        let mut cc = [0u8; 19];
+        cc[VMIN] = 1;
+        Self {
+            c_iflag: 0,
+            c_oflag: 0,
+            c_cflag: CS8,
+            c_lflag: 0,
+            c_line: 0,
+            c_cc: cc,
+            c_ispeed: 38400,
+            c_ospeed: 38400,
         }
     }
 
@@ -89,6 +108,14 @@ impl Termios {
         out
     }
 
+    pub fn to_bytes2(&self) -> [u8; 44] {
+        let mut out = [0u8; 44];
+        out[0..36].copy_from_slice(&self.to_bytes());
+        out[36..40].copy_from_slice(&self.c_ispeed.to_le_bytes());
+        out[40..44].copy_from_slice(&self.c_ospeed.to_le_bytes());
+        out
+    }
+
     pub fn from_bytes(raw: &[u8; 36]) -> Self {
         let mut c_cc = [0u8; 19];
         c_cc.copy_from_slice(&raw[17..36]);
@@ -99,7 +126,16 @@ impl Termios {
             c_lflag: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
             c_line: raw[16],
             c_cc,
+            c_ispeed: 38400,
+            c_ospeed: 38400,
         }
+    }
+
+    pub fn from_bytes2(raw: &[u8; 44]) -> Self {
+        let mut t = Self::from_bytes(raw[0..36].try_into().unwrap());
+        t.c_ispeed = u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]);
+        t.c_ospeed = u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]]);
+        t
     }
 
     #[inline]

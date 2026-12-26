@@ -26,6 +26,10 @@ int s_esc_state = 0;
 uint32_t s_esc_idle = 0;
 
 void handle_key_event(uint32_t ev) noexcept {
+    if (dispatch_session_exit_shortcut(ev)) {
+        s_esc_state = 0;
+        return;
+    }
     if (dispatch_window_shortcut(ev)) {
         s_esc_state = 0;
         return;
@@ -63,7 +67,6 @@ void handle_key_event(uint32_t ev) noexcept {
         else if (ch == 'k' || ch == 'K') ipc_server_kill_top_external();
         else if (ch == 'g' || ch == 'G') ipc_server_resize_top_external(80, 60);
         else if (ch == 'h' || ch == 'H') ipc_server_resize_top_external(-80, -60);
-        else if (ch == 'q' || ch == 'Q') g_ui.should_exit = true;
         return;
     }
     uint8_t key = s_esc_state ? static_cast<uint8_t>(ev) : desktop_key(static_cast<uint8_t>(ev));
@@ -81,25 +84,24 @@ void handle_key_event(uint32_t ev) noexcept {
             return;
         }
         s_esc_state = 0;
-        if (wl::wl_popup_escape()) return;
-        if (quick_carousel_is_open()) {
-            quick_carousel_close();
-        } else if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open) {
-            g_ui.start_open = false;
-            g_ui.quick_menu_open = false;
-            g_ui.tray_open = false;
-            compose_all_to_backbuf();
-            flip_full();
-        } else {
-            g_ui.should_exit = true;
-        }
-        return;
-    } else if (s_esc_state >= 2) {
-        if (key >= '0' && key <= '9') {
-            s_esc_state = (s_esc_state == 2 && key == '3') ? 3 : 4;
+        handle_standalone_escape();
+        if (key == 0x1BU) {
+            s_esc_state = 1;
+            s_esc_idle  = 0;
             return;
         }
-        const bool del = s_esc_state == 3 && key == '~';
+        key = desktop_key(static_cast<uint8_t>(ev));
+        if (!key) return;
+        if (key == 0x90) key = '@';
+    } else if (s_esc_state >= 2) {
+        if (key >= '0' && key <= '9') {
+            s_esc_state = (s_esc_state == 2) ? (10 + (key - '0')) : 20;
+            return;
+        }
+        const int csi_digit = (s_esc_state >= 10 && s_esc_state <= 19) ? (s_esc_state - 10) : -1;
+        const bool del = (csi_digit == 3 && key == '~');
+        if (key == '~' && (csi_digit == 1 || csi_digit == 7)) key = 'H';
+        else if (key == '~' && (csi_digit == 4 || csi_digit == 8)) key = 'F';
         s_esc_state = 0;
         if (quick_carousel_handle_arrow(key)) return;
         if (g_ui.start_open && start_menu_handle_arrow(static_cast<char>(key))) return;
@@ -170,9 +172,7 @@ void handle_key_event(uint32_t ev) noexcept {
         return;
     }
 
-    if (key == 'q' || key == 'Q') {
-        g_ui.should_exit = true;
-    } else if (key == 'e' || key == 'E') {
+    if (key == 'e' || key == 'E') {
         focus_window(2);
         explorer_edit_selected();
         compose_all_to_backbuf();
@@ -191,7 +191,7 @@ void handle_key_event(uint32_t ev) noexcept {
         explorer_scroll(CompositorState::kVisibleDirRows);
         compose_all_to_backbuf();
         flip_full();
-    } else if (key == ' ' || key == 0x11U) {
+    } else if (key == ' ') {
         start_menu_toggle();
     } else if (key >= '1' && key <= '8') {
         const int wid = static_cast<int>(key - '1');
@@ -247,18 +247,7 @@ void check_standalone_esc() noexcept {
         s_esc_idle += 1U;
         if (s_esc_idle >= 3U) {
             s_esc_state = 0;
-            if (wl::wl_popup_escape()) return;
-            if (quick_carousel_is_open()) {
-                quick_carousel_close();
-            } else if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open) {
-                g_ui.start_open = false;
-                g_ui.quick_menu_open = false;
-                g_ui.tray_open = false;
-                compose_all_to_backbuf();
-                flip_full();
-            } else {
-                g_ui.should_exit = true;
-            }
+            handle_standalone_escape();
         }
     }
 }
@@ -493,7 +482,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     quick_carousel_init();
     compose_all_to_backbuf();
     flip_full();
-    print_literal("[desktop_ui.elf] FipSOs v10.9.0 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v10.9.1 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -572,7 +561,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     if (g_ui.ctl_fd >= 0)   sys_close(static_cast<uint64_t>(g_ui.ctl_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.9.0:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.9.1:/$\n");
     sys_exit(0);
 }
 

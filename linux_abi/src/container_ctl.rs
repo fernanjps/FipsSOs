@@ -341,11 +341,12 @@ pub fn seed_container_images(vfs: &mut CapabilityVfs) {
         };
         if let Ok(vmo) = Vmo::new(4096, VmoUsage::InitramfsFile) {
             let _ = vmo.write(0, release_text.as_bytes());
-            let h = vfs.register_raw_vmo_handle(
+            if let Ok(h) = vfs.try_register_raw_vmo_handle(
                 Arc::clone(&vmo) as Arc<dyn KernelObject>,
                 Rights::READ | Rights::MAP | Rights::TRANSFER,
-            );
-            vfs.register_file(format!("{}/etc/os-release", root), h, release_text.len(), false);
+            ) {
+                vfs.register_file(format!("{}/etc/os-release", root), h, release_text.len(), false);
+            }
         }
         vfs.register_file(format!("{}/dev/null", root), kernel_objects::HandleId::null(), 0, true);
         for applet in ["busybox", "uname", "ls", "cat", "echo", "pwd", "sh"] {

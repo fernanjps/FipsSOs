@@ -15,6 +15,7 @@ pub const GUI_EV_CTRL_SHIFT_V: u16 = 0x1216;
 pub const GUI_EV_ALT_TAB: u16 = 0x1301;
 pub const GUI_EV_ALT_SHIFT_TAB: u16 = 0x1302;
 pub const GUI_EV_ALT_F4: u16 = 0x1303;
+pub const GUI_EV_CTRL_ALT_BKSP: u16 = 0x1304;
 
 const KEY_RING_CAPACITY: usize = 256;
 const GUI_EV_CAPACITY: usize = 64;
@@ -315,6 +316,10 @@ impl KeyboardState {
                     return None;
                 }
                 if self.left_alt || self.right_alt {
+                    if (self.left_ctrl || self.right_ctrl) && code == 0x0E {
+                        self.push_gui_ev(GUI_EV_CTRL_ALT_BKSP);
+                        return None;
+                    }
                     if code == 0x0F || code == 0x3E {
                         self.push_gui_ev(match code {
                             0x3E => GUI_EV_ALT_F4,
@@ -323,17 +328,9 @@ impl KeyboardState {
                         });
                         return None;
                     }
-                    // Spanish/Latam keyboard Alt shortcuts:
-                    // Alt + 1 -> '|'
-                    // Alt + 2 -> '>'
-                    // Alt + 3 -> '<'
-                    // Alt + 4 -> '~'
+                    // Spanish/Latam Alt shortcuts: 1='|', 2='>', 3='<', 4='~'
                     let alt_ch = match code {
-                        0x02 => Some(b'|'),
-                        0x03 => Some(b'>'),
-                        0x04 => Some(b'<'),
-                        0x05 => Some(b'~'),
-                        _ => None,
+                        0x02 => Some(b'|'), 0x03 => Some(b'>'), 0x04 => Some(b'<'), 0x05 => Some(b'~'), _ => None,
                     };
                     if let Some(c) = alt_ch {
                         crate::fb_console::reset_scroll();

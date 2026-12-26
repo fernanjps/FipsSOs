@@ -21,10 +21,13 @@ impl CapabilityVfs {
         drm_vmo
             .write(0, b"FIPSOS_DRM_VULKAN_FRAME_V1")
             .expect("Fallo al inicializar cabecera DRM VMO");
-        let drm_handle = self.handle_table.insert(
-            Arc::clone(&drm_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-        );
+        let drm_handle = self
+            .handle_table
+            .try_insert(
+                Arc::clone(&drm_vmo) as Arc<dyn KernelObject>,
+                Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+            )
+            .expect("Boot VFS handle table full for /dev/dri/card0");
         self.register_file(String::from(PATH_DRM_CARD0), drm_handle, DEVICE_VMO_SIZE, true);
         self.devices.insert(
             FD_DRM_CARD0,
@@ -36,10 +39,13 @@ impl CapabilityVfs {
         accel_vmo
             .write(0, b"FIPSOS_NPU_ACCEL_TENSOR_V1")
             .expect("Fallo al inicializar cabecera Accel VMO");
-        let accel_handle = self.handle_table.insert(
-            Arc::clone(&accel_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-        );
+        let accel_handle = self
+            .handle_table
+            .try_insert(
+                Arc::clone(&accel_vmo) as Arc<dyn KernelObject>,
+                Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+            )
+            .expect("Boot VFS handle table full for /dev/accel/accel0");
         self.register_file(String::from(PATH_ACCEL_NPU0), accel_handle, DEVICE_VMO_SIZE, true);
         self.devices.insert(
             FD_ACCEL_NPU0,
@@ -52,10 +58,13 @@ impl CapabilityVfs {
         fb0_vmo
             .write(0, b"FIPSOS_FB0_CONSOLE_SURFACE")
             .expect("Fallo al inicializar cabecera FB0 VMO");
-        let fb0_handle = self.handle_table.insert(
-            Arc::clone(&fb0_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-        );
+        let fb0_handle = self
+            .handle_table
+            .try_insert(
+                Arc::clone(&fb0_vmo) as Arc<dyn KernelObject>,
+                Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+            )
+            .expect("Boot VFS handle table full for /dev/fb0");
         self.register_file(String::from(PATH_FB0), fb0_handle, FB0_VMO_SIZE, true);
         self.devices.insert(
             FD_FB0,
@@ -70,10 +79,13 @@ impl CapabilityVfs {
             .expect("Fallo al inicializar cabecera Mouse0 VMO");
         let boot_mouse_snap = ostd::arch::mouse::poll_state();
         let _ = sync_mouse_vmo(&mouse_vmo, &boot_mouse_snap);
-        let mouse_handle = self.handle_table.insert(
-            Arc::clone(&mouse_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-        );
+        let mouse_handle = self
+            .handle_table
+            .try_insert(
+                Arc::clone(&mouse_vmo) as Arc<dyn KernelObject>,
+                Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+            )
+            .expect("Boot VFS handle table full for /dev/input/mouse0");
         self.register_file(String::from(PATH_MOUSE0), mouse_handle, MOUSE_VMO_SIZE, true);
         self.devices.insert(
             FD_MOUSE0,
@@ -88,10 +100,13 @@ impl CapabilityVfs {
             .expect("Fallo al inicializar cabecera Net0 VMO");
         let hw_snap = ostd::net::snapshot();
         let _ = net_vmo.write(32, &hw_snap.mac);
-        let net_handle = self.handle_table.insert(
-            Arc::clone(&net_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-        );
+        let net_handle = self
+            .handle_table
+            .try_insert(
+                Arc::clone(&net_vmo) as Arc<dyn KernelObject>,
+                Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+            )
+            .expect("Boot VFS handle table full for /dev/net/eth0");
         self.register_file(String::from(PATH_NET0), net_handle, NET_VMO_SIZE, true);
         self.devices.insert(
             FD_NET0,
@@ -102,10 +117,13 @@ impl CapabilityVfs {
             .expect("Fallo al reservar VMO para /dev/audio");
         let audio_info = ostd::arch::x86_64::audio::status_summary();
         let _ = audio_vmo.write(0, audio_info.as_bytes());
-        let audio_handle = self.handle_table.insert(
-            Arc::clone(&audio_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-        );
+        let audio_handle = self
+            .handle_table
+            .try_insert(
+                Arc::clone(&audio_vmo) as Arc<dyn KernelObject>,
+                Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+            )
+            .expect("Boot VFS handle table full for /dev/audio");
         self.register_file(String::from(PATH_AUDIO), audio_handle, audio_info.len(), true);
         self.devices.insert(
             FD_AUDIO,
@@ -140,10 +158,13 @@ impl CapabilityVfs {
                 .try_dma_buffer_arc()
                 .expect("Ring VMO debe estar respaldado por DmaBuffer contiguo"),
         );
-        let ring_handle = self.handle_table.insert(
-            Arc::clone(&ring_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-        );
+        let ring_handle = self
+            .handle_table
+            .try_insert(
+                Arc::clone(&ring_vmo) as Arc<dyn KernelObject>,
+                Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+            )
+            .expect("Boot VFS handle table full for /dev/shm/io_ring");
         let fd_ring = self.next_fd;
         self.next_fd += 1;
         self.register_file(String::from("/dev/shm/io_ring"), ring_handle, RING_VMO_SIZE, true);
@@ -203,28 +224,37 @@ impl CapabilityVfs {
         let (resolv_text, hosts_text) = network_file_text(ostd::net::current_config());
         let resolv_vmo = Vmo::new(4096, VmoUsage::InitramfsFile).expect("VMO /etc/resolv.conf fail");
         let _ = resolv_vmo.write(0, &resolv_text.bytes);
-        let resolv_handle = self.handle_table.insert(
-            Arc::clone(&resolv_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-        );
+        let resolv_handle = self
+            .handle_table
+            .try_insert(
+                Arc::clone(&resolv_vmo) as Arc<dyn KernelObject>,
+                Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+            )
+            .expect("Boot VFS handle table full for /etc/resolv.conf");
         self.register_file(String::from("/etc/resolv.conf"), resolv_handle, resolv_text.len, false);
 
         let hosts_vmo = Vmo::new(4096, VmoUsage::InitramfsFile).expect("VMO /etc/hosts fail");
         let _ = hosts_vmo.write(0, &hosts_text.bytes);
-        let hosts_handle = self.handle_table.insert(
-            Arc::clone(&hosts_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-        );
+        let hosts_handle = self
+            .handle_table
+            .try_insert(
+                Arc::clone(&hosts_vmo) as Arc<dyn KernelObject>,
+                Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+            )
+            .expect("Boot VFS handle table full for /etc/hosts");
         self.register_file(String::from("/etc/hosts"), hosts_handle, hosts_text.len, false);
 
         let fault_elf = build_fault_test_elf();
         let fault_vmo = Vmo::new(fault_elf.len().div_ceil(4096) * 4096, VmoUsage::InitramfsFile)
             .expect("Fallo al reservar VMO para /bin/fault_test.elf");
         let _ = fault_vmo.write(0, &fault_elf);
-        let fault_handle = self.handle_table.insert(
-            Arc::clone(&fault_vmo) as Arc<dyn KernelObject>,
-            Rights::READ | Rights::MAP | Rights::TRANSFER,
-        );
+        let fault_handle = self
+            .handle_table
+            .try_insert(
+                Arc::clone(&fault_vmo) as Arc<dyn KernelObject>,
+                Rights::READ | Rights::MAP | Rights::TRANSFER,
+            )
+            .expect("Boot VFS handle table full for /bin/fault_test.elf");
         let fd_fault = self.next_fd;
         self.next_fd += 1;
         reserve_unified_fd(self.next_fd);

@@ -71,7 +71,10 @@ impl fmt::Display for HandleId {
 }
 
 /// Maximum number of active capability handles permitted in a single process `HandleTable` (`L0-33`).
-pub const MAX_HANDLES_PER_PROCESS: usize = 1024;
+pub const MAX_HANDLES_PER_PROCESS: usize = 4096;
+
+/// Maximum number of active capability handles permitted in the system-wide VFS `HandleTable`.
+pub const MAX_VFS_HANDLES: usize = 8192;
 
 /// Errors returned when querying or manipulating a `HandleTable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,18 +188,31 @@ pub struct TransferredHandle {
 pub struct HandleTable {
     entries: BTreeMap<HandleId, HandleEntry>,
     next_id: u32,
+    max_handles: usize,
 }
 
 impl HandleTable {
-    /// Creates a new empty `HandleTable`.
+    /// Creates a new empty `HandleTable` bounded by `MAX_HANDLES_PER_PROCESS`.
     pub const fn new() -> Self {
+        Self::with_max_handles(MAX_HANDLES_PER_PROCESS)
+    }
+
+    /// Creates a new empty `HandleTable` with an explicit bounded capacity.
+    pub const fn with_max_handles(max_handles: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
             next_id: 1,
+            max_handles,
         }
     }
 
-    /// Inserts a `KernelObject` enforcing `MAX_HANDLES_PER_PROCESS`, skipping `HandleId(0)`
+    /// Maximum number of active capability handles permitted in this table.
+    #[inline]
+    pub const fn max_handles(&self) -> usize {
+        self.max_handles
+    }
+
+    /// Inserts a `KernelObject` enforcing `self.max_handles`, skipping `HandleId(0)`
     /// and avoiding collisions on `u32` wraparound (`L0-33`).
     #[cfg(test)]
     pub(crate) fn set_next_for_test(&mut self, id: u32) {
@@ -208,7 +224,7 @@ impl HandleTable {
         object: Arc<dyn KernelObject>,
         rights: Rights,
     ) -> Result<HandleId, HandleError> {
-        if self.entries.len() >= MAX_HANDLES_PER_PROCESS {
+        if self.entries.len() >= self.max_handles {
             return Err(HandleError::TableFull);
         }
         let id = loop {
@@ -232,7 +248,8 @@ impl HandleTable {
         Ok(id)
     }
 
-    /// Inserts a `KernelObject` into the table (panics only if internal kernel boot table overflows).
+    /// Test-only helper for host unit tests; kernel code must always call `try_insert`.
+    #[cfg(test)]
     pub fn insert(&mut self, object: Arc<dyn KernelObject>, rights: Rights) -> HandleId {
         self.try_insert(object, rights)
             .expect("HandleTable supero MAX_HANDLES_PER_PROCESS")
@@ -295,7 +312,7 @@ impl HandleTable {
         })
     }
 
-    /// Installs a previously extracted transferred capability respecting `MAX_HANDLES_PER_PROCESS`.
+    /// Installs a previously extracted transferred capability respecting `self.max_handles`.
     pub fn try_install_transferred(
         &mut self,
         transferred: TransferredHandle,
@@ -303,7 +320,8 @@ impl HandleTable {
         self.try_insert(transferred.object, transferred.rights)
     }
 
-    /// Installs a previously extracted transferred capability into this table, returning a new `HandleId`.
+    /// Test-only helper for host unit tests; kernel code must call `try_install_transferred`.
+    #[cfg(test)]
     pub fn install_transferred(&mut self, transferred: TransferredHandle) -> HandleId {
         self.insert(transferred.object, transferred.rights)
     }
@@ -329,6 +347,7 @@ impl HandleTable {
         Self {
             entries,
             next_id: self.next_id,
+            max_handles: self.max_handles,
         }
     }
 

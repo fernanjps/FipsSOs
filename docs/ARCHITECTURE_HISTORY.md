@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.9.0)
+# FipSOs Architecture & Phase History (v0.1 – v10.9.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.9.0)
+## 3. Phase History (v6.0 – v10.9.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -1119,6 +1119,18 @@ La versión `10.8.0-FipSOs` figura en uname, los banners, el escritorio, el Pane
 **Resultados de v10.9.0.** `qa-fast` superó 28 suites host y la auditoría de 690 archivos con cero infracciones y avisos. En QEMU release de cuatro CPU, Wayland verificó el cierre de dos menús anidados tanto con Escape como al cambiar de ventana. La prueba interactiva recuperó el historial de ext2 en USB tras el apagado y compartió el historial en RAM entre la Terminal y la consola. Firefox 160 mantuvo el sandbox de nivel 4 y recuperó el foco con `Super+F`. Las sesiones de Wayland y Firefox terminaron con `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`. QMP registró cero bytes escritos en los discos SATA y NVMe internos en Live.
 
 **Distribución.** El enlace del escritorio descarta secciones sin uso para respetar el límite de pila `0x600000`. La ISO Live y la imagen USB idénticas ocupan 31 909 888 bytes y tienen SHA-256 `0bcdbec895f99aec1c1ef1ac34384de92cd48229da15e7aa99b5fe4818e5657b`. El initramfs extraído contiene 84 entradas, `/bin/fips_firefox` con modo 0755 y cero de las 36 sondas. El kernel, el escritorio y la shell coinciden byte a byte con los probados en QEMU.
+
+### v10.9.1 — Parche de estabilidad (HandleTable sin pánico, sesión desktop_ui y PTY TCGETS2)
+
+**Capacidades y VFS (`HandleTable` sin pánico).** `HandleTable::insert` e `install_transferred` quedaron restringidos a `#[cfg(test)]` en `kernel_objects/src/handle.rs`, y todas las rutas alcanzables desde Ring 3 y VFS (`ops_open.rs`, `file_nodes.rs`, `procfs_extra.rs`, `vfs/mod.rs`, `musl_compat.rs`, `boot_media.rs`, `mount_pseudo.rs`, `mount_storage.rs`, `container_ctl.rs`, `process.rs` y `boot_checks.rs`) pasaron a `try_insert` devolviendo `-EMFILE` (`-24`) sin pánico ni fuga de VMOs o frames. Se corrigió una fuga de handles desplazados al sobrescribir archivos presentes en `vfs.devices` durante `rename` (`vfs/rename.rs`), el orden `try_insert`/`save_file` en `open(O_CREAT)` y la verificación temprana de FD disponible (`has_free_process_fd` en `fs_open.rs`). Se ajustó el tope acotado por proceso a `MAX_HANDLES_PER_PROCESS = 4096` (alineado con `RLIMIT_NOFILE_MAX`) y se separó `MAX_VFS_HANDLES = 8192` para `CapabilityVfs` compartido en sesiones Live RO prolongadas con Firefox 160.
+
+**Sesión gráfica (`desktop_ui.elf`).** Se eliminaron los cierres involuntarios del compositor al pulsar `Escape` sin menús abiertos o `q`/`Q` fuera de una ventana, y `Ctrl+Q` dejó de disparar acciones globales del escritorio. `handle_standalone_escape()` descarta popups Wayland, carrusel o menús y, si hay una ventana Wayland o Terminal PTY enfocada, le reenvía `0x1B` (`KEY_ESC`) sin tocar `should_exit`. `Alt+F4` sin ventanas es inocuo, `EAGAIN`/`EINTR` en `wl_wire.cpp` y `ui_pty_term.cpp` reintentan sin desconectar, y la salida explícita queda reservada a `Ctrl+Alt+Backspace` (`GUI_EV_CTRL_ALT_BKSP` en PS/2 y USB HID), `Super+Q` y los botones explícitos de menú.
+
+**Terminal PTY y `termios2`.** La shell estática `fipsos_sh.elf` (glibc) usa `TCGETS2`/`TCSETS2`/`TCSETSW2`/`TCSETSF2` (`struct termios2` de 44 bytes), que antes devolvían `-ENOTTY` dejando `/dev/pts/*` en `ICANON | ECHO` y provocando que `Tab` saltara espacios en lugar de completar. Se implementaron los cuatro ioctls `termios2` (enmascarados a 32 bits para glibc y musl) en `pty_ldisc.rs` y `tty_sys.rs` para PTY y consola, además de soporte completo de `Home`/`End` (`\x1b[1~`/`4~`/`7~`/`8~`), `CSI C`/`G`/`1K`/`2K` y reenvío crudo de `Ctrl+A`/`E`/`D`/`L`/`C`/`Tab`/`Esc` en `ui_pty_term.cpp`.
+
+**Verificación de v10.9.1.** `make qa-fast` superó `cargo check` debug y `--release` (`-D warnings`), la auditoría estática de 692 archivos (0 infracciones, 0 avisos, 195 `.rs` fuera de `ostd/` con `#![forbid(unsafe_code)]`) y 29 suites host ASan/UBSan + Rust (incluidas `v101_host_san`, `v109_host_san` sobre PTY real y `v1091_host_san`). En QEMU SMP release (`-smp 4`), pasaron en serie `test_v101_wayland_compositor.py`, `test_v109_interactive_shell.py`, `test_v104_firefox_sandbox.py` (Sandbox nivel 4, `xdg_popup`, `SIGSYS delta=29`, `e2fsck -fn` limpio) y `test_v107_baremetal_connectivity.py` (Live RO `0` bytes en discos internos, `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0`, ACPI S5).
+
+**Distribución.** `make -j4 PROFILE=release usb-slim` generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticos de 31 916 032 bytes con SHA-256 `6ccacce1c32dad89ec5500f528e3fceb8836ebd3ce87ad594a98450065c9fbde` (84 entradas en `initramfs.tar`, `/bin/fips_firefox` modo `0755`, 0 sondas). `build/v102_firefox_disk.img` conservó intacto el SHA-256 `3542638177b0d52f3c6452fffaa14cc2c168532c680eef7d5315727194d0f839`.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

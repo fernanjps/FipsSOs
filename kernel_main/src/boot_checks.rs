@@ -117,10 +117,13 @@ pub fn run_kernel_objects_executor_check(exec: &mut Executor) {
 
     let sender_tbl = Arc::new(SpinLock::new(HandleTable::new()));
     let receiver_tbl = Arc::new(SpinLock::new(HandleTable::new()));
-    let h_src = sender_tbl.lock().insert(
-        vmo as Arc<dyn kernel_objects::KernelObject>,
-        Rights::READ | Rights::TRANSFER | Rights::DUPLICATE,
-    );
+    let h_src = sender_tbl
+        .lock()
+        .try_insert(
+            vmo as Arc<dyn kernel_objects::KernelObject>,
+            Rights::READ | Rights::TRANSFER | Rights::DUPLICATE,
+        )
+        .expect("boot executor check handle");
 
     assert!(matches!(
         sender_tbl.lock().get(h_src, Rights::WRITE),
@@ -153,7 +156,9 @@ pub fn run_kernel_objects_executor_check(exec: &mut Executor) {
         assert_eq!(pkt.data.as_slice(), b"cap-msg");
         let mut rtbl = rx_tbl.lock();
         assert_eq!(pkt.transferred.len(), 1);
-        let h_rx = rtbl.install_transferred(pkt.transferred.into_iter().next().unwrap());
+        let h_rx = rtbl
+            .try_install_transferred(pkt.transferred.into_iter().next().unwrap())
+            .expect("boot executor rx handle");
         assert!(matches!(
             rtbl.get(h_rx, Rights::WRITE),
             Err(HandleError::AccessDenied { .. })

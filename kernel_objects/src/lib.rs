@@ -32,7 +32,7 @@ pub use channel::{
 pub use executor::{yield_now, Executor, Task, TaskId, YieldNow, MAX_POLLS_PER_RUN};
 pub use handle::{
     HandleEntry, HandleError, HandleId, HandleTable, Rights, TransferredHandle,
-    MAX_HANDLES_PER_PROCESS,
+    MAX_HANDLES_PER_PROCESS, MAX_VFS_HANDLES,
 };
 pub use object::{KernelObject, Koid, ObjectType};
 pub use process::{Process, ProcessState, SchedulerRegistry};

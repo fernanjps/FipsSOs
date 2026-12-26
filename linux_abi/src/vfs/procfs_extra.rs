@@ -31,7 +31,10 @@ impl super::CapabilityVfs {
         let text = snapshot();
         let vmo = Vmo::new(text.len(), VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
         vmo.write(0, text.as_bytes()).map_err(|_| -5i64)?;
-        let handle = self.handle_table.insert(vmo as Arc<dyn KernelObject>, Rights::READ | Rights::TRANSFER);
+        let handle = self
+            .handle_table
+            .try_insert(vmo as Arc<dyn KernelObject>, Rights::READ | Rights::TRANSFER)
+            .map_err(|_| -24i64)?;
         let fd = self.alloc_fd();
         let mut node = super::VfsDeviceNode::new_vmo(fd, String::from(path), handle, text.len(), false);
         node.flags = flags;

@@ -154,6 +154,13 @@ pub fn reserve_unified_fd(id: u64) {
     }
 }
 
+/// Checks whether `slot`'s process FD table has at least one unused descriptor `< RLIMIT_NOFILE_MAX`.
+pub fn has_free_process_fd(slot: u64) -> bool {
+    let slot = owner(slot);
+    let map = PROCESS_FD_MAP.lock();
+    map.get(&slot).is_none_or(|table| table.alloc_lowest_fd(0).is_ok())
+}
+
 /// Installs `node` at the lowest unused virtual FD `0..RLIMIT_NOFILE_MAX` of `slot`'s process table.
 pub fn install_lowest_process_fd(slot: u64, node: VfsDeviceNode) -> Result<u64, i64> {
     let slot = owner(slot);

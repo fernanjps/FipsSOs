@@ -23,10 +23,12 @@ impl CapabilityVfs {
             let tar_entries = TarFs::parse(module_slice);
             for entry in tar_entries {
                 let file_vmo = Vmo::from_static_slice(entry.data, VmoUsage::InitramfsFile);
-                let file_handle = self.handle_table.insert(
+                let Ok(file_handle) = self.handle_table.try_insert(
                     Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
                     Rights::READ | Rights::MAP | Rights::TRANSFER,
-                );
+                ) else {
+                    break;
+                };
                 let fd = self.next_fd;
                 self.next_fd += 1;
 
@@ -61,10 +63,12 @@ impl CapabilityVfs {
                 if !entry.data.is_empty() {
                     let _ = file_vmo.write(0, entry.data);
                 }
-                let file_handle = self.handle_table.insert(
+                let Ok(file_handle) = self.handle_table.try_insert(
                     Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
                     Rights::READ | Rights::MAP | Rights::TRANSFER,
-                );
+                ) else {
+                    break;
+                };
                 let fd = self.next_fd;
                 self.next_fd += 1;
                 self.record_parent_dirs(&entry.path);
@@ -99,10 +103,12 @@ impl CapabilityVfs {
                 if !dfile.data.is_empty() {
                     let _ = file_vmo.write(0, &dfile.data);
                 }
-                let file_handle = self.handle_table.insert(
+                let Ok(file_handle) = self.handle_table.try_insert(
                     Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
                     Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-                );
+                ) else {
+                    break;
+                };
                 let fd = self.next_fd;
                 self.next_fd += 1;
                 self.record_parent_dirs(&dfile.path);

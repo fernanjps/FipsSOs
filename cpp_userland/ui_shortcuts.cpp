@@ -109,6 +109,38 @@ void focus_window(int wid) noexcept {
     if (prev != wid && wid >= CompositorState::kNativeWinCount) ipc_server_send_focus(wid, true);
 }
 
+bool dispatch_session_exit_shortcut(uint32_t event) noexcept {
+    const bool super_q = (event & 0xff00U) == GUI_EV_SUPER_COMBO_BASE &&
+                         (((event & 0xffU) | 32U) == 'q');
+    if (event != GUI_EV_CTRL_ALT_BKSP && !super_q) return false;
+    g_ui.should_exit = true;
+    return true;
+}
+
+void handle_standalone_escape() noexcept {
+    if (wl::wl_popup_escape()) return;
+    if (quick_carousel_is_open()) {
+        quick_carousel_close();
+        return;
+    }
+    if (g_ui.start_open || g_ui.quick_menu_open || g_ui.tray_open) {
+        g_ui.start_open = false;
+        g_ui.quick_menu_open = false;
+        g_ui.tray_open = false;
+        g_ui.dirty.mark_full();
+        return;
+    }
+    const int wid = g_ui.z_order[top];
+    if (local(wid) && !g_ui.wins[wid].minimized) {
+        if (wid >= CompositorState::kNativeWinCount) {
+            ipc_server_send_key(wid, 0x1BU);
+        } else if (wid == terminal && pty_term_is_active()) {
+            pty_term_send_key(0x1BU);
+            g_ui.dirty.mark_full();
+        }
+    }
+}
+
 bool dispatch_window_shortcut(uint32_t event) noexcept {
     const bool super = (event & 0xff00U) == GUI_EV_SUPER_COMBO_BASE;
     const uint32_t key = (event & 0xffU) | 32U;

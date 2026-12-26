@@ -10,6 +10,13 @@ v109_host_san:
 	$(CC) -std=c11 -D_DEFAULT_SOURCE $(V103_SAN) -DHISTORY_ROOT='"."' -DSHELL_BIN='"bin"' -DSHELL_USR_BIN='"usr/bin"' \
 		test_v109_host.c $(SH_EDITOR_SRCS) -o $(BUILD_DIR)/test_v109_host
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v109_host
+v1091_host_san:
+	mkdir -p $(BUILD_DIR)
+	rustc --edition=2021 -D warnings --test test_v1091_host.rs -o $(BUILD_DIR)/test_v1091_rust
+	$(BUILD_DIR)/test_v1091_rust --test-threads=1
+	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST $(V103_SAN) -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx \
+		test_v1091_host.cpp cpp_userland/ui_shortcuts.cpp cpp_userland/ui_renderer.cpp $(WAYLAND_SRCS) -o $(BUILD_DIR)/test_v1091_cpp
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1091_cpp
 v103_host_san:
 	mkdir -p $(BUILD_DIR)
 	$(CC) -std=c11 -D_DEFAULT_SOURCE $(V103_SAN) -c test_v103_pcm.c -o build/v103_pcm.o

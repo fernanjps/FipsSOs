@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.9.0 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + Wayland):
+FipSOs v10.9.1 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + Wayland):
   1. Uses the existing Alpine Firefox GPT/ext2 volume with `--cached-only`.
      The default mode can also stage `build/v102_firefox_disk.img`.
   2. Launches a local HTTP test server serving an HTML5 + CSS + JavaScript page whose
@@ -384,7 +384,7 @@ def main() -> int:
     phase.add_argument("--phase2-only", action="store_true")
     args = ap.parse_args()
 
-    print(f"=== FipSOs v10.9.0 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
+    print(f"=== FipSOs v10.9.1 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
     if args.cached_only:
         if not os.path.isfile(NVME_IMG) or os.path.getsize(NVME_IMG) <= 512 * 1024 * 1024:
             raise FileNotFoundError(NVME_IMG)

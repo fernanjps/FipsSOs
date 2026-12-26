@@ -49,6 +49,9 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
     let caps_snapshot = (resolved == crate::vfs::devfs_sysfs::PATH_SYS_CAPS)
         .then(super::sandbox::build_sys_caps_text);
     let slot = ostd::scheduler::active_slot();
+    if !crate::vfs::has_free_process_fd(slot) {
+        return -24; // -EMFILE before creating files or allocating VFS handles
+    }
     if let Some(res) = crate::vfs::pty::try_open_pty_node(resolved, flags) {
         return match res {
             Ok(node) => {

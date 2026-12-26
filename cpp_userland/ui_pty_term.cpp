@@ -172,8 +172,13 @@ void apply_csi(char final_ch) noexcept {
                 s_pty.fg = sgr_color(v - 90, true);
             }
         }
+    } else if (final_ch == 'C') {
+        s_pty.cur_col = min_i(s_pty.cols - 1, s_pty.cur_col + max_i(1, s_pty.csi_params[0]));
     } else if (final_ch == 'D') {
         s_pty.cur_col = max_i(0, s_pty.cur_col - max_i(1, s_pty.csi_params[0]));
+    } else if (final_ch == 'G') {
+        const int col = (s_pty.csi_count >= 1 && s_pty.csi_params[0] > 0) ? (s_pty.csi_params[0] - 1) : 0;
+        s_pty.cur_col = clamp_i(col, 0, s_pty.cols - 1);
     } else if (final_ch == 'J') {
         const int mode = (s_pty.csi_count > 0) ? s_pty.csi_params[0] : 0;
         if (mode == 2 || mode == 3) {
@@ -185,7 +190,10 @@ void apply_csi(char final_ch) noexcept {
             }
         }
     } else if (final_ch == 'K') {
-        for (int c = s_pty.cur_col; c < kPtyMaxCols; ++c) {
+        const int mode = (s_pty.csi_count > 0) ? s_pty.csi_params[0] : 0;
+        const int start_c = (mode == 1 || mode == 2) ? 0 : s_pty.cur_col;
+        const int end_c   = (mode == 1) ? min_i(kPtyMaxCols, s_pty.cur_col + 1) : kPtyMaxCols;
+        for (int c = start_c; c < end_c; ++c) {
             s_pty.lines[s_pty.cur_row][c]  = ' ';
             s_pty.colors[s_pty.cur_row][c] = kDefaultFg;
         }
@@ -388,10 +396,12 @@ bool pty_term_poll() noexcept {
     bool changed = false;
     PollFd pfd{static_cast<int32_t>(s_pty.master_fd), kPollIn, 0};
     const int64_t pr = sys_poll_raw(&pfd, 1, 0);
+    if (pr < 0) return false;
     if (pr > 0 && (pfd.revents & kPollIn) != 0) {
         char buf[512];
         for (int iter = 0; iter < 4; ++iter) {
             const int64_t n = fipsos::sys_read(static_cast<uint64_t>(s_pty.master_fd), buf, sizeof(buf));
+            if (n == -4) continue;
             if (n <= 0) break;
             changed = true;
             for (int64_t i = 0; i < n; ++i) {
@@ -425,7 +435,7 @@ void pty_term_send_key(uint8_t key) noexcept {
         fipsos::print_literal("[ui_pty_term] sent Ctrl+C (SIGINT)\n");
         return;
     }
-    if (key == 0x04U || key == '\t' || key == 0x0cU) {
+    if (key == 0x01U || key == 0x04U || key == 0x05U || key == '\t' || key == 0x0cU || key == 0x1BU) {
         const char ch = static_cast<char>(key);
         fipsos::sys_write(static_cast<uint64_t>(s_pty.master_fd), &ch, 1);
         return;

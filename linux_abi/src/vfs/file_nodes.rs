@@ -91,7 +91,8 @@ impl CapabilityVfs {
         let koid = file_vmo.koid();
         let file_handle = self
             .handle_table
-            .insert(Arc::clone(&file_vmo) as Arc<dyn KernelObject>, rights);
+            .try_insert(Arc::clone(&file_vmo) as Arc<dyn KernelObject>, rights)
+            .map_err(|_| -24i64)?;
 
         let old_handle = self.registered_files.get(&norm).map(|m| m.handle);
         let existing_fd = self

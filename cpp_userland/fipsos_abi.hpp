@@ -76,6 +76,7 @@ constexpr uint32_t GUI_EV_CTRL_SHIFT_V     = 0x1216U;
 constexpr uint32_t GUI_EV_ALT_TAB          = 0x1301U;
 constexpr uint32_t GUI_EV_ALT_SHIFT_TAB    = 0x1302U;
 constexpr uint32_t GUI_EV_ALT_F4           = 0x1303U;
+constexpr uint32_t GUI_EV_CTRL_ALT_BKSP    = 0x1304U;
 
 constexpr uint64_t ACCEL_IOCTL_RUN_INFERENCE  = 0xC0104102ULL;
 constexpr uint64_t MOUSE_IOCTL_DESKTOP        = 0xC0104D04ULL;

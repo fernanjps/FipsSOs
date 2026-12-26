@@ -274,13 +274,16 @@ pub fn sys_mknodat(dirfd: i64, path_addr: u64, mode: u64, _dev: u64) -> i64 {
     let Ok(vmo) = kernel_objects::Vmo::new(4096, kernel_objects::VmoUsage::InitramfsFile) else {
         return -12;
     };
-    let handle = vfs.register_raw_vmo_handle(
+    let handle = match vfs.try_register_raw_vmo_handle(
         vmo as alloc::sync::Arc<dyn kernel_objects::KernelObject>,
         kernel_objects::Rights::READ
             | kernel_objects::Rights::WRITE
             | kernel_objects::Rights::MAP
             | kernel_objects::Rights::TRANSFER,
-    );
+    ) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
     vfs.register_file_with_mode(resolved, handle, 0, false, full_mode);
     0
 }

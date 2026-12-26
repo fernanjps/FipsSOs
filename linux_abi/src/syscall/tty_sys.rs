@@ -16,6 +16,10 @@ pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;
 pub const TCSETSW: u64 = 0x5403;
 pub const TCSETSF: u64 = 0x5404;
+pub const TCGETS2: u64 = 0x802C_542A;
+pub const TCSETS2: u64 = 0x402C_542B;
+pub const TCSETSW2: u64 = 0x402C_542C;
+pub const TCSETSF2: u64 = 0x402C_542D;
 pub const TIOCSCTTY: u64 = 0x540E;
 pub const TIOCGPGRP: u64 = 0x540F;
 pub const TIOCSPGRP: u64 = 0x5410;
@@ -45,19 +49,12 @@ pub fn begin_read(start: u64) {
 }
 
 /// Console TTY fallback state (when stdin/stdout/stderr are not redirected to a PTY).
-const fn console_default_termios() -> [u8; 36] {
-    let mut term = [0u8; 36];
-    term[8] = 0x30; // CS8
-    term[23] = 1;   // VMIN
-    term
-}
-
-static CONSOLE_TERMIOS: SpinLock<[u8; 36]> = SpinLock::new(console_default_termios());
+static CONSOLE_TERMIOS: SpinLock<Termios> = SpinLock::new(Termios::default_console());
 static CONSOLE_PGRP: AtomicU64 = AtomicU64::new(0);
 static CONSOLE_KB_MODE: AtomicU64 = AtomicU64::new(3); // K_UNICODE
 
 pub fn console_termios_snapshot() -> [u8; 36] {
-    *CONSOLE_TERMIOS.lock()
+    CONSOLE_TERMIOS.lock().to_bytes()
 }
 
 /// Handles `sys_read` when `proc_node` is a PTY master or slave descriptor.
@@ -141,11 +138,15 @@ pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
     let is_vt_req = matches!(req, KDSETMODE | KDGETMODE | KDGKBMODE | KDSKBMODE | VT_GETSTATE);
     let is_tty_req = is_vt_req
         || matches!(
-            request,
+            req,
             TCGETS
                 | TCSETS
                 | TCSETSW
                 | TCSETSF
+                | TCGETS2
+                | TCSETS2
+                | TCSETSW2
+                | TCSETSF2
                 | TIOCSCTTY
                 | TIOCGPGRP
                 | TIOCSPGRP
@@ -165,7 +166,7 @@ pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
     };
 
     if let Some(ep) = node.pty {
-        return Some(if is_vt_req { -25 } else { dispatch_pty_ioctl(ep, request, arg) });
+        return Some(if is_vt_req { -25 } else { dispatch_pty_ioctl(ep, req, arg) });
     }
     if is_vt_req {
         let is_console = node.is_device && node.pipe.is_none()
@@ -180,7 +181,7 @@ pub fn try_tty_ioctl(fd: u64, request: u64, arg: u64) -> Option<i64> {
     if !is_console_tty {
         return Some(-25); // -ENOTTY
     }
-    Some(dispatch_console_ioctl(request, arg))
+    Some(dispatch_console_ioctl(req, arg))
 }
 
 fn dispatch_pty_ioctl(ep: pty::PtyEndpoint, request: u64, arg: u64) -> i64 {
@@ -192,12 +193,34 @@ fn dispatch_pty_ioctl(ep: pty::PtyEndpoint, request: u64, arg: u64) -> i64 {
                 Err(e) => e,
             }
         }
+        TCGETS2 => {
+            if arg == 0 { return -14; }
+            match pty::get_termios(ep) {
+                Ok(t) => if write_user_bytes(arg, &t.to_bytes2()).is_err() { -14 } else { 0 },
+                Err(e) => e,
+            }
+        }
         TCSETS | TCSETSW | TCSETSF => {
             if arg == 0 { return -14; }
             let mut raw = [0u8; 36];
             if read_user_bytes(arg, &mut raw).is_err() { return -14; }
-            let next = Termios::from_bytes(&raw);
+            let mut next = Termios::from_bytes(&raw);
+            if let Ok(cur) = pty::get_termios(ep) {
+                next.c_ispeed = cur.c_ispeed;
+                next.c_ospeed = cur.c_ospeed;
+            }
             let res = pty::set_termios(ep, next, request == TCSETSF);
+            if res.is_ok() {
+                ostd::scheduler::wake_io_waiters();
+            }
+            res.map_or_else(|e| e, |()| 0)
+        }
+        TCSETS2 | TCSETSW2 | TCSETSF2 => {
+            if arg == 0 { return -14; }
+            let mut raw = [0u8; 44];
+            if read_user_bytes(arg, &mut raw).is_err() { return -14; }
+            let next = Termios::from_bytes2(&raw);
+            let res = pty::set_termios(ep, next, request == TCSETSF2);
             if res.is_ok() {
                 ostd::scheduler::wake_io_waiters();
             }
@@ -280,7 +303,12 @@ fn dispatch_console_ioctl(request: u64, arg: u64) -> i64 {
     match request {
         TCGETS => {
             if arg == 0 { return -14; }
-            let termios = *CONSOLE_TERMIOS.lock();
+            let termios = CONSOLE_TERMIOS.lock().to_bytes();
+            if write_user_bytes(arg, &termios).is_err() { -14 } else { 0 }
+        }
+        TCGETS2 => {
+            if arg == 0 { return -14; }
+            let termios = CONSOLE_TERMIOS.lock().to_bytes2();
             if write_user_bytes(arg, &termios).is_err() { -14 } else { 0 }
         }
         TCSETS | TCSETSW | TCSETSF => {
@@ -290,7 +318,21 @@ fn dispatch_console_ioctl(request: u64, arg: u64) -> i64 {
             if request == TCSETSF {
                 while ostd::arch::keyboard::try_pop_key_nonblocking().is_some() {}
             }
-            *CONSOLE_TERMIOS.lock() = requested;
+            let mut guard = CONSOLE_TERMIOS.lock();
+            let mut next = Termios::from_bytes(&requested);
+            next.c_ispeed = guard.c_ispeed;
+            next.c_ospeed = guard.c_ospeed;
+            *guard = next;
+            0
+        }
+        TCSETS2 | TCSETSW2 | TCSETSF2 => {
+            if arg == 0 { return -14; }
+            let mut requested = [0u8; 44];
+            if read_user_bytes(arg, &mut requested).is_err() { return -14; }
+            if request == TCSETSF2 {
+                while ostd::arch::keyboard::try_pop_key_nonblocking().is_some() {}
+            }
+            *CONSOLE_TERMIOS.lock() = Termios::from_bytes2(&requested);
             0
         }
         TIOCGWINSZ => {

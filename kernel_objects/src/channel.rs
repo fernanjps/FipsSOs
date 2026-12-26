@@ -10,9 +10,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use ostd::sync::SpinLock;
 
-use crate::handle::{
-    HandleError, HandleId, HandleTable, Rights, TransferredHandle, MAX_HANDLES_PER_PROCESS,
-};
+use crate::handle::{HandleError, HandleId, HandleTable, Rights, TransferredHandle};
 use crate::object::{KernelObject, Koid, ObjectType};
 
 /// Maximum number of byte payload allowed in a single Zircon-style `MessagePacket` (64 KiB).
@@ -485,7 +483,7 @@ impl Channel {
                 }
                 return Ok(None);
             };
-            if receiver_table.len().saturating_add(front.transferred.len()) > MAX_HANDLES_PER_PROCESS {
+            if receiver_table.len().saturating_add(front.transferred.len()) > receiver_table.max_handles() {
                 return Err(ChannelError::TooManyHandles(front.transferred.len()));
             }
             installed.try_reserve_exact(front.transferred.len())
@@ -501,7 +499,7 @@ impl Channel {
                     for h in installed {
                         let _ = receiver_table.remove(h);
                     }
-                    return Err(ChannelError::TooManyHandles(MAX_HANDLES_PER_PROCESS));
+                    return Err(ChannelError::TooManyHandles(receiver_table.max_handles()));
                 }
             }
         }

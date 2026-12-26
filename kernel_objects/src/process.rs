@@ -142,8 +142,12 @@ impl Process {
     }
 
     /// Inserts a capability `KernelObject` with the given `Rights` into this process's `HandleTable`.
-    pub fn insert_handle(&self, object: Arc<dyn KernelObject>, rights: Rights) -> HandleId {
-        self.handle_table.lock().insert(object, rights)
+    pub fn try_insert_handle(
+        &self,
+        object: Arc<dyn KernelObject>,
+        rights: Rights,
+    ) -> Result<HandleId, HandleError> {
+        self.handle_table.lock().try_insert(object, rights)
     }
 
     /// Verifies that `handle` exists in this process's `HandleTable` with `required_rights`

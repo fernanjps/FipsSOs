@@ -131,7 +131,8 @@ impl CapabilityVfs {
             };
             let handle = self
                 .handle_table
-                .insert(vmo as Arc<dyn KernelObject>, rights);
+                .try_insert(vmo as Arc<dyn KernelObject>, rights)
+                .map_err(|_| -24i64)?;
             let fd = self.alloc_fd();
             let mut node = VfsDeviceNode::new_vmo(fd, path, handle, snap_len, false);
             node.flags = flags;
@@ -205,7 +206,10 @@ impl CapabilityVfs {
                 } else {
                     Rights::READ | Rights::TRANSFER
                 };
-                let handle = self.handle_table.insert(vmo as Arc<dyn KernelObject>, rights);
+                let handle = self
+                    .handle_table
+                    .try_insert(vmo as Arc<dyn KernelObject>, rights)
+                    .map_err(|_| -24i64)?;
                 let fd = self.alloc_fd();
                 let mut node = VfsDeviceNode::new_vmo(fd, path, handle, snap_len, false);
                 node.flags = flags;
@@ -294,13 +298,17 @@ impl CapabilityVfs {
                 }
                 v
             };
-            if path.starts_with("/disk/") {
-                crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
+            let file_handle = self
+                .handle_table
+                .try_insert(
+                    Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
+                    Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
+                )
+                .map_err(|_| -24i64)?;
+            if path.starts_with("/disk/") && crate::diskfs::save_file(&path, &[]).is_err() {
+                let _ = self.handle_table.remove(file_handle);
+                return Err(-5i64);
             }
-            let file_handle = self.handle_table.insert(
-                Arc::clone(&file_vmo) as Arc<dyn KernelObject>,
-                Rights::READ | Rights::WRITE | Rights::MAP | Rights::TRANSFER,
-            );
             let perm = if (mode & 0o7777) == 0 {
                 0o644u16
             } else {

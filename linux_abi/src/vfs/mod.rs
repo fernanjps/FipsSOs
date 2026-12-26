@@ -2,7 +2,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
-use kernel_objects::{HandleId, HandleTable, KernelObject, Rights};
+use kernel_objects::{HandleId, HandleTable, KernelObject, Rights, MAX_VFS_HANDLES};
 use ostd::mm::{
     has_user_mapping_overlap, map_anonymous_user_memory_at, map_shared_anonymous_user_memory_at,
     map_vmo_to_user_at, reserve_user_prot_none_at, USER_SPACE_LOW_BASE,
@@ -89,7 +89,7 @@ impl CapabilityVfs {
     /// Creates an unmounted `CapabilityVfs`.
     pub const fn new() -> Self {
         Self {
-            handle_table: HandleTable::new(),
+            handle_table: HandleTable::with_max_handles(MAX_VFS_HANDLES),
             devices: BTreeMap::new(),
             registered_files: BTreeMap::new(),
             shared_vmo_state: BTreeMap::new(),
@@ -104,12 +104,12 @@ impl CapabilityVfs {
         fd
     }
 
-    pub fn register_raw_vmo_handle(
+    pub fn try_register_raw_vmo_handle(
         &mut self,
         obj: alloc::sync::Arc<dyn KernelObject>,
         rights: Rights,
-    ) -> HandleId {
-        self.handle_table.insert(obj, rights)
+    ) -> Result<HandleId, i64> {
+        self.handle_table.try_insert(obj, rights).map_err(|_| -24i64)
     }
 
     /// Clona una capacidad VMO manteniendo únicamente permisos de lectura/mapeo/transferencia.
@@ -119,7 +119,9 @@ impl CapabilityVfs {
         }
         let entry = self.handle_table.get(handle, Rights::READ).ok()?;
         let obj = alloc::sync::Arc::clone(entry.object());
-        Some(self.handle_table.insert(obj, Rights::READ | Rights::MAP | Rights::TRANSFER))
+        self.handle_table
+            .try_insert(obj, Rights::READ | Rights::MAP | Rights::TRANSFER)
+            .ok()
     }
 
     /// Removes and returns a global device/file table entry for orphan reclamation.

@@ -144,7 +144,9 @@ int read_shell_line(char *buf, size_t cap, const char *prompt) {
     if (cap > CMD_HISTORY_LINE_LEN) cap = CMD_HISTORY_LINE_LEN;
     struct termios saved;
     int restore = 0;
-    if (!tcgetattr(STDIN_FILENO, &saved) && (saved.c_lflag & (ICANON | ECHO | ISIG))) {
+    if (!tcgetattr(STDIN_FILENO, &saved) &&
+        ((saved.c_lflag & (ICANON | ECHO | ISIG)) ||
+         saved.c_cc[VMIN] != 1 || saved.c_cc[VTIME] != 0)) {
         struct termios mode = saved;
         mode.c_lflag &= ~(ICANON | ECHO | ISIG);
         mode.c_cc[VMIN] = 1;

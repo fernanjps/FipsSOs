@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.9.0 End-to-End Firefox 160 Sandbox & Seccomp-BPF Verification Suite (4 CPU SMP):
+FipSOs v10.9.1 End-to-End Firefox 160 Sandbox & Seccomp-BPF Verification Suite (4 CPU SMP):
   1. Boots QEMU SMP (`-smp 4`, `-m 4096M`, `PROFILE=release`) on a disposable copy of the cached
      Alpine Firefox disk image (`build/v102_firefox_disk.img`, never modified/regenerated).
-  2. Verifies `uname -a` reports `10.9.0-FipSOs` and 4 online CPUs.
+  2. Verifies `uname -a` reports `10.9.1-FipSOs` and 4 online CPUs.
   3. Runs `/bin/v104_seccomp_probe.elf`: verifies cBPF verifier rejections, `SECCOMP_RET_ERRNO`,
      `SECCOMP_RET_TRAP` (`SIGSYS`/`ucontext_t` + `rt_sigreturn`), multithreaded `TSYNC`,
      `SECCOMP_RET_KILL_PROCESS` (0 leaked frames), namespaces + `/proc/self/{uid_map,gid_map,setgroups}`,
@@ -51,7 +51,7 @@ def has_yellow_sandbox_banner(rgb: bytes, w: int, h: int) -> bool:
 
 
 def main() -> int:
-    print("=== FipSOs v10.9.0 Real Firefox 160 Sandbox + Seccomp-BPF E2E Suite ===")
+    print("=== FipSOs v10.9.1 Real Firefox 160 Sandbox + Seccomp-BPF E2E Suite ===")
     if not os.path.isfile(ff.NVME_IMG) or os.path.getsize(ff.NVME_IMG) <= 512 * 1024 * 1024:
         raise FileNotFoundError(f"Missing cached Firefox disk image: {ff.NVME_IMG}")
     assert os.path.exists(base.ISO_PATH), f"Missing {base.ISO_PATH}"
@@ -80,12 +80,12 @@ def main() -> int:
             assert ok, f"Boot prompt not reached:\n{base.read_serial()[-1500:]}"
 
             qmp = base.QmpClient(ff.QMP_PORT)
-            uname_out = v73.run_cli_cmd(qmp, "uname -a", "10.9.0-FipSOs", timeout=20.0)
-            assert "10.9.0-FipSOs" in uname_out, uname_out
+            uname_out = v73.run_cli_cmd(qmp, "uname -a", "10.9.1-FipSOs", timeout=20.0)
+            assert "10.9.1-FipSOs" in uname_out, uname_out
             cpus = v73.run_cli_cmd(qmp, "cat /proc/cpuinfo", "fipsos:/#", timeout=20.0)
             assert re.findall(r"processor\s*:\s*(\d+)", cpus) == ["0", "1", "2", "3"], cpus
             ff.assert_quarantine_zero(qmp, "boot")
-            print("[PASS] Booted 10.9.0-FipSOs on 4 CPUs")
+            print("[PASS] Booted 10.9.1-FipSOs on 4 CPUs")
 
             # --- 1. Native Linux seccomp-bpf + SIGSYS + TSYNC + namespaces + wait4/SIGCHLD probe ---
             used_probe_base = v73.parse_used_frames(qmp)
@@ -243,7 +243,7 @@ def main() -> int:
         assert levels == ["4"], levels
         print("[PASS] Firefox 160 profile has content sandbox level 4")
 
-    print("=== ALL FipSOs v10.9.0 FIREFOX SANDBOX & SECCOMP-BPF E2E TESTS PASSED ===")
+    print("=== ALL FipSOs v10.9.1 FIREFOX SANDBOX & SECCOMP-BPF E2E TESTS PASSED ===")
     return 0
 
 

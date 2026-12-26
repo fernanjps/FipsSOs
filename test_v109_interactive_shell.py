@@ -36,16 +36,33 @@ def live(q):
     submit(q, ["echo drft", ("left",), ("left",), ("up",), ("down",), "a"], "draft")
     submit(q, ["xecho ok", ("home",), ("delete",), ("end",), ("ctrl", "l")], "ok")
     submit(q, ["bad", ("ctrl", "c"), "echo /bi", ("tab",), "fips_firef", ("tab",)], "/bin/fips_firefox")
-    submit(q, ["una", ("tab",), " -r"], "10.9.0-FipSOs")
+    submit(q, ["una", ("tab",), " -r"], "10.9.1-FipSOs")
     history = cli.run_cli_cmd(q, "cat /tmp/.fips_history")
     assert history.splitlines().count("echo memory109") == 1, history
     cli.run_cli_cmd(q, "cat /mnt/ext2/root/.fips_history", "No existe")
     start = len(base.read_serial())
     cli.send_text_ext(q, "gui\n")
     assert base.wait_for_serial("Split Dock Window Server Compositor", timeout=25, offset=start)[0]
+    # Alt+F4 with no windows open, standalone Escape, and bare 'q' must NOT exit desktop_ui.
+    q.send_combo(["alt", "f4"])
+    time.sleep(0.25)
+    q.send_key("esc")
+    time.sleep(0.25)
+    q.send_key("q")
+    time.sleep(0.25)
+    assert "Sesion grafica finalizada" not in base.read_serial()[start:], "desktop_ui exited unexpectedly"
     q.send_combo(["meta_l", "t"])
     assert base.wait_for_serial("PTY active on", timeout=10, offset=start)[0]
     time.sleep(0.6)
+    # Tab completion inside PTY Terminal (TCGETS2/TCSETS2 raw mode) + Up/Down history recovery.
+    cli.send_text_ext(q, "ech")
+    q.send_key("tab")
+    time.sleep(0.25)
+    cli.send_text_ext(q, " /bin/fips_firef")
+    q.send_key("tab")
+    time.sleep(0.25)
+    q.send_key("ret")
+    time.sleep(0.35)
     cli.send_text_ext(q, "ech")
     q.send_key("tab")
     time.sleep(0.25)
@@ -57,10 +74,11 @@ def live(q):
     q.send_combo(["alt", "f4"])
     assert base.wait_for_serial("PTY closed and child reaped cleanly", timeout=15, offset=start)[0]
     end = len(base.read_serial())
-    q.send_combo(["meta_l", "q"])
+    q.send_combo(["ctrl", "alt", "backspace"])
     assert base.wait_for_serial("fipsos:/#", timeout=20, offset=end)[0]
     submit(q, [("up",)], "shared109")
-    print("[PASS] shared TTY/PTY history in RAM, Alt+F4 reaped shell")
+    submit(q, [("up",), ("up",)], "/bin/fips_firefox")
+    print("[PASS] desktop_ui survival, PTY Tab (/bin/fips_firefox) + history, Ctrl+Alt+Bksp exit")
 
 
 def save(q):

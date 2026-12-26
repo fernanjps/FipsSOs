@@ -239,7 +239,7 @@ bool wl_client_flush(WlClient& c) noexcept {
             mh.msg_controllen = sizeof(ctrl);
         }
         const int64_t n = wl_sys_sendmsg(c.fd, &mh, WL_MSG_DONTWAIT | WL_MSG_NOSIGNAL);
-        if (n == -11) return true; // -EAGAIN: keep remaining bytes/fds queued
+        if (n == -11 || n == -4) return true; // -EAGAIN/-EINTR: keep remaining bytes/fds queued
         if (n <= 0) return false;  // -EPIPE / disconnect
         const uint32_t sent = static_cast<uint32_t>(n);
         if (with_fd) {
@@ -273,7 +273,7 @@ int wl_client_recv(WlClient& c) noexcept {
     mh.msg_controllen = sizeof(cbuf);
 
     const int64_t n = wl_sys_recvmsg(c.fd, &mh, WL_MSG_DONTWAIT | WL_MSG_CMSG_CLOEXEC);
-    if (n == -11) return 0; // -EAGAIN
+    if (n == -11 || n == -4) return 0; // -EAGAIN/-EINTR
     if (n <= 0) return -1;  // EOF or error
     c.rx_len += static_cast<uint32_t>(n);
 

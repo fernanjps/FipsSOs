@@ -308,7 +308,7 @@ int main(int argc, char** argv) {
     if (pty_mode) {
         signal(SIGINT, sh_on_sigint);
         signal(SIGWINCH, sh_on_sigwinch);
-        printf("FipSOs v10.9.0 PTY Terminal Ready\n");
+        printf("FipSOs v10.9.1 PTY Terminal Ready\n");
         fflush(stdout);
     } else {
         if (argc == 2 && strcmp(argv[1], "--boot-desktop") == 0) {

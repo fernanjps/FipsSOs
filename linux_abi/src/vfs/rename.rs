@@ -263,9 +263,7 @@ fn rename_entry(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Resu
                 tbl.symlinks.insert(new_p.clone(), target);
             }
             drop(tbl);
-            if let Some(displaced) = vfs.registered_files.remove(&new_p) {
-                vfs.release_handle_if_unused(displaced.handle);
-            }
+            vfs.remove_node(&new_p);
             return Ok(());
         }
         if let Some(ino) = tbl.hardlinks.remove(&old_p) {
@@ -281,8 +279,11 @@ fn rename_entry(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Resu
     }
 
     if let Some(meta) = vfs.registered_files.remove(&old_p) {
-        if let Some(displaced) = vfs.registered_files.remove(&new_p) {
-            vfs.release_handle_if_unused(displaced.handle);
+        vfs.remove_node(&new_p);
+        for node in vfs.devices.values_mut() {
+            if node.path == old_p {
+                node.path = new_p.clone();
+            }
         }
         vfs.registered_files.insert(new_p, meta);
         return Ok(());

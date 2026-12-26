@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.9.0 End-to-End Wayland Compositor & Container `--wayland` Verification Suite:
+FipSOs v10.9.1 End-to-End Wayland Compositor & Container `--wayland` Verification Suite:
   1. Stages an Alpine v3.24 ext2 NVMe image with `wayland-libs-client`, a tiny real
      `libwayland-client.so.0` dynamic musl test client (`wl_display_connect(NULL)` +
      `wl_display_roundtrip`), and `/bin/v101_wayland_client_probe.elf`.
@@ -257,7 +257,7 @@ def run_term_cmd(qmp: base.QmpClient, cmd: str, needle: str, timeout: float = 25
 
 
 def main() -> int:
-    print("=== FipSOs v10.9.0 Wayland Compositor & Container --wayland E2E Suite ===")
+    print("=== FipSOs v10.9.1 Wayland Compositor & Container --wayland E2E Suite ===")
     assert os.path.exists(base.ISO_PATH), f"Missing {base.ISO_PATH}"
     v72.ARTIFACT_DIR = BUILD_DIR
     v73.ARTIFACT_DIR = BUILD_DIR
@@ -528,7 +528,7 @@ def main() -> int:
                 except OSError:
                     pass
 
-    print("=== ALL FipSOs v10.9.0 WAYLAND COMPOSITOR & CONTAINER TESTS PASSED ===")
+    print("=== ALL FipSOs v10.9.1 WAYLAND COMPOSITOR & CONTAINER TESTS PASSED ===")
     return 0
 
 

@@ -6,6 +6,8 @@ namespace fipsos::ui {
 Rect win_shadow_rect(const FloatingWindow& w) noexcept;
 void focus_window(int wid) noexcept;
 bool dispatch_window_shortcut(uint32_t event) noexcept;
+bool dispatch_session_exit_shortcut(uint32_t event) noexcept;
+void handle_standalone_escape() noexcept;
 int64_t spawn_firefox() noexcept;
 void open_window_instant(int wid) noexcept;
 int64_t exec_child_capturing(const char* prog, const char* const* argv, const char* log_path, bool append, bool detach_stdin = true) noexcept;
