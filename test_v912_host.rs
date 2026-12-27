@@ -458,25 +458,26 @@ fn scsi_rw_at_lba_and_block_count_boundaries() {
 fn conntrack_evicts_oldest_unrefreshed_flow_then_expires() {
     firewall::reset_rules();
     firewall::set_default_allow(false);
+    let cap = firewall::MAX_CONNTRACK_ENTRIES as u16;
     let (local, peer) = ([10, 0, 2, 15], [10, 0, 2, 2]);
     let reply = |p| firewall::evaluate_ipv4_rx_flow(IPPROTO_UDP, peer, local, Some(53), Some(p));
-    for p in 1000..=1128 {
+    for p in 1000..=(1000 + cap) {
         arch::idt::MOCK_TICKS.store(u64::from(p), Ordering::Release);
-        if p == 1128 { assert!(reply(1000)); }
+        if p == 1000 + cap { assert!(reply(1000)); }
         assert!(firewall::evaluate_ipv4_tx(IPPROTO_UDP, local, peer, Some(p), Some(53)));
     }
-    assert_eq!(firewall::snapshot().conntrack_entries, 128);
-    assert!(reply(1000) && !reply(1001) && reply(1128));
-    arch::idt::MOCK_TICKS.store(1129 + CONNTRACK_TTL_TICKS, Ordering::Release);
+    assert_eq!(firewall::snapshot().conntrack_entries, usize::from(cap));
+    assert!(reply(1000) && !reply(1001) && reply(1000 + cap));
+    arch::idt::MOCK_TICKS.store(u64::from(1001 + cap) + CONNTRACK_TTL_TICKS, Ordering::Release);
     assert_eq!(firewall::snapshot().conntrack_entries, 0);
     // Missing ICMP identifiers are not echo replies, even when ID zero was used.
     assert!(firewall::evaluate_ipv4_tx(IPPROTO_ICMP, local, peer, Some(0), Some(0)));
     assert!(!firewall::evaluate_ipv4_rx_flow(IPPROTO_ICMP, peer, local, None, None));
-    for port in 2000..2256 {
+    for port in 2000..(2000 + cap * 2) {
         firewall::evaluate_ipv4_tx(IPPROTO_UDP, local, peer, Some(port), Some(53));
     }
-    for port in 2000..2256 { assert_eq!(reply(port), port >= 2128); }
-    assert!(!reply(1128));
+    for port in 2000..(2000 + cap * 2) { assert_eq!(reply(port), port >= 2000 + cap); }
+    assert!(!reply(1000 + cap));
     firewall::reset_rules();
 }
 

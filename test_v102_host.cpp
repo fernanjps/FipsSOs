@@ -345,7 +345,13 @@ extern "C" void wl_v102_host_tests(void) {
     assert(std::strstr(js, "user_pref(\"media.rdd-process.enabled\", false);"));
     assert(std::strstr(js, "user_pref(\"browser.tabs.remote.warmup.enabled\", false);"));
     assert(std::strstr(js, "user_pref(\"browser.ml.chat.enabled\", false);"));
-    assert(std::strstr(js, "user_pref(\"browser.cache.memory.capacity\", 65536);"));
+    assert(std::strstr(js, "user_pref(\"browser.cache.memory.capacity\", 131072);"));
+    assert(std::strstr(js, "user_pref(\"media.ffmpeg.enabled\", true);"));
+    assert(std::strstr(js, "user_pref(\"media.ffmpeg.vaapi.enabled\", false);"));
+    assert(std::strstr(js, "user_pref(\"media.mediasource.enabled\", true);"));
+    assert(std::strstr(js, "user_pref(\"media.mediasource.mp4.enabled\", true);"));
+    assert(std::strstr(js, "user_pref(\"javascript.options.wasm\", true);"));
+    assert(std::strstr(js, "user_pref(\"javascript.options.content_process_write_protect_code\", true);"));
     assert(firefox_build_user_js(js, n) == -1);
     test_browser_geometry_and_shm_cap();
     test_positioner_popup_maximize_and_wheel();

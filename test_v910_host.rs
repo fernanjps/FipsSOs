@@ -269,7 +269,7 @@ fn ooo_exhaustion_cannot_block_gap_or_consume_data_past_fin() {
     let mut q = OooBuffer::new();
     let mut rx = VecDeque::new();
     let mut next = u32::MAX;
-    let wnd = TCP_RX_BUF_CAP_SCALED as u32;
+    let wnd = (MAX_OOO_BYTES + 16) as u32;
     assert!(q.insert_segment(next, wnd, 0, &vec![7; MAX_OOO_BYTES]));
     assert!(!q.insert_segment(next, wnd, MAX_OOO_BYTES as u32, b"x"));
     assert_eq!(
@@ -283,7 +283,7 @@ fn ooo_exhaustion_cannot_block_gap_or_consume_data_past_fin() {
     for i in 1..=MAX_OOO_SEGMENTS as u32 {
         assert!(q.insert_segment(next, wnd, i * 2, b"x"));
     }
-    assert!(!q.insert_segment(next, wnd, 100, b"z"));
+    assert!(!q.insert_segment(next, wnd, MAX_OOO_SEGMENTS as u32 * 2 + 2, b"z"));
     assert_eq!(
         q.receive(&mut next, wnd, 0, b"a", &mut rx, 128, false),
         (1, false)

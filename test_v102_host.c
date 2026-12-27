@@ -151,6 +151,7 @@ static void test_firefox_config_helpers(void) {
     char setup_sh[512];
     assert(firefox_build_setup_script(setup_sh, sizeof(setup_sh)) > 0);
     assert(strstr(setup_sh, "apk add --no-cache firefox font-dejavu") != NULL);
+    assert(strstr(setup_sh, "ffmpeg-libavcodec") != NULL);
 
     /* Reject shell metacharacter injection in URL, screenshot, and rootfs */
     char *bad1[] = { "fips_firefox", "http://10.0.2.2/;id" };

@@ -25,6 +25,7 @@ mod frame_bitmap;
 pub mod shared_map;
 pub mod tlb;
 pub mod uaccess;
+mod wx_policy;
 
 pub use brk::*;
 pub use cloning::*;
@@ -143,15 +144,43 @@ impl ProcessVmSpace {
         writable: bool,
         executable: bool,
     ) {
+        if size_bytes == 0 {
+            return;
+        }
         self.unmap_regions(start_vaddr, size_bytes);
-        let pos = self
+        let mut pos = self
             .regions
             .partition_point(|r| r.start_vaddr < start_vaddr);
+        let mut start = start_vaddr;
+        let mut end = start_vaddr.saturating_add(size_bytes as u64);
+        if pos > 0 {
+            let prev = self.regions[pos - 1];
+            if prev.start_vaddr.saturating_add(prev.size_bytes as u64) == start
+                && prev.readable == readable
+                && prev.writable == writable
+                && prev.executable == executable
+            {
+                start = prev.start_vaddr;
+                self.regions.remove(pos - 1);
+                pos -= 1;
+            }
+        }
+        if pos < self.regions.len() {
+            let next = self.regions[pos];
+            if end == next.start_vaddr
+                && next.readable == readable
+                && next.writable == writable
+                && next.executable == executable
+            {
+                end = next.start_vaddr.saturating_add(next.size_bytes as u64);
+                self.regions.remove(pos);
+            }
+        }
         self.regions.insert(
             pos,
             UserVmRegion {
-                start_vaddr,
-                size_bytes,
+                start_vaddr: start,
+                size_bytes: (end - start) as usize,
                 readable,
                 writable,
                 executable,
@@ -477,6 +506,14 @@ pub(crate) fn with_active_vm_space<R>(f: impl FnOnce(&mut ProcessVmSpace) -> R) 
         let last = spaces.len() - 1;
         f(&mut spaces[last])
     }
+}
+
+/// Returns `true` if `vaddr` falls inside a registered `UserVmRegion` (including lazy `PROT_NONE`).
+pub(crate) fn is_addr_in_user_region(vaddr: VirtAddr) -> bool {
+    if vaddr < USER_SPACE_LOW_BASE || vaddr >= USER_SPACE_MAX_VADDR {
+        return false;
+    }
+    with_active_vm_space(|space| space.find_region_covering(vaddr).is_some())
 }
 
 /// Registers or updates a Lower-Half User Space virtual memory range in the active `CR3` `ProcessVmSpace`.

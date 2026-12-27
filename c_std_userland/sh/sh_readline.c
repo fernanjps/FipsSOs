@@ -60,19 +60,23 @@ static int edit(char *buf, size_t cap, const char *prompt) {
     size_t room = cols > width + 1 ? cols - width - 1 : 1;
     size_t pos = 0, len = 0, depth = 0, saved_pos = 0, left = 0;
     char draft[CMD_HISTORY_LINE_LEN] = {0};
-    int again = 0;
+    struct tab_cycle cycle = {0};
     buf[0] = 0;
     fputs(prompt, stdout);
     fflush(stdout);
     for (;;) {
         int key = get_key();
-        if (key == EOF || (key == 4 && !len)) return len ? (int)len : -1;
+        if (key == EOF || (key == 4 && !len)) {
+            tab_cycle_reset(&cycle);
+            return len ? (int)len : -1;
+        }
         if (key == '\n' || key == '\r') {
+            tab_cycle_reset(&cycle);
             putchar('\n');
             fflush(stdout);
             return (int)len;
         }
-        if (key != '\t') again = 0;
+        if (key != '\t') tab_cycle_reset(&cycle);
         if (key == 3) {
             fputs("^C\n", stdout);
             pos = len = depth = left = 0;
@@ -115,7 +119,7 @@ static int edit(char *buf, size_t cap, const char *prompt) {
             memmove(buf + pos, buf + pos + 1, len - pos);
             --len;
         } else if (key == '\t') {
-            again = shell_complete(buf, cap, &pos, again);
+            (void)shell_complete_cycle(buf, cap, &pos, &cycle);
             len = strlen(buf);
         } else if (key >= 32 && key <= 126 && len + 1 < cap) {
             memmove(buf + pos + 1, buf + pos, len - pos + 1);

@@ -36,7 +36,9 @@ def live(q):
     submit(q, ["echo drft", ("left",), ("left",), ("up",), ("down",), "a"], "draft")
     submit(q, ["xecho ok", ("home",), ("delete",), ("end",), ("ctrl", "l")], "ok")
     submit(q, ["bad", ("ctrl", "c"), "echo /bi", ("tab",), "fips_firef", ("tab",)], "/bin/fips_firefox")
-    submit(q, ["una", ("tab",), " -r"], "10.9.1-FipSOs")
+    submit(q, ["echo /bin/fips_f", ("tab",), ("tab",)], "/bin/fips_firefox")
+    submit(q, ["echo /bin/fips_f", ("tab",), ("tab",), ("tab",)], "/bin/fips_fetch.elf")
+    submit(q, ["una", ("tab",), " -r"], "10.10.0-FipSOs")
     history = cli.run_cli_cmd(q, "cat /tmp/.fips_history")
     assert history.splitlines().count("echo memory109") == 1, history
     cli.run_cli_cmd(q, "cat /mnt/ext2/root/.fips_history", "No existe")

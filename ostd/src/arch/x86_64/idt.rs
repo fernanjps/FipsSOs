@@ -147,6 +147,7 @@ core::arch::global_asm!(
     "    mov rdx, r13",         /* cr2 */
     "    mov rcx, [rbp + 120]", /* vector */
     "    mov r8, rbp",          /* &mut SavedGprs */
+    "    mov r9, r12",          /* &mut FpuState (64B aligned) */
 
     // CR2 is captured and kernel GS is active. Permit IPIs while resolving
     // user faults, but preserve the interrupt gate semantics for kernel faults.
@@ -221,6 +222,7 @@ extern "C" fn __rust_exception_dispatcher(
     fault_addr: u64,
     vector: u64,
     gprs: &mut super::msr::SavedGprs,
+    fpu: &mut super::fpu::FpuState,
 ) {
     if super::msr::try_recover_msr_gp(vector, frame.code_segment, &mut frame.instruction_pointer, gprs) {
         return;
@@ -236,9 +238,23 @@ extern "C" fn __rust_exception_dispatcher(
     let is_user_fault = (frame.code_segment & 0b11) == 3 || (vector == 14 && (error_code & 4) != 0);
 
     if is_user_fault {
+        let sig = unsafe { c_lookup_posix_signal(vector) };
+        if (frame.code_segment & 0b11) == 3
+            && super::sigframe::deliver_sync_user_fault(
+                frame,
+                gprs,
+                fpu,
+                vector,
+                error_code,
+                fault_addr,
+                sig.unsigned_abs() as usize,
+            )
+        {
+            return;
+        }
         if vector == PAGE_FAULT_VECTOR as u64 {
             use crate::audit::Event;
-            // Only terminal user faults reach here. COW and demand paging returned above.
+            // Only terminal user faults reach here. COW, demand paging, and caught handlers returned above.
             let event = match error_code & 0x13 {
                 0x11 => Event::UserNx,
                 0x03 => Event::UserWrite,
@@ -247,7 +263,6 @@ extern "C" fn __rust_exception_dispatcher(
             crate::audit::emit(event, (error_code & 0x1f) as i64);
         }
         // Fault occurred in Ring 3 User Space: Kernel GS was already restored conditionally by the ASM stub
-        let sig = unsafe { c_lookup_posix_signal(vector) };
         super::syscall::recover_from_user_fault(frame.instruction_pointer, fault_addr, sig);
     }
 

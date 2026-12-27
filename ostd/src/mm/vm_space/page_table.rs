@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mm::{frame::allocate_frame, phys_to_virt, PhysAddr, VirtAddr};
-use super::{PTE_COW, PTE_PRESENT, PTE_PROT_NONE};
+use super::{PTE_PRESENT, PTE_PROT_NONE};
 
 struct Edit {
     slot: *mut u64,
@@ -226,36 +226,14 @@ pub(super) unsafe fn protect_user_4k_page(
     executable: bool,
     flush_local: bool,
 ) {
-    const PTE_WRITABLE: u64 = 1 << 1;
-    const PTE_USER: u64 = 1 << 2;
-    const PTE_NX_BIT: u64 = 1 << 63;
-
     let ptr = unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, user_vaddr) }
         .expect("La pagina verificada debe permanecer mapeada bajo COW_PAGE_LOCK");
     let leaf = unsafe { AtomicU64::from_ptr(ptr) };
-    let is_prot_none = !readable && !writable && !executable;
-
-    let (set_bits, clear_bits) = if is_prot_none {
-        (
-            PTE_USER | PTE_PROT_NONE | PTE_NX_BIT,
-            PTE_PRESENT | PTE_WRITABLE | PTE_COW,
-        )
-    } else {
-        (
-            PTE_PRESENT
-                | PTE_USER
-                | if writable { PTE_WRITABLE } else { 0 }
-                | if executable { 0 } else { PTE_NX_BIT },
-            PTE_PROT_NONE
-                | PTE_WRITABLE
-                | PTE_NX_BIT
-                | PTE_COW, // Explicit mprotect revokes the implicit CoW write grant.
-        )
-    };
 
     let mut entry = leaf.load(Ordering::Acquire);
     loop {
-        let updated = (entry & !clear_bits) | set_bits;
+        let updated = super::wx_policy::compute_mprotect_leaf(entry, readable, writable, executable)
+            .expect("La pagina verificada debe admitir la transicion W^X");
         match leaf.compare_exchange_weak(entry, updated, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => break,
             Err(actual) => entry = actual,

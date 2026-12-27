@@ -208,7 +208,10 @@ const REG_RSP: usize = 15;
 const REG_RIP: usize = 16;
 const REG_EFL: usize = 17;
 const REG_CSGSFS: usize = 18;
+const REG_ERR: usize = 19;
+const REG_TRAPNO: usize = 20;
 const REG_OLDMASK: usize = 21;
+const REG_CR2: usize = 22;
 
 fn setup_sigframe(
     spec: SigActionSpec,
@@ -217,7 +220,7 @@ fn setup_sigframe(
     alt_stack: SignalAltStack,
     orig_ctx: &UserCpuContext,
 ) -> Option<UserCpuContext> {
-    let next = setup_sigframe_with_info(spec, sig, old_mask, alt_stack, orig_ctx, None);
+    let next = setup_sigframe_with_info(spec, sig, old_mask, alt_stack, orig_ctx, None, None);
     if next.is_none() {
         crate::audit::emit(crate::audit::Event::InvalidStack, sig as i64);
     }
@@ -231,6 +234,7 @@ fn setup_sigframe_with_info(
     alt_stack: SignalAltStack,
     orig_ctx: &UserCpuContext,
     custom_info: Option<[u8; 128]>,
+    fault_meta: Option<(u64, u64, u64)>,
 ) -> Option<UserCpuContext> {
     if spec.handler <= 1 || !is_canonical_user_addr(spec.handler) || spec.handler < crate::mm::USER_SPACE_LOW_BASE {
         return None;
@@ -308,6 +312,11 @@ fn setup_sigframe_with_info(
     g[REG_RIP] = orig_ctx.tf.rip;
     g[REG_EFL] = orig_ctx.tf.rflags;
     g[REG_CSGSFS] = (orig_ctx.tf.cs & 0xFFFF) | ((orig_ctx.tf.ss & 0xFFFF) << 48);
+    if let Some((err, trapno, cr2)) = fault_meta {
+        g[REG_ERR] = err;
+        g[REG_TRAPNO] = trapno;
+        g[REG_CR2] = cr2;
+    }
     g[REG_OLDMASK] = old_mask;
     uc.uc_mcontext.fpregs = frame_addr + (offset_of!(LinuxRtSigFrame, fpstate) as u64);
     uc.uc_mcontext.reserved1[0] = orig_ctx.fs_base;
@@ -402,7 +411,7 @@ pub fn deliver_sync_sigsys(
     info[16..24].copy_from_slice(&frame.user_rip.to_le_bytes());
     info[24..28].copy_from_slice(&syscall_nr.to_le_bytes());
     info[28..32].copy_from_slice(&arch.to_le_bytes());
-    match setup_sigframe_with_info(spec, 31, old_mask, alt_stack, &orig_ctx, Some(info)) {
+    match setup_sigframe_with_info(spec, 31, old_mask, alt_stack, &orig_ctx, Some(info), None) {
         Some(next) => Some(Box::new(next)),
         None => {
             crate::audit::emit(crate::audit::Event::InvalidStack, 31);
@@ -415,6 +424,76 @@ pub fn deliver_sync_sigsys(
             None
         }
     }
+}
+
+/// Synchronously delivers a caught Ring 3 CPU fault (`SIGSEGV`/`SIGILL`/`SIGFPE`/`SIGTRAP`/`SIGBUS`)
+/// with Linux x86_64 `siginfo_t` (`si_code`, `si_addr`) and `ucontext_t` (`REG_CR2`/`REG_ERR`/`REG_TRAPNO`).
+pub(crate) fn deliver_sync_user_fault(
+    frame: &mut super::idt::InterruptStackFrame,
+    gprs: &mut super::msr::SavedGprs,
+    fpu: &mut FpuState,
+    vector: u64,
+    error_code: u64,
+    fault_addr: u64,
+    sig: usize,
+) -> bool {
+    let slot = crate::scheduler::active_slot();
+    let Some((spec, old_mask, alt_stack)) =
+        crate::scheduler::sig_ext::take_sync_fault_sigaction(slot, sig)
+    else {
+        return false;
+    };
+    let orig_ctx = UserCpuContext {
+        fpu: *fpu,
+        tf: IrqTrapFrame {
+            rax: gprs.rax, rcx: gprs.rcx, rdx: gprs.rdx, rsi: gprs.rsi, rdi: gprs.rdi,
+            r8: gprs.r8, r9: gprs.r9, r10: gprs.r10, r11: gprs.r11, rbx: gprs.rbx,
+            rbp: gprs.rbp, r12: gprs.r12, r13: gprs.r13, r14: gprs.r14, r15: gprs.r15,
+            rip: frame.instruction_pointer, cs: 0x23, rflags: user_flags(frame.cpu_flags),
+            rsp: frame.stack_pointer, ss: 0x1b,
+        },
+        fs_base: read_fs_base_raw(),
+        gs_base: get_user_gs_base(),
+        _pad: [0; 2],
+    };
+    let si_code: i32 = match vector {
+        14 => {
+            if (error_code & 1) != 0 || crate::mm::vm_space::is_addr_in_user_region(fault_addr) {
+                2 // SEGV_ACCERR
+            } else {
+                1 // SEGV_MAPERR
+            }
+        }
+        6 => 1,      // ILL_ILLOPC
+        0 => 1,      // FPE_INTDIV
+        3 => 1,      // TRAP_BRKPT
+        1 => 2,      // TRAP_TRACE
+        _ => 0x80,   // SI_KERNEL
+    };
+    let si_addr = if vector == 14 { fault_addr } else { frame.instruction_pointer };
+    let mut info = [0u8; 128];
+    info[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+    info[8..12].copy_from_slice(&si_code.to_le_bytes());
+    info[16..24].copy_from_slice(&si_addr.to_le_bytes());
+    let Some(next) = setup_sigframe_with_info(
+        spec, sig, old_mask, alt_stack, &orig_ctx, Some(info),
+        Some((error_code, vector, fault_addr)),
+    ) else {
+        crate::audit::emit(crate::audit::Event::InvalidStack, sig as i64);
+        return false;
+    };
+    gprs.rax = next.tf.rax; gprs.rcx = next.tf.rcx; gprs.rdx = next.tf.rdx;
+    gprs.rsi = next.tf.rsi; gprs.rdi = next.tf.rdi; gprs.r8 = next.tf.r8;
+    gprs.r9 = next.tf.r9; gprs.r10 = next.tf.r10; gprs.r11 = next.tf.r11;
+    gprs.rbx = next.tf.rbx; gprs.rbp = next.tf.rbp; gprs.r12 = next.tf.r12;
+    gprs.r13 = next.tf.r13; gprs.r14 = next.tf.r14; gprs.r15 = next.tf.r15;
+    frame.instruction_pointer = next.tf.rip;
+    frame.code_segment = 0x23;
+    frame.cpu_flags = next.tf.rflags;
+    frame.stack_pointer = next.tf.rsp;
+    frame.stack_segment = 0x1b;
+    *fpu = next.fpu;
+    true
 }
 
 /// Builds a `LinuxRtSigFrame` when returning to Ring 3 outside interrupt context (`IF=1`).

@@ -85,7 +85,14 @@ static void completion(void) {
     edit("fips_\t\n", "fips_firefox", "firefox");
     edit("localt\t\n", "localtool", "localtool");
     edit("cat di\t\n", "cat dir/", "dir/");
-    edit("cat dir/a\t\t\n", "cat dir/alp", "alpha  alpine  \n\r\033[K# cat dir/alp");
+    edit("cat dir/a\t\n", "cat dir/alp", "alpha  alpine  \n\r\033[K# cat dir/alp");
+    edit("cat dir/a\t\t\n", "cat dir/alpha", "# cat dir/alpha");
+    edit("cat dir/a\t\t\t\n", "cat dir/alpine", "# cat dir/alpine");
+    edit("cat dir/a\t\t\t\t\n", "cat dir/alpha", "# cat dir/alpha");
+    edit("cat dir/alp\t\n", "cat dir/alpha", "alpha  alpine  \n\r\033[K# cat dir/alpha");
+    edit("cat dir/alp\t\t\n", "cat dir/alpine", "# cat dir/alpine");
+    edit("cat dir/alp\t\t\t\n", "cat dir/alpha", "# cat dir/alpha");
+    edit("cat dir/alp\t --ok\n", "cat dir/alpha --ok", "# cat dir/alpha --ok");
     edit("cat dir/alph\t\n", "cat dir/alpha", "dir/alpha");
     edit("ech x\033[D\033[D\t\n", "echo x", "# echo x");
     edit("cat /de\t\n", "cat /dev/", "/dev/");
@@ -125,6 +132,7 @@ static size_t read_until(int fd, char *buf, size_t cap, const char *needle) {
 }
 
 static void pty_interactive_tab_and_history(const char *root) {
+    fixture("bin/fips_fetch.elf", "", 0755);
     fixture("bin/fips_firefox", "", 0755);
     fixture("proc/mounts", "a /mnt/ext2 ext2 ro,relatime 0 0\n", 0600);
     int mfd = posix_openpt(O_RDWR | O_NOCTTY);
@@ -140,10 +148,13 @@ static void pty_interactive_tab_and_history(const char *root) {
     t.c_lflag |= (ICANON | ECHO | ISIG);
     assert(!tcsetattr(sfd, TCSANOW, &t));
 
-    char prefix[256], expected[256];
+    char prefix[256], cand_fetch[256], cand_ff[256], expected_accept[280];
     int pl = snprintf(prefix, sizeof prefix, "%s/bin/fips_f\t", root);
-    int el = snprintf(expected, sizeof expected, "%s/bin/fips_firefox", root);
-    assert(pl > 0 && (size_t)pl < sizeof prefix && el > 0 && (size_t)el < sizeof expected);
+    int fl = snprintf(cand_fetch, sizeof cand_fetch, "%s/bin/fips_fetch.elf", root);
+    int el = snprintf(cand_ff, sizeof cand_ff, "%s/bin/fips_firefox", root);
+    int al = snprintf(expected_accept, sizeof expected_accept, "%s/bin/fips_fetch.elf --ok", root);
+    assert(pl > 0 && (size_t)pl < sizeof prefix && fl > 0 && (size_t)fl < sizeof cand_fetch &&
+           el > 0 && (size_t)el < sizeof cand_ff && al > 0 && (size_t)al < sizeof expected_accept);
 
     int done_pipe[2];
     assert(!pipe(done_pipe));
@@ -154,14 +165,17 @@ static void pty_interactive_tab_and_history(const char *root) {
         close(done_pipe[0]);
         assert(dup2(sfd, 0) == 0 && dup2(sfd, 1) == 1 && dup2(sfd, 2) == 2);
         if (sfd > 2) close(sfd);
-        char line1[CMD_HISTORY_LINE_LEN] = {0}, line2[CMD_HISTORY_LINE_LEN] = {0};
+        char line1[CMD_HISTORY_LINE_LEN] = {0}, line2[CMD_HISTORY_LINE_LEN] = {0},
+             line3[CMD_HISTORY_LINE_LEN] = {0};
         int n1 = read_shell_line(line1, sizeof line1, "# ");
-        assert(n1 == (int)strlen(expected) && !strcmp(line1, expected));
+        assert(n1 == (int)strlen(cand_ff) && !strcmp(line1, cand_ff));
         // Confirm line discipline was restored after read_shell_line returned.
         struct termios after;
         assert(!tcgetattr(0, &after) && (after.c_lflag & (ICANON | ECHO | ISIG)) == (ICANON | ECHO | ISIG));
         int n2 = read_shell_line(line2, sizeof line2, "# ");
-        assert(n2 == (int)strlen(expected) && !strcmp(line2, expected));
+        assert(n2 == (int)strlen(cand_ff) && !strcmp(line2, cand_ff));
+        int n3 = read_shell_line(line3, sizeof line3, "# ");
+        assert(n3 == (int)strlen(expected_accept) && !strcmp(line3, expected_accept));
         assert(write(done_pipe[1], "OK", 2) == 2);
         close(done_pipe[1]);
         _exit(0);
@@ -171,21 +185,39 @@ static void pty_interactive_tab_and_history(const char *root) {
 
     char screen[4096];
     read_until(mfd, screen, sizeof screen, "# ");
-    // Send prefix + Tab WITHOUT newline: completion must arrive immediately with NO echoed '\t'.
+    // 1st Tab at LCP: shows suggestions and completes 1st candidate (fips_fetch.elf), no raw '\t'.
     write_all(mfd, prefix);
-    read_until(mfd, screen, sizeof screen, expected);
-    assert(strstr(screen, expected) != NULL);
-    assert(strchr(screen, '\t') == NULL);
+    read_until(mfd, screen, sizeof screen, cand_fetch);
+    assert(strstr(screen, "fips_fetch.elf") && strstr(screen, "fips_firefox"));
+    assert(strstr(screen, cand_fetch) != NULL && strchr(screen, '\t') == NULL);
+    // 2nd Tab: rotates inline to fips_firefox, clearing previous suffix via \033[K.
+    write_all(mfd, "\t");
+    read_until(mfd, screen, sizeof screen, cand_ff);
+    assert(strstr(screen, "\033[K") != NULL && strstr(screen, cand_ff) != NULL);
+    // 3rd Tab: wraps back to fips_fetch.elf.
+    write_all(mfd, "\t");
+    read_until(mfd, screen, sizeof screen, cand_fetch);
+    assert(strstr(screen, cand_fetch) != NULL);
+    // 4th Tab: rotates to fips_firefox again, then Enter submits cleanly.
+    write_all(mfd, "\t");
+    read_until(mfd, screen, sizeof screen, cand_ff);
+    assert(strstr(screen, cand_ff) != NULL);
     write_all(mfd, "\r");
 
     // Second prompt: Up recovers history, Down clears back to draft, Up recovers again.
     read_until(mfd, screen, sizeof screen, "# ");
     write_all(mfd, "\033[A");
-    read_until(mfd, screen, sizeof screen, expected);
-    assert(strstr(screen, expected) != NULL);
+    read_until(mfd, screen, sizeof screen, cand_ff);
+    assert(strstr(screen, cand_ff) != NULL);
     write_all(mfd, "\033[B");
     read_until(mfd, screen, sizeof screen, "\033[K# ");
     write_all(mfd, "\033[A\r");
+
+    // Third prompt: typing any non-Tab key mid-cycle accepts current candidate and ends cycle.
+    read_until(mfd, screen, sizeof screen, "# ");
+    write_all(mfd, prefix);
+    read_until(mfd, screen, sizeof screen, cand_fetch);
+    write_all(mfd, " --ok\r");
 
     char ok[4] = {0};
     assert(read(done_pipe[0], ok, 2) == 2 && !strcmp(ok, "OK"));
@@ -193,7 +225,7 @@ static void pty_interactive_tab_and_history(const char *root) {
     assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     close(done_pipe[0]);
     close(mfd);
-    assert(!unlink("bin/fips_firefox") && !unlink("tmp/.fips_history"));
+    assert(!unlink("bin/fips_fetch.elf") && !unlink("bin/fips_firefox") && !unlink("tmp/.fips_history"));
 }
 
 int main(void) {
@@ -211,5 +243,5 @@ int main(void) {
     assert(!unlink("proc/mounts") && !unlink("mnt/ext2/root/.fips_history") && !rmdir("mnt/ext2/root"));
     while (n) assert(!rmdir(dirs[--n]));
     assert(!chdir("/") && !rmdir(dir));
-    puts("[PASS] v10.9.1 editor, PTY Tab/history, history x256, RW/RO, completion and FD balance");
+    puts("[PASS] v10.10.0 editor, cyclic PTY Tab/history, history x256, RW/RO, completion and FD balance");
 }

@@ -60,6 +60,50 @@ pub(crate) fn take_sync_sigsys_action(slot: u64) -> Option<(SigActionSpec, u64, 
     Some((spec, old_mask, entry.alt_stack))
 }
 
+/// Synchronously claims a caught, unblocked hardware-fault signal (`SIGSEGV`/`SIGILL`/`SIGFPE`/
+/// `SIGTRAP`/`SIGBUS`) for Ring 3 delivery. Returns `None` if blocked, ignored, or `SIG_DFL`
+/// so the exception dispatcher falls back to fatal `recover_from_user_fault`.
+pub(crate) fn take_sync_fault_sigaction(
+    slot: u64,
+    sig: usize,
+) -> Option<(SigActionSpec, u64, SignalAltStack)> {
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES || sig == 0 || sig > super::slots::MAX_SIGNALS {
+        return None;
+    }
+    let bit = sig_bit(sig);
+    let mut table = SCHEDULER_LOCK.lock();
+    if table[idx].state == TaskSlotState::Free {
+        return None;
+    }
+    let pid = table[idx].pid;
+    let blocked = (table[idx].blocked_signals & bit) != 0;
+    let caught = (table[idx].caught_sig_mask & bit) != 0;
+    if blocked || !caught {
+        return None;
+    }
+    let mut actions = SLOT_SIG_ACTIONS.lock();
+    let spec = actions[idx][sig - 1];
+    if spec.handler <= 1 {
+        return None;
+    }
+    if (spec.flags & SA_RESETHAND) != 0 {
+        for (i, e) in table.iter_mut().enumerate() {
+            if e.pid == pid && e.state != TaskSlotState::Free {
+                actions[i][sig - 1] = SigActionSpec::empty();
+                e.caught_sig_mask &= !bit;
+                e.ignored_sig_mask &= !bit;
+            }
+        }
+    }
+    drop(actions);
+    let entry = &mut table[idx];
+    let old_mask = entry.saved_poll_mask.take().unwrap_or(entry.blocked_signals);
+    let extra = if (spec.flags & SA_NODEFER) != 0 { spec.mask } else { spec.mask | bit };
+    entry.blocked_signals = (entry.blocked_signals | extra) & !UNMASKABLE;
+    Some((spec, old_mask, entry.alt_stack))
+}
+
 /// Returns `true` iff process `ppid` explicitly configured `SIG_IGN` or `SA_NOCLDWAIT` for `SIGCHLD`.
 /// Caller MUST hold `SCHEDULER_LOCK`.
 pub(super) fn parent_auto_reaps_children_locked(

@@ -11,7 +11,7 @@ use super::tcp_client::{
 use super::tcp_io::{Ack, Advertisement};
 use super::tcp_proto::RtoAction;
 
-const MAX_ORPHAN_SOCKETS: usize = 64;
+const MAX_ORPHAN_SOCKETS: usize = 128;
 
 fn prepare_fin(conn: &mut TcpConnection, now_ms: u64) -> Option<([u8; 64], usize, Advertisement)> {
     let mut frame = [0u8; 64];

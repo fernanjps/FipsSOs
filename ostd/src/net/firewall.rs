@@ -2,15 +2,19 @@
 //!
 //! Fixed SMP-safe table of up to 32 priority-ordered rules, configurable default policy
 //! (`default_allow = true` at boot, toggleable to `default_deny`), bounded 5-tuple outbound
-//! `conntrack` table (128 entries, zero heap), and TX/RX evaluation (`L0-27`).
+//! `conntrack` table (512 entries, zero heap), and TX/RX evaluation (`L0-27`).
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::SpinLock;
 use crate::audit::{self, Event};
 
+#[path = "firewall/conntrack.rs"]
+mod conntrack;
 #[path = "firewall/rate.rs"]
 mod rate;
+use conntrack::ConntrackTable;
+pub use conntrack::{CONNTRACK_TTL_TICKS, MAX_CONNTRACK_ENTRIES};
 use rate::{Decision, Limiter};
 
 static LIMITER: SpinLock<Limiter> = SpinLock::new(Limiter::new());
@@ -23,9 +27,6 @@ pub fn configure_rate(threshold: usize, window: u64, duration: u64) -> Result<()
 use super::arp_ipv4::{ETHERTYPE_IPV4, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP};
 
 pub const MAX_FW_RULES: usize = 32;
-pub const MAX_CONNTRACK_ENTRIES: usize = 128;
-/// Conntrack entry idle lifetime in 100 Hz timer ticks (60 seconds).
-pub const CONNTRACK_TTL_TICKS: u64 = 6_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -135,31 +136,6 @@ pub struct FwSnapshot {
     pub rules: [FwRule; MAX_FW_RULES],
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ConntrackEntry {
-    active: bool,
-    ip_proto: u8,
-    local_ip: [u8; 4],
-    local_port: u16,
-    remote_ip: [u8; 4],
-    remote_port: u16,
-    last_tick: u64,
-}
-
-impl ConntrackEntry {
-    const fn empty() -> Self {
-        Self {
-            active: false,
-            ip_proto: 0,
-            local_ip: [0; 4],
-            local_port: 0,
-            remote_ip: [0; 4],
-            remote_port: 0,
-            last_tick: 0,
-        }
-    }
-}
-
 struct FirewallTable {
     rules: [FwRule; MAX_FW_RULES],
     count: usize,
@@ -177,8 +153,7 @@ impl FirewallTable {
 }
 
 static FW_TABLE: SpinLock<FirewallTable> = SpinLock::new(FirewallTable::new());
-static CONNTRACK: SpinLock<[ConntrackEntry; MAX_CONNTRACK_ENTRIES]> =
-    SpinLock::new([ConntrackEntry::empty(); MAX_CONNTRACK_ENTRIES]);
+static CONNTRACK: SpinLock<ConntrackTable> = SpinLock::new(ConntrackTable::new());
 static FW_DEFAULT_ALLOW: AtomicBool = AtomicBool::new(true);
 static FW_RX_ALLOWED: AtomicU64 = AtomicU64::new(0);
 static FW_RX_DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -304,10 +279,7 @@ pub fn reset_rules() {
         tbl.count = 0;
     }
     {
-        let mut ct = CONNTRACK.lock();
-        for entry in ct.iter_mut() {
-            *entry = ConntrackEntry::empty();
-        }
+        CONNTRACK.lock().clear();
     }
     LIMITER.lock().clear();
     FW_DEFAULT_ALLOW.store(true, Ordering::Release);
@@ -323,13 +295,7 @@ pub fn snapshot() -> FwSnapshot {
         rules[i] = tbl.rules[i];
     }
     drop(tbl);
-    let active_ct = {
-        let ct = CONNTRACK.lock();
-        let now = now_ticks();
-        ct.iter()
-            .filter(|e| e.active && now.wrapping_sub(e.last_tick) <= CONNTRACK_TTL_TICKS)
-            .count()
-    };
+    let active_ct = CONNTRACK.lock().active_count(now_ticks());
     let rate = LIMITER.lock();
     FwSnapshot {
         auto_bans: rate.auto_bans,
@@ -363,51 +329,9 @@ fn track_outbound_flow(
     remote_ip: [u8; 4],
     remote_port: u16,
 ) {
-    if remote_ip == [0; 4] || remote_ip == [255; 4] {
-        return;
-    }
-    let mut ct = CONNTRACK.lock();
-    let now = now_ticks();
-    let mut empty_or_expired: Option<usize> = None;
-    // Rotate ties when a burst fills the table in a single timer tick.
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let start = NEXT.load(Ordering::Relaxed) as usize % MAX_CONNTRACK_ENTRIES;
-    let mut oldest_idx = start;
-    let mut oldest_age = 0;
-
-    for step in 0..MAX_CONNTRACK_ENTRIES {
-        let idx = (start + step) % MAX_CONNTRACK_ENTRIES;
-        let e = &mut ct[idx];
-        if e.active
-            && e.ip_proto == ip_proto
-            && e.local_ip == local_ip
-            && e.local_port == local_port
-            && e.remote_ip == remote_ip
-            && e.remote_port == remote_port
-        {
-            e.last_tick = now;
-            return;
-        }
-        if !e.active || now.wrapping_sub(e.last_tick) > CONNTRACK_TTL_TICKS {
-            if empty_or_expired.is_none() {
-                empty_or_expired = Some(idx);
-            }
-        } else if now.wrapping_sub(e.last_tick) > oldest_age {
-            oldest_age = now.wrapping_sub(e.last_tick);
-            oldest_idx = idx;
-        }
-    }
-    let target = empty_or_expired.unwrap_or(oldest_idx);
-    NEXT.store((target + 1) as u64, Ordering::Relaxed);
-    ct[target] = ConntrackEntry {
-        active: true,
-        ip_proto,
-        local_ip,
-        local_port,
-        remote_ip,
-        remote_port,
-        last_tick: now,
-    };
+    let _ = CONNTRACK
+        .lock()
+        .track(ip_proto, local_ip, local_port, remote_ip, remote_port, now_ticks());
 }
 
 /// Checks if an inbound packet belongs to an active outbound 5-tuple flow in `CONNTRACK`.
@@ -418,27 +342,9 @@ fn matches_conntrack_reply(
     src_port: u16,
     dst_port: u16,
 ) -> bool {
-    let mut ct = CONNTRACK.lock();
-    let now = now_ticks();
-    for e in ct.iter_mut() {
-        if !e.active {
-            continue;
-        }
-        if now.wrapping_sub(e.last_tick) > CONNTRACK_TTL_TICKS {
-            e.active = false;
-            continue;
-        }
-        if e.ip_proto == ip_proto
-            && e.remote_ip == src_ip
-            && e.local_ip == dst_ip
-            && e.remote_port == src_port
-            && e.local_port == dst_port
-        {
-            e.last_tick = now;
-            return true;
-        }
-    }
-    false
+    CONNTRACK
+        .lock()
+        .matches_reply(ip_proto, src_ip, dst_ip, src_port, dst_port, now_ticks())
 }
 
 /// Evaluates an outbound IPv4 packet and registers its 5-tuple in `conntrack` so reply
@@ -526,7 +432,7 @@ pub(super) fn evaluate_packet(
             return record_rx(true);
         }
         if explicit.is_none() {
-            // Keep the 128-entry conntrack scan off the normal default-allow path.
+            // Keep the 512-entry conntrack scan off the normal default-allow path.
             if allowed && !LIMITER.lock().is_banned(src_ip, now_ticks()) {
                 return record_rx(true);
             }

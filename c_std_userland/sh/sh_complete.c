@@ -44,6 +44,21 @@ static int add(struct matches *m, const char *name, int dir) {
     return 1;
 }
 
+static void free_matches(struct matches *m) {
+    for (size_t i = 0; i < m->count; ++i) free(m->names[i]);
+    free(m->names);
+    m->names = NULL;
+    m->count = 0;
+    m->capacity = 0;
+}
+
+void tab_cycle_reset(struct tab_cycle *c) {
+    if (!c) return;
+    for (size_t i = 0; i < c->count; ++i) free(c->items[i]);
+    free(c->items);
+    memset(c, 0, sizeof *c);
+}
+
 static int printable(const char *name) {
     for (; *name; ++name) if (*name < 32 || *name > 126) return 0;
     return 1;
@@ -75,11 +90,23 @@ static int compare(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
+static void deduplicate(struct matches *m) {
+    if (m->count < 2) return;
+    size_t write_idx = 1;
+    for (size_t i = 1; i < m->count; ++i) {
+        if (!strcmp(m->names[i], m->names[write_idx - 1])) {
+            free(m->names[i]);
+        } else {
+            m->names[write_idx++] = m->names[i];
+        }
+    }
+    m->count = write_idx;
+}
+
 static void show(const struct matches *m) {
     size_t column = 0;
     putchar('\n');
     for (size_t i = 0; i < m->count; ++i) {
-        if (i && !strcmp(m->names[i], m->names[i - 1])) continue;
         size_t n = strlen(m->names[i]);
         if (column && column + n > 64) { putchar('\n'); column = 0; }
         printf("%s  ", m->names[i]);
@@ -88,11 +115,77 @@ static void show(const struct matches *m) {
     putchar('\n');
 }
 
-/* Complete up to the caret. Keep arguments to its right, and leave a
- * directory ready for another Tab. The return value arms a second Tab. */
-int shell_complete(char *buf, size_t cap, size_t *cursor, int list) {
-    size_t end = *cursor, start = 0;
-    if (end >= cap || end >= CMD_HISTORY_LINE_LEN || end > strlen(buf)) return 0;
+static int build_replacement(
+    char *out, size_t cap, const char *dir_prefix, const char *name,
+    char user_quote, int is_final, char next_char
+) {
+    char raw[CMD_HISTORY_LINE_LEN];
+    int raw_len = snprintf(raw, sizeof raw, "%s%s", dir_prefix, name);
+    if (raw_len < 0 || (size_t)raw_len >= sizeof raw) return 0;
+    size_t rlen = (size_t)raw_len;
+    if (rlen > 0 && raw[rlen - 1] == '/' && next_char == '/') raw[--rlen] = 0;
+
+    if (user_quote && memchr(raw, user_quote, rlen)) return 0;
+    int wrap = !user_quote && strcspn(raw, " \t'\"|>&") < rlen;
+    if (wrap && memchr(raw, '"', rlen)) return 0;
+    int close_quote = wrap && is_final && (rlen == 0 || raw[rlen - 1] != '/');
+    size_t need = rlen + (size_t)wrap + (size_t)close_quote;
+    if (need >= cap) return 0;
+
+    size_t pos = 0;
+    if (wrap) out[pos++] = '"';
+    memcpy(out + pos, raw, rlen);
+    pos += rlen;
+    if (close_quote) out[pos++] = '"';
+    out[pos] = 0;
+    return 1;
+}
+
+static int apply_span(char *buf, size_t cap, size_t start, size_t end, const char *rep, size_t *new_end) {
+    size_t len = strlen(buf);
+    size_t rep_len = strlen(rep);
+    if (end > len || start > end) return 0;
+    size_t next_len = len - (end - start) + rep_len;
+    if (next_len >= cap) return 0;
+    memmove(buf + start + rep_len, buf + end, len - end + 1);
+    memcpy(buf + start, rep, rep_len);
+    *new_end = start + rep_len;
+    return 1;
+}
+
+/* Cyclic Tab completion:
+ * - Unique match: completes inline immediately.
+ * - Multiple matches:
+ *     * 1st Tab: completes longest common prefix and shows suggestions (or if already at LCP,
+ *       shows suggestions and completes the 1st match immediately).
+ *     * Subsequent Tabs: rotate inline through matches (m[0] -> m[1] -> ... -> m[0]) leaving
+ *       cursor at end of the candidate ready for Enter. */
+int shell_complete_cycle(char *buf, size_t cap, size_t *cursor, struct tab_cycle *cycle) {
+    size_t end = *cursor;
+    if (!buf || !cursor || end >= cap || end >= CMD_HISTORY_LINE_LEN || end > strlen(buf)) {
+        tab_cycle_reset(cycle);
+        return 0;
+    }
+
+    if (cycle && cycle->count >= 2 && end == cycle->current_end) {
+        const char *cand = cycle->items[cycle->next];
+        char rep[CMD_HISTORY_LINE_LEN];
+        if (!build_replacement(rep, sizeof rep, cycle->dir_prefix, cand,
+                               cycle->user_quote, 1, buf[end])) {
+            return 1;
+        }
+        size_t new_end = end;
+        if (apply_span(buf, cap, cycle->replace_start, cycle->current_end, rep, &new_end)) {
+            cycle->current_end = new_end;
+            *cursor = new_end;
+            cycle->next = (cycle->next + 1) % cycle->count;
+        }
+        return 1;
+    }
+
+    tab_cycle_reset(cycle);
+
+    size_t start = 0;
     int command = 1;
     char quote = 0;
     for (size_t i = 0; i < end; ++i) {
@@ -116,51 +209,85 @@ int shell_complete(char *buf, size_t cap, size_t *cursor, int list) {
     char *slash = strrchr(token, '/');
     const char *prefix = slash ? slash + 1 : token;
     size_t n = strlen(prefix);
+    char dir_prefix[CMD_HISTORY_LINE_LEN] = {0};
+    if (slash) {
+        size_t dlen = (size_t)(slash - token) + 1;
+        memcpy(dir_prefix, token, dlen);
+        dir_prefix[dlen] = 0;
+    }
+
     struct matches m = {0};
-    int multiple = 0;
     if (command && !slash) {
         for (size_t i = 0; i < sizeof commands / sizeof *commands; ++i)
-            if (!strncmp(commands[i], prefix, n) && !add(&m, commands[i], 0)) goto done;
-        if (!scan(&m, SHELL_BIN, prefix, 1) || !scan(&m, SHELL_USR_BIN, prefix, 1)) goto done;
+            if (!strncmp(commands[i], prefix, n) && !add(&m, commands[i], 0)) goto fail;
+        if (!scan(&m, SHELL_BIN, prefix, 1) || !scan(&m, SHELL_USR_BIN, prefix, 1)) goto fail;
     } else {
-        char dir[CMD_HISTORY_LINE_LEN] = ".";
-        if (slash) {
-            size_t size = (size_t)(slash - token) + 1;
-            memcpy(dir, token, size);
-            dir[size] = 0;
-        }
-        if (!scan(&m, dir, prefix, 0)) goto done;
+        const char *dir = slash ? dir_prefix : ".";
+        if (!scan(&m, dir, prefix, 0)) goto fail;
     }
-    if (!m.count) goto done;
-    qsort(m.names, m.count, sizeof *m.names, compare);
-    const char *first = m.names[0], *last = m.names[m.count - 1];
-    multiple = strcmp(first, last) != 0;
-    if (multiple && list) { show(&m); goto done; }
+    if (!m.count) goto fail;
 
+    qsort(m.names, m.count, sizeof *m.names, compare);
+    deduplicate(&m);
+
+    if (m.count == 1) {
+        char rep[CMD_HISTORY_LINE_LEN];
+        size_t new_end = end;
+        if (build_replacement(rep, sizeof rep, dir_prefix, m.names[0], quote, 1, buf[end]) &&
+            apply_span(buf, cap, start, end, rep, &new_end)) {
+            *cursor = new_end;
+        }
+        free_matches(&m);
+        return 0;
+    }
+
+    const char *first = m.names[0], *last = m.names[m.count - 1];
     size_t common = n;
     while (first[common] && first[common] == last[common]) ++common;
-    size_t extra = common - n;
-    if (extra && first[common - 1] == '/' && buf[end] == '/') --extra;
-    if (!extra) goto done;
-    const char *tail = first + n;
-    if (quote && memchr(tail, quote, extra)) goto done;
-    int wrap = !quote && strcspn(tail, " \t'\"|>&") < extra;
-    if (wrap && memchr(tail, '"', extra)) goto done;
-    int close_quote = wrap && !multiple && first[common - 1] != '/';
-    size_t added = extra + wrap + close_quote;
-    size_t length = strlen(buf);
-    if (length + added >= cap) goto done;
-    memmove(buf + end + added, buf + end, length - end + 1);
-    if (wrap) {
-        memmove(buf + start + 1, buf + start, end - start);
-        buf[start] = '"';
-        ++end;
+
+    show(&m);
+
+    size_t new_end = end;
+    size_t next_idx = 0;
+    if (common > n) {
+        char lcp[CMD_HISTORY_LINE_LEN];
+        if (common < sizeof lcp) {
+            memcpy(lcp, first, common);
+            lcp[common] = 0;
+            char rep[CMD_HISTORY_LINE_LEN];
+            if (build_replacement(rep, sizeof rep, dir_prefix, lcp, quote, 0, buf[end]) &&
+                apply_span(buf, cap, start, end, rep, &new_end)) {
+                *cursor = new_end;
+            }
+        }
+    } else {
+        char rep[CMD_HISTORY_LINE_LEN];
+        if (build_replacement(rep, sizeof rep, dir_prefix, first, quote, 1, buf[end]) &&
+            apply_span(buf, cap, start, end, rep, &new_end)) {
+            *cursor = new_end;
+            next_idx = 1 % m.count;
+        }
     }
-    memcpy(buf + end, tail, extra);
-    if (close_quote) buf[end + extra] = '"';
-    *cursor += added;
-done:
-    for (size_t i = 0; i < m.count; ++i) free(m.names[i]);
-    free(m.names);
-    return multiple;
+
+    if (cycle) {
+        cycle->items = m.names;
+        cycle->count = m.count;
+        cycle->next = next_idx;
+        cycle->replace_start = start;
+        cycle->current_end = *cursor;
+        memcpy(cycle->dir_prefix, dir_prefix, sizeof cycle->dir_prefix);
+        cycle->user_quote = quote;
+        return 1;
+    }
+    free_matches(&m);
+    return 1;
+
+fail:
+    free_matches(&m);
+    return 0;
+}
+
+int shell_complete(char *buf, size_t cap, size_t *cursor, int list) {
+    (void)list;
+    return shell_complete_cycle(buf, cap, cursor, NULL);
 }

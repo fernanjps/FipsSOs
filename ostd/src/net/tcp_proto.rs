@@ -22,8 +22,8 @@ pub const TCP_RX_BUF_CAP_BASE: usize = 65_535;
 // to u16::MAX on the wire. Storage grows lazily as payload arrives.
 pub const TCP_RX_BUF_CAP_SCALED: usize = 256 * 1024;
 
-pub const MAX_OOO_SEGMENTS: usize = 32;
-pub const MAX_OOO_BYTES: usize = 64 * 1024;
+pub const MAX_OOO_SEGMENTS: usize = 128;
+pub const MAX_OOO_BYTES: usize = 256 * 1024;
 
 /// Parsed TCP header options from `SYN` / `SYN-ACK`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

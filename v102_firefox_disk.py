@@ -34,8 +34,19 @@ ALPINE_MINIROOTFS_URL = (
 )
 ALPINE_MINIROOTFS_SHA256 = "cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012"
 REPOS = ("main", "community")
-ROOT_PACKAGES = ["firefox", "font-dejavu", "ca-certificates-bundle"]
-STAGE_VERSION = "v102-alpine-3.24-firefox-r1"
+ROOT_PACKAGES = [
+    "firefox",
+    "font-dejavu",
+    "ffmpeg-libavcodec",
+    "ffmpeg-libavutil",
+    "ffmpeg-libswresample",
+    "x264-libs",
+    "opus",
+    "lame-libs",
+    "ca-certificates",
+    "ca-certificates-bundle",
+]
+STAGE_VERSION = "v1010-alpine-3.24-firefox-r2"
 
 
 def fetch_cached(url: str, dest: str, alt_name: str | None = None) -> str:
@@ -198,6 +209,30 @@ def build_firefox_nvme_disk(nvme_path: str, force_rebuild: bool = False) -> None
         libxul = os.path.join(rootfs, "usr", "lib", "firefox", "libxul.so")
         assert os.path.exists(ff_bin) and os.path.exists(libxul), f"Missing firefox/libxul.so in {rootfs}"
         print(f"[PASS] Unpacked Firefox binary & libxul.so ({os.path.getsize(libxul) / (1024*1024):.1f} MiB)")
+
+        # Verify FFmpeg H.264/AAC/MP3/Opus shared libraries resolve cleanly via musl ld.so
+        ld_musl = os.path.join(rootfs, "lib", "ld-musl-x86_64.so.1")
+        ff_lib_path = f"{os.path.join(rootfs, 'usr', 'lib')}:{os.path.join(rootfs, 'lib')}:{os.path.join(rootfs, 'usr', 'lib', 'firefox')}"
+        for rel_lib in (
+            "usr/lib/libavcodec.so.62",
+            "usr/lib/libavutil.so.60",
+            "usr/lib/libswresample.so.6",
+            "usr/lib/libx264.so.164",
+            "usr/lib/firefox/libxul.so",
+        ):
+            lib_abs = os.path.join(rootfs, rel_lib)
+            assert os.path.exists(lib_abs), f"Missing {rel_lib} in {rootfs}"
+            rc_ld = subprocess.run(
+                [ld_musl, "--list", "--library-path", ff_lib_path, lib_abs],
+                capture_output=True,
+                text=True,
+            )
+            bad = [
+                ln for ln in (rc_ld.stdout + "\n" + rc_ld.stderr).splitlines()
+                if "Error" in ln or "not found" in ln or "relocating" in ln
+            ]
+            assert rc_ld.returncode == 0 and not bad, f"ld-musl check failed for {rel_lib}: {bad}"
+        print("[PASS] Verified musl dynamic linkage for libavcodec.so.62, libavutil.so.60, libswresample.so.6, libx264.so.164")
 
         # Standard directories & config files
         for d in ("dev", "tmp", "run", "root", "proc", "sys", "etc/apk", "var/cache/fontconfig"):

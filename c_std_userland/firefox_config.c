@@ -69,7 +69,7 @@ int firefox_build_user_js(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     int n = snprintf(
         out, cap,
-        "// FipSOs v10.9.1 preconfigured Firefox profile\n"
+        "// FipSOs v10.10.0 preconfigured Firefox profile\n"
         "user_pref(\"gfx.webrender.software\", true);\n"
         "user_pref(\"layers.acceleration.disabled\", true);\n"
         "user_pref(\"browser.download.folderList\", 2);\n"
@@ -94,7 +94,12 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"media.rdd-process.enabled\", false);\n"
         "user_pref(\"browser.tabs.remote.warmup.enabled\", false);\n"
         "user_pref(\"browser.ml.chat.enabled\", false);\n"
-        "user_pref(\"browser.cache.memory.capacity\", 65536);\n"
+        "user_pref(\"browser.cache.memory.capacity\", 131072);\n"
+        "user_pref(\"media.ffmpeg.enabled\", true);\n"
+        "user_pref(\"media.ffmpeg.vaapi.enabled\", false);\n"
+        "user_pref(\"media.hardware-video-decoding.enabled\", false);\n"
+        "user_pref(\"media.mediasource.enabled\", true);\n"
+        "user_pref(\"media.mediasource.mp4.enabled\", true);\n"
         "user_pref(\"media.utility-process.enabled\", false);\n"
         "user_pref(\"browser.tabs.remote.autostart\", false);\n"
         "user_pref(\"toolkit.startup.max_resumed_crashes\", -1);\n"
@@ -108,12 +113,12 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"network.connectivity-service.enabled\", false);\n"
         /* Firefox 160 uses a separate W^X preference for SpiderMonkey in tabs. */
         "user_pref(\"javascript.options.content_process_write_protect_code\", true);\n"
-        "user_pref(\"javascript.options.baselinejit\", false);\n"
-        "user_pref(\"javascript.options.ion\", false);\n"
-        "user_pref(\"javascript.options.blinterp\", false);\n"
-        "user_pref(\"javascript.options.native_regexp\", false);\n"
-        "user_pref(\"javascript.options.wasm\", false);\n"
-        "user_pref(\"javascript.options.wasm_baselinejit\", false);\n"
+        "user_pref(\"javascript.options.blinterp\", true);\n"
+        "user_pref(\"javascript.options.baselinejit\", true);\n"
+        "user_pref(\"javascript.options.ion\", true);\n"
+        "user_pref(\"javascript.options.native_regexp\", true);\n"
+        "user_pref(\"javascript.options.wasm\", true);\n"
+        "user_pref(\"javascript.options.wasm_baselinejit\", true);\n"
         "user_pref(\"javascript.options.wasm_optimizingjit\", false);\n"
     );
     return (n > 0 && (size_t)n < cap) ? n : -1;
@@ -231,7 +236,7 @@ int firefox_build_setup_script(char *out, size_t cap) {
         "  echo 'https://dl-cdn.alpinelinux.org/alpine/v3.24/community' >> /etc/apk/repositories\n"
         "fi\n"
         "apk update\n"
-        "apk add --no-cache firefox font-dejavu\n"
+        "apk add --no-cache firefox font-dejavu ffmpeg-libavcodec ffmpeg-libavutil ffmpeg-libswresample ca-certificates-bundle\n"
         "echo '[fips_firefox] Instalacion de Firefox completada en ext2.'\n"
     );
     return (n > 0 && (size_t)n < cap) ? n : -1;
