@@ -168,21 +168,39 @@ pub(super) fn reap_connections() {
     }
 }
 
-/// Services RFC 6298 RTO timers and `TIME_WAIT` timeouts across active connections.
+/// Services RFC 6298 RTO timers, `SynSent` retries, window updates, and `TIME_WAIT` timeouts.
 pub fn service_tcp_timers() {
     let now_ms = tcp_now_ms();
     let mut retx_frames = Vec::new();
-    let mut update = None;
+    let mut syn_frames: Vec<([u8; 128], usize, Advertisement)> = Vec::new();
+    let mut updates: Vec<Ack> = Vec::new();
     let mut woke_any = false;
     {
         let Some(mut registry) = TCP_REGISTRY.try_lock() else {
             return;
         };
         for conn in registry.values_mut() {
-            // Retry a failed enqueue or a small window that reached the NIC
-            // concurrently with recv(). Bound retries to one ACK per pass.
-            if update.is_none() && conn.window_update_due() {
-                update = Some(Ack::new(conn));
+            if conn.state == TcpState::SynSent {
+                if conn.syn_deadline_tsc != 0 && crate::time::tsc_expired(conn.syn_deadline_tsc) {
+                    conn.reset(110); // ETIMEDOUT
+                    woke_any = true;
+                } else if conn.syn_next_tx_tsc != 0
+                    && crate::time::tsc_expired(conn.syn_next_tx_tsc)
+                    && syn_frames.len() < 16
+                {
+                    let mut frame = [0u8; 128];
+                    let len = super::tcp_connect::build_syn_frame(conn, &mut frame);
+                    if syn_frames.try_reserve(1).is_ok() {
+                        syn_frames.push((frame, len, Advertisement::new(conn)));
+                        conn.syn_next_tx_tsc = crate::time::tsc_deadline_ms(1_000);
+                    }
+                }
+                continue;
+            }
+            // Retry window updates across up to 16 active connections per pass so concurrent
+            // streaming tabs never starve each other's flow control.
+            if updates.len() < 16 && conn.window_update_due() && updates.try_reserve(1).is_ok() {
+                updates.push(Ack::new(conn));
             }
             if conn.state == TcpState::TimeWait && now_ms >= conn.close_deadline_ms {
                 conn.state = TcpState::Closed;
@@ -239,8 +257,11 @@ pub fn service_tcp_timers() {
             }
         }
     }
-    if let Some(ack) = update {
+    for ack in updates {
         ack.send();
+    }
+    for (frame, len, window) in syn_frames {
+        window.send(&frame[..len]);
     }
     for (window, frame) in retx_frames {
         window.send(&frame);
@@ -273,13 +294,12 @@ pub(super) fn connected_peer(socket_id: u64) -> Option<([u8; 4], u16)> {
     .then_some((conn.remote_ip, conn.remote_port))
 }
 
-pub fn poll_readiness(socket_id: u64) -> (u32, [u64; 2]) {
+pub fn poll_readiness_cached(socket_id: u64) -> (u32, [u64; 2]) {
     const POLLIN: u32 = 0x0001;
     const POLLOUT: u32 = 0x0004;
     const POLLERR: u32 = 0x0008;
     const POLLHUP: u32 = 0x0010;
-    super::tcp_connect::advance_syn_sent(socket_id);
-    service_tcp_timers();
+    const POLLRDHUP: u32 = 0x2000;
     let registry = TCP_REGISTRY.lock();
     let Some(c) = registry.get(&socket_id) else {
         return (POLLHUP | POLLERR, [0, 0]);
@@ -289,12 +309,13 @@ pub fn poll_readiness(socket_id: u64) -> (u32, [u64; 2]) {
         return (0, epochs);
     }
     let mut ev = 0u32;
+    let rdhup = if c.is_eof || c.read_shutdown { POLLRDHUP } else { 0 };
     match c.state {
         TcpState::Closed => {
             if !c.rx_buffer.is_empty() || c.is_eof {
                 ev |= POLLIN;
             }
-            ev |= POLLHUP;
+            ev |= POLLHUP | rdhup;
             if c.rst_received || c.last_error != 0 {
                 ev |= POLLERR;
             }
@@ -306,6 +327,7 @@ pub fn poll_readiness(socket_id: u64) -> (u32, [u64; 2]) {
             if !c.write_shutdown && c.send_window() > 0 {
                 ev |= POLLOUT;
             }
+            ev |= rdhup;
             if c.is_eof && c.write_shutdown {
                 ev |= POLLHUP;
             }
@@ -317,6 +339,7 @@ pub fn poll_readiness(socket_id: u64) -> (u32, [u64; 2]) {
             if !c.rx_buffer.is_empty() || c.is_eof || c.read_shutdown {
                 ev |= POLLIN;
             }
+            ev |= rdhup;
             if c.is_eof {
                 ev |= POLLHUP;
             }
@@ -328,7 +351,7 @@ pub fn poll_readiness(socket_id: u64) -> (u32, [u64; 2]) {
             if !c.rx_buffer.is_empty() || c.is_eof {
                 ev |= POLLIN;
             }
-            ev |= POLLHUP;
+            ev |= POLLHUP | rdhup;
             if c.last_error != 0 {
                 ev |= POLLERR;
             }
@@ -336,6 +359,12 @@ pub fn poll_readiness(socket_id: u64) -> (u32, [u64; 2]) {
         TcpState::SynSent => {}
     }
     (ev, epochs)
+}
+
+pub fn poll_readiness(socket_id: u64) -> (u32, [u64; 2]) {
+    super::tcp_connect::advance_syn_sent(socket_id);
+    service_tcp_timers();
+    poll_readiness_cached(socket_id)
 }
 
 pub fn poll_events(socket_id: u64) -> u32 {

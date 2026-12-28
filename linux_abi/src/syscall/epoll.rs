@@ -330,7 +330,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
     }
 
     ostd::arch::x86_64::input_events::poll_hardware();
-    let _ = ostd::net::rx_dispatch::drain_nic_frames(8);
+    ostd::net::poll_io_batch();
 
     let (mut snapshot, start_cursor) = {
         let mut instances = EPOLL_INSTANCES.lock();
@@ -366,7 +366,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
         needs_polling |= matches!(source, WatchSource::Descriptor | WatchSource::Socket(_) | WatchSource::Input(_));
         let probed_opt = match source {
             WatchSource::Descriptor => poll_fd_checked(slot, fd, Some(desc_id), 0),
-            WatchSource::Socket(sid) => Some(ostd::net::socket_poll_readiness(sid)),
+            WatchSource::Socket(sid) => Some(ostd::net::socket_poll_readiness_cached(sid)),
             WatchSource::EventFd(_)
             | WatchSource::TimerFd(_)
             | WatchSource::SignalFd(_)

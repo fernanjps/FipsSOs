@@ -1,15 +1,30 @@
 #![forbid(unsafe_code)]
-//! Pure x86_64 leaf PTE permission transition logic enforcing W^X (`RW <-> RX <-> PROT_NONE`)
-//! for `sys_mprotect` (`ostd::mm::vm_space::wx_policy`).
+//! Pure x86_64 leaf PTE permission transition logic enforcing strict W^X (`RW <-> RX <-> PROT_NONE`),
+//! unified capability ceiling bits (`PTE_CAP_RO`, `PTE_CAP_NX`), and two-phase SMP W^X planning
+//! (`ostd::mm::vm_space::wx_policy`).
 
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITABLE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
 pub const PTE_COW: u64 = 1 << 9;
+/// Capability-enforced No-Execute ceiling (hardware available bit 11, shared with `shared_map`).
+pub const PTE_CAP_NX: u64 = 1 << 11;
+/// Capability-enforced Read-Only ceiling (hardware available bit 52, shared with `shared_map`).
+pub const PTE_CAP_RO: u64 = 1 << 52;
+/// `PROT_NONE` marker (hardware available bit 54; paired with `PTE_PRESENT = 0`).
 pub const PTE_PROT_NONE: u64 = 1 << 54;
-pub const PTE_CAP_RO: u64 = 1 << 56;
-pub const PTE_CAP_NX: u64 = 1 << 57;
 pub const PTE_NX_BIT: u64 = 1 << 63;
+
+/// Planned hardware PTE transition for a single 4 KiB leaf in `sys_mprotect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MprotectPlan {
+    pub next_leaf: u64,
+    pub intermediate_leaf: u64,
+    pub changed: bool,
+    pub was_present: bool,
+    pub needs_two_phase: bool,
+    pub is_downgrade: bool,
+}
 
 /// Computes the next 4 KiB leaf PTE for an `mprotect` transition while enforcing strict W^X,
 /// capability ceiling bits (`PTE_CAP_RO`, `PTE_CAP_NX`), and preserving frame/dirty/cache bits.
@@ -26,7 +41,7 @@ pub fn compute_mprotect_leaf(
         return Err("PTE hoja no mapeada al aplicar protect_user_segment");
     }
     if (executable && (entry & PTE_CAP_NX) != 0) || (writable && (entry & PTE_CAP_RO) != 0) {
-        return Err("Proteccion denegada por capacidad de mapeo");
+        return Err("Permisos exceden el mapeo de capacidad");
     }
     let is_prot_none = !readable && !writable && !executable;
     let (set_bits, clear_bits) = if is_prot_none {
@@ -47,4 +62,37 @@ pub fn compute_mprotect_leaf(
         )
     };
     Ok((entry & !clear_bits) | set_bits)
+}
+
+/// Plans an `mprotect` transition for a leaf PTE, identifying no-op calls, non-present upgrades,
+/// and cross-polarity `RW <-> RX` flips that require a `RO + NX` SMP barrier phase.
+pub fn plan_mprotect_leaf(
+    entry: u64,
+    readable: bool,
+    writable: bool,
+    executable: bool,
+) -> Result<MprotectPlan, &'static str> {
+    let next_leaf = compute_mprotect_leaf(entry, readable, writable, executable)?;
+    let was_present = (entry & PTE_PRESENT) != 0;
+    let was_writable = was_present && (entry & PTE_WRITABLE) != 0;
+    let was_executable = was_present && (entry & PTE_NX_BIT) == 0;
+    let rw_to_rx = was_writable && executable;
+    let rx_to_rw = was_executable && writable;
+    let needs_two_phase = rw_to_rx || rx_to_rw;
+    let is_downgrade = was_present
+        && (!readable || (was_writable && !writable) || (was_executable && !executable));
+    let intermediate_leaf = if needs_two_phase {
+        // Safe intermediate state: PRESENT | USER | RO | NX (neither writable nor executable).
+        compute_mprotect_leaf(entry, true, false, false)?
+    } else {
+        next_leaf
+    };
+    Ok(MprotectPlan {
+        next_leaf,
+        intermediate_leaf,
+        changed: next_leaf != entry,
+        was_present,
+        needs_two_phase,
+        is_downgrade,
+    })
 }

@@ -326,22 +326,38 @@ pub fn mremap_anonymous_user_memory(
                 edits.clear_leaf(cr3, addr)?;
                 continue;
             }
-            let (frame, flags, write) = if let Some(leaf) = src {
+            let (frame, flags, write, exec) = if let Some(leaf) = src {
                 let frame = leaf & PTE_ADDR_MASK;
                 if leaf & PTE_MMIO != 0 || inc_frame_ref(frame) == 0 {
                     return Err("Origen invalido en mremap");
                 }
-                (frame, leaf & (PTE_COW | PTE_PROT_NONE | PTE_SHARED | PTE_SHARED_ANON), leaf & 2 != 0)
+                let leaf_w = leaf & 2 != 0;
+                let leaf_x = (leaf & super::wx_policy::PTE_NX_BIT) == 0 && (leaf & PTE_PRESENT) != 0;
+                if leaf_w && leaf_x {
+                    deallocate_frame(frame);
+                    return Err("Violacion W^X en mremap");
+                }
+                let keep_flags = leaf
+                    & (PTE_COW
+                        | PTE_PROT_NONE
+                        | PTE_SHARED
+                        | PTE_SHARED_ANON
+                        | super::wx_policy::PTE_CAP_RO
+                        | super::wx_policy::PTE_CAP_NX);
+                (frame, keep_flags, leaf_w, leaf_x)
             } else {
                 if i < old_pages {
                     return Err("Origen sin mapear en mremap");
                 }
+                if writable && executable {
+                    return Err("Violacion W^X en mremap");
+                }
                 let flags = if shared { PTE_SHARED | PTE_SHARED_ANON } else { 0 }
                     | if lazy { PTE_PROT_NONE } else { 0 };
-                (allocate_frame().ok_or("Sin marcos en mremap")?, flags, writable)
+                (allocate_frame().ok_or("Sin marcos en mremap")?, flags, writable, executable)
             };
             if let Err(err) = unsafe {
-                map_user_4k_page_with_flags(edits, addr, frame, write, executable, flags)
+                map_user_4k_page_with_flags(edits, addr, frame, write, exec, flags)
             } {
                 deallocate_frame(frame);
                 return Err(err);
@@ -362,7 +378,16 @@ pub fn mremap_anonymous_user_memory(
     result.map_err(|_| -12i64)?;
     with_active_vm_space(|space| {
         space.unmap_regions(old_addr, old_aligned);
-        space.upsert_region(dst, new_aligned, readable, writable, executable);
+        space.upsert_region_typed(
+            dst,
+            new_aligned,
+            readable,
+            writable,
+            executable,
+            region.kind,
+            region.backing_id,
+            region.file_offset,
+        );
     });
     Ok(dst)
 }

@@ -336,8 +336,8 @@ pub fn connect_with_mode(
 
 pub use super::tcp_io::{has_readable, peek_with_mode, recv, recv_with_mode, send, send_with_mode};
 pub use super::tcp_lifecycle::{
-    close, poll_events, poll_readiness, service_tcp_timers, set_rcv_timeout_ms, socket_addrs,
-    take_last_error,
+    close, poll_events, poll_readiness, poll_readiness_cached, service_tcp_timers,
+    set_rcv_timeout_ms, socket_addrs, take_last_error,
 };
 pub(super) use super::tcp_lifecycle::{close_transport, connected_peer, shutdown};
 pub use super::tcp_rx::feed_client_socket;

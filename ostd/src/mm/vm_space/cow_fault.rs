@@ -123,7 +123,7 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
         if (leaf & (PTE_PRESENT | PTE_USER | PTE_COW)) != (PTE_PRESENT | PTE_USER | PTE_COW) {
             return Some(CowChange::Unchanged);
         }
-        if (leaf & (shared_map::PTE_CAP_RO | PTE_MMIO)) != 0 {
+        if (leaf & (shared_map::PTE_CAP_RO | PTE_MMIO)) != 0 || (leaf & PTE_NX_BIT) == 0 {
             return Some(CowChange::Unchanged);
         }
         let old_frame = leaf & PTE_ADDR_MASK;
@@ -132,9 +132,10 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
         }
         let preserved = leaf & PTE_COW_PRESERVE_MASK;
         if frame_refcount(old_frame) <= 1 {
-            // Sole remaining owner: promote to writable in-place (Zero-Copy).
+            // Sole remaining owner: promote to writable in-place (Zero-Copy, same physical frame).
             let updated = old_frame | PTE_PRESENT | PTE_WRITABLE | PTE_USER | preserved;
             atom.store(updated, Ordering::Release);
+            tlb::flush_local_page(page_vaddr);
             COW_FAULTS.fetch_add(1, Ordering::Relaxed);
             COW_PROMOTIONS.fetch_add(1, Ordering::Relaxed);
             Some(CowChange::Promoted)
@@ -151,6 +152,7 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
             );
             let updated = new_frame | PTE_PRESENT | PTE_WRITABLE | PTE_USER | preserved;
             atom.store(updated, Ordering::Release);
+            tlb::flush_local_page(page_vaddr);
             COW_FAULTS.fetch_add(1, Ordering::Relaxed);
             COW_COPIES.fetch_add(1, Ordering::Relaxed);
             Some(CowChange::Replaced(old_frame))
@@ -222,9 +224,16 @@ pub(crate) fn with_writable_user_page<T>(addr: VirtAddr, op: impl FnOnce() -> T)
         if matches!(change, CowChange::Unchanged) { return None; }
         (change, op())
     };
-    if !matches!(change, CowChange::AlreadyWritable) {
-        let acked = tlb::shootdown_tlb(cr3, page, 1);
-        if let CowChange::Replaced(frame) = change { retire_cow_frame(frame, acked); }
+    match change {
+        CowChange::AlreadyWritable | CowChange::Promoted => {
+            // Promoted kept the identical physical frame (RO -> RW only) and already flushed
+            // locally; any remote core with a stale RO TLB entry self-heals via AlreadyWritable.
+        }
+        CowChange::Replaced(frame) => {
+            let acked = tlb::shootdown_tlb(cr3, page, 1);
+            retire_cow_frame(frame, acked);
+        }
+        CowChange::Unchanged => {}
     }
     Some(result)
 }
@@ -319,7 +328,16 @@ fn try_grow_user_stack_inner(
                 && r.start_vaddr <= USER_STACK_DEFAULT_BASE
                 && r.start_vaddr.saturating_add(r.size_bytes as u64) == stack_top)
         });
-        space.upsert_region(page_vaddr, (stack_top - page_vaddr) as usize, true, true, false);
+        space.upsert_region_typed(
+            page_vaddr,
+            (stack_top - page_vaddr) as usize,
+            true,
+            true,
+            false,
+            super::VmaKind::Stack,
+            0,
+            0,
+        );
     });
 
     let added_pages = (grow_bytes / PAGE_SIZE) as u64;
@@ -337,7 +355,30 @@ pub(super) fn try_grow_user_stack_for_uaccess(addr: VirtAddr) -> bool {
     try_grow_user_stack_inner(addr, 0, 0, Some(256 * 1024))
 }
 
-/// Attempts to transparently resolve a Ring 3 / user `#PF` via Copy-on-Write or demand stack growth.
+/// Handles benign spurious instruction-fetch `#PF` when a remote core cached a transient `RO+NX`
+/// TLB entry before Phase 2 of two-phase W^X promoted the leaf to `RX` (`P=1, U=1, W=0, NX=0`).
+fn try_resolve_spurious_nx_fetch(fault_addr: VirtAddr) -> bool {
+    let page = fault_addr & !((PAGE_SIZE as u64) - 1);
+    let cr3 = active_cr3();
+    let _guard = COW_PAGE_LOCK.lock();
+    // SAFETY: `cr3` is the active Lower-Half root locked under `COW_PAGE_LOCK`.
+    let Some(ptr) = (unsafe { lookup_user_leaf_pte_mut(cr3, page) }) else {
+        return false;
+    };
+    let leaf = unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire);
+    if (leaf & PTE_PROT_NONE) == 0
+        && (leaf & (PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX_BIT))
+            == (PTE_PRESENT | PTE_USER)
+    {
+        tlb::flush_local_page(page);
+        true
+    } else {
+        false
+    }
+}
+
+/// Attempts to transparently resolve a Ring 3 / user `#PF` via Copy-on-Write, spurious NX TLB
+/// self-heal after two-phase W^X upgrade, or demand stack growth.
 /// Returns `true` if execution should resume on the faulting instruction; `false` triggers SIGSEGV/panic.
 pub fn try_handle_user_page_fault(
     fault_addr: VirtAddr,
@@ -351,7 +392,11 @@ pub fn try_handle_user_page_fault(
     if (error_code & 0x3) == 0x3 {
         return try_resolve_cow_write(fault_addr);
     }
-    // Case B: Data access fault on a Not-Present page (`P=0`, `I/D=0` bit 4 == 0).
+    // Case B: Instruction-fetch violation on a Present page (`P=1` bit 0, `I/D=1` bit 4).
+    if (error_code & 0x11) == 0x11 {
+        return try_resolve_spurious_nx_fetch(fault_addr);
+    }
+    // Case C: Data access fault on a Not-Present page (`P=0`, `I/D=0` bit 4 == 0).
     if (error_code & 0x1) == 0 && (error_code & 0x10) == 0 {
         return try_grow_user_stack(fault_addr, error_code, user_rsp);
     }
@@ -396,10 +441,12 @@ pub fn ensure_writable_user_range(user_vaddr: VirtAddr, len: usize) -> Result<()
         }
     }
 
-    if let Some(start) = touched_start {
-        let acked = tlb::shootdown_tlb(cr3, start, ((end_page - start) as usize) / PAGE_SIZE);
-        for frame in replaced {
-            retire_cow_frame(frame, acked);
+    if !replaced.is_empty() {
+        if let Some(start) = touched_start {
+            let acked = tlb::shootdown_tlb(cr3, start, ((end_page - start) as usize) / PAGE_SIZE);
+            for frame in replaced {
+                retire_cow_frame(frame, acked);
+            }
         }
     }
     if failed {

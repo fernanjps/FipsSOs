@@ -69,7 +69,7 @@ int firefox_build_user_js(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     int n = snprintf(
         out, cap,
-        "// FipSOs v10.10.0 preconfigured Firefox profile\n"
+        "// FipSOs v10.10.1 preconfigured Firefox profile\n"
         "user_pref(\"gfx.webrender.software\", true);\n"
         "user_pref(\"layers.acceleration.disabled\", true);\n"
         "user_pref(\"browser.download.folderList\", 2);\n"
@@ -94,13 +94,26 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"media.rdd-process.enabled\", false);\n"
         "user_pref(\"browser.tabs.remote.warmup.enabled\", false);\n"
         "user_pref(\"browser.ml.chat.enabled\", false);\n"
-        "user_pref(\"browser.cache.memory.capacity\", 131072);\n"
+        /* Bounded RAM cache budget in Live RO (disable disk cache into /tmp RAM). */
+        "user_pref(\"browser.cache.disk.enable\", false);\n"
+        "user_pref(\"browser.cache.memory.capacity\", 65536);\n"
+        "user_pref(\"browser.sessionhistory.max_total_viewers\", 1);\n"
+        /* IPv4-only DNS + HTTP/2 concurrency + HLS/fMP4 MSE media pipeline. */
+        "user_pref(\"network.dns.disableIPv6\", true);\n"
+        "user_pref(\"network.http.http2.enabled\", true);\n"
+        "user_pref(\"network.http.max-persistent-connections-per-server\", 6);\n"
+        "user_pref(\"network.http.max-connections\", 96);\n"
+        "user_pref(\"dom.workers.maxPerDomain\", 8);\n"
         "user_pref(\"media.ffmpeg.enabled\", true);\n"
         "user_pref(\"media.ffmpeg.vaapi.enabled\", false);\n"
         "user_pref(\"media.hardware-video-decoding.enabled\", false);\n"
         "user_pref(\"media.mediasource.enabled\", true);\n"
         "user_pref(\"media.mediasource.mp4.enabled\", true);\n"
+        "user_pref(\"media.mediasource.webm.enabled\", true);\n"
+        "user_pref(\"media.rdd-process.startup_timeout_ms\", 240000);\n"
+        "user_pref(\"media.rdd-retryonfailure.enabled\", true);\n"
         "user_pref(\"media.utility-process.enabled\", false);\n"
+        "user_pref(\"media.allow-audio-non-utility\", true);\n"
         "user_pref(\"browser.tabs.remote.autostart\", false);\n"
         "user_pref(\"toolkit.startup.max_resumed_crashes\", -1);\n"
         "user_pref(\"gfx.x11-egl.force-disabled\", true);\n"
@@ -111,11 +124,13 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"captivedetect.canonicalURL\", \"\");\n"
         "user_pref(\"network.captive-portal-service.enabled\", false);\n"
         "user_pref(\"network.connectivity-service.enabled\", false);\n"
-        /* Firefox 160 uses a separate W^X preference for SpiderMonkey in tabs. */
+        /* Strict W^X SpiderMonkey profile: disable Ion (eliminates heavy optimizing-JIT RW<->RX
+         * storms and RAM spikes) while keeping blinterp + baselinejit + native_regexp + WebAssembly
+         * responsive so browser UI, media pipelines, and multi-tab JS stay low-lag. */
         "user_pref(\"javascript.options.content_process_write_protect_code\", true);\n"
         "user_pref(\"javascript.options.blinterp\", true);\n"
         "user_pref(\"javascript.options.baselinejit\", true);\n"
-        "user_pref(\"javascript.options.ion\", true);\n"
+        "user_pref(\"javascript.options.ion\", false);\n"
         "user_pref(\"javascript.options.native_regexp\", true);\n"
         "user_pref(\"javascript.options.wasm\", true);\n"
         "user_pref(\"javascript.options.wasm_baselinejit\", true);\n"

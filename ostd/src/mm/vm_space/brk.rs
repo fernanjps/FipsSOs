@@ -67,7 +67,16 @@ pub fn expand_user_brk(new_addr: VirtAddr) -> VirtAddr {
         let total_mapped = (required_end - brk_base) as usize;
         with_active_vm_space(|space| {
             space.mapped_brk_end = required_end;
-            space.upsert_region(brk_base, total_mapped, true, true, false);
+            space.upsert_region_typed(
+                brk_base,
+                total_mapped,
+                true,
+                true,
+                false,
+                super::VmaKind::BrkHeap,
+                0,
+                0,
+            );
             space.current_brk = new_addr;
         });
     } else if required_end < mapped_end {
@@ -79,7 +88,16 @@ pub fn expand_user_brk(new_addr: VirtAddr) -> VirtAddr {
             space.mapped_brk_end = required_end;
             if required_end > brk_base {
                 let total_mapped = (required_end - brk_base) as usize;
-                space.upsert_region(brk_base, total_mapped, true, true, false);
+                space.upsert_region_typed(
+                    brk_base,
+                    total_mapped,
+                    true,
+                    true,
+                    false,
+                    super::VmaKind::BrkHeap,
+                    0,
+                    0,
+                );
             }
             space.current_brk = new_addr;
         });

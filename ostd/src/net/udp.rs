@@ -178,7 +178,18 @@ pub fn sendto(sid: u64, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usi
     if frame_len == 0 {
         return Err(-90); // EMSGSIZE
     }
-    if !route.transmit(&frame[..frame_len]) {
+    let mut sent_ok = route.transmit(&frame[..frame_len]);
+    if !sent_ok {
+        for _ in 0..4 {
+            let _ = super::rx_dispatch::drain_nic_frames(16);
+            crate::scheduler::on_sys_sched_yield(0, 0);
+            if route.transmit(&frame[..frame_len]) {
+                sent_ok = true;
+                break;
+            }
+        }
+    }
+    if !sent_ok {
         return Err(-5); // -EIO
     }
     UDP_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -331,10 +342,9 @@ pub fn peer_addr(sid: u64) -> Option<([u8; 4], u16)> {
         .and_then(|s| s.remote_ip.map(|ip| (ip, s.remote_port)))
 }
 
-pub fn poll_readiness(sid: u64) -> (u32, [u64; 2]) {
+pub fn poll_readiness_cached(sid: u64) -> (u32, [u64; 2]) {
     const POLLIN: u32 = 0x0001;
     const POLLOUT: u32 = 0x0004;
-    let _ = super::rx_dispatch::drain_nic_frames(4);
     let map = UDP_SOCKETS.lock();
     let Some(s) = map.get(&sid) else {
         return (0x0018, [0, 0]); // POLLERR | POLLHUP
@@ -344,6 +354,11 @@ pub fn poll_readiness(sid: u64) -> (u32, [u64; 2]) {
         ev |= POLLIN;
     }
     (ev, [s.rx_epoch.load(Ordering::Acquire), 0])
+}
+
+pub fn poll_readiness(sid: u64) -> (u32, [u64; 2]) {
+    let _ = super::rx_dispatch::drain_nic_frames(4);
+    poll_readiness_cached(sid)
 }
 
 pub fn has_readable(sid: u64) -> bool {

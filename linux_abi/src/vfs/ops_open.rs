@@ -226,9 +226,23 @@ impl CapabilityVfs {
                     crate::diskfs::save_file(&path, &[]).map_err(|_| -5i64)?;
                 }
                 if let Ok(vmo) = entry.as_vmo() {
+                    let old_len = self
+                        .shared_vmo_state
+                        .get(&meta.handle.raw())
+                        .map(|(sz, _)| *sz)
+                        .unwrap_or(meta.file_size)
+                        .min(vmo.size_bytes());
+                    let zero_chunk = [0u8; 512];
+                    let mut off = 0usize;
+                    while off < old_len {
+                        let take = (old_len - off).min(zero_chunk.len());
+                        let _ = vmo.write(off, &zero_chunk[..take]);
+                        off += take;
+                    }
                     let keep = if !path.starts_with("/disk/") { 0 } else { INITIAL_RAM_FILE_BYTES };
                     vmo.shrink_paged_len(keep);
                 }
+                super::page_cache::invalidate_private(0, meta.handle.raw().into());
                 meta.file_size = 0;
                 if let Some(reg) = self.registered_files.get_mut(&path) {
                     reg.file_size = 0;

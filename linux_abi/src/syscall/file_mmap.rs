@@ -16,9 +16,9 @@ use super::GLOBAL_VFS;
 
 const O_PATH: u64 = 0x200000;
 
-/// Attempts to map a regular file via `MAP_PRIVATE` or `MAP_SHARED`.
-/// Returns `Some(Ok(vaddr))` / `Some(Err(errno))` if handled, or `None` to fall back to VMO/device mmap.
-pub(super) fn try_mmap_regular_file(
+/// Fast path invoked OUTSIDE `VM_OPERATIONS` for non-`PROT_NONE`, non-`memfd`, regular-file
+/// `MAP_PRIVATE` mappings so multi-megabyte disk reads do not block other processes' VM syscalls.
+pub(super) fn try_mmap_private_regular_file_unlocked(
     node: &VfsDeviceNode,
     addr: u64,
     len: usize,
@@ -26,6 +26,72 @@ pub(super) fn try_mmap_regular_file(
     flags: u64,
     offset: usize,
     report: &mut Option<crate::vfs::page_cache::PrivateMapStats>,
+) -> Option<Result<u64, i64>> {
+    if (flags & MAP_PRIVATE) == 0 || (flags & MAP_SHARED) != 0 {
+        return None;
+    }
+    let readable = (prot & PROT_READ) != 0;
+    let writable = (prot & PROT_WRITE) != 0;
+    let executable = (prot & PROT_EXEC) != 0;
+    if !readable && !writable && !executable {
+        return None;
+    }
+    if node.memfd.is_some()
+        || node.is_device
+        || node.is_dir
+        || node.pipe.is_some()
+        || node.pty.is_some()
+        || node.socket_id.is_some()
+        || node.unix_sock_id.is_some()
+        || node.eventfd.is_some()
+        || node.timerfd.is_some()
+        || node.signalfd.is_some()
+        || node.inotify.is_some()
+        || node.epoll_id.is_some()
+    {
+        return None;
+    }
+    if (node.flags & O_PATH) != 0 || (node.status_flags() & O_PATH) != 0 {
+        return Some(Err(-9));
+    }
+    if (node.status_flags() & 3) == 1 {
+        return Some(Err(-13));
+    }
+    let is_fixed_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
+    let is_fixed = (flags & MAP_FIXED) != 0 || is_fixed_noreplace;
+    let target_vaddr = if is_fixed { addr } else { 0 };
+    if is_fixed_noreplace && has_user_mapping_overlap(addr, len) {
+        return Some(Err(-17));
+    }
+    Some(
+        crate::vfs::page_cache::map_file_private(
+            target_vaddr,
+            len,
+            writable,
+            executable,
+            is_fixed_noreplace,
+            node,
+            offset,
+        )
+        .map(|(va, stats)| {
+            if offset == 0 && !is_fixed && stats.pages >= 2048 && stats.zero < 2048 {
+                *report = Some(stats);
+            }
+            va
+        }),
+    )
+}
+
+/// Attempts to map a regular file via `memfd`, lazy `PROT_NONE`, or `MAP_SHARED` (caller holds `VM_OPERATIONS`).
+/// Regular-file `MAP_PRIVATE` mappings are handled earlier outside `VM_OPERATIONS` by
+/// `try_mmap_private_regular_file_unlocked`.
+pub(super) fn try_mmap_regular_file(
+    node: &VfsDeviceNode,
+    addr: u64,
+    len: usize,
+    prot: u64,
+    flags: u64,
+    offset: usize,
 ) -> Option<Result<u64, i64>> {
     if (node.flags & O_PATH) != 0 || (node.status_flags() & O_PATH) != 0 {
         return Some(Err(-9)); // -EBADF: O_PATH descriptors cannot be mmapped
@@ -150,14 +216,5 @@ pub(super) fn try_mmap_regular_file(
         return None;
     }
 
-    Some(crate::vfs::page_cache::map_file_private(
-        target_vaddr, len, writable, executable, node, offset,
-    ).map(|(va, stats)| {
-        // Only the initial large view is useful for the reuse measurement.
-        // Skip segment overlays and huge near-empty BSS reservations.
-        if offset == 0 && !is_fixed && stats.pages >= 2048 && stats.zero < 2048 {
-            *report = Some(stats);
-        }
-        va
-    }))
+    None
 }

@@ -8,7 +8,7 @@ use super::tcp_client::{
 use super::tcp_io::Advertisement;
 use super::tcp_proto::{encode_syn_options, TCP_LOCAL_MSS, TCP_LOCAL_WSCALE};
 
-fn build_syn_frame(conn: &TcpConnection, out: &mut [u8; 128]) -> usize {
+pub(super) fn build_syn_frame(conn: &TcpConnection, out: &mut [u8; 128]) -> usize {
     let mut opts = [0u8; 8];
     let opt_len = encode_syn_options(TCP_LOCAL_MSS, Some(TCP_LOCAL_WSCALE), &mut opts);
     build_tcp_frame_with_options(
@@ -48,7 +48,7 @@ pub(super) fn advance_syn_sent(socket_id: u64) {
             let mut frame = [0u8; 128];
             let len = build_syn_frame(conn, &mut frame);
             syn_pkt = Some((frame, len, Advertisement::new(conn)));
-            conn.syn_next_tx_tsc = crate::time::tsc_deadline_ms(600);
+            conn.syn_next_tx_tsc = crate::time::tsc_deadline_ms(1_000);
         }
     }
     if let Some((frame, len, window)) = syn_pkt {
@@ -94,8 +94,8 @@ pub fn connect_with_mode(
     check_connect_state(socket_id)?;
     let route = super::rx_dispatch::resolve_route(remote_ip).ok_or(-113i64)?;
     let (local_ip, src_mac, dst_mac) = (route.src_ip, route.src_mac, route.dst_mac);
-    let total_dl = crate::time::tsc_deadline_ms(3_000);
-    let next_syn = crate::time::tsc_deadline_ms(600);
+    let total_dl = crate::time::tsc_deadline_ms(15_000);
+    let next_syn = crate::time::tsc_deadline_ms(1_000);
 
     let mut syn_frame = [0u8; 128];
     let (local_port, isn, syn_len, window) = {

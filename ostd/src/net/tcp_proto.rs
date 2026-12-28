@@ -168,6 +168,11 @@ impl OooBuffer {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    #[inline]
     pub fn fin_seq(&self) -> Option<u32> {
         self.fin_seq
     }
@@ -183,6 +188,22 @@ impl OooBuffer {
     pub fn insert_segment(&mut self, rcv_nxt: u32, rcv_wnd: u32, seq: u32, payload: &[u8]) -> bool {
         if payload.is_empty() || rcv_wnd == 0 {
             return false;
+        }
+        while self
+            .segments
+            .first()
+            .is_some_and(|s| seq_le(s.seq.wrapping_add(s.data.len() as u32), rcv_nxt))
+        {
+            let removed = self.segments.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
+        }
+        if let Some(front) = self.segments.first_mut() {
+            if seq_lt(front.seq, rcv_nxt) {
+                let trim = rcv_nxt.wrapping_sub(front.seq) as usize;
+                front.data.drain(..trim);
+                front.seq = rcv_nxt;
+                self.total_bytes = self.total_bytes.saturating_sub(trim);
+            }
         }
         let (start_seq, slice) = if seq_lt(seq, rcv_nxt) {
             let skip = rcv_nxt.wrapping_sub(seq) as usize;

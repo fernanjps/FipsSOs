@@ -86,16 +86,21 @@ pub fn handle_perf_ioctl(arg: u64) -> Result<u64, i64> {
 /// Builds human- and machine-readable `/proc/perf` telemetry report.
 pub fn build_proc_perf_text() -> String {
     let s = current_perf_snapshot();
+    let mp = ostd::mm::mprotect_stats();
     let pc = crate::vfs::page_cache::stats();
     let cpus = ostd::arch::perf::per_cpu_counts();
     let (pmu_v, pmu_gp, pmu_fix) = ostd::arch::perf::pmu_caps();
     let mut out = format!(
-        "FipSOs v10.10.0 Kernel Performance Counters\n\
+        "FipSOs v10.10.1 Kernel Performance Counters\n\
          syscalls:          {}\n\
          context_switches:  {}\n\
          page_faults:       {}\n\
          cow_faults:        {}\n\
          tlb_shootdowns:    {}\n\
+         mprotect_calls:    {}\n\
+         mprotect_noops:    {}\n\
+         mprotect_single:   {}\n\
+         mprotect_twophase: {}\n\
          irq_total:         {}\n\
          block_cache_hits:  {}\n\
          block_cache_misses:{}\n\
@@ -114,6 +119,10 @@ pub fn build_proc_perf_text() -> String {
         s.page_faults,
         s.cow_faults,
         s.tlb_shootdowns,
+        mp.calls,
+        mp.noops,
+        mp.single_cpu_fast,
+        mp.two_phase_wx,
         s.irq_total,
         s.block_cache_hits,
         s.block_cache_misses,

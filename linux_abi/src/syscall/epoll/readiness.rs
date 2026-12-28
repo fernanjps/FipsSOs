@@ -107,7 +107,7 @@ pub(super) fn poll_fd_checked(
     };
 
     if let Some(sid) = node.socket_id {
-        return Some(ostd::net::socket_poll_readiness(sid));
+        return Some(ostd::net::socket_poll_readiness_cached(sid));
     }
     if let Some(ep) = node.pty {
         return Some(crate::vfs::pty::poll_readiness(ep));
@@ -179,7 +179,7 @@ pub(super) fn poll_fd_checked(
                 WatchSource::Descriptor => {
                     poll_fd_checked(slot, wfd, Some(desc_id), depth + 1).map_or(0, |(m, _)| m)
                 }
-                WatchSource::Socket(sid) => ostd::net::socket_poll_events(sid),
+                WatchSource::Socket(sid) => ostd::net::socket_poll_events_cached(sid),
                 WatchSource::EventFd(_)
                 | WatchSource::TimerFd(_)
                 | WatchSource::SignalFd(_)

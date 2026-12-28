@@ -22,10 +22,10 @@ static RX_DRAIN_ORDER: IoMutex<()> = IoMutex::new(());
 // another poll scheduled even if the device never raises a second interrupt.
 static RX_RETRY: AtomicBool = AtomicBool::new(false);
 
-pub(super) fn poll_pending() {
+pub(crate) fn poll_pending() {
     let retry = RX_RETRY.swap(false, Ordering::AcqRel);
     if super::hal::take_rx_pending() || retry {
-        drain_nic_frames(super::e1000::RX_RING_LEN);
+        drain_nic_frames(64);
     }
 }
 

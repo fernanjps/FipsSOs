@@ -219,9 +219,8 @@ pub fn connect_local_in_namespace(netns: u64, socket_id: u64, dst_ip: [u8; 4], p
     Ok(())
 }
 
-pub fn listener_readiness(socket_id: u64) -> (u32, [u64; 2]) {
+pub fn listener_readiness_cached(socket_id: u64) -> (u32, [u64; 2]) {
     const POLLIN: u32 = 0x0001;
-    let _ = super::rx_dispatch::drain_nic_frames(8);
     let listeners = LISTENERS.lock();
     for l in listeners.values() {
         if l.socket_id == socket_id && l.listening {
@@ -230,6 +229,11 @@ pub fn listener_readiness(socket_id: u64) -> (u32, [u64; 2]) {
         }
     }
     (0, [0, 0])
+}
+
+pub fn listener_readiness(socket_id: u64) -> (u32, [u64; 2]) {
+    let _ = super::rx_dispatch::drain_nic_frames(8);
+    listener_readiness_cached(socket_id)
 }
 
 pub fn is_listener_readable(socket_id: u64) -> bool {

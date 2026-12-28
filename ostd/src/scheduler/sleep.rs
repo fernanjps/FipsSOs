@@ -139,7 +139,7 @@ pub fn io_wake_epoch() -> u64 {
     IO_EPOCH.load(Ordering::Acquire)
 }
 
-pub(super) fn bump_io_wake_epoch() {
+pub(crate) fn bump_io_wake_epoch() {
     IO_EPOCH.fetch_add(1, Ordering::Release);
 }
 

@@ -443,6 +443,15 @@ pub(super) fn evaluate_packet(
                 }
             }
         }
+    } else if ip_proto == IPPROTO_UDP && explicit.is_none() {
+        // Late UDP replies (e.g., DNS responses arriving after a short-lived resolver socket
+        // closed) match our own outbound conntrack entry: drop cleanly without triggering
+        // port-scan AutoBan on the DNS resolver or NAT gateway.
+        if let (Some(src), Some(dst)) = (src_port, dst_port) {
+            if matches_conntrack_reply(ip_proto, src_ip, dst_ip, src, dst) {
+                return record_rx(false);
+            }
+        }
     }
     let decision = {
         let mut rate = LIMITER.lock();

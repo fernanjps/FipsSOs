@@ -7,8 +7,8 @@ use super::super::{
     phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE,
 };
 use super::{
-    active_cr3, cow_fault, page_table::map_user_4k_page_with_flags, register_user_region, tlb,
-    with_active_vm_space, COW_PAGE_LOCK, PTE_ADDR_MASK, PTE_COW, PTE_MMIO, PTE_PRESENT,
+    active_cr3, cow_fault, page_table::map_user_4k_page_with_flags, register_user_region_typed, tlb,
+    with_active_vm_space, VmaKind, COW_PAGE_LOCK, PTE_ADDR_MASK, PTE_COW, PTE_MMIO, PTE_PRESENT,
     USER_SPACE_LOW_BASE, USER_SPACE_MAX_VADDR,
 };
 use crate::sync::IoMutex;
@@ -273,7 +273,16 @@ pub fn ensure_user_exec_trampoline(tramp_vaddr: VirtAddr, code: &[u8]) -> Result
 
     match install_res {
         Ok(true) => {
-            register_user_region(tramp_vaddr, PAGE_SIZE, true, false, true);
+            register_user_region_typed(
+                tramp_vaddr,
+                PAGE_SIZE,
+                true,
+                false,
+                true,
+                VmaKind::Trampoline,
+                0,
+                0,
+            );
             tlb::shootdown_tlb(cr3, tramp_vaddr, 1);
             Ok(())
         }

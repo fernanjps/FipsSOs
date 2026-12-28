@@ -293,6 +293,14 @@ pub fn irq_epoch_ref() -> &'static AtomicU64 {
 }
 
 #[inline]
+pub(crate) fn has_rx_pending() -> bool {
+    match ACTIVE_KIND.load(Ordering::Acquire) {
+        ACTIVE_E1000 | ACTIVE_E1000E => e1000::has_rx_pending(),
+        _ => false,
+    }
+}
+
+#[inline]
 pub fn take_rx_pending() -> bool {
     match ACTIVE_KIND.load(Ordering::Acquire) {
         ACTIVE_USB => usb::pending(),

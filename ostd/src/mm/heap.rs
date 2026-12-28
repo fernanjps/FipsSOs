@@ -8,6 +8,27 @@ const MIN_BLOCK_SIZE: usize = core::mem::size_of::<FreeBlock>();
 const BLOCK_ALIGN: usize = core::mem::align_of::<FreeBlock>();
 const HEADER_SIZE: usize = core::mem::size_of::<AllocHeader>();
 
+const NUM_SMALL_BINS: usize = 8;
+const SMALL_ALIGN: usize = 16;
+const SMALL_TAG: usize = 1usize << (usize::BITS - 1);
+const SMALL_PAYLOADS: [usize; NUM_SMALL_BINS] = [32, 64, 128, 256, 512, 1024, 2048, 4096];
+const SMALL_SLOTS: [usize; NUM_SMALL_BINS] = [48, 80, 144, 272, 528, 1040, 2064, 4112];
+const SMALL_BATCH: [usize; NUM_SMALL_BINS] = [64, 48, 28, 15, 7, 3, 2, 1];
+
+#[inline]
+fn small_bin_index(layout: Layout) -> Option<usize> {
+    if layout.align() > SMALL_ALIGN {
+        return None;
+    }
+    let sz = layout.size().max(1);
+    for (i, &cap) in SMALL_PAYLOADS.iter().enumerate() {
+        if sz <= cap {
+            return Some(i);
+        }
+    }
+    None
+}
+
 #[repr(C)]
 struct FreeBlock {
     size: usize,
@@ -22,9 +43,12 @@ struct AllocHeader {
     chunk_size: usize,
 }
 
-/// Intrusive Free-List Heap Allocator with block splitting and address-ordered coalescing.
+/// Intrusive Free-List Heap Allocator with O(1) segregated small-object bins (32..=4096 B)
+/// backed by an address-ordered coalescing free list for slabs and large allocations.
 pub struct FreeListHeap {
     head: *mut FreeBlock,
+    small_bins: [*mut FreeBlock; NUM_SMALL_BINS],
+    small_free_bytes: usize,
 }
 
 // SAFETY: Access to `FreeListHeap` is serialized by `LockedHeap`'s spinlock.
@@ -32,7 +56,11 @@ unsafe impl Send for FreeListHeap {}
 
 impl FreeListHeap {
     pub const fn new() -> Self {
-        Self { head: null_mut() }
+        Self {
+            head: null_mut(),
+            small_bins: [null_mut(); NUM_SMALL_BINS],
+            small_free_bytes: 0,
+        }
     }
 
     /// Initializes the heap with a contiguous virtual memory region `[heap_start, heap_start + heap_size)`.
@@ -54,6 +82,8 @@ impl FreeListHeap {
             (*initial_block).next = null_mut();
         }
         self.head = initial_block;
+        self.small_bins = [null_mut(); NUM_SMALL_BINS];
+        self.small_free_bytes = 0;
         HEAP_TOTAL_BYTES.store(aligned_size, Ordering::Release);
     }
 
@@ -76,6 +106,157 @@ impl FreeListHeap {
     }
 
     pub fn allocate(&mut self, layout: Layout) -> *mut u8 {
+        if let Some(bin) = small_bin_index(layout) {
+            return self.allocate_small(bin);
+        }
+        self.allocate_large(layout)
+    }
+
+    /// Carves a `SMALL_ALIGN`-aligned raw region of `bytes` (multiple of `SMALL_ALIGN`) from the
+    /// main free list without losing any front/back tail bytes.
+    fn carve_aligned_slab(&mut self, bytes: usize) -> Option<usize> {
+        let mut prev: *mut FreeBlock = null_mut();
+        let mut current = self.head;
+        while !current.is_null() {
+            let block_addr = current as usize;
+            // SAFETY: `current` is a valid node in the main intrusive free list.
+            let block_size = unsafe { (*current).size };
+            let next_block = unsafe { (*current).next };
+            let block_end = block_addr.saturating_add(block_size);
+
+            // Ensure `slab_start` is 16-byte aligned and `front_gap` is either 0 or >= MIN_BLOCK_SIZE.
+            let slab_start = if block_addr % SMALL_ALIGN == 0 {
+                block_addr
+            } else {
+                match align_up_checked(block_addr.saturating_add(MIN_BLOCK_SIZE), SMALL_ALIGN) {
+                    Some(v) => v,
+                    None => {
+                        prev = current;
+                        current = next_block;
+                        continue;
+                    }
+                }
+            };
+            let Some(slab_end) = slab_start.checked_add(bytes) else {
+                prev = current;
+                current = next_block;
+                continue;
+            };
+            if slab_end <= block_end {
+                let remaining_back = block_end - slab_end;
+                if remaining_back != 0 && remaining_back < MIN_BLOCK_SIZE {
+                    prev = current;
+                    current = next_block;
+                    continue;
+                }
+                let mut replacement = next_block;
+                if remaining_back >= MIN_BLOCK_SIZE {
+                    let back_block = slab_end as *mut FreeBlock;
+                    // SAFETY: `slab_end` is 16-byte aligned and `remaining_back >= MIN_BLOCK_SIZE`.
+                    unsafe {
+                        (*back_block).size = remaining_back;
+                        (*back_block).next = next_block;
+                    }
+                    replacement = back_block;
+                }
+                let front_gap = slab_start - block_addr;
+                if front_gap >= MIN_BLOCK_SIZE {
+                    // SAFETY: `current` retains `[block_addr, slab_start)` of >= MIN_BLOCK_SIZE.
+                    unsafe {
+                        (*current).size = front_gap;
+                        (*current).next = replacement;
+                    }
+                } else if prev.is_null() {
+                    self.head = replacement;
+                } else {
+                    // SAFETY: `prev` is a valid preceding block in the free list.
+                    unsafe {
+                        (*prev).next = replacement;
+                    }
+                }
+                return Some(slab_start);
+            }
+            prev = current;
+            current = next_block;
+        }
+        None
+    }
+
+    fn allocate_small(&mut self, bin: usize) -> *mut u8 {
+        let slot_bytes = SMALL_SLOTS[bin];
+        let slot_addr = if !self.small_bins[bin].is_null() {
+            let blk = self.small_bins[bin];
+            // SAFETY: `blk` was pushed onto `small_bins[bin]` by `deallocate` or slab refill.
+            unsafe {
+                self.small_bins[bin] = (*blk).next;
+            }
+            self.small_free_bytes -= slot_bytes;
+            blk as usize
+        } else {
+            let mut batch = SMALL_BATCH[bin];
+            let base = match self.carve_aligned_slab(batch * slot_bytes) {
+                Some(addr) => addr,
+                None if batch > 1 => {
+                    batch = 1;
+                    match self.carve_aligned_slab(slot_bytes) {
+                        Some(addr) => addr,
+                        None => return null_mut(),
+                    }
+                }
+                None => return null_mut(),
+            };
+            // Push slots `1..batch` in reverse so subsequent pops hand out ascending addresses.
+            for i in (1..batch).rev() {
+                let s = (base + i * slot_bytes) as *mut FreeBlock;
+                // SAFETY: Each slot lies strictly within the carved slab and is 16-byte aligned.
+                unsafe {
+                    (*s).size = slot_bytes;
+                    (*s).next = self.small_bins[bin];
+                }
+                self.small_bins[bin] = s;
+                self.small_free_bytes += slot_bytes;
+            }
+            base
+        };
+
+        let header_ptr = slot_addr as *mut AllocHeader;
+        // SAFETY: `slot_addr` is 16-byte aligned and owns `[slot_addr, slot_addr + slot_bytes)`.
+        unsafe {
+            (*header_ptr).chunk_start = slot_addr;
+            (*header_ptr).chunk_size = SMALL_TAG | bin;
+        }
+        (slot_addr + HEADER_SIZE) as *mut u8
+    }
+
+    /// Returns cached small slots back to the main coalescing free list (largest bins first)
+    /// until `layout` succeeds, preventing unnecessary physical heap expansion.
+    fn drain_bins_and_allocate(&mut self, layout: Layout) -> *mut u8 {
+        for bin in (0..NUM_SMALL_BINS).rev() {
+            let slot_bytes = SMALL_SLOTS[bin];
+            let mut blk = self.small_bins[bin];
+            if blk.is_null() {
+                continue;
+            }
+            self.small_bins[bin] = null_mut();
+            while !blk.is_null() {
+                // SAFETY: `blk` is a valid free slot owned by `small_bins[bin]`.
+                let next = unsafe { (*blk).next };
+                self.small_free_bytes -= slot_bytes;
+                // SAFETY: Returns the exact `slot_bytes` chunk to the main coalescing free list.
+                unsafe {
+                    self.insert_free_block(blk as usize, slot_bytes);
+                }
+                blk = next;
+            }
+            let ptr = self.allocate(layout);
+            if !ptr.is_null() {
+                return ptr;
+            }
+        }
+        null_mut()
+    }
+
+    fn allocate_large(&mut self, layout: Layout) -> *mut u8 {
         let payload_size = align_up(layout.size().max(1), BLOCK_ALIGN);
         let align = layout.align().max(BLOCK_ALIGN);
 
@@ -167,8 +348,30 @@ impl FreeListHeap {
         }
         let header_ptr = (ptr as usize - HEADER_SIZE) as *const AllocHeader;
         // SAFETY: Every pointer returned by `allocate` is preceded by an aligned `AllocHeader`.
-        let (block_addr, size) = unsafe { ((*header_ptr).chunk_start, (*header_ptr).chunk_size) };
+        let (block_addr, raw_size) = unsafe { ((*header_ptr).chunk_start, (*header_ptr).chunk_size) };
         let header = header_ptr as usize;
+        if (raw_size & SMALL_TAG) != 0 {
+            let bin = raw_size & !SMALL_TAG;
+            assert!(
+                bin < NUM_SMALL_BINS
+                    && block_addr == header
+                    && block_addr % SMALL_ALIGN == 0
+                    && layout.size() <= SMALL_PAYLOADS[bin]
+                    && layout.align() <= SMALL_ALIGN,
+                "Invalid small heap chunk"
+            );
+            let slot_bytes = SMALL_SLOTS[bin];
+            let blk = block_addr as *mut FreeBlock;
+            // SAFETY: `block_addr` is a 16-byte aligned freed slot of `slot_bytes >= MIN_BLOCK_SIZE`.
+            unsafe {
+                (*blk).size = slot_bytes;
+                (*blk).next = self.small_bins[bin];
+            }
+            self.small_bins[bin] = blk;
+            self.small_free_bytes += slot_bytes;
+            return;
+        }
+        let size = raw_size;
         let end = block_addr.checked_add(size).expect("Invalid heap chunk");
         let payload_end = (ptr as usize).checked_add(align_up(layout.size().max(1), BLOCK_ALIGN))
             .expect("Invalid heap layout");
@@ -236,9 +439,9 @@ impl FreeListHeap {
         }
     }
 
-    /// Sums the total free bytes currently available across the intrusive free list.
+    /// Sums the total free bytes currently available across the segregated bins and main free list.
     pub fn free_bytes(&self) -> usize {
-        let mut total = 0usize;
+        let mut total = self.small_free_bytes;
         let mut current = self.head;
         let mut guard = 0usize;
         while !current.is_null() && guard < 131_072 {
@@ -305,6 +508,10 @@ unsafe impl GlobalAlloc for LockedHeap {
         let ptr = self.with_lock(|heap| heap.allocate(layout));
         if !ptr.is_null() {
             return ptr;
+        }
+        let coalesced = self.with_lock(|heap| heap.drain_bins_and_allocate(layout));
+        if !coalesced.is_null() {
+            return coalesced;
         }
         if super::is_initialized() {
             let min_need = align_up(

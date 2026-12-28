@@ -74,19 +74,36 @@ pub fn socket_connected_peer(sid: u64) -> Option<([u8; 4], u16)> {
     }
 }
 
-/// Returns `(POLL_MASK, [rx_epoch, tx_epoch])` for `epoll`/`EPOLLET`, `poll`, and `select`.
-pub fn socket_poll_readiness(sid: u64) -> (u32, [u64; 2]) {
-    let _ = rx_dispatch::drain_nic_frames(8);
+/// Batches NIC RX ring draining and TCP timer/SynSent/window maintenance once per `poll`/`epoll`.
+pub fn poll_io_batch() {
+    let _ = rx_dispatch::drain_nic_frames(64);
+    tcp_client::service_tcp_timers();
+}
+
+/// Returns `(POLL_MASK, [rx_epoch, tx_epoch])` without re-draining NIC or scanning all TCP timers.
+/// Callers scanning multiple sockets MUST invoke `poll_io_batch()` once before looping.
+pub fn socket_poll_readiness_cached(sid: u64) -> (u32, [u64; 2]) {
     if udp::is_udp_socket(sid) {
-        return udp::poll_readiness(sid);
+        return udp::poll_readiness_cached(sid);
     }
     if loopback::is_loopback_socket(sid) {
         return loopback::tcp_poll_readiness(sid);
     }
     if tcp_server::is_listener_socket(sid) {
-        return tcp_server::listener_readiness(sid);
+        return tcp_server::listener_readiness_cached(sid);
     }
-    tcp_client::poll_readiness(sid)
+    tcp_client::poll_readiness_cached(sid)
+}
+
+/// Returns unified Linux readiness bitmask without re-draining NIC/timers per socket.
+pub fn socket_poll_events_cached(sid: u64) -> u32 {
+    socket_poll_readiness_cached(sid).0
+}
+
+/// Returns `(POLL_MASK, [rx_epoch, tx_epoch])` for `epoll`/`EPOLLET`, `poll`, and `select`.
+pub fn socket_poll_readiness(sid: u64) -> (u32, [u64; 2]) {
+    poll_io_batch();
+    socket_poll_readiness_cached(sid)
 }
 
 /// Returns unified Linux `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP` readiness bitmask for socket `sid`.

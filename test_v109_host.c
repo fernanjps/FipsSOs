@@ -99,6 +99,67 @@ static void completion(void) {
     char small[] = "ech";
     size_t pos = 3;
     assert(!shell_complete(small, sizeof small, &pos, 0) && pos == 3 && !strcmp(small, "ech"));
+
+    /* Audit B5-3: >64 matching directory entries (80 files) -> realloc growth, sort, and cyclic Tab. */
+    for (int i = 0; i < 80; ++i) {
+        char p[64];
+        snprintf(p, sizeof p, "dir/many_%02d", i);
+        fixture(p, "", 0600);
+    }
+    struct tab_cycle cyc = {0};
+    char buf[CMD_HISTORY_LINE_LEN];
+    strcpy(buf, "cat dir/many_");
+    pos = strlen(buf);
+    assert(shell_complete_cycle(buf, sizeof buf, &pos, &cyc) == 1);
+    assert(cyc.count == 80 && !strcmp(buf, "cat dir/many_00") && pos == strlen(buf));
+    for (int i = 1; i < 80; ++i) {
+        char exp[64];
+        snprintf(exp, sizeof exp, "cat dir/many_%02d", i);
+        assert(shell_complete_cycle(buf, sizeof buf, &pos, &cyc) == 1);
+        assert(!strcmp(buf, exp) && pos == strlen(buf));
+    }
+    /* Wraps cleanly back to many_00. */
+    assert(shell_complete_cycle(buf, sizeof buf, &pos, &cyc) == 1);
+    assert(!strcmp(buf, "cat dir/many_00"));
+    tab_cycle_reset(&cyc);
+    for (int i = 0; i < 80; ++i) {
+        char p[64];
+        snprintf(p, sizeof p, "dir/many_%02d", i);
+        assert(!unlink(p));
+    }
+
+    /* Audit B5-3: oversized candidate mid-cycle skips cleanly without wedging rotation, and
+     * paths near CMD_HISTORY_LINE_LEN / PATH_MAX never overflow. */
+    fixture("dir/lim_a", "", 0600);
+    char longname[220];
+    strcpy(longname, "dir/lim_");
+    memset(longname + 8, 'x', 200);
+    longname[208] = 0;
+    fixture(longname, "", 0600);
+    fixture("dir/lim_z", "", 0600);
+    char tight[24];
+    strcpy(tight, "cat dir/lim_");
+    pos = strlen(tight);
+    assert(shell_complete_cycle(tight, sizeof tight, &pos, &cyc) == 1);
+    assert(!strcmp(tight, "cat dir/lim_a"));
+    /* Next Tab must skip oversized lim_xxxx... and land directly on lim_z. */
+    assert(shell_complete_cycle(tight, sizeof tight, &pos, &cyc) == 1);
+    assert(!strcmp(tight, "cat dir/lim_z"));
+    assert(shell_complete_cycle(tight, sizeof tight, &pos, &cyc) == 1);
+    assert(!strcmp(tight, "cat dir/lim_a"));
+    tab_cycle_reset(&cyc);
+    /* Near-cap input line does not overflow. */
+    memset(buf, 'a', CMD_HISTORY_LINE_LEN - 1);
+    buf[CMD_HISTORY_LINE_LEN - 1] = 0;
+    pos = CMD_HISTORY_LINE_LEN - 1;
+    assert(shell_complete_cycle(buf, sizeof buf, &pos, &cyc) == 0);
+    tab_cycle_reset(&cyc);
+    assert(!unlink("dir/lim_a") && !unlink(longname) && !unlink("dir/lim_z"));
+
+    /* Audit B5-3: Backspace and Ctrl+C mid-Tab cycle cleanly reset cycle without leaks. */
+    edit("cat dir/alp\t\177x\n", "cat dir/alphx", "# cat dir/alphx");
+    edit("cat dir/alp\t\t\003echo ok\n", "echo ok", "# echo ok");
+
     assert(!unlink("bin/fips_firefox") && !unlink("bin/fips_data") && !unlink("bin/echo"));
     assert(!unlink("usr/bin/localtool") && !unlink("dir/alpha") && !unlink("dir/alpine"));
 }
@@ -243,5 +304,5 @@ int main(void) {
     assert(!unlink("proc/mounts") && !unlink("mnt/ext2/root/.fips_history") && !rmdir("mnt/ext2/root"));
     while (n) assert(!rmdir(dirs[--n]));
     assert(!chdir("/") && !rmdir(dir));
-    puts("[PASS] v10.10.0 editor, cyclic PTY Tab/history, history x256, RW/RO, completion and FD balance");
+    puts("[PASS] v10.10.1 editor, cyclic PTY Tab/history, history x256, >64/PATH_MAX/Ctrl+C/BS, RW/RO, completion and FD balance");
 }

@@ -88,19 +88,38 @@ fn map_frames_at(
     }
     let cr3 = active_cr3();
     let limits = kind | if may_write { 0 } else { PTE_CAP_RO };
+    let vma_kind = if kind & PTE_SHARED_ANON != 0 {
+        super::VmaKind::AnonShared
+    } else if kind & PTE_SHARED != 0 {
+        super::VmaKind::FileShared
+    } else {
+        super::VmaKind::FilePrivate
+    };
+    let backing_id = super::alloc_vma_backing_id();
     let (installed, replaced) = with_active_vm_space(|space| {
         let (installed, replaced) =
             install_frames(user_base, frames.iter().map(|f| f.paddr()),
                            writable && kind & PTE_SHARED != 0, executable, limits);
         if installed > 0 {
-            space.upsert_region(user_base, installed, true, writable, executable);
+            space.upsert_region_typed(
+                user_base,
+                installed,
+                true,
+                writable,
+                executable,
+                vma_kind,
+                backing_id,
+                0,
+            );
         } else {
             space.unmap_regions(user_base, aligned_size);
         }
         (installed, replaced)
     });
-    let acked = tlb::shootdown_tlb(cr3, user_base, num_pages);
-    replaced.retire(acked);
+    if replaced.needs_flush() {
+        let acked = tlb::shootdown_tlb(cr3, user_base, num_pages);
+        replaced.retire(acked);
+    }
     if installed != aligned_size {
         let _ = unmap_user_pages_checked(user_base, installed);
         with_active_vm_space(|space| space.unmap_regions(user_base, aligned_size));
@@ -136,9 +155,8 @@ pub fn map_shared_anonymous_user_memory_at(
     map_frames_at(target_vaddr, &frames, writable, executable, true, PTE_SHARED | PTE_SHARED_ANON)
 }
 
-// Software bits on 4 KiB leaf entries, copied intact for PTE_SHARED on fork.
-pub(super) const PTE_CAP_NX: u64 = 1 << 11;
-pub(super) const PTE_CAP_RO: u64 = 1 << 52;
+// Software bits on 4 KiB leaf entries, shared as single source of truth with `wx_policy`.
+pub(super) use super::wx_policy::{PTE_CAP_NX, PTE_CAP_RO};
 pub const CAP_PROTECTION_DENIED: &str = "Permisos exceden el mapeo de capacidad";
 
 pub fn map_cap_frames(frames: &[Arc<VmFrame>], writable: bool) -> Result<VirtAddr, &'static str> {
@@ -240,11 +258,17 @@ fn map_cap_pages_with_flags(
         .filter(|n| *n != 0)
         .ok_or("Rango VMO invalido")?;
     let cr3 = active_cr3();
+    let vma_kind = if (flags & PTE_MMIO) != 0 {
+        super::VmaKind::Mmio
+    } else {
+        super::VmaKind::VmoDma
+    };
+    let backing_id = super::alloc_vma_backing_id();
     let (base, installed, replaced) = with_active_vm_space(|space| {
         let base = space.find_free_mmap_gap(size)?;
         let (installed, replaced) = install_shared_pages(base, frames, writable, false, flags);
         if installed > 0 {
-            space.upsert_region(base, installed, true, writable, false);
+            space.upsert_region_typed(base, installed, true, writable, false, vma_kind, backing_id, 0);
         }
         Ok((base, installed, replaced))
     })?;

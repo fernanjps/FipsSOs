@@ -7,7 +7,10 @@ use core::mem::{offset_of, size_of};
 use crate::mm::{read_user_bytes, write_user_bytes};
 use crate::scheduler::{SigActionSpec, SignalAltStack};
 use super::exec_stack::is_canonical_user_addr;
-use super::sig_policy::{signal_return, user_flags};
+use super::sig_policy::{
+    compute_sigframe_addrs, is_sync_deliverable_vector, should_break_sync_recursion,
+    signal_return, sync_fault_si_code, user_flags,
+};
 use super::fpu::{FpuState, XSAVE_AREA_SIZE};
 use super::syscall::{get_user_fs_base, get_user_gs_base, read_fs_base_raw, TrapFrame};
 
@@ -252,25 +255,17 @@ fn setup_sigframe_with_info(
 
     let frame_size = size_of::<LinuxRtSigFrame>();
     let orig_rsp = orig_ctx.tf.rsp;
-    let use_alt = (spec.flags & SA_ONSTACK) != 0
-        && alt_stack.is_enabled()
-        && !alt_stack.contains_sp(orig_rsp);
-    let stack_top = if use_alt {
-        alt_stack.sp.checked_add(alt_stack.size)?
-    } else {
-        orig_rsp.checked_sub(128)? // Skip 128-byte SysV AMD64 Red Zone
-    };
-    if !is_canonical_user_addr(orig_rsp) || !is_canonical_user_addr(stack_top) {
-        return None;
-    }
-    let frame_addr = stack_top.checked_sub(frame_size as u64)? & !0x3Fu64;
-    let sig_rsp = frame_addr.checked_sub(8)?;
-    if (use_alt || alt_stack.contains_sp(orig_rsp)) && sig_rsp < alt_stack.sp {
-        return None;
-    }
-    if sig_rsp < crate::mm::USER_SPACE_LOW_BASE || !is_canonical_user_addr(frame_addr + frame_size as u64) {
-        return None;
-    }
+    let on_alt = alt_stack.contains_sp(orig_rsp);
+    let use_alt = (spec.flags & SA_ONSTACK) != 0 && alt_stack.is_enabled() && !on_alt;
+    let (sig_rsp, frame_addr) = compute_sigframe_addrs(
+        orig_rsp,
+        use_alt,
+        alt_stack.sp,
+        alt_stack.size,
+        on_alt,
+        frame_size,
+        crate::mm::USER_SPACE_LOW_BASE,
+    )?;
 
     if !use_alt
         && sig_rsp >= crate::mm::vm_space::USER_STACK_MIN_VADDR
@@ -437,12 +432,19 @@ pub(crate) fn deliver_sync_user_fault(
     fault_addr: u64,
     sig: usize,
 ) -> bool {
+    if (frame.code_segment & 0b11) != 3 || !is_sync_deliverable_vector(vector) {
+        return false;
+    }
     let slot = crate::scheduler::active_slot();
     let Some((spec, old_mask, alt_stack)) =
         crate::scheduler::sig_ext::take_sync_fault_sigaction(slot, sig)
     else {
         return false;
     };
+    if should_break_sync_recursion(frame.instruction_pointer, spec.handler, spec.flags, SA_NODEFER) {
+        crate::audit::emit(crate::audit::Event::InvalidStack, sig as i64);
+        return false;
+    }
     let orig_ctx = UserCpuContext {
         fpu: *fpu,
         tf: IrqTrapFrame {
@@ -456,20 +458,8 @@ pub(crate) fn deliver_sync_user_fault(
         gs_base: get_user_gs_base(),
         _pad: [0; 2],
     };
-    let si_code: i32 = match vector {
-        14 => {
-            if (error_code & 1) != 0 || crate::mm::vm_space::is_addr_in_user_region(fault_addr) {
-                2 // SEGV_ACCERR
-            } else {
-                1 // SEGV_MAPERR
-            }
-        }
-        6 => 1,      // ILL_ILLOPC
-        0 => 1,      // FPE_INTDIV
-        3 => 1,      // TRAP_BRKPT
-        1 => 2,      // TRAP_TRACE
-        _ => 0x80,   // SI_KERNEL
-    };
+    let in_region = vector == 14 && crate::mm::vm_space::is_addr_in_user_region(fault_addr);
+    let si_code = sync_fault_si_code(vector, error_code, in_region);
     let si_addr = if vector == 14 { fault_addr } else { frame.instruction_pointer };
     let mut info = [0u8; 128];
     info[0..4].copy_from_slice(&(sig as i32).to_le_bytes());

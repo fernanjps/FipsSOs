@@ -97,13 +97,46 @@ pub fn sys_mmap(
         return -13; // -EACCES (W^X)
     }
 
+    let is_prot_none = (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0;
+    let preloaded_node = if !anonymous {
+        if fd == u64::MAX || (fd as i64) < 0 {
+            return -9; // -EBADF
+        }
+        let Some(node) = super::fs::lookup_fd(fd) else {
+            return -9;
+        };
+        if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
+            return e;
+        }
+        if private && !is_prot_none && node.path != crate::vfs::fb_dev::PATH_FB0 {
+            let mut report = None;
+            if let Some(res) = super::file_mmap::try_mmap_private_regular_file_unlocked(
+                &node, addr, len, prot, flags, offset, &mut report,
+            ) {
+                if let Some(stats) = report {
+                    ostd::early_println!(
+                        "[mmap.private] slot={} pages={} resident={} exec={} zero={} file={}",
+                        ostd::scheduler::active_slot(), stats.pages, stats.resident,
+                        prot & PROT_EXEC != 0, stats.zero, node.path.rsplit('/').next().unwrap_or(""),
+                    );
+                }
+                return match res {
+                    Ok(vaddr) => vaddr as i64,
+                    Err(e) => e,
+                };
+            }
+        }
+        Some(node)
+    } else {
+        None
+    };
+
     let _vm = crate::vfs::page_cache::lock_vm_operations();
     let _usage = crate::container::RefreshVmOnDrop;
     if fixed_noreplace && has_user_mapping_overlap(addr, len) {
         return -17; // -EEXIST
     }
 
-    let is_prot_none = (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0;
     let file_node = if anonymous {
         if !is_prot_none {
             let add_pages = len.div_ceil(4096);
@@ -116,16 +149,7 @@ pub fn sys_mmap(
         }
         None
     } else {
-        if fd == u64::MAX || (fd as i64) < 0 {
-            return -9; // -EBADF
-        }
-        let Some(node) = super::fs::lookup_fd(fd) else {
-            return -9;
-        };
-        if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
-            return e;
-        }
-        Some(node)
+        preloaded_node
     };
 
     if let Some(ref node) = file_node {
@@ -138,21 +162,9 @@ pub fn sys_mmap(
                 Err(e) => e,
             };
         }
-        let mut report = None;
         if let Some(res) =
-            super::file_mmap::try_mmap_regular_file(node, addr, len, prot, flags, offset, &mut report)
+            super::file_mmap::try_mmap_regular_file(node, addr, len, prot, flags, offset)
         {
-            if let Some(stats) = report {
-                // Finish accounting before unlocking. Never serialize UART I/O
-                // with VM operations, page table edits or inode coherence.
-                drop(_usage);
-                drop(_vm);
-                ostd::early_println!(
-                    "[mmap.private] slot={} pages={} resident={} exec={} zero={} file={}",
-                    ostd::scheduler::active_slot(), stats.pages, stats.resident,
-                    prot & PROT_EXEC != 0, stats.zero, node.path.rsplit('/').next().unwrap_or(""),
-                );
-            }
             return match res {
                 Ok(vaddr) => vaddr as i64,
                 Err(e) => e,

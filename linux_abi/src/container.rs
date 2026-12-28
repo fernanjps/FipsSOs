@@ -213,6 +213,11 @@ pub(crate) fn live_container_usage(cid: u32) -> (u64, u32) {
     (pages, pids)
 }
 
+pub(crate) fn has_memory_limit_current() -> bool {
+    let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
+    cid != 0 && container_cgroup::has_memory_limit(cid)
+}
+
 /// Only discount frames already owned by *this* group. RefreshVmOnDrop
 /// reconciles the reservation with the committed PTEs, including MAP_FIXED.
 pub(crate) fn reserve_file_pages(pages: usize, hits: &mut [u64]) -> Result<(), i64> {
@@ -305,6 +310,10 @@ pub fn uncharge_extra_cgroup_pages(pages: usize) {
 pub fn refresh_current_container_pages() {
     let cid = container_cgroup::get_slot_container_id_fast(ostd::scheduler::active_slot());
     if cid == 0 || !container_cgroup::vm_refresh_due(cid) {
+        return;
+    }
+    let now = ostd::arch::x86_64::idt::timer_ticks();
+    if !container_cgroup::try_claim_unbounded_refresh(cid, now, 100) {
         return;
     }
     let (total_used, peak, pids) = container_cgroup::reconcile_usage(cid, || live_container_usage(cid));

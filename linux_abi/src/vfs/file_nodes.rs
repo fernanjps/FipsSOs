@@ -32,7 +32,13 @@ pub(crate) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) ->
     let exact_delta = exact_pages.saturating_sub(old_pages);
 
     if planned_delta > 0 && crate::container::charge_extra_cgroup_pages(planned_delta).is_ok() {
-        if vmo.ensure_paged_len(write_end).is_ok() {
+        let mut ok = vmo.ensure_paged_len(write_end).is_ok();
+        if !ok {
+            super::page_cache::reclaim_private();
+            super::page_cache::reclaim_orphans();
+            ok = vmo.ensure_paged_len(write_end).is_ok();
+        }
+        if ok {
             crate::container::record_vmo_charge(vmo, old_pages);
             let actual_delta = vmo.size_bytes().div_ceil(4096).saturating_sub(old_pages);
             if planned_delta > actual_delta {
@@ -47,10 +53,14 @@ pub(crate) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) ->
         crate::container::charge_extra_cgroup_pages(exact_delta)?;
     }
     if vmo.ensure_paged_len_exact(write_end).is_err() {
-        if exact_delta > 0 {
-            crate::container::uncharge_extra_cgroup_pages(exact_delta);
+        super::page_cache::reclaim_private();
+        super::page_cache::reclaim_orphans();
+        if vmo.ensure_paged_len_exact(write_end).is_err() {
+            if exact_delta > 0 {
+                crate::container::uncharge_extra_cgroup_pages(exact_delta);
+            }
+            return Err(-12i64);
         }
-        return Err(-12i64);
     }
     crate::container::record_vmo_charge(vmo, old_pages);
     Ok(())
@@ -66,6 +76,7 @@ impl CapabilityVfs {
             || super::fd_table::any_process_holds_handle(handle);
         if !still_used {
             self.shared_vmo_state.remove(&handle.raw());
+            super::page_cache::invalidate_private(0, handle.raw().into());
             if let Ok(entry) = self.handle_table.remove(handle) {
                 if let Ok(vmo) = entry.as_vmo() {
                     return vmo.size_bytes().div_ceil(4096);
@@ -282,6 +293,7 @@ impl CapabilityVfs {
             }
             vmo.shrink_paged_len(new_len);
         }
+        super::page_cache::invalidate_private(0, handle_raw.raw().into());
         self.shared_vmo_state
             .insert(handle_raw.raw(), (new_len, true));
         for other in self.devices.values_mut() {
@@ -339,27 +351,34 @@ impl CapabilityVfs {
         }
         if let Some(meta) = self.registered_files.get_mut(&norm) {
             let meta_handle = meta.handle;
+            let old_len = self
+                .shared_vmo_state
+                .get(&meta_handle.raw())
+                .map(|(sz, _)| *sz)
+                .unwrap_or(meta.file_size);
             let entry = self.handle_table.get(meta_handle, Rights::WRITE).map_err(|_| -13i64)?;
             let vmo = entry.as_vmo().map_err(|_| -19i64)?;
             let is_ram = !norm.starts_with("/disk/");
             grow_ram_vmo_charged(vmo, new_len, is_ram)?;
             let zero_chunk = [0u8; 512];
-            if new_len > meta.file_size {
-                let mut off = meta.file_size;
+            if new_len > old_len {
+                let mut off = old_len;
                 while off < new_len {
                     let take = (new_len - off).min(zero_chunk.len());
                     vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
                     off += take;
                 }
-            } else if new_len < meta.file_size {
+            } else if new_len < old_len {
                 let mut off = new_len;
-                while off < meta.file_size {
-                    let take = (meta.file_size - off).min(zero_chunk.len());
+                let clear_end = old_len.min(vmo.size_bytes());
+                while off < clear_end {
+                    let take = (clear_end - off).min(zero_chunk.len());
                     vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
                     off += take;
                 }
                 vmo.shrink_paged_len(new_len);
             }
+            super::page_cache::invalidate_private(0, meta_handle.raw().into());
             meta.file_size = new_len;
             if norm.starts_with("/disk/") {
                 let mut buf = alloc::vec![0u8; new_len];
@@ -560,6 +579,7 @@ impl CapabilityVfs {
         };
         let still_in_reg = self.registered_files.values().any(|m| m.handle == node.handle);
         if !still_in_reg && node.handle != kernel_objects::HandleId::null() {
+            super::page_cache::invalidate_private(0, node.handle.raw().into());
             let _ = self.handle_table.remove(node.handle);
         }
         flush_res

@@ -235,21 +235,19 @@ extern "C" fn __rust_exception_dispatcher(
         }
     }
 
-    let is_user_fault = (frame.code_segment & 0b11) == 3 || (vector == 14 && (error_code & 4) != 0);
+    let is_user_fault = (frame.code_segment & 0b11) == 3;
 
     if is_user_fault {
         let sig = unsafe { c_lookup_posix_signal(vector) };
-        if (frame.code_segment & 0b11) == 3
-            && super::sigframe::deliver_sync_user_fault(
-                frame,
-                gprs,
-                fpu,
-                vector,
-                error_code,
-                fault_addr,
-                sig.unsigned_abs() as usize,
-            )
-        {
+        if super::sigframe::deliver_sync_user_fault(
+            frame,
+            gprs,
+            fpu,
+            vector,
+            error_code,
+            fault_addr,
+            sig.unsigned_abs() as usize,
+        ) {
             return;
         }
         if vector == PAGE_FAULT_VECTOR as u64 {

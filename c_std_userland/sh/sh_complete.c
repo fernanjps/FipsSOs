@@ -60,7 +60,10 @@ void tab_cycle_reset(struct tab_cycle *c) {
 }
 
 static int printable(const char *name) {
-    for (; *name; ++name) if (*name < 32 || *name > 126) return 0;
+    for (; *name; ++name) {
+        unsigned char c = (unsigned char)*name;
+        if (c < 32U || c > 126U) return 0;
+    }
     return 1;
 }
 
@@ -68,6 +71,8 @@ static int scan(struct matches *m, const char *dir, const char *prefix, int exec
     DIR *stream = opendir(dir);
     if (!stream) return 1;
     size_t n = strlen(prefix);
+    size_t dlen = strlen(dir);
+    const char *sep = (dlen > 0 && dir[dlen - 1] == '/') ? "" : "/";
     int ok = 1;
     struct dirent *ent;
     while ((ent = readdir(stream))) {
@@ -76,7 +81,7 @@ static int scan(struct matches *m, const char *dir, const char *prefix, int exec
             (name[0] == '.' && prefix[0] != '.') || strncmp(name, prefix, n)) continue;
         if (!printable(name)) continue;
         char path[CMD_HISTORY_LINE_LEN + 256];
-        int len = snprintf(path, sizeof path, "%s%s%s", dir, dir[strlen(dir) - 1] == '/' ? "" : "/", name);
+        int len = snprintf(path, sizeof path, "%s%s%s", dir, sep, name);
         struct stat st;
         if (len < 0 || (size_t)len >= sizeof path || stat(path, &st)) continue;
         if (executable && (!S_ISREG(st.st_mode) || !(st.st_mode & 0111))) continue;
@@ -168,17 +173,19 @@ int shell_complete_cycle(char *buf, size_t cap, size_t *cursor, struct tab_cycle
     }
 
     if (cycle && cycle->count >= 2 && end == cycle->current_end) {
-        const char *cand = cycle->items[cycle->next];
-        char rep[CMD_HISTORY_LINE_LEN];
-        if (!build_replacement(rep, sizeof rep, cycle->dir_prefix, cand,
-                               cycle->user_quote, 1, buf[end])) {
-            return 1;
-        }
-        size_t new_end = end;
-        if (apply_span(buf, cap, cycle->replace_start, cycle->current_end, rep, &new_end)) {
-            cycle->current_end = new_end;
-            *cursor = new_end;
-            cycle->next = (cycle->next + 1) % cycle->count;
+        for (size_t tried = 0; tried < cycle->count; ++tried) {
+            size_t idx = (cycle->next + tried) % cycle->count;
+            const char *cand = cycle->items[idx];
+            char rep[CMD_HISTORY_LINE_LEN];
+            size_t new_end = end;
+            if (build_replacement(rep, sizeof rep, cycle->dir_prefix, cand,
+                                  cycle->user_quote, 1, buf[end]) &&
+                apply_span(buf, cap, cycle->replace_start, cycle->current_end, rep, &new_end)) {
+                cycle->current_end = new_end;
+                *cursor = new_end;
+                cycle->next = (idx + 1) % cycle->count;
+                break;
+            }
         }
         return 1;
     }

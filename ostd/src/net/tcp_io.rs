@@ -86,7 +86,7 @@ pub fn send_with_mode(socket_id: u64, data: &[u8], nonblock: bool) -> Result<usi
                     return Err(-4); // -EINTR
                 }
                 super::tcp_client::service_tcp_timers();
-                if super::rx_dispatch::drain_nic_frames(16) == 0 {
+                if super::rx_dispatch::drain_nic_frames(64) == 0 {
                     let _ = super::rx_dispatch::wait_net_irq_brief(epoch, deadline);
                 }
             }
@@ -146,7 +146,38 @@ fn recv_inner(socket_id: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Res
                 out[first..to_copy].copy_from_slice(&b[..to_copy - first]);
                 if !peek {
                     conn.rx_buffer.drain(..to_copy);
-                    if conn.window_update_due() {
+                    if !conn.ooo.is_empty() || conn.ooo.fin_seq().is_some() {
+                        let rx_cap = conn.rx_capacity();
+                        let (drained, fin_reached) = conn.ooo.drain_contiguous(
+                            &mut conn.rcv_nxt,
+                            &mut conn.rx_buffer,
+                            rx_cap,
+                            false,
+                        );
+                        if drained > 0 {
+                            conn.bump_rx_epoch();
+                            window_ack = Some(Ack::new(conn));
+                        }
+                        if fin_reached {
+                            conn.is_eof = true;
+                            conn.bump_rx_epoch();
+                            let now_ms = super::tcp_client::tcp_now_ms();
+                            match conn.state {
+                                TcpState::Established => conn.state = TcpState::CloseWait,
+                                TcpState::FinWait1 => {
+                                    if conn.snd_una == conn.snd_nxt {
+                                        conn.enter_time_wait(now_ms);
+                                    } else {
+                                        conn.state = TcpState::Closing;
+                                    }
+                                }
+                                TcpState::FinWait2 => conn.enter_time_wait(now_ms),
+                                _ => {}
+                            }
+                            window_ack = Some(Ack::new(conn));
+                        }
+                    }
+                    if window_ack.is_none() && conn.window_update_due() {
                         window_ack = Some(Ack::new(conn));
                     }
                 }
@@ -174,7 +205,7 @@ fn recv_inner(socket_id: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Res
                 return Err(-11); // -EAGAIN
             }
             drained_once = true;
-            let _ = super::rx_dispatch::drain_nic_frames(16);
+            let _ = super::rx_dispatch::drain_nic_frames(64);
             super::tcp_client::service_tcp_timers();
             continue;
         }
@@ -188,7 +219,7 @@ fn recv_inner(socket_id: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Res
         }
         let nic_ep = super::hal::irq_epoch();
         super::tcp_client::service_tcp_timers();
-        if super::rx_dispatch::drain_nic_frames(16) == 0 {
+        if super::rx_dispatch::drain_nic_frames(64) == 0 {
             let _ = super::rx_dispatch::wait_net_irq_brief(nic_ep, rx_dl);
         }
     }

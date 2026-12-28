@@ -20,21 +20,25 @@ pub mod cow_fault;
 pub mod mapping;
 pub mod mmio;
 mod page_table;
+pub mod protect;
 pub mod remap;
 mod frame_bitmap;
 pub mod shared_map;
 pub mod tlb;
 pub mod uaccess;
+pub mod vma_policy;
 mod wx_policy;
 
 pub use brk::*;
 pub use cloning::*;
 pub use cow_fault::*;
 pub use mapping::*;
+pub use protect::{mprotect_stats, protect_user_segment, MprotectStats};
 pub use remap::*;
 pub use shared_map::*;
 pub use tlb::*;
 pub use uaccess::*;
+pub use vma_policy::{UserVmRegion, VmaKind};
 
 /// Services a pending shootdown while a syscall is waiting with interrupts masked.
 pub fn service_pending_tlb_shootdown() {
@@ -69,15 +73,11 @@ pub(crate) const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// Physical address of the master Kernel `PML4` root captured at boot (`ostd::mm::init`).
 pub(crate) static MASTER_KERNEL_PML4: AtomicU64 = AtomicU64::new(0);
+static NEXT_BACKING_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Tracked virtual memory region mapped in Lower-Half User Space for a process `PML4`.
-#[derive(Debug, Clone, Copy)]
-pub struct UserVmRegion {
-    pub start_vaddr: VirtAddr,
-    pub size_bytes: usize,
-    pub readable: bool,
-    pub writable: bool,
-    pub executable: bool,
+#[inline]
+pub(crate) fn alloc_vma_backing_id() -> u64 {
+    NEXT_BACKING_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -136,6 +136,40 @@ impl ProcessVmSpace {
             .filter(|r| page_vaddr >= r.start_vaddr)
     }
 
+    pub(crate) fn upsert_region_typed(
+        &mut self,
+        start_vaddr: VirtAddr,
+        size_bytes: usize,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+        kind: VmaKind,
+        backing_id: u64,
+        file_offset: u64,
+    ) {
+        if size_bytes == 0 {
+            return;
+        }
+        let end_vaddr = start_vaddr.saturating_add(size_bytes as u64);
+        vma_policy::upsert_vma_sorted(
+            &mut self.regions,
+            UserVmRegion {
+                start_vaddr,
+                size_bytes,
+                readable,
+                writable,
+                executable,
+                kind,
+                backing_id,
+                file_offset,
+            },
+        );
+        self.vmo_cache.retain(|v| {
+            let v_end = v.user_vaddr.saturating_add(v.aligned_size as u64);
+            v_end <= start_vaddr || v.user_vaddr >= end_vaddr
+        });
+    }
+
     pub(crate) fn upsert_region(
         &mut self,
         start_vaddr: VirtAddr,
@@ -144,77 +178,39 @@ impl ProcessVmSpace {
         writable: bool,
         executable: bool,
     ) {
-        if size_bytes == 0 {
-            return;
-        }
-        self.unmap_regions(start_vaddr, size_bytes);
-        let mut pos = self
-            .regions
-            .partition_point(|r| r.start_vaddr < start_vaddr);
-        let mut start = start_vaddr;
-        let mut end = start_vaddr.saturating_add(size_bytes as u64);
-        if pos > 0 {
-            let prev = self.regions[pos - 1];
-            if prev.start_vaddr.saturating_add(prev.size_bytes as u64) == start
-                && prev.readable == readable
-                && prev.writable == writable
-                && prev.executable == executable
-            {
-                start = prev.start_vaddr;
-                self.regions.remove(pos - 1);
-                pos -= 1;
-            }
-        }
-        if pos < self.regions.len() {
-            let next = self.regions[pos];
-            if end == next.start_vaddr
-                && next.readable == readable
-                && next.writable == writable
-                && next.executable == executable
-            {
-                end = next.start_vaddr.saturating_add(next.size_bytes as u64);
-                self.regions.remove(pos);
-            }
-        }
-        self.regions.insert(
-            pos,
-            UserVmRegion {
-                start_vaddr: start,
-                size_bytes: (end - start) as usize,
-                readable,
-                writable,
-                executable,
-            },
+        self.upsert_region_typed(
+            start_vaddr,
+            size_bytes,
+            readable,
+            writable,
+            executable,
+            VmaKind::AnonPrivate,
+            0,
+            0,
+        );
+    }
+
+    pub(crate) fn protect_regions(
+        &mut self,
+        start_vaddr: VirtAddr,
+        size_bytes: usize,
+        readable: bool,
+        writable: bool,
+        executable: bool,
+    ) {
+        vma_policy::protect_vma_sorted(
+            &mut self.regions,
+            start_vaddr,
+            size_bytes,
+            readable,
+            writable,
+            executable,
         );
     }
 
     pub(crate) fn unmap_regions(&mut self, start_vaddr: VirtAddr, size_bytes: usize) {
         let end_vaddr = start_vaddr.saturating_add(size_bytes as u64);
-        let mut right = None;
-        self.regions.retain_mut(|region| {
-            let end = region.start_vaddr + region.size_bytes as u64;
-            if end <= start_vaddr || region.start_vaddr >= end_vaddr {
-                return true;
-            }
-            if end > end_vaddr {
-                right = Some(UserVmRegion {
-                    start_vaddr: end_vaddr,
-                    size_bytes: (end - end_vaddr) as usize,
-                    ..*region
-                });
-            }
-            if region.start_vaddr >= start_vaddr {
-                return false;
-            }
-            region.size_bytes = (start_vaddr - region.start_vaddr) as usize;
-            true
-        });
-        if let Some(tail) = right {
-            let pos = self
-                .regions
-                .partition_point(|r| r.start_vaddr < tail.start_vaddr);
-            self.regions.insert(pos, tail);
-        }
+        vma_policy::unmap_vma_sorted(&mut self.regions, start_vaddr, size_bytes);
         self.vmo_cache.retain(|v| {
             let v_end = v.user_vaddr.saturating_add(v.aligned_size as u64);
             v_end <= start_vaddr || v.user_vaddr >= end_vaddr
@@ -517,6 +513,30 @@ pub(crate) fn is_addr_in_user_region(vaddr: VirtAddr) -> bool {
 }
 
 /// Registers or updates a Lower-Half User Space virtual memory range in the active `CR3` `ProcessVmSpace`.
+pub(crate) fn register_user_region_typed(
+    start_vaddr: VirtAddr,
+    size_bytes: usize,
+    readable: bool,
+    writable: bool,
+    executable: bool,
+    kind: VmaKind,
+    backing_id: u64,
+    file_offset: u64,
+) {
+    with_active_vm_space(|space| {
+        space.upsert_region_typed(
+            start_vaddr,
+            size_bytes,
+            readable,
+            writable,
+            executable,
+            kind,
+            backing_id,
+            file_offset,
+        );
+    });
+}
+
 pub(crate) fn register_user_region(
     start_vaddr: VirtAddr,
     size_bytes: usize,
@@ -524,7 +544,14 @@ pub(crate) fn register_user_region(
     writable: bool,
     executable: bool,
 ) {
-    with_active_vm_space(|space| {
-        space.upsert_region(start_vaddr, size_bytes, readable, writable, executable);
-    });
+    register_user_region_typed(
+        start_vaddr,
+        size_bytes,
+        readable,
+        writable,
+        executable,
+        VmaKind::AnonPrivate,
+        0,
+        0,
+    );
 }

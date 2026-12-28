@@ -37,6 +37,7 @@ pub fn set_deferred_reap_pending(pending: bool) {
 #[inline]
 pub(crate) fn has_deferred_work() -> bool {
     crate::arch::keyboard::ps2_pending()
+        || crate::net::hal::has_rx_pending()
         || super::futex::has_deferred_futex_frames()
         || crate::mm::vm_space::cloning::has_deferred_vm_destroys()
         || crate::mm::vm_space::tlb::has_quarantined_frames()
@@ -66,6 +67,9 @@ pub fn drain_deferred_work() {
         return;
     }
     crate::arch::keyboard::drain_pending_ps2();
+    if crate::net::hal::has_rx_pending() {
+        crate::net::rx_dispatch::poll_pending();
+    }
     super::futex::drain_deferred_futex_frames();
     crate::mm::vm_space::cloning::drain_deferred_vm_destroys();
     crate::mm::vm_space::tlb::drain_quarantined_frames();

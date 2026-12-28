@@ -207,39 +207,10 @@ pub(super) unsafe fn check_user_page_protection(
         return Err("PTE hoja no mapeada al aplicar protect_user_segment");
     }
 
-    if (executable && leaf_entry & super::shared_map::PTE_CAP_NX != 0)
-        || (writable && leaf_entry & super::shared_map::PTE_CAP_RO != 0)
+    if (executable && leaf_entry & super::wx_policy::PTE_CAP_NX != 0)
+        || (writable && leaf_entry & super::wx_policy::PTE_CAP_RO != 0)
     {
         return Err(super::CAP_PROTECTION_DENIED);
     }
     Ok(())
-}
-
-/// Updates hardware access permissions while preserving the leaf's backing frame, ownership,
-/// cache, capability, and hardware dirty flags.
-/// Supports true `PROT_NONE` (`!readable && !writable && !executable`) via `PTE_PRESENT = 0` + `PTE_PROT_NONE`.
-pub(super) unsafe fn protect_user_4k_page(
-    cr3: PhysAddr,
-    user_vaddr: VirtAddr,
-    readable: bool,
-    writable: bool,
-    executable: bool,
-    flush_local: bool,
-) {
-    let ptr = unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, user_vaddr) }
-        .expect("La pagina verificada debe permanecer mapeada bajo COW_PAGE_LOCK");
-    let leaf = unsafe { AtomicU64::from_ptr(ptr) };
-
-    let mut entry = leaf.load(Ordering::Acquire);
-    loop {
-        let updated = super::wx_policy::compute_mprotect_leaf(entry, readable, writable, executable)
-            .expect("La pagina verificada debe admitir la transicion W^X");
-        match leaf.compare_exchange_weak(entry, updated, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => break,
-            Err(actual) => entry = actual,
-        }
-    }
-    if flush_local {
-        super::tlb::flush_local_page(user_vaddr);
-    }
 }

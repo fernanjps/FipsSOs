@@ -8,6 +8,9 @@ use ostd::mm::{DmaError, VmFrame, PAGE_SIZE};
 use ostd::sync::SpinLock;
 
 use crate::vmo::{max_paged_vmo_bytes, VmoError};
+use crate::vmo_paged_policy::{
+    dynamic_grow_allowed, shrink_page_count, shrink_tail_zero_offset,
+};
 
 pub(crate) fn clone_frame_range(
     frames: &[Arc<VmFrame>],
@@ -92,6 +95,12 @@ pub(crate) fn grow_dynamic_frames(
         return Ok(());
     }
     let need = target_pages - cur_pages;
+    // Preserve a physical-frame safety floor for Ring 0 page tables, heap, and teardown so
+    // `/tmp` pressure returns clean `-ENOMEM` without ever panicking or deadlocking the VM.
+    let mem = ostd::mm::memory_stats();
+    if !dynamic_grow_allowed(mem.total_usable_frames, mem.free_frames, need) {
+        return Err(VmoError::AllocationFailed(DmaError::OutOfContiguousMemory));
+    }
     let mut extra = Vec::new();
     extra
         .try_reserve_exact(need)
@@ -118,11 +127,10 @@ pub(crate) fn grow_dynamic_frames(
 }
 
 pub(crate) fn shrink_dynamic_frames(frames: &SpinLock<Vec<Arc<VmFrame>>>, min_len: usize) -> usize {
-    let target_pages = min_len.div_ceil(PAGE_SIZE);
+    let target_pages = shrink_page_count(min_len, PAGE_SIZE);
     let dropped: Vec<Arc<VmFrame>> = {
         let mut g = frames.lock();
-        if target_pages > 0 && target_pages <= g.len() && (min_len % PAGE_SIZE) != 0 {
-            let tail_off = min_len % PAGE_SIZE;
+        if let Some(tail_off) = shrink_tail_zero_offset(min_len, g.len(), PAGE_SIZE) {
             let zeros = [0u8; PAGE_SIZE];
             let _ = g[target_pages - 1].write_bytes(tail_off, &zeros[..PAGE_SIZE - tail_off]);
         }

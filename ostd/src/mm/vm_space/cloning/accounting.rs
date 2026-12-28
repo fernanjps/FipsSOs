@@ -69,19 +69,47 @@ pub fn resident_candidates(tokens: &[VmSpaceToken], candidates: &[u64]) -> usize
 }
 
 fn walk_user_pages(token: VmSpaceToken, mut visit: impl FnMut(u64)) -> usize {
-    let spaces = PROCESS_VM_SPACES.lock();
-    if !spaces.iter().any(|space| token.matches(space)) {
-        return 0;
-    }
-    let _pages = COW_PAGE_LOCK.lock();
     let pml4_phys = token.phys_addr();
     if pml4_phys == 0 || pml4_phys == master_kernel_cr3() {
         return 0;
     }
 
+    // Snapshot active `(p4_i, p3_i)` 1 GiB chunks briefly so we never hold `PROCESS_VM_SPACES`
+    // + `COW_PAGE_LOCK` (`IF=0`) continuously across an entire multi-hundred-MiB process.
+    let mut chunks: Vec<(usize, usize)> = Vec::new();
+    {
+        let spaces = PROCESS_VM_SPACES.lock();
+        if !spaces.iter().any(|space| token.matches(space)) {
+            return 0;
+        }
+        let _pages = COW_PAGE_LOCK.lock();
+        let pml4 = unsafe { &*(phys_to_virt(pml4_phys) as *const [u64; 512]) };
+        for (p4_i, &pml4_e) in pml4[0..256].iter().enumerate() {
+            if (pml4_e & PTE_PRESENT) == 0 {
+                continue;
+            }
+            let pdpt_phys = pml4_e & PTE_ADDR_MASK;
+            if pdpt_phys == 0 {
+                continue;
+            }
+            let pdpt = unsafe { &*(phys_to_virt(pdpt_phys) as *const [u64; 512]) };
+            for (p3_i, &pdpt_e) in pdpt.iter().enumerate() {
+                if (pdpt_e & PTE_PRESENT) != 0 {
+                    chunks.push((p4_i, p3_i));
+                }
+            }
+        }
+    }
+
     let mut pages = 0usize;
-    let pml4 = unsafe { &*(phys_to_virt(pml4_phys) as *const [u64; 512]) };
-    for &pml4_e in &pml4[0..256] {
+    for (p4_i, p3_i) in chunks {
+        let spaces = PROCESS_VM_SPACES.lock();
+        if !spaces.iter().any(|space| token.matches(space)) {
+            return pages;
+        }
+        let _pages = COW_PAGE_LOCK.lock();
+        let pml4 = unsafe { &*(phys_to_virt(pml4_phys) as *const [u64; 512]) };
+        let pml4_e = pml4[p4_i];
         if (pml4_e & PTE_PRESENT) == 0 {
             continue;
         }
@@ -90,38 +118,39 @@ fn walk_user_pages(token: VmSpaceToken, mut visit: impl FnMut(u64)) -> usize {
             continue;
         }
         let pdpt = unsafe { &*(phys_to_virt(pdpt_phys) as *const [u64; 512]) };
-        for &pdpt_e in pdpt.iter() {
-            if (pdpt_e & PTE_PRESENT) == 0 {
+        let pdpt_e = pdpt[p3_i];
+        if (pdpt_e & PTE_PRESENT) == 0 {
+            continue;
+        }
+        if (pdpt_e & (1 << 7)) != 0 {
+            pages += 512 * 512;
+            continue;
+        }
+        let pd_phys = pdpt_e & PTE_ADDR_MASK;
+        if pd_phys == 0 {
+            continue;
+        }
+        let pd = unsafe { &*(phys_to_virt(pd_phys) as *const [u64; 512]) };
+        for &pd_e in pd.iter() {
+            if (pd_e & PTE_PRESENT) == 0 {
                 continue;
             }
-            if (pdpt_e & (1 << 7)) != 0 {
-                pages += 512 * 512;
+            if (pd_e & (1 << 7)) != 0 {
+                pages += 512;
                 continue;
             }
-            let pd_phys = pdpt_e & PTE_ADDR_MASK;
-            if pd_phys == 0 {
+            let pt_phys = pd_e & PTE_ADDR_MASK;
+            if pt_phys == 0 {
                 continue;
             }
-            let pd = unsafe { &*(phys_to_virt(pd_phys) as *const [u64; 512]) };
-            for &pd_e in pd.iter() {
-                if (pd_e & PTE_PRESENT) == 0 {
-                    continue;
-                }
-                if (pd_e & (1 << 7)) != 0 {
-                    pages += 512;
-                    continue;
-                }
-                let pt_phys = pd_e & PTE_ADDR_MASK;
-                if pt_phys == 0 {
-                    continue;
-                }
-                let pt = unsafe { &*(phys_to_virt(pt_phys) as *const [u64; 512]) };
-                service_pending_tlb_shootdown();
-                for &pt_e in pt.iter() {
-                    if (pt_e & (PTE_PRESENT | PTE_PROT_NONE)) != 0 {
-                        pages += 1;
-                        let frame = pt_e & PTE_ADDR_MASK;
-                        if frame != 0 { visit(frame); }
+            let pt = unsafe { &*(phys_to_virt(pt_phys) as *const [u64; 512]) };
+            service_pending_tlb_shootdown();
+            for &pt_e in pt.iter() {
+                if (pt_e & (PTE_PRESENT | PTE_PROT_NONE)) != 0 {
+                    pages += 1;
+                    let frame = pt_e & PTE_ADDR_MASK;
+                    if frame != 0 {
+                        visit(frame);
                     }
                 }
             }

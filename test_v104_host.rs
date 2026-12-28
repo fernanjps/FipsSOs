@@ -357,6 +357,7 @@ fn wait4_sigchld_never_returns_premature_echild() {
 
 #[path = "ostd/src/arch/x86_64/user_address.rs"]
 mod user_address;
+#[allow(dead_code)]
 #[path = "ostd/src/arch/x86_64/sig_policy.rs"]
 mod sig_policy;
 #[path = "linux_abi/src/seccomp/id_map.rs"]

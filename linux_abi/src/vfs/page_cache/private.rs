@@ -22,27 +22,46 @@ struct File {
 
 struct Cache {
     files: BTreeMap<FileId, File>,
+    in_flight: BTreeMap<u64, (FileId, bool)>,
     count: usize,
-    epoch: u64,
+    next_load_id: u64,
 }
 
 static CLEAN: IoMutex<Cache> = IoMutex::new(Cache {
     files: BTreeMap::new(),
+    in_flight: BTreeMap::new(),
     count: 0,
-    epoch: 0,
+    next_load_id: 1,
 });
+
+struct LoadGuard(u64);
+
+impl Drop for LoadGuard {
+    fn drop(&mut self) {
+        CLEAN.lock().in_flight.remove(&self.0);
+    }
+}
 
 pub(crate) fn invalidate_private(dev: u32, ino: u64) {
     let mut cache = CLEAN.lock();
-    cache.epoch = cache.epoch.wrapping_add(1);
-    if let Some(file) = cache.files.remove(&(dev, ino)) {
+    let target = (dev, ino);
+    for (id, invalidated) in cache.in_flight.values_mut() {
+        if *id == target {
+            *invalidated = true;
+        }
+    }
+    if let Some(file) = cache.files.remove(&target) {
         cache.count -= file.pages.len();
     }
 }
 
 pub(crate) fn clear_private_device(dev: u32) {
     let mut cache = CLEAN.lock();
-    cache.epoch = cache.epoch.wrapping_add(1);
+    for (id, invalidated) in cache.in_flight.values_mut() {
+        if id.0 == dev {
+            *invalidated = true;
+        }
+    }
     cache.files.retain(|id, _| id.0 != dev);
     cache.count = cache.files.values().map(|f| f.pages.len()).sum();
 }
@@ -112,6 +131,8 @@ fn read_run(node: &VfsDeviceNode, dev: u32, offset: usize, buf: &mut [u8]) -> Re
 struct Snapshot {
     frames: Vec<Arc<VmFrame>>,
     resident: Vec<u64>,
+    resident_count: usize,
+    track_resident: bool,
     borrowed: usize,
     zero_pages: usize,
 }
@@ -120,7 +141,10 @@ impl Snapshot {
     fn reuse(&mut self, frame: &Arc<VmFrame>) {
         self.borrowed += 1;
         if frame_refcount(frame.paddr()) > 1 {
-            self.resident.push(frame.paddr());
+            self.resident_count += 1;
+            if self.track_resident {
+                self.resident.push(frame.paddr());
+            }
         }
         self.frames.push(frame.clone());
         PC_HITS.fetch_add(1, Ordering::Relaxed);
@@ -133,24 +157,36 @@ fn load(node: &VfsDeviceNode, offset: usize, len: usize) -> Result<Snapshot, i64
     if pages > mem.total_usable_frames {
         return Err(-12);
     }
-    let cap = (mem.total_usable_frames / 8).min(98304);
+    let cap = (mem.total_usable_frames / 8).min(131072);
     if mem.free_frames < pages.saturating_add(2048) || CLEAN.lock().count >= cap {
         reclaim_private();
     }
+    let track_resident = crate::container::has_memory_limit_current();
     let mut out = Snapshot {
         frames: Vec::new(),
         resident: Vec::new(),
+        resident_count: 0,
+        track_resident,
         borrowed: 0,
         zero_pages: 0,
     };
     out.frames.try_reserve_exact(pages).map_err(|_| -12i64)?;
-    out.resident.try_reserve_exact(pages).map_err(|_| -12i64)?;
+    if track_resident {
+        out.resident.try_reserve_exact(pages).map_err(|_| -12i64)?;
+    }
     let id = file_id(node);
     let base = offset / PAGE_SIZE;
     let mut buf = Vec::new();
     let mut checked = [0; PAGE_SIZE];
     let _io = (id.0 != VMO).then(|| super::lock_io_coherence(id.0, id.1));
-    let epoch = CLEAN.lock().epoch;
+    let load_id = {
+        let mut cache = CLEAN.lock();
+        let lid = cache.next_load_id;
+        cache.next_load_id = lid.wrapping_add(1);
+        cache.in_flight.insert(lid, (id, false));
+        lid
+    };
+    let _load_guard = LoadGuard(load_id);
     let (bytes, full) = private_range::visible(size(node, id.0)?, offset, len);
     // A shared mapping can change via user stores at any time. Snapshot
     // its overlay, but do not publish it for later reuse.
@@ -216,7 +252,11 @@ fn load(node: &VfsDeviceNode, offset: usize, len: usize) -> Result<Snapshot, i64
             frame.write_bytes(0, src).map_err(|_| -5i64)?;
             if index < cacheable {
                 let mut cache = CLEAN.lock();
-                if cache.epoch == epoch && cache.count < cap {
+                let still_valid = cache
+                    .in_flight
+                    .get(&load_id)
+                    .is_some_and(|&(_, invalidated)| !invalidated);
+                if still_valid && cache.count < cap {
                     let file = cache.files.entry(id).or_insert_with(|| File {
                         _pin: node.ext2_inode.clone(),
                         pages: BTreeMap::new(),
@@ -247,7 +287,67 @@ pub(crate) struct PrivateMapStats {
     pub zero: usize,
 }
 
+fn finish_map_file_private_locked(
+    target: u64,
+    len: usize,
+    writable: bool,
+    executable: bool,
+    fixed_noreplace: bool,
+    mut snapshot: Snapshot,
+) -> Result<(u64, PrivateMapStats), i64> {
+    if fixed_noreplace && mm::has_user_mapping_overlap(target, len) {
+        return Err(-17); // -EEXIST
+    }
+    // A capped group must be able to commit a writable zero tail.
+    // One page was reserved by load(). RefreshVmOnDrop subsequently
+    // reconciles the actual unique PFNs and faults charge further copies.
+    let commitment = if writable { snapshot.zero_pages.saturating_sub(1) } else { 0 };
+    crate::container::reserve_file_pages(snapshot.borrowed + commitment, &mut snapshot.resident)?;
+    let cr3 = mm::active_vm_space_token();
+    if target != 0 {
+        super::unmap_shared_range(cr3, target, len)?;
+        crate::syscall::cap_ipc::on_munmap_range(cr3, target, len);
+        super::super::memfd::on_munmap_range(cr3, target, len);
+    }
+    let va = mm::vm_space::map_private_frames_to_user(
+        target,
+        &snapshot.frames,
+        writable,
+        executable,
+    )
+    .map_err(|_| -12i64)?;
+    Ok((va, PrivateMapStats {
+        pages: snapshot.frames.len(),
+        resident: snapshot.resident_count,
+        zero: snapshot.zero_pages,
+    }))
+}
+
 pub(crate) fn map_file_private(
+    target: u64,
+    len: usize,
+    writable: bool,
+    executable: bool,
+    fixed_noreplace: bool,
+    node: &VfsDeviceNode,
+    offset: usize,
+) -> Result<(u64, PrivateMapStats), i64> {
+    let _usage = crate::container::RefreshVmOnDrop;
+    let result = (|| {
+        // Load/read file pages under per-inode coherence lock OUTSIDE global VM_OPERATIONS so
+        // large `.so` reads never stall concurrent mprotect/mmap/brk/fork in other processes.
+        let snapshot = load(node, offset, len)?;
+        let _vm = super::lock_vm_operations();
+        finish_map_file_private_locked(target, len, writable, executable, fixed_noreplace, snapshot)
+    })();
+    if result.is_err() {
+        reclaim_private();
+    }
+    result
+}
+
+/// Fallback entry point when the caller already holds `VM_OPERATIONS` (`CapabilityVfs::mmap`).
+pub(crate) fn map_file_private_locked(
     target: u64,
     len: usize,
     writable: bool,
@@ -255,32 +355,8 @@ pub(crate) fn map_file_private(
     node: &VfsDeviceNode,
     offset: usize,
 ) -> Result<(u64, PrivateMapStats), i64> {
-    let result = (|| {
-        let mut snapshot = load(node, offset, len)?;
-        // A capped group must be able to commit a writable zero tail.
-        // One page was reserved by load(). RefreshVmOnDrop subsequently
-        // reconciles the actual unique PFNs and faults charge further copies.
-        let commitment = if writable { snapshot.zero_pages.saturating_sub(1) } else { 0 };
-        crate::container::reserve_file_pages(snapshot.borrowed + commitment, &mut snapshot.resident)?;
-        let cr3 = mm::active_vm_space_token();
-        if target != 0 {
-            super::unmap_shared_range(cr3, target, len)?;
-            crate::syscall::cap_ipc::on_munmap_range(cr3, target, len);
-            super::super::memfd::on_munmap_range(cr3, target, len);
-        }
-        let va = mm::vm_space::map_private_frames_to_user(
-            target,
-            &snapshot.frames,
-            writable,
-            executable,
-        )
-        .map_err(|_| -12i64)?;
-        Ok((va, PrivateMapStats {
-            pages: snapshot.frames.len(),
-            resident: snapshot.resident.len(),
-            zero: snapshot.zero_pages,
-        }))
-    })();
+    let result = load(node, offset, len)
+        .and_then(|snap| finish_map_file_private_locked(target, len, writable, executable, false, snap));
     if result.is_err() {
         reclaim_private();
     }

@@ -20,6 +20,7 @@ pub struct AtomicCgroupSlot {
     packed_pages: AtomicU64,
     peak_pages: AtomicU64,
     vm_changes: AtomicU32,
+    last_refresh_tick: AtomicU64,
 }
 
 impl AtomicCgroupSlot {
@@ -30,6 +31,7 @@ impl AtomicCgroupSlot {
             packed_pages: AtomicU64::new(0),
             peak_pages: AtomicU64::new(0),
             vm_changes: AtomicU32::new(0),
+            last_refresh_tick: AtomicU64::new(0),
         }
     }
 
@@ -96,21 +98,55 @@ impl AtomicCgroupSlot {
     }
 
     pub fn sync_vm_pages(&self, measure: impl Fn() -> (u64, u32)) -> (u64, u32) {
-        loop {
-            let cur = self.packed_pages.load(Ordering::Acquire);
+        let has_limit = self.limit_pages.load(Ordering::Acquire) != 0;
+        if !has_limit {
             let (live_vm, pids) = measure();
-            let (_, extra) = Self::unpack(cur);
-            let next = Self::pack(live_vm, extra);
-            if self
-                .packed_pages
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                let total = live_vm.saturating_add(extra);
-                self.peak_pages.fetch_max(total, Ordering::AcqRel);
-                return (total, pids);
+            loop {
+                let cur = self.packed_pages.load(Ordering::Acquire);
+                let (_, extra) = Self::unpack(cur);
+                let next = Self::pack(live_vm, extra);
+                if self
+                    .packed_pages
+                    .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let total = live_vm.saturating_add(extra);
+                    self.peak_pages.fetch_max(total, Ordering::AcqRel);
+                    return (total, pids);
+                }
             }
         }
+        for attempt in 0..4u32 {
+            let before = self.packed_pages.load(Ordering::Acquire);
+            let (before_vm, _) = Self::unpack(before);
+            let (live_vm, pids) = measure();
+            loop {
+                let cur = self.packed_pages.load(Ordering::Acquire);
+                let (cur_vm, cur_extra) = Self::unpack(cur);
+                // Re-measure only if `vm` itself raced under a quota (never when only `extra` changed).
+                if cur_vm != before_vm && attempt < 3 {
+                    break;
+                }
+                let committed_vm = if cur_vm != before_vm {
+                    live_vm.max(cur_vm)
+                } else {
+                    live_vm
+                };
+                let next = Self::pack(committed_vm, cur_extra);
+                if self
+                    .packed_pages
+                    .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let total = committed_vm.saturating_add(cur_extra);
+                    self.peak_pages.fetch_max(total, Ordering::AcqRel);
+                    return (total, pids);
+                }
+            }
+        }
+        let cur = self.packed_pages.load(Ordering::Acquire);
+        let (vm, extra) = Self::unpack(cur);
+        (vm.saturating_add(extra), 0)
     }
 
     #[inline]
@@ -157,6 +193,7 @@ pub fn init_cgroup_slot(slot_idx: usize, cid: u32, limit_pages: u64) {
         cg.packed_pages.store(0, Ordering::Release);
         cg.peak_pages.store(0, Ordering::Release);
         cg.vm_changes.store(0, Ordering::Relaxed);
+        cg.last_refresh_tick.store(0, Ordering::Release);
         cg.limit_pages.store(limit_pages, Ordering::Release);
         cg.cid.store(cid, Ordering::Release);
     }
@@ -172,6 +209,7 @@ pub fn release_cgroup_slot_by_cid(cid: u32) {
             cg.limit_pages.store(0, Ordering::Release);
             cg.packed_pages.store(0, Ordering::Release);
             cg.peak_pages.store(0, Ordering::Release);
+            cg.last_refresh_tick.store(0, Ordering::Release);
             return;
         }
     }
@@ -248,6 +286,23 @@ pub(crate) fn vm_refresh_due(cid: u32) -> bool {
     })
 }
 
+#[allow(dead_code)]
+pub(crate) fn try_claim_unbounded_refresh(cid: u32, now_tick: u64, min_interval_ticks: u64) -> bool {
+    let Some(cg) = find_cg(cid) else {
+        return false;
+    };
+    if cg.limit_pages.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let last = cg.last_refresh_tick.load(Ordering::Acquire);
+    if last != 0 && now_tick.saturating_sub(last) < min_interval_ticks {
+        return false;
+    }
+    cg.last_refresh_tick
+        .compare_exchange(last, now_tick.max(1), Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
 pub fn snapshot_usage(cid: u32) -> Option<(u64, u64)> {
     find_cg(cid).map(|cg| (cg.total_pages(), cg.peak_pages()))
 }
@@ -262,6 +317,9 @@ pub fn cow_cgroup_charge_hook(slot: u64, delta: i64) -> bool {
     let Some(cg) = find_cg(cid) else {
         return true;
     };
+    if cg.limit_pages.load(Ordering::Acquire) == 0 {
+        return true;
+    }
     if delta < 0 {
         cg.packed_pages.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             let (vm, extra) = AtomicCgroupSlot::unpack(cur);

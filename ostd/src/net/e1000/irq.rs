@@ -8,9 +8,11 @@ pub fn on_msi_irq() {
         let icr = unsafe { core::ptr::read_volatile((mmio + REG_ICR as u64) as *const u32) };
         if (icr & ((1 << 7) | (1 << 6) | (1 << 4) | (1 << 0))) != 0 {
             E1000_RX_PENDING.store(true, Ordering::Release);
+            crate::scheduler::bump_io_wake_epoch_irq_safe();
         }
     } else {
         E1000_RX_PENDING.store(true, Ordering::Release);
+        crate::scheduler::bump_io_wake_epoch_irq_safe();
     }
     E1000_IRQ_EPOCH.fetch_add(1, Ordering::Release);
     E1000_MSI_IRQS.fetch_add(1, Ordering::Relaxed);
@@ -29,6 +31,11 @@ pub fn irq_epoch() -> u64 {
 #[inline]
 pub fn irq_epoch_ref() -> &'static AtomicU64 {
     &E1000_IRQ_EPOCH
+}
+
+#[inline]
+pub fn has_rx_pending() -> bool {
+    E1000_RX_PENDING.load(Ordering::Acquire)
 }
 
 #[inline]

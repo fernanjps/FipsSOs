@@ -565,10 +565,23 @@ fn vm_sampling_never_delays_a_quota_check() {
     use container_cgroup::*;
     init_cgroup_slot(33, 33, 0);
     assert_eq!((0..64).filter(|_| vm_refresh_due(33)).count(), 2);
-    assert_eq!(reconcile_usage(33, || (77, 2)), (77, 77, 2));
+    assert!(try_claim_unbounded_refresh(33, 50, 100));
+    assert!(!try_claim_unbounded_refresh(33, 120, 100));
+    assert!(try_claim_unbounded_refresh(33, 150, 100));
+    let calls = std::cell::Cell::new(0);
+    let usage = reconcile_usage(33, || {
+        calls.set(calls.get() + 1);
+        // Simulate concurrent /tmp RAM growth while walking page tables.
+        charge_extra_pages_for(33, 5).unwrap();
+        (77, 2)
+    });
+    assert_eq!(calls.get(), 1, "unbounded sync_vm_pages must never livelock on extra growth");
+    assert_eq!(usage, (82, 82, 2));
     release_cgroup_slot_by_cid(33);
     init_cgroup_slot(33, 33, 4);
     assert!((0..64).all(|_| vm_refresh_due(33)));
+    assert!(try_claim_unbounded_refresh(33, 50, 100));
+    assert!(try_claim_unbounded_refresh(33, 51, 100));
     assert_eq!(charge_vm_pages_for(33, 5), Err(-12));
     release_cgroup_slot_by_cid(33);
 }

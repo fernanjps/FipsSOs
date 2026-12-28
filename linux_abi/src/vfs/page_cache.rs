@@ -104,6 +104,7 @@ pub(crate) fn try_lock_vm_operations() -> Option<SpinLockGuard<'static, (), fals
 }
 
 /// Serializes PTE and file-mapping metadata changes across syscalls and process teardown.
+/// Regular-file `MAP_PRIVATE` disk reads run outside this lock, so critical sections stay brief.
 pub(crate) fn lock_vm_operations() -> SpinLockGuard<'static, (), false> {
     loop {
         if let Some(guard) = VM_OPERATIONS.try_lock() {
@@ -420,7 +421,10 @@ pub fn reclaim_orphans() {
 
 mod private;
 mod private_range;
-pub(crate) use private::{PrivateMapStats, map_file_private, reclaim_private, invalidate_private, clear_private_device};
+pub(crate) use private::{
+    PrivateMapStats, clear_private_device, invalidate_private, map_file_private,
+    map_file_private_locked, reclaim_private,
+};
 
 mod writeback;
 pub use writeback::{sync_all_dirty, sync_range};

@@ -33,7 +33,7 @@ pub fn sys_poll(frame: &TrapFrame, timeout_ms: i64) -> SyscallAction {
     let deadline = poll_deadline(frame, timeout_ms);
     let epoch = ostd::scheduler::io_wake_epoch();
     ostd::arch::x86_64::input_events::poll_hardware();
-    let _ = ostd::net::rx_dispatch::drain_nic_frames(8);
+    ostd::net::poll_io_batch();
 
     let slot = ostd::scheduler::active_slot();
     let mut ready = 0;
@@ -214,7 +214,7 @@ fn run_select(frame: &TrapFrame, timespec: bool) -> SyscallAction {
     let epoch = ostd::scheduler::io_wake_epoch();
     let timeval = if timespec { 0 } else { frame.r8 };
     ostd::arch::x86_64::input_events::poll_hardware();
-    let _ = ostd::net::rx_dispatch::drain_nic_frames(8);
+    ostd::net::poll_io_batch();
 
     let action = match scan_select(frame, deadline) {
         Ok(None) => {

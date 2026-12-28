@@ -23,7 +23,9 @@ pub mod reap;
 pub(crate) mod sig_ext;
 pub mod signals;
 mod sleep;
-pub(crate) use sleep::park as park_sleep;
+pub(crate) use sleep::{
+    bump_io_wake_epoch as bump_io_wake_epoch_irq_safe, park as park_sleep,
+};
 pub use sleep::{
     enter_temp_sigmask, has_pending_caught_signal, io_wake_epoch, reset_sigactions_for_exec,
     restore_temp_sigmask, take_poll_deadline, wake_io_waiters, write_select_timeval, Sleep,

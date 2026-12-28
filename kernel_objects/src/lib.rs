@@ -16,6 +16,7 @@ pub mod service;
 pub mod thread;
 pub mod vmo;
 mod vmo_paged;
+mod vmo_paged_policy;
 mod vmo_quota;
 mod vmo_ring;
 

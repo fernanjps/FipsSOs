@@ -15,10 +15,11 @@ pub(super) static E1000_RX_PENDING: core::sync::atomic::AtomicBool =
 /// Size of the Intel `e1000`/`e1000e` `BAR0` MMIO register aperture (128 KiB).
 pub const E1000_MMIO_SIZE: usize = 128 * 1024;
 
-/// Number of descriptors per hardware ring (`128 * 16 B = 2048 B`, `32 * 16 B = 512 B`, multiple of 128 B).
-pub const RX_RING_LEN: usize = 128;
+/// Number of descriptors per hardware ring (`256 * 16 B = 4096 B`, `128 * 16 B = 2048 B`, multiple of 128 B).
+pub const RX_RING_LEN: usize = 256;
 const _: () = assert!(RX_RING_LEN * core::mem::size_of::<E1000RxDesc>() <= 4096);
-pub const TX_RING_LEN: usize = 32;
+pub const TX_RING_LEN: usize = 128;
+const _: () = assert!(TX_RING_LEN * core::mem::size_of::<E1000TxDesc>() <= 4096);
 
 /// Size of each DMA packet buffer (`2048 B`, matching `RCTL.BSIZE = 00b`).
 pub const PKT_BUF_SIZE: usize = 2048;
@@ -253,4 +254,4 @@ pub(super) fn is_valid_unicast_mac(mac: &[u8; 6]) -> bool {
 mod init;
 mod irq;
 mod tx_rx;
-pub use irq::{irq_epoch, irq_epoch_ref, msi_irq_count, on_msi_irq, take_rx_pending};
+pub use irq::{has_rx_pending, irq_epoch, irq_epoch_ref, msi_irq_count, on_msi_irq, take_rx_pending};

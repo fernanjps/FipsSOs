@@ -5,12 +5,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::{
     frame::{allocate_frame, deallocate_frame, frame_refcount},
-    phys_to_virt, DmaBuffer, PhysAddr, VirtAddr, PAGE_SIZE,
+    phys_to_virt, DmaBuffer, VirtAddr, PAGE_SIZE,
 };
 use super::{
-    active_cr3, register_user_region, tlb, with_active_vm_space, MappedVmoCacheEntry,
-    PTE_ADDR_MASK, PTE_MMIO, PTE_PRESENT, PTE_PROT_NONE, USER_SPACE_LOW_BASE,
-    USER_SPACE_MAX_VADDR,
+    active_cr3, register_user_region, register_user_region_typed, tlb, with_active_vm_space,
+    MappedVmoCacheEntry, VmaKind, PTE_ADDR_MASK, PTE_MMIO, PTE_PRESENT, PTE_PROT_NONE,
+    USER_SPACE_LOW_BASE, USER_SPACE_MAX_VADDR, USER_STACK_MIN_VADDR, USER_STACK_TOP_VADDR,
 };
 
 /// Maps frames owned by a DMA buffer into the current space. Every installed
@@ -79,8 +79,10 @@ pub fn map_vmo_to_user_at(
     let frames = (0..num_pages).map(|i| phys_addr + (i * PAGE_SIZE) as u64);
     let (installed, replaced) =
         super::shared_map::install_shared_pages(user_base, frames, writable, executable, 0);
-    let acked = tlb::shootdown_tlb(active_cr3(), user_base, num_pages);
-    replaced.retire(acked);
+    if replaced.needs_flush() {
+        let acked = tlb::shootdown_tlb(active_cr3(), user_base, num_pages);
+        replaced.retire(acked);
+    }
     if installed != aligned_size {
         let _ = unmap_user_pages_checked(user_base, installed);
         with_active_vm_space(|space| space.unmap_regions(user_base, aligned_size));
@@ -88,7 +90,16 @@ pub fn map_vmo_to_user_at(
     }
 
     with_active_vm_space(|space| {
-        space.upsert_region(user_base, aligned_size, true, writable, executable);
+        space.upsert_region_typed(
+            user_base,
+            aligned_size,
+            true,
+            writable,
+            executable,
+            VmaKind::VmoDma,
+            phys_addr.max(1),
+            0,
+        );
         if !executable {
             space.vmo_cache.push(MappedVmoCacheEntry {
                 phys_addr,
@@ -214,7 +225,26 @@ pub fn map_user_segment(
 ) -> Result<VirtAddr, &'static str> {
     let (page_aligned_start, total_aligned_bytes) =
         map_user_pages_raw(vaddr, size_bytes, writable, executable)?;
-    register_user_region(page_aligned_start, total_aligned_bytes, true, writable, executable);
+    let end = page_aligned_start.saturating_add(total_aligned_bytes as u64);
+    let kind = if writable
+        && !executable
+        && page_aligned_start >= USER_STACK_MIN_VADDR
+        && end <= USER_STACK_TOP_VADDR + PAGE_SIZE as u64
+    {
+        VmaKind::Stack
+    } else {
+        VmaKind::ElfSegment
+    };
+    register_user_region_typed(
+        page_aligned_start,
+        total_aligned_bytes,
+        true,
+        writable,
+        executable,
+        kind,
+        0,
+        0,
+    );
     Ok(page_aligned_start)
 }
 
@@ -228,7 +258,16 @@ pub fn map_user_segment_preserve(
 ) -> Result<VirtAddr, &'static str> {
     let (page_aligned_start, total_aligned_bytes) =
         map_user_pages_with_preserve(vaddr, size_bytes, writable, executable, true)?;
-    register_user_region(page_aligned_start, total_aligned_bytes, true, writable, executable);
+    register_user_region_typed(
+        page_aligned_start,
+        total_aligned_bytes,
+        true,
+        writable,
+        executable,
+        VmaKind::ElfSegment,
+        0,
+        0,
+    );
     Ok(page_aligned_start)
 }
 
@@ -406,162 +445,6 @@ unsafe fn lookup_existing_user_4k_leaf(user_vaddr: VirtAddr) -> Option<u64> {
     let ptr = unsafe { super::cow_fault::lookup_user_leaf_pte_mut(active_cr3(), user_vaddr) }?;
     let leaf = unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire);
     ((leaf & (PTE_PRESENT | PTE_PROT_NONE)) != 0 && (leaf & PTE_USER) != 0).then_some(leaf)
-}
-
-/// Applies strict `W^X` and `PROT_NONE` hardware page protections atomically under one
-/// `COW_PAGE_LOCK` critical section (resolving CoW without a `fork()` TOCTOU window, `L0-03`).
-pub fn protect_user_segment(
-    vaddr: VirtAddr,
-    size_bytes: usize,
-    readable: bool,
-    writable: bool,
-    executable: bool,
-) -> Result<(), &'static str> {
-    if size_bytes == 0 {
-        return Err("Segmento de usuario de tamano cero");
-    }
-    if writable && executable {
-        return Err("Violacion W^X: un segmento no puede ser WRITABLE y EXECUTABLE simultaneamente");
-    }
-    if vaddr < USER_SPACE_LOW_BASE || vaddr >= USER_SPACE_MAX_VADDR {
-        return Err("Direccion virtual de segmento fuera de Lower-Half User Space");
-    }
-
-    let page_aligned_start = vaddr & !((PAGE_SIZE as u64) - 1);
-    let end = vaddr
-        .checked_add(size_bytes as u64)
-        .filter(|&end| end <= USER_SPACE_MAX_VADDR)
-        .ok_or("Rango de segmento fuera del espacio de usuario")?;
-    let page_aligned_end = (end + (PAGE_SIZE as u64) - 1) & !((PAGE_SIZE as u64) - 1);
-    let total_aligned_bytes = (page_aligned_end - page_aligned_start) as usize;
-    let num_pages = total_aligned_bytes / PAGE_SIZE;
-
-    let effective_readable = readable || writable || executable;
-    if effective_readable {
-        super::remap::materialize_lazy_prot_none_pages(
-            page_aligned_start,
-            num_pages,
-            writable,
-            executable,
-        )?;
-    }
-    let lazy_prot_none_ranges: Vec<(VirtAddr, VirtAddr)> = if !effective_readable {
-        with_active_vm_space(|space| {
-            space
-                .regions
-                .iter()
-                .filter(|r| !r.readable && !r.writable && !r.executable)
-                .map(|r| (r.start_vaddr, r.start_vaddr.saturating_add(r.size_bytes as u64)))
-                .collect()
-        })
-    } else {
-        Vec::new()
-    };
-    let cr3 = active_cr3();
-    let mut replaced_cow_frames: Vec<PhysAddr> = Vec::new();
-    let mut cow_oom = false;
-    let flush_each = num_pages <= 32;
-
-    let check_res: Result<(), &'static str> = {
-        let _pages = super::COW_PAGE_LOCK.lock();
-        let mut res = Ok(());
-        let mut addr = page_aligned_start;
-        while addr < page_aligned_end {
-            if let Err(e) =
-                unsafe { super::page_table::check_user_page_protection(cr3, addr, writable, executable) }
-            {
-                if !effective_readable {
-                    if let Some(&(_, r_end)) =
-                        lazy_prot_none_ranges.iter().find(|&&(s, e)| addr >= s && addr < e)
-                    {
-                        let skip_end = r_end.min(page_aligned_end);
-                        if unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, addr) }.is_none() {
-                            const SPAN_PD: u64 = 1u64 << 21;
-                            let next_pd = (addr & !(SPAN_PD - 1)) + SPAN_PD;
-                            addr = next_pd.min(skip_end);
-                            continue;
-                        }
-                        addr += PAGE_SIZE as u64;
-                        continue;
-                    }
-                }
-                res = Err(e);
-                break;
-            }
-            addr += PAGE_SIZE as u64;
-        }
-        if res.is_ok() && writable {
-            let mut waddr = page_aligned_start;
-            while waddr < page_aligned_end {
-                match super::cow_fault::break_private_cow_for_mprotect_locked(cr3, waddr) {
-                    Some(super::cow_fault::CowChange::Replaced(old_frame)) => {
-                        replaced_cow_frames.push(old_frame);
-                    }
-                    Some(_) => {}
-                    None => {
-                        cow_oom = true;
-                        break;
-                    }
-                }
-                waddr += PAGE_SIZE as u64;
-            }
-        }
-        if res.is_ok() && !cow_oom {
-            let mut paddr = page_aligned_start;
-            while paddr < page_aligned_end {
-                if !effective_readable {
-                    if unsafe { super::cow_fault::lookup_user_leaf_pte_mut(cr3, paddr) }.is_none() {
-                        const SPAN_PD: u64 = 1u64 << 21;
-                        paddr = ((paddr & !(SPAN_PD - 1)) + SPAN_PD).min(page_aligned_end);
-                        continue;
-                    }
-                    if unsafe { lookup_existing_user_4k_leaf(paddr) }.is_none() {
-                        paddr += PAGE_SIZE as u64;
-                        continue;
-                    }
-                }
-                // SAFETY: Verified all leaves and resolved private CoW under the same lock.
-                unsafe {
-                    super::page_table::protect_user_4k_page(
-                        cr3,
-                        paddr,
-                        effective_readable,
-                        writable,
-                        executable,
-                        flush_each,
-                    );
-                }
-                paddr += PAGE_SIZE as u64;
-            }
-        }
-        res
-    };
-
-    if cow_oom {
-        let acked = tlb::shootdown_tlb(cr3, page_aligned_start, num_pages);
-        for old_frame in replaced_cow_frames {
-            super::cow_fault::retire_cow_frame(old_frame, acked);
-        }
-        return Err("Sin marcos fisicos al romper CoW en protect_user_segment");
-    }
-    check_res?;
-
-    let acked = tlb::shootdown_tlb(cr3, page_aligned_start, num_pages);
-    for old_frame in replaced_cow_frames {
-        super::cow_fault::retire_cow_frame(old_frame, acked);
-    }
-    // Always sync `UserVmRegion` with the already-updated hardware PTEs (even on shootdown timeout).
-    register_user_region(
-        page_aligned_start,
-        total_aligned_bytes,
-        effective_readable,
-        writable,
-        executable,
-    );
-    if !acked {
-        return Err("Sin ACK SMP al proteger el rango");
-    }
-    Ok(())
 }
 
 pub(super) use super::page_table::map_user_4k_page_with_flags;

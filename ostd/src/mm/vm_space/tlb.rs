@@ -52,6 +52,7 @@ impl Drop for RequestGuard {
 
 static TOTAL_SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
 static SHOOTDOWN_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static LAST_TIMEOUT_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub fn flush_local_page(vaddr: VirtAddr) {
@@ -185,6 +186,8 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
 }
 
 fn shootdown_failed() -> bool {
+    let gen_snap = GENERATION.load(Ordering::SeqCst);
+    LAST_TIMEOUT_GEN.fetch_max(gen_snap.saturating_add(2), Ordering::SeqCst);
     SHOOTDOWN_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
     false
 }
@@ -287,8 +290,8 @@ pub(crate) fn on_tlb_shootdown_ipi() {
     if GENERATION.load(Ordering::SeqCst) != generation {
         return;
     }
-    if last_ack + 2 != generation {
-        // Missed one or more generations: perform a full local TLB flush.
+    if last_ack < LAST_TIMEOUT_GEN.load(Ordering::Acquire) {
+        // A prior shootdown timed out before our last ACK: perform a full local TLB flush.
         flush_local_range(0, 0);
     } else if target == 0 || active_cr3() == target {
         flush_local_range(start, count);

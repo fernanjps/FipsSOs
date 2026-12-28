@@ -154,6 +154,9 @@ pub mod tcp_connect {
             super::TcpState::SynSent
         );
     }
+    pub fn build_syn_frame(_: &super::tcp_client::TcpConnection, _: &mut [u8; 128]) -> usize {
+        panic!("only accepted sockets in this fixture")
+    }
     pub fn connect_with_mode(_: u64, _: [u8; 4], _: u16, _: bool) -> Result<(), i64> {
         panic!("only accepted sockets in this fixture")
     }
