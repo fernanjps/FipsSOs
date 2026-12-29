@@ -35,11 +35,14 @@ fn one_start_per_burst_and_real_backpressure() {
     assert!(ring.free() < 1920);
     assert_eq!(ring.consume(3968), 4);
     assert_eq!(ring.free(), 1920);
+    assert_eq!(intel_hda_ring::active_player_count(), 0);
     let session = alloc::sync::Arc::new(PlaybackSession::begin());
+    assert_eq!(intel_hda_ring::active_player_count(), 1);
     let dup = session.clone();
     drop(session);
     assert!(!ring.idle(1000)); // delayed producer, duplicate descriptor still active
     drop(dup);
+    assert_eq!(intel_hda_ring::active_player_count(), 0);
     assert!(ring.idle(320));
     ring.stop();
     assert!(!ring.running && !ring.idle(321));

@@ -7,9 +7,9 @@ use crate::arch::sigframe::{IrqTrapFrame, UserCpuContext};
 use crate::arch::syscall::{read_fs_base_raw, write_fs_base_raw, write_user_gs_base_raw, TrapFrame};
 use crate::sync::SpinLock;
 use super::slots::{
-    free_reaped_cr3s, reap_orphan_and_bg_zombies, FD_OWNER_SLOTS, IS_THREAD_FLAGS, MAX_PROCESSES,
-    NEXT_DYNAMIC_PID, SCHEDULER_LOCK, SLOT_BG_DOWNLOADER, SLOT_CLEAR_TID, SLOT_DAEMON,
-    SMP_TASK_FLAGS, TaskSlotState,
+    free_reaped_cr3s, reap_orphan_and_bg_zombies, DE_THREAD_VICTIM_FLAGS, FD_OWNER_SLOTS,
+    IS_THREAD_FLAGS, MAX_PROCESSES, NEXT_DYNAMIC_PID, SCHEDULER_LOCK, SLOT_BG_DOWNLOADER,
+    SLOT_CLEAR_TID, SLOT_DAEMON, SMP_TASK_FLAGS, TaskSlotState,
 };
 use super::smp_idle::{CPU_CONTROLS, MAX_CPUS};
 use super::telemetry::free_child_index;
@@ -152,6 +152,7 @@ pub fn spawn_smp_clone_task(
         FD_OWNER_SLOTS[slot as usize].store(leader_slot, Ordering::Release);
         SMP_TASK_FLAGS[slot as usize].store(true, Ordering::Release);
         IS_THREAD_FLAGS[slot as usize].store(p.is_thread, Ordering::Release);
+        DE_THREAD_VICTIM_FLAGS[slot as usize].store(false, Ordering::Release);
         SLOT_CLEAR_TID[slot as usize].store(p.clear_child_tid, Ordering::Release);
 
         let dst = &mut table[free_idx];
@@ -261,6 +262,7 @@ pub fn spawn_smp_exec_task(
         FD_OWNER_SLOTS[slot as usize].store(slot, Ordering::Release);
         SMP_TASK_FLAGS[slot as usize].store(true, Ordering::Release);
         IS_THREAD_FLAGS[slot as usize].store(false, Ordering::Release);
+        DE_THREAD_VICTIM_FLAGS[slot as usize].store(false, Ordering::Release);
         SLOT_CLEAR_TID[slot as usize].store(0, Ordering::Release);
         crate::arch::x86_64::exec_stack::record_slot_fs_base(slot, 0);
 

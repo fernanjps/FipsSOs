@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! FipSOs v10.11.1 Host Unit Tests for Red Team / Blue Team invariants:
+//! FipSOs v10.12.0 Host Unit Tests for Red Team / Blue Team invariants:
 //! - CrashRing sanitization, rollover, no kernel-pointer leaks, and < 8 KiB JSON budget
 //! - Firewall 512-entry conntrack saturation + attacker AutoBan without banning gateway/DNS
 //! - Ring 3 rt_sigreturn CS/SS/RFLAGS/RIP/RSP validation
@@ -76,7 +76,19 @@ fn combined_security_json_with_crashes_fits_8k_snapshot_cap() {
         cr.push(u64::MAX, u64::MAX, 255, i64::MIN, "SIGRETURN_REJECT", b"/bin/app\"\\\n\tlong_name");
     }
     let m = u64::MAX;
-    let out = security_report::render(ring.tail(), &cr.tail(), true, false, [m;8], (m,m,m,m,m,m));
+    let audio = security_report::AudioTelemetry {
+        present: true,
+        codec: 0,
+        dac_nid: 3,
+        pin_nid: 12,
+        dac_gain: 127,
+        pin_gain: 0,
+        vol_knob_nid: 22,
+        eapd_enabled: true,
+        active_streams: u32::MAX,
+        dma_bytes_written: u64::MAX,
+    };
+    let out = security_report::render(ring.tail(), &cr.tail(), true, false, [m;8], (m,m,m,m,m,m), audio);
     assert!(out.contains("\"total\":32"));
     assert_eq!(out.matches("SIGRETURN_REJECT").count(), CRASH_JSON_RECENT);
     assert!(!out.contains("0xffff") && !out.contains('\t'));
@@ -264,6 +276,8 @@ fn live_paths_keep_whole_components_and_resolved_root() {
     assert_eq!(proc_path("/mnt/ext2/procx/self/comm", root), None);
     assert!(internal_fat(&normalize_path("/mnt///ext2/../nvme0/a")));
     assert!(!internal_fat("/mnt/nvme01/a"));
+    assert!(is_virtual_audio_path("/mnt/ext2/containers/alpine_firefox-rootfs/dev/audio", "/"));
+    assert!(!is_virtual_audio_path("/mnt/ext2/containers/alpine_firefox-rootfs/dev/audio/../etc/passwd", "/"));
     for flags in [1, 2, 0x40, 0x200, 0x240] { assert!(mutating_open(flags)); }
     assert!(!mutating_open(0));
 }

@@ -1,9 +1,9 @@
 //! Slot teardown, vfork parent wakeup, zombie publication and collection.
 
 use super::{
-    ProcessSlotDescriptor, Publication, SignalAltStack, TaskSlotState, FD_OWNER_SLOTS,
-    INITIAL_CAP_MASK, IS_THREAD_FLAGS, MAX_PROCESSES, SCHEDULER_LOCK, SLOT_CLEAR_TID,
-    SMP_TASK_FLAGS,
+    ProcessSlotDescriptor, Publication, SignalAltStack, TaskSlotState, DE_THREAD_VICTIM_FLAGS,
+    FD_OWNER_SLOTS, INITIAL_CAP_MASK, IS_THREAD_FLAGS, MAX_PROCESSES, SCHEDULER_LOCK,
+    SLOT_CLEAR_TID, SMP_TASK_FLAGS,
 };
 use crate::scheduler::{self, telemetry::{mark_slot_reclaimed_external, reset_slot_ticks}};
 use alloc::vec::Vec;
@@ -95,6 +95,7 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
         FD_OWNER_SLOTS[slot as usize].store(slot, Ordering::Release);
         SMP_TASK_FLAGS[slot as usize].store(false, Ordering::Release);
         IS_THREAD_FLAGS[slot as usize].store(false, Ordering::Release);
+        DE_THREAD_VICTIM_FLAGS[slot as usize].store(false, Ordering::Release);
         SLOT_CLEAR_TID[slot as usize].store(0, Ordering::Release);
     }
     entry.state = TaskSlotState::Free;
@@ -211,6 +212,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
     let mut freed_cr3s = Vec::new();
     let mut wake_waiters = false;
     let mut futex_sig_wake: Option<(u64, u64)> = None;
+    let pending_exit;
     let res = {
         let mut table = SCHEDULER_LOCK.lock();
         let idx = if (target_slot as usize) < MAX_PROCESSES
@@ -244,7 +246,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
             collect_cr3_for_free(old_cr3, &mut freed_cr3s);
         }
         table[idx].exit_code = table[idx].group_exit_status.unwrap_or(wait_status);
-        wake_waiters |= scheduler::terminal_exit::close_last_pipe_table(&mut *table, slot);
+        pending_exit = scheduler::terminal_exit::plan_terminal_exit(&*table, slot);
         if is_thread || table[idx].auto_reap || ppid <= 1 {
             reset_slot_to_free(&mut table[idx]);
         } else {
@@ -278,7 +280,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
         reap_orphan_and_bg_zombies(&mut table, &mut freed_cr3s);
         Some((ppid, slot))
     };
-    scheduler::terminal_exit::deliver_exit_hangups();
+    wake_waiters |= scheduler::terminal_exit::finish_terminal_exit(pending_exit);
     free_reaped_cr3s(freed_cr3s);
     if let Some((p_slot, p_tid)) = futex_sig_wake {
         scheduler::futex::cancel_waiters_for_signal(p_slot, p_tid);

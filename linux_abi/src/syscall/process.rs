@@ -176,6 +176,16 @@ fn spawn_shared_vm_task(
             }
         },
     ) else {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static FULL_LOGS: AtomicU64 = AtomicU64::new(0);
+        if FULL_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+            ostd::early_println!(
+                "[linux_abi::clone] Tabla de procesos/hilos llena ({} slots, is_thread={}, pid={}) -> -EAGAIN",
+                ostd::scheduler::MAX_PROCESS_SLOTS,
+                is_thread,
+                parent_pid
+            );
+        }
         return SyscallAction::Continue((-11i64) as u64); // -EAGAIN
     };
 

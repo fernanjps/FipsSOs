@@ -87,6 +87,30 @@ impl CapabilityVfs {
             return Ok(fd);
         }
 
+        if super::ext2_io::is_virtual_audio(&path) {
+            if (flags & O_DIRECTORY) != 0 {
+                return Err(-20);
+            }
+            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                return Err(-17);
+            }
+            let slot = ostd::scheduler::active_slot();
+            let cid = super::get_process_container_id(slot);
+            if cid != 0 {
+                let root = super::get_process_root(slot);
+                let allow = crate::container_runtime::container_allows_wayland(cid, &root)
+                    && crate::syscall::sandbox::check_cap(kernel_objects::CAP_GUI).is_ok();
+                if !allow {
+                    return Err(-13);
+                }
+            }
+            let fd = self.alloc_fd();
+            let mut node = VfsDeviceNode::new_vmo(fd, String::from(PATH_AUDIO), HandleId::null(), 0, true);
+            node.flags = flags;
+            self.devices.insert(fd, node);
+            return Ok(fd);
+        }
+
         if super::procfs_pid::is_proc_dir(&path) {
             if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
                 return Err(-17);

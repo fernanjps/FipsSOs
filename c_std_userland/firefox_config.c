@@ -69,7 +69,7 @@ int firefox_build_user_js(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     int n = snprintf(
         out, cap,
-        "// FipSOs v10.11.1 preconfigured Firefox profile\n"
+        "// FipSOs v10.12.0 preconfigured Firefox profile\n"
         "user_pref(\"gfx.webrender.software\", true);\n"
         "user_pref(\"layers.acceleration.disabled\", true);\n"
         "user_pref(\"browser.download.folderList\", 2);\n"
@@ -89,10 +89,17 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"dom.ipc.forkserver.enable\", false);\n"
         "user_pref(\"dom.ipc.processPrelaunch.enabled\", false);\n"
         "user_pref(\"dom.ipc.processCount\", 1);\n"
+        "user_pref(\"dom.ipc.processCount.webIsolated\", 1);\n"
+        "user_pref(\"dom.ipc.processCount.file\", 1);\n"
+        "user_pref(\"dom.ipc.processCount.extension\", 1);\n"
+        "user_pref(\"dom.ipc.processCount.privilegedabout\", 1);\n"
+        "user_pref(\"dom.ipc.processCount.privilegedmozilla\", 1);\n"
+        "user_pref(\"dom.ipc.processCount.inference\", 0);\n"
         "user_pref(\"fission.autostart\", false);\n"
         "user_pref(\"network.process.enabled\", false);\n"
         "user_pref(\"media.rdd-process.enabled\", false);\n"
         "user_pref(\"browser.tabs.remote.warmup.enabled\", false);\n"
+        "user_pref(\"browser.ml.enable\", false);\n"
         "user_pref(\"browser.ml.chat.enabled\", false);\n"
         /* Bounded RAM cache budget in Live RO (disable disk cache into /tmp RAM). */
         "user_pref(\"browser.cache.disk.enable\", false);\n"

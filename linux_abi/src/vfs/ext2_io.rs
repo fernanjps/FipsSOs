@@ -49,6 +49,12 @@ pub fn is_virtual_byte_dev(path: &str) -> bool {
 }
 
 #[inline]
+pub fn is_virtual_audio(path: &str) -> bool {
+    let root = super::get_process_root(ostd::scheduler::active_slot());
+    super::paths::is_virtual_audio_path(path, &root)
+}
+
+#[inline]
 pub fn is_any_virtual_char_dev(path: &str) -> bool {
     is_virtual_byte_dev(path) || is_virtual_tty(path)
 }

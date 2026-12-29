@@ -275,6 +275,8 @@ pub(crate) static SMP_TASK_FLAGS: [AtomicBool; MAX_PROCESSES] =
     [const { AtomicBool::new(false) }; MAX_PROCESSES];
 pub(crate) static IS_THREAD_FLAGS: [AtomicBool; MAX_PROCESSES] =
     [const { AtomicBool::new(false) }; MAX_PROCESSES];
+pub(crate) static DE_THREAD_VICTIM_FLAGS: [AtomicBool; MAX_PROCESSES] =
+    [const { AtomicBool::new(false) }; MAX_PROCESSES];
 pub(crate) static SLOT_CLEAR_TID: [AtomicU64; MAX_PROCESSES] =
     [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
@@ -307,6 +309,12 @@ pub fn is_slot_smp_task(slot: u64) -> bool {
 pub fn is_active_slot_thread() -> bool {
     let idx = super::active_slot() as usize;
     idx < MAX_PROCESSES && IS_THREAD_FLAGS[idx].load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn is_slot_de_thread_victim(slot: u64) -> bool {
+    let idx = slot as usize;
+    idx < MAX_PROCESSES && DE_THREAD_VICTIM_FLAGS[idx].load(Ordering::Acquire)
 }
 
 /// Registers `tidptr` (`clear_child_tid`) on the calling thread slot and returns caller TID.

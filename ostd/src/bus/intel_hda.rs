@@ -97,6 +97,10 @@ pub struct HdaInfo {
     pub pin_nid: u8,
     pub adc_nid: u8,
     pub pin_in_nid: u8,
+    pub dac_gain: u8,
+    pub pin_gain: u8,
+    pub vol_knob_nid: u8,
+    pub eapd_enabled: bool,
     pub iss: u8,
     pub oss: u8,
     pub frames_played: u64,
@@ -105,6 +109,8 @@ pub struct HdaInfo {
     pub streams_played: u32,
     pub output_resets: u32,
     pub output_writes: u64,
+    pub dma_bytes_written: u64,
+    pub active_streams: u32,
     pub output_running: bool,
 }
 
@@ -121,6 +127,10 @@ impl HdaInfo {
             pin_nid: 0,
             adc_nid: 0,
             pin_in_nid: 0,
+            dac_gain: 0,
+            pin_gain: 0,
+            vol_knob_nid: 0,
+            eapd_enabled: false,
             iss: 0,
             oss: 0,
             frames_played: 0,
@@ -129,6 +139,8 @@ impl HdaInfo {
             streams_played: 0,
             output_resets: 0,
             output_writes: 0,
+            dma_bytes_written: 0,
+            active_streams: 0,
             output_running: false,
         }
     }
@@ -431,15 +443,24 @@ pub fn init() {
                 break;
             }
         }
-        let (dac_nid, pin_nid, adc_nid, pin_in_nid) = if found_codec {
-            let route = configure_codec_io(&mut ctl, active_codec);
+        let cfg = if found_codec {
+            let c = configure_codec_io(&mut ctl, active_codec);
             if ctl.verb_failed {
                 crate::early_println!("[ostd::hda] CORB/RIRB fuera de sincronizacion");
-                (0, 0, 0, 0)
-            } else { route }
+                codec::CodecConfig::default()
+            } else { c }
         } else {
-            (0, 0, 0, 0)
+            codec::CodecConfig::default()
         };
+
+        // Clear latched codec wake & stream status bits before enabling interrupts.
+        if codec_mask != 0 {
+            mmio_w16(mmio, REG_STATESTS, codec_mask);
+        }
+        let total_streams = (iss as u32).saturating_add(oss as u32).min(30);
+        for s_idx in 0..total_streams {
+            mmio_w8(mmio, 0x80 + (s_idx as u64) * 0x20 + SD_OFF_STS, 0x1C);
+        }
 
         #[cfg(target_arch = "x86_64")]
         let msi_enabled = {
@@ -451,7 +472,6 @@ pub fn init() {
         let msi_enabled = false;
 
         if msi_enabled {
-            let total_streams = (iss as u32).saturating_add(oss as u32).min(30);
             let stream_mask = if total_streams == 0 { 0 } else { (1u32 << total_streams) - 1 };
             // Enable Global Interrupt Enable (bit 31) + stream interrupts (no CIE unsolicited flood).
             mmio_w32(mmio, REG_INTCTL, (1u32 << 31) | stream_mask);
@@ -460,7 +480,7 @@ pub fn init() {
         }
 
         let out_sd_base = 0x80 + (iss as u64) * 0x20;
-        *HDA_OUT.lock() = (found_codec && dac_nid != 0).then(|| HdaOutput::new(HdaStream {
+        *HDA_OUT.lock() = (found_codec && cfg.dac_nid != 0).then(|| HdaOutput::new(HdaStream {
             mmio,
             sd_base: out_sd_base,
             stream_tag: 1,
@@ -482,24 +502,29 @@ pub fn init() {
         };
 
         *HDA_INFO.lock() = HdaInfo {
-            present: found_codec && dac_nid != 0,
+            present: found_codec && cfg.dac_nid != 0,
             vendor_id: dev.vendor_id,
             device_id: dev.device_id,
             bar0_phys,
             codec_mask,
             active_codec,
-            dac_nid,
-            pin_nid,
-            adc_nid,
-            pin_in_nid,
+            dac_nid: cfg.dac_nid,
+            pin_nid: cfg.pin_nid,
+            adc_nid: cfg.adc_nid,
+            pin_in_nid: cfg.pin_in_nid,
+            dac_gain: cfg.dac_gain,
+            pin_gain: cfg.pin_gain,
+            vol_knob_nid: cfg.vol_knob_nid,
+            eapd_enabled: cfg.eapd_enabled,
             iss,
             oss,
             ..HdaInfo::empty()
         };
         crate::early_println!(
-            "[ostd::hda] Intel HDA {:04x}:{:04x} BAR0={:#x} | GCAP={:#x} (64OK={}) CORB={} RIRB={} MSI={} | STATESTS={:#x} Codec={} DAC={} PinOut={} ADC={} PinIn={} (ISS={}, OSS={})",
+            "[ostd::hda] Intel HDA {:04x}:{:04x} BAR0={:#x} | GCAP={:#x} (64OK={}) CORB={} RIRB={} MSI={} | STATESTS={:#x} Codec={} DAC={}(gain={}) PinOut={}(gain={},eapd={}) VolKnob={} ADC={} PinIn={} (ISS={}, OSS={})",
             dev.vendor_id, dev.device_id, bar0_phys, gcap, ok64 as u8, ctl.corb_entries, ctl.rirb_entries,
-            msi_enabled as u8, codec_mask, active_codec, dac_nid, pin_nid, adc_nid, pin_in_nid, iss, oss
+            msi_enabled as u8, codec_mask, active_codec, cfg.dac_nid, cfg.dac_gain, cfg.pin_nid,
+            cfg.pin_gain, cfg.eapd_enabled as u8, cfg.vol_knob_nid, cfg.adc_nid, cfg.pin_in_nid, iss, oss
         );
     }
 }
@@ -512,5 +537,7 @@ pub fn play_pcm(data: &[u8]) -> Result<usize, i64> {
 
 /// Returns the current Intel HDA controller and codec telemetry snapshot.
 pub fn info() -> HdaInfo {
-    *HDA_INFO.lock()
+    let mut snap = *HDA_INFO.lock();
+    snap.active_streams = super::intel_hda_ring::active_player_count();
+    snap
 }

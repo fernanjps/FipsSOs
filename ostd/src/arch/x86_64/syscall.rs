@@ -60,9 +60,12 @@ fn handle_clear_child_tid(slot: u64) {
     }
 }
 
-fn prepare_iretq_context(cpu_idx: usize, cr3_phys: u64, ctx: UserCpuContext) -> u64 {
+fn try_prepare_iretq_context(cpu_idx: usize, cr3_phys: u64, ctx: UserCpuContext) -> bool {
     if cr3_phys != 0 && cr3_phys != crate::mm::active_cr3() {
         crate::mm::vm_space::switch_cr3(cr3_phys);
+    }
+    if finish_pending_smp_signal() {
+        return false;
     }
     crate::scheduler::signals::exit_if_fatal(ctx.tf.rip);
     let active_slot = crate::scheduler::active_slot_on(cpu_idx);
@@ -73,7 +76,15 @@ fn prepare_iretq_context(cpu_idx: usize, cr3_phys: u64, ctx: UserCpuContext) -> 
         write_user_gs_base_raw(ctx.gs_base);
     }
     set_next_user_ctx(cpu_idx, ctx);
-    2
+    true
+}
+
+fn prepare_iretq_context(cpu_idx: usize, cr3_phys: u64, ctx: UserCpuContext) -> u64 {
+    if try_prepare_iretq_context(cpu_idx, cr3_phys, ctx) {
+        2
+    } else {
+        resume_runnable_or_idle(cpu_idx)
+    }
 }
 
 #[path = "syscall_resume.rs"]
@@ -82,14 +93,17 @@ use resume::resume_runnable_or_idle;
 
 /// Safely recovers from a Ring 3 user-space fault (`#PF` or `#GP`) without halting the kernel.
 pub fn recover_from_user_fault(fault_rip: u64, fault_addr: u64, signal_exit_code: i32) -> ! {
+    let cpu = super::current_cpu_index();
+    let slot = crate::scheduler::active_slot_on(cpu);
+    let pid = crate::scheduler::try_active_pid().unwrap_or(0);
     let count = USER_FAULTS_RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
     crate::early_println!(
-        "[USER FAULT RECOVERY] Proceso Anillo 3 abortado con senal {} en RIP={:#x}, CR2={:#x} -> Kernel intacto (Total={})",
-        signal_exit_code, fault_rip, fault_addr, count
+        "[USER FAULT RECOVERY] Proceso Anillo 3 abortado con senal {} en RIP={:#x}, CR2={:#x} (pid={}, slot={}, cpu={}) -> Kernel intacto (Total={})",
+        signal_exit_code, fault_rip, fault_addr, pid, slot, cpu, count
     );
     crate::fb_println!(
-        "[USER FAULT RECOVERY] Anillo 3 abortado (Sig={}, RIP={:#x}, CR2={:#x}) -> Kernel intacto",
-        signal_exit_code, fault_rip, fault_addr
+        "[USER FAULT RECOVERY] Anillo 3 abortado (Sig={}, RIP={:#x}, CR2={:#x}, pid={}) -> Kernel intacto",
+        signal_exit_code, fault_rip, fault_addr, pid
     );
 
     terminate_current_user(fault_rip, signal_exit_code)
@@ -119,7 +133,9 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
     handle_clear_child_tid(cur_slot);
 
     if crate::scheduler::is_slot_smp_task(cur_slot) {
-        if !crate::scheduler::is_active_slot_thread() {
+        if crate::scheduler::terminal_exit::should_terminate_group_on_fatal(
+            crate::scheduler::is_slot_de_thread_victim(cur_slot),
+        ) {
             crate::scheduler::terminate_thread_group_peers(
                 crate::scheduler::active_pid(),
                 cur_slot,
@@ -127,22 +143,27 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
             );
         }
         finish_current_smp_task(cur_slot, vm, wait_status);
-        if let Some((next_cr3, next_ctx)) = crate::scheduler::preempt::schedule_next_on_exit(cpu) {
-            prepare_iretq_context(cpu, next_cr3, next_ctx);
-            // SAFETY: Entering pre-validated `UserCpuContext` on `CpuLocal.next_ctx_ptr`.
-            unsafe {
-                __fipsos_iretq_cpu_context();
+        loop {
+            if let Some((next_cr3, next_ctx)) = crate::scheduler::preempt::schedule_next_on_exit(cpu) {
+                if try_prepare_iretq_context(cpu, next_cr3, next_ctx) {
+                    // SAFETY: Entering pre-validated `UserCpuContext` on `CpuLocal.next_ctx_ptr`.
+                    unsafe {
+                        __fipsos_iretq_cpu_context();
+                    }
+                }
+                continue;
             }
-        }
-        if cpu > 0 {
-            crate::scheduler::set_active_slot_on(cpu, crate::scheduler::SLOT_DAEMON);
-            exit_ap_usermode();
-        }
-        let (next_cr3, next_ctx) = crate::scheduler::preempt::wait_for_bsp_runnable_context();
-        prepare_iretq_context(0, next_cr3, next_ctx);
-        // SAFETY: Entering pre-validated `UserCpuContext` on BSP `CpuLocal.next_ctx_ptr`.
-        unsafe {
-            __fipsos_iretq_cpu_context();
+            if cpu > 0 {
+                crate::scheduler::set_active_slot_on(cpu, crate::scheduler::SLOT_DAEMON);
+                exit_ap_usermode();
+            }
+            let (next_cr3, next_ctx) = crate::scheduler::preempt::wait_for_bsp_runnable_context();
+            if try_prepare_iretq_context(0, next_cr3, next_ctx) {
+                // SAFETY: Entering pre-validated `UserCpuContext` on BSP `CpuLocal.next_ctx_ptr`.
+                unsafe {
+                    __fipsos_iretq_cpu_context();
+                }
+            }
         }
     }
 
@@ -196,6 +217,7 @@ pub(crate) fn finish_pending_smp_signal() -> bool {
         return false;
     }
     let vm = crate::mm::active_vm_space_token();
+    let wait_status = crate::scheduler::group_exit_status(slot).unwrap_or_else(|| i32::from(sig));
     if let Some(cause) = abnormal_signal_cause(sig) {
         crate::audit::emit_slot_crash_once(
             slot,
@@ -205,8 +227,17 @@ pub(crate) fn finish_pending_smp_signal() -> bool {
             cause,
         );
     }
+    if crate::scheduler::terminal_exit::should_terminate_group_on_fatal(
+        crate::scheduler::is_slot_de_thread_victim(slot),
+    ) {
+        crate::scheduler::terminate_thread_group_peers(
+            crate::scheduler::active_pid(),
+            slot,
+            wait_status,
+        );
+    }
     handle_clear_child_tid(slot);
-    finish_current_smp_task(slot, vm, i32::from(sig));
+    finish_current_smp_task(slot, vm, wait_status);
     true
 }
 

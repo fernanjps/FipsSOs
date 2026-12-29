@@ -23,9 +23,7 @@ type Sink = fn(Event, i64);
 static SINK: SpinLock<Option<Sink>> = SpinLock::new(None);
 
 #[cfg(not(test))]
-const CRASH_SLOTS: usize = 256;
-#[cfg(not(test))]
-const _: () = assert!(CRASH_SLOTS == crate::scheduler::MAX_PROCESS_SLOTS);
+const CRASH_SLOTS: usize = crate::scheduler::MAX_PROCESS_SLOTS;
 
 #[cfg(not(test))]
 type CrashSink = fn(u64, u64, u8, i64, &'static str) -> bool;

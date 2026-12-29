@@ -34,7 +34,7 @@ pub use sleep::{
 pub use slots::occupied_slots_snapshot;
 mod slot_bits;
 pub mod slots;
-mod terminal_exit;
+pub(crate) mod terminal_exit;
 pub use terminal_exit::{register_terminal_exit_hooks, TerminalExitHooks};
 pub(crate) use terminal_exit::finish_foreground_exit;
 mod idle_mask;
@@ -379,9 +379,9 @@ pub fn on_exit_child(exit_rip: u64, wait_status: i32) -> (u64, u64) {
     );
 
     let mut table = SCHEDULER_LOCK.lock();
-    let mut wake_io = false;
+    let mut pending_exit = terminal_exit::PendingTerminalExit::default();
     if prev_slot != resumed_parent {
-        wake_io = terminal_exit::close_last_pipe_table(&mut *table, prev_slot);
+        pending_exit = terminal_exit::plan_terminal_exit(&*table, prev_slot);
         match prev_slot {
             SLOT_DESKTOP_UI => DESKTOP_UI_CR3.store(0, Ordering::Release),
             SLOT_CHILD_CPP => CHILD_CPP_CR3.store(0, Ordering::Release),
@@ -398,7 +398,7 @@ pub fn on_exit_child(exit_rip: u64, wait_status: i32) -> (u64, u64) {
         entry.state = TaskSlotState::Running;
     }
     drop(table);
-    terminal_exit::deliver_exit_hangups();
+    let wake_io = terminal_exit::finish_terminal_exit(pending_exit);
     if wake_io {
         kick_one_idle_cpu();
     }

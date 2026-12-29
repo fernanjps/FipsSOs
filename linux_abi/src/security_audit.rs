@@ -177,10 +177,23 @@ pub(crate) fn report() -> alloc::string::String {
     let crashes = crate::security_audit_crashes::snapshot_recent();
     let fw = ostd::net::firewall::snapshot();
     let live_ro = !ostd::boot::internal_rw();
+    let hda = ostd::bus::intel_hda::info();
+    let audio = crate::security_report::AudioTelemetry {
+        present: hda.present,
+        codec: hda.active_codec,
+        dac_nid: hda.dac_nid,
+        pin_nid: hda.pin_nid,
+        dac_gain: hda.dac_gain,
+        pin_gain: hda.pin_gain,
+        vol_knob_nid: hda.vol_knob_nid,
+        eapd_enabled: hda.eapd_enabled,
+        active_streams: hda.active_streams,
+        dma_bytes_written: hda.dma_bytes_written,
+    };
     crate::security_report::render(tail, &crashes, live_ro, fw.default_allow, [
         fw.rule_count as u64, fw.rx_dropped, fw.auto_bans, fw.rate_drops,
         fw.active_bans as u64, fw.threshold as u64, fw.window_ticks, fw.ban_ticks,
-    ], crate::seccomp::telemetry_counts())
+    ], crate::seccomp::telemetry_counts(), audio)
 }
 
 #[cfg(test)]

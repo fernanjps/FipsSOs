@@ -27,6 +27,10 @@ v1011_host_san:
 	$(BUILD_DIR)/test_v1011_rust --test-threads=1
 	$(CC) -std=c11 -D_DEFAULT_SOURCE $(V103_SAN) test_v1011_host.c -o $(BUILD_DIR)/test_v1011_http
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1011_http
+v1012_host_san:
+	mkdir -p $(BUILD_DIR)
+	rustc --edition=2021 -D warnings --test test_v1012_host.rs -o $(BUILD_DIR)/test_v1012_rust
+	$(BUILD_DIR)/test_v1012_rust --test-threads=1
 v103_host_san:
 	mkdir -p $(BUILD_DIR)
 	$(CC) -std=c11 -D_DEFAULT_SOURCE $(V103_SAN) -c test_v103_pcm.c -o build/v103_pcm.o

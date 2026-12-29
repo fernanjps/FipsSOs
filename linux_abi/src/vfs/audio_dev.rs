@@ -49,16 +49,26 @@ pub fn hda_hwmon_summary() -> alloc::string::String {
     let state = hda_status_label();
     let (vol, muted) = ostd::bus::intel_hda::mixer_state();
     alloc::format!(
-        "{} (48000Hz S16LE 2ch, vol={}%, mute={}, DAC={}, PinOut={}, frames={}, LPIB={}) MSI_IRQs={} DMA_Bytes={} OSD0_Starts={} OSD0_Resets={} OSD0_Writes={} OSD0_RUN={}",
+        "{} (48000Hz S16LE 2ch, vol={}%, mute={}, DAC={}(gain={}), PinOut={}(gain={},eapd={}), VolKnob={}, frames={}, LPIB={}) MSI_IRQs={} DMA_Bytes={} Written_Bytes={} Active_Streams={} OSD0_Starts={} OSD0_Resets={} OSD0_Writes={} OSD0_RUN={}",
         state,
         vol,
         if muted { "ON" } else { "OFF" },
         info.dac_nid,
+        info.dac_gain,
         info.pin_nid,
+        info.pin_gain,
+        u8::from(info.eapd_enabled),
+        info.vol_knob_nid,
         info.frames_played,
         info.last_lpib,
-        ostd::bus::intel_hda::msi_irq_count(), info.frames_played.saturating_mul(4),
-        info.streams_played, info.output_resets, info.output_writes, u8::from(info.output_running)
+        ostd::bus::intel_hda::msi_irq_count(),
+        info.frames_played.saturating_mul(4),
+        info.dma_bytes_written,
+        info.active_streams,
+        info.streams_played,
+        info.output_resets,
+        info.output_writes,
+        u8::from(info.output_running)
     )
 }
 

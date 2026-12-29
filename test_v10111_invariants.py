@@ -21,9 +21,12 @@ CHECK = r"""
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -91,6 +94,101 @@ static int shared_vm(void) {
     return 0;
 }
 
+typedef struct {
+    int epfd;
+    int crasher;
+    _Atomic int *ready;
+    unsigned char *shared;
+} CrashArg;
+
+static int crash_worker(void *raw) {
+    CrashArg *a = raw;
+    atomic_fetch_add(a->ready, 1);
+    if (a->crasher) {
+        while (atomic_load(a->ready) < 6) sched_yield();
+        *(volatile unsigned long *)0 = 0x20UL;
+        _exit(99);
+    }
+    struct epoll_event evs[4];
+    for (int i = 0; i < 4000; ++i) {
+        a->shared[(i * 64) & 0xFFFF] = (unsigned char)i;
+        (void)epoll_wait(a->epfd, evs, 4, 1);
+        sched_yield();
+    }
+    return 0;
+}
+
+static void run_crashing_child(int hold_pipe_w, int hold_sock) {
+    unsigned char *shared = mmap(NULL, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    unsigned char *stacks = mmap(NULL, 6 * 16384, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED || stacks == MAP_FAILED) _exit(10);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR2);
+    int sfd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    int epfd = epoll_create1(EPOLL_CLOEXEC);
+    int ip[2];
+    if (sfd < 0 || epfd < 0 || pipe(ip) < 0) _exit(11);
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = sfd };
+    (void)epoll_ctl(epfd, EPOLL_CTL_ADD, sfd, &ev);
+    ev.data.fd = ip[0];
+    (void)epoll_ctl(epfd, EPOLL_CTL_ADD, ip[0], &ev);
+    (void)hold_pipe_w;
+    (void)hold_sock;
+    static _Atomic int grp_ready;
+    static CrashArg args[6];
+    atomic_store(&grp_ready, 0);
+    int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    for (int t = 0; t < 6; ++t) {
+        args[t] = (CrashArg){ .epfd = epfd, .crasher = (t == 5), .ready = &grp_ready, .shared = shared };
+        if (clone(crash_worker, stacks + (t + 1) * 16384, flags, &args[t]) < 0) _exit(12);
+    }
+    struct epoll_event evs[4];
+    for (;;) {
+        (void)epoll_wait(epfd, evs, 4, 2);
+        sched_yield();
+    }
+}
+
+static int smp_sigsegv_stress(void) {
+    for (int round = 0; round < 2; ++round) {
+        pid_t kids[4];
+        int pipes[4][2], socks[4][2];
+        for (int i = 0; i < 4; ++i) {
+            CHECK(pipe(pipes[i]) == 0);
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, socks[i]) == 0);
+            pid_t pid = fork();
+            CHECK(pid >= 0);
+            if (!pid) {
+                for (int j = 0; j <= i; ++j) {
+                    close(pipes[j][0]);
+                    close(socks[j][0]);
+                }
+                run_crashing_child(pipes[i][1], socks[i][1]);
+                _exit(98);
+            }
+            close(pipes[i][1]);
+            close(socks[i][1]);
+            kids[i] = pid;
+        }
+        for (int i = 0; i < 4; ++i) {
+            char b = 0;
+            ssize_t r;
+            do { r = read(pipes[i][0], &b, 1); } while (r == -1 && errno == EINTR);
+            CHECK(r == 0);
+            do { r = read(socks[i][0], &b, 1); } while (r == -1 && errno == EINTR);
+            CHECK(r == 0);
+            close(pipes[i][0]);
+            close(socks[i][0]);
+            int st = 0;
+            pid_t w;
+            do { w = waitpid(kids[i], &st, 0); } while (w == -1 && errno == EINTR);
+            CHECK(w == kids[i] && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+        }
+    }
+    return 0;
+}
+
 static int pty_check(void) {
     CHECK(setsid() >= 0);
     CHECK(signal(SIGHUP, SIG_IGN) != SIG_ERR);
@@ -148,6 +246,24 @@ int main(void) {
     puts("PIPE_SIGNALS_OK");
     CHECK(!shared_vm());
     puts("WX_SMP_OK");
+    CHECK(!smp_sigsegv_stress());
+    puts("SMP_SIGSEGV_STRESS_OK");
+    const char *host_audio[] = {
+        "/dev/audio",
+        "/mnt/ext2/containers/alpine_firefox-rootfs/dev/audio",
+    };
+    for (size_t i = 0; i < 2; ++i) {
+        fd = open(host_audio[i], O_RDWR | O_NOCTTY);
+        CHECK(fd >= 0);
+        unsigned char dsp_st[32];
+        int irc = ioctl(fd, 0xC0105010UL, dsp_st);
+        CHECK(irc == 0 || errno == ENODEV);
+        CHECK(!close(fd));
+    }
+    CHECK(open("/mnt/ext2/containers/alpine_firefox-rootfs/dev/audio/../etc/passwd", O_CREAT | O_WRONLY, 0644) == -1
+          && (errno == EROFS || errno == ENOENT || errno == ENOTDIR));
+    RO(open("/mnt/ext2/containers/alpine_firefox-rootfs/dev/audio-extra", O_CREAT | O_WRONLY, 0644));
+    puts("AUDIO_LIVE_RO_OK");
     CHECK(!unshare(CLONE_NEWUSER | CLONE_NEWUTS));
     CHECK(!sethostname("inner", 5));
     CHECK(!unshare(CLONE_NEWUSER));
@@ -182,7 +298,7 @@ int main(void) {
     CHECK(child >= 0);
     if (!child) _exit(pty_check());
     CHECK(waitpid(child, &status, 0) == child && status == 0);
-    const char *ram[] = {"/dev/null", "/dev//zero", "/dev/urandom", "/proc/self/comm"};
+    const char *ram[] = {"/dev/null", "/dev//zero", "/dev/urandom", "/dev/audio", "/proc/self/comm"};
     for (size_t i = 0; i < sizeof ram / sizeof *ram; ++i) {
         fd = open(ram[i], O_WRONLY | O_NOCTTY);
         if (fd < 0) printf("RAM path failed %s\n", ram[i]);
@@ -191,7 +307,9 @@ int main(void) {
         CHECK(!close(fd));
     }
     RO(open("/dev/null-extra", O_CREAT | O_WRONLY, 0644));
+    RO(open("/dev/audio-extra", O_CREAT | O_WRONLY, 0644));
     CHECK(open("/dev/null/../etc/passwd", O_CREAT | O_WRONLY, 0644) == -1);
+    CHECK(open("/dev/audio/../etc/passwd", O_CREAT | O_WRONLY, 0644) == -1);
     CHECK(open("/proc/self/../../root/x", O_CREAT | O_WRONLY, 0644) == -1);
     puts("RAM_OVERLAYS_OK");
     puts("V10111_INVARIANTS_OK");
@@ -203,20 +321,31 @@ int main(void) {
 def exercise(q):
     assert base.wait_for_serial("fipsos:/#", timeout=90)[0]
     assert "BOOT_MODE=LIVE" in base.read_serial()
-    cli.run_cli_cmd(q, "uname -a", "10.11.1-FipSOs")
+    cli.run_cli_cmd(q, "uname -a", "10.12.0-FipSOs")
     assert len(re.findall(r"processor\s*:", cli.run_cli_cmd(q, "cat /proc/cpuinfo"))) == 4
     submit(q, ["echo /bin/fips_f", ("tab",), ("tab",)], "/bin/fips_firefox")
     submit(q, ["echo /bin/fips_f", ("tab",), ("tab",), ("tab",)], "/bin/fips_fetch.elf")
     assert_quarantine_zero(q, "boot")
     start = cli.parse_used_frames(q)
     log = cli.run_cli_cmd(q, "/mnt/ext2/livecheck")
-    for marker in ("LIVE_PATHS_OK", "PIPE_SIGNALS_OK", "WX_SMP_OK", "TSYNC_INHERIT_OK", "RAM_OVERLAYS_OK", "V10111_INVARIANTS_OK"):
+    for marker in (
+        "LIVE_PATHS_OK",
+        "PIPE_SIGNALS_OK",
+        "WX_SMP_OK",
+        "SMP_SIGSEGV_STRESS_OK",
+        "AUDIO_LIVE_RO_OK",
+        "TSYNC_INHERIT_OK",
+        "RAM_OVERLAYS_OK",
+        "V10111_INVARIANTS_OK",
+    ):
         assert marker in log, log[-1400:]
         print("[PASS]", marker)
     audit = cli.run_cli_cmd(q, "/bin/fips_sec_audit")
     assert "Live RO Policy : ACTIVE" in audit and "W^X Enforcement : STRICT" in audit, audit[-1000:]
     assert "crash table unavailable" not in audit
-    cli.run_cli_cmd(q, "/bin/fips_sec_audit --crashes", "Process Crash Diagnostics")
+    crashes_out = cli.run_cli_cmd(q, "/bin/fips_sec_audit --crashes", "Process Crash Diagnostics")
+    m_tot = re.search(r"total=(\d+)", crashes_out)
+    assert m_tot and int(m_tot.group(1)) >= 8 and "PF_UNMAPPED" in crashes_out, crashes_out[-800:]
     no_internal_writes(q)
     assert_quarantine_zero(q, "final")
     delta = cli.parse_used_frames(q) - start

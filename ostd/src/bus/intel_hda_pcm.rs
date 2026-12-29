@@ -152,6 +152,7 @@ unsafe fn run_capture_dma(
     }
 
     mmio_w8(mmio, sd_base + SD_OFF_STS, 0x1C); // Clear BCIS/FIFOE/DESE
+    mmio_w32(mmio, sd_base + SD_OFF_CTL, stream_tag << 20);
     mmio_w32(mmio, sd_base + SD_OFF_CBL, cbl_len);
     mmio_w16(mmio, sd_base + SD_OFF_LVI, 1);
     mmio_w16(mmio, sd_base + SD_OFF_FMT, FMT_48KHZ_16BIT_2CH);
@@ -255,6 +256,7 @@ impl HdaOutput {
                 s.bdl_dma.write_bytes(i * 16, &bytes).map_err(|_| -5i64)?;
             }
             mmio_w8(mmio, sd + SD_OFF_STS, 0x1c);
+            mmio_w32(mmio, sd + SD_OFF_CTL, s.stream_tag << 20);
             mmio_w32(mmio, sd + SD_OFF_CBL, RING_BYTES as u32);
             mmio_w16(mmio, sd + SD_OFF_LVI, (PERIODS - 1) as u16);
             mmio_w16(mmio, sd + SD_OFF_FMT, FMT_48KHZ_16BIT_2CH);
@@ -376,6 +378,7 @@ impl HdaOutput {
             info.output_running = true;
         }
         info.output_writes = info.output_writes.saturating_add(1);
+        info.dma_bytes_written = info.dma_bytes_written.saturating_add(chunk.len() as u64);
         Ok(())
     }
 }

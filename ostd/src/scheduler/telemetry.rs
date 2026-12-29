@@ -44,7 +44,27 @@ pub(crate) fn mark_slot_reclaimed_external(slot: u64) {
     if slot >= 2 {
         if let Some((word, bit)) = slot_word_and_bit(slot) {
             RECLAIMED_SLOTS_MASK[word].fetch_or(bit, Ordering::AcqRel);
+            super::reap::set_deferred_reap_pending(true);
         }
+    }
+}
+
+/// Atomically pins `slot` in `CLEANING_SLOTS` while unlocked terminal pipe teardown runs,
+/// preventing concurrent slot reuse or racing `reclaim_dead_process_fds` on the same slot.
+#[inline]
+pub(crate) fn try_claim_slot_cleaning(slot: u64) -> bool {
+    let Some((word, bit)) = slot_word_and_bit(slot) else {
+        return false;
+    };
+    (CLEANING_SLOTS[word].fetch_or(bit, Ordering::AcqRel) & bit) == 0
+}
+
+/// Releases the `CLEANING_SLOTS` pin after unlocked terminal pipe teardown completes.
+#[inline]
+pub(crate) fn release_slot_cleaning(slot: u64) {
+    if let Some((word, bit)) = slot_word_and_bit(slot) {
+        CLEANING_SLOTS[word].fetch_and(!bit, Ordering::Release);
+        super::reap::set_deferred_reap_pending(true);
     }
 }
 

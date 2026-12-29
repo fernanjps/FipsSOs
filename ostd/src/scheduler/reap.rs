@@ -232,6 +232,7 @@ pub fn de_thread_for_exec(tgid: u64, except_slot: u64) {
             // in turn when it takes the fatal-signal path.
             entry.is_thread = true;
             super::slots::IS_THREAD_FLAGS[entry.slot as usize].store(true, Ordering::Release);
+            super::slots::DE_THREAD_VICTIM_FLAGS[entry.slot as usize].store(true, Ordering::Release);
             entry.auto_reap = true;
             if let Some(sleep) = entry.sleep.as_mut() {
                 sleep.deadline = 0;

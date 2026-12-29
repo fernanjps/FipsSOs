@@ -60,6 +60,13 @@ pub(super) fn proc_path<'a>(path: &'a str, root: &str) -> Option<&'a str> {
         .find(|&p| p == "/proc" || p.starts_with("/proc/"))
 }
 
+/// Matches `/dev/audio` and confined container overlays (`/mnt/ext2/containers/<name>/dev/audio`
+/// or `<root>/dev/audio`) strictly after `.`/`..` normalization so traversal into `ext2` is never exempted.
+pub fn is_virtual_audio_path(raw_path: &str, root: &str) -> bool {
+    let norm = normalize_path(raw_path);
+    norm == "/dev/audio" || guest_path(&norm, root) == "/dev/audio"
+}
+
 pub(super) fn internal_fat(path: &str) -> bool {
     matches!(path, "/mnt/fat0" | "/mnt/nvme0")
         || path.starts_with("/mnt/fat0/") || path.starts_with("/mnt/nvme0/")

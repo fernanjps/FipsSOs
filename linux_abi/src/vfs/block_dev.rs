@@ -86,6 +86,7 @@ pub fn resolve_block_device(path: &str) -> Option<BlockDeviceId> {
 pub fn is_path_live_ro(path: &str) -> bool {
     let norm = super::dir::normalize_path(path);
     if super::ext2_io::is_any_virtual_char_dev(&norm)
+        || super::ext2_io::is_virtual_audio(&norm)
         || super::procfs_task::is_writable_proc_file(&norm)
         || super::pty::is_ptmx_path(&norm)
         || super::pty::is_active_pts_path(&norm)

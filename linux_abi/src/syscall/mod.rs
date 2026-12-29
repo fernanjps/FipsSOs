@@ -238,6 +238,9 @@ fn drain_layer12_deferred_reap() {
     if ostd::mm::vm_space::take_retired_vm_notification() {
         crate::vfs::page_cache::reclaim_private();
     }
+    if ostd::scheduler::has_reclaimed_slots() {
+        fs::reclaim_dead_process_fds();
+    }
     crate::ext2::drain_deferred_open_inodes();
     crate::vfs::page_cache::drain_deferred_cleanups();
     crate::container_lifecycle::drain_deferred_container_exits();

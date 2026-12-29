@@ -113,18 +113,18 @@ fn build_phdr(
 }
 
 #[test]
-fn slot_bitset_256_covers_all_four_words_and_ignores_oob() {
-    assert_eq!(MAX_PROCESS_SLOTS, 256);
+fn slot_bitset_512_covers_all_eight_words_and_ignores_oob() {
+    assert_eq!(MAX_PROCESS_SLOTS, 512);
     let bs = AtomicSlotBitset::new();
     assert!(slot_bitset_is_empty(&bs.take_all()));
     assert!(!bs.any());
 
-    let targets = [0usize, 1, 31, 32, 63, 64, 65, 127, 128, 191, 192, 254, 255];
+    let targets = [0usize, 1, 31, 32, 63, 64, 65, 127, 128, 191, 192, 254, 255, 256, 383, 510, 511];
     for &s in &targets {
         bs.set(s);
     }
     // Out-of-bounds slots must be ignored cleanly without panicking.
-    bs.set(256);
+    bs.set(512);
     bs.set(1024);
     bs.clear(65);
     assert!(bs.any());
@@ -132,7 +132,7 @@ fn slot_bitset_256_covers_all_four_words_and_ignores_oob() {
     let taken = bs.take_all();
     assert!(!bs.any());
 
-    for s in 0..260 {
+    for s in 0..520 {
         let expected = targets.contains(&s) && s != 65;
         assert_eq!(slot_bitset_contains(&taken, s as u64), expected, "slot={}", s);
     }

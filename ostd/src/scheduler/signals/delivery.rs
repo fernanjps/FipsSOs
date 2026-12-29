@@ -67,12 +67,16 @@ fn deliver_to_table_index(
         return Ok(());
     }
     if fatal_now {
+        let target_pid = table[i].pid;
         set_fatal_signal(target_slot, sig as u8);
         table[i].pending_signals |= bit;
         if let Some(ref mut sl) = table[i].sleep {
             sl.deadline = 0;
         }
         drop(table);
+        if target_pid != 0 {
+            scheduler::reap::terminate_thread_group_peers(target_pid, target_slot, sig as i32);
+        }
         scheduler::futex::cancel_waiters_for_signal(target_slot, tid);
         scheduler::kick_one_idle_cpu();
         return Ok(());

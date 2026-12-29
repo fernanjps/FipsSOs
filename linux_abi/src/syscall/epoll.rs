@@ -343,7 +343,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
             .entries
             .iter()
             .filter(|(_, entry)| entry.armed)
-            .map(|(&key, entry)| (key, entry.revision))
+            .map(|(&key, entry)| (key, entry.revision, entry.events, entry.file.clone()))
             .collect();
         let cur = if snap.is_empty() {
             0
@@ -362,18 +362,40 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
     let mut next_cursor = start_cursor;
     let mut earliest_timer_ns: Option<u64> = None;
     let mut needs_polling = false;
-    for (index, (key @ (fd, desc_id, source), revision)) in snapshot.into_iter().enumerate() {
-        needs_polling |= matches!(source, WatchSource::Descriptor | WatchSource::Socket(_) | WatchSource::Input(_));
-        let probed_opt = match source {
-            WatchSource::Descriptor => poll_fd_checked(slot, fd, Some(desc_id), 0),
-            WatchSource::Socket(sid) => Some(ostd::net::socket_poll_readiness_cached(sid)),
-            WatchSource::EventFd(_)
-            | WatchSource::TimerFd(_)
-            | WatchSource::SignalFd(_)
-            | WatchSource::Inotify(_)
-            | WatchSource::Input(_) => Some((0, [0, 0])),
+    for (index, (key @ (fd, desc_id, source), revision, snap_events, file_opt)) in
+        snapshot.into_iter().enumerate()
+    {
+        needs_polling |= matches!(
+            source,
+            WatchSource::Descriptor | WatchSource::Socket(_) | WatchSource::Input(_)
+        );
+        // Probe all backends (including SignalFd -> SCHEDULER_LOCK) strictly OUTSIDE
+        // EPOLL_INSTANCES so concurrent process exit cannot AB-BA deadlock on SMP.
+        let probed_opt = if let Some(ref file) = file_opt {
+            match file.readiness(slot) {
+                Some(r) => {
+                    if r.0 == 0 && (snap_events & POLLIN) != 0 {
+                        if let Some(t_ns) = file.next_timer_deadline_ns() {
+                            earliest_timer_ns =
+                                Some(earliest_timer_ns.map_or(t_ns, |cur| cur.min(t_ns)));
+                        }
+                    }
+                    Some(r)
+                }
+                None => None,
+            }
+        } else {
+            match source {
+                WatchSource::Descriptor => poll_fd_checked(slot, fd, Some(desc_id), 0),
+                WatchSource::Socket(sid) => Some(ostd::net::socket_poll_readiness_cached(sid)),
+                WatchSource::EventFd(_)
+                | WatchSource::TimerFd(_)
+                | WatchSource::SignalFd(_)
+                | WatchSource::Inotify(_)
+                | WatchSource::Input(_) => None,
+            }
         };
-        let Some((raw_probed, epochs_probed)) = probed_opt else {
+        let Some((raw, epochs)) = probed_opt else {
             stale_keys.push(key);
             continue;
         };
@@ -387,19 +409,6 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
         if !entry.armed || entry.revision != revision {
             continue;
         }
-        let (raw, epochs) = if let Some(file) = &entry.file {
-            let Some(readiness) = file.readiness(slot) else {
-                continue;
-            };
-            if readiness.0 == 0 && entry.events & POLLIN != 0 {
-                if let Some(t_ns) = file.next_timer_deadline_ns() {
-                    earliest_timer_ns = Some(earliest_timer_ns.map_or(t_ns, |cur| cur.min(t_ns)));
-                }
-            }
-            readiness
-        } else {
-            (raw_probed, epochs_probed)
-        };
         let matched = if raw & POLLNVAL != 0 {
             POLLERR
         } else {

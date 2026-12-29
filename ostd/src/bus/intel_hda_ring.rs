@@ -22,6 +22,12 @@ impl Drop for PlaybackSession {
     }
 }
 
+/// Returns the number of currently open active PCM playback sessions.
+#[inline]
+pub fn active_player_count() -> u32 {
+    ACTIVE_PLAYERS.load(Ordering::Acquire) as u32
+}
+
 pub const PERIOD_BYTES: usize = 4096;
 pub const PERIODS: usize = 8;
 pub const RING_BYTES: usize = PERIODS * PERIOD_BYTES;
