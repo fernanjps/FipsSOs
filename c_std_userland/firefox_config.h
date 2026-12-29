@@ -11,6 +11,7 @@
 #define FIPS_FF_USB_MOUNT "/mnt/usb0"
 #define FIPS_FF_USB_PROFILE "/mnt/usb0/fipsos_firefox_profile"
 #define FIPS_FF_USB_DOWNLOADS "/mnt/usb0/Downloads"
+#define FIPS_FF_JS_CAP 4096
 #define FIPS_FF_DEFAULT_URL "about:blank"
 
 enum firefox_profile_mode {
@@ -36,6 +37,7 @@ struct firefox_config {
     char url[256];
 };
 
+int firefox_usb_mount_line(const char *line);
 int firefox_safe_token(const char *s, size_t max_len);
 int firefox_validate_profile_path(const char *raw, char *norm, size_t cap);
 int firefox_is_protected_internal_path(const char *norm);

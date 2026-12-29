@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Bounded zero-heap 5-tuple outbound IPv4 connection tracking table (`ostd::net::firewall`).
 //!
-//! Sized to 512 entries (~12 KiB static `.bss`, zero heap allocations) for multi-CDN web
-//! streaming and concurrent browser sessions with deterministic TTL expiration and FIFO-oldest
+//! Sized to 512 entries (~16 KiB static `.bss`, zero heap allocations) for multi-CDN web
+//! streaming and concurrent browser sessions with deterministic TTL expiration and LRU
 //! eviction under burst saturation.
 
 pub const MAX_CONNTRACK_ENTRIES: usize = 512;
@@ -30,6 +30,7 @@ struct ConntrackEntry {
     remote_ip: [u8; 4],
     remote_port: u16,
     last_tick: u64,
+    touch: u64,
 }
 
 impl ConntrackEntry {
@@ -42,6 +43,7 @@ impl ConntrackEntry {
             remote_ip: [0; 4],
             remote_port: 0,
             last_tick: 0,
+            touch: 0,
         }
     }
 }
@@ -49,6 +51,7 @@ impl ConntrackEntry {
 pub struct ConntrackTable {
     entries: [ConntrackEntry; MAX_CONNTRACK_ENTRIES],
     next: usize,
+    serial: u64,
 }
 
 impl ConntrackTable {
@@ -56,6 +59,7 @@ impl ConntrackTable {
         Self {
             entries: [ConntrackEntry::empty(); MAX_CONNTRACK_ENTRIES],
             next: 0,
+            serial: 0,
         }
     }
 
@@ -64,6 +68,7 @@ impl ConntrackTable {
             *entry = ConntrackEntry::empty();
         }
         self.next = 0;
+        self.serial = 0;
     }
 
     pub fn active_count(&self, now: u64) -> usize {
@@ -75,7 +80,7 @@ impl ConntrackTable {
 
     /// Tracks or refreshes an outbound 5-tuple flow. Reuses inactive or TTL-expired slots
     /// first; when completely saturated, deterministically evicts the oldest active entry
-    /// (rotating ties via `self.next` when bursts arrive within one timer tick).
+    /// (use access order for ties, including refreshes within the same tick).
     pub fn track(
         &mut self,
         ip_proto: u8,
@@ -91,7 +96,8 @@ impl ConntrackTable {
         let start = self.next % MAX_CONNTRACK_ENTRIES;
         let mut empty_or_expired: Option<usize> = None;
         let mut oldest_idx = start;
-        let mut oldest_age = 0u64;
+        let mut oldest_age = (0, 0);
+        self.serial = self.serial.wrapping_add(1);
 
         for step in 0..MAX_CONNTRACK_ENTRIES {
             let idx = (start + step) % MAX_CONNTRACK_ENTRIES;
@@ -104,6 +110,7 @@ impl ConntrackTable {
                 && e.remote_port == remote_port
             {
                 e.last_tick = now;
+                e.touch = self.serial;
                 return true;
             }
             let age = now.wrapping_sub(e.last_tick);
@@ -111,9 +118,12 @@ impl ConntrackTable {
                 if empty_or_expired.is_none() {
                     empty_or_expired = Some(idx);
                 }
-            } else if age > oldest_age {
-                oldest_age = age;
-                oldest_idx = idx;
+            } else {
+                let rank = (age, self.serial.wrapping_sub(e.touch));
+                if rank > oldest_age {
+                    oldest_age = rank;
+                    oldest_idx = idx;
+                }
             }
         }
 
@@ -127,6 +137,7 @@ impl ConntrackTable {
             remote_ip,
             remote_port,
             last_tick: now,
+            touch: self.serial,
         };
         true
     }
@@ -155,7 +166,9 @@ impl ConntrackTable {
                 && e.remote_port == src_port
                 && e.local_port == dst_port
             {
+                self.serial = self.serial.wrapping_add(1);
                 e.last_tick = now;
+                e.touch = self.serial;
                 return true;
             }
         }

@@ -323,13 +323,11 @@ pub(super) fn unlink_resolved(resolved: &str) -> i64 {
         && resolved != "/mnt/usb0"
     {
         let _io = crate::vfs::page_cache::lock_fat_io();
+        let victim = crate::fat32::open::path_id(resolved);
         if let Err(e) = crate::fat32::unlink(resolved) {
-            if e.contains("Es un directorio") {
-                return -21i64; // -EISDIR
-            }
-            return -2i64; // -ENOENT
+            return crate::vfs::fat32_io::map_fat32_err(e);
         }
-        crate::vfs::page_cache::invalidate_fat_path(resolved);
+        if let Some((dev, ino)) = victim { crate::vfs::page_cache::invalidate_private(dev, ino); }
         return 0;
     }
     let mut vfs = GLOBAL_VFS.lock();

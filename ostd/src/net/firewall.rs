@@ -542,6 +542,9 @@ fn established_lookup_never_nests_firewall_guards() {
             assert!(LIMITER.try_lock().is_some());
             true
         });
-    reset_rules();
     assert!(ok);
+    // A second reply must hit the repopulated table without another TCP lookup.
+    assert!(evaluate_packet_inner(IPPROTO_TCP, [10, 0, 2, 2], [10, 0, 2, 15],
+        Some(443), Some(49152), false, true, || panic!("tuple not restored")));
+    reset_rules();
 }

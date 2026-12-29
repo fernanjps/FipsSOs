@@ -112,7 +112,15 @@ pub(super) fn write_linux_stat(statbuf_addr: u64, m: StatMeta) -> i64 {
     0
 }
 
-pub(super) fn node_stat_fields(node: &crate::vfs::VfsDeviceNode, _fd: u64) -> StatMeta {
+fn node_stat_fields(node: &crate::vfs::VfsDeviceNode) -> Result<StatMeta, i64> {
+    if let Some(file) = &node.fat_file {
+        let (size, linked) = file.stat().map_err(crate::vfs::fat32_io::map_fat32_err)?;
+        return Ok(StatMeta::basic(DEV_FAT0 + file.idx as u64, 0o100755, size as i64, file.ino, 0, linked.into()));
+    }
+    Ok(other_node_stat(node))
+}
+
+fn other_node_stat(node: &crate::vfs::VfsDeviceNode) -> StatMeta {
     if let Some(ep) = node.pty {
         let (mode, rdev, dev) = if ep.is_master {
             (0o020666, (5u64 << 8) | 2, DEV_DEVFS)
@@ -202,7 +210,7 @@ pub fn sys_fstat(fd: u64, statbuf_addr: u64) -> i64 {
         if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
             return e;
         }
-        return write_linux_stat(statbuf_addr, node_stat_fields(&node, fd));
+        return node_stat_fields(&node).map_or_else(|e| e, |m| write_linux_stat(statbuf_addr, m));
     }
 
     -9 // -EBADF
@@ -225,7 +233,7 @@ pub(super) fn query_stat_fields(
             let fd = dirfd as u64;
             let node = get_process_node(ostd::scheduler::active_slot(), fd).ok_or(-9i64)?;
             super::sandbox::check_read_fd_sandbox(&node)?;
-            return Ok(node_stat_fields(&node, fd));
+            return node_stat_fields(&node);
         }
     }
     let raw_path = if raw_path.is_empty() { String::from(".") } else { raw_path };
@@ -268,7 +276,7 @@ pub(super) fn query_stat_resolved(resolved: &str, follow_final: bool) -> Result<
         if let Some(node) = crate::vfs::procfs_pid::proc_fd(resolved) {
             if node.unix_sock_id.is_some() || node.socket_id.is_some() {
                 super::sandbox::check_read_fd_sandbox(&node)?;
-                return Ok(node_stat_fields(&node, 0));
+                return node_stat_fields(&node);
             }
         }
     }

@@ -246,6 +246,7 @@ pub fn unmount_device(dev: BlockDeviceId) {
     for (idx, slot) in vols.iter_mut().enumerate() {
         if slot.as_ref().is_some_and(|v| v.partition.dev == dev) {
             crate::vfs::page_cache::clear_private_device(2 + idx as u32);
+            super::open::unmount(idx);
             *slot = None;
         }
     }

@@ -22,7 +22,7 @@ pub fn sys_statfs(path_user_addr: u64, buf_addr: u64) -> i64 {
     if crate::fat32::is_fat32_path(&resolved) && !crate::fat32::is_volume_mounted_for_path(&resolved) {
         return -2; // -ENOENT: unmounted FAT32 target (e.g. absent /mnt/usb0)
     }
-    fill_statfs(&resolved, buf_addr)
+    fill_statfs(&resolved, buf_addr, None)
 }
 
 /// Linux `sys_fstatfs` (syscall 138): gets filesystem statistics for an open descriptor.
@@ -32,9 +32,9 @@ pub fn sys_fstatfs(fd: u64, buf_addr: u64) -> i64 {
         return e;
     }
     if node.memfd.is_some() {
-        return fill_statfs("/memfd:", buf_addr);
+        return fill_statfs("/memfd:", buf_addr, None);
     }
-    fill_statfs(&node.path, buf_addr)
+    fill_statfs(&node.path, buf_addr, node.fat_file.as_ref().map(|f| f.epoch))
 }
 
 /// Linux `sys_fsync` / `sys_fdatasync` (74 / 75): flushes open dirty file or block cache to disk.
@@ -85,9 +85,10 @@ pub fn sys_fsync(fd: u64) -> i64 {
 /// Linux `sys_sync` (162): flushes all dirty Page Cache pages and block cache buffers across every physical disk.
 pub fn sys_sync() -> i64 {
     let pages = crate::vfs::page_cache::sync_all_dirty();
+    let fat = crate::fat32::open::reap();
     let ext2 = crate::ext2::flush();
     let caches = ostd::storage::flush_all_caches();
-    if pages.is_ok() && ext2.is_ok() && caches.is_ok() { 0 } else { -5 }
+    if pages.is_ok() && fat.is_ok() && ext2.is_ok() && caches.is_ok() { 0 } else { -5 }
 }
 
 /// Linux `sys_ftruncate` (77): truncates or extends an open writable file descriptor (no 16 MiB cap).
@@ -214,19 +215,14 @@ pub fn sys_fchmod(fd: u64, mode: u64) -> i64 {
     chmod_resolved(&node.path, mode)
 }
 
-/// Linux `sys_fallocate` (syscall 285): preallocates/extends regular files (`memfd`, RAM/tmpfs, `ext2`).
+#[path = "fallocate.rs"]
+mod fallocate;
+
+/// Linux mode 0 allocation extends regular files without shrinking existing data.
 pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
-    if offset < 0 || len <= 0 {
-        return -22; // -EINVAL
-    }
-    if mode != 0 {
-        return -95; // -EOPNOTSUPP
-    }
-    let Some(end_i64) = offset.checked_add(len) else {
-        return -27; // -EFBIG
-    };
-    let Ok(end) = usize::try_from(end_i64) else {
-        return -27;
+    let end = match fallocate::end(mode, offset, len) {
+        Ok(n) => n,
+        Err(e) => return e,
     };
     let slot = ostd::scheduler::active_slot();
     let Some(node) = super::fs::lookup_fd(fd) else {
@@ -247,36 +243,22 @@ pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
     {
         return -19; // -ENODEV
     }
+    if let Err(e) = fallocate::writable(node.status_flags()) { return e; }
     if let Err(e) = crate::vfs::reject_live_ro(&node.path) {
         return e;
     }
     if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) {
         return e;
     }
-    if !matches!(node.status_flags() & 3, 1 | 2) {
-        return -9; // -EBADF (not open for writing)
-    }
     if let Some(ref mfd) = node.memfd {
         return mfd.fallocate(offset as usize, len as usize).map_or_else(|e| e, |()| 0);
     }
     if let Some(ref inode) = node.ext2_inode {
-        let cur = inode.stat().map(|s| s.size as usize).unwrap_or(node.file_size);
-        if end > cur {
-            let _vfs = GLOBAL_VFS.lock();
-            return crate::vfs::ext2_io::truncate_ext2_inode(&node.path, inode, end)
-                .map_or_else(|e| e, |()| 0);
-        }
-        return 0;
+        return crate::vfs::ext2_io::resize_ext2_inode(&node.path, inode, end, true)
+            .map_or_else(|e| e, |()| 0);
     }
-    if crate::fat32::is_fat32_path(&node.path) {
-        let cur = crate::fat32::stat_path(&node.path)
-            .map(|(_, sz)| sz)
-            .unwrap_or(node.file_size);
-        if end > cur {
-            let mut vfs = GLOBAL_VFS.lock();
-            return vfs.truncate_node(&node, end).map_or_else(|e| e, |()| 0);
-        }
-        return 0;
+    if node.fat_file.is_some() {
+        return crate::vfs::fat32_io::resize_node(&node, end, true).map_or_else(|e| e, |()| 0);
     }
     let mut vfs = GLOBAL_VFS.lock();
     let cur = vfs

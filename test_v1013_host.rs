@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! FipSOs v10.13.0 Host Unit Tests:
+//! FipSOs v10.13.1 Host Unit Tests:
 //!   1. Intel HDA `OutputRing`: >1200 consecutive BDL wraparounds (~204 s sustained playback),
 //!      monotonic `delay_frames()`, LPIB backward-jitter rejection, missed full-wrap silence/drain,
 //!      underrun/pause/seek/resume recovery, and 1000 ms wedged-cursor stall detection.
@@ -58,47 +58,18 @@ thread_local! {
     pub static SENT: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
-pub mod sync {
-    use alloc::collections::BTreeMap;
-    use core::ops::{Deref, DerefMut};
-    type Registry = BTreeMap<u64, super::tcp_client::TcpConnection>;
-    thread_local! {
-        static TABLE: super::Cell<Option<Registry>> = const { super::Cell::new(Some(Registry::new())) };
-    }
-    pub struct SpinLock<T>(core::marker::PhantomData<T>);
-    pub struct Guard(Registry);
-    impl SpinLock<Registry> {
-        pub const fn new(empty: Registry) -> Self {
-            assert!(empty.is_empty());
-            core::mem::forget(empty);
-            Self(core::marker::PhantomData)
-        }
-        pub fn lock(&self) -> Guard {
-            self.try_lock().expect("recursive registry lock")
-        }
-        pub fn try_lock(&self) -> Option<Guard> {
-            TABLE.take().map(Guard)
-        }
-    }
-    impl Deref for Guard {
-        type Target = Registry;
-        fn deref(&self) -> &Registry {
-            &self.0
-        }
-    }
-    impl DerefMut for Guard {
-        fn deref_mut(&mut self) -> &mut Registry {
-            &mut self.0
-        }
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            TABLE.set(Some(core::mem::take(&mut self.0)));
-        }
-    }
-}
+#[path = "test_host_lock.rs"]
+pub mod sync;
+#[allow(dead_code)]
+#[path = "linux_abi/src/syscall/epoll/events.rs"]
+mod events;
+#[path = "linux_abi/src/syscall/fallocate.rs"]
+mod fallocate;
+#[allow(dead_code)]
+mod test_v10131_fat;
 
 pub mod time {
+    pub fn realtime_ns() -> u64 { monotonic_ns() }
     pub fn read_tsc() -> u64 {
         monotonic_ns()
     }
@@ -407,7 +378,7 @@ fn hda_underrun_pause_seek_resume_and_wedged_cursor_stall() {
             break;
         }
     }
-    assert_eq!(stalled_at_ms, Some(1020), "wedged cursor must trip stall after 1000 ms");
+    assert_eq!(stalled_at_ms, Some(1000), "wedged cursor must trip stall after 1000 ms");
     drop(session);
 }
 
@@ -525,4 +496,92 @@ fn tcp_keepalive_recycle_fin_and_rst_signal_eof_and_error() {
     assert_ne!(ev_rst & 0x0010, 0, "expected POLLHUP on peer RST");
     assert_eq!(tcp_io::recv_with_mode(id2, &mut buf, true), Err(-104)); // -ECONNRESET
     tcp_client::close_transport(id2);
+}
+
+#[test]
+fn hda_zero_epoch_exact_period_wrap_and_stall() {
+    let mut r = OutputRing::default();
+    let scale = 192;
+    r.commit_at(r.free(), 0, u64::MAX);
+    assert_eq!(r.free(), 0);
+    assert_eq!(r.delay_frames(), (RING_BYTES - PERIOD_BYTES) / 4);
+    assert_eq!(r.consume_timed(RING_BYTES, 0, scale).consumed, 0);
+    assert_eq!(r.consume_timed(PERIOD_BYTES, 0, scale).consumed, PERIOD_BYTES);
+    assert_eq!(r.consume_timed(0, 0, scale).consumed, 0);
+    assert!(!r.consume_timed(PERIOD_BYTES, RING_BYTES as u64 - 1, scale).full_wrap);
+    r.stop();
+    r.commit_at(4, 0, 1);
+    assert!(r.consume_timed(RING_BYTES, RING_BYTES as u64, scale).full_wrap);
+    assert_eq!(r.delay_frames(), 0);
+    r.commit_at(4, 40_000, 50_000);
+    assert!(r.consume_timed(0, u64::MAX, scale).full_wrap);
+    assert_eq!(r.delay_frames(), 0);
+    r.stop();
+    r.commit_at(4, 0, 1);
+    for tick in (0..1000).step_by(10) {
+        assert!(!r.consume_timed(0, tick, 1).stalled);
+    }
+    assert!(!r.consume_timed(0, 999, 1).stalled);
+    assert!(r.consume_timed(0, 1000, 1).stalled);
+    r.stop();
+    r.commit_at(4, 1000, 1001);
+    for t in [1000, 1, 1100] { assert!(!r.consume_timed(0, t, 1).full_wrap); }
+    assert!(!r.consume_timed(0, u64::MAX, 0).stalled);
+}
+
+#[test]
+fn conntrack_mixed_wrap_same_tick_lru() {
+    let mut ct = ConntrackTable::new();
+    let (local, remote, base) = (current_ipv4(), [1, 1, 1, 1], u64::MAX - 99);
+    for n in 0..512 {
+        assert!(ct.track(if n < 384 { 6 } else { 17 }, local, n, remote, 443, base));
+    }
+    assert!(ct.matches_reply(6, remote, local, 443, 0, base));
+    assert!(ct.track(6, local, 999, remote, 443, base));
+    assert!(ct.matches_reply(6, remote, local, 443, 0, base));
+    assert!(!ct.matches_reply(6, remote, local, 443, 1, base));
+    assert_eq!(ct.active_count(base.wrapping_add(6000)), 512);
+    assert_eq!(ct.active_count(base.wrapping_add(6001)), 384);
+    assert!(ct.track(17, local, 888, remote, 53, base.wrapping_add(6001)));
+    assert_eq!(ct.active_count(base.wrapping_add(6001)), 385);
+    assert_eq!(ct.active_count(base.wrapping_add(30000)), 384);
+    assert_eq!(ct.active_count(base.wrapping_add(30001)), 0);
+}
+
+#[test]
+fn et_reports_fin_with_unread_data_once() {
+    use events::*;
+    let id = accept_cdn_conn(46003);
+    let mask = POLLIN | POLLRDHUP;
+    let seg = |seq, flags, data: &[u8]| {
+        assert!(tcp_client::feed_client_socket(&peer_seg(46003, seq, 5000, flags, data)));
+    };
+    seg(1000, TCP_FLAG_ACK, b"abc");
+    let (before, prev) = tcp_lifecycle::poll_readiness_cached(id);
+    assert_eq!(before & mask, POLLIN);
+    seg(1003, TCP_FLAG_ACK | TCP_FLAG_FIN, b"def");
+    let (ready, now) = tcp_lifecycle::poll_readiness_cached(id);
+    assert_eq!(edge_report(ready & mask, before & mask, now, prev), mask);
+    assert_eq!(edge_report(mask, POLLIN, now, now), mask);
+    assert_eq!(edge_report(ready, ready, now, now), 0);
+    assert_eq!(edge_report(ready, ready, [now[0], now[1]+1], now), POLLIN | POLLOUT);
+    assert_eq!(edge_report(POLLRDHUP, POLLRDHUP, now, prev), 0);
+    let mut buf = [0; 6];
+    assert_eq!(tcp_io::recv_with_mode(id, &mut buf, true), Ok(6));
+    assert_eq!(&buf, b"abcdef");
+    assert_eq!(tcp_io::recv_with_mode(id, &mut buf, true), Ok(0));
+    let (after, next) = tcp_lifecycle::poll_readiness_cached(id);
+    assert_eq!(edge_report(after & mask, ready & mask, next, now), 0);
+    tcp_client::close_transport(id);
+}
+
+#[test]
+fn fallocate_limits_and_access() {
+    assert_eq!(fallocate::end(0, i64::MAX, 1), Err(-27));
+    assert_eq!(fallocate::end(0, -1, 1), Err(-22));
+    assert_eq!(fallocate::end(0, 0, 0), Err(-22));
+    assert_eq!(fallocate::end(1, 0, 1), Err(-95));
+    assert_eq!(fallocate::end(0, 5, 1), Ok(6));
+    for flags in [0, 0x80000, 0x400, 3] { assert_eq!(fallocate::writable(flags), Err(-9)); }
+    for flags in [1, 2, 0x402] { assert!(fallocate::writable(flags).is_ok()); }
 }

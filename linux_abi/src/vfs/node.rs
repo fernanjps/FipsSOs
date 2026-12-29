@@ -20,9 +20,7 @@ fn next_desc_id() -> u64 {
 pub struct VfsDeviceNode {
     pub fd: u64,
     desc_id: u64,
-    pub(super) fat_generation: Option<Arc<AtomicU64>>,
-    pub fat32_vol: Option<u32>,
-    pub fat32_cluster: Option<Arc<core::sync::atomic::AtomicU32>>,
+    pub fat_file: Option<Arc<crate::fat32::OpenFile>>,
     pub path: String,
     pub ram_ino: Option<u64>,
     pub handle: HandleId,
@@ -82,15 +80,6 @@ impl VfsDeviceNode {
             return Err(-101);
         }
         Ok(())
-    }
-
-    pub(super) fn matches_fat_generation(&self, generation: u64) -> bool {
-        self.fat_generation.as_ref().is_none_or(|g| g.load(Ordering::Acquire) == generation)
-    }
-
-    pub(super) fn stale_fat_path(&self) -> bool {
-        self.fat_generation.is_some() && super::page_cache::fat_path_generation(&self.path)
-            .is_none_or(|g| !self.matches_fat_generation(g))
     }
 
     pub fn position(&self) -> usize { self.cursor.load(Ordering::Relaxed) }
@@ -157,9 +146,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
-            fat_generation: None,
-            fat32_vol: None,
-            fat32_cluster: None,
+            fat_file: None,
             path,
             handle,
             file_size,
@@ -194,9 +181,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
-            fat_generation: None,
-            fat32_vol: None,
-            fat32_cluster: None,
+            fat_file: None,
             path,
             handle: HandleId::null(),
             file_size: 0,
@@ -231,9 +216,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
-            fat_generation: None,
-            fat32_vol: None,
-            fat32_cluster: None,
+            fat_file: None,
             path: alloc::format!("socket:[{}]", socket_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -268,9 +251,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
-            fat_generation: None,
-            fat32_vol: None,
-            fat32_cluster: None,
+            fat_file: None,
             path: alloc::format!("anon_inode:[eventpoll:{}]", epoll_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -305,9 +286,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
-            fat_generation: None,
-            fat32_vol: None,
-            fat32_cluster: None,
+            fat_file: None,
             path: alloc::format!("anon_inode:[perf_event:{}]", perf_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -342,9 +321,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
-            fat_generation: None,
-            fat32_vol: None,
-            fat32_cluster: None,
+            fat_file: None,
             path: alloc::format!("unix:[{}]", unix_sock_id),
             handle: HandleId::null(),
             file_size: 0,
@@ -379,9 +356,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
-            fat_generation: None,
-            fat32_vol: None,
-            fat32_cluster: None,
+            fat_file: None,
             path,
             handle: HandleId::null(),
             file_size: 0,
@@ -416,9 +391,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
-            fat_generation: None,
-            fat32_vol: None,
-            fat32_cluster: None,
+            fat_file: None,
             path: String::from(name),
             handle: HandleId::null(),
             file_size: 0,
@@ -453,9 +426,7 @@ impl VfsDeviceNode {
         Self {
             fd,
             desc_id: next_desc_id(),
-            fat_generation: None,
-            fat32_vol: None,
-            fat32_cluster: None,
+            fat_file: None,
             path: alloc::format!("pipe:[{}]", fd),
             handle: HandleId::null(),
             file_size: 0,

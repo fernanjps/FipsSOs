@@ -170,7 +170,19 @@ where
 
 /// Recorre la cadena completa de clústeres comenzando en `start_cluster` en tiempo $O(N)$.
 pub fn collect_chain(vol: &Fat32Volume, start_cluster: u32) -> Result<Vec<u32>, &'static str> {
-    collect_chain_with(start_cluster, vol.total_clusters, |c| read_fat_entry(vol, c))
+    // Keep one sector only for this traversal, under the caller's I/O lock.
+    // Consecutive clusters share 128 FAT entries per 512-byte sector.
+    let mut sector = [0u8; 512];
+    let mut loaded = None;
+    collect_chain_with(start_cluster, vol.total_clusters, |c| {
+        let lba = vol.fat_begin_lba + u64::from(c / 128);
+        if loaded != Some(lba) {
+            read_part_sector(&vol.partition, lba, &mut sector)?;
+            loaded = Some(lba);
+        }
+        let off = (c % 128) as usize * 4;
+        Ok(u32::from_le_bytes([sector[off], sector[off+1], sector[off+2], sector[off+3]]))
+    })
 }
 
 fn find_free_cluster(vol: &Fat32Volume, start_hint: u32) -> Result<u32, &'static str> {
@@ -202,6 +214,35 @@ fn find_free_cluster(vol: &Fat32Volume, start_hint: u32) -> Result<u32, &'static
         }
     }
     Err("Sin espacio libre en tabla FAT32")
+}
+
+/// Prefer the validated FSInfo hint. When it is absent/unknown count data
+/// entries in FAT1, excluding both reserved entries and the sector padding.
+pub fn free_clusters(vol: &Fat32Volume) -> Result<u32, &'static str> {
+    let mut sec = [0u8; 512];
+    if vol.fsinfo_sector != 0 && u64::from(vol.fsinfo_sector) < vol.fat_begin_lba {
+        read_part_sector(&vol.partition, vol.fsinfo_sector.into(), &mut sec)?;
+        let word = |off: usize| u32::from_le_bytes([sec[off], sec[off+1], sec[off+2], sec[off+3]]);
+        if word(0) == 0x4161_5252 && word(484) == 0x6141_7272 && word(508) == 0xAA55_0000
+            && word(488) < vol.total_clusters
+        {
+            return Ok(word(488));
+        }
+    }
+    let mut free = 0;
+    let limit = u64::from(vol.total_clusters) + 2;
+    for sector in 0..limit.div_ceil(128) {
+        read_part_sector(&vol.partition, vol.fat_begin_lba + sector, &mut sec)?;
+        for (i, bytes) in sec.chunks_exact(4).enumerate() {
+            let cluster = sector * 128 + i as u64;
+            if (2..limit).contains(&cluster)
+                && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) & FAT32_MASK == 0
+            {
+                free += 1;
+            }
+        }
+    }
+    Ok(free)
 }
 
 fn update_fsinfo_delta(vol: &Fat32Volume, delta_free: i64, last_alloc: Option<u32>) {

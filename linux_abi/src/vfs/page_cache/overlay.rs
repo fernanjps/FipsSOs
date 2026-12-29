@@ -35,6 +35,16 @@ pub fn overlay_read_ext2(inode: &crate::ext2::OpenInode, offset: usize, dst: &mu
     read_cached(DEV_EXT2, u64::from(inode.number()), Some(0), offset, dst);
 }
 
+pub(in crate::vfs) fn overlay_read_fat(file: &crate::fat32::OpenFile, offset: usize, dst: &mut [u8]) {
+    let (dev, ino) = file.cache_id();
+    read_cached(dev, ino, Some(file.epoch), offset, dst);
+}
+
+pub(in crate::vfs) fn overlay_write_fat(file: &crate::fat32::OpenFile, offset: usize, src: &[u8]) {
+    let (dev, ino) = file.cache_id();
+    write_cached(dev, ino, Some(file.epoch), offset, src);
+}
+
 fn read_cached(
     dev_id: u32,
     inode_id: u64,

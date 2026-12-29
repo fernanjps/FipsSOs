@@ -159,7 +159,7 @@ fn rollback_dir_alloc(vol: &Fat32Volume, orig_tail: u32, newly_allocated: &[u32]
 }
 
 /// Marca borrados (`0xE5`) todos los slots `[start_slot .. start_slot + count)` por clúster en lote.
-fn mark_slots_deleted(
+pub(super) fn mark_slots_deleted(
     vol: &Fat32Volume,
     dir_cluster: u32,
     start_slot: usize,
@@ -174,27 +174,33 @@ fn mark_slots_deleted(
     let first_c = start_slot / slots_per_clus;
     let last_c = ((end_slot - 1) / slots_per_clus).min(chain.len().saturating_sub(1));
 
+    let mut updates = Vec::new();
     for c_idx in first_c..=last_c {
         let clus = chain[c_idx];
-        let mut buf = read_cluster(vol, clus)?;
+        let original = read_cluster(vol, clus)?;
+        let mut buf = original.clone();
         let base = c_idx * slots_per_clus;
-        let lo = start_slot.max(base);
-        let hi = end_slot.min(base + slots_per_clus);
-        for g in lo..hi {
+        for g in start_slot.max(base)..end_slot.min(base + slots_per_clus) {
             buf[(g - base) * 32] = 0xE5;
         }
-        write_cluster(vol, clus, &buf)?;
+        updates.push((clus, original, buf));
+    }
+    for (i, (clus, _, data)) in updates.iter().enumerate() {
+        if let Err(e) = write_cluster(vol, *clus, data) {
+            for (c, before, _) in updates[..=i].iter().rev() {
+                write_cluster(vol, *c, before)?;
+            }
+            return Err(e);
+        }
     }
     Ok(())
 }
 
-fn update_dir_entry_meta(
-    vol: &Fat32Volume,
-    parent_dir: u32,
-    entry: &Fat32Entry,
-    first_cluster: u32,
-    size: u32,
-) -> Result<(), &'static str> {
+// Directory slots do not move on growth. A rename changes the recorded
+// parent and slot under FAT32_IO_LOCK before any subsequent descriptor I/O.
+fn read_entry_slot(vol: &Fat32Volume, parent_dir: u32, entry: &Fat32Entry)
+    -> Result<(u64, usize, [u8; 512]), &'static str>
+{
     let entry_slot = entry.start_slot_idx + entry.slot_count.saturating_sub(1);
     let chain = collect_chain(vol, parent_dir)?;
     let slots_per_clus = (vol.sectors_per_cluster as usize * 512) / 32;
@@ -206,6 +212,31 @@ fn update_dir_entry_meta(
     let off = pos % 512;
     let mut buf = [0; 512];
     read_part_sector(&vol.partition, lba, &mut buf)?;
+    let raw = &buf[off..off + 32];
+    if matches!(raw[0], 0 | 0xe5) || raw[11] & (ATTR_DIRECTORY | super::dir_walk::ATTR_VOLUME_ID) != 0
+        || super::lfn::decode_short_name(&raw[..11]) != entry.short_name
+    {
+        return Err("ESTALE");
+    }
+    Ok((lba, off, buf))
+}
+
+pub(super) fn refresh_entry(vol: &Fat32Volume, dir: u32, entry: &mut Fat32Entry) -> Result<(), &'static str> {
+    let (_, off, buf) = read_entry_slot(vol, dir, entry)?;
+    let r = &buf[off..off + 32];
+    entry.first_cluster = u32::from_le_bytes([r[26], r[27], r[20], r[21]]) & 0x0fff_ffff;
+    entry.size = u32::from_le_bytes([r[28], r[29], r[30], r[31]]);
+    Ok(())
+}
+
+pub(super) fn update_dir_entry_meta(
+    vol: &Fat32Volume,
+    parent_dir: u32,
+    entry: &Fat32Entry,
+    first_cluster: u32,
+    size: u32,
+) -> Result<(), &'static str> {
+    let (lba, off, mut buf) = read_entry_slot(vol, parent_dir, entry)?;
     let (dos_date, dos_time) = current_dos_date_time();
     let hi = (((first_cluster & 0x0FFF_FFFF) >> 16) as u16).to_le_bytes();
     let lo = ((first_cluster & 0xFFFF) as u16).to_le_bytes();
@@ -289,6 +320,13 @@ pub fn write_file_range(
         return Err("Es un directorio");
     }
 
+    write_entry(vol, Some(parent_dir), &entry, offset, src, cap_to_size)
+}
+
+pub(super) fn write_entry(
+    vol: &Fat32Volume, parent_dir: Option<u32>, entry: &Fat32Entry, offset: usize,
+    src: &[u8], cap_to_size: bool,
+) -> Result<(usize, u32, usize), &'static str> {
     let old_size = entry.size as usize;
     let write_len = if cap_to_size {
         old_size.saturating_sub(offset).min(src.len())
@@ -342,7 +380,7 @@ pub fn write_file_range(
                 zero_chain_range(vol, &chain, tail_start, tail_end)?;
             }
         }
-        update_dir_entry_meta(vol, parent_dir, &entry, new_first, new_size as u32)
+        parent_dir.map_or(Ok(()), |dir| update_dir_entry_meta(vol, dir, entry, new_first, new_size as u32))
     })();
 
     if let Err(e) = write_res {
@@ -369,6 +407,13 @@ pub fn truncate_file_size(
     if entry.is_dir {
         return Err("Es un directorio");
     }
+    resize_entry(vol, Some(parent_dir), &entry, new_len)
+}
+
+pub(super) fn resize_entry(
+    vol: &Fat32Volume, parent_dir: Option<u32>, entry: &Fat32Entry, new_len: usize,
+) -> Result<u32, &'static str> {
+    if new_len > u32::MAX as usize { return Err("Tamano excede limite FAT32 de 4 GiB"); }
     let old_size = entry.size as usize;
     if new_len == old_size {
         return Ok(entry.first_cluster);
@@ -378,7 +423,7 @@ pub fn truncate_file_size(
     if new_len < old_size {
         let keep = if new_len == 0 { 0 } else { new_len.div_ceil(bpc) };
         let new_first = if keep == 0 { 0 } else { entry.first_cluster };
-        update_dir_entry_meta(vol, parent_dir, &entry, new_first, new_len as u32)?;
+        parent_dir.map_or(Ok(()), |dir| update_dir_entry_meta(vol, dir, entry, new_first, new_len as u32))?;
         if entry.first_cluster >= 2 {
             truncate_chain(vol, entry.first_cluster, keep)?;
         }
@@ -390,7 +435,7 @@ pub fn truncate_file_size(
     let new_first = chain.first().copied().unwrap_or(0);
     let ext_res = (|| -> Result<(), &'static str> {
         zero_chain_range(vol, &chain, old_size, new_len)?;
-        update_dir_entry_meta(vol, parent_dir, &entry, new_first, new_len as u32)
+        parent_dir.map_or(Ok(()), |dir| update_dir_entry_meta(vol, dir, entry, new_first, new_len as u32))
     })();
     if let Err(e) = ext_res {
         if chain.len() > old_chain_len && new_first >= 2 {

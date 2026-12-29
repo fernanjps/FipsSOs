@@ -185,6 +185,12 @@ pub fn resolve_parent_and_entry(
     vol: &Fat32Volume,
     rel_path: &str,
 ) -> Result<(u32, String, Option<Fat32Entry>), &'static str> {
+    resolve_canonical(vol, rel_path, None)
+}
+
+pub(super) fn resolve_canonical(
+    vol: &Fat32Volume, rel_path: &str, mut canonical: Option<&mut String>,
+) -> Result<(u32, String, Option<Fat32Entry>), &'static str> {
     let trimmed = rel_path.trim_matches('/');
     if trimmed.is_empty() {
         return Ok((
@@ -214,6 +220,10 @@ pub fn resolve_parent_and_entry(
         }
         let (_chain, entries) = list_cluster_entries(vol, cur_dir)?;
         let found = find_entry(&entries, seg).cloned();
+        if let Some(path) = canonical.as_mut() {
+            if !path.is_empty() { path.push('/'); }
+            path.push_str(found.as_ref().map_or(seg, |e| e.name.as_str()));
+        }
         if idx + 1 == parts.len() {
             return Ok((cur_dir, String::from(seg), found));
         }
@@ -244,6 +254,12 @@ pub fn read_file_range(
     if entry.is_dir {
         return Err("Es un directorio");
     }
+    read_entry(vol, &entry, offset, dst)
+}
+
+pub(super) fn read_entry(
+    vol: &Fat32Volume, entry: &Fat32Entry, offset: usize, dst: &mut [u8],
+) -> Result<(usize, u32, usize), &'static str> {
     let file_size = entry.size as usize;
     if dst.is_empty() || offset >= file_size || entry.first_cluster < 2 || entry.first_cluster >= FAT32_EOC_MIN {
         return Ok((0, entry.first_cluster, file_size));

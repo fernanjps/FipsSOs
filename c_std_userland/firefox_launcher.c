@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.13.0 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
+ * FipSOs v10.13.1 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
  * Installs Alpine Firefox + font-dejavu into /mnt/ext2 (never initramfs.tar),
  * writes daily anti-friction policies.json + software-WebRender user.js,
  * persists profile on writable removable USB in Live RO (0 bytes on SATA/NVMe),
@@ -16,10 +16,11 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
-static int write_file_mode(const char *path, const char *buf, size_t len, mode_t mode) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode);
+static int write_at(int parent, const char *path, const char *buf, size_t len, mode_t mode) {
+    int fd = openat(parent, path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) return -1;
     size_t off = 0;
     while (off < len) {
@@ -35,78 +36,75 @@ static int write_file_mode(const char *path, const char *buf, size_t len, mode_t
     return close(fd);
 }
 
-static void mkdir_p_one(const char *path, mode_t mode) {
-    if (mkdir(path, mode) < 0 && errno != EEXIST) {
-        /* best effort; subsequent open will report exact error */
+static int write_file_mode(const char *path, const char *buf, size_t len, mode_t mode) {
+    return write_at(AT_FDCWD, path, buf, len, mode);
+}
+
+/* Bind sources must be real directories all the way down. Never create
+ * a component by following a symlink, even after a racing EEXIST. */
+static int open_dir_chain(const char *path, mode_t mode) {
+    char buf[256], *save = NULL;
+    if (!path || path[0] != '/' || strlen(path) >= sizeof(buf)) { errno = EINVAL; return -1; }
+    strcpy(buf, path);
+    const int flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
+    int fd = open("/", flags);
+    if (fd < 0) return -1;
+    for (char *part = strtok_r(buf, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
+        if (!strcmp(part, ".") || !strcmp(part, "..")) { close(fd); errno = EINVAL; return -1; }
+        int next = openat(fd, part, flags);
+        if (next < 0 && errno == ENOENT && mode) {
+            if (mkdirat(fd, part, mode) == 0 || errno == EEXIST) next = openat(fd, part, flags);
+        }
+        int err = errno;
+        close(fd);
+        if (next < 0) { errno = err; return -1; }
+        fd = next;
     }
+    return fd;
 }
 
 static int ensure_dir_chain(const char *path, mode_t mode) {
-    char buf[128];
-    size_t len = strlen(path);
-    if (len == 0 || len >= sizeof(buf) || path[0] != '/') return -1;
-    memcpy(buf, path, len + 1);
-    for (size_t i = 1; i < len; i++) {
-        if (buf[i] == '/') {
-            buf[i] = '\0';
-            if (mkdir(buf, mode) < 0 && errno != EEXIST) return -1;
-            buf[i] = '/';
-        }
-    }
-    if (mkdir(buf, mode) < 0 && errno != EEXIST) return -1;
-    struct stat st;
-    if (lstat(buf, &st) < 0 || !S_ISDIR(st.st_mode)) return -1;
-    return 0;
+    int fd = open_dir_chain(path, mode);
+    return fd < 0 ? -1 : close(fd);
 }
 
-static int write_policies_into(const char *dist_dir, int include_ini) {
-    char path[256], json[1536], ini[512];
-    if (ensure_dir_chain(dist_dir, 0755) < 0) return -1;
+static int write_policies_into(const char *dist_dir) {
+    char json[1536], ini[512];
     int jlen = firefox_build_policies_json(json, sizeof(json));
-    if (jlen < 0) return -1;
-    snprintf(path, sizeof(path), "%s/policies.json", dist_dir);
-    if (write_file_mode(path, json, (size_t)jlen, 0644) < 0) return -1;
-    if (include_ini) {
-        int ilen = firefox_build_distribution_ini(ini, sizeof(ini));
-        if (ilen < 0) return -1;
-        snprintf(path, sizeof(path), "%s/distribution.ini", dist_dir);
-        if (write_file_mode(path, ini, (size_t)ilen, 0644) < 0) return -1;
-    }
-    return 0;
+    int ilen = firefox_build_distribution_ini(ini, sizeof(ini));
+    if (jlen < 0 || ilen < 0) return -1;
+    int dir = open_dir_chain(dist_dir, 0755);
+    if (dir < 0) return -1;
+    int rc = write_at(dir, "policies.json", json, (size_t)jlen, 0644);
+    if (!rc) rc = write_at(dir, "distribution.ini", ini, (size_t)ilen, 0644);
+    return close(dir) < 0 ? -1 : rc;
+}
+
+static int write_preferences(const char *profile, mode_t mode) {
+    char js[FIPS_FF_JS_CAP];
+    int len = firefox_build_user_js(js, sizeof(js));
+    if (len < 0) return -1;
+    int dir = open_dir_chain(profile, 0700);
+    if (dir < 0) return -1;
+    int rc = write_at(dir, "user.js", js, (size_t)len, mode);
+    return close(dir) < 0 ? -1 : rc;
 }
 
 static int ensure_profile(const char *rootfs) {
-    char p1[200], p2[220], p3[240], p4[256];
-    snprintf(p1, sizeof(p1), "%s/root", rootfs);
-    mkdir_p_one(p1, 0755);
-    snprintf(p2, sizeof(p2), "%s/root/.mozilla", rootfs);
-    mkdir_p_one(p2, 0755);
-    snprintf(p3, sizeof(p3), "%s/root/.mozilla/firefox", rootfs);
-    mkdir_p_one(p3, 0755);
-    snprintf(p4, sizeof(p4), "%s/root/.mozilla/firefox/fipsos.default", rootfs);
-    mkdir_p_one(p4, 0755);
-
-    mkdir_p_one("/mnt/ext2/Downloads", 0755);
-    snprintf(p1, sizeof(p1), "%s/root/Downloads", rootfs);
-    mkdir_p_one(p1, 0755);
-    char user_js[6144];
-    int ulen = firefox_build_user_js(user_js, sizeof(user_js));
-    if (ulen < 0) return -1;
-    snprintf(p4, sizeof(p4), "%s/root/.mozilla/firefox/fipsos.default/user.js", rootfs);
-    if (write_file_mode(p4, user_js, (size_t)ulen, 0644) < 0) return -1;
-
-    char prof_ini[512];
+    char path[256], prof_ini[512];
+    if (strlen(rootfs) >= sizeof(((struct firefox_config *)0)->rootfs)) return -1;
+    snprintf(path, sizeof(path), "%s" FIPS_FF_PROFILE_DIR, rootfs);
+    if (write_preferences(path, 0644) || ensure_dir_chain("/mnt/ext2/Downloads", 0755)) return -1;
+    snprintf(path, sizeof(path), "%s/root/Downloads", rootfs);
+    if (ensure_dir_chain(path, 0755)) return -1;
     int plen = firefox_build_profiles_ini(prof_ini, sizeof(prof_ini));
     if (plen < 0) return -1;
-    snprintf(p4, sizeof(p4), "%s/root/.mozilla/firefox/profiles.ini", rootfs);
-    if (access(p4, F_OK) != 0 && write_file_mode(p4, prof_ini, (size_t)plen, 0644) < 0) return -1;
-
-    snprintf(p4, sizeof(p4), "%s/usr/lib/firefox/distribution", rootfs);
-    if (write_policies_into(p4, 0) < 0) return -1;
-
-    snprintf(p1, sizeof(p1), "%s/tmp", rootfs);
-    mkdir_p_one(p1, 01777);
-    return 0;
+    snprintf(path, sizeof(path), "%s/root/.mozilla/firefox/profiles.ini", rootfs);
+    if (access(path, F_OK) != 0 && write_file_mode(path, prof_ini, (size_t)plen, 0644) < 0) return -1;
+    snprintf(path, sizeof(path), "%s/usr/lib/firefox/distribution", rootfs);
+    if (write_policies_into(path)) return -1;
+    snprintf(path, sizeof(path), "%s/tmp", rootfs);
+    return ensure_dir_chain(path, 01777);
 }
 
 // Install only the native ALSA module and its private configuration in the guest.
@@ -182,35 +180,39 @@ static void cleanup_container(const char *cname) {
     (void)run_docker(rm_argv);
 }
 
+static int mounted_usb(int fd) {
+    char chunk[512], line[512];
+    size_t used = 0;
+    int matches = 0;
+    for (;;) {
+        ssize_t n = read(fd, chunk, sizeof(chunk));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return 0;
+        if (!n) return !used && matches == 1;
+        for (ssize_t i = 0; i < n; ++i) {
+            if (!chunk[i]) return 0;
+            if (chunk[i] != '\n') {
+                if (used < sizeof(line)) line[used++] = chunk[i];
+                continue;
+            }
+            if (used < sizeof(line)) {
+                line[used] = '\0';
+                if (firefox_usb_mount_line(line)) ++matches;
+            }
+            used = 0;
+        }
+    }
+}
+
 static int verify_usb_rw_mount(void) {
-    struct stat st;
-    if (lstat(FIPS_FF_USB_MOUNT, &st) < 0 || !S_ISDIR(st.st_mode)) return 0;
+    if (ensure_dir_chain(FIPS_FF_USB_MOUNT, 0)) return 0;
     struct statvfs fs;
     if (statvfs(FIPS_FF_USB_MOUNT, &fs) < 0 || (fs.f_flag & ST_RDONLY)) return 0;
     if (access(FIPS_FF_USB_MOUNT, W_OK | X_OK) != 0) return 0;
-
     int fd = open("/proc/mounts", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
-    char buf[2048];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = '\0';
-
-    char *line = buf;
-    while (line && *line) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = '\0';
-        char dev[64], mnt[64], fstype[32], opts[64];
-        if (sscanf(line, "%63s %63s %31s %63s", dev, mnt, fstype, opts) == 4) {
-            if (!strcmp(mnt, FIPS_FF_USB_MOUNT) && !strncmp(dev, "/dev/usb0", 9) &&
-                (!strcmp(opts, "rw") || !strncmp(opts, "rw,", 3))) {
-                return 1;
-            }
-        }
-        line = nl ? nl + 1 : NULL;
-    }
-    return 0;
+    int ok = mounted_usb(fd);
+    return close(fd) == 0 && ok;
 }
 
 static int check_custom_target_ro(const char *path) {
@@ -223,6 +225,7 @@ static int check_custom_target_ro(const char *path) {
         if (statvfs(probe, &fs) == 0) {
             return (fs.f_flag & ST_RDONLY) != 0;
         }
+        if (errno != ENOENT) return 1;
         char *slash = strrchr(probe, '/');
         if (!slash || slash == probe) return 1;
         *slash = '\0';
@@ -230,35 +233,29 @@ static int check_custom_target_ro(const char *path) {
 }
 
 static int prepare_live_profile(const char *tmp) {
-    char path[200], js[6144];
+    char path[200];
     snprintf(path, sizeof(path), "%s/Downloads", tmp);
     if (mkdir(path, 0700)) return -1;
     snprintf(path, sizeof(path), "%s/fips_live_profile", tmp);
     if (mkdir(path, 0700)) return -1;
-    int len = firefox_build_user_js(js, sizeof(js));
-    snprintf(path, sizeof(path), "%s/fips_live_profile/user.js", tmp);
-    if (len < 0 || write_file_mode(path, js, (size_t)len, 0600) < 0) return -1;
+    if (write_preferences(path, 0600)) return -1;
     snprintf(path, sizeof(path), "%s/dist", tmp);
-    return write_policies_into(path, 1);
+    return write_policies_into(path);
 }
 
 static int prepare_persistent_bound_profile(const char *host_profile, const char *host_downloads, const char *tmp) {
-    char path[200], js[6144];
-    if (ensure_dir_chain(host_profile, 0700) < 0) return -1;
+    char path[200];
     if (host_downloads[0]) {
         if (ensure_dir_chain(host_downloads, 0755) < 0) return -1;
     } else {
         snprintf(path, sizeof(path), "%s/Downloads", tmp);
         if (mkdir(path, 0700) < 0 && errno != EEXIST) return -1;
     }
-    int len = firefox_build_user_js(js, sizeof(js));
-    if (len < 0) return -1;
-    snprintf(path, sizeof(path), "%s/user.js", host_profile);
-    if (write_file_mode(path, js, (size_t)len, 0600) < 0) return -1;
+    if (write_preferences(host_profile, 0600)) return -1;
     snprintf(path, sizeof(path), "%s/fips_usb_profile", tmp);
     if (mkdir(path, 0700) < 0 && errno != EEXIST) return -1;
     snprintf(path, sizeof(path), "%s/dist", tmp);
-    return write_policies_into(path, 1);
+    return write_policies_into(path);
 }
 
 // The container is stopped. Walk only our private tmpfs tree by directory
@@ -292,6 +289,13 @@ static int cleanup_live(const char *tmp) {
     if (remove_live_tree(AT_FDCWD, tmp, 0) == 0) return 0;
     perror("[fips_firefox] No se pudo liberar el perfil RAM");
     return -1;
+}
+
+// libc sync() discards FipSOs SYS_SYNC errors. Preserve child failures.
+static int sync_profile(int child_rc) {
+    if (syscall(SYS_sync) == 0) return child_rc;
+    perror("[fips_firefox] sync");
+    return child_rc ? child_rc : 1;
 }
 
 int main(int argc, char **argv) {
@@ -344,7 +348,7 @@ int main(int argc, char **argv) {
         int rc = run_docker(run_argv);
         cleanup_container(cname);
         if (rc == 0) {
-            (void)ensure_profile(rootfs);
+            if (ensure_profile(rootfs)) return 1;
         }
         return rc;
     }
@@ -358,7 +362,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    int usb_rw_ok = (live_ro && !cfg.force_ephemeral && !cfg.profile_dir[0] && !cfg.rw_profile)
+    int usb_rw_ok = ((live_ro || cfg.profile_dir[0]) && !cfg.force_ephemeral && !cfg.rw_profile)
         ? verify_usb_rw_mount()
         : 0;
     int custom_ro = cfg.profile_dir[0] ? check_custom_target_ro(cfg.profile_dir) : 0;
@@ -459,7 +463,7 @@ int main(int argc, char **argv) {
     args[n++] = "/tmp/fips_ff_launch.sh";
     args[n] = NULL;
     int rc = run_docker(args);
-    if (cfg.usb_profile || (cfg.headless_mode && !cfg.ephemeral)) sync();
+    if (cfg.usb_profile || (cfg.headless_mode && !cfg.ephemeral)) rc = sync_profile(rc);
     cleanup_container(cname);
     if (use_session_tmp && cleanup_live(tmp) && rc == 0) rc = 1;
     printf("[fips_firefox] Firefox exit=%d\n", rc);

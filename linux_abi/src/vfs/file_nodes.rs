@@ -474,10 +474,7 @@ impl CapabilityVfs {
         }
         let write_start = node.position();
         vmo.write(write_start, &src[..to_write]).map_err(|_| -22i64)?;
-        let _io = node.fat_generation.as_ref().map(|_| super::page_cache::lock_fat_io());
-        if !node.stale_fat_path() {
-            super::page_cache::overlay_write(&node.path, write_start, &src[..to_write]);
-        }
+        super::page_cache::overlay_write(&node.path, write_start, &src[..to_write]);
         node.advance(to_write);
         node.file_size = base_size.max(node.position());
         node.dirty = true;
@@ -537,10 +534,7 @@ impl CapabilityVfs {
         let to_read = dst.len().min(total_sz - start_off);
         if to_read > 0 {
             vmo.read(start_off, &mut dst[..to_read]).map_err(|_| -22i64)?;
-            let _io = node.fat_generation.as_ref().map(|_| super::page_cache::lock_fat_io());
-            if !node.stale_fat_path() {
-                super::page_cache::overlay_read(&node.path, start_off, &mut dst[..to_read]);
-            }
+            super::page_cache::overlay_read(&node.path, start_off, &mut dst[..to_read]);
             node.advance(to_read);
         }
         Ok(to_read)

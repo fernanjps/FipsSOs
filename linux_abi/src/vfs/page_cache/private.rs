@@ -81,8 +81,8 @@ pub(crate) fn reclaim_private() {
 fn file_id(node: &VfsDeviceNode) -> FileId {
     if let Some(inode) = &node.ext2_inode {
         (DEV_EXT2, inode.number().into())
-    } else if super::super::fat32_io::is_direct_fat32_node(node) {
-        super::fat_raw_identity(&node.path).unwrap_or((VMO, node.handle.raw().into()))
+    } else if let Some(file) = &node.fat_file {
+        file.cache_id()
     } else {
         (VMO, node.handle.raw().into())
     }
@@ -92,12 +92,7 @@ fn size(node: &VfsDeviceNode, dev: u32) -> Result<usize, i64> {
     if let Some(inode) = &node.ext2_inode {
         Ok(inode.stat()?.size as usize)
     } else if dev != VMO {
-        if node.stale_fat_path() {
-            return Err(-116);
-        }
-        crate::fat32::stat_path(&node.path)
-            .map(|(_, n)| n)
-            .ok_or(-2)
+        node.fat_file.as_ref().ok_or(-9i64)?.stat().map(|s| s.0).map_err(|_| -116)
     } else {
         Ok(GLOBAL_VFS
             .lock()
@@ -116,8 +111,9 @@ fn read_run(node: &VfsDeviceNode, dev: u32, offset: usize, buf: &mut [u8]) -> Re
         super::overlay_read_ext2(inode, offset, &mut buf[..n]);
         n
     } else if dev != VMO {
-        let (n, _, _) = crate::fat32::read_range(&node.path, offset, buf).map_err(|_| -5i64)?;
-        super::overlay_read(&node.path, offset, &mut buf[..n]);
+        let file = node.fat_file.as_ref().ok_or(-9i64)?;
+        let n = file.read(offset, buf).map_err(|_| -5i64)?;
+        super::overlay_read_fat(file, offset, &mut buf[..n]);
         n
     } else {
         let mut reader = node.clone();

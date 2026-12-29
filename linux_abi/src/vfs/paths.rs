@@ -85,8 +85,9 @@ pub fn is_virtual_audio_path(raw_path: &str, root: &str) -> bool {
 }
 
 pub(crate) fn internal_fat(path: &str) -> bool {
-    matches!(path, "/mnt/fat0" | "/mnt/nvme0")
-        || path.starts_with("/mnt/fat0/") || path.starts_with("/mnt/nvme0/")
+    if !path.starts_with('/') { return false; }
+    let mut parts = path.split('/').filter(|p| !p.is_empty() && *p != ".");
+    parts.next() == Some("mnt") && matches!(parts.next(), Some("fat0" | "nvme0"))
 }
 
 pub(super) fn mutating_open(flags: u64) -> bool {

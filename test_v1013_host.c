@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.13.0 - ASan / UBSan Host Tests:
+ * FipSOs v10.13.1 - ASan / UBSan Host Tests:
  *   1. Deterministic Firefox profile selection (Live RO USB RW vs RAM fallback vs --ephemeral,
  *      custom --profile validation, path traversal & protected internal RO disk rejection,
  *      and persistent RW compatibility).
@@ -22,6 +22,7 @@
 
 /* Mocked DSP backend for fips_pcm.c sustained playback & pause/resume/reset verification. */
 static long g_mock_dsp_delay = 0;
+static int g_delay_errno, g_auto_drain;
 static int g_mock_dsp_fd = -2;
 static unsigned g_mock_writes = 0;
 static unsigned g_mock_ioctls = 0;
@@ -50,6 +51,8 @@ static int mock_ioctl(int fd, unsigned long req, ...) {
     if (fd == g_mock_dsp_fd) {
         g_mock_ioctls++;
         if (req == DSP_IOCTL_OUTPUT_DELAY) {
+            if (g_delay_errno) { errno = g_delay_errno; g_delay_errno = 0; return -1; }
+            if (g_auto_drain) g_mock_dsp_delay = 0;
             return (int)g_mock_dsp_delay;
         }
         if (req == DSP_IOCTL_OUTPUT_ACTIVE) {
@@ -97,6 +100,9 @@ static void test_profile_selection_matrix(void) {
     assert(strcmp(prof, "/mnt/usb0/my_profile") == 0);
     assert(strcmp(dl, FIPS_FF_USB_DOWNLOADS) == 0);
 
+    assert(firefox_select_profile(&cfg, 1, 0, 0, prof, sizeof(prof), dl, sizeof(dl)) == FIPS_FF_PROF_REJECTED);
+    assert(firefox_select_profile(&cfg, 0, 0, 0, prof, sizeof(prof), dl, sizeof(dl)) == FIPS_FF_PROF_REJECTED);
+
     /* 5. Live RO + custom --profile on RO target -> rejected */
     assert(firefox_select_profile(&cfg, 1, 1, 1, prof, sizeof(prof), dl, sizeof(dl)) == FIPS_FF_PROF_REJECTED);
 
@@ -137,7 +143,8 @@ static void test_profile_selection_matrix(void) {
         "/proc/self",
         "/dev/shm",
         "/usr/lib/firefox",
-        "/mnt/usb0/bad;id",
+        "/mnt/usb0/bad;id", "/mnt/usb0_fake/p", "/mnt/ext22/test",
+        "/mnt/usb0", "/mnt/usb0/p:/mnt/ext2", "/mnt//usb0//..//bad",
         "/mnt/usb0/bad'quote",
     };
     for (size_t i = 0; i < sizeof(bad_profiles) / sizeof(bad_profiles[0]); i++) {
@@ -147,6 +154,8 @@ static void test_profile_selection_matrix(void) {
         assert(firefox_parse_args(&cfg, 3, argv_bad) == 0);
     }
 
+    char *dup_arg[] = { "ff", "--profile", "/tmp/p", "--profile", "/tmp/q" };
+    assert(!firefox_parse_args(&cfg, 5, dup_arg));
     char *conflict1[] = { "fips_firefox", "--ephemeral", "--profile", "/mnt/usb0/p" };
     char *conflict2[] = { "fips_firefox", "--ephemeral", "--rw-profile" };
     char *conflict3[] = { "fips_firefox", "--profile", "/mnt/usb0/p", "--rw-profile" };
@@ -168,7 +177,7 @@ static void test_daily_policies_and_user_js(void) {
 
     char dist_ini[512];
     assert(firefox_build_distribution_ini(dist_ini, sizeof(dist_ini)) > 0);
-    assert(strstr(dist_ini, "version=10.13.0") != NULL);
+    assert(strstr(dist_ini, "version=10.13.1") != NULL);
 
     char user_js[4096];
     int ulen = firefox_build_user_js(user_js, sizeof(user_js));
@@ -266,7 +275,146 @@ static void test_fips_pcm_sustained_pause_and_reset(void) {
     close(efd);
 }
 
-int main(void) {
+#include <sys/syscall.h>
+static int sync_errno;
+static long mock_sync(long call) {
+    assert(call == SYS_sync);
+    errno = sync_errno;
+    return sync_errno ? -1 : 0;
+}
+
+#define syscall mock_sync
+#define main launcher_main
+#include "c_std_userland/firefox_launcher.c"
+#undef main
+#undef syscall
+
+static void test_mount_and_files(void) {
+    assert(firefox_usb_mount_line("/dev/usb0p1 /mnt/usb0 vfat rw 0 0"));
+    assert(firefox_usb_mount_line("/dev/usb0 /mnt/usb0 vfat noexec,rw 0 0"));
+    const char *bad[] = {
+        "/dev/usb0fake /mnt/usb0 vfat rw 0 0", "/dev/usb0p /mnt/usb0 vfat rw 0 0",
+        "/dev/usb01 /mnt/usb0 vfat rw 0 0", "/dev/sda /mnt/usb0 vfat rw 0 0",
+        "/dev/usb0 /mnt/usb0_fake vfat rw 0 0", "/dev/usb0 /mnt/usb0 vfat rw,ro 0 0",
+        "/dev/usb0 /mnt/usb0 vfat rw", "/dev/usb0 /mnt/usb0 ext2 rw 0 0",
+        "/dev/usb0 /mnt/usb0 vfat ro 0 0", "/dev/usb0 /mnt/usb0 vfat rwrite 0 0",
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); i++) assert(!firefox_usb_mount_line(bad[i]));
+    FILE *mounts = tmpfile();
+    assert(mounts);
+    for (int i = 0; i < 100; ++i) fputs("/dev/sda /mnt/fat0 vfat ro 0 0\n", mounts);
+    fputs("/dev/usb0p2 /mnt/usb0 vfat rw 0 0", mounts);
+    rewind(mounts);
+    assert(!mounted_usb(fileno(mounts))); /* truncated final record */
+    assert(!fseek(mounts, 0, SEEK_END));
+    fputc('\n', mounts);
+    rewind(mounts);
+    assert(mounted_usb(fileno(mounts)));
+    fclose(mounts);
+
+    char temp[] = "/tmp/v10131-XXXXXX", path[128], alias[128];
+    assert(mkdtemp(temp));
+    snprintf(alias, sizeof alias, "%s/link", temp);
+    assert(!symlink(temp, alias));
+    snprintf(path, sizeof path, "%s/link/inner", temp);
+    assert(write_preferences(path, 0600) < 0);
+    assert(write_preferences(alias, 0600) < 0);
+    assert(!unlink(alias));
+    snprintf(path, sizeof path, "%s/user.js", temp);
+    assert(!symlink("outside", path));
+    assert(write_preferences(temp, 0600) < 0);
+    assert(!unlink(path));
+    assert(!write_preferences(temp, 0600));
+    assert(ensure_dir_chain(path, 0700) < 0); /* file in place of directory */
+    assert(!write_policies_into(temp));
+    assert(!sync_profile(0));
+    sync_errno = EIO;
+    assert(sync_profile(0) == 1 && sync_profile(27) == 27);
+    assert(!cleanup_live(temp));
+    assert(access(temp, F_OK) < 0 && errno == ENOENT);
+}
+
+static void test_bounds(void) {
+    int (*builders[])(char *, size_t) = {
+        firefox_build_user_js, firefox_build_policies_json, firefox_build_distribution_ini,
+        firefox_build_profiles_ini, firefox_build_setup_script
+    };
+    char buf[4097];
+    for (size_t i = 0; i < sizeof(builders)/sizeof(*builders); ++i) {
+        int n = builders[i](buf, sizeof buf);
+        assert(n > 0 && n < 4096 && (size_t)n == strlen(buf));
+        assert(builders[i](buf, (size_t)n + 1) == n);
+        buf[n] = '!';
+        assert(builders[i](buf, (size_t)n) < 0 && !buf[0] && buf[n] == '!');
+        assert(builders[i](NULL, 0) < 0);
+    }
+}
+
+static void *consume_drain(void *arg) {
+    Pcm *p = arg;
+    for (;;) {
+        pthread_mutex_lock(&p->lock);
+        int ready = p->draining || p->quit;
+        pthread_mutex_unlock(&p->lock);
+        if (ready) return consume(p);
+        usleep(100);
+    }
+}
+
+static void test_delay_drain_and_errors(void) {
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    assert(fd >= 0);
+    Pcm p = { .io.poll_fd = fd, .dsp = g_mock_dsp_fd, .lock = PTHREAD_MUTEX_INITIALIZER };
+    p.sent = 6;
+    complete_block(&p, 6, 12, 0, -1, EAGAIN);
+    assert(p.submitted == 3 && !p.done && !p.error);
+    complete_block(&p, 3, -1, EIO, -1, EINTR);
+    assert(p.error == -EIO && p.submitted == 3);
+    assert(pause_pcm(&p.io, 0) == -EIO && !p.running);
+    assert(!reset(&p.io));
+    complete_block(&p, 1, 5, 0, 0, 0);
+    assert(p.error == -EIO && !p.submitted);
+    assert(!reset(&p.io));
+    g_auto_drain = 1;
+    /* Force worker to observe a high backlog and a tail shorter than CHUNK.
+     * With no RUN until drain(), the write cannot precede the drain request. */
+    for (int i = 0; i < 2; ++i) {
+        p.sent = CHUNK + 3;
+        p.submitted = CHUNK;
+        p.kernel_backlog = HDA_HIGH_WATER;
+        g_delay_errno = i ? EIO : EINTR;
+        g_mock_writes = 0;
+        assert(!pthread_create(&p.worker, NULL, consume_drain, &p));
+        int rc = drain(&p.io);
+        pthread_mutex_lock(&p.lock);
+        p.quit = 1;
+        pthread_mutex_unlock(&p.lock);
+        assert(!pthread_join(p.worker, NULL));
+        assert(g_mock_writes == 1);
+        if (i) assert(rc == -EIO && p.error == -EIO && p.done == 0);
+        else assert(!rc && p.submitted == p.sent && p.sent == p.done && !p.kernel_backlog);
+        assert(pause_pcm(&p.io, 0) == -ECANCELED && reset(&p.io) == -ECANCELED);
+        p.quit = 0;
+        assert(!reset(&p.io));
+        p.quit = 1;
+        assert(!reset(&p.io) && !p.sent && !p.submitted && !p.running);
+        p.quit = 0;
+    }
+    g_auto_drain = 0;
+    assert(!pthread_mutex_destroy(&p.lock));
+    close(fd);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--policies")) {
+        char json[1536];
+        assert(firefox_build_policies_json(json, sizeof json) > 0);
+        puts(json);
+        return 0;
+    }
+    test_mount_and_files();
+    test_bounds();
+    test_delay_drain_and_errors();
     test_profile_selection_matrix();
     test_daily_policies_and_user_js();
     test_fips_pcm_sustained_pause_and_reset();

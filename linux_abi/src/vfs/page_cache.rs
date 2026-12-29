@@ -3,7 +3,6 @@
 //! Page Cache Unificada de 4 KiB Compartida con `mmap(MAP_SHARED)` y `msync` (`linux_abi::vfs::page_cache`).
 
 use alloc::collections::BTreeMap;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -52,7 +51,6 @@ struct SharedMapping {
 struct PageCacheState {
     entries: BTreeMap<PageCacheKey, PageCacheEntry>,
     mappings: Vec<SharedMapping>,
-    fat_generations: BTreeMap<(u32, u64), u64>,
 }
 
 impl PageCacheState {
@@ -60,15 +58,11 @@ impl PageCacheState {
         Self {
             entries: BTreeMap::new(),
             mappings: Vec::new(),
-            fat_generations: BTreeMap::new(),
         }
     }
 
-    fn fat_generation(&self, dev_id: u32, inode_id: u64) -> u64 {
-        self.fat_generations
-            .get(&(dev_id, inode_id))
-            .copied()
-            .unwrap_or(0)
+    fn fat_generation(&self, dev_id: u32, _inode_id: u64) -> u64 {
+        crate::fat32::open::epoch((dev_id - DEV_FAT0) as usize)
     }
 }
 
@@ -124,32 +118,10 @@ pub struct PageCacheStats {
     pub writebacks: u64,
 }
 
-fn fnv1a_path_ino(path: &str) -> u64 {
-    let mut h = 0xCBF2_9CE4_8422_2325u64;
-    for &b in path.as_bytes() {
-        h ^= b.to_ascii_lowercase() as u64;
-        h = h.wrapping_mul(0x0100_0000_01B3u64);
-    }
-    h.max(1)
-}
-
-pub(super) fn fat_raw_identity(path: &str) -> Option<(u32, u64)> {
-    if !crate::fat32::is_fat32_path(path) {
-        return None;
-    }
-    let dev = if path.starts_with("/mnt/nvme0") {
-        DEV_NVME0
-    } else if path.starts_with("/mnt/usb0") {
-        4
-    } else {
-        DEV_FAT0
-    };
-    Some((dev, fnv1a_path_ino(path)))
-}
+pub(super) use crate::fat32::open::path_id as fat_raw_identity;
 
 /// Truncate keeps the file identity and dirty prefix of existing shared mappings.
-pub(super) fn resize_fat(path: &str, preserved: usize) {
-    let Some((dev, ino)) = fat_raw_identity(path) else { return; };
+pub(super) fn resize_fat((dev, ino): (u32, u64), preserved: usize) {
     invalidate_private(dev, ino);
     let state = PAGE_CACHE.lock();
     let generation = state.fat_generation(dev, ino);
@@ -164,44 +136,10 @@ pub(super) fn resize_fat(path: &str, preserved: usize) {
     }
 }
 
-/// Invalidates cached FAT32 pages for `path` and bumps its generation counter on `unlink`/`rename`
-/// so newly created files at the same path never inherit stale cached pages (`L12-17`).
-pub fn invalidate_fat_path(path: &str) {
-    if ostd::sync::current_cpu_irq_depth() != 0 {
-        return;
-    }
-    let Some((dev_id, inode_id)) = fat_raw_identity(path) else {
-        return;
-    };
-    let mut st = PAGE_CACHE.lock();
-    invalidate_private(dev_id, inode_id);
-    let old_gen = st.fat_generation(dev_id, inode_id);
-    st.fat_generations
-        .insert((dev_id, inode_id), old_gen.saturating_add(1));
-    let PageCacheState { entries, mappings, .. } = &mut *st;
-    let mut to_remove = Vec::new();
-    for (&key, entry) in entries.iter_mut() {
-        if key.dev_id == dev_id && key.inode_id == inode_id && key.generation <= old_gen {
-            entry.dirty = false;
-            if !any_mapping_covers(mappings, key) && Arc::strong_count(&entry.frame) == 1 {
-                to_remove.push(key);
-            }
-        }
-    }
-    for key in to_remove {
-        entries.remove(&key);
-    }
-}
-
-pub(super) fn fat_path_generation(path: &str) -> Option<u64> {
-    let (dev, ino) = fat_raw_identity(path)?;
-    Some(PAGE_CACHE.lock().fat_generation(dev, ino))
-}
-
 #[derive(Clone)]
 enum BackingFile {
     Ext2(Arc<crate::ext2::OpenInode>),
-    Fat(String),
+    Fat(Arc<crate::fat32::OpenFile>),
 }
 
 impl BackingFile {
@@ -210,8 +148,8 @@ impl BackingFile {
             Self::Ext2(inode) => {
                 inode.read(offset, page)?;
             }
-            Self::Fat(path) => {
-                let _ = crate::fat32::read_range(path, offset, page).map_err(|_| -2i64)?;
+            Self::Fat(file) => {
+                file.read(offset, page).map_err(super::fat32_io::map_fat32_err)?;
             }
         }
         Ok(())
@@ -222,8 +160,8 @@ impl BackingFile {
             Self::Ext2(inode) => {
                 inode.write(offset, page, true)?;
             }
-            Self::Fat(path) => {
-                crate::fat32::write_mapped_range(path, offset, page).map_err(|_| -5i64)?;
+            Self::Fat(file) => {
+                file.write(offset, page, true).map_err(super::fat32_io::map_fat32_err)?;
             }
         }
         Ok(())
@@ -277,12 +215,9 @@ pub fn map_file_shared(
             BackingFile::Ext2(Arc::clone(inode)),
         )
     } else {
-        let (dev, ino) = fat_raw_identity(&node.path)?;
-        let gen = PAGE_CACHE.lock().fat_generation(dev, ino);
-        if !node.matches_fat_generation(gen) {
-            return Some(Err(-116));
-        }
-        ((dev, ino, gen), BackingFile::Fat(node.path.clone()))
+        let file = node.fat_file.as_ref()?;
+        let (dev, ino) = file.cache_id();
+        ((dev, ino, file.epoch), BackingFile::Fat(file.clone()))
     };
     let result = (|| {
         let base_page_idx = (offset / PAGE_SIZE) as u64;
@@ -506,6 +441,7 @@ pub fn drain_deferred_cleanups() {
 }
 
 mod overlay;
+pub(super) use overlay::{overlay_read_fat, overlay_write_fat};
 pub use overlay::{overlay_read, overlay_read_ext2, overlay_write, overlay_write_ext2, resize_ext2};
 
 pub fn stats() -> PageCacheStats {

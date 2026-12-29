@@ -31,21 +31,8 @@ use volumes::{lock_fat32_io, split_mount_path, try_volume_at, volume_at};
 
 pub(crate) use dir_ops::BOOTCFG_RESERVED;
 
-/// Deterministic stable inode number for a FAT32 entry derived from its normalized
-/// case-insensitive relative path so `st_ino` never mutates when a 0-byte file allocates
-/// its first cluster or truncates back to 0 (required by SQLite WAL/SHM).
-pub fn entry_ino(rel_path: &str, _first_cluster: u32) -> u64 {
-    let trimmed = rel_path.trim_matches('/');
-    if trimmed.is_empty() {
-        return 2;
-    }
-    let mut h = 0xCBF2_9CE4_8422_2325u64;
-    for b in trimmed.bytes() {
-        h ^= u64::from(b.to_ascii_uppercase());
-        h = h.wrapping_mul(0x100_0000_01B3);
-    }
-    (h & 0x7FFF_FFFF_FFFF_FFFF).max(3)
-}
+pub(crate) mod open;
+pub use open::{entry_ino, OpenFile};
 
 pub fn is_dir(vfs_path: &str) -> bool {
     let _io = lock_fat32_io();
@@ -82,8 +69,9 @@ pub fn stat_path_ino(vfs_path: &str) -> Option<(bool, usize, u64)> {
     if rel.is_empty() {
         return Some((true, 4096, entry_ino("", vol.root_cluster.max(2))));
     }
-    match dir_walk::resolve_parent_and_entry(&vol, rel) {
-        Ok((_, _, Some(e))) => Some((e.is_dir, e.size as usize, entry_ino(rel, e.first_cluster))),
+    let mut path = alloc::string::String::new();
+    match dir_walk::resolve_canonical(&vol, rel, Some(&mut path)) {
+        Ok((_, _, Some(e))) => Some((e.is_dir, e.size as usize, open::ino(idx, &path))),
         _ => None,
     }
 }
@@ -93,30 +81,24 @@ pub fn stat_path(vfs_path: &str) -> Option<(bool, usize)> {
 }
 
 pub fn list_dir(vfs_path: &str) -> Vec<Fat32Entry> {
+    list_canonical_dir(vfs_path).1
+}
+
+pub(crate) fn list_canonical_dir(vfs_path: &str) -> (alloc::string::String, Vec<Fat32Entry>) {
     let _io = lock_fat32_io();
-    let Some((idx, rel)) = split_mount_path(vfs_path) else {
-        return Vec::new();
+    let Some((idx, rel)) = split_mount_path(vfs_path) else { return Default::default() };
+    let Some(vol) = volume_at(idx) else { return Default::default() };
+    let mut path = alloc::string::String::new();
+    let Ok((_, _, Some(dir))) = dir_walk::resolve_canonical(&vol, rel, Some(&mut path)) else {
+        return Default::default();
     };
-    let Some(vol) = volume_at(idx) else {
-        return Vec::new();
-    };
-    let target_clus = if rel.is_empty() {
-        vol.root_cluster
-    } else {
-        match dir_walk::resolve_parent_and_entry(&vol, rel) {
-            Ok((_, _, Some(e))) if e.is_dir => {
-                if e.first_cluster < 2 || e.first_cluster >= 0x0FFF_FFF8 {
-                    vol.root_cluster
-                } else {
-                    e.first_cluster
-                }
-            }
-            _ => return Vec::new(),
-        }
-    };
-    dir_walk::list_cluster_entries(&vol, target_clus)
-        .map(|(_, entries)| entries)
-        .unwrap_or_default()
+    if !dir.is_dir { return Default::default(); }
+    let target = if (2..0x0FFF_FFF8).contains(&dir.first_cluster) {
+        dir.first_cluster
+    } else { vol.root_cluster };
+    let entries = dir_walk::list_cluster_entries(&vol, target)
+        .map(|(_, entries)| entries).unwrap_or_default();
+    (path, entries)
 }
 
 pub fn read_file(vfs_path: &str) -> Result<Vec<u8>, &'static str> {
@@ -151,6 +133,15 @@ pub(crate) fn try_read_http_file(vfs_path: &str) -> Result<Vec<u8>, &'static str
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = try_volume_at(idx)?;
     dir_walk::read_file_bytes(&vol, rel, true)
+}
+
+pub(crate) fn space(path: &str, expected: Option<u64>) -> Result<(i64, i64, i64, bool), i64> {
+    let _io = lock_fat32_io();
+    let idx = volume_index_for_path(path).ok_or(-2i64)?;
+    if expected.is_some_and(|e| e != open::epoch(idx)) { return Err(-116); }
+    let vol = volume_at(idx).ok_or(-2i64)?;
+    let free = fat_table::free_clusters(&vol).map_err(|_| -5i64)?;
+    Ok((i64::from(vol.sectors_per_cluster) * 512, vol.total_clusters.into(), free.into(), read_only(path)))
 }
 
 pub fn read_only(path: &str) -> bool {
@@ -192,17 +183,6 @@ pub fn truncate_file(vfs_path: &str, new_len: usize) -> Result<u32, &'static str
     dir_mut::truncate_file_size(&vol, rel, new_len)
 }
 
-pub(super) fn write_mapped_range(
-    vfs_path: &str,
-    offset: usize,
-    data: &[u8],
-) -> Result<(), &'static str> {
-    let _io = lock_fat32_io();
-    let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
-    let vol = writable(volume_at(idx).ok_or("Volumen FAT32 no montado")?)?;
-    dir_mut::write_file_range(&vol, rel, offset, data, true).map(|_| ())
-}
-
 pub fn write_file(vfs_path: &str, data: &[u8]) -> Result<(), &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
@@ -235,7 +215,7 @@ pub fn unlink(vfs_path: &str) -> Result<(), &'static str> {
     let _io = lock_fat32_io();
     let (idx, rel) = split_mount_path(vfs_path).ok_or("Ruta fuera de volumenes FAT32")?;
     let vol = writable(volume_at(idx).ok_or("Volumen FAT32 no montado")?)?;
-    dir_mut::remove_entry(&vol, rel, false)
+    open::unlink(idx, &vol, rel)
 }
 
 pub fn rmdir(vfs_path: &str) -> Result<(), &'static str> {

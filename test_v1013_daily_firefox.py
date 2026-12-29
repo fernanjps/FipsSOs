@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FipSOs v10.13.0 Live RO USB Firefox Profile Persistence + Sustained MSE Pause/Seek Suite."""
+"""FipSOs v10.13.1 Live RO USB Firefox Profile Persistence + Sustained MSE Pause/Seek Suite."""
 
 from __future__ import annotations
 import http.server, os, re, shutil, struct, subprocess, tempfile, threading, time, urllib.parse
@@ -10,7 +10,7 @@ from test_v104_firefox_sandbox import has_yellow_sandbox_banner
 from test_v106_baremetal_readiness import digest, no_internal_writes
 from v1010_streaming_fixtures import GIF_1X1, _split_fmp4_boxes, check_hda_440hz, ensure_host_ffmpeg
 
-EXPECTED_VERSION, COOKIE_NAME, COOKIE_VAL = "10.13.0-FipSOs", "fips_persist", "usb_ok_1013"
+EXPECTED_VERSION, COOKIE_NAME, COOKIE_VAL = "10.13.1-FipSOs", "fips_persist", "usb_ok_1013"
 LS_KEY, LS_VAL = "fips_ls", "persist_v1013"
 
 
@@ -100,11 +100,11 @@ def generate_5s_fmp4_440hz(out_path: str) -> tuple[bytes, list[bytes], str]:
 def _boot1_html(avc1: str, frag_count: int) -> bytes:
     mime = f'video/mp4; codecs="{avc1}, mp4a.40.2"'
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.13.0 Boot1</title>"
+        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.13.1 Boot1</title>"
         "<style>html,body{margin:0;width:100%;height:100vh;background:#0b3b2e;color:#fff;"
         "font-family:'DejaVu Sans',sans-serif;text-align:center;}"
         "video{display:block;margin:12px auto;width:320px;height:240px;background:#000;}</style></head><body>"
-        "<h3>FipSOs v10.13.0 Live RO USB Profile + MSE Pause/Seek/Resume</h3>"
+        "<h3>FipSOs v10.13.1 Live RO USB Profile + MSE Pause/Seek/Resume</h3>"
         "<video id='vid' playsinline></video>"
         "<script>\n"
         f"const MIME = '{mime}', FRAGS = {frag_count};\n"
@@ -179,9 +179,9 @@ def _boot1_html(avc1: str, frag_count: int) -> bytes:
 
 def _probe_persist_html(tag: str) -> bytes:
     return (
-        f"<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.13.0 {tag}</title></head>"
+        f"<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.13.1 {tag}</title></head>"
         "<body style='background:#10243a;color:#fff;font-family:sans-serif;text-align:center'>"
-        f"<h3>FipSOs v10.13.0 Persistence Probe ({tag})</h3><script>\n"
+        f"<h3>FipSOs v10.13.1 Persistence Probe ({tag})</h3><script>\n"
         f"const CK = '{COOKIE_NAME}={COOKIE_VAL}', K = '{LS_KEY}', V = '{LS_VAL}';\n"
         "window.addEventListener('load', () => {\n"
         "  const q = new URLSearchParams({\n"
@@ -325,17 +325,22 @@ def _close_firefox_and_gui(qmp: base.QmpClient, off_ff: int, ff_pid: str) -> Non
     assert base.wait_for_serial(f"Cliente pid={ff_pid} desconectado (EOF)", timeout=240.0, offset=off_q)[0], (
         base.read_serial()[off_q:][-2000:]
     )
-    assert base.wait_for_serial("[fips_firefox] Firefox exit=0", timeout=120.0, offset=off_q)[0], (
+    assert base.wait_for_serial("[fips_firefox] Firefox exit=", timeout=120.0, offset=off_q)[0], (
         base.read_serial()[off_q:][-2000:]
     )
     off_g = len(base.read_serial())
     qmp.send_combo(["meta_l", "q"])
     assert base.wait_for_serial("fipsos:/#", timeout=45.0, offset=off_g)[0]
     time.sleep(1.0)
+    # Collect guest diagnostics before the disposable VM goes away on failure.
+    shutdown = base.read_serial()[off_q:]
+    if not re.search(r"\[fips_firefox\] Firefox exit=0\r?\n", shutdown):
+        audit = v73.run_cli_cmd(qmp, "/bin/fips_sec_audit --crashes", "fipsos:/#", timeout=45)
+        raise AssertionError(f"Firefox PID {ff_pid} did not exit cleanly\n{shutdown[-2000:]}\n{audit}")
 
 
 def run_suite() -> None:
-    print("=== FipSOs v10.13.0 Live RO USB Profile Persistence + Sustained MSE Pause/Seek Suite ===")
+    print("=== FipSOs v10.13.1 Live RO USB Profile Persistence + Sustained MSE Pause/Seek Suite ===")
     iso = base.ISO_PATH
     assert os.path.isfile(iso), f"Missing ISO: {iso}"
     assert os.path.isfile(ff.NVME_IMG), f"Missing NVMe template: {ff.NVME_IMG}"
@@ -358,7 +363,7 @@ def run_suite() -> None:
         try:
             # --- BOOT 1: Live RO + USB RW profile creation + MSE pause/seek/resume + 440Hz HDA ---
             print("\n=== Boot 1: Live RO + USB RW Profile + Multi-Segment MSE Pause/Seek/Resume ===")
-            ser1 = os.path.join(ff.BUILD_DIR, "v1013_daily_boot1_serial.log")
+            ser1 = os.path.join(ff.BUILD_DIR, "v10131_daily_boot1_serial.log")
             if os.path.exists(ser1):
                 os.remove(ser1)
             wav1 = os.path.join(tmp, "hda_boot1.wav")
@@ -389,6 +394,12 @@ def run_suite() -> None:
                 bad_rw = cli1("/bin/fips_firefox --rw-profile")
                 assert "Live RO" in bad_rw or "rechazada" in bad_rw or "solo lectura" in bad_rw, bad_rw
                 print("[PASS] Boot 1 rejected internal RO --profile, traversal .., and --rw-profile")
+
+                # Optional for runs on the production USB, which excludes QA binaries.
+                if os.getenv("FIPSOS_FAT_PROBE") == "1":
+                    result = cli1("/bin/v10131_fat_probe.elf")
+                    assert "[PASS] FAT32 ABI" in result, result
+                    print("[PASS] FAT32 ABI on disposable USB")
 
                 hw0 = cli1("cat /sys/fipsos/hwmon", "DMA_Bytes=")
                 dma0 = int(re.search(r"DMA_Bytes=(\d+)", hw0)[1])
@@ -473,7 +484,7 @@ def run_suite() -> None:
             # --- BOOT 2: Full Reboot into Live RO with SAME USB image -> cookie + localStorage survive ---
             print("\n=== Boot 2: Full Reboot Persistence Verification + --ephemeral RAM Isolation ===")
             rig.clear_events()
-            ser2 = os.path.join(ff.BUILD_DIR, "v1013_daily_boot2_serial.log")
+            ser2 = os.path.join(ff.BUILD_DIR, "v10131_daily_boot2_serial.log")
             if os.path.exists(ser2):
                 os.remove(ser2)
             wav2 = os.path.join(tmp, "hda_boot2.wav")
@@ -561,7 +572,7 @@ def run_suite() -> None:
             assert digest(Path(nvme_img)) == nvme_sha0, "Boot 2 modified internal NVMe!"
             assert digest(Path(sata_img)) == sata_sha0, "Boot 2 modified internal SATA!"
             print("[PASS] Live RO verified across BOTH reboots: 0 bytes written to SATA/NVMe (QMP + SHA-256)")
-            print("=== ALL FipSOs v10.13.0 DAILY FIREFOX USB PERSISTENCE & MSE TESTS PASSED ===")
+            print("=== ALL FipSOs v10.13.1 DAILY FIREFOX USB PERSISTENCE & MSE TESTS PASSED ===")
         finally:
             rig.close()
             for p in ppm_files:

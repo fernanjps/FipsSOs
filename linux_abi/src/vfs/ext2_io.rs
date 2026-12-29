@@ -226,12 +226,18 @@ pub fn write_ext2_node(node: &mut VfsDeviceNode, src: &[u8]) -> Result<usize, i6
 }
 
 pub fn truncate_ext2_inode(path: &str, inode: &crate::ext2::OpenInode, len: usize) -> Result<(), i64> {
+    resize_ext2_inode(path, inode, len, false)
+}
+
+pub fn resize_ext2_inode(path: &str, inode: &crate::ext2::OpenInode, len: usize, grow_only: bool) -> Result<(), i64> {
     crate::container_log::check_size(path, len)?;
     let _coh = super::page_cache::lock_io_coherence(
         super::page_cache::DEV_EXT2,
         u64::from(inode.number()),
     );
+    let old = inode.stat()?.size as usize;
+    if grow_only && len <= old { return Ok(()); }
     inode.truncate(len as u64)?;
-    super::page_cache::resize_ext2(inode, len);
+    super::page_cache::resize_ext2(inode, old.min(len));
     Ok(())
 }

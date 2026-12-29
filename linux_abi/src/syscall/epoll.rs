@@ -25,13 +25,8 @@ use readiness::{
 };
 pub use select::{sys_poll, sys_ppoll, sys_pselect6, sys_select};
 
-pub const POLLIN: u32 = 0x0001;
-pub const POLLPRI: u32 = 0x0002;
-pub const POLLOUT: u32 = 0x0004;
-pub const POLLERR: u32 = 0x0008;
-pub const POLLHUP: u32 = 0x0010;
-pub const POLLNVAL: u32 = 0x0020;
-pub const POLLRDHUP: u32 = 0x2000;
+mod events;
+pub use events::*;
 
 pub const EPOLLET: u32 = 1u32 << 31;
 pub const EPOLLONESHOT: u32 = 1u32 << 30;
@@ -414,23 +409,14 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
             raw & ((entry.events & 0x0FFF_FFFF) | POLLERR | POLLHUP)
         };
         let edge = entry.events & EPOLLET != 0;
-        let changed = if epochs[0] != entry.event_epochs[0] {
-            POLLIN | POLLRDHUP
-        } else {
-            0
-        } | if epochs[1] != entry.event_epochs[1] {
-            POLLOUT
-        } else {
-            0
-        };
         let report = if edge {
-            matched & (!entry.last_ready | changed)
+            events::edge_report(matched, entry.last_ready, epochs, entry.event_epochs)
         } else {
             matched
         };
         if report != 0 && ready.len() < maxevents as usize {
             next_cursor = (start_cursor + index + 1) % snap_len;
-            ready.push((fd, matched, entry.data));
+            ready.push((fd, report, entry.data));
             entry.armed = entry.events & EPOLLONESHOT == 0;
             entry.last_ready = matched;
             entry.event_epochs = epochs;

@@ -31,8 +31,7 @@ const SEEK_END: i16 = 2;
 #[derive(Clone, PartialEq, Eq)]
 enum FileKey {
     Ext2(u32),
-    Fat32(u32, u32),
-    Fat32Zero(u32, String),
+    Fat32(usize, u64, u64),
     Vmo(u32),
     Path(String),
 }
@@ -42,60 +41,12 @@ impl FileKey {
     fn from_node(node: &VfsDeviceNode) -> Self {
         if let Some(inode) = &node.ext2_inode {
             Self::Ext2(inode.number())
-        } else if let Some(vol_idx) = node.fat32_vol {
-            let clus = node
-                .fat32_cluster
-                .as_ref()
-                .map_or(0, |c| c.load(core::sync::atomic::Ordering::Acquire));
-            if clus >= 2 {
-                Self::Fat32(vol_idx, clus)
-            } else {
-                Self::Fat32Zero(vol_idx, node.path.to_ascii_uppercase())
-            }
+        } else if let Some(file) = &node.fat_file {
+            Self::Fat32(file.idx, file.epoch, file.ino)
         } else if node.handle != kernel_objects::HandleId::null() {
             Self::Vmo(node.handle.raw())
         } else {
             Self::Path(node.path.clone())
-        }
-    }
-}
-
-/// Serialize both first allocation and truncate-to-zero with flock, fcntl and close.
-pub(crate) fn rekey_fat32(vol_idx: u32, path: &str, old: u32, new_cluster: u32) {
-    if old == new_cluster { return; }
-    let key = |cluster| if cluster >= 2 {
-        FileKey::Fat32(vol_idx, cluster)
-    } else {
-        FileKey::Fat32Zero(vol_idx, path.to_ascii_uppercase())
-    };
-    let (old_key, new_key) = (key(old), key(new_cluster));
-    let generation = super::page_cache::fat_path_generation(path);
-    let tables = PROCESS_FD_MAP.lock();
-    let mut locks = FLOCKS.lock();
-    let mut plocks = POSIX_LOCKS.lock();
-    for table in tables.values() {
-        for node in table.values() {
-            if node.fat32_vol == Some(vol_idx) && node.path.eq_ignore_ascii_case(path) {
-                if let Some(ref c) = node.fat32_cluster {
-                    if generation.is_some_and(|g| node.matches_fat_generation(g)) {
-                        c.store(new_cluster, core::sync::atomic::Ordering::Release);
-                    }
-                }
-            }
-        }
-    }
-    {
-        for entry in locks.iter_mut().flatten() {
-            if entry.file == old_key {
-                entry.file = new_key.clone();
-            }
-        }
-    }
-    {
-        for entry in plocks.iter_mut() {
-            if entry.file == old_key {
-                entry.file = new_key.clone();
-            }
         }
     }
 }
@@ -253,8 +204,8 @@ fn resolve_flock_range(node: &VfsDeviceNode, whence: i16, l_start: i64, l_len: i
         SEEK_END => {
             let sz = if let Some(inode) = &node.ext2_inode {
                 inode.stat().map(|s| s.size as usize).unwrap_or(node.file_size)
-            } else if node.fat32_vol.is_some() {
-                crate::fat32::stat_path(&node.path).map(|(_, s)| s).unwrap_or(node.file_size)
+            } else if let Some(file) = &node.fat_file {
+                file.stat().map_err(|_| -116i64)?.0
             } else {
                 node.file_size
             };

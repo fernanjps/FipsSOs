@@ -234,8 +234,8 @@ impl CapabilityVfs {
             .unwrap_or_else(|| {
                 if let Some(inode) = &node.ext2_inode {
                     inode.stat().map(|s| s.size as i64).unwrap_or(node.file_size as i64)
-                } else if node.fat32_vol.is_some() {
-                    crate::fat32::stat_path(&node.path).map(|(_, sz)| sz as i64).unwrap_or(node.file_size as i64)
+                } else if let Some(file) = &node.fat_file {
+                    file.size() as i64
                 } else {
                     self.shared_vmo_state.get(&node.handle.raw()).map_or(node.file_size, |(size, _)| *size) as i64
                 }

@@ -204,7 +204,9 @@ pub fn sync_process_fd_size(slot: u64, handle_raw: u32, new_len: usize) {
 pub fn get_process_node(slot: u64, fd: u64) -> Option<VfsDeviceNode> {
     let slot = owner(slot);
     if let Some(table) = PROCESS_FD_MAP.lock().get(&slot) {
-        return table.get(fd).cloned();
+        let mut node = table.get(fd)?.clone();
+        if let Some(file) = &node.fat_file { node.file_size = file.size(); }
+        return Some(node);
     }
     if fd == FD_STDIN {
         Some(VfsDeviceNode::new_console(FD_STDIN, "stdin"))
@@ -376,7 +378,7 @@ pub fn update_process_node(slot: u64, fd: u64, node: VfsDeviceNode) {
     if let Some(current) = PROCESS_FD_MAP.lock().get_mut(&slot).and_then(|t| t.get_mut(fd)) {
         if current.same_description(&node) {
             current.dirty |= node.dirty;
-            current.file_size = node.file_size;
+            current.file_size = node.fat_file.as_ref().map_or(node.file_size, |file| file.size());
         }
     }
 }

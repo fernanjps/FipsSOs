@@ -211,12 +211,11 @@ const IDLE_MS: u64 = 300;
 pub(super) struct HdaOutput {
     stream: HdaStream,
     ring: OutputRing,
-    fault: bool,
 }
 
 impl HdaOutput {
     pub(super) fn new(stream: HdaStream) -> Self {
-        Self { stream, ring: OutputRing::default(), fault: false }
+        Self { stream, ring: OutputRing::default() }
     }
 
     fn silence(&self, offset: usize, len: usize) -> Result<(), i64> {
@@ -318,18 +317,21 @@ impl HdaOutput {
             && tick
             && self.ring.should_stop(now_tsc, rep.consumed, tsc_per_ms.saturating_mul(1000));
         let stop = hard_stop || rep.stalled || idle_stop;
-        info.output_running = !stop;
-        drop(info);
-        if stop {
+        // A failed clear cannot leave RUN asserted with a stopped software ring.
+        // No waits or allocations in the timer. prepare() checks RUN before reuse.
+        let result = if stop { Ok(()) } else {
+            self.silence(rep.silence_offset, rep.silence_len)
+        };
+        info.output_running = !stop && result.is_ok();
+        if !info.output_running {
             // SAFETY: RUN is cleared once. Keep BDL and PCM pinned even if
             // hardware is slow to stop. prepare() confirms RUN before reuse.
             unsafe {
                 mmio_w32(mmio, sd + SD_OFF_CTL, s.stream_tag << 20);
             }
             self.ring.stop();
-            return Ok(());
         }
-        self.silence(rep.silence_offset, rep.silence_len)
+        result
     }
 
     /// A shared/late MSI or BCIS is only a wakeup. Reclaim space strictly by LPIB.
@@ -337,13 +339,13 @@ impl HdaOutput {
         let epoch = irq_epoch_ref();
         let deadline = crate::time::tsc_deadline_ms(500);
         loop {
+            let prev = epoch.load(Ordering::Acquire);
             self.service(false)?;
             if ready(&self.ring) { return Ok(()); }
             if crate::time::tsc_expired(deadline) {
                 return Err(-11); // EAGAIN, leave RUN and pending audio intact
             }
             let s = &self.stream;
-            let prev = epoch.load(Ordering::Acquire);
             // SAFETY: only read the pinned BAR here. Do DMA copies after IF is restored.
             crate::storage::block::wait_irq_epoch(epoch, prev, deadline, || unsafe {
                 let ctl = mmio_r32(s.mmio, s.sd_base + SD_OFF_CTL);
@@ -355,9 +357,6 @@ impl HdaOutput {
     }
 
     fn write(&mut self, chunk: &[u8]) -> Result<(), i64> {
-        if core::mem::take(&mut self.fault) {
-            self.ring.stop();
-        }
         if self.ring.running {
             self.wait_for(|ring| !ring.running || ring.free() >= chunk.len())?;
         }
@@ -409,19 +408,13 @@ impl HdaOutput {
 pub(crate) fn stop_output_if_idle() {
     let Some(mut guard) = HDA_OUT.try_lock() else { return; };
     let Some(out) = guard.as_mut() else { return; };
-    if out.ring.running && out.service(true).is_err() {
-        out.fault = true;
-    }
+    if out.ring.running { let _ = out.service(true); }
 }
 
 /// Remaining output latency in stereo frames, including any unplayed preroll.
 pub fn output_delay() -> Result<usize, i64> {
     let mut guard = HDA_OUT.lock();
     let out = guard.as_mut().ok_or(-19i64)?;
-    if core::mem::take(&mut out.fault) {
-        out.ring.stop();
-        return Ok(0);
-    }
     if out.ring.running { out.service(false)?; }
     Ok(out.ring.delay_frames())
 }

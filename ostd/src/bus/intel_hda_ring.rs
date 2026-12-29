@@ -33,7 +33,7 @@ pub const PERIODS: usize = 8;
 pub const RING_BYTES: usize = PERIODS * PERIOD_BYTES;
 const PREROLL: usize = 3 * PERIOD_BYTES; // 64 ms for asynchronous host audio startup
 /// Full 48 kHz 16-bit stereo ring duration is 32768 / 192 = 170.67 ms.
-const FULL_WRAP_MS: u64 = 170;
+const BYTES_PER_MS: u128 = 192;
 /// Maximum elapsed time for which a small backward LPIB readback is treated as hardware jitter.
 const JITTER_WINDOW_MS: u64 = 100;
 /// Consecutive zero-progress duration before a running stream is treated as wedged and reset.
@@ -55,7 +55,7 @@ pub struct OutputRing {
     pub queued: usize,
     idle_deadline: u64,
     stalled_until: Option<u64>,
-    last_poll_tsc: u64,
+    last_poll_tsc: Option<u64>,
     active_stall_since: Option<u64>,
 }
 
@@ -117,8 +117,12 @@ impl OutputRing {
     }
 
     pub fn commit_at(&mut self, len: usize, now_tsc: u64, deadline: u64) {
+        let resume = !self.running || self.queued == 0;
         self.commit(len, deadline);
-        self.last_poll_tsc = now_tsc;
+        if resume {
+            self.last_poll_tsc = Some(now_tsc);
+            self.active_stall_since = Some(now_tsc);
+        }
     }
 
     /// Retire complete stereo frames only. BCIS alone cannot quantify progress.
@@ -132,23 +136,23 @@ impl OutputRing {
     }
 
     /// Time-aware DMA cursor advancement:
-    /// - Rejects small backward LPIB jitter (`< PERIOD_BYTES` within 100 ms) without wiping live audio.
-    /// - Detects full-ring wraps across VM/scheduling stalls (`>= 170 ms`) and silences the whole ring.
+    /// - Rejects small backward LPIB jitter (`<= PERIOD_BYTES` within 100 ms) without wiping live audio.
+    /// - Detects full-ring wraps across VM/scheduling stalls (`>= 170.67 ms`) and silences the whole ring.
     /// - Detects a wedged LPIB cursor (`>= 1000 ms` with queued audio and zero progress) for clean reset.
     pub fn consume_timed(&mut self, raw_lpib: usize, now_tsc: u64, tsc_per_ms: u64) -> ConsumeReport {
         let old_lpib = self.lpib;
         let next = (raw_lpib % RING_BYTES) & !3;
         let raw_delta = (next + RING_BYTES - old_lpib) % RING_BYTES;
-        let poll_gap_ms = if self.last_poll_tsc != 0 && tsc_per_ms != 0 {
-            now_tsc.saturating_sub(self.last_poll_tsc) / tsc_per_ms
-        } else {
-            0
-        };
-        if now_tsc != 0 {
-            self.last_poll_tsc = now_tsc;
-        }
+        // Zero is a valid first timestamp. A stale SMP sample must not shift
+        // the baseline backwards or count the same elapsed interval twice.
+        let last = self.last_poll_tsc.unwrap_or(now_tsc);
+        let gap = now_tsc.saturating_sub(last);
+        let now_tsc = now_tsc.max(last);
+        self.last_poll_tsc = Some(now_tsc);
 
-        if self.running && poll_gap_ms >= FULL_WRAP_MS {
+        if self.running && tsc_per_ms != 0
+            && u128::from(gap) * BYTES_PER_MS >= u128::from(tsc_per_ms) * RING_BYTES as u128
+        {
             let drained = self.queued.max(raw_delta).min(RING_BYTES);
             self.lpib = next;
             self.queued = 0;
@@ -162,7 +166,8 @@ impl OutputRing {
             };
         }
 
-        let backward_jitter = raw_delta > RING_BYTES - PERIOD_BYTES && poll_gap_ms < JITTER_WINDOW_MS;
+        let backward_jitter = raw_delta >= RING_BYTES - PERIOD_BYTES
+            && (tsc_per_ms == 0 || gap < tsc_per_ms.saturating_mul(JITTER_WINDOW_MS));
         let consumed = if backward_jitter {
             0
         } else {
@@ -171,12 +176,15 @@ impl OutputRing {
             raw_delta
         };
 
-        let stalled = if !self.running || self.queued == 0 || consumed != 0 || tsc_per_ms == 0 {
+        let stalled = if !self.running || self.queued == 0 || tsc_per_ms == 0 {
             self.active_stall_since = None;
+            false
+        } else if consumed != 0 {
+            self.active_stall_since = Some(now_tsc);
             false
         } else {
             let start = *self.active_stall_since.get_or_insert(now_tsc);
-            now_tsc.saturating_sub(start) >= tsc_per_ms.saturating_mul(ACTIVE_STALL_MS)
+            now_tsc.saturating_sub(start) / tsc_per_ms >= ACTIVE_STALL_MS
         };
 
         ConsumeReport {

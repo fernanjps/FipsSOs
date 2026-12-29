@@ -195,13 +195,9 @@ impl CapabilityVfs {
             });
             seen.insert(String::from("."));
             seen.insert(String::from(".."));
-            let fat_entries = crate::fat32::list_dir(&norm_dir);
-            let dir_rel = norm_dir
-                .strip_prefix("/mnt/fat0")
-                .or_else(|| norm_dir.strip_prefix("/mnt/nvme0"))
-                .or_else(|| norm_dir.strip_prefix("/mnt/usb0"))
-                .unwrap_or("")
-                .trim_matches('/');
+            let _io = super::page_cache::lock_fat_io();
+            let Some(vol) = crate::fat32::volume_index_for_path(&norm_dir) else { return entries };
+            let (dir_rel, fat_entries) = crate::fat32::list_canonical_dir(&norm_dir);
             for fe in fat_entries {
                 if seen.insert(fe.name.clone()) {
                     let child_rel = if dir_rel.is_empty() {
@@ -209,7 +205,7 @@ impl CapabilityVfs {
                     } else {
                         format!("{}/{}", dir_rel, fe.name)
                     };
-                    let ino = crate::fat32::entry_ino(&child_rel, fe.first_cluster);
+                    let ino = crate::fat32::open::ino(vol, &child_rel);
                     entries.push(DirEntryInfo {
                         name: fe.name,
                         ino,

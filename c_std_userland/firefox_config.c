@@ -6,7 +6,8 @@
 
 int firefox_safe_token(const char *s, size_t max_len) {
     if (!s || !*s) return 0;
-    size_t len = strlen(s);
+    size_t len = 0;
+    while (len < max_len && s[len]) ++len;
     if (len >= max_len) return 0;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -33,6 +34,32 @@ static int has_path_prefix(const char *path, const char *prefix) {
     return strncmp(path, prefix, plen) == 0 && (path[plen] == '\0' || path[plen] == '/');
 }
 
+/* A complete /proc/mounts record, as emitted by volumes::mount_line.
+ * Reject partial fields, conflicting modes and partition lookalikes. */
+int firefox_usb_mount_line(const char *line) {
+    if (!line || strlen(line) >= 512) return 0;
+    char copy[512], *fields[6], *save = NULL;
+    strcpy(copy, line);
+    for (int i = 0; i < 6; ++i) {
+        fields[i] = strtok_r(i ? NULL : copy, " \t\n", &save);
+        if (!fields[i]) return 0;
+    }
+    if (strtok_r(NULL, " \t\n", &save) || strcmp(fields[1], FIPS_FF_USB_MOUNT)
+        || strcmp(fields[2], "vfat") || strcmp(fields[4], "0") || strcmp(fields[5], "0")
+        || strncmp(fields[0], "/dev/usb0", 9)) return 0;
+    const char *part = fields[0] + 9;
+    if (*part) {
+        if (*part++ != 'p' || *part < '1' || *part > '9') return 0;
+        if (strspn(part, "0123456789") != strlen(part) || strlen(part) > 3) return 0;
+    }
+    int rw = 0;
+    for (char *opt = strtok_r(fields[3], ",", &save); opt; opt = strtok_r(NULL, ",", &save)) {
+        if (!strcmp(opt, "ro")) return 0;
+        if (!strcmp(opt, "rw")) ++rw;
+    }
+    return rw == 1;
+}
+
 int firefox_is_protected_internal_path(const char *norm) {
     if (!norm || norm[0] != '/') return 0;
     return has_path_prefix(norm, "/mnt/ext2")
@@ -43,7 +70,7 @@ int firefox_is_protected_internal_path(const char *norm) {
 
 int firefox_validate_profile_path(const char *raw, char *norm, size_t cap) {
     if (!raw || !norm || cap < 4 || raw[0] != '/') return 0;
-    if (!firefox_safe_token(raw, 256)) return 0;
+    if (!firefox_safe_token(raw, 256) || strchr(raw, ':')) return 0;
 
     size_t out = 0;
     const char *p = raw;
@@ -58,7 +85,7 @@ int firefox_validate_profile_path(const char *raw, char *norm, size_t cap) {
         }
         if (out + 1 + slen >= cap || out + 1 + slen >= 64) return 0;
         norm[out++] = '/';
-        memcpy(norm + out, seg, slen);
+        memmove(norm + out, seg, slen);
         out += slen;
     }
     if (out == 0) return 0;
@@ -70,7 +97,11 @@ int firefox_validate_profile_path(const char *raw, char *norm, size_t cap) {
     for (size_t i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); i++) {
         if (has_path_prefix(norm, forbidden[i])) return 0;
     }
-    if (!strcmp(norm, "/mnt") || !strcmp(norm, "/tmp")) return 0;
+    if (!strcmp(norm, "/tmp") || !strcmp(norm, "/mnt") || !strcmp(norm, "/disk")) return 0;
+    if (has_path_prefix(norm, "/mnt") && !firefox_is_protected_internal_path(norm)
+        && !has_path_prefix(norm, FIPS_FF_USB_MOUNT)) return 0;
+    if (!strcmp(norm, FIPS_FF_USB_MOUNT) || !strcmp(norm, "/mnt/ext2")
+        || !strcmp(norm, "/mnt/nvme0") || !strcmp(norm, "/mnt/fat0")) return 0;
     return 1;
 }
 
@@ -102,7 +133,7 @@ enum firefox_profile_mode firefox_select_profile(
         if (live_ro && firefox_is_protected_internal_path(norm)) {
             return FIPS_FF_PROF_REJECTED;
         }
-        if (custom_ro) {
+        if (custom_ro || (has_path_prefix(norm, FIPS_FF_USB_MOUNT) && !usb_rw_ok)) {
             return FIPS_FF_PROF_REJECTED;
         }
         snprintf(host_profile, profile_cap, "%s", norm);
@@ -134,7 +165,7 @@ enum firefox_profile_mode firefox_select_profile(
 }
 
 int firefox_parse_args(struct firefox_config *cfg, int argc, char **argv) {
-    if (!cfg) return 0;
+    if (!cfg || !argv || argc < 1) return 0;
     memset(cfg, 0, sizeof(*cfg));
     cfg->width = 1024;
     cfg->height = 640;
@@ -153,14 +184,14 @@ int firefox_parse_args(struct firefox_config *cfg, int argc, char **argv) {
             cfg->rw_profile = 1;
         } else if (!strcmp(arg, "--profile") && i + 1 < argc) {
             char norm[64];
-            if (!firefox_validate_profile_path(argv[++i], norm, sizeof(norm))) return 0;
+            if (cfg->profile_dir[0] || !firefox_validate_profile_path(argv[++i], norm, sizeof(norm))) return 0;
             memcpy(cfg->profile_dir, norm, strlen(norm) + 1);
         } else if (!strcmp(arg, "--rootfs") && i + 1 < argc) {
             const char *val = argv[++i];
-            if (val[0] != '/' || !copy_checked(cfg->rootfs, sizeof(cfg->rootfs), val)) return 0;
+            if (!val || val[0] != '/' || !copy_checked(cfg->rootfs, sizeof(cfg->rootfs), val)) return 0;
         } else if (!strcmp(arg, "--screenshot") && i + 1 < argc) {
             const char *val = argv[++i];
-            if (val[0] != '/' || !copy_checked(cfg->screenshot, sizeof(cfg->screenshot), val)) return 0;
+            if (!val || val[0] != '/' || !copy_checked(cfg->screenshot, sizeof(cfg->screenshot), val)) return 0;
             cfg->headless_mode = 1;
         } else if (!strcmp(arg, "--window-size") && i + 1 < argc) {
             int w = 0, h = 0;
@@ -181,10 +212,11 @@ int firefox_parse_args(struct firefox_config *cfg, int argc, char **argv) {
 }
 
 int firefox_build_user_js(char *out, size_t cap) {
+    if (cap > FIPS_FF_JS_CAP) cap = FIPS_FF_JS_CAP;
     if (!out || cap == 0) return -1;
     int n = snprintf(
         out, cap,
-        "// FipSOs v10.13.0 preconfigured Firefox profile\n"
+        "// FipSOs v10.13.1 preconfigured Firefox profile\n"
         "user_pref(\"gfx.webrender.software\", true);\n"
         "user_pref(\"layers.acceleration.disabled\", true);\n"
         "user_pref(\"browser.download.folderList\", 2);\n"
@@ -265,7 +297,9 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"javascript.options.wasm_baselinejit\", true);\n"
         "user_pref(\"javascript.options.wasm_optimizingjit\", false);\n"
     );
-    return (n > 0 && (size_t)n < cap) ? n : -1;
+    if (n > 0 && (size_t)n < cap) return n;
+    out[0] = '\0';
+    return -1;
 }
 
 int firefox_build_policies_json(char *out, size_t cap) {
@@ -299,7 +333,9 @@ int firefox_build_policies_json(char *out, size_t cap) {
         "  }\n"
         "}\n"
     );
-    return (n > 0 && (size_t)n < cap) ? n : -1;
+    if (n > 0 && (size_t)n < cap) return n;
+    out[0] = '\0';
+    return -1;
 }
 
 int firefox_build_distribution_ini(char *out, size_t cap) {
@@ -308,13 +344,15 @@ int firefox_build_distribution_ini(char *out, size_t cap) {
         out, cap,
         "[Global]\n"
         "id=fipsos\n"
-        "version=10.13.0\n"
+        "version=10.13.1\n"
         "about=Mozilla Firefox for FipSOs\n\n"
         "[Preferences]\n"
         "app.distributor=fipsos\n"
         "app.distributor.channel=firefox\n"
     );
-    return (n > 0 && (size_t)n < cap) ? n : -1;
+    if (n > 0 && (size_t)n < cap) return n;
+    out[0] = '\0';
+    return -1;
 }
 
 int firefox_build_profiles_ini(char *out, size_t cap) {
@@ -330,7 +368,9 @@ int firefox_build_profiles_ini(char *out, size_t cap) {
         "Path=fipsos.default\n"
         "Default=1\n"
     );
-    return (n > 0 && (size_t)n < cap) ? n : -1;
+    if (n > 0 && (size_t)n < cap) return n;
+    out[0] = '\0';
+    return -1;
 }
 
 int firefox_build_launch_script(const struct firefox_config *cfg, char *out, size_t cap) {
@@ -416,7 +456,9 @@ int firefox_build_launch_script(const struct firefox_config *cfg, char *out, siz
             tmp, profile, cfg->width, cfg->height, cfg->url
         );
     }
-    return (n > 0 && (size_t)n < cap) ? n : -1;
+    if (n > 0 && (size_t)n < cap) return n;
+    out[0] = '\0';
+    return -1;
 }
 
 int firefox_build_setup_script(char *out, size_t cap) {
@@ -434,5 +476,7 @@ int firefox_build_setup_script(char *out, size_t cap) {
         "apk add --no-cache firefox font-dejavu ffmpeg-libavcodec ffmpeg-libavutil ffmpeg-libswresample ca-certificates-bundle\n"
         "echo '[fips_firefox] Instalacion de Firefox completada en ext2.'\n"
     );
-    return (n > 0 && (size_t)n < cap) ? n : -1;
+    if (n > 0 && (size_t)n < cap) return n;
+    out[0] = '\0';
+    return -1;
 }

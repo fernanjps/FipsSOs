@@ -1328,6 +1328,59 @@ Versión `10.13.0-FipSOs` sincronizada en kernel (`uname`), banners, escritorio,
   4. `test_v107_baremetal_connectivity.py`: USB Ethernet + DHCP, `fw policy deny`, Firefox Live RAM + `xdg_popup`, `UsedFr delta = +0`, ACPI S5, transición `e1000e → USB → e1000e` y NVMe intacto con `0` escrituras.
 - **Distribución (`make -j4 PROFILE=release usb-slim`):** `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticos de **33 261 568 bytes** con SHA-256 `d522e87c9e0a53bf20c932a68095ec39cd1c86e64a3d527fbf67a5725898a13a`; `build/initramfs.tar` de **24 985 600 bytes** (`85` entradas, `33` ejecutables en `bin/`, `/bin/fips_firefox` y `/bin/fips_sec_audit` modo `0755`, `/lib/fips_pcm.so` de 19 880 B, **0 binarios QA**). `build/v102_firefox_disk.img` conservó intacto su SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
 
+### v10.13.1 — Revisión de concurrencia, POSIX, audio y persistencia de Firefox 160
+
+La versión `10.13.1-FipSOs` se identifica en `uname`, el arranque, el escritorio, el Panel Web, Limine, el instalador y las pruebas. Conserva la política Live RO, el sandbox de nivel 4 y la transición W^X en dos fases.
+
+#### Archivos abiertos en FAT32
+
+- La identidad inicial usa los 63 bits bajos de FNV-1a sobre la ruta relativa canónica. La raíz usa 2 y los demás inodos son como mínimo 3. La resolución de nombres largos y alias 8.3, la eliminación de barras repetidas y la comparación ASCII hacen coincidir `open`, `stat`, `fstat` y `getdents64` aunque cambie el primer clúster.
+- El reemplazo de un archivo abierto por un temporal podía truncar el destino y redirigir operaciones del descriptor anterior. Ahora se mueve la cadena del temporal bajo el bloqueo de E/S de FAT32. Si falla la retirada del nombre de origen, se intenta restaurar el destino. Descriptores, bloqueos y mapas identifican el archivo por volumen e inodo. Un archivo retirado conserva su cadena con `st_nlink = 0` hasta la última referencia. La siguiente mutación por descriptor o `sync` procesa la liberación pendiente fuera del bloqueo de la tabla de descriptores. La generación del montaje impide que esa liberación afecte a otro USB.
+- Cada descriptor enlazado conserva el directorio padre y la posición de la entrada 8.3. En cada acceso se contrastan la marca de borrado, el tipo y el nombre corto, y se releen el tamaño y el primer clúster. Un cambio de montaje o una entrada retirada sin la transición normal a archivo desvinculado produce `ESTALE`. El recorrido de una cadena lee una vez cada sector con enlaces consecutivos y descarta ese búfer al terminar la operación.
+- La identidad trasladada dura hasta desmontar el volumen. La exclusión entre operaciones concurrentes y la reversión ante errores de E/S no proporcionan un diario de recuperación frente a pérdida de energía.
+- `fallocate` comprueba signo, suma, modo, acceso de escritura y política Live RO. El crecimiento lee el tamaño y calcula el máximo en la misma sección crítica, también en ext2. `statfs` obtiene capacidad y espacio libre de la geometría FAT y de FSInfo, con recuento en la FAT cuando el contador no es válido.
+
+#### Reloj HDA y ALSA
+
+- Los 32 768 bytes del anillo equivalen a 170⅔ ms a 48 kHz estéreo S16. Se compara por productos en 128 bits para evitar el drenaje prematuro a 170 ms. El primer instante puede ser cero. Una muestra TSC atrasada conserva la referencia anterior. Se tolera el retroceso de un período dentro de la ventana de jitter y se detecta un cursor inmóvil a los 1 000 ms con audio pendiente.
+- El escritor lee la generación de interrupciones antes de consultar el dispositivo. El temporizador usa `try_lock`, reconoce únicamente los bits W1C observados y comparte con el escritor la transición de RUN a reposo, incluso si falla la limpieza DMA. Se mantiene la ganancia de 0 dB.
+- El plugin ALSA conserva por separado los errores de escritura y de `DSP_IOCTL_OUTPUT_DELAY`. Una consulta fallida no confirma cuadros reproducidos. El control de 6 144 cuadros evita sumar sobre un contador grande y deja pasar la cola corta durante `drain`. El reinicio invalida respuestas anteriores y la parada cancela la reanudación.
+
+#### TCP y epoll
+
+- Se conserva la vigencia inclusiva de 30 000 ticks para TCP y 6 000 para UDP, con resta modular. El orden de acceso desempata renovaciones en el mismo tick cuando se llenan las 512 posiciones. El rescate de una conexión establecida consulta TCP tras soltar los bloqueos del firewall, conntrack y limitador. La siguiente respuesta usa la tupla repuesta.
+- En `EPOLLET`, la llegada de FIN entrega `EPOLLRDHUP` junto a `EPOLLIN` si quedan datos. Un cambio posterior de la generación TX no vuelve a anunciar el mismo semicierre.
+
+#### Perfiles y políticas
+
+- El lanzador contrasta los registros completos de `/proc/mounts` con `statvfs` y acceso efectivo. Exige un dispositivo USB reconocido, punto de montaje exacto, tipo vfat y opciones de escritura compatibles, incluso para un perfil USB explícito. Las rutas se normalizan y se abren componente a componente mediante `openat` con `O_DIRECTORY | O_NOFOLLOW` y `mkdirat`.
+- Los generadores comprueban tamaños antes de escribir `user.js` (menos de 4 096 bytes), `policies.json` y `distribution.ini`. Se comprueban escritura, sincronización y cierre. Un fallo de `SYS_sync` al salir del perfil USB se comunica al invocador y se conserva el código de error previo de Firefox.
+- `test_v1013_host.rs` integra los módulos de producción y un volumen FAT en memoria con fallos de escritura inyectados. `test_v1013_host.c` prueba el trabajador PCM, la selección de perfil, los errores de E/S y los límites de los generadores. El objetivo host también analiza el JSON con un lector independiente. Con `FIPSOS_FAT_PROBE=1`, la prueba diaria ejecuta las llamadas reales desde Ring 3 sobre el USB desechable de QA.
+
+#### Validación de v10.13.1
+
+- `make -j4 qa-fast` pasó las 33 suites host y ambos perfiles de `cargo check` con `-D warnings`. La auditoría revisó 724 archivos con cero infracciones y cero avisos. Los 212 archivos Rust externos a `ostd/` tienen `#![forbid(unsafe_code)]` en la primera línea.
+- `make v1012_host_san` pasó 14 pruebas. `make v1013_host_san` pasó 12 pruebas Rust, la suite C con ASan/UBSan y el análisis de `policies.json`. Los dos mensajes de error de `sync` corresponden a inyecciones deliberadas de `EIO`.
+- La suite histórica `v103` detectó que el cierre bloqueaba un último `reset` con el flujo ya detenido. La corrección permite descartar los contadores de software sin tocar el DSP durante el cierre. Se comprueban ambos estados del flujo.
+
+#### Ejecución QEMU SMP
+
+En las pruebas intermedias hubo un cierre del navegador por señal 11 y, en otra ejecución, un tiempo de espera agotado al iniciar MSE. La primera traza solo contenía el estado del proceso. La prueba diaria ahora obtiene el informe de `fips_sec_audit --crashes` si falla el cierre. Tras reducir las lecturas FAT bajo bloqueo se comprobó de nuevo el cierre con código cero, sin variar los límites de tiempo. La traza inicial no permite atribuir la señal a una causa concreta.
+
+Las pruebas se ejecutaron una a una con cuatro CPU virtuales y `PROFILE=release`. Las sesiones de Firefox usaron 4 GiB y copias desechables de su disco. La prueba independiente de conmutación de red usó 768 MiB.
+
+1. `FIPSOS_FAT_PROBE=1 python3 test_v1013_daily_firefox.py` verificó el ABI FAT32 en un USB de prueba, el rechazo de rutas internas y de `..`, MSE con pausa y búsqueda, audio HDA de 440 Hz y persistencia de cookies y `localStorage` tras un reinicio completo. El arranque efímero no heredó esos datos y volvió de 23 342 a 23 342 cuadros físicos. QMP y SHA-256 confirmaron cero bytes escritos en SATA y NVMe durante los dos arranques.
+
+2. `test_v1010_firefox_streaming.py` pasó con perfil persistente y Live RO. Se comprobaron WebAssembly y su excepción de acceso fuera de rango, H.264/AAC y dos pestañas con MSE. El retraso máximo en la segunda pestaña fue de 188 y 163 ms respectivamente. Se registraron 5 174 y 4 740 cambios de protección en dos fases, 75 y 96 ventanas de 440 Hz, 415 interceptaciones seccomp y cero bloqueos automáticos en cada modo. Ambas fases terminaron con `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`. El volumen persistente pasó `e2fsck -fn` y los discos internos Live conservaron sus hashes.
+
+3. `FIPSOS_ISO_PATH=build/v106_qa_rw.iso python3 test_v104_firefox_sandbox.py` confirmó Firefox 160 con Sandbox Level 4, seccomp-BPF con TSYNC, 29 señales SIGSYS atendidas y `xdg_popup` con restauración por Escape. El navegador cerró con código 0. La variación de cuadros usados, los cuadros en cuarentena y los tiempos de espera de TLB fueron cero. `e2fsck -fn` terminó limpio.
+
+4. `test_v107_baremetal_connectivity.py` confirmó DHCP sobre Ethernet USB, respuestas TCP con la política predeterminada de denegación, Firefox Live en RAM, apagado ACPI S5 y la transición e1000e → USB → e1000e con DHCP en ambas subredes. No hubo variación de cuadros usados, cuarentenas, tiempos de espera de TLB ni escrituras en NVMe.
+
+#### Distribución comprobada
+
+`make -j4 PROFILE=release usb-slim` produjo `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticos, de **33 292 288 bytes** cada uno y SHA-256 `4c54528cdfaf45e805b7203fa9cc331169de6d3db7dd6bd83f05ec44ffc3a479`. Se extrajeron de la ISO el kernel, la configuración Live de Limine y el `initramfs`. El kernel y las 85 entradas de producción coinciden con los de las pruebas. El archivo de 24 985 600 bytes tiene 33 ejecutables en `bin/`, incluidos `fips_firefox` y `fips_sec_audit` con modo `0755`, y ninguna de las 38 entradas de QA. `build/v102_firefox_disk.img` conservó el SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 
 1. **No IOMMU / VT-d DMA Isolation:** `TensorMacBuffer` + `FfiJail::run_tensor_mac` (`ostd/src/ffi_jail.rs`) provides exclusive Rust-borrowed staging buffers and XSAVE64 state save/restore for C FFI calls, but invoked C code and PCIe bus-mastering DMA devices remain inside the Layer 0 Trusted Computing Base (TCB).

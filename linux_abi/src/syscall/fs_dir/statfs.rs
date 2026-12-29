@@ -16,7 +16,9 @@ fn is_tmpfs_rel(p: &str) -> bool {
 }
 
 fn is_tmpfs_path(path: &str) -> bool {
-    if is_tmpfs_rel(path) || path.starts_with("/.fips-tmpfs/") {
+    if is_tmpfs_rel(path) || path.starts_with("/.fips-tmpfs/")
+        || ((path == "/disk" || path.starts_with("/disk/")) && crate::diskfs::is_protected_mode())
+    {
         return true;
     }
     let root = crate::vfs::get_process_root(ostd::scheduler::active_slot());
@@ -31,7 +33,8 @@ fn is_tmpfs_path(path: &str) -> bool {
 }
 
 /// Helper function to populate a 120-byte standard Linux `struct statfs`.
-pub fn fill_statfs(path: &str, buf_addr: u64) -> i64 {
+pub fn fill_statfs(path: &str, buf_addr: u64, fat_epoch: Option<u64>) -> i64 {
+    let mut fat_ro = false;
     let mut buf = [0u8; 120];
     let mut ext2_files = 10000i64;
     let mut ext2_ffree = 9900i64;
@@ -50,8 +53,16 @@ pub fn fill_statfs(path: &str, buf_addr: u64) -> i64 {
             (0xef53i64, 4096i64, 16384i64, 14000i64, 14000i64)
         }
     } else if crate::fat32::is_fat32_path(path) {
-        (0x4d44i64, 4096i64, 32768i64, 28000i64, 28000i64)
-    } else if path.starts_with("/disk") {
+        let (unit, total, free, ro) = match crate::fat32::space(path, fat_epoch) {
+            Ok(stats) => stats,
+            Err(e) => return e,
+        };
+        fat_ro = ro;
+        // FAT allocates directory slots dynamically and has no fixed inode pool.
+        ext2_files = 0;
+        ext2_ffree = 0;
+        (0x4d44i64, unit, total, free, free)
+    } else if path == "/disk" || path.starts_with("/disk/") {
         (0xef53i64, 4096i64, 8192i64, 8000i64, 8000i64)
     } else {
         let stats = ostd::mm::memory_stats();
@@ -68,9 +79,9 @@ pub fn fill_statfs(path: &str, buf_addr: u64) -> i64 {
     // Linux ST_RDONLY refers to the resolved filesystem, including bind mounts
     // and internal Live RO FAT32 partitions (/mnt/fat0, /mnt/nvme0), while
     // keeping mounted removable USB storage (/mnt/usb0) writable.
-    let is_ro = (f_type == 0xef53 && crate::ext2::is_read_only())
+    let is_ro = (crate::ext2::split_ext2_path(path).is_some() && crate::ext2::is_read_only())
         || (f_type == 0x4d44
-            && (crate::fat32::read_only(path)
+            && (fat_ro
                 || (!ostd::boot::internal_rw() && crate::vfs::paths::internal_fat(path))));
     let flags = i64::from(is_ro);
 

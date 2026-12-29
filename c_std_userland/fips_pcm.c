@@ -88,6 +88,24 @@ static void retire(Pcm *p, Frames backlog) {
     }
 }
 
+static int permanent_error(int err) {
+    return err && err != EINTR && err != EAGAIN && err != EBUSY;
+}
+
+/* Caller holds lock. A failed delay query is never a zero-frame backlog.
+ * Account for accepted bytes even when the following query must be retried. */
+static void complete_block(Pcm *p, Frames n, ssize_t bytes, int write_err,
+                           long backlog, int delay_err) {
+    if (bytes > 0 && !(bytes % 4) && (Frames)bytes / 4 <= n)
+        p->submitted += (Frames)bytes / 4;
+    else if (n && bytes >= 0) p->error = -EIO;
+    else if (bytes < 0 && permanent_error(write_err)) p->error = -write_err;
+    if (backlog < 0 && !p->error && (!delay_err || permanent_error(delay_err)))
+        p->error = delay_err ? -delay_err : -EIO;
+    if (p->error) notify(p);
+    else if (backlog >= 0) retire(p, (Frames)backlog);
+}
+
 static void *consume(void *arg) {
     Pcm *p = arg;
     uint32_t buf[CHUNK];
@@ -95,7 +113,7 @@ static void *consume(void *arg) {
         pthread_mutex_lock(&p->lock);
         if (p->quit) { pthread_mutex_unlock(&p->lock); return NULL; }
         int ring_crowded = !p->draining && p->submitted > p->done
-            && p->kernel_backlog + CHUNK > HDA_HIGH_WATER;
+            && p->kernel_backlog > HDA_HIGH_WATER - CHUNK;
         Frames n = ring_crowded ? 0 : next_block(p, buf);
         if (!n && (p->submitted == p->done || p->error)) {
             pthread_mutex_unlock(&p->lock);
@@ -109,15 +127,10 @@ static void *consume(void *arg) {
         int err = bytes < 0 ? errno : 0;
         pthread_mutex_unlock(&p->lock);
         long backlog = ioctl(p->dsp, DSP_IOCTL_OUTPUT_DELAY, 0UL);
-        if (backlog < 0) err = errno;
+        int delay_err = backlog < 0 ? errno : 0;
         pthread_mutex_lock(&p->lock);
-        if (epoch == p->generation) {
-            if (bytes > 0 && !(bytes % 4)) p->submitted += (Frames)bytes / 4;
-            else if (n && bytes >= 0) p->error = -EIO;
-            if (err && err != EINTR && err != EAGAIN && err != EBUSY) p->error = -err;
-            if (p->error) notify(p);
-            else if (backlog >= 0) retire(p, (Frames)backlog);
-        }
+        if (epoch == p->generation)
+            complete_block(p, n, bytes, err, backlog, delay_err);
         pthread_mutex_unlock(&p->lock);
         if (bytes <= 0) usleep(2000);
     }
@@ -138,7 +151,7 @@ static int set_running(Pcm *p, int active) {
 static int pause_pcm(Plug *io, int pause) {
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
-    int rc = set_running(p, !pause);
+    int rc = p->quit ? -ECANCELED : (!pause && p->error) ? p->error : set_running(p, !pause);
     if (!pause && rc == 0 && p->sent - p->done < CAP) notify(p);
     pthread_mutex_unlock(&p->lock);
     return rc;
@@ -147,12 +160,15 @@ static int start(Plug *io) { return pause_pcm(io, 0); }
 static int reset(Plug *io) {
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
+    /* A final stop on an already inactive stream may discard software
+     * counters after the worker exits. Never touch the DSP during close. */
+    if (p->quit && p->running) { pthread_mutex_unlock(&p->lock); return -ECANCELED; }
     ++p->generation;
     p->sent = p->submitted = p->done = p->kernel_backlog = 0;
     p->draining = p->waits = 0;
     p->error = set_running(p, 0);
     int rc = p->error;
-    notify(p);
+    if (!p->quit) notify(p);
     pthread_mutex_unlock(&p->lock);
     return rc;
 }
