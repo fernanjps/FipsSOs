@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! FipSOs v10.13.1 Host Unit Tests for Red Team / Blue Team invariants:
+//! FipSOs v10.14.0 Host Unit Tests for Red Team / Blue Team invariants:
 //! - CrashRing sanitization, rollover, no kernel-pointer leaks, and < 8 KiB JSON budget
 //! - Firewall 512-entry conntrack saturation + attacker AutoBan without banning gateway/DNS
 //! - Ring 3 rt_sigreturn CS/SS/RFLAGS/RIP/RSP validation
@@ -8,6 +8,9 @@
 
 extern crate alloc;
 
+#[allow(dead_code)]
+#[path = "linux_abi/src/alloc_telemetry.rs"]
+mod alloc_telemetry;
 #[path = "linux_abi/src/security_audit.rs"]
 mod security_audit;
 #[path = "linux_abi/src/security_audit_crashes.rs"]
@@ -88,7 +91,16 @@ fn combined_security_json_with_crashes_fits_8k_snapshot_cap() {
         active_streams: u32::MAX,
         dma_bytes_written: u64::MAX,
     };
-    let out = security_report::render(ring.tail(), &cr.tail(), true, false, [m;8], (m,m,m,m,m,m), audio);
+    let alloc = alloc_telemetry::AllocFailSnapshot {
+        total: m,
+        suppressed: m,
+        va_exhausted: m,
+        vma_limit: m,
+        shm_table_full: m,
+        oom_reserve: m,
+        nofile_limit: m,
+    };
+    let out = security_report::render(ring.tail(), &cr.tail(), true, false, [m;8], (m,m,m,m,m,m), audio, alloc);
     assert!(out.contains("\"total\":32"));
     assert_eq!(out.matches("SIGRETURN_REJECT").count(), CRASH_JSON_RECENT);
     assert!(!out.contains("0xffff") && !out.contains('\t'));

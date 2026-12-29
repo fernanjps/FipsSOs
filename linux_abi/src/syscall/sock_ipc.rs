@@ -241,7 +241,22 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         SocketBackend::Unix(uid) => {
             let rights_ids = match parse_sendmsg_rights(slot, uid, hdr.control_ptr, hdr.controllen) {
                 Ok(ids) => ids,
-                Err(e) => return e,
+                Err(e) => {
+                    if matches!(e, -12 | -24) {
+                        let cause = if e == -24 {
+                            crate::alloc_telemetry::AllocFailCause::NofileLimit
+                        } else {
+                            crate::alloc_telemetry::AllocFailCause::OomReserve
+                        };
+                        crate::alloc_telemetry::record_alloc_failure(
+                            "scm_rights",
+                            cause,
+                            e,
+                            hdr.controllen as usize,
+                        );
+                    }
+                    return e;
+                }
             };
             unix_sock::send_msg(uid, payload, unix_dest.as_ref(), rights_ids, nonblock)
                 .map_or_else(|e| e, |n| n as i64)
@@ -437,6 +452,19 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
             write_user_bytes(msg_ptr + 40, &tail).map_err(|_| -14i64)
         },
     ) {
+        if matches!(e, -12 | -24) {
+            let cause = if e == -24 {
+                crate::alloc_telemetry::AllocFailCause::NofileLimit
+            } else {
+                crate::alloc_telemetry::AllocFailCause::OomReserve
+            };
+            crate::alloc_telemetry::record_alloc_failure(
+                "scm_rights",
+                cause,
+                e,
+                rx_rights.len().saturating_mul(4),
+            );
+        }
         // Sustained FD contention must not abort a blocking broker recvmsg.
         // Dropping the reservation leaves the packet queued for syscall retry.
         if e == -11 && !nonblock { return super::fs::PIPE_RETRY_SENTINEL as i64; }

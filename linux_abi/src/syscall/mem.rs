@@ -33,6 +33,9 @@ pub fn sys_mprotect(addr: u64, len: usize, prot: u64) -> i64 {
         return -12;
     }
     let _vm = crate::vfs::page_cache::lock_vm_operations();
+    if ostd::mm::memory_stats().free_frames < 4096 {
+        crate::vfs::ram_vmo::reclaim_if_unlocked();
+    }
     crate::vfs::memfd::protect_shared(addr, len, readable, writable, executable)
         .map_or_else(|e| e, |()| 0)
 }
@@ -140,10 +143,24 @@ pub fn sys_mmap(
     let file_node = if anonymous {
         if !is_prot_none {
             let add_pages = len.div_ceil(4096);
-            if ostd::mm::memory_stats().free_frames < add_pages.saturating_add(2048) {
-                crate::vfs::page_cache::reclaim_private();
+            let eager = shared || (prot & PROT_EXEC) != 0;
+            let watermark = if eager {
+                add_pages.saturating_add(2048)
+            } else {
+                4096
+            };
+            if ostd::mm::memory_stats().free_frames < watermark {
+                crate::vfs::ram_vmo::reclaim_if_unlocked();
             }
             if let Err(e) = crate::container::check_and_reserve_cgroup_pages(add_pages) {
+                if e == -12 {
+                    crate::alloc_telemetry::record_alloc_failure(
+                        "mmap",
+                        crate::alloc_telemetry::AllocFailCause::OomReserve,
+                        e,
+                        len,
+                    );
+                }
                 return e;
             }
         }

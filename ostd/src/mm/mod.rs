@@ -17,9 +17,9 @@ pub(crate) use vm_space::destroy_process_vm_space;
 pub use vm_space::{
     active_cr3, active_vm_space_token, brk_additional_pages, check_and_clear_pte_dirty,
     check_and_clear_pte_dirty_in_cr3, clone_user_vm_space, count_user_pages,
-    create_process_vm_space, destroy_process_vm_space_token,
+    create_process_vm_space, demand_anon_pages, destroy_process_vm_space_token,
     ensure_user_exec_trampoline, expand_user_brk, has_user_mapping_overlap, madvise_dontneed,
-    map_anonymous_user_memory, map_anonymous_user_memory_at, map_fb_mmio_to_user,
+    madvise_reclaimed_frames, map_anonymous_user_memory, map_anonymous_user_memory_at, map_fb_mmio_to_user,
     map_shared_anonymous_user_memory_at, map_shared_frames_to_user, map_user_segment,
     map_user_segment_preserve, map_vmo_to_user_at, master_kernel_cr3, master_kernel_vm_token,
     mprotect_stats, mremap_anonymous_user_memory, protect_user_segment, read_user_bytes,

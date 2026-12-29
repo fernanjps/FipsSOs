@@ -38,6 +38,10 @@ v1013_host_san:
 	$(CC) -std=c11 -D_DEFAULT_SOURCE $(V103_SAN) test_v1013_host.c c_std_userland/firefox_config.c -l:libasound.so.2 -lpthread -o $(BUILD_DIR)/test_v1013_c
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1013_c
 	$(BUILD_DIR)/test_v1013_c --policies | python3 -c 'import json,sys; assert json.load(sys.stdin)["policies"]["SearchEngines"]["Default"] == "DuckDuckGo"'
+v1014_host_san:
+	mkdir -p $(BUILD_DIR)
+	rustc --edition=2021 -D warnings --test test_v1014_host.rs -o $(BUILD_DIR)/test_v1014_rust
+	$(BUILD_DIR)/test_v1014_rust --test-threads=1
 v103_host_san:
 	mkdir -p $(BUILD_DIR)
 	$(CC) -std=c11 -D_DEFAULT_SOURCE $(V103_SAN) -c test_v103_pcm.c -o build/v103_pcm.o

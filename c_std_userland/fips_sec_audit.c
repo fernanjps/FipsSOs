@@ -205,6 +205,14 @@ int main(int argc, char **argv) {
     const char *crash_sec = strstr(sec, "\"crashes\"");
     long long crash_total = crash_sec ? json_u64(crash_sec, "\"total\"", 0) : 0;
 
+    const char *af_sec = strstr(sec, "\"alloc_fail\"");
+    long long af_total  = af_sec ? json_u64(af_sec, "\"total\"", 0) : 0;
+    long long af_va     = af_sec ? json_u64(af_sec, "\"VA_EXHAUSTED\"", 0) : 0;
+    long long af_vma    = af_sec ? json_u64(af_sec, "\"VMA_LIMIT\"", 0) : 0;
+    long long af_shm    = af_sec ? json_u64(af_sec, "\"SHM_TABLE_FULL\"", 0) : 0;
+    long long af_oom    = af_sec ? json_u64(af_sec, "\"OOM_RESERVE\"", 0) : 0;
+    long long af_nofile = af_sec ? json_u64(af_sec, "\"NOFILE_LIMIT\"", 0) : 0;
+
     AuditMemory memory;
     if (!parse_memory(meminfo, &memory)) {
         fprintf(stderr, "fips_sec_audit: incomplete memory snapshot\n");
@@ -227,6 +235,8 @@ int main(int argc, char **argv) {
            seq, c_sec, c_sig, c_iso, c_mem, c_fw);
     printf("  Memory / TLB   : UsedFr=%lld FreeKiB=%lld QuarantinedFr=%lld TlbTimeouts=%lld Shootdowns=%lld\n",
            used_fr, memory.free_kib, memory.quarantined, memory.timeouts, memory.shootdowns);
+    printf("  Alloc Failures : total=%lld (VA=%lld VMA=%lld SHM_TBL=%lld OOM=%lld NOFILE=%lld)\n",
+           af_total, af_va, af_vma, af_shm, af_oom, af_nofile);
     printf("  User Crashes   : total=%lld (SIGSEGV/SIGBUS/SIGILL/SIGSYS/SIGKILL/SIGFPE/SIGABRT)\n",
            crash_total);
     printf("  ID   TICK     PID    SIG  NAME             CAUSE             CODE\n");

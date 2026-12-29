@@ -135,6 +135,7 @@ fn recv_inner(socket_id: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Res
     let mut drained_once = false;
     loop {
         let mut window_ack = None;
+        let mut woke_ooo = false;
         let res = {
             let mut registry = TCP_REGISTRY.lock();
             let conn = registry.get_mut(&socket_id).ok_or(-9i64)?;
@@ -156,11 +157,13 @@ fn recv_inner(socket_id: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Res
                         );
                         if drained > 0 {
                             conn.bump_rx_epoch();
+                            woke_ooo = true;
                             window_ack = Some(Ack::new(conn));
                         }
                         if fin_reached {
                             conn.is_eof = true;
                             conn.bump_rx_epoch();
+                            woke_ooo = true;
                             let now_ms = super::tcp_client::tcp_now_ms();
                             match conn.state {
                                 TcpState::Established => conn.state = TcpState::CloseWait,
@@ -196,6 +199,9 @@ fn recv_inner(socket_id: u64, out: &mut [u8], nonblock: bool, peek: bool) -> Res
         };
         if let Some(ack) = window_ack {
             ack.send();
+        }
+        if woke_ooo {
+            crate::scheduler::wake_io_waiters();
         }
         if let Some(r) = res {
             return r;

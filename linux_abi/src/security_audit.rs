@@ -193,7 +193,7 @@ pub(crate) fn report() -> alloc::string::String {
     crate::security_report::render(tail, &crashes, live_ro, fw.default_allow, [
         fw.rule_count as u64, fw.rx_dropped, fw.auto_bans, fw.rate_drops,
         fw.active_bans as u64, fw.threshold as u64, fw.window_ticks, fw.ban_ticks,
-    ], crate::seccomp::telemetry_counts(), audio)
+    ], crate::seccomp::telemetry_counts(), audio, crate::alloc_telemetry::snapshot())
 }
 
 #[cfg(test)]

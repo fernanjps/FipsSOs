@@ -92,10 +92,10 @@ pub fn reserve_user_prot_none_at(
     })
 }
 
-/// Materializes anonymous zeroed frames for pages inside `[page_aligned_start, +num_pages)`
-/// that currently exist only as lazy `PROT_NONE` virtual reservations when `mprotect` upgrades
-/// them to readable/writable/executable.
-pub(super) fn materialize_lazy_prot_none_pages(
+/// Materializes anonymous zeroed frames for unmapped pages inside `[page_aligned_start, +num_pages)`
+/// that belong to lazy `VmaKind::AnonPrivate` reservations when `mprotect` upgrades them to
+/// executable (`RX`) so two-phase W^X and instruction fetch always see resident leaves.
+pub(super) fn materialize_lazy_anon_pages(
     page_aligned_start: VirtAddr,
     num_pages: usize,
     writable: bool,
@@ -114,8 +114,9 @@ pub(super) fn materialize_lazy_prot_none_pages(
                     }
                     continue;
                 }
-                let lazy = space.find_region_covering(va)
-                    .is_some_and(|r| !r.readable && !r.writable && !r.executable);
+                let lazy = space
+                    .find_region_covering(va)
+                    .is_some_and(|r| r.kind == super::VmaKind::AnonPrivate && !r.executable);
                 if !lazy {
                     return Err("Hueco sin reserva en mprotect");
                 }
@@ -143,9 +144,13 @@ fn leaf_locked(cr3: PhysAddr, va: VirtAddr) -> Option<u64> {
     (leaf & (PTE_PRESENT | PTE_PROT_NONE) != 0).then_some(leaf)
 }
 
-/// Implements Linux `madvise(addr, len, MADV_DONTNEED)` on private anonymous mappings:
-/// zeroes exclusive private pages in-place and replaces CoW-shared private pages with fresh zeroed
-/// frames (`L12-03`), leaving `PTE_SHARED` and `PTE_MMIO` mappings untouched.
+/// Implements Linux `madvise(addr, len, MADV_DONTNEED | MADV_FREE)` on private mappings:
+/// - For non-executable `VmaKind::AnonPrivate` pages (Scudo, SpiderMonkey, WebRender), clears
+///   the leaf PTE and immediately returns the physical frame(s) to `FrameAllocator` after SMP
+///   TLB shootdown so future touches demand-zero fresh frames (`v10.14.0`).
+/// - For non-`AnonPrivate` private pages (`BrkHeap`, `Stack`, `FilePrivate`), zeroes exclusive
+///   pages in-place and replaces CoW-shared pages with fresh zeroed frames.
+/// - Per Linux semantics, leaves `PTE_SHARED` and `PTE_MMIO` mappings untouched.
 pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
     if (addr as usize) % PAGE_SIZE != 0 || addr < USER_SPACE_LOW_BASE || addr >= USER_SPACE_MAX_VADDR {
         return Err(-22); // -EINVAL
@@ -165,9 +170,11 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
     let num_pages = aligned_size / PAGE_SIZE;
     let end = addr + aligned_size as u64;
     let mut retired_frames: Vec<PhysAddr> = Vec::new();
+    let mut reclaimed_anon = 0u64;
     let mut oom = false;
+    let flush_each = num_pages <= 32;
 
-    {
+    with_active_vm_space(|space| {
         const SPAN_PD: u64 = 1u64 << 21;
         let _pages = COW_PAGE_LOCK.lock();
         let mut va = addr;
@@ -182,7 +189,7 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
                 va += PAGE_SIZE as u64;
                 continue;
             }
-            // Per Linux semantics, MADV_DONTNEED never zeroes MAP_SHARED or MMIO pages.
+            // Per Linux semantics, MADV_DONTNEED never zeroes or zaps MAP_SHARED or MMIO pages.
             if (leaf & (PTE_SHARED | PTE_MMIO)) != 0 {
                 va += PAGE_SIZE as u64;
                 continue;
@@ -192,7 +199,21 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
                 va += PAGE_SIZE as u64;
                 continue;
             }
-            if (leaf & PTE_COW) != 0 || frame_refcount(old_frame) > 1 {
+            let can_zap_anon = space
+                .find_region_covering(va)
+                .is_some_and(|r| r.kind == super::VmaKind::AnonPrivate && !r.executable);
+            if can_zap_anon {
+                if retired_frames.try_reserve(1).is_err() {
+                    oom = true;
+                    break;
+                }
+                atom.store(0, Ordering::Release);
+                if flush_each {
+                    tlb::flush_local_page(va);
+                }
+                retired_frames.push(old_frame);
+                reclaimed_anon += 1;
+            } else if (leaf & PTE_COW) != 0 || frame_refcount(old_frame) > 1 {
                 if retired_frames.try_reserve(1).is_err() {
                     oom = true;
                     break;
@@ -207,17 +228,19 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
                     new_flags |= 1 << 1; // Restore PTE_WRITABLE on newly exclusive private page
                 }
                 atom.store((new_frame & PTE_ADDR_MASK) | new_flags, Ordering::Release);
-                tlb::flush_local_page(va);
+                if flush_each {
+                    tlb::flush_local_page(va);
+                }
                 retired_frames.push(old_frame);
             } else {
-                // Exclusive private frame (`refcount == 1`): zero in-place (zero frame delta).
+                // Exclusive non-AnonPrivate frame (`refcount == 1`): zero in-place.
                 unsafe {
                     core::ptr::write_bytes(phys_to_virt(old_frame) as *mut u8, 0, PAGE_SIZE);
                 }
             }
             va += PAGE_SIZE as u64;
         }
-    }
+    });
 
     if !retired_frames.is_empty() {
         let acked = tlb::shootdown_tlb(cr3, addr, num_pages);
@@ -227,6 +250,9 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
             } else {
                 tlb::quarantine_frame(frame);
             }
+        }
+        if acked {
+            super::demand_zero::record_madvise_reclaimed(reclaimed_anon);
         }
     }
     if oom { Err(-12) } else { Ok(()) }
@@ -279,14 +305,18 @@ pub fn mremap_anonymous_user_memory(
     })?;
     let (readable, writable, executable) = (region.readable, region.writable, region.executable);
     let lazy = !readable && !writable && !executable;
+    let sparse_anon = region.kind == super::VmaKind::AnonPrivate && !executable;
     let shared;
     {
         let _pages = COW_PAGE_LOCK.lock();
-        shared = leaf_locked(cr3, old_addr).is_some_and(|pte| pte & PTE_SHARED_ANON != 0);
+        shared = (0..old_aligned / PAGE_SIZE).any(|i| {
+            leaf_locked(cr3, old_addr + (i * PAGE_SIZE) as u64)
+                .is_some_and(|pte| pte & PTE_SHARED_ANON != 0)
+        });
         let expected = if shared { PTE_SHARED | PTE_SHARED_ANON } else { 0 };
         for i in 0..old_aligned / PAGE_SIZE {
             match leaf_locked(cr3, old_addr + (i * PAGE_SIZE) as u64) {
-                None if !lazy || shared => return Err(-14),
+                None if (!lazy && !sparse_anon) || shared => return Err(-14),
                 Some(pte) if pte & (PTE_SHARED | PTE_SHARED_ANON | PTE_MMIO) != expected => {
                     return Err(-22);
                 }
@@ -322,7 +352,7 @@ pub fn mremap_anonymous_user_memory(
             } else {
                 None
             };
-            if src.is_none() && lazy && !shared {
+            if src.is_none() && (lazy || sparse_anon) && !shared {
                 edits.clear_leaf(cr3, addr)?;
                 continue;
             }

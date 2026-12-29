@@ -219,3 +219,44 @@ pub fn range_has_prot_none(regions: &[UserVmRegion], start_vaddr: u64, end_vaddr
     }
     false
 }
+
+/// Finds the lowest free virtual gap `[base, base + aligned_size)` inside
+/// `[mmap_base, max_vaddr]` in a single O(N) scan over sorted `regions`, recycling gaps freed
+/// by `munmap` without monotonic virtual-address drift (`v10.14.0`).
+pub fn find_free_mmap_gap_in(
+    regions: &[UserVmRegion],
+    aligned_size: usize,
+    mmap_base: u64,
+    max_vaddr: u64,
+    page_size: u64,
+) -> Result<u64, &'static str> {
+    let size_u64 = aligned_size as u64;
+    if size_u64 == 0 || page_size == 0 || (page_size & (page_size - 1)) != 0 {
+        return Err("Tamano virtual cero en find_free_mmap_gap");
+    }
+    let mut candidate = mmap_base;
+    let start_idx = regions.partition_point(|r| r.end_vaddr() <= candidate);
+    for r in &regions[start_idx..] {
+        let end = candidate
+            .checked_add(size_u64)
+            .filter(|&e| e <= max_vaddr)
+            .ok_or("Sin hueco virtual libre en espacio mmap")?;
+        if r.start_vaddr >= end {
+            return Ok(candidate);
+        }
+        let r_end = r.end_vaddr();
+        if r_end > candidate {
+            let aligned_next =
+                r_end.saturating_add(page_size - 1) & !(page_size - 1);
+            if aligned_next <= candidate {
+                return Err("Overflow buscando hueco virtual mmap");
+            }
+            candidate = aligned_next;
+        }
+    }
+    let _end = candidate
+        .checked_add(size_u64)
+        .filter(|&e| e <= max_vaddr)
+        .ok_or("Sin hueco virtual libre en espacio mmap")?;
+    Ok(candidate)
+}

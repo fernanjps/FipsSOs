@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FipSOs v10.13.1 Live RO USB Firefox Profile Persistence + Sustained MSE Pause/Seek Suite."""
+"""FipSOs v10.14.0 Live RO USB Firefox Profile Persistence + Sustained MSE Pause/Seek Suite."""
 
 from __future__ import annotations
 import http.server, os, re, shutil, struct, subprocess, tempfile, threading, time, urllib.parse
@@ -10,7 +10,7 @@ from test_v104_firefox_sandbox import has_yellow_sandbox_banner
 from test_v106_baremetal_readiness import digest, no_internal_writes
 from v1010_streaming_fixtures import GIF_1X1, _split_fmp4_boxes, check_hda_440hz, ensure_host_ffmpeg
 
-EXPECTED_VERSION, COOKIE_NAME, COOKIE_VAL = "10.13.1-FipSOs", "fips_persist", "usb_ok_1013"
+EXPECTED_VERSION, COOKIE_NAME, COOKIE_VAL = "10.14.0-FipSOs", "fips_persist", "usb_ok_1013"
 LS_KEY, LS_VAL = "fips_ls", "persist_v1013"
 
 
@@ -100,11 +100,11 @@ def generate_5s_fmp4_440hz(out_path: str) -> tuple[bytes, list[bytes], str]:
 def _boot1_html(avc1: str, frag_count: int) -> bytes:
     mime = f'video/mp4; codecs="{avc1}, mp4a.40.2"'
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.13.1 Boot1</title>"
+        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.14.0 Boot1</title>"
         "<style>html,body{margin:0;width:100%;height:100vh;background:#0b3b2e;color:#fff;"
         "font-family:'DejaVu Sans',sans-serif;text-align:center;}"
         "video{display:block;margin:12px auto;width:320px;height:240px;background:#000;}</style></head><body>"
-        "<h3>FipSOs v10.13.1 Live RO USB Profile + MSE Pause/Seek/Resume</h3>"
+        "<h3>FipSOs v10.14.0 Live RO USB Profile + MSE Pause/Seek/Resume</h3>"
         "<video id='vid' playsinline></video>"
         "<script>\n"
         f"const MIME = '{mime}', FRAGS = {frag_count};\n"
@@ -179,9 +179,9 @@ def _boot1_html(avc1: str, frag_count: int) -> bytes:
 
 def _probe_persist_html(tag: str) -> bytes:
     return (
-        f"<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.13.1 {tag}</title></head>"
+        f"<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.14.0 {tag}</title></head>"
         "<body style='background:#10243a;color:#fff;font-family:sans-serif;text-align:center'>"
-        f"<h3>FipSOs v10.13.1 Persistence Probe ({tag})</h3><script>\n"
+        f"<h3>FipSOs v10.14.0 Persistence Probe ({tag})</h3><script>\n"
         f"const CK = '{COOKIE_NAME}={COOKIE_VAL}', K = '{LS_KEY}', V = '{LS_VAL}';\n"
         "window.addEventListener('load', () => {\n"
         "  const q = new URLSearchParams({\n"
@@ -340,7 +340,7 @@ def _close_firefox_and_gui(qmp: base.QmpClient, off_ff: int, ff_pid: str) -> Non
 
 
 def run_suite() -> None:
-    print("=== FipSOs v10.13.1 Live RO USB Profile Persistence + Sustained MSE Pause/Seek Suite ===")
+    print("=== FipSOs v10.14.0 Live RO USB Profile Persistence + Sustained MSE Pause/Seek Suite ===")
     iso = base.ISO_PATH
     assert os.path.isfile(iso), f"Missing ISO: {iso}"
     assert os.path.isfile(ff.NVME_IMG), f"Missing NVMe template: {ff.NVME_IMG}"
@@ -572,7 +572,7 @@ def run_suite() -> None:
             assert digest(Path(nvme_img)) == nvme_sha0, "Boot 2 modified internal NVMe!"
             assert digest(Path(sata_img)) == sata_sha0, "Boot 2 modified internal SATA!"
             print("[PASS] Live RO verified across BOTH reboots: 0 bytes written to SATA/NVMe (QMP + SHA-256)")
-            print("=== ALL FipSOs v10.13.1 DAILY FIREFOX USB PERSISTENCE & MSE TESTS PASSED ===")
+            print("=== ALL FipSOs v10.14.0 DAILY FIREFOX USB PERSISTENCE & MSE TESTS PASSED ===")
         finally:
             rig.close()
             for p in ppm_files:

@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod alloc_telemetry;
 pub mod container;
 pub mod container_binds;
 pub mod container_cgroup;

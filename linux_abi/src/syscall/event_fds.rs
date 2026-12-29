@@ -70,7 +70,24 @@ pub fn sys_memfd_create(name_ptr: u64, flags: u64) -> i64 {
     node.memfd = Some(mfd);
     match install_lowest_process_fd(ostd::scheduler::active_slot(), node) {
         Ok(fd) => fd as i64,
-        Err(e) => e,
+        Err(e) => {
+            if e == -24 {
+                crate::alloc_telemetry::record_alloc_failure(
+                    "memfd_create",
+                    crate::alloc_telemetry::AllocFailCause::NofileLimit,
+                    e,
+                    0,
+                );
+            } else if e == -12 {
+                crate::alloc_telemetry::record_alloc_failure(
+                    "memfd_create",
+                    crate::alloc_telemetry::AllocFailCause::OomReserve,
+                    e,
+                    0,
+                );
+            }
+            e
+        }
     }
 }
 

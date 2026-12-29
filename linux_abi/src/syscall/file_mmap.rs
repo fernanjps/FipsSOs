@@ -150,7 +150,15 @@ pub(super) fn try_mmap_regular_file(
             super::cap_ipc::on_munmap_range(cr3, addr, len);
             crate::vfs::memfd::on_munmap_range(cr3, addr, len);
         }
-        return Some(reserve_user_prot_none_at(target_vaddr, len).map_err(|_| -12i64));
+        return Some(reserve_user_prot_none_at(target_vaddr, len).map_err(|msg| {
+            crate::alloc_telemetry::record_alloc_failure(
+                "mmap",
+                crate::alloc_telemetry::classify_vm_err(msg),
+                -12,
+                len,
+            );
+            -12i64
+        }));
     }
 
     if is_shared {
@@ -187,10 +195,30 @@ pub(super) fn try_mmap_regular_file(
             if let Some(frames_res) = frames_opt {
                 let frames = match frames_res {
                     Ok(f) => f,
+                    Err(kernel_objects::VmoError::AllocationFailed(_)) => {
+                        crate::alloc_telemetry::record_alloc_failure(
+                            "mmap",
+                            crate::alloc_telemetry::AllocFailCause::OomReserve,
+                            -12,
+                            len,
+                        );
+                        return Some(Err(-12));
+                    }
                     Err(_) => return Some(Err(-22)),
                 };
                 if let Err(e) = crate::container::check_and_reserve_cgroup_pages(num_pg) {
+                    if e == -12 {
+                        crate::alloc_telemetry::record_alloc_failure(
+                            "mmap",
+                            crate::alloc_telemetry::AllocFailCause::OomReserve,
+                            e,
+                            len,
+                        );
+                    }
                     return Some(Err(e));
+                }
+                if ostd::mm::memory_stats().free_frames < 4096 {
+                    crate::vfs::ram_vmo::reclaim_if_unlocked();
                 }
                 let cr3 = ostd::mm::active_vm_space_token();
                 if target_vaddr != 0 {
@@ -206,7 +234,15 @@ pub(super) fn try_mmap_regular_file(
                     executable,
                     write_access.is_ok(),
                 )
-                .map_err(|_| -12i64);
+                .map_err(|msg| {
+                    crate::alloc_telemetry::record_alloc_failure(
+                        "mmap",
+                        crate::alloc_telemetry::classify_vm_err(msg),
+                        -12,
+                        len,
+                    );
+                    -12i64
+                });
                 if let Ok(va) = mapped {
                     super::cap_ipc::on_munmap_range(cr3, va, len);
                 }

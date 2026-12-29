@@ -47,7 +47,7 @@ pub fn register_cow_cgroup_charge_hook(hook: fn(u64, i64) -> bool) {
 }
 
 #[inline]
-fn charge_active_pages(delta: i64) -> bool {
+pub(super) fn charge_active_pages(delta: i64) -> bool {
     let raw = COW_CGROUP_HOOK.load(Ordering::Acquire);
     if raw == 0 {
         return true;
@@ -97,6 +97,7 @@ pub(crate) unsafe fn lookup_user_leaf_pte_mut(cr3: PhysAddr, user_vaddr: VirtAdd
 }
 
 pub(super) enum CowChange {
+    Absent,
     Unchanged,
     AlreadyWritable,
     Promoted,
@@ -106,9 +107,14 @@ pub(super) enum CowChange {
 fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowChange> {
     // SAFETY: Caller holds `COW_PAGE_LOCK`; `cr3` and `page_vaddr` are validated in Lower-Half.
     unsafe {
-        let pte_ptr = lookup_user_leaf_pte_mut(cr3, page_vaddr)?;
+        let Some(pte_ptr) = lookup_user_leaf_pte_mut(cr3, page_vaddr) else {
+            return Some(CowChange::Absent);
+        };
         let atom = AtomicU64::from_ptr(pte_ptr);
         let leaf = atom.load(Ordering::Acquire);
+        if (leaf & (PTE_PRESENT | PTE_PROT_NONE)) == 0 {
+            return Some(CowChange::Absent);
+        }
         if (leaf & PTE_PROT_NONE) != 0 {
             return Some(CowChange::Unchanged);
         }
@@ -169,7 +175,9 @@ pub(super) fn break_private_cow_for_mprotect_locked(
 ) -> Option<CowChange> {
     // SAFETY: Caller holds `COW_PAGE_LOCK` and already validated the leaf with `check_user_page_protection`.
     unsafe {
-        let pte_ptr = lookup_user_leaf_pte_mut(cr3, page_vaddr)?;
+        let Some(pte_ptr) = lookup_user_leaf_pte_mut(cr3, page_vaddr) else {
+            return Some(CowChange::Unchanged);
+        };
         let atom = AtomicU64::from_ptr(pte_ptr);
         let leaf = atom.load(Ordering::Acquire);
         if (leaf & (PTE_PRESENT | PTE_PROT_NONE)) == 0
@@ -221,7 +229,7 @@ pub(crate) fn with_writable_user_page<T>(addr: VirtAddr, op: impl FnOnce() -> T)
     let (change, result) = {
         let _guard = COW_PAGE_LOCK.lock();
         let change = resolve_cow_page_locked(cr3, page)?;
-        if matches!(change, CowChange::Unchanged) { return None; }
+        if matches!(change, CowChange::Unchanged | CowChange::Absent) { return None; }
         (change, op())
     };
     match change {
@@ -233,7 +241,7 @@ pub(crate) fn with_writable_user_page<T>(addr: VirtAddr, op: impl FnOnce() -> T)
             let acked = tlb::shootdown_tlb(cr3, page, 1);
             retire_cow_frame(frame, acked);
         }
-        CowChange::Unchanged => {}
+        CowChange::Unchanged | CowChange::Absent => {}
     }
     Some(result)
 }
@@ -398,6 +406,10 @@ pub fn try_handle_user_page_fault(
     }
     // Case C: Data access fault on a Not-Present page (`P=0`, `I/D=0` bit 4 == 0).
     if (error_code & 0x1) == 0 && (error_code & 0x10) == 0 {
+        let require_write = (error_code & 0x2) != 0;
+        if super::demand_zero::try_demand_zero_anon_page(fault_addr, require_write) {
+            return true;
+        }
         return try_grow_user_stack(fault_addr, error_code, user_rsp);
     }
     false
@@ -419,26 +431,33 @@ pub fn ensure_writable_user_range(user_vaddr: VirtAddr, len: usize) -> Result<()
     let mut replaced = alloc::vec::Vec::new();
     let mut failed = false;
 
-    {
-        let _guard = COW_PAGE_LOCK.lock();
-        let mut p = start_page;
-        while p < end_page {
+    let mut p = start_page;
+    while p < end_page {
+        let need_demand = {
+            let _guard = COW_PAGE_LOCK.lock();
             match resolve_cow_page_locked(cr3, p) {
                 Some(CowChange::Promoted) => {
                     touched_start.get_or_insert(p);
+                    false
                 }
                 Some(CowChange::Replaced(frame)) => {
                     touched_start.get_or_insert(p);
                     replaced.push(frame);
+                    false
                 }
-                Some(CowChange::AlreadyWritable) => {}
+                Some(CowChange::AlreadyWritable) => false,
+                Some(CowChange::Absent) => true,
                 Some(CowChange::Unchanged) | None => {
                     failed = true;
                     break;
                 }
             }
-            p += PAGE_SIZE as u64;
+        };
+        if need_demand && !super::demand_zero::try_demand_zero_anon_page(p, true) {
+            failed = true;
+            break;
         }
+        p += PAGE_SIZE as u64;
     }
 
     if !replaced.is_empty() {

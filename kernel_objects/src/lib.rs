@@ -48,3 +48,4 @@ pub use vmo::{
     VMO_RING_OP_ECHO, VMO_RING_OP_MEM_CRC, VMO_RING_OP_NET_POLL, VMO_RING_OP_NOP,
     VMO_RING_QUEUE_DEPTH, VMO_RING_VERSION,
 };
+pub use vmo_paged_policy::kernel_frame_reserve;

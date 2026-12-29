@@ -121,14 +121,41 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
         return -22; // -EINVAL: ftruncate needs a writable descriptor
     }
     if let Some(ref mfd) = node.memfd {
-        return mfd.truncate(new_len).map_or_else(|e| e, |()| 0);
+        return match mfd.truncate(new_len) {
+            Ok(()) => 0,
+            Err(e) => {
+                if matches!(e, -12 | -28) {
+                    crate::alloc_telemetry::record_alloc_failure(
+                        "ftruncate",
+                        crate::alloc_telemetry::AllocFailCause::OomReserve,
+                        e,
+                        new_len,
+                    );
+                }
+                e
+            }
+        };
     }
     if let Some(inode) = &node.ext2_inode {
         let _vfs = GLOBAL_VFS.lock();
         return crate::vfs::ext2_io::truncate_ext2_inode(&node.path, inode, new_len)
             .map_or_else(|e| e, |()| 0);
     }
-    let res = GLOBAL_VFS.lock().truncate_node(&node, new_len);
+    let pre_cap = match pregrow_ram_file_vmo(&node, new_len) {
+        Ok(c) => c,
+        Err(e) => {
+            if matches!(e, -12 | -28) && crate::alloc_telemetry::is_shm_or_tmp_path(&node.path) {
+                crate::alloc_telemetry::record_alloc_failure(
+                    "ftruncate",
+                    crate::alloc_telemetry::AllocFailCause::OomReserve,
+                    e,
+                    new_len,
+                );
+            }
+            return e;
+        }
+    };
+    let res = GLOBAL_VFS.lock().truncate_node_with_cap(&node, new_len, pre_cap);
     match res {
         Ok(()) => {
             if node.handle != kernel_objects::HandleId::null() {
@@ -136,8 +163,47 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
             }
             0
         }
-        Err(e) => e,
+        Err(e) => {
+            if matches!(e, -12 | -28) && crate::alloc_telemetry::is_shm_or_tmp_path(&node.path) {
+                crate::alloc_telemetry::record_alloc_failure(
+                    "ftruncate",
+                    crate::alloc_telemetry::AllocFailCause::OomReserve,
+                    e,
+                    new_len,
+                );
+            }
+            e
+        }
     }
+}
+
+/// Pre-grows a RAM/tmpfs VMO outside `GLOBAL_VFS` (`IF=1`) so physical frame allocation and
+/// page-cache reclamation never execute under an IRQ-masking `SpinLock`.
+/// Returns `Ok(Some(old_cap))` when a RAM VMO was inspected/grown.
+fn pregrow_ram_file_vmo(
+    node: &crate::vfs::VfsDeviceNode,
+    target_len: usize,
+) -> Result<Option<usize>, i64> {
+    if target_len == 0
+        || node.handle == kernel_objects::HandleId::null()
+        || node.path.starts_with("/disk/")
+        || crate::vfs::fat32_io::is_direct_fat32_node(node)
+    {
+        return Ok(None);
+    }
+    crate::container_log::check_size(&node.path, target_len)?;
+    let vmo_obj = {
+        let vfs = GLOBAL_VFS.lock();
+        vfs.open_vmo_by_handle(node.handle, kernel_objects::Rights::WRITE).ok()
+    };
+    if let Some(obj) = vmo_obj {
+        if let Some(vmo) = obj.as_vmo() {
+            let old_cap = vmo.size_bytes();
+            crate::vfs::ram_vmo::grow_ram_vmo_charged(vmo, target_len, true)?;
+            return Ok(Some(old_cap));
+        }
+    }
+    Ok(None)
 }
 
 /// Linux `sys_truncate` (76): truncates or extends a file identified by path (no 16 MiB cap).
@@ -251,7 +317,20 @@ pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
         return e;
     }
     if let Some(ref mfd) = node.memfd {
-        return mfd.fallocate(offset as usize, len as usize).map_or_else(|e| e, |()| 0);
+        return match mfd.fallocate(offset as usize, len as usize) {
+            Ok(()) => 0,
+            Err(e) => {
+                if matches!(e, -12 | -28) {
+                    crate::alloc_telemetry::record_alloc_failure(
+                        "ftruncate",
+                        crate::alloc_telemetry::AllocFailCause::OomReserve,
+                        e,
+                        end,
+                    );
+                }
+                e
+            }
+        };
     }
     if let Some(ref inode) = node.ext2_inode {
         return crate::vfs::ext2_io::resize_ext2_inode(&node.path, inode, end, true)
@@ -260,6 +339,33 @@ pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
     if node.fat_file.is_some() {
         return crate::vfs::fat32_io::resize_node(&node, end, true).map_or_else(|e| e, |()| 0);
     }
+    let need_grow = {
+        let vfs = GLOBAL_VFS.lock();
+        let cur = vfs
+            .shared_vmo_state
+            .get(&node.handle.raw())
+            .map(|(sz, _)| *sz)
+            .unwrap_or(node.file_size);
+        end > cur
+    };
+    let pre_cap = if need_grow {
+        match pregrow_ram_file_vmo(&node, end) {
+            Ok(c) => c,
+            Err(e) => {
+                if matches!(e, -12 | -28) && crate::alloc_telemetry::is_shm_or_tmp_path(&node.path) {
+                    crate::alloc_telemetry::record_alloc_failure(
+                        "ftruncate",
+                        crate::alloc_telemetry::AllocFailCause::OomReserve,
+                        e,
+                        end,
+                    );
+                }
+                return e;
+            }
+        }
+    } else {
+        None
+    };
     let mut vfs = GLOBAL_VFS.lock();
     let cur = vfs
         .shared_vmo_state
@@ -267,7 +373,7 @@ pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
         .map(|(sz, _)| *sz)
         .unwrap_or(node.file_size);
     if end > cur {
-        if let Err(e) = vfs.truncate_node(&node, end) {
+        if let Err(e) = vfs.truncate_node_with_cap(&node, end, pre_cap) {
             return e;
         }
         drop(vfs);

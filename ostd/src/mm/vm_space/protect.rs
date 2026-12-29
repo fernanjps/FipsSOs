@@ -34,7 +34,7 @@ pub fn mprotect_stats() -> MprotectStats {
     }
 }
 
-fn is_in_lazy_prot_none(ranges: &[(VirtAddr, VirtAddr)], addr: VirtAddr) -> Option<VirtAddr> {
+fn range_covering(ranges: &[(VirtAddr, VirtAddr)], addr: VirtAddr) -> Option<VirtAddr> {
     ranges
         .iter()
         .find(|&&(s, e)| addr >= s && addr < e)
@@ -75,28 +75,28 @@ pub fn protect_user_segment(
     let num_pages = total_aligned_bytes / PAGE_SIZE;
     let effective_readable = readable || writable || executable;
 
-    // Single brief VMA lock: detect whether any lazy `PROT_NONE` region overlaps this range.
-    let (has_prot_none_vma, lazy_prot_none_ranges) = with_active_vm_space(|space| {
-        let has_pn = super::vma_policy::range_has_prot_none(
-            &space.regions,
-            page_aligned_start,
-            page_aligned_end,
-        );
-        let ranges = if !effective_readable && has_pn {
-            space
-                .regions
-                .iter()
-                .filter(|r| !r.readable && !r.writable && !r.executable)
-                .map(|r| (r.start_vaddr, r.end_vaddr()))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        (has_pn, ranges)
+    // Single brief VMA lock: detect overlapping `VmaKind::AnonPrivate` ranges that may contain
+    // unmaterialized demand-zero or lazy `PROT_NONE` holes.
+    let (has_anon_vma, sparse_anon_ranges) = with_active_vm_space(|space| {
+        let idx = space
+            .regions
+            .partition_point(|r| r.end_vaddr() <= page_aligned_start);
+        let mut ranges = Vec::new();
+        for r in &space.regions[idx..] {
+            if r.start_vaddr >= page_aligned_end {
+                break;
+            }
+            if r.kind == super::VmaKind::AnonPrivate && !r.executable {
+                ranges.push((r.start_vaddr, r.end_vaddr()));
+            }
+        }
+        (!ranges.is_empty(), ranges)
     });
 
-    if effective_readable && has_prot_none_vma {
-        super::remap::materialize_lazy_prot_none_pages(
+    // Only materialize unmapped `AnonPrivate` holes when upgrading to executable (`RX`);
+    // `PROT_NONE <-> R/RW` stays sparse and faults frames on first demand access (`v10.14.0`).
+    if executable && has_anon_vma {
+        super::remap::materialize_lazy_anon_pages(
             page_aligned_start,
             num_pages,
             writable,
@@ -124,9 +124,7 @@ pub fn protect_user_segment(
                 Some(ptr) => {
                     let leaf = unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire);
                     if (leaf & (PTE_PRESENT | PTE_PROT_NONE)) == 0 {
-                        if !effective_readable
-                            && is_in_lazy_prot_none(&lazy_prot_none_ranges, addr).is_some()
-                        {
+                        if !executable && range_covering(&sparse_anon_ranges, addr).is_some() {
                             addr += PAGE_SIZE as u64;
                             continue;
                         }
@@ -147,8 +145,8 @@ pub fn protect_user_segment(
                     addr += PAGE_SIZE as u64;
                 }
                 None => {
-                    if !effective_readable {
-                        if let Some(r_end) = is_in_lazy_prot_none(&lazy_prot_none_ranges, addr) {
+                    if !executable {
+                        if let Some(r_end) = range_covering(&sparse_anon_ranges, addr) {
                             const SPAN_PD: u64 = 1u64 << 21;
                             let next_pd = (addr & !(SPAN_PD - 1)) + SPAN_PD;
                             addr = next_pd.min(r_end.min(page_aligned_end));
@@ -190,16 +188,21 @@ pub fn protect_user_segment(
         if res.is_ok() && !cow_oom && any_changed {
             if any_two_phase {
                 // The VM operation guard excludes mmap/munmap/fork across both phases.
-                // Preflight above proved the entire range mapped (RW or RX target).
+                // Preflight above proved every absent leaf is an allowed sparse AnonPrivate hole.
                 for i in 0..num_pages {
                     let addr = page_aligned_start + (i * PAGE_SIZE) as u64;
-                    let Some(ptr) = (unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, addr) }) else {
-                        break; // Incomplete journal is rolled back by the deferred path.
+                    let old = match unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, addr) } {
+                        Some(ptr) => {
+                            let leaf = unsafe { AtomicU64::from_ptr(ptr) };
+                            let prev = leaf.update(Ordering::AcqRel, Ordering::Acquire, barrier_leaf);
+                            if flush_each && barrier_leaf(prev) != prev {
+                                tlb::flush_local_page(addr);
+                            }
+                            prev
+                        }
+                        None => 0,
                     };
-                    let leaf = unsafe { AtomicU64::from_ptr(ptr) };
-                    let old = leaf.update(Ordering::AcqRel, Ordering::Acquire, barrier_leaf);
                     before_barrier.push(old);
-                    if flush_each && barrier_leaf(old) != old { tlb::flush_local_page(addr); }
                 }
                 // SeqCst fence paired with `install_cpu_root`'s SeqCst `CPU_VM_ROOTS` store.
                 fence(Ordering::SeqCst);
@@ -276,8 +279,10 @@ pub fn protect_user_segment(
             let _pages = COW_PAGE_LOCK.lock();
             let address = |i: usize| page_aligned_start + (i * PAGE_SIZE) as u64;
             let ok = before_barrier.len() == num_pages && can_commit(&before_barrier, ack1, |i| {
-                let ptr = unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, address(i)) }?;
-                Some(unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire))
+                Some(match unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, address(i)) } {
+                    Some(ptr) => unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire),
+                    None => 0,
+                })
             });
             if ok {
                 apply_range_locked(cr3, page_aligned_start, page_aligned_end,

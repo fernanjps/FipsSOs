@@ -92,13 +92,13 @@ mod kernel_impl {
     use alloc::vec;
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicU64, Ordering};
-    use kernel_objects::{Vmo, VmoUsage};
+    use kernel_objects::{Vmo, VmoError, VmoUsage};
     use ostd::arch::syscall::write_user_bytes;
     use ostd::mm::{
         map_anonymous_user_memory_at, map_shared_frames_to_user, protect_user_segment,
         unmap_user_pages, VmSpaceToken, PAGE_SIZE,
     };
-    use ostd::sync::SpinLock;
+    use ostd::sync::{IoMutex, SpinLock};
 
     use super::{
         check_mmap_seals, check_truncate_seals, check_write_seals, initial_seals,
@@ -235,7 +235,7 @@ mod kernel_impl {
         pub id: u64,
         pub name: String,
         pub vmo: Arc<Vmo>,
-        state: SpinLock<MemFdState>,
+        state: IoMutex<MemFdState>,
     }
 
     impl MemFd {
@@ -245,7 +245,7 @@ mod kernel_impl {
                 id,
                 name,
                 vmo: Vmo::new_dynamic_paged(VmoUsage::ProcessMemory),
-                state: SpinLock::new(MemFdState {
+                state: IoMutex::new(MemFdState {
                     size: 0,
                     seals: initial_seals(allow_sealing),
                 }),
@@ -302,9 +302,10 @@ mod kernel_impl {
             let write_end = offset.checked_add(src.len()).ok_or(-27i64)?;
             let mut st = self.state.lock();
             check_write_seals(st.seals, st.size, write_end)?;
-            crate::vfs::file_nodes::grow_ram_vmo_charged(&self.vmo, write_end, true)?;
+            let old_cap = self.vmo.size_bytes();
+            crate::vfs::ram_vmo::grow_ram_vmo_charged(&self.vmo, write_end, true)?;
             if offset > st.size {
-                zero_vmo_range(&self.vmo, st.size, offset - st.size)?;
+                crate::vfs::ram_vmo::zero_vmo_existing_tail(&self.vmo, st.size, offset, old_cap)?;
             }
             self.vmo.write(offset, src).map_err(|_| -5i64)?;
             if write_end > st.size {
@@ -317,10 +318,11 @@ mod kernel_impl {
             let mut st = self.state.lock();
             check_truncate_seals(st.seals, st.size, new_len)?;
             if new_len > st.size {
-                crate::vfs::file_nodes::grow_ram_vmo_charged(&self.vmo, new_len, true)?;
-                zero_vmo_range(&self.vmo, st.size, new_len - st.size)?;
+                let old_cap = self.vmo.size_bytes();
+                crate::vfs::ram_vmo::grow_ram_vmo_charged(&self.vmo, new_len, true)?;
+                crate::vfs::ram_vmo::zero_vmo_existing_tail(&self.vmo, st.size, new_len, old_cap)?;
             } else if new_len < st.size {
-                zero_vmo_range(&self.vmo, new_len, st.size - new_len)?;
+                crate::vfs::ram_vmo::zero_vmo_range(&self.vmo, new_len, st.size - new_len)?;
                 self.vmo.shrink_paged_len(new_len);
             }
             st.size = new_len;
@@ -332,8 +334,9 @@ mod kernel_impl {
             let mut st = self.state.lock();
             check_write_seals(st.seals, st.size, end)?;
             if end > st.size {
-                crate::vfs::file_nodes::grow_ram_vmo_charged(&self.vmo, end, true)?;
-                zero_vmo_range(&self.vmo, st.size, end - st.size)?;
+                let old_cap = self.vmo.size_bytes();
+                crate::vfs::ram_vmo::grow_ram_vmo_charged(&self.vmo, end, true)?;
+                crate::vfs::ram_vmo::zero_vmo_existing_tail(&self.vmo, st.size, end, old_cap)?;
                 st.size = end;
             }
             Ok(())
@@ -353,7 +356,17 @@ mod kernel_impl {
             offset: usize,
         ) -> Result<u64, i64> {
             let num_pages = len.div_ceil(PAGE_SIZE);
-            crate::container::check_and_reserve_cgroup_pages(num_pages)?;
+            if let Err(e) = crate::container::check_and_reserve_cgroup_pages(num_pages) {
+                if e == -12 {
+                    crate::alloc_telemetry::record_alloc_failure(
+                        "mmap",
+                        crate::alloc_telemetry::AllocFailCause::OomReserve,
+                        e,
+                        len,
+                    );
+                }
+                return Err(e);
+            }
 
             if shared {
                 let start_page = offset / PAGE_SIZE;
@@ -366,9 +379,15 @@ mod kernel_impl {
                     let frames = self.vmo
                         .clone_dynamic_frames(start_page, num_pages)
                         .ok_or(-19i64)?
-                        .map_err(|_| -22i64)?;
+                        .map_err(|e| match e {
+                            VmoError::AllocationFailed(_) => -12i64,
+                            _ => -22i64,
+                        })?;
                     (frames, st.seals & F_SEAL_WRITE != 0)
                 };
+                if ostd::mm::memory_stats().free_frames < 4096 {
+                    crate::vfs::ram_vmo::reclaim_if_unlocked();
+                }
                 let cr3 = ostd::mm::active_vm_space_token();
                 if target_vaddr != 0 {
                     crate::vfs::page_cache::unmap_shared_range(cr3, target_vaddr, len)?;
@@ -381,7 +400,15 @@ mod kernel_impl {
                     executable,
                     may_write && !sealed,
                 )
-                .map_err(|_| -12i64)?;
+                .map_err(|msg| {
+                    crate::alloc_telemetry::record_alloc_failure(
+                        "mmap",
+                        crate::alloc_telemetry::classify_vm_err(msg),
+                        -12,
+                        len,
+                    );
+                    -12i64
+                })?;
                 crate::syscall::cap_ipc::on_munmap_range(cr3, mapped, len);
                 if !readable && !writable && !executable
                     && protect_user_segment(mapped, len, false, false, false).is_err()
@@ -449,18 +476,6 @@ mod kernel_impl {
             }
             Ok(mapped)
         }
-    }
-
-    fn zero_vmo_range(vmo: &Vmo, start: usize, len: usize) -> Result<(), i64> {
-        let zeros = [0u8; 512];
-        let mut off = start;
-        let end = start.saturating_add(len);
-        while off < end {
-            let take = (end - off).min(zeros.len());
-            vmo.write(off, &zeros[..take]).map_err(|_| -5i64)?;
-            off += take;
-        }
-        Ok(())
     }
 }
 

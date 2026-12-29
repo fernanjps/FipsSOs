@@ -216,7 +216,7 @@ int firefox_build_user_js(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     int n = snprintf(
         out, cap,
-        "// FipSOs v10.13.1 preconfigured Firefox profile\n"
+        "// FipSOs v10.14.0 preconfigured Firefox profile\n"
         "user_pref(\"gfx.webrender.software\", true);\n"
         "user_pref(\"layers.acceleration.disabled\", true);\n"
         "user_pref(\"browser.download.folderList\", 2);\n"
@@ -261,7 +261,7 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"network.http.http2.enabled\", true);\n"
         "user_pref(\"network.http.max-persistent-connections-per-server\", 8);\n"
         "user_pref(\"network.http.keep-alive.timeout\", 115);\n"
-        "user_pref(\"network.http.max-connections\", 96);\n"
+        "user_pref(\"network.http.max-connections\", 256);\n"
         "user_pref(\"dom.workers.maxPerDomain\", 8);\n"
         "user_pref(\"media.ffmpeg.enabled\", true);\n"
         "user_pref(\"media.mp4.enabled\", true);\n"
@@ -344,7 +344,7 @@ int firefox_build_distribution_ini(char *out, size_t cap) {
         out, cap,
         "[Global]\n"
         "id=fipsos\n"
-        "version=10.13.1\n"
+        "version=10.14.0\n"
         "about=Mozilla Firefox for FipSOs\n\n"
         "[Preferences]\n"
         "app.distributor=fipsos\n"

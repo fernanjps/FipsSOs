@@ -17,6 +17,7 @@ use crate::sync::SpinLock;
 pub mod brk;
 pub mod cloning;
 pub mod cow_fault;
+pub mod demand_zero;
 pub mod mapping;
 pub mod mmio;
 mod page_table;
@@ -33,6 +34,7 @@ mod wx_policy;
 pub use brk::*;
 pub use cloning::*;
 pub use cow_fault::*;
+pub use demand_zero::{demand_anon_pages, madvise_reclaimed_frames};
 pub use mapping::*;
 pub use protect::{mprotect_stats, protect_user_segment, MprotectStats};
 pub use remap::*;
@@ -221,39 +223,15 @@ impl ProcessVmSpace {
     /// Finds the lowest free virtual gap `[base, base + aligned_size)` in `USER_MMAP_BASE_VADDR..USER_SPACE_MAX_VADDR`
     /// in a single O(N) scan over sorted `regions`, reusing gaps freed by `munmap`.
     pub(crate) fn find_free_mmap_gap(&mut self, aligned_size: usize) -> Result<VirtAddr, &'static str> {
-        let size_u64 = aligned_size as u64;
-        if size_u64 == 0 {
-            return Err("Tamano virtual cero en find_free_mmap_gap");
-        }
-        let mut candidate = USER_MMAP_BASE_VADDR;
-        let start_idx = self
-            .regions
-            .partition_point(|r| r.start_vaddr.saturating_add(r.size_bytes as u64) <= candidate);
-        for r in &self.regions[start_idx..] {
-            let end = candidate
-                .checked_add(size_u64)
-                .filter(|&e| e <= USER_SPACE_MAX_VADDR)
-                .ok_or("Sin hueco virtual libre en espacio mmap")?;
-            if r.start_vaddr >= end {
-                self.next_mmap_vaddr = end;
-                return Ok(candidate);
-            }
-            let r_end = r.start_vaddr.saturating_add(r.size_bytes as u64);
-            if r_end > candidate {
-                let aligned_next =
-                    (r_end.saturating_add((PAGE_SIZE as u64) - 1)) & !((PAGE_SIZE as u64) - 1);
-                if aligned_next <= candidate {
-                    return Err("Overflow buscando hueco virtual mmap");
-                }
-                candidate = aligned_next;
-            }
-        }
-        let end = candidate
-            .checked_add(size_u64)
-            .filter(|&e| e <= USER_SPACE_MAX_VADDR)
-            .ok_or("Sin hueco virtual libre en espacio mmap")?;
-        self.next_mmap_vaddr = end;
-        Ok(candidate)
+        let base = vma_policy::find_free_mmap_gap_in(
+            &self.regions,
+            aligned_size,
+            USER_MMAP_BASE_VADDR,
+            USER_SPACE_MAX_VADDR,
+            PAGE_SIZE as u64,
+        )?;
+        self.next_mmap_vaddr = base.saturating_add(aligned_size as u64);
+        Ok(base)
     }
 }
 

@@ -17,56 +17,7 @@ fn map_diskfs_err(err: &'static str) -> i64 {
     }
 }
 
-/// Grows a RAM/tmpfs `Vmo` charging the REAL allocated capacity delta against container cgroup quota (`L12-29`).
-pub(crate) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) -> Result<(), i64> {
-    if write_end <= vmo.size_bytes() {
-        return Ok(());
-    }
-    if !is_ram {
-        return vmo.ensure_paged_len(write_end).map_err(|_| -12i64);
-    }
-    let old_pages = vmo.size_bytes().div_ceil(4096);
-    let planned_pages = vmo.planned_paged_len(write_end).div_ceil(4096);
-    let exact_pages = write_end.div_ceil(4096);
-    let planned_delta = planned_pages.saturating_sub(old_pages);
-    let exact_delta = exact_pages.saturating_sub(old_pages);
-
-    if planned_delta > 0 && crate::container::charge_extra_cgroup_pages(planned_delta).is_ok() {
-        let mut ok = vmo.ensure_paged_len(write_end).is_ok();
-        if !ok {
-            super::page_cache::reclaim_private();
-            super::page_cache::reclaim_orphans();
-            ok = vmo.ensure_paged_len(write_end).is_ok();
-        }
-        if ok {
-            crate::container::record_vmo_charge(vmo, old_pages);
-            let actual_delta = vmo.size_bytes().div_ceil(4096).saturating_sub(old_pages);
-            if planned_delta > actual_delta {
-                crate::container::uncharge_extra_cgroup_pages(planned_delta - actual_delta);
-            }
-            return Ok(());
-        }
-        crate::container::uncharge_extra_cgroup_pages(planned_delta);
-        crate::security_audit::record(crate::security_audit::Category::MemoryAbi, "OOM_LIMIT", -12);
-        return Err(-12i64);
-    }
-    if exact_delta > 0 {
-        crate::container::charge_extra_cgroup_pages(exact_delta)?;
-    }
-    if vmo.ensure_paged_len_exact(write_end).is_err() {
-        super::page_cache::reclaim_private();
-        super::page_cache::reclaim_orphans();
-        if vmo.ensure_paged_len_exact(write_end).is_err() {
-            if exact_delta > 0 {
-                crate::container::uncharge_extra_cgroup_pages(exact_delta);
-            }
-            crate::security_audit::record(crate::security_audit::Category::MemoryAbi, "OOM_LIMIT", -12);
-            return Err(-12i64);
-        }
-    }
-    crate::container::record_vmo_charge(vmo, old_pages);
-    Ok(())
-}
+pub(crate) use super::ram_vmo::grow_ram_vmo_charged;
 
 impl CapabilityVfs {
     pub(super) fn release_handle_if_unused(&mut self, handle: kernel_objects::HandleId) -> usize {
@@ -243,6 +194,17 @@ impl CapabilityVfs {
 
     /// Truncates or zero-extends an open file node directly (`ftruncate` over per-process FDs).
     pub fn truncate_node(&mut self, node: &VfsDeviceNode, new_len: usize) -> Result<(), i64> {
+        self.truncate_node_with_cap(node, new_len, None)
+    }
+
+    /// Variant of `truncate_node` accepting the VMO capacity observed before an unlocked pre-grow
+    /// so freshly allocated zeroed frames are never redundantly re-zeroed.
+    pub fn truncate_node_with_cap(
+        &mut self,
+        node: &VfsDeviceNode,
+        new_len: usize,
+        pre_grow_cap: Option<usize>,
+    ) -> Result<(), i64> {
         if let Some(ref mfd) = node.memfd {
             return mfd.truncate(new_len);
         }
@@ -276,23 +238,14 @@ impl CapabilityVfs {
             .map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
         let is_ram = !node_path.starts_with("/disk/");
+        let old_cap = pre_grow_cap.unwrap_or_else(|| vmo.size_bytes());
         grow_ram_vmo_charged(vmo, new_len, is_ram)?;
         if new_len > old_len {
-            let mut off = old_len;
-            let zero_chunk = [0u8; 512];
-            while off < new_len {
-                let take = (new_len - off).min(zero_chunk.len());
-                vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
-                off += take;
-            }
+            super::ram_vmo::zero_vmo_existing_tail(vmo, old_len, new_len, old_cap)
+                .map_err(|_| -22i64)?;
         } else if new_len < old_len {
-            let mut off = new_len;
-            let zero_chunk = [0u8; 512];
-            while off < old_len {
-                let take = (old_len - off).min(zero_chunk.len());
-                vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
-                off += take;
-            }
+            super::ram_vmo::zero_vmo_range(vmo, new_len, old_len - new_len)
+                .map_err(|_| -22i64)?;
             vmo.shrink_paged_len(new_len);
         }
         super::page_cache::invalidate_private(0, handle_raw.raw().into());
@@ -361,22 +314,16 @@ impl CapabilityVfs {
             let entry = self.handle_table.get(meta_handle, Rights::WRITE).map_err(|_| -13i64)?;
             let vmo = entry.as_vmo().map_err(|_| -19i64)?;
             let is_ram = !norm.starts_with("/disk/");
+            let old_cap = vmo.size_bytes();
             grow_ram_vmo_charged(vmo, new_len, is_ram)?;
-            let zero_chunk = [0u8; 512];
             if new_len > old_len {
-                let mut off = old_len;
-                while off < new_len {
-                    let take = (new_len - off).min(zero_chunk.len());
-                    vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
-                    off += take;
-                }
+                super::ram_vmo::zero_vmo_existing_tail(vmo, old_len, new_len, old_cap)
+                    .map_err(|_| -22i64)?;
             } else if new_len < old_len {
-                let mut off = new_len;
                 let clear_end = old_len.min(vmo.size_bytes());
-                while off < clear_end {
-                    let take = (clear_end - off).min(zero_chunk.len());
-                    vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
-                    off += take;
+                if clear_end > new_len {
+                    super::ram_vmo::zero_vmo_range(vmo, new_len, clear_end - new_len)
+                        .map_err(|_| -22i64)?;
                 }
                 vmo.shrink_paged_len(new_len);
             }
@@ -452,6 +399,7 @@ impl CapabilityVfs {
         if node.path.starts_with("/disk/") && write_end > crate::diskfs::DISKFS_MAX_FILE_BYTES {
             return Err(-27i64); // -EFBIG (alineado con el límite de montaje DiskFS)
         }
+        let old_cap = vmo.size_bytes();
         grow_ram_vmo_charged(vmo, write_end, !node.path.starts_with("/disk/"))?;
         let to_write = if write_end > vmo.size_bytes() {
             let avail = vmo.size_bytes().saturating_sub(node.position());
@@ -464,13 +412,8 @@ impl CapabilityVfs {
         };
         if node.position() > base_size {
             let gap_end = node.position().min(vmo.size_bytes());
-            let mut off = base_size;
-            let zero_chunk = [0u8; 512];
-            while off < gap_end {
-                let take = (gap_end - off).min(zero_chunk.len());
-                vmo.write(off, &zero_chunk[..take]).map_err(|_| -22i64)?;
-                off += take;
-            }
+            super::ram_vmo::zero_vmo_existing_tail(vmo, base_size, gap_end, old_cap)
+                .map_err(|_| -22i64)?;
         }
         let write_start = node.position();
         vmo.write(write_start, &src[..to_write]).map_err(|_| -22i64)?;

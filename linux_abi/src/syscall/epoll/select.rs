@@ -23,7 +23,7 @@ pub fn sys_poll(frame: &TrapFrame, timeout_ms: i64) -> SyscallAction {
     let fds_ptr = frame.rdi;
     let nfds = frame.rsi;
     let error = |errno: i64| SyscallAction::Continue(errno as u64);
-    if nfds > 1024 {
+    if nfds > crate::vfs::RLIMIT_NOFILE_MAX {
         return error(-22);
     }
     if nfds != 0 && validate_user_buffer(fds_ptr, nfds as usize * 8, true).is_err() {

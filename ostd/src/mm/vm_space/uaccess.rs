@@ -134,46 +134,69 @@ fn copy_user_pages(
         let count = (PAGE_SIZE - offset).min(len - done);
         let mut retries = 0u32;
         loop {
-            let need_cow_retry = {
+            enum RetryKind {
+                Done,
+                Cow,
+                DemandZero,
+            }
+            let retry = {
                 let _guard = COW_PAGE_LOCK.lock();
                 // SAFETY: Holding `COW_PAGE_LOCK` prevents concurrent unmap/CoW teardown on `cr3`.
-                let leaf = unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, addr) }
-                    .ok_or("Pagina ausente")?;
-                let entry = unsafe { AtomicU64::from_ptr(leaf) };
-                let pte = entry.load(Ordering::Acquire);
-                let required = if write {
-                    PTE_PRESENT | PTE_USER | PTE_WRITABLE
-                } else {
-                    PTE_PRESENT | PTE_USER
-                };
-                if (pte & required) != required {
-                    if write
-                        && (pte & (PTE_PRESENT | PTE_USER | PTE_COW))
-                            == (PTE_PRESENT | PTE_USER | PTE_COW)
-                        && retries < 8
-                    {
-                        true
+                if let Some(leaf) = unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, addr) } {
+                    let entry = unsafe { AtomicU64::from_ptr(leaf) };
+                    let pte = entry.load(Ordering::Acquire);
+                    let required = if write {
+                        PTE_PRESENT | PTE_USER | PTE_WRITABLE
                     } else {
-                        return Err("Permisos de pagina de usuario insuficientes");
-                    }
-                } else {
-                    let ad_bits = if write {
-                        PTE_ACCESSED | PTE_DIRTY
-                    } else {
-                        PTE_ACCESSED
+                        PTE_PRESENT | PTE_USER
                     };
-                    entry.fetch_or(ad_bits, Ordering::Relaxed);
-                    let is_mmio = (pte & PTE_MMIO) != 0;
-                    let dst_ptr = (phys_to_virt(pte & PTE_ADDR_MASK) + offset as u64) as *mut u8;
-                    copy(dst_ptr, is_mmio, done, count);
-                    false
+                    if (pte & (PTE_PRESENT | super::PTE_PROT_NONE)) == 0 {
+                        if retries < 8 {
+                            RetryKind::DemandZero
+                        } else {
+                            return Err("Pagina ausente");
+                        }
+                    } else if (pte & required) != required {
+                        if write
+                            && (pte & (PTE_PRESENT | PTE_USER | PTE_COW))
+                                == (PTE_PRESENT | PTE_USER | PTE_COW)
+                            && retries < 8
+                        {
+                            RetryKind::Cow
+                        } else {
+                            return Err("Permisos de pagina de usuario insuficientes");
+                        }
+                    } else {
+                        let ad_bits = if write {
+                            PTE_ACCESSED | PTE_DIRTY
+                        } else {
+                            PTE_ACCESSED
+                        };
+                        entry.fetch_or(ad_bits, Ordering::Relaxed);
+                        let is_mmio = (pte & PTE_MMIO) != 0;
+                        let dst_ptr = (phys_to_virt(pte & PTE_ADDR_MASK) + offset as u64) as *mut u8;
+                        copy(dst_ptr, is_mmio, done, count);
+                        RetryKind::Done
+                    }
+                } else if retries < 8 {
+                    RetryKind::DemandZero
+                } else {
+                    return Err("Pagina ausente");
                 }
             };
-            if !need_cow_retry {
-                break;
+            match retry {
+                RetryKind::Done => break,
+                RetryKind::Cow => {
+                    retries += 1;
+                    cow_fault::ensure_writable_user_range(addr, count)?;
+                }
+                RetryKind::DemandZero => {
+                    retries += 1;
+                    if !super::demand_zero::try_demand_zero_anon_page(addr, write) {
+                        return Err("Pagina ausente");
+                    }
+                }
             }
-            retries += 1;
-            cow_fault::ensure_writable_user_range(addr, count)?;
         }
         done += count;
     }
@@ -192,26 +215,43 @@ pub fn resolve_user_phys_addr(user_vaddr: VirtAddr, require_writable: bool) -> O
 
     let cr3 = active_cr3();
     for _ in 0..8 {
-        let retry_cow = {
+        enum Retry {
+            Cow,
+            DemandZero,
+        }
+        let retry = {
             let _guard = COW_PAGE_LOCK.lock();
             // SAFETY: Holding `COW_PAGE_LOCK` prevents concurrent unmap/CoW teardown on `cr3`.
-            let leaf_ptr = unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, user_vaddr) }?;
-            let leaf = unsafe { AtomicU64::from_ptr(leaf_ptr) }.load(Ordering::Acquire);
-            if (leaf & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER) {
-                return None;
-            }
-            if require_writable && (leaf & PTE_WRITABLE) == 0 {
-                if (leaf & PTE_COW) != 0 {
-                    true
-                } else {
+            if let Some(leaf_ptr) = unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, user_vaddr) } {
+                let leaf = unsafe { AtomicU64::from_ptr(leaf_ptr) }.load(Ordering::Acquire);
+                if (leaf & (PTE_PRESENT | super::PTE_PROT_NONE)) == 0 {
+                    Retry::DemandZero
+                } else if (leaf & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER) {
                     return None;
+                } else if require_writable && (leaf & PTE_WRITABLE) == 0 {
+                    if (leaf & PTE_COW) != 0 {
+                        Retry::Cow
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return Some((leaf & PTE_ADDR_MASK) + (user_vaddr & 0xFFF));
                 }
             } else {
-                return Some((leaf & PTE_ADDR_MASK) + (user_vaddr & 0xFFF));
+                Retry::DemandZero
             }
         };
-        if retry_cow && cow_fault::ensure_writable_user_range(user_vaddr, 4).is_err() {
-            return None;
+        match retry {
+            Retry::Cow => {
+                if cow_fault::ensure_writable_user_range(user_vaddr, 4).is_err() {
+                    return None;
+                }
+            }
+            Retry::DemandZero => {
+                if !super::demand_zero::try_demand_zero_anon_page(user_vaddr, require_writable) {
+                    return None;
+                }
+            }
         }
     }
     None

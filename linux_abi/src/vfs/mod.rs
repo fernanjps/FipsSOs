@@ -47,6 +47,7 @@ pub mod procfs_pid;
 pub mod procfs_task;
 pub mod pty;
 pub mod pty_ldisc;
+pub(crate) mod ram_vmo;
 pub mod rename;
 pub mod signalfd;
 pub mod sysfs_gen;
@@ -255,15 +256,22 @@ impl CapabilityVfs {
 
         // Support Linux MAP_ANONYMOUS (+ MAP_SHARED, MAP_FIXED/NOREPLACE, and lazy zero-frame PROT_NONE).
         if (flags & MAP_ANONYMOUS) != 0 {
-            let mapped_addr = if !readable && !writable && !executable {
-                reserve_user_prot_none_at(target_vaddr, len).map_err(|_| -12i64)?
+            let map_res = if !readable && !writable && !executable {
+                reserve_user_prot_none_at(target_vaddr, len)
             } else if is_shared {
                 map_shared_anonymous_user_memory_at(target_vaddr, len, writable, executable)
-                    .map_err(|_| -12i64)?
             } else {
                 map_anonymous_user_memory_at(target_vaddr, len, writable, executable)
-                    .map_err(|_| -12i64)?
             };
+            let mapped_addr = map_res.map_err(|msg| {
+                crate::alloc_telemetry::record_alloc_failure(
+                    "mmap",
+                    crate::alloc_telemetry::classify_vm_err(msg),
+                    -12,
+                    len,
+                );
+                -12i64
+            })?;
             if crate::syscall::SYSCALL_TRACE_VERBOSE {
                 ostd::early_println!(
                     "[linux_abi::vfs] sys_mmap(MAP_ANONYMOUS, addr={:#x}, len={}, prot={:#x}, flags={:#x}) -> UserVirt={:#x}",

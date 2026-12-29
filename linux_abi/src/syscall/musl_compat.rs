@@ -353,6 +353,7 @@ pub fn sys_statx(dirfd: i64, path_addr: u64, flags: u64, mask: u64, statx_ptr: u
 
 pub fn sys_madvise(addr: u64, len: usize, advice: i32) -> i64 {
     const MADV_DONTNEED: i32 = 4;
+    const MADV_FREE: i32 = 8;
     const USER_END: u64 = 0x0000_7FFF_FFFF_F000;
     if (addr & 0xFFF) != 0 || addr >= USER_END || advice < 0 {
         return -22; // -EINVAL
@@ -363,12 +364,14 @@ pub fn sys_madvise(addr: u64, len: usize, advice: i32) -> i64 {
     if addr.checked_add(len as u64).is_none_or(|e| e > USER_END) {
         return -12; // -ENOMEM
     }
-    if advice == MADV_DONTNEED {
+    if advice == MADV_DONTNEED || advice == MADV_FREE {
         let _vm = crate::vfs::page_cache::lock_vm_operations();
-        return match ostd::mm::madvise_dontneed(addr, len) {
+        let res = match ostd::mm::madvise_dontneed(addr, len) {
             Ok(()) => 0,
             Err(errno) => errno,
         };
+        crate::container::refresh_current_container_pages();
+        return res;
     }
     0
 }

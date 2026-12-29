@@ -50,6 +50,14 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
         .then(super::sandbox::build_sys_caps_text);
     let slot = ostd::scheduler::active_slot();
     if !crate::vfs::has_free_process_fd(slot) {
+        if crate::alloc_telemetry::is_shm_or_tmp_path(resolved) {
+            crate::alloc_telemetry::record_alloc_failure(
+                "open_shm",
+                crate::alloc_telemetry::AllocFailCause::NofileLimit,
+                -24,
+                0,
+            );
+        }
         return -24; // -EMFILE before creating files or allocating VFS handles
     }
     if let Some(res) = crate::vfs::pty::try_open_pty_node(resolved, flags) {
@@ -103,6 +111,16 @@ pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> 
         }
         Err(errno) => {
             drop(vfs);
+            if crate::alloc_telemetry::is_shm_or_tmp_path(resolved)
+                && matches!(errno, -12 | -24 | -28)
+            {
+                let cause = if errno == -24 {
+                    crate::alloc_telemetry::AllocFailCause::ShmTableFull
+                } else {
+                    crate::alloc_telemetry::AllocFailCause::OomReserve
+                };
+                crate::alloc_telemetry::record_alloc_failure("open_shm", cause, errno, 0);
+            }
             errno
         }
     }

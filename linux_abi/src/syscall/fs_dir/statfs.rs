@@ -41,9 +41,11 @@ pub fn fill_statfs(path: &str, buf_addr: u64, fat_epoch: Option<u64>) -> i64 {
     let (f_type, bsize, blocks, bfree, bavail) = if is_tmpfs_path(path) {
         let stats = ostd::mm::memory_stats();
         let bsize = 4096i64;
-        let blocks = (stats.total_bytes() / 4096) as i64;
-        let bfree = (stats.free_bytes() / 4096) as i64;
-        (TMPFS_MAGIC, bsize, blocks, bfree, bfree)
+        let blocks = stats.total_usable_frames as i64;
+        let bfree = stats.free_frames as i64;
+        let reserve = kernel_objects::kernel_frame_reserve(stats.total_usable_frames);
+        let bavail = stats.free_frames.saturating_sub(reserve) as i64;
+        (TMPFS_MAGIC, bsize, blocks, bfree, bavail)
     } else if crate::ext2::split_ext2_path(path).is_some() {
         if let Some((tb, fb, ti, fi)) = crate::ext2::statfs_info() {
             ext2_files = ti as i64;

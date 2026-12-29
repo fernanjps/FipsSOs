@@ -299,16 +299,22 @@ pub fn map_anonymous_user_memory_at(
             return Err("Sin ACK SMP al reemplazar mapeo anonimo");
         }
         with_active_vm_space(|space| {
-            space.upsert_region(target_vaddr, aligned_size, false, false, false);
+            space.upsert_region(target_vaddr, aligned_size, !executable, writable && !executable, false);
         });
         target_vaddr
     } else {
         with_active_vm_space(|space| {
             let base = space.find_free_mmap_gap(aligned_size)?;
-            space.upsert_region(base, aligned_size, false, false, false);
+            space.upsert_region(base, aligned_size, !executable, writable && !executable, false);
             Ok(base)
         })?
     };
+
+    // Non-executable private anonymous mappings (`PROT_READ` / `PROT_READ|PROT_WRITE`) use
+    // demand-zero paging: 0 physical frames committed until touched by user space or uaccess.
+    if !executable {
+        return Ok(base_vaddr);
+    }
 
     if let Err(err) = map_user_pages_raw(base_vaddr, aligned_size, writable, executable) {
         with_active_vm_space(|space| space.unmap_regions(base_vaddr, aligned_size));

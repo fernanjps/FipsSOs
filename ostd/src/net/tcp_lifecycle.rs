@@ -317,7 +317,7 @@ pub fn poll_readiness_cached(socket_id: u64) -> (u32, [u64; 2]) {
             }
             ev |= POLLHUP | rdhup;
             if c.rst_received || c.last_error != 0 {
-                ev |= POLLERR;
+                ev |= POLLERR | POLLOUT;
             }
         }
         TcpState::Established | TcpState::CloseWait => {
