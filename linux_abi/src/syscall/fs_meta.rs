@@ -19,6 +19,9 @@ pub fn sys_statfs(path_user_addr: u64, buf_addr: u64) -> i64 {
     if let Err(e) = super::sandbox::check_read_path_sandbox(&resolved) {
         return e;
     }
+    if crate::fat32::is_fat32_path(&resolved) && !crate::fat32::is_volume_mounted_for_path(&resolved) {
+        return -2; // -ENOENT: unmounted FAT32 target (e.g. absent /mnt/usb0)
+    }
     fill_statfs(&resolved, buf_addr)
 }
 
@@ -262,6 +265,16 @@ pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
             let _vfs = GLOBAL_VFS.lock();
             return crate::vfs::ext2_io::truncate_ext2_inode(&node.path, inode, end)
                 .map_or_else(|e| e, |()| 0);
+        }
+        return 0;
+    }
+    if crate::fat32::is_fat32_path(&node.path) {
+        let cur = crate::fat32::stat_path(&node.path)
+            .map(|(_, sz)| sz)
+            .unwrap_or(node.file_size);
+        if end > cur {
+            let mut vfs = GLOBAL_VFS.lock();
+            return vfs.truncate_node(&node, end).map_or_else(|e| e, |()| 0);
         }
         return 0;
     }

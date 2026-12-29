@@ -95,10 +95,15 @@ fn rename_entry(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Resu
         if is_dir {
             return Err(-21);
         }
-        if crate::fat32::stat_entry(&new_p).is_some() {
+        if let Some((dst_dir, _, _, _)) = crate::fat32::stat_entry(&new_p) {
+            if dst_dir {
+                return Err(-21); // -EISDIR
+            }
             crate::fat32::truncate_file(&new_p, 0).map_err(|_| -5i64)?;
         } else {
-            crate::fat32::create_empty_file(&new_p).map_err(|_| -5i64)?;
+            crate::fat32::create_empty_file(&new_p).map_err(|e| {
+                if e.contains("no encontrado") { -2i64 } else { -5i64 }
+            })?;
         }
         let mut chunk = alloc::vec![0u8; 16384];
         let mut off = 0usize;

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Host unit tests for FipSOs v10.12.1 Ring 0 audit & multi-tab streaming primitives:
+//! Host unit tests for FipSOs v10.13.0 Ring 0 audit & multi-tab streaming primitives:
 //!   1. `ConntrackTable` (512 entries, >2048-flow flood, LRU refresh, TTL wrap-around).
 //!   2. `OooBuffer` (128 segs / 256 KiB, duplicates, overlaps, `u32::MAX` wrap, exact-window `FIN`, `RST`).
 //!   3. `wx_policy::plan_mprotect_leaf` (unified `PTE_CAP_RO`/`PTE_CAP_NX`, two-phase `RW<->RX`, no-ops).

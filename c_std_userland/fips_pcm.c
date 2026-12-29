@@ -49,14 +49,14 @@ extern int snd_pcm_ioplug_set_param_minmax(Plug *, int, unsigned, unsigned);
 
 #define DSP_IOCTL_OUTPUT_DELAY 0xc0105016UL
 #define DSP_IOCTL_OUTPUT_ACTIVE 0xc0105017UL
-enum { CAP = 16384, CHUNK = 480, S16_LE = 2, FLOAT_LE = 14 };
+enum { CAP = 16384, CHUNK = 480, HDA_HIGH_WATER = 6144, S16_LE = 2, FLOAT_LE = 14 };
 typedef struct {
     Plug io;
     pthread_t worker;
     int dsp, error, running, quit, draining;
     unsigned generation, waits, drains;
     pthread_mutex_t lock;
-    Frames sent, submitted, done;
+    Frames sent, submitted, done, kernel_backlog;
     uint32_t ring[CAP];
 } Pcm;
 
@@ -79,6 +79,8 @@ static Frames next_block(Pcm *p, uint32_t *buf) {
 }
 
 static void retire(Pcm *p, Frames backlog) {
+    if (backlog > CAP) backlog = CAP;
+    p->kernel_backlog = backlog;
     /* Backlog can exceed submitted audio during the kernel's silence preroll. */
     if (backlog < p->submitted - p->done) {
         p->done = p->submitted - backlog;
@@ -92,7 +94,9 @@ static void *consume(void *arg) {
     for (;;) {
         pthread_mutex_lock(&p->lock);
         if (p->quit) { pthread_mutex_unlock(&p->lock); return NULL; }
-        Frames n = next_block(p, buf);
+        int ring_crowded = !p->draining && p->submitted > p->done
+            && p->kernel_backlog + CHUNK > HDA_HIGH_WATER;
+        Frames n = ring_crowded ? 0 : next_block(p, buf);
         if (!n && (p->submitted == p->done || p->error)) {
             pthread_mutex_unlock(&p->lock);
             usleep(2000);
@@ -104,7 +108,7 @@ static void *consume(void *arg) {
         ssize_t bytes = n ? write(p->dsp, buf, n * 4) : 0;
         int err = bytes < 0 ? errno : 0;
         pthread_mutex_unlock(&p->lock);
-        int backlog = ioctl(p->dsp, DSP_IOCTL_OUTPUT_DELAY, 0UL);
+        long backlog = ioctl(p->dsp, DSP_IOCTL_OUTPUT_DELAY, 0UL);
         if (backlog < 0) err = errno;
         pthread_mutex_lock(&p->lock);
         if (epoch == p->generation) {
@@ -135,6 +139,7 @@ static int pause_pcm(Plug *io, int pause) {
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
     int rc = set_running(p, !pause);
+    if (!pause && rc == 0 && p->sent - p->done < CAP) notify(p);
     pthread_mutex_unlock(&p->lock);
     return rc;
 }
@@ -143,7 +148,7 @@ static int reset(Plug *io) {
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
     ++p->generation;
-    p->sent = p->submitted = p->done = 0;
+    p->sent = p->submitted = p->done = p->kernel_backlog = 0;
     p->draining = p->waits = 0;
     p->error = set_running(p, 0);
     int rc = p->error;

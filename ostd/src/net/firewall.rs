@@ -14,7 +14,7 @@ mod conntrack;
 #[path = "firewall/rate.rs"]
 mod rate;
 use conntrack::ConntrackTable;
-pub use conntrack::{CONNTRACK_TTL_TICKS, MAX_CONNTRACK_ENTRIES};
+pub use conntrack::{CONNTRACK_TCP_TTL_TICKS, CONNTRACK_TTL_TICKS, MAX_CONNTRACK_ENTRIES};
 use rate::{Decision, Limiter};
 
 static LIMITER: SpinLock<Limiter> = SpinLock::new(Limiter::new());
@@ -487,6 +487,7 @@ fn evaluate_packet_inner(
                 }
                 // TCP_REGISTRY is acquired only after all firewall guards have gone out of scope.
                 if tcp_non_syn && established() {
+                    track_outbound_flow(ip_proto, dst_ip, dst, src_ip, src);
                     FW_CONNTRACK_HITS.fetch_add(1, Ordering::Relaxed);
                     return record_rx(true);
                 }

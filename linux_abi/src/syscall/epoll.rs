@@ -31,6 +31,7 @@ pub const POLLOUT: u32 = 0x0004;
 pub const POLLERR: u32 = 0x0008;
 pub const POLLHUP: u32 = 0x0010;
 pub const POLLNVAL: u32 = 0x0020;
+pub const POLLRDHUP: u32 = 0x2000;
 
 pub const EPOLLET: u32 = 1u32 << 31;
 pub const EPOLLONESHOT: u32 = 1u32 << 30;
@@ -414,7 +415,7 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
         };
         let edge = entry.events & EPOLLET != 0;
         let changed = if epochs[0] != entry.event_epochs[0] {
-            POLLIN
+            POLLIN | POLLRDHUP
         } else {
             0
         } | if epochs[1] != entry.event_epochs[1] {

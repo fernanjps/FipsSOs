@@ -84,7 +84,7 @@ pub fn is_virtual_audio_path(raw_path: &str, root: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-pub(super) fn internal_fat(path: &str) -> bool {
+pub(crate) fn internal_fat(path: &str) -> bool {
     matches!(path, "/mnt/fat0" | "/mnt/nvme0")
         || path.starts_with("/mnt/fat0/") || path.starts_with("/mnt/nvme0/")
 }

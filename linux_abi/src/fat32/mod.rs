@@ -31,18 +31,20 @@ use volumes::{lock_fat32_io, split_mount_path, try_volume_at, volume_at};
 
 pub(crate) use dir_ops::BOOTCFG_RESERVED;
 
-/// Deterministic unique inode number for a FAT32 entry (real cluster chain or FNV-1a for 0-byte files).
-pub fn entry_ino(rel_path: &str, first_cluster: u32) -> u64 {
-    if first_cluster >= 2 && first_cluster < 0x0FFF_FFF8 {
-        (u64::from(first_cluster) << 16) | 1
-    } else {
-        let mut h = 0xCBF2_9CE4_8422_2325u64;
-        for b in rel_path.bytes() {
-            h ^= u64::from(b.to_ascii_uppercase());
-            h = h.wrapping_mul(0x100_0000_01B3);
-        }
-        (h | (1u64 << 63)).max(2)
+/// Deterministic stable inode number for a FAT32 entry derived from its normalized
+/// case-insensitive relative path so `st_ino` never mutates when a 0-byte file allocates
+/// its first cluster or truncates back to 0 (required by SQLite WAL/SHM).
+pub fn entry_ino(rel_path: &str, _first_cluster: u32) -> u64 {
+    let trimmed = rel_path.trim_matches('/');
+    if trimmed.is_empty() {
+        return 2;
     }
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for b in trimmed.bytes() {
+        h ^= u64::from(b.to_ascii_uppercase());
+        h = h.wrapping_mul(0x100_0000_01B3);
+    }
+    (h & 0x7FFF_FFFF_FFFF_FFFF).max(3)
 }
 
 pub fn is_dir(vfs_path: &str) -> bool {

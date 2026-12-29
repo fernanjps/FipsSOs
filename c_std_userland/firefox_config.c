@@ -28,6 +28,111 @@ static int copy_checked(char *dst, size_t cap, const char *src) {
     return 1;
 }
 
+static int has_path_prefix(const char *path, const char *prefix) {
+    size_t plen = strlen(prefix);
+    return strncmp(path, prefix, plen) == 0 && (path[plen] == '\0' || path[plen] == '/');
+}
+
+int firefox_is_protected_internal_path(const char *norm) {
+    if (!norm || norm[0] != '/') return 0;
+    return has_path_prefix(norm, "/mnt/ext2")
+        || has_path_prefix(norm, "/mnt/fat0")
+        || has_path_prefix(norm, "/mnt/nvme0")
+        || has_path_prefix(norm, "/disk");
+}
+
+int firefox_validate_profile_path(const char *raw, char *norm, size_t cap) {
+    if (!raw || !norm || cap < 4 || raw[0] != '/') return 0;
+    if (!firefox_safe_token(raw, 256)) return 0;
+
+    size_t out = 0;
+    const char *p = raw;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        size_t slen = (size_t)(p - seg);
+        if ((slen == 1 && seg[0] == '.') || (slen == 2 && seg[0] == '.' && seg[1] == '.')) {
+            return 0;
+        }
+        if (out + 1 + slen >= cap || out + 1 + slen >= 64) return 0;
+        norm[out++] = '/';
+        memcpy(norm + out, seg, slen);
+        out += slen;
+    }
+    if (out == 0) return 0;
+    norm[out] = '\0';
+
+    static const char *const forbidden[] = {
+        "/dev", "/proc", "/sys", "/run", "/bin", "/lib", "/etc", "/usr", "/models",
+    };
+    for (size_t i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); i++) {
+        if (has_path_prefix(norm, forbidden[i])) return 0;
+    }
+    if (!strcmp(norm, "/mnt") || !strcmp(norm, "/tmp")) return 0;
+    return 1;
+}
+
+enum firefox_profile_mode firefox_select_profile(
+    const struct firefox_config *cfg,
+    int live_ro,
+    int usb_rw_ok,
+    int custom_ro,
+    char *host_profile,
+    size_t profile_cap,
+    char *host_downloads,
+    size_t dl_cap
+) {
+    if (!cfg || !host_profile || !host_downloads || profile_cap < 64 || dl_cap < 64) {
+        return FIPS_FF_PROF_REJECTED;
+    }
+    host_profile[0] = '\0';
+    host_downloads[0] = '\0';
+
+    if (cfg->force_ephemeral) {
+        return FIPS_FF_PROF_EPHEMERAL;
+    }
+
+    if (cfg->profile_dir[0]) {
+        char norm[64];
+        if (!firefox_validate_profile_path(cfg->profile_dir, norm, sizeof(norm))) {
+            return FIPS_FF_PROF_REJECTED;
+        }
+        if (live_ro && firefox_is_protected_internal_path(norm)) {
+            return FIPS_FF_PROF_REJECTED;
+        }
+        if (custom_ro) {
+            return FIPS_FF_PROF_REJECTED;
+        }
+        snprintf(host_profile, profile_cap, "%s", norm);
+        if (has_path_prefix(norm, FIPS_FF_USB_MOUNT)) {
+            snprintf(host_downloads, dl_cap, "%s", FIPS_FF_USB_DOWNLOADS);
+        } else if (!live_ro) {
+            snprintf(host_downloads, dl_cap, "/mnt/ext2/Downloads");
+        }
+        return FIPS_FF_PROF_CUSTOM;
+    }
+
+    if (cfg->rw_profile) {
+        if (live_ro) return FIPS_FF_PROF_REJECTED;
+        snprintf(host_downloads, dl_cap, "/mnt/ext2/Downloads");
+        return FIPS_FF_PROF_EXT2_RW;
+    }
+
+    if (live_ro) {
+        if (usb_rw_ok) {
+            snprintf(host_profile, profile_cap, "%s", FIPS_FF_USB_PROFILE);
+            snprintf(host_downloads, dl_cap, "%s", FIPS_FF_USB_DOWNLOADS);
+            return FIPS_FF_PROF_USB_RW;
+        }
+        return FIPS_FF_PROF_EPHEMERAL;
+    }
+
+    snprintf(host_downloads, dl_cap, "/mnt/ext2/Downloads");
+    return FIPS_FF_PROF_EXT2_RW;
+}
+
 int firefox_parse_args(struct firefox_config *cfg, int argc, char **argv) {
     if (!cfg) return 0;
     memset(cfg, 0, sizeof(*cfg));
@@ -42,6 +147,14 @@ int firefox_parse_args(struct firefox_config *cfg, int argc, char **argv) {
             cfg->setup_mode = 1;
         } else if (!strcmp(arg, "--headless")) {
             cfg->headless_mode = 1;
+        } else if (!strcmp(arg, "--ephemeral")) {
+            cfg->force_ephemeral = 1;
+        } else if (!strcmp(arg, "--rw-profile")) {
+            cfg->rw_profile = 1;
+        } else if (!strcmp(arg, "--profile") && i + 1 < argc) {
+            char norm[64];
+            if (!firefox_validate_profile_path(argv[++i], norm, sizeof(norm))) return 0;
+            memcpy(cfg->profile_dir, norm, strlen(norm) + 1);
         } else if (!strcmp(arg, "--rootfs") && i + 1 < argc) {
             const char *val = argv[++i];
             if (val[0] != '/' || !copy_checked(cfg->rootfs, sizeof(cfg->rootfs), val)) return 0;
@@ -62,6 +175,8 @@ int firefox_parse_args(struct firefox_config *cfg, int argc, char **argv) {
             if (!copy_checked(cfg->url, sizeof(cfg->url), arg)) return 0;
         }
     }
+    if (cfg->force_ephemeral && (cfg->profile_dir[0] || cfg->rw_profile)) return 0;
+    if (cfg->profile_dir[0] && cfg->rw_profile) return 0;
     return 1;
 }
 
@@ -69,7 +184,7 @@ int firefox_build_user_js(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     int n = snprintf(
         out, cap,
-        "// FipSOs v10.12.1 preconfigured Firefox profile\n"
+        "// FipSOs v10.13.0 preconfigured Firefox profile\n"
         "user_pref(\"gfx.webrender.software\", true);\n"
         "user_pref(\"layers.acceleration.disabled\", true);\n"
         "user_pref(\"browser.download.folderList\", 2);\n"
@@ -83,8 +198,8 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"browser.tabs.inTitlebar\", 0);\n"
         "user_pref(\"browser.warnOnQuitShortcut\", false);\n"
         "user_pref(\"browser.tabs.warnOnClose\", false);\n"
-        "user_pref(\"browser.shell.checkDefaultBrowser\", false);\n"
         "user_pref(\"browser.aboutwelcome.enabled\", false);\n"
+        "user_pref(\"browser.startup.homepage_override.mstone\", \"ignore\");\n"
         "user_pref(\"security.sandbox.content.level\", 4);\n"
         "user_pref(\"dom.ipc.forkserver.enable\", false);\n"
         "user_pref(\"dom.ipc.processPrelaunch.enabled\", false);\n"
@@ -93,7 +208,6 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"dom.ipc.processCount.file\", 1);\n"
         "user_pref(\"dom.ipc.processCount.extension\", 1);\n"
         "user_pref(\"dom.ipc.processCount.privilegedabout\", 1);\n"
-        "user_pref(\"dom.ipc.processCount.privilegedmozilla\", 1);\n"
         "user_pref(\"dom.ipc.processCount.inference\", 0);\n"
         "user_pref(\"fission.autostart\", false);\n"
         "user_pref(\"network.process.enabled\", false);\n"
@@ -101,22 +215,32 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"browser.tabs.remote.warmup.enabled\", false);\n"
         "user_pref(\"browser.ml.enable\", false);\n"
         "user_pref(\"browser.ml.chat.enabled\", false);\n"
-        /* Bounded RAM cache budget in Live RO (disable disk cache into /tmp RAM). */
+        /* Bounded RAM & MSE cache budget for long YouTube/Facebook streaming without OOM. */
         "user_pref(\"browser.cache.disk.enable\", false);\n"
         "user_pref(\"browser.cache.memory.capacity\", 65536);\n"
         "user_pref(\"browser.sessionhistory.max_total_viewers\", 1);\n"
-        /* IPv4-only DNS + HTTP/2 concurrency + HLS/fMP4 MSE media pipeline. */
+        "user_pref(\"media.cache_size\", 65536);\n"
+        "user_pref(\"media.memory_cache_max_size\", 16384);\n"
+        "user_pref(\"media.memory_caches_combined_limit_kb\", 65536);\n"
+        "user_pref(\"media.mediasource.eviction_threshold.video\", 33554432);\n"
+        "user_pref(\"media.mediasource.eviction_threshold.audio\", 8388608);\n"
+        /* IPv4-only DNS + HTTP/2 keep-alive + H.264/AAC/VP9/Opus MSE streaming pipeline. */
         "user_pref(\"network.dns.disableIPv6\", true);\n"
         "user_pref(\"network.http.http2.enabled\", true);\n"
-        "user_pref(\"network.http.max-persistent-connections-per-server\", 6);\n"
+        "user_pref(\"network.http.max-persistent-connections-per-server\", 8);\n"
+        "user_pref(\"network.http.keep-alive.timeout\", 115);\n"
         "user_pref(\"network.http.max-connections\", 96);\n"
         "user_pref(\"dom.workers.maxPerDomain\", 8);\n"
         "user_pref(\"media.ffmpeg.enabled\", true);\n"
+        "user_pref(\"media.mp4.enabled\", true);\n"
         "user_pref(\"media.ffmpeg.vaapi.enabled\", false);\n"
         "user_pref(\"media.hardware-video-decoding.enabled\", false);\n"
         "user_pref(\"media.mediasource.enabled\", true);\n"
         "user_pref(\"media.mediasource.mp4.enabled\", true);\n"
         "user_pref(\"media.mediasource.webm.enabled\", true);\n"
+        "user_pref(\"media.mediasource.webm.audio.enabled\", true);\n"
+        "user_pref(\"media.mediasource.experimental.enabled\", true);\n"
+        "user_pref(\"dom.media.mediasource.experimental.enabled\", true);\n"
         "user_pref(\"media.rdd-process.startup_timeout_ms\", 240000);\n"
         "user_pref(\"media.rdd-retryonfailure.enabled\", true);\n"
         "user_pref(\"media.utility-process.enabled\", false);\n"
@@ -131,9 +255,7 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"captivedetect.canonicalURL\", \"\");\n"
         "user_pref(\"network.captive-portal-service.enabled\", false);\n"
         "user_pref(\"network.connectivity-service.enabled\", false);\n"
-        /* Strict W^X SpiderMonkey profile: disable Ion (eliminates heavy optimizing-JIT RW<->RX
-         * storms and RAM spikes) while keeping blinterp + baselinejit + native_regexp + WebAssembly
-         * responsive so browser UI, media pipelines, and multi-tab JS stay low-lag. */
+        /* Strict W^X SpiderMonkey profile: blinterp + baselinejit + WASM without Ion storms. */
         "user_pref(\"javascript.options.content_process_write_protect_code\", true);\n"
         "user_pref(\"javascript.options.blinterp\", true);\n"
         "user_pref(\"javascript.options.baselinejit\", true);\n"
@@ -142,6 +264,55 @@ int firefox_build_user_js(char *out, size_t cap) {
         "user_pref(\"javascript.options.wasm\", true);\n"
         "user_pref(\"javascript.options.wasm_baselinejit\", true);\n"
         "user_pref(\"javascript.options.wasm_optimizingjit\", false);\n"
+    );
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+int firefox_build_policies_json(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    int n = snprintf(
+        out, cap,
+        "{\n"
+        "  \"policies\": {\n"
+        "    \"SearchEngines\": {\n"
+        "      \"Default\": \"DuckDuckGo\"\n"
+        "    },\n"
+        "    \"OverrideFirstRunPage\": \"\",\n"
+        "    \"OverridePostUpdatePage\": \"\",\n"
+        "    \"DontCheckDefaultBrowser\": true,\n"
+        "    \"DisableFirefoxStudies\": true,\n"
+        "    \"DisableTelemetry\": true,\n"
+        "    \"DisablePocket\": true,\n"
+        "    \"FirefoxHome\": {\n"
+        "      \"SponsoredTopSites\": false,\n"
+        "      \"SponsoredPocket\": false,\n"
+        "      \"Pocket\": false,\n"
+        "      \"Highlights\": false\n"
+        "    },\n"
+        "    \"UserMessaging\": {\n"
+        "      \"WhatsNew\": false,\n"
+        "      \"ExtensionRecommendations\": false,\n"
+        "      \"FeatureRecommendations\": false,\n"
+        "      \"SkipOnboarding\": true,\n"
+        "      \"MoreFromMozilla\": false\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+    );
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+int firefox_build_distribution_ini(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    int n = snprintf(
+        out, cap,
+        "[Global]\n"
+        "id=fipsos\n"
+        "version=10.13.0\n"
+        "about=Mozilla Firefox for FipSOs\n\n"
+        "[Preferences]\n"
+        "app.distributor=fipsos\n"
+        "app.distributor.channel=firefox\n"
     );
     return (n > 0 && (size_t)n < cap) ? n : -1;
 }
@@ -167,7 +338,8 @@ int firefox_build_launch_script(const struct firefox_config *cfg, char *out, siz
     if (!firefox_safe_token(cfg->url, sizeof(cfg->url))) return -1;
     if (cfg->screenshot[0] && !firefox_safe_token(cfg->screenshot, sizeof(cfg->screenshot))) return -1;
 
-    if (cfg->ephemeral && cfg->screenshot[0]) {
+    int live_confined = cfg->ephemeral || cfg->usb_profile;
+    if (live_confined && cfg->screenshot[0]) {
         const char *path = cfg->screenshot;
         if (strncmp(path, "/tmp/", 5) && strncmp(path, "/root/Downloads/", 16)) return -1;
         for (const char *part = path; (part = strchr(part, '/')); ++part) {
@@ -175,8 +347,9 @@ int firefox_build_launch_script(const struct firefox_config *cfg, char *out, siz
         }
     }
 
-    const char *profile = cfg->ephemeral ? FIPS_FF_LIVE_PROFILE : FIPS_FF_PROFILE_DIR;
-    const char *tmp = cfg->ephemeral ? "export TMPDIR=/tmp\n" : "";
+    const char *profile = cfg->ephemeral ? FIPS_FF_LIVE_PROFILE
+                        : (cfg->usb_profile ? FIPS_FF_USB_GUEST_PROFILE : FIPS_FF_PROFILE_DIR);
+    const char *tmp = live_confined ? "export TMPDIR=/tmp\n" : "";
     int n = 0;
     if (cfg->headless_mode) {
         if (cfg->screenshot[0]) {

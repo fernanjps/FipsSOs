@@ -116,7 +116,7 @@ use arp_ipv4::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP};
 use channel::{Channel, ChannelError, ChannelTransferError};
 use dhcp_lease::{lease_phase_for_elapsed, LeasePhase};
 use executor::{Executor, MAX_POLLS_PER_RUN};
-use firewall::{FwAction, FwProto, CONNTRACK_TTL_TICKS};
+use firewall::{FwAction, FwProto, CONNTRACK_TCP_TTL_TICKS, CONNTRACK_TTL_TICKS};
 use handle::{HandleError, HandleId, HandleTable, Rights, MAX_HANDLES_PER_PROCESS};
 use hid::{handle_hid_kbd_report, hid_keycode_to_ascii_with_locks, parse_hid_mouse_report};
 use object::{KernelObject, Koid, ObjectType};
@@ -284,15 +284,17 @@ fn firewall_default_deny_stateful_conntrack_and_ttl() {
     assert!(firewall::delete_rule(deny_id).is_ok());
     assert!(firewall::evaluate_ipv4_rx_flow(IPPROTO_TCP, peer, local, Some(443), Some(49152)));
 
-    // Advancing ticks beyond CONNTRACK_TTL_TICKS expires the flow.
+    // Advancing ticks beyond CONNTRACK_TCP_TTL_TICKS expires the TCP flow.
     arch::idt::MOCK_TICKS.store(1_000 + CONNTRACK_TTL_TICKS + 10, Ordering::Release);
+    assert!(firewall::evaluate_ipv4_rx_flow(IPPROTO_TCP, peer, local, Some(443), Some(49152)));
+    arch::idt::MOCK_TICKS.store(1_000 + CONNTRACK_TTL_TICKS + 10 + CONNTRACK_TCP_TTL_TICKS + 10, Ordering::Release);
     assert!(!firewall::evaluate_ipv4_rx_flow(IPPROTO_TCP, peer, local, Some(443), Some(49152)));
 
     arch::idt::MOCK_TICKS.store(u64::MAX - 1, Ordering::Release);
     assert!(firewall::evaluate_ipv4_tx(IPPROTO_TCP, local, peer, Some(49152), Some(443)));
-    arch::idt::MOCK_TICKS.store(CONNTRACK_TTL_TICKS - 2, Ordering::Release);
+    arch::idt::MOCK_TICKS.store(CONNTRACK_TCP_TTL_TICKS - 2, Ordering::Release);
     assert_eq!(firewall::snapshot().conntrack_entries, 1);
-    arch::idt::MOCK_TICKS.store(CONNTRACK_TTL_TICKS - 1, Ordering::Release);
+    arch::idt::MOCK_TICKS.store(CONNTRACK_TCP_TTL_TICKS - 1, Ordering::Release);
     assert_eq!(firewall::snapshot().conntrack_entries, 0);
     assert!(!firewall::evaluate_ipv4_rx_flow(IPPROTO_TCP, peer, local, Some(443), Some(49152)));
 

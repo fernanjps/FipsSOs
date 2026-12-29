@@ -65,8 +65,14 @@ pub fn fill_statfs(path: &str, buf_addr: u64) -> i64 {
     let ffree = ext2_ffree;
     let namelen = 255i64;
     let frsize = bsize;
-    // Linux ST_RDONLY refers to the resolved filesystem, including bind mounts.
-    let flags = i64::from(f_type == 0xef53 && crate::ext2::is_read_only());
+    // Linux ST_RDONLY refers to the resolved filesystem, including bind mounts
+    // and internal Live RO FAT32 partitions (/mnt/fat0, /mnt/nvme0), while
+    // keeping mounted removable USB storage (/mnt/usb0) writable.
+    let is_ro = (f_type == 0xef53 && crate::ext2::is_read_only())
+        || (f_type == 0x4d44
+            && (crate::fat32::read_only(path)
+                || (!ostd::boot::internal_rw() && crate::vfs::paths::internal_fat(path))));
+    let flags = i64::from(is_ro);
 
     buf[0..8].copy_from_slice(&f_type.to_le_bytes());
     buf[8..16].copy_from_slice(&bsize.to_le_bytes());

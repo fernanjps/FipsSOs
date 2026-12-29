@@ -268,6 +268,8 @@ impl HdaOutput {
 
     /// Never wait or allocate in the timer. The writer services the ring itself
     /// while it owns HDA_OUT, including during backpressure and tone drain.
+    /// Transient `FIFOE` underruns and wedged/stopped stream states recover cleanly
+    /// without poisoning subsequent playback with unrecoverable `-EIO`.
     fn service(&mut self, tick: bool) -> Result<(), i64> {
         let s = &self.stream;
         let (mmio, sd) = (s.mmio, s.sd_base);
@@ -277,7 +279,9 @@ impl HdaOutput {
             let lpib = mmio_r32(mmio, sd + SD_OFF_LPIB) as usize;
             (ctl, lpib)
         };
-        let fatal = (ctl >> 24) & 0x18 != 0 || ctl & 2 == 0 || lpib > RING_BYTES;
+        let sts = (ctl >> 24) as u8;
+        let fifoe = (sts & 0x08) != 0;
+        let hard_stop = (sts & 0x10) != 0 || ctl & 2 == 0 || lpib > RING_BYTES;
 
         let mut info = if tick {
             let Some(info) = HDA_INFO.try_lock() else { return Ok(()); };
@@ -287,20 +291,33 @@ impl HdaOutput {
         };
         // A busy timer defers both accounting and acknowledgement. Only
         // clear the bits sampled above, never a new BCIS while stopping.
-        let ack = status::stream_ack((ctl >> 24) as u8, if fatal { 0x1c } else { 4 });
+        let ack_mask = if hard_stop { 0x1c } else if fifoe { 0x0c } else { 4 };
+        let ack = status::stream_ack(sts, ack_mask);
         if ack != 0 {
             // SAFETY: HDA_OUT still owns the descriptor.
             unsafe { mmio_w8(mmio, sd + SD_OFF_STS, ack); }
         }
-        let old = self.ring.lpib;
-        let delta = if fatal { 0 } else { self.ring.consume(lpib) };
-        info.frames_played = info.frames_played.saturating_add((delta / 4) as u64);
-        if delta != 0 && lpib != 0 {
+        let now_tsc = crate::time::read_tsc();
+        let tsc_per_ms = crate::time::tsc_cycles_per_ms();
+        let rep = if hard_stop {
+            super::intel_hda_ring::ConsumeReport {
+                consumed: 0,
+                silence_offset: 0,
+                silence_len: 0,
+                full_wrap: false,
+                stalled: false,
+            }
+        } else {
+            self.ring.consume_timed(lpib, now_tsc, tsc_per_ms)
+        };
+        info.frames_played = info.frames_played.saturating_add((rep.consumed / 4) as u64);
+        if rep.consumed != 0 && lpib != 0 {
             info.last_lpib = lpib as u32;
         }
-        let stop = fatal || (tick && self.ring.should_stop(
-            crate::time::read_tsc(), delta, crate::time::tsc_cycles_per_ms().saturating_mul(1000),
-        ));
+        let idle_stop = !hard_stop
+            && tick
+            && self.ring.should_stop(now_tsc, rep.consumed, tsc_per_ms.saturating_mul(1000));
+        let stop = hard_stop || rep.stalled || idle_stop;
         info.output_running = !stop;
         drop(info);
         if stop {
@@ -309,12 +326,10 @@ impl HdaOutput {
             unsafe {
                 mmio_w32(mmio, sd + SD_OFF_CTL, s.stream_tag << 20);
             }
-            let pending = self.ring.queued;
             self.ring.stop();
-            if fatal || pending != 0 { return Err(-5); }
             return Ok(());
         }
-        self.silence(old, delta)
+        self.silence(rep.silence_offset, rep.silence_len)
     }
 
     /// A shared/late MSI or BCIS is only a wakeup. Reclaim space strictly by LPIB.
@@ -340,12 +355,15 @@ impl HdaOutput {
     }
 
     fn write(&mut self, chunk: &[u8]) -> Result<(), i64> {
-        if core::mem::take(&mut self.fault) { return Err(-5); }
+        if core::mem::take(&mut self.fault) {
+            self.ring.stop();
+        }
+        if self.ring.running {
+            self.wait_for(|ring| !ring.running || ring.free() >= chunk.len())?;
+        }
         let start = !self.ring.running;
         if start {
             self.prepare()?;
-        } else {
-            self.wait_for(|ring| ring.free() >= chunk.len())?;
         }
         let s = &self.stream;
         let (vol, muted) = mixer_state();
@@ -374,7 +392,8 @@ impl HdaOutput {
                 }
             }
         }
-        self.ring.commit(chunk.len(), crate::time::tsc_deadline_ms(IDLE_MS));
+        let now_tsc = crate::time::read_tsc();
+        self.ring.commit_at(chunk.len(), now_tsc, crate::time::tsc_deadline_ms(IDLE_MS));
         let mut info = HDA_INFO.lock();
         if start {
             info.streams_played = info.streams_played.saturating_add(1);
@@ -399,9 +418,12 @@ pub(crate) fn stop_output_if_idle() {
 pub fn output_delay() -> Result<usize, i64> {
     let mut guard = HDA_OUT.lock();
     let out = guard.as_mut().ok_or(-19i64)?;
-    if core::mem::take(&mut out.fault) { return Err(-5); }
+    if core::mem::take(&mut out.fault) {
+        out.ring.stop();
+        return Ok(0);
+    }
     if out.ring.running { out.service(false)?; }
-    Ok(out.ring.queued / 4)
+    Ok(out.ring.delay_frames())
 }
 
 /// Queue aligned S16LE stereo frames. Per-call counts describe accepted data.
@@ -456,7 +478,7 @@ pub fn play_test_tone(freq_hz: u32, duration_ms: u32) -> Result<HdaPlayStats, i6
         frames_done += chunk_frames;
     }
     // Keep the ioctl synchronous, including short tones that fit in one ring.
-    out.wait_for(|ring| ring.queued == 0)?;
+    out.wait_for(|ring| !ring.running || ring.queued == 0)?;
 
     Ok(HdaPlayStats {
         bytes_played: frames_done * 4,

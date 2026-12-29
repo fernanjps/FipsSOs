@@ -9,6 +9,7 @@ mod scheduler {
 }
 #[path = "linux_abi/src/vfs/cpu_range.rs"]
 mod cpu_range;
+#[allow(dead_code)]
 #[path = "ostd/src/bus/intel_hda_ring.rs"]
 mod intel_hda_ring;
 use intel_hda_ring::{silence, spans, OutputRing, PlaybackSession, PERIOD_BYTES, RING_BYTES};

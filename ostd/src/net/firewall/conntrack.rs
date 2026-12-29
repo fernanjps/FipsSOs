@@ -6,8 +6,20 @@
 //! eviction under burst saturation.
 
 pub const MAX_CONNTRACK_ENTRIES: usize = 512;
-/// Conntrack entry idle lifetime in 100 Hz timer ticks (60 seconds).
+/// Conntrack idle lifetime for UDP/ICMP in 100 Hz timer ticks (60 seconds).
 pub const CONNTRACK_TTL_TICKS: u64 = 6_000;
+/// Conntrack idle lifetime for TCP flows in 100 Hz timer ticks (300 seconds = 5 minutes),
+/// preserving HTTP/2 and DASH/HLS streaming connections across multi-segment buffer pauses.
+pub const CONNTRACK_TCP_TTL_TICKS: u64 = 30_000;
+
+#[inline]
+pub const fn ttl_for_proto(ip_proto: u8) -> u64 {
+    if ip_proto == 6 {
+        CONNTRACK_TCP_TTL_TICKS
+    } else {
+        CONNTRACK_TTL_TICKS
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ConntrackEntry {
@@ -57,7 +69,7 @@ impl ConntrackTable {
     pub fn active_count(&self, now: u64) -> usize {
         self.entries
             .iter()
-            .filter(|e| e.active && now.wrapping_sub(e.last_tick) <= CONNTRACK_TTL_TICKS)
+            .filter(|e| e.active && now.wrapping_sub(e.last_tick) <= ttl_for_proto(e.ip_proto))
             .count()
     }
 
@@ -95,7 +107,7 @@ impl ConntrackTable {
                 return true;
             }
             let age = now.wrapping_sub(e.last_tick);
-            if !e.active || age > CONNTRACK_TTL_TICKS {
+            if !e.active || age > ttl_for_proto(e.ip_proto) {
                 if empty_or_expired.is_none() {
                     empty_or_expired = Some(idx);
                 }
@@ -133,7 +145,7 @@ impl ConntrackTable {
             if !e.active {
                 continue;
             }
-            if now.wrapping_sub(e.last_tick) > CONNTRACK_TTL_TICKS {
+            if now.wrapping_sub(e.last_tick) > ttl_for_proto(e.ip_proto) {
                 e.active = false;
                 continue;
             }

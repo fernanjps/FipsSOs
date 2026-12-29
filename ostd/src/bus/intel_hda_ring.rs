@@ -32,6 +32,21 @@ pub const PERIOD_BYTES: usize = 4096;
 pub const PERIODS: usize = 8;
 pub const RING_BYTES: usize = PERIODS * PERIOD_BYTES;
 const PREROLL: usize = 3 * PERIOD_BYTES; // 64 ms for asynchronous host audio startup
+/// Full 48 kHz 16-bit stereo ring duration is 32768 / 192 = 170.67 ms.
+const FULL_WRAP_MS: u64 = 170;
+/// Maximum elapsed time for which a small backward LPIB readback is treated as hardware jitter.
+const JITTER_WINDOW_MS: u64 = 100;
+/// Consecutive zero-progress duration before a running stream is treated as wedged and reset.
+const ACTIVE_STALL_MS: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsumeReport {
+    pub consumed: usize,
+    pub silence_offset: usize,
+    pub silence_len: usize,
+    pub full_wrap: bool,
+    pub stalled: bool,
+}
 
 #[derive(Default)]
 pub struct OutputRing {
@@ -40,6 +55,8 @@ pub struct OutputRing {
     pub queued: usize,
     idle_deadline: u64,
     stalled_until: Option<u64>,
+    last_poll_tsc: u64,
+    active_stall_since: Option<u64>,
 }
 
 /// Up to two linear transfers, in playback order, including the wrap at CBL.
@@ -81,21 +98,94 @@ impl OutputRing {
         (self.lpib + self.lead()) % RING_BYTES
     }
 
+    /// Bounded non-negative stereo frame backlog for `DSP_IOCTL_OUTPUT_DELAY`.
+    #[inline]
+    pub fn delay_frames(&self) -> usize {
+        self.queued.min(RING_BYTES) / 4
+    }
+
     pub fn commit(&mut self, len: usize, deadline: u64) {
         debug_assert!(len > 0 && len <= self.free() && len % 4 == 0);
+        let was_active = self.running && self.queued > 0;
         self.queued = self.lead() + len;
         self.running = true;
         self.idle_deadline = deadline;
         self.stalled_until = None;
+        if !was_active {
+            self.active_stall_since = None;
+        }
+    }
+
+    pub fn commit_at(&mut self, len: usize, now_tsc: u64, deadline: u64) {
+        self.commit(len, deadline);
+        self.last_poll_tsc = now_tsc;
     }
 
     /// Retire complete stereo frames only. BCIS alone cannot quantify progress.
+    #[allow(dead_code)]
     pub fn consume(&mut self, raw_lpib: usize) -> usize {
         let next = (raw_lpib % RING_BYTES) & !3;
         let delta = (next + RING_BYTES - self.lpib) % RING_BYTES;
         self.lpib = next;
         self.queued = self.queued.saturating_sub(delta);
         delta
+    }
+
+    /// Time-aware DMA cursor advancement:
+    /// - Rejects small backward LPIB jitter (`< PERIOD_BYTES` within 100 ms) without wiping live audio.
+    /// - Detects full-ring wraps across VM/scheduling stalls (`>= 170 ms`) and silences the whole ring.
+    /// - Detects a wedged LPIB cursor (`>= 1000 ms` with queued audio and zero progress) for clean reset.
+    pub fn consume_timed(&mut self, raw_lpib: usize, now_tsc: u64, tsc_per_ms: u64) -> ConsumeReport {
+        let old_lpib = self.lpib;
+        let next = (raw_lpib % RING_BYTES) & !3;
+        let raw_delta = (next + RING_BYTES - old_lpib) % RING_BYTES;
+        let poll_gap_ms = if self.last_poll_tsc != 0 && tsc_per_ms != 0 {
+            now_tsc.saturating_sub(self.last_poll_tsc) / tsc_per_ms
+        } else {
+            0
+        };
+        if now_tsc != 0 {
+            self.last_poll_tsc = now_tsc;
+        }
+
+        if self.running && poll_gap_ms >= FULL_WRAP_MS {
+            let drained = self.queued.max(raw_delta).min(RING_BYTES);
+            self.lpib = next;
+            self.queued = 0;
+            self.active_stall_since = None;
+            return ConsumeReport {
+                consumed: drained,
+                silence_offset: 0,
+                silence_len: RING_BYTES,
+                full_wrap: true,
+                stalled: false,
+            };
+        }
+
+        let backward_jitter = raw_delta > RING_BYTES - PERIOD_BYTES && poll_gap_ms < JITTER_WINDOW_MS;
+        let consumed = if backward_jitter {
+            0
+        } else {
+            self.lpib = next;
+            self.queued = self.queued.saturating_sub(raw_delta);
+            raw_delta
+        };
+
+        let stalled = if !self.running || self.queued == 0 || consumed != 0 || tsc_per_ms == 0 {
+            self.active_stall_since = None;
+            false
+        } else {
+            let start = *self.active_stall_since.get_or_insert(now_tsc);
+            now_tsc.saturating_sub(start) >= tsc_per_ms.saturating_mul(ACTIVE_STALL_MS)
+        };
+
+        ConsumeReport {
+            consumed,
+            silence_offset: old_lpib,
+            silence_len: consumed,
+            full_wrap: false,
+            stalled,
+        }
     }
 
     pub fn idle(&self, now: u64) -> bool {
