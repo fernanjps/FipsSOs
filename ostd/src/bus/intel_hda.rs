@@ -9,6 +9,7 @@
 //! - `HDA_INFO` holds only a small `Copy` telemetry snapshot under a nanosecond `SpinLock`.
 
 mod codec;
+pub(super) mod status;
 use codec::configure_codec_io;
 
 use core::ptr::{read_volatile, write_volatile};
@@ -242,6 +243,7 @@ const fn entries_for_size_code(code: u8) -> Option<u16> {
 }
 
 unsafe fn reset_controller(mmio: VirtAddr) -> bool {
+    mmio_w32(mmio, REG_INTCTL, 0);
     let gctl = mmio_r32(mmio, REG_GCTL);
     mmio_w32(mmio, REG_GCTL, gctl & !1);
     let stop_deadline = crate::time::tsc_deadline_ms(50);
@@ -444,7 +446,10 @@ pub fn init() {
             }
         }
         let cfg = if found_codec {
-            let c = configure_codec_io(&mut ctl, active_codec);
+            // Consume the selected discovery event before issuing verbs.
+            // Leave other codec addresses and subsequent wakeups pending.
+            mmio_w16(mmio, REG_STATESTS, status::codec_ack(codec_mask, active_codec));
+            let c = configure_codec_io(|nid, cmd| send_verb(&mut ctl, active_codec, nid, cmd));
             if ctl.verb_failed {
                 crate::early_println!("[ostd::hda] CORB/RIRB fuera de sincronizacion");
                 codec::CodecConfig::default()
@@ -453,13 +458,15 @@ pub fn init() {
             codec::CodecConfig::default()
         };
 
-        // Clear latched codec wake & stream status bits before enabling interrupts.
-        if codec_mask != 0 {
-            mmio_w16(mmio, REG_STATESTS, codec_mask);
-        }
-        let total_streams = (iss as u32).saturating_add(oss as u32).min(30);
-        for s_idx in 0..total_streams {
-            mmio_w8(mmio, 0x80 + (s_idx as u64) * 0x20 + SD_OFF_STS, 0x1C);
+        let play = found_codec && cfg.dac_nid != 0;
+        let capture = iss != 0 && cfg.adc_nid != 0;
+        let stream_mask = status::stream_interrupts(iss, play, capture);
+        for index in [0, iss] {
+            if stream_mask & (1 << index) != 0 {
+                let sd = 0x80 + u64::from(index) * 0x20;
+                ack_stopped_stream(mmio, sd);
+            }
+            if iss == 0 { break; }
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -471,8 +478,7 @@ pub fn init() {
         #[cfg(not(target_arch = "x86_64"))]
         let msi_enabled = false;
 
-        if msi_enabled {
-            let stream_mask = if total_streams == 0 { 0 } else { (1u32 << total_streams) - 1 };
+        if msi_enabled && stream_mask != 0 {
             // Enable Global Interrupt Enable (bit 31) + stream interrupts (no CIE unsolicited flood).
             mmio_w32(mmio, REG_INTCTL, (1u32 << 31) | stream_mask);
         } else {
@@ -480,7 +486,7 @@ pub fn init() {
         }
 
         let out_sd_base = 0x80 + (iss as u64) * 0x20;
-        *HDA_OUT.lock() = (found_codec && cfg.dac_nid != 0).then(|| HdaOutput::new(HdaStream {
+        *HDA_OUT.lock() = play.then(|| HdaOutput::new(HdaStream {
             mmio,
             sd_base: out_sd_base,
             stream_tag: 1,
@@ -488,7 +494,7 @@ pub fn init() {
             pcm_dma: pcm,
             msi_enabled,
         }));
-        *HDA_IN.lock() = if iss > 0 {
+        *HDA_IN.lock() = if capture {
             Some(HdaStream {
                 mmio,
                 sd_base: 0x80,
@@ -540,4 +546,12 @@ pub fn info() -> HdaInfo {
     let mut snap = *HDA_INFO.lock();
     snap.active_streams = super::intel_hda_ring::active_player_count();
     snap
+}
+
+/// # Safety
+/// Caller owns this stopped stream in the pinned controller BAR.
+pub(super) unsafe fn ack_stopped_stream(mmio: VirtAddr, sd: u64) -> u8 {
+    let observed = status::stream_ack(mmio_r8(mmio, sd + SD_OFF_STS), 0x1c);
+    if observed != 0 { mmio_w8(mmio, sd + SD_OFF_STS, observed); }
+    observed
 }

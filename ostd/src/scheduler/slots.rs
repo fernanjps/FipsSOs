@@ -135,6 +135,12 @@ pub struct ProcessSlotDescriptor {
 pub type TaskSlotDescriptor = ProcessSlotDescriptor;
 
 impl ProcessSlotDescriptor {
+    pub(super) fn update_pending_status(&mut self, status: i32) {
+        if self.publication == Publication::Pending {
+            self.exit_code = status;
+        }
+    }
+
     pub fn name_str(&self) -> &str {
         let len = (self.name_len as usize).min(self.name.len());
         core::str::from_utf8(&self.name[..len]).unwrap_or("unknown")
@@ -466,9 +472,10 @@ pub fn promote_slot_as_process_leader(slot: u64, new_cr3: u64) {
     if idx >= MAX_PROCESSES {
         return;
     }
+    let mut table = SCHEDULER_LOCK.lock();
     FD_OWNER_SLOTS[idx].store(slot, Ordering::Release);
     IS_THREAD_FLAGS[idx].store(false, Ordering::Release);
-    let mut table = SCHEDULER_LOCK.lock();
+    DE_THREAD_VICTIM_FLAGS[idx].store(false, Ordering::Release);
     // A worker may exec after the original leader called SYS_exit.
     // Retire the unpublished zombie before installing its successor.
     let pid = table[idx].pid;
@@ -482,6 +489,8 @@ pub fn promote_slot_as_process_leader(slot: u64, new_cr3: u64) {
     entry.is_thread = false;
     entry.tid = entry.pid;
     entry.cr3_phys = new_cr3;
+    // The previous owner could have been skipped by an earlier deferred sweep.
+    super::reap::set_deferred_reap_pending(true);
 }
 
 pub fn occupied_slots_snapshot() -> Vec<ProcessSlotDescriptor> {

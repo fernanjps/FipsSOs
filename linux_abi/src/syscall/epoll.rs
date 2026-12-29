@@ -17,6 +17,7 @@ use ostd::sync::SpinLock;
 use crate::vfs::{get_process_node, install_lowest_process_fd, VfsDeviceNode};
 
 mod readiness;
+mod probe;
 mod select;
 
 use readiness::{
@@ -358,7 +359,6 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
     }
 
     let mut ready: Vec<(i32, u32, u64)> = Vec::new();
-    let mut stale_keys: Vec<WatchKey> = Vec::new();
     let mut next_cursor = start_cursor;
     let mut earliest_timer_ns: Option<u64> = None;
     let mut needs_polling = false;
@@ -395,20 +395,18 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
                 | WatchSource::Input(_) => None,
             }
         };
-        let Some((raw, epochs)) = probed_opt else {
-            stale_keys.push(key);
-            continue;
-        };
         let mut instances = EPOLL_INSTANCES.lock();
-        let Some(entry) = instances
-            .get_mut(&eid)
-            .and_then(|inst| inst.entries.get_mut(&key))
-        else {
-            continue;
-        };
-        if !entry.armed || entry.revision != revision {
-            continue;
+        let Some(inst) = instances.get_mut(&eid) else { continue };
+        let Some(entry) = inst.entries.get_mut(&key) else { continue };
+        match probe::validate(revision, entry.revision, entry.armed, probed_opt.is_some()) {
+            probe::Action::Ignore => continue,
+            probe::Action::Remove => {
+                inst.entries.remove(&key);
+                continue;
+            }
+            probe::Action::Apply => {}
         }
+        let Some((raw, epochs)) = probed_opt else { continue };
         let matched = if raw & POLLNVAL != 0 {
             POLLERR
         } else {
@@ -435,19 +433,18 @@ fn scan_epoll(epfd: u64, events_ptr: u64, maxevents: i32) -> (i64, Option<u64>) 
             entry.armed = entry.events & EPOLLONESHOT == 0;
             entry.last_ready = matched;
             entry.event_epochs = epochs;
-        } else if edge && report == 0 {
+            if edge {
+                entry.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if edge && report == 0 && entry.last_ready & !matched != 0 {
             entry.last_ready &= matched;
+            entry.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    if !stale_keys.is_empty() || (!ready.is_empty() && snap_len > 1) {
+    if !ready.is_empty() && snap_len > 1 {
         if let Some(inst) = EPOLL_INSTANCES.lock().get_mut(&eid) {
-            for key in stale_keys {
-                inst.entries.remove(&key);
-            }
-            if !ready.is_empty() && snap_len > 1 {
-                inst.rr_cursor = next_cursor;
-            }
+            inst.rr_cursor = next_cursor;
         }
     }
 

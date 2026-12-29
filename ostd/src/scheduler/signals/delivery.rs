@@ -18,6 +18,7 @@ fn deliver_to_table_index(
     mut table: crate::sync::SpinLockGuard<'_, [ProcessSlotDescriptor; MAX_PROCESSES]>,
     i: usize,
     sig: usize,
+    peers: Vec<(u64, u64)>,
 ) -> Result<(), i64> {
     if sig == 0 {
         return Ok(());
@@ -59,26 +60,27 @@ fn deliver_to_table_index(
         SLOT_SIG_SENDERS.lock()[i][sig - 1] = sender_pid;
         SLOT_SIG_EPOCHS[i].fetch_add(1, Ordering::Release);
     }
-    if state == TaskSlotState::Starting {
-        if fatal_now {
-            set_fatal_signal(target_slot, sig as u8);
-        }
-        table[i].pending_signals |= bit;
-        return Ok(());
-    }
     if fatal_now {
         let target_pid = table[i].pid;
-        set_fatal_signal(target_slot, sig as u8);
         table[i].pending_signals |= bit;
-        if let Some(ref mut sl) = table[i].sleep {
+        if let Some(sl) = table[i].sleep.as_mut() {
             sl.deadline = 0;
         }
-        drop(table);
+        set_fatal_signal(target_slot, sig as u8);
+        // Keep identity, cause and all peers in one scheduler transaction,
+        // including Starting tasks. Futex cancellation runs after unlocking.
         if target_pid != 0 {
-            scheduler::reap::terminate_thread_group_peers(target_pid, target_slot, sig as i32);
+            scheduler::reap::terminate_group_locked(table, target_pid, Some(target_slot),
+                sig as i32, peers);
+        } else {
+            drop(table);
         }
         scheduler::futex::cancel_waiters_for_signal(target_slot, tid);
         scheduler::kick_one_idle_cpu();
+        return Ok(());
+    }
+    if state == TaskSlotState::Starting {
+        table[i].pending_signals |= bit;
         return Ok(());
     }
 
@@ -115,15 +117,19 @@ fn deliver_to_table_index(
     Ok(())
 }
 
+fn peer_buffer(sig: usize) -> Vec<(u64, u64)> {
+    Vec::with_capacity(if is_default_fatal_signal(sig) { MAX_PROCESSES } else { 0 })
+}
+
 /// Sends signal `sig` (`0..=64`) to process `pid` (preferring an unblocked thread, leader first).
 pub fn send_signal(pid: u64, sig: usize) -> Result<(), i64> {
     if sig > MAX_SIGNALS {
         return Err(-22);
     }
     let bit = if sig > 0 { sig_bit(sig) } else { 0 };
-    let kill_group = (sig == 9 && pid != 0).then(|| Vec::with_capacity(MAX_PROCESSES));
+    let peers = peer_buffer(sig);
     let table = SCHEDULER_LOCK.lock();
-    let live = |e: &ProcessSlotDescriptor| !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited);
+    let live = |e: &ProcessSlotDescriptor| !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie);
     let matches_proc = |e: &ProcessSlotDescriptor| {
         live(e) && e.pid == pid
     };
@@ -139,18 +145,20 @@ pub fn send_signal(pid: u64, sig: usize) -> Result<(), i64> {
     let Some(i) = idx else {
         let daemon_pid = DAEMON_PID.load(Ordering::Relaxed);
         let bg_pid = BG_DOWNLOADER_PID.load(Ordering::Relaxed);
-        if pid == daemon_pid || pid == bg_pid {
+        if pid == daemon_pid || pid == bg_pid
+            || table.iter().any(|e| e.pid == pid && e.state == TaskSlotState::Zombie)
+        {
             return Ok(());
         }
         return Err(-3);
     };
-    if let Some(peers) = kill_group {
+    if sig == 9 && pid != 0 {
         // kill(pid, SIGKILL) is process-directed. A sleeping leader can
         // be retired by finish_pending_smp_signal without returning to user.
         scheduler::reap::terminate_group_locked(table, pid, None, 9, peers);
         return Ok(());
     }
-    deliver_to_table_index(table, i, sig)
+    deliver_to_table_index(table, i, sig, peers)
 }
 
 /// Sends signal `sig` (`0..=64`) specifically to thread `tid` (optionally verifying `tgid`).
@@ -158,6 +166,7 @@ pub fn send_signal_tid(tgid: Option<u64>, tid: u64, sig: usize) -> Result<(), i6
     if sig > MAX_SIGNALS {
         return Err(-22);
     }
+    let peers = peer_buffer(sig);
     let table = SCHEDULER_LOCK.lock();
     let idx = table.iter().position(|e| {
         e.tid == tid
@@ -167,7 +176,7 @@ pub fn send_signal_tid(tgid: Option<u64>, tid: u64, sig: usize) -> Result<(), i6
     let Some(i) = idx else {
         return Err(-3); // -ESRCH
     };
-    deliver_to_table_index(table, i, sig)
+    deliver_to_table_index(table, i, sig, peers)
 }
 
 /// Dispatches signal via `kill` syscall on a PID or kernel daemon.
@@ -250,6 +259,7 @@ pub fn send_signal_pgrp(sid: u64, pgid: u64, sig: usize) -> Result<(), i64> {
     }
     let mut delivered = 0usize;
     for &(idx, pid) in &targets {
+        let peers = peer_buffer(sig);
         let table = SCHEDULER_LOCK.lock();
         let e = &table[idx];
         let eff_pgid = if e.pgid != 0 { e.pgid } else { e.pid };
@@ -264,7 +274,7 @@ pub fn send_signal_pgrp(sid: u64, pgid: u64, sig: usize) -> Result<(), i64> {
                     | TaskSlotState::Zombie
                     | TaskSlotState::Starting
             )
-            && deliver_to_table_index(table, idx, sig).is_ok()
+            && deliver_to_table_index(table, idx, sig, peers).is_ok()
         {
             delivered += 1;
         }

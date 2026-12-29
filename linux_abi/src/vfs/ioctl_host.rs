@@ -138,7 +138,7 @@ impl CapabilityVfs {
         ostd::storage::flush_all_caches().map_err(|_| -5i64)?;
         let ahci = ostd::storage::ahci_snapshot();
         let note_text = alloc::format!(
-            "[DiskFS] Nota persistente de usuario FipSOs v10.12.0\n\
+            "[DiskFS] Nota persistente de usuario FipSOs v10.12.1\n\
              Timestamp IRQ0: {} ticks\n\
              Dispositivo: Intel ICH9 SATA AHCI 00:1f.2 (Port {})\n\
              LBA Lecturas: {} sectores | LBA Escrituras: {} sectores\n\
@@ -346,8 +346,10 @@ impl CapabilityVfs {
             pkt[172] = bg_state;
             let disk_files = self.registered_files.keys().filter(|p| p.starts_with("/disk/")).count() as u8;
             pkt[173] = disk_files;
-            pkt[174] = ostd::scheduler::active_proc_slot_on_cpu(0) as u8;
-            pkt[175] = ostd::scheduler::active_proc_slot_on_cpu(1) as u8;
+            super::slot_packet::write_cpu_slots(&mut pkt, [
+                ostd::scheduler::active_proc_slot_on_cpu(0),
+                ostd::scheduler::active_proc_slot_on_cpu(1),
+            ]);
             ostd::mm::write_user_bytes(arg, &pkt).map_err(|_| -14i64)?;
         }
 

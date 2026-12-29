@@ -87,7 +87,9 @@ impl CapabilityVfs {
             return Ok(fd);
         }
 
-        if super::ext2_io::is_virtual_audio(&path) {
+        if super::ext2_io::is_virtual_audio(raw_path) {
+            // Existing character device. O_CREAT and O_TRUNC must never
+            // create, truncate or dirty the backing mount.
             if (flags & O_DIRECTORY) != 0 {
                 return Err(-20);
             }
@@ -106,7 +108,7 @@ impl CapabilityVfs {
             }
             let fd = self.alloc_fd();
             let mut node = VfsDeviceNode::new_vmo(fd, String::from(PATH_AUDIO), HandleId::null(), 0, true);
-            node.flags = flags;
+            node.flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
             self.devices.insert(fd, node);
             return Ok(fd);
         }

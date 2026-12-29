@@ -9,12 +9,13 @@ from test_v106_baremetal_readiness import (
     add_linux_partition, assert_quarantine_zero, base, boot, cli, digest, no_internal_writes, usb,
 )
 
-SERIAL = "build/v10111_invariants_serial.log"
+SERIAL = "build/v10121_invariants_serial.log"
 CHECK = r"""
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/filter.h>
+#include <linux/futex.h>
 #include <linux/seccomp.h>
 #include <sched.h>
 #include <signal.h>
@@ -207,7 +208,68 @@ static int pty_check(void) {
     return 0;
 }
 
-int main(void) {
+// Keep every worker live to force the scheduler above 255 even if other
+// tasks exit. A single futex bucket must accommodate the entire cohort.
+enum { HIGH_WORKERS = 264, STACK_BYTES = 16384 };
+static _Atomic int parked, gate;
+static int park_worker(void *unused) {
+    (void)unused;
+    atomic_fetch_add(&parked, 1);
+    for (;;) {
+        if (syscall(SYS_futex, &gate, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0) < 0
+                && errno != EINTR) _exit(95);
+    }
+}
+
+static int high_slots(void) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        unsigned char *base = mmap(NULL, HIGH_WORKERS * STACK_BYTES, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) _exit(93);
+        int last = 0, flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+        for (int i = 1; i <= HIGH_WORKERS; ++i) {
+            last = clone(park_worker, base + i * STACK_BYTES, flags, NULL);
+            if (last < 0) _exit(94);
+        }
+        while (atomic_load(&parked) != HIGH_WORKERS) sched_yield();
+        syscall(SYS_tgkill, getpid(), last, SIGKILL);
+        _exit(96);
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    return 0;
+}
+
+static int exec_worker(void *arg) {
+    (void)arg;
+    execl("/mnt/ext2/livecheck", "livecheck", "exec-child", (char *)NULL);
+    _exit(91);
+}
+
+static int worker_exec_wait(void) {
+    int p[2], status;
+    CHECK(!pipe2(p, O_CLOEXEC));
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+        if (clone(exec_worker, stack + sizeof stack, flags, NULL) < 0) _exit(92);
+        for (;;) sched_yield();
+    }
+    CHECK(!close(p[1]));
+    char byte;
+    CHECK(read(p[0], &byte, 1) == 0);
+    CHECK(!close(p[0]));
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 37);
+    CHECK(waitpid(child, &status, WNOHANG) == -1 && errno == ECHILD);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "exec-child")) return 37;
     const char *src = "/mnt/ext2/origin", *dst = "/mnt/ext2/new";
     CHECK(open(src, O_CREAT | O_TRUNC, 0644) == -1 && errno == EACCES);
     RO(open("/mnt//ext2/./origin", O_WRONLY | O_CREAT | O_TRUNC, 0644));
@@ -246,6 +308,10 @@ int main(void) {
     puts("PIPE_SIGNALS_OK");
     CHECK(!shared_vm());
     puts("WX_SMP_OK");
+    CHECK(!high_slots());
+    puts("HIGH_SLOTS_FUTEX_OK");
+    CHECK(!worker_exec_wait());
+    puts("WORKER_EXEC_WAIT_OK");
     CHECK(!smp_sigsegv_stress());
     puts("SMP_SIGSEGV_STRESS_OK");
     const char *host_audio[] = {
@@ -263,6 +329,29 @@ int main(void) {
     CHECK(open("/mnt/ext2/containers/alpine_firefox-rootfs/dev/audio/../etc/passwd", O_CREAT | O_WRONLY, 0644) == -1
           && (errno == EROFS || errno == ENOENT || errno == ENOTDIR));
     RO(open("/mnt/ext2/containers/alpine_firefox-rootfs/dev/audio-extra", O_CREAT | O_WRONLY, 0644));
+    CHECK(!symlink("/dev//./audio", "/tmp/audio-link"));
+    CHECK(open("/tmp/audio-link", O_WRONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+    CHECK(open("/tmp/audio-link/", O_RDONLY) == -1 && errno == ENOTDIR);
+    CHECK(open("/dev/audio/.", O_RDONLY) == -1 && errno == ENOTDIR);
+    CHECK(open("/dev/audio/sub", O_WRONLY | O_CREAT, 0644) == -1 && errno == ENOTDIR);
+    CHECK(!symlink("/mnt/ext2/origin", "/tmp/audio-disk-link"));
+    RO(open("/tmp/audio-disk-link", O_TRUNC | O_WRONLY));
+    CHECK(!unlink("/tmp/audio-disk-link"));
+    const char *leaves[] = {"/dev//./audio", host_audio[1], "/tmp/audio-link"};
+    for (size_t i = 0; i < 3; i++) {
+        fd = open(leaves[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        CHECK(fd >= 0 && !close(fd));
+        CHECK(open(leaves[i], O_CREAT | O_EXCL | O_WRONLY, 0644) == -1 && errno == EEXIST);
+        CHECK(open(leaves[i], O_DIRECTORY | O_RDONLY) == -1 && errno == ENOTDIR);
+    }
+    CHECK(!unlink("/tmp/audio-link"));
+    RO(unlink("/dev/audio"));
+    RO(rename("/dev/audio", "/dev/moved-audio"));
+    RO(unlink(host_audio[1]));
+    RO(rename(host_audio[1], dst));
+    RO(rename(src, host_audio[1]));
+    RO(open("/mnt/ext2/containers//dev/audio", O_CREAT | O_WRONLY, 0644));
+    RO(open("/mnt/ext2/containers/.bad/dev/audio", O_TRUNC | O_WRONLY));
     puts("AUDIO_LIVE_RO_OK");
     CHECK(!unshare(CLONE_NEWUSER | CLONE_NEWUTS));
     CHECK(!sethostname("inner", 5));
@@ -321,7 +410,7 @@ int main(void) {
 def exercise(q):
     assert base.wait_for_serial("fipsos:/#", timeout=90)[0]
     assert "BOOT_MODE=LIVE" in base.read_serial()
-    cli.run_cli_cmd(q, "uname -a", "10.12.0-FipSOs")
+    cli.run_cli_cmd(q, "uname -a", "10.12.1-FipSOs")
     assert len(re.findall(r"processor\s*:", cli.run_cli_cmd(q, "cat /proc/cpuinfo"))) == 4
     submit(q, ["echo /bin/fips_f", ("tab",), ("tab",)], "/bin/fips_firefox")
     submit(q, ["echo /bin/fips_f", ("tab",), ("tab",), ("tab",)], "/bin/fips_fetch.elf")
@@ -332,6 +421,8 @@ def exercise(q):
         "LIVE_PATHS_OK",
         "PIPE_SIGNALS_OK",
         "WX_SMP_OK",
+        "HIGH_SLOTS_FUTEX_OK",
+        "WORKER_EXEC_WAIT_OK",
         "SMP_SIGSEGV_STRESS_OK",
         "AUDIO_LIVE_RO_OK",
         "TSYNC_INHERIT_OK",

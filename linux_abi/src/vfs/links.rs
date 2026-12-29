@@ -306,8 +306,9 @@ pub fn resolve_path_follow(
             reject_symlink_ancestors(&bound)?;
             continue;
         }
+        let phys = join_confined(root_dir, &virt);
         if !is_last || follow_final || has_trailing_slash {
-            if let Some(target) = readlink_raw_any(&join_confined(root_dir, &virt)) {
+            if let Some(target) = readlink_raw_any(&phys) {
                 depth += 1;
                 if depth > MAX_SYMLINK_DEPTH {
                     return Err(ELOOP);
@@ -316,9 +317,16 @@ pub fn resolve_path_follow(
                 if target.starts_with('/') {
                     parts.clear();
                 }
+                if target.ends_with('/') {
+                    queue.push_front((String::from("."), true));
+                }
                 for item in target.rsplit('/').filter(|s| !s.is_empty()) {
                     queue.push_front((String::from(item), true));
                 }
+            } else if (!is_last || has_trailing_slash)
+                && super::paths::is_virtual_audio_path(&phys, root_dir)
+            {
+                return Err(-20); // audio is a leaf, including through a symlink
             }
         }
     }

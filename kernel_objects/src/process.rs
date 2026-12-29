@@ -301,8 +301,9 @@ impl SchedulerRegistry {
 
     /// Finalizes a foreground child execution and restores its stacked parent in `ostd::scheduler`.
     pub fn finish_child_exec(_exit_code: i32, exit_rip: u64, wait_status: i32) {
-        let (exited_slot, _resumed_parent_slot) = ostd::scheduler::on_exit_child(exit_rip, wait_status);
-        ostd::scheduler::set_slot_vm_space(exited_slot, VmSpaceToken::null());
+        // on_exit_child clears the VM under SCHEDULER_LOCK. Its returned index
+        // may already belong to a different process by the time we get here.
+        ostd::scheduler::on_exit_child(exit_rip, wait_status);
     }
 
     /// Prints the live `[Scheduler::ps]` table directly from `ostd::scheduler::occupied_slots_snapshot()`.

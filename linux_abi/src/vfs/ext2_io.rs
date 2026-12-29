@@ -50,6 +50,7 @@ pub fn is_virtual_byte_dev(path: &str) -> bool {
 
 #[inline]
 pub fn is_virtual_audio(path: &str) -> bool {
+    if !path.ends_with("/audio") { return false; }
     let root = super::get_process_root(ostd::scheduler::active_slot());
     super::paths::is_virtual_audio_path(path, &root)
 }

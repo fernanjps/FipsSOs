@@ -60,11 +60,28 @@ pub(super) fn proc_path<'a>(path: &'a str, root: &str) -> Option<&'a str> {
         .find(|&p| p == "/proc" || p.starts_with("/proc/"))
 }
 
-/// Matches `/dev/audio` and confined container overlays (`/mnt/ext2/containers/<name>/dev/audio`
-/// or `<root>/dev/audio`) strictly after `.`/`..` normalization so traversal into `ext2` is never exempted.
+/// Only the resolver can walk parents (including symlinks). Never promote a
+/// relative path or an unresolved parent to a device by lexical cancellation.
 pub fn is_virtual_audio_path(raw_path: &str, root: &str) -> bool {
-    let norm = normalize_path(raw_path);
-    norm == "/dev/audio" || guest_path(&norm, root) == "/dev/audio"
+    if !raw_path.starts_with('/') || !raw_path.ends_with("/audio")
+        || !root.starts_with('/') || [raw_path, root].iter().any(|s|
+            s.as_bytes().contains(&0) || s.split('/').any(|p| p == ".."))
+    {
+        return false;
+    }
+    let path = normalize_path(raw_path);
+    if path == "/dev/audio" { return true; } // explicit Wayland bridge
+    let root = normalize_path(root);
+    if root != "/" {
+        return path.strip_prefix(root.as_str()) == Some("/dev/audio");
+    }
+    let Some(dir) = path.strip_suffix("/dev/audio") else { return false };
+    let Some(name) = dir.strip_prefix("/mnt/ext2/containers/")
+        .or_else(|| dir.strip_prefix("/containers/")) else { return false };
+    // One valid container component. Empty, nested and hidden names cannot
+    // create a device overlay by matching a suffix of an ordinary disk file.
+    name.len() < 32 && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 pub(super) fn internal_fat(path: &str) -> bool {

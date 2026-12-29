@@ -10,7 +10,7 @@ use crate::mm::VirtAddr;
 
 use super::intel_hda_ring::{silence, spans, OutputRing, PERIOD_BYTES, PERIODS, RING_BYTES};
 use super::intel_hda::{
-    irq_epoch_ref, mmio_r32, mmio_w16, mmio_w32, mmio_w8, BdlEntry, HdaStream,
+    ack_stopped_stream, status, irq_epoch_ref, mmio_r32, mmio_w16, mmio_w32, mmio_w8, BdlEntry, HdaStream,
     FMT_48KHZ_16BIT_2CH, HDA_IN, HDA_INFO, HDA_OUT, PCM_DMA_BYTES, SD_OFF_BDLPL, SD_OFF_BDLPU,
     SD_OFF_CBL, SD_OFF_CTL, SD_OFF_FMT, SD_OFF_LPIB, SD_OFF_LVI, SD_OFF_STS,
 };
@@ -151,7 +151,7 @@ unsafe fn run_capture_dma(
         return Err(err);
     }
 
-    mmio_w8(mmio, sd_base + SD_OFF_STS, 0x1C); // Clear BCIS/FIFOE/DESE
+    ack_stopped_stream(mmio, sd_base);
     mmio_w32(mmio, sd_base + SD_OFF_CTL, stream_tag << 20);
     mmio_w32(mmio, sd_base + SD_OFF_CBL, cbl_len);
     mmio_w16(mmio, sd_base + SD_OFF_LVI, 1);
@@ -197,13 +197,13 @@ unsafe fn run_capture_dma(
     wait_ctl(mmio, sd_base, 2, 0)?;
     // Do not recycle descriptors until RUN is confirmed clear. The stream
     // owns both buffers for its lifetime, even if the hardware won't stop.
-    mmio_w8(mmio, sd_base + SD_OFF_STS, 0x1C);
+    let final_status = ack_stopped_stream(mmio, sd_base);
     mmio_w32(mmio, sd_base + SD_OFF_BDLPL, 0);
     mmio_w32(mmio, sd_base + SD_OFF_BDLPU, 0);
     mmio_w16(mmio, sd_base + SD_OFF_LVI, 0);
     mmio_w32(mmio, sd_base + SD_OFF_CBL, 0);
     bdl.write_bytes(0, &[0; 32]).map_err(|_| -5i64)?;
-    result
+    if final_status & 0x18 != 0 { Err(-5) } else { result }
 }
 
 const IDLE_MS: u64 = 300;
@@ -255,7 +255,7 @@ impl HdaOutput {
                 let bytes: [u8; 16] = core::mem::transmute(entry);
                 s.bdl_dma.write_bytes(i * 16, &bytes).map_err(|_| -5i64)?;
             }
-            mmio_w8(mmio, sd + SD_OFF_STS, 0x1c);
+            ack_stopped_stream(mmio, sd);
             mmio_w32(mmio, sd + SD_OFF_CTL, s.stream_tag << 20);
             mmio_w32(mmio, sd + SD_OFF_CBL, RING_BYTES as u32);
             mmio_w16(mmio, sd + SD_OFF_LVI, (PERIODS - 1) as u16);
@@ -275,9 +275,6 @@ impl HdaOutput {
         let (ctl, lpib) = unsafe {
             let ctl = mmio_r32(mmio, sd + SD_OFF_CTL);
             let lpib = mmio_r32(mmio, sd + SD_OFF_LPIB) as usize;
-            if (ctl >> 24) & 4 != 0 {
-                mmio_w8(mmio, sd + SD_OFF_STS, 4);
-            }
             (ctl, lpib)
         };
         let fatal = (ctl >> 24) & 0x18 != 0 || ctl & 2 == 0 || lpib > RING_BYTES;
@@ -288,6 +285,13 @@ impl HdaOutput {
         } else {
             HDA_INFO.lock()
         };
+        // A busy timer defers both accounting and acknowledgement. Only
+        // clear the bits sampled above, never a new BCIS while stopping.
+        let ack = status::stream_ack((ctl >> 24) as u8, if fatal { 0x1c } else { 4 });
+        if ack != 0 {
+            // SAFETY: HDA_OUT still owns the descriptor.
+            unsafe { mmio_w8(mmio, sd + SD_OFF_STS, ack); }
+        }
         let old = self.ring.lpib;
         let delta = if fatal { 0 } else { self.ring.consume(lpib) };
         info.frames_played = info.frames_played.saturating_add((delta / 4) as u64);
@@ -304,7 +308,6 @@ impl HdaOutput {
             // hardware is slow to stop. prepare() confirms RUN before reuse.
             unsafe {
                 mmio_w32(mmio, sd + SD_OFF_CTL, s.stream_tag << 20);
-                mmio_w8(mmio, sd + SD_OFF_STS, 0x1c);
             }
             let pending = self.ring.queued;
             self.ring.stop();

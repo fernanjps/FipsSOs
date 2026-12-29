@@ -16,12 +16,12 @@ use super::slots::{
     MAX_SIGNALS, SCHEDULER_LOCK,
 };
 
-/// Per-slot signal disposition table (`256 * 64 * 32 = 512 KiB` in `.bss`).
+/// Per-slot signal disposition table (`512 * 64 * 32 = 1 MiB` in `.bss`).
 /// Lock order invariant: ALWAYS acquire `SCHEDULER_LOCK` before `SLOT_SIG_ACTIONS`.
 pub(super) static SLOT_SIG_ACTIONS: SpinLock<[[SigActionSpec; MAX_SIGNALS]; MAX_PROCESSES]> =
     SpinLock::new([[SigActionSpec::empty(); MAX_SIGNALS]; MAX_PROCESSES]);
 
-/// Per-slot last sender PID per signal (`256 * 64 * 4 = 64 KiB` in `.bss`, `SCHEDULER_LOCK` before lock).
+/// Per-slot last sender PID per signal (`512 * 64 * 4 = 128 KiB` in `.bss`, `SCHEDULER_LOCK` before lock).
 pub(super) static SLOT_SIG_SENDERS: SpinLock<[[u32; MAX_SIGNALS]; MAX_PROCESSES]> =
     SpinLock::new([[0u32; MAX_SIGNALS]; MAX_PROCESSES]);
 

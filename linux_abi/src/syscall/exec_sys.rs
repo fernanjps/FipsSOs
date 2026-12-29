@@ -13,11 +13,7 @@ use ostd::mm::{
 };
 
 use crate::elf::Elf64Loader;
-use crate::vfs::{
-    clone_process_fds, close_cloexec_fds, get_process_container_id, get_process_cwd,
-    get_process_hostname, get_process_root, set_process_container_id, set_process_cwd,
-    set_process_hostname, set_process_root,
-};
+use crate::vfs::{clone_process_fds, close_cloexec_fds};
 use super::exec_stream::{
     load_elf_and_interp_streaming, read_user_byte_array, VfsExecFile, MAX_EXEC_ARGS,
     MAX_EXEC_ENVS, MAX_EXEC_TOTAL_BYTES,
@@ -214,29 +210,24 @@ pub fn sys_execve(user_path_vaddr: u64, argv_vaddr: u64, envp_vaddr: u64) -> Sys
         }
     };
 
-    // Point of no return: the new image is fully loaded. Release VT ownership and swap slot state.
+    // No FD or namespace changes until all siblings have detached. A second
+    // exec or a fatal signal can have won while we were loading the ELF.
+    if needs_dethread && !ostd::scheduler::reap::de_thread_for_exec(
+        ostd::scheduler::active_pid(), pre_exec_slot,
+    ) {
+        abort_exec(parent_token, child_token, &resolved);
+        return SyscallAction::Continue((-4i64) as u64);
+    }
     ostd::fb_console::release_vt_graphics_for_slot(pre_exec_slot);
     if is_inplace_exec {
-        if needs_dethread || ostd::scheduler::slot_fd_owner(pre_exec_slot) != pre_exec_slot {
-            let pre_owner = ostd::scheduler::slot_fd_owner(pre_exec_slot);
+        let pre_owner = ostd::scheduler::slot_fd_owner(pre_exec_slot);
+        if needs_dethread || pre_owner != pre_exec_slot {
             if pre_owner != pre_exec_slot {
-                let root = get_process_root(pre_owner);
-                let cwd = get_process_cwd(pre_owner);
-                let host = get_process_hostname(pre_owner);
-                let cid = get_process_container_id(pre_owner);
+                // The FD snapshot already contains root, cwd, hostname and cid.
+                // Until promotion, setters would modify the old shared owner.
                 clone_process_fds(pre_owner, pre_exec_slot);
-                set_process_root(pre_exec_slot, root);
-                set_process_cwd(pre_exec_slot, cwd);
-                set_process_hostname(pre_exec_slot, host);
-                set_process_container_id(pre_exec_slot, cid);
                 super::musl_compat::clone_slot_umask(pre_owner, pre_exec_slot);
                 super::cap_sys::on_fork_slot(pre_owner, pre_exec_slot);
-            }
-            if needs_dethread {
-                ostd::scheduler::reap::de_thread_for_exec(
-                    ostd::scheduler::active_pid(),
-                    pre_exec_slot,
-                );
             }
             ostd::scheduler::promote_slot_as_process_leader(pre_exec_slot, child_cr3);
         } else {

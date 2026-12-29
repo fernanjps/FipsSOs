@@ -26,8 +26,9 @@ pub const FUTEX_BITSET_MATCH_ANY: u32 = 0xFFFF_FFFF;
 /// Number of independent hash buckets partitioning futex waiters (power of two).
 pub use super::futex_hash::{futex_bucket_index, FUTEX_BUCKET_COUNT};
 const MAX_WAITERS_PER_BUCKET: usize = MAX_PROCESSES;
-const MAX_DEFERRED_FUTEX: usize = 1024;
+const MAX_DEFERRED_FUTEX: usize = MAX_PROCESSES * 2;
 const NO_BUCKET: u8 = u8::MAX;
+const _: () = assert!(FUTEX_BUCKET_COUNT <= NO_BUCKET as usize);
 
 static DEFERRED_FUTEX_FRAMES: [AtomicU64; MAX_DEFERRED_FUTEX] =
     [const { AtomicU64::new(0) }; MAX_DEFERRED_FUTEX];

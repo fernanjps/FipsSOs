@@ -3,7 +3,7 @@ pub const MAX_PROCESSES: usize = 512;
 /// Public alias consumed by Layer 1/2 (`linux_abi`) for per-slot arrays without hardcoded `32`.
 pub const MAX_PROCESS_SLOTS: usize = MAX_PROCESSES;
 /// Number of 64-bit bitset words covering all scheduler slots (`512 / 64 = 8`).
-pub const SLOT_BITSET_WORDS: usize = MAX_PROCESSES / 64;
+pub const SLOT_BITSET_WORDS: usize = MAX_PROCESSES.div_ceil(64);
 /// Bitset covering all `MAX_PROCESSES` scheduler slots (`[u64; SLOT_BITSET_WORDS]`).
 pub type SlotBitset = [u64; SLOT_BITSET_WORDS];
 

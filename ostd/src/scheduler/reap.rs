@@ -153,13 +153,14 @@ pub(crate) fn detach_exiting_vm(slot: u64, vm: crate::mm::VmSpaceToken) -> u64 {
     let (pid, last_user) = {
         let mut table = SCHEDULER_LOCK.lock();
         let root = vm.phys_addr();
-        let entry = &mut table[slot as usize];
-        let detached = root != 0 && entry.cr3_phys == root;
-        if detached {
-            entry.cr3_phys = 0;
+        let idx = slot as usize;
+        let registered = table[idx].cr3_phys;
+        let last = super::exit_state::last_vm_user(root, registered,
+            table.iter().filter(|e| e.slot != slot).map(|e| e.cr3_phys));
+        if registered == root {
+            table[idx].cr3_phys = 0;
         }
-        let pid = entry.pid;
-        (pid, detached && !table.iter().any(|e| e.cr3_phys == root))
+        (table[idx].pid, last)
     };
     if last_user {
         super::terminal_exit::cleanup_vm(vm);
@@ -175,8 +176,11 @@ pub fn terminate_thread_group_peers(tgid: u64, except_slot: u64, wait_status: i3
     }
     let peers = Vec::with_capacity(MAX_PROCESSES);
     let table = SCHEDULER_LOCK.lock();
-    let status = table[except_slot as usize].group_exit_status.unwrap_or(wait_status);
-    terminate_group_locked(table, tgid, Some(except_slot), status, peers);
+    let caller = &table[except_slot as usize];
+    // The first transaction already signalled every sibling and prevents
+    // further clones. Do not fan out another SIGKILL from every victim.
+    if caller.pid != tgid || caller.group_exit_status.is_some() { return; }
+    terminate_group_locked(table, tgid, Some(except_slot), wait_status, peers);
 }
 
 /// Publish the fatal signal to the entire group before any CPU can
@@ -188,11 +192,16 @@ pub(super) fn terminate_group_locked(
     group_status: i32,
     mut peers: Vec<(u64, u64)>,
 ) {
+    let previous = table.iter().filter(|e| e.pid == tgid).find_map(|e| e.group_exit_status);
+    let status = super::exit_state::group_status(previous, group_status);
     for entry in table.iter_mut().filter(|e| {
-        e.pid == tgid
-            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+        e.pid == tgid && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited)
     }) {
-        entry.group_exit_status = Some(group_status);
+        if entry.state == TaskSlotState::Zombie {
+            entry.update_pending_status(status);
+            continue;
+        }
+        entry.group_exit_status = Some(status);
         if Some(entry.slot) == except_slot {
             continue;
         }
@@ -214,52 +223,56 @@ pub(super) fn terminate_group_locked(
 
 /// Terminates sibling threads of `tgid` except `except_slot` for POSIX `execve` `de_thread`
 /// and waits cooperatively until no sibling shares `except_slot`'s old thread group.
-pub fn de_thread_for_exec(tgid: u64, except_slot: u64) {
-    if tgid == 0 || (except_slot as usize) >= MAX_PROCESSES {
-        return;
-    }
-    let mut peers: Vec<(u64, u64)> = Vec::with_capacity(MAX_PROCESSES);
+pub fn de_thread_for_exec(tgid: u64, except_slot: u64) -> bool {
+    let idx = except_slot as usize;
+    if tgid == 0 || idx >= MAX_PROCESSES { return false; }
+    let mut peers = Vec::with_capacity(MAX_PROCESSES);
+    let sibling = |e: &super::ProcessSlotDescriptor| {
+        e.pid == tgid && e.slot != except_slot
+            && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
+    };
+    let eligible = |caller: &super::ProcessSlotDescriptor| {
+        caller.pid == tgid && caller.state == TaskSlotState::Running
+            && super::exit_state::can_exec(super::is_slot_de_thread_victim(except_slot),
+                super::signals::fatal_signal(except_slot), caller.group_exit_status)
+    };
     {
         let mut table = SCHEDULER_LOCK.lock();
-        for entry in table.iter_mut().filter(|e| {
-            e.pid == tgid
-                && e.slot != except_slot
-                && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
-        }) {
-            super::signals::set_fatal_signal(entry.slot, 9);
+        // A concurrent exec loser must never mark the winner as a victim.
+        if !eligible(&table[idx]) { return false; }
+        for entry in table.iter_mut().filter(|e| sibling(e)) {
+            // Keep the original leader waitable only after the last worker.
+            // Promotion retires its pending zombie if exec succeeds.
             entry.pending_signals |= 1u64 << 8;
-            // A former leader killed by de_thread must not kill the exec caller
-            // in turn when it takes the fatal-signal path.
-            entry.is_thread = true;
-            super::slots::IS_THREAD_FLAGS[entry.slot as usize].store(true, Ordering::Release);
-            super::slots::DE_THREAD_VICTIM_FLAGS[entry.slot as usize].store(true, Ordering::Release);
-            entry.auto_reap = true;
             if let Some(sleep) = entry.sleep.as_mut() {
                 sleep.deadline = 0;
             }
+            super::exit_state::publish_victim(
+                &super::slots::DE_THREAD_VICTIM_FLAGS[entry.slot as usize],
+                || super::signals::set_fatal_signal(entry.slot, 9),
+            );
             peers.push((entry.slot, entry.tid));
         }
     }
-    for &(slot, tid) in &peers {
+    if peers.is_empty() { return true; }
+    for (slot, tid) in peers {
         super::futex::cancel_waiters_for_signal(slot, tid);
-    }
-    if peers.is_empty() {
-        return;
     }
     super::kick_one_idle_cpu();
     let start_ns = crate::time::monotonic_ns();
     loop {
-        let alive = {
+        {
             let table = SCHEDULER_LOCK.lock();
-            table.iter().any(|e| {
-                e.pid == tgid
-                    && e.slot != except_slot
-                    && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
-            })
-        };
-        if !alive || crate::time::monotonic_ns().saturating_sub(start_ns) >= 500_000_000 {
-            break;
+            if !eligible(&table[idx]) { return false; }
+            if !table.iter().any(sibling) { return true; }
         }
+        if crate::time::monotonic_ns().saturating_sub(start_ns) >= 500_000_000 {
+            // Siblings have already been signalled. Fail closed without
+            // replacing the still-shared address space or its FD table.
+            let _ = super::signals::send_signal(tgid, 9);
+            return false;
+        }
+        crate::mm::vm_space::service_pending_tlb_shootdown();
         core::hint::spin_loop();
     }
 }

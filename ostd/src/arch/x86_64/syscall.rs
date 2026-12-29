@@ -134,7 +134,7 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
 
     if crate::scheduler::is_slot_smp_task(cur_slot) {
         if crate::scheduler::terminal_exit::should_terminate_group_on_fatal(
-            crate::scheduler::is_slot_de_thread_victim(cur_slot),
+            crate::scheduler::is_slot_de_thread_victim(cur_slot), wait_status,
         ) {
             crate::scheduler::terminate_thread_group_peers(
                 crate::scheduler::active_pid(),
@@ -228,7 +228,7 @@ pub(crate) fn finish_pending_smp_signal() -> bool {
         );
     }
     if crate::scheduler::terminal_exit::should_terminate_group_on_fatal(
-        crate::scheduler::is_slot_de_thread_victim(slot),
+        crate::scheduler::is_slot_de_thread_victim(slot), wait_status,
     ) {
         crate::scheduler::terminate_thread_group_peers(
             crate::scheduler::active_pid(),

@@ -296,6 +296,10 @@ pub(super) fn unlink_resolved(resolved: &str) -> i64 {
         ostd::fb_println!("[linux_abi::syscall] sys_unlink(\"{}\")", resolved);
     }
 
+    if let Err(e) = crate::vfs::reject_live_ro(resolved) {
+        return e;
+    }
+
     // Named sockets have their own namespace. Do not also remove a backing file.
     if crate::vfs::unix_sock::unlink_path(resolved) {
         ostd::scheduler::wake_io_waiters();
@@ -312,9 +316,6 @@ pub(super) fn unlink_resolved(resolved: &str) -> i64 {
     if crate::fat32::read_only(resolved) {
         crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", -30);
         return -30;
-    }
-    if let Err(e) = crate::vfs::reject_live_ro(resolved) {
-        return e;
     }
     if crate::fat32::is_fat32_path(resolved)
         && resolved != "/mnt/fat0"

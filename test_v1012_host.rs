@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! FipSOs v10.12.0 Host Unit Tests:
+//! FipSOs v10.12.1 Host Unit Tests:
 //! - Intel HDA 0 dB amplifier gain decoding (`amp_gain_0db`) for STAC9221, Realtek, and QEMU
 //! - Full DAC -> Mixer -> Selector -> PinOut routing + STAC9221 Volume Knob / EAPD / multi-DAC broadcast
 //! - Safe `/dev/audio` Live RO exemption rejecting `ext2` traversal and prefix tricks
@@ -9,20 +9,32 @@ extern crate alloc;
 
 #[path = "ostd/src/bus/intel_hda_path.rs"]
 mod hda_path;
+use hda_path as path;
+const FMT_48KHZ_16BIT_2CH: u16 = 0x0011;
+#[path = "ostd/src/bus/intel_hda/codec.rs"]
+mod codec;
 #[path = "linux_abi/src/vfs/paths.rs"]
 mod paths;
 #[path = "ostd/src/scheduler/terminal_exit.rs"]
 mod terminal_exit;
 #[path = "ostd/src/scheduler/slot_bits.rs"]
 mod slot_bits;
+#[path = "ostd/src/scheduler/exit_state.rs"]
+mod exit_state;
+#[path = "linux_abi/src/vfs/slot_packet.rs"]
+mod slot_packet;
+#[path = "linux_abi/src/syscall/epoll/probe.rs"]
+mod probe;
+#[path = "ostd/src/bus/intel_hda/status.rs"]
+mod status;
 
 #[test]
 fn hda_amp_gain_0db_covers_stac9221_realtek_qemu_and_mute_only() {
     use hda_path::amp_gain_0db;
     // VirtualBox STAC9221 AFG Output Amp Caps: mute=1, step=0.75dB, 127 steps, 0 dB at step 127.
     assert_eq!(amp_gain_0db(0x8002_7F7F, true), 0x7F);
-    // Output amp with unset offset (0) but 127 steps must pick 0x7F instead of silent step 0.
-    assert_eq!(amp_gain_0db(0x8002_7F00, true), 0x7F);
+    // A real zero offset means 0 dB, even on a writable output.
+    assert_eq!(amp_gain_0db(0x8002_7F00, true), 0);
     // Input amp (e.g. STAC9221 ADC MUX) with 0 dB at step 0 stays at 0 dB (step 0).
     assert_eq!(amp_gain_0db(0x0027_0500, false), 0);
     // Realtek ALC & QEMU hda-duplex output amps with explicit 0 dB offset.
@@ -73,6 +85,7 @@ fn hda_stac9221_virtualbox_routing_vol_knob_eapd_and_multi_dac() {
         match (nid, cmd) {
             (1, 0xF0012) => Some(0x8002_7F7F),
             (3, 0xF0012) => Some(0), // AmpOverride=1 returning 0 forces AFG fallback
+            (22, 0xF0F00) => Some(0xff),
             (22, 0xF0013) => Some(0x0000_00FF), // delta=1, num_steps=0x7F
             _ => Some(0),
         }
@@ -119,6 +132,7 @@ fn hda_stac9221_virtualbox_routing_vol_knob_eapd_and_multi_dac() {
     assert_eq!(
         hda_path::route(&nodes, 1, 0x0011, |nid, cmd| match (nid, cmd) {
             (1, 0xF0012) => Some(0x8002_7F7F),
+            (22, 0xF0F00) => Some(0xff),
             (22, 0xF0013) => Some(0x0000_00FF),
             _ => Some(0),
         }),
@@ -171,7 +185,8 @@ fn hda_full_dac_mixer_selector_pin_path_unmutes_all_intermediates_at_0db() {
             (13, 0xF0012) => Some(0x0002_1F14), // output amp 0 dB = 0x14
             (20, 0xF000D) => Some(0x8000_0000), // mute-only input amp -> 0
             (20, 0xF0012) => Some(0x0003_4A4A), // output amp 0 dB = 0x4A
-            (24, 0xF0013) => Some(0x0000_003F), // 63-step volume knob
+            (24, 0xF0013) => Some(0xbf), // 63 writable steps
+            (24, 0xF0F00) => Some(0xbf),
             _ => Some(0),
         }
     })
@@ -260,8 +275,8 @@ fn multithreaded_sigsegv_teardown_and_512_slot_capacity() {
     assert!(!slot_bitset_contains(&mask, u64::MAX));
 
     // Any real fatal fault (leader or worker thread) must kill sibling threads; only exec de_thread skips it.
-    assert!(should_terminate_group_on_fatal(false));
-    assert!(!should_terminate_group_on_fatal(true));
+    assert!(should_terminate_group_on_fatal(false, 9));
+    assert!(!should_terminate_group_on_fatal(true, 9));
 
     // Simulate a 4-thread session-leader process (pid=100, sid=100, owner=10) crashing concurrently
     // on slots 10, 280, 350, 511 alongside an unrelated live process (slot=400, pid=200, owner=400).
@@ -292,4 +307,233 @@ fn multithreaded_sigsegv_teardown_and_512_slot_capacity() {
     // even while unrelated process slot 400 remains live.
     let p4 = compute_terminal_exit_plan(350, 100, 100, 10, [other_proc].into_iter());
     assert_eq!(p4, PendingTerminalExit { detach_sid: 100, close_owner: Some(10) });
+}
+
+#[test]
+fn slot_ownership_and_cleanup_interleavings() {
+    use slot_bits::*;
+    let state = exit_state::Cleanup::new();
+    // A leader can be reaped before its last CLONE_FILES worker exits.
+    state.enqueue(256);
+    assert!(state.queued());
+    assert!(slot_bitset_is_empty(&state.claim([256, 511].into_iter())));
+    assert!(state.reserved(256));
+    assert!(state.pin(256));
+    assert!(!state.pin(256));
+    assert!(state.pin(511));
+    state.enqueue(511);
+    state.enqueue(319);
+    let other = state.claim(core::iter::empty());
+    assert!(slot_bitset_contains(&other, 319));
+    assert!(!slot_bitset_contains(&other, 256) && !slot_bitset_contains(&other, 511));
+    state.finish(other);
+    assert!(state.reserved(256) && state.reserved(511));
+    state.unpin(256);
+    state.unpin(511);
+    // After callbacks the deferred reaper still owns the next transition.
+    assert!(state.reserved(256) && state.reserved(511));
+    let mine = state.claim(core::iter::empty());
+    assert!(slot_bitset_contains(&mine, 256) && slot_bitset_contains(&mine, 511));
+    assert!(!state.queued() && !state.pin(511));
+    assert!(slot_bitset_is_empty(&state.claim(core::iter::empty())));
+    state.finish(mine);
+    for slot in 2..512 {
+        assert!(!state.reserved(slot));
+        state.enqueue(slot);
+    }
+    let all = state.claim(core::iter::empty());
+    for slot in 2..512 {
+        assert!(slot_bitset_contains(&all, slot) && state.reserved(slot));
+    }
+    assert!(!state.pin(512) && !state.pin(u64::MAX));
+    state.finish(all);
+    assert!(!state.queued());
+}
+
+#[test]
+fn slot_telemetry_keeps_legacy_offsets_and_full_ids() {
+    let mut packet = [0x55; 192];
+    for first in 0..512 {
+        let slots = [first, 511 - first];
+        slot_packet::write_cpu_slots(&mut packet, slots);
+        for i in 0..2 {
+            let off = 176 + i * 2;
+            assert_eq!(packet[174 + i], slots[i] as u8);
+            assert_eq!(u16::from_le_bytes([packet[off], packet[off + 1]]), slots[i] as u16);
+        }
+        assert_eq!((packet[173], packet[180]), (0x55, 0x55));
+    }
+}
+
+#[test]
+fn exec_victim_publication_competing_exec_and_real_fatal_signal() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use exit_state::*;
+    use terminal_exit::should_terminate_group_on_fatal;
+    let flags = [const { AtomicBool::new(false) }; slot_bits::MAX_PROCESSES];
+    for slot in [256, 383, 511] {
+        let flag = &flags[slot];
+        assert!(can_exec(flag.load(Ordering::Acquire), 0, None));
+        publish_victim(flag, || {
+            let victim = flag.load(Ordering::Acquire);
+            assert!(victim);
+            assert!(!should_terminate_group_on_fatal(victim, 9));
+            assert!(should_terminate_group_on_fatal(victim, 11));
+            assert!(!can_exec(victim, 0, None));
+        });
+        assert!(!flags[slot - 256].load(Ordering::Acquire));
+        flag.store(false, Ordering::Release);
+        assert!(should_terminate_group_on_fatal(flag.load(Ordering::Acquire), 9));
+    }
+    assert!(!can_exec(false, 9, None));
+    assert!(!can_exec(false, 0, Some(11)));
+    assert_eq!(group_status(None, 11), 11);
+    assert_eq!(group_status(Some(11), 9), 11);
+    assert_eq!(group_status(Some(0), 11), 0);
+    let mut roots = [0u64; 512];
+    roots[511] = 0x1000;
+    assert!(!last_vm_user(0x1000, 0x1000, roots.iter().copied()));
+    roots[511] = 0x2000;
+    assert!(last_vm_user(0x1000, 0x1000, roots.iter().copied()));
+    assert!(!last_vm_user(0x1000, 0x3000, roots.iter().copied()));
+    assert!(!last_vm_user(0, 0, core::iter::empty()));
+}
+
+#[test]
+fn epoll_removal_and_readiness_revalidate_the_same_snapshot() {
+    use probe::{validate, Action::*};
+    assert_eq!(validate(12, 12, true, false), Remove);
+    assert_eq!(validate(12, 12, true, true), Apply);
+    for present in [true, false] {
+        assert_eq!(validate(12, 13, true, present), Ignore); // MOD or DEL/ADD
+        assert_eq!(validate(12, 12, false, present), Ignore); // ONESHOT
+    }
+}
+
+#[test]
+fn gain_caps_are_bounded_independently_of_mute_and_fixed_gain() {
+    use hda_path::{amp, amp_gain_0db, Widget};
+    for steps in 0..=127 {
+        for offset in 0..=127 {
+            for mute in [0, 1 << 31] {
+                let caps = mute | steps << 8 | offset;
+                for output in [true, false] {
+                    assert_eq!(amp_gain_0db(caps, output), steps.min(offset));
+                }
+            }
+        }
+    }
+    let mut node = Widget { nid: 3, ..Widget::default() };
+    assert_eq!(amp(node, 1, None, &mut |_, _| panic!()), None);
+    node.wcaps = 4;
+    for (caps, expected) in [(0, None), (0x8000_0000, Some(0)), (0x2005, Some(5))] {
+        let mut written = None;
+        let result = amp(node, 1, None, &mut |nid, cmd| {
+            if nid == 1 { return Some(caps); }
+            written = Some(cmd);
+            Some(0)
+        });
+        assert_eq!(result, expected);
+        assert_eq!(written, expected.map(|g| 0x3b000 | u32::from(g)));
+    }
+}
+
+#[test]
+fn single_dac_shared_pins_and_knob_readback() {
+    use hda_path::{route_detailed, Widget};
+    let mut nodes = [Widget::default(); 5];
+    nodes[0].nid = 2;
+    for (i, w) in nodes[1..4].iter_mut().enumerate() {
+        w.nid = 10 + i as u8;
+        w.wtype = 4;
+        w.pcaps = 0x10010;
+        w.inputs[0] = 2;
+    }
+    nodes[3].wcaps = 1 << 9; // digital
+    nodes[4].nid = 22;
+    nodes[4].wtype = 6;
+    for (caps, reply, wrote, active) in [
+        (None, None, false, false), (Some(0), None, false, false),
+        (Some(0x80), None, false, false), (Some(0x7f), None, false, false),
+        (Some(u32::MAX), None, false, false), (Some(0xbf), None, true, false),
+        (Some(0xbf), Some(0x3f), true, false), (Some(0xbf), Some(0xbf), true, true),
+    ] {
+        let mut sent = Vec::new();
+        let route = route_detailed(&nodes, 1, 17, |nid, cmd| {
+            sent.push((nid, cmd));
+            match cmd { 0xf0013 => caps, 0xf0f00 => reply, _ => Some(0) }
+        }).unwrap();
+        assert_eq!((route.dac_nid, route.aux_dac_nid), (2, 0));
+        assert_eq!(route.vol_knob_nid, if active { 22 } else { 0 });
+        assert_eq!(sent.contains(&(22, 0x70fbf)), wrote);
+        let stream: Vec<_> = sent.iter().filter(|(_, v)| v & 0xfff00 == 0x70600
+            || v & 0xf0000 == 0x20000).copied().collect();
+        assert_eq!(stream, [(2, 0x70610), (2, 0x20011)]);
+        for pin in [10, 11] { assert!(sent.contains(&(pin, 0x70740))); }
+        assert!(!sent.iter().any(|&(n, _)| n == 12));
+    }
+}
+
+#[test]
+fn w1c_preserves_other_codecs_streams_and_late_status() {
+    assert_eq!(status::codec_ack(0x8005, 2), 4);
+    assert_eq!(status::codec_ack(0xffff, 15), 0);
+    assert_eq!(status::stream_interrupts(4, true, true), 0x11);
+    assert_eq!(status::stream_interrupts(0, true, true), 1);
+    assert_eq!(status::stream_interrupts(4, false, false), 0);
+    for observed in 0..=255u8 {
+        for handled in [4, 0x1c, 0xff] {
+            let ack = status::stream_ack(observed, handled);
+            assert_eq!(ack, observed & handled & 0x1c);
+            let late = !observed & 0x1c;
+            assert_eq!((observed | late) & !ack & late, late);
+        }
+    }
+}
+
+#[test]
+fn audio_overlay_requires_an_absolute_resolved_device_leaf() {
+    use paths::is_virtual_audio_path as audio;
+    for invalid in ["dev/audio", "/dev/audio/", "/dev/audio/.", "/tmp/../dev/audio",
+        "/dev/audio/../audio", "/mnt/ext2/containers//dev/audio", "/containers/./dev/audio",
+        "/containers/../dev/audio", "/containers/ /dev/audio", "/containers/.foo/dev/audio",
+        "/containers/a/b/dev/audio", "/mnt/ext2/containers/a/../b/dev/audio",
+        "/containers/bad\\name/dev/audio", "/containers/a\0b/dev/audio",
+        "/mnt/nvme0/dev/audio", "/mnt/ext2/dev/audio"] {
+        assert!(!audio(invalid, "/"), "{invalid}");
+    }
+    assert!(audio("//dev///./audio", "/"));
+    assert!(audio("/containers/base-rootfs/./dev//audio", "/"));
+    assert!(audio("/mnt//ext2/dev/audio", "/mnt/ext2/"));
+    assert!(!audio("/containers/b/dev/audio", "/containers/a"));
+    assert!(!audio("/dev/audio", ""));
+}
+
+#[test]
+fn codec_preserves_shared_bidir_out_and_selects_correct_capture_amp() {
+    // DAC 2 feeds two bidirectional jacks. ADC 5 takes mic 6 on input 1.
+    let mut sent = Vec::new();
+    let config = codec::configure_codec_io(|nid, cmd| {
+        sent.push((nid, cmd));
+        Some(match (nid, cmd) {
+            (0, 0xf0004) => 0x10001, (1, 0xf0005) => 1, (1, 0xf0004) => 0x20005,
+            (2, 0xf0009) => 5, (1, 0xf0012) => 0x8002_7f7f,
+            (3 | 4 | 6, 0xf0009) => 0x400100, (3 | 4, 0xf000c) => 0x10030,
+            (3, 0xf1c00) => 1 << 20, (4, 0xf1c00) => 2 << 20,
+            (3 | 4, 0xf000e) => 1, (3 | 4, 0xf0200) => 2,
+            (5, 0xf0009) => 0x100102, (5, 0xf000e) => 2, (5, 0xf0200) => 0x0604,
+            (1, 0xf000d) => 0x8000_0000, (6, 0xf000c) => 0x20,
+            _ => 0,
+        })
+    });
+    assert_eq!((config.dac_nid, config.pin_nid, config.adc_nid, config.pin_in_nid), (2, 3, 5, 6));
+    assert_eq!((config.dac_gain, config.pin_gain, config.vol_knob_nid), (127, 0, 0));
+    assert!(config.eapd_enabled);
+    for pin in [3, 4] {
+        assert!(sent.contains(&(pin, 0x70740)));
+        assert!(!sent.contains(&(pin, 0x70720)));
+    }
+    assert!(sent.contains(&(6, 0x70720)));
+    assert!(sent.contains(&(5, 0x70101)) && sent.contains(&(5, 0x37100)));
+    assert!(!sent.contains(&(5, 0x37000)));
 }

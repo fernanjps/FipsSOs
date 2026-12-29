@@ -38,26 +38,13 @@ pub fn connections(raw: u32, mut read: impl FnMut(u32) -> Option<u32>) -> Option
     Some(out)
 }
 
-/// Decodes Intel HDA Spec 7.3.4.10 Amp Capabilities (`0xF0012` output / `0xF000D` input)
-/// into a 7-bit 0 dB gain step (`0..=0x7F`).
-///
-/// On codecs like VirtualBox STAC9221 (`0x8002_7F7F`), Realtek (`0x0005_5757`), or QEMU
-/// (`0x0003_4A4A`), step `0` attenuates to silence while `offset` (`caps & 0x7F`) is 0 dB.
-/// For mute-only amps (`num_steps == 0`), step `0` unmutes cleanly. If an output amp
-/// advertises steps (`num_steps > 0`) with `offset == 0`, choose `num_steps` instead of 0.
+/// Intel HDA 7.3.4.10. Offset is the 0 dB step even when zero. Bit 31
+/// controls mute support independently of gain. Never request positive gain.
 #[inline]
-pub const fn amp_gain_0db(caps: u32, is_output: bool) -> u32 {
-    let offset = caps & 0x7F;
-    let num_steps = (caps >> 8) & 0x7F;
-    if num_steps == 0 {
-        0
-    } else if offset > 0 {
-        if offset <= num_steps { offset } else { num_steps }
-    } else if is_output {
-        num_steps
-    } else {
-        0
-    }
+pub const fn amp_gain_0db(caps: u32, _is_output: bool) -> u32 {
+    let offset = caps & 0x7f;
+    let steps = (caps >> 8) & 0x7f;
+    if offset > steps { steps } else { offset }
 }
 
 /// Summary of the configured analog playback path and amplifier programming.
@@ -78,7 +65,7 @@ fn rank(pin: Widget) -> (u8, u8) {
     (if pin.cfg_def >> 30 == 1 { 1 } else { score }, 15 - (pin.cfg_def as u8 & 15))
 }
 
-fn amp(
+pub(crate) fn amp(
     node: Widget,
     afg: u8,
     input: Option<u8>,
@@ -99,6 +86,8 @@ fn amp(
             caps = afg_caps;
         }
     }
+    // A fixed-gain widget without mute has no writable control.
+    if caps & 0x8000_7f00 == 0 { return None; }
     let gain = amp_gain_0db(caps, is_output);
     verb(node.nid, cmd | gain)?;
     Some(gain as u8)
@@ -118,6 +107,12 @@ fn program_pin_path(
     let mut dac_gain = 0u8;
     let mut pin_gain = 0u8;
     loop {
+        // A second jack can share a previously selected mux or converter.
+        // Stop at the join. Never reprogram its stream, channel or format.
+        if used[cur] {
+            verb(pin.nid, if pin.pcaps & 8 != 0 { 0x707c0 } else { 0x70740 })?;
+            return Some((0, 0, pin_gain));
+        }
         used[cur] = true;
         let w = nodes[cur];
         verb(w.nid, 0x70500)?;
@@ -145,16 +140,16 @@ fn program_pin_path(
     Some((nodes[cur].nid, dac_gain, pin_gain))
 }
 
-fn path_disjoint(next: &[Option<(usize, u8)>; LIMIT], used: &[bool; LIMIT], mut cur: usize) -> bool {
-    loop {
-        if used[cur] {
-            return false;
-        }
-        match next[cur] {
-            Some((src, _)) => cur = src,
-            None => return true,
-        }
-    }
+fn configure_knob(w: Widget, verb: &mut impl FnMut(u8, u32) -> Option<u32>) -> Option<u8> {
+    if w.wcaps & (1 << 10) != 0 { verb(w.nid, 0x70500)?; }
+    let caps = verb(w.nid, 0xf0013)?;
+    let steps = caps & 0x7f;
+    // Delta advertises a writable value, not support for Direct. Verify
+    // Direct and the value independently via Get Volume Knob Control.
+    if caps & 0x80 == 0 || steps == 0 || caps > 0xff { return None; }
+    let target = 0x80 | steps;
+    verb(w.nid, 0x70f00 | target)?;
+    (verb(w.nid, 0xf0f00)? & 0xff == target).then_some(w.nid)
 }
 
 /// Work outward from analog DACs. Every accepted edge points to an already
@@ -182,7 +177,7 @@ pub fn route_detailed(
         let src = queue[head];
         head += 1;
         for (i, w) in nodes.iter().enumerate() {
-            if next[i].is_some() || !matches!(w.wtype, 2..=4) { continue; }
+            if next[i].is_some() || w.wcaps & (1 << 9) != 0 || !matches!(w.wtype, 2..=4) { continue; }
             if let Some(index) = w.inputs.iter().position(|&n| n == nodes[src].nid) {
                 next[i] = Some((src, index as u8));
                 if w.wtype != 4 {
@@ -210,43 +205,23 @@ pub fn route_detailed(
             && dev_type <= 2
             && (w.pcaps & 16) != 0
             && next[i].is_some()
-            && path_disjoint(&next, &used, i)
+            && !used[i]
         {
-            if let Some((aux_dac, _, _)) =
-                program_pin_path(nodes, &next, i, afg, format, &mut used, &mut verb)
-            {
-                if aux_dac_nid == 0 {
-                    aux_dac_nid = aux_dac;
-                }
-            }
+            let (aux_dac, _, _) =
+                program_pin_path(nodes, &next, i, afg, format, &mut used, &mut verb)?;
+            if aux_dac_nid == 0 { aux_dac_nid = aux_dac; }
         }
     }
 
-    let mut vol_knob_nid = 0u8;
-    for w in nodes {
-        if w.wtype == 6 {
-            if w.wcaps & (1 << 10) != 0 {
-                let _ = verb(w.nid, 0x70500);
-            }
-            let steps = verb(w.nid, 0xF0013).map_or(0x7F, |c| {
-                let n = c & 0x7F;
-                if n == 0 { 0x7F } else { n }
-            });
-            let _ = verb(w.nid, 0x70F80 | steps);
-            if vol_knob_nid == 0 {
-                vol_knob_nid = w.nid;
-            }
-        }
-    }
+    let mut vol_knob_nid = 0;
     let mut eapd_enabled = false;
-    for w in nodes {
-        if w.wtype == 4 && w.pcaps & 0x10010 == 0x10010 &&
-            (w.nid == pin.nid || (w.cfg_def >> 30 != 1 && (w.cfg_def >> 20) & 15 <= 2)) {
-            if w.nid != pin.nid && !used.iter().enumerate().any(|(idx, &u)| u && nodes[idx].nid == w.nid) {
-                let _ = verb(w.nid, 0x70500);
+    for (i, &w) in nodes.iter().enumerate() {
+        if w.wtype == 6 {
+            if let Some(nid) = configure_knob(w, &mut verb) {
+                if vol_knob_nid == 0 { vol_knob_nid = nid; }
             }
-            let _ = verb(w.nid, 0x70c02);
-            eapd_enabled = true;
+        } else if used[i] && w.wtype == 4 && w.pcaps & 0x10000 != 0 {
+            eapd_enabled |= verb(w.nid, 0x70c02).is_some();
         }
     }
     Some(RouteResult {

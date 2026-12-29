@@ -28,6 +28,7 @@ pub mod eventfd;
 pub mod inotify;
 pub mod ioctl;
 mod ioctl_host;
+mod slot_packet;
 mod ioctl_media;
 pub mod links;
 pub mod memfd;

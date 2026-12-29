@@ -62,7 +62,9 @@ pub fn reclaim_dead_process_fds() {
     }
     for slot in 2..(ostd::scheduler::MAX_PROCESS_SLOTS as u64) {
         if ostd::scheduler::slot_bitset_contains(&mask, slot) {
-            let cid = crate::vfs::get_process_container_id(slot);
+            // A shared FD owner can outlive this worker. Its owner mapping has
+            // already been reset, but the per-slot cgroup mirror is still pinned.
+            let cid = crate::container_cgroup::get_slot_container_id_fast(slot);
             finish_orphan_nodes(crate::vfs::cleanup_process_fds(slot));
             super::musl_compat::reset_slot_umask(slot);
             let _ = super::cap_sys::on_exit_slot(slot);

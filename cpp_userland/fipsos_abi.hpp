@@ -274,7 +274,8 @@ struct SysTelemetryPacket {
     uint8_t  disk_files_count;
     uint8_t  smp_core0_slot;
     uint8_t  smp_core1_slot;
-    uint8_t  reserved_pad2[16];
+    uint16_t smp_slots[2]; // Full slot IDs, legacy low bytes remain at 174 and 175.
+    uint8_t  reserved_pad2[12];
 };
 static_assert(sizeof(SysTelemetryPacket) == 192, "SysTelemetryPacket ABI size mismatch");
 

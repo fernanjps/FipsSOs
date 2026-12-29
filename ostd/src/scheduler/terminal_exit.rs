@@ -1,6 +1,6 @@
 //! Lock-order safe FD-table teardown: plan under `SCHEDULER_LOCK`, run callbacks unlocked.
 #[cfg(not(test))]
-use super::{slot_fd_owner, ProcessSlotDescriptor, TaskSlotState};
+use super::{telemetry::CLEANING_SLOTS, ProcessSlotDescriptor, TaskSlotState};
 #[cfg(not(test))]
 use crate::sync::SpinLock;
 
@@ -45,8 +45,8 @@ pub fn compute_terminal_exit_plan(
 /// Pure rule deciding whether a fatally terminating thread must tear down its sibling threads.
 /// Only explicit `de_thread_for_exec` victims exit individually; worker-thread faults kill the group.
 #[inline]
-pub const fn should_terminate_group_on_fatal(de_thread_victim: bool) -> bool {
-    !de_thread_victim
+pub const fn should_terminate_group_on_fatal(de_thread_victim: bool, signal: i32) -> bool {
+    !de_thread_victim || signal != 9
 }
 
 #[cfg(not(test))]
@@ -67,10 +67,27 @@ pub fn register_terminal_exit_hooks(hooks: TerminalExitHooks) {
     *HOOKS.lock() = Some(hooks);
 }
 
+/// Linear ownership of the two reservations, including callback-free exits.
 #[cfg(not(test))]
-pub(super) fn plan_terminal_exit(table: &[ProcessSlotDescriptor], slot: u64) -> PendingTerminalExit {
-    let owner = slot_fd_owner(slot);
+pub(super) struct ExitReservation {
+    plan: PendingTerminalExit,
+    exiting: Option<u64>,
+}
+
+#[cfg(not(test))]
+impl Drop for ExitReservation {
+    fn drop(&mut self) {
+        for slot in [self.plan.close_owner, self.exiting].into_iter().flatten() {
+            CLEANING_SLOTS.unpin(slot);
+        }
+        super::reap::set_deferred_reap_pending(true);
+    }
+}
+
+#[cfg(not(test))]
+pub(super) fn plan_terminal_exit(table: &[ProcessSlotDescriptor], slot: u64) -> ExitReservation {
     let entry = &table[slot as usize];
+    let owner = entry.leader_slot;
     let live_peers = table
         .iter()
         .filter(|e| {
@@ -82,35 +99,25 @@ pub(super) fn plan_terminal_exit(table: &[ProcessSlotDescriptor], slot: u64) -> 
         })
         .map(|e| (e.slot, e.pid, e.leader_slot));
     let mut plan = compute_terminal_exit_plan(slot, entry.pid, entry.sid, owner, live_peers);
-    if let Some(close_owner) = plan.close_owner {
-        if !super::telemetry::try_claim_slot_cleaning(close_owner) {
-            plan.close_owner = None;
-        }
-    }
-    plan
+    plan.close_owner = plan.close_owner.filter(|&s| CLEANING_SLOTS.pin(s));
+    let exiting = (slot != owner && CLEANING_SLOTS.pin(slot)).then_some(slot);
+    ExitReservation { plan, exiting }
 }
 
-/// Executes session detach, pipe/FD teardown, IO wakeups, and PTY hangups completely OUTSIDE `SCHEDULER_LOCK`.
+/// Keep pins until every callback returns. Never acquire FD/epoll locks under the scheduler.
 #[cfg(not(test))]
-pub(super) fn finish_terminal_exit(pending: PendingTerminalExit) -> bool {
+pub(super) fn finish_terminal_exit(reservation: ExitReservation) -> bool {
     let hooks = *HOOKS.lock();
-    let mut woke = false;
-    if let Some(hooks) = hooks {
-        if pending.detach_sid != 0 {
-            (hooks.detach_session)(pending.detach_sid);
-        }
-        if let Some(owner) = pending.close_owner {
-            let closed = (hooks.close_fds)(owner);
-            super::telemetry::release_slot_cleaning(owner);
-            if closed {
-                super::sleep::wake_io_waiters();
-                woke = true;
-            }
-        }
-        (hooks.deliver_hangups)();
-    } else if let Some(owner) = pending.close_owner {
-        super::telemetry::release_slot_cleaning(owner);
+    let Some(hooks) = hooks else { return false };
+    let pending = reservation.plan;
+    if pending.detach_sid != 0 {
+        (hooks.detach_session)(pending.detach_sid);
     }
+    let woke = pending.close_owner.is_some_and(hooks.close_fds);
+    if woke {
+        super::sleep::wake_io_waiters();
+    }
+    (hooks.deliver_hangups)();
     woke
 }
 

@@ -86,7 +86,7 @@ pub fn resolve_block_device(path: &str) -> Option<BlockDeviceId> {
 pub fn is_path_live_ro(path: &str) -> bool {
     let norm = super::dir::normalize_path(path);
     if super::ext2_io::is_any_virtual_char_dev(&norm)
-        || super::ext2_io::is_virtual_audio(&norm)
+        || super::ext2_io::is_virtual_audio(path)
         || super::procfs_task::is_writable_proc_file(&norm)
         || super::pty::is_ptmx_path(&norm)
         || super::pty::is_active_pts_path(&norm)
@@ -110,7 +110,8 @@ fn physical_read_only(norm: &str) -> bool {
 #[inline]
 pub fn reject_live_ro(path: &str) -> Result<(), i64> {
     // Directory and metadata operations never inherit an overlay's data-write exception.
-    if physical_read_only(&super::dir::normalize_path(path)) {
+    let norm = super::dir::normalize_path(path);
+    if norm == super::devfs_sysfs::PATH_AUDIO || physical_read_only(&norm) {
         crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", -30);
         return Err(-30);
     }

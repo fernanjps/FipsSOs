@@ -16,19 +16,13 @@ use super::{
     SHELL_TID,
 };
 
-static RECLAIMED_SLOTS_MASK: [AtomicU64; SLOT_BITSET_WORDS] =
-    [const { AtomicU64::new(0) }; SLOT_BITSET_WORDS];
-static CLEANING_SLOTS: [AtomicU64; SLOT_BITSET_WORDS] =
-    [const { AtomicU64::new(0) }; SLOT_BITSET_WORDS];
+pub(super) static CLEANING_SLOTS: super::exit_state::Cleanup = super::exit_state::Cleanup::new();
 static SLOT_TICKS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
 pub use super::slot_bits::{slot_bitset_contains, slot_bitset_is_empty};
-use super::slot_bits::slot_word_and_bit;
 
 pub fn has_reclaimed_slots() -> bool {
-    RECLAIMED_SLOTS_MASK
-        .iter()
-        .any(|w| w.load(Ordering::Acquire) != 0)
+    CLEANING_SLOTS.queued()
 }
 
 /// Returns the wait status while the reclaimed slot remains reserved for cleanup.
@@ -42,76 +36,29 @@ pub fn reclaimed_slot_wait_status(slot: u64) -> i32 {
 #[inline]
 pub(crate) fn mark_slot_reclaimed_external(slot: u64) {
     if slot >= 2 {
-        if let Some((word, bit)) = slot_word_and_bit(slot) {
-            RECLAIMED_SLOTS_MASK[word].fetch_or(bit, Ordering::AcqRel);
-            super::reap::set_deferred_reap_pending(true);
-        }
-    }
-}
-
-/// Atomically pins `slot` in `CLEANING_SLOTS` while unlocked terminal pipe teardown runs,
-/// preventing concurrent slot reuse or racing `reclaim_dead_process_fds` on the same slot.
-#[inline]
-pub(crate) fn try_claim_slot_cleaning(slot: u64) -> bool {
-    let Some((word, bit)) = slot_word_and_bit(slot) else {
-        return false;
-    };
-    (CLEANING_SLOTS[word].fetch_or(bit, Ordering::AcqRel) & bit) == 0
-}
-
-/// Releases the `CLEANING_SLOTS` pin after unlocked terminal pipe teardown completes.
-#[inline]
-pub(crate) fn release_slot_cleaning(slot: u64) {
-    if let Some((word, bit)) = slot_word_and_bit(slot) {
-        CLEANING_SLOTS[word].fetch_and(!bit, Ordering::Release);
+        CLEANING_SLOTS.enqueue(slot);
         super::reap::set_deferred_reap_pending(true);
     }
 }
 
 #[inline]
 pub(crate) fn is_slot_reclaim_pending(slot: u64) -> bool {
-    let Some((word, bit)) = slot_word_and_bit(slot) else {
-        return false;
-    };
-    let pending = RECLAIMED_SLOTS_MASK[word].load(Ordering::Acquire)
-        | CLEANING_SLOTS[word].load(Ordering::Acquire);
-    (pending & bit) != 0
+    CLEANING_SLOTS.reserved(slot)
 }
 
-/// Returns and clears the 256-slot bitset of scheduler slots freed since the last check (for FD cleanup).
+/// Transfers eligible slots from the deferred queue to exclusive FD cleanup.
 pub fn take_reclaimed_slots_mask() -> SlotBitset {
     if !has_reclaimed_slots() {
-        return [0u64; SLOT_BITSET_WORDS];
+        return [0; SLOT_BITSET_WORDS];
     }
     let table = SCHEDULER_LOCK.lock();
-    let mut claim = [0u64; SLOT_BITSET_WORDS];
-    for w in 0..SLOT_BITSET_WORDS {
-        claim[w] = RECLAIMED_SLOTS_MASK[w].load(Ordering::Acquire)
-            & !CLEANING_SLOTS[w].load(Ordering::Acquire);
-    }
-    for e in table
-        .iter()
+    CLEANING_SLOTS.claim(table.iter()
         .filter(|e| !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie))
-    {
-        if let Some((word, bit)) = slot_word_and_bit(e.leader_slot) {
-            claim[word] &= !bit;
-        }
-    }
-    for w in 0..SLOT_BITSET_WORDS {
-        if claim[w] != 0 {
-            CLEANING_SLOTS[w].fetch_or(claim[w], Ordering::Release);
-            RECLAIMED_SLOTS_MASK[w].fetch_and(!claim[w], Ordering::AcqRel);
-        }
-    }
-    claim
+        .map(|e| e.leader_slot))
 }
 
 pub fn finish_reclaimed_slots(mask: SlotBitset) {
-    for w in 0..SLOT_BITSET_WORDS {
-        if mask[w] != 0 {
-            CLEANING_SLOTS[w].fetch_and(!mask[w], Ordering::Release);
-        }
-    }
+    CLEANING_SLOTS.finish(mask);
 }
 
 /// Synchronously reaps orphan and auto-reap zombies before draining the reclaimed slot mask.
