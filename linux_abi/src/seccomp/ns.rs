@@ -164,6 +164,11 @@ pub fn sys_unshare(flags: u64) -> i64 {
         return -22; // -EINVAL: Linux forbids unshare(CLONE_NEWUSER) in multithreaded processes
     }
     let slot = ostd::scheduler::active_slot();
+    const NON_USER_NS: u64 = CLONE_SUPPORTED_NS_MASK & !CLONE_NEWUSER;
+    if (flags & NON_USER_NS) != 0 && (flags & CLONE_NEWUSER) == 0 && !has_linux_cap(slot, 21) {
+        crate::security_audit::record(crate::security_audit::Category::Isolation, "UNSHARE", -1);
+        return -1; // -EPERM: non-user namespaces require CAP_SYS_ADMIN without CLONE_NEWUSER
+    }
     let idx = slot_idx(slot);
     let mut tbl = NS_TABLE.lock();
     tbl[idx].pid = pid;

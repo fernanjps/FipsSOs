@@ -260,6 +260,25 @@ extern "C" fn __rust_exception_dispatcher(
             };
             crate::audit::emit(event, (error_code & 0x1f) as i64);
         }
+        let (crash_cause, crash_code) = match vector {
+            14 => match error_code & 0x13 {
+                0x11 => ("PF_NX", (error_code & 0x1f) as i64),
+                0x03 => ("PF_RO_WRITE", (error_code & 0x1f) as i64),
+                _ => ("PF_UNMAPPED", (error_code & 0x1f) as i64),
+            },
+            13 => ("GP_FAULT", (error_code & 0xffff) as i64),
+            6 => ("ILL_OPC", 6),
+            17 => ("BUS_ALIGN", 17),
+            0 | 16 | 19 => ("FPE_FAULT", vector as i64),
+            _ => ("CPU_FAULT", vector as i64),
+        };
+        crate::audit::emit_slot_crash_once(
+            crate::scheduler::active_slot(),
+            crate::scheduler::active_pid(),
+            sig.unsigned_abs() as u8,
+            crash_code,
+            crash_cause,
+        );
         // Fault occurred in Ring 3 User Space: Kernel GS was already restored conditionally by the ASM stub
         super::syscall::recover_from_user_fault(frame.instruction_pointer, fault_addr, sig);
     }

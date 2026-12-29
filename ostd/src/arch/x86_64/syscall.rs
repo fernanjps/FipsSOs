@@ -40,6 +40,19 @@ pub fn trigger_ring3_fault_test() {
     crate::early_println!("[ostd::syscall] Disparando test de recuperacion de fallo en Anillo 3...");
 }
 
+fn abnormal_signal_cause(sig: u8) -> Option<&'static str> {
+    match sig {
+        4 => Some("SIGILL"),
+        6 => Some("SIGABRT"),
+        7 => Some("SIGBUS"),
+        8 => Some("SIGFPE"),
+        9 => Some("SIGKILL"),
+        11 => Some("SIGSEGV"),
+        31 => Some("SIGSYS"),
+        _ => None,
+    }
+}
+
 fn handle_clear_child_tid(slot: u64) {
     let ctid = crate::scheduler::take_slot_clear_tid(slot);
     if ctid != 0 {
@@ -91,6 +104,16 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
     let exit_code = if wait_status & 0x7f == 0 {
         wait_status >> 8
     } else {
+        let sig = (wait_status & 0x7f) as u8;
+        if let Some(cause) = abnormal_signal_cause(sig) {
+            crate::audit::emit_slot_crash_once(
+                cur_slot,
+                crate::scheduler::active_pid(),
+                sig,
+                i64::from(sig),
+                cause,
+            );
+        }
         128 + (wait_status & 0x7f)
     };
     handle_clear_child_tid(cur_slot);
@@ -173,6 +196,15 @@ pub(crate) fn finish_pending_smp_signal() -> bool {
         return false;
     }
     let vm = crate::mm::active_vm_space_token();
+    if let Some(cause) = abnormal_signal_cause(sig) {
+        crate::audit::emit_slot_crash_once(
+            slot,
+            crate::scheduler::active_pid(),
+            sig,
+            i64::from(sig),
+            cause,
+        );
+    }
     handle_clear_child_tid(slot);
     finish_current_smp_task(slot, vm, i32::from(sig));
     true

@@ -373,6 +373,8 @@ pub fn ram_inode_id(phys_path: &str) -> Option<u64> {
 pub fn vfs_link(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Result<(), i64> {
     let old_p = normalize_path(old_phys);
     let new_p = normalize_path(new_phys);
+    super::block_dev::reject_live_ro(&old_p)?;
+    super::block_dev::reject_live_ro(&new_p)?;
 
     if crate::ext2::split_ext2_path(&old_p).is_some()
         || crate::ext2::split_ext2_path(&new_p).is_some()
@@ -424,6 +426,7 @@ pub fn vfs_link(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Resu
 /// Creates a symbolic link at `link_phys` pointing to `target`.
 pub fn vfs_symlink(vfs: &mut CapabilityVfs, target: &str, link_phys: &str) -> Result<(), i64> {
     let link_p = normalize_path(link_phys);
+    super::block_dev::reject_live_ro(&link_p)?;
     if crate::ext2::split_ext2_path(&link_p).is_some() {
         return crate::ext2::symlink(target, &link_p);
     }

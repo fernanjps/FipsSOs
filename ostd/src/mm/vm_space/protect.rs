@@ -371,8 +371,9 @@ fn apply_range_locked(
         }
         let mut flushed_needed = false;
         loop {
-            let plan = plan_mprotect_leaf(entry, readable, writable, executable)
-                .expect("La pagina verificada debe admitir la transicion W^X");
+            let Ok(plan) = plan_mprotect_leaf(entry, readable, writable, executable) else {
+                break;
+            };
             let target = if phase1_only {
                 plan.intermediate_leaf
             } else {

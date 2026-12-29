@@ -111,6 +111,7 @@ pub fn open_ext2_direct(
     if crate::ext2::is_read_only()
         && ((flags & O_ACCMODE) != 0 || (flags & (O_CREAT | O_TRUNC)) != 0)
     {
+        crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", -30);
         return Err(-30); // -EROFS
     }
 

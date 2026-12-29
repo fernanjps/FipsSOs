@@ -115,6 +115,13 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
         }
         SECCOMP_KILLS.fetch_add(1, Ordering::Relaxed);
         record(Seccomp, "KILL_STRICT", frame.rax as i64);
+        ostd::audit::emit_slot_crash_once(
+            slot,
+            ostd::scheduler::active_pid(),
+            9,
+            frame.rax as i64,
+            "SECCOMP_STRICT",
+        );
         ostd::scheduler::force_fatal_signal(slot, 9); // SIGKILL
         return Some(SyscallAction::Continue(0));
     }
@@ -124,8 +131,12 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
         tbl[idx].filter.clone()
     }?;
 
+    let nr = match u32::try_from(frame.rax) {
+        Ok(v) => v as i32,
+        Err(_) => -1i32,
+    };
     let data = SeccompData {
-        nr: (frame.rax as u32) as i32,
+        nr,
         arch: AUDIT_ARCH_X86_64,
         instruction_pointer: frame.user_rip,
         args: [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9],
@@ -142,6 +153,7 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
             Some(SyscallAction::Continue(ret as u64))
         }
         SECCOMP_RET_TRAP => {
+            record(Seccomp, "TRAP", i64::from(data.nr));
             SECCOMP_TRAPS.fetch_add(1, Ordering::Relaxed);
             let si_errno = (raw & SECCOMP_RET_DATA) as i32;
             match ostd::arch::sigframe::deliver_sync_sigsys(
@@ -152,6 +164,13 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
             ) {
                 Some(ctx) => Some(SyscallAction::RestoreContext(ctx)),
                 None => {
+                    ostd::audit::emit_slot_crash_once(
+                        slot,
+                        ostd::scheduler::active_pid(),
+                        31,
+                        i64::from(data.nr),
+                        "SECCOMP_TRAP_FATAL",
+                    );
                     ostd::early_println!(
                         "[seccomp] SIGSYS fatal pid={} nr={} data={}",
                         ostd::scheduler::active_pid(),
@@ -164,6 +183,13 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
         }
         SECCOMP_RET_KILL_THREAD => {
             record(Seccomp, "KILL_THREAD", i64::from(data.nr));
+            ostd::audit::emit_slot_crash_once(
+                slot,
+                ostd::scheduler::active_pid(),
+                31,
+                i64::from(data.nr),
+                "SECCOMP_KILL",
+            );
             let k = SECCOMP_KILLS.fetch_add(1, Ordering::Relaxed) + 1;
             if k <= 16 {
                 ostd::early_println!(
@@ -179,6 +205,13 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
         }
         SECCOMP_RET_KILL_PROCESS | _ => {
             record(Seccomp, "KILL_PROCESS", i64::from(data.nr));
+            ostd::audit::emit_slot_crash_once(
+                slot,
+                ostd::scheduler::active_pid(),
+                31,
+                i64::from(data.nr),
+                "SECCOMP_KILL",
+            );
             let k = SECCOMP_KILLS.fetch_add(1, Ordering::Relaxed) + 1;
             if k <= 16 {
                 ostd::early_println!(

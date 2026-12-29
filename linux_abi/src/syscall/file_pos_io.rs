@@ -57,7 +57,7 @@ pub fn sys_pread64(fd: u64, buf_addr: u64, count: usize, offset: i64) -> i64 {
     if count == 0 {
         return 0;
     }
-    if buf_addr == 0 {
+    if buf_addr == 0 || ostd::mm::validate_user_range_bounds(buf_addr, count).is_err() {
         return -14; // -EFAULT
     }
 
@@ -103,7 +103,7 @@ pub fn sys_pwrite64(fd: u64, buf_addr: u64, count: usize, offset: i64) -> i64 {
     if count == 0 {
         return 0;
     }
-    if buf_addr == 0 {
+    if buf_addr == 0 || ostd::mm::validate_user_range_bounds(buf_addr, count).is_err() {
         return -14; // -EFAULT
     }
 

@@ -1,6 +1,6 @@
 /*
  * FipSOs - fipsos_httpd.c
- * Userland HTTP/1.0 File & Telemetry Server for FipSOs v10.10.1 (/bin/httpd, /bin/fipsos_httpd)
+ * Userland HTTP/1.0 File & Telemetry Server for FipSOs v10.11.0 (/bin/httpd, /bin/fipsos_httpd)
  */
 
 #include <arpa/inet.h>
@@ -12,15 +12,19 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#include "httpd_parse.h"
 #include "simd_nn_rt.h"
 
 static int64_t g_http_reqs = 0, g_trav_hits = 0, g_err_hits = 0;
-static int g_guard_blocks = 0, g_sandboxed = 0;
+static int g_guard_blocks = 0;
+static const char *g_auth_token = NULL;
 
 static void ai_guard_write_state(const char *verdict) {
+    if (access("/mnt/fat0", W_OK) != 0) return;
     int sfd = open("/mnt/fat0/ai_guard.state", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (sfd >= 0) {
         char sbuf[64];
@@ -34,24 +38,20 @@ static int ai_guard_eval(const char *uri, int is_trav, int is_err) {
     g_http_reqs++;
     if (is_trav) g_trav_hits++;
     if (is_err)  g_err_hits++;
-    int64_t cls = fnn_guard_infer(g_http_reqs, g_trav_hits, g_err_hits, 2, 0, 20);
-    if (cls == 2) {
+    int64_t cls = fnn_guard_infer(g_http_reqs, is_trav ? 1 : 0, is_err ? 1 : 0, 2, 0, 20);
+    if (is_trav || cls == 2) {
         g_guard_blocks++;
-        int lfd = open("/mnt/fat0/security_ai.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (lfd >= 0) {
-            char lbuf[256];
-            int llen = snprintf(lbuf, sizeof(lbuf),
-                "[AI_GUARD] backend=%s verdict=INTRUSION uri=%s blocks=%d us=%lld\n",
-                fnn_simd_backend(), uri, g_guard_blocks, (long long)fnn_last_us());
-            if (llen > 0) { ssize_t r = write(lfd, lbuf, (size_t)llen); (void)r; }
-            close(lfd);
-        }
-        ai_guard_write_state("INTRUSION");
-        int afd = open("/dev/audio", O_WRONLY);
-        if (afd >= 0) { ssize_t r = write(afd, "alert", 5); (void)r; close(afd); }
-        if (!g_sandboxed) {
-            g_sandboxed = 1;
-            (void)syscall(450L, 0x05L, 0L);
+        if (access("/mnt/fat0", W_OK) == 0) {
+            int lfd = open("/mnt/fat0/security_ai.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (lfd >= 0) {
+                char lbuf[256];
+                int llen = snprintf(lbuf, sizeof(lbuf),
+                    "[AI_GUARD] backend=%s verdict=INTRUSION uri=%s blocks=%d us=%lld\n",
+                    fnn_simd_backend(), uri, g_guard_blocks, (long long)fnn_last_us());
+                if (llen > 0) { ssize_t r = write(lfd, lbuf, (size_t)llen); (void)r; }
+                close(lfd);
+            }
+            ai_guard_write_state("INTRUSION");
         }
         return 2;
     }
@@ -152,26 +152,10 @@ unavailable:
     send_http_error(cli, "503 Service Unavailable", "Telemetry unavailable\n");
 }
 
-static int has_dotdot(const char *p) {
-    return strstr(p, "..") != NULL;
-}
-
-static int parse_content_length(const char *hdr) {
-    const char *p = hdr;
-    while (*p) {
-        if (strncasecmp(p, "Content-Length:", 15) == 0) {
-            int v = atoi(p + 15);
-            return (v > 0 && v <= 65536) ? v : 0;
-        }
-        const char *nl = strchr(p, '\n');
-        if (!nl) break;
-        p = nl + 1;
-    }
-    return 0;
-}
-
-static void handle_upload(int cli, const char *req, ssize_t req_len, const char *uri) {
-    const char *q = strchr(uri, '?');
+static void handle_upload(
+    int cli, const char *req, size_t req_len, const HttpdParsedReq *parsed
+) {
+    const char *q = strchr(parsed->raw_uri, '?');
     const char *fname = NULL;
     if (q) {
         const char *fp = strstr(q + 1, "file=");
@@ -189,42 +173,41 @@ static void handle_upload(int cli, const char *req, ssize_t req_len, const char 
         close(cli);
         return;
     }
-    memcpy(clean, fname, flen);
-    clean[flen] = '\0';
-    if (has_dotdot(clean) || strchr(clean, '/') != NULL) {
+    int fstat_rc = httpd_decode_and_check_path(fname, flen, clean, sizeof(clean), 1);
+    if (fstat_rc == HTTPD_FORBIDDEN) {
         send_http_error(cli, "403 Forbidden", "Path traversal rejected\n");
         close(cli);
         return;
     }
-
-    const char *hdr_end = strstr(req, "\r\n\r\n");
-    if (!hdr_end) {
-        send_http_error(cli, "400 Bad Request", "Malformed HTTP headers\n");
+    if (fstat_rc != HTTPD_OK || clean[0] == '\0') {
+        send_http_error(cli, "400 Bad Request", "Invalid filename\n");
         close(cli);
         return;
     }
-    hdr_end += 4;
-    int clen = parse_content_length(req);
-    size_t already = (size_t)(req + req_len - hdr_end);
+
+    const char *hdr_end = req + parsed->hdr_end;
+    size_t clen = parsed->content_length;
+    size_t already = (req_len > parsed->hdr_end) ? (req_len - parsed->hdr_end) : 0;
 
     char path[192];
     snprintf(path, sizeof(path), "/mnt/fat0/%s", clean);
     int out_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (out_fd < 0) {
-        send_http_error(cli, "500 Internal Server Error", "Cannot open target file\n");
+        send_http_error(cli, errno == EROFS ? "403 Forbidden" : "500 Internal Server Error",
+                        errno == EROFS ? "Live RO storage is read-only\n" : "Cannot open target file\n");
         close(cli);
         return;
     }
 
     size_t written = 0;
-    size_t first = (clen > 0 && already > (size_t)clen) ? (size_t)clen : already;
+    size_t first = (clen > 0 && already > clen) ? clen : already;
     if (first > 0) {
         ssize_t w = write(out_fd, hdr_end, first);
         if (w > 0) written += (size_t)w;
     }
     char buf[1024];
-    while (clen > 0 && written < (size_t)clen) {
-        size_t want = (size_t)clen - written;
+    while (clen > 0 && written < clen) {
+        size_t want = clen - written;
         if (want > sizeof(buf)) want = sizeof(buf);
         ssize_t r = recv(cli, buf, want, 0);
         if (r <= 0) break;
@@ -247,37 +230,52 @@ static void handle_upload(int cli, const char *req, ssize_t req_len, const char 
 }
 
 static void handle_client(int cli) {
-    char req[2048];
-    ssize_t n;
-    do { n = recv(cli, req, sizeof(req) - 1, 0); } while (n < 0 && errno == EINTR);
-    if (n <= 0) {
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    (void)setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    char req[HTTPD_MAX_HDR_BYTES + 1];
+    size_t total = 0;
+    while (total < HTTPD_MAX_HDR_BYTES) {
+        ssize_t n;
+        do { n = recv(cli, req + total, HTTPD_MAX_HDR_BYTES - total, 0); }
+        while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            if (total == 0) { close(cli); return; }
+            break;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+        if (httpd_find_hdr_end(req, total) != 0) break;
+    }
+    if (total == 0) {
         close(cli);
         return;
     }
-    req[n] = '\0';
+    req[total] = '\0';
 
-    int is_post = (strncmp(req, "POST ", 5) == 0);
-    int is_get  = (strncmp(req, "GET ", 4) == 0);
-    if (!is_get && !is_post) {
-        send_http_error(cli, "405 Method Not Allowed", "Only GET/POST supported\n");
+    HttpdParsedReq parsed;
+    int parse_rc = httpd_parse_request(req, total, HTTPD_MAX_HDR_BYTES, g_auth_token, &parsed);
+    if (parse_rc != HTTPD_OK) {
+        if (parse_rc == HTTPD_FORBIDDEN) {
+            ai_guard_eval(parsed.raw_uri[0] ? parsed.raw_uri : "/", 1, 1);
+            send_http_error(cli, "403 Forbidden", "AI Guard: Path traversal blocked\n");
+        } else if (parse_rc == HTTPD_UNAUTHORIZED) {
+            send_http_error(cli, "401 Unauthorized", "Missing or invalid bearer token\n");
+        } else if (parse_rc == HTTPD_METHOD_NOT_ALLOWED) {
+            send_http_error(cli, "405 Method Not Allowed", "Only GET/POST supported\n");
+        } else {
+            send_http_error(cli, "400 Bad Request", "Malformed or oversized HTTP request\n");
+        }
         close(cli);
         return;
     }
 
-    const char *uri = req + (is_post ? 5 : 4);
-    size_t ulen = strcspn(uri, " \r\n\t");
-    char raw_uri[256];
-    if (ulen >= sizeof(raw_uri) || uri[ulen] == '\0') {
-        send_http_error(cli, "400 Bad Request", "Invalid request target\n");
-        close(cli);
-        return;
-    }
-    memcpy(raw_uri, uri, ulen);
-    raw_uri[ulen] = '\0';
-
-    if (is_post) {
-        if (strncmp(raw_uri, "/upload", 7) == 0) {
-            handle_upload(cli, req, n, raw_uri);
+    if (parsed.is_post) {
+        if (strcmp(parsed.decoded_path, "/upload") == 0) {
+            handle_upload(cli, req, total, &parsed);
         } else {
             send_http_error(cli, "404 Not Found", "Use POST /upload?file=<name>\n");
             close(cli);
@@ -285,18 +283,7 @@ static void handle_client(int cli) {
         return;
     }
 
-    size_t clen = strcspn(raw_uri, "?");
-    char rel[256];
-    if (clen >= sizeof(rel)) clen = sizeof(rel) - 1;
-    memcpy(rel, raw_uri, clen);
-    rel[clen] = '\0';
-
-    if (has_dotdot(rel)) {
-        ai_guard_eval(rel, 1, 1);
-        send_http_error(cli, "403 Forbidden", "AI Guard: INTRUSION blocked\n");
-        close(cli);
-        return;
-    }
+    const char *rel = parsed.decoded_path;
     if (ai_guard_eval(rel, 0, 0) == 2) {
         send_http_error(cli, "403 Forbidden", "AI Guard: INTRUSION blocked\n");
         close(cli);
@@ -326,11 +313,11 @@ static void handle_client(int cli) {
         int blen = snprintf(
             body,
             sizeof(body),
-            "<!doctype html><html lang=es><meta charset=utf-8><title>FipSOs v10.10.1</title>"
+            "<!doctype html><html lang=es><meta charset=utf-8><title>FipSOs v10.11.0</title>"
             "<style>body{max-width:58rem;margin:3rem auto;padding:0 1rem;background:#121621;color:#edf2f8;"
             "font:16px system-ui}section{padding:1rem;background:#1c2636;border-left:4px solid #6bd3bc}"
             "pre{white-space:pre-wrap}h2{margin:0}a{color:#6bd3bc}</style>"
-            "<body><h1>FipSOs v10.10.1 HTTP File Server</h1>"
+            "<body><h1>FipSOs v10.11.0 HTTP File Server</h1>"
             "<section><h2>Integridad y aislamiento</h2><p id=counts>Consultando eventos…</p>"
             "<pre id=events></pre><a href=/api/security>Ver informe JSON</a></section>"
             "<script>async function refresh(){const c=document.getElementById('counts'),"
@@ -459,7 +446,7 @@ static int serve_http(int port, int max_req) {
 
 int main(int argc, char **argv) {
     printf("\n======================================================================\n");
-    printf("  FipSOs v10.10.1 HTTP File & Telemetry Server (/mnt/fat0)\n");
+    printf("  FipSOs v10.11.0 HTTP File & Telemetry Server (/mnt/fat0)\n");
     printf("  Uso: httpd serve [puerto] | httpd status\n");
     printf("======================================================================\n");
 
@@ -475,6 +462,8 @@ int main(int argc, char **argv) {
                 bg = 1;
             } else if (strcmp(argv[i], "--max") == 0 && i + 1 < argc) {
                 max_req = atoi(argv[++i]);
+            } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
+                g_auth_token = argv[++i];
             } else {
                 int p = atoi(argv[i]);
                 if (p > 0 && p <= 65535) port = p;

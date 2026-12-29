@@ -62,12 +62,17 @@ pub(super) fn create_dir_resolved(resolved: &str, mode: u64) -> i64 {
     if crate::ext2::split_ext2_path(resolved).is_some() && resolved != "/mnt/ext2" {
         return crate::ext2::mkdir(resolved, effective_mode as u16).map_or_else(|e| e, |()| 0);
     }
-    if crate::fat32::read_only(resolved) { return -30; }
     if crate::fat32::is_fat32_path(resolved)
         && resolved != "/mnt/fat0"
         && resolved != "/mnt/nvme0"
         && resolved != "/mnt/usb0"
     {
+        if crate::fat32::stat_path(resolved).is_some() {
+            return -17; // -EEXIST (POSIX: existing dir precedes -EROFS)
+        }
+        if let Err(e) = crate::vfs::reject_live_ro(resolved) {
+            return e;
+        }
         if let Err(e) = crate::fat32::mkdir(resolved) {
             ostd::early_println!("[linux_abi::syscall] sys_mkdir error on fat32: {}", e);
             return if e.contains("ya existe") {
@@ -86,6 +91,10 @@ pub(super) fn create_dir_resolved(resolved: &str, mode: u64) -> i64 {
         || crate::vfs::links::is_symlink(resolved)
     {
         return -17; // -EEXIST
+    }
+    if crate::vfs::is_path_live_ro(resolved) {
+        drop(vfs);
+        return crate::vfs::reject_live_ro(resolved).unwrap_err();
     }
     let parent = crate::vfs::dir::path_parent(resolved);
     if parent != "/" && !vfs.is_directory(parent) {
@@ -142,7 +151,9 @@ fn write_dirent64(
 /// so concurrent `unlink` during iteration (`rm -rf`) deletes 100% of entries in a single pass.
 pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
     if count == 0 { return -22; }
-    if dirp_addr.checked_add(count as u64).is_none() || validate_user_buffer(dirp_addr, count.min(65536), true).is_err() {
+    if ostd::mm::validate_user_range_bounds(dirp_addr, count).is_err()
+        || validate_user_buffer(dirp_addr, count.min(65536), true).is_err()
+    {
         return -14; // -EFAULT
     }
     let slot = ostd::scheduler::active_slot();
@@ -299,7 +310,13 @@ pub(super) fn unlink_resolved(resolved: &str) -> i64 {
         };
     }
 
-    if crate::fat32::read_only(resolved) { return -30; }
+    if crate::fat32::read_only(resolved) {
+        crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", -30);
+        return -30;
+    }
+    if let Err(e) = crate::vfs::reject_live_ro(resolved) {
+        return e;
+    }
     if crate::fat32::is_fat32_path(resolved)
         && resolved != "/mnt/fat0"
         && resolved != "/mnt/nvme0"
@@ -369,7 +386,13 @@ pub(super) fn rmdir_resolved(resolved: &str) -> i64 {
         };
     }
 
-    if crate::fat32::read_only(resolved) { return -30; }
+    if crate::fat32::read_only(resolved) {
+        crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", -30);
+        return -30;
+    }
+    if let Err(e) = crate::vfs::reject_live_ro(resolved) {
+        return e;
+    }
     if crate::fat32::is_fat32_path(resolved) {
         if let Err(e) = crate::fat32::rmdir(resolved) {
             if e.contains("no vacio") {

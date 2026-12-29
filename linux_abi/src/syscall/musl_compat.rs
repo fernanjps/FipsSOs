@@ -201,7 +201,7 @@ pub(super) fn check_access_resolved(resolved: &str, mode: u64, follow_final: boo
                 return e;
             }
         }
-        if crate::ext2::split_ext2_path(resolved).is_some() && crate::ext2::is_read_only() {
+        if crate::vfs::is_path_live_ro(resolved) {
             return -30; // -EROFS
         }
         if (meta.mode & 0o222) == 0 {
@@ -245,6 +245,9 @@ pub fn sys_mknodat(dirfd: i64, path_addr: u64, mode: u64, _dev: u64) -> i64 {
         Err(e) => return e,
     };
     if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) {
+        return e;
+    }
+    if let Err(e) = crate::vfs::reject_live_ro(&resolved) {
         return e;
     }
     let perm = (apply_umask(mode) & 0o7777) as u16;
@@ -432,6 +435,7 @@ pub fn sys_utimensat(dirfd: i64, path_addr: u64, times_ptr: u64, flags: u64) -> 
         Err(e) => return e,
     };
     if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) { return e; }
+    if let Err(e) = crate::vfs::reject_live_ro(&resolved) { return e; }
     if crate::ext2::split_ext2_path(&resolved).is_some() {
         return crate::ext2::utimens(&resolved, atime, mtime).map_or_else(|e| e, |()| 0);
     }
@@ -449,6 +453,7 @@ pub fn sys_chown_at(dirfd: i64, path_addr: u64, uid: u32, gid: u32, flags: u64) 
         Err(e) => return e,
     };
     if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) { return e; }
+    if let Err(e) = crate::vfs::reject_live_ro(&resolved) { return e; }
     if crate::ext2::split_ext2_path(&resolved).is_some() {
         return crate::ext2::chown(&resolved, uid, gid).map_or_else(|e| e, |()| 0);
     }
@@ -460,6 +465,9 @@ pub fn sys_fchown(fd: u64, uid: u32, gid: u32) -> i64 {
         return -9; // -EBADF
     };
     if let Err(e) = super::sandbox::check_write_path_sandbox(&node.path) {
+        return e;
+    }
+    if let Err(e) = crate::vfs::reject_live_ro(&node.path) {
         return e;
     }
     if let Some(inode) = &node.ext2_inode {

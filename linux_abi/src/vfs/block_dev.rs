@@ -78,6 +78,47 @@ pub fn resolve_block_device(path: &str) -> Option<BlockDeviceId> {
     resolve_block_target(path).map(BlockTarget::device)
 }
 
+/// Returns `true` when `path` targets a Live RO internal mount (`/mnt/fat0`, `/mnt/nvme0`,
+/// read-only `/mnt/ext2`) or read-only physical block device.
+/// In-memory virtual pseudo-nodes overlaid inside a container chroot (`/dev/null`, `/dev/zero`,
+/// `/dev/urandom`, `/dev/tty`, `/dev/ptmx`, `/dev/pts/*`, writable `/proc/<pid>/*`) never touch
+/// physical storage and remain writable in Live RO mode.
+pub fn is_path_live_ro(path: &str) -> bool {
+    let norm = super::dir::normalize_path(path);
+    if super::ext2_io::is_any_virtual_char_dev(&norm)
+        || super::procfs_task::is_writable_proc_file(&norm)
+        || super::pty::is_ptmx_path(&norm)
+        || super::pty::is_active_pts_path(&norm)
+    {
+        return false;
+    }
+    if crate::fat32::read_only(&norm) {
+        return true;
+    }
+    if !ostd::boot::internal_rw()
+        && (norm == "/mnt/fat0"
+            || norm.starts_with("/mnt/fat0/")
+            || norm == "/mnt/nvme0"
+            || norm.starts_with("/mnt/nvme0/"))
+    {
+        return true;
+    }
+    if crate::ext2::split_ext2_path(&norm).is_some() && crate::ext2::is_read_only() {
+        return true;
+    }
+    resolve_block_device(&norm).is_some_and(|dev| ostd::storage::check_write(dev).is_err())
+}
+
+/// Rejects mutating operations against Live RO targets with `-EROFS (-30)` and emits audit telemetry.
+#[inline]
+pub fn reject_live_ro(path: &str) -> Result<(), i64> {
+    if is_path_live_ro(path) {
+        crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", -30);
+        return Err(-30);
+    }
+    Ok(())
+}
+
 /// Reads up to `dst.len()` bytes relative to the start of a whole block device or GPT partition.
 pub fn read_block_target_bytes(target: BlockTarget, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
     match target {
@@ -150,6 +191,10 @@ pub fn try_block_ioctl(path: &str, request: u64, arg: u64) -> Option<Result<u64,
             if let Err(e) = crate::syscall::sandbox::check_host_admin(kernel_objects::CAP_FS_WRITE) {
                 return Some(Err(e));
             }
+            if let Err(e) = ostd::storage::check_write(dev) {
+                crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", e);
+                return Some(Err(e));
+            }
             if ostd::storage::flush_device_cache(dev).is_err() {
                 return Some(Err(-5i64));
             }
@@ -178,6 +223,9 @@ pub fn try_unlocked_sock_or_block_rw(
     let Some(pnode) = super::get_process_node(slot, fd) else {
         return None;
     };
+    if len > 0 && ostd::mm::validate_user_range_bounds(user_buf_vaddr, len).is_err() {
+        return Some(-14); // -EFAULT
+    }
     let nonblock = (pnode.status_flags() & 0x800) != 0;
     let (sock_opt, unix_opt, block_opt) = (
         pnode.socket_id,
@@ -278,6 +326,14 @@ pub fn try_unlocked_sock_or_block_rw(
                     if n < chunk {
                         break;
                     }
+                }
+                Err("EROFS") => {
+                    crate::security_audit::record(
+                        crate::security_audit::Category::Isolation,
+                        "LIVE_RO",
+                        -30,
+                    );
+                    return Some(if done > 0 { done as isize } else { -30 });
                 }
                 Err(_) => return Some(if done > 0 { done as isize } else { -5 }),
             }

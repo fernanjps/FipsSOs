@@ -138,7 +138,19 @@ impl CapabilityVfs {
                 return Err(-9i64); // -EBADF (O_RDONLY)
             }
             crate::syscall::sandbox::check_host_admin(kernel_objects::CAP_FS_WRITE)?;
-            let n = super::block_dev::write_block_target_bytes(target, node.position() as u64, src).map_err(|_| -5i64)?;
+            let n = super::block_dev::write_block_target_bytes(target, node.position() as u64, src)
+                .map_err(|e| {
+                    if e == "EROFS" {
+                        crate::security_audit::record(
+                            crate::security_audit::Category::Isolation,
+                            "LIVE_RO",
+                            -30,
+                        );
+                        -30i64
+                    } else {
+                        -5i64
+                    }
+                })?;
             node.advance(n);
             return Ok(n);
         }

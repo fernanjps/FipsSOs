@@ -110,6 +110,9 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
     if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) {
         return e;
     }
+    if let Err(e) = crate::vfs::reject_live_ro(&node.path) {
+        return e;
+    }
     if node.flags & 3 == 0 {
         return -22; // -EINVAL: ftruncate needs a writable descriptor
     }
@@ -148,6 +151,9 @@ pub fn sys_truncate(path_user_addr: u64, length: i64) -> i64 {
     if let Err(e) = super::sandbox::check_write_path_sandbox(&resolved) {
         return e;
     }
+    if let Err(e) = crate::vfs::reject_live_ro(&resolved) {
+        return e;
+    }
     match GLOBAL_VFS.lock().truncate_path(&resolved, new_len) {
         Ok(()) => 0,
         Err(e) => e,
@@ -156,6 +162,9 @@ pub fn sys_truncate(path_user_addr: u64, length: i64) -> i64 {
 
 fn chmod_resolved(resolved: &str, mode: u64) -> i64 {
     if let Err(e) = super::sandbox::check_write_path_sandbox(resolved) {
+        return e;
+    }
+    if let Err(e) = crate::vfs::reject_live_ro(resolved) {
         return e;
     }
     if crate::vfs::unix_sock::set_bound_path_mode(resolved, (mode & 0o7777) as u16) {
@@ -191,6 +200,9 @@ pub fn sys_fchmod(fd: u64, mode: u64) -> i64 {
         return -9; // -EBADF
     };
     if let Err(e) = super::sandbox::check_write_path_sandbox(&node.path) {
+        return e;
+    }
+    if let Err(e) = crate::vfs::reject_live_ro(&node.path) {
         return e;
     }
     if let Some(inode) = &node.ext2_inode {

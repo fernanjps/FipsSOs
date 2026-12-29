@@ -3,10 +3,55 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const PIPE_CAPACITY: usize = 16384;
+const PIPE_PAGE_SIZE: usize = 4096;
+const PIPE_PAGES: usize = PIPE_CAPACITY / PIPE_PAGE_SIZE;
+
+#[cfg(not(test))]
+struct PipePage(ostd::mm::VmFrame);
+
+#[cfg(not(test))]
+impl PipePage {
+    fn allocate() -> Option<Self> {
+        ostd::mm::VmFrame::allocate().ok().map(Self)
+    }
+
+    fn write_at(&mut self, offset: usize, src: &[u8]) {
+        let _ = self.0.write_bytes(offset, src);
+    }
+
+    fn read_at(&self, offset: usize, dst: &mut [u8]) {
+        let _ = self.0.read_bytes(offset, dst);
+    }
+}
+
+#[cfg(test)]
+struct PipePage(alloc::vec::Vec<u8>);
+
+#[cfg(test)]
+impl PipePage {
+    fn allocate() -> Option<Self> {
+        let mut buf = alloc::vec::Vec::new();
+        buf.try_reserve_exact(PIPE_PAGE_SIZE).ok()?;
+        buf.resize(PIPE_PAGE_SIZE, 0);
+        Some(Self(buf))
+    }
+
+    fn write_at(&mut self, offset: usize, src: &[u8]) {
+        self.0[offset..offset + src.len()].copy_from_slice(src);
+    }
+
+    fn read_at(&self, offset: usize, dst: &mut [u8]) {
+        dst.copy_from_slice(&self.0[offset..offset + dst.len()]);
+    }
+}
 
 /// Circular memory buffer representing an anonymous POSIX pipe between processes.
+///
+/// Backed by lazily allocated 4 KiB physical `VmFrame`s (up to `PIPE_CAPACITY`) instead of an
+/// eager kernel-heap `Vec`, preventing unprivileged `pipe()` floods from permanently expanding
+/// the kernel heap and ensuring all frames return immediately on drain/close (`UsedFr delta = +0`).
 pub struct KernelPipe {
-    pub buffer: alloc::vec::Vec<u8>,
+    pages: [Option<PipePage>; PIPE_PAGES],
     pub read_pos: usize,
     pub write_pos: usize,
     pub count: usize,
@@ -19,7 +64,7 @@ pub struct KernelPipe {
 impl KernelPipe {
     pub fn new() -> Self {
         Self {
-            buffer: alloc::vec![0u8; PIPE_CAPACITY],
+            pages: [None, None, None, None],
             read_pos: 0,
             write_pos: 0,
             count: 0,
@@ -30,42 +75,79 @@ impl KernelPipe {
         }
     }
 
+    #[cfg(test)]
+    pub fn allocated_pages(&self) -> usize {
+        self.pages.iter().filter(|p| p.is_some()).count()
+    }
+
     pub fn write(&mut self, src: &[u8]) -> Result<usize, i64> {
         if self.readers_count == 0 {
             return Err(-32); // -EPIPE
         }
-        let cap = self.buffer.len();
-        let space = cap.saturating_sub(self.count);
-        if space == 0 {
+        let space = PIPE_CAPACITY.saturating_sub(self.count);
+        if space == 0 || src.is_empty() {
             return Ok(0);
         }
         let to_write = src.len().min(space);
-        for &b in &src[..to_write] {
-            self.buffer[self.write_pos] = b;
-            self.write_pos = (self.write_pos + 1) % cap;
+        let mut written = 0usize;
+        while written < to_write {
+            let page_idx = self.write_pos / PIPE_PAGE_SIZE;
+            let page_off = self.write_pos % PIPE_PAGE_SIZE;
+            let chunk = (PIPE_PAGE_SIZE - page_off).min(to_write - written);
+            if self.pages[page_idx].is_none() {
+                match PipePage::allocate() {
+                    Some(page) => self.pages[page_idx] = Some(page),
+                    None => {
+                        if written > 0 {
+                            break;
+                        }
+                        return Err(-12); // -ENOMEM
+                    }
+                }
+            }
+            if let Some(ref mut page) = self.pages[page_idx] {
+                page.write_at(page_off, &src[written..written + chunk]);
+            }
+            self.write_pos = (self.write_pos + chunk) % PIPE_CAPACITY;
+            written += chunk;
         }
-        self.count += to_write;
-        if to_write > 0 {
+        self.count += written;
+        if written > 0 {
             self.rx_epoch.fetch_add(1, Ordering::Release);
         }
-        Ok(to_write)
+        Ok(written)
     }
 
     pub fn read(&mut self, dst: &mut [u8]) -> usize {
-        if self.count == 0 {
+        if self.count == 0 || dst.is_empty() {
             return 0;
         }
-        let cap = self.buffer.len();
         let to_read = dst.len().min(self.count);
-        for byte in &mut dst[..to_read] {
-            *byte = self.buffer[self.read_pos];
-            self.read_pos = (self.read_pos + 1) % cap;
+        let mut done = 0usize;
+        while done < to_read {
+            let page_idx = self.read_pos / PIPE_PAGE_SIZE;
+            let page_off = self.read_pos % PIPE_PAGE_SIZE;
+            let chunk = (PIPE_PAGE_SIZE - page_off).min(to_read - done);
+            if let Some(ref page) = self.pages[page_idx] {
+                page.read_at(page_off, &mut dst[done..done + chunk]);
+            } else {
+                dst[done..done + chunk].fill(0);
+            }
+            self.read_pos = (self.read_pos + chunk) % PIPE_CAPACITY;
+            done += chunk;
         }
-        self.count -= to_read;
-        if to_read > 0 {
+        self.count -= done;
+        if self.count == 0 {
+            self.read_pos = 0;
+            self.write_pos = 0;
+            for slot in &mut self.pages[1..] {
+                *slot = None;
+            }
+        }
+        if done > 0 {
             self.tx_epoch.fetch_add(1, Ordering::Release);
         }
-        to_read
+        done
     }
 
     pub fn on_end_closed(&mut self, is_write: bool) {
@@ -79,6 +161,14 @@ impl KernelPipe {
             if self.readers_count == 0 {
                 self.tx_epoch.fetch_add(1, Ordering::Release);
             }
+        }
+        if self.readers_count == 0 && self.writers_count == 0 {
+            for slot in &mut self.pages {
+                *slot = None;
+            }
+            self.count = 0;
+            self.read_pos = 0;
+            self.write_pos = 0;
         }
     }
 

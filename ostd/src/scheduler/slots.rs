@@ -380,6 +380,20 @@ pub fn slot_name_bytes(slot: u64) -> ([u8; 32], usize) {
     (entry.name, len)
 }
 
+/// Non-blocking `try_lock` variant of `slot_name_bytes` safe to call from crash/audit sinks.
+pub fn try_slot_name_bytes(slot: u64) -> ([u8; 32], usize) {
+    let idx = slot as usize;
+    if idx >= MAX_PROCESSES {
+        return ([0u8; 32], 0);
+    }
+    let Some(table) = SCHEDULER_LOCK.try_lock() else {
+        return ([0u8; 32], 0);
+    };
+    let entry = &table[idx];
+    let len = (entry.name_len as usize).min(entry.name.len());
+    (entry.name, len)
+}
+
 /// Returns accumulated scheduler CPU ticks for `slot` (used by `getrusage`).
 pub fn slot_cpu_ticks(slot: u64) -> u64 {
     let idx = slot as usize;

@@ -249,6 +249,13 @@ pub fn sys_rt_sigreturn(frame: &TrapFrame) -> SyscallAction {
             crate::security_audit::record(crate::security_audit::Category::SigreturnAbi, "REJECT", errno);
             // The restorer has no valid continuation on a malformed signal frame.
             let slot = ostd::scheduler::active_slot();
+            ostd::audit::emit_slot_crash_once(
+                slot,
+                ostd::scheduler::active_pid(),
+                11,
+                errno,
+                "SIGRETURN_REJECT",
+            );
             ostd::scheduler::terminate_thread_group_peers(ostd::scheduler::active_pid(), slot, 11);
             ostd::scheduler::force_fatal_signal(slot, 11);
             SyscallAction::Continue(0)

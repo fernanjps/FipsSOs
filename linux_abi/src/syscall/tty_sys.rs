@@ -61,6 +61,9 @@ pub fn console_termios_snapshot() -> [u8; 36] {
 pub fn try_pty_read(proc_node: &Option<VfsDeviceNode>, user_buf_vaddr: u64, len: usize) -> Option<isize> {
     let node = proc_node.as_ref()?;
     let ep = node.pty?;
+    if len > 0 && ostd::mm::validate_user_range_bounds(user_buf_vaddr, len).is_err() {
+        return Some(-14); // -EFAULT
+    }
     let max_len = len.min(4096);
     if validate_user_buffer(user_buf_vaddr, max_len, true).is_err() {
         return Some(-14); // -EFAULT
@@ -90,6 +93,9 @@ pub fn try_pty_read(proc_node: &Option<VfsDeviceNode>, user_buf_vaddr: u64, len:
 pub fn try_pty_write(proc_node: &Option<VfsDeviceNode>, user_buf_vaddr: u64, len: usize) -> Option<isize> {
     let node = proc_node.as_ref()?;
     let ep = node.pty?;
+    if len > 0 && ostd::mm::validate_user_range_bounds(user_buf_vaddr, len).is_err() {
+        return Some(-14); // -EFAULT
+    }
     let mut written = 0usize;
     let mut kbuf = [0u8; 512];
     while written < len {

@@ -87,6 +87,7 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
         mark_slot_reclaimed_external(slot);
     }
     reset_slot_ticks(slot);
+    crate::audit::clear_slot_crash_flag(slot);
     scheduler::sleep::clear_poll_retry(slot);
     scheduler::signals::clear_slot_sig_actions(slot);
     if (slot as usize) < MAX_PROCESSES {

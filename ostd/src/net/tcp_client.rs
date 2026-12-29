@@ -196,6 +196,24 @@ pub(super) fn generate_isn(
 
 pub(super) static TCP_REGISTRY: SpinLock<BTreeMap<u64, TcpConnection>> =
     SpinLock::new(BTreeMap::new());
+
+/// Checks whether `(src_ip, src_port) -> (dst_ip, dst_port)` belongs to a live TCP socket.
+#[cfg(not(test))]
+pub(super) fn has_established_tuple(
+    src_ip: [u8; 4],
+    src_port: u16,
+    dst_ip: [u8; 4],
+    dst_port: u16,
+) -> bool {
+    let reg = TCP_REGISTRY.lock();
+    reg.values().any(|c| {
+        c.state != TcpState::Closed
+            && c.remote_ip == src_ip
+            && c.remote_port == src_port
+            && c.local_ip == dst_ip
+            && c.local_port == dst_port
+    })
+}
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) const EPHEMERAL_START: u16 = 49152;
 pub(super) const EPHEMERAL_END: u16 = 65000;

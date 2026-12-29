@@ -60,6 +60,7 @@ pub const PATH_PROC_NET_DEV: &str = "/proc/net/dev";
 pub const PATH_PROC_NET_ARP: &str = "/proc/net/arp";
 pub const PATH_PROC_DMESG: &str = "/proc/dmesg";
 pub const PATH_PROC_SECURITY: &str = "/proc/fipsos/security";
+pub const PATH_PROC_CRASHES: &str = "/proc/fipsos/crashes";
 pub const PATH_PROC_PERF: &str = "/proc/perf";
 pub const PATH_PROC_SELF_MOUNTS: &str = "/proc/self/mounts";
 pub const PATH_DEV_SDA: &str = "/dev/sda";

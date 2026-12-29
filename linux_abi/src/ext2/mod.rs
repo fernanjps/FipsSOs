@@ -235,6 +235,7 @@ pub fn write_file_with_mode(
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
     if fs.read_only {
+        crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", -30);
         return Err(-30); // -EROFS
     }
 

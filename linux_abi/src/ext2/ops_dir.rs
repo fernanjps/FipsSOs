@@ -20,13 +20,23 @@ use super::superblock::{
 };
 use super::{split_ext2_path, split_parent_leaf, walk_ino, EXT2_FS};
 
+#[inline]
+fn require_writable(fs: &Ext2Fs) -> Result<(), i64> {
+    if fs.read_only {
+        crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", -30);
+        return Err(-30); // -EROFS
+    }
+    Ok(())
+}
+
 pub fn mkdir(vfs_path: &str, mode: u16) -> Result<(), i64> {
     let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
     if walk_ino(fs, rel).is_ok() {
-        return Err(-17); // -EEXIST
+        return Err(-17); // -EEXIST (POSIX: existing dir precedes -EROFS so `mkdir -p` works on RO rootfs)
     }
+    require_writable(fs)?;
     let (parent_ino, name) = split_parent_leaf(fs, rel)?;
     let new_ino = alloc_inode(fs, true)?;
     let perm = if mode == 0 { 0o755 } else { mode & 0o777 };
@@ -57,6 +67,7 @@ pub fn rmdir(vfs_path: &str) -> Result<(), i64> {
     let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
+    require_writable(fs)?;
     let (parent_ino, name) = split_parent_leaf(fs, rel)?;
     let dir_ino = walk_ino(fs, rel)?;
     let mut dir_node = read_inode(fs, dir_ino)?;
@@ -78,6 +89,7 @@ pub fn unlink(vfs_path: &str) -> Result<(), i64> {
     let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
+    require_writable(fs)?;
     let (parent_ino, name) = split_parent_leaf(fs, rel)?;
     let target_ino = dir_lookup(fs, parent_ino, &name)?.ok_or(-2i64)?.0;
     let mut target = read_inode(fs, target_ino)?;
@@ -94,6 +106,7 @@ pub fn link(old_vfs_path: &str, new_vfs_path: &str) -> Result<(), i64> {
     let new_rel = split_ext2_path(new_vfs_path).ok_or(-18i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
+    require_writable(fs)?;
     if walk_ino(fs, new_rel).is_ok() {
         return Err(-17); // -EEXIST
     }
@@ -121,6 +134,7 @@ pub fn symlink(target_str: &str, link_vfs_path: &str) -> Result<(), i64> {
     let rel = split_ext2_path(link_vfs_path).ok_or(-18i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
+    require_writable(fs)?;
     if walk_ino(fs, rel).is_ok() {
         return Err(-17);
     }
@@ -186,9 +200,7 @@ pub fn rename(old_vfs_path: &str, new_vfs_path: &str) -> Result<(), i64> {
     let new_rel = split_ext2_path(new_vfs_path).ok_or(-18i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
-    if fs.read_only {
-        return Err(-30);
-    }
+    require_writable(fs)?;
     let (old_parent, old_name) = split_parent_leaf(fs, old_rel)?;
     let (new_parent, new_name) = split_parent_leaf(fs, new_rel)?;
     let (ino, _) = dir_lookup(fs, old_parent, &old_name)?.ok_or(-2i64)?;
@@ -277,6 +289,7 @@ pub fn chmod(vfs_path: &str, mode: u16) -> Result<(), i64> {
     let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
+    require_writable(fs)?;
     let ino = walk_ino(fs, rel)?;
     let mut node = read_inode(fs, ino)?;
     let ftype = node.i_mode & super::superblock::EXT2_S_IFMT;
@@ -289,6 +302,7 @@ pub fn chown(vfs_path: &str, uid: u32, gid: u32) -> Result<(), i64> {
     let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
+    require_writable(fs)?;
     let ino = walk_ino(fs, rel)?;
     if uid == u32::MAX && gid == u32::MAX {
         return Ok(());
@@ -308,6 +322,7 @@ pub fn utimens(vfs_path: &str, atime: Option<u32>, mtime: Option<u32>) -> Result
     let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
+    require_writable(fs)?;
     let ino = walk_ino(fs, rel)?;
     if atime.is_none() && mtime.is_none() {
         return Ok(());
@@ -327,9 +342,7 @@ pub fn mknod(vfs_path: &str, full_mode: u16) -> Result<(), i64> {
     let rel = split_ext2_path(vfs_path).ok_or(-2i64)?;
     let mut guard = EXT2_FS.lock();
     let fs = guard.as_mut().ok_or(-19i64)?;
-    if fs.read_only {
-        return Err(-30); // -EROFS
-    }
+    require_writable(fs)?;
     if walk_ino(fs, rel).is_ok() {
         return Err(-17); // -EEXIST
     }

@@ -229,6 +229,15 @@ pub fn sys_clone(
     {
         return SyscallAction::Continue((-22i64) as u64); // -EINVAL
     }
+    const NON_USER_NS: u64 =
+        crate::seccomp::ns::CLONE_SUPPORTED_NS_MASK & !crate::seccomp::ns::CLONE_NEWUSER;
+    if (flags & NON_USER_NS) != 0
+        && !has_newuser
+        && !crate::seccomp::ns::has_linux_cap(ostd::scheduler::active_slot(), 21 /* CAP_SYS_ADMIN */)
+    {
+        crate::security_audit::record(crate::security_audit::Category::Isolation, "CLONE_NS", -1);
+        return SyscallAction::Continue((-1i64) as u64); // -EPERM
+    }
     if let Err(e) = super::sandbox::check_spawn_sandbox() {
         return SyscallAction::Continue(e as u64);
     }
@@ -471,9 +480,11 @@ pub fn sync_all_filesystems() -> i64 {
 
 /// Linux `sys_reboot` (169) implementation supporting ACPI S5 shutdown and hardware reset.
 pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64, _arg: u64) -> i64 {
-    if super::sandbox::check_cap(ostd::scheduler::CAP_SYS_BOOT).is_err()
-        || crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0
+    let slot = ostd::scheduler::active_slot();
+    if super::sandbox::check_host_admin(ostd::scheduler::CAP_SYS_BOOT).is_err()
+        || !crate::seccomp::ns::has_linux_cap(slot, 22 /* CAP_SYS_BOOT */)
     {
+        crate::security_audit::record(crate::security_audit::Category::Isolation, "REBOOT", -1);
         return -1; // EPERM
     }
     if magic1 as u32 != 0xFEE1_DEAD

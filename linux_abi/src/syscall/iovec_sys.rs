@@ -22,6 +22,15 @@ fn read_iovec_entry(iov_ptr: u64, idx: u64) -> Result<(u64, u64), i64> {
     Ok((base, len))
 }
 
+#[inline]
+fn check_iov_bounds(base: u64, len: u64) -> Result<(), i64> {
+    if len == 0 {
+        return Ok(());
+    }
+    let len_usize = usize::try_from(len).map_err(|_| -14i64)?;
+    ostd::mm::validate_user_range_bounds(base, len_usize).map_err(|_| -14i64)
+}
+
 /// Linux `sys_readv` (syscall 19): scatter-gather read across `iovcnt` `struct iovec` entries.
 pub fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
     if iovcnt == 0 {
@@ -42,6 +51,9 @@ pub fn sys_readv(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         };
         if len == 0 {
             continue;
+        }
+        if let Err(e) = check_iov_bounds(base, len) {
+            return if total > 0 { total } else { e };
         }
         let max_rem = (i64::MAX - total) as u64;
         if max_rem == 0 {
@@ -84,6 +96,9 @@ pub fn sys_writev(fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         };
         if len == 0 {
             continue;
+        }
+        if let Err(e) = check_iov_bounds(base, len) {
+            return if total > 0 { total } else { e };
         }
         let max_rem = (i64::MAX - total) as u64;
         if max_rem == 0 {
@@ -137,6 +152,9 @@ pub fn sys_preadv(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64) ->
         if len == 0 {
             continue;
         }
+        if let Err(e) = check_iov_bounds(base, len) {
+            return if total > 0 { total } else { e };
+        }
         let max_rem = (i64::MAX - total) as u64;
         if max_rem == 0 {
             break;
@@ -179,6 +197,9 @@ pub fn sys_pwritev(fd: u64, iov_ptr: u64, iovcnt: u64, pos_l: u64, pos_h: u64) -
         };
         if len == 0 {
             continue;
+        }
+        if let Err(e) = check_iov_bounds(base, len) {
+            return if total > 0 { total } else { e };
         }
         let max_rem = (i64::MAX - total) as u64;
         if max_rem == 0 {

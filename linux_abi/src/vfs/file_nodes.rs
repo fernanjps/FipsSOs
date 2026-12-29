@@ -47,6 +47,7 @@ pub(crate) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) ->
             return Ok(());
         }
         crate::container::uncharge_extra_cgroup_pages(planned_delta);
+        crate::security_audit::record(crate::security_audit::Category::MemoryAbi, "OOM_LIMIT", -12);
         return Err(-12i64);
     }
     if exact_delta > 0 {
@@ -59,6 +60,7 @@ pub(crate) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) ->
             if exact_delta > 0 {
                 crate::container::uncharge_extra_cgroup_pages(exact_delta);
             }
+            crate::security_audit::record(crate::security_audit::Category::MemoryAbi, "OOM_LIMIT", -12);
             return Err(-12i64);
         }
     }

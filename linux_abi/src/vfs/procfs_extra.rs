@@ -127,6 +127,8 @@ pub(super) fn dynamic_sysfs_text(path: &str) -> Result<Option<String>, i64> {
         Ok(Some(ostd::dmesg::snapshot_text()))
     } else if path == PATH_PROC_SECURITY {
         Ok(Some(crate::security_audit::report()))
+    } else if path == PATH_PROC_CRASHES {
+        Ok(Some(crate::security_audit::crashes_report()))
     } else if path == PATH_PROC_PERF {
         Ok(Some(crate::syscall::perf_sys::build_proc_perf_text()))
     } else if path == PATH_PROC_CPUINFO {

@@ -67,6 +67,8 @@ fn rename_entry(vfs: &mut CapabilityVfs, old_phys: &str, new_phys: &str) -> Resu
     let old_p = normalize_path(old_phys);
     let new_p = normalize_path(new_phys);
 
+    super::block_dev::reject_live_ro(&old_p)?;
+    super::block_dev::reject_live_ro(&new_p)?;
     let old_ext2 = crate::ext2::split_ext2_path(&old_p).is_some();
     let new_ext2 = crate::ext2::split_ext2_path(&new_p).is_some();
     if old_ext2 && new_ext2 {

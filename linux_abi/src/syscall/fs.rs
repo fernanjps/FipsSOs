@@ -3,7 +3,7 @@
 //! POSIX descriptor I/O (`sys_read`, `sys_write`, `sys_lseek`) over per-process FD tables.
 
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
-use ostd::mm::validate_user_buffer;
+use ostd::mm::{validate_user_buffer, validate_user_range_bounds};
 
 use crate::vfs::{get_process_node, update_process_node};
 use super::GLOBAL_VFS;
@@ -23,6 +23,9 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     };
     if let Err(e) = super::sandbox::check_read_fd_sandbox(&node) {
         return e as isize;
+    }
+    if len > 0 && validate_user_range_bounds(user_buf_vaddr, len).is_err() {
+        return -14; // -EFAULT
     }
     if let Some(event) = &node.eventfd {
         return event.read(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);
@@ -145,6 +148,9 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
     };
     if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) {
         return e as isize;
+    }
+    if len > 0 && validate_user_range_bounds(user_buf_vaddr, len).is_err() {
+        return -14; // -EFAULT
     }
     if let Some(event) = &node.eventfd {
         return event.write(user_buf_vaddr, len, node.status_flags() & 0x800 != 0);

@@ -9,7 +9,7 @@
 
 use alloc::vec::Vec;
 use ostd::arch::syscall::{read_user_bytes, write_user_bytes};
-use ostd::mm::validate_user_buffer;
+use ostd::mm::{validate_user_buffer, validate_user_range_bounds};
 
 use super::net_sys::{read_ipv4_sockaddr, read_unix_sockaddr};
 use super::unix_cmsg::{
@@ -227,6 +227,11 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
+    for &(base, len) in &iovs {
+        if len > 0 && validate_user_range_bounds(base, len).is_err() {
+            return -14; // -EFAULT
+        }
+    }
     let total_len = match super::msg_size::send_len(&iovs, packet_limit(backend)) {
         Ok(n) => n,
         Err(e) => return e,
@@ -294,7 +299,10 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
     let limit = packet_limit(backend).unwrap_or(super::msg_size::MAX_MSG_TOTAL);
     let mut total_cap = 0usize;
     for &(base, len) in &iovs {
-        if total_cap == limit { break; }
+        if len > 0 && validate_user_range_bounds(base, len).is_err() {
+            return -14; // -EFAULT
+        }
+        if total_cap == limit { continue; }
         let len = len.min(limit - total_cap);
         if len > 0 {
             if validate_user_buffer(base, len, true).is_err() {
@@ -307,8 +315,11 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         return -14;
     }
     if hdr.control_ptr != 0 && hdr.controllen > 0 {
+        let Ok(check_len) = usize::try_from(hdr.controllen) else { return -14; };
+        if validate_user_range_bounds(hdr.control_ptr, check_len).is_err() {
+            return -14; // -EFAULT
+        }
         if hdr.controllen > super::unix_cmsg::MAX_CONTROL_BYTES as u64 { return -22; }
-        let check_len = hdr.controllen as usize;
         if validate_user_buffer(hdr.control_ptr, check_len, true).is_err() {
             return -14; // -EFAULT before consuming message/FDs
         }

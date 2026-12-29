@@ -223,7 +223,10 @@ pub fn sys_sched_setaffinity(pid: i64, cpusetsize: usize, mask_ptr: u64) -> i64 
     if pid < 0 || cpusetsize == 0 {
         return -22;
     }
-    if mask_ptr == 0 || validate_user_buffer(mask_ptr, cpusetsize.min(128), false).is_err() {
+    if mask_ptr == 0
+        || ostd::mm::validate_user_range_bounds(mask_ptr, cpusetsize).is_err()
+        || validate_user_buffer(mask_ptr, cpusetsize.min(128), false).is_err()
+    {
         return -14;
     }
     0
@@ -316,7 +319,10 @@ pub fn sys_prctl_ext(option: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) ->
             let mut len = 0usize;
             while len < 15 {
                 let mut b = [0u8; 1];
-                if read_user_bytes(arg2 + (len as u64), &mut b).is_err() {
+                let Some(byte_addr) = arg2.checked_add(len as u64) else {
+                    return -14;
+                };
+                if read_user_bytes(byte_addr, &mut b).is_err() {
                     return -14;
                 }
                 if b[0] == 0 {

@@ -130,12 +130,29 @@ pub(crate) fn from_kernel(event: ostd::audit::Event, code: i64) {
         UserNx => (MemoryAbi, "NX"),
         UserWrite => (MemoryAbi, "READ_ONLY"),
         UserPageFault => (MemoryAbi, "PAGE_FAULT"),
+        LiveRoBlock => (Isolation, "LIVE_RO"),
         RuleDrop => (Firewall, "RULE_DROP"),
         ClosedPort => (Firewall, "CLOSED_PORT"),
         AutoBan => (Firewall, "AUTO_BAN"),
         RateDrop => (Firewall, "RATE_DROP"),
     };
     record(category, action, code);
+}
+
+#[cfg(not(test))]
+pub(crate) fn record_crash_from_kernel(
+    slot: u64,
+    pid: u64,
+    sig: u8,
+    code: i64,
+    cause: &'static str,
+) {
+    crate::security_audit_crashes::record_from_kernel(slot, pid, sig, code, cause);
+}
+
+#[cfg(not(test))]
+pub(crate) fn crashes_report() -> alloc::string::String {
+    crate::security_audit_crashes::report_text()
 }
 
 #[cfg(not(test))]
@@ -148,19 +165,25 @@ pub(crate) fn report() -> alloc::string::String {
     use core::fmt::Write;
     // Copy the tail and release HISTORY before touching other subsystems or allocating.
     let tail = { HISTORY.lock().tail::<RECENT>() };
+    let crashes = crate::security_audit_crashes::snapshot_recent();
     let fw = ostd::net::firewall::snapshot();
+    let live_ro = !ostd::boot::internal_rw();
+    let fw_def = if fw.default_allow { "ALLOW" } else { "DENY" };
     let (installs, tsync, traps, errnos, kills, rejects) = crate::seccomp::telemetry_counts();
     let mut out = alloc::format!("{{\n  \"seq\":{},\"capacity\":{CAPACITY},\n  \"categories\":{{", tail.seq);
     for (idx, name) in NAMES.iter().enumerate() {
         if idx > 0 { out.push(','); }
         let _ = write!(out, "\"{name}\":{}", tail.counts[idx]);
     }
-    let _ = write!(out, "}},\n  \"firewall\":{{\"rules\":{},\"drops\":{},\"auto_bans\":{},\
+    let _ = write!(out, "}},\n  \"policy\":{{\"live_ro\":{live_ro},\"wx_strict\":true,\"fw_default\":\"{fw_def}\"}},\n  \
+        \"firewall\":{{\"rules\":{},\"drops\":{},\"auto_bans\":{},\
         \"rate_drops\":{},\"active_bans\":{},\"threshold\":{},\"window_ticks\":{},\"ban_ticks\":{}}},\n  \
         \"seccomp\":{{\"installs\":{installs},\"tsync\":{tsync},\"traps\":{traps},\
-        \"errnos\":{errnos},\"kills\":{kills},\"verifier_rejects\":{rejects}}},\n  \"events\":[",
+        \"errnos\":{errnos},\"kills\":{kills},\"verifier_rejects\":{rejects}}},\n  \"crashes\":",
         fw.rule_count, fw.rx_dropped, fw.auto_bans, fw.rate_drops, fw.active_bans,
         fw.threshold, fw.window_ticks, fw.ban_ticks);
+    let _ = crashes.write_json(&mut out);
+    out.push_str(",\n  \"events\":[");
     let _ = tail.write_events(&mut out);
     out.push_str("\n  ]\n}\n");
     out

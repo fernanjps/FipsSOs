@@ -23,11 +23,17 @@ pub fn sys_getcwd(buf_addr: u64, size: usize) -> i64 {
     let root = crate::vfs::get_process_root(slot);
     let cwd = crate::container::virtual_cwd(&root, &get_cwd());
     let bytes = cwd.as_bytes();
+    if size > 0 && ostd::mm::validate_user_range_bounds(buf_addr, size).is_err() {
+        return -14; // -EFAULT
+    }
     if size < bytes.len() + 1 {
         return -34; // -ERANGE
     }
+    let Some(nul_addr) = buf_addr.checked_add(bytes.len() as u64) else {
+        return -14;
+    };
     if write_user_bytes(buf_addr, bytes).is_err()
-        || write_user_bytes(buf_addr + (bytes.len() as u64), &[0u8]).is_err()
+        || write_user_bytes(nul_addr, &[0u8]).is_err()
     {
         return -14; // -EFAULT
     }

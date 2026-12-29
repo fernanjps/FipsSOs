@@ -215,6 +215,7 @@ impl CapabilityVfs {
             PATH_PROC_NET_ARP,
             PATH_PROC_PERF,
             PATH_PROC_SECURITY,
+            PATH_PROC_CRASHES,
         ];
         for &path in lazy_nodes {
             self.register_file(String::from(path), kernel_objects::HandleId::null(), 0, false);

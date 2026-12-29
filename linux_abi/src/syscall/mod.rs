@@ -246,6 +246,7 @@ fn drain_layer12_deferred_reap() {
 /// Initializes the capability VFS and registers the Linux `x86_64` syscall dispatcher with `ostd`.
 pub fn init() {
     ostd::audit::register(crate::security_audit::from_kernel);
+    ostd::audit::register_crash(crate::security_audit::record_crash_from_kernel);
     GLOBAL_VFS.lock().mount_default_nodes();
     ostd::mm::register_cow_cgroup_charge_hook(crate::container_cgroup::cow_cgroup_charge_hook);
     ostd::scheduler::reap::register_deferred_reap_hook(drain_layer12_deferred_reap);

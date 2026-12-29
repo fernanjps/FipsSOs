@@ -398,6 +398,11 @@ pub fn sys_chroot(path_addr: u64) -> i64 {
 
 /// Linux `sys_sethostname` (170): sets per-process UTS namespace hostname inherited across fork/exec.
 pub fn sys_sethostname(name_addr: u64, len: usize) -> i64 {
+    let slot = ostd::scheduler::active_slot();
+    if !crate::seccomp::ns::has_linux_cap(slot, 21 /* CAP_SYS_ADMIN */) {
+        crate::security_audit::record(crate::security_audit::Category::Isolation, "SETHOSTNAME", -1);
+        return -1; // -EPERM
+    }
     if len == 0 || len > 63 || name_addr == 0 {
         return -22; // -EINVAL
     }
@@ -412,10 +417,9 @@ pub fn sys_sethostname(name_addr: u64, len: usize) -> i64 {
     if s.is_empty() {
         return -22;
     }
-    let slot = ostd::scheduler::active_slot();
     set_process_hostname(slot, String::from(s));
     let cid = get_process_container_id(slot);
-    if cid != 0 {
+    if cid != 0 && !crate::seccomp::ns::in_user_namespace(slot) {
         let mut reg = CONTAINERS.lock();
         if let Some(c) = reg.slots.iter_mut().find(|c| c.active && c.id == cid) {
             c.hostname = String::from(s);

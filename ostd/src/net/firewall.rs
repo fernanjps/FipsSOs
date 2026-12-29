@@ -405,10 +405,52 @@ pub fn evaluate_ipv4_rx_flow(
     evaluate_packet(ip_proto, src_ip, dst_ip, src_port, dst_port, false)
 }
 
+#[cfg(not(test))]
+#[inline]
+fn is_infra_peer(src_ip: [u8; 4]) -> bool {
+    let cfg = super::config::current_config();
+    src_ip != [0; 4] && (src_ip == cfg.gateway || src_ip == cfg.dns || src_ip == cfg.dns2)
+}
+
+#[cfg(test)]
+#[inline]
+fn is_infra_peer(_src_ip: [u8; 4]) -> bool {
+    false
+}
+
+/// Evaluates an inbound TCP segment, preserving active sockets across `conntrack` rollover and
+/// avoiding spurious `AutoBan` on late non-SYN teardown packets from the gateway/DNS peers.
+#[cfg(not(test))]
+pub(super) fn evaluate_tcp_packet(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    closed: bool,
+    is_syn_only: bool,
+) -> bool {
+    evaluate_packet_inner(
+        IPPROTO_TCP,
+        src_ip,
+        dst_ip,
+        Some(src_port),
+        Some(dst_port),
+        closed,
+        !is_syn_only,
+    )
+}
+
 /// Only wire dispatch knows whether a SYN or a UDP datagram targets a closed port.
 pub(super) fn evaluate_packet(
     ip_proto: u8, src_ip: [u8; 4], dst_ip: [u8; 4], src_port: Option<u16>,
     dst_port: Option<u16>, closed: bool,
+) -> bool {
+    evaluate_packet_inner(ip_proto, src_ip, dst_ip, src_port, dst_port, closed, false)
+}
+
+fn evaluate_packet_inner(
+    ip_proto: u8, src_ip: [u8; 4], dst_ip: [u8; 4], src_port: Option<u16>,
+    dst_port: Option<u16>, closed: bool, tcp_non_syn: bool,
 ) -> bool {
     let explicit = {
         let mut table = FW_TABLE.lock();
@@ -441,6 +483,15 @@ pub(super) fn evaluate_packet(
                     FW_CONNTRACK_HITS.fetch_add(1, Ordering::Relaxed);
                     return record_rx(true);
                 }
+                #[cfg(not(test))]
+                if tcp_non_syn && super::tcp_client::has_established_tuple(src_ip, src, dst_ip, dst) {
+                    FW_CONNTRACK_HITS.fetch_add(1, Ordering::Relaxed);
+                    return record_rx(true);
+                }
+            }
+            if tcp_non_syn && !allowed && is_infra_peer(src_ip) {
+                // Late ACK/FIN/RST from gateway/DNS after conntrack expiry: drop without AutoBan.
+                return record_rx(false);
             }
         }
     } else if ip_proto == IPPROTO_UDP && explicit.is_none() {

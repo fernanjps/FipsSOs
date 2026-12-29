@@ -21,6 +21,22 @@ const PTE_NX_BIT: u64 = 1 << 63;
 
 static TRAMPOLINE_LOCK: IoMutex<()> = IoMutex::new(());
 
+/// Validates that `[user_vaddr, user_vaddr + len)` lies entirely within canonical
+/// Lower-Half User Space without `u64` wrap-around (even before chunked/clamped I/O).
+#[inline]
+pub fn validate_user_range_bounds(user_vaddr: VirtAddr, len: usize) -> Result<(), &'static str> {
+    if len == 0 {
+        return Ok(());
+    }
+    let end = user_vaddr
+        .checked_add(len as u64)
+        .ok_or("Overflow en rango de direccion de usuario")?;
+    if user_vaddr < USER_SPACE_LOW_BASE || end > USER_SPACE_MAX_VADDR {
+        return Err("Direccion fuera del espacio Lower-Half de usuario");
+    }
+    Ok(())
+}
+
 /// Validates whether `[user_vaddr, user_vaddr + len)` lies entirely within readable (and, if
 /// `require_write`, writable) mapped Lower-Half User Space regions of the active `CR3`.
 pub fn validate_user_buffer(
@@ -31,13 +47,8 @@ pub fn validate_user_buffer(
     if len == 0 {
         return Ok(());
     }
-    let end = user_vaddr
-        .checked_add(len as u64)
-        .ok_or("Overflow en rango de direccion de usuario")?;
-
-    if user_vaddr < USER_SPACE_LOW_BASE || end > USER_SPACE_MAX_VADDR {
-        return Err("Direccion fuera del espacio Lower-Half de usuario");
-    }
+    validate_user_range_bounds(user_vaddr, len)?;
+    let end = user_vaddr + (len as u64);
 
     let mut cursor = user_vaddr;
     let mut retried = false;

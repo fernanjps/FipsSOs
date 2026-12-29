@@ -130,6 +130,7 @@ impl CapabilityVfs {
         // A RAM-only DiskFS has no persistent backing. Do not create a
         // synthetic success note or issue a second device flush in Live RO.
         if crate::diskfs::is_protected_mode() || !ostd::boot::internal_rw() {
+            crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", -30);
             return Err(-30);
         }
         let ticks = ostd::arch::idt::timer_ticks();
@@ -137,7 +138,7 @@ impl CapabilityVfs {
         ostd::storage::flush_all_caches().map_err(|_| -5i64)?;
         let ahci = ostd::storage::ahci_snapshot();
         let note_text = alloc::format!(
-            "[DiskFS] Nota persistente de usuario FipSOs v10.10.1\n\
+            "[DiskFS] Nota persistente de usuario FipSOs v10.11.0\n\
              Timestamp IRQ0: {} ticks\n\
              Dispositivo: Intel ICH9 SATA AHCI 00:1f.2 (Port {})\n\
              LBA Lecturas: {} sectores | LBA Escrituras: {} sectores\n\
@@ -170,8 +171,9 @@ impl CapabilityVfs {
         let hw_text = build_hwmon_text();
         if arg != 0 {
             let write_len = hw_text.len().min(4095);
+            let nul_addr = arg.checked_add(write_len as u64).ok_or(-14i64)?;
             ostd::mm::write_user_bytes(arg, &hw_text.as_bytes()[..write_len]).map_err(|_| -14i64)?;
-            ostd::mm::write_user_bytes(arg + write_len as u64, &[0u8]).map_err(|_| -14i64)?;
+            ostd::mm::write_user_bytes(nul_addr, &[0u8]).map_err(|_| -14i64)?;
         }
         Ok(hw_text.len() as u64)
     }

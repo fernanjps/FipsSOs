@@ -5,7 +5,7 @@ PROFILE        ?= debug
 WITH_PROBES    ?= 1
 CARGO_FLAGS    := $(if $(filter release,$(PROFILE)),--release,)
 QA_PATH        := $(HOME)/.cargo/bin:/sbin:/usr/sbin:$(PATH)
-HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san v9111_host_san v9_11_host_san v912_host_san v9121_host_san v913_host_san v9131_host_san v100_host_san v1001_host_san v101_host_san v102_host_san v103_host_san v104_host_san v105_host_san v106_host_san v107_host_san v109_host_san v1091_host_san v1010_host_san
+HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san v9111_host_san v9_11_host_san v912_host_san v9121_host_san v913_host_san v9131_host_san v100_host_san v1001_host_san v101_host_san v102_host_san v103_host_san v104_host_san v105_host_san v106_host_san v107_host_san v109_host_san v1091_host_san v1010_host_san v1011_host_san
 KERNEL_ELF     := target/$(TARGET)/$(PROFILE)/fipsos-kernel
 NPU_INFER_ELF  := target/$(TARGET)/$(PROFILE)/npu_infer
 
@@ -55,6 +55,7 @@ V913_PROBE_ELF := $(BUILD_DIR)/v913_abi_closure_probe.elf
 V100_PROBE_ELF := $(BUILD_DIR)/v100_ipc_modern_probe.elf
 V1032_PROBE_ELF := $(BUILD_DIR)/v1032_stability_probe.elf
 V105_PROBE_ELF := $(BUILD_DIR)/v105_security_lab.elf
+V1011_PROBE_ELF := $(BUILD_DIR)/v1011_redteam_probe.elf
 V104_PROBE_ELF := $(BUILD_DIR)/v104_seccomp_probe.elf
 V102_PROBE_ELF := $(BUILD_DIR)/v102_private_probe.elf
 V101_PROBE_ELF := $(BUILD_DIR)/v101_wayland_client_probe.elf
@@ -69,6 +70,7 @@ FIPS_INSTALL_ELF := $(BUILD_DIR)/fips_install.elf
 FIPS_INSTALLER_UI_ELF := $(BUILD_DIR)/fips_installer_ui.elf
 FIPS_NETSURF_ELF := $(BUILD_DIR)/fips_netsurf.elf
 FIPS_FIREFOX_ELF := $(BUILD_DIR)/fips_firefox
+FIPS_SEC_AUDIT_ELF := $(BUILD_DIR)/fips_sec_audit
 FIPS_PONG_GB     := $(BUILD_DIR)/fips_pong.gb
 LIBFIPS_C_A    := $(BUILD_DIR)/libfips_c.a
 LIBFIPS_TLS_A  := $(BUILD_DIR)/libfips_tls.a
@@ -321,6 +323,7 @@ c_user: sdk_libs $(SDL12_FBDEV_SO)
 	$(CC) $(CFLAGS) c_std_userland/netsurf_launcher.c $(NETSURF_CONFIG) c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(FIPS_NETSURF_ELF)
 	$(CC) -std=c11 -D_DEFAULT_SOURCE -shared -fPIC -nostdlib -fno-stack-protector -O2 -Wall -Wextra -Werror c_std_userland/fips_pcm.c -l:libasound.so.2 -o $(BUILD_DIR)/fips_pcm.so
 	$(CC) $(CFLAGS) c_std_userland/firefox_launcher.c c_std_userland/firefox_config.c -o $(FIPS_FIREFOX_ELF)
+	$(CC) $(CFLAGS) -Werror c_std_userland/fips_sec_audit.c -o $(FIPS_SEC_AUDIT_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/perf_cli.c -o $(PERF_ELF)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fips_fetch.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_FETCH_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/fips_cc.c -o $(FIPS_CC_ELF)
@@ -363,6 +366,7 @@ ifeq ($(WITH_PROBES),1)
 	$(CC) $(CFLAGS) c_std_userland/v1032_stability_probe.c -o $(V1032_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -pthread c_std_userland/v104_seccomp_probe.c c_std_userland/v104_boundary_checks.c -o $(V104_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v105_security_lab.c -o $(V105_PROBE_ELF)
+	$(CC) $(CFLAGS) -Werror -pthread c_std_userland/v1011_redteam_probe.c c_std_userland/v1011_redteam_cd.c -o $(V1011_PROBE_ELF)
 	$(CC) $(CFLAGS) c_std_userland/v102_private_probe.c c_std_userland/v1023_ipc.c -o $(V102_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v101_wayland_client_probe.c -o $(V101_PROBE_ELF)
 	$(CC) $(CFLAGS) -fno-builtin -nostdlib c_std_userland/sample_tool.c -o $(SAMPLE_ELF)
@@ -410,7 +414,7 @@ INITRAMFS_CORE_ENTRIES := home etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/c
 	bin/npu_infer.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_hello_win.elf bin/fips_editor.elf bin/fips_c_demo.elf \
 	bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/docker bin/dyn_hello.elf \
 	bin/perf bin/fips_fetch.elf bin/fips_cc.elf bin/fips-cc bin/fips_browser.elf bin/fips_player.elf bin/fips_imgview.elf \
-	bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/fips_netsurf.elf bin/fips_firefox \
+	bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/fips_netsurf.elf bin/fips_firefox bin/fips_sec_audit \
 	bin/goose_mon bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
 
 INITRAMFS_PROBE_ENTRIES := bin/avatar_cpp.elf bin/fips_sdk_demo.elf bin/c_std_app.elf bin/sandbox_probe \
@@ -419,15 +423,15 @@ INITRAMFS_PROBE_ENTRIES := bin/avatar_cpp.elf bin/fips_sdk_demo.elf bin/c_std_ap
 	bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf \
 	bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf \
 	bin/v92_media_emu_probe.elf bin/v95_linux_bridge_probe.elf bin/v97_hardening_probe.elf bin/v98_mm_fd_probe.elf \
-	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/v911_linux_concurrency_probe.elf bin/v912_baremetal_ipc_probe.elf bin/v913_abi_closure_probe.elf bin/v100_ipc_modern_probe.elf bin/v101_wayland_client_probe.elf bin/v102_private_probe.elf bin/v1032_stability_probe.elf bin/v104_seccomp_probe.elf bin/v105_security_lab.elf bin/sample_tool.elf bin/benchmark_simd.elf
+	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/v911_linux_concurrency_probe.elf bin/v912_baremetal_ipc_probe.elf bin/v913_abi_closure_probe.elf bin/v100_ipc_modern_probe.elf bin/v101_wayland_client_probe.elf bin/v102_private_probe.elf bin/v1032_stability_probe.elf bin/v104_seccomp_probe.elf bin/v105_security_lab.elf bin/v1011_redteam_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf
 
 INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES)),$(INITRAMFS_PROBE_ENTRIES),)
 
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/.ready
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.10.1\nSuper+T Terminal, Super+F Firefox, Alt+Tab cambia de ventana. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.10.1 Framekernel (x86_64 SMP | Wayland Compositor | seccomp-bpf | Namespaces)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.11.0\nSuper+T Terminal, Super+F Firefox, Alt+Tab cambia de ventana. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.11.0 Framekernel (x86_64 SMP | Wayland Compositor | seccomp-bpf | Namespaces)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -462,6 +466,7 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $
 	cp -v $(FIPS_INSTALLER_UI_ELF) $(INITRAMFS_ROOT)/bin/fips_installer_ui.elf
 	cp -v $(FIPS_NETSURF_ELF) $(INITRAMFS_ROOT)/bin/fips_netsurf.elf
 	cp -v $(FIPS_FIREFOX_ELF) $(INITRAMFS_ROOT)/bin/fips_firefox
+	cp -v $(FIPS_SEC_AUDIT_ELF) $(INITRAMFS_ROOT)/bin/fips_sec_audit
 ifeq ($(WITH_PROBES),1)
 	cp -v $(AVATAR_CPP_ELF) $(INITRAMFS_ROOT)/bin/avatar_cpp.elf
 	cp -v $(FIPS_SDK_DEMO_ELF) $(INITRAMFS_ROOT)/bin/fips_sdk_demo.elf
@@ -494,6 +499,7 @@ ifeq ($(WITH_PROBES),1)
 	cp -v $(V100_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v100_ipc_modern_probe.elf
 	cp -v $(V1032_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v1032_stability_probe.elf
 	cp -v $(V105_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v105_security_lab.elf
+	cp -v $(V1011_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v1011_redteam_probe.elf
 	cp -v $(V104_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v104_seccomp_probe.elf
 	cp -v $(V102_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v102_private_probe.elf
 	cp -v $(V101_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v101_wayland_client_probe.elf

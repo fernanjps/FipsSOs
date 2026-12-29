@@ -111,7 +111,7 @@ pub fn sys_readlink(path_addr: u64, buf_addr: u64, bufsiz: usize) -> i64 {
 }
 
 pub fn sys_readlinkat(dirfd: i64, path_addr: u64, buf_addr: u64, bufsiz: usize) -> i64 {
-    if buf_addr == 0 {
+    if buf_addr == 0 || (bufsiz > 0 && ostd::mm::validate_user_range_bounds(buf_addr, bufsiz).is_err()) {
         return -14;
     }
     let raw = match super::fs_dir::read_user_cstr_path(path_addr) {
