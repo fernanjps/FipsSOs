@@ -251,7 +251,7 @@ pub fn sys_rt_sigreturn(frame: &TrapFrame) -> SyscallAction {
             let slot = ostd::scheduler::active_slot();
             ostd::audit::emit_slot_crash_once(
                 slot,
-                ostd::scheduler::active_pid(),
+                ostd::scheduler::try_active_pid().unwrap_or(0),
                 11,
                 errno,
                 "SIGRETURN_REJECT",

@@ -108,7 +108,7 @@ pub(crate) fn terminate_current_user(fault_rip: u64, signal_exit_code: i32) -> !
         if let Some(cause) = abnormal_signal_cause(sig) {
             crate::audit::emit_slot_crash_once(
                 cur_slot,
-                crate::scheduler::active_pid(),
+                crate::scheduler::try_active_pid().unwrap_or(0),
                 sig,
                 i64::from(sig),
                 cause,
@@ -199,7 +199,7 @@ pub(crate) fn finish_pending_smp_signal() -> bool {
     if let Some(cause) = abnormal_signal_cause(sig) {
         crate::audit::emit_slot_crash_once(
             slot,
-            crate::scheduler::active_pid(),
+            crate::scheduler::try_active_pid().unwrap_or(0),
             sig,
             i64::from(sig),
             cause,

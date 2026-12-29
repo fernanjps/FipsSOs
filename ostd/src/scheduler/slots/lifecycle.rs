@@ -91,6 +91,7 @@ pub(crate) fn reset_slot_to_free(entry: &mut ProcessSlotDescriptor) {
     scheduler::sleep::clear_poll_retry(slot);
     scheduler::signals::clear_slot_sig_actions(slot);
     if (slot as usize) < MAX_PROCESSES {
+        scheduler::DIAGNOSTIC_PIDS[slot as usize].store(0, Ordering::Release);
         FD_OWNER_SLOTS[slot as usize].store(slot, Ordering::Release);
         SMP_TASK_FLAGS[slot as usize].store(false, Ordering::Release);
         IS_THREAD_FLAGS[slot as usize].store(false, Ordering::Release);

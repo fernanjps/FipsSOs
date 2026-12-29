@@ -156,6 +156,7 @@ pub fn spawn_smp_clone_task(
 
         let dst = &mut table[free_idx];
         dst.pid = pid;
+        super::DIAGNOSTIC_PIDS[slot as usize].store(pid, Ordering::Release);
         dst.ppid = ppid;
         dst.pgid = p_pgid;
         dst.sid = p_sid;
@@ -265,6 +266,7 @@ pub fn spawn_smp_exec_task(
 
         let dst = &mut table[free_idx];
         dst.pid = new_pid;
+        super::DIAGNOSTIC_PIDS[slot as usize].store(new_pid, Ordering::Release);
         dst.ppid = p.parent_pid;
         dst.pgid = p_pgid;
         dst.sid = p_sid;

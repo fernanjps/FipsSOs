@@ -22,25 +22,7 @@ pub fn virtual_proc_path(phys_path: &str) -> Option<String> {
         return Some(String::from(phys_path));
     }
     let root = get_process_root(ostd::scheduler::active_slot());
-    if !root.is_empty() && root != "/" {
-        if let Some(rel) = phys_path.strip_prefix(root.as_str()) {
-            if rel == "/proc" || rel.starts_with("/proc/") {
-                return Some(String::from(rel));
-            }
-        }
-    }
-    let rest = phys_path
-        .strip_prefix("/mnt/ext2/containers/")
-        .or_else(|| phys_path.strip_prefix("/containers/"));
-    if let Some(after) = rest {
-        if let Some(slash) = after.find('/') {
-            let tail = &after[slash..];
-            if tail == "/proc" || tail.starts_with("/proc/") {
-                return Some(String::from(tail));
-            }
-        }
-    }
-    None
+    super::paths::proc_path(phys_path, &root).map(String::from)
 }
 
 pub(super) fn parse_pid_segment(seg: &str) -> Option<u64> {

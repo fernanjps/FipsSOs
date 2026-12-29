@@ -63,18 +63,36 @@ static inline int httpd_ieq_n(const char *a, size_t alen, const char *b) {
     return 1;
 }
 
-/* Constant-time byte comparison to prevent token timing oracle leaks. */
-static inline int httpd_ct_streq(const char *a, size_t alen, const char *b) {
-    if (!a || !b) return 0;
-    size_t blen = strlen(b);
-    size_t max_len = (alen > blen) ? alen : blen;
-    unsigned char diff = (unsigned char)(alen != blen);
-    for (size_t i = 0; i < max_len; ++i) {
-        unsigned char ca = (i < alen) ? (unsigned char)a[i] : 0U;
-        unsigned char cb = (i < blen) ? (unsigned char)b[i] : 0U;
-        diff |= (unsigned char)(ca ^ cb);
+/* Prepare once at startup. Per-request loads from the secret and iteration
+ * count are independent of its length and of the first differing byte. */
+typedef struct {
+    size_t len;
+    unsigned char bytes[HTTPD_MAX_HDR_BYTES];
+} HttpdToken;
+
+static inline int httpd_token_init(HttpdToken *token, const char *secret) {
+    if (!token || !secret) return 0;
+    size_t n = strlen(secret);
+    if (!n || n > sizeof(token->bytes)) return 0;
+    memset(token, 0, sizeof(*token));
+    token->len = n;
+    memcpy(token->bytes, secret, n);
+    return 1;
+}
+
+static inline int httpd_ct_streq(const char *a, size_t alen, const HttpdToken *token) {
+    if (!a || !token || alen > sizeof(token->bytes)) return 0;
+    volatile size_t diff = alen ^ token->len;
+    for (size_t i = 0; i < sizeof(token->bytes); ++i) {
+        unsigned char byte = i < alen ? (unsigned char)a[i] : 0;
+        diff |= byte ^ token->bytes[i];
     }
     return diff == 0;
+}
+
+static inline const char *httpd_eol(const char *start, const char *end) {
+    const char *cr = memchr(start, '\r', (size_t)(end - start));
+    return cr && cr + 1 < end && cr[1] == '\n' ? cr : NULL;
 }
 
 static inline size_t httpd_find_hdr_end(const char *buf, size_t len) {
@@ -91,6 +109,7 @@ static inline size_t httpd_find_hdr_end(const char *buf, size_t len) {
 static inline int httpd_decode_and_check_path(
     const char *src, size_t slen, char *dst, size_t dcap, int forbid_slash
 ) {
+    if (!src || !dst || !dcap) return HTTPD_BAD_REQUEST;
     size_t out = 0;
     for (size_t i = 0; i < slen; ++i) {
         unsigned char c = (unsigned char)src[i];
@@ -100,10 +119,12 @@ static inline int httpd_decode_and_check_path(
             int lo = httpd_hex_val((unsigned char)src[i + 2]);
             if (hi < 0 || lo < 0) return HTTPD_BAD_REQUEST;
             c = (unsigned char)((hi << 4) | lo);
+            if (c == '/') return HTTPD_FORBIDDEN;
             i += 2;
         }
         if (c == '\0' || c < 0x20 || c == 0x7f) return HTTPD_BAD_REQUEST;
         if (c == '\\' || (forbid_slash && c == '/')) return HTTPD_FORBIDDEN;
+        if (forbid_slash && (c == '"' || c >= 0x80)) return HTTPD_BAD_REQUEST;
         if (out + 1 >= dcap) return HTTPD_BAD_REQUEST;
         dst[out++] = (char)c;
     }
@@ -120,15 +141,16 @@ static inline int httpd_decode_and_check_path(
 }
 
 static inline int httpd_parse_request(
-    const char *buf, size_t len, size_t max_hdr, const char *required_token, HttpdParsedReq *out
+    const char *buf, size_t len, size_t max_hdr, const HttpdToken *required_token, HttpdParsedReq *out
 ) {
     if (!buf || !out || len == 0) return HTTPD_BAD_REQUEST;
     memset(out, 0, sizeof(*out));
-    size_t hdr_end = httpd_find_hdr_end(buf, len);
+    if (max_hdr > HTTPD_MAX_HDR_BYTES) max_hdr = HTTPD_MAX_HDR_BYTES;
+    size_t hdr_end = httpd_find_hdr_end(buf, len < max_hdr ? len : max_hdr);
     if (hdr_end == 0 || hdr_end > max_hdr) return HTTPD_BAD_REQUEST;
     if (memchr(buf, '\0', hdr_end) != NULL) return HTTPD_BAD_REQUEST;
 
-    const char *line_end = strstr(buf, "\r\n");
+    const char *line_end = httpd_eol(buf, buf + hdr_end);
     if (!line_end || (size_t)(line_end - buf) >= hdr_end) return HTTPD_BAD_REQUEST;
     const char *sp1 = memchr(buf, ' ', (size_t)(line_end - buf));
     if (!sp1 || sp1 == buf) return HTTPD_BAD_REQUEST;
@@ -170,10 +192,10 @@ static inline int httpd_parse_request(
     /* Validate every header line and extract Content-Length + auth token. */
     const char *cur = line_end + 2;
     const char *hdr_stop = buf + hdr_end - 2;
-    int seen_cl = 0;
+    int seen_cl = 0, seen_host = 0, seen_auth = 0;
     int token_ok = 0;
     while (cur < hdr_stop) {
-        const char *eol = strstr(cur, "\r\n");
+        const char *eol = httpd_eol(cur, hdr_stop);
         if (!eol || eol > hdr_stop) return HTTPD_BAD_REQUEST;
         if (eol == cur) break;
         const char *colon = memchr(cur, ':', (size_t)(eol - cur));
@@ -193,29 +215,37 @@ static inline int httpd_parse_request(
         size_t val_len = (size_t)(vend - val);
 
         if (httpd_ieq_n(cur, nlen, "transfer-encoding")) return HTTPD_BAD_REQUEST;
-        if (httpd_ieq_n(cur, nlen, "content-length")) {
+        if (httpd_ieq_n(cur, nlen, "host")) {
+            if (seen_host++ || !val_len || memchr(val, ' ', val_len) || memchr(val, '\t', val_len)
+                || memchr(val, ',', val_len)) return HTTPD_BAD_REQUEST;
+        } else if (httpd_ieq_n(cur, nlen, "content-length")) {
             if (seen_cl || val_len == 0) return HTTPD_BAD_REQUEST;
             size_t cl = 0;
             for (size_t i = 0; i < val_len; ++i) {
                 if (val[i] < '0' || val[i] > '9') return HTTPD_BAD_REQUEST;
-                cl = cl * 10U + (size_t)(val[i] - '0');
-                if (cl > HTTPD_MAX_BODY_BYTES) return HTTPD_BAD_REQUEST;
+                size_t digit = (size_t)(val[i] - '0');
+                if (cl > (HTTPD_MAX_BODY_BYTES - digit) / 10U) return HTTPD_BAD_REQUEST;
+                cl = cl * 10U + digit;
             }
             out->content_length = cl;
             seen_cl = 1;
-        } else if (required_token && required_token[0] != '\0') {
+        } else if (required_token) {
             if (httpd_ieq_n(cur, nlen, "authorization")) {
+                if (seen_auth++) return HTTPD_BAD_REQUEST;
                 if (val_len > 7 && httpd_ieq_n(val, 7, "bearer ")) {
                     if (httpd_ct_streq(val + 7, val_len - 7, required_token)) token_ok = 1;
                 }
             } else if (httpd_ieq_n(cur, nlen, "x-fipsos-token")) {
+                if (seen_auth++) return HTTPD_BAD_REQUEST;
                 if (httpd_ct_streq(val, val_len, required_token)) token_ok = 1;
             }
         }
         cur = eol + 2;
     }
 
-    if (required_token && required_token[0] != '\0' && !token_ok) {
+    if ((ver[7] == '1' && !seen_host) || (out->is_post && !seen_cl)
+        || len - hdr_end > out->content_length) return HTTPD_BAD_REQUEST;
+    if (required_token && !token_ok) {
         return HTTPD_UNAUTHORIZED;
     }
     out->hdr_end = hdr_end;

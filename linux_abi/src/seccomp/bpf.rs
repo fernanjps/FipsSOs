@@ -435,6 +435,7 @@ pub const fn canonicalize_action(raw: u32) -> u32 {
         | SECCOMP_RET_KILL_THREAD
         | SECCOMP_RET_TRAP
         | SECCOMP_RET_ERRNO
+        | SECCOMP_RET_TRACE
         | SECCOMP_RET_LOG
         | SECCOMP_RET_ALLOW => raw,
         _ => SECCOMP_RET_KILL_PROCESS,

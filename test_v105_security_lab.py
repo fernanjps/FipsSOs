@@ -11,7 +11,7 @@ import time
 
 from test_v102_firefox_wayland import assert_quarantine_zero, base, pick_free_port, v73
 
-SERIAL = "build/v1071_lab_serial.log"
+SERIAL = "build/v10111_v1071_lab_serial.log"
 CATEGORIES = {"SECCOMP", "SIGRETURN_ABI", "ISOLATION", "MEMORY_ABI", "FIREWALL"}
 
 
@@ -32,6 +32,8 @@ def http_get(port, path, token=None, expected=200):
             assert b"/api/security" in body and b"HTTP File Server" in body
             return
         assert response.getheader("Content-Type").startswith("application/json")
+        if path == "/api/security":
+            assert len(body) < 8192 and b"0xffff" not in body.lower()
         return json.loads(body)
     finally:
         conn.close()
@@ -41,6 +43,11 @@ def check_report(data):
     assert data["capacity"] == 256 and set(data["categories"]) == CATEGORIES
     assert all(n > 0 for n in data["categories"].values())
     assert data["seq"] == sum(data["categories"].values())
+    crashes = data["crashes"]
+    assert crashes["total"] >= 3 and 0 < len(crashes["recent"]) <= 6
+    for crash in crashes["recent"]:
+        assert re.fullmatch(r"[A-Za-z0-9+_.-]{1,15}", crash["name"])
+        assert re.fullmatch(r"[A-Z0-9_]{1,24}", crash["cause"])
     events = data["events"]
     assert 0 < len(events) <= 24
     assert [e["seq"] for e in events] == list(range(data["seq"] - len(events) + 1, data["seq"] + 1))
@@ -59,7 +66,7 @@ def wait(marker, offset, timeout=45):
 
 def run(q, tcp_port, udp_port):
     wait("fipsos:/#", 0, 90)
-    v73.run_cli_cmd(q, "uname -a", "10.11.0-FipSOs")
+    v73.run_cli_cmd(q, "uname -a", "10.11.1-FipSOs")
     cpus = v73.run_cli_cmd(q, "cat /proc/cpuinfo")
     assert re.findall(r"processor\s*:\s*(\d+)", cpus) == ["0", "1", "2", "3"]
     assert_quarantine_zero(q, "boot")
@@ -100,7 +107,7 @@ def run(q, tcp_port, udp_port):
         assert fw["rate_drops"] > fw0["rate_drops"] and fw["drops"] > fw0["drops"]
         assert {"RULE_DROP", "AUTO_BAN", "RATE_DROP"} <= {e["action"] for e in during["events"]}
         status = http_get(tcp_port, "/api/status")
-        assert status["version"] == "10.11.0-FipSOs" and status["ok"] is True
+        assert status["version"] == "10.11.1-FipSOs" and status["ok"] is True
         # FipSOs uses 100 Hz ticks. Leave margin for the emulated timer.
         time.sleep(fw["ban_ticks"] / 100 + 2)
         after = check_report(http_get(tcp_port, "/api/security"))
@@ -118,7 +125,7 @@ def run(q, tcp_port, udp_port):
         admin = check_report(http_get(tcp_port, "/api/security", token))
         assert admin["auto_bans"] == after["auto_bans"]
         assert http_get(tcp_port, "/api/firewall", token)["rate_drops"] == admin["rate_drops"]
-        assert http_get(tcp_port, "/api/status", token)["version"] == "10.11.0-FipSOs"
+        assert http_get(tcp_port, "/api/status", token)["version"] == "10.11.1-FipSOs"
     finally:
         v73.run_cli_cmd(q, "webpanel stop", "detenido")
     print("[PASS] Administrative panel 401/200 and firewall counters")
@@ -157,7 +164,7 @@ def main():
             run(q, tcp_port, udp_port)
         finally:
             v73.stop_qemu(proc, q)
-    print("=== FipSOs v10.11.0 SECURITY LAB PASSED ===")
+    print("=== FipSOs v10.11.1 SECURITY LAB PASSED ===")
 
 
 if __name__ == "__main__":

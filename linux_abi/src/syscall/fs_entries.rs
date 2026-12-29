@@ -92,9 +92,8 @@ pub(super) fn create_dir_resolved(resolved: &str, mode: u64) -> i64 {
     {
         return -17; // -EEXIST
     }
-    if crate::vfs::is_path_live_ro(resolved) {
-        drop(vfs);
-        return crate::vfs::reject_live_ro(resolved).unwrap_err();
+    if let Err(e) = crate::vfs::reject_live_ro(resolved) {
+        return e;
     }
     let parent = crate::vfs::dir::path_parent(resolved);
     if parent != "/" && !vfs.is_directory(parent) {

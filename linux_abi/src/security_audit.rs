@@ -34,7 +34,7 @@ pub enum Category {
     Firewall,
 }
 
-const NAMES: [&str; 5] = ["SECCOMP", "SIGRETURN_ABI", "ISOLATION", "MEMORY_ABI", "FIREWALL"];
+pub(crate) const NAMES: [&str; 5] = ["SECCOMP", "SIGRETURN_ABI", "ISOLATION", "MEMORY_ABI", "FIREWALL"];
 
 #[derive(Debug, Copy, Clone)]
 pub struct Entry {
@@ -94,6 +94,13 @@ pub struct Snapshot<const N: usize> {
 }
 
 impl<const N: usize> Snapshot<N> {
+    pub fn discard_oldest(&mut self) -> bool {
+        if self.len == 0 { return false; }
+        self.entries.copy_within(1..self.len, 0);
+        self.len -= 1;
+        true
+    }
+
     pub fn write_events(&self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         for (idx, e) in self.recent().iter().enumerate() {
             if idx > 0 { out.write_char(',')?; }
@@ -115,8 +122,11 @@ static HISTORY: ostd::sync::SpinLock<Ring> = ostd::sync::SpinLock::new(Ring::new
 #[cfg(not(test))]
 pub(crate) fn record(category: Category, action: &'static str, code: i64) {
     // Network polling may run in any process. Never attribute RX to that process.
-    let pid = if category == Category::Firewall { 0 } else { ostd::scheduler::active_pid() };
-    let mut history = HISTORY.lock();
+    let pid = if category == Category::Firewall { 0 } else {
+        let Some(pid) = ostd::scheduler::try_active_pid() else { return; };
+        pid
+    };
+    let Some(mut history) = HISTORY.try_lock() else { return; };
     history.push(ostd::arch::idt::timer_ticks(), pid, category, action, code);
 }
 
@@ -146,8 +156,8 @@ pub(crate) fn record_crash_from_kernel(
     sig: u8,
     code: i64,
     cause: &'static str,
-) {
-    crate::security_audit_crashes::record_from_kernel(slot, pid, sig, code, cause);
+) -> bool {
+    crate::security_audit_crashes::record_from_kernel(slot, pid, sig, code, cause)
 }
 
 #[cfg(not(test))]
@@ -162,31 +172,15 @@ pub(crate) fn totals() -> [u64; NAMES.len()] {
 
 #[cfg(not(test))]
 pub(crate) fn report() -> alloc::string::String {
-    use core::fmt::Write;
     // Copy the tail and release HISTORY before touching other subsystems or allocating.
     let tail = { HISTORY.lock().tail::<RECENT>() };
     let crashes = crate::security_audit_crashes::snapshot_recent();
     let fw = ostd::net::firewall::snapshot();
     let live_ro = !ostd::boot::internal_rw();
-    let fw_def = if fw.default_allow { "ALLOW" } else { "DENY" };
-    let (installs, tsync, traps, errnos, kills, rejects) = crate::seccomp::telemetry_counts();
-    let mut out = alloc::format!("{{\n  \"seq\":{},\"capacity\":{CAPACITY},\n  \"categories\":{{", tail.seq);
-    for (idx, name) in NAMES.iter().enumerate() {
-        if idx > 0 { out.push(','); }
-        let _ = write!(out, "\"{name}\":{}", tail.counts[idx]);
-    }
-    let _ = write!(out, "}},\n  \"policy\":{{\"live_ro\":{live_ro},\"wx_strict\":true,\"fw_default\":\"{fw_def}\"}},\n  \
-        \"firewall\":{{\"rules\":{},\"drops\":{},\"auto_bans\":{},\
-        \"rate_drops\":{},\"active_bans\":{},\"threshold\":{},\"window_ticks\":{},\"ban_ticks\":{}}},\n  \
-        \"seccomp\":{{\"installs\":{installs},\"tsync\":{tsync},\"traps\":{traps},\
-        \"errnos\":{errnos},\"kills\":{kills},\"verifier_rejects\":{rejects}}},\n  \"crashes\":",
-        fw.rule_count, fw.rx_dropped, fw.auto_bans, fw.rate_drops, fw.active_bans,
-        fw.threshold, fw.window_ticks, fw.ban_ticks);
-    let _ = crashes.write_json(&mut out);
-    out.push_str(",\n  \"events\":[");
-    let _ = tail.write_events(&mut out);
-    out.push_str("\n  ]\n}\n");
-    out
+    crate::security_report::render(tail, &crashes, live_ro, fw.default_allow, [
+        fw.rule_count as u64, fw.rx_dropped, fw.auto_bans, fw.rate_drops,
+        fw.active_bans as u64, fw.threshold as u64, fw.window_ticks, fw.ban_ticks,
+    ], crate::seccomp::telemetry_counts())
 }
 
 #[cfg(test)]

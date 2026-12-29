@@ -380,8 +380,8 @@ pub fn flush() -> Result<(), &'static str> {
     if let Some(fs) = guard.as_ref() {
         if !fs.read_only {
             fs.sync_meta()?;
+            flush_device_cache(fs.span.dev)?;
         }
-        flush_device_cache(fs.span.dev)?;
     }
     Ok(())
 }

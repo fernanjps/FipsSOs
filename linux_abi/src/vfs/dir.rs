@@ -16,34 +16,7 @@ pub struct DirEntryInfo {
     pub size: usize,
 }
 
-/// Normalizes an absolute path string resolving `.` and `..` segments.
-pub fn normalize_path(path: &str) -> String {
-    let p = path.trim();
-    if p.is_empty() || p == "/" {
-        return String::from("/");
-    }
-    let mut parts: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
-    for seg in p.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => {
-                parts.push(other);
-            }
-        }
-    }
-    if parts.is_empty() {
-        return String::from("/");
-    }
-    let mut out = String::new();
-    for seg in parts {
-        out.push('/');
-        out.push_str(seg);
-    }
-    out
-}
+pub use super::paths::normalize_path;
 
 pub(crate) fn path_parent(path: &str) -> &str {
     let p = path.trim_end_matches('/');

@@ -92,27 +92,24 @@ pub fn is_path_live_ro(path: &str) -> bool {
     {
         return false;
     }
-    if crate::fat32::read_only(&norm) {
+    physical_read_only(&norm)
+}
+
+fn physical_read_only(norm: &str) -> bool {
+    if (!ostd::boot::internal_rw() && super::paths::internal_fat(norm)) || crate::fat32::read_only(norm) {
         return true;
     }
-    if !ostd::boot::internal_rw()
-        && (norm == "/mnt/fat0"
-            || norm.starts_with("/mnt/fat0/")
-            || norm == "/mnt/nvme0"
-            || norm.starts_with("/mnt/nvme0/"))
-    {
+    if crate::ext2::split_ext2_path(norm).is_some() && crate::ext2::is_read_only() {
         return true;
     }
-    if crate::ext2::split_ext2_path(&norm).is_some() && crate::ext2::is_read_only() {
-        return true;
-    }
-    resolve_block_device(&norm).is_some_and(|dev| ostd::storage::check_write(dev).is_err())
+    resolve_block_device(norm).is_some_and(|dev| ostd::storage::check_write(dev).is_err())
 }
 
 /// Rejects mutating operations against Live RO targets with `-EROFS (-30)` and emits audit telemetry.
 #[inline]
 pub fn reject_live_ro(path: &str) -> Result<(), i64> {
-    if is_path_live_ro(path) {
+    // Directory and metadata operations never inherit an overlay's data-write exception.
+    if physical_read_only(&super::dir::normalize_path(path)) {
         crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", -30);
         return Err(-30);
     }
@@ -158,6 +155,15 @@ pub fn try_block_ioctl(path: &str, request: u64, arg: u64) -> Option<Result<u64,
     if !ostd::storage::is_device_ready(dev) {
         return Some(Err(-19)); // -ENODEV
     }
+    if matches!(request, BLKFLSBUF | BLKRRPART) {
+        if let Err(e) = crate::syscall::sandbox::check_host_admin(kernel_objects::CAP_FS_WRITE) {
+            return Some(Err(e));
+        }
+        if let Err(e) = ostd::storage::check_write(dev) {
+            crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", e);
+            return Some(Err(e));
+        }
+    }
     match request {
         BLKGETSIZE64 => {
             if arg == 0 {
@@ -187,13 +193,6 @@ pub fn try_block_ioctl(path: &str, request: u64, arg: u64) -> Option<Result<u64,
         BLKRRPART => {
             if !matches!(target, BlockTarget::Whole(_)) {
                 return Some(Err(-22i64));
-            }
-            if let Err(e) = crate::syscall::sandbox::check_host_admin(kernel_objects::CAP_FS_WRITE) {
-                return Some(Err(e));
-            }
-            if let Err(e) = ostd::storage::check_write(dev) {
-                crate::security_audit::record(crate::security_audit::Category::Isolation, "LIVE_RO", e);
-                return Some(Err(e));
             }
             if ostd::storage::flush_device_cache(dev).is_err() {
                 return Some(Err(-5i64));

@@ -65,8 +65,11 @@ pub fn check_cap(required: u64) -> Result<(), i64> {
 #[inline]
 pub fn check_host_admin(required: u64) -> Result<(), i64> {
     let slot = ostd::scheduler::active_slot();
-    if crate::seccomp::ns::in_user_namespace(slot)
-        || crate::vfs::get_process_container_id(slot) != 0 || crate::vfs::get_process_root(slot) != "/" {
+    if !crate::seccomp::policy::host_scope(
+        crate::seccomp::ns::in_user_namespace(slot),
+        crate::vfs::get_process_container_id(slot),
+        &crate::vfs::get_process_root(slot),
+    ) {
         return Err(-1); // -EPERM
     }
     check_cap(required)

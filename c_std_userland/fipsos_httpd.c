@@ -1,6 +1,6 @@
 /*
  * FipSOs - fipsos_httpd.c
- * Userland HTTP/1.0 File & Telemetry Server for FipSOs v10.11.0 (/bin/httpd, /bin/fipsos_httpd)
+ * Userland HTTP/1.0 File & Telemetry Server for FipSOs v10.11.1 (/bin/httpd, /bin/fipsos_httpd)
  */
 
 #include <arpa/inet.h>
@@ -17,11 +17,13 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 #include "httpd_parse.h"
+#include "proc_snapshot.h"
 #include "simd_nn_rt.h"
 
 static int64_t g_http_reqs = 0, g_trav_hits = 0, g_err_hits = 0;
 static int g_guard_blocks = 0;
-static const char *g_auth_token = NULL;
+static HttpdToken g_token;
+static const HttpdToken *g_auth_token = NULL;
 
 static void ai_guard_write_state(const char *verdict) {
     if (access("/mnt/fat0", W_OK) != 0) return;
@@ -89,30 +91,6 @@ static void send_http_error(int cli, const char *status, const char *msg) {
     }
 }
 
-/* Each open of /proc/fipsos/security pins one complete kernel JSON snapshot.
- * Never mix generations by reopening after a short read or returning a prefix. */
-static ssize_t read_security(int fd, char *body, size_t capacity) {
-    static const char end[] = "\n  ]\n}\n";
-    size_t len = 0;
-    if (!capacity) return -1;
-    body[0] = '\0';
-    for (;;) {
-        char extra;
-        size_t room = capacity - 1 - len;
-        ssize_t got = read(fd, room ? body + len : &extra, room ? room : 1);
-        if (got < 0 && errno == EINTR) continue;
-        if (got < 0 || (size_t)got > room) return -1;
-        if (!got) break;
-        if (memchr(body + len, '\0', (size_t)got)) return -1;
-        len += (size_t)got;
-        body[len] = '\0';
-    }
-    /* An event or a nested object may also end in a closing brace. */
-    if (len < sizeof end || body[0] != '{' ||
-        memcmp(body + len - (sizeof end - 1), end, sizeof end - 1)) return -1;
-    return (ssize_t)len;
-}
-
 static void serve_metrics(int cli, int security) {
     char body[8192];
     size_t len = 0;
@@ -156,11 +134,7 @@ static void handle_upload(
     int cli, const char *req, size_t req_len, const HttpdParsedReq *parsed
 ) {
     const char *q = strchr(parsed->raw_uri, '?');
-    const char *fname = NULL;
-    if (q) {
-        const char *fp = strstr(q + 1, "file=");
-        if (fp) fname = fp + 5;
-    }
+    const char *fname = q && !strncmp(q + 1, "file=", 5) ? q + 6 : NULL;
     char clean[128];
     if (!fname || !*fname) {
         send_http_error(cli, "400 Bad Request", "Missing file= parameter\n");
@@ -185,9 +159,22 @@ static void handle_upload(
         return;
     }
 
-    const char *hdr_end = req + parsed->hdr_end;
-    size_t clen = parsed->content_length;
-    size_t already = (req_len > parsed->hdr_end) ? (req_len - parsed->hdr_end) : 0;
+    const size_t clen = parsed->content_length;
+    size_t received = req_len - parsed->hdr_end;
+    /* The service processes one connection at a time. Buffer the bounded body
+     * before O_TRUNC so a timeout or EOF cannot truncate an existing file. */
+    static char payload[HTTPD_MAX_BODY_BYTES];
+    memcpy(payload, req + parsed->hdr_end, received);
+    while (received < clen) {
+        ssize_t n = recv(cli, payload + received, clen - received, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            send_http_error(cli, "400 Bad Request", "Incomplete body\n");
+            close(cli);
+            return;
+        }
+        received += (size_t)n;
+    }
 
     char path[192];
     snprintf(path, sizeof(path), "/mnt/fat0/%s", clean);
@@ -200,21 +187,17 @@ static void handle_upload(
     }
 
     size_t written = 0;
-    size_t first = (clen > 0 && already > clen) ? clen : already;
-    if (first > 0) {
-        ssize_t w = write(out_fd, hdr_end, first);
-        if (w > 0) written += (size_t)w;
+    while (written < clen) {
+        ssize_t n = write(out_fd, payload + written, clen - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        written += (size_t)n;
     }
-    char buf[1024];
-    while (clen > 0 && written < clen) {
-        size_t want = clen - written;
-        if (want > sizeof(buf)) want = sizeof(buf);
-        ssize_t r = recv(cli, buf, want, 0);
-        if (r <= 0) break;
-        ssize_t w = write(out_fd, buf, (size_t)r);
-        if (w > 0) written += (size_t)w;
+    if (close(out_fd) != 0 || written != clen) {
+        send_http_error(cli, "500 Internal Server Error", "File write failed\n");
+        close(cli);
+        return;
     }
-    close(out_fd);
 
     char body[192];
     int blen = snprintf(body, sizeof(body), "{\"ok\":true,\"file\":\"%s\",\"bytes\":%zu}\n", clean, written);
@@ -313,11 +296,11 @@ static void handle_client(int cli) {
         int blen = snprintf(
             body,
             sizeof(body),
-            "<!doctype html><html lang=es><meta charset=utf-8><title>FipSOs v10.11.0</title>"
+            "<!doctype html><html lang=es><meta charset=utf-8><title>FipSOs v10.11.1</title>"
             "<style>body{max-width:58rem;margin:3rem auto;padding:0 1rem;background:#121621;color:#edf2f8;"
             "font:16px system-ui}section{padding:1rem;background:#1c2636;border-left:4px solid #6bd3bc}"
             "pre{white-space:pre-wrap}h2{margin:0}a{color:#6bd3bc}</style>"
-            "<body><h1>FipSOs v10.11.0 HTTP File Server</h1>"
+            "<body><h1>FipSOs v10.11.1 HTTP File Server</h1>"
             "<section><h2>Integridad y aislamiento</h2><p id=counts>Consultando eventos…</p>"
             "<pre id=events></pre><a href=/api/security>Ver informe JSON</a></section>"
             "<script>async function refresh(){const c=document.getElementById('counts'),"
@@ -446,7 +429,7 @@ static int serve_http(int port, int max_req) {
 
 int main(int argc, char **argv) {
     printf("\n======================================================================\n");
-    printf("  FipSOs v10.11.0 HTTP File & Telemetry Server (/mnt/fat0)\n");
+    printf("  FipSOs v10.11.1 HTTP File & Telemetry Server (/mnt/fat0)\n");
     printf("  Uso: httpd serve [puerto] | httpd status\n");
     printf("======================================================================\n");
 
@@ -462,8 +445,9 @@ int main(int argc, char **argv) {
                 bg = 1;
             } else if (strcmp(argv[i], "--max") == 0 && i + 1 < argc) {
                 max_req = atoi(argv[++i]);
-            } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
-                g_auth_token = argv[++i];
+            } else if (strcmp(argv[i], "--token") == 0) {
+                if (g_auth_token || i + 1 >= argc || !httpd_token_init(&g_token, argv[++i])) return 1;
+                g_auth_token = &g_token;
             } else {
                 int p = atoi(argv[i]);
                 if (p > 0 && p <= 65535) port = p;

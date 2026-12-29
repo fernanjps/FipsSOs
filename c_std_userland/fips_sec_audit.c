@@ -11,19 +11,41 @@
 #include <string.h>
 #include <unistd.h>
 
-static ssize_t read_file_all(const char *path, char *buf, size_t cap) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    size_t len = 0;
-    while (len + 1 < cap) {
-        ssize_t n = read(fd, buf + len, cap - 1 - len);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        len += (size_t)n;
+#include "proc_snapshot.h"
+
+/* A newline alone cannot distinguish a complete table from a prefix of rows. */
+static int complete_crash_table(const char *buf) {
+    const char *header = strchr(buf, '\n');
+    const char *count = strstr(buf, " showing=");
+    if (!header || !count || count >= header) return 0;
+    count += sizeof(" showing=") - 1;
+    if (*count < '0' || *count > '9') return 0;
+    char *end;
+    unsigned long expected = strtoul(count, &end, 10);
+    if (end + 1 != header || *end != ')' || expected > 32) return 0;
+    const char *row = strchr(header + 1, '\n');
+    if (!row || strncmp(header + 1, "ID ", 3)) return 0;
+    unsigned long seen = 0;
+    while (*++row) {
+        if (*row < '0' || *row > '9') return 0;
+        row = strchr(row, '\n');
+        if (!row) return 0;
+        ++seen;
     }
+    return seen == expected;
+}
+
+static ssize_t read_file_all(const char *path, char *buf, size_t cap) {
+    if (!buf || !cap) return -1;
+    buf[0] = '\0';
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    ssize_t len = read_snapshot(fd, buf, cap, !strcmp(path, "/proc/fipsos/security"));
     close(fd);
-    buf[len] = '\0';
-    return (ssize_t)len;
+    if (len > 0 && !strcmp(path, "/proc/fipsos/crashes") && !complete_crash_table(buf)) len = -1;
+    if (len < 0) buf[0] = '\0';
+    return len;
 }
 
 static long long json_u64(const char *json, const char *key, long long def_val) {
@@ -32,8 +54,10 @@ static long long json_u64(const char *json, const char *key, long long def_val) 
     p += strlen(key);
     while (*p == ' ' || *p == ':' || *p == '\t') p++;
     char *end = NULL;
+    if (*p < '0' || *p > '9') return def_val;
+    errno = 0;
     long long v = strtoll(p, &end, 10);
-    return (end && end != p) ? v : def_val;
+    return !errno && end != p ? v : def_val;
 }
 
 static int json_bool(const char *json, const char *key, int def_val) {
@@ -47,6 +71,7 @@ static int json_bool(const char *json, const char *key, int def_val) {
 }
 
 static void json_str(const char *json, const char *key, char *out, size_t cap, const char *def_val) {
+    if (!cap) return;
     snprintf(out, cap, "%s", def_val);
     const char *p = strstr(json, key);
     if (!p) return;
@@ -54,9 +79,10 @@ static void json_str(const char *json, const char *key, char *out, size_t cap, c
     while (*p == ' ' || *p == ':' || *p == '\t') p++;
     if (*p != '"') return;
     p++;
-    size_t i = 0;
-    while (*p && *p != '"' && i + 1 < cap) out[i++] = *p++;
-    out[i] = '\0';
+    size_t n = strcspn(p, "\"\\\r\n");
+    if (n >= cap || p[n] != '"') return;
+    memcpy(out, p, n);
+    out[n] = '\0';
 }
 
 static long long proc_kv_u64(const char *text, const char *key, long long def_val) {
@@ -65,11 +91,31 @@ static long long proc_kv_u64(const char *text, const char *key, long long def_va
     p += strlen(key);
     while (*p == ' ' || *p == '\t' || *p == ':') p++;
     char *end = NULL;
+    if (*p < '0' || *p > '9') return def_val;
+    errno = 0;
     long long v = strtoll(p, &end, 10);
-    return (end && end != p) ? v : def_val;
+    return !errno && end != p ? v : def_val;
+}
+
+typedef struct {
+    long long total, free_kib, quarantined, timeouts, shootdowns;
+} AuditMemory;
+
+static int parse_memory(const char *text, AuditMemory *m) {
+    m->total = proc_kv_u64(text, "MemTotal:", -1);
+    m->free_kib = proc_kv_u64(text, "MemFree:", -1);
+    m->quarantined = proc_kv_u64(text, "QuarantinedFr:", -1);
+    m->timeouts = proc_kv_u64(text, "TlbTimeouts:", -1);
+    m->shootdowns = proc_kv_u64(text, "TlbShootdowns:", -1);
+    return m->total > 0 && m->free_kib >= 0 && m->free_kib <= m->total
+        && m->quarantined >= 0 && m->timeouts >= 0 && m->shootdowns >= 0;
 }
 
 static void print_recent_crashes(const char *crashes_txt) {
+    if (!*crashes_txt) {
+        puts("  (crash table unavailable)");
+        return;
+    }
     const char *line = crashes_txt;
     int shown = 0;
     while (line && *line) {
@@ -88,9 +134,8 @@ static void print_recent_crashes(const char *crashes_txt) {
 
 int main(int argc, char **argv) {
     static char sec[8192];
-    static char crashes[4096];
+    static char crashes[8192];
     static char meminfo[4096];
-    static char mounts[1024];
     static char version[256];
 
     if (argc > 1 && strcmp(argv[1], "--json") == 0) {
@@ -118,10 +163,8 @@ int main(int argc, char **argv) {
         crashes[0] = '\0';
     }
     if (read_file_all("/proc/meminfo", meminfo, sizeof(meminfo)) < 0) {
-        meminfo[0] = '\0';
-    }
-    if (read_file_all("/proc/mounts", mounts, sizeof(mounts)) < 0) {
-        mounts[0] = '\0';
+        fprintf(stderr, "fips_sec_audit: /proc/meminfo unavailable\n");
+        return 1;
     }
     if (read_file_all("/proc/version", version, sizeof(version)) < 0) {
         snprintf(version, sizeof(version), "FipSOs");
@@ -130,10 +173,14 @@ int main(int argc, char **argv) {
         if (nl) *nl = '\0';
     }
 
-    int live_ro = json_bool(sec, "\"live_ro\"", 1);
-    int wx_strict = json_bool(sec, "\"wx_strict\"", 1);
+    int live_ro = json_bool(sec, "\"live_ro\"", -1);
+    int wx_strict = json_bool(sec, "\"wx_strict\"", -1);
     char fw_def[16];
-    json_str(sec, "\"fw_default\"", fw_def, sizeof(fw_def), "ALLOW");
+    json_str(sec, "\"fw_default\"", fw_def, sizeof(fw_def), "UNKNOWN");
+    if (live_ro < 0 || wx_strict < 0 || (strcmp(fw_def, "ALLOW") && strcmp(fw_def, "DENY"))) {
+        fprintf(stderr, "fips_sec_audit: incomplete policy snapshot\n");
+        return 1;
+    }
 
     long long seq = json_u64(sec, "\"seq\"", 0);
     long long c_sec = json_u64(sec, "\"SECCOMP\"", 0);
@@ -158,12 +205,12 @@ int main(int argc, char **argv) {
     const char *crash_sec = strstr(sec, "\"crashes\"");
     long long crash_total = crash_sec ? json_u64(crash_sec, "\"total\"", 0) : 0;
 
-    long long mem_tot = proc_kv_u64(meminfo, "MemTotal:", 0);
-    long long mem_free = proc_kv_u64(meminfo, "MemFree:", 0);
-    long long used_fr = (mem_tot >= mem_free) ? (mem_tot - mem_free) / 4 : 0;
-    long long quar_fr = proc_kv_u64(meminfo, "QuarantinedFr:", 0);
-    long long tlb_to  = proc_kv_u64(meminfo, "TlbTimeouts:", 0);
-    long long tlb_sh  = proc_kv_u64(meminfo, "TlbShootdowns:", 0);
+    AuditMemory memory;
+    if (!parse_memory(meminfo, &memory)) {
+        fprintf(stderr, "fips_sec_audit: incomplete memory snapshot\n");
+        return 1;
+    }
+    long long used_fr = (memory.total - memory.free_kib) / 4;
 
     printf("======================================================================\n");
     printf("  FipSOs Blue Team Security Audit (/bin/fips_sec_audit)\n");
@@ -179,7 +226,7 @@ int main(int argc, char **argv) {
     printf("  Audit Counters : seq=%lld | SECCOMP=%lld SIGRETURN=%lld ISOLATION=%lld MEMORY=%lld FIREWALL=%lld\n",
            seq, c_sec, c_sig, c_iso, c_mem, c_fw);
     printf("  Memory / TLB   : UsedFr=%lld FreeKiB=%lld QuarantinedFr=%lld TlbTimeouts=%lld Shootdowns=%lld\n",
-           used_fr, mem_free, quar_fr, tlb_to, tlb_sh);
+           used_fr, memory.free_kib, memory.quarantined, memory.timeouts, memory.shootdowns);
     printf("  User Crashes   : total=%lld (SIGSEGV/SIGBUS/SIGILL/SIGSYS/SIGKILL/SIGFPE/SIGABRT)\n",
            crash_total);
     printf("  ID   TICK     PID    SIG  NAME             CAUSE             CODE\n");

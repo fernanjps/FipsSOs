@@ -26,6 +26,7 @@ mod frame_bitmap;
 pub mod shared_map;
 pub mod tlb;
 pub mod uaccess;
+mod bounds;
 pub mod vma_policy;
 mod wx_policy;
 

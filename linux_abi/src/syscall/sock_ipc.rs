@@ -27,7 +27,6 @@ pub(super) const MSG_WAITALL: u64 = 0x100;
 pub(super) const MSG_NOSIGNAL: u64 = 0x4000;
 
 const MSGHDR_SIZE: usize = 56;
-const IOVEC_SIZE: usize = 16;
 const MAX_IOVECS: usize = 256;
 fn packet_limit(backend: SocketBackend) -> Option<usize> {
     match backend {
@@ -98,21 +97,6 @@ fn read_msghdr(msg_ptr: u64) -> Result<ParsedMsgHdr, i64> {
         control_ptr,
         controllen,
     })
-}
-
-fn read_iovecs(iov_ptr: u64, iovlen: usize) -> Result<Vec<(u64, usize)>, i64> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(iovlen).map_err(|_| -12i64)?;
-    for idx in 0..iovlen {
-        let mut raw = [0u8; IOVEC_SIZE];
-        let ptr = iov_ptr.checked_add((idx * IOVEC_SIZE) as u64).ok_or(-14i64)?;
-        read_user_bytes(ptr, &mut raw).map_err(|_| -14i64)?;
-        let base = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-        let len_u64 = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-        let len = usize::try_from(len_u64).map_err(|_| -22i64)?;
-        out.push((base, len));
-    }
-    Ok(out)
 }
 
 /// Closes an `AF_UNIX` endpoint when no descriptor or in-flight message holds it.
@@ -223,15 +207,10 @@ pub fn sys_sendmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
         }
     }
 
-    let iovs = match read_iovecs(hdr.iov_ptr, hdr.iovlen) {
+    let iovs = match super::iovec_sys::read_iovecs(hdr.iov_ptr, hdr.iovlen as u64) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    for &(base, len) in &iovs {
-        if len > 0 && validate_user_range_bounds(base, len).is_err() {
-            return -14; // -EFAULT
-        }
-    }
     let total_len = match super::msg_size::send_len(&iovs, packet_limit(backend)) {
         Ok(n) => n,
         Err(e) => return e,
@@ -292,16 +271,13 @@ pub fn sys_recvmsg(fd: u64, msg_ptr: u64, flags: u64) -> i64 {
             return e;
         }
     }
-    let iovs = match read_iovecs(hdr.iov_ptr, hdr.iovlen) {
+    let iovs = match super::iovec_sys::read_iovecs(hdr.iov_ptr, hdr.iovlen as u64) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let limit = packet_limit(backend).unwrap_or(super::msg_size::MAX_MSG_TOTAL);
     let mut total_cap = 0usize;
     for &(base, len) in &iovs {
-        if len > 0 && validate_user_range_bounds(base, len).is_err() {
-            return -14; // -EFAULT
-        }
         if total_cap == limit { continue; }
         let len = len.min(limit - total_cap);
         if len > 0 {

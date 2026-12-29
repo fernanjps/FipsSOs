@@ -43,6 +43,11 @@ pub fn compute_mprotect_leaf(
     if (executable && (entry & PTE_CAP_NX) != 0) || (writable && (entry & PTE_CAP_RO) != 0) {
         return Err("Permisos exceden el mapeo de capacidad");
     }
+    Ok(validated_leaf(entry, readable, writable, executable))
+}
+
+/// Only after complete preflight under the page lock. Hardware can still set A/D.
+pub(super) fn validated_leaf(entry: u64, readable: bool, writable: bool, executable: bool) -> u64 {
     let is_prot_none = !readable && !writable && !executable;
     let (set_bits, clear_bits) = if is_prot_none {
         (
@@ -61,7 +66,7 @@ pub fn compute_mprotect_leaf(
                 | PTE_COW, // Explicit mprotect revokes the implicit CoW write grant.
         )
     };
-    Ok((entry & !clear_bits) | set_bits)
+    (entry & !clear_bits) | set_bits
 }
 
 /// Plans an `mprotect` transition for a leaf PTE, identifying no-op calls, non-present upgrades,
@@ -94,5 +99,22 @@ pub fn plan_mprotect_leaf(
         was_present,
         needs_two_phase,
         is_downgrade,
+    })
+}
+
+/// Phase one never grants access, even in a mixed range with PROT_NONE pages.
+pub(super) fn barrier_leaf(old: u64) -> u64 {
+    if old & PTE_PRESENT == 0 { old } else { (old | PTE_NX_BIT) & !(PTE_WRITABLE | PTE_COW) }
+}
+
+/// Ignore only hardware accessed/dirty changes. A replacement mapping is never ours to restore.
+pub(super) fn restored_leaf(old: u64, current: u64) -> Option<u64> {
+    const AD: u64 = (1 << 5) | (1 << 6);
+    ((barrier_leaf(old) ^ current) & !AD == 0).then_some(old | (current & AD))
+}
+
+pub(super) fn can_commit(old: &[u64], acked: bool, load: impl Fn(usize) -> Option<u64>) -> bool {
+    acked && old.iter().enumerate().all(|(i, &entry)| {
+        load(i).is_some_and(|actual| restored_leaf(entry, actual).is_some())
     })
 }

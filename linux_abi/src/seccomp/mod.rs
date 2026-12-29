@@ -4,6 +4,7 @@
 //! `TSYNC`, immutable filter-chain inheritance, and `SECCOMP_RET_TRAP` synchronous `SIGSYS` broker.
 
 pub mod bpf;
+pub(crate) mod policy;
 use crate::security_audit::{record, Category::Seccomp};
 pub mod ns;
 mod id_map;
@@ -19,7 +20,7 @@ use bpf::{
     evaluate_chain, is_ancestor, SeccompData, SeccompFilter, SockFilter,
     AUDIT_ARCH_X86_64, BPF_MAXINSNS, SECCOMP_RET_ACTION_FULL, SECCOMP_RET_ALLOW, SECCOMP_RET_DATA,
     SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG,
-    SECCOMP_RET_TRAP,
+    SECCOMP_RET_TRAP, SECCOMP_RET_TRACE,
 };
 
 const MAX_SLOTS: usize = ostd::scheduler::MAX_PROCESS_SLOTS;
@@ -42,7 +43,7 @@ const SUPPORTED_FILTER_FLAGS: u64 = SECCOMP_FILTER_FLAG_TSYNC
     | SECCOMP_FILTER_FLAG_SPEC_ALLOW
     | SECCOMP_FILTER_FLAG_TSYNC_ESRCH;
 
-const CAP_SYS_ADMIN: u32 = 21;
+use policy::CAP_SYS_ADMIN;
 
 struct SlotSeccomp {
     mode: u8,
@@ -114,12 +115,12 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
             return None;
         }
         SECCOMP_KILLS.fetch_add(1, Ordering::Relaxed);
-        record(Seccomp, "KILL_STRICT", frame.rax as i64);
+        record(Seccomp, "KILL_STRICT", i64::from(policy::syscall_nr(frame.rax)));
         ostd::audit::emit_slot_crash_once(
             slot,
-            ostd::scheduler::active_pid(),
+            ostd::scheduler::try_active_pid().unwrap_or(0),
             9,
-            frame.rax as i64,
+            i64::from(policy::syscall_nr(frame.rax)),
             "SECCOMP_STRICT",
         );
         ostd::scheduler::force_fatal_signal(slot, 9); // SIGKILL
@@ -131,10 +132,7 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
         tbl[idx].filter.clone()
     }?;
 
-    let nr = match u32::try_from(frame.rax) {
-        Ok(v) => v as i32,
-        Err(_) => -1i32,
-    };
+    let nr = policy::syscall_nr(frame.rax);
     let data = SeccompData {
         nr,
         arch: AUDIT_ARCH_X86_64,
@@ -145,6 +143,11 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
     let raw = evaluate_chain(&filter, &data);
     match raw & SECCOMP_RET_ACTION_FULL {
         SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => None,
+        SECCOMP_RET_TRACE => {
+            // No ptrace broker is registered. Linux reports ENOSYS.
+            record(Seccomp, "TRACE", i64::from(data.nr));
+            Some(SyscallAction::Continue((-38i64) as u64))
+        }
         SECCOMP_RET_ERRNO => {
             record(Seccomp, "ERRNO", i64::from(data.nr));
             SECCOMP_ERRNOS.fetch_add(1, Ordering::Relaxed);
@@ -166,7 +169,7 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
                 None => {
                     ostd::audit::emit_slot_crash_once(
                         slot,
-                        ostd::scheduler::active_pid(),
+                        ostd::scheduler::try_active_pid().unwrap_or(0),
                         31,
                         i64::from(data.nr),
                         "SECCOMP_TRAP_FATAL",
@@ -185,7 +188,7 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
             record(Seccomp, "KILL_THREAD", i64::from(data.nr));
             ostd::audit::emit_slot_crash_once(
                 slot,
-                ostd::scheduler::active_pid(),
+                ostd::scheduler::try_active_pid().unwrap_or(0),
                 31,
                 i64::from(data.nr),
                 "SECCOMP_KILL",
@@ -207,7 +210,7 @@ fn check_syscall_slow(slot: u64, idx: usize, mode: u8, frame: &TrapFrame) -> Opt
             record(Seccomp, "KILL_PROCESS", i64::from(data.nr));
             ostd::audit::emit_slot_crash_once(
                 slot,
-                ostd::scheduler::active_pid(),
+                ostd::scheduler::try_active_pid().unwrap_or(0),
                 31,
                 i64::from(data.nr),
                 "SECCOMP_KILL",
@@ -314,23 +317,18 @@ fn set_mode_filter(slot: u64, flags: u64, uargs: u64) -> i64 {
     // Do not nest scheduler and seccomp locks. A concurrent clone either
     // inherits after publication, or changes SLOT_EPOCH and forces a rescan.
     // Exit and slot migration use the same protocol to exclude recycled TIDs.
-    let mut retries = 0;
-    let (siblings, mut tbl) = loop {
-        let before = SLOT_EPOCH.load(Ordering::Acquire);
-        let siblings = if tsync {
-            ostd::scheduler::process_thread_slots(ostd::scheduler::active_pid())
-        } else {
-            Vec::new()
-        };
-        let tbl = SECCOMP_TABLE.lock();
-        if !tsync || before == SLOT_EPOCH.load(Ordering::Acquire) {
-            break (siblings, tbl);
+    let (siblings, mut tbl) = if tsync {
+        let pid = ostd::scheduler::active_pid();
+        match policy::stable_snapshot(
+            &SLOT_EPOCH,
+            || ostd::scheduler::process_thread_slots(pid),
+            || SECCOMP_TABLE.lock(),
+        ) {
+            Ok(result) => result,
+            Err(e) => return e,
         }
-        drop(tbl);
-        retries += 1;
-        if retries == 32 {
-            return -11; // EAGAIN under continuous slot churn
-        }
+    } else {
+        (Vec::new(), SECCOMP_TABLE.lock())
     };
 
     if tbl[idx].mode == SECCOMP_MODE_STRICT {
@@ -412,6 +410,7 @@ fn get_action_avail(flags: u64, uargs: u64) -> i64 {
         SECCOMP_RET_KILL_PROCESS
         | SECCOMP_RET_KILL_THREAD
         | SECCOMP_RET_TRAP
+        | SECCOMP_RET_TRACE
         | SECCOMP_RET_ERRNO
         | SECCOMP_RET_LOG
         | SECCOMP_RET_ALLOW => 0,

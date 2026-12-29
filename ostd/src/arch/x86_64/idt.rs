@@ -274,7 +274,7 @@ extern "C" fn __rust_exception_dispatcher(
         };
         crate::audit::emit_slot_crash_once(
             crate::scheduler::active_slot(),
-            crate::scheduler::active_pid(),
+            crate::scheduler::try_active_pid().unwrap_or(0),
             sig.unsigned_abs() as u8,
             crash_code,
             crash_cause,

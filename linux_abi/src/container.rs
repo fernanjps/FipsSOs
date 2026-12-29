@@ -399,7 +399,7 @@ pub fn sys_chroot(path_addr: u64) -> i64 {
 /// Linux `sys_sethostname` (170): sets per-process UTS namespace hostname inherited across fork/exec.
 pub fn sys_sethostname(name_addr: u64, len: usize) -> i64 {
     let slot = ostd::scheduler::active_slot();
-    if !crate::seccomp::ns::has_linux_cap(slot, 21 /* CAP_SYS_ADMIN */) {
+    if !crate::seccomp::ns::can_set_hostname(slot) {
         crate::security_audit::record(crate::security_audit::Category::Isolation, "SETHOSTNAME", -1);
         return -1; // -EPERM
     }

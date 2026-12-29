@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.11.0 - Red Team / Blue Team QA Probe (Part 2: Surfaces C, D & Blue Team Audit)
+ * FipSOs v10.11.1 - Red Team / Blue Team QA Probe (Part 2: Surfaces C, D & Blue Team Audit)
  * Compiled ONLY under WITH_PROBES=1 (excluded from usb-slim distribution initramfs).
  */
 #include <errno.h>

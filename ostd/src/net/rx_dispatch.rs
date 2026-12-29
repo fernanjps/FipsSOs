@@ -122,6 +122,8 @@ pub fn drain_nic_frames(max_frames: usize) -> usize {
             break;
         };
         processed += 1;
+        // RX_DRAIN_ORDER is try-only. Both RX_DISPATCH and NET_STACK were
+        // released above, before firewall evaluation or TCP registry lookup.
         dispatch_frame(&rx_buf[..len], src_mac);
     }
     if processed == max_frames && processed != 0 {

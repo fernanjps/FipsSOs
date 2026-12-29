@@ -437,6 +437,7 @@ pub(super) fn evaluate_tcp_packet(
         Some(dst_port),
         closed,
         !is_syn_only,
+        || super::tcp_client::has_established_tuple(src_ip, src_port, dst_ip, dst_port),
     )
 }
 
@@ -445,12 +446,13 @@ pub(super) fn evaluate_packet(
     ip_proto: u8, src_ip: [u8; 4], dst_ip: [u8; 4], src_port: Option<u16>,
     dst_port: Option<u16>, closed: bool,
 ) -> bool {
-    evaluate_packet_inner(ip_proto, src_ip, dst_ip, src_port, dst_port, closed, false)
+    evaluate_packet_inner(ip_proto, src_ip, dst_ip, src_port, dst_port, closed, false, || false)
 }
 
 fn evaluate_packet_inner(
     ip_proto: u8, src_ip: [u8; 4], dst_ip: [u8; 4], src_port: Option<u16>,
     dst_port: Option<u16>, closed: bool, tcp_non_syn: bool,
+    established: impl FnOnce() -> bool,
 ) -> bool {
     let explicit = {
         let mut table = FW_TABLE.lock();
@@ -483,8 +485,8 @@ fn evaluate_packet_inner(
                     FW_CONNTRACK_HITS.fetch_add(1, Ordering::Relaxed);
                     return record_rx(true);
                 }
-                #[cfg(not(test))]
-                if tcp_non_syn && super::tcp_client::has_established_tuple(src_ip, src, dst_ip, dst) {
+                // TCP_REGISTRY is acquired only after all firewall guards have gone out of scope.
+                if tcp_non_syn && established() {
                     FW_CONNTRACK_HITS.fetch_add(1, Ordering::Relaxed);
                     return record_rx(true);
                 }
@@ -525,4 +527,20 @@ fn evaluate_packet_inner(
 /// Backward-compatible inbound IPv4 evaluation helper (stateless fallback when peer tuple is omitted).
 pub(super) fn evaluate_ipv4_rx(ip_proto: u8, src_ip: [u8; 4], dst_port: Option<u16>) -> bool {
     evaluate_ipv4_rx_flow(ip_proto, src_ip, [0; 4], None, dst_port)
+}
+
+#[cfg(test)]
+#[test]
+fn established_lookup_never_nests_firewall_guards() {
+    reset_rules();
+    set_default_allow(false);
+    let ok = evaluate_packet_inner(IPPROTO_TCP, [10, 0, 2, 2], [10, 0, 2, 15],
+        Some(443), Some(49152), false, true, || {
+            assert!(FW_TABLE.try_lock().is_some());
+            assert!(CONNTRACK.try_lock().is_some());
+            assert!(LIMITER.try_lock().is_some());
+            true
+        });
+    reset_rules();
+    assert!(ok);
 }

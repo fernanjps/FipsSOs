@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 use super::super::{PhysAddr, VirtAddr, PAGE_SIZE};
-use super::wx_policy::{plan_mprotect_leaf, PTE_PRESENT, PTE_PROT_NONE};
+use super::wx_policy::{barrier_leaf, can_commit, restored_leaf, validated_leaf, plan_mprotect_leaf, PTE_PRESENT, PTE_PROT_NONE};
 use super::{
     active_cr3, cow_fault, tlb, with_active_vm_space, COW_PAGE_LOCK, USER_SPACE_LOW_BASE,
     USER_SPACE_MAX_VADDR,
@@ -112,6 +112,7 @@ pub fn protect_user_segment(
     let mut any_downgrade = false;
     let mut any_two_phase = false;
     let mut deferred_phase2 = false;
+    let mut before_barrier = Vec::new();
     let flush_each = num_pages <= 32;
 
     let check_res: Result<(), &'static str> = {
@@ -160,6 +161,11 @@ pub fn protect_user_segment(
             }
         }
 
+        // Reserve before CoW allocation or permission edits. Only cross-polarity
+        // ranges need a journal, with one entry per page after CoW splitting.
+        if res.is_ok() && any_two_phase && before_barrier.try_reserve_exact(num_pages).is_err() {
+            res = Err("Sin memoria para la barrera W^X");
+        }
         if res.is_ok() && any_changed && writable {
             let mut waddr = page_aligned_start;
             while waddr < page_aligned_end {
@@ -183,21 +189,22 @@ pub fn protect_user_segment(
 
         if res.is_ok() && !cow_oom && any_changed {
             if any_two_phase {
-                // Phase 1: Always strip old write/exec polarity to `RO + NX` first.
-                apply_range_locked(
-                    cr3,
-                    page_aligned_start,
-                    page_aligned_end,
-                    effective_readable,
-                    writable,
-                    executable,
-                    true,
-                    flush_each,
-                );
+                // The VM operation guard excludes mmap/munmap/fork across both phases.
+                // Preflight above proved the entire range mapped (RW or RX target).
+                for i in 0..num_pages {
+                    let addr = page_aligned_start + (i * PAGE_SIZE) as u64;
+                    let Some(ptr) = (unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, addr) }) else {
+                        break; // Incomplete journal is rolled back by the deferred path.
+                    };
+                    let leaf = unsafe { AtomicU64::from_ptr(ptr) };
+                    let old = leaf.update(Ordering::AcqRel, Ordering::Acquire, barrier_leaf);
+                    before_barrier.push(old);
+                    if flush_each && barrier_leaf(old) != old { tlb::flush_local_page(addr); }
+                }
                 // SeqCst fence paired with `install_cpu_root`'s SeqCst `CPU_VM_ROOTS` store.
                 fence(Ordering::SeqCst);
                 let remote = super::remote_cpus_for_cr3(cr3, self_cpu);
-                if remote == Some(0) && !tlb::has_quarantined_frames() {
+                if before_barrier.len() == num_pages && remote == Some(0) && !tlb::has_quarantined_frames() {
                     // Proven single-CPU `CR3`: flush local stale W/X entry, then promote immediately.
                     if !flush_each {
                         tlb::flush_local_range(page_aligned_start, num_pages);
@@ -209,7 +216,6 @@ pub fn protect_user_segment(
                         effective_readable,
                         writable,
                         executable,
-                        false,
                         flush_each,
                     );
                     if !flush_each {
@@ -227,7 +233,6 @@ pub fn protect_user_segment(
                     effective_readable,
                     writable,
                     executable,
-                    false,
                     flush_each,
                 );
             }
@@ -265,28 +270,32 @@ pub fn protect_user_segment(
         for old_frame in replaced_cow_frames {
             cow_fault::retire_cow_frame(old_frame, ack1);
         }
-        if !ack1 {
-            with_active_vm_space(|space| {
-                space.protect_regions(page_aligned_start, total_aligned_bytes, true, false, false);
-            });
-            return Err("Sin ACK SMP en fase 1 W^X");
-        }
-        // Phase 2: Grant final target polarity (`RX` or `RW`) now that old polarity is globally gone.
-        // Because Phase 2 strictly widens `RO+NX` -> `RX`/`RW` on identical physical frames, only
-        // a local TLB flush is required; any remote core holding a transient `RO+NX` entry self-heals
-        // via `#PF` (`AlreadyWritable` / `try_resolve_spurious_nx_fetch`).
-        {
+        // Never hold the IRQ-masking page lock across an IPI wait. Revalidate
+        // every leaf before promoting any of them, or undo our own edits only.
+        let committed = {
             let _pages = COW_PAGE_LOCK.lock();
-            apply_range_locked(
-                cr3,
-                page_aligned_start,
-                page_aligned_end,
-                effective_readable,
-                writable,
-                executable,
-                false,
-                flush_each,
-            );
+            let address = |i: usize| page_aligned_start + (i * PAGE_SIZE) as u64;
+            let ok = before_barrier.len() == num_pages && can_commit(&before_barrier, ack1, |i| {
+                let ptr = unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, address(i)) }?;
+                Some(unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire))
+            });
+            if ok {
+                apply_range_locked(cr3, page_aligned_start, page_aligned_end,
+                    effective_readable, writable, executable, flush_each);
+            } else {
+                for (i, &old) in before_barrier.iter().enumerate() {
+                    if let Some(ptr) = unsafe { cow_fault::lookup_user_leaf_pte_mut(cr3, address(i)) } {
+                        let leaf = unsafe { AtomicU64::from_ptr(ptr) };
+                        let _ = leaf.try_update(Ordering::AcqRel, Ordering::Acquire,
+                            |entry| restored_leaf(old, entry));
+                    }
+                }
+            }
+            ok
+        };
+        if !committed {
+            tlb::flush_local_range(page_aligned_start, num_pages);
+            return Err(if ack1 { "Cambio concurrente en fase 2 W^X" } else { "Sin ACK SMP en fase 1 W^X" });
         }
         if !flush_each {
             tlb::flush_local_range(page_aligned_start, num_pages);
@@ -353,7 +362,6 @@ fn apply_range_locked(
     readable: bool,
     writable: bool,
     executable: bool,
-    phase1_only: bool,
     flush_each: bool,
 ) {
     const SPAN_PD: u64 = 1u64 << 21;
@@ -371,20 +379,15 @@ fn apply_range_locked(
         }
         let mut flushed_needed = false;
         loop {
-            let Ok(plan) = plan_mprotect_leaf(entry, readable, writable, executable) else {
-                break;
-            };
-            let target = if phase1_only {
-                plan.intermediate_leaf
-            } else {
-                plan.next_leaf
-            };
+            // This commit is infallible. Software changes are excluded by the
+            // same lock as preflight, and a CAS retry preserves hardware A/D.
+            let target = validated_leaf(entry, readable, writable, executable);
             if target == entry {
                 break;
             }
             match leaf.compare_exchange_weak(entry, target, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
-                    flushed_needed = plan.was_present;
+                    flushed_needed = entry & PTE_PRESENT != 0;
                     break;
                 }
                 Err(actual) => entry = actual,

@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.11.0)
+# FipSOs Architecture & Phase History (v0.1 – v10.11.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -32,7 +32,7 @@ FipSOs is a multi-architecture **Framekernel** operating system (`x86_64` primar
 
 ---
 
-## 3. Phase History (v6.0 – v10.11.0)
+## 3. Phase History (v6.0 – v10.11.1)
 
 Historical phases `v1.0 – v5.9` are archived in [ARCHITECTURE_ARCHIVE_V1_V5.md](file:///c:/FipsSOs/docs/ARCHITECTURE_ARCHIVE_V1_V5.md).
 - **v6.0 (VirtualBox Instant Window Opening, RAM VFS/Driver Caches, Non-Blocking Child Exec):**
@@ -1198,6 +1198,43 @@ La versión `10.8.0-FipSOs` figura en uname, los banners, el escritorio, el Pane
 5. `test_v107_baremetal_connectivity.py` (USB Ethernet + failover DHCP, Firefox Live RAM, QMP `0` escrituras, NVMe SHA-256 intacto, ACPI S5).
 
 **Distribución.** `make -j4 PROFILE=release usb-slim` generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticos de 32 782 336 bytes con SHA-256 `728cf777e40a3ca13b5a0eef48c75dcafcef96b27f10c47101eb11fe8fac00e6` (`initramfs.tar` de 24 975 360 bytes, 85 entradas, `/bin/fips_firefox` y `/bin/fips_sec_audit` modo `0755`, **0 sondas QA/Red Team**). `build/v102_firefox_disk.img` se conservó intacto con SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+
+### v10.11.1 — Revisión de concurrencia y casos límite sobre v10.11.0
+
+Base de la revisión `e63b811`. El núcleo, `uname`, Limine, el instalador, el escritorio, el Panel Web y los clientes de prueba usan `10.11.1-FipSOs`. Se conserva el historial de la versión anterior.
+
+#### Cambios e invariantes
+
+| Área | Hallazgo y corrección | Evidencia reproducible |
+| --- | --- | --- |
+| Live RO | La normalización recortaba espacios significativos y la detección de la raíz se repetía en devfs, procfs y PTY. `vfs/paths.rs` compara componentes completos. `links.rs` resuelve enlaces y montajes antes de la guarda. Las excepciones de E/S se despachan en RAM antes de llegar a ext2. En el primer intento la nueva resolución perdió la identidad de `/proc/self/fdinfo` tras el `chroot` de Gecko. `proc_path` conserva el punto de montaje incluso al hacer `chdir("/")`. Las operaciones de directorio y metadatos comprueban el volumen físico. | `test_v1011_host.rs` y `test_v10111_invariants.py` comprueban prefijos, barras, segmentos padre, enlace simbólico, creación, truncado, renombrado, enlaces y descriptores abiertos. |
+| VFS y bloque | `fs_entries.rs` repetía una decisión de montaje antes de `unwrap_err`. Se usa una única comprobación. `fallocate` verifica el destino. `BLKFLSBUF` comparte con `BLKRRPART` la guarda de escritura previa al controlador. `ext2/ops_dir.rs` omite el vaciado de volúmenes RO. | Se distinguen `EACCES` al truncar con acceso de lectura, `EBADF` en ioctl de escritura sobre FD de lectura y `EROFS` al solicitar mutaciones. QMP y SHA-256 sobre discos desechables. |
+| KernelPipe | Quedaba una página tras el drenaje y había cierres que restaban referencias sin avanzar las épocas. Se centralizan retención, cierre y liberación. El último lector descarta datos sin consumidor. La copia parcial despierta al lector aunque falle el siguiente bloque de usuario. | Fallos de asignación inyectados antes y durante la copia, reintento, anillo de 16 KiB, cruce de 4 KiB, `fork`, `dup2`, `EINTR`, `EPIPE` y `SIGPIPE`. |
+| Diagnósticos | En las rutas de excepción los productores podían esperar a un lock interrumpido. Los sinks y anillos usan `try_lock` y liberan el guard antes de invocar callbacks. La primera prueba v105 perdió un evento `ERRNO` al solicitar el PID con `try_lock`. El planificador ahora publica el PID en un atómico por slot antes de ejecutar el hilo y lo borra al reciclarlo. | Prueba de reentrada de `ostd/src/audit.rs` y repetición de v105. En contención del propio anillo se puede perder una muestra. El cierre puede reintentar el registro de crash. |
+| Informes | El presupuesto inicial excluía el historial de crashes. Se limpia el nombre antes de emitir texto y JSON. Se limitan las causas y se conservan los eventos completos más recientes que caben en menos de 8192 bytes. El historial de 32 crashes alimenta la tabla y los seis últimos entran en JSON. | El test de host usa el formateador de producción, caracteres de control, extremos numéricos y las 32 entradas ocupadas. `fips_sec_audit` y HTTP comparten la lectura hasta EOF de una sola apertura. |
+| uaccess | Las variantes de I/O vectorial leían los elementos durante la transferencia. La nueva copia privada valida la tabla, cada rango no vacío y la suma mediante `checked_add` y `isize::MAX`, antes de tocar el cursor o consumir datos. | Pruebas con puntero nulo, longitud cero, extremo superior, suma con y sin signo y offset posicional comprobado. |
+| seccomp y userns | Los números x32 y de más de 32 bits se representan como `-1` en el filtro. `TRACE` respeta la precedencia de cadenas y devuelve `ENOSYS` sin trazador. La instantánea TSYNC se repite si cambia la época de slots. La creación de UTS conserva el identificador del namespace de usuario propietario. `CAP_SYS_BOOT` exige además autoridad de host. | Casos deterministas de cambio de época, agotamiento de reintentos, precedencia de `ERRNO`, `TRAP` y `KILL_PROCESS`, y aislamiento de permisos anidados. |
+| mprotect | Se elimina la salida silenciosa de un CAS sin plan. Bajo el lock de páginas se valida el rango y se reserva un registro de PTE para transiciones W^X. La primera fase no concede lectura a páginas `PROT_NONE`. Se suelta el lock de páginas para esperar las IPI, se revalida el conjunto y solo entonces se promueve. Un fallo de ACK o cambio de mapa restaura las entradas propias conservando A/D. | `test_v1010_host.rs` fuerza ACK ausente, hueco, reemplazo y variación A/D. La prueba SMP alterna permisos en un rango mixto con otro hilo compartiendo CR3. |
+| Red | No se observó inversión AB-BA en los caminos revisados. RX suelta `RX_DISPATCH` y `NET_STACK` antes de evaluar el paquete. Reglas, conntrack y limitador se consultan por separado. La consulta TCP comparte el predicado de tupla del receptor. Conexión, transmisión y cierre preparan el segmento bajo el registro TCP y transmiten fuera de él. | El callback de consulta en `firewall.rs` comprueba que puede adquirir los tres locks mediante `try_lock`. |
+| HTTP y CLI | Se reemplazan búsquedas sin límite por lecturas acotadas. Se comprueban Host, Content-Length, Transfer-Encoding y separadores codificados. El token se prepara una vez y se compara recorriendo una longitud fija sin leer fuera del candidato. El servidor reúne el cuerpo acotado antes de truncar el archivo y completa escrituras cortas. La CLI rechaza instantáneas vacías o truncadas y valores negativos fuera de dominio. Exige los cinco campos de memoria y TLB y verifica el número de filas anunciado por la tabla de fallos para detectar cortes incluso entre líneas. | `test_v1011_host.c` ejecuta el parser y los lectores reales bajo ASan/UBSan. Incluye fragmentos de un byte, EOF prematuro, NUL binario en el cuerpo, interrupciones y escrituras parciales. |
+
+#### Validación
+
+`make -j4 qa-fast` pasó las 31 suites de host y `cargo check` en debug y release con `-D warnings`. La auditoría de 711 archivos dio cero infracciones y cero avisos. Los 203 ficheros Rust fuera de `ostd/` incluyen `#![forbid(unsafe_code)]` en la primera línea. Se comprobaron también `make v1010_host_san` (7 pruebas Rust) y `make v1011_host_san` (11 pruebas Rust y la batería HTTP y procfs en C con ASan y UBSan). Las compilaciones C11 y C++20 usan `-Werror`.
+
+El perfil `WITH_PROBES=lab` añade únicamente el binario funcional de v105 a la imagen de QA. Los discos de las pruebas de escritura son temporales. El perfil de distribución `usb-slim` sigue seleccionando `WITH_PROBES=0`.
+
+En QEMU release con cuatro CPU, `test_v10111_invariants.py` ejecutó el binario temporal desde NVMe sin tarjeta de red. Confirmó la publicación de TSYNC en un hilo vivo y su herencia al crear el siguiente, la separación de UTS anidados, el giro de `Tab`, las señales del pipe y los cambios de permisos con CR3 compartido. Sin terminal de control, `/dev/tty` devolvió `ENXIO`. Tras asignar la PTY, funcionaron `/dev/ptmx`, `/dev/pts/N` y `/dev/tty`. Los contadores QMP de bytes escritos, operaciones de escritura, descarte y vaciado fueron cero en SATA y NVMe. Ambos SHA-256 coincidieron antes y después del apagado.
+
+`test_v105_security_lab.py` pasó con los informes de procfs y `/api/security`, el panel administrativo y la recuperación de recursos. En las dos suites se midieron `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`. La ejecución de `test_v1011_red_blue_team.py` quedó excluida por sus pruebas ofensivas. La prueba de invariantes tiene alcance funcional independiente.
+
+`test_v1010_firefox_streaming.py` completó las dos sesiones con Firefox 160, nivel 4, WASM, H.264/AAC y tres fragmentos fMP4/MSE en dos pestañas. En ambas se observaron 415 traps de seccomp, cero bloqueos automáticos y los tres contadores de memoria y TLB sin incremento. En persistente se midieron 5550 transiciones W^X de dos fases y el volumen pasó `e2fsck -fn`. En Live RO se midieron 4784 transiciones y cero bytes escritos en los dos discos internos, con SHA-256 sin cambios. En ambas grabaciones HDA se detectó el tono de 440 Hz.
+
+`test_v107_baremetal_connectivity.py` verificó Firefox sobre Ethernet USB con política DENY, el seguimiento de conexiones y el cambio e1000e → USB → e1000e con dos concesiones DHCP. La prueba abre el menú contextual de una imagen, mide el área pintada por `xdg_popup`, comprueba la restauración al pulsar Escape y espera el primer clic y la rueda en el DOM. El apagado S5 y el reinicio terminaron correctamente. La imagen NVMe conservó su SHA-256.
+
+#### Distribución
+
+`make -j4 PROFILE=release usb-slim` generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticos de 32 796 672 bytes con SHA-256 `489d045ac5983cc6f157a64d2f1a2cfea058cda90cf49cc91d03568ae2788e97`. Se extrajeron el kernel, la configuración de Limine y el `initramfs.tar` y se compararon byte a byte con los originales de compilación. El tar de 24 975 360 bytes contiene 85 entradas, los 33 ejecutables de distribución previstos en `bin/`, incluidos `fips_firefox` y `fips_sec_audit` con modo `0755`, y cero binarios QA. El arranque final de esta ISO pasó `test_v10111_invariants.py`, incluida la lectura de `fips_sec_audit --crashes`. El disco original `build/v102_firefox_disk.img` conservó su SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

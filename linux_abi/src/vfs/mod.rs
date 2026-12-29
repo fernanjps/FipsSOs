@@ -15,6 +15,7 @@ mod cpu_range;
 pub mod dev_consts;
 pub mod devfs_sysfs;
 pub mod dir;
+mod paths;
 pub mod ext2_io;
 pub mod fat32_io;
 pub mod fb_dev;

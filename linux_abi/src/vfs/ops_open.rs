@@ -36,10 +36,6 @@ impl CapabilityVfs {
         const O_APPEND: u64 = 0x400;
         const O_DIRECTORY: u64 = 0x10000;
 
-        if flags & (O_ACCMODE | O_CREAT | O_TRUNC) != 0 {
-            super::block_dev::reject_live_ro(&path)?;
-        }
-
         if path == PATH_PROC_DMESG && self.registered_files.contains_key(&path) {
             if (flags & O_DIRECTORY) != 0 {
                 return Err(-20);
@@ -136,6 +132,10 @@ impl CapabilityVfs {
             return Ok(fd);
         }
 
+        // Only already-dispatched RAM endpoints can bypass the physical mount guard.
+        if super::paths::mutating_open(flags) {
+            super::block_dev::reject_live_ro(&path)?;
+        }
         if crate::ext2::split_ext2_path(&path).is_some() && path != "/mnt/ext2" {
             return super::ext2_io::open_ext2_direct(self, &path, flags, mode);
         }
@@ -329,12 +329,7 @@ impl CapabilityVfs {
                 if node.pipe.is_some() || !node.is_device {
                     if let Some(n) = self.devices.remove(&fd) {
                         if let Some(ref p) = n.pipe {
-                            let mut pipe = p.lock();
-                            if n.is_pipe_write {
-                                pipe.writers_count = pipe.writers_count.saturating_sub(1);
-                            } else {
-                                pipe.readers_count = pipe.readers_count.saturating_sub(1);
-                            }
+                            p.lock().on_end_closed(n.is_pipe_write);
                         }
                     }
                     return Ok(0);
@@ -356,12 +351,7 @@ impl CapabilityVfs {
                 return Ok(0);
             }
             if let Some(ref p) = node.pipe {
-                let mut pipe = p.lock();
-                if node.is_pipe_write {
-                    pipe.writers_count = pipe.writers_count.saturating_sub(1);
-                } else {
-                    pipe.readers_count = pipe.readers_count.saturating_sub(1);
-                }
+                p.lock().on_end_closed(node.is_pipe_write);
                 return Ok(0);
             }
             if node.is_dir {
@@ -404,21 +394,11 @@ impl CapabilityVfs {
         let mut cloned = node;
         cloned.fd = newfd;
         if let Some(ref p) = cloned.pipe {
-            let mut pipe = p.lock();
-            if cloned.is_pipe_write {
-                pipe.writers_count += 1;
-            } else {
-                pipe.readers_count += 1;
-            }
+            p.lock().retain_end(cloned.is_pipe_write);
         }
         if let Some(prev) = self.devices.insert(newfd, cloned) {
             if let Some(ref p) = prev.pipe {
-                let mut pipe = p.lock();
-                if prev.is_pipe_write {
-                    pipe.writers_count = pipe.writers_count.saturating_sub(1);
-                } else {
-                    pipe.readers_count = pipe.readers_count.saturating_sub(1);
-                }
+                p.lock().on_end_closed(prev.is_pipe_write);
             }
         }
         Ok(newfd)

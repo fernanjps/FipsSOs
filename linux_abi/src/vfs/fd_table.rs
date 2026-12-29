@@ -248,12 +248,7 @@ pub fn retain_node_refs(node: &VfsDeviceNode) {
         super::pty::inc_ref(ep);
     }
     if let Some(ref p) = node.pipe {
-        let mut pipe = p.lock();
-        if node.is_pipe_write {
-            pipe.writers_count += 1;
-        } else {
-            pipe.readers_count += 1;
-        }
+        p.lock().retain_end(node.is_pipe_write);
     }
 }
 
@@ -464,17 +459,7 @@ pub fn clone_process_fds(parent_slot: u64, child_slot: u64) {
     let mut map = PROCESS_FD_MAP.lock();
     let parent_table = map.get(&parent_slot).cloned().unwrap_or_else(ProcessFdTable::new);
     for node in parent_table.values() {
-        if let Some(ep) = node.pty {
-            super::pty::inc_ref(ep);
-        }
-        if let Some(ref p) = node.pipe {
-            let mut pipe = p.lock();
-            if node.is_pipe_write {
-                pipe.writers_count += 1;
-            } else {
-                pipe.readers_count += 1;
-            }
-        }
+        retain_node_refs(node);
     }
     let child_cid = parent_table.container_id;
     let replaced = map.insert(child_slot, parent_table);

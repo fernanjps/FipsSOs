@@ -244,6 +244,9 @@ pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
     {
         return -19; // -ENODEV
     }
+    if let Err(e) = crate::vfs::reject_live_ro(&node.path) {
+        return e;
+    }
     if let Err(e) = super::sandbox::check_write_fd_sandbox(&node) {
         return e;
     }

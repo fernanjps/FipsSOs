@@ -60,6 +60,15 @@ def firefox(q, url, requests, tmp):
     assert "The security sandbox is disabled" not in log
     assert "Tab crash reporter" not in log
     print("[PASS] Firefox 160 Live RAM, userns + seccomp TSYNC, Wayland HTML/CSS/JS + BMP")
+    # Exercise the actual xdg_popup path while Gecko uses the USB TCP connection.
+    ff.v72.ARTIFACT_DIR = cli.ARTIFACT_DIR = ff.BUILD_DIR
+    q.mouse_x, q.mouse_y = w // 2, h // 2
+    shots = []
+    try:
+        ff.verify_wayland_input(q, w, h, requests, 0, shots)
+    finally:
+        for path in shots:
+            Path(path).unlink(missing_ok=True)
     q.send_combo(["meta_l", "t"])
     time.sleep(0.6)
     refocus = len(base.read_serial())
@@ -83,7 +92,7 @@ def firefox(q, url, requests, tmp):
 
 def failover():
     """Use separate DHCP subnets so a stale lease cannot pass the handoff."""
-    serial = "build/v109_failover_serial.log"
+    serial = "build/v10111_v109_failover_serial.log"
     port = ff.pick_free_port()
     command = [
         "qemu-system-x86_64", "-M", "q35,usb=off", "-cpu", "max", "-smp", "4",
@@ -121,7 +130,7 @@ def failover():
 
 
 def main():
-    serial = "build/v109_usbnet_serial.log"
+    serial = "build/v10111_v109_usbnet_serial.log"
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         disk = tmp / "alpine.img"
@@ -146,7 +155,7 @@ def main():
             assert "BOOT_MODE=LIVE" in log
             assert re.search(r"USB Ethernet activo: (rndis|cdc-ecm)", log)
             assert "DHCPACK confirmado: IP=10.0.2.15" in log and "FALLBACK_STATIC" not in log
-            cli.run_cli_cmd(q, "uname -a", "10.11.0-FipSOs")
+            cli.run_cli_cmd(q, "uname -a", "10.11.1-FipSOs")
             cli.run_cli_cmd(q, "cat /sys/devices/system/cpu/online", "0-3")
             cli.run_cli_cmd(q, "cat /proc/mounts", "/dev/nvme0n1p2 /mnt/ext2 ext2 ro")
             cli.run_cli_cmd(q, "/bin/fips_firefox --setup", "solo lectura")

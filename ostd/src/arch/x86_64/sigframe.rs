@@ -502,7 +502,7 @@ pub(crate) fn deliver_signal_on_user_return(tf: &mut IrqTrapFrame, fpu: &mut Fpu
     if let Some(new_ctx) = setup_sigframe(spec, sig, old_mask, alt_stack, &orig_ctx) {
         new_ctx.write_to_irq(tf, fpu);
     } else {
-        crate::audit::emit_slot_crash_once(slot, crate::scheduler::active_pid(), 11, sig as i64, "SIGSTACK_INVALID");
+        crate::audit::emit_slot_crash_once(slot, crate::scheduler::try_active_pid().unwrap_or(0), 11, sig as i64, "SIGSTACK_INVALID");
         crate::scheduler::force_fatal_signal(slot, 11);
     }
 }

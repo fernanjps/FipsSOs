@@ -32,6 +32,7 @@ const EMPTY_CRASH: CrashEntry = CrashEntry {
 
 /// Sanitizes a raw process/path name into at most `CRASH_NAME_MAX` safe printable ASCII bytes.
 pub fn sanitize_name(raw: &[u8]) -> ([u8; CRASH_NAME_MAX], u8) {
+    let raw = raw.split(|&c| c == 0).next().unwrap_or_default();
     let leaf = match raw.iter().rposition(|&b| b == b'/') {
         Some(pos) if pos + 1 < raw.len() => &raw[pos + 1..],
         _ => raw,
@@ -39,9 +40,6 @@ pub fn sanitize_name(raw: &[u8]) -> ([u8; CRASH_NAME_MAX], u8) {
     let mut out = [0u8; CRASH_NAME_MAX];
     let mut len = 0usize;
     for &b in leaf {
-        if b == 0 {
-            break;
-        }
         if len >= CRASH_NAME_MAX {
             break;
         }
@@ -56,6 +54,9 @@ pub fn sanitize_name(raw: &[u8]) -> ([u8; CRASH_NAME_MAX], u8) {
     if len == 0 {
         out[..4].copy_from_slice(b"user");
         len = 4;
+    }
+    if out.windows(6).any(|w| w.eq_ignore_ascii_case(b"0xffff")) {
+        return sanitize_name(b"user");
     }
     (out, len as u8)
 }
@@ -94,6 +95,11 @@ impl CrashRing {
         raw_name: &[u8],
     ) {
         self.total = self.total.wrapping_add(1);
+        let cause = if cause.len() <= 24 && cause.bytes().all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit()) {
+            cause
+        } else {
+            "UNKNOWN"
+        };
         let (name, name_len) = sanitize_name(raw_name);
         self.entries[self.next] = CrashEntry {
             id: self.total,
@@ -180,12 +186,12 @@ impl<const N: usize> CrashSnapshot<N> {
 static CRASHES: ostd::sync::SpinLock<CrashRing> = ostd::sync::SpinLock::new(CrashRing::new());
 
 #[cfg(not(test))]
-pub(crate) fn record_from_kernel(slot: u64, pid: u64, sig: u8, code: i64, cause: &'static str) {
+pub(crate) fn record_from_kernel(slot: u64, pid: u64, sig: u8, code: i64, cause: &'static str) -> bool {
     let (raw_name, name_len) = ostd::scheduler::try_slot_name_bytes(slot);
     let tick = ostd::arch::idt::timer_ticks();
-    CRASHES
-        .lock()
-        .push(tick, pid, sig, code, cause, &raw_name[..name_len]);
+    let Some(mut ring) = CRASHES.try_lock() else { return false; };
+    ring.push(tick, pid, sig, code, cause, &raw_name[..name_len]);
+    true
 }
 
 #[cfg(not(test))]

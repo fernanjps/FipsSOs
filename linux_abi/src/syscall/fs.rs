@@ -193,7 +193,8 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
             let chunk = core::cmp::min(len - written, kernel_buf.len());
             if read_user_bytes(user_buf_vaddr + (written as u64), &mut kernel_buf[..chunk]).is_err()
             {
-                return if written > 0 { written as isize } else { -14 };
+                if written == 0 { return -14; }
+                break; // Wake the reader for the committed prefix.
             }
             let mut res = pipe.lock().write(&kernel_buf[..chunk]);
             if matches!(res, Ok(0)) {
@@ -248,7 +249,8 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
             let chunk = core::cmp::min(len - written, kernel_buf.len());
             if read_user_bytes(user_buf_vaddr + (written as u64), &mut kernel_buf[..chunk]).is_err()
             {
-                return if written > 0 { written as isize } else { -14 };
+                if written == 0 { return -14; }
+                break; // Wake the reader for the committed prefix.
             }
             let bytes = &kernel_buf[..chunk];
             ostd::arch::serial::write_bytes_atomic(bytes);

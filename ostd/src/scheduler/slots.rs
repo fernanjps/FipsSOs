@@ -409,6 +409,7 @@ pub fn sync_slot_identity(slot: u64, pid: u64, raw_path: &str) {
         let mut table = SCHEDULER_LOCK.lock();
         let entry = &mut table[idx];
         entry.pid = pid;
+        super::DIAGNOSTIC_PIDS[idx].store(pid, Ordering::Release);
         if entry.tid == 0 {
             entry.tid = pid;
         }

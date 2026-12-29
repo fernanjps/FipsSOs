@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Host unit tests for FipSOs v10.11.0 Ring 0 audit & multi-tab streaming primitives:
+//! Host unit tests for FipSOs v10.11.1 Ring 0 audit & multi-tab streaming primitives:
 //!   1. `ConntrackTable` (512 entries, >2048-flow flood, LRU refresh, TTL wrap-around).
 //!   2. `OooBuffer` (128 segs / 256 KiB, duplicates, overlaps, `u32::MAX` wrap, exact-window `FIN`, `RST`).
 //!   3. `wx_policy::plan_mprotect_leaf` (unified `PTE_CAP_RO`/`PTE_CAP_NX`, two-phase `RW<->RX`, no-ops).
@@ -392,4 +392,28 @@ fn tmp_paged_vmo_oom_reserve_ftruncate_and_unlink_lifecycle() {
     drop(shared_map);
     assert_eq!(Arc::strong_count(&open_fd), 1);
     drop(open_fd); // Last FD closes -> 0 leaked frames (UsedFr delta = +0).
+}
+
+#[test]
+fn wx_mixed_range_revalidates_before_commit_and_rolls_back_on_missing_ack() {
+    use wx_policy::{barrier_leaf, can_commit, restored_leaf};
+    let old = [
+        0x1000 | PTE_PRESENT | PTE_USER | PTE_WRITABLE | PTE_NX_BIT,
+        0x2000 | PTE_PRESENT | PTE_USER,
+        0x3000 | PTE_USER | PTE_PROT_NONE | PTE_NX_BIT,
+    ];
+    let staged = old.map(barrier_leaf);
+    assert_eq!(staged[2], old[2]);
+    assert!(staged.iter().all(|&e| e & PTE_WRITABLE == 0 && e & PTE_NX_BIT != 0));
+    assert!(!can_commit(&old, false, |i| Some(staged[i])));
+    assert!(!can_commit(&old, true, |i| (i != 1).then_some(staged[i])));
+    let ad = (1 << 5) | (1 << 6);
+    assert!(can_commit(&old, true, |i| Some(staged[i] | ad)));
+    for i in 0..old.len() {
+        assert_eq!(restored_leaf(old[i], staged[i] | ad), Some(old[i] | ad));
+    }
+    let mut replaced = staged;
+    replaced[1] |= PTE_CAP_RO;
+    assert!(!can_commit(&old, true, |i| Some(replaced[i])));
+    assert!(restored_leaf(old[1], replaced[1]).is_none());
 }

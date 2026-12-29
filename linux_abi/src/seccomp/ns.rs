@@ -57,6 +57,7 @@ struct SlotNs {
     ipc_ns_id: u64,
     mnt_ns_id: u64,
     uts_ns_id: u64,
+    uts_owner: u64,
     pid_ns_id: u64,
     children_pid_ns_id: u64,
     uid_map: IdMap,
@@ -81,6 +82,7 @@ impl SlotNs {
             ipc_ns_id: 0,
             mnt_ns_id: 0,
             uts_ns_id: 0,
+            uts_owner: 0,
             pid_ns_id: 0,
             children_pid_ns_id: 0,
             uid_map: IdMap::empty(),
@@ -138,6 +140,7 @@ fn apply_ns_flags(ns: &mut SlotNs, flags: u64, is_clone: bool, creator: u64) {
     }
     if (flags & CLONE_NEWUTS) != 0 {
         ns.uts_ns_id = alloc_ns_id();
+        ns.uts_owner = ns.user_ns_id;
     }
     if (flags & CLONE_NEWPID) != 0 {
         let id = alloc_ns_id();
@@ -165,7 +168,7 @@ pub fn sys_unshare(flags: u64) -> i64 {
     }
     let slot = ostd::scheduler::active_slot();
     const NON_USER_NS: u64 = CLONE_SUPPORTED_NS_MASK & !CLONE_NEWUSER;
-    if (flags & NON_USER_NS) != 0 && (flags & CLONE_NEWUSER) == 0 && !has_linux_cap(slot, 21) {
+    if (flags & NON_USER_NS) != 0 && (flags & CLONE_NEWUSER) == 0 && !has_linux_cap(slot, super::policy::CAP_SYS_ADMIN) {
         crate::security_audit::record(crate::security_audit::Category::Isolation, "UNSHARE", -1);
         return -1; // -EPERM: non-user namespaces require CAP_SYS_ADMIN without CLONE_NEWUSER
     }
@@ -237,6 +240,11 @@ pub fn has_linux_cap(slot: u64, cap: u32) -> bool {
         return false;
     }
     (NS_TABLE.lock()[slot_idx(slot)].cap_effective & (1u64 << cap)) != 0
+}
+
+pub fn can_set_hostname(slot: u64) -> bool {
+    let ns = NS_TABLE.lock()[slot_idx(slot)];
+    super::policy::can_set_hostname(ns.user_ns_id, ns.uts_owner, ns.cap_effective)
 }
 
 /// Returns the caller's effective UID inside its user namespace (`0` when identity/unmapped).

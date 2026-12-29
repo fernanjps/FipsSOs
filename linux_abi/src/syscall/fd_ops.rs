@@ -223,17 +223,7 @@ fn duplicate_fd(oldfd: u64, target: u64, find_free: bool, cloexec: bool) -> i64 
         } else {
             cloned.flags &= !0x80000;
         }
-        if let Some(ep) = cloned.pty {
-            crate::vfs::pty::inc_ref(ep);
-        }
-        if let Some(ref p) = cloned.pipe {
-            let mut pipe = p.lock();
-            if cloned.is_pipe_write {
-                pipe.writers_count += 1;
-            } else {
-                pipe.readers_count += 1;
-            }
-        }
+        crate::vfs::retain_node_refs(&cloned);
         let displaced = match replace_table_fd(table, newfd, cloned) {
             Ok(prev) => prev,
             Err(e) => return e,

@@ -233,7 +233,7 @@ pub fn sys_clone(
         crate::seccomp::ns::CLONE_SUPPORTED_NS_MASK & !crate::seccomp::ns::CLONE_NEWUSER;
     if (flags & NON_USER_NS) != 0
         && !has_newuser
-        && !crate::seccomp::ns::has_linux_cap(ostd::scheduler::active_slot(), 21 /* CAP_SYS_ADMIN */)
+        && !crate::seccomp::ns::has_linux_cap(ostd::scheduler::active_slot(), crate::seccomp::policy::CAP_SYS_ADMIN)
     {
         crate::security_audit::record(crate::security_audit::Category::Isolation, "CLONE_NS", -1);
         return SyscallAction::Continue((-1i64) as u64); // -EPERM
@@ -482,7 +482,7 @@ pub fn sync_all_filesystems() -> i64 {
 pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64, _arg: u64) -> i64 {
     let slot = ostd::scheduler::active_slot();
     if super::sandbox::check_host_admin(ostd::scheduler::CAP_SYS_BOOT).is_err()
-        || !crate::seccomp::ns::has_linux_cap(slot, 22 /* CAP_SYS_BOOT */)
+        || !crate::seccomp::ns::has_linux_cap(slot, crate::seccomp::policy::CAP_SYS_BOOT)
     {
         crate::security_audit::record(crate::security_audit::Category::Isolation, "REBOOT", -1);
         return -1; // EPERM

@@ -18,18 +18,7 @@ pub fn is_virtual_dev(path: &str, suffix: &str) -> bool {
         return true;
     }
     let root = super::get_process_root(ostd::scheduler::active_slot());
-    if !root.is_empty() && root != "/" && path.strip_prefix(root.as_str()) == Some(suffix) {
-        return true;
-    }
-    let rest = path
-        .strip_prefix("/mnt/ext2/containers/")
-        .or_else(|| path.strip_prefix("/containers/"));
-    if let Some(after_prefix) = rest {
-        if let Some(slash) = after_prefix.find('/') {
-            return &after_prefix[slash..] == suffix;
-        }
-    }
-    false
+    super::paths::guest_path(path, &root) == suffix
 }
 
 #[inline]

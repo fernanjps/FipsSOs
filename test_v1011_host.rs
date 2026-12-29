@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! FipSOs v10.11.0 Host Unit Tests for Red Team / Blue Team invariants:
+//! FipSOs v10.11.1 Host Unit Tests for Red Team / Blue Team invariants:
 //! - CrashRing sanitization, rollover, no kernel-pointer leaks, and < 8 KiB JSON budget
 //! - Firewall 512-entry conntrack saturation + attacker AutoBan without banning gateway/DNS
 //! - Ring 3 rt_sigreturn CS/SS/RFLAGS/RIP/RSP validation
@@ -11,7 +11,10 @@ extern crate alloc;
 #[path = "linux_abi/src/security_audit.rs"]
 mod security_audit;
 #[path = "linux_abi/src/security_audit_crashes.rs"]
-mod crashes;
+mod security_audit_crashes;
+use security_audit_crashes as crashes;
+#[path = "linux_abi/src/security_report.rs"]
+mod security_report;
 #[path = "ostd/src/net/firewall/conntrack.rs"]
 mod conntrack;
 #[path = "ostd/src/net/firewall/rate.rs"]
@@ -64,28 +67,23 @@ fn crash_ring_sanitizes_names_and_rolls_over_cleanly() {
 #[test]
 fn combined_security_json_with_crashes_fits_8k_snapshot_cap() {
     let mut ring = Ring::near_rollover();
-    let cats = [Seccomp, SigreturnAbi, Isolation, MemoryAbi, Firewall];
+    let categories = [Seccomp, Isolation, MemoryAbi, Firewall, SigreturnAbi];
     for i in 0..RECENT {
-        ring.push(u64::MAX, 1000 + i as u64, cats[i % cats.len()], "LIVE_RO", -30);
+        ring.push(u64::MAX, u64::MAX, categories[i % categories.len()], "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", i64::MIN);
     }
-    let snap = ring.tail::<RECENT>();
-    assert_eq!(snap.counts.iter().sum::<u64>(), RECENT as u64);
-    assert_eq!(snap.seq, u64::MAX.wrapping_add((RECENT - 1) as u64));
     let mut cr = CrashRing::new();
-    for i in 0..CRASH_JSON_RECENT {
-        cr.push(u64::MAX, 2000 + i as u64, 11, 17, "SIGRETURN_REJECT", b"firefox_tab_123");
+    for _ in 0..CRASH_CAPACITY {
+        cr.push(u64::MAX, u64::MAX, 255, i64::MIN, "SIGRETURN_REJECT", b"/bin/app\"\\\n\tlong_name");
     }
-    let mut out = String::from(
-        "{\n  \"seq\":18446744073709551615,\"capacity\":256,\n  \
-         \"categories\":{\"SECCOMP\":1,\"SIGRETURN_ABI\":1,\"ISOLATION\":1,\"MEMORY_ABI\":1,\"FIREWALL\":1},\n  \
-         \"policy\":{\"live_ro\":true,\"wx_strict\":true,\"fw_default\":\"DENY\"},\n  \
-         \"firewall\":{\"rules\":32,\"drops\":999999,\"auto_bans\":99,\"rate_drops\":9999,\"active_bans\":32,\"threshold\":32,\"window_ticks\":360000,\"ban_ticks\":360000},\n  \
-         \"seccomp\":{\"installs\":99,\"tsync\":99,\"traps\":99,\"errnos\":99,\"kills\":99,\"verifier_rejects\":99},\n  \"crashes\":",
-    );
-    cr.tail::<CRASH_JSON_RECENT>().write_json(&mut out).unwrap();
-    out.push_str(",\n  \"events\":[");
-    snap.write_events(&mut out).unwrap();
-    out.push_str("\n  ]\n}\n");
+    let m = u64::MAX;
+    let out = security_report::render(ring.tail(), &cr.tail(), true, false, [m;8], (m,m,m,m,m,m));
+    assert!(out.contains("\"total\":32"));
+    assert_eq!(out.matches("SIGRETURN_REJECT").count(), CRASH_JSON_RECENT);
+    assert!(!out.contains("0xffff") && !out.contains('\t'));
+    assert!(out.contains("app____long_nam"));
+    assert!(out.contains("\"seq\":22,"));
+    assert_eq!(&sanitize_name(b"x0xFFFFab").0[..4], b"user");
+    assert_eq!(&sanitize_name(b"abc\0/bin/xyz").0[..3], b"abc");
     assert!(out.len() < 8192, "JSON size {} >= 8192", out.len());
     assert!(out.ends_with("\n  ]\n}\n"));
 }
@@ -199,11 +197,126 @@ fn kernel_pipe_allocates_lazily_wraps_cleanly_and_reclaims_frames() {
     assert_eq!(p.read(&mut rem), 16384);
     assert_eq!(&rem[..2000], &chunk_a[3000..]);
     assert_eq!(&rem[2000..], &chunk_b[..]);
-    assert_eq!(p.allocated_pages(), 1);
+    assert_eq!(p.allocated_pages(), 0);
 
     p.on_end_closed(true);
     assert!(p.is_eof());
     p.on_end_closed(false);
     assert_eq!(p.allocated_pages(), 0);
     assert_eq!(p.epochs()[0] > 0 && p.epochs()[1] > 0, true);
+}
+
+#[test]
+fn pipe_oom_partial_retry_and_last_reader_release() {
+    let mut p = pipe::KernelPipe::new();
+    let data: Vec<u8> = (0..12931).map(|i| (i % 251) as u8).collect();
+    assert_eq!(p.write_limited(&data, 0), Err(-12));
+    assert_eq!((p.epochs(), p.count, p.allocated_pages()), ([0, 0], 0, 0));
+    assert_eq!(p.write(&data[..211]), Ok(211));
+    assert_eq!(p.write_limited(&data[211..], 1), Ok(8192 - 211));
+    assert_eq!((p.read_pos, p.write_pos, p.count, p.allocated_pages()), (0,8192,8192,2));
+    assert_eq!(p.write_limited(&data[8192..], 0), Err(-12));
+    assert_eq!(p.write(&data[8192..]), Ok(data.len() - 8192));
+    let mut out = vec![0; data.len()];
+    for chunk in out.chunks_mut(1973) {
+        assert_eq!(p.read(chunk), chunk.len());
+    }
+    assert_eq!(data, out);
+    assert_eq!(p.allocated_pages(), 0);
+    p.retain_end(true);
+    p.retain_end(false);
+    assert_eq!(p.write(&data), Ok(data.len()));
+    p.on_end_closed(true);
+    p.on_end_closed(false);
+    assert_eq!((p.readers_count, p.writers_count, p.allocated_pages()), (1,1,4));
+    p.on_end_closed(false);
+    assert_eq!(p.allocated_pages(), 0);
+    assert_eq!(p.write(b"x"), Err(-32));
+    assert_eq!(p.write(b""), Ok(0));
+    p.on_end_closed(true);
+    assert!(p.is_eof());
+}
+
+#[path = "linux_abi/src/vfs/paths.rs"]
+mod paths;
+
+#[test]
+fn live_paths_keep_whole_components_and_resolved_root() {
+    use paths::*;
+    let root = "/mnt/ext2";
+    for rel in ["dev/null", "dev/zero", "dev/urandom", "dev/tty", "dev/ptmx", "dev/pts/3", "proc/7/comm"] {
+        let p = normalize_path(&format!("//mnt/ext2//./tmp/../{rel}"));
+        assert_eq!(guest_path(&p, root), format!("/{rel}"));
+        assert_eq!(guest_path(&format!("/mnt/ext2/containers/a/{rel}"), "/"), format!("/{rel}"));
+    }
+    for (raw, expected) in [
+        ("/mnt/ext2/dev/null/../etc/passwd", "/dev/etc/passwd"),
+        ("/mnt/ext2/proc/self/../../root/x", "/root/x"),
+        ("/mnt/ext2/dev/null ", "/dev/null "),
+        ("/mnt/ext2/dev/nullmore", "/dev/nullmore"),
+        ("/mnt/ext22/dev/null", "/mnt/ext22/dev/null"),
+    ] {
+        assert_eq!(guest_path(&normalize_path(raw), root), expected);
+    }
+    let nested = "/mnt/ext2/containers/alpine_firefox-rootfs/proc/self/fdinfo";
+    assert_eq!(proc_path(nested, nested), Some("/proc/self/fdinfo"));
+    assert_eq!(proc_path(&format!("{nested}/7"), nested), Some("/proc/self/fdinfo/7"));
+    assert_eq!(proc_path("/mnt/ext2/procx/self/comm", root), None);
+    assert!(internal_fat(&normalize_path("/mnt///ext2/../nvme0/a")));
+    assert!(!internal_fat("/mnt/nvme01/a"));
+    for flags in [1, 2, 0x40, 0x200, 0x240] { assert!(mutating_open(flags)); }
+    assert!(!mutating_open(0));
+}
+
+#[path = "ostd/src/mm/vm_space/bounds.rs"]
+mod bounds;
+#[path = "linux_abi/src/syscall/iov_bounds.rs"]
+mod iov_bounds;
+
+#[test]
+fn vectored_io_checks_every_range_and_sum_before_io() {
+    let range = |p, n| bounds::check_range(p, n, 0x400000, 0x7fff_ffff_ffff);
+    assert_eq!(iov_bounds::validate(&[(0,0), (u64::MAX,0), (0x400000,3)], range), Ok(3));
+    for invalid in [(0,1), (0x3fffff,1), (u64::MAX,1), (0x7fff_ffff_fffe,2)] {
+        assert_eq!(iov_bounds::validate(&[(0x400000,1),invalid], range), Err(-14));
+    }
+    let wide = |_, _| Ok(());
+    let max = isize::MAX as usize;
+    assert_eq!(iov_bounds::validate(&[(1,max)], wide), Ok(max));
+    assert_eq!(iov_bounds::validate(&[(1,max),(1,1)], wide), Err(-22));
+    assert_eq!(iov_bounds::validate(&[(1,23),(1,usize::MAX)], wide), Err(-22));
+}
+
+#[path = "linux_abi/src/seccomp/policy.rs"]
+mod policy;
+
+#[test]
+fn namespaces_keep_parent_authority_separate() {
+    use policy::*;
+    let caps = (1 << CAP_SYS_ADMIN) | (1 << CAP_SYS_BOOT);
+    assert!(host_scope(false, 0, "/"));
+    assert!(!host_scope(false, 1, "/"));
+    assert!(!host_scope(false, 0, "/mnt/ext2"));
+    for id in 1..=3 {
+        assert!(!host_scope(true, 0, "/"));
+        assert!(!can_set_hostname(id, id - 1, caps));
+        assert!(can_set_hostname(id, id, caps));
+        assert!(!can_set_hostname(id, id, 1 << CAP_SYS_BOOT));
+    }
+}
+
+#[test]
+fn tsync_retries_inheritance_before_publication() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    let epoch = AtomicU64::new(0);
+    let scan = || epoch.load(Ordering::Acquire);
+    let (siblings, _) = policy::stable_snapshot(&epoch, scan, || {
+        if scan() == 0 { epoch.fetch_add(1, Ordering::Release); }
+    }).unwrap();
+    assert_eq!(siblings, 1);
+    assert_eq!(policy::stable_snapshot(&epoch, scan, || epoch.fetch_add(1, Ordering::Release)), Err(-11));
+    assert_eq!(policy::syscall_nr(39), 39);
+    for bad in [0x40000000 | 39, (1 << 32) | 39, u64::MAX] {
+        assert_eq!(policy::syscall_nr(bad), -1);
+    }
 }

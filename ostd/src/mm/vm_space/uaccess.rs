@@ -25,16 +25,7 @@ static TRAMPOLINE_LOCK: IoMutex<()> = IoMutex::new(());
 /// Lower-Half User Space without `u64` wrap-around (even before chunked/clamped I/O).
 #[inline]
 pub fn validate_user_range_bounds(user_vaddr: VirtAddr, len: usize) -> Result<(), &'static str> {
-    if len == 0 {
-        return Ok(());
-    }
-    let end = user_vaddr
-        .checked_add(len as u64)
-        .ok_or("Overflow en rango de direccion de usuario")?;
-    if user_vaddr < USER_SPACE_LOW_BASE || end > USER_SPACE_MAX_VADDR {
-        return Err("Direccion fuera del espacio Lower-Half de usuario");
-    }
-    Ok(())
+    super::bounds::check_range(user_vaddr, len, USER_SPACE_LOW_BASE, USER_SPACE_MAX_VADDR)
 }
 
 /// Validates whether `[user_vaddr, user_vaddr + len)` lies entirely within readable (and, if

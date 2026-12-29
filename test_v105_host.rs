@@ -56,7 +56,7 @@ fn rollover_preserves_order_and_bounds_escaped_actions() {
     for _ in 0..RECENT {
         r.push(u64::MAX, u64::MAX, SigreturnAbi, "\"\\\n\u{1f}abcdefghijkéTRUNCATED", i64::MIN);
     }
-    let snapshot = r.tail::<RECENT>();
+    let mut snapshot = r.tail::<RECENT>();
     assert_eq!(snapshot.recent()[0].seq, u64::MAX);
     assert_eq!(snapshot.recent()[1].seq, 0);
     assert_eq!(snapshot.recent()[2].seq, 1);
@@ -64,6 +64,8 @@ fn rollover_preserves_order_and_bounds_escaped_actions() {
     snapshot.write_events(&mut out).unwrap();
     assert_eq!(out.matches(r#"\"\\\u000a\u001fabcdefghijké"#).count(), RECENT);
     assert!(!out.contains("TRUNCATED"));
+    assert!(snapshot.discard_oldest());
+    assert_eq!(snapshot.recent()[0].seq, 0);
     for _ in 0..RECENT {
         r.push(u64::MAX, u64::MAX, SigreturnAbi, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", i64::MIN);
     }

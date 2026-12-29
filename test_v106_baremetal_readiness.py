@@ -108,13 +108,13 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def add_linux_partition(path, tmp, name):
+def add_linux_partition(path, tmp, name, check_source=LIVE_CHECK):
     # Preserve the first FAT32 partition, append an actual ext2 root.
     root = tmp / name
     root.mkdir()
     (root / "origin").write_text(name + "\n")
     subprocess.run(["gcc", "-std=c11", "-Werror", "-Wall", "-Wextra", "-static", "-Os",
-                    "-x", "c", "-", "-o", root / "livecheck"], input=LIVE_CHECK, text=True, check=True)
+                    "-x", "c", "-", "-o", root / "livecheck"], input=check_source, text=True, check=True)
     ext = tmp / (name + ".ext2")
     subprocess.run(["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "128",
                     "-O", "none,filetype,sparse_super,large_file", "-d", root, ext, "16M"], check=True)
@@ -145,7 +145,7 @@ def exercise(q):
                   "Inicializacion detenida: registros de capacidad invalidos"):
         assert token in boot, token
     run = lambda cmd, token=None: cli.run_cli_cmd(q, cmd, token)
-    run("uname -a", "10.11.0-FipSOs")
+    run("uname -a", "10.11.1-FipSOs")
     run("cat /sys/devices/system/cpu/online", "0-7")
     mounts = run("cat /proc/mounts")
     for line in ("/mnt/nvme0 vfat ro", "/mnt/fat0 vfat ro", "/mnt/usb0 vfat rw",

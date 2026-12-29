@@ -330,6 +330,7 @@ pub fn on_enter_child(slot: u64, child_pid: u64, child_tid: u64, entry_rip: u64,
         entry.is_running = true;
         entry.state = TaskSlotState::Running;
         entry.pid = child_pid;
+        DIAGNOSTIC_PIDS[slot as usize].store(child_pid, Ordering::Release);
         entry.tid = child_tid;
         entry.leader_slot = slot;
         entry.is_thread = false;
@@ -502,6 +503,22 @@ pub fn active_slot() -> u64 {
 #[inline]
 pub fn set_active_slot(slot: u64) {
     set_active_slot_on(crate::arch::current_cpu_index(), slot);
+}
+
+// Published under SCHEDULER_LOCK before a dynamic slot can run. An IRQ may
+// interrupt that lock's owner, so even a diagnostic lookup must never wait.
+static DIAGNOSTIC_PIDS: [AtomicU64; MAX_PROCESS_SLOTS] =
+    [const { AtomicU64::new(0) }; MAX_PROCESS_SLOTS];
+
+pub fn try_active_pid() -> Option<u64> {
+    let slot = active_slot();
+    let pid = match slot {
+        SLOT_SHELL => SHELL_PID.load(Ordering::Acquire),
+        SLOT_DAEMON => DAEMON_PID.load(Ordering::Acquire),
+        SLOT_BG_DOWNLOADER => BG_DOWNLOADER_PID.load(Ordering::Acquire),
+        _ => DIAGNOSTIC_PIDS.get(slot as usize)?.load(Ordering::Acquire),
+    };
+    (pid != 0).then_some(pid)
 }
 
 /// Returns the PID of the current process running on the calling CPU.

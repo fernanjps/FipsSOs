@@ -209,6 +209,10 @@ fn filter_chain_precedence_inheritance_and_tsync_ancestry() {
 
     // Base filter: ALLOW -> stacked ERRNO(1) -> stacked LOG -> ERRNO(1) must win over LOG & ALLOW.
     let f1 = make_ret(SECCOMP_RET_ALLOW, None);
+    let trace = make_ret(SECCOMP_RET_TRACE | 7, Some(Arc::clone(&f1)));
+    assert_eq!(evaluate_chain(&trace, &d), SECCOMP_RET_TRACE | 7);
+    let denied = make_ret(SECCOMP_RET_ERRNO | 1, Some(trace));
+    assert_eq!(evaluate_chain(&denied, &d), SECCOMP_RET_ERRNO | 1);
     let f2 = make_ret(SECCOMP_RET_ERRNO | 1, Some(Arc::clone(&f1)));
     let f3 = make_ret(SECCOMP_RET_LOG, Some(Arc::clone(&f2)));
     assert_eq!(evaluate_chain(&f3, &d), SECCOMP_RET_ERRNO | 1);

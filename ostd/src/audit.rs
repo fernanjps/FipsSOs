@@ -28,7 +28,7 @@ const CRASH_SLOTS: usize = 256;
 const _: () = assert!(CRASH_SLOTS == crate::scheduler::MAX_PROCESS_SLOTS);
 
 #[cfg(not(test))]
-type CrashSink = fn(u64, u64, u8, i64, &'static str);
+type CrashSink = fn(u64, u64, u8, i64, &'static str) -> bool;
 #[cfg(not(test))]
 static CRASH_SINK: SpinLock<Option<CrashSink>> = SpinLock::new(None);
 #[cfg(not(test))]
@@ -45,7 +45,7 @@ pub fn register_crash(sink: CrashSink) {
 }
 
 pub(crate) fn emit(event: Event, code: i64) {
-    let sink = *SINK.lock();
+    let sink = SINK.try_lock().and_then(|g| *g);
     if let Some(record) = sink {
         record(event, code);
     }
@@ -63,13 +63,19 @@ pub(crate) fn clear_slot_crash_flag(slot: u64) {
 /// Records an abnormal user process termination once per exiting slot without leaking raw pointers.
 #[cfg(not(test))]
 pub fn emit_slot_crash_once(slot: u64, pid: u64, sig: u8, code: i64, cause: &'static str) {
-    if let Some(flag) = SLOT_CRASH_LOGGED.get(slot as usize) {
-        if flag.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    let Some(record) = CRASH_SINK.try_lock().and_then(|g| *g) else { return; };
+    let Some(flag) = SLOT_CRASH_LOGGED.get(slot as usize) else { return; };
+    if !flag.swap(true, Ordering::AcqRel) && !record(slot, pid, sig, code, cause) {
+        // A later exit notification may retry a missed exception.
+        flag.store(false, Ordering::Release);
     }
-    let sink = *CRASH_SINK.lock();
-    if let Some(record) = sink {
-        record(slot, pid, sig, code, cause);
-    }
+}
+
+#[cfg(test)]
+#[test]
+fn irq_during_sink_registration_skips_without_waiting() {
+    let guard = SINK.lock();
+    emit(Event::UserNx, 17);
+    drop(guard);
+    assert!(SINK.try_lock().is_some());
 }

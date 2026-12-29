@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.11.0 - Red Team / Blue Team QA Probe (Part 1: Surfaces A & B)
+ * FipSOs v10.11.1 - Red Team / Blue Team QA Probe (Part 1: Surfaces A & B)
  * Compiled ONLY under WITH_PROBES=1 (excluded from usb-slim distribution initramfs).
  */
 #include <errno.h>
@@ -401,7 +401,7 @@ static int run_surface_b(void) {
 }
 
 int main(void) {
-    printf("=== FipSOs v10.11.0 RED TEAM / BLUE TEAM PROBE START ===\n");
+    printf("=== FipSOs v10.11.1 RED TEAM / BLUE TEAM PROBE START ===\n");
     fflush(stdout);
     if (run_surface_a()) return 1;
     if (run_surface_b()) return 1;

@@ -73,11 +73,12 @@ pub struct TcpConnection {
 
 impl TcpConnection {
     pub(super) fn matches(&self, segment: &TcpSegment<'_>) -> bool {
-        self.state != TcpState::Closed
-            && self.local_port == segment.dst_port
-            && self.local_ip == segment.dst_ip
-            && self.remote_port == segment.src_port
-            && self.remote_ip == segment.src_ip
+        self.matches_tuple(segment.src_ip, segment.src_port, segment.dst_ip, segment.dst_port)
+    }
+
+    fn matches_tuple(&self, src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16) -> bool {
+        self.state != TcpState::Closed && self.local_port == dport && self.local_ip == dst
+            && self.remote_port == sport && self.remote_ip == src
     }
 
     #[inline]
@@ -205,14 +206,8 @@ pub(super) fn has_established_tuple(
     dst_ip: [u8; 4],
     dst_port: u16,
 ) -> bool {
-    let reg = TCP_REGISTRY.lock();
-    reg.values().any(|c| {
-        c.state != TcpState::Closed
-            && c.remote_ip == src_ip
-            && c.remote_port == src_port
-            && c.local_ip == dst_ip
-            && c.local_port == dst_port
-    })
+    // Snapshot the decision only. No NIC, RX drain or firewall calls under this guard.
+    TCP_REGISTRY.lock().values().any(|c| c.matches_tuple(src_ip, src_port, dst_ip, dst_port))
 }
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) const EPHEMERAL_START: u16 = 49152;

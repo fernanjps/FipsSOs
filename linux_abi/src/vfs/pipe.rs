@@ -81,11 +81,24 @@ impl KernelPipe {
     }
 
     pub fn write(&mut self, src: &[u8]) -> Result<usize, i64> {
+        self.write_with(src, PipePage::allocate)
+    }
+
+    #[cfg(test)]
+    pub fn write_limited(&mut self, src: &[u8], mut pages: usize) -> Result<usize, i64> {
+        self.write_with(src, || {
+            pages = pages.checked_sub(1)?;
+            PipePage::allocate()
+        })
+    }
+
+    fn write_with(&mut self, src: &[u8], mut allocate: impl FnMut() -> Option<PipePage>) -> Result<usize, i64> {
+        if src.is_empty() { return Ok(0); }
         if self.readers_count == 0 {
             return Err(-32); // -EPIPE
         }
         let space = PIPE_CAPACITY.saturating_sub(self.count);
-        if space == 0 || src.is_empty() {
+        if space == 0 {
             return Ok(0);
         }
         let to_write = src.len().min(space);
@@ -95,7 +108,7 @@ impl KernelPipe {
             let page_off = self.write_pos % PIPE_PAGE_SIZE;
             let chunk = (PIPE_PAGE_SIZE - page_off).min(to_write - written);
             if self.pages[page_idx].is_none() {
-                match PipePage::allocate() {
+                match allocate() {
                     Some(page) => self.pages[page_idx] = Some(page),
                     None => {
                         if written > 0 {
@@ -138,16 +151,23 @@ impl KernelPipe {
         }
         self.count -= done;
         if self.count == 0 {
-            self.read_pos = 0;
-            self.write_pos = 0;
-            for slot in &mut self.pages[1..] {
-                *slot = None;
-            }
+            self.clear();
         }
         if done > 0 {
             self.tx_epoch.fetch_add(1, Ordering::Release);
         }
         done
+    }
+
+    fn clear(&mut self) {
+        self.pages = core::array::from_fn(|_| None);
+        self.count = 0;
+        self.read_pos = 0;
+        self.write_pos = 0;
+    }
+
+    pub fn retain_end(&mut self, is_write: bool) {
+        if is_write { self.writers_count += 1; } else { self.readers_count += 1; }
     }
 
     pub fn on_end_closed(&mut self, is_write: bool) {
@@ -162,13 +182,9 @@ impl KernelPipe {
                 self.tx_epoch.fetch_add(1, Ordering::Release);
             }
         }
-        if self.readers_count == 0 && self.writers_count == 0 {
-            for slot in &mut self.pages {
-                *slot = None;
-            }
-            self.count = 0;
-            self.read_pos = 0;
-            self.write_pos = 0;
+        // Once the last installed reader is gone, no writer can publish more data.
+        if self.readers_count == 0 {
+            self.clear();
         }
     }
 

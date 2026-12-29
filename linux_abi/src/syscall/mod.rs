@@ -32,6 +32,7 @@ pub mod futex_sig;
 pub mod gecko_compat;
 pub mod httpd_bg;
 pub mod iovec_sys;
+mod iov_bounds;
 pub mod web_panel_api;
 pub mod web_panel_ui;
 pub mod link_sys;

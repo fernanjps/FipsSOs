@@ -94,20 +94,7 @@ static PTY_TABLE: SpinLock<[PtySlot; MAX_PTYS]> =
 /// to inspect whether a resolved path targets `/dev/ptmx`, `/dev/pts`, or `/dev/pts/<N>`.
 fn strip_container_prefix(path: &str) -> String {
     let root = super::get_process_root(ostd::scheduler::active_slot());
-    if !root.is_empty() && root != "/" {
-        if let Some(rel) = path.strip_prefix(root.as_str()) {
-            return if rel.is_empty() { String::from("/") } else { String::from(rel) };
-        }
-    }
-    let rest = path
-        .strip_prefix("/mnt/ext2/containers/")
-        .or_else(|| path.strip_prefix("/containers/"));
-    if let Some(after) = rest {
-        if let Some(slash) = after.find('/') {
-            return String::from(&after[slash..]);
-        }
-    }
-    String::from(path)
+    String::from(super::paths::guest_path(path, &root))
 }
 
 pub fn is_ptmx_path(path: &str) -> bool {

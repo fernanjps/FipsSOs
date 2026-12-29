@@ -335,6 +335,9 @@ c_user: sdk_libs $(SDL12_FBDEV_SO)
 	$(CC) $(CFLAGS) -Werror c_std_userland/lua/*.c -o $(LUA_ELF) -lm
 	strip $(LUA_ELF)
 	cp -f $(KILO_ELF) $(BUILD_DIR)/editor_kilo.elf
+ifneq ($(filter 1 lab,$(WITH_PROBES)),)
+	$(CC) $(CFLAGS) -Werror c_std_userland/v105_security_lab.c -o $(V105_PROBE_ELF)
+endif
 ifeq ($(WITH_PROBES),1)
 	$(CC) $(CFLAGS) c_std_userland/posix_test.c -o $(C_STD_APP_ELF)
 	$(CC) $(CFLAGS) c_std_userland/sandbox_probe.c -o $(SANDBOX_PROBE)
@@ -365,7 +368,6 @@ ifeq ($(WITH_PROBES),1)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v100_ipc_modern_probe.c -o $(V100_PROBE_ELF)
 	$(CC) $(CFLAGS) c_std_userland/v1032_stability_probe.c -o $(V1032_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -pthread c_std_userland/v104_seccomp_probe.c c_std_userland/v104_boundary_checks.c -o $(V104_PROBE_ELF)
-	$(CC) $(CFLAGS) -Werror c_std_userland/v105_security_lab.c -o $(V105_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -pthread c_std_userland/v1011_redteam_probe.c c_std_userland/v1011_redteam_cd.c -o $(V1011_PROBE_ELF)
 	$(CC) $(CFLAGS) c_std_userland/v102_private_probe.c c_std_userland/v1023_ipc.c -o $(V102_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/v101_wayland_client_probe.c -o $(V101_PROBE_ELF)
@@ -423,15 +425,15 @@ INITRAMFS_PROBE_ENTRIES := bin/avatar_cpp.elf bin/fips_sdk_demo.elf bin/c_std_ap
 	bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf \
 	bin/v88_git_posix_probe.elf bin/v89_sdk_probe.elf bin/v90_web_probe.elf bin/v91_inet_pkg_probe.elf \
 	bin/v92_media_emu_probe.elf bin/v95_linux_bridge_probe.elf bin/v97_hardening_probe.elf bin/v98_mm_fd_probe.elf \
-	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/v911_linux_concurrency_probe.elf bin/v912_baremetal_ipc_probe.elf bin/v913_abi_closure_probe.elf bin/v100_ipc_modern_probe.elf bin/v101_wayland_client_probe.elf bin/v102_private_probe.elf bin/v1032_stability_probe.elf bin/v104_seccomp_probe.elf bin/v105_security_lab.elf bin/v1011_redteam_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf
+	bin/v99_storage_vfs_probe.elf bin/v910_net_posix_probe.elf bin/v911_linux_concurrency_probe.elf bin/v912_baremetal_ipc_probe.elf bin/v913_abi_closure_probe.elf bin/v100_ipc_modern_probe.elf bin/v101_wayland_client_probe.elf bin/v102_private_probe.elf bin/v1032_stability_probe.elf bin/v104_seccomp_probe.elf bin/v1011_redteam_probe.elf bin/sample_tool.elf bin/benchmark_simd.elf
 
-INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1,$(WITH_PROBES)),$(INITRAMFS_PROBE_ENTRIES),)
+INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1 lab,$(WITH_PROBES)),bin/v105_security_lab.elf,) $(if $(filter 1,$(WITH_PROBES)),$(INITRAMFS_PROBE_ENTRIES),)
 
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/.ready
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.11.0\nSuper+T Terminal, Super+F Firefox, Alt+Tab cambia de ventana. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.11.0 Framekernel (x86_64 SMP | Wayland Compositor | seccomp-bpf | Namespaces)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.11.1\nSuper+T Terminal, Super+F Firefox, Alt+Tab cambia de ventana. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.11.1 Framekernel (x86_64 SMP | Wayland Compositor | seccomp-bpf | Namespaces)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -467,6 +469,9 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $
 	cp -v $(FIPS_NETSURF_ELF) $(INITRAMFS_ROOT)/bin/fips_netsurf.elf
 	cp -v $(FIPS_FIREFOX_ELF) $(INITRAMFS_ROOT)/bin/fips_firefox
 	cp -v $(FIPS_SEC_AUDIT_ELF) $(INITRAMFS_ROOT)/bin/fips_sec_audit
+ifneq ($(filter 1 lab,$(WITH_PROBES)),)
+	cp -v $(V105_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v105_security_lab.elf
+endif
 ifeq ($(WITH_PROBES),1)
 	cp -v $(AVATAR_CPP_ELF) $(INITRAMFS_ROOT)/bin/avatar_cpp.elf
 	cp -v $(FIPS_SDK_DEMO_ELF) $(INITRAMFS_ROOT)/bin/fips_sdk_demo.elf
@@ -498,7 +503,6 @@ ifeq ($(WITH_PROBES),1)
 	cp -v $(V913_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v913_abi_closure_probe.elf
 	cp -v $(V100_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v100_ipc_modern_probe.elf
 	cp -v $(V1032_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v1032_stability_probe.elf
-	cp -v $(V105_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v105_security_lab.elf
 	cp -v $(V1011_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v1011_redteam_probe.elf
 	cp -v $(V104_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v104_seccomp_probe.elf
 	cp -v $(V102_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v102_private_probe.elf
