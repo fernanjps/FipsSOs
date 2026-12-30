@@ -304,5 +304,5 @@ int main(void) {
     assert(!unlink("proc/mounts") && !unlink("mnt/ext2/root/.fips_history") && !rmdir("mnt/ext2/root"));
     while (n) assert(!rmdir(dirs[--n]));
     assert(!chdir("/") && !rmdir(dir));
-    puts("[PASS] v10.14.1 editor, cyclic PTY Tab/history, history x256, >64/PATH_MAX/Ctrl+C/BS, RW/RO, completion and FD balance");
+    puts("[PASS] v10.15.0 editor, cyclic PTY Tab/history, history x256, >64/PATH_MAX/Ctrl+C/BS, RW/RO, completion and FD balance");
 }

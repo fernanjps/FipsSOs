@@ -57,8 +57,9 @@ static HDA_IRQ_EPOCH: AtomicU64 = AtomicU64::new(0);
 static HDA_MSI_IRQS: AtomicU64 = AtomicU64::new(0);
 
 pub use super::intel_hda_pcm::{
-    HdaPlayStats, mixer_state, play_pcm_stats, play_test_tone, read_pcm,
-    set_mixer_mute, set_mixer_volume,
+    HdaPlayStats, MixerSession, mixer_state, output_delay, output_delay_session, play_pcm_stats,
+    play_test_tone, read_pcm, set_mixer_mute, set_mixer_volume, set_session_active,
+    write_pcm_session,
 };
 
 /// Lock-free hardware MSI interrupt handler invoked on IDT vector `0x47`.
@@ -544,7 +545,8 @@ pub fn play_pcm(data: &[u8]) -> Result<usize, i64> {
 /// Returns the current Intel HDA controller and codec telemetry snapshot.
 pub fn info() -> HdaInfo {
     let mut snap = *HDA_INFO.lock();
-    snap.active_streams = super::intel_hda_ring::active_player_count();
+    snap.active_streams = super::intel_hda_pcm::active_mixer_streams()
+        .max(super::intel_hda_ring::active_player_count());
     snap
 }
 

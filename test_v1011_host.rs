@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! FipSOs v10.14.1 Host Unit Tests for Red Team / Blue Team invariants:
+//! FipSOs v10.15.0 Host Unit Tests for Red Team / Blue Team invariants:
 //! - CrashRing sanitization, rollover, no kernel-pointer leaks, and < 8 KiB JSON budget
 //! - Firewall 512-entry conntrack saturation + attacker AutoBan without banning gateway/DNS
 //! - Ring 3 rt_sigreturn CS/SS/RFLAGS/RIP/RSP validation

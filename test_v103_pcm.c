@@ -180,7 +180,7 @@ void test_pcm(void) {
     assert(transfer(&p.io,&stereo,0,2)==2);
     assert(p.ring[2]==0x80007fffU && p.ring[3]==0xc0004000U);
     p.io.format=S16_LE;
-    p.io.rate=44100;
+    p.io.rate=1000;
     assert(transfer(&p.io,&a,0,4)==-EINVAL);
     p.io.rate=48000;
     p.sent=p.done+CAP;

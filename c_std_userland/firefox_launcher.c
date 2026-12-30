@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.14.1 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
+ * FipSOs v10.15.0 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
  * Installs Alpine Firefox + font-dejavu into /mnt/ext2 (never initramfs.tar),
  * writes daily anti-friction policies.json + software-WebRender user.js,
  * persists profile on writable removable USB in Live RO (0 bytes on SATA/NVMe),
@@ -112,7 +112,11 @@ static int prepare_audio(const char *tmp) {
     static char module[65536];
     static const char config[] =
         "pcm_type.fips { lib \"/tmp/fips_pcm.so\" }\n"
-        "pcm.default { type fips }\n";
+        "ctl_type.fips { lib \"/tmp/fips_pcm.so\" }\n"
+        "pcm.default { type fips }\n"
+        "pcm.sysdefault { type fips }\n"
+        "ctl.default { type fips }\n"
+        "ctl.sysdefault { type fips }\n";
     int fd = open("/lib/fips_pcm.so", O_RDONLY);
     if (fd < 0) return -1;
     size_t used = 0;

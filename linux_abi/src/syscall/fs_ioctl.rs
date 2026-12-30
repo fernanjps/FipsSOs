@@ -141,10 +141,17 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if audio_dev::is_dsp_ioctl(request & 0xffff_ffff) {
         let request = request & 0xffff_ffff;
         let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };
-        // /dev/audio keeps its PCM read/write ABI. Query counters without
-        // consuming the capture stream or exposing mixer controls.
+        // /dev/audio keeps its PCM read/write ABI and per-session stream queries
+        // without consuming the capture stream or exposing mixer volume controls.
         if node.path != audio_dev::PATH_DSP
-            && !(node.path == crate::vfs::devfs_sysfs::PATH_AUDIO && request == DSP_IOCTL_GET_STATUS)
+            && !(node.path == crate::vfs::devfs_sysfs::PATH_AUDIO
+                && matches!(
+                    request,
+                    DSP_IOCTL_GET_STATUS
+                        | audio_dev::DSP_IOCTL_SET_RATE
+                        | audio_dev::DSP_IOCTL_OUTPUT_DELAY
+                        | audio_dev::DSP_IOCTL_OUTPUT_ACTIVE
+                ))
         {
             return -25;
         }

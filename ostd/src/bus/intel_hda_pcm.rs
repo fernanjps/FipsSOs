@@ -5,18 +5,66 @@
 //! and system timers are never blocked during playback or capture (`L0-21`).
 
 use core::sync::atomic::{fence, AtomicU8, Ordering};
-use crate::mm::dma::DmaBuffer;
 use crate::mm::VirtAddr;
+use crate::sync::SpinLock;
 
+use super::intel_hda_mixer::{AudioMixer, StreamId};
 use super::intel_hda_ring::{silence, spans, OutputRing, PERIOD_BYTES, PERIODS, RING_BYTES};
 use super::intel_hda::{
     ack_stopped_stream, status, irq_epoch_ref, mmio_r32, mmio_w16, mmio_w32, mmio_w8, BdlEntry, HdaStream,
-    FMT_48KHZ_16BIT_2CH, HDA_IN, HDA_INFO, HDA_OUT, PCM_DMA_BYTES, SD_OFF_BDLPL, SD_OFF_BDLPU,
+    FMT_48KHZ_16BIT_2CH, HDA_INFO, HDA_OUT, SD_OFF_BDLPL, SD_OFF_BDLPU,
     SD_OFF_CBL, SD_OFF_CTL, SD_OFF_FMT, SD_OFF_LPIB, SD_OFF_LVI, SD_OFF_STS,
 };
+pub use super::intel_hda_capture::read_pcm;
 
 const MUTE: u8 = 0x80;
 static MIXER: AtomicU8 = AtomicU8::new(100);
+static HDA_MIXER: SpinLock<AudioMixer> = SpinLock::new(AudioMixer::new());
+static LEGACY_STREAM: MixerSession = MixerSession::new();
+
+struct MixerSlotGuard(StreamId);
+
+impl Drop for MixerSlotGuard {
+    fn drop(&mut self) {
+        HDA_MIXER.lock().free_slot(self.0);
+    }
+}
+
+/// Per-open-file-description playback session backed by a fixed slot in [`HDA_MIXER`].
+/// Never acquires `HDA_OUT` or performs MMIO inside `Drop`.
+pub struct MixerSession {
+    slot: SpinLock<Option<MixerSlotGuard>>,
+}
+
+impl Default for MixerSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MixerSession {
+    pub const fn new() -> Self {
+        Self { slot: SpinLock::new(None) }
+    }
+
+    fn stream_id(&self) -> Option<StreamId> {
+        self.slot.lock().as_ref().map(|g| g.0)
+    }
+
+    fn ensure_slot(&self) -> Result<StreamId, i64> {
+        let mut guard = self.slot.lock();
+        if let Some(ref g) = *guard {
+            return Ok(g.0);
+        }
+        let id = HDA_MIXER.lock().alloc_slot().ok_or(-16i64)?; // -EBUSY if >16 active streams
+        *guard = Some(MixerSlotGuard(id));
+        Ok(id)
+    }
+}
+
+pub(super) fn active_mixer_streams() -> u32 {
+    HDA_MIXER.try_lock().map_or(0, |m| m.active_stream_count())
+}
 
 pub fn mixer_state() -> (u8, bool) {
     let state = MIXER.load(Ordering::Relaxed);
@@ -48,15 +96,6 @@ pub fn set_mixer_mute(muted: bool) -> bool {
         MIXER.fetch_and(!MUTE, Ordering::Relaxed);
     }
     muted
-}
-
-fn scale_pcm_s16le(src: &[u8], dst: &mut [u8], vol: u8, muted: bool) {
-    let gain = if muted { 0 } else { i32::from(vol) };
-    for (sample, out) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
-        let sample = i32::from(i16::from_le_bytes([sample[0], sample[1]]));
-        let scaled = (sample * gain / 100) as i16;
-        out.copy_from_slice(&scaled.to_le_bytes());
-    }
 }
 
 /// Result telemetry for a completed Intel HDA PCM DMA playback operation.
@@ -95,7 +134,7 @@ fn sine_sample_u8(phase: u8) -> i16 {
 
 /// # Safety
 /// The stream descriptor must lie inside the pinned HDA BAR owned by the caller.
-unsafe fn wait_ctl(mmio: VirtAddr, sd: u64, mask: u32, expected: u32) -> Result<(), i64> {
+pub(super) unsafe fn wait_ctl(mmio: VirtAddr, sd: u64, mask: u32, expected: u32) -> Result<(), i64> {
     let deadline = crate::time::tsc_deadline_ms(25);
     while mmio_r32(mmio, sd + SD_OFF_CTL) & mask != expected {
         if crate::time::tsc_expired(deadline) {
@@ -104,106 +143,6 @@ unsafe fn wait_ctl(mmio: VirtAddr, sd: u64, mask: u32, expected: u32) -> Result<
         core::hint::spin_loop();
     }
     Ok(())
-}
-
-/// Captures a single BDL DMA transfer on stream descriptor `sd_base` with `IF=1`, awaiting
-/// completion cooperatively through `wait_irq_epoch`, then stops the stream cleanly (`RUN=0`).
-/// # Safety
-/// The input owner holds HDA_IN with interrupts enabled and keeps the stream,
-/// BDL and capture buffer pinned through the final RUN acknowledgement.
-unsafe fn run_capture_dma(
-    mmio: VirtAddr,
-    sd_base: u64,
-    stream_tag: u32,
-    bdl: &DmaBuffer,
-    pcm: &DmaBuffer,
-    payload_len: usize,
-    wait_ms: u64,
-    msi_enabled: bool,
-) -> Result<u32, i64> {
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, 0);
-    wait_ctl(mmio, sd_base, 2, 0)?;
-    let bdl_phys = bdl.paddr();
-    // Intel HDA Spec 3.3.42: BDL base address must be 128-byte aligned.
-    if (bdl_phys & 0x7F) != 0 {
-        return Err(-22);
-    }
-
-    if payload_len == 0 || payload_len > PCM_DMA_BYTES || payload_len % 256 != 0 {
-        return Err(-22);
-    }
-    let pcm_phys = pcm.paddr();
-    if payload_len > pcm.size_bytes() { return Err(-22); }
-    let half = (payload_len / 2) as u32;
-    let e0 = BdlEntry { addr: pcm_phys, len: half, ioc: 0 };
-    let e1 = BdlEntry { addr: pcm_phys + half as u64, len: half, ioc: 1 };
-    let cbl_len = e0.len + e1.len;
-    let b0: [u8; 16] = core::mem::transmute(e0);
-    let b1: [u8; 16] = core::mem::transmute(e1);
-    bdl.write_bytes(0, &b0).map_err(|_| -5i64)?;
-    bdl.write_bytes(16, &b1).map_err(|_| -5i64)?;
-
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, 1);
-    let reset = wait_ctl(mmio, sd_base, 1, 1);
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, 0);
-    if let Err(err) = reset.and_then(|_| wait_ctl(mmio, sd_base, 1, 0)) {
-        bdl.write_bytes(0, &[0; 32]).map_err(|_| -5i64)?;
-        return Err(err);
-    }
-
-    ack_stopped_stream(mmio, sd_base);
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, stream_tag << 20);
-    mmio_w32(mmio, sd_base + SD_OFF_CBL, cbl_len);
-    mmio_w16(mmio, sd_base + SD_OFF_LVI, 1);
-    mmio_w16(mmio, sd_base + SD_OFF_FMT, FMT_48KHZ_16BIT_2CH);
-    mmio_w32(mmio, sd_base + SD_OFF_BDLPL, bdl_phys as u32);
-    mmio_w32(mmio, sd_base + SD_OFF_BDLPU, (bdl_phys >> 32) as u32);
-    fence(Ordering::SeqCst);
-
-    let epoch_ref = irq_epoch_ref();
-    let prev_epoch = epoch_ref.load(Ordering::Acquire);
-    let ioc_flag = if msi_enabled { 0x04 } else { 0 };
-    // Start DMA capture (RUN=1, IOCE=1 if MSI is active).
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, (stream_tag << 20) | ioc_flag | 0x02);
-
-    let mut max_lpib = 0u32;
-    let mut stream_err = false;
-    // Leave bounded headroom for the codec FIFO and scheduling latency.
-    let deadline = crate::time::tsc_deadline_ms(wait_ms.saturating_add(100));
-    let (done, _woke) = crate::storage::block::wait_irq_epoch(epoch_ref, prev_epoch, deadline, || {
-        let lpib = mmio_r32(mmio, sd_base + SD_OFF_LPIB);
-        max_lpib = max_lpib.max(lpib);
-        let sts = mmio_r32(mmio, sd_base + SD_OFF_CTL) >> 24;
-        if (sts & 0x18) != 0 {
-            stream_err = true;
-            return true;
-        }
-        // IOC marks the last byte of the payload. BCIS is authoritative even
-        // if the cyclic position has already wrapped to zero at this sample.
-        (sts & 0x04) != 0
-    });
-    let result = if stream_err {
-        Err(-5)
-    } else if done {
-        Ok(max_lpib)
-    } else {
-        crate::early_println!("[ostd::hda] DMA timeout SD={:#x} CTL/STS={:#x} LPIB={} CBL={} MSI={}",
-            sd_base, mmio_r32(mmio, sd_base + SD_OFF_CTL), max_lpib, cbl_len,
-            epoch_ref.load(Ordering::Acquire) != prev_epoch);
-        Err(-110)
-    };
-
-    mmio_w32(mmio, sd_base + SD_OFF_CTL, stream_tag << 20);
-    wait_ctl(mmio, sd_base, 2, 0)?;
-    // Do not recycle descriptors until RUN is confirmed clear. The stream
-    // owns both buffers for its lifetime, even if the hardware won't stop.
-    let final_status = ack_stopped_stream(mmio, sd_base);
-    mmio_w32(mmio, sd_base + SD_OFF_BDLPL, 0);
-    mmio_w32(mmio, sd_base + SD_OFF_BDLPU, 0);
-    mmio_w16(mmio, sd_base + SD_OFF_LVI, 0);
-    mmio_w32(mmio, sd_base + SD_OFF_CBL, 0);
-    bdl.write_bytes(0, &[0; 32]).map_err(|_| -5i64)?;
-    if final_status & 0x18 != 0 { Err(-5) } else { result }
 }
 
 const IDLE_MS: u64 = 300;
@@ -265,13 +204,10 @@ impl HdaOutput {
         Ok(())
     }
 
-    /// Never wait or allocate in the timer. The writer services the ring itself
-    /// while it owns HDA_OUT, including during backpressure and tone drain.
-    /// Transient `FIFOE` underruns and wedged/stopped stream states recover cleanly
-    /// without poisoning subsequent playback with unrecoverable `-EIO`.
+    /// Advances the hardware DMA cursor, silences retired spans, and notifies `HDA_MIXER`.
+    /// When `tick` is true, also pumps pending mixed audio before evaluating idle stop.
     fn service(&mut self, tick: bool) -> Result<(), i64> {
-        let s = &self.stream;
-        let (mmio, sd) = (s.mmio, s.sd_base);
+        let (mmio, sd, stream_tag) = (self.stream.mmio, self.stream.sd_base, self.stream.stream_tag);
         // SAFETY: HDA_OUT serializes all OSD0 register accesses.
         let (ctl, lpib) = unsafe {
             let ctl = mmio_r32(mmio, sd + SD_OFF_CTL);
@@ -288,8 +224,6 @@ impl HdaOutput {
         } else {
             HDA_INFO.lock()
         };
-        // A busy timer defers both accounting and acknowledgement. Only
-        // clear the bits sampled above, never a new BCIS while stopping.
         let ack_mask = if hard_stop { 0x1c } else if fifoe { 0x0c } else { 4 };
         let ack = status::stream_ack(sts, ack_mask);
         if ack != 0 {
@@ -313,126 +247,241 @@ impl HdaOutput {
         if rep.consumed != 0 && lpib != 0 {
             info.last_lpib = lpib as u32;
         }
-        let idle_stop = !hard_stop
-            && tick
-            && self.ring.should_stop(now_tsc, rep.consumed, tsc_per_ms.saturating_mul(1000));
-        let stop = hard_stop || rep.stalled || idle_stop;
-        // A failed clear cannot leave RUN asserted with a stopped software ring.
-        // No waits or allocations in the timer. prepare() checks RUN before reuse.
-        let result = if stop { Ok(()) } else {
+        drop(info);
+
+        let full_reset = hard_stop || rep.full_wrap || rep.stalled;
+        if rep.consumed != 0 || full_reset {
+            if tick {
+                if let Some(mut m) = HDA_MIXER.try_lock() {
+                    m.on_dma_consumed(rep.consumed, full_reset);
+                }
+            } else {
+                HDA_MIXER.lock().on_dma_consumed(rep.consumed, full_reset);
+            }
+        }
+
+        let mut result = if hard_stop || rep.stalled {
+            Ok(())
+        } else {
             self.silence(rep.silence_offset, rep.silence_len)
         };
-        info.output_running = !stop && result.is_ok();
-        if !info.output_running {
-            // SAFETY: RUN is cleared once. Keep BDL and PCM pinned even if
-            // hardware is slow to stop. prepare() confirms RUN before reuse.
-            unsafe {
-                mmio_w32(mmio, sd + SD_OFF_CTL, s.stream_tag << 20);
-            }
+        if tick && result.is_ok() && !hard_stop && !rep.stalled {
+            result = self.pump_mixer(true);
+        }
+        let has_pending = if tick {
+            HDA_MIXER.try_lock().map_or(true, |m| m.has_queued_data())
+        } else {
+            false
+        };
+        let idle_stop = !hard_stop
+            && !has_pending
+            && tick
+            && self.ring.should_stop(now_tsc, rep.consumed, tsc_per_ms.saturating_mul(1000));
+        let stop = hard_stop || rep.stalled || idle_stop || result.is_err();
+        if let Some(mut info) = if tick { HDA_INFO.try_lock() } else { Some(HDA_INFO.lock()) } {
+            info.output_running = !stop;
+        }
+        if stop {
+            // SAFETY: RUN is cleared once. Keep BDL and PCM pinned even if hardware is slow.
+            unsafe { mmio_w32(mmio, sd + SD_OFF_CTL, stream_tag << 20); }
             self.ring.stop();
+            if tick {
+                if let Some(mut m) = HDA_MIXER.try_lock() {
+                    m.on_dma_consumed(0, true);
+                }
+            } else {
+                HDA_MIXER.lock().on_dma_consumed(0, true);
+            }
         }
         result
     }
 
-    /// A shared/late MSI or BCIS is only a wakeup. Reclaim space strictly by LPIB.
-    fn wait_for(&mut self, ready: impl Fn(&OutputRing) -> bool) -> Result<(), i64> {
-        let epoch = irq_epoch_ref();
-        let deadline = crate::time::tsc_deadline_ms(500);
+    /// Pulls and mixes ready audio from `HDA_MIXER` into `pcm_dma`, starting `OSD0` if needed.
+    fn pump_mixer(&mut self, tick: bool) -> Result<(), i64> {
         loop {
-            let prev = epoch.load(Ordering::Acquire);
-            self.service(false)?;
-            if ready(&self.ring) { return Ok(()); }
-            if crate::time::tsc_expired(deadline) {
-                return Err(-11); // EAGAIN, leave RUN and pending audio intact
+            let dma_queued = if self.ring.running { self.ring.queued } else { 0 };
+            let dma_free = self.ring.free();
+            let total = if tick {
+                let Some(m) = HDA_MIXER.try_lock() else { return Ok(()); };
+                m.next_mix_bytes(dma_queued, dma_free)
+            } else {
+                HDA_MIXER.lock().next_mix_bytes(dma_queued, dma_free)
+            };
+            if total == 0 {
+                return Ok(());
             }
-            let s = &self.stream;
-            // SAFETY: only read the pinned BAR here. Do DMA copies after IF is restored.
-            crate::storage::block::wait_irq_epoch(epoch, prev, deadline, || unsafe {
-                let ctl = mmio_r32(s.mmio, s.sd_base + SD_OFF_CTL);
-                let pos = mmio_r32(s.mmio, s.sd_base + SD_OFF_LPIB) as usize;
-                ctl & 2 == 0 || (ctl >> 24) & 0x1c != 0 || pos > RING_BYTES
-                    || (pos % RING_BYTES) & !3 != self.ring.lpib
-            });
+            let start = !self.ring.running;
+            if start {
+                if tick {
+                    return Ok(());
+                }
+                self.prepare()?;
+            }
+            let base_offset = self.ring.write_offset();
+            let base_lead = self.ring.lead();
+            let (vol, muted) = mixer_state();
+            let mut mixed_total = 0usize;
+            let mut scratch = [0u8; 512];
+            while mixed_total < total {
+                let take = (total - mixed_total).min(scratch.len());
+                let produced = if tick {
+                    let Some(mut m) = HDA_MIXER.try_lock() else { break; };
+                    m.mix_into(&mut scratch[..take], vol, muted, base_lead + mixed_total)
+                } else {
+                    HDA_MIXER.lock().mix_into(&mut scratch[..take], vol, muted, base_lead + mixed_total)
+                };
+                if produced == 0 {
+                    break;
+                }
+                let write_pos = (base_offset + mixed_total) % RING_BYTES;
+                let mut src = &scratch[..produced];
+                for (pos, len) in spans(write_pos, produced) {
+                    self.stream.pcm_dma.write_bytes(pos, &src[..len]).map_err(|_| -5i64)?;
+                    src = &src[len..];
+                }
+                mixed_total += produced;
+            }
+            if mixed_total == 0 {
+                return Ok(());
+            }
+            if start {
+                let s = &self.stream;
+                fence(Ordering::SeqCst);
+                let ctl = (s.stream_tag << 20) | if s.msi_enabled { 6 } else { 2 };
+                // SAFETY: descriptors, preroll, and initial mixed frames are visible before RUN.
+                unsafe {
+                    mmio_w32(s.mmio, s.sd_base + SD_OFF_CTL, ctl);
+                    if let Err(e) = wait_ctl(s.mmio, s.sd_base, 2, 2) {
+                        mmio_w32(s.mmio, s.sd_base + SD_OFF_CTL, s.stream_tag << 20);
+                        return Err(e);
+                    }
+                }
+            }
+            let now_tsc = crate::time::read_tsc();
+            self.ring.commit_at(mixed_total, now_tsc, crate::time::tsc_deadline_ms(IDLE_MS));
+            if let Some(mut info) = if tick { HDA_INFO.try_lock() } else { Some(HDA_INFO.lock()) } {
+                if start {
+                    info.streams_played = info.streams_played.saturating_add(1);
+                    info.output_running = true;
+                }
+                info.output_writes = info.output_writes.saturating_add(1);
+                info.dma_bytes_written = info.dma_bytes_written.saturating_add(mixed_total as u64);
+            }
         }
     }
 
-    fn write(&mut self, chunk: &[u8]) -> Result<(), i64> {
-        if self.ring.running {
-            self.wait_for(|ring| !ring.running || ring.free() >= chunk.len())?;
-        }
-        let start = !self.ring.running;
-        if start {
-            self.prepare()?;
-        }
+    /// Waits briefly for a single hardware `LPIB` advance or interrupt without holding `HDA_MIXER`.
+    fn wait_lpib_step(&self, step_deadline: u64) {
+        let epoch = irq_epoch_ref();
+        let prev = epoch.load(Ordering::Acquire);
         let s = &self.stream;
-        let (vol, muted) = mixer_state();
-        let mut src = chunk;
-        for (pos, len) in spans(self.ring.write_offset(), chunk.len()) {
-            if !muted && vol == 100 {
-                s.pcm_dma.write_bytes(pos, &src[..len]).map_err(|_| -5i64)?;
-            } else {
-                let mut scaled = [0u8; 512];
-                for (i, block) in src[..len].chunks(512).enumerate() {
-                    scale_pcm_s16le(block, &mut scaled, vol, muted);
-                    s.pcm_dma.write_bytes(pos + i * 512, &scaled[..block.len()]).map_err(|_| -5i64)?;
-                }
-            }
-            src = &src[len..];
-        }
-        if start {
-            fence(Ordering::SeqCst);
-            let ctl = (s.stream_tag << 20) | if s.msi_enabled { 6 } else { 2 };
-            // SAFETY: the descriptors, preroll and first samples are all visible before RUN.
-            unsafe {
-                mmio_w32(s.mmio, s.sd_base + SD_OFF_CTL, ctl);
-                if let Err(e) = wait_ctl(s.mmio, s.sd_base, 2, 2) {
-                    mmio_w32(s.mmio, s.sd_base + SD_OFF_CTL, s.stream_tag << 20);
-                    return Err(e);
-                }
-            }
-        }
-        let now_tsc = crate::time::read_tsc();
-        self.ring.commit_at(chunk.len(), now_tsc, crate::time::tsc_deadline_ms(IDLE_MS));
-        let mut info = HDA_INFO.lock();
-        if start {
-            info.streams_played = info.streams_played.saturating_add(1);
-            info.output_running = true;
-        }
-        info.output_writes = info.output_writes.saturating_add(1);
-        info.dma_bytes_written = info.dma_bytes_written.saturating_add(chunk.len() as u64);
-        Ok(())
+        // SAFETY: only reads the pinned HDA BAR while IF=1.
+        crate::storage::block::wait_irq_epoch(epoch, prev, step_deadline, || unsafe {
+            let ctl = mmio_r32(s.mmio, s.sd_base + SD_OFF_CTL);
+            let pos = mmio_r32(s.mmio, s.sd_base + SD_OFF_LPIB) as usize;
+            ctl & 2 == 0 || (ctl >> 24) & 0x1c != 0 || pos > RING_BYTES
+                || (pos % RING_BYTES) & !3 != self.ring.lpib
+        });
     }
 }
 
-/// BSP timer service keeps the ring silent during gaps, even with MSI disabled.
+/// BSP timer service keeps the ring mixed and silent during gaps, even with MSI disabled.
 pub(crate) fn stop_output_if_idle() {
     let Some(mut guard) = HDA_OUT.try_lock() else { return; };
     let Some(out) = guard.as_mut() else { return; };
-    if out.ring.running { let _ = out.service(true); }
+    if out.ring.running {
+        let _ = out.service(true);
+    }
 }
 
-/// Remaining output latency in stereo frames, including any unplayed preroll.
+/// Global output latency in stereo frames (fallback when no per-descriptor session is supplied).
 pub fn output_delay() -> Result<usize, i64> {
     let mut guard = HDA_OUT.lock();
     let out = guard.as_mut().ok_or(-19i64)?;
-    if out.ring.running { out.service(false)?; }
+    if out.ring.running {
+        out.service(false)?;
+        out.pump_mixer(false)?;
+    }
     Ok(out.ring.delay_frames())
 }
 
-/// Queue aligned S16LE stereo frames. Per-call counts describe accepted data.
-/// Cumulative HDA_INFO frames are advanced exclusively by the hardware cursor.
-pub fn play_pcm_stats(data: &[u8]) -> Result<HdaPlayStats, i64> {
-    if data.len() % 4 != 0 { return Err(-22); }
-    let mut guard = HDA_OUT.lock();
-    let out = guard.as_mut().ok_or(-19i64)?;
-    let mut accepted = 0;
-    for chunk in data.chunks(PCM_DMA_BYTES) {
-        if let Err(e) = out.write(chunk) {
-            if accepted == 0 { return Err(e); }
-            break;
+/// Per-session output latency in 48 kHz stereo frames (private queue + in-flight DMA tail).
+pub fn output_delay_session(session: &MixerSession) -> Result<usize, i64> {
+    {
+        let mut guard = HDA_OUT.lock();
+        let out = guard.as_mut().ok_or(-19i64)?;
+        if out.ring.running {
+            out.service(false)?;
+            out.pump_mixer(false)?;
         }
-        accepted += chunk.len();
     }
+    let Some(id) = session.stream_id() else {
+        return Ok(0);
+    };
+    Ok(HDA_MIXER.lock().slot_delay_frames(id))
+}
+
+/// Marks a playback session active or paused/stopped without disrupting peer streams.
+pub fn set_session_active(session: &MixerSession, active: bool) -> Result<(), i64> {
+    if HDA_OUT.lock().is_none() {
+        return Err(-19);
+    }
+    if active {
+        let id = session.ensure_slot()?;
+        HDA_MIXER.lock().set_active(id, true)?;
+    } else if let Some(id) = session.stream_id() {
+        HDA_MIXER.lock().set_active(id, false)?;
+    }
+    Ok(())
+}
+
+/// Queues aligned S16LE 48 kHz stereo frames into a session's independent mixer ring and pumps DMA.
+pub fn write_pcm_session(session: &MixerSession, data: &[u8]) -> Result<HdaPlayStats, i64> {
+    if data.len() % 4 != 0 {
+        return Err(-22);
+    }
+    if HDA_OUT.lock().is_none() {
+        return Err(-19);
+    }
+    let id = session.ensure_slot()?;
+    let mut accepted = 0usize;
+    let deadline = crate::time::tsc_deadline_ms(500);
+
+    while accepted < data.len() {
+        let pushed = HDA_MIXER.lock().push_pcm(id, &data[accepted..])?;
+        accepted += pushed;
+        {
+            let mut guard = HDA_OUT.lock();
+            let out = guard.as_mut().ok_or(-19i64)?;
+            if out.ring.running {
+                out.service(false)?;
+            }
+            out.pump_mixer(false)?;
+            if accepted == data.len() {
+                break;
+            }
+            // Retry push immediately in case pump_mixer just freed space in this slot.
+            let more = HDA_MIXER.lock().push_pcm(id, &data[accepted..])?;
+            accepted += more;
+            if accepted == data.len() {
+                out.pump_mixer(false)?;
+                break;
+            }
+            if crate::time::tsc_expired(deadline) {
+                if accepted == 0 {
+                    return Err(-11); // -EAGAIN
+                }
+                break;
+            }
+            if out.ring.running {
+                let step = crate::time::tsc_deadline_ms(10).min(deadline);
+                out.wait_lpib_step(step);
+                out.service(false)?;
+                out.pump_mixer(false)?;
+            }
+        }
+    }
+
     Ok(HdaPlayStats {
         bytes_played: accepted,
         frames_played: (accepted / 4) as u64,
@@ -441,11 +490,19 @@ pub fn play_pcm_stats(data: &[u8]) -> Result<HdaPlayStats, i64> {
     })
 }
 
+/// Queue aligned S16LE stereo frames through the shared direct-write mixer session.
+pub fn play_pcm_stats(data: &[u8]) -> Result<HdaPlayStats, i64> {
+    write_pcm_session(&LEGACY_STREAM, data)
+}
+
 /// Generates a clean 48 kHz 16-bit stereo sine wave (~200 ms default) without heap allocation
-/// and plays it through Intel HDA `OSD0` DMA with `IF=1`, returning verified `LPIB` and frame counts.
+/// and plays it through the multi-stream mixer onto Intel HDA `OSD0` DMA with `IF=1`.
 pub fn play_test_tone(freq_hz: u32, duration_ms: u32) -> Result<HdaPlayStats, i64> {
-    let mut guard = HDA_OUT.lock();
-    let out = guard.as_mut().ok_or(-19i64)?;
+    if HDA_OUT.lock().is_none() {
+        return Err(-19);
+    }
+    let tone_session = MixerSession::new();
+    let id = tone_session.ensure_slot()?;
     let freq = if freq_hz == 0 { 440 } else { freq_hz.clamp(100, 4000) };
     let dur_ms = if duration_ms == 0 { 200 } else { duration_ms.clamp(20, 1000) };
     let total_frames = ((48_000u64 * (dur_ms as u64)) / 1000) as usize;
@@ -467,11 +524,28 @@ pub fn play_test_tone(freq_hz: u32, duration_ms: u32) -> Result<HdaPlayStats, i6
             buf[off + 3] = le[1];
             phase_acc = phase_acc.wrapping_add(phase_step_fp);
         }
-        out.write(&buf[..chunk_frames * 4])?;
+        write_pcm_session(&tone_session, &buf[..chunk_frames * 4])?;
         frames_done += chunk_frames;
     }
-    // Keep the ioctl synchronous, including short tones that fit in one ring.
-    out.wait_for(|ring| !ring.running || ring.queued == 0)?;
+    // Keep the ioctl synchronous until this tone's queued frames and DMA tail drain cleanly.
+    let drain_deadline = crate::time::tsc_deadline_ms((dur_ms as u64).saturating_add(500));
+    loop {
+        let mut guard = HDA_OUT.lock();
+        let out = guard.as_mut().ok_or(-19i64)?;
+        if out.ring.running {
+            out.service(false)?;
+        }
+        out.pump_mixer(false)?;
+        let remaining = HDA_MIXER.lock().slot_delay_frames(id);
+        if remaining == 0 || !out.ring.running {
+            break;
+        }
+        if crate::time::tsc_expired(drain_deadline) {
+            return Err(-11);
+        }
+        let step = crate::time::tsc_deadline_ms(10).min(drain_deadline);
+        out.wait_lpib_step(step);
+    }
 
     Ok(HdaPlayStats {
         bytes_played: frames_done * 4,
@@ -479,38 +553,4 @@ pub fn play_test_tone(freq_hz: u32, duration_ms: u32) -> Result<HdaPlayStats, i6
         last_lpib: HDA_INFO.lock().last_lpib,
         sample_rate_hz: 48_000,
     })
-}
-
-/// Captures raw PCM samples from the Intel HDA input stream (`ISD0`) BDL DMA engine with `IF=1`.
-pub fn read_pcm(dst: &mut [u8]) -> Result<usize, i64> {
-    if dst.len() % 4 != 0 {
-        return Err(-22);
-    }
-    let guard = HDA_IN.lock();
-    let Some(stream) = guard.as_ref() else {
-        return Err(-19);
-    };
-    if dst.is_empty() {
-        return Ok(0);
-    }
-    let copy_len = dst.len().min(PCM_DMA_BYTES);
-    let cbl_len = copy_len.next_multiple_of(256);
-    // SAFETY: `HDA_IN` IoMutex exclusively serializes input stream DMA while keeping `IF=1`.
-    unsafe {
-        run_capture_dma(
-            stream.mmio,
-            stream.sd_base,
-            stream.stream_tag,
-            &stream.bdl_dma,
-            &stream.pcm_dma,
-            cbl_len,
-            125,
-            stream.msi_enabled,
-        )?;
-    }
-    fence(Ordering::Acquire);
-    stream.pcm_dma.read_bytes(0, &mut dst[..copy_len]).map_err(|_| -5i64)?;
-    let mut info = HDA_INFO.lock();
-    info.frames_captured = info.frames_captured.saturating_add((copy_len / 4) as u64);
-    Ok(copy_len)
 }

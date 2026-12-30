@@ -84,7 +84,7 @@ pub fn silence<E>(
 }
 
 impl OutputRing {
-    fn lead(&self) -> usize {
+    pub fn lead(&self) -> usize {
         // After underrun, resume ahead of the hardware FIFO in already cleared space.
         if !self.running { PREROLL } else if self.queued == 0 { PERIOD_BYTES } else { self.queued }
     }

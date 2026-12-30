@@ -1,4 +1,4 @@
-"""FipSOs v10.14.1 Real QEMU SMP HD Shmem + SCM_RIGHTS + madvise Stress Suite (Live RO, -smp 4).
+"""FipSOs v10.15.0 Real QEMU SMP HD Shmem + SCM_RIGHTS + madvise Stress Suite (Live RO, -smp 4).
 
 Launches 3 concurrent Ring 3 processes (Broker/Parent + WebRender/Content + Media/YCbCr Decoder)
 executing 2,100+ cycles of 512 KiB - 2 MiB memfd_create and /dev/shm IPC shared buffers
@@ -514,7 +514,7 @@ int main(void) {
 def exercise(q):
     assert base.wait_for_serial("fipsos:/#", timeout=90)[0]
     assert "BOOT_MODE=LIVE" in base.read_serial()
-    cli.run_cli_cmd(q, "uname -a", "10.14.1-FipSOs")
+    cli.run_cli_cmd(q, "uname -a", "10.15.0-FipSOs")
     assert len(re.findall(r"processor\s*:", cli.run_cli_cmd(q, "cat /proc/cpuinfo"))) == 4
     assert_quarantine_zero(q, "boot")
 

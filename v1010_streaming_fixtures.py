@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Fixtures for FipSOs v10.14.1 Firefox 160 Streaming & 2-Tab Concurrent Stress Suite:
+"""Fixtures for FipSOs v10.15.0 Firefox 160 Streaming, Dual-Stream Audio & 2-Tab Stress Suite:
   - WebAssembly 1.0 test module (add_mul, fib, mem_sum, oob_load guard-page SIGSEGV).
-  - Real H.264 Baseline + 440 Hz AAC MP4 generator (via host or cached Alpine musl ffmpeg).
-  - Real fragmented fMP4 (H.264 Main Profile + AAC) generator & ISO BMFF box splitter
-    (`init.mp4` + `seg_0.m4s..seg_N.m4s`) for MediaSource Extensions (MSE) HLS-style streaming.
-  - 3-port concurrent HTTP test rig (Port A = Tab 1 heavy JS+WASM+MP4+iframe,
-    Port B = Tab 2 fMP4/MSE player, Port C = cross-origin CDN segments & iframe host).
+  - Real H.264 Baseline + 440 Hz AAC MP4 at 44100 Hz stereo (AnimeFLV/YouTube AAC rate).
+  - Real H.264 Baseline + 523 Hz AAC MP4 at 22050 Hz mono for rapid ad -> video reopen tests.
+  - Real fragmented fMP4 (H.264 Main Profile + 660 Hz AAC at 48000 Hz stereo) for unmuted MSE.
+  - 3-port concurrent HTTP test rig (Port A = Tab 1 heavy JS+WASM+44.1kHz MP4+iframe,
+    Port B = Tab 2 unmuted 48kHz fMP4/MSE player, Port C = cross-origin CDN segments & iframe).
 """
 
 from __future__ import annotations
@@ -171,18 +171,38 @@ def generate_h264_aac_mp4(out_path: str) -> bytes:
     ff_cmd = ensure_host_ffmpeg()
     cmd = ff_cmd + [
         "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", "testsrc2=duration=2:size=320x240:rate=15",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+        "-f", "lavfi", "-i", "testsrc2=duration=3:size=320x240:rate=15",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=3",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "baseline", "-level", "3.0",
         "-preset", "ultrafast", "-g", "15",
-        "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
         "-movflags", "+faststart", "-shortest", out_path,
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     assert res.returncode == 0, f"ffmpeg failed: {res.stderr}"
     data = Path(out_path).read_bytes()
     assert len(data) > 8192 and b"ftyp" in data[:32] and b"avc1" in data and b"mp4a" in data
-    print(f"[PASS] Generated H.264 Baseline + AAC MP4 ({len(data)} bytes, 320x240@15fps + 440Hz)")
+    print(f"[PASS] Generated H.264 Baseline + 44.1kHz AAC MP4 ({len(data)} bytes, 320x240@15fps + 440Hz)")
+    return data
+
+
+def generate_ad_mono_mp4(out_path: str) -> bytes:
+    """Generates a short 22050 Hz mono H.264+AAC clip to exercise rapid ad -> video reopens."""
+    ff_cmd = ensure_host_ffmpeg()
+    cmd = ff_cmd + [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=blue:s=320x240:r=15:d=1",
+        "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=22050:duration=1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "baseline", "-level", "3.0",
+        "-preset", "ultrafast", "-g", "15",
+        "-c:a", "aac", "-b:a", "64k", "-ar", "22050", "-ac", "1",
+        "-movflags", "+faststart", "-shortest", out_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    assert res.returncode == 0, f"ffmpeg ad clip failed: {res.stderr}"
+    data = Path(out_path).read_bytes()
+    assert len(data) > 4096 and b"ftyp" in data[:32]
+    print(f"[PASS] Generated 22.05kHz mono ad clip ({len(data)} bytes, 523Hz)")
     return data
 
 
@@ -269,9 +289,41 @@ def check_hda_440hz(wav_path: str) -> int:
         return audible
 
 
+def check_hda_dual_tones(wav_path: str) -> tuple[int, int, int]:
+    """Verifies 440 Hz (44.1 kHz resampled), 660 Hz (48 kHz MSE), and simultaneous mixed windows."""
+    with wave.open(wav_path, "rb") as audio:
+        assert audio.getparams()[:3] == (2, 2, 48000), audio.getparams()
+        window = 2400
+        b440 = [
+            complex(math.cos(i * 2 * math.pi * 440 / 48000), math.sin(i * 2 * math.pi * 440 / 48000))
+            for i in range(window)
+        ]
+        b660 = [
+            complex(math.cos(i * 2 * math.pi * 660 / 48000), math.sin(i * 2 * math.pi * 660 / 48000))
+            for i in range(window)
+        ]
+        w440 = w660 = wboth = 0
+        while data := audio.readframes(window):
+            if not any(data):
+                continue
+            frames = list(struct.iter_unpack("<hh", data))
+            a440 = abs(sum((l + r) * z for (l, r), z in zip(frames, b440))) / window
+            a660 = abs(sum((l + r) * z for (l, r), z in zip(frames, b660))) / window
+            if a440 > 80:
+                w440 += 1
+            if a660 > 80:
+                w660 += 1
+            if a440 > 80 and a660 > 80:
+                wboth += 1
+        assert w440 >= 5, f"Expected >=5 audible 440 Hz (44.1kHz) windows, got {w440}"
+        assert w660 >= 4, f"Expected >=4 audible 660 Hz (48kHz) windows, got {w660}"
+        assert wboth >= 2, f"Expected >=2 simultaneous mixed 440+660 Hz windows, got {wboth} (440={w440}, 660={w660})"
+        return w440, w660, wboth
+
+
 def _make_tab1_html(port_b: int, port_c: int) -> bytes:
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.14.1 Tab1</title>"
+        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.15.0 Tab1</title>"
         "<style>"
         "html,body{margin:0;padding:0;width:100%;height:100vh;background:#00cc66;font-family:'DejaVu Sans',sans-serif;}"
         "#hdr{background:#ff9900;color:#000;padding:10px;font-size:20px;font-weight:bold;text-align:center;}"
@@ -279,7 +331,7 @@ def _make_tab1_html(port_b: int, port_c: int) -> bytes:
         "video{display:block;margin:6px auto;width:320px;height:240px;background:#111;}"
         "iframe{display:block;margin:4px auto;width:320px;height:48px;border:1px solid #004422;}"
         "</style></head><body>"
-        "<div id='hdr'>FipSOs v10.14.1 H.264 + AAC + WASM + 2-Tab MSE</div>"
+        "<div id='hdr'>FipSOs v10.15.0 H.264 + 44.1kHz/48kHz Dual Audio + WASM</div>"
         "<div id='status'>INIT</div>"
         "<video id='vid' preload='auto' playsinline></video>"
         "<div id='frameHost'></div>"
@@ -287,7 +339,7 @@ def _make_tab1_html(port_b: int, port_c: int) -> bytes:
         f"const TAB2_URL = 'http://10.0.2.2:{port_b}/tab2';\n"
         f"const CDN_ORIGIN = 'http://10.0.2.2:{port_c}';\n"
         "const beacons = [];\n"
-        "let wasmExports = null, tab2Win = null, clickCount = 0, videoReported = false;\n"
+        "let wasmExports = null, tab2Win = null, clickCount = 0, videoReported = false, stage1Done = false;\n"
         "function report(tag, obj) {\n"
         "  const q = new URLSearchParams(obj || {}).toString();\n"
         "  const im = new Image(); beacons.push(im);\n"
@@ -318,6 +370,20 @@ def _make_tab1_html(port_b: int, port_c: int) -> bytes:
         "    vid.src = '/sample.mp4'; vid.load();\n"
         "  } catch (err) { report('wasm_err', { msg: String(err) }); }\n"
         "}\n"
+        "async function runAdToVideoReopens() {\n"
+        "  try {\n"
+        "    const seq = ['/ad.mp4', '/sample.mp4', '/ad.mp4', '/sample.mp4'];\n"
+        "    for (let i = 0; i < seq.length - 1; i++) {\n"
+        "      vid.pause(); vid.src = seq[i]; vid.load();\n"
+        "      await vid.play();\n"
+        "      const dl = Date.now() + 30000;\n"
+        "      while (vid.currentTime < 0.25 && !vid.ended && Date.now() < dl) await new Promise(r => setTimeout(r, 60));\n"
+        "    }\n"
+        "    vid.pause(); vid.src = '/sample.mp4'; vid.loop = false; vid.load();\n"
+        "    await vid.play();\n"
+        "    report('play_started', { reopens: seq.length });\n"
+        "  } catch (e) { report('video_err', { code: -2, msg: String(e) }); }\n"
+        "}\n"
         "async function runHeavyStress() {\n"
         "  const t0 = Date.now();\n"
         "  const ifr = document.createElement('iframe');\n"
@@ -341,13 +407,25 @@ def _make_tab1_html(port_b: int, port_c: int) -> bytes:
         "  report('tab1_stress_ok', { iters, fetchOk, acc, elapsedMs: Date.now() - t0 });\n"
         "  const waitClose = Date.now();\n"
         "  while (tab2Win && !tab2Win.closed && Date.now() - waitClose < 180000) await new Promise(r => setTimeout(r, 250));\n"
+        "  const tBefore = vid.currentTime;\n"
+        "  const postDl = Date.now() + 20000;\n"
+        "  let adv = 0;\n"
+        "  while (Date.now() < postDl) {\n"
+        "    await new Promise(r => setTimeout(r, 200));\n"
+        "    const cur = vid.currentTime;\n"
+        "    adv = cur >= tBefore ? (cur - tBefore) : ((vid.duration || 3) - tBefore + cur);\n"
+        "    if (adv >= 0.25) break;\n"
+        "  }\n"
+        "  const vidAlive = (!vid.paused && !vid.error && adv >= 0.25) ? 1 : 0;\n"
+        "  const tAfter = vid.currentTime;\n"
+        "  vid.pause();\n"
         "  const postFib = wasmExports ? wasmExports.fib(20) : 0;\n"
         "  const postFetch = (await (await fetch(CDN_ORIGIN + '/cdn_chunk/99')).arrayBuffer()).byteLength;\n"
-        "  report('post_close_ok', { closed: tab2Win ? (tab2Win.closed ? 1 : 0) : 1, postFib, postFetch });\n"
+        "  report('post_close_ok', { closed: tab2Win ? (tab2Win.closed ? 1 : 0) : 1, postFib, postFetch, vidAlive, tBefore: tBefore.toFixed(2), tAfter: tAfter.toFixed(2), paused: vid.paused ? 1 : 0 });\n"
         "}\n"
         "const vid = document.getElementById('vid');\n"
         "function checkVideo() {\n"
-        "  if (videoReported) return;\n"
+        "  if (videoReported || !vid.src.endsWith('/sample.mp4')) return;\n"
         "  const q = vid.getVideoPlaybackQuality ? vid.getVideoPlaybackQuality() : null;\n"
         "  const frames = q ? q.totalVideoFrames : (vid.mozPaintedFrames || 0);\n"
         "  if (vid.videoWidth > 0 && vid.currentTime > 0.25 && frames > 0) {\n"
@@ -356,15 +434,18 @@ def _make_tab1_html(port_b: int, port_c: int) -> bytes:
         "  }\n"
         "}\n"
         "vid.addEventListener('timeupdate', checkVideo);\n"
-        "vid.addEventListener('ended', () => { checkVideo(); report('video_ended', { t: vid.currentTime.toFixed(3) }); });\n"
+        "vid.addEventListener('ended', () => { if (vid.src.endsWith('/sample.mp4') && !stage1Done) { stage1Done = true; checkVideo(); report('video_ended', { t: vid.currentTime.toFixed(3) }); } });\n"
         "vid.addEventListener('error', () => report('video_err', { code: vid.error ? vid.error.code : -1, msg: vid.error ? (vid.error.message || '') : '' }));\n"
-        "vid.addEventListener('loadedmetadata', () => report('video_meta', { w: vid.videoWidth, h: vid.videoHeight, d: (vid.duration || 0).toFixed(2) }));\n"
+        "let metaSent = false;\n"
+        "vid.addEventListener('loadedmetadata', () => { if (!metaSent && vid.src.endsWith('/sample.mp4')) { metaSent = true; report('video_meta', { w: vid.videoWidth, h: vid.videoHeight, d: (vid.duration || 0).toFixed(2) }); } });\n"
         "document.addEventListener('click', () => {\n"
         "  clickCount++;\n"
         "  if (clickCount === 1) {\n"
         "    report('clicked', {});\n"
-        "    vid.play().then(() => report('play_started', {})).catch(e => report('play_err', { name: e.name, msg: String(e) }));\n"
+        "    runAdToVideoReopens();\n"
         "  } else if (clickCount === 2) {\n"
+        "    vid.loop = true; vid.muted = false; vid.currentTime = 0;\n"
+        "    vid.play().catch(e => report('video_err', { code: -3, msg: String(e) }));\n"
         "    tab2Win = window.open(TAB2_URL, '_blank');\n"
         "    report('tab2_opened', { ok: tab2Win ? 1 : 0 });\n"
         "    runHeavyStress();\n"
@@ -378,11 +459,11 @@ def _make_tab1_html(port_b: int, port_c: int) -> bytes:
 def _make_tab2_html(port_a: int, port_b: int, port_c: int, avc1_codec: str, frag_count: int) -> bytes:
     mime = f'video/mp4; codecs="{avc1_codec}, mp4a.40.2"'
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.14.1 Tab2 fMP4 MSE</title>"
-        "<style>html,body{margin:0;background:#102030;color:#fff;font-family:'DejaVu Sans',sans-serif;text-align:center;}"
+        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.15.0 Tab2 fMP4 MSE</title>"
+        "<style>html,body{margin:0;width:100%;height:100vh;background:#102030;color:#fff;font-family:'DejaVu Sans',sans-serif;text-align:center;}"
         "video{display:block;margin:12px auto;width:320px;height:240px;background:#000;}</style></head><body>"
-        "<h3>Tab 2: Concurrent HLS-style fMP4/MSE H.264 Main + AAC</h3>"
-        "<video id='msevid' muted playsinline></video>"
+        "<h3>Tab 2: Concurrent Unmuted 48kHz fMP4/MSE H.264 Main + 660Hz AAC</h3>"
+        "<video id='msevid' playsinline></video>"
         "<script>\n"
         f"const REPORT_ORIGIN = 'http://10.0.2.2:{port_a}';\n"
         f"const ORIGIN_B = 'http://10.0.2.2:{port_b}';\n"
@@ -390,6 +471,7 @@ def _make_tab2_html(port_a: int, port_b: int, port_c: int, avc1_codec: str, frag
         f"const MIME = '{mime}';\n"
         f"const FRAG_COUNT = {frag_count};\n"
         "const beacons = [];\n"
+        "let mseReady = false, playTriggered = false, bgReqs = [], t0 = Date.now();\n"
         "function report(tag, obj) {\n"
         "  const q = new URLSearchParams(obj || {}).toString();\n"
         "  const im = new Image(); beacons.push(im);\n"
@@ -408,13 +490,14 @@ def _make_tab2_html(port_a: int, port_b: int, port_c: int, avc1_codec: str, frag
         "    sb.appendBuffer(buf);\n"
         "  });\n"
         "}\n"
-        "async function runMse() {\n"
-        "  const t0 = Date.now();\n"
+        "async function prepareMse() {\n"
+        "  t0 = Date.now();\n"
         "  try {\n"
         "    if (typeof MediaSource === 'undefined' || !MediaSource.isTypeSupported(MIME)) {\n"
         "      report('tab2_err', { msg: 'MSE unsupported: ' + MIME }); return;\n"
         "    }\n"
         "    const vid = document.getElementById('msevid');\n"
+        "    vid.addEventListener('error', () => report('tab2_err', { msg: 'mse_vid_err:' + (vid.error ? vid.error.code : -1) }));\n"
         "    const ms = new MediaSource();\n"
         "    vid.src = URL.createObjectURL(ms);\n"
         "    await new Promise(res => ms.addEventListener('sourceopen', res, { once: true }));\n"
@@ -426,11 +509,21 @@ def _make_tab2_html(port_a: int, port_b: int, port_c: int, avc1_codec: str, frag
         "      const host = (i % 2 === 0) ? ORIGIN_B : ORIGIN_C;\n"
         "      parallelReqs.push(fetch(host + '/mse/seg_' + i + '.m4s').then(r => r.arrayBuffer()));\n"
         "    }\n"
-        "    const bgReqs = [];\n"
         "    for (let k = 0; k < 6; k++) bgReqs.push(fetch(ORIGIN_C + '/cdn_chunk/' + (20 + k)).then(r => r.arrayBuffer()));\n"
         "    const segBufs = await Promise.all(parallelReqs);\n"
         "    for (const seg of segBufs) await appendOne(sb, seg);\n"
         "    ms.endOfStream();\n"
+        "    mseReady = true;\n"
+        "    report('tab2_ready', {});\n"
+        "  } catch (err) {\n"
+        "    clearInterval(lagTimer);\n"
+        "    report('tab2_err', { msg: String(err) });\n"
+        "  }\n"
+        "}\n"
+        "document.addEventListener('click', async () => {\n"
+        "  if (!mseReady || playTriggered) return; playTriggered = true;\n"
+        "  try {\n"
+        "    const vid = document.getElementById('msevid');\n"
         "    await vid.play();\n"
         "    await Promise.all(bgReqs);\n"
         "    const deadline = Date.now() + 90000;\n"
@@ -438,7 +531,7 @@ def _make_tab2_html(port_a: int, port_b: int, port_c: int, avc1_codec: str, frag
         "    while (Date.now() < deadline) {\n"
         "      const q = vid.getVideoPlaybackQuality ? vid.getVideoPlaybackQuality() : null;\n"
         "      frames = q ? q.totalVideoFrames : (vid.mozPaintedFrames || 0);\n"
-        "      if (vid.videoWidth > 0 && vid.currentTime > 0.3 && frames > 0) break;\n"
+        "      if (vid.videoWidth > 0 && vid.currentTime > 1.1 && frames > 0) break;\n"
         "      await new Promise(r => setTimeout(r, 150));\n"
         "    }\n"
         "    clearInterval(lagTimer);\n"
@@ -452,8 +545,8 @@ def _make_tab2_html(port_a: int, port_b: int, port_c: int, avc1_codec: str, frag
         "    clearInterval(lagTimer);\n"
         "    report('tab2_err', { msg: String(err) });\n"
         "  }\n"
-        "}\n"
-        "window.addEventListener('load', () => { report('tab2_loaded', {}); runMse(); });\n"
+        "});\n"
+        "window.addEventListener('load', () => { report('tab2_loaded', {}); prepareMse(); });\n"
         "</script></body></html>"
     ).encode("utf-8")
 
@@ -479,6 +572,7 @@ class MultiEndpointRig:
     def __init__(
         self,
         mp4_bytes: bytes,
+        ad_bytes: bytes,
         wasm_bytes: bytes,
         init_seg: bytes,
         frags: list[bytes],
@@ -526,19 +620,20 @@ class MultiEndpointRig:
                     self._send(200, "application/wasm", wasm_bytes)
                 elif p == "/t.c":
                     self._send(200, "text/plain", TMP_PAGED_TEST_C)
-                elif p == "/sample.mp4":
+                elif p in ("/sample.mp4", "/ad.mp4"):
+                    media = mp4_bytes if p == "/sample.mp4" else ad_bytes
                     rng = self.headers.get("Range")
                     if rng and rng.startswith("bytes="):
                         lo_s, hi_s = rng[6:].split(",")[0].split("-", 1)
                         lo = int(lo_s) if lo_s else 0
-                        hi = min(int(hi_s) if hi_s else len(mp4_bytes) - 1, len(mp4_bytes) - 1)
-                        chunk = mp4_bytes[lo:hi + 1]
+                        hi = min(int(hi_s) if hi_s else len(media) - 1, len(media) - 1)
+                        chunk = media[lo:hi + 1]
                         self._send(206, "video/mp4", chunk, {
                             "Accept-Ranges": "bytes",
-                            "Content-Range": f"bytes {lo}-{hi}/{len(mp4_bytes)}",
+                            "Content-Range": f"bytes {lo}-{hi}/{len(media)}",
                         })
                     else:
-                        self._send(200, "video/mp4", mp4_bytes, {"Accept-Ranges": "bytes"})
+                        self._send(200, "video/mp4", media, {"Accept-Ranges": "bytes"})
                 elif p == "/mse/init.mp4":
                     self._send(200, "video/mp4", init_seg)
                 elif p.startswith("/mse/seg_") and p.endswith(".m4s"):

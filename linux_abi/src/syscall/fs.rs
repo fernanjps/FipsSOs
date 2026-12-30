@@ -51,7 +51,7 @@ pub fn sys_read(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         if node.flags & 3 == 1 {
             return -9;
         }
-        return crate::vfs::audio_dev::transfer(user_buf_vaddr, len, false);
+        return crate::vfs::audio_dev::transfer(user_buf_vaddr, len, false, None);
     }
     if node.path == crate::vfs::gamepad_dev::PATH_JS0 {
         if node.flags & 3 == 1 {
@@ -170,7 +170,12 @@ pub fn sys_write(fd: u64, user_buf_vaddr: u64, len: usize) -> isize {
         if node.flags & 3 == 0 {
             return -9;
         }
-        return crate::vfs::audio_dev::transfer(user_buf_vaddr, len, true);
+        return crate::vfs::audio_dev::transfer(
+            user_buf_vaddr,
+            len,
+            true,
+            node.dsp_session.as_deref(),
+        );
     }
     if node.path == crate::vfs::fb_dev::PATH_FB0 {
         if let Err(e) = super::sandbox::check_raw_fb_sandbox() {

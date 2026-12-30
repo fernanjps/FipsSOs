@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.14.1 End-to-End Firefox 160 Streaming, 2-Tab Concurrent Stress & Live RO Suite:
+FipSOs v10.15.0 End-to-End Firefox 160 Streaming, Dual-Stream Audio & Live RO Suite:
   1. Stage 1 (Tab 1 foreground): WebAssembly 1.0 (`add_mul`, `fib(20)`, `mem_sum(100)`,
      guard-page OOB `SIGSEGV` -> `WebAssembly.RuntimeError`), JS + RegExp under strict W^X
-     (`content_process_write_protect_code = true`) and Sandbox Level 4, real H.264 Baseline +
-     440 Hz AAC MP4 playback verified through Intel HDA WAV capture.
-  2. Stage 2 (2-Tab + Multi-Endpoint Concurrent Stress):
-     - Opens a real second browser tab (`window.open`) streaming fragmented fMP4/MSE
-       (H.264 Main Profile + AAC, `init.mp4` + `seg_*.m4s`) across 2 separate HTTP origins/ports
-       (Port B + Port C CORS) while Tab 1 concurrently executes heavy JS + WASM compute bursts
-       plus a cross-origin `<iframe>` fetching parallel CDN chunks from Port C.
-     - Measures event-loop lag (`maxLagMs`), elapsed times, `mprotect`/TLB shootdown counters,
-       `firewall_auto_bans` delta == 0, clean tab close (`window.close`) + post-close liveness.
-  3. Exercises `/tmp` dynamic paged VMO lifecycle (`ftruncate` grow/shrink/0, `O_TRUNC`, `unlink`
-     with open FD) in-guest and checks `UsedFr delta == +0`, `QuarantinedFr == 0`, `TlbTimeouts == 0`,
-     zero `[ENOSYS]`, zero `[USER FAULT]`.
+     (`content_process_write_protect_code = true`) and Sandbox Level 4, rapid ad -> video
+     reopens (`22.05 kHz` mono -> `44.1 kHz` stereo), and real H.264 Baseline + 440 Hz
+     44.1 kHz AAC MP4 playback verified through Intel HDA WAV capture.
+  2. Stage 2 (2-Tab Simultaneous Unmuted Audio + Multi-Endpoint Stress):
+     - Tab 1 loops unmuted `44.1 kHz` (`440 Hz`) AAC video + heavy JS/WASM + cross-origin iframe
+       while Tab 2 (`window.open`) concurrently plays unmuted `48 kHz` (`660 Hz`) fMP4/MSE
+       across Ports B & C.
+     - Verifies 0 `OpenCubeb() failed`, 0 `[OnMediaSinkAudioError]`, 0 `[alsa] fips_pcm err`,
+       clean Tab 2 close with Tab 1 audio/video continuity preserved, and BOTH 440 Hz + 660 Hz
+       (including simultaneous mixed windows) in the captured QEMU Intel HDA WAV!
+  3. Exercises `/tmp` dynamic paged VMO lifecycle (`ftruncate`, `O_TRUNC`, `unlink` open FD)
+     and checks `UsedFr delta == +0`, `QuarantinedFr == 0`, `TlbTimeouts == 0`, zero `[ENOSYS]`.
   4. Runs BOTH Persistent RW (with `e2fsck -fn`) AND Live RO (`BOOT_MODE=LIVE`, 0 bytes written
      to NVMe/SATA + unchanged SHA-256).
 """
@@ -36,7 +36,8 @@ from test_v106_baremetal_readiness import digest, no_internal_writes
 from v1010_streaming_fixtures import (
     MultiEndpointRig,
     build_test_wasm,
-    check_hda_440hz,
+    check_hda_dual_tones,
+    generate_ad_mono_mp4,
     generate_fmp4_mse_segments,
     generate_h264_aac_mp4,
 )
@@ -82,16 +83,17 @@ def run_phase(
     iso_path: str,
     nvme_disk: str,
     mp4_bytes: bytes,
+    ad_bytes: bytes,
     wasm_bytes: bytes,
     init_seg: bytes,
     frags: list[bytes],
     avc1_codec: str,
     tmp: str,
-    expected_version: str = "10.14.1-FipSOs",
+    expected_version: str = "10.15.0-FipSOs",
 ) -> dict[str, object]:
     print(f"\n=== Phase [{mode}] (ISO={os.path.basename(iso_path)}) ===")
     live_ro = (mode == "live_ro")
-    serial_log = os.path.join(ff.BUILD_DIR, f"v10141_v1010_streaming_{mode}_serial.log")
+    serial_log = os.path.join(ff.BUILD_DIR, f"v1015_v1010_streaming_{mode}_serial.log")
     if os.path.exists(serial_log):
         os.remove(serial_log)
     sata_img = os.path.join(tmp, f"sata_{mode}.img")
@@ -107,7 +109,7 @@ def run_phase(
     nvme_before = digest(Path(nvme_disk)) if live_ro else ""
     sata_before = digest(Path(sata_img)) if live_ro else ""
 
-    rig = MultiEndpointRig(mp4_bytes, wasm_bytes, init_seg, frags, avc1_codec)
+    rig = MultiEndpointRig(mp4_bytes, ad_bytes, wasm_bytes, init_seg, frags, avc1_codec)
     url = f"http://10.0.2.2:{rig.port_a}/"
     cmd = [
         "qemu-system-x86_64", "-M", "q35", "-cpu", "EPYC,+hypervisor,+avx2",
@@ -228,27 +230,30 @@ def run_phase(
         assert not has_yellow_sandbox_banner(rgb, w, h), "Yellow disabled-sandbox banner detected!"
         wait_ev("video_ended", 180.0)
 
-        # Stage 2: 2-Tab Concurrent Stress (Tab 1 heavy JS+WASM+iframe vs Tab 2 multi-origin fMP4/MSE)
+        # Stage 2: 2-Tab Concurrent Dual-Stream Audio (Tab 1 44.1kHz + Tab 2 unmuted 48kHz fMP4/MSE)
         t_stress0 = time.monotonic()
         click_center()
         opened = wait_ev("tab2_opened", 60.0)
         assert opened.get("ok") == "1", f"window.open blocked: {opened}"
         wait_ev("tab2_loaded", 90.0)
+        wait_ev("tab2_ready", 120.0)
+        click_center()
         tab2_mse = wait_ev("tab2_mse_ok", 180.0)
         tab1_stress = wait_ev("tab1_stress_ok", 180.0)
         iframe_res = wait_ev("iframe_ok", 120.0)
         post_close = wait_ev("post_close_ok", 120.0)
         t_stress = time.monotonic() - t_stress0
         print(
-            f"[PASS] [{mode}] Stage 2 2-Tab Concurrent Stress ({t_stress:.1f}s): "
+            f"[PASS] [{mode}] Stage 2 2-Tab Dual-Stream Audio + Stress ({t_stress:.1f}s): "
             f"tab2_mse={tab2_mse} tab1_stress={tab1_stress} iframe={iframe_res} post_close={post_close}"
         )
         assert int(tab2_mse["w"]) == 320 and int(tab2_mse["h"]) == 240, tab2_mse
-        assert float(tab2_mse["t"]) > 0.3 and int(tab2_mse["frames"]) > 0, tab2_mse
+        assert float(tab2_mse["t"]) > 1.0 and int(tab2_mse["frames"]) > 0, tab2_mse
         assert int(tab2_mse["frags"]) == len(frags), tab2_mse
         assert int(tab1_stress["iters"]) == 14 and int(tab1_stress["fetchOk"]) == 8, tab1_stress
         assert int(iframe_res["bytes"]) == 3 * 16384, iframe_res
         assert post_close.get("closed") == "1" and post_close.get("postFib") == "6765", post_close
+        assert post_close.get("vidAlive") == "1", f"Tab 1 audio/video stalled after Tab 2 close: {post_close}"
         assert int(post_close["postFetch"]) == 16384, post_close
         time.sleep(1.0)
 
@@ -319,9 +324,12 @@ def run_phase(
         delta = used_after - used_base
         assert delta == 0, f"[{mode}] Frame leak: UsedFr delta={delta:+d}"
         full_log = base.strip_ansi(base.read_serial())
+        assert "OpenCubeb() failed" not in full_log, full_log[-2500:]
+        assert "[OnMediaSinkAudioError]" not in full_log, full_log[-2500:]
+        assert "[alsa] fips_pcm err" not in full_log, full_log[-2500:]
         assert "[ENOSYS]" not in full_log and "[USER FAULT" not in full_log, full_log[-2500:]
         assert "[FipSOs PANIC]" not in full_log and "UNRECOVERABLE RING 0" not in full_log
-        print(f"[PASS] [{mode}] UsedFr delta = +0, QuarantinedFr = 0, TlbTimeouts = 0, 0 ENOSYS/FAULT")
+        print(f"[PASS] [{mode}] 0 OpenCubeb/AudioError, UsedFr delta = +0, QuarantinedFr = 0, TlbTimeouts = 0")
     except Exception:
         if qmp:
             try:
@@ -342,8 +350,11 @@ def run_phase(
                 except OSError:
                     pass
 
-    audible = check_hda_440hz(wav_path)
-    print(f"[PASS] [{mode}] QEMU HDA WAV verified: 440 Hz AAC audio detected in {audible} windows of 50 ms")
+    w440, w660, wboth = check_hda_dual_tones(wav_path)
+    print(
+        f"[PASS] [{mode}] QEMU HDA WAV verified: 440 Hz (44.1kHz)={w440}w, "
+        f"660 Hz (48kHz)={w660}w, simultaneous mixed 440+660 Hz={wboth}w (50 ms windows)"
+    )
 
     if live_ro:
         assert digest(Path(nvme_disk)) == nvme_before, "Live RO modified NVMe disk!"
@@ -362,13 +373,13 @@ def run_phase(
 
 
 def main() -> int:
-    print("=== FipSOs v10.14.1 Real Firefox 160 Streaming + 2-Tab fMP4/MSE Stress E2E Suite ===")
+    print("=== FipSOs v10.15.0 Real Firefox 160 Dual-Stream Audio (44.1kHz + 48kHz) + MSE E2E Suite ===")
     if not os.path.isfile(ff.NVME_IMG) or os.path.getsize(ff.NVME_IMG) <= 512 * 1024 * 1024:
         raise FileNotFoundError(ff.NVME_IMG)
     rw_iso = os.environ.get("FIPSOS_RW_ISO", os.path.join(ff.BUILD_DIR, "v106_qa_rw.iso"))
     live_iso = os.environ.get("FIPSOS_LIVE_ISO", base.ISO_PATH)
     only_phase = os.environ.get("FIPSOS_ONLY_PHASE", "")
-    exp_ver = os.environ.get("FIPSOS_EXPECT_VERSION", "10.14.1-FipSOs")
+    exp_ver = os.environ.get("FIPSOS_EXPECT_VERSION", "10.15.0-FipSOs")
     if only_phase != "live_ro":
         assert os.path.isfile(rw_iso), f"Missing RW QA ISO: {rw_iso} (run make PROFILE=release qa-rw-iso)"
     if only_phase != "persistent_rw":
@@ -377,19 +388,20 @@ def main() -> int:
     wasm_bytes = build_test_wasm()
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         mp4_bytes = generate_h264_aac_mp4(os.path.join(tmp, "sample.mp4"))
+        ad_bytes = generate_ad_mono_mp4(os.path.join(tmp, "ad.mp4"))
         init_seg, frags, avc1_codec = generate_fmp4_mse_segments(os.path.join(tmp, "stream_fmp4.mp4"))
 
         if only_phase != "live_ro":
             rw_disk = os.path.join(tmp, "firefox_rw.img")
             shutil.copyfile(ff.NVME_IMG, rw_disk)
-            run_phase("persistent_rw", rw_iso, rw_disk, mp4_bytes, wasm_bytes, init_seg, frags, avc1_codec, tmp, exp_ver)
+            run_phase("persistent_rw", rw_iso, rw_disk, mp4_bytes, ad_bytes, wasm_bytes, init_seg, frags, avc1_codec, tmp, exp_ver)
 
         if only_phase != "persistent_rw":
             ro_disk = os.path.join(tmp, "firefox_ro.img")
             shutil.copyfile(ff.NVME_IMG, ro_disk)
-            run_phase("live_ro", live_iso, ro_disk, mp4_bytes, wasm_bytes, init_seg, frags, avc1_codec, tmp, exp_ver)
+            run_phase("live_ro", live_iso, ro_disk, mp4_bytes, ad_bytes, wasm_bytes, init_seg, frags, avc1_codec, tmp, exp_ver)
 
-    print("=== ALL FipSOs v10.14.1 FIREFOX STREAMING + 2-TAB MSE STRESS TESTS PASSED ===")
+    print("=== ALL FipSOs v10.15.0 FIREFOX DUAL-STREAM AUDIO + 2-TAB MSE TESTS PASSED ===")
     return 0
 
 

@@ -3,9 +3,9 @@
 //! `/dev/dsp` PCM Audio Device (`#![forbid(unsafe_code)]`) backed by Intel HDA DMA (`ostd::bus::intel_hda`).
 
 use super::devfs_sysfs::invalidate_hwmon_cache;
-use ostd::bus::intel_hda::PlaybackSession;
+use ostd::bus::intel_hda::MixerSession;
 
-pub type DspSession = ostd::sync::SpinLock<Option<PlaybackSession>>;
+pub type DspSession = MixerSession;
 
 pub const PATH_DSP: &str = "/dev/dsp";
 
@@ -72,9 +72,19 @@ pub fn hda_hwmon_summary() -> alloc::string::String {
     )
 }
 
-/// Writes raw PCM S16LE 48 kHz stereo samples to `/dev/dsp`.
+/// Writes raw PCM S16LE 48 kHz stereo samples to `/dev/dsp` or `/dev/audio`.
 pub fn write_dsp(src: &[u8]) -> Result<usize, i64> {
     let stats = ostd::bus::intel_hda::play_pcm_stats(src)?;
+    invalidate_hwmon_cache();
+    Ok(stats.bytes_played)
+}
+
+/// Writes raw PCM S16LE 48 kHz stereo samples into an independent per-descriptor mixer session.
+pub fn write_dsp_session(src: &[u8], session: Option<&DspSession>) -> Result<usize, i64> {
+    let stats = match session {
+        Some(sess) => ostd::bus::intel_hda::write_pcm_session(sess, src)?,
+        None => ostd::bus::intel_hda::play_pcm_stats(src)?,
+    };
     invalidate_hwmon_cache();
     Ok(stats.bytes_played)
 }
@@ -84,8 +94,8 @@ pub fn read_dsp(dst: &mut [u8]) -> Result<usize, i64> {
     ostd::bus::intel_hda::read_pcm(dst)
 }
 
-/// Transfer directly through a validated process descriptor, including a dup of /dev/dsp.
-pub(crate) fn transfer(addr: u64, len: usize, playback: bool) -> isize {
+/// Transfer directly through a validated process descriptor, including a dup of `/dev/dsp` or `/dev/audio`.
+pub(crate) fn transfer(addr: u64, len: usize, playback: bool, session: Option<&DspSession>) -> isize {
     if len > 65536 || len % 4 != 0 { return -22; }
     let mut buf = [0u8; 4096];
     let mut done = 0;
@@ -95,7 +105,7 @@ pub(crate) fn transfer(addr: u64, len: usize, playback: bool) -> isize {
         let chunk = &mut buf[..size];
         let result = if playback {
             ostd::arch::syscall::read_user_bytes(ptr, chunk).map_err(|_| -14i64)
-                .and_then(|_| write_dsp(chunk))
+                .and_then(|_| write_dsp_session(chunk, session))
         } else {
             read_dsp(chunk).and_then(|n| ostd::arch::syscall::write_user_bytes(ptr, &chunk[..n])
                 .map(|_| n).map_err(|_| -14i64))
@@ -159,15 +169,18 @@ pub fn ioctl_dsp(request: u64, arg: u64, session: Option<&DspSession>) -> Result
     if !info.present || info.oss == 0 { return Err(-19); }
     match request {
         DSP_IOCTL_OUTPUT_ACTIVE => {
-            let mut playing = session.ok_or(-9i64)?.lock();
+            let sess = session.ok_or(-9i64)?;
             match arg {
-                0 => *playing = None,
-                1 => { playing.get_or_insert_with(PlaybackSession::begin); }
+                0 => ostd::bus::intel_hda::set_session_active(sess, false)?,
+                1 => ostd::bus::intel_hda::set_session_active(sess, true)?,
                 _ => return Err(-22),
             }
             Ok(0)
         }
-        DSP_IOCTL_OUTPUT_DELAY => ostd::bus::intel_hda_pcm::output_delay().map(|n| n as u64),
+        DSP_IOCTL_OUTPUT_DELAY => match session {
+            Some(sess) => ostd::bus::intel_hda::output_delay_session(sess).map(|n| n as u64),
+            None => ostd::bus::intel_hda::output_delay().map(|n| n as u64),
+        },
         DSP_IOCTL_GET_STATUS => {
             if arg == 0 {
                 return Err(-14); // -EFAULT
