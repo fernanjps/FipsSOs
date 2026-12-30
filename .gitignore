@@ -18,6 +18,7 @@ build/
 test_*.py
 !test_v*.py
 test_capa0_blindaje.py
+tests/e2e/test_capa0_blindaje.py
 *.pyc
 *.pyo
 __pycache__/

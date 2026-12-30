@@ -138,16 +138,12 @@ static int execute_command(int argc, char** argv) {
         snprintf(binary_path, sizeof(binary_path), "/bin/c_std_app.elf");
     } else if (strcmp(cmd, "npu") == 0 || strcmp(cmd, "infer") == 0 || strcmp(cmd, "simd") == 0) {
         snprintf(binary_path, sizeof(binary_path), "/bin/npu_infer.elf");
-    } else if (strcmp(cmd, "avatar") == 0 || strcmp(cmd, "cpp") == 0) {
-        snprintf(binary_path, sizeof(binary_path), "/bin/avatar_cpp.elf");
     } else if (strcmp(cmd, "busybox") == 0 || strcmp(cmd, "nproc") == 0 || strcmp(cmd, "sleep") == 0) {
         snprintf(binary_path, sizeof(binary_path), "/bin/busybox");
     } else if (strcmp(cmd, "fault") == 0) {
         snprintf(binary_path, sizeof(binary_path), "/bin/fault_test.elf");
     } else if (strcmp(cmd, "edit") == 0 || strcmp(cmd, "kilo") == 0) {
         snprintf(binary_path, sizeof(binary_path), "/bin/kilo.elf");
-    } else if (strcmp(cmd, "sample") == 0 || strcmp(cmd, "sample_tool") == 0) {
-        snprintf(binary_path, sizeof(binary_path), "/bin/sample_tool.elf");
     } else if (strcmp(cmd, "ai") == 0) {
         snprintf(binary_path, sizeof(binary_path), "/bin/fips_ai");
     } else if (strcmp(cmd, "docker") == 0) {
@@ -308,7 +304,7 @@ int main(int argc, char** argv) {
     if (pty_mode) {
         signal(SIGINT, sh_on_sigint);
         signal(SIGWINCH, sh_on_sigwinch);
-        printf("FipSOs v10.15.1 PTY Terminal Ready\n");
+        printf("FipSOs v10.16.0 PTY Terminal Ready\n");
         fflush(stdout);
     } else {
         if (argc == 2 && strcmp(argv[1], "--boot-desktop") == 0) {

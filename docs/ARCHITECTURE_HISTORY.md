@@ -1530,6 +1530,47 @@ El diagnóstico línea por línea sobre `build/vbox_serial.log` (reproducción s
 
 `make -j4 PROFILE=release usb-slim` generó una ISO y una imagen USB idénticas de 33 333 248 bytes con SHA-256 `a4e200e3c157a3f601add5ef6108d1c196869da631d843752a6240418f2bc299`. El kernel y el plugin extraídos de la ISO coinciden con los probados en QEMU. El initramfs contiene 85 entradas, 33 ejecutables en `bin/`, incluidos `fips_firefox` y `fips_sec_audit`, y 0 binarios QA. El SHA-256 de `build/v102_firefox_disk.img` se mantuvo en `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
 
+### v10.16.0 — Limpieza de demos heredadas y reorganización estructural del árbol del repositorio
+
+Fase de mantenimiento puro sin cambios de lógica en Ring 0, Wayland, Firefox, audio Intel HDA, red ni seguridad. Se sincronizó la versión `10.16.0-FipSOs` en `uname`, banners, escritorio, Panel Web, `limine.conf`, `assets/boot/limine_installed.conf`, instalador y suites activas.
+
+#### Inventario de código heredado retirado y dependencias conservadas
+
+Tras auditar `Makefile`, `tools/`, `etc/fipsos/apps.conf`, `cpp_userland/` y las suites activas:
+
+- **Archivos retirados (sin uso por el escritorio real ni por las suites v10.x):**
+  - `cpp_userland/avatar_cpp.cpp` y `cpp_userland/avatar_render.hpp` (`/bin/avatar_cpp.elf`, demo 3D histórica citada solo en `test_v43` / `test_v60`).
+  - `cpp_userland/fips_hello_win.cpp` (`/bin/fips_hello_win.elf`, ventana demo IPC citada solo en `test_v74`, retirada de `apps.conf` y `ui_quick_carousel_catalog.hpp`).
+  - `cpp_userland/fips_sdk_demo.cpp` (`/bin/fips_sdk_demo.elf`, demo SDK citada solo en `test_v89`, retirada de `ui_quick_carousel_catalog.hpp`).
+  - `c_std_userland/fips_c_demo.c` (`/bin/fips_c_demo.elf`, ventana demo C11 citada solo en `test_v76`, retirada de `apps.conf`).
+  - `c_std_userland/sample_tool.c` (`/bin/sample_tool.elf`, demo CLI histórica; las suites host `test_v911_host` usan carga sintética en memoria).
+  - `c_std_userland/benchmark_simd.c` (`/bin/benchmark_simd.elf`, demo SIMD citada solo en `test_v24`).
+  - `goose_userland/sys_mon.goose` y `goose_userland/sys_mon.gen.c` (`/bin/goose_mon`, 820 992 B en `initramfs`, citado solo en `test_v37` / `test_v40` y sin uso en el escritorio ni shell).
+  - `host_share/host_test.txt` (fixture HTTP v2.0 sin referencias) y directorio vacío `host_sharemkdir/`.
+- **Componentes evaluados y conservados por dependencia activa:**
+  - `goose_userland/disk_audit.*` (`/bin/goose_audit`), `goose_userland/ai_infer.*` (`/bin/fips_ai`) y `goose_userland/fipsos_rt.h`: invocados activamente por `cpp_userland/ui_security.cpp` (`action_audit_disk`, `action_test_guard`) y el comando `ai` de `fipsos_sh.c`.
+  - `userland/` (`/bin/npu_infer.elf`, 8 904 B) y `models/avatar_v1.bin` (79 B): referenciados por `cpp_userland/desktop_ui.cpp` (`g_ui.model_fd`), `cpp_userland/ui_apps.cpp` (`action_run_npu`), `cpp_userland/ui_live_monitor.cpp` (`live_monitor_launch_process`) y miembro del workspace `Cargo.toml` que verifica el feature `ostd/userland` con `#![forbid(unsafe_code)]`.
+
+#### Reorganización del árbol del repositorio
+
+- `tests/e2e/`: 110 scripts E2E `test_v*.py` (más `test_capa0_blindaje.py`) y 3 fixtures Python (`v1010_streaming_fixtures.py`, `v102_firefox_disk.py`, `v108_firefox_popup.py`).
+- `tests/host/`: 65 archivos de suites unitarias host (`test_*.rs`, `test_*.c`, `test_*.cpp`, `test_*.hpp` y 3 runners Python host) con rutas `#[path = "../../..."]` y `-I.` actualizadas en `Makefile` y `tools/wayland_host.mk`.
+- `tests/probes/`: 51 archivos de sondas QA en C/H trasladados desde `c_std_userland/` (compilados únicamente con `WITH_PROBES=1` o `lab`).
+- Raíz depurada a los pilares del proyecto (`ostd/`, `kernel_objects/`, `linux_abi/`, `kernel_main/`, `userland/`, `goose_userland/`, `cpp_userland/`, `c_std_userland/`, `libs/`, `tests/`, `tools/`, `assets/`, `etc/`, `docs/`, `Makefile`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `AGENTS.md`, `limine.conf`), reubicando `ARCHITECTURE.md` en `docs/ARCHITECTURE.md` y los linker scripts en `kernel_main/linker_x86_64.ld` y `userland/linker_user_x86_64.ld`.
+
+#### Resultados de validación en x86_64
+
+- `make -j4 qa-fast`: `cargo check` debug y `--release` con `-D warnings` limpios, `tools/static_audit.py` con 733 archivos revisados (0 infracciones y 0 avisos, 218 `.rs` fuera de `ostd/` con `#![forbid(unsafe_code)]`) y 35/35 suites host ASan/UBSan/Rust en verde (incluidas `v941_host_san` y `v1015_host_san`).
+- Suites secuenciales en QEMU SMP (`-smp 4`, `PROFILE=release`) desde `tests/e2e/`:
+  1. `tests/e2e/test_v1010_firefox_streaming.py`: ambas fases (`persistent_rw` y `live_ro`) en verde; audio dual 440 Hz (44,1 kHz) y 660 Hz (48 kHz) con mezcla simultánea en 70 ventanas RW / 106 ventanas Live RO, 5 325 / 8 195 transiciones W^X en dos fases, 0 errores de audio, `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0`, `e2fsck -fn` limpio y 0 bytes escritos en SATA/NVMe en Live RO.
+  2. `tests/e2e/test_v1013_daily_firefox.py`: Boot 1 (pausa/salto/reanudación MSE, 82 ventanas WAV 440 Hz) y Boot 2 (persistencia de cookie y `localStorage` en `/mnt/usb0`, aislamiento `--ephemeral` con `UsedFr = 23343 → 23343`) con 0 bytes escritos en SATA/NVMe (QMP + SHA-256) en ambos arranques.
+  3. `tests/e2e/test_v10151_audio_smp.py`: 16 ranuras HDA, `dup`/`dup2`, `fork`, 4× `SIGKILL` + 4× `SIGSEGV`, captura ISD0, `Active_Streams=0`, `OSD0_RUN=0`, `UsedFr delta = +0` y 0 escrituras en SATA/NVMe (también revalidada sobre la ISO final `usb-slim`).
+  4. `tests/e2e/test_v104_firefox_sandbox.py`: Firefox 160 Sandbox Level 4, `seccomp-bpf` TSYNC, 29 SIGSYS, menú contextual `xdg_popup`, salida 0, `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0` y `e2fsck -fn` limpio.
+
+#### Distribución (`usb-slim`)
+
+`make -j4 PROFILE=release usb-slim` generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticas de 32 473 088 bytes (`-860 160 B` / `-840 KiB` frente a `v10.15.1`) con SHA-256 `13128bc29a345e18ec37432761129f9ef805760327a259beced265492c62b028`. El `initramfs.tar` se redujo de 24 995 840 B a 24 135 680 B (`-860 160 B`, 82 entradas, 30 ejecutables en `bin/` y 3 bibliotecas en `lib/`, conservando `desktop_ui.elf`, `/bin/fips_firefox`, `/bin/fips_sec_audit` y `/lib/fips_pcm.so`, con 0 binarios QA). `build/v102_firefox_disk.img` mantuvo intacto su SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 
 1. **No IOMMU / VT-d DMA Isolation:** `TensorMacBuffer` + `FfiJail::run_tensor_mac` (`ostd/src/ffi_jail.rs`) provides exclusive Rust-borrowed staging buffers and XSAVE64 state save/restore for C FFI calls, but invoked C code and PCIe bus-mastering DMA devices remain inside the Layer 0 Trusted Computing Base (TCB).

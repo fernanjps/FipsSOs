@@ -17,8 +17,7 @@ static const char *const commands[] = {
     "netcfg", "bootcfg", "fw", "dmesg", "arp", "ping", "net", "wget", "curl", "sync",
     "disk", "pkg", "lsblk", "ringtest", "clear", "poweroff", "shutdown", "reboot",
     "exit", "sandbox", "audio", "gui", "desktop", "capp", "npu", "infer", "simd",
-    "avatar", "cpp", "busybox", "nproc", "sleep", "fault", "edit", "kilo", "sample",
-    "sample_tool", "ai", "docker"
+    "busybox", "nproc", "sleep", "fault", "edit", "kilo", "ai", "docker"
 };
 
 struct matches {

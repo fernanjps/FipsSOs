@@ -110,10 +110,10 @@ inline void appcenter_refresh_catalog() noexcept {
     }
 
     if (st.count == 0) {
-        static const char* const kDefNames[3] = { "sample_tool.elf", "benchmark_simd.elf", "editor_kilo.elf" };
+        static const char* const kDefNames[3] = { "fips_fetch.elf", "fips_calc.elf", "kilo.elf" };
         static const char* const kDefDescs[3] = {
-            "Diagnostico del sistema y llamadas POSIX",
-            "Calculo vectorial FP32 SSE2 (128 bits)",
+            "Cliente HTTP/HTTPS TLS 1.3 nativo",
+            "Calculadora IPC FP64 nativa",
             "Editor de texto modal en consola TTY"
         };
         for (int i = 0; i < 3; ++i) {

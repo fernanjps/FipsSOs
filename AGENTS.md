@@ -36,12 +36,23 @@ c:\FipsSOs\
 ├── linux_abi/          # Personalidad POSIX / Linux ABI Emulation
 │   └── src/            # Syscall Dispatcher, VFS, TarFS, DiskFS, ELF Loader
 │
-├── kernel_main/        # Orquestación de Entrada del Kernel
-│   └── src/main.rs     # Entry point desde Limine, inicialización de subsistemas y spawn Ring3
+├── kernel_main/        # Orquestación de Entrada del Kernel y linker script
+│   ├── src/main.rs     # Entry point desde Limine, inicialización de subsistemas y spawn Ring3
+│   └── linker_x86_64.ld
 │
-├── userland/           # Binarios de usuario en Rust (#![no_std])
-├── c_std_userland/     # Binarios de usuario en C11 / POSIX (fipsos_sh, kilo_editor, pkg, httpd)
-└── cpp_userland/       # Entorno Gráfico Ring 3 en C++20 (desktop_ui.cpp, avatar_cpp.cpp)
+├── userland/           # Binarios de usuario en Rust (#![no_std], npu_infer)
+├── goose_userland/     # Herramientas Zero-GC en Goose (goose_audit, fips_ai)
+├── c_std_userland/     # Binarios y librerías de usuario en C11 / POSIX (fipsos_sh, kilo, pkg, httpd, fips_firefox, fips_pcm, fips_sec_audit)
+├── cpp_userland/       # Entorno Gráfico Ring 3 y Compositor Wayland en C++20 (desktop_ui.cpp, apps nativas)
+├── libs/               # SDK nativo modular (libfipsos, libfips_c, libfips_tls, libfips_net, libfips_gfx, libfips_web, libfips_media, libfips_gb)
+├── tests/              # Suite de verificación unificada
+│   ├── e2e/            # Pruebas End-to-End en QEMU SMP (test_v*.py) y fixtures Python
+│   ├── host/           # Pruebas unitarias en host (Rust + C/C++ ASan/UBSan)
+│   └── probes/         # Sondas QA en C (compiladas solo con WITH_PROBES=1)
+├── tools/              # Scripts de auditoría, construcción e ISO (static_audit.py, *.mk, run_qa.sh)
+├── assets/             # Certificados Root CA, plantillas Limine y ejemplos SDK
+├── etc/                # Configuración de distribución (etc/fipsos/apps.conf)
+└── docs/               # Arquitectura, historial y auditorías (ARCHITECTURE.md, ARCHITECTURE_HISTORY.md)
 ```
 
 ---
@@ -95,9 +106,10 @@ c:\FipsSOs\
   make run
   ```
   *(Parámetros QEMU: `-M q35 -cpu max -smp 2 -m 512M -drive id=satadisk,... -device ide-hd,... -device e1000e,...`)*
-- **Pruebas Automatizadas (Python):**
-  - Scripts en la raíz: `test_v22_consolidation.py`, `test_v23_consolidation.py`, `test_v31_dhcp_ansi_remote.py`, etc.
-  - Se ejecutan con Python validando salida serial QMP/UART y captura de pantalla VGA.
+- **Pruebas Automatizadas:**
+  - `make -j4 qa-fast` ejecuta `cargo check` (debug/release `-D warnings`), `tools/static_audit.py` y todas las suites host (`tests/host/`).
+  - Suites E2E en QEMU SMP: `python3 tests/e2e/test_v*.py` (ejecutadas estrictamente de una en una validando UART/QMP, WAV/audio y VGA).
+  - Imagen de distribución limpia (sin sondas QA): `make -j4 PROFILE=release usb-slim`.
 
 ---
 

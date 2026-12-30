@@ -24,7 +24,7 @@ def should_check_length(rel: pathlib.PurePosixPath) -> bool:
         return True
     if rel.as_posix() == "Makefile":
         return True
-    if rel.parts and rel.parts[0] == "tools" and rel.suffix in {".py", ".sh"}:
+    if rel.parts and rel.parts[0] == "tools" and rel.suffix in {".py", ".sh", ".mk"}:
         return True
     return False
 

@@ -4,7 +4,7 @@
 void print_banner(void) {
     static const char banner_msg[] =
         "\n\033[1;36m======================================================================\033[0m\n"
-        "\033[1;32m  FipSOs v10.15.1 Framekernel (x86_64 SMP | Wayland Compositor | Direct FAT32 | CoW DiskFS | Cgroups | /proc)\033[0m\n"
+        "\033[1;32m  FipSOs v10.16.0 Framekernel (x86_64 SMP | Wayland Compositor | Direct FAT32 | CoW DiskFS | Cgroups | /proc)\033[0m\n"
         "\033[1;33m  Polyglot Kernel: ASM + C11 + Rust + C++20 | System V ABI | Modular Shell\033[0m\n"
         "\033[1;35m  Boot: UEFI/BIOS Hybrid Bare-Metal Ready\033[0m\n"
         "\033[1;36m======================================================================\033[0m\n"
@@ -40,8 +40,7 @@ void cmd_help(void) {
         "  \033[1;37mbusybox [applet] [args]\033[0m - Binario multi-call BusyBox v1.35.0 estatico\n"
         "  \033[1;37mcmd1 | cmd2\033[0m        - Soporte de tuberias (pipes) con redireccion POSIX\n"
         "  \033[1;37mcapp\033[0m               - Ejecuta la aplicacion de prueba C standard (/bin/c_std_app.elf)\n"
-        "  \033[1;37msimd / npu\033[0m         - Motor SSE2/AVX Engine (/bin/benchmark_simd.elf o npu_infer.elf)\n"
-        "  \033[1;37mavatar\033[0m             - Ejecuta el avatar 3D interactivo C++20 (/bin/avatar_cpp.elf)\n"
+        "  \033[1;37msimd / npu\033[0m         - Motor NPU Zero-Copy (/bin/npu_infer.elf)\n"
         "  \033[1;37mfault\033[0m              - Prueba de supervivencia ante #PF en Anillo 3 (/bin/fault_test.elf)\n"
         "  \033[1;37mfips_sec_audit\033[0m     - Auditoria Blue Team (Live RO, W^X, Firewall, seccomp y crashes)\n"
         "  \033[1;37mwebpanel <cmd>\033[0m     - Panel Web Hibrido OPNsense (start [port] | stop | status | token)\n"
