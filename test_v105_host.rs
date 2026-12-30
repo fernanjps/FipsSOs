@@ -35,19 +35,25 @@ fn last_worker_publishes_once_and_later_sigign_cannot_revoke() {
     use publication::{child_exit_epoch, Publication::*};
     let mut state = Pending;
     let scan = child_exit_epoch();
-    assert!(!state.publish(true, || panic!("early disposition lookup")));
+    assert!(!state.begin_close(true, || panic!("early disposition lookup")));
+    assert!(!state.publish());
+    assert!(state.begin_close(false, || false));
+    assert_eq!(state, Closing { discard: false });
+    assert!(!state.begin_close(false, || panic!("second close")));
     assert_eq!(child_exit_epoch(), scan);
-    assert!(state.publish(false, || false));
+    assert!(state.publish());
     assert_ne!(child_exit_epoch(), scan); // sleep::park must retry
     assert_eq!(state, Waitable);
     let notified = child_exit_epoch();
-    assert!(!state.publish(false, || true));
+    assert!(!state.begin_close(false, || true));
+    assert!(!state.publish());
     assert_eq!(state, Waitable);
     assert_eq!(child_exit_epoch(), notified);
     let mut ignored = Pending;
-    assert!(ignored.publish(false, || true));
+    assert!(ignored.begin_close(false, || true));
+    assert!(ignored.publish());
     assert_eq!(ignored, Discard);
-    assert!(!ignored.publish(false, || false));
+    assert!(!ignored.begin_close(false, || false));
 }
 
 #[test]

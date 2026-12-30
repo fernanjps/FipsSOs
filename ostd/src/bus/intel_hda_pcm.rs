@@ -4,11 +4,12 @@
 //! and await DMA completion cooperatively via `wait_irq_epoch` so SMP TLB shootdown IPIs
 //! and system timers are never blocked during playback or capture (`L0-21`).
 
-use core::sync::atomic::{fence, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU8, Ordering};
 use crate::mm::VirtAddr;
-use crate::sync::SpinLock;
 
-use super::intel_hda_mixer::{AudioMixer, StreamId};
+
+pub use super::intel_hda_mixer::MixerSession;
+use super::intel_hda_mixer::HDA_MIXER;
 use super::intel_hda_ring::{silence, spans, OutputRing, PERIOD_BYTES, PERIODS, RING_BYTES};
 use super::intel_hda::{
     ack_stopped_stream, status, irq_epoch_ref, mmio_r32, mmio_w16, mmio_w32, mmio_w8, BdlEntry, HdaStream,
@@ -19,51 +20,11 @@ pub use super::intel_hda_capture::read_pcm;
 
 const MUTE: u8 = 0x80;
 static MIXER: AtomicU8 = AtomicU8::new(100);
-static HDA_MIXER: SpinLock<AudioMixer> = SpinLock::new(AudioMixer::new());
-static LEGACY_STREAM: MixerSession = MixerSession::new();
-
-struct MixerSlotGuard(StreamId);
-
-impl Drop for MixerSlotGuard {
-    fn drop(&mut self) {
-        HDA_MIXER.lock().free_slot(self.0);
-    }
-}
-
-/// Per-open-file-description playback session backed by a fixed slot in [`HDA_MIXER`].
-/// Never acquires `HDA_OUT` or performs MMIO inside `Drop`.
-pub struct MixerSession {
-    slot: SpinLock<Option<MixerSlotGuard>>,
-}
-
-impl Default for MixerSession {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MixerSession {
-    pub const fn new() -> Self {
-        Self { slot: SpinLock::new(None) }
-    }
-
-    fn stream_id(&self) -> Option<StreamId> {
-        self.slot.lock().as_ref().map(|g| g.0)
-    }
-
-    fn ensure_slot(&self) -> Result<StreamId, i64> {
-        let mut guard = self.slot.lock();
-        if let Some(ref g) = *guard {
-            return Ok(g.0);
-        }
-        let id = HDA_MIXER.lock().alloc_slot().ok_or(-16i64)?; // -EBUSY if >16 active streams
-        *guard = Some(MixerSlotGuard(id));
-        Ok(id)
-    }
-}
-
+// HDA_OUT serializes writers. The final timer tick cannot lose the RUN
+// transition when the input stream temporarily owns HDA_INFO.
+pub(super) static OUTPUT_RUNNING: AtomicBool = AtomicBool::new(false);
 pub(super) fn active_mixer_streams() -> u32 {
-    HDA_MIXER.try_lock().map_or(0, |m| m.active_stream_count())
+    HDA_MIXER.lock().active_stream_count()
 }
 
 pub fn mixer_state() -> (u8, bool) {
@@ -218,6 +179,14 @@ impl HdaOutput {
         let fifoe = (sts & 0x08) != 0;
         let hard_stop = (sts & 0x10) != 0 || ctl & 2 == 0 || lpib > RING_BYTES;
 
+        // Never acknowledge or advance LPIB if the IRQ cannot retire the same
+        // bytes from every session. No locks are held across a blocking wait.
+        let mut mixer = if tick {
+            let Some(m) = HDA_MIXER.try_lock() else { return Ok(()); };
+            m
+        } else {
+            HDA_MIXER.lock()
+        };
         let mut info = if tick {
             let Some(info) = HDA_INFO.try_lock() else { return Ok(()); };
             info
@@ -233,6 +202,7 @@ impl HdaOutput {
         let now_tsc = crate::time::read_tsc();
         let tsc_per_ms = crate::time::tsc_cycles_per_ms();
         let rep = if hard_stop {
+            mixer.on_dma_consumed(0, true);
             super::intel_hda_ring::ConsumeReport {
                 consumed: 0,
                 silence_offset: 0,
@@ -241,7 +211,7 @@ impl HdaOutput {
                 stalled: false,
             }
         } else {
-            self.ring.consume_timed(lpib, now_tsc, tsc_per_ms)
+            mixer.retire(&mut self.ring, lpib, now_tsc, tsc_per_ms)
         };
         info.frames_played = info.frames_played.saturating_add((rep.consumed / 4) as u64);
         if rep.consumed != 0 && lpib != 0 {
@@ -249,17 +219,7 @@ impl HdaOutput {
         }
         drop(info);
 
-        let full_reset = hard_stop || rep.full_wrap || rep.stalled;
-        if rep.consumed != 0 || full_reset {
-            if tick {
-                if let Some(mut m) = HDA_MIXER.try_lock() {
-                    m.on_dma_consumed(rep.consumed, full_reset);
-                }
-            } else {
-                HDA_MIXER.lock().on_dma_consumed(rep.consumed, full_reset);
-            }
-        }
-
+        drop(mixer);
         let mut result = if hard_stop || rep.stalled {
             Ok(())
         } else {
@@ -278,18 +238,13 @@ impl HdaOutput {
             && tick
             && self.ring.should_stop(now_tsc, rep.consumed, tsc_per_ms.saturating_mul(1000));
         let stop = hard_stop || rep.stalled || idle_stop || result.is_err();
-        if let Some(mut info) = if tick { HDA_INFO.try_lock() } else { Some(HDA_INFO.lock()) } {
-            info.output_running = !stop;
-        }
         if stop {
             // SAFETY: RUN is cleared once. Keep BDL and PCM pinned even if hardware is slow.
             unsafe { mmio_w32(mmio, sd + SD_OFF_CTL, stream_tag << 20); }
             self.ring.stop();
-            if tick {
-                if let Some(mut m) = HDA_MIXER.try_lock() {
-                    m.on_dma_consumed(0, true);
-                }
-            } else {
+            OUTPUT_RUNNING.store(false, Ordering::Release);
+            // Normal retirement, stalls and hard stops already cleared the tails.
+            if result.is_err() {
                 HDA_MIXER.lock().on_dma_consumed(0, true);
             }
         }
@@ -298,6 +253,20 @@ impl HdaOutput {
 
     /// Pulls and mixes ready audio from `HDA_MIXER` into `pcm_dma`, starting `OSD0` if needed.
     fn pump_mixer(&mut self, tick: bool) -> Result<(), i64> {
+        let result = self.pump_blocks(tick);
+        if result.is_err() && !tick {
+            // Failed RUN or a partial DMA copy must not leave phantom delays.
+            let s = &self.stream;
+            // SAFETY: HDA_OUT owns this pinned OSD0 until prepare confirms RUN=0.
+            unsafe { mmio_w32(s.mmio, s.sd_base + SD_OFF_CTL, s.stream_tag << 20); }
+            self.ring.stop();
+            HDA_MIXER.lock().on_dma_consumed(0, true);
+            OUTPUT_RUNNING.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    fn pump_blocks(&mut self, tick: bool) -> Result<(), i64> {
         loop {
             let dma_queued = if self.ring.running { self.ring.queued } else { 0 };
             let dma_free = self.ring.free();
@@ -362,7 +331,7 @@ impl HdaOutput {
             if let Some(mut info) = if tick { HDA_INFO.try_lock() } else { Some(HDA_INFO.lock()) } {
                 if start {
                     info.streams_played = info.streams_played.saturating_add(1);
-                    info.output_running = true;
+                    OUTPUT_RUNNING.store(true, Ordering::Release);
                 }
                 info.output_writes = info.output_writes.saturating_add(1);
                 info.dma_bytes_written = info.dma_bytes_written.saturating_add(mixed_total as u64);
@@ -407,25 +376,21 @@ pub fn output_delay() -> Result<usize, i64> {
 
 /// Per-session output latency in 48 kHz stereo frames (private queue + in-flight DMA tail).
 pub fn output_delay_session(session: &MixerSession) -> Result<usize, i64> {
-    {
-        let mut guard = HDA_OUT.lock();
-        let out = guard.as_mut().ok_or(-19i64)?;
-        if out.ring.running {
-            out.service(false)?;
-            out.pump_mixer(false)?;
-        }
+    let Some(id) = session.stream_id() else { return Ok(0); };
+    let mut guard = HDA_OUT.lock();
+    let out = guard.as_mut().ok_or(-19i64)?;
+    if out.ring.running {
+        out.service(false)?;
     }
-    let Some(id) = session.stream_id() else {
-        return Ok(0);
-    };
+    // A previous timer tick may have stopped a wedged stream with software data.
+    out.pump_mixer(false)?;
     Ok(HDA_MIXER.lock().slot_delay_frames(id))
 }
 
 /// Marks a playback session active or paused/stopped without disrupting peer streams.
 pub fn set_session_active(session: &MixerSession, active: bool) -> Result<(), i64> {
-    if HDA_OUT.lock().is_none() {
-        return Err(-19);
-    }
+    let guard = HDA_OUT.lock();
+    if guard.is_none() { return Err(-19); }
     if active {
         let id = session.ensure_slot()?;
         HDA_MIXER.lock().set_active(id, true)?;
@@ -448,11 +413,14 @@ pub fn write_pcm_session(session: &MixerSession, data: &[u8]) -> Result<HdaPlayS
     let deadline = crate::time::tsc_deadline_ms(500);
 
     while accepted < data.len() {
-        let pushed = HDA_MIXER.lock().push_pcm(id, &data[accepted..])?;
-        accepted += pushed;
         {
             let mut guard = HDA_OUT.lock();
             let out = guard.as_mut().ok_or(-19i64)?;
+            let pushed = match HDA_MIXER.lock().push_pcm(id, &data[accepted..]) {
+                Err(-11) if accepted != 0 => break,
+                result => result?,
+            };
+            accepted += pushed;
             if out.ring.running {
                 out.service(false)?;
             }
@@ -490,9 +458,21 @@ pub fn write_pcm_session(session: &MixerSession, data: &[u8]) -> Result<HdaPlayS
     })
 }
 
-/// Queue aligned S16LE stereo frames through the shared direct-write mixer session.
+/// Direct writes own a temporary slot until all accepted frames have reached DMA.
 pub fn play_pcm_stats(data: &[u8]) -> Result<HdaPlayStats, i64> {
-    write_pcm_session(&LEGACY_STREAM, data)
+    let session = MixerSession::try_open()?;
+    let stats = write_pcm_session(&session, data)?;
+    let id = session.ensure_slot()?;
+    let deadline = crate::time::tsc_deadline_ms(500);
+    loop {
+        let mut guard = HDA_OUT.lock();
+        let out = guard.as_mut().ok_or(-19i64)?;
+        if out.ring.running { out.service(false)?; }
+        out.pump_mixer(false)?;
+        if HDA_MIXER.lock().slot_queued_bytes(id) == 0 { return Ok(stats); }
+        if crate::time::tsc_expired(deadline) { return Err(-11); }
+        out.wait_lpib_step(crate::time::tsc_deadline_ms(10).min(deadline));
+    }
 }
 
 /// Generates a clean 48 kHz 16-bit stereo sine wave (~200 ms default) without heap allocation
@@ -524,8 +504,8 @@ pub fn play_test_tone(freq_hz: u32, duration_ms: u32) -> Result<HdaPlayStats, i6
             buf[off + 3] = le[1];
             phase_acc = phase_acc.wrapping_add(phase_step_fp);
         }
-        write_pcm_session(&tone_session, &buf[..chunk_frames * 4])?;
-        frames_done += chunk_frames;
+        let stats = write_pcm_session(&tone_session, &buf[..chunk_frames * 4])?;
+        frames_done += stats.bytes_played / 4;
     }
     // Keep the ioctl synchronous until this tone's queued frames and DMA tail drain cleanly.
     let drain_deadline = crate::time::tsc_deadline_ms((dur_ms as u64).saturating_add(500));

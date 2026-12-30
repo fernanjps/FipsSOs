@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.15.0 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
+ * FipSOs v10.15.1 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
  * Installs Alpine Firefox + font-dejavu into /mnt/ext2 (never initramfs.tar),
  * writes daily anti-friction policies.json + software-WebRender user.js,
  * persists profile on writable removable USB in Live RO (0 bytes on SATA/NVMe),
@@ -107,6 +107,15 @@ static int ensure_profile(const char *rootfs) {
     return ensure_dir_chain(path, 01777);
 }
 
+// Keep the directory pinned through cleanup, including failed launches.
+static int cleanup_audio(int dir) {
+    if (dir < 0) return 0;
+    int rc = 0;
+    if (unlinkat(dir, "fips_alsa.conf", 0) < 0 && errno != ENOENT) rc = -1;
+    if (unlinkat(dir, "fips_pcm.so", 0) < 0 && errno != ENOENT) rc = -1;
+    return close(dir) < 0 ? -1 : rc;
+}
+
 // Install only the native ALSA module and its private configuration in the guest.
 static int prepare_audio(const char *tmp) {
     static char module[65536];
@@ -131,11 +140,16 @@ static int prepare_audio(const char *tmp) {
     }
     close(fd);
     if (!used || used == sizeof(module)) return -1;
-    char path[256];
-    snprintf(path, sizeof(path), "%s/fips_pcm.so", tmp);
-    if (write_file_mode(path, module, used, 0755)) return -1;
-    snprintf(path, sizeof(path), "%s/fips_alsa.conf", tmp);
-    return write_file_mode(path, config, sizeof(config) - 1, 0644);
+    int dir = open_dir_chain(tmp, 01777);
+    if (dir < 0) return -1;
+    if (write_at(dir, "fips_pcm.so", module, used, 0755) ||
+        write_at(dir, "fips_alsa.conf", config, sizeof(config) - 1, 0644)) {
+        int saved = errno;
+        cleanup_audio(dir);
+        errno = saved;
+        return -1;
+    }
+    return dir;
 }
 
 static const char *find_firefox_rootfs(const struct firefox_config *cfg, int require_bin) {
@@ -384,6 +398,7 @@ int main(int argc, char **argv) {
 
     cfg.ephemeral = (pmode == FIPS_FF_PROF_EPHEMERAL);
     cfg.usb_profile = (pmode == FIPS_FF_PROF_USB_RW || pmode == FIPS_FF_PROF_CUSTOM);
+    int audio_dir = -1;
     int use_session_tmp = cfg.ephemeral || cfg.usb_profile;
 
     char tmp[144], volume[160], downloads[184], profile_bind[160], dist_bind[184];
@@ -423,7 +438,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!cfg.headless_mode && prepare_audio(tmp)) {
+    if (!cfg.headless_mode && (audio_dir = prepare_audio(tmp)) < 0) {
         perror("[fips_firefox] ALSA");
         goto failed;
     }
@@ -469,10 +484,12 @@ int main(int argc, char **argv) {
     int rc = run_docker(args);
     if (cfg.usb_profile || (cfg.headless_mode && !cfg.ephemeral)) rc = sync_profile(rc);
     cleanup_container(cname);
+    if (cleanup_audio(audio_dir) && rc == 0) rc = 1;
     if (use_session_tmp && cleanup_live(tmp) && rc == 0) rc = 1;
     printf("[fips_firefox] Firefox exit=%d\n", rc);
     return rc;
 failed:
+    cleanup_audio(audio_dir);
     if (use_session_tmp) cleanup_live(tmp);
     return 1;
 }

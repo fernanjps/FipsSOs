@@ -21,7 +21,8 @@ struct CtlExt {
     int poll_fd;
     const struct CtlExtCb *callback;
     void *private_data, *handle;
-    int nonblock, subscribed, tlv_rw_ops;
+    int nonblock, subscribed;
+    void *tlv_rw_ops;
 };
 _Static_assert(offsetof(struct CtlExt, poll_fd) == 0xe8
                && offsetof(struct CtlExt, handle) == 0x100
@@ -32,16 +33,16 @@ extern int snd_ctl_ext_create(CtlExt *, const char *, int);
 extern int snd_ctl_ext_delete(CtlExt *);
 
 static void ctl_close(CtlExt *ext) { free(ext); }
-static int ctl_elem_count(CtlExt *ext) { (void)ext; return 0; }
+static int ctl_elem_count(CtlExt *ext) { return ext ? 0 : -EINVAL; }
 static int ctl_elem_list(CtlExt *ext, unsigned off, void *id) {
-    (void)ext; (void)off; (void)id; return -ENOENT;
+    (void)off; return ext && id ? -ENOENT : -EINVAL;
 }
 static unsigned long ctl_find_elem(CtlExt *ext, const void *id) {
     (void)ext; (void)id; return (unsigned long)-1;
 }
-static void ctl_subscribe(CtlExt *ext, int subscribe) { ext->subscribed = subscribe; }
+static void ctl_subscribe(CtlExt *ext, int subscribe) { if (ext && subscribe >= 0) ext->subscribed = !!subscribe; }
 static int ctl_read_event(CtlExt *ext, void *id, unsigned *mask) {
-    (void)ext; (void)id; (void)mask; return -EAGAIN;
+    return ext && id && mask ? -EAGAIN : -EINVAL;
 }
 
 static const struct CtlExtCb ctl_callbacks = {
@@ -57,15 +58,23 @@ char __snd_ctl_fips_open_dlsym_control_001;
 int _snd_ctl_fips_open(void **handlep, const char *name, void *root, void *conf, int mode) {
     (void)root;
     (void)conf;
+    if (!handlep) return -EINVAL;
+    *handlep = NULL;
+    if (!name) return -EINVAL;
     CtlExt *ext = calloc(1, sizeof *ext);
     if (!ext) return -ENOMEM;
     ext->version = 0x10000;
     ext->card_idx = 0;
-    memcpy(ext->id, "fipsos", 7);
-    memcpy(ext->driver, "intel_hda", 10);
-    memcpy(ext->name, "FipSOs Intel HDA", 17);
-    memcpy(ext->longname, "FipSOs Intel HDA Multi-Stream Mixer", 36);
-    memcpy(ext->mixername, "FipSOs Mixer", 13);
+#define CTL_COPY(field, literal) do { \
+    _Static_assert(sizeof(literal) <= sizeof(ext->field), "oversize CTL field"); \
+    memcpy(ext->field, literal, sizeof(literal)); \
+} while (0)
+    CTL_COPY(id, "fipsos");
+    CTL_COPY(driver, "intel_hda");
+    CTL_COPY(name, "FipSOs Intel HDA");
+    CTL_COPY(longname, "FipSOs Intel HDA Multi-Stream Mixer");
+    CTL_COPY(mixername, "FipSOs Mixer");
+#undef CTL_COPY
     ext->poll_fd = -1;
     ext->callback = &ctl_callbacks;
     int rc = snd_ctl_ext_create(ext, name, mode);

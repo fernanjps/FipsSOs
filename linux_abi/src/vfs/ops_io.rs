@@ -47,10 +47,8 @@ impl CapabilityVfs {
         if super::fat32_io::is_direct_fat32_node(node) {
             return super::fat32_io::read_fat32_node(node, dst);
         }
-        if node.path == PATH_AUDIO {
-            return ostd::arch::x86_64::audio::read_audio(dst);
-        }
-        if node.path == super::audio_dev::PATH_DSP {
+        if node.path == PATH_AUDIO || node.path == super::audio_dev::PATH_DSP {
+            if node.flags & 3 == 1 { return Err(-9); }
             return super::audio_dev::read_dsp(dst);
         }
         if node.path == super::gamepad_dev::PATH_JS0 {
@@ -127,11 +125,8 @@ impl CapabilityVfs {
         if super::fat32_io::is_direct_fat32_node(node) {
             return super::fat32_io::write_fat32_node(node, src);
         }
-        if node.path == PATH_AUDIO {
-            return ostd::arch::x86_64::audio::write_audio(src);
-        }
-        if node.path == super::audio_dev::PATH_DSP {
-            return super::audio_dev::write_dsp(src);
+        if node.path == PATH_AUDIO || node.path == super::audio_dev::PATH_DSP {
+            return super::audio_dev::write_dsp_session(src, node.dsp_session.as_deref());
         }
         if let Some(target) = super::block_dev::resolve_block_target(&node.path) {
             if (node.flags & 3) == 0 {

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! FipSOs v10.15.0 Host Unit Tests:
+//! FipSOs v10.15.1 Host Unit Tests:
 //!   1. Intel HDA `OutputRing`: >1200 consecutive BDL wraparounds (~204 s sustained playback),
 //!      monotonic `delay_frames()`, LPIB backward-jitter rejection, missed full-wrap silence/drain,
 //!      underrun/pause/seek/resume recovery, and 1000 ms wedged-cursor stall detection.

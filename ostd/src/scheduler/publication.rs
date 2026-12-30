@@ -11,17 +11,25 @@ pub fn child_exit_epoch() -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Publication {
     Pending,
+    Closing { discard: bool },
     Waitable,
     Discard,
 }
 
 impl Publication {
-    /// Only the transition out of Pending may wake waiters and send SIGCHLD.
-    pub fn publish(&mut self, workers: bool, auto_reap: impl FnOnce() -> bool) -> bool {
+    /// Freeze the disposition at the last exit, before unlocked FD teardown.
+    pub fn begin_close(&mut self, workers: bool, auto_reap: impl FnOnce() -> bool) -> bool {
         if workers || *self != Self::Pending {
             return false;
         }
-        *self = if auto_reap() { Self::Discard } else { Self::Waitable };
+        *self = Self::Closing { discard: auto_reap() };
+        true
+    }
+
+    /// Only the CPU completing teardown may wake waiters and send SIGCHLD.
+    pub fn publish(&mut self) -> bool {
+        let Self::Closing { discard } = *self else { return false; };
+        *self = if discard { Self::Discard } else { Self::Waitable };
         CHILD_EPOCH.fetch_add(1, Ordering::Release);
         true
     }

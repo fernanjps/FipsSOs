@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! FipSOs v10.15.0 Host Unit Tests (`#![forbid(unsafe_code)]`):
+//! FipSOs v10.15.1 Host Unit Tests (`#![forbid(unsafe_code)]`):
 //!   1. Multi-stream `AudioMixer` mixing across 2..=8 (and up to 16) concurrent streams
 //!      with `i32` saturating clamping (zero wraparound/overflow) and master volume/mute scaling.
 //!   2. Asymmetric stream pause/close without interrupting peer streams or halting DMA `RUN`.
@@ -9,6 +9,16 @@
 //!   5. Two-watermark peer-stall resilience (`MIX_LOW_WATER_BYTES` vs `MIX_HIGH_WATER_BYTES`).
 
 extern crate alloc;
+
+// Host adapter only. Exercise the production session guard, generation and Drop.
+mod sync {
+    pub struct SpinLock<T>(std::sync::Mutex<T>);
+    impl<T> SpinLock<T> {
+        pub const fn new(t: T) -> Self { Self(std::sync::Mutex::new(t)) }
+        pub fn lock(&self) -> std::sync::MutexGuard<'_, T> { self.0.lock().unwrap() }
+    }
+}
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[allow(dead_code)]
 #[path = "ostd/src/bus/intel_hda_ring.rs"]
@@ -44,6 +54,7 @@ fn read_frame(buf: &[u8], idx: usize) -> (i16, i16) {
 
 #[test]
 fn multi_stream_mix_2_to_8_streams_with_saturation_and_master_volume() {
+    let _serial = TEST_LOCK.lock().unwrap();
     let mut mixer = Box::new(AudioMixer::new());
 
     // 1. Two concurrent streams (AnimeFLV + YouTube) add cleanly without clipping.
@@ -115,6 +126,7 @@ fn multi_stream_mix_2_to_8_streams_with_saturation_and_master_volume() {
 
 #[test]
 fn asymmetric_close_and_pause_preserve_peer_stream_and_dma_run() {
+    let _serial = TEST_LOCK.lock().unwrap();
     let mut mixer = Box::new(AudioMixer::new());
     let mut ring = OutputRing::default();
 
@@ -174,6 +186,7 @@ fn asymmetric_close_and_pause_preserve_peer_stream_and_dma_run() {
 
 #[test]
 fn independent_per_stream_delay_and_peer_stall_watermarks() {
+    let _serial = TEST_LOCK.lock().unwrap();
     let mut mixer = Box::new(AudioMixer::new());
     let s_a = mixer.alloc_slot().unwrap();
     let s_b = mixer.alloc_slot().unwrap();
@@ -239,4 +252,117 @@ fn independent_per_stream_delay_and_peer_stall_watermarks() {
     assert_eq!(active_player_count(), 0);
     assert_eq!(mixer.allocated_count(), 0);
     assert!(MIX_HIGH_WATER_BYTES > MIX_LOW_WATER_BYTES);
+}
+
+#[test]
+fn open_limit_dup_fork_and_last_inflight_reference() {
+    use alloc::sync::Arc;
+    use intel_hda_mixer::{MixerSession, HDA_MIXER};
+    let _serial = TEST_LOCK.lock().unwrap();
+    let mut fds: Vec<_> = (0..MAX_MIXER_STREAMS)
+        .map(|_| Arc::new(MixerSession::try_open().unwrap())).collect();
+    let fd = fds.pop().unwrap();
+    let id = fd.ensure_slot().unwrap();
+    HDA_MIXER.lock().set_active(id, true).unwrap();
+    assert!(matches!(MixerSession::try_open(), Err(-16)));
+    let dup = Arc::clone(&fd);
+    let mut dup2 = fds.pop().unwrap();
+    let displaced = dup2.ensure_slot().unwrap();
+    dup2 = Arc::clone(&fd);
+    assert!(!HDA_MIXER.lock().free_slot(displaced));
+    let recycled = MixerSession::try_open().unwrap();
+    assert_ne!(recycled.stream_id(), Some(displaced));
+    let child = Arc::clone(&dup2);
+    let inflight = Arc::clone(&child);
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            drop((fd, dup, dup2, child));
+            barrier.wait();
+        });
+        barrier.wait();
+        assert!(matches!(MixerSession::try_open(), Err(-16)));
+        assert_eq!(inflight.stream_id(), Some(id));
+        assert_eq!(HDA_MIXER.lock().push_pcm(id, &[1; 4]), Ok(4));
+        assert_eq!(active_player_count(), 1);
+        drop(inflight);
+    });
+    assert_eq!(active_player_count(), 0);
+    let fresh = MixerSession::try_open().unwrap();
+    assert_eq!(HDA_MIXER.lock().push_pcm(id, &[0; 4]), Err(-9));
+    assert_eq!(HDA_MIXER.lock().slot_delay_frames(fresh.ensure_slot().unwrap()), 0);
+    drop((fresh, recycled, fds));
+    assert_eq!(HDA_MIXER.lock().allocated_count(), 0);
+}
+
+#[test]
+fn last_pause_or_close_silences_tail_before_stop() {
+    use intel_hda_ring::{silence, RING_BYTES};
+    let _serial = TEST_LOCK.lock().unwrap();
+    for close in [false, true] {
+        let mut m = Box::new(AudioMixer::new());
+        let id = m.alloc_slot().unwrap();
+        let peer = m.alloc_slot().unwrap();
+        m.set_active(peer, true).unwrap();
+        m.set_active(id, true).unwrap();
+        m.push_pcm(id, &[99; STREAM_RING_BYTES]).unwrap();
+        assert_eq!(m.next_mix_bytes(0, STREAM_RING_BYTES), 8192);
+        m.set_active(peer, false).unwrap();
+        assert_eq!(m.next_mix_bytes(0, STREAM_RING_BYTES), 12288);
+        assert_eq!(m.push_pcm(peer, &[0; 4]), Err(-11));
+        let mut ring = OutputRing::default();
+        let mut dma = vec![0; RING_BYTES];
+        let off = ring.write_offset();
+        let n = m.mix_into(&mut dma[off..off + PERIOD_BYTES], 100, false, ring.lead());
+        assert_eq!(n, PERIOD_BYTES);
+        ring.commit_at(n, 0, 300_000);
+        let first = m.retire(&mut ring, off, 64_000, 1000);
+        assert_eq!(first.consumed, off);
+        assert_eq!(m.slot_delay_frames(id), STREAM_RING_BYTES / 4);
+        if close { assert!(m.free_slot(id)); } else { m.set_active(id, false).unwrap(); }
+        assert!(!m.has_queued_data());
+        assert!(!ring.should_stop(64_000, first.consumed, 1_000_000));
+        let last = m.retire(&mut ring, off + n, 86_000, 1000);
+        silence(last.silence_offset, last.silence_len, |pos, zeros| {
+            dma[pos..pos + zeros.len()].copy_from_slice(zeros);
+            Ok::<(), ()>(())
+        }).unwrap();
+        assert!(dma.iter().all(|&b| b == 0));
+        assert!(ring.should_stop(86_000, last.consumed, 1_000_000));
+        ring.stop();
+        assert!(!ring.running);
+    }
+}
+
+#[test]
+fn shared_cursor_retires_all_tails_once_and_preserves_unmixed_frames() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    for stall in [false, true] {
+        let mut m = Box::new(AudioMixer::new());
+        let mut ring = OutputRing::default();
+        let a = m.alloc_slot().unwrap();
+        let b = m.alloc_slot().unwrap();
+        m.push_pcm(a, &[1; 512]).unwrap();
+        m.push_pcm(b, &[2; 1024]).unwrap();
+        let lead = ring.lead();
+        assert_eq!(m.mix_into(&mut [0; 512], 100, false, lead), 512);
+        ring.commit_at(512, 0, 300_000);
+        for (pos, t) in [(256, 1000), (256, 1000), (252, 999)] {
+            m.retire(&mut ring, pos, t, 1000);
+            assert_eq!(m.slot_delay_frames(a), (lead + 256) / 4);
+            assert_eq!(m.slot_delay_frames(b), (lead + 768) / 4);
+        }
+        if stall {
+            for i in 1..=10 {
+                let r = m.retire(&mut ring, 256, 1000 + i * 100_000, 1000);
+                assert_eq!(r.stalled, i == 10);
+            }
+            ring.stop();
+        } else {
+            assert!(m.retire(&mut ring, 256, 172_000, 1000).full_wrap);
+        }
+        assert_eq!(m.slot_delay_frames(a), 0);
+        assert_eq!(m.slot_delay_frames(b), 128);
+        assert_eq!(m.next_mix_bytes(ring.queued, ring.free()), 512);
+    }
 }

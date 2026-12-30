@@ -545,8 +545,9 @@ pub fn play_pcm(data: &[u8]) -> Result<usize, i64> {
 /// Returns the current Intel HDA controller and codec telemetry snapshot.
 pub fn info() -> HdaInfo {
     let mut snap = *HDA_INFO.lock();
-    snap.active_streams = super::intel_hda_pcm::active_mixer_streams()
-        .max(super::intel_hda_ring::active_player_count());
+    // HDA_INFO is released before acquiring the mixer (IRQ order is the reverse).
+    snap.active_streams = super::intel_hda_pcm::active_mixer_streams();
+    snap.output_running = super::intel_hda_pcm::OUTPUT_RUNNING.load(Ordering::Acquire);
     snap
 }
 

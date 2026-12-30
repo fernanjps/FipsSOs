@@ -110,7 +110,7 @@ impl CapabilityVfs {
             let mut node = VfsDeviceNode::new_vmo(fd, String::from(PATH_AUDIO), HandleId::null(), 0, true);
             node.flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
             if node.flags & O_ACCMODE != O_RDONLY {
-                node.dsp_session = Some(Arc::new(super::audio_dev::DspSession::new()));
+                node.dsp_session = Some(Arc::new(super::audio_dev::DspSession::try_open()?));
             }
             self.devices.insert(fd, node);
             return Ok(fd);
@@ -288,7 +288,7 @@ impl CapabilityVfs {
             if (path == super::audio_dev::PATH_DSP || path == PATH_AUDIO)
                 && flags & O_ACCMODE != O_RDONLY
             {
-                node.dsp_session = Some(Arc::new(super::audio_dev::DspSession::new()));
+                node.dsp_session = Some(Arc::new(super::audio_dev::DspSession::try_open()?));
             }
             if let Some(device) = super::input_dev::device_index(&path) {
                 node.input_file = Some(Arc::new(super::input_dev::InputFile::new(device, flags)));

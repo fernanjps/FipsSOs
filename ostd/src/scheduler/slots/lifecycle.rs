@@ -213,6 +213,7 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
     let mut wake_waiters = false;
     let mut futex_sig_wake: Option<(u64, u64)> = None;
     let pending_exit;
+    let mut publish_leader = None;
     let res = {
         let mut table = SCHEDULER_LOCK.lock();
         let idx = if (target_slot as usize) < MAX_PROCESSES
@@ -265,22 +266,31 @@ pub fn mark_slot_exit_wait_status(target_slot: u64, pid: u64, wait_status: i32) 
                     && !matches!(e.state, TaskSlotState::Free | TaskSlotState::Exited | TaskSlotState::Zombie)
             });
             let mut state = table[leader].publication;
-            if state.publish(workers, || scheduler::sig_ext::parent_auto_reaps_children_locked(&table, parent)) {
+            if state.begin_close(workers, || scheduler::sig_ext::parent_auto_reaps_children_locked(&table, parent)) {
                 table[leader].publication = state;
-                let (fw, wi) = scheduler::sig_ext::notify_parent_sigchld_locked(
-                    &mut table, parent, child_pid,
-                );
-                futex_sig_wake = fw;
-                wake_waiters |= wi;
-                if state == Publication::Discard {
-                    reset_slot_to_free(&mut table[leader]);
-                }
+                publish_leader = Some(leader);
             }
         }
         reap_orphan_and_bg_zombies(&mut table, &mut freed_cr3s);
         Some((ppid, slot))
     };
     wake_waiters |= scheduler::terminal_exit::finish_terminal_exit(pending_exit);
+    // A successful wait must observe the last descriptor close. Keep FD and
+    // epoll callbacks outside SCHEDULER_LOCK. An orphan may already be gone.
+    if let Some(leader) = publish_leader {
+        let mut table = SCHEDULER_LOCK.lock();
+        let entry = &mut table[leader];
+        if entry.pid == pid && entry.state == TaskSlotState::Zombie && entry.publication.publish() {
+            let parent = entry.ppid;
+            let discard = entry.publication == Publication::Discard;
+            let (fw, wi) = scheduler::sig_ext::notify_parent_sigchld_locked(&mut table, parent, pid);
+            futex_sig_wake = fw;
+            wake_waiters |= wi;
+            if discard {
+                reset_slot_to_free(&mut table[leader]);
+            }
+        }
+    }
     free_reaped_cr3s(freed_cr3s);
     if let Some((p_slot, p_tid)) = futex_sig_wake {
         scheduler::futex::cancel_waiters_for_signal(p_slot, p_tid);

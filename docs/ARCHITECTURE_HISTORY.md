@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.15.0)
+# FipSOs Architecture & Phase History (v0.1 – v10.15.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -1495,6 +1495,40 @@ El diagnóstico línea por línea sobre `build/vbox_serial.log` (reproducción s
   3. `test_v1014_shmem_stress.py` (Live RO, 512 MiB, `-smp 4`): **2 100 ciclos** / **2 624 MiB** `memfd` + `/dev/shm` + `SCM_RIGHTS`, `eager_kib=0`, `reclaimed_kib=16384`, `va_span_mib=2`, `alloc_fail=0`, `UsedFr=9390 -> 9390 (delta=+0)`, `QuarantinedFr=0`, `TlbTimeouts=0` y **0 escrituras internas**.
   4. `FIPSOS_ISO_PATH=build/v106_qa_rw.iso python3 test_v104_firefox_sandbox.py`: `v104_seccomp_probe`, Firefox 160 Sandbox Level 4, `SIGSYS delta=30`, `xdg_popup` + Escape + clic/rueda DOM, `exit=0`, `UsedFr delta=+0`, `QuarantinedFr=0`, `TlbTimeouts=0` y `e2fsck -fn` limpio.
 - **Distribución (`make -j4 PROFILE=release usb-slim`):** `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticos de **33 333 248 bytes** con SHA-256 `28e9ad2ee4d6e1db15708e408e583c843ccdcd8a5771fd58a946ef0d5ab7c927`; `build/initramfs.tar` de **24 995 840 bytes** (`85` entradas, `33` ejecutables en `bin/`, `/bin/fips_firefox` `1 041 488 B`, `/bin/fips_sec_audit` `825 712 B` y `/lib/fips_pcm.so` `24 544 B` modo `0755`, **0 binarios QA**). `build/v102_firefox_disk.img` conservó intacto su SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+
+### v10.15.1 — Cierre concurrente de audio, reloj DMA y precisión del remuestreo
+
+#### Descriptores y salida de procesos
+
+- Cada apertura de escritura de `/dev/audio` o `/dev/dsp` reserva una de las 16 ranuras antes de publicar el descriptor. La apertura 17 devuelve `-EBUSY`. Las aperturas de captura no consumen ranuras. `dup`, `dup2`, `fork` y las llamadas en curso conservan la misma descripción mediante `Arc`. El último `Drop` libera la ranura por índice y generación, sin MMIO ni espera por DMA. Las escrituras directas usan una reserva temporal.
+- En SMP se reprodujo un `EBUSY` al reabrir inmediatamente después de `waitpid` por `SIGSEGV`. El último hilo hacía visible al hijo antes de que terminara el cierre de la tabla. Ahora fija la disposición de `SIGCHLD` al entrar en `Closing`, suelta el bloqueo del planificador, ejecuta los cierres y solo entonces publica el estado de espera y despierta al padre. El cierre extrae las referencias de audio de la tabla y las destruye fuera de `PROCESS_FD_MAP`.
+- Las rutas PCM de `read`, `write` e `ioctl` usan una copia de la descripción. Liberan el bloqueo de la tabla antes de acceder al dispositivo. La apertura bajo `GLOBAL_VFS` solo reserva estado de software. El orden de reproducción es `HDA_OUT` → sesión, si se necesita → `HDA_MIXER` → `HDA_INFO`. La lectura de telemetría suelta `HDA_INFO` antes de consultar el mezclador. La captura conserva `HDA_IN`, su BDL y su propia comprobación de finalización en ISD0.
+
+#### Mezcla y ALSA
+
+- El temporizador registra el avance de LPIB y descuenta las colas DMA de todas las sesiones en la misma sección crítica. Si no puede adquirir los bloqueos, difiere ambos pasos. Una vuelta completa o un bloqueo del cursor elimina el retardo DMA y conserva los frames privados aún sin mezclar. Una sesión pausada rechaza escrituras con `-EAGAIN` hasta la reactivación explícita. El objetivo de mezcla baja de 12 288 a 8 192 B si falta un productor activo. Las sesiones pausadas quedan fuera de ese cálculo.
+- Al cerrar o pausar el último productor, se silencian los intervalos consumidos y se desactiva RUN cuando se agota la cola DMA. Un indicador atómico conserva la transición aunque la captura esté actualizando la telemetría. La siguiente preparación espera la confirmación de parada antes de reutilizar el BDL.
+- El plugin calcula el retardo mediante diferencias modulares acotadas y la fase racional residual. El puntero ALSA avanza por incrementos módulo `boundary`. El drenaje extiende la última muestra entre cero y seis frames, incluso si debe esperar espacio. `reset` invalida resultados pendientes de la generación anterior. La conversión de S32 usa la mitad alta sin desplazar enteros negativos. FLOAT clasifica los bits antes de operar con NaN, infinitos o subnormales.
+- CTL valida punteros y tamaños de texto, y rechaza índices inexistentes. `tools/check_pcm_imports.py` verifica las dependencias y los símbolos del módulo `-nostdlib`. El lanzador conserva un descriptor del directorio temporal para borrar `fips_alsa.conf` y `fips_pcm.so` al terminar o si falla el lanzamiento.
+
+#### Pruebas reproducibles
+
+- `test_v105_host.rs` comprueba la publicación única tras el cierre. `test_v1015_host.rs` usa el guardián de sesión de producción y una barrera para controlar la última referencia concurrente. Verifica la saturación, la reutilización, el silencio final y la retirada de frames con cursor detenido o repetido.
+- `test_v1015_host.c` contrasta la fase con aritmética entera independiente, cruza los límites de 32 y 64 bits y verifica el drenaje, los formatos extremos y la ABI real de CTL con ASan/UBSan. `test_v1013_host.c` comprueba la limpieza de instalaciones completas y parciales de ALSA.
+- `test_v10151_audio_smp.py` ejecuta en Live RO un programa temporal con cuatro CPU, captura dúplex y un escritor multihilo. El padre comprueba el estado de señal y la reutilización inmediata de la ranura tras `waitpid`, sin reintentos.
+
+#### Resultados de validación en x86_64
+
+- `make -j4 qa-fast` completó los dos perfiles de Cargo con `-D warnings` y 35 suites de host. La auditoría de 739 archivos dio 0 infracciones y 0 avisos. También pasaron `make v1014_host_san` y `make v1015_host_san` por separado. Las pruebas de host comprueban la ganancia de 0 dB de QEMU y del modelo STAC9221.
+- Con `PROFILE=release` y `-smp 4`, `test_v1010_firefox_streaming.py` detectó ambos tonos (440 y 660 Hz) en 112 ventanas de 50 ms en la copia RW y 101 en Live RO. En Live RO se registraron 4 480 transiciones W^X en dos fases. En ambos casos se recuperaron todos los frames y no hubo errores de audio. La copia RW pasó `e2fsck -fn` y la inspección de archivos temporales.
+- `test_v1013_daily_firefox.py` verificó pausa, salto y reanudación, la persistencia de cookies y `localStorage` en `/mnt/usb0` y el aislamiento de `--ephemeral` (23 342 → 23 342 frames). QMP y SHA-256 confirmaron 0 bytes escritos en los discos internos durante los dos arranques Live RO.
+- `test_v1014_shmem_stress.py` completó 2 100 ciclos y 2 624 MiB de memoria compartida. `madvise` recuperó 16 384 KiB, `fips_sec_audit` indicó 0 fallos de asignación y se midieron `UsedFr delta = +0` (9 390 → 9 390), `QuarantinedFr = 0` y `TlbTimeouts = 0`.
+- `test_v104_firefox_sandbox.py` confirmó Firefox 160 Sandbox Level 4, seccomp con TSYNC, 29 SIGSYS, menú contextual Wayland, Escape, clic y rueda. La salida fue 0 con `UsedFr delta = +0`, sin cuarentenas ni timeouts de TLB. La partición ext2 de la copia desechable pasó `e2fsck -fn`.
+- `test_v10151_audio_smp.py` pasó cuatro cierres por SIGKILL y cuatro por SIGSEGV con escritura concurrente. Se volvieron a abrir las 16 ranuras, se leyó ISD0 y se observó `Active_Streams=0`, `OSD0_RUN=0` y `UsedFr delta = +0`. Esta prueba usó HDA dúplex con un backend de audio nulo. Los WAV de las pruebas de Firefox solo verifican reproducción.
+
+#### Distribución
+
+`make -j4 PROFILE=release usb-slim` generó una ISO y una imagen USB idénticas de 33 333 248 bytes con SHA-256 `a4e200e3c157a3f601add5ef6108d1c196869da631d843752a6240418f2bc299`. El kernel y el plugin extraídos de la ISO coinciden con los probados en QEMU. El initramfs contiene 85 entradas, 33 ejecutables en `bin/`, incluidos `fips_firefox` y `fips_sec_audit`, y 0 binarios QA. El SHA-256 de `build/v102_firefox_disk.img` se mantuvo en `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

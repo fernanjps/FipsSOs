@@ -312,7 +312,11 @@ v105_http_san:
 SH_EDITOR_SRCS := c_std_userland/sh/sh_readline.c c_std_userland/sh/sh_history.c c_std_userland/sh/sh_complete.c
 include tools/wayland_host.mk
 
-c_user: sdk_libs $(SDL12_FBDEV_SO)
+$(BUILD_DIR)/fips_pcm.so: c_std_userland/fips_pcm.c c_std_userland/fips_pcm_ctl.h
+	mkdir -p $(BUILD_DIR)
+	$(CC) -std=c11 -D_DEFAULT_SOURCE -shared -fPIC -nostdlib -fno-stack-protector -O2 -Wall -Wextra -Werror c_std_userland/fips_pcm.c -l:libasound.so.2 -o $(BUILD_DIR)/fips_pcm.so
+
+c_user: sdk_libs $(SDL12_FBDEV_SO) $(BUILD_DIR)/fips_pcm.so
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ic_std_userland c_std_userland/pkg.c $(PKG_SRCS) $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(PKG_ELF)
 	$(CC) $(CFLAGS) -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fipsos_sh.c $(SH_EDITOR_SRCS) c_std_userland/sh/sh_builtins.c c_std_userland/sh/sh_help.c c_std_userland/sh/sh_webpanel.c c_std_userland/sh/sh_netcfg.c c_std_userland/sh/sh_netdiag.c c_std_userland/sh/sh_bootcfg.c c_std_userland/sh/sh_fw.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPSOS_SH_ELF)
@@ -322,7 +326,6 @@ c_user: sdk_libs $(SDL12_FBDEV_SO)
 	$(CC) $(CFLAGS) c_std_userland/iwctl_fips.c -o $(IWCTL_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/docker_fips.c c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(DOCKER_ELF)
 	$(CC) $(CFLAGS) c_std_userland/netsurf_launcher.c $(NETSURF_CONFIG) c_std_userland/docker_build.c c_std_userland/docker_ops.c -o $(FIPS_NETSURF_ELF)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -shared -fPIC -nostdlib -fno-stack-protector -O2 -Wall -Wextra -Werror c_std_userland/fips_pcm.c -l:libasound.so.2 -o $(BUILD_DIR)/fips_pcm.so
 	$(CC) $(CFLAGS) c_std_userland/firefox_launcher.c c_std_userland/firefox_config.c -o $(FIPS_FIREFOX_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/fips_sec_audit.c -o $(FIPS_SEC_AUDIT_ELF)
 	$(CC) $(CFLAGS) -Werror c_std_userland/perf_cli.c -o $(PERF_ELF)
@@ -434,8 +437,8 @@ INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1 lab,$(WITH_PR
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/.ready
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.15.0\nSuper+T Terminal, Super+F Firefox, Alt+Tab cambia de ventana. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.15.0 Framekernel (x86_64 SMP | Wayland Compositor | seccomp-bpf | Namespaces)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.15.1\nSuper+T Terminal, Super+F Firefox, Alt+Tab cambia de ventana. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.15.1 Framekernel (x86_64 SMP | Wayland Compositor | seccomp-bpf | Namespaces)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf

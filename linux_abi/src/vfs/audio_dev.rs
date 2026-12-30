@@ -83,7 +83,7 @@ pub fn write_dsp(src: &[u8]) -> Result<usize, i64> {
 pub fn write_dsp_session(src: &[u8], session: Option<&DspSession>) -> Result<usize, i64> {
     let stats = match session {
         Some(sess) => ostd::bus::intel_hda::write_pcm_session(sess, src)?,
-        None => ostd::bus::intel_hda::play_pcm_stats(src)?,
+        None => return Err(-9),
     };
     invalidate_hwmon_cache();
     Ok(stats.bytes_played)
@@ -179,7 +179,7 @@ pub fn ioctl_dsp(request: u64, arg: u64, session: Option<&DspSession>) -> Result
         }
         DSP_IOCTL_OUTPUT_DELAY => match session {
             Some(sess) => ostd::bus::intel_hda::output_delay_session(sess).map(|n| n as u64),
-            None => ostd::bus::intel_hda::output_delay().map(|n| n as u64),
+            None => Err(-9),
         },
         DSP_IOCTL_GET_STATUS => {
             if arg == 0 {

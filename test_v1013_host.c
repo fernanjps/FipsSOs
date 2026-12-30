@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.15.0 - ASan / UBSan Host Tests:
+ * FipSOs v10.15.1 - ASan / UBSan Host Tests:
  *   1. Deterministic Firefox profile selection (Live RO USB RW vs RAM fallback vs --ephemeral,
  *      custom --profile validation, path traversal & protected internal RO disk rejection,
  *      and persistent RW compatibility).
@@ -177,7 +177,7 @@ static void test_daily_policies_and_user_js(void) {
 
     char dist_ini[512];
     assert(firefox_build_distribution_ini(dist_ini, sizeof(dist_ini)) > 0);
-    assert(strstr(dist_ini, "version=10.15.0") != NULL);
+    assert(strstr(dist_ini, "version=10.15.1") != NULL);
 
     char user_js[4096];
     int ulen = firefox_build_user_js(user_js, sizeof(user_js));
@@ -314,6 +314,17 @@ static void test_mount_and_files(void) {
 
     char temp[] = "/tmp/v10131-XXXXXX", path[128], alias[128];
     assert(mkdtemp(temp));
+    for (int complete = 0; complete < 2; ++complete) {
+        int dir = open_dir_chain(temp, 0);
+        assert(dir >= 0 && !write_at(dir, "fips_pcm.so", "test", 4, 0755));
+        if (complete) assert(!write_at(dir, "fips_alsa.conf", "test", 4, 0644));
+        assert(!cleanup_audio(dir));
+        assert(fcntl(dir, F_GETFD) < 0 && errno == EBADF);
+        snprintf(path, sizeof path, "%s/fips_pcm.so", temp);
+        assert(access(path, F_OK) < 0 && errno == ENOENT);
+        snprintf(path, sizeof path, "%s/fips_alsa.conf", temp);
+        assert(access(path, F_OK) < 0 && errno == ENOENT);
+    }
     snprintf(alias, sizeof alias, "%s/link", temp);
     assert(!symlink(temp, alias));
     snprintf(path, sizeof path, "%s/link/inner", temp);

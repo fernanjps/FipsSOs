@@ -166,6 +166,7 @@ pub fn install_lowest_process_fd(slot: u64, node: VfsDeviceNode) -> Result<u64, 
     let slot = owner(slot);
     let mut map = PROCESS_FD_MAP.lock();
     let table = map.entry(slot).or_insert_with(ProcessFdTable::new);
+    if table.exited { return Err(-9); }
     let fd = table.alloc_lowest_fd(0)?;
     let _ = table.set(fd, node)?;
     Ok(fd)
@@ -334,7 +335,7 @@ pub(crate) fn close_process_pipes(owner_slot: u64) -> bool {
         let Some(table) = map.get_mut(&owner_slot) else { return false; };
         table.exited = true;
         let mut closed = false;
-        let pipe_fds: Vec<u64> = table
+        let exit_fds: Vec<u64> = table
             .iter()
             .filter_map(|(fd, node)| {
                 let is_pipe = close_pipe_end(node);
@@ -343,10 +344,12 @@ pub(crate) fn close_process_pipes(owner_slot: u64) -> bool {
                     || node.timerfd.is_some()
                     || node.signalfd.is_some()
                     || node.inotify.is_some();
-                is_pipe.then_some(fd)
+                // A zombie must not pin mixer slots until waitpid. A syscall in
+                // flight holds its own Arc, as does a surviving fork child.
+                (is_pipe || node.dsp_session.is_some()).then_some(fd)
             })
             .collect();
-        for fd in pipe_fds {
+        for fd in exit_fds {
             if let Some(node) = table.remove(fd) {
                 dropped.push(node);
             }

@@ -370,8 +370,8 @@ impl CapabilityVfs {
         if let Some(res) = super::procfs_task::try_write_proc_file(&node.path, node.position(), src) {
             return res;
         }
-        if node.path == super::devfs_sysfs::PATH_AUDIO {
-            return ostd::arch::x86_64::audio::write_audio(src);
+        if node.path == super::devfs_sysfs::PATH_AUDIO || node.path == super::audio_dev::PATH_DSP {
+            return super::audio_dev::write_dsp_session(src, node.dsp_session.as_deref());
         }
         if super::ext2_io::is_any_virtual_char_dev(&node.path) || node.ext2_inode.is_some() {
             return super::ext2_io::write_ext2_node(node, src);
@@ -450,8 +450,9 @@ impl CapabilityVfs {
         if !node.is_device && (node.flags & 3) == 1 {
             return Err(-9i64); // -EBADF (O_WRONLY)
         }
-        if node.path == super::devfs_sysfs::PATH_AUDIO {
-            return ostd::arch::x86_64::audio::read_audio(dst);
+        if node.path == super::devfs_sysfs::PATH_AUDIO || node.path == super::audio_dev::PATH_DSP {
+            if node.flags & 3 == 1 { return Err(-9); }
+            return super::audio_dev::read_dsp(dst);
         }
         if super::ext2_io::is_any_virtual_char_dev(&node.path) || node.ext2_inode.is_some() {
             return super::ext2_io::read_ext2_node(node, dst);

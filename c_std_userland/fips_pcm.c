@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -46,6 +47,7 @@ struct Plug {
     unsigned channels, rate;
     Frames period, size;
 };
+extern int snd_pcm_sw_params_get_boundary(const void *, Frames *);
 extern int snd_pcm_ioplug_create(Plug *, const char *, int, int);
 extern int snd_pcm_ioplug_delete(Plug *);
 extern int snd_pcm_ioplug_set_param_list(Plug *, int, unsigned, const unsigned *);
@@ -64,10 +66,11 @@ typedef struct {
     Plug io;
     pthread_t worker;
     int dsp, error, running, quit, draining;
-    unsigned generation, waits, drains;
+    uint64_t generation;
+    unsigned waits, drains;
     pthread_mutex_t lock;
     Frames sent, submitted, done, kernel_backlog;
-    Frames in_sent, in_done;
+    Frames in_sent, in_done, boundary, last_pos, hw_pos;
     unsigned rs_num;
     int rs_has_prev;
     int16_t rs_prev[2];
@@ -76,7 +79,7 @@ typedef struct {
 
 /* Pure-POSIX error-only logger (zero glibc stdio/fortify symbols under -nostdlib). */
 static size_t append_str(char *dst, size_t cap, size_t pos, const char *s) {
-    while (*s && pos < cap) dst[pos++] = *s++;
+    while (s && pos < cap && *s) dst[pos++] = *s++;
     return pos;
 }
 
@@ -108,7 +111,7 @@ static void log_pcm_err(const char *op, unsigned rate, int fmt, unsigned ch, int
 }
 
 static void notify(Pcm *p) {
-    if (p->io.poll_fd < 3) return;
+    if (p->io.poll_fd < 0) return;
     uint64_t one = 1;
     while (write(p->io.poll_fd, &one, sizeof one) < 0 && errno == EINTR) {}
 }
@@ -117,7 +120,7 @@ static int valid_format(int fmt) { return fmt == S16_LE || fmt == S32_LE || fmt 
 static int valid_rate(unsigned rate) { return rate >= MIN_RATE && rate <= MAX_RATE; }
 static int is_resampled(const Plug *io) { return valid_rate(io->rate) && io->rate != OUT_RATE; }
 static void reset_resampler(Pcm *p) {
-    p->in_sent = p->in_done = 0;
+    p->in_sent = p->in_done = p->last_pos = p->hw_pos = 0;
     p->rs_num = 0;
     p->rs_has_prev = 0;
     p->rs_prev[0] = p->rs_prev[1] = 0;
@@ -126,14 +129,11 @@ static void reset_resampler(Pcm *p) {
 /* Caller holds lock. Maps retired 48 kHz output frames back to monotonic input frames. */
 static Frames sync_in_done(Pcm *p) {
     if (!is_resampled(&p->io)) return p->done;
-    Frames est;
-    if (p->done == p->sent && (p->sent > 0 || p->draining)) {
-        est = p->in_sent;
-    } else {
-        est = (Frames)(((uint64_t)p->done * (uint64_t)p->io.rate) / OUT_RATE);
-    }
-    if (est > p->in_sent) est = p->in_sent;
-    if (est > p->in_done) p->in_done = est;
+    /* Relative distances survive unsigned wrap. One interpolation interval
+     * is held until the next sample or drain. rs_num is the overshoot. */
+    Frames num = (p->sent - p->done) * p->io.rate + (p->rs_has_prev ? OUT_RATE : 0);
+    Frames pending = num > p->rs_num ? (num - p->rs_num + OUT_RATE - 1) / OUT_RATE : 0;
+    if (pending < p->in_sent - p->in_done) p->in_done = p->in_sent - pending;
     return p->in_done;
 }
 
@@ -191,7 +191,7 @@ static void *consume(void *arg) {
     for (;;) {
         pthread_mutex_lock(&p->lock);
         if (p->quit) { pthread_mutex_unlock(&p->lock); return NULL; }
-        int ring_crowded = !p->draining && p->submitted > p->done
+        int ring_crowded = !p->draining && p->submitted != p->done
             && p->kernel_backlog > HDA_HIGH_WATER - CHUNK;
         Frames n = ring_crowded ? 0 : next_block(p, buf);
         if (!n && (p->submitted == p->done || p->error)) {
@@ -199,7 +199,7 @@ static void *consume(void *arg) {
             usleep(2000);
             continue;
         }
-        unsigned epoch = p->generation;
+        uint64_t epoch = p->generation;
         /* Serialize one bounded block with pause/reset. Checking the generation
          * after write alone allowed an old block to restart a stopped stream. */
         ssize_t bytes = n ? write(p->dsp, buf, n * 4) : 0;
@@ -265,8 +265,16 @@ static int hw_params(Plug *io, void *params) {
         if (p->dsp >= 0) log_pcm_err("hw_params", io->rate, io->format, io->channels, -EINVAL);
         return -EINVAL;
     }
+    return reset(io);
+}
+
+static int sw_params(Plug *io, void *params) {
+    Frames boundary;
+    int rc = snd_pcm_sw_params_get_boundary(params, &boundary);
+    if (rc < 0 || !boundary || boundary > LONG_MAX) return rc < 0 ? rc : -EINVAL;
+    Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
-    reset_resampler(p);
+    p->boundary = boundary;
     pthread_mutex_unlock(&p->lock);
     return 0;
 }
@@ -274,12 +282,17 @@ static int hw_params(Plug *io, void *params) {
 static long position(Plug *io) {
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
-    long pos = p->error ? p->error : (long)sync_in_done(p);
+    Frames now = sync_in_done(p);
+    Frames boundary = p->boundary ? p->boundary : (Frames)LONG_MAX + 1;
+    p->hw_pos = (p->hw_pos + (now - p->last_pos) % boundary) % boundary;
+    p->last_pos = now;
+    long pos = p->error ? p->error : (long)p->hw_pos;
     pthread_mutex_unlock(&p->lock);
     return pos;
 }
 
 static int latency(Plug *io, long *frames) {
+    if (!io || !frames) return -EINVAL;
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
     if (!is_resampled(io)) {
@@ -300,15 +313,18 @@ static int16_t sample(const char *src, int format) {
         return value;
     }
     if (format == S32_LE) {
-        int32_t value;
+        uint32_t value;
         memcpy(&value, src, sizeof value);
-        return (int16_t)(value >> 16);
+        return (int16_t)((int32_t)((value >> 16) ^ 0x8000U) - 32768);
     }
+    /* Classify IEEE-754 bits before any FP operation, including sNaN. */
+    uint32_t bits;
+    memcpy(&bits, src, sizeof bits);
+    uint32_t magnitude = bits & 0x7fffffffU;
+    if (magnitude > 0x7f800000U || magnitude < 0x00800000U) return 0;
+    if (magnitude >= 0x3f800000U) return bits >> 31 ? INT16_MIN : INT16_MAX;
     float value;
-    memcpy(&value, src, sizeof value);
-    if (!(value == value)) return 0; /* NaN */
-    if (value >= 1.0f) return INT16_MAX; /* +Inf and >= 1.0 */
-    if (value <= -1.0f) return INT16_MIN; /* -Inf and <= -1.0 */
+    memcpy(&value, &bits, sizeof value);
     float scaled = value * 32768.0f;
     if (scaled >= 32767.0f) return INT16_MAX;
     if (scaled <= -32768.0f) return INT16_MIN;
@@ -316,6 +332,7 @@ static int16_t sample(const char *src, int format) {
 }
 
 static long transfer(Plug *io, const Area *a, Frames offset, Frames n) {
+    if (!io) return -EINVAL;
     Pcm *p = (Pcm *)io;
     unsigned bytes = io->format == S16_LE ? 2 : 4;
     unsigned stride = bytes * io->channels;
@@ -333,7 +350,7 @@ static long transfer(Plug *io, const Area *a, Frames offset, Frames n) {
     const char *data = (const char *)(base + offset * stride);
 
     pthread_mutex_lock(&p->lock);
-    int err = p->error;
+    int err = p->quit ? -ECANCELED : p->draining ? -EBUSY : p->error;
     Frames consumed = 0;
     if (!err) {
         if (io->rate == OUT_RATE) {
@@ -388,7 +405,7 @@ static long transfer(Plug *io, const Area *a, Frames offset, Frames n) {
 }
 
 static int revents(Plug *io, struct pollfd *fds, unsigned count, unsigned short *out) {
-    if (!count) return -EINVAL;
+    if (!io || !fds || !out || !count) return -EINVAL;
     *out = fds[0].revents & (POLLERR | POLLHUP | POLLNVAL);
     if (fds[0].revents & POLLIN) {
         uint64_t v;
@@ -396,6 +413,20 @@ static int revents(Plug *io, struct pollfd *fds, unsigned count, unsigned short 
         *out |= POLLOUT;
     }
     return 0;
+}
+
+/* Extend the last sample over its remaining rational interval (0..6 outputs).
+ * Leave the phase intact when full. The consumer will make room. */
+static void flush_tail(Pcm *p) {
+    if (!p->rs_has_prev) return;
+    uint32_t frame = (uint16_t)p->rs_prev[0] | ((uint32_t)(uint16_t)p->rs_prev[1] << 16);
+    while (p->rs_num < OUT_RATE) {
+        if (p->sent - p->done >= CAP) return;
+        p->ring[p->sent++ % CAP] = frame;
+        p->rs_num += p->io.rate;
+    }
+    p->rs_num -= OUT_RATE;
+    p->rs_has_prev = 0;
 }
 
 static int drain(Plug *io) {
@@ -407,26 +438,21 @@ static int drain(Plug *io) {
         return err;
     }
     ++p->drains;
-    unsigned epoch = p->generation;
-    if (is_resampled(io) && p->rs_has_prev && (CAP - (p->sent - p->done)) > 0) {
-        uint16_t l = (uint16_t)p->rs_prev[0];
-        uint16_t r = (uint16_t)p->rs_prev[1];
-        p->ring[p->sent++ % CAP] = (uint32_t)l | ((uint32_t)r << 16);
-        p->rs_has_prev = 0;
-    }
-    Frames target = p->sent;
+    uint64_t epoch = p->generation;
     int rc = p->error;
-    if (!rc && p->done < target) rc = set_running(p, 1);
+    if (!rc) flush_tail(p);
+    if (!rc && p->done != p->sent) rc = set_running(p, 1);
     p->draining = !rc;
     /* A prepare/stop cancels this drain. Never wait on a new generation. */
     Frames progress = p->done;
     unsigned stalled = 0;
-    while (!rc && p->done < target) {
+    while (!rc && (p->done != p->sent || p->rs_has_prev)) {
         pthread_mutex_unlock(&p->lock);
         usleep(1000);
         pthread_mutex_lock(&p->lock);
         if (p->generation != epoch) { rc = -ECANCELED; break; }
         rc = p->error;
+        if (!rc) flush_tail(p);
         if (p->done != progress) { progress = p->done; stalled = 0; }
         else if (++stalled >= 1000 && !rc) rc = -ETIMEDOUT;
     }
@@ -434,10 +460,10 @@ static int drain(Plug *io) {
         if (!rc) (void)sync_in_done(p);
         p->draining = 0;
     }
-    --p->drains;
-    pthread_mutex_unlock(&p->lock);
     if (rc < 0 && rc != -ECANCELED && p->dsp >= 0)
         log_pcm_err("drain", io->rate, io->format, io->channels, rc);
+    --p->drains;
+    pthread_mutex_unlock(&p->lock);
     return rc;
 }
 
@@ -463,7 +489,7 @@ static int release(Plug *io) {
 
 static const struct Callbacks callbacks = {
     .start=start, .stop=reset, .pointer=position, .transfer=transfer, .close=release,
-    .hw_params=hw_params, .prepare=reset, .pause=pause_pcm, .drain=drain,
+    .hw_params=hw_params, .sw_params=sw_params, .prepare=reset, .pause=pause_pcm, .drain=drain,
     .revents=revents, .delay=latency
 };
 
@@ -492,12 +518,15 @@ char __snd_pcm_fips_open_dlsym_pcm_001;
 int _snd_pcm_fips_open(void **pcm, const char *name, void *root, void *conf, int stream, int mode) {
     (void)root;
     (void)conf;
+    if (!pcm) return -EINVAL;
+    *pcm = NULL;
+    if (!name) return -EINVAL;
     if (stream) return -ENODEV;
     int dsp = open("/dev/dsp", O_WRONLY | O_CLOEXEC);
     if (dsp < 0) {
         int err = -errno;
         if (err != -ENOENT) log_pcm_err("open_dsp", OUT_RATE, 0, 0, err);
-        return -ENODEV;
+        return err == -ENOENT ? -ENODEV : err;
     }
     if (ioctl(dsp, DSP_IOCTL_SET_RATE, (unsigned long)OUT_RATE) < 0) {
         int rc = -errno;

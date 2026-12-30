@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.15.0 - ASan / UBSan Host Tests for fips_pcm.c:
+ * FipSOs v10.15.1 - ASan / UBSan Host Tests for fips_pcm.c:
  *   1. Full libasound negotiation matrix: rates 8000..=96000 Hz (22050, 24000, 32000,
  *      44100, 48000, 96000), S16_LE / S32_LE / FLOAT_LE, 1 & 2 channels, 20..500 ms latencies.
  *   2. Real ctl.default external control plugin probe via _snd_ctl_fips_open / snd_ctl_close.
@@ -13,6 +13,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fenv.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -66,6 +67,11 @@ extern long snd_pcm_writei(void *, const void *, unsigned long);
 extern int snd_pcm_delay(void *, long *);
 extern long snd_pcm_avail_update(void *);
 extern int snd_ctl_close(void *);
+extern int snd_ctl_subscribe_events(void *, int);
+extern int snd_ctl_elem_list_malloc(void **);
+extern int snd_ctl_elem_list(void *, void *);
+extern unsigned snd_ctl_elem_list_get_count(const void *);
+extern void snd_ctl_elem_list_free(void *);
 
 static int slot_from_fd(int fd) {
     if (fd >= MOCK_DSP_BASE && fd < MOCK_DSP_BASE + MOCK_DSP_SLOTS)
@@ -220,6 +226,13 @@ static void test_alsa_negotiation_matrix(void) {
     /* Probe ctl.default external plugin creation and clean teardown. */
     void *ctl = NULL;
     assert(_snd_ctl_fips_open(&ctl, "default", NULL, NULL, 0) == 0 && ctl != NULL);
+    void *list = NULL;
+    assert(!snd_ctl_elem_list_malloc(&list));
+    assert(!snd_ctl_elem_list(ctl, list) && !snd_ctl_elem_list_get_count(list));
+    snd_ctl_elem_list_free(list);
+    assert(!snd_ctl_subscribe_events(ctl, 1));
+    assert(snd_ctl_subscribe_events(ctl, -1) == 1);
+    assert(!snd_ctl_subscribe_events(ctl, 0));
     assert(snd_ctl_close(ctl) == 0);
 }
 
@@ -320,13 +333,10 @@ static void verify_resample_sine(unsigned in_rate, int fmt, unsigned ch) {
         prev_pos = pos;
     }
 
-    /* Flush final held interpolation sample as drain() does. */
-    if (p->rs_has_prev) {
-        out_48k[out_count++] = (uint32_t)(uint16_t)p->rs_prev[0] | ((uint32_t)(uint16_t)p->rs_prev[1] << 16);
-        p->rs_has_prev = 0;
-    }
-    /* Exact 1.0 s output at 48000 Hz (+/- 2 samples for endpoint boundary). */
-    assert(out_count >= 47998 && out_count <= 48002);
+    flush_tail(p);
+    while (p->done != p->sent) out_48k[out_count++] = p->ring[p->done++ % CAP];
+    assert(out_count == OUT_RATE);
+    assert(position(&p->io) == (long)total_in);
 
     /* Verify mono L==R and stereo L==-R, plus strong 440 Hz DFT peak at 48 kHz! */
     double re_440 = 0.0, im_440 = 0.0, re_700 = 0.0, im_700 = 0.0;
@@ -354,6 +364,8 @@ static void verify_resample_sine(unsigned in_rate, int fmt, unsigned ch) {
 }
 
 static void test_resampler_rates_and_channels(void) {
+    verify_resample_sine(8000, S16_LE, 1);
+    verify_resample_sine(11025, FLOAT_LE, 2);
     verify_resample_sine(44100, S16_LE, 1);
     verify_resample_sine(44100, S16_LE, 2);
     verify_resample_sine(44100, FLOAT_LE, 2);
@@ -415,7 +427,149 @@ static void test_20_rapid_open_write_stop_close_cycles(void) {
     for (int i = 0; i < MOCK_DSP_SLOTS; ++i) assert(!g_slots[i].in_use);
 }
 
+static void test_ctl_and_sample_bounds(void) {
+    CtlExt ext = {0};
+    unsigned sentry = UINT_MAX;
+    void *out = &ext;
+    assert(_snd_ctl_fips_open(NULL, "default", NULL, NULL, 0) == -EINVAL);
+    assert(_snd_ctl_fips_open(&out, NULL, NULL, NULL, 0) == -EINVAL && !out);
+    assert(_snd_pcm_fips_open(NULL, "default", NULL, NULL, 0, 0) == -EINVAL);
+    out = &ext;
+    assert(_snd_pcm_fips_open(&out, NULL, NULL, NULL, 0, 0) == -EINVAL && !out);
+    assert(transfer(NULL, NULL, 0, 1) == -EINVAL && latency(NULL, NULL) == -EINVAL);
+    assert(ctl_elem_count(NULL) == -EINVAL);
+    assert(!ctl_elem_count(&ext));
+    assert(ctl_elem_list(&ext, 0, &sentry) == -ENOENT);
+    assert(ctl_elem_list(&ext, UINT_MAX, &sentry) == -ENOENT);
+    assert(ctl_elem_list(NULL, 0, NULL) == -EINVAL);
+    assert(ctl_find_elem(&ext, NULL) == ULONG_MAX && ctl_find_elem(NULL, &sentry) == ULONG_MAX);
+    ctl_subscribe(NULL, 1);
+    ctl_subscribe(&ext, 2);
+    ctl_subscribe(&ext, -1);
+    assert(ext.subscribed == 1);
+    assert(ctl_read_event(NULL, NULL, NULL) == -EINVAL);
+    assert(ctl_read_event(&ext, &sentry, &sentry) == -EAGAIN && sentry == UINT_MAX);
+    char small[5] = "....";
+    assert(append_i64(small, 3, 0, LLONG_MIN) == 3 && !strcmp(small, "-92."));
+    assert(append_str(small, 3, 3, NULL) == 3);
+    char text[22] = {0};
+    assert(append_i64(text, 21, 0, LLONG_MIN) == 20 && !strcmp(text, "-9223372036854775808"));
+    const int32_t lo = INT32_MIN, hi = INT32_MAX;
+    assert(sample((const char *)&lo, S32_LE) == INT16_MIN);
+    assert(sample((const char *)&hi, S32_LE) == INT16_MAX);
+    const uint32_t bits[] = { 1, 0x80000001u, 0x80000000u, 0x7f800001u, 0xffc00000u };
+    assert(!feclearexcept(FE_ALL_EXCEPT));
+    for (unsigned i = 0; i < sizeof(bits) / sizeof(*bits); i++)
+        assert(!sample((const char *)&bits[i], FLOAT_LE));
+    assert(!fetestexcept(FE_INVALID | FE_OVERFLOW | FE_UNDERFLOW));
+}
+
+static void test_rational_phase(void) {
+    Pcm p = { .io = { .format = S32_LE, .channels = 2, .poll_fd = -1 },
+              .dsp = -1, .lock = PTHREAD_MUTEX_INITIALIZER };
+    int32_t data[2] = {INT32_MIN, INT32_MAX};
+    Area a = {data, 0, 64};
+    const unsigned rates[] = {8001, 44101, 47999, 48001, 88200, 95999, 96000};
+    for (size_t k = 0; k < sizeof rates / sizeof *rates; ++k) {
+        p.io.rate = rates[k];
+        assert(!hw_params(&p.io, NULL));
+        for (Frames i = 1; i <= 10007; ++i) {
+            assert(transfer(&p.io, &a, 0, 1) == 1);
+            Frames expected = ((i - 1) * OUT_RATE + p.io.rate - 1) / p.io.rate;
+            assert(p.sent == expected && p.rs_num == expected * p.io.rate - (i - 1) * OUT_RATE);
+            for (Frames j = p.done; j < p.sent; ++j) assert(p.ring[j % CAP] == 0x7fff8000u);
+            p.submitted = p.sent;
+            retire(&p, 0);
+            assert(position(&p.io) == (long)(expected * p.io.rate / OUT_RATE));
+        }
+        flush_tail(&p);
+        assert(p.sent == (10007UL * OUT_RATE + p.io.rate - 1) / p.io.rate);
+        p.submitted = p.sent;
+        retire(&p, 0);
+        assert(position(&p.io) == 10007);
+    }
+    assert(!pthread_mutex_destroy(&p.lock));
+}
+
+static void test_long_playback_wrap(void) {
+    Pcm p = { .io = { .format = S16_LE, .channels = 1, .rate = 44100, .poll_fd = -1 },
+              .dsp = -1, .lock = PTHREAD_MUTEX_INITIALIZER };
+    int16_t data[441] = {INT16_MIN, INT16_MAX};
+    Area a = {data, 0, 16};
+    /* Cross the u32, signed long and unsigned long limits in both clocks. */
+    const Frames seeds[] = {UINT_MAX - 7UL, LONG_MAX - 7UL, ULONG_MAX - 7UL};
+    for (unsigned k = 0; k < 3; k++) {
+        assert(!reset(&p.io));
+        p.boundary = 8192;
+        p.sent = p.done = p.submitted = p.in_sent = p.in_done = p.last_pos = seeds[k];
+        p.hw_pos = 8190;
+        for (unsigned i = 1; i <= 4096; ++i) {
+            assert(transfer(&p.io, &a, 0, 441) == 441);
+            assert(p.sent - p.done == (i == 1 ? 479 : 480));
+            assert(p.rs_num < p.io.rate);
+            p.submitted = p.sent;
+            retire(&p, 240);
+            long delay;
+            assert(!latency(&p.io, &delay) && delay == 222);
+            retire(&p, 0);
+            assert(!latency(&p.io, &delay) && delay == 1);
+            assert(position(&p.io) == (8190L + i * 441L - 1) % 8192);
+        }
+        flush_tail(&p);
+        p.submitted = p.sent;
+        retire(&p, 0);
+        assert(p.sent == seeds[k] + 4096UL * 480 && p.in_done == p.in_sent);
+    }
+    assert(!pthread_mutex_destroy(&p.lock));
+}
+
+static void test_tail_and_reconfigure(void) {
+    g_mock_intercept_open = 1;
+    int fd = __wrap_open("/dev/dsp", O_WRONLY);
+    assert(fd == MOCK_DSP_BASE);
+    Pcm p = { .io = { .poll_fd = -1 }, .dsp = fd, .lock = PTHREAD_MUTEX_INITIALIZER };
+    assert(!pthread_create(&p.worker, NULL, consume, &p));
+    const unsigned rates[] = {8000, 44100, 48000, 96000};
+    const int formats[] = {S16_LE, FLOAT_LE, S32_LE};
+    for (unsigned i = 0; i < 24; ++i) {
+        p.io.rate = rates[i % 4];
+        p.io.format = formats[i % 3];
+        p.io.channels = i % 2 + 1;
+        assert(!hw_params(&p.io, NULL));
+        assert(!drain(&p.io) && !p.sent && !p.rs_num && !p.running);
+        uint32_t data[2] = {0x80000000U, 1};
+        Area a = {data, 0, (p.io.format == S16_LE ? 16u : 32u) * p.io.channels};
+        assert(transfer(&p.io, &a, 0, 1) == 1);
+        assert(!drain(&p.io) && !drain(&p.io));
+        assert(p.done == (OUT_RATE + p.io.rate - 1) / p.io.rate);
+        assert(position(&p.io) == 1);
+        assert(!reset(&p.io));
+    }
+    p.io.rate = 8000;
+    pthread_mutex_lock(&p.lock);
+    p.sent = ULONG_MAX - 1;
+    p.submitted = p.done = p.sent - CAP;
+    p.rs_has_prev = 1;
+    p.rs_prev[0] = p.rs_prev[1] = INT16_MIN;
+    p.in_sent = 1 + CAP / 6;
+    pthread_mutex_unlock(&p.lock);
+    assert(!drain(&p.io));
+    assert(p.done == 4 && !p.rs_has_prev && p.in_done == p.in_sent);
+    for (Frames i = 0; i < 6; ++i) assert(p.ring[(CAP - 2 + i) % CAP] == 0x80008000U);
+    pthread_mutex_lock(&p.lock);
+    p.quit = 1;
+    pthread_mutex_unlock(&p.lock);
+    assert(!pthread_join(p.worker, NULL));
+    assert(!pthread_mutex_destroy(&p.lock));
+    assert(!__wrap_close(fd));
+    g_mock_intercept_open = 0;
+}
+
 int main(void) {
+    test_ctl_and_sample_bounds();
+    test_rational_phase();
+    test_long_playback_wrap();
+    test_tail_and_reconfigure();
     test_alsa_negotiation_matrix();
     test_float_clamping_and_nan_inf();
     test_resampler_rates_and_channels();

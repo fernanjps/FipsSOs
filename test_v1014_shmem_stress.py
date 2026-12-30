@@ -1,4 +1,4 @@
-"""FipSOs v10.15.0 Real QEMU SMP HD Shmem + SCM_RIGHTS + madvise Stress Suite (Live RO, -smp 4).
+"""FipSOs v10.15.1 Real QEMU SMP HD Shmem + SCM_RIGHTS + madvise Stress Suite (Live RO, -smp 4).
 
 Launches 3 concurrent Ring 3 processes (Broker/Parent + WebRender/Content + Media/YCbCr Decoder)
 executing 2,100+ cycles of 512 KiB - 2 MiB memfd_create and /dev/shm IPC shared buffers
@@ -25,7 +25,7 @@ from test_v106_baremetal_readiness import (
     usb,
 )
 
-SERIAL = "build/v10141_shmem_stress_serial.log"
+SERIAL = "build/v10151_shmem_stress_serial.log"
 
 STRESS_C = r"""
 #define _GNU_SOURCE
@@ -514,7 +514,7 @@ int main(void) {
 def exercise(q):
     assert base.wait_for_serial("fipsos:/#", timeout=90)[0]
     assert "BOOT_MODE=LIVE" in base.read_serial()
-    cli.run_cli_cmd(q, "uname -a", "10.15.0-FipSOs")
+    cli.run_cli_cmd(q, "uname -a", "10.15.1-FipSOs")
     assert len(re.findall(r"processor\s*:", cli.run_cli_cmd(q, "cat /proc/cpuinfo"))) == 4
     assert_quarantine_zero(q, "boot")
 
@@ -550,7 +550,7 @@ def exercise(q):
     print(f"[PASS] fips_sec_audit alloc_fail=0, UsedFr={start_used}->{end_used} (delta=+0), QuarantinedFr=0, TlbTimeouts=0")
 
 
-def run_guest(source, serial, check, ram="512M"):
+def run_guest(source, serial, check, ram="512M", *, devices=()):
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         sata, nvme = tmp / "sata.img", tmp / "nvme.img"
@@ -563,7 +563,7 @@ def run_guest(source, serial, check, ram="512M"):
             "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-smp", "4", "-m", ram,
             "-display", "none", "-no-reboot", "-boot", "d", "-cdrom", base.ISO_PATH,
             "-serial", "file:" + serial, "-qmp", f"tcp:127.0.0.1:{port},server,nowait",
-            "-nic", "none",
+            "-nic", "none", *devices,
             "-drive", f"id=a,file={sata},format=raw,if=none",
             "-device", "ide-hd,drive=a,bus=ide.0",
             "-drive", f"id=b,file={nvme},format=raw,if=none",

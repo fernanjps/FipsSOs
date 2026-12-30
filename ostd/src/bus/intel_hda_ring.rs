@@ -203,6 +203,11 @@ impl OutputRing {
     /// After the last close, allow a pending tail to drain as long as
     /// the hardware progresses. A wedged cursor must not keep RUN set forever.
     pub fn should_stop(&mut self, now: u64, delta: usize, grace: u64) -> bool {
+        // A closed or explicitly paused final player needs no idle grace
+        // once the last DMA byte has retired. Active producers keep RUN.
+        if self.running && self.queued == 0 && active_player_count() == 0 {
+            return true;
+        }
         let idle = self.idle(now);
         if !idle || delta != 0 { self.stalled_until = None; }
         if !idle { return false; }

@@ -4,7 +4,57 @@
 //! sharing the single Intel HDA `OSD0` circular DMA ring without interfering with each other's
 //! playback delay, `RUN` state, or clipping headroom (`i32` saturating accumulation).
 
+use crate::sync::SpinLock;
 use super::intel_hda_ring::{PlaybackSession, PERIOD_BYTES, RING_BYTES};
+
+pub(super) static HDA_MIXER: SpinLock<AudioMixer> = SpinLock::new(AudioMixer::new());
+
+struct MixerSlotGuard(StreamId);
+
+impl Drop for MixerSlotGuard {
+    fn drop(&mut self) {
+        HDA_MIXER.lock().free_slot(self.0);
+    }
+}
+
+/// Per-open-file-description playback session backed by a fixed slot in [`HDA_MIXER`].
+/// Never acquires `HDA_OUT` or performs MMIO inside `Drop`.
+pub struct MixerSession {
+    slot: SpinLock<Option<MixerSlotGuard>>,
+}
+
+impl Default for MixerSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MixerSession {
+    pub const fn new() -> Self {
+        Self { slot: SpinLock::new(None) }
+    }
+
+    /// Reserve before publishing a writable descriptor. No DMA or IoMutex under VFS.
+    pub fn try_open() -> Result<Self, i64> {
+        let session = Self::new();
+        session.ensure_slot()?;
+        Ok(session)
+    }
+
+    pub(super) fn stream_id(&self) -> Option<StreamId> {
+        self.slot.lock().as_ref().map(|g| g.0)
+    }
+
+    pub(super) fn ensure_slot(&self) -> Result<StreamId, i64> {
+        let mut guard = self.slot.lock();
+        if let Some(ref g) = *guard {
+            return Ok(g.0);
+        }
+        let id = HDA_MIXER.lock().alloc_slot().ok_or(-16i64)?; // -EBUSY if >16 active streams
+        *guard = Some(MixerSlotGuard(id));
+        Ok(id)
+    }
+}
 
 /// Maximum simultaneous open writable `/dev/dsp` / `/dev/audio` playback streams.
 pub const MAX_MIXER_STREAMS: usize = 16;
@@ -28,6 +78,7 @@ pub struct StreamId {
 
 struct StreamSlot {
     allocated: bool,
+    paused: bool,
     generation: u64,
     keep_alive: Option<PlaybackSession>,
     read_pos: usize,
@@ -40,6 +91,7 @@ impl StreamSlot {
     const fn empty() -> Self {
         Self {
             allocated: false,
+            paused: false,
             generation: 0,
             keep_alive: None,
             read_pos: 0,
@@ -118,6 +170,7 @@ impl AudioMixer {
                 let gen_next = self.next_generation.wrapping_add(1).max(1);
                 self.next_generation = gen_next;
                 slot.allocated = true;
+                slot.paused = false;
                 slot.generation = gen_next;
                 slot.keep_alive = None;
                 slot.clear_audio();
@@ -154,6 +207,7 @@ impl AudioMixer {
         if !slot.matches(id) {
             return Err(-9);
         }
+        slot.paused = !active;
         if active {
             slot.keep_alive.get_or_insert_with(PlaybackSession::begin);
         } else {
@@ -174,6 +228,9 @@ impl AudioMixer {
         };
         if !slot.matches(id) {
             return Err(-9);
+        }
+        if slot.paused {
+            return Err(-11); // An overlapping write cannot undo OUTPUT_ACTIVE(0).
         }
         let take_frames = (src.len() / 4).min(slot.free_frames());
         for chunk in src[..take_frames * 4].chunks_exact(4) {
@@ -231,6 +288,14 @@ impl AudioMixer {
     /// Number of currently allocated stream slots.
     pub fn allocated_count(&self) -> usize {
         self.slots.iter().filter(|s| s.allocated).count()
+    }
+
+    /// Retire DMA and session delays as one operation under HDA_OUT -> HDA_MIXER.
+    pub(super) fn retire(&mut self, ring: &mut super::intel_hda_ring::OutputRing,
+                         lpib: usize, now: u64, per_ms: u64) -> super::intel_hda_ring::ConsumeReport {
+        let report = ring.consume_timed(lpib, now, per_ms);
+        self.on_dma_consumed(report.consumed, report.full_wrap || report.stalled);
+        report
     }
 
     /// Advances all per-stream in-flight DMA tails when hardware `LPIB` retires `consumed_bytes`
