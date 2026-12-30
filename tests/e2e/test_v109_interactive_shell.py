@@ -38,7 +38,7 @@ def live(q):
     submit(q, ["bad", ("ctrl", "c"), "echo /bi", ("tab",), "fips_firef", ("tab",)], "/bin/fips_firefox")
     submit(q, ["echo /bin/fips_f", ("tab",), ("tab",)], "/bin/fips_firefox")
     submit(q, ["echo /bin/fips_f", ("tab",), ("tab",), ("tab",)], "/bin/fips_fetch.elf")
-    submit(q, ["una", ("tab",), " -r"], "10.16.0-FipSOs")
+    submit(q, ["una", ("tab",), " -r"], "10.16.1-FipSOs")
     history = cli.run_cli_cmd(q, "cat /tmp/.fips_history")
     assert history.splitlines().count("echo memory109") == 1, history
     cli.run_cli_cmd(q, "cat /mnt/ext2/root/.fips_history", "No existe")
@@ -107,7 +107,7 @@ def main():
         original = [digest(sata), digest(nvme)]
         for test in (live, save, reload_history):
             port = usb.pick_free_port()
-            serial = f"build/v109_{test.__name__}_serial.log"
+            serial = f"{base.BUILD_DIR}/v109_{test.__name__}_serial.log"
             command = [
                 "qemu-system-x86_64", "-M", "q35,usb=off", "-cpu", "max", "-smp", "4",
                 "-m", "1024M", "-display", "none", "-no-reboot", "-boot", "d",

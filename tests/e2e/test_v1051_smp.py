@@ -19,7 +19,7 @@ def prepare(tmp, candidate):
     root = tmp / "root"
     run("xorriso", "-osirrox", "on", "-indev", candidate, "-extract", "/", root)
     run("gcc", "-std=c11", "-D_DEFAULT_SOURCE", "-static", "-O2", "-Wall", "-Wextra",
-        "-Werror", "-no-pie", "tests/host/test_v1051_tty.c", "-o", tmp / "tx_check")
+        "-Werror", "-no-pie", Path(base.REPO_DIR) / "tests/host/test_v1051_tty.c", "-o", tmp / "tx_check")
     ramdisk = root / "boot/initramfs.tar"
     ramdisk.chmod(0o600)
     with tarfile.open(ramdisk, "a", format=tarfile.USTAR_FORMAT) as tar:
@@ -34,9 +34,9 @@ def check(tmp, root, version):
         "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table",
         "--efi-boot", "boot/limine/limine-uefi-cd.bin", "-efi-boot-part", "--efi-boot-image",
         "--protective-msdos-label", root, "-o", iso)
-    run("build/limine-ro/limine", "bios-install", iso)
+    run(Path(base.BUILD_DIR) / "limine-ro/limine", "bios-install", iso)
     port = pick_free_port()
-    serial = f"build/v1051_smp_{version}_serial.log"
+    serial = f"{base.BUILD_DIR}/v1051_smp_{version}_serial.log"
     Path(serial).write_bytes(b"")
     base.SERIAL_LOG = v73.SERIAL_LOG = serial
     scratch = str(tmp / f"{version}_sata.img")
@@ -75,13 +75,13 @@ def check(tmp, root, version):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--iso", default=base.ISO_PATH, help="v10.16.0 ISO with probes")
+    parser.add_argument("--iso", default=base.ISO_PATH, help="v10.16.1 ISO with probes")
     parser.add_argument("--baseline", help="optional v10.5.0 ISO for comparison")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
         root = prepare(tmp, args.iso)
-        check(tmp, root, "10.16.0")
+        check(tmp, root, "10.16.1")
         if args.baseline:
             kernel = root / "boot/fipsos-kernel"
             kernel.parent.chmod(0o755)

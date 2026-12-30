@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.16.0 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + Wayland):
+FipSOs v10.16.1 End-to-End Official Alpine Firefox Verification Suite (4 GiB RAM + Wayland):
   1. Uses the existing Alpine Firefox GPT/ext2 volume with `--cached-only`.
      The default mode can also stage `build/v102_firefox_disk.img`.
   2. Launches a local HTTP test server serving an HTML5 + CSS + JavaScript page whose
@@ -22,17 +22,14 @@ from __future__ import annotations
 
 import argparse
 import base64
-import http.server
 import os
 from pathlib import Path
 import re
-import socket
 import secrets
 import shutil
 import struct
 import subprocess
 import tempfile
-import threading
 import time
 import zlib
 
@@ -40,7 +37,8 @@ import test_v51_layer3_suite as base
 import test_v72_split_dock_fps_super as v72
 import test_v73_alpine_musl_container as v73
 
-from v108_firefox_popup import IMAGE_MENU_JS, check_image_menu
+from v108_firefox_popup import check_image_menu
+from v102_firefox_http import pick_free_port, start_test_http_server
 from v102_firefox_disk import BUILD_DIR, NVME_IMG, build_firefox_nvme_disk
 
 SATA_IMG = os.path.join(BUILD_DIR, "test_v102_sata.img")
@@ -53,80 +51,6 @@ def parse_version_tuple(text: str) -> tuple[int, int, int]:
     m = re.search(r"\b(\d+)\.(\d+)(?:\.(\d+))?-FipSOs\b", text)
     assert m is not None, f"Could not parse FipSOs version from:\n{text}"
     return tuple(int(g or "0") for g in m.groups())
-
-
-def pick_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def start_test_http_server() -> tuple[http.server.ThreadingHTTPServer, int, list[tuple[str, str]]]:
-    requests_log: list[tuple[str, str]] = []
-    # Gate Wayland input on real decoding of a deterministic image >128 KiB.
-    pixels = bytes(range(256)) * (192 * 3)
-    bmp = (struct.pack("<2sIHHI", b"BM", 54 + len(pixels), 0, 0, 54)
-           + struct.pack("<IiiHHIIiiII", 40, 256, 192, 1, 24, 0, len(pixels), 0, 0, 0, 0)
-           + pixels)
-    html_page = (
-        "<!DOCTYPE html><html><head><meta charset='utf-8'><title>FipSOs v10.2 Firefox</title>"
-        "<style>"
-        "html,body{margin:0;padding:0;width:100%;height:2000px;background:#cc0000;font-family:'DejaVu Sans',sans-serif;}"
-        "#banner{background:#ff9900;color:#000;padding:36px;font-size:36px;font-weight:bold;text-align:center;}"
-        "#box{margin:32px auto;width:520px;height:220px;background:#00ddff;border:12px solid #ffe600;"
-        "display:flex;align-items:center;justify-content:center;font-size:32px;color:#002244;font-weight:bold;}"
-        "</style></head><body>"
-        "<div id='banner'>FipSOs v10.2 Real Alpine Firefox</div>"
-        "<div id='box'>WAIT_JS</div>"
-        "<img id='large' src='/large.bmp' style='position:absolute;top:1600px'>"
-        "<script>" + IMAGE_MENU_JS +
-        "document.body.style.backgroundColor='#00cc66';"
-        "document.getElementById('box').textContent='FIREFOX_JS_OK';"
-        "window.addEventListener('load',()=>requestAnimationFrame(()=>{"
-        "const large=document.getElementById('large');"
-        "large.decode().then(()=>{if(large.naturalWidth===256&&large.naturalHeight===192)"
-        "new Image().src='/js-ok/ready';});}),{once:true});"
-        "function ready(e){if(!document.hasFocus()||document.readyState!=='complete')return;"
-        "window.removeEventListener('mousemove',ready);const im=new Image();im.src='/js-ok/focus';}"
-        "window.addEventListener('mousemove',ready);"
-        "for (const ev of ['mousedown','click','wheel']) window.addEventListener(ev,()=>{"
-        "const im=new Image();im.src='/js-ok/'+ev;},{once:true});"
-        "window.addEventListener('wheel',function(){document.getElementById('banner').style.backgroundColor='#aa00ff';});"
-        "var img=new Image();img.src='/js-ok?t='+Date.now();"
-        "</script></body></html>"
-    ).encode("utf-8")
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            ua = self.headers.get("User-Agent", "")
-            requests_log.append((self.path, ua))
-            if self.path == "/large.bmp":
-                self.send_response(200)
-                self.send_header("Content-Type", "image/bmp")
-                self.send_header("Content-Length", str(len(bmp)))
-                self.end_headers()
-                self.wfile.write(bmp)
-            elif self.path.startswith("/js-ok"):
-                self.send_response(200)
-                self.send_header("Content-Type", "image/gif")
-                gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
-                self.send_header("Content-Length", str(len(gif)))
-                self.end_headers()
-                self.wfile.write(gif)
-            else:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(html_page)))
-                self.end_headers()
-                self.wfile.write(html_page)
-
-        def log_message(self, fmt: str, *args: object) -> None:
-            pass
-
-    port = pick_free_port()
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, port, requests_log
 
 
 def launch_qemu(nvme_path: str, ram_mib: int, smp: int, *, daily_copy: bool = False,
@@ -384,7 +308,7 @@ def main() -> int:
     phase.add_argument("--phase2-only", action="store_true")
     args = ap.parse_args()
 
-    print(f"=== FipSOs v10.16.0 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
+    print(f"=== FipSOs v10.16.1 Real Alpine Firefox + Wayland ({args.ram_mib} MiB RAM) E2E Suite ===")
     if args.cached_only:
         if not os.path.isfile(NVME_IMG) or os.path.getsize(NVME_IMG) <= 512 * 1024 * 1024:
             raise FileNotFoundError(NVME_IMG)

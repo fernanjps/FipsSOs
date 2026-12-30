@@ -26,11 +26,7 @@ USB_IMG_PATH = os.path.join(REPO_DIR, "build", "fipsos-baremetal-usb.img")
 DISK_PATH = os.path.join(REPO_DIR, "build", "test_v72_sata.img")
 NVME_PATH = os.path.join(REPO_DIR, "build", "nvme_v72_test.img")
 SERIAL_LOG = os.path.join(REPO_DIR, "build", "test_v72_serial.log")
-ARTIFACT_DIR = (
-    "/mnt/c/Users/Ferna/.gemini/antigravity/brain/777caf9e-c858-42b1-83f4-eea381593b91"
-    if os.name == "posix"
-    else r"C:\Users\Ferna\.gemini\antigravity\brain\777caf9e-c858-42b1-83f4-eea381593b91"
-)
+ARTIFACT_DIR = base.BUILD_DIR
 QMP_PORT = 4505
 
 

@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.15.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.16.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -1570,6 +1570,30 @@ Tras auditar `Makefile`, `tools/`, `etc/fipsos/apps.conf`, `cpp_userland/` y las
 #### Distribución (`usb-slim`)
 
 `make -j4 PROFILE=release usb-slim` generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticas de 32 473 088 bytes (`-860 160 B` / `-840 KiB` frente a `v10.15.1`) con SHA-256 `13128bc29a345e18ec37432761129f9ef805760327a259beced265492c62b028`. El `initramfs.tar` se redujo de 24 995 840 B a 24 135 680 B (`-860 160 B`, 82 entradas, 30 ejecutables en `bin/` y 3 bibliotecas en `lib/`, conservando `desktop_ui.elf`, `/bin/fips_firefox`, `/bin/fips_sec_audit` y `/lib/fips_pcm.so`, con 0 binarios QA). `build/v102_firefox_disk.img` mantuvo intacto su SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+
+### v10.16.1 — Integridad de compilación y rutas tras la reorganización de pruebas
+
+Revisión sobre `v10.16.0` (`d2e4400`). Se sincronizó `10.16.1-FipSOs` en `uname`, los banners, el escritorio, el Panel Web, las dos configuraciones de Limine y las comprobaciones de versión. Los cambios del núcleo y de los servicios se limitan a cadenas de versión.
+
+#### Hallazgos y correcciones
+
+| Área | Corrección |
+| --- | --- |
+| Rutas | `tools/run_qa.sh` cambia a la raíz del repositorio antes de invocar Make o Python. Las pruebas v10.x resuelven registros, USB, Limine y el fuente host de v10.5.1 desde la raíz. Los auxiliares compartidos guardan las capturas en `build/`. |
+| Demos | Se retiró la ruta inicial obsoleta de `cmd_pkg`. Las matrices activas que usaban v7.4 y v7.6 ahora prueban clientes disponibles con v9.5 y v8.9 junto con v10.1. La prueba SDK conserva su sonda y verifica el ciclo del escritorio. El paquete sintético v9.1 usa el ELF vigente `dyn_hello.elf` como carga. |
+| Auditoría | Se incorporaron los Python de pruebas, los fuentes Goose, los scripts de enlazado y el HTML. Se separaron las funciones de disco FAT32, el servidor HTTP y las páginas de streaming en módulos vecinos para cumplir el límite de 600 líneas. |
+| Compilación | `qa-fast` comprueba la sintaxis de los Python de `tests/e2e` y `tests/host` y del lanzador Bash. Las tres recetas C de enlace dinámico declaran C11 y mantienen `-Werror`. |
+| Empaquetado | Se validan los modos `WITH_PROBES=0`, `lab` y `1`. El lanzador comprueba también la sonda v10.5, cuyo nombre carece de la palabra `probe`. `tools/iso.mk` toma el mismo `initramfs.tar` que produce Make para cada modo. |
+
+#### Validación en x86_64
+
+- `make -j4 qa-fast` superó las 35 suites host y ambos perfiles de `cargo check` con `-D warnings`. C11 y C++20 compilaron con `-Werror`. La auditoría local cubrió 859 fuentes, incluidos 218 archivos Rust fuera de `ostd/` con la directiva en primera línea, con 0 infracciones y 0 avisos.
+- `python3 -m py_compile` verificó 119 módulos en los dos árboles de pruebas. Se comprobaron las importaciones y rutas de 54 módulos de las matrices y de v10.x desde fuera del repositorio.
+- Las tres suites QEMU se ejecutaron en orden, con `PROFILE=release` y `-smp 4`. Todas terminaron con `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`.
+  1. `test_v105_security_lab.py` pasó en la ISO con `WITH_PROBES=1`, incluida la versión devuelta por el Panel Web.
+  2. `test_v107_baremetal_connectivity.py` pasó en la ISO slim con Firefox sobre una copia temporal del NVMe, Ethernet USB y conmutación e1000e → USB → e1000e. El original `build/v102_firefox_disk.img` conservó el SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+  3. `test_v1014_shmem_stress.py` pasó en la misma ISO slim con 2 100 ciclos, 2 624 MiB, 0 errores y 9 390 frames usados antes y después. QMP confirmó 0 bytes escritos en SATA y NVMe en Live RO. Ambos discos mantuvieron sus hashes.
+- `make -j4 PROFILE=release usb-slim` produjo una ISO y una imagen USB idénticas de 32 473 088 bytes con SHA-256 `ba91046b2769bb139d67a18db1e9db67e9ced08e6c97f379141ba3225387dd37`. El initramfs de 24 135 680 bytes contiene los nueve destinos de `apps.conf` y 0 binarios QA frente a 34 en la ISO completa. Los cuatro archivos `/bin/desktop_ui.elf`, `/bin/fips_firefox`, `/bin/fips_sec_audit` y `/lib/fips_pcm.so` coincidieron byte a byte en ambas compilaciones.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

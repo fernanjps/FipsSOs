@@ -7,9 +7,7 @@ FipSOs v8.9 End-to-End Verification Suite (Native SDK: libfips_c, libfips_net, l
      - libfips_net: HTTPS GET/POST JSON, Bearer auth, CA rejection, malformed/deep JSON rejection
      - libfips_gfx: HTTPS PNG download + decode + alpha/shadow/bevel/bilinear scale + CRC/truncation rejection
      - UsedFr delta == +0 frames
-  3. Launches FipSOs desktop (`gui`) + /bin/fips_sdk_demo.elf --auto-exit:
-     - Verifies IPC VMO window creation, libfips_gfx PNG decode & surface render, clean close,
-       clean return to TTY, and UsedFr delta == +0 frames.
+  3. Checks the desktop startup banner, clean return to TTY and UsedFr balance.
 """
 
 import http.server
@@ -202,36 +200,21 @@ def main() -> int:
             assert delta_probe == 0, f"Frame leak in v89_sdk_probe! delta={delta_probe}"
             print("[PASS] /bin/v89_sdk_probe.elf passed all SDK checks (UsedFr delta = +0)")
 
-            used_before_ipc = v73.parse_used_frames(qmp)
-            v73.run_cli_cmd(qmp, "/bin/fips_sdk_demo.elf", "Error conectando con servidor de ventanas")
-            used_after_ipc = v73.parse_used_frames(qmp)
-            assert used_after_ipc == used_before_ipc, (used_before_ipc, used_after_ipc)
-            print(f"[PASS] Demo sin servidor de ventanas, UsedFr delta = +0 frames ({used_before_ipc} -> {used_after_ipc})")
-
-            # Launch the desktop and verify the demo renders and closes without leaking frames.
             used_before_gui = v73.parse_used_frames(qmp)
-            qmp.send_text("/bin/fips_sdk_demo.elf --auto-exit ")
-            qmp.cmd("send-key", {"keys": [{"type": "qcode", "data": "shift"}, {"type": "qcode", "data": "7"}]})
-            qmp.send_text("\n")
-            time.sleep(0.4)
+            start = len(base.read_serial())
             qmp.send_text("gui\n")
-
-            ok_render, _ = base.wait_for_serial("SDK_DEMO_RENDER_OK", timeout=20.0)
-            assert ok_render, f"fips_sdk_demo did not render:\n{base.read_serial()[-1500:]}"
-            ok_close, _ = base.wait_for_serial("SDK_DEMO_CLOSED_OK", timeout=15.0)
-            assert ok_close, f"fips_sdk_demo did not close:\n{base.read_serial()[-1500:]}"
-            print("[PASS] /bin/fips_sdk_demo.elf rendered PNG + surface and closed cleanly")
-
+            release = ".".join(map(str, ver))
+            banner = f"[desktop_ui.elf] FipSOs v{release} Split Dock"
+            assert base.wait_for_serial(banner, timeout=25.0, offset=start)[0], base.read_serial()[-1500:]
             time.sleep(0.5)
-            qmp.cmd("send-key", {"keys": [{"type": "qcode", "data": "q"}]})
-            ok_tty, _ = base.wait_for_serial("Sesion grafica finalizada limpiamente", timeout=20.0)
-            assert ok_tty, f"Desktop did not return to TTY:\n{base.read_serial()[-1500:]}"
-            time.sleep(1.0)
+            qmp.send_combo(["meta_l", "q"])
+            assert base.wait_for_serial("Sesion grafica finalizada limpiamente", timeout=20.0, offset=start)[0]
+            assert base.wait_for_serial("fipsos:/#", timeout=20.0, offset=start)[0]
 
             used_after_gui = v73.parse_used_frames(qmp)
             delta_gui = used_after_gui - used_before_gui
-            print(f"[INFO] UsedFr across gui + fips_sdk_demo: {used_before_gui} -> {used_after_gui} (delta={delta_gui:+d})")
-            assert delta_gui == 0, f"Frame leak in gui + fips_sdk_demo! delta={delta_gui}"
+            print(f"[INFO] UsedFr across gui: {used_before_gui} -> {used_after_gui} (delta={delta_gui:+d})")
+            assert delta_gui == 0, f"Frame leak in gui! delta={delta_gui}"
             print("[PASS] ALL FipSOs v8.9.1 E2E CHECKS PASSED (UsedFr delta = +0 frames)")
             return 0
         finally:

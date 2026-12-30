@@ -72,7 +72,7 @@ int main(void) {
 
 def exercise(q):
     assert base.wait_for_serial("fipsos:/#", timeout=90)[0]
-    cli.run_cli_cmd(q, "uname -a", "10.16.0-FipSOs")
+    cli.run_cli_cmd(q, "uname -a", "10.16.1-FipSOs")
     assert "BOOT_MODE=LIVE" in base.read_serial()
     assert len(re.findall(r"processor\s*:", cli.run_cli_cmd(q, "cat /proc/cpuinfo"))) == 4
     start = cli.parse_used_frames(q)
@@ -92,4 +92,4 @@ def exercise(q):
 
 
 if __name__ == "__main__":
-    run_guest(PROBE, "build/v10141_oom_serial.log", exercise, "256M")
+    run_guest(PROBE, f"{base.BUILD_DIR}/v10141_oom_serial.log", exercise, "256M")

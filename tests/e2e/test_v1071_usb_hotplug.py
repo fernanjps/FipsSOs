@@ -11,7 +11,7 @@ from test_v106_baremetal_readiness import base, boot, cli
 
 def run(protocol):
     port = ff.pick_free_port()
-    serial = f"build/v1071_{protocol}_serial.log"
+    serial = f"{base.BUILD_DIR}/v1071_{protocol}_serial.log"
     cmd = [
         "qemu-system-x86_64", "-M", "q35,usb=off", "-cpu", "max", "-smp", "4",
         "-m", "768M", "-display", "none", "-no-reboot", "-boot", "d",
@@ -28,7 +28,7 @@ def run(protocol):
         wait("fipsos:/#")
         wait("USB Ethernet activo: " + protocol)
         wait("DHCPACK confirmado: IP=10.0.2.15")
-        cli.run_cli_cmd(q, "uname -a", "10.16.0-FipSOs")
+        cli.run_cli_cmd(q, "uname -a", "10.16.1-FipSOs")
         baseline = cli.parse_used_frames(q)
         for cycle in range(3):
             off = len(base.read_serial())

@@ -10,6 +10,7 @@ FipSOs v5.1 Layer 3 Verification Suite:
 
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import struct
@@ -18,15 +19,13 @@ import sys
 import time
 import zlib
 
-REPO_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-ISO_PATH = os.environ.get("FIPSOS_ISO_PATH", os.path.join(REPO_DIR, "build", "fipsos-x86_64.iso"))
-DISK_PATH = os.path.join(REPO_DIR, "build", "test_v51_fat32.img")
-SERIAL_LOG = os.path.join(REPO_DIR, "build", "test_v51_serial.log")
+REPO_DIR = str(Path(__file__).resolve().parents[2])
+BUILD_DIR = os.path.join(REPO_DIR, "build")
+ISO_PATH = os.environ.get("FIPSOS_ISO_PATH", os.path.join(BUILD_DIR, "fipsos-x86_64.iso"))
+DISK_PATH = os.path.join(BUILD_DIR, "test_v51_fat32.img")
+SERIAL_LOG = os.path.join(BUILD_DIR, "test_v51_serial.log")
 QMP_PORT = 4471
-ARTIFACT_DIR = (
-    "/mnt/c/Users/Ferna/.gemini/antigravity/brain/"
-    "4ef4b43d-91a0-44a4-aefe-f8b38846bd63"
-)
+ARTIFACT_DIR = BUILD_DIR
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -184,7 +183,7 @@ class QmpClient:
         )
 
     def screendump(self, name: str) -> str:
-        ppm = os.path.join(REPO_DIR, "build", f"{name}.ppm")
+        ppm = os.path.join(BUILD_DIR, f"{name}.ppm")
         png = os.path.join(ARTIFACT_DIR, f"{name}.png")
         self.cmd("screendump", {"filename": ppm})
         time.sleep(0.2)

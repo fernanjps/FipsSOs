@@ -6,6 +6,7 @@ import concurrent.futures
 import hashlib
 import io
 import os
+from pathlib import Path
 import posixpath
 import re
 import shutil
@@ -17,7 +18,7 @@ import urllib.request
 import uuid
 import zlib
 
-REPO_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO_DIR = str(Path(__file__).resolve().parents[2])
 BUILD_DIR = os.path.join(REPO_DIR, "build")
 CACHE_DIR = os.path.join(BUILD_DIR, "cache", "alpine_firefox")
 ALT_CACHES = [

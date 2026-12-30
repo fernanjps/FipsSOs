@@ -9,7 +9,7 @@ from test_v106_baremetal_readiness import (
     add_linux_partition, assert_quarantine_zero, base, boot, cli, digest, no_internal_writes, usb,
 )
 
-SERIAL = "build/v10121_invariants_serial.log"
+SERIAL = f"{base.BUILD_DIR}/v10121_invariants_serial.log"
 CHECK = r"""
 #define _GNU_SOURCE
 #include <errno.h>
@@ -410,7 +410,7 @@ int main(int argc, char **argv) {
 def exercise(q):
     assert base.wait_for_serial("fipsos:/#", timeout=90)[0]
     assert "BOOT_MODE=LIVE" in base.read_serial()
-    cli.run_cli_cmd(q, "uname -a", "10.16.0-FipSOs")
+    cli.run_cli_cmd(q, "uname -a", "10.16.1-FipSOs")
     assert len(re.findall(r"processor\s*:", cli.run_cli_cmd(q, "cat /proc/cpuinfo"))) == 4
     submit(q, ["echo /bin/fips_f", ("tab",), ("tab",)], "/bin/fips_firefox")
     submit(q, ["echo /bin/fips_f", ("tab",), ("tab",), ("tab",)], "/bin/fips_fetch.elf")

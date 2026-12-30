@@ -424,7 +424,7 @@ static void cmd_pkg(int argc, char** argv) {
 
     char host[128] = "10.0.2.2";
     int port = 8080;
-    char path[256] = "/sample_tool.elf";
+    char path[256] = "";
     const char* p = (strncmp(raw_url, "http://", 7) == 0) ? raw_url + 7 : raw_url;
     const char* slash = strchr(p, '/');
     if (slash) {

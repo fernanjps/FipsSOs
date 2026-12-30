@@ -25,11 +25,7 @@ SENTINEL_DISK = os.path.join(REPO_DIR, "build", "test_v71_sata_sentinel.img")
 NVME_PATH = os.path.join(REPO_DIR, "build", "nvme_v71_test.img")
 SERIAL_LOG_1 = os.path.join(REPO_DIR, "build", "test_v71_serial1.log")
 SERIAL_LOG_2 = os.path.join(REPO_DIR, "build", "test_v71_serial2.log")
-ARTIFACT_DIR = (
-    "/mnt/c/Users/Ferna/.gemini/antigravity/brain/4ef4b43d-91a0-44a4-aefe-f8b38846bd63"
-    if os.name == "posix"
-    else r"C:\Users\Ferna\.gemini\antigravity\brain\4ef4b43d-91a0-44a4-aefe-f8b38846bd63"
-)
+ARTIFACT_DIR = base.BUILD_DIR
 QMP_PORT = 4504
 
 

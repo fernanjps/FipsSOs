@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Static architecture audit for FipSOs:
-  1. Source files outside ostd/ (.rs/.c/.h/.cpp/.hpp/.s/.S, Makefile, tools/*.{py,sh}) < 600 lines (hard cap).
+  1. Source files outside ostd/ (including tests, scripts and Makefiles) < 600 lines (hard cap).
   2. Source files inside ostd/ (Layer 0): soft informational warning >= 600 lines, hard cap < 950 lines.
   3. Every .rs file outside ostd/ starts with `#![forbid(unsafe_code)]` on line 1.
 """
@@ -15,18 +15,15 @@ MAX_LINES_DEFAULT = 600
 SOFT_LINES_OSTD = 600
 MAX_LINES_OSTD = 950
 SKIP_DIRS = {".git", "target", "build", "__pycache__", "node_modules"}
-SOURCE_EXTS = {".rs", ".c", ".h", ".cpp", ".hpp", ".s", ".S"}
+SOURCE_EXTS = {
+    ".rs", ".c", ".h", ".cpp", ".hpp", ".s", ".S", ".goose", ".ld",
+    ".py", ".sh", ".mk", ".html",
+}
 FORBID_DIRECTIVE = "#![forbid(unsafe_code)]"
 
 
 def should_check_length(rel: pathlib.PurePosixPath) -> bool:
-    if rel.suffix in SOURCE_EXTS:
-        return True
-    if rel.as_posix() == "Makefile":
-        return True
-    if rel.parts and rel.parts[0] == "tools" and rel.suffix in {".py", ".sh", ".mk"}:
-        return True
-    return False
+    return rel.name == "Makefile" or rel.suffix in SOURCE_EXTS
 
 
 def is_ostd_path(rel: pathlib.PurePosixPath) -> bool:

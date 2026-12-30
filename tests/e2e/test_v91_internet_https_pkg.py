@@ -265,7 +265,8 @@ def main() -> int:
     v73.QMP_PORT = QMP_PORT
     base.SERIAL_LOG = SERIAL_LOG
 
-    sample_elf_path = os.path.join(BUILD_DIR, "sample_tool.elf")
+    # Keep the test package name independent of the executable used as its payload.
+    sample_elf_path = os.path.join(BUILD_DIR, "dyn_hello.elf")
     with open(sample_elf_path, "rb") as f:
         sample_elf_bytes = f.read()
 

@@ -2,6 +2,7 @@
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:/sbin:/usr/sbin:$PATH"
 
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 mkdir -p build
 
 run_matrix() {
@@ -76,13 +77,13 @@ fi
 
 if [[ "${1:-}" == "--v1011-matrix" ]]; then
     run_matrix v1011 v101_wayland_compositor v100_ipc_apk_git_disk v913_layers12_closure \
-        v96_alpine_netsurf v76_libfipsos_v2_decouple v74_window_server_ipc
+        v96_alpine_netsurf v95_ui_clipboard_linux_bridge v89_native_sdk
     exit
 fi
 
 run_v101_matrix() {
     run_matrix v101 v101_wayland_compositor v100_ipc_apk_git_disk \
-        v74_window_server_ipc v76_libfipsos_v2_decouple v96_alpine_netsurf
+        v95_ui_clipboard_linux_bridge v89_native_sdk v96_alpine_netsurf
 }
 
 if [[ "${1:-}" == "--v101-matrix" ]]; then
@@ -99,9 +100,10 @@ fi
 
 make -j4 PROFILE=release usb-slim > build/v1001_usb_slim.log 2>&1
 tar tf build/initramfs.tar > build/v1001_slim_entries.log
-if grep -E 'probe|c_std_app' build/v1001_slim_entries.log; then exit 1; fi
-make -j4 PROFILE=release usb > build/v1001_usb_release.log 2>&1
+if grep -E '^bin/.*(probe|c_std_app|v105_security_lab)' build/v1001_slim_entries.log; then exit 1; fi
+make -j4 PROFILE=release WITH_PROBES=1 usb > build/v1001_usb_release.log 2>&1
 tar tf build/initramfs.tar > build/v1001_full_entries.log
+grep -qx bin/v105_security_lab.elf build/v1001_full_entries.log
 grep -qx bin/v99_storage_vfs_probe.elf build/v1001_full_entries.log
 make netsurf_disk > build/v1001_netsurf_disk.log 2>&1
 export PROFILE=release
@@ -168,10 +170,9 @@ FIPSOS_V83_LOG_PREFIX=v991_v83 python3 -u tests/e2e/test_v83_splash_persist_icmp
 FIPSOS_V821_LOG_PREFIX=v931_v82 python3 -u tests/e2e/test_v82_dhcp_dynamic_net.py > build/v931_qemu_v82.log 2>&1
 python3 -u tests/e2e/test_v81_release_acpi_baremetal.py  | tee build/qa_v81.log
 
-make -j4 usb > build/qa_usb.log 2>&1
+make -j4 PROFILE=release WITH_PROBES=1 usb > build/qa_usb.log 2>&1
 python3 -u tests/e2e/test_v80_usb_storage_r8169.py       | tee build/qa_v80.log
 python3 -u tests/e2e/test_v78_hybrid_web_panel.py        | tee build/qa_v78.log
 FIPSOS_V77_LOG_PREFIX=v991_v77 python3 -u tests/e2e/test_v77_ext2_256_app_caps.py > build/v991_qemu_v77.log 2>&1
-python3 -u tests/e2e/test_v76_libfipsos_v2_decouple.py   | tee build/qa_v76.log
-python3 -u tests/e2e/test_v74_window_server_ipc.py       | tee build/qa_v74.log
+python3 -u tests/e2e/test_v101_wayland_compositor.py     | tee build/qa_v101.log
 python3 -u tests/e2e/test_v75_async_fork_net_apk.py      | tee build/qa_v75.log

@@ -36,11 +36,7 @@ NVME_PATH = os.path.join(REPO_DIR, "build", "nvme_v73_test.img")
 SERIAL_LOG = os.path.join(REPO_DIR, "build", "test_v73_serial.log")
 ALPINE_GZ = "/tmp/alpine_inspect/alpine.tar.gz"
 ALPINE_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz"
-ARTIFACT_DIR = (
-    "/mnt/c/Users/Ferna/.gemini/antigravity/brain/777caf9e-c858-42b1-83f4-eea381593b91"
-    if os.name == "posix"
-    else r"C:\Users\Ferna\.gemini\antigravity\brain\777caf9e-c858-42b1-83f4-eea381593b91"
-)
+ARTIFACT_DIR = base.BUILD_DIR
 QMP_PORT = 4506
 
 
