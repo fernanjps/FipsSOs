@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::super::{
-    frame::{allocate_frame, deallocate_contiguous_frames, deallocate_frame, inc_frame_ref},
+    frame::{allocate_user_frame, deallocate_contiguous_frames, deallocate_frame, inc_frame_ref},
     phys_to_virt, PhysAddr, PAGE_SIZE,
 };
 use super::{
@@ -215,7 +215,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
     }
 
     let child_pml4 =
-        allocate_frame().ok_or("Sin marcos libres para PML4 hijo en clone_user_vm_space")?;
+        allocate_user_frame().ok_or("Sin marcos libres para PML4 hijo en clone_user_vm_space")?;
     let child_pml4_ptr = phys_to_virt(child_pml4) as *mut u64;
     // SAFETY: `child_pml4_ptr` points to a freshly allocated zeroed 4 KiB frame in HHDM.
     unsafe {
@@ -228,9 +228,19 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
         membarrier_registrations, walk_res) = {
         let spaces = PROCESS_VM_SPACES.lock();
         let meta = if let Some(parent_space) = spaces.iter().find(|s| s.pml4_phys == parent_cr3) {
+            let mut regions = Vec::new();
+            let mut cache = Vec::new();
+            if regions.try_reserve_exact(parent_space.regions.len()).is_err()
+                || cache.try_reserve_exact(parent_space.vmo_cache.len()).is_err()
+            {
+                deallocate_frame(child_pml4);
+                return Err("Sin memoria para metadatos de fork");
+            }
+            regions.extend_from_slice(&parent_space.regions);
+            cache.extend_from_slice(&parent_space.vmo_cache);
             (
-                parent_space.regions.clone(),
-                parent_space.vmo_cache.clone(),
+                regions,
+                cache,
                 parent_space.brk_base,
                 parent_space.current_brk,
                 parent_space.mapped_brk_end,
@@ -260,7 +270,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
                     continue;
                 }
 
-                let child_pdpt = allocate_frame().ok_or("Sin marcos libres para PDPT hijo")?;
+                let child_pdpt = allocate_user_frame().ok_or("Sin marcos libres para PDPT hijo")?;
                 let child_pdpt_ptr = phys_to_virt(child_pdpt) as *mut u64;
                 let intermediate_flags = parent_pml4_e & (PTE_PRESENT | PTE_WRITABLE | PTE_USER);
                 unsafe {
@@ -281,7 +291,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
                         return Err("Pagina de usuario de 1 GiB incompatible con CoW");
                     }
 
-                    let child_pd = allocate_frame().ok_or("Sin marcos libres para PD hijo")?;
+                    let child_pd = allocate_user_frame().ok_or("Sin marcos libres para PD hijo")?;
                     let child_pd_ptr = phys_to_virt(child_pd) as *mut u64;
                     let pd_flags = parent_pdpt_e & (PTE_PRESENT | PTE_WRITABLE | PTE_USER);
                     unsafe {
@@ -302,7 +312,7 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
                             return Err("Pagina de usuario de 2 MiB incompatible con CoW");
                         }
 
-                        let child_pt = allocate_frame().ok_or("Sin marcos libres para PT hijo")?;
+                        let child_pt = allocate_user_frame().ok_or("Sin marcos libres para PT hijo")?;
                         let child_pt_ptr = phys_to_virt(child_pt) as *mut u64;
                         let pt_flags = parent_pd_e & (PTE_PRESENT | PTE_WRITABLE | PTE_USER);
                         unsafe {
@@ -382,6 +392,12 @@ pub fn clone_user_vm_space(parent: super::VmSpaceToken) -> Result<super::VmSpace
     {
         let _mmio = super::mmio::MMIO_MAP_LOCK.lock();
         let mut spaces = PROCESS_VM_SPACES.lock();
+        if spaces.try_reserve(1).is_err() {
+            drop(spaces);
+            drop(_mmio);
+            let _ = destroy_registered_space(child_pml4, None, true);
+            return Err("Sin memoria para registrar el hijo");
+        }
         // SAFETY: Copies live Higher-Half kernel PML4 entries synchronized with `mmio.rs`.
         unsafe {
             core::ptr::copy_nonoverlapping(master_pml4_ptr.add(256), child_pml4_ptr.add(256), 256);

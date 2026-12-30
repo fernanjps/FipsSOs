@@ -11,6 +11,7 @@ use crate::vmo_paged::{
     clone_frame_range, grow_dynamic_frames, read_frame_slice, shrink_dynamic_frames,
     write_frame_slice,
 };
+pub use crate::vmo_paged::PreparedGrowth;
 pub use crate::vmo_ring::{
     VmoCqEntry, VmoRingHeader, VmoSqEntry, VMO_RING_MAGIC, VMO_RING_OP_3D_TRANSFORM,
     VMO_RING_OP_ECHO, VMO_RING_OP_MEM_CRC, VMO_RING_OP_NET_POLL, VMO_RING_OP_NOP,
@@ -434,16 +435,28 @@ impl Vmo {
         }
     }
 
+    /// Stage only the missing dynamic suffix, without publishing or zeroing
+    /// any existing byte while the caller has dropped its file lock.
+    pub fn prepare_growth(&self, old_pages: usize, end: usize) -> Result<Option<PreparedGrowth>, VmoError> {
+        if !matches!(self.backing, VmoBacking::DynamicFrames(_)) { return Ok(None); }
+        crate::vmo_paged::prepare_growth(old_pages, end).map(Some)
+    }
+
+    pub fn publish_growth(&self, plan: PreparedGrowth) -> Result<(), VmoError> {
+        let VmoBacking::DynamicFrames(frames) = &self.backing else { return Err(VmoError::ReadOnly); };
+        crate::vmo_paged::publish_growth(frames, plan)
+    }
+
     /// Computes the target capacity in bytes that `ensure_paged_len(min_len)` will allocate.
     pub fn planned_paged_len(&self, min_len: usize) -> usize {
         if matches!(self.backing, VmoBacking::DynamicFrames(_)) {
             let cur_len = self.size_bytes();
-            return if min_len <= cur_len { cur_len } else { min_len.div_ceil(PAGE_SIZE) * PAGE_SIZE };
+            return if min_len <= cur_len { cur_len } else { min_len.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE) };
         }
         const MAX_GROW_BYTES: usize = 32 * 1024 * 1024;
         let cur_len = self.size_bytes();
         if min_len <= cur_len { return cur_len; }
-        (min_len.div_ceil(PAGE_SIZE) * PAGE_SIZE).max(cur_len.saturating_mul(2).min(MAX_GROW_BYTES))
+        (min_len.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE)).max(cur_len.saturating_mul(2).min(MAX_GROW_BYTES))
     }
 
     /// Grows a paged RAM/tmpfs `Vmo` on demand (doubling to amortize sequential writes).
@@ -471,7 +484,7 @@ impl Vmo {
         }
         let cur_len = v.lock().len();
         if min_len <= cur_len { return Ok(()); }
-        let aligned = min_len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let aligned = min_len.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
         let target = if allow_double {
             aligned.max(cur_len.saturating_mul(2).min(MAX_GROW_BYTES))
         } else {

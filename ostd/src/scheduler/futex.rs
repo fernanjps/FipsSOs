@@ -101,13 +101,21 @@ impl FutexWord {
         validate_user_buffer(addr, 4, clear).map_err(|_| -14i64)?;
         let vm = active_vm_space_token();
         let pin = || Self::pin_locked(vm, addr, private, clear);
-        if clear {
+        // Pin under the leaf lock, but fault missing private pages only after
+        // releasing it. Retry the actual pin so a racing unmap cannot leave a stale PFN.
+        let attempt = || {
+            if !clear {
+                let _pages = COW_PAGE_LOCK.lock();
+                return pin();
+            }
             // A separate ensure-writable pass loses the clear if fork marks
             // the TID page CoW between that pass and the atomic store.
-            return with_writable_user_page(addr, pin).ok_or(-14i64)?;
+            with_writable_user_page(addr, pin).ok_or(-14i64)?
+        };
+        match attempt() {
+            Err(-14) if crate::mm::vm_space::demand_zero::try_demand_zero_anon_page(addr, clear) => attempt(),
+            result => result,
         }
-        let _pages = COW_PAGE_LOCK.lock();
-        pin()
     }
 
     fn pin_locked(vm: VmSpaceToken, addr: u64, private: bool, clear: bool) -> Result<Self, i64> {

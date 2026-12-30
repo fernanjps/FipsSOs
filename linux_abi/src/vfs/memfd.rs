@@ -89,13 +89,11 @@ pub fn check_mprotect(sealed: bool, may_write: bool, write: bool) -> Result<(), 
 mod kernel_impl {
     use alloc::string::String;
     use alloc::sync::Arc;
-    use alloc::vec;
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicU64, Ordering};
     use kernel_objects::{Vmo, VmoError, VmoUsage};
-    use ostd::arch::syscall::write_user_bytes;
     use ostd::mm::{
-        map_anonymous_user_memory_at, map_shared_frames_to_user, protect_user_segment,
+        vm_space::map_private_frames_to_user, map_shared_frames_to_user, protect_user_segment,
         unmap_user_pages, VmSpaceToken, PAGE_SIZE,
     };
     use ostd::sync::{IoMutex, SpinLock};
@@ -235,6 +233,8 @@ mod kernel_impl {
         pub id: u64,
         pub name: String,
         pub vmo: Arc<Vmo>,
+        // VM_OPERATIONS (seals/mmap) or GLOBAL_VFS (I/O) -> state ->
+        // VMO / mapping registry. Never acquire either outer lock under state.
         state: IoMutex<MemFdState>,
     }
 
@@ -373,7 +373,7 @@ mod kernel_impl {
                 let (frames, sealed) = {
                     let st = self.state.lock();
                     check_mmap_seals(st.seals, writable, true)?;
-                    if start_page + num_pages > st.size.div_ceil(PAGE_SIZE) {
+                    if start_page.checked_add(num_pages).is_none_or(|end| end > st.size.div_ceil(PAGE_SIZE)) {
                         return Err(-22);
                     }
                     let frames = self.vmo
@@ -434,45 +434,38 @@ mod kernel_impl {
                 return Ok(mapped);
             }
 
-            if target_vaddr != 0 {
-                let cr3 = ostd::mm::active_vm_space_token();
-                crate::vfs::page_cache::unmap_shared_range(cr3, target_vaddr, len)?;
-                if unmap_user_pages(target_vaddr, len).is_err() {
-                    return Err(-22);
+            // Snapshot before replacing any target PTE. A private file is
+            // never an anonymous demand-zero arena, including after fork.
+            let mut frames = Vec::new();
+            frames.try_reserve_exact(num_pages).map_err(|_| -12i64)?;
+            {
+                let st = self.state.lock();
+                let avail = st.size.saturating_sub(offset).min(len);
+                let mut buf = [0u8; PAGE_SIZE];
+                for i in 0..num_pages {
+                    let start = i * PAGE_SIZE;
+                    let take = avail.saturating_sub(start).min(PAGE_SIZE);
+                    let frame = ostd::mm::VmFrame::allocate_user().map_err(|_| -12i64)?;
+                    if take != 0 {
+                        self.vmo.read(offset + start, &mut buf[..take]).map_err(|_| -5i64)?;
+                        frame.write_bytes(0, &buf[..take]).map_err(|_| -5i64)?;
+                    }
+                    frames.push(Arc::new(frame));
                 }
-                crate::syscall::cap_ipc::on_munmap_range(cr3, target_vaddr, len);
+            }
+            let cr3 = ostd::mm::active_vm_space_token();
+            if target_vaddr != 0 {
+                crate::vfs::page_cache::unmap_shared_range(cr3, target_vaddr, len)?;
                 on_munmap_range(cr3, target_vaddr, len);
             }
-            let mapped = map_anonymous_user_memory_at(target_vaddr, len, true, false)
+            let mapped = map_private_frames_to_user(target_vaddr, &frames, writable, executable)
                 .map_err(|_| -12i64)?;
-            let avail = self.size().saturating_sub(offset).min(len);
-            if avail > 0 {
-                let mut tmp = vec![0u8; 4096];
-                let mut done = 0usize;
-                while done < avail {
-                    let step = (avail - done).min(tmp.len());
-                    let n = match self.read_at(offset + done, &mut tmp[..step]) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            let _ = unmap_user_pages(mapped, len);
-                            return Err(e);
-                        }
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    if write_user_bytes(mapped + done as u64, &tmp[..n]).is_err() {
-                        let _ = unmap_user_pages(mapped, len);
-                        return Err(-14);
-                    }
-                    done += n;
-                }
-            }
-            if !readable || !writable || executable {
-                if protect_user_segment(mapped, len, readable, writable, executable).is_err() {
-                    let _ = unmap_user_pages(mapped, len);
-                    return Err(-12);
-                }
+            crate::syscall::cap_ipc::on_munmap_range(cr3, mapped, len);
+            if !readable && !writable && !executable
+                && protect_user_segment(mapped, len, false, false, false).is_err()
+            {
+                let _ = unmap_user_pages(mapped, len);
+                return Err(-12);
             }
             Ok(mapped)
         }

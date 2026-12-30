@@ -99,14 +99,21 @@ impl AllocFailTracker {
         }
     }
 
+    pub fn suppress(&mut self, idx: usize, count: u64) {
+        self.counts[idx] = self.counts[idx].saturating_add(count);
+        self.total = self.total.saturating_add(count);
+        self.suppressed_total = self.suppressed_total.saturating_add(count);
+        self.suppressed_pending = self.suppressed_pending.saturating_add(count);
+    }
+
     pub fn record(&mut self, cause: AllocFailCause, now_tick: u64) -> AllocLogDecision {
         let idx = cause as usize;
         self.counts[idx] = self.counts[idx].saturating_add(1);
         self.total = self.total.saturating_add(1);
 
-        if !self.initialized
-            || now_tick.wrapping_sub(self.window_start_tick) >= ALLOC_LOG_WINDOW_TICKS
-        {
+        // A delayed SMP sample from before this window is not a clock wrap.
+        let elapsed = now_tick.wrapping_sub(self.window_start_tick);
+        if !self.initialized || (ALLOC_LOG_WINDOW_TICKS..=i64::MAX as u64).contains(&elapsed) {
             self.initialized = true;
             self.window_start_tick = now_tick;
             self.window_emitted = 0;
@@ -150,6 +157,16 @@ impl AllocFailTracker {
 #[cfg(not(test))]
 mod kernel_bridge {
     use ostd::sync::SpinLock;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static PENDING: [AtomicU64; AllocFailCause::COUNT] =
+        [const { AtomicU64::new(0) }; AllocFailCause::COUNT];
+
+    fn drain(tracker: &mut AllocFailTracker) {
+        for (idx, pending) in PENDING.iter().enumerate() {
+            tracker.suppress(idx, pending.swap(0, Ordering::Relaxed));
+        }
+    }
 
     use super::{AllocFailCause, AllocFailSnapshot, AllocFailTracker};
 
@@ -163,13 +180,18 @@ mod kernel_bridge {
         errno: i64,
         req_bytes: usize,
     ) {
-        let tick = ostd::arch::idt::timer_ticks();
-        let pid = ostd::scheduler::try_active_pid().unwrap_or(0);
+        let defer = || {
+            let _ = PENDING[cause as usize].try_update(Ordering::Relaxed, Ordering::Relaxed,
+                |n| Some(n.saturating_add(1)));
+        };
+        if !ostd::sync::can_run_diagnostics() || op == "demand_zero" {
+            defer();
+            return;
+        }
         let decision = {
-            let Some(mut guard) = TRACKER.try_lock() else {
-                return;
-            };
-            guard.record(cause, tick)
+            let Some(mut guard) = TRACKER.try_lock() else { return defer(); };
+            drain(&mut guard);
+            guard.record(cause, ostd::arch::idt::timer_ticks())
         };
         crate::security_audit::record(
             crate::security_audit::Category::MemoryAbi,
@@ -177,6 +199,11 @@ mod kernel_bridge {
             errno,
         );
         if decision.emit {
+            let pid = ostd::scheduler::try_active_pid().unwrap_or(0);
+            let op = match op {
+                "memfd_create" | "open_shm" | "scm_rights" | "mmap" | "ftruncate" => op,
+                _ => "allocation",
+            };
             let mem = ostd::mm::memory_stats();
             let free_kib = mem.free_frames.saturating_mul(4);
             let total_kib = mem.total_usable_frames.saturating_mul(4);
@@ -196,7 +223,9 @@ mod kernel_bridge {
     }
 
     pub(crate) fn snapshot() -> AllocFailSnapshot {
-        TRACKER.lock().snapshot()
+        let mut guard = TRACKER.lock();
+        drain(&mut guard);
+        guard.snapshot()
     }
 }
 

@@ -12,6 +12,7 @@ pub enum Event {
     UserNx,
     UserWrite,
     UserPageFault,
+    DemandZeroOom,
     LiveRoBlock,
     RuleDrop,
     ClosedPort,

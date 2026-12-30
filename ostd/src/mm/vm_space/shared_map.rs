@@ -148,7 +148,7 @@ pub fn map_shared_anonymous_user_memory_at(
         .try_reserve(num_pages)
         .map_err(|_| "Sin memoria de heap para lista de marcos compartidos")?;
     for _ in 0..num_pages {
-        let frame = VmFrame::allocate()
+        let frame = VmFrame::allocate_user()
             .map_err(|_| "Sin marcos fisicos para MAP_SHARED|MAP_ANONYMOUS")?;
         frames.push(Arc::new(frame));
     }

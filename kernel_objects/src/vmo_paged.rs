@@ -9,7 +9,7 @@ use ostd::sync::SpinLock;
 
 use crate::vmo::{max_paged_vmo_bytes, VmoError};
 use crate::vmo_paged_policy::{
-    dynamic_grow_allowed, shrink_page_count, shrink_tail_zero_offset,
+    dynamic_grow_allowed, growth_delta, retained_pages, shrink_page_count, shrink_tail_zero_offset,
 };
 
 pub(crate) fn clone_frame_range(
@@ -77,10 +77,15 @@ pub(crate) fn write_frame_slice(
     Ok(())
 }
 
-pub(crate) fn grow_dynamic_frames(
-    frames: &SpinLock<Vec<Arc<VmFrame>>>,
-    min_len: usize,
-) -> Result<(), VmoError> {
+/// Unpublished, zeroed pages. Dropping the plan cancels it without changing EOF.
+pub struct PreparedGrowth {
+    target: usize,
+    extra: Vec<Arc<VmFrame>>,
+}
+
+pub(crate) fn prepare_growth(
+    cur_pages: usize, min_len: usize,
+) -> Result<PreparedGrowth, VmoError> {
     let max_bytes = max_paged_vmo_bytes();
     if min_len > max_bytes {
         return Err(VmoError::OutOfBounds {
@@ -90,11 +95,7 @@ pub(crate) fn grow_dynamic_frames(
         });
     }
     let target_pages = min_len.div_ceil(PAGE_SIZE);
-    let cur_pages = frames.lock().len();
-    if target_pages <= cur_pages {
-        return Ok(());
-    }
-    let need = target_pages - cur_pages;
+    let need = target_pages.saturating_sub(cur_pages);
     // Preserve a physical-frame safety floor for Ring 0 page tables, heap, and teardown so
     // `/tmp` pressure returns clean `-ENOMEM` without ever panicking or deadlocking the VM.
     let mem = ostd::mm::memory_stats();
@@ -106,40 +107,51 @@ pub(crate) fn grow_dynamic_frames(
         .try_reserve_exact(need)
         .map_err(|_| VmoError::AllocationFailed(DmaError::OutOfContiguousMemory))?;
     for _ in 0..need {
-        extra.push(Arc::new(VmFrame::allocate()?));
+        extra.push(Arc::new(VmFrame::allocate_user()?));
     }
-    let surplus = {
-        let mut g = frames.lock();
-        let still_need = target_pages.saturating_sub(g.len());
-        if still_need > 0 {
-            if g.try_reserve(still_need).is_err() {
-                drop(g);
-                drop(extra);
-                return Err(VmoError::AllocationFailed(DmaError::OutOfContiguousMemory));
-            }
-            let take = still_need.min(extra.len());
-            g.extend(extra.drain(..take));
-        }
-        extra
-    };
-    drop(surplus);
+    Ok(PreparedGrowth { target: target_pages, extra })
+}
+
+pub(crate) fn publish_growth(
+    frames: &SpinLock<Vec<Arc<VmFrame>>>, mut plan: PreparedGrowth,
+) -> Result<(), VmoError> {
+    let mut g = frames.lock();
+    let need = growth_delta(g.len(), plan.target, plan.extra.len())
+        .ok_or(VmoError::AllocationFailed(DmaError::OutOfContiguousMemory))?;
+    g.try_reserve(need)
+        .map_err(|_| VmoError::AllocationFailed(DmaError::OutOfContiguousMemory))?;
+    g.extend(plan.extra.drain(..need));
     Ok(())
+}
+
+pub(crate) fn grow_dynamic_frames(
+    frames: &SpinLock<Vec<Arc<VmFrame>>>, min_len: usize,
+) -> Result<(), VmoError> {
+    let current = frames.lock().len();
+    if min_len.div_ceil(PAGE_SIZE) <= current { return Ok(()); }
+    publish_growth(frames, prepare_growth(current, min_len)?)
 }
 
 pub(crate) fn shrink_dynamic_frames(frames: &SpinLock<Vec<Arc<VmFrame>>>, min_len: usize) -> usize {
     let target_pages = shrink_page_count(min_len, PAGE_SIZE);
-    let dropped: Vec<Arc<VmFrame>> = {
+    let mut dropped = Vec::new();
+    let retained = {
         let mut g = frames.lock();
         if let Some(tail_off) = shrink_tail_zero_offset(min_len, g.len(), PAGE_SIZE) {
             let zeros = [0u8; PAGE_SIZE];
             let _ = g[target_pages - 1].write_bytes(tail_off, &zeros[..PAGE_SIZE - tail_off]);
         }
-        if target_pages < g.len() {
-            g.split_off(target_pages)
+        let keep = retained_pages(target_pages, g.len(), |i| {
+            Arc::strong_count(&g[i]) > 1 || ostd::mm::frame_refcount(g[i].paddr()) > 1
+        });
+        if dropped.try_reserve_exact(g.len() - keep).is_ok() {
+            dropped.extend(g.drain(keep..));
         } else {
-            Vec::new()
+            // Shrinking must also succeed when the heap cannot stage a drop list.
+            g.truncate(keep);
         }
+        keep
     };
     drop(dropped);
-    target_pages
+    retained
 }

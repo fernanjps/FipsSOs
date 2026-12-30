@@ -10,7 +10,7 @@ use kernel_objects::Vmo;
 /// Triggers safe page-cache reclamation when called outside IRQ-masking spinlocks (`IF=1`).
 #[inline]
 pub(crate) fn reclaim_if_unlocked() {
-    if ostd::sync::current_cpu_spinlock_depth() == 0 && ostd::sync::current_cpu_irq_depth() == 0 {
+    if ostd::sync::can_run_diagnostics() {
         super::page_cache::reclaim_private();
         super::page_cache::reclaim_orphans();
     }
@@ -23,7 +23,8 @@ pub(crate) fn zero_vmo_range(vmo: &Vmo, start: usize, len: usize) -> Result<(), 
     }
     let zeros = [0u8; 4096];
     let mut off = start;
-    let end = start.saturating_add(len).min(vmo.size_bytes());
+    let end = start.checked_add(len).ok_or(-27i64)?;
+    if end > vmo.size_bytes() { return Err(-5); }
     while off < end {
         let take = (end - off).min(zeros.len());
         vmo.write(off, &zeros[..take]).map_err(|_| -5i64)?;
@@ -41,6 +42,7 @@ pub(crate) fn zero_vmo_existing_tail(
     new_len: usize,
     old_cap: usize,
 ) -> Result<(), i64> {
+    if new_len > vmo.size_bytes() { return Err(-5); }
     let tail_end = new_len.min(old_cap);
     if tail_end > old_len {
         zero_vmo_range(vmo, old_len, tail_end - old_len)?;
@@ -50,6 +52,7 @@ pub(crate) fn zero_vmo_existing_tail(
 
 /// Grows a RAM/tmpfs `Vmo` charging the REAL allocated capacity delta against container cgroup quota (`L12-29`).
 pub(crate) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) -> Result<(), i64> {
+    if write_end.checked_next_multiple_of(4096).is_none() { return Err(-27); }
     if write_end <= vmo.size_bytes() {
         return Ok(());
     }
@@ -95,4 +98,47 @@ pub(crate) fn grow_ram_vmo_charged(vmo: &Vmo, write_end: usize, is_ram: bool) ->
     }
     crate::container::record_vmo_charge(vmo, old_pages);
     Ok(())
+}
+
+/// Keep provisional quota and frames private until the VFS lock is reacquired.
+/// Only GLOBAL_VFS -> VMO is allowed. Neither path takes VM_OPERATIONS.
+pub(crate) struct Pregrow {
+    plan: Option<kernel_objects::vmo::PreparedGrowth>,
+    first: usize,
+    charged: usize,
+}
+
+impl Drop for Pregrow {
+    fn drop(&mut self) {
+        crate::container::uncharge_extra_cgroup_pages(self.charged);
+    }
+}
+
+impl Pregrow {
+    pub(crate) fn prepare(vmo: &Vmo, end: usize) -> Result<Option<Self>, i64> {
+        let first = vmo.size_bytes().div_ceil(4096);
+        let charged = end.div_ceil(4096).saturating_sub(first);
+        if charged == 0 { return Ok(None); }
+        if end > kernel_objects::max_paged_vmo_bytes() { return Err(-12); }
+        crate::container::charge_extra_cgroup_pages(charged)?;
+        let mut guard = Self { plan: None, first, charged };
+        guard.plan = vmo.prepare_growth(first, end).or_else(|_| {
+            reclaim_if_unlocked();
+            vmo.prepare_growth(first, end)
+        }).map_err(|_| -12i64)?;
+        Ok(guard.plan.is_some().then_some(guard))
+    }
+
+    pub(crate) fn commit(mut self, vmo: &Vmo, end: usize) -> Result<(), i64> {
+        // Recheck the capacity under GLOBAL_VFS. On a racing write or
+        // truncate, drop the stale plan and charge only the current delta.
+        if vmo.size_bytes().div_ceil(4096) != self.first {
+            drop(self);
+            return grow_ram_vmo_charged(vmo, end, true);
+        }
+        vmo.publish_growth(self.plan.take().ok_or(-12i64)?).map_err(|_| -12i64)?;
+        crate::container::record_vmo_charge(vmo, self.first);
+        self.charged = 0;
+        Ok(())
+    }
 }

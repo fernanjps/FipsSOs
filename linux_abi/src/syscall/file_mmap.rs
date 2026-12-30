@@ -5,7 +5,7 @@
 
 use ostd::mm::{
     has_user_mapping_overlap, map_shared_frames_to_user,
-    reserve_user_prot_none_at, unmap_user_pages, PAGE_SIZE,
+    vm_space::reserve_file_prot_none_at, unmap_user_pages, PAGE_SIZE,
 };
 
 use crate::vfs::{
@@ -140,7 +140,7 @@ pub(super) fn try_mmap_regular_file(
     }
 
     // Lazy `PROT_NONE` reservation: allocate ZERO physical frames and copy ZERO bytes (`L12-07`).
-    if !readable && !writable && !executable {
+    if is_private && !readable && !writable && !executable {
         if is_fixed && !is_fixed_noreplace {
             let cr3 = ostd::mm::active_vm_space_token();
             if let Err(e) = crate::vfs::page_cache::unmap_shared_range(cr3, addr, len) {
@@ -150,7 +150,7 @@ pub(super) fn try_mmap_regular_file(
             super::cap_ipc::on_munmap_range(cr3, addr, len);
             crate::vfs::memfd::on_munmap_range(cr3, addr, len);
         }
-        return Some(reserve_user_prot_none_at(target_vaddr, len).map_err(|msg| {
+        return Some(reserve_file_prot_none_at(target_vaddr, len).map_err(|msg| {
             crate::alloc_telemetry::record_alloc_failure(
                 "mmap",
                 crate::alloc_telemetry::classify_vm_err(msg),
@@ -162,6 +162,18 @@ pub(super) fn try_mmap_regular_file(
     }
 
     if is_shared {
+        let protect = |mapped: Result<u64, i64>| {
+            let va = mapped?;
+            if !readable && !writable && !executable
+                && ostd::mm::protect_user_segment(va, len, false, false, false).is_err()
+            {
+                let cr3 = ostd::mm::active_vm_space_token();
+                let _ = crate::vfs::page_cache::unmap_shared_range(cr3, va, len);
+                let _ = unmap_user_pages(va, len);
+                return Err(-12);
+            }
+            Ok(va)
+        };
         let write_access = if access == 2 {
             super::sandbox::check_write_fd_sandbox(node)
         } else {
@@ -181,13 +193,18 @@ pub(super) fn try_mmap_regular_file(
             node,
             offset,
         ) {
-            return Some(mapped);
+            return Some(protect(mapped));
         }
         if node.handle != kernel_objects::HandleId::null() {
             let start_pg = offset / PAGE_SIZE;
             let num_pg = len.div_ceil(PAGE_SIZE);
             let frames_opt = {
                 let vfs = GLOBAL_VFS.lock();
+                let size = vfs.shared_vmo_state.get(&node.handle.raw())
+                    .map_or(node.file_size, |&(size, _)| size);
+                if start_pg.checked_add(num_pg).is_none_or(|end| end > size.div_ceil(PAGE_SIZE)) {
+                    return Some(Err(-22));
+                }
                 vfs.open_vmo_by_handle(node.handle, kernel_objects::Rights::READ | kernel_objects::Rights::MAP)
                     .ok()
                     .and_then(|obj| obj.as_vmo().and_then(|vmo| vmo.clone_dynamic_frames(start_pg, num_pg)))
@@ -246,7 +263,7 @@ pub(super) fn try_mmap_regular_file(
                 if let Ok(va) = mapped {
                     super::cap_ipc::on_munmap_range(cr3, va, len);
                 }
-                return Some(mapped);
+                return Some(protect(mapped));
             }
         }
         return None;

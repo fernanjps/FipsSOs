@@ -194,16 +194,16 @@ impl CapabilityVfs {
 
     /// Truncates or zero-extends an open file node directly (`ftruncate` over per-process FDs).
     pub fn truncate_node(&mut self, node: &VfsDeviceNode, new_len: usize) -> Result<(), i64> {
-        self.truncate_node_with_cap(node, new_len, None)
+        self.truncate_node_prepared(node, new_len, None)
     }
 
-    /// Variant of `truncate_node` accepting the VMO capacity observed before an unlocked pre-grow
-    /// so freshly allocated zeroed frames are never redundantly re-zeroed.
-    pub fn truncate_node_with_cap(
+    /// Commit capacity, zero the previous partial page and publish EOF
+    /// in the same GLOBAL_VFS critical section as RAM writes and mmap snapshots.
+    pub(crate) fn truncate_node_prepared(
         &mut self,
         node: &VfsDeviceNode,
         new_len: usize,
-        pre_grow_cap: Option<usize>,
+        pregrow: Option<super::ram_vmo::Pregrow>,
     ) -> Result<(), i64> {
         if let Some(ref mfd) = node.memfd {
             return mfd.truncate(new_len);
@@ -238,8 +238,12 @@ impl CapabilityVfs {
             .map_err(|_| -13i64)?;
         let vmo = entry.as_vmo().map_err(|_| -19i64)?;
         let is_ram = !node_path.starts_with("/disk/");
-        let old_cap = pre_grow_cap.unwrap_or_else(|| vmo.size_bytes());
-        grow_ram_vmo_charged(vmo, new_len, is_ram)?;
+        let old_cap = vmo.size_bytes();
+        if let Some(plan) = pregrow {
+            plan.commit(vmo, new_len)?;
+        } else {
+            grow_ram_vmo_charged(vmo, new_len, is_ram)?;
+        }
         if new_len > old_len {
             super::ram_vmo::zero_vmo_existing_tail(vmo, old_len, new_len, old_cap)
                 .map_err(|_| -22i64)?;

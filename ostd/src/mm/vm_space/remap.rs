@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::{
-    frame::{allocate_frame, deallocate_frame, frame_refcount, inc_frame_ref},
-    phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE,
+    frame::{allocate_user_frame, deallocate_frame, inc_frame_ref},
+    PhysAddr, VirtAddr, PAGE_SIZE,
 };
 use super::shared_map::PTE_SHARED_ANON;
 use super::{
@@ -61,6 +61,14 @@ pub fn reserve_user_prot_none_at(
     target_vaddr: VirtAddr,
     len: usize,
 ) -> Result<VirtAddr, &'static str> {
+    reserve_none(target_vaddr, len, 0)
+}
+
+pub fn reserve_file_prot_none_at(target: VirtAddr, len: usize) -> Result<VirtAddr, &'static str> {
+    reserve_none(target, len, super::alloc_vma_backing_id())
+}
+
+fn reserve_none(target_vaddr: VirtAddr, len: usize, backing: u64) -> Result<VirtAddr, &'static str> {
     if len == 0 {
         return Err("Reserva PROT_NONE de tamano cero");
     }
@@ -80,14 +88,16 @@ pub fn reserve_user_prot_none_at(
             return Err("Sin ACK SMP al reemplazar reserva PROT_NONE");
         }
         with_active_vm_space(|space| {
-            space.upsert_region(target_vaddr, aligned_size, false, false, false);
+            space.upsert_region_typed(target_vaddr, aligned_size, false, false, false,
+            super::VmaKind::AnonPrivate, backing, 0);
         });
         return Ok(target_vaddr);
     }
 
     with_active_vm_space(|space| {
         let base = space.find_free_mmap_gap(aligned_size)?;
-        space.upsert_region(base, aligned_size, false, false, false);
+        space.upsert_region_typed(base, aligned_size, false, false, false,
+            super::VmaKind::AnonPrivate, backing, 0);
         Ok(base)
     })
 }
@@ -102,8 +112,8 @@ pub(super) fn materialize_lazy_anon_pages(
     executable: bool,
 ) -> Result<(), &'static str> {
     let cr3 = active_cr3();
-    // Journal all leaves together. Publish only inaccessible pages until
-    // mprotect has validated the *entire* range and split any CoW aliases.
+    // Journal all leaves together. Preserve original access until the
+    // RO+NX barrier. An aborted transition must not strand a RW hole as NONE.
     let (result, retired) = with_active_vm_space(|space| {
         super::page_table::edit_pages(|edits| {
             for i in 0..num_pages {
@@ -114,15 +124,13 @@ pub(super) fn materialize_lazy_anon_pages(
                     }
                     continue;
                 }
-                let lazy = space
-                    .find_region_covering(va)
-                    .is_some_and(|r| r.kind == super::VmaKind::AnonPrivate && !r.executable);
-                if !lazy {
-                    return Err("Hueco sin reserva en mprotect");
-                }
-                let frame = allocate_frame().ok_or("Sin marcos para mprotect")?;
+                let reg = space.find_region_covering(va)
+                    .filter(|r| r.kind == super::VmaKind::AnonPrivate && !r.executable)
+                    .ok_or("Hueco sin reserva en mprotect")?;
+                let flags = if reg.readable { 0 } else { PTE_PROT_NONE };
+                let frame = allocate_user_frame().ok_or("Sin marcos para mprotect")?;
                 if let Err(e) = unsafe {
-                    map_user_4k_page_with_flags(edits, va, frame, false, false, PTE_PROT_NONE)
+                    map_user_4k_page_with_flags(edits, va, frame, reg.writable, false, flags)
                 } {
                     deallocate_frame(frame);
                     return Err(e);
@@ -144,13 +152,8 @@ fn leaf_locked(cr3: PhysAddr, va: VirtAddr) -> Option<u64> {
     (leaf & (PTE_PRESENT | PTE_PROT_NONE) != 0).then_some(leaf)
 }
 
-/// Implements Linux `madvise(addr, len, MADV_DONTNEED | MADV_FREE)` on private mappings:
-/// - For non-executable `VmaKind::AnonPrivate` pages (Scudo, SpiderMonkey, WebRender), clears
-///   the leaf PTE and immediately returns the physical frame(s) to `FrameAllocator` after SMP
-///   TLB shootdown so future touches demand-zero fresh frames (`v10.14.0`).
-/// - For non-`AnonPrivate` private pages (`BrkHeap`, `Stack`, `FilePrivate`), zeroes exclusive
-///   pages in-place and replaces CoW-shared pages with fresh zeroed frames.
-/// - Per Linux semantics, leaves `PTE_SHARED` and `PTE_MMIO` mappings untouched.
+/// Discard only private anonymous, non-executable data. Validate and
+/// collect all live slots before modifying any of them (including on OOM).
 pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
     if (addr as usize) % PAGE_SIZE != 0 || addr < USER_SPACE_LOW_BASE || addr >= USER_SPACE_MAX_VADDR {
         return Err(-22); // -EINVAL
@@ -169,93 +172,47 @@ pub fn madvise_dontneed(addr: VirtAddr, len: usize) -> Result<(), i64> {
     let cr3 = active_cr3();
     let num_pages = aligned_size / PAGE_SIZE;
     let end = addr + aligned_size as u64;
-    let mut retired_frames: Vec<PhysAddr> = Vec::new();
-    let mut reclaimed_anon = 0u64;
-    let mut oom = false;
-    let flush_each = num_pages <= 32;
-
-    with_active_vm_space(|space| {
-        const SPAN_PD: u64 = 1u64 << 21;
+    let frames = with_active_vm_space(|space| {
+        const SPAN_PD: u64 = 1 << 21;
         let _pages = COW_PAGE_LOCK.lock();
-        let mut va = addr;
-        while va < end {
-            let Some(ptr) = (unsafe { lookup_user_leaf_pte_mut(cr3, va) }) else {
-                va = ((va & !(SPAN_PD - 1)) + SPAN_PD).min(end);
-                continue;
-            };
-            let atom = unsafe { AtomicU64::from_ptr(ptr) };
-            let leaf = atom.load(Ordering::Acquire);
-            if (leaf & (PTE_PRESENT | PTE_PROT_NONE)) == 0 {
-                va += PAGE_SIZE as u64;
-                continue;
-            }
-            // Per Linux semantics, MADV_DONTNEED never zeroes or zaps MAP_SHARED or MMIO pages.
-            if (leaf & (PTE_SHARED | PTE_MMIO)) != 0 {
-                va += PAGE_SIZE as u64;
-                continue;
-            }
-            let old_frame = leaf & PTE_ADDR_MASK;
-            if old_frame == 0 {
-                va += PAGE_SIZE as u64;
-                continue;
-            }
-            let can_zap_anon = space
-                .find_region_covering(va)
-                .is_some_and(|r| r.kind == super::VmaKind::AnonPrivate && !r.executable);
-            if can_zap_anon {
-                if retired_frames.try_reserve(1).is_err() {
-                    oom = true;
-                    break;
-                }
-                atom.store(0, Ordering::Release);
-                if flush_each {
-                    tlb::flush_local_page(va);
-                }
-                retired_frames.push(old_frame);
-                reclaimed_anon += 1;
-            } else if (leaf & PTE_COW) != 0 || frame_refcount(old_frame) > 1 {
-                if retired_frames.try_reserve(1).is_err() {
-                    oom = true;
-                    break;
-                }
-                let Some(new_frame) = allocate_frame() else {
-                    oom = true;
-                    break;
+        let mut slots = Vec::new();
+        super::anon_policy::discard_ranges(&space.regions, addr, end, |mut va, stop| {
+            while va < stop {
+                if va & (SPAN_PD - 1) == 0 { super::service_pending_tlb_shootdown(); }
+                let Some(ptr) = (unsafe { lookup_user_leaf_pte_mut(cr3, va) }) else {
+                    va = ((va & !(SPAN_PD - 1)) + SPAN_PD).min(stop);
+                    continue;
                 };
-                // Keep exact permissions, drop PTE_COW, install newly zeroed frame.
-                let mut new_flags = leaf & !PTE_ADDR_MASK & !PTE_COW;
-                if (leaf & PTE_COW) != 0 && (leaf & PTE_PRESENT) != 0 {
-                    new_flags |= 1 << 1; // Restore PTE_WRITABLE on newly exclusive private page
+                let leaf = unsafe { AtomicU64::from_ptr(ptr) }.load(Ordering::Acquire);
+                if leaf & (PTE_PRESENT | PTE_PROT_NONE) != 0
+                    && leaf & (PTE_SHARED | PTE_SHARED_ANON | PTE_MMIO) == 0
+                    && leaf & super::wx_policy::PTE_NX_BIT != 0
+                    && leaf & PTE_ADDR_MASK != 0
+                {
+                    slots.try_reserve(1).map_err(|_| -12i64)?;
+                    slots.push(ptr);
                 }
-                atom.store((new_frame & PTE_ADDR_MASK) | new_flags, Ordering::Release);
-                if flush_each {
-                    tlb::flush_local_page(va);
-                }
-                retired_frames.push(old_frame);
-            } else {
-                // Exclusive non-AnonPrivate frame (`refcount == 1`): zero in-place.
-                unsafe {
-                    core::ptr::write_bytes(phys_to_virt(old_frame) as *mut u8, 0, PAGE_SIZE);
-                }
+                va += PAGE_SIZE as u64;
             }
-            va += PAGE_SIZE as u64;
+            Ok(())
+        })?;
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(slots.len()).map_err(|_| -12i64)?;
+        for ptr in slots {
+            // SAFETY: COW_PAGE_LOCK keeps the preflighted leaf alive and
+            // excludes fork, unmap, uaccess and faults through the last swap.
+            let old = unsafe { AtomicU64::from_ptr(ptr) }.swap(0, Ordering::AcqRel);
+            frames.push(old & PTE_ADDR_MASK);
         }
-    });
-
-    if !retired_frames.is_empty() {
-        let acked = tlb::shootdown_tlb(cr3, addr, num_pages);
-        for frame in retired_frames {
-            if acked {
-                deallocate_frame(frame);
-            } else {
-                tlb::quarantine_frame(frame);
-            }
-        }
-        if acked {
-            super::demand_zero::record_madvise_reclaimed(reclaimed_anon);
-        }
+        Ok::<_, i64>(frames)
+    })?;
+    let count = frames.len() as u64;
+    if !super::anon_policy::retire(frames, || tlb::shootdown_tlb(cr3, addr, num_pages),
+                                   deallocate_frame, tlb::quarantine_frame) {
+        return Err(-12);
     }
-    if oom { Err(-12) } else { Ok(()) }
+    super::demand_zero::record_madvise_reclaimed(count);
+    Ok(())
 }
 
 /// Implements Linux `mremap` (`25`) for anonymous mappings, supporting shrink, in-place grow,
@@ -343,62 +300,83 @@ pub fn mremap_anonymous_user_memory(
     let new_pages = new_aligned / PAGE_SIZE;
     // Journal both ranges together. Preserve CoW, inaccessible resident data,
     // and lazy holes. Never pre-unmap a fixed destination on a fallible path.
-    let (result, retired) = super::page_table::edit_pages(|edits| {
-        let first = if dst == old_addr { old_pages } else { 0 };
-        for i in first..new_pages {
-            let addr = dst + (i * PAGE_SIZE) as u64;
-            let src = if i < old_pages {
-                leaf_locked(cr3, old_addr + (i * PAGE_SIZE) as u64)
-            } else {
-                None
-            };
-            if src.is_none() && (lazy || sparse_anon) && !shared {
-                edits.clear_leaf(cr3, addr)?;
-                continue;
-            }
-            let (frame, flags, write, exec) = if let Some(leaf) = src {
-                let frame = leaf & PTE_ADDR_MASK;
-                if leaf & PTE_MMIO != 0 || inc_frame_ref(frame) == 0 {
-                    return Err("Origen invalido en mremap");
+    // Keep the VMA lock until publication so a fault cannot refill the old range.
+    let (result, retired) = with_active_vm_space(|space| {
+        let (result, retired) = super::page_table::edit_pages(|edits| {
+            let first = if dst == old_addr { old_pages } else { 0 };
+            for i in first..new_pages {
+                let addr = dst + (i * PAGE_SIZE) as u64;
+                let src = if i < old_pages {
+                    leaf_locked(cr3, old_addr + (i * PAGE_SIZE) as u64)
+                } else {
+                    None
+                };
+                if src.is_none() && (lazy || sparse_anon) && !shared {
+                    edits.clear_leaf(cr3, addr)?;
+                    continue;
                 }
-                let leaf_w = leaf & 2 != 0;
-                let leaf_x = (leaf & super::wx_policy::PTE_NX_BIT) == 0 && (leaf & PTE_PRESENT) != 0;
-                if leaf_w && leaf_x {
+                let (frame, flags, write, exec) = if let Some(leaf) = src {
+                    let frame = leaf & PTE_ADDR_MASK;
+                    if leaf & PTE_MMIO != 0 || inc_frame_ref(frame) == 0 {
+                        return Err("Origen invalido en mremap");
+                    }
+                    let leaf_w = leaf & 2 != 0;
+                    let leaf_x = (leaf & super::wx_policy::PTE_NX_BIT) == 0 && (leaf & PTE_PRESENT) != 0;
+                    if leaf_w && leaf_x {
+                        deallocate_frame(frame);
+                        return Err("Violacion W^X en mremap");
+                    }
+                    let keep_flags = leaf
+                        & (PTE_COW
+                            | PTE_PROT_NONE
+                            | PTE_SHARED
+                            | PTE_SHARED_ANON
+                            | super::wx_policy::PTE_CAP_RO
+                            | super::wx_policy::PTE_CAP_NX);
+                    (frame, keep_flags, leaf_w, leaf_x)
+                } else {
+                    if i < old_pages {
+                        return Err("Origen sin mapear en mremap");
+                    }
+                    if writable && executable {
+                        return Err("Violacion W^X en mremap");
+                    }
+                    let flags = if shared { PTE_SHARED | PTE_SHARED_ANON } else { 0 }
+                        | if lazy { PTE_PROT_NONE } else { 0 };
+                    (allocate_user_frame().ok_or("Sin marcos en mremap")?, flags, writable, executable)
+                };
+                let reused = flags & PTE_SHARED == 0 && leaf_locked(cr3, addr)
+                    .is_some_and(|old| old & PTE_ADDR_MASK == frame);
+                if let Err(err) = unsafe {
+                    map_user_4k_page_with_flags(edits, addr, frame, write, exec, flags)
+                } {
                     deallocate_frame(frame);
-                    return Err("Violacion W^X en mremap");
+                    return Err(err);
                 }
-                let keep_flags = leaf
-                    & (PTE_COW
-                        | PTE_PROT_NONE
-                        | PTE_SHARED
-                        | PTE_SHARED_ANON
-                        | super::wx_policy::PTE_CAP_RO
-                        | super::wx_policy::PTE_CAP_NX);
-                (frame, keep_flags, leaf_w, leaf_x)
-            } else {
-                if i < old_pages {
-                    return Err("Origen sin mapear en mremap");
-                }
-                if writable && executable {
-                    return Err("Violacion W^X en mremap");
-                }
-                let flags = if shared { PTE_SHARED | PTE_SHARED_ANON } else { 0 }
-                    | if lazy { PTE_PROT_NONE } else { 0 };
-                (allocate_frame().ok_or("Sin marcos en mremap")?, flags, writable, executable)
-            };
-            if let Err(err) = unsafe {
-                map_user_4k_page_with_flags(edits, addr, frame, write, exec, flags)
-            } {
-                deallocate_frame(frame);
-                return Err(err);
+                // The journal keeps the original destination reference on PFN equality.
+                if reused { deallocate_frame(frame); }
             }
-        }
-        if dst != old_addr {
-            for i in 0..old_pages {
-                edits.clear_leaf(cr3, old_addr + (i * PAGE_SIZE) as u64)?;
+            if dst != old_addr {
+                for i in 0..old_pages {
+                    edits.clear_leaf(cr3, old_addr + (i * PAGE_SIZE) as u64)?;
+                }
             }
+            Ok(())
+        });
+        if result.is_ok() {
+            space.unmap_regions(old_addr, old_aligned);
+            space.upsert_region_typed(
+                dst,
+                new_aligned,
+                readable,
+                writable,
+                executable,
+                region.kind,
+                region.backing_id,
+                region.file_offset,
+            );
         }
-        Ok(())
+        (result, retired)
     });
     if retired.needs_flush() {
         let src_ack = dst == old_addr || tlb::shootdown_tlb(cr3, old_addr, old_pages);
@@ -406,18 +384,5 @@ pub fn mremap_anonymous_user_memory(
         retired.retire(src_ack && dst_ack);
     }
     result.map_err(|_| -12i64)?;
-    with_active_vm_space(|space| {
-        space.unmap_regions(old_addr, old_aligned);
-        space.upsert_region_typed(
-            dst,
-            new_aligned,
-            readable,
-            writable,
-            executable,
-            region.kind,
-            region.backing_id,
-            region.file_offset,
-        );
-    });
     Ok(dst)
 }

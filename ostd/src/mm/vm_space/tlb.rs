@@ -102,6 +102,8 @@ pub(crate) fn shootdown_tlb(target_cr3: PhysAddr, start_vaddr: VirtAddr, num_pag
     let all_remote = (0..MAX_CPUS)
         .filter(|&i| i != cpu && cpu_control_block(i).is_some())
         .fold(0u64, |mask, i| mask | (1 << i));
+    // Publish PTE changes before sampling roots, paired with install_cpu_root.
+    core::sync::atomic::fence(Ordering::SeqCst);
     let mut targets = all_remote;
     let user_targets = if eff_target_cr3 == 0 {
         None

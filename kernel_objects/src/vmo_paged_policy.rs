@@ -2,27 +2,13 @@
 
 //! Pure physical-frame safety floor and shrink geometry helpers for dynamic paged VMOs.
 
-/// Reserves up to 4096 physical frames (16 MiB) or 1/16 of usable RAM for Ring 0 page tables,
-/// kernel heap, and process teardown so `/tmp` pressure yields clean `-ENOMEM` without panic.
-#[inline]
-pub const fn kernel_frame_reserve(total_usable_frames: usize) -> usize {
-    let sixteenth = total_usable_frames / 16;
-    if sixteenth < 4096 { sixteenth } else { 4096 }
-}
-
-/// Returns `true` iff allocating `need_pages` preserves the Ring 0 physical-frame safety floor.
-#[inline]
-pub const fn dynamic_grow_allowed(
-    total_usable_frames: usize,
-    free_frames: usize,
-    need_pages: usize,
-) -> bool {
-    if total_usable_frames == 0 {
-        return true;
-    }
-    let reserve = kernel_frame_reserve(total_usable_frames);
-    free_frames.saturating_sub(reserve) >= need_pages
-}
+#[cfg(not(test))]
+pub use ostd::mm::{dynamic_grow_allowed, kernel_frame_reserve};
+#[cfg(test)]
+#[path = "../../ostd/src/mm/frame_policy.rs"]
+mod frame_policy;
+#[cfg(test)]
+pub use frame_policy::{dynamic_grow_allowed, kernel_frame_reserve};
 
 /// Computes the retained page count after shrinking a dynamic paged VMO to `min_len` bytes.
 #[inline]
@@ -45,4 +31,17 @@ pub const fn shrink_tail_zero_offset(
     } else {
         None
     }
+}
+
+/// A staged suffix may be committed only if it covers the latest gap.
+/// An intervening shrink requires a fresh grow, never a short success.
+pub fn growth_delta(current: usize, target: usize, staged: usize) -> Option<usize> {
+    let need = target.saturating_sub(current);
+    (need <= staged).then_some(need)
+}
+
+/// A live shared PTE (or an in-flight mmap snapshot) must keep the same
+/// backing on regrowth. Release the unpinned suffix after the last alias.
+pub fn retained_pages(target: usize, current: usize, pinned: impl Fn(usize) -> bool) -> usize {
+    (target..current).rev().find(|&i| pinned(i)).map_or(target.min(current), |i| i + 1)
 }

@@ -397,3 +397,19 @@ impl OooBuffer {
         (drained, fin_reached)
     }
 }
+
+/// A failed nonblocking connect completes for writers. SO_ERROR/recv consumes
+/// the pending errno, while HUP remains a level condition until close.
+pub fn closed_poll_mask(readable: bool, eof: bool, reset: bool, pending_error: bool) -> u32 {
+    const IN: u32 = 0x0001;
+    const OUT: u32 = 0x0004;
+    const ERR: u32 = 0x0008;
+    const HUP: u32 = 0x0010;
+    const RDHUP: u32 = 0x2000;
+    let mut mask = HUP;
+    if readable || eof { mask |= IN; }
+    if eof { mask |= RDHUP; }
+    if reset || pending_error { mask |= OUT; }
+    if pending_error { mask |= ERR; }
+    mask
+}

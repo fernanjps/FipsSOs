@@ -92,6 +92,11 @@ impl VmFrame {
         Ok(Self { paddr })
     }
 
+    pub fn allocate_user() -> Result<Self, DmaError> {
+        let paddr = super::frame::allocate_user_frame().ok_or(DmaError::OutOfContiguousMemory)?;
+        Ok(Self { paddr })
+    }
+
     pub(crate) fn allocate_below(limit: u64) -> Result<Self, DmaError> {
         let paddr = allocate_dma_frames(1, limit, 1).ok_or(DmaError::OutOfContiguousMemory)?;
         Ok(Self { paddr })

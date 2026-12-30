@@ -127,6 +127,7 @@ pub(super) fn close_transport(socket_id: u64) {
         window.send(&frame[..len]);
     }
     reap_connections();
+    crate::scheduler::wake_io_waiters();
 }
 
 /// Removes expired `TIME_WAIT` / orphan closing connections and caps orphan table growth.
@@ -312,13 +313,9 @@ pub fn poll_readiness_cached(socket_id: u64) -> (u32, [u64; 2]) {
     let rdhup = if c.is_eof || c.read_shutdown { POLLRDHUP } else { 0 };
     match c.state {
         TcpState::Closed => {
-            if !c.rx_buffer.is_empty() || c.is_eof {
-                ev |= POLLIN;
-            }
-            ev |= POLLHUP | rdhup;
-            if c.rst_received || c.last_error != 0 {
-                ev |= POLLERR | POLLOUT;
-            }
+            ev = super::tcp_proto::closed_poll_mask(
+                !c.rx_buffer.is_empty(), c.is_eof || c.read_shutdown, c.rst_received, c.last_error != 0,
+            );
         }
         TcpState::Established | TcpState::CloseWait => {
             if !c.rx_buffer.is_empty() || c.is_eof || c.read_shutdown {

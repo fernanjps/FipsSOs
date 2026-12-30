@@ -141,7 +141,7 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
         return crate::vfs::ext2_io::truncate_ext2_inode(&node.path, inode, new_len)
             .map_or_else(|e| e, |()| 0);
     }
-    let pre_cap = match pregrow_ram_file_vmo(&node, new_len) {
+    let pregrow = match pregrow_ram_file_vmo(&node, new_len) {
         Ok(c) => c,
         Err(e) => {
             if matches!(e, -12 | -28) && crate::alloc_telemetry::is_shm_or_tmp_path(&node.path) {
@@ -155,7 +155,7 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
             return e;
         }
     };
-    let res = GLOBAL_VFS.lock().truncate_node_with_cap(&node, new_len, pre_cap);
+    let res = GLOBAL_VFS.lock().truncate_node_prepared(&node, new_len, pregrow);
     match res {
         Ok(()) => {
             if node.handle != kernel_objects::HandleId::null() {
@@ -179,11 +179,11 @@ pub fn sys_ftruncate(fd: u64, length: i64) -> i64 {
 
 /// Pre-grows a RAM/tmpfs VMO outside `GLOBAL_VFS` (`IF=1`) so physical frame allocation and
 /// page-cache reclamation never execute under an IRQ-masking `SpinLock`.
-/// Returns `Ok(Some(old_cap))` when a RAM VMO was inspected/grown.
+/// Only a private plan escapes. No shared capacity is visible before commit.
 fn pregrow_ram_file_vmo(
     node: &crate::vfs::VfsDeviceNode,
     target_len: usize,
-) -> Result<Option<usize>, i64> {
+) -> Result<Option<crate::vfs::ram_vmo::Pregrow>, i64> {
     if target_len == 0
         || node.handle == kernel_objects::HandleId::null()
         || node.path.starts_with("/disk/")
@@ -198,9 +198,7 @@ fn pregrow_ram_file_vmo(
     };
     if let Some(obj) = vmo_obj {
         if let Some(vmo) = obj.as_vmo() {
-            let old_cap = vmo.size_bytes();
-            crate::vfs::ram_vmo::grow_ram_vmo_charged(vmo, target_len, true)?;
-            return Ok(Some(old_cap));
+            return crate::vfs::ram_vmo::Pregrow::prepare(vmo, target_len);
         }
     }
     Ok(None)
@@ -348,7 +346,7 @@ pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
             .unwrap_or(node.file_size);
         end > cur
     };
-    let pre_cap = if need_grow {
+    let pregrow = if need_grow {
         match pregrow_ram_file_vmo(&node, end) {
             Ok(c) => c,
             Err(e) => {
@@ -373,7 +371,7 @@ pub fn sys_fallocate(fd: u64, mode: u64, offset: i64, len: i64) -> i64 {
         .map(|(sz, _)| *sz)
         .unwrap_or(node.file_size);
     if end > cur {
-        if let Err(e) = vfs.truncate_node_with_cap(&node, end, pre_cap) {
+        if let Err(e) = vfs.truncate_node_prepared(&node, end, pregrow) {
             return e;
         }
         drop(vfs);

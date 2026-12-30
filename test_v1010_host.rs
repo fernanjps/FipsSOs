@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Host unit tests for FipSOs v10.14.0 Ring 0 audit & multi-tab streaming primitives:
+//! Host unit tests for FipSOs v10.14.1 Ring 0 audit & multi-tab streaming primitives:
 //!   1. `ConntrackTable` (512 entries, >2048-flow flood, LRU refresh, TTL wrap-around).
 //!   2. `OooBuffer` (128 segs / 256 KiB, duplicates, overlaps, `u32::MAX` wrap, exact-window `FIN`, `RST`).
 //!   3. `wx_policy::plan_mprotect_leaf` (unified `PTE_CAP_RO`/`PTE_CAP_NX`, two-phase `RW<->RX`, no-ops).
@@ -376,6 +376,10 @@ fn tmp_paged_vmo_oom_reserve_ftruncate_and_unlink_lifecycle() {
 
     // 2. ftruncate grow / sub-page shrink / truncate-to-0 + MAP_SHARED + unlink with open FD.
     const PG: usize = 4096;
+    assert_eq!(vmo_paged_policy::growth_delta(1, 4, 2), None);
+    assert_eq!(vmo_paged_policy::growth_delta(3, 4, 2), Some(1));
+    assert_eq!(vmo_paged_policy::retained_pages(1, 5, |i| i == 3), 4);
+    assert_eq!(vmo_paged_policy::retained_pages(1, 5, |_| false), 1);
     assert_eq!(vmo_paged_policy::shrink_page_count(0, PG), 0);
     assert_eq!(vmo_paged_policy::shrink_page_count(5000, PG), 2);
     assert_eq!(vmo_paged_policy::shrink_tail_zero_offset(5000, 4, PG), Some(904));

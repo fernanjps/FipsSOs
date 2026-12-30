@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! FipSOs v10.14.0 Host Unit Tests:
+//! FipSOs v10.14.1 Host Unit Tests:
 //!   1. `mmap`/`munmap` VA gap recycling across 4,000+ mixed 64 KiB – 4 MiB cycles with bounded
 //!      base address, VMA coalescing, and `PROT_NONE` guard preservation (`vma_policy`).
 //!   2. Exact node, `HandleTable`, `SCM_RIGHTS`, and `VmFrame` reclamation after `memfd`/`/dev/shm`
@@ -13,14 +13,30 @@
 extern crate alloc;
 extern crate self as bitflags;
 extern crate self as ostd;
+extern crate self as kernel_objects;
+#[path = "test_v10141_ram.rs"]
+mod ram_tests;
+use ram_tests::{mm, container, page_cache, vmo, sync, max_paged_vmo_bytes};
+use vmo::Vmo;
+#[path = "kernel_objects/src/vmo_paged.rs"]
+mod vmo_paged;
+#[path = "linux_abi/src/vfs/ram_vmo.rs"]
+mod ram_vmo;
 
 mod test_cap_host_support;
 #[allow(unused_imports)]
-pub use test_cap_host_support::{parser, process, service, sync, thread, vmo};
+pub use test_cap_host_support::{parser, process, service, thread, vmo as cap_vmo};
 
 #[allow(dead_code)]
 #[path = "ostd/src/mm/vm_space/vma_policy.rs"]
 mod vma_policy;
+#[allow(dead_code)]
+#[path = "ostd/src/mm/vm_space/wx_policy.rs"]
+mod wx_policy;
+#[path = "ostd/src/mm/vm_space/anon_policy.rs"]
+mod anon_policy;
+#[path = "test_v10141_vm.rs"]
+mod vm_edges;
 #[allow(dead_code)]
 #[path = "kernel_objects/src/vmo_paged_policy.rs"]
 mod vmo_paged_policy;
@@ -44,7 +60,14 @@ mod unix_cmsg;
 mod alloc_telemetry;
 #[allow(dead_code)]
 #[path = "linux_abi/src/security_audit.rs"]
-mod security_audit;
+mod audit_impl;
+mod security_audit {
+    pub use super::audit_impl::*;
+    pub fn record(category: Category, action: &'static str, code: i64) {
+        assert!(matches!(category, Category::MemoryAbi));
+        assert_eq!((action, code), ("OOM_LIMIT", -12));
+    }
+}
 #[allow(dead_code)]
 #[path = "linux_abi/src/security_audit_crashes.rs"]
 mod security_audit_crashes;
@@ -452,4 +475,59 @@ fn multi_iframe_window_edge_fin_epoll_rdhup_and_conntrack_lru() {
     // Active iframe #0 survived same-tick LRU eviction; cold iframe #1 was evicted.
     assert!(ct.matches_reply(6, [104, 21, 1, 0], local, 443, 49_152, 1_000));
     assert!(!ct.matches_reply(6, [104, 21, 2, 0], local, 443, 49_153, 1_000));
+}
+
+#[test]
+fn delayed_samples_reentry_and_maximum_security_snapshot() {
+    use alloc_telemetry::{AllocFailSnapshot, AllocFailCause::OomReserve};
+    let mut t = AllocFailTracker::new();
+    for _ in 0..ALLOC_LOG_BURST_MAX { assert!(t.record(OomReserve, u64::MAX - 50).emit); }
+    assert!(!t.record(OomReserve, u64::MAX - 51).emit);
+    assert!(!t.record(OomReserve, 48).emit);
+    t.suppress(OomReserve as usize, 3);
+    let next = t.record(OomReserve, 49);
+    assert!(next.emit);
+    assert_eq!(next.suppressed_since_last, 5);
+    assert_eq!(t.snapshot().suppressed, 5);
+    let m = u64::MAX;
+    t.suppress(OomReserve as usize, m);
+    assert_eq!(t.snapshot().total, m);
+    let mut ring = security_audit::Ring::near_rollover();
+    let mut cr = security_audit_crashes::CrashRing::new();
+    for _ in 0..40 {
+        ring.push(m, m, security_audit::Category::SigreturnAbi,
+                  "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", i64::MIN);
+        cr.push(m, m, 255, i64::MIN, "SIGRETURN_REJECT", b"/bin/0xffff800000");
+    }
+    let mut tail = ring.tail();
+    tail.counts.fill(m);
+    tail.seq = m;
+    let json = security_report::render(
+        tail, &cr.tail(), false, false, [m; 8], (m,m,m,m,m,m),
+        security_report::AudioTelemetry {
+            present: false, codec: 255, dac_nid: 255, pin_nid: 255, dac_gain: 255, pin_gain: 255,
+            vol_knob_nid: 255, eapd_enabled: false, active_streams: u32::MAX, dma_bytes_written: m,
+        },
+        AllocFailSnapshot { total: m, suppressed: m, va_exhausted: m, vma_limit: m,
+            shm_table_full: m, oom_reserve: m, nofile_limit: m },
+    );
+    assert!((7400..8192).contains(&json.len()) && json.ends_with("\n  ]\n}\n"));
+    assert!(json.contains("\"NOFILE_LIMIT\":18446744073709551615"));
+    assert!(!json.contains("0xffff"));
+    std::fs::write("build/v10141_security.json", json).unwrap();
+}
+
+#[test]
+fn closed_connect_error_consumed_once_and_no_repeated_epollet_edge() {
+    use epoll_events::*;
+    let before = tcp_proto::closed_poll_mask(false, true, true, true);
+    let after = tcp_proto::closed_poll_mask(false, true, true, false);
+    assert_eq!(before, POLLERR | POLLOUT | POLLHUP | POLLIN | POLLRDHUP);
+    assert_eq!(after, before & !POLLERR);
+    assert_eq!(edge_report(before, 0, [1,1], [0,0]), before);
+    assert_eq!(edge_report(before, before, [1,1], [1,1]), 0);
+    assert_eq!(edge_report(after, before, [1,1], [1,1]), 0);
+    assert_eq!(tcp_proto::closed_poll_mask(false, false, false, false), POLLHUP);
+    assert_eq!(handle::MAX_HANDLES_PER_PROCESS, 4096);
+    assert!(MAX_VFS_HANDLES >= handle::MAX_HANDLES_PER_PROCESS);
 }

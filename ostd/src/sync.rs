@@ -277,3 +277,13 @@ impl<T, const IRQ: bool> Drop for SpinLockGuard<'_, T, IRQ> {
         }
     }
 }
+
+/// Cache reclaim and serial diagnostics must not run inside a masked
+/// exception path, even if the IRQ nesting counter is zero.
+pub fn can_run_diagnostics() -> bool {
+    if current_cpu_irq_depth() != 0 || current_cpu_spinlock_depth() != 0 { return false; }
+    #[cfg(target_arch = "x86_64")]
+    return crate::arch::x86_64::interrupts_enabled();
+    #[cfg(not(target_arch = "x86_64"))]
+    true
+}

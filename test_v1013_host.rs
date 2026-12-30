@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! FipSOs v10.14.0 Host Unit Tests:
+//! FipSOs v10.14.1 Host Unit Tests:
 //!   1. Intel HDA `OutputRing`: >1200 consecutive BDL wraparounds (~204 s sustained playback),
 //!      monotonic `delay_frames()`, LPIB backward-jitter rejection, missed full-wrap silence/drain,
 //!      underrun/pause/seek/resume recovery, and 1000 ms wedged-cursor stall detection.
@@ -99,6 +99,8 @@ pub mod arch {
 
 pub mod scheduler {
     pub fn wake_io_waiters() {
+        assert!(crate::tcp_client::TCP_REGISTRY.try_lock().is_some(),
+                "wake_io_waiters called with TCP_REGISTRY held");
         super::WAKES.set(super::WAKES.get() + 1);
     }
     pub fn has_pending_fatal_signal() -> bool {
@@ -495,7 +497,13 @@ fn tcp_keepalive_recycle_fin_and_rst_signal_eof_and_error() {
     assert_ne!(ev_rst & 0x0008, 0, "expected POLLERR on peer RST");
     assert_ne!(ev_rst & 0x0010, 0, "expected POLLHUP on peer RST");
     assert_eq!(tcp_io::recv_with_mode(id2, &mut buf, true), Err(-104)); // -ECONNRESET
+    assert_eq!(ev_rst & 0x001c, 0x001c); // OUT | ERR | HUP
+    let (consumed, epochs) = tcp_lifecycle::poll_readiness_cached(id2);
+    assert_eq!(consumed & 0x001c, 0x0014);
+    assert_eq!(tcp_lifecycle::poll_readiness_cached(id2), (consumed, epochs));
+    let before_close = WAKES.get();
     tcp_client::close_transport(id2);
+    assert_eq!(WAKES.get(), before_close + 1);
 }
 
 #[test]

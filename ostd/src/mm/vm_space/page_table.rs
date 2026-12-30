@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::mm::{frame::allocate_frame, phys_to_virt, PhysAddr, VirtAddr};
+use crate::mm::{frame::allocate_user_frame, phys_to_virt, PhysAddr, VirtAddr};
 use super::{PTE_PRESENT, PTE_PROT_NONE};
 
 struct Edit {
@@ -116,26 +116,35 @@ pub(super) unsafe fn map_user_4k_page_with_flags(
     // At most three new tables and one leaf. No allocation during rollback.
     edits.0.try_reserve(4).map_err(|_| "Sin memoria para registrar mapeo")?;
     let mut table_ptr = pml4_ptr;
-    for &idx in &indices {
+    for (depth, &idx) in indices.iter().enumerate() {
         // SAFETY: `table_ptr` points to a valid 4 KiB page table mapped via HHDM.
         let entry = unsafe { core::ptr::read_volatile(table_ptr.add(idx)) };
         if entry & (PTE_PRESENT | PTE_HUGE) == PTE_PRESENT | PTE_HUGE {
             return Err("No se puede reemplazar una pagina grande con una tabla");
         }
         let next_table_paddr = if (entry & PTE_PRESENT) == 0 {
-            let new_table = allocate_frame()
-                .ok_or("Sin marco fisico para tabla de paginas")?;
-            edits.0.push(Edit {
-                slot: unsafe { table_ptr.add(idx) },
-                previous: entry,
-                on_abort: new_table,
-                on_commit: 0,
-            });
-            // SAFETY: Writing intermediate PTE.
-            unsafe {
-                core::ptr::write_volatile(table_ptr.add(idx), new_table | INTERMEDIATE_FLAGS);
+            // Stage the entire missing suffix before publishing any table.
+            // A failed #PF cannot wait for an IPI with interrupts masked.
+            let mut tables = [0; 3];
+            for i in 0..indices.len() - depth {
+                let Some(table) = allocate_user_frame() else {
+                    for &unused in &tables[..i] {
+                        crate::mm::frame::deallocate_frame(unused);
+                    }
+                    return Err("Sin marco fisico para tabla de paginas");
+                };
+                tables[i] = table;
             }
-            new_table
+            for (i, &slot) in indices[depth..].iter().enumerate() {
+                let ptr = unsafe { table_ptr.add(slot) };
+                edits.0.push(Edit {
+                    slot: ptr, previous: if i == 0 { entry } else { 0 },
+                    on_abort: tables[i], on_commit: 0,
+                });
+                unsafe { AtomicU64::from_ptr(ptr) }.store(tables[i] | INTERMEDIATE_FLAGS, Ordering::Release);
+                table_ptr = phys_to_virt(tables[i]) as *mut u64;
+            }
+            break;
         } else {
             let updated = (entry | INTERMEDIATE_FLAGS) & !PTE_NX_BIT;
             // SAFETY: Ensuring intermediate PTE has USER_ACCESSIBLE and WRITABLE set.

@@ -1,5 +1,7 @@
 pub mod dma;
 pub mod frame;
+mod frame_policy;
+pub use frame_policy::{dynamic_grow_allowed, kernel_frame_reserve};
 pub mod heap;
 pub mod vm_space;
 

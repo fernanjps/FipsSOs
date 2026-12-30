@@ -77,7 +77,8 @@ pub fn protect_user_segment(
 
     // Single brief VMA lock: detect overlapping `VmaKind::AnonPrivate` ranges that may contain
     // unmaterialized demand-zero or lazy `PROT_NONE` holes.
-    let (has_anon_vma, sparse_anon_ranges) = with_active_vm_space(|space| {
+    let sparse_anon_ranges = with_active_vm_space(|space| {
+        space.regions.try_reserve(2).map_err(|_| "Sin memoria para dividir VMA")?;
         let idx = space
             .regions
             .partition_point(|r| r.end_vaddr() <= page_aligned_start);
@@ -87,15 +88,19 @@ pub fn protect_user_segment(
                 break;
             }
             if r.kind == super::VmaKind::AnonPrivate && !r.executable {
+                ranges.try_reserve(1).map_err(|_| "Sin memoria para rangos anonimos")?;
                 ranges.push((r.start_vaddr, r.end_vaddr()));
             }
         }
-        (!ranges.is_empty(), ranges)
-    });
+        Ok::<_, &'static str>(ranges)
+    })?;
+    let sparse_rx = executable && !sparse_anon_ranges.is_empty();
+    let mut before_barrier = Vec::new();
 
     // Only materialize unmapped `AnonPrivate` holes when upgrading to executable (`RX`);
     // `PROT_NONE <-> R/RW` stays sparse and faults frames on first demand access (`v10.14.0`).
-    if executable && has_anon_vma {
+    if sparse_rx {
+        before_barrier.try_reserve_exact(num_pages).map_err(|_| "Sin memoria para la barrera W^X")?;
         super::remap::materialize_lazy_anon_pages(
             page_aligned_start,
             num_pages,
@@ -110,12 +115,18 @@ pub fn protect_user_segment(
     let mut cow_oom = false;
     let mut any_changed = false;
     let mut any_downgrade = false;
-    let mut any_two_phase = false;
+    let mut any_two_phase = sparse_rx;
     let mut deferred_phase2 = false;
-    let mut before_barrier = Vec::new();
+    let mut last_cow = None;
     let flush_each = num_pages <= 32;
 
-    let check_res: Result<(), &'static str> = {
+    // Faults do not take the syscall VM mutex. Publish permissions and the
+    // VMA together, even when every page is a hole and no PTE changes.
+    let publish = |space: &mut super::ProcessVmSpace| {
+        space.protect_regions(page_aligned_start, total_aligned_bytes,
+                              effective_readable, writable, executable);
+    };
+    let check_res: Result<(), &'static str> = with_active_vm_space(|space| {
         let _pages = COW_PAGE_LOCK.lock();
         let mut res = Ok(());
         let mut addr = page_aligned_start;
@@ -171,6 +182,11 @@ pub fn protect_user_segment(
                     Some(cow_fault::CowChange::Replaced(old_frame)) => {
                         if flush_each {
                             tlb::flush_local_page(waddr);
+                        }
+                        if replaced_cow_frames.try_reserve(1).is_err() {
+                            last_cow = Some(old_frame);
+                            cow_oom = true;
+                            break;
                         }
                         replaced_cow_frames.push(old_frame);
                         any_downgrade = true;
@@ -240,12 +256,13 @@ pub fn protect_user_segment(
                 );
             }
         }
+        if res.is_ok() && !cow_oom && !deferred_phase2 { publish(space); }
         res
-    };
+    });
 
     if cow_oom {
         let acked = tlb::shootdown_tlb(cr3, page_aligned_start, num_pages);
-        for old_frame in replaced_cow_frames {
+        for old_frame in replaced_cow_frames.into_iter().chain(last_cow) {
             cow_fault::retire_cow_frame(old_frame, acked);
         }
         return Err("Sin marcos fisicos al romper CoW en protect_user_segment");
@@ -254,15 +271,6 @@ pub fn protect_user_segment(
 
     if !any_changed {
         MPROTECT_NOOP.fetch_add(1, Ordering::Relaxed);
-        with_active_vm_space(|space| {
-            space.protect_regions(
-                page_aligned_start,
-                total_aligned_bytes,
-                effective_readable,
-                writable,
-                executable,
-            );
-        });
         return Ok(());
     }
 
@@ -275,7 +283,7 @@ pub fn protect_user_segment(
         }
         // Never hold the IRQ-masking page lock across an IPI wait. Revalidate
         // every leaf before promoting any of them, or undo our own edits only.
-        let committed = {
+        let committed = with_active_vm_space(|space| {
             let _pages = COW_PAGE_LOCK.lock();
             let address = |i: usize| page_aligned_start + (i * PAGE_SIZE) as u64;
             let ok = before_barrier.len() == num_pages && can_commit(&before_barrier, ack1, |i| {
@@ -296,8 +304,9 @@ pub fn protect_user_segment(
                     }
                 }
             }
+            if ok { publish(space); }
             ok
-        };
+        });
         if !committed {
             tlb::flush_local_range(page_aligned_start, num_pages);
             return Err(if ack1 { "Cambio concurrente en fase 2 W^X" } else { "Sin ACK SMP en fase 1 W^X" });
@@ -305,15 +314,6 @@ pub fn protect_user_segment(
         if !flush_each {
             tlb::flush_local_range(page_aligned_start, num_pages);
         }
-        with_active_vm_space(|space| {
-            space.protect_regions(
-                page_aligned_start,
-                total_aligned_bytes,
-                effective_readable,
-                writable,
-                executable,
-            );
-        });
         return Ok(());
     }
 
@@ -344,15 +344,6 @@ pub fn protect_user_segment(
     for old_frame in replaced_cow_frames {
         cow_fault::retire_cow_frame(old_frame, acked);
     }
-    with_active_vm_space(|space| {
-        space.protect_regions(
-            page_aligned_start,
-            total_aligned_bytes,
-            effective_readable,
-            writable,
-            executable,
-        );
-    });
     if !acked {
         return Err("Sin ACK SMP al proteger el rango");
     }

@@ -14,6 +14,7 @@ use super::{
 };
 use crate::sync::SpinLock;
 
+mod anon_policy;
 pub mod brk;
 pub mod cloning;
 pub mod cow_fault;

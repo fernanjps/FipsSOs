@@ -141,7 +141,7 @@ pub fn sys_mmap(
     }
 
     let file_node = if anonymous {
-        if !is_prot_none {
+        if !is_prot_none || shared {
             let add_pages = len.div_ceil(4096);
             let eager = shared || (prot & PROT_EXEC) != 0;
             let watermark = if eager {

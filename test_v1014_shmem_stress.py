@@ -1,4 +1,4 @@
-"""FipSOs v10.14.0 Real QEMU SMP HD Shmem + SCM_RIGHTS + madvise Stress Suite (Live RO, -smp 4).
+"""FipSOs v10.14.1 Real QEMU SMP HD Shmem + SCM_RIGHTS + madvise Stress Suite (Live RO, -smp 4).
 
 Launches 3 concurrent Ring 3 processes (Broker/Parent + WebRender/Content + Media/YCbCr Decoder)
 executing 2,100+ cycles of 512 KiB - 2 MiB memfd_create and /dev/shm IPC shared buffers
@@ -25,11 +25,16 @@ from test_v106_baremetal_readiness import (
     usb,
 )
 
-SERIAL = "build/v1014_shmem_stress_serial.log"
+SERIAL = "build/v10141_shmem_stress_serial.log"
 
 STRESS_C = r"""
 #define _GNU_SOURCE
 #include <errno.h>
+#include <linux/futex.h>
+#include <sys/resource.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -323,7 +328,88 @@ static int verify_statfs_and_madvise_reclaim(long *out_reclaimed_kib) {
     return 0;
 }
 
+#define CHECK(expr) do { if (!(expr)) { \
+    printf("VM_EDGE_FAIL line=%d errno=%d %s\n", __LINE__, errno, #expr); \
+    fflush(stdout); return 1; } } while (0)
+
+static atomic_int ready;
+static volatile unsigned char *arena;
+static void *touch(void *arg) {
+    uintptr_t index = (uintptr_t)arg;
+    atomic_fetch_add(&ready, 1);
+    while (atomic_load(&ready) != 2) sched_yield();
+    for (int i = 0; i < 64; ++i) arena[i * 4096 + index] = (unsigned char)(index + 41);
+    return NULL;
+}
+
+static int vm_edges(void) {
+    const size_t pg = 4096;
+    unsigned char *base = mmap(NULL, 68 * pg, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(base != MAP_FAILED);
+    arena = base;
+    pthread_t worker;
+    CHECK(!pthread_create(&worker, NULL, touch, (void *)1));
+    touch(NULL);
+    CHECK(!pthread_join(worker, NULL));
+    for (int i = 0; i < 64; ++i)
+        CHECK(arena[i * pg] == 41 && arena[i * pg + 1] == 42);
+    CHECK(syscall(SYS_futex, base + 64 * pg, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0) == 0);
+    CHECK(syscall(SYS_futex, base + 65 * pg, FUTEX_WAIT_PRIVATE, 1, NULL, NULL, 0) == -1
+          && errno == EAGAIN);
+    pid_t kid = fork();
+    CHECK(kid >= 0);
+    if (kid == 0) {
+        if (base[0] != 41 || madvise(base, pg, MADV_DONTNEED) || base[0] || base[66 * pg]) _exit(2);
+        base[66 * pg] = 37;
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(base[0] == 41);
+    CHECK(!mprotect(base + 66 * pg, pg, PROT_NONE));
+    CHECK(!mprotect(base + 66 * pg, pg, PROT_READ | PROT_EXEC));
+    CHECK(!mprotect(base + 67 * pg, pg, PROT_READ | PROT_EXEC));
+    CHECK(!base[66 * pg] && !base[67 * pg]);
+    CHECK(!mprotect(base, pg, PROT_READ | PROT_EXEC));
+    CHECK(!madvise(base, pg, MADV_DONTNEED) && base[0] == 41);
+    CHECK(!munmap(base + 2 * pg, pg));
+    CHECK(madvise(base + pg, 3 * pg, MADV_FREE) == -1 && errno == ENOMEM);
+    CHECK(base[pg] == 41 && base[3 * pg] == 41);
+    CHECK(!munmap(base, 68 * pg));
+
+    for (int kind = 0; kind < 2; ++kind) {
+        int fd = kind ? open("/dev/shm/edge", O_CREAT | O_RDWR | O_TRUNC, 0600)
+                      : (int)syscall(SYS_memfd_create, "edge", 0);
+        CHECK(fd >= 0 && !ftruncate(fd, 2 * pg));
+        unsigned char *shared = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        CHECK(shared != MAP_FAILED);
+        shared[1] = 11;
+        shared[pg + 7] = 13;
+        unsigned char *priv = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        CHECK(priv != MAP_FAILED);
+        priv[1] = 21;
+        CHECK(!madvise(priv, 2 * pg, MADV_DONTNEED) && priv[1] == 21);
+        CHECK(!madvise(shared, 2 * pg, MADV_FREE) && shared[1] == 11);
+        CHECK(!ftruncate(fd, 31) && !ftruncate(fd, 2 * pg));
+        CHECK(shared[1] == 11 && shared[pg + 7] == 0);
+        CHECK(pwrite(fd, "Z", 1, pg + 7) == 1 && shared[pg + 7] == 'Z');
+        CHECK(!munmap(priv, 2 * pg) && !munmap(shared, 2 * pg) && !close(fd));
+        if (kind) CHECK(!unlink("/dev/shm/edge"));
+    }
+    struct rlimit rl;
+    CHECK(!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur == 4096 && rl.rlim_max == 4096);
+    static struct pollfd fds[4097];
+    for (int i = 0; i < 4097; i++) fds[i].fd = -1;
+    CHECK(poll(fds, 4096, 0) == 0);
+    CHECK(poll(fds, 4097, 0) == -1 && errno == EINVAL);
+    puts("SMP_VM_EDGES_OK");
+    fflush(stdout);
+    return 0;
+}
+
 int main(void) {
+    if (vm_edges()) return 1;
     long reclaimed_kib = 0;
     if (verify_statfs_and_madvise_reclaim(&reclaimed_kib) != 0) return 1;
 
@@ -428,13 +514,14 @@ int main(void) {
 def exercise(q):
     assert base.wait_for_serial("fipsos:/#", timeout=90)[0]
     assert "BOOT_MODE=LIVE" in base.read_serial()
-    cli.run_cli_cmd(q, "uname -a", "10.14.0-FipSOs")
+    cli.run_cli_cmd(q, "uname -a", "10.14.1-FipSOs")
     assert len(re.findall(r"processor\s*:", cli.run_cli_cmd(q, "cat /proc/cpuinfo"))) == 4
     assert_quarantine_zero(q, "boot")
 
     start_used = cli.parse_used_frames(q)
     log = cli.run_cli_cmd(q, "/mnt/ext2/livecheck", "SHMEM_STRESS_OK", timeout=240.0)
     for marker in (
+        "SMP_VM_EDGES_OK",
         "MADVISE_DEMAND_ZERO_OK",
         "PRODUCER_0_OK",
         "PRODUCER_1_OK",
@@ -463,19 +550,19 @@ def exercise(q):
     print(f"[PASS] fips_sec_audit alloc_fail=0, UsedFr={start_used}->{end_used} (delta=+0), QuarantinedFr=0, TlbTimeouts=0")
 
 
-def main():
+def run_guest(source, serial, check, ram="512M"):
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         sata, nvme = tmp / "sata.img", tmp / "nvme.img"
         for disk in (sata, nvme):
             usb.create_fat32_usb_image(disk, b"live-ro-shmem\n")
-        add_linux_partition(nvme, tmp, "internal", STRESS_C)
+        add_linux_partition(nvme, tmp, "internal", source)
         hashes = {p: digest(p) for p in (sata, nvme)}
         port = usb.pick_free_port()
         cmd = [
-            "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-smp", "4", "-m", "512M",
+            "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-smp", "4", "-m", ram,
             "-display", "none", "-no-reboot", "-boot", "d", "-cdrom", base.ISO_PATH,
-            "-serial", "file:" + SERIAL, "-qmp", f"tcp:127.0.0.1:{port},server,nowait",
+            "-serial", "file:" + serial, "-qmp", f"tcp:127.0.0.1:{port},server,nowait",
             "-nic", "none",
             "-drive", f"id=a,file={sata},format=raw,if=none",
             "-device", "ide-hd,drive=a,bus=ide.0",
@@ -483,11 +570,15 @@ def main():
             "-device", "nvme,serial=shmemstress,drive=b",
         ]
         try:
-            boot(cmd, port, SERIAL, exercise)
+            boot(cmd, port, serial, check)
         finally:
             for path, sha in hashes.items():
                 assert digest(path) == sha, path
                 print("[PASS] SHA-256 unchanged", path.name, sha)
+
+
+def main():
+    run_guest(STRESS_C, SERIAL, exercise)
 
 
 if __name__ == "__main__":

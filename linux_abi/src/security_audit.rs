@@ -139,6 +139,9 @@ pub(crate) fn from_kernel(event: ostd::audit::Event, code: i64) {
         SanitizedContext => (SigreturnAbi, "SANITIZED"),
         UserNx => (MemoryAbi, "NX"),
         UserWrite => (MemoryAbi, "READ_ONLY"),
+        DemandZeroOom => return crate::alloc_telemetry::record_alloc_failure(
+            "demand_zero", crate::alloc_telemetry::AllocFailCause::OomReserve, -12, 4096,
+        ),
         UserPageFault => (MemoryAbi, "PAGE_FAULT"),
         LiveRoBlock => (Isolation, "LIVE_RO"),
         RuleDrop => (Firewall, "RULE_DROP"),

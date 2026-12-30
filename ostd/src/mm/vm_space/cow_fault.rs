@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::super::{
-    frame::{allocate_frame, deallocate_frame, frame_refcount},
+    frame::{allocate_user_frame, deallocate_frame, frame_refcount},
     phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE,
 };
 use super::{
@@ -146,7 +146,7 @@ fn resolve_cow_page_locked(cr3: PhysAddr, page_vaddr: VirtAddr) -> Option<CowCha
             COW_PROMOTIONS.fetch_add(1, Ordering::Relaxed);
             Some(CowChange::Promoted)
         } else {
-            let new_frame = allocate_frame()?;
+            let new_frame = allocate_user_frame()?;
             if !charge_active_pages(1) {
                 deallocate_frame(new_frame);
                 return None;
@@ -198,7 +198,7 @@ pub(super) fn break_private_cow_for_mprotect_locked(
             }
             return Some(CowChange::Unchanged);
         }
-        let new_frame = allocate_frame()?;
+        let new_frame = allocate_user_frame()?;
         if !charge_active_pages(1) {
             deallocate_frame(new_frame);
             return None;
@@ -429,6 +429,7 @@ pub fn ensure_writable_user_range(user_vaddr: VirtAddr, len: usize) -> Result<()
     let cr3 = active_cr3();
     let mut touched_start = None;
     let mut replaced = alloc::vec::Vec::new();
+    let mut last = None;
     let mut failed = false;
 
     let mut p = start_page;
@@ -442,6 +443,11 @@ pub fn ensure_writable_user_range(user_vaddr: VirtAddr, len: usize) -> Result<()
                 }
                 Some(CowChange::Replaced(frame)) => {
                     touched_start.get_or_insert(p);
+                    if replaced.try_reserve(1).is_err() {
+                        last = Some(frame);
+                        failed = true;
+                        break;
+                    }
                     replaced.push(frame);
                     false
                 }
@@ -460,10 +466,10 @@ pub fn ensure_writable_user_range(user_vaddr: VirtAddr, len: usize) -> Result<()
         p += PAGE_SIZE as u64;
     }
 
-    if !replaced.is_empty() {
+    if !replaced.is_empty() || last.is_some() {
         if let Some(start) = touched_start {
             let acked = tlb::shootdown_tlb(cr3, start, ((end_page - start) as usize) / PAGE_SIZE);
-            for frame in replaced {
+            for frame in replaced.into_iter().chain(last) {
                 retire_cow_frame(frame, acked);
             }
         }

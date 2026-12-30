@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::{
-    frame::{allocate_frame, deallocate_frame, frame_refcount},
+    frame::{allocate_user_frame, deallocate_frame, frame_refcount},
     phys_to_virt, DmaBuffer, VirtAddr, PAGE_SIZE,
 };
 use super::{
@@ -168,7 +168,7 @@ fn map_user_pages_with_preserve(
                         if preserve_existing && frame_refcount(existing_paddr) == 1 {
                             (existing_paddr, true)
                         } else {
-                            let p = allocate_frame()
+                            let p = allocate_user_frame()
                                 .ok_or("Sin marcos fisicos para mapear segmento de usuario")?;
                             if preserve_existing {
                                 unsafe {
@@ -183,7 +183,7 @@ fn map_user_pages_with_preserve(
                         }
                     }
                     None => {
-                        let p = allocate_frame()
+                        let p = allocate_user_frame()
                             .ok_or("Sin marcos fisicos para mapear segmento de usuario")?;
                         (p, false)
                     }
@@ -376,7 +376,9 @@ fn unmap_user_pages_inner(
     let flush_each = num_pages <= 32;
 
     with_active_vm_space(|space| {
+        space.regions.try_reserve(1).map_err(|_| "Sin memoria para dividir VMA")?;
         let _pages = super::COW_PAGE_LOCK.lock();
+        let mut slots = Vec::new();
         let mut page_vaddr = page_aligned_start;
         while page_vaddr < page_aligned_end {
             let pml4_idx = ((page_vaddr >> 39) & 0x1FF) as usize;
@@ -407,27 +409,31 @@ fn unmap_user_pages_inner(
             let pt_end = ((page_vaddr & !(SPAN_PD - 1)) + SPAN_PD).min(page_aligned_end);
             while page_vaddr < pt_end {
                 let pt_idx = ((page_vaddr >> 12) & 0x1FF) as usize;
-                let pt_entry = unsafe { AtomicU64::from_ptr(pt_ptr.add(pt_idx)) }
-                    .swap(0, Ordering::AcqRel);
-                if (pt_entry & (PTE_PRESENT | PTE_PROT_NONE)) != 0 {
-                    if (pt_entry & super::PTE_DIRTY) != 0 {
-                        if let Some(dirty) = dirty.as_mut() {
-                            dirty.push(page_vaddr);
-                        }
-                    }
-                    let leaf_frame = pt_entry & PTE_ADDR_MASK;
-                    if flush_each {
-                        tlb::flush_local_page(page_vaddr);
-                    }
-                    if leaf_frame != 0 && (pt_entry & PTE_MMIO) == 0 {
-                        frames_to_free.push(leaf_frame);
-                    }
+                let slot = unsafe { AtomicU64::from_ptr(pt_ptr.add(pt_idx)) };
+                if slot.load(Ordering::Acquire) & (PTE_PRESENT | PTE_PROT_NONE) != 0 {
+                    slots.try_reserve(1).map_err(|_| "Sin memoria para munmap")?;
+                    slots.push((slot, page_vaddr));
                 }
                 page_vaddr += PAGE_SIZE as u64;
             }
         }
+        // No fallible allocations after detaching the first resident leaf.
+        frames_to_free.try_reserve_exact(slots.len()).map_err(|_| "Sin memoria para munmap")?;
+        if let Some(dirty) = dirty.as_mut() {
+            dirty.try_reserve(slots.len()).map_err(|_| "Sin memoria para paginas sucias")?;
+        }
+        for (slot, va) in slots {
+            let entry = slot.swap(0, Ordering::AcqRel);
+            if entry & super::PTE_DIRTY != 0 {
+                if let Some(dirty) = dirty.as_mut() { dirty.push(va); }
+            }
+            if flush_each { tlb::flush_local_page(va); }
+            let frame = entry & PTE_ADDR_MASK;
+            if frame != 0 && entry & PTE_MMIO == 0 { frames_to_free.push(frame); }
+        }
         space.unmap_regions(page_aligned_start, total_aligned_bytes);
-    });
+        Ok::<_, &'static str>(())
+    })?;
 
     let acked = tlb::shootdown_tlb(cr3 & PTE_ADDR_MASK, page_aligned_start, num_pages);
     for frame in frames_to_free {

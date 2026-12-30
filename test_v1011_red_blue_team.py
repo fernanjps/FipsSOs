@@ -1,4 +1,4 @@
-"""FipSOs v10.14.0 Red Team / Blue Team E2E Suite (QEMU SMP -smp 4, PROFILE=release, Live RO).
+"""FipSOs v10.14.1 Red Team / Blue Team E2E Suite (QEMU SMP -smp 4, PROFILE=release, Live RO).
 Attacks all 5 surfaces (A-E) without softening any vector, verifies Blue Team telemetry &
 /bin/fips_sec_audit, QMP 0-byte internal writes, unchanged SATA/NVMe SHA-256, and UsedFr delta = +0.
 """
@@ -125,7 +125,7 @@ def run_suite(q, ports):
     boot = base.read_serial()
     assert "BOOT_MODE=LIVE" in boot, "Expected Live RO boot mode"
 
-    v73.run_cli_cmd(q, "uname -a", "10.14.0-FipSOs")
+    v73.run_cli_cmd(q, "uname -a", "10.14.1-FipSOs")
     cpus = v73.run_cli_cmd(q, "cat /proc/cpuinfo")
     assert re.findall(r"processor\s*:\s*(\d+)", cpus) == ["0", "1", "2", "3"]
     mounts = v73.run_cli_cmd(q, "cat /proc/mounts")
@@ -326,7 +326,7 @@ def main():
         assert nvme_sha_after == nvme_sha_before, (nvme_sha_before, nvme_sha_after)
         print(f"[PASS] SHA-256 unchanged: SATA={sata_sha_after[:16]}... NVMe={nvme_sha_after[:16]}...")
 
-    print("=== FipSOs v10.14.0 RED TEAM / BLUE TEAM SUITE PASSED ===")
+    print("=== FipSOs v10.14.1 RED TEAM / BLUE TEAM SUITE PASSED ===")
 
 
 if __name__ == "__main__":

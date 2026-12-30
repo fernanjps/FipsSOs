@@ -60,6 +60,25 @@ static long long json_u64(const char *json, const char *key, long long def_val) 
     return !errno && end != p ? v : def_val;
 }
 
+/* Allocation counters are saturating u64. Reject overflow or a field
+ * outside this object instead of silently displaying a zero. */
+static int allocation_count(const char *obj, const char *key, unsigned long long *out) {
+    const char *limit = obj ? strchr(obj, '}') : NULL;
+    const char *p = limit ? strstr(obj, key) : NULL;
+    if (!p || p >= limit) return 0;
+    p += strlen(key);
+    while (p < limit && (*p == ' ' || *p == '\t')) ++p;
+    if (p >= limit || *p++ != ':') return 0;
+    while (p < limit && (*p == ' ' || *p == '\t')) ++p;
+    if (p >= limit || *p < '0' || *p > '9') return 0;
+    errno = 0;
+    char *end;
+    unsigned long long value = strtoull(p, &end, 10);
+    if (errno || end > limit || (*end != ',' && *end != '}')) return 0;
+    *out = value;
+    return 1;
+}
+
 static int json_bool(const char *json, const char *key, int def_val) {
     const char *p = strstr(json, key);
     if (!p) return def_val;
@@ -206,12 +225,17 @@ int main(int argc, char **argv) {
     long long crash_total = crash_sec ? json_u64(crash_sec, "\"total\"", 0) : 0;
 
     const char *af_sec = strstr(sec, "\"alloc_fail\"");
-    long long af_total  = af_sec ? json_u64(af_sec, "\"total\"", 0) : 0;
-    long long af_va     = af_sec ? json_u64(af_sec, "\"VA_EXHAUSTED\"", 0) : 0;
-    long long af_vma    = af_sec ? json_u64(af_sec, "\"VMA_LIMIT\"", 0) : 0;
-    long long af_shm    = af_sec ? json_u64(af_sec, "\"SHM_TABLE_FULL\"", 0) : 0;
-    long long af_oom    = af_sec ? json_u64(af_sec, "\"OOM_RESERVE\"", 0) : 0;
-    long long af_nofile = af_sec ? json_u64(af_sec, "\"NOFILE_LIMIT\"", 0) : 0;
+    unsigned long long af_total, af_va, af_vma, af_shm, af_oom, af_nofile, af_suppressed;
+    if (!allocation_count(af_sec, "\"total\"", &af_total)
+        || !allocation_count(af_sec, "\"suppressed\"", &af_suppressed)
+        || !allocation_count(af_sec, "\"VA_EXHAUSTED\"", &af_va)
+        || !allocation_count(af_sec, "\"VMA_LIMIT\"", &af_vma)
+        || !allocation_count(af_sec, "\"SHM_TABLE_FULL\"", &af_shm)
+        || !allocation_count(af_sec, "\"OOM_RESERVE\"", &af_oom)
+        || !allocation_count(af_sec, "\"NOFILE_LIMIT\"", &af_nofile)) {
+        fprintf(stderr, "fips_sec_audit: incomplete allocation counters\n");
+        return 1;
+    }
 
     AuditMemory memory;
     if (!parse_memory(meminfo, &memory)) {
@@ -235,8 +259,8 @@ int main(int argc, char **argv) {
            seq, c_sec, c_sig, c_iso, c_mem, c_fw);
     printf("  Memory / TLB   : UsedFr=%lld FreeKiB=%lld QuarantinedFr=%lld TlbTimeouts=%lld Shootdowns=%lld\n",
            used_fr, memory.free_kib, memory.quarantined, memory.timeouts, memory.shootdowns);
-    printf("  Alloc Failures : total=%lld (VA=%lld VMA=%lld SHM_TBL=%lld OOM=%lld NOFILE=%lld)\n",
-           af_total, af_va, af_vma, af_shm, af_oom, af_nofile);
+    printf("  Alloc Failures : total=%llu (VA=%llu VMA=%llu SHM_TBL=%llu OOM=%llu NOFILE=%llu) suppressed=%llu\n",
+           af_total, af_va, af_vma, af_shm, af_oom, af_nofile, af_suppressed);
     printf("  User Crashes   : total=%lld (SIGSEGV/SIGBUS/SIGILL/SIGSYS/SIGKILL/SIGFPE/SIGABRT)\n",
            crash_total);
     printf("  ID   TICK     PID    SIG  NAME             CAUSE             CODE\n");

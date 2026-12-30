@@ -386,6 +386,17 @@ pub(crate) fn init(memory_map: &[&Entry]) {
     with_allocator(|alloc| alloc.init_from_memory_map(memory_map));
 }
 
+/// Test and consume under the same IRQ-safe allocator lock. A stats
+/// snapshot alone lets simultaneous faults/grows consume the safety floor.
+pub(crate) fn allocate_user_frame() -> Option<PhysAddr> {
+    with_allocator(|alloc| {
+        if !super::dynamic_grow_allowed(alloc.total_usable_frames, alloc.free_frames, 1) {
+            return None;
+        }
+        alloc.allocate_contiguous(1)
+    })
+}
+
 /// Allocates a single zeroed 4 KiB physical frame.
 pub(crate) fn allocate_frame() -> Option<PhysAddr> {
     allocate_contiguous_frames(1)

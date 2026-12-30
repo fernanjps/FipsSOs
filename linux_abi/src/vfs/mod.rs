@@ -256,7 +256,7 @@ impl CapabilityVfs {
 
         // Support Linux MAP_ANONYMOUS (+ MAP_SHARED, MAP_FIXED/NOREPLACE, and lazy zero-frame PROT_NONE).
         if (flags & MAP_ANONYMOUS) != 0 {
-            let map_res = if !readable && !writable && !executable {
+            let map_res = if !is_shared && !readable && !writable && !executable {
                 reserve_user_prot_none_at(target_vaddr, len)
             } else if is_shared {
                 map_shared_anonymous_user_memory_at(target_vaddr, len, writable, executable)
@@ -272,6 +272,12 @@ impl CapabilityVfs {
                 );
                 -12i64
             })?;
+            if is_shared && !readable && !writable && !executable
+                && ostd::mm::protect_user_segment(mapped_addr, len, false, false, false).is_err()
+            {
+                let _ = ostd::mm::unmap_user_pages(mapped_addr, len);
+                return Err(-12);
+            }
             if crate::syscall::SYSCALL_TRACE_VERBOSE {
                 ostd::early_println!(
                     "[linux_abi::vfs] sys_mmap(MAP_ANONYMOUS, addr={:#x}, len={}, prot={:#x}, flags={:#x}) -> UserVirt={:#x}",
@@ -302,7 +308,7 @@ impl CapabilityVfs {
         // fallback. Keep any direct callers on the same immutable CoW path.
         if is_private && !node.is_device {
             if !readable && !writable && !executable {
-                return reserve_user_prot_none_at(target_vaddr, len).map_err(|_| -12i64);
+                return ostd::mm::vm_space::reserve_file_prot_none_at(target_vaddr, len).map_err(|_| -12i64);
             }
             return page_cache::map_file_private_locked(target_vaddr, len, writable, executable, &node, offset).map(|(va, _)| va);
         }
