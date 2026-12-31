@@ -4,54 +4,32 @@
 void print_banner(void) {
     static const char banner_msg[] =
         "\n\033[1;36m======================================================================\033[0m\n"
-        "\033[1;32m  FipSOs v10.17.1 Framekernel (x86_64 SMP | Wayland Compositor | Direct FAT32 | CoW DiskFS | Cgroups | /proc)\033[0m\n"
+        "\033[1;32m  FipSOs v10.18.0 Framekernel (x86_64 SMP | Wayland Compositor | fips_pkg | POSIX Shell | /proc)\033[0m\n"
         "\033[1;33m  Polyglot Kernel: ASM + C11 + Rust + C++20 | System V ABI | Modular Shell\033[0m\n"
         "\033[1;35m  Boot: UEFI/BIOS Hybrid Bare-Metal Ready\033[0m\n"
         "\033[1;36m======================================================================\033[0m\n"
-        "Type '\033[1;37mhelp\033[0m' for available commands, '\033[1;37mls\033[0m' to list files, or '\033[1;37mgui\033[0m' for Desktop.\n\n";
+        "Type '\033[1;37mhelp\033[0m' for available commands, '\033[1;37mfips_pkg\033[0m' for apps, or '\033[1;37mgui\033[0m' for Desktop.\n\n";
     if (write(1, banner_msg, sizeof(banner_msg) - 1) < 0) {}
 }
 
 void cmd_help(void) {
     static const char help_msg[] =
-        "\n\033[1;32mFipSOs Shell - Comandos Disponibles:\033[0m\n"
-        "  \033[1;37mhelp\033[0m               - Muestra esta lista de ayuda\n"
-        "  \033[1;37mpwd\033[0m                - Muestra el directorio de trabajo actual (CWD)\n"
-        "  \033[1;37mcd <dir>\033[0m           - Cambia de directorio\n"
-        "  \033[1;37mls [dir]\033[0m           - Lista el contenido del directorio con tipos y tamanos\n"
-        "  \033[1;37mcat <file>\033[0m         - Muestra el contenido de un archivo de texto\n"
-        "  \033[1;37mecho [text] [> f]\033[0m  - Imprime texto o redirige a un archivo nuevo/existente\n"
-        "  \033[1;37mtouch <file>\033[0m       - Crea un archivo vacio en el VFS o en /disk/ (SATA)\n"
-        "  \033[1;37mmkdir <dir>\033[0m        - Crea un nuevo directorio en el VFS o en /disk/\n"
-        "  \033[1;37mrmdir <dir>\033[0m        - Elimina un subdirectorio vacio de /disk/ o VFS\n"
-        "  \033[1;37mrm <file>\033[0m          - Elimina un archivo del VFS y de SATA AHCI\n"
-        "  \033[1;37muname [-a]\033[0m         - Informacion del sistema operativo y arquitectura\n"
-        "  \033[1;37mlsblk\033[0m              - Lista discos AHCI SATA y PCIe NVMe (/proc/partitions)\n"
-        "  \033[1;37mnproc\033[0m              - Muestra el numero de procesadores/nucleos activos (SMP)\n"
-        "  \033[1;37mps\033[0m                 - Lista procesos y tareas del planificador\n"
-        "  \033[1;37mfree / mem / sensors\033[0m - Telemetria de memoria, temperatura, NVMe y hardware\n"
-        "  \033[1;37mai [--guard ...]\033[0m   - Motor IA SSE2 (/bin/fips_ai)\n"
-        "  \033[1;37mdocker <cmd>\033[0m       - Contenedores Kernel (images, run, ps, inspect, rm)\n"
-        "  \033[1;37mclear\033[0m              - Limpia la pantalla de la consola\n"
-        "  \033[1;37medit / kilo <file>\033[0m - Editor de texto modal a pantalla completa en C\n"
-        "  \033[1;37mlua [script.lua]\033[0m   - Interprete nativo Lua 5.4 (REPL o archivo)\n"
-        "  \033[1;37mtcc <src.c> -o bin\033[0m - Compilador C11 nativo (TinyCC -> ELF64 estatico)\n"
-        "  \033[1;37mgui\033[0m                - Lanza el Compositor de Escritorio C++20\n"
-        "  \033[1;37mbusybox [applet] [args]\033[0m - Binario multi-call BusyBox v1.35.0 estatico\n"
-        "  \033[1;37mcmd1 | cmd2\033[0m        - Soporte de tuberias (pipes) con redireccion POSIX\n"
-        "  \033[1;37mcapp\033[0m               - Ejecuta la aplicacion de prueba C standard (/bin/c_std_app.elf)\n"
-        "  \033[1;37msimd / npu\033[0m         - Motor NPU Zero-Copy (/bin/npu_infer.elf)\n"
-        "  \033[1;37mfault\033[0m              - Prueba de supervivencia ante #PF en Anillo 3 (/bin/fault_test.elf)\n"
-        "  \033[1;37mfips_sec_audit\033[0m     - Auditoria Blue Team (Live RO, W^X, Firewall, seccomp y crashes)\n"
-        "  \033[1;37mwebpanel <cmd>\033[0m     - Panel Web Hibrido OPNsense (start [port] | stop | status | token)\n"
-        "  \033[1;37mnet / ping\033[0m         - Envia ping ARP/ICMP a la puerta de enlace PCIe e1000\n"
-        "  \033[1;37mwget [path]\033[0m        - Descarga paquete HTTP por DMA y lo guarda en VFS\n"
-        "  \033[1;37mcurl <url>\033[0m         - Descarga URL y la persiste en disco SATA AHCI\n"
-        "  \033[1;37mpkg <url>\033[0m          - Gestor de paquetes: descarga a /disk/bin y registra binario\n"
-        "  \033[1;37mringtest\033[0m            - Prueba de canal IPC Zero-Syscall sobre /dev/shm/io_ring\n"
-        "  \033[1;37msync\033[0m               - Persiste una nota con timestamp en sectores LBA de SATA\n"
-        "  \033[1;37mpoweroff, shutdown\033[0m - Apagado seguro ACPI S5 del equipo\n"
-        "  \033[1;37mreboot\033[0m             - Reinicio por hardware de la CPU\n"
-        "  \033[1;37mexit\033[0m               - Sale del shell interactivo\n\n";
+        "\n\033[1;32mFipSOs Shell v10.18.0 - Comandos Disponibles:\033[0m\n"
+        "  \033[1;37mhelp / clear / exit\033[0m  - Ayuda, limpiar consola o salir\n"
+        "  \033[1;37mpwd / cd / ls / cat\033[0m  - Navegacion y lectura de archivos\n"
+        "  \033[1;37mtouch / mkdir / rm / rmdir / chmod\033[0m - Gestion de archivos y permisos\n"
+        "  \033[1;37mgrep [-invc] / head [-n] / tail [-n]\033[0m - Busqueda y recorte de texto\n"
+        "  \033[1;37mwc [-lwc] / sort [-ru] / cut [-d -f]\033[0m - Conteo, ordenacion y columnas\n"
+        "  \033[1;37mfind [ruta] [-name] [-type]\033[0m - Busqueda recursiva en el VFS\n"
+        "  \033[1;37menv / export / unset / which\033[0m - Entorno, PATH y resolucion de binarios\n"
+        "  \033[1;37mdf [-h] / free [-kmh] / ps / uname\033[0m - Discos, memoria y procesos\n"
+        "  \033[1;37mfips_pkg <update|search|install|list|run|remove>\033[0m - Gestor .apk musl (USB RW / RAM)\n"
+        "  \033[1;37mOperadores POSIX\033[0m     - Tuberias (a|b|c), redirecciones (<, >, >>, 2>), $?, &&, ||, ;\n"
+        "  \033[1;37mecho [-n] [texto]\033[0m    - Imprime texto con expansion de $VAR y $?\n"
+        "  \033[1;37mkill / lsblk / nproc / sensors / dmesg\033[0m - Control y telemetria de hardware\n"
+        "  \033[1;37medit / kilo / lua / tcc / busybox\033[0m - Herramientas de desarrollo nativas\n"
+        "  \033[1;37mgui / docker / ai / fips_sec_audit\033[0m - Escritorio Wayland, contenedores, IA y seguridad\n"
+        "  \033[1;37mwebpanel / netcfg / bootcfg / fw / arp / ping\033[0m - Red, firewall y Panel Web\n"
+        "  \033[1;37msync / poweroff / reboot\033[0m - Sincronizacion y gestion de energia ACPI\n\n";
     if (write(1, help_msg, sizeof(help_msg) - 1) < 0) {}
 }

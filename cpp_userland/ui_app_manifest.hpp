@@ -3,7 +3,7 @@
 
 namespace fipsos::ui {
 
-constexpr int kMaxStartApps = 20;
+constexpr int kMaxStartApps = 24;
 
 struct StartAppEntry {
     char     title[24];
@@ -17,6 +17,7 @@ struct StartAppEntry {
 };
 
 void app_manifest_load() noexcept;
+void app_manifest_reload() noexcept;
 int  app_manifest_count() noexcept;
 const StartAppEntry& app_manifest_get(int idx) noexcept;
 bool app_manifest_spawn_flags_for_path(const char* exec_path, uint64_t& flags) noexcept;

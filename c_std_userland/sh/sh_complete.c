@@ -9,6 +9,12 @@
 #define SHELL_BIN "/bin"
 #define SHELL_USR_BIN "/usr/bin"
 #endif
+#ifndef SHELL_PKG_USB_BIN
+#define SHELL_PKG_USB_BIN "/mnt/usb0/fips_apps/usr/bin"
+#endif
+#ifndef SHELL_PKG_RAM_BIN
+#define SHELL_PKG_RAM_BIN "/tmp/fips_apps/usr/bin"
+#endif
 
 /* Builtins plus the aliases resolved by execute_command. */
 static const char *const commands[] = {
@@ -17,7 +23,9 @@ static const char *const commands[] = {
     "netcfg", "bootcfg", "fw", "dmesg", "arp", "ping", "net", "wget", "curl", "sync",
     "disk", "pkg", "lsblk", "ringtest", "clear", "poweroff", "shutdown", "reboot",
     "exit", "sandbox", "audio", "gui", "desktop", "capp", "npu", "infer", "simd",
-    "busybox", "nproc", "sleep", "fault", "edit", "kilo", "ai", "docker"
+    "busybox", "nproc", "sleep", "fault", "edit", "kilo", "ai", "docker",
+    "grep", "head", "tail", "wc", "find", "sort", "cut", "env", "export", "unset",
+    "which", "df", "chmod", "true", "false"
 };
 
 struct matches {
@@ -202,9 +210,9 @@ int shell_complete_cycle(char *buf, size_t cap, size_t *cursor, struct tab_cycle
             if (i != start) return 0;
             quote = ch;
             start = i + 1;
-        } else if (ch == ' ' || ch == '\t' || ch == '>' || ch == '|') {
-            if (i > start || ch == '>') command = 0;
-            if (ch == '|') command = 1;
+        } else if (ch == ' ' || ch == '\t' || ch == '>' || ch == '<' || ch == '|' || ch == ';' || ch == '&') {
+            if (i > start || ch == '>' || ch == '<') command = 0;
+            if (ch == '|' || ch == ';' || ch == '&') command = 1;
             start = i + 1;
         }
     }
@@ -226,7 +234,8 @@ int shell_complete_cycle(char *buf, size_t cap, size_t *cursor, struct tab_cycle
     if (command && !slash) {
         for (size_t i = 0; i < sizeof commands / sizeof *commands; ++i)
             if (!strncmp(commands[i], prefix, n) && !add(&m, commands[i], 0)) goto fail;
-        if (!scan(&m, SHELL_BIN, prefix, 1) || !scan(&m, SHELL_USR_BIN, prefix, 1)) goto fail;
+        if (!scan(&m, SHELL_BIN, prefix, 1) || !scan(&m, SHELL_USR_BIN, prefix, 1) ||
+            !scan(&m, SHELL_PKG_USB_BIN, prefix, 1) || !scan(&m, SHELL_PKG_RAM_BIN, prefix, 1)) goto fail;
     } else {
         const char *dir = slash ? dir_prefix : ".";
         if (!scan(&m, dir, prefix, 0)) goto fail;

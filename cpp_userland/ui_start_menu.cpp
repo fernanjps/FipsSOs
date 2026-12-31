@@ -103,6 +103,7 @@ void start_menu_toggle() noexcept {
     g_ui.quick_menu_open = false;
     g_ui.tray_open = false;
     g_ui.start_open = !g_ui.start_open;
+    if (g_ui.start_open) app_manifest_reload();
     launcher_reset_on_open();
     if (g_ui.start_open && !g_ui.recents_loaded) start_menu_refresh_recents();
     if (had_other || any_ws_win_visible()) {

@@ -207,6 +207,8 @@ void app_manifest_load() noexcept {
     parse_manifest_file("/etc/fipsos/apps.conf");
     parse_manifest_file("/mnt/ext2/etc/fipsos/apps.conf");
     parse_manifest_file("/disk/apps.conf");
+    parse_manifest_file("/mnt/usb0/fips_apps/apps.conf");
+    parse_manifest_file("/tmp/fips_apps/apps.conf");
 
     const int ext_cnt = g_app_count - native_cnt;
     char log[112]{};
@@ -216,6 +218,11 @@ void app_manifest_load() noexcept {
     p = fmt_u32(log, p, static_cast<uint32_t>(g_app_count), sizeof(log));
     p = fmt_str_cap(log, sizeof(log), p, ")\n");
     fipsos::sys_write(fipsos::FD_STDOUT, log, p);
+}
+
+void app_manifest_reload() noexcept {
+    g_app_loaded = false;
+    app_manifest_load();
 }
 
 int app_manifest_count() noexcept {

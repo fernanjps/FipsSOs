@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.17.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.18.0)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -1669,6 +1669,33 @@ Sobre `68d0320` (v10.17.0). Se sincronizó `10.17.1-FipSOs` en el kernel, la ses
 `make -j4 PROFILE=release usb-slim` generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticos, de 32 493 568 bytes cada uno. SHA-256 común `da0bfa154da6e10b9101c7ba3a7e7e86cf7cd3622d120f52498c5e920da61282`. El `initramfs` extraído de la ISO coincidió con el de compilación, con 30 entradas en `/bin`, incluidos `fips_sec_audit` y `fips_firefox`, y 0 binarios QA. Se confirmó el rechazo de cuatro P6 malformados con el propio `fips_imgview.elf` de distribución.
 
 Las pruebas de Firefox utilizaron copias desechables. El SHA-256 de `build/v102_firefox_disk.img` antes y después fue `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+
+### v10.18.0 — Capa de usuario POSIX, `/bin/fips_pkg` y ecosistema de aplicaciones reales
+
+Abre la fase de capa de usuario y ecosistema de aplicaciones sobre `v10.17.1`, sincronizando `10.18.0-FipSOs` en el kernel (`uname`), banners, escritorio, Panel Web, medios Limine y pruebas host/E2E.
+
+#### Shell POSIX y utilidades diarias (`c_std_userland/sh/`)
+
+- **Motor modular (`sh_exec.c`, `sh_exec.h`, `fipsos_sh.c`):** listas de comandos (`;`, `&&`, `||`), tuberías encadenadas concurrentes (`cmd1 | cmd2 | cmd3 ...`) con `fork()` + `pipe()` + `dup2()` y cierre estricto de descriptores sin fugas, redirecciones por etapa (`<`, `>`, `>>`, `2>`, `2>>`, `2>&1`), expansión de `$VAR`, `${VAR}` y código de salida `$?` respetando comillas simples/dobles, preservación de entorno `environ` (`PATH`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`) y modo `-c`.
+- **Comandos POSIX añadidos (`sh_text_cmds.c`, `sh_filter_cmds.c`, `sh_sys_cmds.c`, `sh_builtins.c`):** `grep` (`-i`, `-n`, `-v`, `-c`), `head` (`-n`), `tail` (`-n` con anillo circular apto para pipes), `wc` (`-l`, `-w`, `-c`), `find` (`-name` con globbing, `-type f|d|l`), `sort` (`-r`, `-u`), `cut` (`-d`, `-f`), `env`, `export`, `unset`, `which`, `df` (`-h`/`-k` sobre `/proc/mounts` + `statvfs`), `free` (`-k`/`-m`/`-h` sobre `/proc/meminfo`), `ps` (ioctl de kernel con respaldo `/proc`), `chmod` (octal y simbólico), `true` y `false`.
+- **Integración con apps instaladas (`sh_complete.c`, `sh_sys_cmds.c`, `sh_exec.c`):** resolución automática en `/mnt/usb0/fips_apps/usr/bin` y `/tmp/fips_apps/usr/bin` tanto en ejecución (con puente automático a `/bin/fips_pkg run` si un ELF dinámico `musl` carece de `PT_INTERP` en initramfs) como en completado cíclico con `Tab`.
+
+#### Gestor de paquetes `/bin/fips_pkg` y lanzador ligero (`c_std_userland/fips_pkg/`, `cpp_userland/`)
+
+- **Arquitectura modular (`fips_pkg_{main,store,verify,tar,index,run}.c`):** binario C11 independiente sobre `libfips_net`, `libfips_tls` y `libfips_gfx`.
+- **Política Live RO estricta:** selecciona automáticamente `/mnt/usb0/fips_apps` (`USB RW`, verificando `/proc/mounts` + `statvfs` y ejecutando `SYS_sync` en cada mutación) o `/tmp/fips_apps` (`RAM`) cuando no hay USB escribible o se especifica `--ephemeral`. Rechaza rutas internas protegidas (`/mnt/ext2`, `/mnt/fat0`, `/mnt/nvme0`, `/disk`), manteniendo `0` bytes escritos en SATA/NVMe.
+- **Subcomandos:** `update [--repo <url>]` (descarga y extrae `APKINDEX.tar.gz` estándar de Alpine x86_64 `musl`), `search <termino>`, `install <paquete>` (resuelve dependencias directas `D:` del índice, verifica integridad SHA-256 / `Q2` / `Q1` en tiempo constante + CRC32/ISIZE por miembro gzip, ejecuta extracción en dos pasadas rechazando `..`, rutas absolutas, nodos de dispositivo y escapes de enlaces simbólicos sin escrituras parciales, y registra archivos en `<root>/db/installed.idx` + `<root>/db/files/<pkg>.list`), `list`, `run <comando> [args...]` (inyecta `PATH`, `LD_LIBRARY_PATH`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` y soporta binarios estáticos o dinámicos `musl` reutilizando `ld-musl-x86_64.so.1` y librerías base RO sin escribir en `/mnt/ext2`) y `remove <paquete>` (borra exactamente el manifiesto y poda directorios vacíos).
+- **Lanzador de escritorio sin inflar `desktop_ui.elf`:** `fips_pkg` genera `<root>/apps.conf` a partir de entradas `.desktop` (`usr/share/applications/*.desktop`). `ui_app_manifest.cpp` recarga `/mnt/usb0/fips_apps/apps.conf` y `/tmp/fips_apps/apps.conf` al abrir el menú Inicio (`ui_start_menu.cpp`) y `ui_launcher_search.cpp` despacha sus rutas mediante `/bin/fips_pkg run`. `desktop_ui.elf` termina en `0x5FBD40` (`17 088` B / ~16,69 KiB libres bajo `0x600000`, W^X estricto).
+
+#### Verificación y distribución (`usb-slim`)
+
+- `make -j4 qa-fast`: `cargo check` debug y `--release` (`-D warnings`), `tools/static_audit.py` con 0 infracciones y 0 avisos, y las 37 suites host (incluyendo `v1017_host_san` y la nueva `v1018_host_san` bajo ASan/UBSan).
+- Suites E2E QEMU SMP (`-smp 4`, `PROFILE=release`, ejecutadas estrictamente de una en una):
+  1. `tests/e2e/test_v1018_userland_pkg.py`: Boot 1 (tuberías/redirecciones/comandos POSIX, `fips_pkg update`/`search`, rechazo de SHA-256 alterado, `../` traversal y symlink escape con 0 archivos parciales, instalación de `fips-hello` + dependencia `D:fips-data` y app Wayland `fips-wldemo` en USB RW, ejecución CLI directa, lanzamiento Wayland vía menú Inicio → ventana real y cierre limpio, compilación local con `/bin/tcc`) + Boot 2 tras reinicio frío (persistencia en USB FAT32 RW, `fips_pkg remove`, ciclo `--ephemeral` en RAM, 0 bytes escritos en SATA/NVMe, `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0`).
+  2. `tests/e2e/test_v1017_desktop_daily.py`: 3 streams audio HDA + mute/unmute WAV (14w/20w/9w), atajos de volumen, Explorer RO/USB, portapapeles bidireccional Firefox ↔ Terminal, 0 escrituras internas y `UsedFr delta = +0`.
+  3. `tests/e2e/test_v1010_firefox_streaming.py`: fases `persistent_rw` (`e2fsck -fn` limpio, 79w duales 440+660 Hz) y `live_ro` (93w duales, 0 escrituras internas), W^X en dos fases y `UsedFr delta = +0`.
+  4. `tests/e2e/test_v104_firefox_sandbox.py`: Firefox 160 Sandbox Level 4, TSYNC, 29 SIGSYS del broker, `xdg_popup` + Escape, `UsedFr delta = +0` y `e2fsck -fn` limpio.
+- `make -j4 PROFILE=release usb-slim`: generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticas de **33 404 928 bytes** (SHA-256 `280460ab52b2f1e405932ee120945049dc13951cbf885755ddf918001495e79c`), `initramfs.tar` de 25 067 520 bytes (31 binarios en `/bin`, incluyendo `fips_pkg`, `fips_firefox` y `fips_sec_audit`, más `lib/fips_pcm.so`, con **0 binarios QA**). `build/v102_firefox_disk.img` conservó intacto su SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

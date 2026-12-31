@@ -100,6 +100,16 @@ void log_filter_trace(int match_count) noexcept {
     fipsos::sys_write(fipsos::FD_STDOUT, msg, p);
 }
 
+bool is_pkg_app_path(const char* p) noexcept {
+    constexpr const char kUsb[] = "/mnt/usb0/fips_apps/";
+    constexpr const char kRam[] = "/tmp/fips_apps/";
+    size_t i = 0;
+    for (; kUsb[i] != '\0' && p[i] == kUsb[i]; ++i) {}
+    if (kUsb[i] == '\0') return true;
+    for (i = 0; kRam[i] != '\0' && p[i] == kRam[i]; ++i) {}
+    return kRam[i] == '\0';
+}
+
 void launch_app_entry(int app_idx) noexcept {
     if (app_idx < 0 || app_idx >= app_manifest_count()) return;
     g_ui.start_open = false;
@@ -108,6 +118,9 @@ void launch_app_entry(int app_idx) noexcept {
     const StartAppEntry& e = app_manifest_get(app_idx);
     if (e.wid < 0 && e.exec_path[0] != '\0') {
         uint64_t sflags = 0;
+        const char* pkg_argv[4] = {"/bin/fips_pkg", "run", e.exec_path, nullptr};
+        const char* pkg_envp[3] = {"XDG_RUNTIME_DIR=/run/user/0", "WAYLAND_DISPLAY=wayland-0", nullptr};
+        const bool is_pkg = is_pkg_app_path(e.exec_path);
         if (!app_manifest_spawn_flags_for_path(e.exec_path, sflags)) {
             set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Perfil de capacidades invalido");
             constexpr char rejected[] = "[ui_start_menu] Perfil de capacidades invalido\n";
@@ -115,7 +128,8 @@ void launch_app_entry(int app_idx) noexcept {
         } else if ((e.cap_mask & fipsos::CAP_RAW_FB) != 0) {
             (void)fb_handover_run(e.title, e.exec_path, sflags);
             return;
-        } else if (fipsos::sys_fips_spawn(e.exec_path, nullptr, nullptr, sflags) > 0) {
+        } else if ((is_pkg ? fipsos::sys_fips_spawn("/bin/fips_pkg", pkg_argv, pkg_envp, sflags)
+                           : fipsos::sys_fips_spawn(e.exec_path, nullptr, nullptr, sflags)) > 0) {
             g_ui.app_launches += 1U;
             size_t p = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), 0, "IPC Spawn: ");
             fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), p, e.title);
@@ -236,7 +250,7 @@ void launcher_draw() noexcept {
     }
 
     fill_rect(sx + 16, sy + sh - 48, sw - 32, 1, t.divider);
-    draw_text("FipSOs v10.17.1", sx + 18, sy + sh - 30, t.accent_text);
+    draw_text("FipSOs v10.18.0", sx + 18, sy + sh - 30, t.accent_text);
     if (n > kMaxShowItems) {
         const int py = sy + sh - 39;
         const bool hover_prev = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx + 146, py, 34, 27);

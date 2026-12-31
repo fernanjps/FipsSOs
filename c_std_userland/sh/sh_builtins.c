@@ -4,6 +4,8 @@
  */
 
 #include "sh_builtins.h"
+#include "sh_posix_cmds.h"
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,28 +67,31 @@ struct VmoRingHeader {
 #define NET_IOCTL_BROWSER_FETCH_SAVE  0xC0104E03
 #define DISK_IOCTL_SAVE_NOTE          0xC0104401
 
-static void cmd_pwd(void) {
+static int cmd_pwd(void) {
     char cwd[256];
     if (getcwd(cwd, sizeof(cwd))) {
         printf("%s\n", cwd);
-    } else {
-        perror("getcwd");
+        return 0;
     }
+    perror("getcwd");
+    return 1;
 }
 
-static void cmd_cd(const char* path) {
+static int cmd_cd(const char* path) {
     const char* target = (path && *path) ? path : "/";
     if (chdir(target) != 0) {
-        printf("cd: no se pudo acceder a '%s': No existe el directorio\n", target);
+        fprintf(stderr, "cd: no se pudo acceder a '%s': No existe el directorio\n", target);
+        return 1;
     }
+    return 0;
 }
 
-static void cmd_ls(const char* path) {
+static int cmd_ls(const char* path) {
     const char* target = (path && *path) ? path : ".";
     DIR* dir = opendir(target);
     if (!dir) {
-        printf("ls: no se puede abrir '%s': No es un directorio o no existe\n", target);
-        return;
+        fprintf(stderr, "ls: no se puede abrir '%s': No es un directorio o no existe\n", target);
+        return 1;
     }
 
     printf("\n\033[1;34mDirectorio: %s\033[0m\n", target);
@@ -118,31 +123,45 @@ static void cmd_ls(const char* path) {
     closedir(dir);
     printf("  ----------------------------------------\n");
     printf("  Total: %d entradas.\n\n", count);
+    return 0;
 }
 
-static void cmd_cat(const char* path) {
-    FILE* fp = (!path || !*path || strcmp(path, "-") == 0) ? stdin : fopen(path, "r");
-    if (!fp) {
-        printf("cat: '%s': No existe el archivo o error de lectura\n", path ? path : "-");
-        return;
-    }
-    char buf[512];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
-        fwrite(buf, 1, n, stdout);
-    }
-    if (fp != stdin) {
-        printf("\n");
-        fclose(fp);
-    } else {
+static int cmd_cat(int argc, char** argv) {
+    if (argc < 2) {
+        char buf[512];
+        size_t n;
         clearerr(stdin);
+        while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {
+            fwrite(buf, 1, n, stdout);
+        }
+        clearerr(stdin);
+        return 0;
     }
+    int rc = 0;
+    for (int i = 1; i < argc; i++) {
+        const char* path = argv[i];
+        int use_stdin = (strcmp(path, "-") == 0);
+        FILE* fp = use_stdin ? stdin : fopen(path, "r");
+        if (!fp) {
+            fprintf(stderr, "cat: '%s': No existe el archivo o error de lectura\n", path);
+            rc = 1;
+            continue;
+        }
+        char buf[512];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+            fwrite(buf, 1, n, stdout);
+        }
+        if (!use_stdin) fclose(fp);
+        else clearerr(stdin);
+    }
+    return rc;
 }
 
-static void cmd_kill(int argc, char** argv) {
+static int cmd_kill(int argc, char** argv) {
     if (argc < 2) {
         printf("Uso: kill <pid> [sig]  o  kill -<sig> <pid>\n");
-        return;
+        return 1;
     }
     int sig = 9;
     pid_t target = 0;
@@ -154,104 +173,87 @@ static void cmd_kill(int argc, char** argv) {
         if (argc >= 3) sig = atoi(argv[2]);
     }
     if (target <= 0) {
-        printf("kill: PID invalido\n");
-        return;
+        fprintf(stderr, "kill: PID invalido\n");
+        return 1;
     }
     if (kill(target, sig) == 0) {
         printf("kill: senal %d enviada con exito al PID %d\n", sig, (int)target);
-    } else {
-        perror("kill");
+        return 0;
     }
+    perror("kill");
+    return 1;
 }
 
-static void cmd_touch(const char* path) {
+static int cmd_touch(const char* path) {
     if (!path || !*path) {
         printf("Uso: touch <archivo>\n");
-        return;
+        return 1;
     }
     FILE* fp = fopen(path, "a");
     if (!fp) {
-        printf("touch: no se pudo crear '%s'\n", path);
-        return;
+        fprintf(stderr, "touch: no se pudo crear '%s'\n", path);
+        return 1;
     }
     fclose(fp);
     printf("touch: '%s' creado o actualizado correctamente.\n", path);
+    return 0;
 }
 
-static void cmd_mkdir(const char* path) {
+static int cmd_mkdir(const char* path) {
     if (!path || !*path) {
         printf("Uso: mkdir <directorio>\n");
-        return;
+        return 1;
     }
     if (mkdir(path, 0755) != 0) {
-        printf("mkdir: fallo al crear el directorio '%s'\n", path);
-    } else {
-        printf("mkdir: directorio '%s' creado.\n", path);
+        fprintf(stderr, "mkdir: fallo al crear el directorio '%s'\n", path);
+        return 1;
     }
+    printf("mkdir: directorio '%s' creado.\n", path);
+    return 0;
 }
 
-static void cmd_rmdir(const char* path) {
+static int cmd_rmdir(const char* path) {
     if (!path || !*path) {
         printf("Uso: rmdir <directorio>\n");
-        return;
+        return 1;
     }
     if (rmdir(path) != 0) {
-        printf("rmdir: fallo al eliminar directorio '%s'\n", path);
-    } else {
-        printf("rmdir: directorio '%s' eliminado correctamente.\n", path);
+        fprintf(stderr, "rmdir: fallo al eliminar directorio '%s'\n", path);
+        return 1;
     }
+    printf("rmdir: directorio '%s' eliminado correctamente.\n", path);
+    return 0;
 }
 
-static void cmd_rm(const char* path) {
+static int cmd_rm(const char* path) {
     if (!path || !*path) {
         printf("Uso: rm <archivo>\n");
-        return;
+        return 1;
     }
     if (unlink(path) != 0) {
         if (rmdir(path) == 0) {
             printf("rm: directorio '%s' eliminado correctamente.\n", path);
-            return;
+            return 0;
         }
-        printf("rm: no se pudo eliminar '%s'\n", path);
-    } else {
-        printf("rm: '%s' eliminado correctamente.\n", path);
+        fprintf(stderr, "rm: no se pudo eliminar '%s'\n", path);
+        return 1;
     }
+    printf("rm: '%s' eliminado correctamente.\n", path);
+    return 0;
 }
 
-static void cmd_echo(int argc, char** argv) {
-    int redir_idx = -1;
-    int append = 0;
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], ">") == 0) {
-            redir_idx = i;
-            append = 0;
-            break;
-        } else if (strcmp(argv[i], ">>") == 0) {
-            redir_idx = i;
-            append = 1;
-            break;
-        }
+static int cmd_echo(int argc, char** argv) {
+    int no_nl = 0;
+    int start = 1;
+    if (argc > 1 && strcmp(argv[1], "-n") == 0) {
+        no_nl = 1;
+        start = 2;
     }
-
-    if (redir_idx > 0 && redir_idx + 1 < argc) {
-        const char* target_file = argv[redir_idx + 1];
-        FILE* fp = fopen(target_file, append ? "a" : "w");
-        if (!fp) {
-            printf("echo: no se puede escribir en '%s'\n", target_file);
-            return;
-        }
-        for (int i = 1; i < redir_idx; ++i) {
-            fprintf(fp, "%s%s", argv[i], (i + 1 < redir_idx) ? " " : "");
-        }
-        fprintf(fp, "\n");
-        fclose(fp);
-        printf("echo: escrito en '%s'.\n", target_file);
-    } else {
-        for (int i = 1; i < argc; ++i) {
-            printf("%s%s", argv[i], (i + 1 < argc) ? " " : "");
-        }
-        printf("\n");
+    for (int i = start; i < argc; ++i) {
+        printf("%s%s", argv[i], (i + 1 < argc) ? " " : "");
     }
+    if (!no_nl) printf("\n");
+    return 0;
 }
 
 static void cmd_uname(int release_only) {
@@ -274,10 +276,33 @@ int sh_ctl_ioctl(unsigned long req, void *arg) {
     return rc;
 }
 
-static void cmd_ps(void) {
-    if (sh_ctl_ioctl(VFS_IOCTL_LIST_PROCESSES, 0) < 0) {
-        printf("ps: no se puede consultar el planificador de procesos\n");
+static int cmd_ps(void) {
+    if (sh_ctl_ioctl(VFS_IOCTL_LIST_PROCESSES, 0) >= 0) {
+        return 0;
     }
+    DIR* proc = opendir("/proc");
+    if (!proc) {
+        fprintf(stderr, "ps: no se puede consultar el planificador de procesos\n");
+        return 1;
+    }
+    printf("%6s  %s\n", "PID", "CMD");
+    struct dirent* ent;
+    while ((ent = readdir(proc)) != NULL) {
+        if (!isdigit((unsigned char)ent->d_name[0])) continue;
+        char cpath[280], comm[64] = "?";
+        snprintf(cpath, sizeof(cpath), "/proc/%s/comm", ent->d_name);
+        FILE* fp = fopen(cpath, "r");
+        if (fp) {
+            if (fgets(comm, sizeof(comm), fp)) {
+                size_t l = strlen(comm);
+                while (l > 0 && (comm[l - 1] == '\n' || comm[l - 1] == '\r')) comm[--l] = '\0';
+            }
+            fclose(fp);
+        }
+        printf("%6s  %s\n", ent->d_name, comm);
+    }
+    closedir(proc);
+    return 0;
 }
 
 static void cmd_msr_test(void) {
@@ -494,24 +519,43 @@ static void cmd_pkg(int argc, char** argv) {
     printf("\033[1;32m[pkg]\033[0m Paquete \"%s\" instalado en %s (%zu B).\n", filename, dest_path, total);
 }
 
-int handle_builtin(int argc, char** argv) {
+int handle_builtin(int argc, char** argv, int* exit_code) {
+    int dummy = 0;
+    if (!exit_code) exit_code = &dummy;
+    *exit_code = 0;
     if (argc == 0 || !argv[0] || !*argv[0]) return 0;
     const char* cmd = argv[0];
 
     if (strcmp(cmd, "help") == 0) { cmd_help(); return 1; }
-    if (strcmp(cmd, "pwd") == 0) { cmd_pwd(); return 1; }
-    if (strcmp(cmd, "cd") == 0) { cmd_cd(argc > 1 ? argv[1] : "/"); return 1; }
-    if (strcmp(cmd, "ls") == 0) { cmd_ls(argc > 1 ? argv[1] : "."); return 1; }
-    if (strcmp(cmd, "cat") == 0) { cmd_cat(argc > 1 ? argv[1] : ""); return 1; }
-    if (strcmp(cmd, "touch") == 0) { cmd_touch(argc > 1 ? argv[1] : ""); return 1; }
-    if (strcmp(cmd, "mkdir") == 0) { cmd_mkdir(argc > 1 ? argv[1] : ""); return 1; }
-    if (strcmp(cmd, "rm") == 0) { cmd_rm(argc > 1 ? argv[1] : ""); return 1; }
-    if (strcmp(cmd, "rmdir") == 0) { cmd_rmdir(argc > 1 ? argv[1] : ""); return 1; }
-    if (strcmp(cmd, "echo") == 0) { cmd_echo(argc, argv); return 1; }
+    if (strcmp(cmd, "pwd") == 0) { *exit_code = cmd_pwd(); return 1; }
+    if (strcmp(cmd, "cd") == 0) { *exit_code = cmd_cd(argc > 1 ? argv[1] : "/"); return 1; }
+    if (strcmp(cmd, "ls") == 0) { *exit_code = cmd_ls(argc > 1 ? argv[1] : "."); return 1; }
+    if (strcmp(cmd, "cat") == 0) { *exit_code = cmd_cat(argc, argv); return 1; }
+    if (strcmp(cmd, "touch") == 0) { *exit_code = cmd_touch(argc > 1 ? argv[1] : ""); return 1; }
+    if (strcmp(cmd, "mkdir") == 0) { *exit_code = cmd_mkdir(argc > 1 ? argv[1] : ""); return 1; }
+    if (strcmp(cmd, "rm") == 0) { *exit_code = cmd_rm(argc > 1 ? argv[1] : ""); return 1; }
+    if (strcmp(cmd, "rmdir") == 0) { *exit_code = cmd_rmdir(argc > 1 ? argv[1] : ""); return 1; }
+    if (strcmp(cmd, "echo") == 0) { *exit_code = cmd_echo(argc, argv); return 1; }
     if (strcmp(cmd, "uname") == 0) { cmd_uname(argc > 1 && strcmp(argv[1], "-r") == 0); return 1; }
-    if (strcmp(cmd, "ps") == 0) { cmd_ps(); return 1; }
-    if (strcmp(cmd, "kill") == 0) { cmd_kill(argc, argv); return 1; }
-    if (strcmp(cmd, "free") == 0 || strcmp(cmd, "mem") == 0 || strcmp(cmd, "sensors") == 0 || strcmp(cmd, "hwmon") == 0) { cmd_sensors(); return 1; }
+    if (strcmp(cmd, "ps") == 0) { *exit_code = cmd_ps(); return 1; }
+    if (strcmp(cmd, "kill") == 0) { *exit_code = cmd_kill(argc, argv); return 1; }
+    if (strcmp(cmd, "grep") == 0) { *exit_code = sh_cmd_grep(argc, argv); return 1; }
+    if (strcmp(cmd, "head") == 0) { *exit_code = sh_cmd_head(argc, argv); return 1; }
+    if (strcmp(cmd, "tail") == 0) { *exit_code = sh_cmd_tail(argc, argv); return 1; }
+    if (strcmp(cmd, "wc") == 0) { *exit_code = sh_cmd_wc(argc, argv); return 1; }
+    if (strcmp(cmd, "find") == 0) { *exit_code = sh_cmd_find(argc, argv); return 1; }
+    if (strcmp(cmd, "sort") == 0) { *exit_code = sh_cmd_sort(argc, argv); return 1; }
+    if (strcmp(cmd, "cut") == 0) { *exit_code = sh_cmd_cut(argc, argv); return 1; }
+    if (strcmp(cmd, "env") == 0) { *exit_code = sh_cmd_env(argc, argv); return 1; }
+    if (strcmp(cmd, "export") == 0) { *exit_code = sh_cmd_export(argc, argv); return 1; }
+    if (strcmp(cmd, "unset") == 0) { *exit_code = sh_cmd_unset(argc, argv); return 1; }
+    if (strcmp(cmd, "which") == 0) { *exit_code = sh_cmd_which(argc, argv); return 1; }
+    if (strcmp(cmd, "df") == 0) { *exit_code = sh_cmd_df(argc, argv); return 1; }
+    if (strcmp(cmd, "free") == 0) { *exit_code = sh_cmd_free(argc, argv); return 1; }
+    if (strcmp(cmd, "chmod") == 0) { *exit_code = sh_cmd_chmod(argc, argv); return 1; }
+    if (strcmp(cmd, "true") == 0) { *exit_code = 0; return 1; }
+    if (strcmp(cmd, "false") == 0) { *exit_code = 1; return 1; }
+    if (strcmp(cmd, "mem") == 0 || strcmp(cmd, "sensors") == 0 || strcmp(cmd, "hwmon") == 0) { cmd_sensors(); return 1; }
     if (strcmp(cmd, "msrtest") == 0) { cmd_msr_test(); return 1; }
     if (strcmp(cmd, "webpanel") == 0) { cmd_webpanel(argc, argv); return 1; }
     if (strcmp(cmd, "netcfg") == 0) { cmd_netcfg(argc, argv); return 1; }
@@ -525,7 +569,7 @@ int handle_builtin(int argc, char** argv) {
     if (strcmp(cmd, "curl") == 0) { cmd_curl(argc > 1 ? argv[1] : NULL); return 1; }
     if (strcmp(cmd, "sync") == 0 || strcmp(cmd, "disk") == 0) { cmd_sync(); return 1; }
     if (strcmp(cmd, "pkg") == 0) { cmd_pkg(argc, argv); return 1; }
-    if (strcmp(cmd, "lsblk") == 0) { cmd_cat("/proc/partitions"); return 1; }
+    if (strcmp(cmd, "lsblk") == 0) { char* a[] = { "cat", "/proc/partitions", NULL }; *exit_code = cmd_cat(2, a); return 1; }
     if (strcmp(cmd, "ringtest") == 0) { cmd_ringtest(); return 1; }
     if (strcmp(cmd, "clear") == 0) { printf("\033[2J\033[H"); return 1; }
     if (strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "shutdown") == 0 || strcmp(cmd, "reboot") == 0) {
@@ -534,10 +578,10 @@ int handle_builtin(int argc, char** argv) {
                          "Sincronizando discos y apagando ACPI S5...");
         fflush(stdout);
         if (syscall(SYS_reboot, 0xFEE1DEADUL, 672274793UL,
-                    restarting ? 0x01234567UL : 0x4321FEDCUL, 0) < 0) perror(cmd);
+                    restarting ? 0x01234567UL : 0x4321FEDCUL, 0) < 0) { perror(cmd); *exit_code = 1; }
         return 1;
     }
-    if (strcmp(cmd, "exit") == 0) { printf("Saliendo de FipSOs Shell.\n"); exit(0); }
+    if (strcmp(cmd, "exit") == 0) { printf("Saliendo de FipSOs Shell.\n"); exit(argc > 1 ? atoi(argv[1]) : 0); }
 
     return 0;
 }

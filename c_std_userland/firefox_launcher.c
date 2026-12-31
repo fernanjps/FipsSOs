@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.17.1 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
+ * FipSOs v10.18.0 - Official Alpine Firefox Setup & Wayland Launcher (/bin/fips_firefox)
  * Installs Alpine Firefox + font-dejavu into /mnt/ext2 (never initramfs.tar),
  * writes daily anti-friction policies.json + software-WebRender user.js,
  * persists profile on writable removable USB in Live RO (0 bytes on SATA/NVMe),

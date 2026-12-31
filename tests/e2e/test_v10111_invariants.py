@@ -410,7 +410,7 @@ int main(int argc, char **argv) {
 def exercise(q):
     assert base.wait_for_serial("fipsos:/#", timeout=90)[0]
     assert "BOOT_MODE=LIVE" in base.read_serial()
-    cli.run_cli_cmd(q, "uname -a", "10.17.1-FipSOs")
+    cli.run_cli_cmd(q, "uname -a", "10.18.0-FipSOs")
     assert len(re.findall(r"processor\s*:", cli.run_cli_cmd(q, "cat /proc/cpuinfo"))) == 4
     submit(q, ["echo /bin/fips_f", ("tab",), ("tab",)], "/bin/fips_firefox")
     submit(q, ["echo /bin/fips_f", ("tab",), ("tab",), ("tab",)], "/bin/fips_fetch.elf")

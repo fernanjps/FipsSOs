@@ -12,7 +12,7 @@ endif
 endif
 CARGO_FLAGS    := $(if $(filter release,$(PROFILE)),--release,)
 QA_PATH        := $(HOME)/.cargo/bin:/sbin:/usr/sbin:$(PATH)
-HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san v9111_host_san v9_11_host_san v912_host_san v9121_host_san v913_host_san v9131_host_san v100_host_san v1001_host_san v101_host_san v102_host_san v103_host_san v104_host_san v105_host_san v106_host_san v107_host_san v109_host_san v1091_host_san v1010_host_san v1011_host_san v1012_host_san v1013_host_san v1014_host_san v1015_host_san v1017_host_san
+HOST_SAN_SUITES := sdk_host_san web_host_san v911_host_san v921_host_san v931_host_san v941_host_san v951_host_san v961_host_san v971_host_san v981_host_san v991_host_san v9101_host_san v9111_host_san v9_11_host_san v912_host_san v9121_host_san v913_host_san v9131_host_san v100_host_san v1001_host_san v101_host_san v102_host_san v103_host_san v104_host_san v105_host_san v106_host_san v107_host_san v109_host_san v1091_host_san v1010_host_san v1011_host_san v1012_host_san v1013_host_san v1014_host_san v1015_host_san v1017_host_san v1018_host_san
 KERNEL_ELF     := target/$(TARGET)/$(PROFILE)/fipsos-kernel
 NPU_INFER_ELF  := target/$(TARGET)/$(PROFILE)/npu_infer
 
@@ -72,6 +72,7 @@ FIPS_INSTALL_ELF := $(BUILD_DIR)/fips_install.elf
 FIPS_INSTALLER_UI_ELF := $(BUILD_DIR)/fips_installer_ui.elf
 FIPS_NETSURF_ELF := $(BUILD_DIR)/fips_netsurf.elf
 FIPS_FIREFOX_ELF := $(BUILD_DIR)/fips_firefox
+FIPS_PKG_ELF   := $(BUILD_DIR)/fips_pkg
 FIPS_SEC_AUDIT_ELF := $(BUILD_DIR)/fips_sec_audit
 FIPS_PONG_GB     := $(BUILD_DIR)/fips_pong.gb
 LIBFIPS_C_A    := $(BUILD_DIR)/libfips_c.a
@@ -319,7 +320,9 @@ $(BUILD_DIR)/fips_pcm.so: c_std_userland/fips_pcm.c c_std_userland/fips_pcm_ctl.
 c_user: sdk_libs $(SDL12_FBDEV_SO) $(BUILD_DIR)/fips_pcm.so
 	mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ic_std_userland c_std_userland/pkg.c $(PKG_SRCS) $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(PKG_ELF)
-	$(CC) $(CFLAGS) -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fipsos_sh.c $(SH_EDITOR_SRCS) c_std_userland/sh/sh_builtins.c c_std_userland/sh/sh_help.c c_std_userland/sh/sh_webpanel.c c_std_userland/sh/sh_netcfg.c c_std_userland/sh/sh_netdiag.c c_std_userland/sh/sh_bootcfg.c c_std_userland/sh/sh_fw.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPSOS_SH_ELF)
+	$(CC) $(CFLAGS) -Werror -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_gfx -Ic_std_userland/fips_pkg c_std_userland/fips_pkg/fips_pkg_main.c $(FIPS_PKG_SRCS) $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPS_PKG_ELF)
+	strip $(FIPS_PKG_ELF)
+	$(CC) $(CFLAGS) -DFIPSOS_KERNEL_USERLAND -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls c_std_userland/fipsos_sh.c $(SH_EDITOR_SRCS) $(SH_POSIX_SRCS) c_std_userland/sh/sh_builtins.c c_std_userland/sh/sh_help.c c_std_userland/sh/sh_webpanel.c c_std_userland/sh/sh_netcfg.c c_std_userland/sh/sh_netdiag.c c_std_userland/sh/sh_bootcfg.c c_std_userland/sh/sh_fw.c $(LIBFIPS_NET_A) $(LIBFIPS_TLS_A) $(LIBFIPS_GFX_A) $(LIBFIPS_C_A) -o $(FIPSOS_SH_ELF)
 	$(CC) $(CFLAGS) c_std_userland/kilo_editor.c -o $(KILO_ELF)
 	$(CC) $(CFLAGS) -msse2 -Ic_std_userland c_std_userland/fipsos_httpd.c -o $(HTTPD_ELF)
 	$(CC) $(CFLAGS) c_std_userland/beep.c -o $(BEEP_ELF)
@@ -412,7 +415,7 @@ INITRAMFS_CORE_ENTRIES := home etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/c
 	bin/npu_infer.elf bin/desktop_ui.elf bin/fips_calc.elf bin/fips_editor.elf \
 	bin/pkg.elf bin/fipsos_sh.elf bin/kilo.elf bin/fipsos_httpd.elf bin/beep bin/iwctl_fips bin/docker bin/dyn_hello.elf \
 	bin/perf bin/fips_fetch.elf bin/fips_cc.elf bin/fips-cc bin/fips_browser.elf bin/fips_player.elf bin/fips_imgview.elf \
-	bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/fips_netsurf.elf bin/fips_firefox bin/fips_sec_audit \
+	bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/fips_netsurf.elf bin/fips_firefox bin/fips_pkg bin/fips_sec_audit \
 	bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
 
 INITRAMFS_PROBE_ENTRIES := bin/c_std_app.elf bin/sandbox_probe \
@@ -428,8 +431,8 @@ INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1 lab,$(WITH_PR
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/.ready
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.17.1\nSuper+T Terminal, Super+F Firefox, Alt+Tab cambia de ventana. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.17.1 Framekernel (x86_64 SMP | Wayland Compositor | seccomp-bpf | Namespaces)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.18.0\nSuper+T Terminal, Super+F Firefox, Alt+Tab cambia de ventana. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.18.0 Framekernel (x86_64 SMP | Wayland Compositor | fips_pkg | POSIX Shell)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -462,6 +465,7 @@ initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $
 	cp -v $(FIPS_INSTALLER_UI_ELF) $(INITRAMFS_ROOT)/bin/fips_installer_ui.elf
 	cp -v $(FIPS_NETSURF_ELF) $(INITRAMFS_ROOT)/bin/fips_netsurf.elf
 	cp -v $(FIPS_FIREFOX_ELF) $(INITRAMFS_ROOT)/bin/fips_firefox
+	cp -v $(FIPS_PKG_ELF) $(INITRAMFS_ROOT)/bin/fips_pkg
 	cp -v $(FIPS_SEC_AUDIT_ELF) $(INITRAMFS_ROOT)/bin/fips_sec_audit
 ifneq ($(filter 1 lab,$(WITH_PROBES)),)
 	cp -v $(V105_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v105_security_lab.elf
