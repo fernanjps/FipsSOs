@@ -56,6 +56,9 @@ pub(super) const FMT_48KHZ_16BIT_2CH: u16 = 0x0011;
 static HDA_IRQ_EPOCH: AtomicU64 = AtomicU64::new(0);
 static HDA_MSI_IRQS: AtomicU64 = AtomicU64::new(0);
 
+pub use super::intel_hda_mixer::{
+    MAX_MIXER_STREAMS, MIX_HIGH_WATER_BYTES, MIX_LOW_WATER_BYTES, STREAM_RING_FRAMES,
+};
 pub use super::intel_hda_pcm::{
     HdaPlayStats, MixerSession, mixer_state, output_delay, output_delay_session, play_pcm_stats,
     play_test_tone, read_pcm, set_mixer_mute, set_mixer_volume, set_session_active,

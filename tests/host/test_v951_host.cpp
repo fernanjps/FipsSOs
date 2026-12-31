@@ -174,26 +174,26 @@ static void test_theme_and_formatting() {
 } // namespace fipsos::ui
 
 static void test_clipboard() {
-    static_assert(UI_CLIPBOARD_MAX == 16 * 1024 + 1);
-    char source[FIPS_WM_CLIP_MAX + 2];
+    static_assert(UI_CLIPBOARD_MAX == 64 * 1024 + 1);
+    char source[UI_CLIPBOARD_CAP + 2];
     for (size_t i = 0; i < sizeof(source); ++i) {
         source[i] = static_cast<char>('a' + i % 26);
     }
     const uint32_t before = clipboard_seq();
-    constexpr size_t lengths[] = {1, FIPS_WM_CLIP_MAX, sizeof(source)};
+    constexpr size_t lengths[] = {1, FIPS_WM_CLIP_MAX, UI_CLIPBOARD_CAP, sizeof(source)};
     for (size_t len : lengths) {
         clipboard_set(source, len);
-        const size_t expected = len > FIPS_WM_CLIP_MAX ? FIPS_WM_CLIP_MAX : len;
+        const size_t expected = len > UI_CLIPBOARD_CAP ? UI_CLIPBOARD_CAP : len;
         size_t reported = 0;
         const char* data = clipboard_get_logged(&reported);
         assert(reported == expected && clipboard_len() == expected);
         assert(std::memcmp(data, source, expected) == 0 && data[expected] == '\0');
     }
-    source[FIPS_WM_CLIP_MAX - 1] = '\0';
+    source[UI_CLIPBOARD_CAP - 1] = '\0';
     clipboard_set_cstr(source);
-    assert(clipboard_len() == FIPS_WM_CLIP_MAX - 1);
+    assert(clipboard_len() == UI_CLIPBOARD_CAP - 1);
     clipboard_set(nullptr, 0);
-    assert(clipboard_len() == 0 && clipboard_get()[0] == '\0' && clipboard_seq() == before + 5);
+    assert(clipboard_len() == 0 && clipboard_get()[0] == '\0' && clipboard_seq() == before + 6);
 }
 
 int main() {

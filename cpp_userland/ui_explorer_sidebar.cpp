@@ -1,4 +1,5 @@
 #include "ui_explorer_sidebar.hpp"
+#include "ui_explorer_policy.hpp"
 #include "ui_theme.hpp"
 #include "ui_explorer.hpp"
 #include "ui_img_preview.hpp"
@@ -13,18 +14,18 @@ namespace {
 constexpr int kSidebarCount = 6;
 constexpr const char* kSidebarPaths[kSidebarCount] = {
     "/home/user",
-    "/mnt/ext2",
-    "/mnt/fat0",
     "/mnt/usb0",
+    "/mnt/usb0/Downloads",
     "/tmp",
+    "/mnt/ext2",
     "/usr/share/examples",
 };
 constexpr const char* kSidebarLabels[kSidebarCount] = {
     "Inicio",
-    "Disco",
-    "ESP",
     "USB",
-    "Temp",
+    "Descargas",
+    "RAM (/tmp)",
+    "Disco",
     "Ejemplos",
 };
 
@@ -60,11 +61,12 @@ const char* type_badge_and_color(const VfsEntry& e, uint32_t& out_col) noexcept 
     if (e.type == fipsos::DT_DIR) { out_col = 0xFBBF24U; return "DIR"; }
     if (e.type == fipsos::DT_LNK) { out_col = 0xC084FCU; return "LNK"; }
     if (e.type == fipsos::DT_CHR) { out_col = 0xF472B6U; return "DEV"; }
-    if (ends_ci(e.name, ".png") || ends_ci(e.name, ".bmp")) { out_col = 0x38BDF8U; return "IMG"; }
+    if (ends_ci(e.name, ".png") || ends_ci(e.name, ".bmp") || ends_ci(e.name, ".ppm")) { out_col = 0x38BDF8U; return "IMG"; }
     if (ends_ci(e.name, ".wav")) { out_col = 0x34D399U; return "WAV"; }
     if (ends_ci(e.name, ".gb"))  { out_col = 0xA855F7U; return "ROM"; }
     if (ends_ci(e.name, ".elf")) { out_col = 0xFB923CU; return "ELF"; }
-    if (ends_ci(e.name, ".c") || ends_ci(e.name, ".h") || ends_ci(e.name, ".cfg")) { out_col = 0x60A5FAU; return "SRC"; }
+    if (ends_ci(e.name, ".c") || ends_ci(e.name, ".h") || ends_ci(e.name, ".cfg") || ends_ci(e.name, ".conf")) { out_col = 0x60A5FAU; return "SRC"; }
+    if (ends_ci(e.name, ".txt") || ends_ci(e.name, ".md") || ends_ci(e.name, ".log")) { out_col = 0xA7F3D0U; return "TXT"; }
     out_col = 0x94A3B8U;
     return "FIL";
 }
@@ -90,7 +92,7 @@ void spawn_app_with_file(const char* app_path, const char* label, const char* fi
 
 struct BreadcrumbSeg {
     char label[24];
-    char target[64];
+    char target[128];
     int  x;
     int  w;
 };
@@ -113,7 +115,7 @@ int parse_breadcrumbs(BreadcrumbSeg* out, int cap, int start_x, int max_w) noexc
         BreadcrumbSeg seg{};
         const int s = min_i(i - start, static_cast<int>(sizeof(seg.label) - 1));
         for (int k = 0; k < s; ++k) seg.label[k] = dir[start + k];
-        for (int k = 0; k < i; ++k) seg.target[k] = dir[k];
+        for (int k = 0; k < i && k + 1 < static_cast<int>(sizeof(seg.target)); ++k) seg.target[k] = dir[k];
         seg.w = clamp_i(s * 8 + 14, 34, 118);
         if (x + seg.w > start_x + max_w) break;
         seg.x = x;
@@ -137,12 +139,13 @@ void explorer_sidebar_draw(const FloatingWindow& w, int cx, int cy, int cw, int 
     (void)w;
     const UnifiedThemeTokens t = unified_theme();
 
-    // 1. Toolbar: Subir button + clickable breadcrumbs
+    // 1. Toolbar: Subir button + clickable breadcrumbs + RO/RW mode badge
     const bool hov_up = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, cx, cy, 56, 24);
     draw_unified_pill(cx, cy, 56, 24, "Subir", false, hov_up, t);
 
+    const int badge_w = 40;
     const int bc_x = cx + 62;
-    const int bc_w = cw - 62;
+    const int bc_w = cw - 62 - badge_w - 6;
     fill_round_rect(bc_x, cy, bc_w, 24, theme_metrics::kRadiusPill, t.bg_input);
     stroke_round_rect(bc_x, cy, bc_w, 24, theme_metrics::kRadiusPill, t.border_subtle);
     BreadcrumbSeg segs[6];
@@ -152,6 +155,13 @@ void explorer_sidebar_draw(const FloatingWindow& w, int cx, int cy, int cw, int 
         const bool hov = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, segs[s].x, cy + 2, segs[s].w, 20);
         draw_unified_pill(segs[s].x, cy + 2, segs[s].w, 20, segs[s].label, last, hov, t);
     }
+    const int rx_badge = cx + cw - badge_w;
+    const uint32_t m_bg  = g_ui.exp_current_ro ? 0x3A1722U : 0x10281EU;
+    const uint32_t m_brd = g_ui.exp_current_ro ? 0xF87171U : 0x34D399U;
+    const uint32_t m_fg  = g_ui.exp_current_ro ? 0xFCA5A5U : 0x6EE7B7U;
+    fill_round_rect(rx_badge, cy, badge_w, 24, theme_metrics::kRadiusPill, m_bg);
+    stroke_round_rect(rx_badge, cy, badge_w, 24, theme_metrics::kRadiusPill, m_brd);
+    draw_text_centered(g_ui.exp_current_ro ? "RO" : "RW", rx_badge, cy, badge_w, 24, m_fg);
 
     const int py = cy + 30;
     const int sw = theme_metrics::kSidebarW;
@@ -163,7 +173,13 @@ void explorer_sidebar_draw(const FloatingWindow& w, int cx, int cy, int cw, int 
         if (sy + 24 > py + ph) break;
         const bool active = str_eq(g_ui.exp_dir, kSidebarPaths[i]);
         const bool hov = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, cx + 6, sy, sw - 12, 22);
-        draw_unified_pill(cx + 6, sy, sw - 12, 22, kSidebarLabels[i], active, hov, t);
+        const bool usb_off = (i == 1 || i == 2) && !g_ui.exp_usb_mounted;
+        const char* lbl = (i == 1 && usb_off) ? "USB (OFF)" : kSidebarLabels[i];
+        draw_unified_pill(cx + 6, sy, sw - 12, 22, lbl, active, hov, t);
+        if (i == 1) {
+            const uint32_t dot = g_ui.exp_usb_mounted ? 0x34D399U : 0x64748BU;
+            fill_round_rect(cx + sw - 16, sy + 8, 5, 5, 2, dot);
+        }
     }
 
     // 2. Main Tabular List + Compact Bottom Preview
@@ -236,7 +252,7 @@ bool explorer_sidebar_handle_click(const FloatingWindow& w, int mx, int my) noex
     }
     const int bc_x = cx + 62;
     BreadcrumbSeg segs[6];
-    const int nseg = parse_breadcrumbs(segs, 6, bc_x + 4, (cw - 62) - 8);
+    const int nseg = parse_breadcrumbs(segs, 6, bc_x + 4, (cw - 62 - 46) - 8);
     for (int s = 0; s < nseg; ++s) {
         if (pt_in_rect(mx, my, segs[s].x, cy + 2, segs[s].w, 20)) {
             log_explorer_tag("[ui_explorer] sidebar=", segs[s].target);
@@ -273,20 +289,13 @@ bool explorer_sidebar_handle_click(const FloatingWindow& w, int mx, int my) noex
 }
 
 bool explorer_open_associated(const char* full_path, const char* name) noexcept {
-    if (full_path == nullptr || name == nullptr) return false;
-    if (ends_ci(name, ".png") || ends_ci(name, ".bmp")) {
-        spawn_app_with_file("/bin/fips_imgview.elf", "fips_imgview", full_path);
-    } else if (ends_ci(name, ".wav")) {
-        spawn_app_with_file("/bin/fips_player.elf", "fips_player", full_path);
-    } else if (ends_ci(name, ".gb")) {
-        spawn_app_with_file("/bin/fips_emu.elf", "fips_emu", full_path);
-    } else if (ends_ci(name, ".c") || ends_ci(name, ".h") || ends_ci(name, ".cpp") || ends_ci(name, ".hpp") ||
-               ends_ci(name, ".txt") || ends_ci(name, ".cfg") || ends_ci(name, ".conf") || ends_ci(name, ".md") ||
-               ends_ci(name, ".log")) {
-        spawn_app_with_file("/bin/fips_editor.elf", "fips_editor", full_path);
-    } else {
+    if (full_path == nullptr || name == nullptr || str_len(full_path) >= 256U || explorer_has_traversal(full_path)) {
         return false;
     }
+    const char* label = nullptr;
+    const char* app = explorer_viewer_for_file(name, &label);
+    if (!app || !label) return false;
+    spawn_app_with_file(app, label, full_path);
     return true;
 }
 

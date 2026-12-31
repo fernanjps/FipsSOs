@@ -173,7 +173,7 @@ bool ed_save_file() noexcept {
     const int64_t fd = fipsos::sys_openat(fipsos::AT_FDCWD, g_ed.path,
                                           fipsos::O_WRONLY | fipsos::O_CREAT | fipsos::O_TRUNC, 0644);
     if (fd < 0) {
-        set_str(g_ed.status, sizeof(g_ed.status), "Error al guardar");
+        set_str(g_ed.status, sizeof(g_ed.status), (fd == -30) ? "Solo lectura (RO)" : "Error al guardar");
         return false;
     }
     size_t written = 0;
@@ -223,7 +223,7 @@ void ed_new_file(const char* dir) noexcept {
     if (needs_slash) p = cat_str(cand, sizeof(cand), p, "/");
     cat_str(cand, sizeof(cand), p, filename);
     if (!ed_open_file(cand)) return;
-    set_str(g_ed.lines[0], kMaxCols, "FipSOs v10.16.1 Editor Externo");
+    set_str(g_ed.lines[0], kMaxCols, "FipSOs v10.17.0 Editor Externo");
     g_ed.cur_col = static_cast<int>(slen(g_ed.lines[0]));
     g_ed.scroll_row = 0;
     g_ed.dirty = true;
@@ -251,6 +251,17 @@ void ed_paste_clip() noexcept {
         const auto ch = static_cast<uint8_t>(g_clip_buf[ins]);
         if (ch < 0x20U && ch != '\t') break;
         ++ins;
+    }
+    if (ins > 0 && ins < n) {
+        int start = ins - 1;
+        int back = 0;
+        while (start > 0 && back < 3 && (static_cast<uint8_t>(g_clip_buf[start]) & 0xC0U) == 0x80U) {
+            --start; ++back;
+        }
+        const uint8_t lead = static_cast<uint8_t>(g_clip_buf[start]);
+        const int exp = (lead & 0x80U) == 0U ? 1 : (lead & 0xE0U) == 0xC0U ? 2 :
+                        (lead & 0xF0U) == 0xE0U ? 3 : (lead & 0xF8U) == 0xF0U ? 4 : 99;
+        if (ins - start < exp) ins = start;
     }
     if (ins > 0) {
         for (int i = cur_len; i >= g_ed.cur_col; --i) ln[i + ins] = ln[i];

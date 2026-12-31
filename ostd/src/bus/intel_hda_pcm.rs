@@ -290,7 +290,7 @@ impl HdaOutput {
             let base_lead = self.ring.lead();
             let (vol, muted) = mixer_state();
             let mut mixed_total = 0usize;
-            let mut scratch = [0u8; 512];
+            let mut scratch = [0u8; 1024];
             while mixed_total < total {
                 let take = (total - mixed_total).min(scratch.len());
                 let produced = if tick {

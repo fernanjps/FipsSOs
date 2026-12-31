@@ -268,6 +268,14 @@ void wl_input_keyboard_focus(WlClient& c, uint32_t surface) noexcept {
     if (!c.keyboard_id || c.kbd_focus_surf == surface) return;
     const bool new_client = !c.kbd_focus_surf;
     if (c.kbd_focus_surf) {
+        WlMsgBuilder mb{};
+        mb.begin(c.keyboard_id, WL_KEYBOARD_EV_MODIFIERS);
+        mb.put_u32(wl_next_serial());
+        mb.put_u32(0U);
+        mb.put_u32(0U);
+        mb.put_u32(0U);
+        mb.put_u32(0U);
+        queue_seat_event(c, mb);
         WlMsgBuilder b{};
         b.begin(c.keyboard_id, WL_KEYBOARD_EV_LEAVE);
         b.put_u32(wl_next_serial());

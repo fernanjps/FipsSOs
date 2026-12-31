@@ -4,11 +4,16 @@ namespace fipsos::ui {
 // GUI receives legacy US bytes from PS/2 and boot HID. Translate physical
 // punctuation once, before routing to either the terminal or Wayland.
 inline bool spanish_layout;
+inline bool spanish_acute_dead;
+
+inline void reset_dead_keys() noexcept {
+    spanish_acute_dead = false;
+}
+
 inline uint8_t desktop_key(uint8_t key) noexcept {
-    static bool acute;
-    if (!spanish_layout) { acute = false; return key; }
-    if (acute) {
-        acute = false;
+    if (!spanish_layout) { spanish_acute_dead = false; return key; }
+    if (spanish_acute_dead) {
+        spanish_acute_dead = false;
         switch (key) {
             case 'a': return 0xe1; case 'A': return 0xc1;
             case 'e': return 0xe9; case 'E': return 0xc9;
@@ -19,7 +24,7 @@ inline uint8_t desktop_key(uint8_t key) noexcept {
         }
     }
     switch (key) {
-        case '\'': acute = true; return 0;
+        case '\'': spanish_acute_dead = true; return 0;
         case ';': return 0xf1; case ':': return 0xd1;
         case '@': return '"'; case '^': return '&';
         case '&': return '/'; case '*': return '(';

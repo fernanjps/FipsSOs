@@ -144,7 +144,7 @@ void terminal_init() noexcept {
     g_ui.term_input_len  = 0;
     g_ui.term_line_count = 0;
     g_ui.term_scroll     = 0;
-    terminal_append_line("FipSOs v10.16.1 Terminal Integrada (PTY /dev/ptmx | fips-cc | /mnt/fat0 | /mnt/ext2)");
+    terminal_append_line("FipSOs v10.17.0 Terminal Integrada (PTY /dev/ptmx | fips-cc | /mnt/fat0 | /mnt/ext2)");
     terminal_append_line("Escribe 'help' para comandos o 'lua'/'tcc'/'ls'/'theme'.");
 }
 
@@ -329,16 +329,23 @@ void terminal_clipboard_paste() noexcept {
     size_t clen = 0;
     const char* clip = clipboard_get_logged(&clen);
     if (clip == nullptr || clen == 0) return;
-    static char paste_buf[1024];
+    static char paste_buf[4096];
     size_t plen = 0;
-    for (size_t i = 0; i < clen && plen + 1 < sizeof(paste_buf); ++i) {
+    bool truncated = false;
+    for (size_t i = 0; i < clen; ++i) {
         const uint8_t ch = static_cast<uint8_t>(clip[i]);
+        char out_ch = 0;
         if (ch >= 0x20U && ch != 0x7FU) {
-            paste_buf[plen++] = static_cast<char>(ch);
+            out_ch = static_cast<char>(ch);
         } else if (ch == '\t' || ch == '\n') {
-            paste_buf[plen++] = (ch == '\n' && !pty_term_is_active()) ? ' ' : static_cast<char>(ch);
+            out_ch = (ch == '\n' && !pty_term_is_active()) ? ' ' : static_cast<char>(ch);
+        } else {
+            continue;
         }
+        if (plen + 1 >= sizeof(paste_buf)) { truncated = true; break; }
+        paste_buf[plen++] = out_ch;
     }
+    if (truncated) plen = clipboard_utf8_trim_len(paste_buf, plen);
     paste_buf[plen] = '\0';
     if (plen == 0) return;
     if (pty_term_is_active()) {
@@ -436,39 +443,49 @@ void draw_win_terminal(const FloatingWindow& w, bool focused) noexcept {
     draw_mono_text(prompt_buf, bx + 8, py + 10, 0xFEF3C7, clip_r - 6);
 
     const int btn_y = w.y + w.h - 34;
-    draw_button(w.x + 14,  btn_y, 92,  24, "Ejecutar",           0x192B25, 0x34D399, 0xECFDF5);
-    draw_button(w.x + 114, btn_y, 82,  24, "Limpiar",            0x251C36, 0x6E5690, 0xF8FAFC);
-    draw_button(w.x + 204, btn_y, 76,  24, "Subir",              0x251C36, 0x5B4575, 0xE2E8F0);
-    draw_button(w.x + 288, btn_y, 76,  24, "Bajar",              0x251C36, 0x5B4575, 0xE2E8F0);
-    draw_button(w.x + 372, btn_y, 130, 24, "Tema Aurora/Slt",    0x291C3B, 0xA855F7, 0xF5F3FF);
-    draw_button(w.x + 510, btn_y, 156, 24, "Guardar fipsos.cfg", 0x332416, 0xF59E0B, 0xFEF3C7);
+    draw_button(w.x + 14,  btn_y, 68,  24, "Ejecutar",           0x192B25, 0x34D399, 0xECFDF5);
+    draw_button(w.x + 88,  btn_y, 68,  24, "Copiar",             0x291E3B, 0xF59E0B, 0xFEF3C7);
+    draw_button(w.x + 162, btn_y, 64,  24, "Pegar",              0x1D2B44, 0x38BDF8, 0xE0F2FE);
+    draw_button(w.x + 232, btn_y, 70,  24, "Limpiar",            0x251C36, 0x6E5690, 0xF8FAFC);
+    draw_button(w.x + 308, btn_y, 58,  24, "Subir",              0x251C36, 0x5B4575, 0xE2E8F0);
+    draw_button(w.x + 372, btn_y, 58,  24, "Bajar",              0x251C36, 0x5B4575, 0xE2E8F0);
+    draw_button(w.x + 436, btn_y, 72,  24, "Tema",               0x291C3B, 0xA855F7, 0xF5F3FF);
+    draw_button(w.x + 514, btn_y, 152, 24, "Guardar fipsos.cfg", 0x332416, 0xF59E0B, 0xFEF3C7);
 }
 
 bool terminal_handle_window_click(const FloatingWindow& w, int mx, int my) noexcept {
     const int btn_y = w.y + w.h - 34;
-    if (pt_in_rect(mx, my, w.x + 14, btn_y, 92, 24)) {
+    if (pt_in_rect(mx, my, w.x + 14, btn_y, 68, 24)) {
         if (pty_term_is_active()) pty_term_send_key(0x03U);
         else                      terminal_handle_key('\n');
         return true;
     }
-    if (pt_in_rect(mx, my, w.x + 114, btn_y, 82, 24)) {
+    if (pt_in_rect(mx, my, w.x + 88, btn_y, 68, 24)) {
+        terminal_clipboard_copy();
+        return true;
+    }
+    if (pt_in_rect(mx, my, w.x + 162, btn_y, 64, 24)) {
+        terminal_clipboard_paste();
+        return true;
+    }
+    if (pt_in_rect(mx, my, w.x + 232, btn_y, 70, 24)) {
         if (pty_term_is_active()) pty_term_clear();
         else                      terminal_exec_command("clear");
         return true;
     }
-    if (pt_in_rect(mx, my, w.x + 204, btn_y, 76, 24)) {
+    if (pt_in_rect(mx, my, w.x + 308, btn_y, 58, 24)) {
         terminal_scroll(-4);
         return true;
     }
-    if (pt_in_rect(mx, my, w.x + 288, btn_y, 76, 24)) {
+    if (pt_in_rect(mx, my, w.x + 372, btn_y, 58, 24)) {
         terminal_scroll(4);
         return true;
     }
-    if (pt_in_rect(mx, my, w.x + 372, btn_y, 130, 24)) {
+    if (pt_in_rect(mx, my, w.x + 436, btn_y, 72, 24)) {
         toggle_desktop_theme();
         return true;
     }
-    if (pt_in_rect(mx, my, w.x + 510, btn_y, 156, 24)) {
+    if (pt_in_rect(mx, my, w.x + 514, btn_y, 152, 24)) {
         save_desktop_config();
         return true;
     }

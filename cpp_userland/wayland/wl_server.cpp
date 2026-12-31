@@ -376,6 +376,7 @@ void wl_server_init() noexcept {
     g_wl.serial     = 1U;
     g_wl.ptr_client = -1;
     g_wl.ptr_surf   = -1;
+    wl_data_reset();
     for (int i = 0; i < kWlMaxClients; ++i) g_wl.clients[i].fd = -1;
 
     (void)fipsos::sys_mkdir("/run", 0755);

@@ -1,4 +1,5 @@
 #include "ui_wm.hpp"
+#include "ui_keyboard_es.hpp"
 #include "ui_theme.hpp"
 #include "ui_split_dock.hpp"
 #include "ui_tray_popup.hpp"
@@ -22,6 +23,7 @@ Rect win_shadow_rect(const FloatingWindow& w) noexcept {
 }
 
 void wm_toggle_show_desktop() noexcept {
+    reset_dead_keys();
     quick_carousel_close();
     g_ui.start_open = false;
     g_ui.quick_menu_open = false;
@@ -32,6 +34,10 @@ void wm_toggle_show_desktop() noexcept {
             any_visible = true;
             break;
         }
+    }
+    const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
+    if (any_visible && top_w >= CompositorState::kNativeWinCount && g_ui.wins[top_w].open && !g_ui.wins[top_w].minimized) {
+        ipc_server_send_focus(top_w, false);
     }
     for (int i = 0; i < CompositorState::kWinCount; ++i) {
         if (g_ui.wins[i].open && g_ui.wins[i].workspace == g_ui.current_ws) {
@@ -276,6 +282,7 @@ void wm_handle_left_press(int mx, int my) noexcept {
             return;
         }
         if (pt_in_rect(mx, my, w.x + w.w - 58, w.y + 6, 24, 20)) {
+            if (wid >= CompositorState::kNativeWinCount) ipc_server_send_focus(wid, false);
             w.minimized = true;
             compose_all_to_backbuf();
             flip_full();
@@ -514,7 +521,7 @@ void init_compositor_windows() noexcept {
     for (int i = 0; i < 3; ++i) g_ui.appcenter_installed[i] = false;
     set_cstr(g_ui.appcenter_console, sizeof(g_ui.appcenter_console), "Listo. Servidor http://10.0.2.2:8080/ [TCP]");
     set_cstr(g_ui.appcenter_last_exec, sizeof(g_ui.appcenter_last_exec), "Ninguna");
-    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v10.16.1 (Super=Inicio | 1-8 | Ctrl+Alt+Bksp TTY)");
+    set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Escritorio FipSOs v10.17.0 (Super=Inicio | 1-8 | Ctrl+Alt+Bksp TTY)");
     g_ui.bat_capacity_pct = 0U;
     g_ui.bat_present      = false;
     g_ui.bat_ac_online    = true;

@@ -1,4 +1,5 @@
 #include "ui_renderer.hpp"
+#include "ui_audio_ctl.hpp"
 #include "ui_wm.hpp"
 #include "ui_split_dock.hpp"
 #include "ui_tray_popup.hpp"
@@ -41,22 +42,26 @@ void handle_key_event(uint32_t ev) noexcept {
     }
     if (ev == fipsos::GUI_EV_CTRL_SHIFT_C || ev == fipsos::GUI_EV_CTRL_SHIFT_V) {
         s_esc_state = 0;
+        const bool is_copy = (ev == fipsos::GUI_EV_CTRL_SHIFT_C);
+        if (g_ui.start_open) {
+            start_menu_handle_key(is_copy ? 0x03U : 0x16U);
+            return;
+        }
         const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
         if (top_w == 4 && g_ui.wins[4].open && !g_ui.wins[4].minimized && g_ui.wins[4].workspace == g_ui.current_ws) {
-            if (ev == fipsos::GUI_EV_CTRL_SHIFT_C) terminal_clipboard_copy();
+            if (is_copy) terminal_clipboard_copy();
             else terminal_clipboard_paste();
             repaint_and_flip(win_shadow_rect(g_ui.wins[4]));
+        } else if (top_w >= CompositorState::kNativeWinCount && !wl::wl_server_owns_wid(top_w) &&
+                   g_ui.wins[top_w].open && !g_ui.wins[top_w].minimized && g_ui.wins[top_w].workspace == g_ui.current_ws) {
+            ipc_server_send_key(top_w, is_copy ? 0x03U : 0x16U);
         }
         return;
     }
     if ((ev & 0xFF00U) == fipsos::GUI_EV_SUPER_COMBO_BASE) {
         s_esc_state = 0;
         const uint8_t ch = static_cast<uint8_t>(ev & 0xFFU);
-        if (ch == 'l' || ch == 'L') {
-            spanish_layout = !spanish_layout;
-            set_cstr(g_ui.last_action, sizeof(g_ui.last_action), spanish_layout ? "Teclado ES" : "Teclado US");
-        }
-        else if (ch == 'e' || ch == 'E')      open_explorer_at("/mnt/ext2");
+        if (ch == 'e' || ch == 'E')      open_explorer_at("/mnt/ext2");
         else if (ch == 'u' || ch == 'U') open_explorer_at("/mnt/usb0");
         else if (ch == 'm' || ch == 'M') open_window_instant(0);
         else if (ch == 'i' || ch == 'I') open_window_instant(7);
@@ -178,7 +183,8 @@ void handle_key_event(uint32_t ev) noexcept {
         compose_all_to_backbuf();
         flip_full();
     } else if (key == 'n' || key == 'N') {
-        ipc_server_spawn_editor(g_ui.exp_dir, true);
+        focus_window(2);
+        explorer_new_file();
         compose_all_to_backbuf();
         flip_full();
     } else if (key == '\n' || key == '\r' || key == 'x' || key == 'X') {
@@ -281,9 +287,11 @@ void process_mouse_events() noexcept {
     const int64_t wraw = sys_ioctl(static_cast<uint64_t>(g_ui.mouse_fd), MOUSE_IOCTL_POLL_WHEEL, 0ULL);
     const int32_t wheel_delta = (wraw >= 0 && wraw <= 256) ? (static_cast<int32_t>(wraw) - 128) : 0;
     if (wheel_delta != 0) {
-        const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
-        if (wl::wl_server_owns_wid(top_w) && g_ui.wins[top_w].open && !g_ui.wins[top_w].minimized) {
-            wl::wl_server_send_wheel(top_w, ms.x, ms.y, -wheel_delta);
+        if (!split_dock_handle_wheel(ms.x, ms.y, wheel_delta)) {
+            const int top_w = g_ui.z_order[CompositorState::kWinCount - 1];
+            if (wl::wl_server_owns_wid(top_w) && g_ui.wins[top_w].open && !g_ui.wins[top_w].minimized) {
+                wl::wl_server_send_wheel(top_w, ms.x, ms.y, -wheel_delta);
+            }
         }
     }
     if (ms.event_seq == g_ui.mouse_seq && ms.buttons == g_ui.mouse_btns) return;
@@ -410,10 +418,14 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     g_ui.hover_fps_sigil    = false;
     g_ui.hover_tray_btn     = false;
     g_ui.hover_carousel_btn = false;
+    g_ui.hover_vol_btn      = false;
     g_ui.start_open         = false;
     g_ui.quick_menu_open    = false;
     g_ui.tray_open          = false;
     g_ui.audio_present      = false;
+    g_ui.audio_volume       = 100U;
+    g_ui.audio_muted        = false;
+    g_ui.audio_poll_div     = 0U;
     g_ui.should_exit        = false;
     g_ui.dock_size          = 1U;
     g_ui.theme_id           = 0U;
@@ -452,6 +464,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     refresh_live_containers();
     read_bat0_telemetry(true);
     refresh_ai_guard_cache();
+    audio_ctl_refresh();
     sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 1ULL);
     if (login_should_enable(argc, argv) && !run_login_screen()) {
         sys_ioctl(static_cast<uint64_t>(g_ui.fb_fd), FB_IOCTL_SET_DESKTOP_MODE, 0ULL);
@@ -482,7 +495,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     quick_carousel_init();
     compose_all_to_backbuf();
     flip_full();
-    print_literal("[desktop_ui.elf] FipSOs v10.16.1 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v10.17.0 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -540,6 +553,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
                 last_tel_tick = g_ui.sys_tel.irq0_ticks;
                 read_bat0_telemetry(false);
                 refresh_live_containers();
+                if (++g_ui.audio_poll_div >= 4U) { g_ui.audio_poll_div = 0U; audio_ctl_refresh(); }
                 push_spark_sample(static_cast<uint8_t>(10U + ((g_ui.sys_tel.daemon_switches * 5U) % 24U)));
                 repaint_and_flip(Rect{12, g_ui.taskbar_y, (g_ui.screen_w / 2) - 24, g_ui.taskbar_h});
             }
@@ -561,7 +575,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     if (g_ui.ctl_fd >= 0)   sys_close(static_cast<uint64_t>(g_ui.ctl_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.16.1:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.17.0:/$\n");
     sys_exit(0);
 }
 

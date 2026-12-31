@@ -41,6 +41,9 @@ pub mod arch {
             pub const GUI_EV_ALT_SHIFT_TAB: u16 = 0x1302;
             pub const GUI_EV_ALT_F4: u16 = 0x1303;
             pub const GUI_EV_CTRL_ALT_BKSP: u16 = 0x1304;
+            pub const GUI_EV_VOL_MUTE: u16 = 0x1401;
+            pub const GUI_EV_VOL_DOWN: u16 = 0x1402;
+            pub const GUI_EV_VOL_UP: u16 = 0x1403;
             pub fn push_gui_event(_ev: u16) {}
         }
         pub mod input_events {

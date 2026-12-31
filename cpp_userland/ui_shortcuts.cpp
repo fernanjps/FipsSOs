@@ -1,4 +1,6 @@
 #include "ui_wm.hpp"
+#include "ui_audio_ctl.hpp"
+#include "ui_keyboard_es.hpp"
 #include "ui_ipc_server.hpp"
 #include "ui_pty_term.hpp"
 #include "ui_quick_carousel.hpp"
@@ -64,6 +66,11 @@ void firefox() noexcept {
         const auto& s = wl::g_wl.clients[ci].surfaces[si];
         if (!s.xdg.has_toplevel || !s.xdg.mapped) continue;
         if (firefox_name(s.app_id) || (!s.app_id[0] && firefox_name(s.title))) {
+            if (g_ui.z_order[top] == wid && wl::g_wl.clients[ci].popup_count) {
+                auto& client = wl::g_wl.clients[ci];
+                wl::wl_popup_dismiss(client, client.surfaces[si]);
+                wl::wl_server_send_focus(wid, true);
+            }
             focus_window(wid);
             return;
         }
@@ -95,6 +102,7 @@ void close_focused() noexcept {
 void focus_window(int wid) noexcept {
     if (wid < 0 || wid > top) return;
     const int prev = g_ui.z_order[top];
+    if (prev != wid) reset_dead_keys();
     // Wayland focus-out sends popup_done in reverse grab order and leaves
     // the old pointer and keyboard surfaces before activating the new one.
     if (prev != wid && prev >= CompositorState::kNativeWinCount) ipc_server_send_focus(prev, false);
@@ -142,11 +150,26 @@ void handle_standalone_escape() noexcept {
 }
 
 bool dispatch_window_shortcut(uint32_t event) noexcept {
+    if (event == GUI_EV_VOL_MUTE || event == GUI_EV_VOL_DOWN || event == GUI_EV_VOL_UP) {
+        if (event == GUI_EV_VOL_MUTE)      audio_ctl_toggle_mute();
+        else if (event == GUI_EV_VOL_DOWN) audio_ctl_step_volume(-5);
+        else                               audio_ctl_step_volume(5);
+        mark_dirty(Rect{12, g_ui.taskbar_y, (g_ui.screen_w / 2) - 24, g_ui.taskbar_h});
+        return true;
+    }
     const bool super = (event & 0xff00U) == GUI_EV_SUPER_COMBO_BASE;
     const uint32_t key = (event & 0xffU) | 32U;
+    if (super && key == 'l') {
+        spanish_layout = !spanish_layout;
+        reset_dead_keys();
+        set_cstr(g_ui.last_action, sizeof(g_ui.last_action), spanish_layout ? "Teclado ES" : "Teclado US");
+        mark_dirty(Rect{12, g_ui.taskbar_y, (g_ui.screen_w / 2) - 24, g_ui.taskbar_h});
+        return true;
+    }
     if (!(super && (key == 't' || key == 'f')) && event != GUI_EV_ALT_TAB &&
         event != GUI_EV_ALT_SHIFT_TAB && event != GUI_EV_ALT_F4) return false;
 
+    reset_dead_keys();
     quick_carousel_close();
     g_ui.start_open = g_ui.quick_menu_open = g_ui.tray_open = false;
     g_ui.dragging_win = g_ui.resizing_win = -1;

@@ -232,6 +232,7 @@ void wl_data_request(WlClient&, const WlObject&, uint16_t, WlMsgReader&) noexcep
 void wl_data_focus(WlClient&, uint32_t device = 0) noexcept;
 void wl_data_poll() noexcept;
 void wl_data_disconnect(WlClient&) noexcept;
+void wl_data_reset() noexcept;
 void wl_toggle_maximize(int wid) noexcept;
 
 // wl_input.cpp

@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.16.1 - ASan / UBSan Host Tests for fips_pcm.c:
+ * FipSOs v10.17.0 - ASan / UBSan Host Tests for fips_pcm.c:
  *   1. Full libasound negotiation matrix: rates 8000..=96000 Hz (22050, 24000, 32000,
  *      44100, 48000, 96000), S16_LE / S32_LE / FLOAT_LE, 1 & 2 channels, 20..500 ms latencies.
  *   2. Real ctl.default external control plugin probe via _snd_ctl_fips_open / snd_ctl_close.

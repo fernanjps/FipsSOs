@@ -1,4 +1,5 @@
 #include "ui_explorer.hpp"
+#include "ui_explorer_policy.hpp"
 #include "ui_explorer_sidebar.hpp"
 #include "ui_theme.hpp"
 #include "ui_wm.hpp"
@@ -20,7 +21,30 @@ bool has_suffix(const char* name, const char* suf) noexcept {
 bool has_text_ext(const char* name) noexcept {
     return has_suffix(name, ".txt") || has_suffix(name, ".lua")
         || has_suffix(name, ".c")   || has_suffix(name, ".h")
-        || has_suffix(name, ".cfg");
+        || has_suffix(name, ".md")  || has_suffix(name, ".conf")
+        || has_suffix(name, ".log") || has_suffix(name, ".cfg");
+}
+
+ExplorerMountState s_mounts = explorer_default_mounts();
+
+void refresh_mount_flags() noexcept {
+    char buf[1024]{};
+    const int64_t fd = fipsos::sys_openat(fipsos::AT_FDCWD, "/proc/mounts", fipsos::O_RDONLY, 0);
+    if (fd >= 0) {
+        size_t total = 0;
+        while (total + 1 < sizeof(buf)) {
+            const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), buf + total, sizeof(buf) - 1 - total);
+            if (n <= 0) break;
+            total += static_cast<size_t>(n);
+        }
+        buf[total] = '\0';
+        fipsos::sys_close(static_cast<uint64_t>(fd));
+        explorer_parse_mounts(buf, s_mounts);
+    } else {
+        s_mounts = explorer_default_mounts();
+    }
+    g_ui.exp_usb_mounted = s_mounts.usb0_mounted;
+    g_ui.exp_current_ro = explorer_path_is_readonly(g_ui.exp_dir, s_mounts);
 }
 
 void write_stdout_str(const char* s) noexcept {
@@ -37,12 +61,7 @@ void sanitize_copy_line(char* dst, size_t cap, const char* src, size_t len) noex
 }
 
 bool build_child_path(char* dst, size_t cap, const char* dir, const char* name) noexcept {
-    size_t p = 0;
-    if (str_len(dir) + 1 + str_len(name) >= cap) return false;
-    p = fmt_str_cap(dst, cap, p, dir);
-    if (p > 1 && dst[p - 1] != '/') p = fmt_str_cap(dst, cap, p, "/");
-    fmt_str_cap(dst, cap, p, name);
-    return true;
+    return explorer_build_child_path(dst, cap, dir, name);
 }
 
 void preview_vfs_file(const char* full_path, const char* display_name) noexcept {
@@ -107,11 +126,12 @@ void log_exec_preview(const char* kind, const char* full_path) noexcept {
 } // namespace
 
 void explorer_load_directory(const char* path) noexcept {
-    if (path == nullptr || str_len(path) >= sizeof(g_ui.exp_dir)) return;
+    if (path == nullptr || path[0] != '/' || explorer_has_traversal(path) || str_len(path) >= sizeof(g_ui.exp_dir)) return;
     set_cstr(g_ui.exp_dir, sizeof(g_ui.exp_dir), path);
+    refresh_mount_flags();
     size_t tp = fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), 0, "Explorador (");
     tp = fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), tp, g_ui.exp_dir);
-    fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), tp, ")");
+    fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), tp, g_ui.exp_current_ro ? ") [RO]" : ") [RW]");
 
     g_ui.exp_active_tab = -1;
     for (int t = 0; t < explorer_sidebar_count(); ++t) {
@@ -125,9 +145,21 @@ void explorer_load_directory(const char* path) noexcept {
     clear_image_preview();
     set_cstr(g_ui.exp_preview_title, sizeof(g_ui.exp_preview_title), "(Sin archivo seleccionado)");
 
+    if (explorer_path_is_prefix(g_ui.exp_dir, "/mnt/usb0") && !g_ui.exp_usb_mounted) {
+        set_cstr(g_ui.exp_status, sizeof(g_ui.exp_status), "USB desconectado (/mnt/usb0 no montado)");
+        write_stdout_str("[ui_explorer] dir=");
+        write_stdout_str(g_ui.exp_dir);
+        write_stdout_str(" (usb-disconnected)\n");
+        return;
+    }
+
     const int64_t dfd = fipsos::sys_openat(fipsos::AT_FDCWD, g_ui.exp_dir, fipsos::O_RDONLY, 0);
     if (dfd < 0) {
-        set_cstr(g_ui.exp_status, sizeof(g_ui.exp_status), "No montado / Directorio no encontrado");
+        if (str_eq(g_ui.exp_dir, "/mnt/usb0/Downloads") && g_ui.exp_usb_mounted) {
+            set_cstr(g_ui.exp_status, sizeof(g_ui.exp_status), "Sin descargas aun (/mnt/usb0/Downloads)");
+        } else {
+            set_cstr(g_ui.exp_status, sizeof(g_ui.exp_status), "No montado / Directorio no encontrado");
+        }
         write_stdout_str("[ui_explorer] dir=");
         write_stdout_str(g_ui.exp_dir);
         write_stdout_str(" (unavailable)\n");
@@ -157,7 +189,7 @@ void explorer_load_directory(const char* path) noexcept {
                 e.type = d_type;
                 e.size = 0;
                 if (d_type == fipsos::DT_REG) {
-                    char full[128];
+                    char full[256];
                     if (build_child_path(full, sizeof(full), g_ui.exp_dir, e.name)) {
                         (void)fipsos::sys_stat_size(full, &e.size);
                     }
@@ -211,7 +243,7 @@ void explorer_switch_dir_tab(int tab_idx) noexcept {
 
 void explorer_go_up() noexcept {
     if (str_eq(g_ui.exp_dir, "/") || g_ui.exp_dir[0] == '\0') return;
-    char parent[64];
+    char parent[128];
     set_cstr(parent, sizeof(parent), g_ui.exp_dir);
     size_t len = str_len(parent);
     while (len > 1 && parent[len - 1] == '/') parent[--len] = '\0';
@@ -223,7 +255,7 @@ void explorer_go_up() noexcept {
 void explorer_select_entry(int idx) noexcept {
     if (idx < 0 || idx >= g_ui.exp_count) return;
     const VfsEntry& e = g_ui.exp_entries[idx];
-    char full_path[128];
+    char full_path[256];
     if (!build_child_path(full_path, sizeof(full_path), g_ui.exp_dir, e.name)) return;
     if (e.type == fipsos::DT_DIR) {
         explorer_load_directory(full_path);
@@ -269,7 +301,7 @@ void explorer_scroll(int delta) noexcept {
 void explorer_execute_selected() noexcept {
     if (g_ui.exp_selected < 0 || g_ui.exp_selected >= g_ui.exp_count) return;
     const VfsEntry& e = g_ui.exp_entries[g_ui.exp_selected];
-    char full_path[128];
+    char full_path[256];
     if (!build_child_path(full_path, sizeof(full_path), g_ui.exp_dir, e.name)) return;
     if (e.type == fipsos::DT_DIR) { explorer_load_directory(full_path); return; }
     if (e.type != fipsos::DT_REG) return;
@@ -298,9 +330,43 @@ void explorer_edit_selected() noexcept {
     if (g_ui.exp_selected < 0 || g_ui.exp_selected >= g_ui.exp_count) return;
     const VfsEntry& e = g_ui.exp_entries[g_ui.exp_selected];
     if (e.type != fipsos::DT_REG) return;
-    char full_path[128];
+    char full_path[256];
     if (!build_child_path(full_path, sizeof(full_path), g_ui.exp_dir, e.name)) return;
     ipc_server_spawn_editor(full_path, false);
+}
+
+void explorer_new_file() noexcept {
+    if (g_ui.exp_current_ro) {
+        set_cstr(g_ui.exp_status, sizeof(g_ui.exp_status), "Bloqueado: volumen en modo solo lectura (RO)");
+        set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Explorador RO: escritura bloqueada");
+        write_stdout_str("[ui_explorer] blocked_ro action=new dir=");
+        write_stdout_str(g_ui.exp_dir);
+        write_stdout_str("\n");
+        return;
+    }
+    ipc_server_spawn_editor(g_ui.exp_dir, true);
+}
+
+void explorer_delete_selected() noexcept {
+    if (g_ui.exp_current_ro) {
+        set_cstr(g_ui.exp_status, sizeof(g_ui.exp_status), "Bloqueado: borrado prohibido en ruta RO");
+        set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Explorador RO: borrado bloqueado");
+        write_stdout_str("[ui_explorer] blocked_ro action=delete dir=");
+        write_stdout_str(g_ui.exp_dir);
+        write_stdout_str("\n");
+        return;
+    }
+    if (g_ui.exp_selected < 0 || g_ui.exp_selected >= g_ui.exp_count) return;
+    const VfsEntry& e = g_ui.exp_entries[g_ui.exp_selected];
+    if (e.type != fipsos::DT_REG) return;
+    char full_path[256];
+    if (!build_child_path(full_path, sizeof(full_path), g_ui.exp_dir, e.name)) return;
+    if (fipsos::sys_unlink(full_path) == 0) {
+        set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Archivo borrado");
+        explorer_load_directory(g_ui.exp_dir);
+    } else {
+        set_cstr(g_ui.exp_status, sizeof(g_ui.exp_status), "No se pudo borrar el archivo");
+    }
 }
 
 void draw_win_explorer(const FloatingWindow& w, bool focused) noexcept {
@@ -315,15 +381,16 @@ void draw_win_explorer(const FloatingWindow& w, bool focused) noexcept {
     explorer_sidebar_draw(w, cx, cy, cw, ph);
 
     const int avail = cw - 20;
-    constexpr int kWeights[6] = {15, 15, 16, 20, 18, 16};
+    constexpr int kWeights[6] = {15, 15, 19, 17, 17, 17};
     int bx = cx;
     for (int i = 0; i < 6; ++i) {
         const int bw = (i == 5) ? (cx + cw - bx) : (avail * kWeights[i] / 100);
-        const char* lbl = (i == 0) ? "Refrescar" : (i == 1) ? "Siguiente" : (i == 2) ? "Pag. v" :
-                          (i == 3) ? "Abrir [ENT]" : (i == 4) ? "Editar [E]" : "Nuevo [N]";
-        const uint32_t bg  = (i == 3) ? t.bg_active : t.bg_card;
-        const uint32_t brd = (i == 3) ? t.accent : t.border_subtle;
-        const uint32_t fg  = (i == 3) ? t.accent_text : t.text_primary;
+        const char* lbl = (i == 0) ? "Refrescar" : (i == 1) ? "Siguiente" : (i == 2) ? "Abrir [ENT]" :
+                          (i == 3) ? "Editar [E]" : (i == 4) ? "Nuevo [N]" : "Borrar";
+        const bool ro_dis = g_ui.exp_current_ro && (i == 4 || i == 5);
+        const uint32_t bg  = ro_dis ? t.bg_input : ((i == 2) ? t.bg_active : (i == 5 ? 0x361C29U : t.bg_card));
+        const uint32_t brd = ro_dis ? t.divider : ((i == 2) ? t.accent : (i == 5 ? 0xF43F5EU : t.border_subtle));
+        const uint32_t fg  = ro_dis ? t.text_muted : ((i == 2) ? t.accent_text : (i == 5 ? 0xFFE4E6U : t.text_primary));
         draw_button(bx, by, bw, 26, lbl, bg, brd, fg);
         bx += bw + 4;
     }
@@ -335,17 +402,17 @@ bool explorer_handle_window_click(const FloatingWindow& w, int mx, int my) noexc
     const int cx = w.x + 14;
     const int cw = w.w - 28;
     const int avail = cw - 20;
-    constexpr int kWeights[6] = {15, 15, 16, 20, 18, 16};
+    constexpr int kWeights[6] = {15, 15, 19, 17, 17, 17};
     int bx = cx;
     for (int i = 0; i < 6; ++i) {
         const int bw = (i == 5) ? (cx + cw - bx) : (avail * kWeights[i] / 100);
         if (pt_in_rect(mx, my, bx, by, bw, 26)) {
             if (i == 0) explorer_load_directory(g_ui.exp_dir);
             else if (i == 1) explorer_cycle_file();
-            else if (i == 2) explorer_scroll(6);
-            else if (i == 3) explorer_execute_selected();
-            else if (i == 4) explorer_edit_selected();
-            else ipc_server_spawn_editor(g_ui.exp_dir, true);
+            else if (i == 2) explorer_execute_selected();
+            else if (i == 3) explorer_edit_selected();
+            else if (i == 4) explorer_new_file();
+            else explorer_delete_selected();
             return true;
         }
         bx += bw + 4;

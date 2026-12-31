@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Fixed-size multi-stream PCM audio mixer (`#![forbid(unsafe_code)]`-clean, zero heap per sample).
 //!
 //! Supports up to [`MAX_MIXER_STREAMS`] (16) concurrent 48 kHz S16LE stereo playback streams
@@ -56,16 +58,16 @@ impl MixerSession {
     }
 }
 
-/// Maximum simultaneous open writable `/dev/dsp` / `/dev/audio` playback streams.
+/// Maximum simultaneous open writable `/dev/dsp` / `/dev/audio` playback streams (`16 * 32 KiB = 512 KiB` in `.bss`).
 pub const MAX_MIXER_STREAMS: usize = 16;
-/// Per-stream circular queue capacity in 48 kHz stereo frames (`4096` frames = `16384` B = `85.3 ms`).
-pub const STREAM_RING_FRAMES: usize = 4096;
+/// Per-stream circular queue capacity in 48 kHz stereo frames (`8192` frames = `32768` B = `170.7 ms`).
+pub const STREAM_RING_FRAMES: usize = 8192;
 /// Per-stream circular queue capacity in bytes.
 pub const STREAM_RING_BYTES: usize = STREAM_RING_FRAMES * 4;
-/// Target mixed lookahead in the hardware HDA DMA ring when all active streams have data ready (`64 ms`).
-pub const MIX_HIGH_WATER_BYTES: usize = 3 * PERIOD_BYTES;
-/// Minimum mixed lookahead maintained even if one of multiple concurrent peers stalls (`42.7 ms`).
-pub const MIX_LOW_WATER_BYTES: usize = 2 * PERIOD_BYTES;
+/// Target mixed lookahead in the hardware HDA DMA ring when all active streams have data ready (`106.7 ms`).
+pub const MIX_HIGH_WATER_BYTES: usize = 5 * PERIOD_BYTES;
+/// Minimum mixed lookahead maintained even if one of 2-3 concurrent peers stalls (`64.0 ms`).
+pub const MIX_LOW_WATER_BYTES: usize = 3 * PERIOD_BYTES;
 /// Upper bound on reported per-stream delay in stereo frames.
 pub const MAX_STREAM_DELAY_FRAMES: usize = (STREAM_RING_BYTES + RING_BYTES) / 4;
 

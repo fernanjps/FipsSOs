@@ -51,6 +51,13 @@ v1015_host_san: $(BUILD_DIR)/fips_pcm.so
 	$(BUILD_DIR)/test_v1015_rust --test-threads=1
 	$(CC) -std=c11 -D_DEFAULT_SOURCE $(V103_SAN) tests/host/test_v1015_host.c -Wl,--wrap=open,--wrap=close -l:libasound.so.2 -lpthread -lm -o $(BUILD_DIR)/test_v1015_c
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1015_c
+v1017_host_san:
+	mkdir -p $(BUILD_DIR)
+	rustc --edition=2021 -D warnings --test tests/host/test_v1017_host.rs -o $(BUILD_DIR)/test_v1017_rust
+	$(BUILD_DIR)/test_v1017_rust --test-threads=1
+	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST $(V103_SAN) -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx \
+		tests/host/test_v1017_host.cpp cpp_userland/ui_shortcuts.cpp cpp_userland/ui_renderer.cpp $(WAYLAND_SRCS) -o $(BUILD_DIR)/test_v1017_cpp
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1017_cpp
 v103_host_san:
 	mkdir -p $(BUILD_DIR)
 	$(CC) -std=c11 -D_DEFAULT_SOURCE $(V103_SAN) -c tests/host/test_v103_pcm.c -o build/v103_pcm.o

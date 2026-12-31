@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! FipSOs v10.16.1 Host Unit Tests (`#![forbid(unsafe_code)]`):
+//! FipSOs v10.17.0 Host Unit Tests (`#![forbid(unsafe_code)]`):
 //!   1. Multi-stream `AudioMixer` mixing across 2..=8 (and up to 16) concurrent streams
 //!      with `i32` saturating clamping (zero wraparound/overflow) and master volume/mute scaling.
 //!   2. Asymmetric stream pause/close without interrupting peer streams or halting DMA `RUN`.
@@ -306,9 +306,9 @@ fn last_pause_or_close_silences_tail_before_stop() {
         m.set_active(peer, true).unwrap();
         m.set_active(id, true).unwrap();
         m.push_pcm(id, &[99; STREAM_RING_BYTES]).unwrap();
-        assert_eq!(m.next_mix_bytes(0, STREAM_RING_BYTES), 8192);
+        assert_eq!(m.next_mix_bytes(0, STREAM_RING_BYTES), MIX_LOW_WATER_BYTES);
         m.set_active(peer, false).unwrap();
-        assert_eq!(m.next_mix_bytes(0, STREAM_RING_BYTES), 12288);
+        assert_eq!(m.next_mix_bytes(0, STREAM_RING_BYTES), MIX_HIGH_WATER_BYTES);
         assert_eq!(m.push_pcm(peer, &[0; 4]), Err(-11));
         let mut ring = OutputRing::default();
         let mut dma = vec![0; RING_BYTES];

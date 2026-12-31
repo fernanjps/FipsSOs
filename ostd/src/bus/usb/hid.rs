@@ -110,6 +110,9 @@ pub fn decode_hid_boot_keycode_with_locks(modifier: u8, keycode: u8, caps_lock: 
         0x60 if !num_lock => super::push_hid_bytes(b"\x1b[A"),  // Up
         0x61 if !num_lock => super::push_hid_bytes(b"\x1b[5~"), // PageUp
         0x63 if !num_lock => super::push_hid_bytes(b"\x1b[3~"), // Delete
+        0x7F => crate::arch::x86_64::keyboard::push_gui_event(crate::arch::x86_64::keyboard::GUI_EV_VOL_MUTE),
+        0x80 => crate::arch::x86_64::keyboard::push_gui_event(crate::arch::x86_64::keyboard::GUI_EV_VOL_UP),
+        0x81 => crate::arch::x86_64::keyboard::push_gui_event(crate::arch::x86_64::keyboard::GUI_EV_VOL_DOWN),
         0xE3 | 0xE7 => {
             crate::arch::x86_64::keyboard::push_gui_event(crate::arch::x86_64::keyboard::GUI_EV_SUPER_TAP)
         }
@@ -136,7 +139,9 @@ pub fn handle_hid_kbd_report(
     gui_events: &mut [u16],
     gui_ev_count: &mut usize,
 ) {
-    use crate::arch::x86_64::keyboard::{GUI_EV_SUPER_COMBO_BASE, GUI_EV_SUPER_TAP};
+    use crate::arch::x86_64::keyboard::{
+        GUI_EV_SUPER_COMBO_BASE, GUI_EV_SUPER_TAP, GUI_EV_VOL_DOWN, GUI_EV_VOL_MUTE, GUI_EV_VOL_UP,
+    };
     let [modifier, _, keys @ ..] = rep else { return; };
     if keys.len() != 6 {
         return;
@@ -167,16 +172,19 @@ pub fn handle_hid_kbd_report(
             continue;
         }
         if now_gui {
-            let ch = match k {
-                0x04..=0x1D => Some(b'a' + (k - 0x04)),
-                0x1E..=0x26 => Some(b'1' + (k - 0x1E)),
-                0x27 => Some(b'0'),
+            let ev = match k {
+                0x3A => Some(GUI_EV_VOL_MUTE),
+                0x3B => Some(GUI_EV_VOL_DOWN),
+                0x3C => Some(GUI_EV_VOL_UP),
+                0x04..=0x1D => Some(GUI_EV_SUPER_COMBO_BASE | ((b'a' + (k - 0x04)) as u16)),
+                0x1E..=0x26 => Some(GUI_EV_SUPER_COMBO_BASE | ((b'1' + (k - 0x1E)) as u16)),
+                0x27 => Some(GUI_EV_SUPER_COMBO_BASE | (b'0' as u16)),
                 _ => None,
             };
-            if let Some(c) = ch {
+            if let Some(code) = ev {
                 slot.super_combo_used = true;
                 if *gui_ev_count < gui_events.len() {
-                    gui_events[*gui_ev_count] = GUI_EV_SUPER_COMBO_BASE | (c as u16);
+                    gui_events[*gui_ev_count] = code;
                     *gui_ev_count += 1;
                 }
             }

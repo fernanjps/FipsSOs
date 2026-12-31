@@ -403,6 +403,7 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
         push_dir(&mut out, ".", 124);
         push_dir(&mut out, "..", 1);
         push_file(&mut out, "security", 125);
+        push_file(&mut out, "audio", 126);
         return Some(out);
     }
     if vproc == "/proc" {

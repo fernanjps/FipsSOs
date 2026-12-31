@@ -194,6 +194,9 @@ void handle_clipboard_get(int idx) noexcept {
     const uint32_t wid = static_cast<uint32_t>(CompositorState::kNativeWinCount + idx);
     size_t clip_n = 0;
     const char* txt = clipboard_get_logged(&clip_n);
+    if (clip_n > FIPS_WM_CLIP_MAX) {
+        clip_n = clipboard_utf8_trim_len(txt, FIPS_WM_CLIP_MAX);
+    }
     const uint32_t len = static_cast<uint32_t>(clip_n);
     const fipsos::wm::FipsWmClipHeader ch{len, clipboard_seq()};
     copy_bytes(g_clip_tx, &ch, sizeof(ch));

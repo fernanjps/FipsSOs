@@ -109,7 +109,7 @@ int main(void) {
 
 def exercise(q):
     assert base.wait_for_serial("fipsos:/#", timeout=90)[0]
-    cli.run_cli_cmd(q, "uname -r", "10.16.1-FipSOs")
+    cli.run_cli_cmd(q, "uname -r", "10.17.0-FipSOs")
     start = cli.parse_used_frames(q)
     log = cli.run_cli_cmd(q, "/mnt/ext2/livecheck", "fipsos:/#", timeout=60)
     assert "HDA_SMP_OK" in log and log.count("HDA_FATAL_OK") == 8, log[-1600:]

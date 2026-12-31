@@ -136,13 +136,16 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         };
         return auth.and_then(|_| gamepad_dev::ioctl_js0(request, arg)).map_or_else(|e| e, |v| v as i64);
     }
-    use crate::vfs::audio_dev::{self, DSP_IOCTL_GET_STATUS, FIPSOS_IOCTL_AUDIO_GET_VOL};
+    use crate::vfs::audio_dev::{
+        self, DSP_IOCTL_GET_STATUS, FIPSOS_IOCTL_AUDIO_GET_VOL, FIPSOS_IOCTL_AUDIO_SET_MUTE,
+        FIPSOS_IOCTL_AUDIO_SET_VOL,
+    };
     // musl sign-extends ioctl(int request), including DSP_IOCTL_SET_RATE.
     if audio_dev::is_dsp_ioctl(request & 0xffff_ffff) {
         let request = request & 0xffff_ffff;
         let Some(node) = get_process_node(ostd::scheduler::active_slot(), fd) else { return -9; };
-        // /dev/audio keeps its PCM read/write ABI and per-session stream queries
-        // without consuming the capture stream or exposing mixer volume controls.
+        // /dev/audio exposes PCM playback, per-session queries, and host master volume/mute
+        // controls without exposing the capture stream or raw tone generator.
         if node.path != audio_dev::PATH_DSP
             && !(node.path == crate::vfs::devfs_sysfs::PATH_AUDIO
                 && matches!(
@@ -151,6 +154,9 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
                         | audio_dev::DSP_IOCTL_SET_RATE
                         | audio_dev::DSP_IOCTL_OUTPUT_DELAY
                         | audio_dev::DSP_IOCTL_OUTPUT_ACTIVE
+                        | FIPSOS_IOCTL_AUDIO_GET_VOL
+                        | FIPSOS_IOCTL_AUDIO_SET_VOL
+                        | FIPSOS_IOCTL_AUDIO_SET_MUTE
                 ))
         {
             return -25;

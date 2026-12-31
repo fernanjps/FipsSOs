@@ -57,7 +57,7 @@ extern int snd_pcm_ioplug_set_param_minmax(Plug *, int, unsigned, unsigned);
 #define DSP_IOCTL_OUTPUT_DELAY  0xc0105016UL
 #define DSP_IOCTL_OUTPUT_ACTIVE 0xc0105017UL
 enum {
-    CAP = 16384, CHUNK = 480, HDA_HIGH_WATER = 6144,
+    CAP = 16384, CHUNK = 480, HDA_HIGH_WATER = 10240,
     OUT_RATE = 48000, MIN_RATE = 8000, MAX_RATE = 96000,
     S16_LE = 2, S32_LE = 10, FLOAT_LE = 14
 };

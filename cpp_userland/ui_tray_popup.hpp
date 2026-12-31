@@ -1,5 +1,6 @@
 #pragma once
 #include "ui_renderer.hpp"
+#include "ui_audio_ctl.hpp"
 #include "ui_icons.hpp"
 #include "ui_split_dock.hpp"
 #include "ui_apps.hpp"
@@ -12,16 +13,6 @@ namespace fipsos::ui {
 namespace tray_detail {
 
 constexpr int kTrayItemCount = 5;
-
-inline void probe_audio_device_once() noexcept {
-    const int64_t fd = fipsos::sys_open("/dev/audio", fipsos::O_RDONLY);
-    if (fd >= 0) {
-        fipsos::sys_close(static_cast<uint64_t>(fd));
-        g_ui.audio_present = true;
-    } else {
-        g_ui.audio_present = false;
-    }
-}
 
 inline void draw_icon_audio_mini(int x, int y, int sz) noexcept {
     icon_detail::draw_squircle_badge(x, y, sz, 0x2A1D3D, 0x171024, 0xA855F7);
@@ -63,7 +54,7 @@ inline void tray_popup_toggle() noexcept {
     if (g_ui.tray_open) {
         refresh_kernel_telemetry();
         refresh_live_kernel_telemetry();
-        tray_detail::probe_audio_device_once();
+        audio_ctl_refresh();
     }
     compose_all_to_backbuf();
     flip_full();
@@ -136,8 +127,16 @@ inline void draw_tray_popup() noexcept {
         } else if (i == 3) {
             tray_detail::draw_icon_audio_mini(ix, iy, 22);
             title = "HDA Audio (/dev/audio)";
-            ok_dot = g_ui.audio_present;
-            set_cstr(sub, sizeof(sub), ok_dot ? "Codec PCM listo | Guardian IA" : "Dispositivo en espera");
+            ok_dot = g_ui.audio_present && !g_ui.audio_muted;
+            if (!g_ui.audio_present) {
+                set_cstr(sub, sizeof(sub), "Dispositivo en espera");
+            } else if (g_ui.audio_muted) {
+                set_cstr(sub, sizeof(sub), "MUTE | Clic en VOL o Super+F1");
+            } else {
+                size_t p = fmt_str_cap(sub, sizeof(sub), 0, "VOL ");
+                p = fmt_u32(sub, p, g_ui.audio_volume, sizeof(sub));
+                fmt_str_cap(sub, sizeof(sub), p, "% | Mezclador HDA 48 kHz");
+            }
         } else {
             draw_icon_pulse_sized(ix, iy, 22);
             title = "Kernel SMP & Procesos Ring3";

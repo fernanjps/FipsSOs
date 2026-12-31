@@ -4,8 +4,10 @@
 #include "fipsos_wm.h"
 #include "fipsos_abi.hpp"
 
-// Portapapeles compartido entre compositor (Terminal) y apps externas IPC (FIPS_WM_PROTO_V2)
-constexpr size_t UI_CLIPBOARD_MAX = FIPS_WM_CLIP_MAX + 1U;
+// Portapapeles unificado (64 KiB) entre Wayland (wl_data_device), compositor (Terminal, Lanzador)
+// y apps externas IPC (FIPS_WM_PROTO_V2, acotado al wire de 16 KiB en frontera IPC).
+constexpr size_t UI_CLIPBOARD_CAP = 64U * 1024U;
+constexpr size_t UI_CLIPBOARD_MAX = UI_CLIPBOARD_CAP + 1U;
 
 struct UiClipboard {
     char     buf[UI_CLIPBOARD_MAX];
@@ -18,7 +20,26 @@ inline UiClipboard& ui_clipboard_state() noexcept {
     return clip;
 }
 
+inline size_t clipboard_utf8_trim_len(const char* buf, size_t len) noexcept {
+    if (!buf || len == 0U) return 0U;
+    size_t start = len - 1U;
+    size_t back = 0U;
+    while (start > 0U && back < 3U && (static_cast<uint8_t>(buf[start]) & 0xC0U) == 0x80U) {
+        --start;
+        ++back;
+    }
+    const uint8_t lead = static_cast<uint8_t>(buf[start]);
+    size_t expected = 1U;
+    if ((lead & 0x80U) == 0x00U)      expected = 1U;
+    else if ((lead & 0xE0U) == 0xC0U) expected = 2U;
+    else if ((lead & 0xF0U) == 0xE0U) expected = 3U;
+    else if ((lead & 0xF8U) == 0xF0U) expected = 4U;
+    else                              return start; // trailing invalid continuation/overlong lead
+    return (len - start < expected) ? start : len;
+}
+
 inline void log_clipboard_op(const char* verb, size_t len) noexcept {
+#ifndef FIPSOS_WL_HOST_TEST
     char msg[64];
     constexpr char pfx[] = "[ui_clipboard] ";
     size_t pos = 0;
@@ -37,6 +58,10 @@ inline void log_clipboard_op(const char* verb, size_t len) noexcept {
     msg[pos++] = '\n';
     msg[pos] = '\0';
     fipsos::sys_write(fipsos::FD_STDOUT, msg, pos);
+#else
+    (void)verb;
+    (void)len;
+#endif
 }
 
 inline void clipboard_clear() noexcept {
@@ -48,19 +73,55 @@ inline void clipboard_clear() noexcept {
 
 inline void clipboard_set(const char* text, size_t len) noexcept {
     UiClipboard& clip = ui_clipboard_state();
-    if (!text || len == 0) {
+    if (!text || len == 0U) {
         clipboard_clear();
         log_clipboard_op("set", 0);
         return;
     }
-    const size_t n = (len >= UI_CLIPBOARD_MAX) ? (UI_CLIPBOARD_MAX - 1) : len;
-    for (size_t i = 0; i < n; ++i) {
-        clip.buf[i] = text[i];
+    size_t out = 0U;
+    bool truncated = false;
+    for (size_t i = 0; i < len; ++i) {
+        if (text[i] == '\0') continue;
+        if (out >= UI_CLIPBOARD_CAP) {
+            truncated = true;
+            break;
+        }
+        clip.buf[out++] = text[i];
     }
-    clip.buf[n] = '\0';
-    clip.len = n;
+    if (truncated || out >= UI_CLIPBOARD_CAP) {
+        out = clipboard_utf8_trim_len(clip.buf, out);
+    }
+    clip.buf[out] = '\0';
+    clip.len = out;
     clip.seq += 1U;
-    log_clipboard_op("set", n);
+    log_clipboard_op("set", out);
+}
+
+inline char* clipboard_stage_buf() noexcept {
+    return ui_clipboard_state().buf + 1U;
+}
+
+inline void clipboard_commit_staged(size_t raw_len, bool truncated_hint) noexcept {
+    UiClipboard& clip = ui_clipboard_state();
+    if (raw_len == 0U) {
+        clipboard_clear();
+        log_clipboard_op("set", 0);
+        return;
+    }
+    const size_t n = (raw_len > UI_CLIPBOARD_CAP) ? UI_CLIPBOARD_CAP : raw_len;
+    size_t out = 0U;
+    for (size_t i = 0; i < n; ++i) {
+        const char ch = clip.buf[1U + i];
+        if (ch == '\0') continue;
+        clip.buf[out++] = ch;
+    }
+    if (truncated_hint || raw_len >= UI_CLIPBOARD_CAP || out >= UI_CLIPBOARD_CAP) {
+        out = clipboard_utf8_trim_len(clip.buf, out);
+    }
+    clip.buf[out] = '\0';
+    clip.len = out;
+    clip.seq += 1U;
+    log_clipboard_op("set", out);
 }
 
 inline void clipboard_set_cstr(const char* text) noexcept {
@@ -68,8 +129,8 @@ inline void clipboard_set_cstr(const char* text) noexcept {
         clipboard_clear();
         return;
     }
-    size_t len = 0;
-    while (len < FIPS_WM_CLIP_MAX && text[len] != '\0') {
+    size_t len = 0U;
+    while (len < UI_CLIPBOARD_CAP && text[len] != '\0') {
         ++len;
     }
     clipboard_set(text, len);

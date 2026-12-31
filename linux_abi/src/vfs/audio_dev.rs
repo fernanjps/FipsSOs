@@ -72,6 +72,29 @@ pub fn hda_hwmon_summary() -> alloc::string::String {
     )
 }
 
+/// Formats read-only audio & mixer telemetry for `/proc/fipsos/audio`.
+pub fn hda_proc_audio_text() -> alloc::string::String {
+    let info = ostd::bus::intel_hda::info();
+    let (vol, muted) = ostd::bus::intel_hda::mixer_state();
+    alloc::format!(
+        "present={}\nstate={}\nvolume={}\nmute={}\nsample_rate=48000\nchannels=2\nformat=S16LE\n\
+         active_streams={}\nmax_streams={}\nstream_ring_frames={}\nmix_high_water_bytes={}\n\
+         mix_low_water_bytes={}\nframes_played={}\ndma_bytes_written={}\nosd0_run={}\n",
+        u8::from(info.present && info.oss > 0),
+        hda_status_label(),
+        vol,
+        u8::from(muted),
+        info.active_streams,
+        ostd::bus::intel_hda::MAX_MIXER_STREAMS,
+        ostd::bus::intel_hda::STREAM_RING_FRAMES,
+        ostd::bus::intel_hda::MIX_HIGH_WATER_BYTES,
+        ostd::bus::intel_hda::MIX_LOW_WATER_BYTES,
+        info.frames_played,
+        info.dma_bytes_written,
+        u8::from(info.output_running),
+    )
+}
+
 /// Writes raw PCM S16LE 48 kHz stereo samples to `/dev/dsp` or `/dev/audio`.
 pub fn write_dsp(src: &[u8]) -> Result<usize, i64> {
     let stats = ostd::bus::intel_hda::play_pcm_stats(src)?;

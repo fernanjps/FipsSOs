@@ -1,4 +1,5 @@
 #include "ui_launcher_search.hpp"
+#include "ui_clipboard.hpp"
 #include "ui_theme.hpp"
 #include "ui_app_manifest.hpp"
 #include "ui_start_menu.hpp"
@@ -235,7 +236,7 @@ void launcher_draw() noexcept {
     }
 
     fill_rect(sx + 16, sy + sh - 48, sw - 32, 1, t.divider);
-    draw_text("FipSOs v10.16.1", sx + 18, sy + sh - 30, t.accent_text);
+    draw_text("FipSOs v10.17.0", sx + 18, sy + sh - 30, t.accent_text);
     if (n > kMaxShowItems) {
         const int py = sy + sh - 39;
         const bool hover_prev = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx + 146, py, 34, 27);
@@ -256,7 +257,33 @@ bool launcher_handle_key(uint8_t key) noexcept {
         if (n > 0) launch_match(items[clamp_i(s_selected_idx, 0, n - 1)]);
         return true;
     }
-    if (key == 0x08U || key == 0x7FU) {
+    if (key == 0x03U) { // Ctrl+C: copy launcher search query to unified clipboard
+        if (g_ui.start_query_len > 0) {
+            clipboard_set(g_ui.start_query, static_cast<size_t>(g_ui.start_query_len));
+        }
+        return true;
+    }
+    if (key == 0x16U) { // Ctrl+V: paste sanitized text from unified clipboard into search query
+        size_t clen = 0;
+        const char* clip = clipboard_get_logged(&clen);
+        if (clip && clen > 0) {
+            const size_t cap = sizeof(g_ui.start_query) - 1U;
+            bool trunc = false;
+            for (size_t i = 0; i < clen; ++i) {
+                const uint8_t ch = static_cast<uint8_t>(clip[i]);
+                if (ch == '\r' || ch == '\n') break;
+                if (ch < 0x20U || ch == 0x7FU) continue;
+                if (static_cast<size_t>(g_ui.start_query_len) >= cap) { trunc = true; break; }
+                g_ui.start_query[g_ui.start_query_len++] = static_cast<char>(ch);
+            }
+            if (trunc) {
+                g_ui.start_query_len = static_cast<int>(
+                    clipboard_utf8_trim_len(g_ui.start_query, static_cast<size_t>(g_ui.start_query_len))
+                );
+            }
+            g_ui.start_query[g_ui.start_query_len] = '\0';
+        }
+    } else if (key == 0x08U || key == 0x7FU) {
         if (g_ui.start_query_len > 0) g_ui.start_query[--g_ui.start_query_len] = '\0';
     } else if (key == '\t') {
         s_active_cat = (s_active_cat + 1) % kCatCount;

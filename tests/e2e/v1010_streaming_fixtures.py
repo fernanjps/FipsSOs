@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixtures for FipSOs v10.16.1 Firefox 160 Streaming, Dual-Stream Audio & 2-Tab Stress Suite:
+"""Fixtures for FipSOs v10.17.0 Firefox 160 Streaming, Dual-Stream Audio & 2-Tab Stress Suite:
   - WebAssembly 1.0 test module (add_mul, fib, mem_sum, oob_load guard-page SIGSEGV).
   - Real H.264 Baseline + 440 Hz AAC MP4 at 44100 Hz stereo (AnimeFLV/YouTube AAC rate).
   - Real H.264 Baseline + 523 Hz AAC MP4 at 22050 Hz mono for rapid ad -> video reopen tests.

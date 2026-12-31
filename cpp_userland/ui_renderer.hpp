@@ -82,7 +82,7 @@ struct FloatingWindow {
 };
 
 struct VfsEntry {
-    char     name[48];
+    char     name[64];
     uint8_t  type;
     uint32_t size;
 };
@@ -150,7 +150,11 @@ struct CompositorState {
     bool hover_fps_sigil;
     bool hover_tray_btn;
     bool hover_carousel_btn;
+    bool hover_vol_btn;
     bool audio_present;
+    uint8_t audio_volume;
+    bool audio_muted;
+    uint32_t audio_poll_div;
     int  hover_dock;
     int  hover_left_app;
     int  hover_tray_item;
@@ -192,17 +196,19 @@ struct CompositorState {
     static constexpr int kMaxPreviewLines = 11;
     static constexpr int kMaxHwmonLines   = 8;
 
-    char     exp_dir[64];
-    char     exp_win_title[64];
+    char     exp_dir[128];
+    char     exp_win_title[96];
     VfsEntry exp_entries[kMaxDirEntries];
     int      exp_count;
     int      exp_selected;
     int      exp_scroll;
     int      exp_active_tab;
-    char     exp_preview_title[48];
+    bool     exp_usb_mounted;
+    bool     exp_current_ro;
+    char     exp_preview_title[64];
     char     exp_preview_lines[kMaxPreviewLines][46];
     int      exp_preview_line_count;
-    char     exp_status[64];
+    char     exp_status[80];
 
     // Live /sys/fipsos/hwmon snapshot lines
     char hwmon_lines[kMaxHwmonLines][68];

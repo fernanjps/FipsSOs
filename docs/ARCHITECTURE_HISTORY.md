@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.16.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.17.0)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -1594,6 +1594,41 @@ Revisión sobre `v10.16.0` (`d2e4400`). Se sincronizó `10.16.1-FipSOs` en `unam
   2. `test_v107_baremetal_connectivity.py` pasó en la ISO slim con Firefox sobre una copia temporal del NVMe, Ethernet USB y conmutación e1000e → USB → e1000e. El original `build/v102_firefox_disk.img` conservó el SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
   3. `test_v1014_shmem_stress.py` pasó en la misma ISO slim con 2 100 ciclos, 2 624 MiB, 0 errores y 9 390 frames usados antes y después. QMP confirmó 0 bytes escritos en SATA y NVMe en Live RO. Ambos discos mantuvieron sus hashes.
 - `make -j4 PROFILE=release usb-slim` produjo una ISO y una imagen USB idénticas de 32 473 088 bytes con SHA-256 `ba91046b2769bb139d67a18db1e9db67e9ced08e6c97f379141ba3225387dd37`. El initramfs de 24 135 680 bytes contiene los nueve destinos de `apps.conf` y 0 binarios QA frente a 34 en la ISO completa. Los cuatro archivos `/bin/desktop_ui.elf`, `/bin/fips_firefox`, `/bin/fips_sec_audit` y `/lib/fips_pcm.so` coincidieron byte a byte en ambas compilaciones.
+
+### v10.17.0 — Pulido de escritorio diario (Camino 2): volumen maestro HDA, buffer multi-stream ampliado, explorador USB/RO-RW y portapapeles bidireccional de 64 KiB
+
+Fase de pulido funcional sobre `v10.16.1` enfocada en el uso diario del escritorio Wayland y las apps nativas, sincronizando `10.17.0-FipSOs` en `uname`, banners, escritorio, Panel Web, `limine.conf`, `assets/boot/limine_installed.conf` y suites activas.
+
+#### Cambios principales
+
+- **Control de volumen maestro y silencio (`mute`) conectado al mezclador HDA (`ostd/src/bus/intel_hda_mixer.rs`, `ostd/src/arch/x86_64/keyboard.rs`, `ostd/src/bus/usb/hid.rs`, `linux_abi/src/syscall/fs_ioctl.rs`, `linux_abi/src/vfs/{audio_dev,procfs_extra,procfs_pid,dev_consts}.rs`, `cpp_userland/{ui_audio_ctl.hpp,ui_split_dock.cpp,desktop_ui.cpp}`):**
+  - Se habilitaron los `ioctl` `FIPSOS_IOCTL_AUDIO_GET_VOL` (`0xC0105013`), `SET_VOL` (`0xC0105014`, `0..=100`, defecto `100` para conservar la ganancia de referencia `0 dB` de STAC9221/Realtek/QEMU) y `SET_MUTE` (`0xC0105015`, `0`/`1`) sobre `/dev/audio` además de `/dev/dsp` (conservando el rechazo `-EACCES` desde contenedores).
+  - El escalado maestro `(sum * vol) / 100` y el silencio exacto (`0` cuando `mute=1`) se aplican en `AudioMixer` sobre el acumulador `i32` antes del `clamp` a `i16`.
+  - Se expuso `/proc/fipsos/audio` (solo lectura, inodo `126`) junto al bloque `[HDA]` de `/sys/fipsos/hwmon` reflejando volumen, silencio y geometría del mezclador.
+  - Se añadió un control interactivo de volumen en el **Split Dock** (icono de altavoz + `VOL 100%`/`MUTE`, clic izquierdo para alternar silencio, rueda del ratón ±5%, actualización bajo acción del usuario o cada ~2 s sin polling por frame) y atajos dedicados `Super+F1`/`F2`/`F3` + teclas multimedia `XF86AudioMute`/`LowerVolume`/`RaiseVolume` (PS/2 `E0 20/2E/30` y USB HID `0x7F/0x80/0x81`).
+- **Ampliación del buffer multi-stream para 2–3 videos simultáneos (`ostd/src/bus/intel_hda_mixer.rs`, `ostd/src/bus/intel_hda_pcm.rs`, `c_std_userland/fips_pcm.c`):**
+  - `intel_hda_mixer.rs` aplica `#![forbid(unsafe_code)]` en la línea 1 y conserva memoria estática fija en `.bss` (cero heap por muestra): `MAX_MIXER_STREAMS = 16`, `STREAM_RING_FRAMES = 8192` (`32 768 B` / ~170,7 ms por stream a 48 kHz estéreo S16LE, `512 KiB` totales en `.bss`), `MIX_LOW_WATER_BYTES = 12 288` (`3` periodos / 64,0 ms) y `MIX_HIGH_WATER_BYTES = 20 480` (`5` periodos / 106,7 ms).
+  - En `intel_hda_pcm.rs` se amplió el búfer de mezcla en pila a `1 024 B` por iteración y en `c_std_userland/fips_pcm.c` se recalibró `HDA_HIGH_WATER` de `6 144` a `10 240` frames (~213,3 ms, dejando `6 144` frames de holgura en `CAP = 16 384`) para absorber ráfagas de decodificación de 2–3 pestañas sin *underruns* ni bloqueos entre productores, manteniendo el drenado limpio y parada de `OSD0.RUN`.
+- **Explorador de archivos mejorado para `/mnt/usb0/Downloads` y volúmenes `RO`/`RW` (`cpp_userland/{ui_explorer_policy.hpp,ui_explorer.cpp,ui_explorer_sidebar.cpp,fips_imgview.cpp}`):**
+  - Barra lateral con accesos directos a `Inicio (/home/user)`, `USB (/mnt/usb0)`, `Descargas (/mnt/usb0/Downloads)`, `RAM (/tmp)`, `Disco (/mnt/ext2)` y `Ejemplos (/usr/share/examples)` con detección automática de montaje USB vía `/proc/mounts` (estado limpio `USB (OFF)` cuando no hay pendrive conectado).
+  - Insignia visible `RO`/`RW` en la barra y título según la ruta activa, bloqueo preventivo en UI antes de la syscall para creación/borrado en rutas `RO` (rechazando `..` y rutas no normalizadas), y apertura por doble clic/`Enter` hacia `/bin/fips_editor.elf` (`.txt`/`.c`/`.h`/`.cpp`/`.hpp`/`.md`/`.conf`/`.cfg`/`.log`), `/bin/fips_imgview.elf` (`.png`/`.bmp`/`.ppm`, añadiendo decodificador `P6` PPM acotado), `/bin/fips_player.elf` (`.wav`) y `/bin/fips_emu.elf` (`.gb`).
+- **Portapapeles bidireccional Wayland ↔ nativo de 64 KiB y auditoría de atajos (`cpp_userland/{ui_clipboard.hpp,ui_ipc_proto.cpp,ui_terminal.cpp,ui_pty_term.cpp,ui_launcher_search.cpp,fips_editor.cpp,ui_shortcuts.cpp,ui_wm.cpp,ui_keyboard_es.hpp}`, `cpp_userland/wayland/{wl_clipboard.cpp,wl_input.cpp,wl_server.cpp}`, `ostd/src/arch/x86_64/keyboard.rs`):**
+  - Portapapeles unificado con techo determinista de `64 KiB` (`UI_CLIPBOARD_CAP = 65 536`), sanitización de NUL embebidos y recorte en frontera UTF-8 (`clipboard_utf8_trim_len`), manteniendo el límite de `16 KiB` en la frontera IPC `FIPS_WM_PROTO_V2`. En `wl_clipboard.cpp`, la recepción entrante se prepara en `clip.buf + 1` (NUL en índice 0 hasta `clipboard_commit_staged`) y el envío saliente transmite desde `clipboard_get()` con guardia `snap_seq`, ahorrando `320 KiB` de `.bss` en `desktop_ui.elf` (segmento final en `0x5FAA60 <= 0x600000`), con cierre inmediato en payloads vacíos, timeout de 200 ticks y limpieza de FDs ante desconexión abrupta.
+  - Botones `Copiar`/`Pegar` y `Ctrl+Shift+C`/`V` en la Terminal PTY, `Ctrl+C`/`V` en el lanzador y `fips_editor.elf` (con aviso limpio `Solo lectura (RO)` ante `-EROFS`), más cola FIFO cronológica unificada `u16` en `keyboard.rs` para que atajos GUI como `Ctrl+Shift+V` nunca adelanten ni descarten caracteres tecleados previamente.
+  - Auditoría de atajos globales (`Alt+Tab`, `Super+T`/`F`/`L`, `Super+F1/F2/F3`): emisión explícita de `WL_KEYBOARD_EV_MODIFIERS(0,0,0,0)` antes de `WL_KEYBOARD_EV_LEAVE`, reinicio de teclas muertas al cambiar foco/layout y cierre limpio de `xdg_popup` pendientes.
+
+#### Validación en x86_64
+
+- `make -j4 qa-fast` completó `cargo check` debug y `--release` (`-D warnings`), `tools/static_audit.py` sobre 864 archivos (0 infracciones, 0 avisos, 219 `.rs` fuera de `ostd/` con `#![forbid(unsafe_code)]`) y 36/36 suites host ASan/UBSan/Rust, incluidas `v1015_host_san` y la nueva `v1017_host_san` (`tests/host/test_v1017_host.rs` + `tests/host/test_v1017_host.cpp`).
+- Suites secuenciales en QEMU SMP (`-smp 4`, `PROFILE=release`):
+  1. `tests/e2e/test_v1017_desktop_daily.py` (Live RO + USB FAT32 RW): `/proc/fipsos/audio` verificado (`8192` frames, `12288/20480` B), WAV HDA con 3 streams simultáneos `440+660+880 Hz` en 14 ventanas de 50 ms, valle silencioso `mute=1` en 20 ventanas y retorno limpio `660 Hz` en 9 ventanas (`Active_Streams=0`, `OSD0_RUN=0`); atajos `Super+F1/F2/F3`, bloqueo `RO` del explorador en `/mnt/ext2` + `/mnt/usb0/Downloads`, portapapeles bidireccional Firefox 160 ↔ Terminal (`paste:FIPS1017_UTF8_OK_TERM`), 0 bytes escritos en SATA/NVMe (QMP + SHA-256), `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0`.
+  2. `tests/e2e/test_v1010_firefox_streaming.py`: ambas fases (`persistent_rw` con `e2fsck -fn` limpio y `live_ro` con 0 bytes en SATA/NVMe) en verde; WAV dual `440+660 Hz` simultáneo en 102 ventanas RW / 94 ventanas Live RO (`4 724` / `5 427` transiciones W^X en dos fases), 0 errores de audio, `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0`.
+  3. `tests/e2e/test_v10151_audio_smp.py`: 16 ranuras HDA, `dup`/`dup2`, `fork`, 4× `SIGKILL` + 4× `SIGSEGV`, captura ISD0, `Active_Streams=0`, `OSD0_RUN=0`, 0 escrituras en SATA/NVMe y `UsedFr delta = +0`.
+  4. `tests/e2e/test_v104_firefox_sandbox.py`: Firefox 160 Sandbox Level 4, `seccomp-bpf` TSYNC, 29 SIGSYS, menú contextual `xdg_popup` + Escape, `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0` y `e2fsck -fn` limpio.
+
+#### Distribución (`usb-slim`)
+
+`make -j4 PROFILE=release usb-slim` generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticas de 32 487 424 bytes con SHA-256 `0b9d413092c7ffb1e7fab82843dd7d41e433ca794fef688e794fa48e01f70f60`. El `initramfs.tar` (24 145 920 bytes, 82 entradas) incluye `bin/desktop_ui.elf`, `bin/fips_firefox`, `bin/fips_sec_audit`, `bin/fips_editor.elf`, `bin/fips_imgview.elf`, `bin/fips_player.elf` y `lib/fips_pcm.so`, con 0 binarios QA. `build/v102_firefox_disk.img` conservó intacto su SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

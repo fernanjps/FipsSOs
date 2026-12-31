@@ -16,9 +16,11 @@ pub const GUI_EV_ALT_TAB: u16 = 0x1301;
 pub const GUI_EV_ALT_SHIFT_TAB: u16 = 0x1302;
 pub const GUI_EV_ALT_F4: u16 = 0x1303;
 pub const GUI_EV_CTRL_ALT_BKSP: u16 = 0x1304;
+pub const GUI_EV_VOL_MUTE: u16 = 0x1401;
+pub const GUI_EV_VOL_DOWN: u16 = 0x1402;
+pub const GUI_EV_VOL_UP: u16 = 0x1403;
 
 const KEY_RING_CAPACITY: usize = 256;
-const GUI_EV_CAPACITY: usize = 64;
 
 /// Scancode Set 1 unshifted lookup table for make codes `0x00..0x5D` (`0x5B`/`0x5C` handled as extended Super).
 static SCANCODE_SET1_NORMAL: [u8; 93] = [
@@ -53,14 +55,12 @@ static SCANCODE_SET1_SHIFTED: [u8; 93] = [
 ];
 
 struct KeyboardState {
-    buf: [u8; KEY_RING_CAPACITY],
+    /// Unified chronological FIFO ring: `0x0000..=0x00FF` are ASCII/control bytes,
+    /// `>= 0x0100` are dedicated `GUI_EV_*` events (preserves exact typing + shortcut order).
+    buf: [u16; KEY_RING_CAPACITY],
     head: usize,
     tail: usize,
     len: usize,
-    gui_ev_buf: [u16; GUI_EV_CAPACITY],
-    gui_ev_head: usize,
-    gui_ev_tail: usize,
-    gui_ev_len: usize,
     left_shift: bool,
     right_shift: bool,
     left_alt: bool,
@@ -82,10 +82,6 @@ impl KeyboardState {
             head: 0,
             tail: 0,
             len: 0,
-            gui_ev_buf: [0; GUI_EV_CAPACITY],
-            gui_ev_head: 0,
-            gui_ev_tail: 0,
-            gui_ev_len: 0,
             left_shift: false,
             right_shift: false,
             left_alt: false,
@@ -102,40 +98,51 @@ impl KeyboardState {
     }
 
     fn push_gui_ev(&mut self, ev: u16) {
-        if self.gui_ev_len < GUI_EV_CAPACITY {
-            self.gui_ev_buf[self.gui_ev_tail] = ev;
-            self.gui_ev_tail = (self.gui_ev_tail + 1) % GUI_EV_CAPACITY;
-            self.gui_ev_len += 1;
+        if self.len < KEY_RING_CAPACITY {
+            self.buf[self.tail] = ev;
+            self.tail = (self.tail + 1) % KEY_RING_CAPACITY;
+            self.len += 1;
         }
-    }
-
-    fn pop_gui_ev(&mut self) -> Option<u16> {
-        if self.gui_ev_len == 0 {
-            return None;
-        }
-        let ev = self.gui_ev_buf[self.gui_ev_head];
-        self.gui_ev_head = (self.gui_ev_head + 1) % GUI_EV_CAPACITY;
-        self.gui_ev_len -= 1;
-        Some(ev)
     }
 
     fn push_byte(&mut self, byte: u8) -> Option<Waker> {
         if self.len < KEY_RING_CAPACITY {
-            self.buf[self.tail] = byte;
+            self.buf[self.tail] = byte as u16;
             self.tail = (self.tail + 1) % KEY_RING_CAPACITY;
             self.len += 1;
         }
         self.waker.take()
     }
 
-    fn pop_byte(&mut self) -> Option<u8> {
+    fn pop_gui_or_byte(&mut self) -> Option<u16> {
         if self.len == 0 {
             return None;
         }
-        let byte = self.buf[self.head];
+        let ev = self.buf[self.head];
         self.head = (self.head + 1) % KEY_RING_CAPACITY;
         self.len -= 1;
-        Some(byte)
+        Some(ev)
+    }
+
+    fn pop_byte(&mut self) -> Option<u8> {
+        while self.len > 0 {
+            let ev = self.buf[self.head];
+            self.head = (self.head + 1) % KEY_RING_CAPACITY;
+            self.len -= 1;
+            if ev < 0x0100 {
+                return Some(ev as u8);
+            }
+        }
+        None
+    }
+
+    fn has_byte(&self) -> bool {
+        for i in 0..self.len {
+            if self.buf[(self.head + i) % KEY_RING_CAPACITY] < 0x0100 {
+                return true;
+            }
+        }
+        false
     }
 
     fn handle_scancode(&mut self, scancode: u8) -> Option<Waker> {
@@ -185,89 +192,31 @@ impl KeyboardState {
                 return None;
             }
             return match scancode {
-                // Page Up (RePag) -> Scroll console backward 10 lines
-                0x49 => {
-                    crate::fb_console::scroll_history_backward(10);
-                    None
-                }
-                // Page Down (AvPag) -> Scroll console forward 10 lines
-                0x51 => {
-                    crate::fb_console::scroll_history_forward(10);
-                    None
-                }
-                // Arrow Up -> If Shift pressed, scroll backward 10 lines; else ANSI "\x1b[A"
-                0x48 => {
-                    if self.left_shift || self.right_shift {
-                        crate::fb_console::scroll_history_backward(10);
-                        None
-                    } else {
-                        crate::fb_console::reset_scroll();
-                        let w1 = self.push_byte(0x1B);
-                        let w2 = self.push_byte(b'[');
-                        let w3 = self.push_byte(b'A');
-                        w1.or(w2).or(w3)
-                    }
-                }
-                // Arrow Down -> If Shift pressed, scroll forward 10 lines; else ANSI "\x1b[B"
-                0x50 => {
-                    if self.left_shift || self.right_shift {
-                        crate::fb_console::scroll_history_forward(10);
-                        None
-                    } else {
-                        crate::fb_console::reset_scroll();
-                        let w1 = self.push_byte(0x1B);
-                        let w2 = self.push_byte(b'[');
-                        let w3 = self.push_byte(b'B');
-                        w1.or(w2).or(w3)
-                    }
-                }
-                // Arrow Right -> ANSI "\x1b[C"
-                0x4D => {
+                // Multimedia volume keys (PS/2 Set 1 E0-prefixed)
+                0x20 => { self.push_gui_ev(GUI_EV_VOL_MUTE); None }
+                0x2E => { self.push_gui_ev(GUI_EV_VOL_DOWN); None }
+                0x30 => { self.push_gui_ev(GUI_EV_VOL_UP); None }
+                // Page Up / Page Down -> Scroll console history
+                0x49 => { crate::fb_console::scroll_history_backward(10); None }
+                0x51 => { crate::fb_console::scroll_history_forward(10); None }
+                // Arrow Up / Down -> Shift scrolls history, otherwise ANSI CSI
+                0x48 if self.left_shift || self.right_shift => { crate::fb_console::scroll_history_backward(10); None }
+                0x50 if self.left_shift || self.right_shift => { crate::fb_console::scroll_history_forward(10); None }
+                0x48 | 0x50 | 0x4D | 0x4B | 0x47 | 0x4F => {
                     crate::fb_console::reset_scroll();
-                    let w1 = self.push_byte(0x1B);
-                    let w2 = self.push_byte(b'[');
-                    let w3 = self.push_byte(b'C');
-                    w1.or(w2).or(w3)
-                }
-                // Arrow Left -> ANSI "\x1b[D"
-                0x4B => {
-                    crate::fb_console::reset_scroll();
-                    let w1 = self.push_byte(0x1B);
-                    let w2 = self.push_byte(b'[');
-                    let w3 = self.push_byte(b'D');
-                    w1.or(w2).or(w3)
-                }
-                // Home -> ANSI "\x1b[H"
-                0x47 => {
-                    crate::fb_console::reset_scroll();
-                    let w1 = self.push_byte(0x1B);
-                    let w2 = self.push_byte(b'[');
-                    let w3 = self.push_byte(b'H');
-                    w1.or(w2).or(w3)
-                }
-                // End -> ANSI "\x1b[F"
-                0x4F => {
-                    crate::fb_console::reset_scroll();
-                    let w1 = self.push_byte(0x1B);
-                    let w2 = self.push_byte(b'[');
-                    let w3 = self.push_byte(b'F');
-                    w1.or(w2).or(w3)
+                    let ch = match scancode {
+                        0x48 => b'A', 0x50 => b'B', 0x4D => b'C',
+                        0x4B => b'D', 0x47 => b'H', _ => b'F',
+                    };
+                    [0x1B, b'[', ch].iter().fold(None, |w, &b| w.or(self.push_byte(b)))
                 }
                 // Match HID Delete, distinct from a PTY's DEL backspace.
                 0x53 => {
                     crate::fb_console::reset_scroll();
                     b"\x1b[3~".iter().fold(None, |wake, &b| wake.or(self.push_byte(b)))
                 }
-                // Keypad Enter (0x1C with E0)
-                0x1C => {
-                    crate::fb_console::reset_scroll();
-                    self.push_byte(b'\n')
-                }
-                // Keypad / (0x35 with E0)
-                0x35 => {
-                    crate::fb_console::reset_scroll();
-                    self.push_byte(b'/')
-                }
+                0x1C => { crate::fb_console::reset_scroll(); self.push_byte(b'\n') }
+                0x35 => { crate::fb_console::reset_scroll(); self.push_byte(b'/') }
                 _ => None,
             };
         }
@@ -343,6 +292,12 @@ impl KeyboardState {
                     return None;
                 }
                 if self.left_super || self.right_super {
+                    match code {
+                        0x3B => { self.super_combo_used = true; self.push_gui_ev(GUI_EV_VOL_MUTE); return None; }
+                        0x3C => { self.super_combo_used = true; self.push_gui_ev(GUI_EV_VOL_DOWN); return None; }
+                        0x3D => { self.super_combo_used = true; self.push_gui_ev(GUI_EV_VOL_UP); return None; }
+                        _ => {}
+                    }
                     let base_ch = SCANCODE_SET1_NORMAL[idx];
                     if base_ch.is_ascii_lowercase() || base_ch.is_ascii_digit() {
                         self.super_combo_used = true;
@@ -522,23 +477,39 @@ pub fn push_gui_event(ev: u16) {
     }
 }
 
-/// Pops the next GUI key event (`Super` tap/combo first, otherwise standard decoded byte)
-/// for `FB_IOCTL_POLL_KEY`.
+/// Pops the next GUI key event or decoded byte in strict chronological FIFO order
+/// for `FB_IOCTL_POLL_KEY` (preventing shortcuts like `Ctrl+Shift+V` from jumping ahead
+/// of or dropping previously typed characters).
 pub fn try_pop_gui_key_event() -> Option<u32> {
     crate::bus::xhci::poll_xhci_events();
-    if let Some(ev) = KEYBOARD.lock().pop_gui_ev() {
+    if let Some(ev) = KEYBOARD.lock().pop_gui_or_byte() {
         return Some(ev as u32);
     }
-    let ch = try_pop_key_nonblocking();
-    if let Some(ev) = KEYBOARD.lock().pop_gui_ev() {
+    if let Some(ch) = crate::bus::xhci::pop_hid_byte() {
+        return Some(ch as u32);
+    }
+    crate::net::tcp::poll_remote_console_tcp();
+    if let Some(ch) = crate::net::tcp::pop_remote_console_byte() {
+        return Some(ch as u32);
+    }
+
+    drain_ps2(4);
+
+    if let Some(ev) = KEYBOARD.lock().pop_gui_or_byte() {
         return Some(ev as u32);
     }
-    ch.map(|b| b as u32)
+    if let Some(ch) = crate::bus::xhci::pop_hid_byte() {
+        return Some(ch as u32);
+    }
+    if let Some(ch) = crate::net::tcp::pop_remote_console_byte() {
+        return Some(ch as u32);
+    }
+    super::serial::try_read_byte().map(|b| b as u32)
 }
 
 /// Non-blocking check returning `true` if a decoded key byte is queued in the PS/2 ring buffer.
 pub fn has_pending_key() -> bool {
-    KEYBOARD.try_lock().map_or(false, |k| k.len > 0)
+    KEYBOARD.try_lock().map_or(false, |k| k.has_byte())
 }
 
 /// Cooperatively waits for the next console/keyboard input event without 100% CPU busy-waiting,

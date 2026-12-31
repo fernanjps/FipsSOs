@@ -562,12 +562,14 @@ void pty_term_draw(const FloatingWindow& w, bool focused) noexcept {
     }
 
     const int btn_y = w.y + w.h - 34;
-    draw_button(w.x + 14,  btn_y, 92,  24, "Ctrl+C",            0x361C29, 0xF43F5E, 0xFFE4E6);
-    draw_button(w.x + 114, btn_y, 82,  24, "Limpiar",           0x251C36, 0x6E5690, 0xF8FAFC);
-    draw_button(w.x + 204, btn_y, 76,  24, "Subir",             0x251C36, 0x5B4575, 0xE2E8F0);
-    draw_button(w.x + 288, btn_y, 76,  24, "Bajar",             0x251C36, 0x5B4575, 0xE2E8F0);
-    draw_button(w.x + 372, btn_y, 130, 24, "Tema Aurora/Slt",   0x291C3B, 0xA855F7, 0xF5F3FF);
-    draw_button(w.x + 510, btn_y, 156, 24, "Guardar fipsos.cfg",0x332416, 0xF59E0B, 0xFEF3C7);
+    draw_button(w.x + 14,  btn_y, 68,  24, "Ctrl+C",            0x361C29, 0xF43F5E, 0xFFE4E6);
+    draw_button(w.x + 88,  btn_y, 68,  24, "Copiar",            0x291E3B, 0xF59E0B, 0xFEF3C7);
+    draw_button(w.x + 162, btn_y, 64,  24, "Pegar",             0x1D2B44, 0x38BDF8, 0xE0F2FE);
+    draw_button(w.x + 232, btn_y, 70,  24, "Limpiar",           0x251C36, 0x6E5690, 0xF8FAFC);
+    draw_button(w.x + 308, btn_y, 58,  24, "Subir",             0x251C36, 0x5B4575, 0xE2E8F0);
+    draw_button(w.x + 372, btn_y, 58,  24, "Bajar",             0x251C36, 0x5B4575, 0xE2E8F0);
+    draw_button(w.x + 436, btn_y, 72,  24, "Tema",              0x291C3B, 0xA855F7, 0xF5F3FF);
+    draw_button(w.x + 514, btn_y, 152, 24, "Guardar fipsos.cfg",0x332416, 0xF59E0B, 0xFEF3C7);
 }
 
 } // namespace fipsos::ui
