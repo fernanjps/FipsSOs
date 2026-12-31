@@ -26,6 +26,18 @@ inline void update_audio_last_action() noexcept {
     }
 }
 
+inline bool audio_ctl_apply_readback(int64_t rc, const uint8_t* state) noexcept {
+    const bool valid = rc >= 0 && state && state[0] <= 100U && state[1] <= 1U;
+    const bool changed = g_ui.audio_present != valid ||
+        (valid && (g_ui.audio_volume != state[0] || g_ui.audio_muted != (state[1] != 0)));
+    g_ui.audio_present = valid;
+    if (valid) {
+        g_ui.audio_volume = state[0];
+        g_ui.audio_muted = state[1] != 0;
+    }
+    return changed;
+}
+
 inline bool audio_ctl_refresh() noexcept {
 #ifdef FIPSOS_WL_HOST_TEST
     return false;
@@ -41,15 +53,7 @@ inline bool audio_ctl_refresh() noexcept {
         static_cast<uint64_t>(fd), fipsos::FIPSOS_IOCTL_AUDIO_GET_VOL, reinterpret_cast<uint64_t>(vbuf)
     );
     fipsos::sys_close(static_cast<uint64_t>(fd));
-    const bool prev_present = g_ui.audio_present;
-    const uint8_t prev_vol = g_ui.audio_volume;
-    const bool prev_muted = g_ui.audio_muted;
-    g_ui.audio_present = true;
-    if (rc >= 0) {
-        g_ui.audio_volume = (vbuf[0] <= 100U) ? vbuf[0] : 100U;
-        g_ui.audio_muted = (vbuf[1] != 0U);
-    }
-    return (prev_present != g_ui.audio_present) || (prev_vol != g_ui.audio_volume) || (prev_muted != g_ui.audio_muted);
+    return audio_ctl_apply_readback(rc, vbuf);
 #endif
 }
 
@@ -77,7 +81,7 @@ inline bool audio_ctl_set_volume(int target) noexcept {
 }
 
 inline bool audio_ctl_step_volume(int delta) noexcept {
-    return audio_ctl_set_volume(static_cast<int>(g_ui.audio_volume) + delta);
+    return audio_ctl_set_volume(static_cast<int>(g_ui.audio_volume) + clamp_i(delta, -100, 100));
 }
 
 inline bool audio_ctl_toggle_mute() noexcept {

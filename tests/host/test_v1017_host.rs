@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! FipSOs v10.17.0 Host Unit Tests (`#![forbid(unsafe_code)]`):
+//! FipSOs v10.17.1 Host Unit Tests (`#![forbid(unsafe_code)]`):
 //!   1. Master volume scaling `0..=100` (identity at `100`, exact `0` at `0` and `mute=true`).
 //!   2. Expanded multi-stream mixer ring capacity (`8192` frames = `32 KiB`/stream, `16` streams = `512 KiB` `.bss`),
 //!      recalibrated watermarks (`MIX_LOW_WATER_BYTES = 12288`, `MIX_HIGH_WATER_BYTES = 20480`).
@@ -176,4 +176,153 @@ fn three_simultaneous_streams_burst_saturation_and_clean_drain() {
     assert!(ring.should_stop(200_000, rep_end.consumed, 1_000_000));
     ring.stop();
     assert!(!ring.running);
+}
+
+#[path = "../../linux_abi/src/vfs/audio_policy.rs"]
+mod audio_policy;
+
+#[test]
+fn master_ioctl_full_register_and_access_before_validation() {
+    use audio_policy::*;
+    for request in [0xc0105013, 0xc0105014, 0xc0105015] {
+        assert!(master_request(request));
+        for arg in [0, 1, 2, 99, 100, 101, 256, 1 << 32, u64::MAX] {
+            assert_eq!(validate_master(request, arg, 1, false), Err(-13));
+            assert_eq!(validate_master(request, arg, 0, true), Err(-13));
+            let ok = request == FIPSOS_IOCTL_AUDIO_GET_VOL ||
+                arg <= if request == FIPSOS_IOCTL_AUDIO_SET_VOL { 100 } else { 1 };
+            assert_eq!(validate_master(request, arg, 0, false), if ok { Ok(()) } else { Err(-22) });
+        }
+    }
+    assert!(!master_request(0xc0105016));
+    assert_eq!(validate_master(FIPSOS_IOCTL_AUDIO_SET_MUTE, 2, 0, false), Err(-22));
+}
+
+#[test]
+fn all_streams_extrema_asymmetric_pause_tail_and_scratch() {
+    use intel_hda_mixer::{scale_sample, MIX_SCRATCH_BYTES};
+    let _serial = TEST_LOCK.lock().unwrap();
+    assert_eq!(MIX_SCRATCH_BYTES, 1024);
+    for sum in [i32::MIN, i32::MAX, -524288, 524272, -1, 0, 1] {
+        for gain in 0..=100 {
+            let value = i64::from(sum) * i64::from(gain) / 100;
+            assert_eq!(scale_sample(sum, gain), value.clamp(-32768, 32767) as i16);
+        }
+    }
+    let mut mixer = Box::new(AudioMixer::new());
+    let mut ids = Vec::new();
+    let pcm = make_stereo_pcm(8192, i16::MIN, i16::MAX);
+    for _ in 0..16 {
+        let id = mixer.alloc_slot().unwrap();
+        mixer.set_active(id, true).unwrap();
+        assert_eq!(mixer.push_pcm(id, &pcm), Ok(32768));
+        assert_eq!(mixer.push_pcm(id, &pcm[..4]), Ok(0));
+        ids.push(id);
+    }
+    assert!(mixer.alloc_slot().is_none());
+    let mut buf = [0x55; MIX_SCRATCH_BYTES];
+    for gain in [100, 6, 1, 0] {
+        assert_eq!(mixer.mix_into(&mut buf, gain, false, 0), buf.len());
+        for frame in 0..256 {
+            let g = i32::from(gain);
+            assert_eq!(read_frame(&buf, frame),
+                ((-524288 * g / 100).max(-32768) as i16, (524272 * g / 100).min(32767) as i16));
+        }
+    }
+    mixer.set_active(ids[0], false).unwrap();
+    assert_eq!(mixer.slot_delay_frames(ids[0]), 0);
+    assert_eq!(mixer.next_mix_bytes(0, RING_BYTES), 20480);
+    mixer.set_active(ids[0], true).unwrap();
+    assert_eq!(mixer.next_mix_bytes(0, RING_BYTES), 12288);
+    assert_eq!(mixer.next_mix_bytes(12288, RING_BYTES), 0);
+    assert_eq!(mixer.next_mix_bytes(12284, RING_BYTES), 4);
+    while mixer.has_queued_data() {
+        assert!(mixer.mix_into(&mut buf, 100, true, 0) > 0);
+        assert!(buf.iter().all(|&b| b == 0));
+    }
+    mixer.on_dma_consumed(1024, false);
+    for id in ids {
+        assert_eq!(mixer.slot_delay_frames(id), 0);
+        assert!(mixer.free_slot(id));
+    }
+    assert_eq!(active_player_count(), 0);
+}
+
+#[path = "../../ostd/src/arch/x86_64/keyboard_state.rs"]
+mod keyboard_state;
+use keyboard_state::*;
+static INPUT: std::sync::Mutex<KeyboardState> = std::sync::Mutex::new(KeyboardState::new());
+
+// Wire the production HID decoder into the same FIFO as Set 1.
+mod arch {
+    pub mod x86_64 {
+        pub mod keyboard {
+            pub use crate::keyboard_state::*;
+            pub fn push_gui_event(ev: u16) { crate::INPUT.lock().unwrap().push_gui_ev(ev); }
+        }
+        pub mod input_events {
+            pub fn push_usb_hid_report(_: u8, _: &[u8; 6], _: u8, _: &[u8]) {}
+        }
+    }
+}
+mod xhci_enum {
+    pub struct HidPipe {
+        pub prev_kbd_mod: u8,
+        pub prev_kbd_keys: [u8; 6],
+        pub super_combo_used: bool,
+        pub caps_lock: bool,
+        pub num_lock: bool,
+    }
+}
+fn push_hid_bytes(bytes: &[u8]) { INPUT.lock().unwrap().push_bytes(bytes); }
+#[allow(dead_code)]
+#[path = "../../ostd/src/bus/usb/descriptors.rs"]
+mod descriptors;
+#[allow(dead_code, unused_imports)]
+#[path = "../../ostd/src/bus/usb/hid.rs"]
+mod hid;
+
+#[test]
+fn fifo_ps2_e0_interleaved_with_real_hid_usage_codes() {
+    let mut k = INPUT.lock().unwrap();
+    k.handle_scancode(0x1e);
+    k.handle_scancode(0xe0);
+    drop(k);
+    std::thread::spawn(|| {
+        for usage in [0x05, 0x7f, 0x80, 0x81, 0x06] { hid::decode_hid_boot_keycode(0, usage); }
+    }).join().unwrap();
+    let mut k = INPUT.lock().unwrap();
+    k.handle_scancode(0x48);
+    for event in [97, 98, GUI_EV_VOL_MUTE, GUI_EV_VOL_UP, GUI_EV_VOL_DOWN, 99, 27, 91, 65] {
+        assert_eq!(k.pop_gui_or_byte(), Some(event));
+    }
+    assert!(!k.has_byte());
+    assert_eq!(k.pop_byte(), None);
+}
+
+#[test]
+fn fifo_full_releases_wrap_and_atomic_csi() {
+    let mut k = KeyboardState::new();
+    for round in 0..300u16 {
+        for i in 0..255u16 { k.push_gui_ev(round.wrapping_mul(255).wrapping_add(i)); }
+        for i in 0..255u16 {
+            assert_eq!(k.pop_gui_or_byte(), Some(round.wrapping_mul(255).wrapping_add(i)));
+        }
+    }
+    k.push_bytes(&[b'x'; 254]);
+    k.waker = Some(std::task::Waker::noop().clone());
+    for code in [0xe0, 0x48, 0xe0, 0x53] { assert!(k.handle_scancode(code).is_none()); }
+    assert_eq!(k.dropped, 2);
+    assert!(k.push_bytes(b"yz").is_some());
+    // Shift, Ctrl, Alt, both Super keys and the E0 variants while completely full.
+    for code in [0x2a, 0x36, 0x1d, 0x38, 0xe0, 0x1d, 0xe0, 0x38, 0xe0, 0x5b, 0xe0, 0x5c,
+                 0xaa, 0xb6, 0x9d, 0xb8, 0xe0, 0x9d, 0xe0, 0xb8, 0xe0, 0xdb, 0xe0, 0xdc,
+                 0xe0, 0xdc, 0x1e] { k.handle_scancode(code); }
+    assert_eq!(k.dropped, 4); // Super tap and 'a'. No repeated tap on a duplicate release.
+    for _ in 0..254 { assert_eq!(k.pop_byte(), Some(b'x')); }
+    assert_eq!(k.pop_byte(), Some(b'y'));
+    assert_eq!(k.pop_byte(), Some(b'z'));
+    for code in [0x1e, 0x0f, 0x03] { k.handle_scancode(code); }
+    for &b in b"a\t2" { assert_eq!(k.pop_gui_or_byte(), Some(u16::from(b))); }
+    assert_eq!(k.pop_gui_or_byte(), None);
 }

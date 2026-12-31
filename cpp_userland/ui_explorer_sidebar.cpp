@@ -289,7 +289,7 @@ bool explorer_sidebar_handle_click(const FloatingWindow& w, int mx, int my) noex
 }
 
 bool explorer_open_associated(const char* full_path, const char* name) noexcept {
-    if (full_path == nullptr || name == nullptr || str_len(full_path) >= 256U || explorer_has_traversal(full_path)) {
+    if (!explorer_matches_file(full_path, name)) {
         return false;
     }
     const char* label = nullptr;

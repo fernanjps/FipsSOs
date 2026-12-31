@@ -17,12 +17,15 @@ pub const DSP_IOCTL_GET_STATUS: u64 = 0xC010_5010;
 pub const DSP_IOCTL_PLAY_TONE: u64 = 0xC010_5011;
 /// Validates requested PCM sample rate (only 48000 Hz S16LE stereo supported).
 pub const DSP_IOCTL_SET_RATE: u64 = 0xC010_5012;
-/// Reads current mixer volume (`0..=100`) and mute (`0|1`) into `[u8; 4]` if `arg != 0`.
-pub const FIPSOS_IOCTL_AUDIO_GET_VOL: u64 = 0xC010_5013;
-/// Sets deterministic PCM mixer volume (`0..=100`).
-pub const FIPSOS_IOCTL_AUDIO_SET_VOL: u64 = 0xC010_5014;
-/// Sets deterministic PCM mixer mute (`0|1`).
-pub const FIPSOS_IOCTL_AUDIO_SET_MUTE: u64 = 0xC010_5015;
+#[path = "audio_policy.rs"]
+mod policy;
+pub use policy::*;
+
+pub(crate) fn check_master_access() -> Result<(), i64> {
+    let slot = ostd::scheduler::active_slot();
+    master_access(super::get_process_container_id(slot), crate::seccomp::ns::in_user_namespace(slot))
+}
+
 /// Output backlog in 48 kHz stereo frames for a writable /dev/dsp.
 pub const DSP_IOCTL_OUTPUT_DELAY: u64 = 0xC010_5016;
 /// Keep the DMA timeline alive across producer scheduling gaps until pause/close.
@@ -158,7 +161,11 @@ pub fn is_dsp_ioctl(request: u64) -> bool {
 
 /// Handles `/dev/dsp` ioctls (`DSP_IOCTL_*`, `FIPSOS_IOCTL_AUDIO_*`).
 pub fn ioctl_dsp(request: u64, arg: u64, session: Option<&DspSession>) -> Result<u64, i64> {
-    if crate::vfs::get_process_container_id(ostd::scheduler::active_slot()) != 0
+    let slot = ostd::scheduler::active_slot();
+    let cid = super::get_process_container_id(slot);
+    if master_request(request) {
+        validate_master(request, arg, cid, crate::seccomp::ns::in_user_namespace(slot))?;
+    } else if cid != 0
         && !matches!(request, DSP_IOCTL_GET_STATUS | DSP_IOCTL_SET_RATE | DSP_IOCTL_OUTPUT_DELAY
             | DSP_IOCTL_OUTPUT_ACTIVE)
     {
@@ -173,17 +180,11 @@ pub fn ioctl_dsp(request: u64, arg: u64, session: Option<&DspSession>) -> Result
         return Ok((u64::from(muted) << 8) | u64::from(vol));
     }
     if request == FIPSOS_IOCTL_AUDIO_SET_VOL {
-        if arg > 100 {
-            return Err(-22);
-        }
         let vol = ostd::bus::intel_hda::set_mixer_volume(arg as u8)?;
         invalidate_hwmon_cache();
         return Ok(u64::from(vol));
     }
     if request == FIPSOS_IOCTL_AUDIO_SET_MUTE {
-        if arg > 1 {
-            return Err(-22);
-        }
         let muted = ostd::bus::intel_hda::set_mixer_mute(arg != 0);
         invalidate_hwmon_cache();
         return Ok(u64::from(muted));

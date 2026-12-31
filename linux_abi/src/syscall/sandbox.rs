@@ -148,6 +148,10 @@ pub fn check_open_sandbox(resolved: &str, flags: u64) -> Result<(), i64> {
 }
 
 pub fn check_read_path_sandbox(path: &str) -> Result<(), i64> {
+    // Recheck inherited host snapshots, including /proc mounted inside a container.
+    if path.ends_with(crate::vfs::PATH_PROC_AUDIO) || path.ends_with(crate::vfs::PATH_SYS_HWMON) {
+        crate::vfs::audio_dev::check_master_access()?;
+    }
     if path == crate::container_runtime::PATH_WAYLAND_SOCK {
         check_gui_sandbox()?;
         let slot = ostd::scheduler::active_slot();

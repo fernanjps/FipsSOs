@@ -14,7 +14,7 @@ constexpr int      kMaxCols  = 96;
 
 struct EditorApp {
     FipsWindow* win;
-    char path[128];
+    char path[256];
     char status[80];
     char lines[kMaxLines][kMaxCols];
     int  line_count;
@@ -223,7 +223,7 @@ void ed_new_file(const char* dir) noexcept {
     if (needs_slash) p = cat_str(cand, sizeof(cand), p, "/");
     cat_str(cand, sizeof(cand), p, filename);
     if (!ed_open_file(cand)) return;
-    set_str(g_ed.lines[0], kMaxCols, "FipSOs v10.17.0 Editor Externo");
+    set_str(g_ed.lines[0], kMaxCols, "FipSOs v10.17.1 Editor Externo");
     g_ed.cur_col = static_cast<int>(slen(g_ed.lines[0]));
     g_ed.scroll_row = 0;
     g_ed.dirty = true;

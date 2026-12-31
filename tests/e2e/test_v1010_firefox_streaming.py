@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.17.0 End-to-End Firefox 160 Streaming, Dual-Stream Audio & Live RO Suite:
+FipSOs v10.17.1 End-to-End Firefox 160 Streaming, Dual-Stream Audio & Live RO Suite:
   1. Stage 1 (Tab 1 foreground): WebAssembly 1.0 (`add_mul`, `fib(20)`, `mem_sum(100)`,
      guard-page OOB `SIGSEGV` -> `WebAssembly.RuntimeError`), JS + RegExp under strict W^X
      (`content_process_write_protect_code = true`) and Sandbox Level 4, rapid ad -> video
@@ -89,7 +89,7 @@ def run_phase(
     frags: list[bytes],
     avc1_codec: str,
     tmp: str,
-    expected_version: str = "10.17.0-FipSOs",
+    expected_version: str = "10.17.1-FipSOs",
 ) -> dict[str, object]:
     print(f"\n=== Phase [{mode}] (ISO={os.path.basename(iso_path)}) ===")
     live_ro = (mode == "live_ro")
@@ -379,13 +379,13 @@ def run_phase(
 
 
 def main() -> int:
-    print("=== FipSOs v10.17.0 Real Firefox 160 Dual-Stream Audio (44.1kHz + 48kHz) + MSE E2E Suite ===")
+    print("=== FipSOs v10.17.1 Real Firefox 160 Dual-Stream Audio (44.1kHz + 48kHz) + MSE E2E Suite ===")
     if not os.path.isfile(ff.NVME_IMG) or os.path.getsize(ff.NVME_IMG) <= 512 * 1024 * 1024:
         raise FileNotFoundError(ff.NVME_IMG)
     rw_iso = os.environ.get("FIPSOS_RW_ISO", os.path.join(ff.BUILD_DIR, "v106_qa_rw.iso"))
     live_iso = os.environ.get("FIPSOS_LIVE_ISO", base.ISO_PATH)
     only_phase = os.environ.get("FIPSOS_ONLY_PHASE", "")
-    exp_ver = os.environ.get("FIPSOS_EXPECT_VERSION", "10.17.0-FipSOs")
+    exp_ver = os.environ.get("FIPSOS_EXPECT_VERSION", "10.17.1-FipSOs")
     if only_phase != "live_ro":
         assert os.path.isfile(rw_iso), f"Missing RW QA ISO: {rw_iso} (run make PROFILE=release qa-rw-iso)"
     if only_phase != "persistent_rw":
@@ -407,7 +407,7 @@ def main() -> int:
             shutil.copyfile(ff.NVME_IMG, ro_disk)
             run_phase("live_ro", live_iso, ro_disk, mp4_bytes, ad_bytes, wasm_bytes, init_seg, frags, avc1_codec, tmp, exp_ver)
 
-    print("=== ALL FipSOs v10.17.0 FIREFOX DUAL-STREAM AUDIO + 2-TAB MSE TESTS PASSED ===")
+    print("=== ALL FipSOs v10.17.1 FIREFOX DUAL-STREAM AUDIO + 2-TAB MSE TESTS PASSED ===")
     return 0
 
 

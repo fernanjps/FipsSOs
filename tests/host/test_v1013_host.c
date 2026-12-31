@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.17.0 - ASan / UBSan Host Tests:
+ * FipSOs v10.17.1 - ASan / UBSan Host Tests:
  *   1. Deterministic Firefox profile selection (Live RO USB RW vs RAM fallback vs --ephemeral,
  *      custom --profile validation, path traversal & protected internal RO disk rejection,
  *      and persistent RW compatibility).
@@ -177,7 +177,7 @@ static void test_daily_policies_and_user_js(void) {
 
     char dist_ini[512];
     assert(firefox_build_distribution_ini(dist_ini, sizeof(dist_ini)) > 0);
-    assert(strstr(dist_ini, "version=10.17.0") != NULL);
+    assert(strstr(dist_ini, "version=10.17.1") != NULL);
 
     char user_js[4096];
     int ulen = firefox_build_user_js(user_js, sizeof(user_js));

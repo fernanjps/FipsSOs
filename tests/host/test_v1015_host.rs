@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! FipSOs v10.17.0 Host Unit Tests (`#![forbid(unsafe_code)]`):
+//! FipSOs v10.17.1 Host Unit Tests (`#![forbid(unsafe_code)]`):
 //!   1. Multi-stream `AudioMixer` mixing across 2..=8 (and up to 16) concurrent streams
 //!      with `i32` saturating clamping (zero wraparound/overflow) and master volume/mute scaling.
 //!   2. Asymmetric stream pause/close without interrupting peer streams or halting DMA `RUN`.

@@ -6,6 +6,7 @@
 #include "ui_split_dock.hpp"
 #include "ui_live_monitor.hpp"
 #include "ui_explorer.hpp"
+#include "ui_explorer_policy.hpp"
 #include "ui_terminal.hpp"
 #include "ui_wm.hpp"
 #include "ui_quick_carousel.hpp"
@@ -34,7 +35,7 @@ void scan_dir_for_recents(const char* dir) noexcept {
     uint8_t dbuf[1024];
     while (g_ui.recent_count < CompositorState::kMaxRecents) {
         const int64_t nb = fipsos::sys_getdents64(static_cast<uint64_t>(dfd), dbuf, sizeof(dbuf));
-        if (nb <= 0) break;
+        if (nb <= 0 || static_cast<size_t>(nb) > sizeof(dbuf)) break;
         size_t pos = 0;
         while (pos + 20 <= static_cast<size_t>(nb) && g_ui.recent_count < CompositorState::kMaxRecents) {
             const uint16_t reclen = static_cast<uint16_t>(dbuf[pos + 16]) |
@@ -42,11 +43,9 @@ void scan_dir_for_recents(const char* dir) noexcept {
             if (reclen < 20 || pos + reclen > static_cast<size_t>(nb)) break;
             const uint8_t d_type = dbuf[pos + 18];
             const char* name = reinterpret_cast<const char*>(dbuf + pos + 19);
-            if (d_type == fipsos::DT_REG && !str_eq(name, ".") && !str_eq(name, "..") && name[0] != '.') {
-                char full[72];
-                size_t fp = fmt_str_cap(full, sizeof(full), 0, dir);
-                fp = fmt_str_cap(full, sizeof(full), fp, "/");
-                fmt_str_cap(full, sizeof(full), fp, name);
+            char full[sizeof(g_ui.recents[0].path)];
+            if (d_type == fipsos::DT_REG && name[0] != '.' && explorer_valid_name(name, reclen - 19) &&
+                explorer_build_child_path(full, sizeof(full), dir, name)) {
                 bool dup = false;
                 for (int k = 0; k < g_ui.recent_count; ++k) {
                     if (str_eq(g_ui.recents[k].path, full)) { dup = true; break; }
@@ -76,7 +75,7 @@ bool any_ws_win_visible() noexcept {
 } // namespace
 
 void record_recent_file(const char* path, const char* name) noexcept {
-    if (path == nullptr || path[0] == '\0' || str_starts_with_rec(path, "/tmp/")) return;
+    if (!explorer_valid_path(path) || str_len(path) >= sizeof(g_ui.recents[0].path) || str_starts_with_rec(path, "/tmp/")) return;
     const char* label = (name != nullptr && name[0] != '\0') ? name : path;
     int existing = -1;
     for (int i = 0; i < g_ui.recent_count; ++i) {

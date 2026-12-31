@@ -9,6 +9,7 @@ PROBE = r"""
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sched.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -17,7 +18,9 @@ PROBE = r"""
 #define ACTIVE 0xc0105017UL
 #define DELAY  0xc0105016UL
 #define RATE   0xc0105012UL
+#define GET_VOL 0xc0105013UL
 #define VOLUME 0xc0105014UL
+#define MUTE 0xc0105015UL
 #define CHECK(x) do { if (!(x)) { dprintf(2, "HDA_FAIL line=%d errno=%d\n", __LINE__, errno); _exit(1); } } while (0)
 static int ready[2], stream;
 static short samples[2048] = {1234, -1234};
@@ -79,6 +82,29 @@ int main(void) {
     CHECK(ioctl(fd[1], RATE, 48000UL + (1UL << 32)) < 0 && errno == EINVAL);
     CHECK(ioctl(fd[1], VOLUME, 100UL + (1UL << 32)) < 0 && errno == EINVAL);
     CHECK(ioctl(fd[1], ACTIVE, 2UL) < 0 && errno == EINVAL);
+    CHECK(ioctl(fd[0], MUTE, 2UL) < 0 && errno == EINVAL);
+    CHECK(ioctl(fd[0], MUTE, 1UL << 32) < 0 && errno == EINVAL);
+    CHECK(ioctl(capture, GET_VOL, 0UL) == 100);
+    int snap = open("/proc/fipsos/audio", O_RDONLY);
+    CHECK(snap >= 0);
+    pid_t sandbox = fork();
+    CHECK(sandbox >= 0);
+    if (!sandbox) {
+        CHECK(unshare(CLONE_NEWUSER) == 0);
+        unsigned char state[4] = {9, 9, 9, 9};
+        CHECK(ioctl(capture, GET_VOL, state) < 0 && errno == EACCES);
+        CHECK(state[0] == 9 && state[1] == 9 && state[2] == 9 && state[3] == 9);
+        CHECK(ioctl(fd[0], GET_VOL, 0UL) < 0 && errno == EACCES);
+        CHECK(ioctl(fd[0], VOLUME, 50UL) < 0 && errno == EACCES);
+        CHECK(ioctl(fd[1], MUTE, 2UL) < 0 && errno == EACCES);
+        CHECK(read(snap, state, sizeof state) < 0 && errno == EACCES);
+        CHECK(open("/proc/fipsos/audio", O_RDONLY) < 0 && errno == EACCES);
+        CHECK(open("/sys/fipsos/hwmon", O_RDONLY) < 0 && errno == EACCES);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(sandbox, &status, 0) == sandbox && status == 0);
+    CHECK(!close(snap) && ioctl(capture, GET_VOL, 0UL) == 100);
     int peer = dup(fd[0]);
     CHECK(peer >= 0 && !close(fd[0]));
     CHECK(dup2(peer, fd[15]) == fd[15]);
@@ -109,7 +135,7 @@ int main(void) {
 
 def exercise(q):
     assert base.wait_for_serial("fipsos:/#", timeout=90)[0]
-    cli.run_cli_cmd(q, "uname -r", "10.17.0-FipSOs")
+    cli.run_cli_cmd(q, "uname -r", "10.17.1-FipSOs")
     start = cli.parse_used_frames(q)
     log = cli.run_cli_cmd(q, "/mnt/ext2/livecheck", "fipsos:/#", timeout=60)
     assert "HDA_SMP_OK" in log and log.count("HDA_FATAL_OK") == 8, log[-1600:]
@@ -119,7 +145,7 @@ def exercise(q):
     assert_quarantine_zero(q, "HDA exit")
     delta = cli.parse_used_frames(q) - start
     assert delta == 0, delta
-    print("[PASS] 16 slots, dup/dup2, fork, SIGKILL/SIGSEGV, ISD0 capture, OSD0 stopped, UsedFr +0")
+    print("[PASS] Mixer bounds and namespace EACCES, 16 slots, dup/dup2, fork, SIGKILL/SIGSEGV, ISD0 capture, OSD0 stopped, UsedFr +0")
 
 
 if __name__ == "__main__":

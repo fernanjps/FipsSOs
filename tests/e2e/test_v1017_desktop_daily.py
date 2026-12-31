@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.17.0 End-to-End Daily Desktop Polish Suite (QEMU SMP -smp 4, PROFILE=release, Live RO + USB FAT32 RW):
+FipSOs v10.17.1 End-to-End Daily Desktop Polish Suite (QEMU SMP -smp 4, PROFILE=release, Live RO + USB FAT32 RW):
   1. Verifies `/proc/fipsos/audio` read-only metadata (`volume=100`, `mute=0`, `stream_ring_frames=8192`,
      `mix_high_water_bytes=20480`, `mix_low_water_bytes=12288`) and `/dev/audio` volume/mute ioctls.
   2. Plays 3 simultaneous `/dev/audio` streams (440 + 660 + 880 Hz) at 100%, then mutes via `SET_MUTE(1)`
@@ -34,7 +34,7 @@ from test_v102_firefox_wayland import base, v72, v73
 from test_v106_baremetal_readiness import digest, no_internal_writes
 from test_v1013_daily_firefox import create_fat32_usb_128m
 
-EXPECTED_VERSION = "10.17.0-FipSOs"
+EXPECTED_VERSION = "10.17.1-FipSOs"
 
 AUDIO_PROBE_C = r"""
 #include <errno.h>
@@ -148,7 +148,7 @@ int main(void) {
 """
 
 CLIP_PAGE = b"""<!doctype html><meta charset="utf-8"><body style="min-height:100vh;background:#102030;color:#fff">
-<h3>FipSOs v10.17.0 Clipboard Test</h3>
+<h3>FipSOs v10.17.1 Clipboard Test</h3>
 <textarea id="box" style="width:400px;height:120px">FIPS1017_UTF8_OK</textarea>
 <script>
 const imgs = [];
@@ -199,7 +199,7 @@ def analyze_wav_3stream_and_mute(wav_path: str) -> tuple[int, int, int]:
 
 
 def main() -> int:
-    print("=== FipSOs v10.17.0 Daily Desktop Polish E2E Suite (Live RO + USB RW + SMP 4) ===")
+    print("=== FipSOs v10.17.1 Daily Desktop Polish E2E Suite (Live RO + USB RW + SMP 4) ===")
     iso = os.environ.get("FIPSOS_LIVE_ISO", base.ISO_PATH)
     assert os.path.isfile(iso), f"Missing Live ISO: {iso}"
     assert os.path.isfile(ff.NVME_IMG), f"Missing NVMe disk: {ff.NVME_IMG}"
@@ -469,7 +469,7 @@ def main() -> int:
         assert digest(Path(sata_img)) == sata_sha0, "Live RO modified SATA!"
         print("[PASS] Internal NVMe & SATA SHA-256 unchanged (0 bytes written)")
 
-    print("=== ALL FipSOs v10.17.0 DAILY DESKTOP POLISH E2E TESTS PASSED ===")
+    print("=== ALL FipSOs v10.17.1 DAILY DESKTOP POLISH E2E TESTS PASSED ===")
     return 0
 
 

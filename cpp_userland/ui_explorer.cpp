@@ -32,14 +32,16 @@ void refresh_mount_flags() noexcept {
     const int64_t fd = fipsos::sys_openat(fipsos::AT_FDCWD, "/proc/mounts", fipsos::O_RDONLY, 0);
     if (fd >= 0) {
         size_t total = 0;
+        bool eof = false;
         while (total + 1 < sizeof(buf)) {
             const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), buf + total, sizeof(buf) - 1 - total);
-            if (n <= 0) break;
+            if (n == -4) continue;
+            if (n <= 0) { eof = n == 0; break; }
             total += static_cast<size_t>(n);
         }
         buf[total] = '\0';
         fipsos::sys_close(static_cast<uint64_t>(fd));
-        explorer_parse_mounts(buf, s_mounts);
+        explorer_parse_mounts(eof ? buf : nullptr, s_mounts);
     } else {
         s_mounts = explorer_default_mounts();
     }
@@ -126,7 +128,7 @@ void log_exec_preview(const char* kind, const char* full_path) noexcept {
 } // namespace
 
 void explorer_load_directory(const char* path) noexcept {
-    if (path == nullptr || path[0] != '/' || explorer_has_traversal(path) || str_len(path) >= sizeof(g_ui.exp_dir)) return;
+    if (!explorer_valid_path(path) || str_len(path) >= sizeof(g_ui.exp_dir)) return;
     set_cstr(g_ui.exp_dir, sizeof(g_ui.exp_dir), path);
     refresh_mount_flags();
     size_t tp = fmt_str_cap(g_ui.exp_win_title, sizeof(g_ui.exp_win_title), 0, "Explorador (");
@@ -179,11 +181,9 @@ void explorer_load_directory(const char* path) noexcept {
             if (reclen < 20 || pos + reclen > static_cast<size_t>(nbytes)) break;
             const uint8_t d_type = dbuf[pos + 18];
             const char* d_name   = reinterpret_cast<const char*>(dbuf + pos + 19);
-            size_t length = 0;
             const size_t available = reclen - 19;
-            while (length < available && d_name[length] && d_name[length] != '/') ++length;
-            if (length && length < available && !d_name[length] &&
-                length < sizeof(g_ui.exp_entries[0].name) && !str_eq(d_name, ".") && !str_eq(d_name, "..")) {
+            if (explorer_valid_name(d_name, available) &&
+                str_len(d_name) < sizeof(g_ui.exp_entries[0].name)) {
                 VfsEntry& e = g_ui.exp_entries[g_ui.exp_count++];
                 set_cstr(e.name, sizeof(e.name), d_name);
                 e.type = d_type;
@@ -320,7 +320,7 @@ void explorer_execute_selected() noexcept {
         p = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), p, e.name);
         p = fmt_str_cap(g_ui.last_action, sizeof(g_ui.last_action), p, " rc=");
         fmt_u32(g_ui.last_action, p, rc >= 0 ? static_cast<uint32_t>(rc) : 1U, sizeof(g_ui.last_action));
-    } else if (!has_text_ext(e.name)) {
+    } else if (has_suffix(e.name, ".elf")) {
         action_launch_elf(full_path, e.name);
     }
     refresh_kernel_telemetry();
@@ -336,6 +336,7 @@ void explorer_edit_selected() noexcept {
 }
 
 void explorer_new_file() noexcept {
+    refresh_mount_flags();
     if (g_ui.exp_current_ro) {
         set_cstr(g_ui.exp_status, sizeof(g_ui.exp_status), "Bloqueado: volumen en modo solo lectura (RO)");
         set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Explorador RO: escritura bloqueada");
@@ -348,6 +349,7 @@ void explorer_new_file() noexcept {
 }
 
 void explorer_delete_selected() noexcept {
+    refresh_mount_flags();
     if (g_ui.exp_current_ro) {
         set_cstr(g_ui.exp_status, sizeof(g_ui.exp_status), "Bloqueado: borrado prohibido en ruta RO");
         set_cstr(g_ui.last_action, sizeof(g_ui.last_action), "Explorador RO: borrado bloqueado");

@@ -1,4 +1,4 @@
-// FipSOs v10.17.0 ASan/UBSan Host Unit Tests:
+// FipSOs v10.17.1 ASan/UBSan Host Unit Tests:
 //   1. Bidirectional Wayland (wl_data_offer) <-> native clipboard: UTF-8, empty payloads,
 //      >64 KiB safe UTF-8-boundary truncation, NUL sanitization, abrupt client disconnect & pipe timeout.
 //   2. Explorer RO/RW volume classification (Live RO vs USB RW vs unmounted USB) & extension viewer
@@ -11,6 +11,9 @@
 #include "cpp_userland/ui_explorer_policy.hpp"
 #include "cpp_userland/ui_keyboard_es.hpp"
 #include "cpp_userland/ui_wm.hpp"
+#include "cpp_userland/fips_ppm.hpp"
+#include "cpp_userland/ui_audio_ctl.hpp"
+#include <climits>
 #include <cassert>
 #include <csignal>
 #include <cstdio>
@@ -110,7 +113,7 @@ static void test_clipboard_utf8_truncation_and_disconnect() {
     drain_peer(c, peer);
     int wfd = wl_client_pop_fd(peer);
     assert(wfd >= 0);
-    const char utf8_msg[] = "Caf\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E \xF0\x9F\x9A\x80 v10.17.0";
+    const char utf8_msg[] = "Caf\xC3\xA9 \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E \xF0\x9F\x9A\x80 v10.17.1";
     assert(write(wfd, utf8_msg, sizeof(utf8_msg) - 1) == static_cast<ssize_t>(sizeof(utf8_msg) - 1));
     close(wfd);
     peer.rx_len = 0;
@@ -138,6 +141,121 @@ static void test_clipboard_utf8_truncation_and_disconnect() {
     assert(rn == static_cast<ssize_t>(std::strlen(native_msg)) && std::strcmp(got, native_msg) == 0);
     assert(read(p[0], got, 1) == 0);
     close(p[0]);
+
+    // A forced partial write must finish with the old bytes even after replacement.
+    std::string previous(UI_CLIPBOARD_CAP, 'a');
+    clipboard_set(previous.data(), previous.size());
+    wl_data_poll();
+    assert(pipe(p) == 0 && fcntl(p[1], F_SETPIPE_SZ, 4096) == 4096);
+    assert(fcntl(p[0], F_SETFL, O_NONBLOCK) == 0);
+    auto request_text = [&](WlClient& client, int fd) {
+        auto id = latest_offer(client);
+        b.begin(id, 1); b.put_str("text/plain");
+        client.rx_fds[client.rx_fd_cnt++] = fd;
+        send_req(client, id, 1, b);
+    };
+    request_text(c, p[1]);
+    wl_data_poll();
+    clipboard_set_cstr("newer");
+    std::string copy;
+    char chunk[4096];
+    for (size_t i = 0; i < 16; ++i) {
+        wl_data_poll();
+        assert(read(p[0], chunk, sizeof(chunk)) == 4096);
+        copy.append(chunk, sizeof(chunk));
+    }
+    assert(copy == previous && read(p[0], chunk, 1) == 0);
+    close(p[0]);
+
+    clipboard_set(previous.data(), previous.size());
+    wl_data_poll();
+    assert(pipe(p) == 0 && fcntl(p[1], F_SETPIPE_SZ, 4096) == 4096);
+    request_text(c, p[1]);
+    wl_data_poll();
+    close(p[0]); // EPIPE after a partial write
+    wl_data_poll();
+    assert(fcntl(p[1], F_GETFD) == -1 && errno == EBADF);
+
+    assert(pipe(p) == 0 && fcntl(p[1], F_SETPIPE_SZ, 4096) == 4096);
+    request_text(c, p[1]);
+    for (int i = 0; i < 205; ++i) wl_data_poll();
+    assert(fcntl(p[1], F_GETFD) == -1 && errno == EBADF);
+    assert(read(p[0], chunk, sizeof(chunk)) == 4096 && read(p[0], chunk, 1) == 0);
+    close(p[0]);
+
+    auto offer = [&](uint32_t id) {
+        assert(wl_add_obj(c, id, WlObjKind::DataSource, 3, 0));
+        b.begin(id, WL_DSRC_OFFER); b.put_str("text/plain"); send_req(c, id, WL_DSRC_OFFER, b);
+        b.begin(8, WL_DDEV_SET_SELECTION); b.put_u32(id); b.put_u32(id); send_req(c, 8, WL_DDEV_SET_SELECTION, b);
+        drain_peer(c, peer);
+        peer.rx_len = 0;
+        const int fd = wl_client_pop_fd(peer);
+        assert(fd >= 0);
+        return fd;
+    };
+    clipboard_set_cstr("committed");
+    const uint32_t version = clipboard_seq();
+    int first = offer(40);
+    assert(write(first, "half", 4) == 4);
+    wl_data_poll();
+    assert(!std::strcmp(clipboard_get(), "committed") && clipboard_seq() == version);
+    auto& dst = g_wl.clients[2];
+    dst.active = true;
+    dst.kbd_focus_surf = 14;
+    assert(wl_add_obj(dst, 9, WlObjKind::DataDevice, 3, -1));
+    wl_data_focus(dst);
+    assert(pipe(p) == 0);
+    request_text(dst, p[1]);
+    drain_peer(c, peer);
+    int direct = wl_client_pop_fd(peer);
+    assert(direct >= 0 && write(direct, "complete", 8) == 8);
+    close(direct);
+    assert(read(p[0], got, 8) == 8 && !std::memcmp(got, "complete", 8));
+    close(p[0]);
+    dst.active = false;
+    int next = offer(41);
+    assert(write(first, "!", 1) == -1 && errno == EPIPE);
+    close(first);
+    assert(write(next, "winner", 6) == 6);
+    wl_data_poll();
+    assert(clipboard_seq() == version);
+    close(next);
+    wl_data_poll();
+    assert(!std::strcmp(clipboard_get(), "winner"));
+    next = offer(42);
+    assert(write(next, "obsolete", 8) == 8);
+    wl_data_poll();
+    clipboard_set_cstr("local");
+    wl_data_poll();
+    assert(!std::strcmp(clipboard_get(), "local") && write(next, "!", 1) < 0 && errno == EPIPE);
+    close(next);
+
+    // Exercise every possible missing suffix, at capacity, via real nonblocking pipes.
+    int short_fd = offer(43);
+    assert(write(short_fd, "ok\xf0\x9f", 4) == 4);
+    close(short_fd);
+    wl_data_poll();
+    assert(!std::strcmp(clipboard_get(), "ok"));
+    close(offer(44));
+    wl_data_poll();
+    assert(!clipboard_len() && clipboard_get()[0] == 0);
+    uint32_t source = 45;
+    for (std::string cp : {"\xc3\xb1", "\xe2\x82\xac", "\xf0\x9f\x9a\x80"}) {
+        for (size_t keep = 1; keep <= cp.size(); ++keep) {
+            const size_t prefix = UI_CLIPBOARD_CAP - keep;
+            const std::string payload = std::string(prefix, 'x') + cp.substr(0, keep);
+            int writer = offer(source++);
+            for (size_t pos = 0; pos < payload.size(); pos += 4096) {
+                assert(write(writer, payload.data() + pos, 4096) == 4096);
+                wl_data_poll();
+            }
+            close(writer);
+            wl_data_poll();
+            assert(clipboard_len() == (keep == cp.size() ? UI_CLIPBOARD_CAP : prefix));
+            assert(!std::memcmp(clipboard_get(), payload.data(), clipboard_len()));
+            assert(!clipboard_get()[clipboard_len()]);
+        }
+    }
 
     // Empty native clipboard closes receive pipe immediately (0 bytes / EOF, no hang).
     clipboard_clear();
@@ -177,6 +295,8 @@ static void test_clipboard_utf8_truncation_and_disconnect() {
     wfd = wl_client_pop_fd(peer);
     assert(wfd >= 0);
     assert(write(wfd, "partial", 7) == 7);
+    wl_data_poll();
+    assert(clipboard_len() == 65533U && !std::memcmp(clipboard_get(), huge.data(), 65533));
     wl_data_disconnect(c); // Client dies mid-transfer before closing wfd!
     // Write end now sees EPIPE because compositor closed its read end on disconnect.
     assert(write(wfd, "more", 4) == -1 && errno == EPIPE);
@@ -191,7 +311,9 @@ static void test_clipboard_utf8_truncation_and_disconnect() {
     drain_peer(c, peer);
     wfd = wl_client_pop_fd(peer);
     assert(wfd >= 0);
+    assert(write(wfd, "partial", 7) == 7);
     for (int i = 0; i < 205; ++i) wl_data_poll();
+    assert(clipboard_len() == 65533U && !std::memcmp(clipboard_get(), huge.data(), 65533));
     assert(write(wfd, "late", 4) == -1 && errno == EPIPE);
     close(wfd);
 
@@ -231,6 +353,27 @@ static void test_explorer_policy_ro_rw_and_viewers() {
     assert(explorer_path_is_readonly("", m));
     assert(explorer_path_is_readonly(nullptr, m));
 
+    for (const char* path : {"/mnt/usb0_otro", "/mnt/usb01", "//mnt/usb0", "/mnt//usb0",
+                             "/mnt/usb0//other", "/mnt/usb0/./a", "/tmp/a\nb", "tmp/a"}) {
+        assert(explorer_path_is_readonly(path, m));
+    }
+    assert(explorer_path_is_readonly(("/mnt/usb0/" + std::string(250, 'a')).c_str(), m));
+    for (const char* row : {"d /mnt/usb0_otro vfat rw 0 0\n", "d /mnt/usb0 vfat rw",
+                            "d /mnt/usb0 vfat rw,ro 0 0\n", "d /mnt/usb0 vfat rwx 0 0\n",
+                            "d /mnt/usb0 vfat ro 0 0\nd /mnt/usb0 vfat rw 0 0\n"}) {
+        explorer_parse_mounts(row, m);
+        assert(explorer_path_is_readonly("/mnt/usb0", m) && explorer_path_is_readonly("/disk", m));
+    }
+    explorer_parse_mounts("d\t/mnt/usb0\tvfat\tnoexec,rw\t0\t0\r\n", m);
+    assert(!explorer_path_is_readonly("/mnt/usb0/a b", m));
+    assert(!explorer_matches_file("--new", "--new"));
+    assert(!explorer_matches_file("/tmp/file.bin", "file.txt"));
+    assert(explorer_matches_file("/tmp/-a b.txt", "-a b.txt"));
+    assert(!explorer_viewer_for_file("evil\nname.txt") && !explorer_viewer_for_file("sub/a.txt"));
+    assert(!explorer_valid_name("abcdef", 6));
+    char recent[72];
+    assert(!explorer_build_child_path(recent, sizeof(recent), "/home/user", std::string(63, 'x').c_str()));
+
     // Disconnected USB -> usb0_mounted=false and /mnt/usb0* treated as RO.
     const char no_usb[] = "/dev/nvme0n1p2 /mnt/ext2 ext2 ro,relatime 0 0\n";
     explorer_parse_mounts(no_usb, m);
@@ -263,6 +406,26 @@ static void test_explorer_policy_ro_rw_and_viewers() {
     assert(std::strcmp(explorer_viewer_for_file("game.gb", &lbl), "/bin/fips_emu.elf") == 0);
     assert(explorer_viewer_for_file("binary.elf", &lbl) == nullptr);
     assert(explorer_viewer_for_file("../secret.txt", &lbl) == nullptr);
+}
+
+static void test_ppm() {
+    uint32_t out[2]{0x55, 0x66};
+    fips_img_info_t info{};
+    auto decode = [&](const std::string& s, size_t cap = 2) {
+        return decode_ppm_p6(reinterpret_cast<const uint8_t*>(s.data()), s.size(), out, cap, &info);
+    };
+    for (const char* bad : {"", "P6", "P61 1 255\nabc", "P6 #unterminated", "P6 1 -1 255\nabc",
+                            "P6 0 1 255\nabc", "P6 1 1 256\nabc", "P6 1 1 0\nabc", "P6 1 1 255\nab", "P6\r\n1 1\r\n255\r\nab",
+                            "P6 4294967296 4294967296 255\nabc", "P6 65535 65535 255\nabc",
+                            "P6 1024 1024 255\nabc", "P6 1 1 255#bad\nabc", "P6 1 1 255\x01""abc"}) {
+        assert(decode(bad) < 0);
+    }
+    assert(decode("P6 2 1 255\nabcdef", 1) < 0);
+    assert(decode(std::string("P6 1 1 255\0abc", 14)) < 0);
+    assert(out[0] == 0x55 && out[1] == 0x66 && !info.width && !info.height);
+    assert(decode("P6\r\n#test\r\n2 #width\n1\n255\r\n# \nabc") == 0);
+    assert(out[0] == 0xff23200a && out[1] == 0xff616263 && info.width == 2 && info.height == 1);
+    assert(decode("P6 1 1 255\n\n #") == 0 && out[0] == 0xff0a2023);
 }
 
 static void test_shortcuts_volume_layout_and_modifiers() {
@@ -313,6 +476,13 @@ static void test_shortcuts_volume_layout_and_modifiers() {
     assert(dispatch_window_shortcut(GUI_EV_VOL_MUTE) && g_ui.audio_muted);
     assert(dispatch_window_shortcut(GUI_EV_VOL_UP) && g_ui.audio_volume == 100U && g_ui.audio_muted);
     assert(dispatch_window_shortcut(GUI_EV_VOL_MUTE) && !g_ui.audio_muted);
+    assert(audio_ctl_step_volume(INT_MIN) && g_ui.audio_volume == 0);
+    assert(audio_ctl_step_volume(INT_MAX) && g_ui.audio_volume == 100);
+    uint8_t state[2]{101, 0};
+    assert(audio_ctl_apply_readback(0, state) && !g_ui.audio_present);
+    state[0] = 75;
+    assert(!audio_ctl_apply_readback(-13, state) && g_ui.audio_volume == 100);
+    assert(audio_ctl_apply_readback(75, state) && g_ui.audio_present && g_ui.audio_volume == 75);
     spanish_layout = false;
     assert(dispatch_window_shortcut(GUI_EV_SUPER_COMBO_BASE | 'l') && spanish_layout);
     assert(desktop_key('\'') == 0 && spanish_acute_dead); // prime a dead key
@@ -340,6 +510,69 @@ static void test_shortcuts_volume_layout_and_modifiers() {
         off += h.size;
     }
     assert(saw_zero_mods && saw_leave);
+    peer.rx_len = 0;
+
+    // Exercise enter/leave for the toplevel and a grabbed popup, including
+    // synthesized Shift and Ctrl chords. The wire order is part of the test.
+    assert(dispatch_window_shortcut(GUI_EV_ALT_TAB) && c.kbd_focus_surf == 10);
+    wl_server_send_key(wid, 'A');
+    auto& pop = c.surfaces[1];
+    pop.active = pop.xdg.has_popup = pop.xdg.mapped = pop.popup.grabbed = true;
+    pop.obj_id = 20;
+    pop.xdg_popup_id = 21;
+    pop.cur_buf_idx = -1;
+    pop.popup.parent = pop.popup.root = 0;
+    c.popup_count = c.grab_count = 1;
+    c.popup_order[0] = c.grab_stack[0] = 1;
+    wl_input_keyboard_focus(c, 20);
+    wl_server_send_key(wid, 3);
+    assert(c.kbd_focus_surf == 20);
+    wl_popup_dismiss(c, pop, false);
+    assert(c.kbd_focus_surf == 10 && !c.grab_count);
+    pop.popup.dismissed = false;
+    pop.xdg.mapped = pop.popup.grabbed = true;
+    pop.popup.parent = pop.popup.root = 0;
+    c.popup_count = c.grab_count = 1;
+    c.popup_order[0] = c.grab_stack[0] = 1;
+    wl_input_keyboard_focus(c, 20);
+    assert(dispatch_window_shortcut(GUI_EV_ALT_TAB));
+    assert(!c.kbd_focus_surf && !c.grab_count && pop.popup.dismissed);
+    assert(dispatch_window_shortcut(GUI_EV_ALT_SHIFT_TAB) && c.kbd_focus_surf == 10);
+    drain_peer(c, peer);
+    bool zero = false, after_enter = false, down = false;
+    int enters = 0, leaves = 0, chords = 0;
+    for (uint32_t off = 0; off < peer.rx_len;) {
+        WlMsgHeader h{};
+        assert(wl_parse_header(peer.rx_buf + off, peer.rx_len - off, h) == 1);
+        WlMsgReader r{};
+        r.init(peer.rx_buf + off, h.size);
+        off += h.size;
+        if (h.obj_id != 13) continue;
+        uint32_t ser, a, b, d, e;
+        assert(r.read_u32(ser));
+        if (h.opcode == WL_KEYBOARD_EV_MODIFIERS) {
+            assert(r.read_u32(a) && r.read_u32(b) && r.read_u32(d) && r.read_u32(e));
+            zero = !(a | b | d | e);
+            if (after_enter) assert(zero);
+            if (a) ++chords;
+            after_enter = false;
+        } else {
+            assert(!after_enter);
+            if (h.opcode == WL_KEYBOARD_EV_LEAVE) {
+                assert(zero && !down);
+                ++leaves;
+            } else if (h.opcode == WL_KEYBOARD_EV_ENTER) {
+                ++enters;
+                after_enter = true;
+            } else if (h.opcode == WL_KEYBOARD_EV_KEY) {
+                assert(r.read_u32(a) && r.read_u32(b) && r.read_u32(d));
+                assert(d == !down);
+                down = d != 0;
+            }
+            zero = false;
+        }
+    }
+    assert(zero && !after_enter && !down && enters == 5 && leaves == 4 && chords == 2);
 
     close(pair[0]);
     close(pair[1]);
@@ -349,7 +582,8 @@ int main() {
     signal(SIGPIPE, SIG_IGN);
     test_clipboard_utf8_truncation_and_disconnect();
     test_explorer_policy_ro_rw_and_viewers();
+    test_ppm();
     test_shortcuts_volume_layout_and_modifiers();
-    std::puts("[PASS] test_v1017_host_cpp (64KiB UTF-8 clipboard, RO/RW explorer policy, shortcuts & zero stuck mods)");
+    std::puts("[PASS] test_v1017_host_cpp (64KiB clipboard pipes, RO/RW, P6 bounds, volume and popup/Alt+Tab modifiers)");
     return 0;
 }

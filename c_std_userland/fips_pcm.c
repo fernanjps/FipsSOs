@@ -142,6 +142,9 @@ static Frames sync_in_done(Pcm *p) {
 static Frames next_block(Pcm *p, uint32_t *buf) {
     Frames n = p->sent - p->submitted;
     if (!p->running || p->error || !n) return 0;
+    /* Units here are stereo frames, not bytes. A drain must flush the tail. */
+    if (!p->draining && p->submitted != p->done && p->kernel_backlog > HDA_HIGH_WATER - CHUNK)
+        return 0;
     Frames target = p->submitted ? CHUNK : CHUNK * 2;
     if (!p->draining && n < target && p->waits++ < 4) return 0;
     p->waits = 0;
@@ -191,9 +194,7 @@ static void *consume(void *arg) {
     for (;;) {
         pthread_mutex_lock(&p->lock);
         if (p->quit) { pthread_mutex_unlock(&p->lock); return NULL; }
-        int ring_crowded = !p->draining && p->submitted != p->done
-            && p->kernel_backlog > HDA_HIGH_WATER - CHUNK;
-        Frames n = ring_crowded ? 0 : next_block(p, buf);
+        Frames n = next_block(p, buf);
         if (!n && (p->submitted == p->done || p->error)) {
             pthread_mutex_unlock(&p->lock);
             usleep(2000);
@@ -233,7 +234,9 @@ static int set_running(Pcm *p, int active) {
 static int pause_pcm(Plug *io, int pause) {
     Pcm *p = (Pcm *)io;
     pthread_mutex_lock(&p->lock);
-    int rc = p->quit ? -ECANCELED : (!pause && p->error) ? p->error : set_running(p, !pause);
+    /* A concurrent pause would discard the DMA tail and stall the drainer. */
+    int rc = p->quit ? -ECANCELED : (p->draining && pause) ? -EBUSY :
+        (!pause && p->error) ? p->error : set_running(p, !pause);
     if (!pause && rc == 0 && p->sent - p->done < CAP) notify(p);
     pthread_mutex_unlock(&p->lock);
     return rc;

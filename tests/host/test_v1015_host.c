@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.17.0 - ASan / UBSan Host Tests for fips_pcm.c:
+ * FipSOs v10.17.1 - ASan / UBSan Host Tests for fips_pcm.c:
  *   1. Full libasound negotiation matrix: rates 8000..=96000 Hz (22050, 24000, 32000,
  *      44100, 48000, 96000), S16_LE / S32_LE / FLOAT_LE, 1 & 2 channels, 20..500 ms latencies.
  *   2. Real ctl.default external control plugin probe via _snd_ctl_fips_open / snd_ctl_close.
@@ -565,7 +565,24 @@ static void test_tail_and_reconfigure(void) {
     g_mock_intercept_open = 0;
 }
 
+static void test_watermark_and_drain(void) {
+    _Static_assert(HDA_HIGH_WATER == 10240, "HDA high water in frames");
+    Pcm p = {.lock = PTHREAD_MUTEX_INITIALIZER, .running = 1, .dsp = -1};
+    uint32_t buf[CHUNK];
+    p.sent = HDA_HIGH_WATER;
+    p.submitted = p.kernel_backlog = HDA_HIGH_WATER - CHUNK + 1;
+    assert(next_block(&p, buf) == 0);
+    --p.submitted; --p.kernel_backlog;
+    assert(next_block(&p, buf) == CHUNK);
+    ++p.submitted; ++p.kernel_backlog;
+    p.draining = 1;
+    assert(pause_pcm(&p.io, 1) == -EBUSY && p.running);
+    assert(next_block(&p, buf) == CHUNK - 1);
+    assert(!pthread_mutex_destroy(&p.lock));
+}
+
 int main(void) {
+    test_watermark_and_drain();
     test_ctl_and_sample_bounds();
     test_rational_phase();
     test_long_playback_wrap();

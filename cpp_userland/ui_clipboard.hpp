@@ -79,45 +79,15 @@ inline void clipboard_set(const char* text, size_t len) noexcept {
         return;
     }
     size_t out = 0U;
-    bool truncated = false;
     for (size_t i = 0; i < len; ++i) {
         if (text[i] == '\0') continue;
         if (out >= UI_CLIPBOARD_CAP) {
-            truncated = true;
             break;
         }
         clip.buf[out++] = text[i];
     }
-    if (truncated || out >= UI_CLIPBOARD_CAP) {
-        out = clipboard_utf8_trim_len(clip.buf, out);
-    }
-    clip.buf[out] = '\0';
-    clip.len = out;
-    clip.seq += 1U;
-    log_clipboard_op("set", out);
-}
-
-inline char* clipboard_stage_buf() noexcept {
-    return ui_clipboard_state().buf + 1U;
-}
-
-inline void clipboard_commit_staged(size_t raw_len, bool truncated_hint) noexcept {
-    UiClipboard& clip = ui_clipboard_state();
-    if (raw_len == 0U) {
-        clipboard_clear();
-        log_clipboard_op("set", 0);
-        return;
-    }
-    const size_t n = (raw_len > UI_CLIPBOARD_CAP) ? UI_CLIPBOARD_CAP : raw_len;
-    size_t out = 0U;
-    for (size_t i = 0; i < n; ++i) {
-        const char ch = clip.buf[1U + i];
-        if (ch == '\0') continue;
-        clip.buf[out++] = ch;
-    }
-    if (truncated_hint || raw_len >= UI_CLIPBOARD_CAP || out >= UI_CLIPBOARD_CAP) {
-        out = clipboard_utf8_trim_len(clip.buf, out);
-    }
+    // A writer can also close the pipe halfway through the final code point.
+    out = clipboard_utf8_trim_len(clip.buf, out);
     clip.buf[out] = '\0';
     clip.len = out;
     clip.seq += 1U;

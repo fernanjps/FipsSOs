@@ -12,7 +12,7 @@ struct Transfer {
     WlClient* client;
     int fd;
     size_t pos, len;
-    uint32_t snap_seq;
+    char* data;
     uint32_t idle_ticks;
 };
 Transfer incoming{}, outgoing[kWlMaxClients]{};
@@ -36,15 +36,26 @@ void finish(Transfer& t) {
     t.fd = -1;
     t.pos = 0;
     t.len = 0;
-    t.snap_seq = 0;
+    if (t.data) wl_sys_munmap(t.data, UI_CLIPBOARD_CAP);
+    t.data = nullptr;
     t.idle_ticks = 0;
 }
 
-void send_to_source(const char* mime, int fd) {
+// Keep the committed clipboard readable until EOF. Maps are bounded by
+// one inbound transfer and kWlMaxClients outbound snapshots, outside .bss.
+char* transfer_buffer() {
+    const auto addr = wl_sys_mmap(nullptr, UI_CLIPBOARD_CAP, WL_PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return addr > 0 ? reinterpret_cast<char*>(addr) : nullptr;
+}
+
+bool send_to_source(const char* mime, int fd) {
     WlMsgBuilder msg{};
     msg.begin(source, 1); // wl_data_source.send
     msg.put_str(mime);
-    if (!wl_client_queue_msg(*owner, msg, fd)) fipsos::sys_close(fd);
+    if (wl_client_queue_msg(*owner, msg, fd)) return true;
+    fipsos::sys_close(fd);
+    return false;
 }
 
 void announce() {
@@ -71,12 +82,14 @@ void replace_owner(WlClient* next, uint32_t id, int mask, bool cancel) {
 }
 
 void mirror_selection() {
-    clipboard_clear();
-    sequence = clipboard_seq();
-    if (!formats || !owner) return;
+    if (!formats || !owner) {
+        clipboard_clear();
+        sequence = clipboard_seq();
+        return;
+    }
     int fd[2];
     if (fipsos::syscall3(293, reinterpret_cast<uint64_t>(fd), 0x80000, 0) < 0) return;
-    if (wl_sys_fcntl(fd[0], 4, nonblock) < 0) {
+    if (wl_sys_fcntl(fd[0], 4, nonblock) < 0 || !(incoming.data = transfer_buffer())) {
         fipsos::sys_close(fd[0]);
         fipsos::sys_close(fd[1]);
         return;
@@ -85,48 +98,29 @@ void mirror_selection() {
     incoming.fd = fd[0];
     incoming.pos = 0;
     incoming.len = UI_CLIPBOARD_CAP;
-    incoming.snap_seq = sequence;
     incoming.idle_ticks = 0;
-    send_to_source(types[(formats & 1) ? 0 : (formats & 2) ? 1 : 2], fd[1]);
+    if (!send_to_source(types[(formats & 1) ? 0 : (formats & 2) ? 1 : 2], fd[1])) finish(incoming);
 }
 
 void receive(WlClient& c, const WlObject& offer, const char* mime, int fd) {
-    if (offer.generation == generation && c.kbd_focus_surf && (formats & type_bit(mime))) {
+    if (sequence == clipboard_seq() && offer.generation == generation && c.kbd_focus_surf && (formats & type_bit(mime))) {
         if (owner) {
             // Pass through the receiver's pipe. The wire queue owns it until sendmsg.
             send_to_source(mime, fd);
             return;
         }
-        const size_t clen = clipboard_len();
-        if (clen == 0U) {
-            fipsos::sys_close(fd);
-            return;
-        }
-        const size_t tot = clen > UI_CLIPBOARD_CAP ? UI_CLIPBOARD_CAP : clen;
-        const char* src = clipboard_get();
+        const size_t len = clipboard_len();
         const auto flags = wl_sys_fcntl(fd, 3, 0);
-        if (flags >= 0 && wl_sys_fcntl(fd, 4, flags | nonblock) >= 0) {
-            size_t pos = 0U;
-            while (pos < tot) {
-                const auto n = fipsos::sys_write(fd, src + pos, tot - pos);
-                if (n > 0) { pos += static_cast<size_t>(n); continue; }
-                if (n == -4) continue;
-                if (n == -11) break;
-                fipsos::sys_close(fd);
-                return;
-            }
-            if (pos >= tot) {
-                fipsos::sys_close(fd);
-                return;
-            }
+        if (len && flags >= 0 && wl_sys_fcntl(fd, 4, flags | nonblock) >= 0) {
+            // Reserve the slot before writing any bytes. A native replacement
+            // during EAGAIN cannot splice two generations or truncate this one.
             for (auto& t : outgoing) {
                 if (t.client) continue;
-                t.fd = fd;
-                t.client = &c;
-                t.len = tot;
-                t.pos = pos;
-                t.snap_seq = clipboard_seq();
-                t.idle_ticks = 0;
+                char* data = transfer_buffer();
+                if (!data) break;
+                const char* src = clipboard_get();
+                for (size_t i = 0; i < len; ++i) data[i] = src[i];
+                t = {&c, fd, 0, len, data, 0};
                 return;
             }
         }
@@ -149,56 +143,28 @@ void wl_data_poll() noexcept {
     if (sequence != clipboard_seq())
         replace_owner(nullptr, 0, clipboard_len() ? 7 : 0, true);
     auto& t = incoming;
-    if (t.client) {
-        if (t.snap_seq != clipboard_seq()) {
-            finish(t);
-        }
-        char* dst = clipboard_stage_buf();
-        for (int step = 0; step < kMaxIoChunksPerPoll && t.client; ++step) {
-            const size_t rem = UI_CLIPBOARD_CAP - t.pos;
-            if (rem == 0U) {
-                clipboard_commit_staged(t.pos, true);
-                sequence = clipboard_seq();
-                finish(t);
-                break;
-            }
-            const auto n = fipsos::sys_read(t.fd, dst + t.pos, rem);
-            if (n > 0) {
-                t.pos += static_cast<size_t>(n);
-                t.idle_ticks = 0;
-                if (t.pos >= UI_CLIPBOARD_CAP) {
-                    clipboard_commit_staged(t.pos, true);
-                    sequence = clipboard_seq();
-                    finish(t);
-                    break;
-                }
-                continue;
-            }
-            if (n == 0) {
-                if (t.pos > 0U) clipboard_commit_staged(t.pos, false);
-                sequence = clipboard_seq();
-                finish(t);
-                break;
-            }
-            if (n == -4) continue;
-            if (n == -11) {
-                if (++t.idle_ticks >= kMaxTransferIdleTicks) {
-                    if (t.pos > 0U) clipboard_commit_staged(t.pos, true);
-                    sequence = clipboard_seq();
-                    finish(t);
-                }
-                break;
-            }
-            finish(t);
+    for (int step = 0; step < kMaxIoChunksPerPoll && t.client; ++step) {
+        const auto n = fipsos::sys_read(t.fd, t.data + t.pos, t.len - t.pos);
+        if (n > 0) {
+            t.pos += static_cast<size_t>(n);
+            t.idle_ticks = 0;
+            if (t.pos < t.len) continue;
+        } else if (n == -4) {
+            continue;
+        } else if (n == -11 && ++t.idle_ticks < kMaxTransferIdleTicks) {
             break;
         }
+        if (n >= 0) { // EOF or complete bounded prefix. Discard on timeout/error.
+            clipboard_set(t.data, t.pos);
+            sequence = clipboard_seq();
+        }
+        finish(t);
     }
     for (auto& out : outgoing) {
         if (!out.client) continue;
-        if (out.snap_seq != clipboard_seq()) { finish(out); continue; }
-        const char* src = clipboard_get();
+
         for (int step = 0; step < kMaxIoChunksPerPoll && out.client; ++step) {
-            const auto n = fipsos::sys_write(out.fd, src + out.pos, out.len - out.pos);
+            const auto n = fipsos::sys_write(out.fd, out.data + out.pos, out.len - out.pos);
             if (n > 0) {
                 out.pos += static_cast<size_t>(n);
                 out.idle_ticks = 0;

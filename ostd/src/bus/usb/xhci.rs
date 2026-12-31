@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::bus::pcie::DiscoveredUsbDevice;
 use crate::mm::PhysAddr;
-use crate::sync::{IoMutex, SpinLock};
+use crate::sync::IoMutex;
 use super::msc;
 use super::xhci_enum::{enumerate_port, port_status, HidDeviceKind};
 use super::xhci_init::{halt_confirmed, request_halt, status, Controller, FATAL_STATUS, HALT_TIMEOUT_MS};
@@ -24,7 +24,6 @@ pub use super::hid::{
 use super::hid::{handle_hid_kbd_report, HidMouseReport};
 
 const DRAIN_BUDGET: usize = 16;
-const HID_BUFFER_CAPACITY: usize = 256;
 
 static MSI_IRQS: AtomicU64 = AtomicU64::new(0);
 static XHCI_IRQ_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -73,16 +72,6 @@ static DRIVERS: IoMutex<Vec<Option<Driver>>> = IoMutex::new(Vec::new());
 static HOTPLUG_BUSY: AtomicBool = AtomicBool::new(false);
 // Serialize publishing input as well as reading events, so two CPUs cannot reorder reports.
 static DRAIN: IoMutex<()> = IoMutex::new(());
-
-struct TtyQueue {
-    bytes: [u8; HID_BUFFER_CAPACITY],
-    head: usize,
-    len: usize,
-}
-
-static TTY: SpinLock<TtyQueue> = SpinLock::new(TtyQueue {
-    bytes: [0; HID_BUFFER_CAPACITY], head: 0, len: 0,
-});
 
 /// The MSI handler never takes controller or input queue locks.
 pub fn on_msi_irq() {
@@ -154,6 +143,7 @@ pub(super) fn init_xhci(usb: &DiscoveredUsbDevice) -> UsbControllerTelemetry {
 struct InputBatch {
     keys: [(u8, u8, bool, bool); 6 * DRAIN_BUDGET],
     key_count: usize,
+    gui_after: [usize; 7 * DRAIN_BUDGET],
     gui: [u16; 7 * DRAIN_BUDGET],
     gui_count: usize,
     mouse: [HidMouseReport; DRAIN_BUDGET + 1],
@@ -165,6 +155,7 @@ impl InputBatch {
         Self {
             keys: [(0, 0, false, true); 6 * DRAIN_BUDGET],
             key_count: 0,
+            gui_after: [0; 7 * DRAIN_BUDGET],
             gui: [0; 7 * DRAIN_BUDGET],
             gui_count: 0,
             mouse: [HidMouseReport::default(); DRAIN_BUDGET + 1],
@@ -173,11 +164,17 @@ impl InputBatch {
     }
 
     fn emit(&self) {
-        for &(modifier, key, caps, num) in &self.keys[..self.key_count] {
-            decode_hid_boot_keycode_with_locks(modifier, key, caps, num);
-        }
-        for &ev in &self.gui[..self.gui_count] {
-            crate::arch::x86_64::keyboard::push_gui_event(ev);
+        // Preserve report order even when a Super shortcut precedes text in this drain.
+        let mut gui = 0;
+        for index in 0..=self.key_count {
+            while gui < self.gui_count && self.gui_after[gui] == index {
+                crate::arch::x86_64::keyboard::push_gui_event(self.gui[gui]);
+                gui += 1;
+            }
+            if index < self.key_count {
+                let (modifier, key, caps, num) = self.keys[index];
+                decode_hid_boot_keycode_with_locks(modifier, key, caps, num);
+            }
         }
         for m in &self.mouse[..self.mouse_count] {
             crate::arch::mouse::inject_usb_hid_report(m.buttons, m.dx, m.dy, m.wheel);
@@ -461,29 +458,10 @@ pub fn poll_ports() -> (u8, u8) {
 }
 
 pub fn push_hid_bytes(bytes: &[u8]) {
-    let mut queue = TTY.lock();
-    if bytes.len() <= HID_BUFFER_CAPACITY - queue.len {
-        for &b in bytes {
-            let tail = (queue.head + queue.len) % HID_BUFFER_CAPACITY;
-            queue.bytes[tail] = b;
-            queue.len += 1;
-        }
-    }
+    crate::arch::x86_64::keyboard::push_hid_bytes(bytes);
 }
 
 pub fn push_hid_byte(byte: u8) { push_hid_bytes(&[byte]); }
-
-pub fn pop_hid_byte() -> Option<u8> {
-    poll_xhci_events();
-    let mut queue = TTY.lock();
-    if queue.len == 0 {
-        return None;
-    }
-    let byte = queue.bytes[queue.head];
-    queue.head = (queue.head + 1) % HID_BUFFER_CAPACITY;
-    queue.len -= 1;
-    Some(byte)
-}
 
 unsafe fn dispatch_other_event(
     slots: &mut [super::xhci_enum::XhciHidSlot],
@@ -507,6 +485,7 @@ unsafe fn dispatch_other_event(
     match pipe.kind {
         HidDeviceKind::Keyboard if len == 8 => {
             KBD_EVENTS.fetch_add(1, Ordering::Relaxed);
+            let start = input.gui_count;
             handle_hid_kbd_report(
                 pipe,
                 &report[..len],
@@ -515,6 +494,7 @@ unsafe fn dispatch_other_event(
                 &mut input.gui,
                 &mut input.gui_count,
             );
+            input.gui_after[start..input.gui_count].fill(input.key_count);
         }
         HidDeviceKind::Mouse => {
             if let Some(mouse) = parse_hid_mouse_report(&report[..len]) {

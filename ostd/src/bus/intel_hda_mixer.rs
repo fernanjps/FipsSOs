@@ -58,6 +58,15 @@ impl MixerSession {
     }
 }
 
+/// Multiply before clipping, even for an accumulator at either i32 limit.
+pub(super) fn scale_sample(sum: i32, gain: u8) -> i16 {
+    let scaled = i64::from(sum) * i64::from(gain.min(100)) / 100;
+    scaled.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+}
+
+pub(super) const MIX_SCRATCH_BYTES: usize = 1024;
+const _: () = assert!(MIX_SCRATCH_BYTES <= PERIOD_BYTES && MIX_SCRATCH_BYTES % 4 == 0);
+
 /// Maximum simultaneous open writable `/dev/dsp` / `/dev/audio` playback streams (`16 * 32 KiB = 512 KiB` in `.bss`).
 pub const MAX_MIXER_STREAMS: usize = 16;
 /// Per-stream circular queue capacity in 48 kHz stereo frames (`8192` frames = `32768` B = `170.7 ms`).
@@ -367,7 +376,7 @@ impl AudioMixer {
         if frame_count == 0 {
             return 0;
         }
-        let gain = if muted { 0i32 } else { i32::from(vol.min(100)) };
+        let gain = if muted { 0 } else { vol.min(100) };
         let mut contributed = [0usize; MAX_MIXER_STREAMS];
         let mut produced_frames = 0usize;
 
@@ -392,10 +401,8 @@ impl AudioMixer {
             if !any {
                 break;
             }
-            let out_l = (acc_l.saturating_mul(gain) / 100)
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            let out_r = (acc_r.saturating_mul(gain) / 100)
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let out_l = scale_sample(acc_l, gain);
+            let out_r = scale_sample(acc_r, gain);
             let dst = &mut out[frame_idx * 4..frame_idx * 4 + 4];
             dst[0..2].copy_from_slice(&out_l.to_le_bytes());
             dst[2..4].copy_from_slice(&out_r.to_le_bytes());

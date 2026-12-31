@@ -161,6 +161,10 @@ pub fn sys_ioctl(fd: u64, request: u64, arg: u64) -> i64 {
         {
             return -25;
         }
+        // A playback-only container descriptor must get EACCES even for GET.
+        if audio_dev::master_request(request) {
+            if let Err(e) = audio_dev::check_master_access() { return e; }
+        }
         let auth = if matches!(request, DSP_IOCTL_GET_STATUS | FIPSOS_IOCTL_AUDIO_GET_VOL) {
             if node.flags & 3 == 1 { return -9; }
             super::sandbox::check_read_fd_sandbox(&node)

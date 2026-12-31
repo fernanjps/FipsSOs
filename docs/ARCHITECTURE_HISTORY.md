@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.17.0)
+# FipSOs Architecture & Phase History (v0.1 – v10.17.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -1629,6 +1629,46 @@ Fase de pulido funcional sobre `v10.16.1` enfocada en el uso diario del escritor
 #### Distribución (`usb-slim`)
 
 `make -j4 PROFILE=release usb-slim` generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticas de 32 487 424 bytes con SHA-256 `0b9d413092c7ffb1e7fab82843dd7d41e433ca794fef688e794fa48e01f70f60`. El `initramfs.tar` (24 145 920 bytes, 82 entradas) incluye `bin/desktop_ui.elf`, `bin/fips_firefox`, `bin/fips_sec_audit`, `bin/fips_editor.elf`, `bin/fips_imgview.elf`, `bin/fips_player.elf` y `lib/fips_pcm.so`, con 0 binarios QA. `build/v102_firefox_disk.img` conservó intacto su SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+
+### v10.17.1 — Revisión de concurrencia, memoria y enlazado del escritorio
+
+Sobre `68d0320` (v10.17.0). Se sincronizó `10.17.1-FipSOs` en el kernel, la sesión de escritorio, el Panel Web, los medios Limine y las comprobaciones de versión.
+
+#### Portapapeles y foco
+
+- La recepción en `clip.buf + 1` compartía almacenamiento con el texto visible. Se borraba la selección anterior al recibir la oferta y un timeout podía publicar un prefijo. El bucle del compositor ahora recibe en un mapa privado RW de 64 KiB. Publica al llegar a EOF o al límite, elimina NUL y recorta el último carácter UTF-8 incompleto. Una oferta posterior, una copia local, la desconexión o 200 sondeos sin progreso descartan la recepción pendiente. Una selección nula explícita y un EOF vacío sí borran el texto.
+- La comparación de `snap_seq` podía interrumpir una escritura parcial al cambiar de selección. Se reserva una copia estable por envío nativo antes de escribir. El máximo transitorio es de cinco mapas de 64 KiB (una entrada y cuatro salidas). Cierre de FD y `munmap` comparten la misma ruta de limpieza. Entre clientes Wayland se conserva el paso directo del FD a la fuente.
+- La prueba de protocolo observa `ENTER → MODIFIERS(0)`, pulsación y liberación de los acordes, y `MODIFIERS(0) → LEAVE` al entrar en un popup con captura, cerrarlo con Alt+Tab y recuperar el foco. Se mantuvo el ciclo de ventanas.
+
+#### Ring 0 y ABI de audio
+
+- IRQ1 sigue limitándose a marcar trabajo pendiente. El sondeo del 8042 serializa estado y datos. El decodificador Set 1 procesa `E0` y las liberaciones incluso con la FIFO llena. Las operaciones de consola y la activación del lector se ejecutan fuera del bloqueo de teclado. Los bytes HID, las teclas multimedia y PS/2 comparten 256 entradas `u16`. Se respeta el orden entre informes USB y se rechaza una secuencia CSI entera si no cabe. `dropped_events()` cuenta los eventos rechazados.
+- Dieciséis muestras S16 por canal suman entre −524 288 y 524 272. El producto a 100 % ya cabía en `i32` para esas entradas. Se amplió a `i64` antes de dividir y limitar a S16, con pruebas también para ambos extremos de `i32`. El volumen y el mute comparten el mismo byte atómico. No se modificó la ganancia de 0 dB del códec.
+- El camino de mezcla mantiene 1 024 B de scratch. En x86_64 release, `objdump` muestra 176 B para `service`, 1 136 B para `pump_mixer` y 208 B para `mix_into`, contando registros guardados y direcciones de retorno. Los 1 520 B corresponden solo a esos tres prólogos. Las pilas de IRQ y syscall son de 32 y 128 KiB respectivamente.
+- Los tres controles maestros devuelven `-EACCES` a contenedores y espacios de usuario aislados antes de comprobar modo, rango o puntero. La protección incluye instantáneas de `/proc/fipsos/audio` y `/sys/fipsos/hwmon`. El acceso PCM por sesión permanece separado. El widget descarta lecturas erróneas y limita los incrementos antes de sumarlos.
+- Las marcas DMA de 12 288 y 20 480 se expresan en bytes. El umbral de ALSA de 10 240 se expresa en frames estéreo de 48 kHz. El último bloque se vacía durante `drain` y una pausa concurrente devuelve `-EBUSY` para evitar que descarte la cola en curso.
+
+#### Explorador y visor
+
+- Se exigen rutas absolutas canónicas y coincidencia entre el último componente y el nombre asociado. El visor recibe una ruta en un único elemento de `argv`. Se descartan entradas sin terminador, nombres de control y rutas que no caben en recientes. Solo la extensión `.elf` activa el lanzamiento ELF desde el explorador.
+- Se leen los seis campos de `/proc/mounts`. Montajes ausentes, ambiguos o incompletos quedan en RO. Se vuelve a consultar el estado antes de crear o borrar. Las rutas temporales y el hogar del usuario conservan la política local.
+- El decodificador P6 compartido con la prueba host valida separadores, comentarios, dimensiones, máximo 255 y capacidad mediante divisiones antes de multiplicar. Los primeros bytes del raster pueden ser espacios o `#`. Un archivo truncado falla antes de modificar la salida.
+
+#### Verificación
+
+- El enlazador exige final estricto `< 0x600000`. En `desktop_ui.elf` los segmentos RX, R y RW empiezan en `0x400000`, `0x43c000` y `0x449000`. El final exclusivo es `0x5fba80`, con 1 751 680 B en `.bss` y 17 792 B libres (16 384 B tras alinear a página). La versión anterior dejaba 21 920 B. Se verificó el umbral con tres enlaces de prueba. El script admitió un final en `0x5fffff` y rechazó `0x600000` y `0x600001`.
+- `make -j4 qa-fast` completó ambos perfiles de `cargo check` con `-D warnings`, 867 fuentes sin infracciones ni avisos y 36 suites host. Las pruebas Rust y C/C++ de `v1017_host_san` y `v1015_host_san` cubren saturación, pausa asimétrica, descriptores parciales, UTF-8, foco, FIFO, rutas y archivos P6. Los casos C/C++ se ejecutan con ASan y UBSan.
+- `test_v1017_desktop_daily.py` verificó portapapeles Firefox ↔ Terminal, atajos, USB, bloqueo RO y WAV de 440/660/880 Hz con silencio y retorno de audio. QMP registró 0 escrituras internas. `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0`.
+- `test_v1010_firefox_streaming.py` completó las fases persistente y Live RO de Firefox 160 con WASM, MSE y dos pestañas. Se midieron 121 y 85 ventanas de 50 ms con 440 y 660 Hz simultáneos, respectivamente. `e2fsck -fn` terminó limpio en la copia persistente y los SHA-256 de SATA y NVMe permanecieron intactos en Live RO.
+- `test_v10151_audio_smp.py` comprobó los límites en registros de 64 bits, `-EACCES` después de `CLONE_NEWUSER` con FD heredados, memoria de destino intacta, las 16 ranuras HDA, `dup2`, captura ISD0 y el cierre de OSD0 tras muertes por señal. Las pruebas host ejercitaron también identificadores de contenedor distintos de cero.
+- `test_v104_firefox_sandbox.py` verificó el perfil de Firefox 160 con Sandbox Level 4, TSYNC, 29 SIGSYS del broker, menú contextual `xdg_popup`, Escape, clic y rueda. Firefox terminó con código 0 y la copia ext2 pasó `e2fsck -fn`.
+- Las cuatro suites QEMU se ejecutaron de una en una con `PROFILE=release` y `-smp 4`. Las comprobaciones finales dieron `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`. El cambio de P6 para tratar CRLF como un solo delimitador, incluso si falta el último byte de un píxel, se comprobó en host con el decodificador de distribución.
+
+#### Distribución
+
+`make -j4 PROFILE=release usb-slim` generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticos, de 32 493 568 bytes cada uno. SHA-256 común `da0bfa154da6e10b9101c7ba3a7e7e86cf7cd3622d120f52498c5e920da61282`. El `initramfs` extraído de la ISO coincidió con el de compilación, con 30 entradas en `/bin`, incluidos `fips_sec_audit` y `fips_firefox`, y 0 binarios QA. Se confirmó el rechazo de cuatro P6 malformados con el propio `fips_imgview.elf` de distribución.
+
+Las pruebas de Firefox utilizaron copias desechables. El SHA-256 de `build/v102_firefox_disk.img` antes y después fue `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

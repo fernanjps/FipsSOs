@@ -9,7 +9,7 @@ use crate::mm::VirtAddr;
 
 
 pub use super::intel_hda_mixer::MixerSession;
-use super::intel_hda_mixer::HDA_MIXER;
+use super::intel_hda_mixer::{HDA_MIXER, MIX_SCRATCH_BYTES};
 use super::intel_hda_ring::{silence, spans, OutputRing, PERIOD_BYTES, PERIODS, RING_BYTES};
 use super::intel_hda::{
     ack_stopped_stream, status, irq_epoch_ref, mmio_r32, mmio_w16, mmio_w32, mmio_w8, BdlEntry, HdaStream,
@@ -290,7 +290,7 @@ impl HdaOutput {
             let base_lead = self.ring.lead();
             let (vol, muted) = mixer_state();
             let mut mixed_total = 0usize;
-            let mut scratch = [0u8; 1024];
+            let mut scratch = [0u8; MIX_SCRATCH_BYTES];
             while mixed_total < total {
                 let take = (total - mixed_total).min(scratch.len());
                 let produced = if tick {
