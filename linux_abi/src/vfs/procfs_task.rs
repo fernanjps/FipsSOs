@@ -142,13 +142,12 @@ pub(super) fn dynamic_task_bytes(
     };
     let bytes = match leaf {
         "comm" => build_pid_comm(t_slot, &name),
-        "status" => build_pid_status(t_slot, tid, ppid, &name).into_bytes(),
-        "stat" => build_pid_stat(t_slot, tid, ppid, &name).into_bytes(),
+        "status" => build_pid_status(t_slot, tid, ppid, &name, Some(pid)).into_bytes(),
+        "stat" => build_pid_stat(t_slot, tid, ppid, &name, Some(pid)).into_bytes(),
         "statm" => build_pid_statm(t_slot),
         "oom_score_adj" => build_pid_oom_score_adj(t_slot),
         _ => return Err(-2),
     };
-    let _ = pid;
     Ok(Some(bytes))
 }
 

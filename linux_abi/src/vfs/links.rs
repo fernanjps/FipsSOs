@@ -324,9 +324,11 @@ pub fn resolve_path_follow(
                     queue.push_front((String::from(item), true));
                 }
             } else if (!is_last || has_trailing_slash)
-                && super::paths::is_virtual_audio_path(&phys, root_dir)
+                && (super::paths::is_virtual_audio_path(&phys, root_dir)
+                    || (matches!(parts.last().map(String::as_str), Some("hosts" | "resolv.conf"))
+                        && super::network_files::live_ro_container_net_file(&phys).is_some()))
             {
-                return Err(-20); // audio is a leaf, including through a symlink
+                return Err(-20); // virtual files cannot be directory components
             }
         }
     }

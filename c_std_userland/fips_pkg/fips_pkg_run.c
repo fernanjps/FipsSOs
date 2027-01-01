@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.19.0 - fips_pkg_run.c
+ * FipSOs v10.19.1 - fips_pkg_run.c
  * Executes installed CLI tools and Wayland GUI apps (static or dynamic musl x86_64)
  * from /mnt/usb0/fips_apps or /tmp/fips_apps, injecting PATH, LD_LIBRARY_PATH,
  * WAYLAND_DISPLAY, XDG_RUNTIME_DIR and RO Alpine musl loader bridge without writing /mnt/ext2.

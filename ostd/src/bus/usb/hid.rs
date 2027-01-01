@@ -162,11 +162,15 @@ pub fn handle_hid_kbd_report(
             slot.prev_kbd_mod, &slot.prev_kbd_keys, *modifier, &slot.prev_kbd_keys,
         );
         slot.prev_kbd_mod = *modifier;
-        slot.super_combo_used = true;
+        slot.super_combo_used = now_gui;
         return;
     }
+    // A held volume key can precede GUI, or arrive in the GUI-release report.
+    let volume = keys.iter().any(|k| matches!(k, 0x3A..=0x3C | 0x7F..=0x81));
     if !prev_gui && now_gui {
-        slot.super_combo_used = false;
+        slot.super_combo_used = volume;
+    } else if prev_gui && volume {
+        slot.super_combo_used = true;
     }
     for (i, &k) in keys.iter().enumerate() {
         if k == 0 || (0xe0..=0xe7).contains(&k) || slot.prev_kbd_keys.contains(&k) || keys[..i].contains(&k) {

@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.19.0 - sh_sys_cmds.c
+ * FipSOs v10.19.1 - sh_sys_cmds.c
  * POSIX filesystem, process & environment utilities:
  * find (-name, -type), env, export, unset, which, df, free, chmod.
  */
@@ -527,69 +527,4 @@ int sh_cmd_chmod(int argc, char **argv) {
         }
     }
     return rc;
-}
-
-static int ps_cmp_pid(const void *a, const void *b) {
-    unsigned long pa = *(const unsigned long *)a, pb = *(const unsigned long *)b;
-    return (pa > pb) - (pa < pb);
-}
-
-static void ps_read_proc(unsigned long pid, unsigned long *ppid, char *st, char *cmd, size_t cap) {
-    *ppid = 0; *st = 'R'; cmd[0] = '\0';
-    char path[64], line[160];
-    snprintf(path, sizeof(path), "/proc/%lu/status", pid);
-    FILE *fp = fopen(path, "r");
-    if (fp) {
-        while (fgets(line, sizeof(line), fp)) {
-            if (strncmp(line, "Name:", 5) == 0) {
-                char *p = line + 5;
-                while (*p == ' ' || *p == '\t') p++;
-                size_t l = strcspn(p, "\r\n");
-                if (l >= cap) l = cap - 1;
-                memcpy(cmd, p, l); cmd[l] = '\0';
-            } else if (strncmp(line, "PPid:", 5) == 0) {
-                (void)sscanf(line + 5, "%lu", ppid);
-            } else if (strncmp(line, "State:", 6) == 0) {
-                char *p = line + 6;
-                while (*p == ' ' || *p == '\t') p++;
-                if (*p && *p != '\n' && *p != '\r') *st = *p;
-            }
-        }
-        fclose(fp);
-    }
-    if (!cmd[0]) {
-        snprintf(path, sizeof(path), "/proc/%lu/comm", pid);
-        if ((fp = fopen(path, "r")) != NULL) {
-            if (fgets(cmd, (int)cap, fp)) cmd[strcspn(cmd, "\r\n")] = '\0';
-            fclose(fp);
-        }
-    }
-    if (!cmd[0]) snprintf(cmd, cap, "?");
-}
-
-int sh_cmd_ps(int argc, char **argv) {
-    (void)argc; (void)argv;
-    DIR *proc = opendir("/proc");
-    if (!proc) { fprintf(stderr, "ps: no se puede abrir /proc\n"); return 1; }
-    unsigned long pids[256];
-    size_t npids = 0;
-    struct dirent *ent;
-    while ((ent = readdir(proc)) != NULL && npids < 256) {
-        if (!isdigit((unsigned char)ent->d_name[0])) continue;
-        char *end = NULL;
-        unsigned long pid = strtoul(ent->d_name, &end, 10);
-        if (!end || *end != '\0' || pid == 0) continue;
-        int dup = 0;
-        for (size_t i = 0; i < npids; i++) if (pids[i] == pid) { dup = 1; break; }
-        if (!dup) pids[npids++] = pid;
-    }
-    closedir(proc);
-    qsort(pids, npids, sizeof(pids[0]), ps_cmp_pid);
-    printf("%6s %6s %-5s %s\n", "PID", "PPID", "STAT", "COMMAND");
-    for (size_t i = 0; i < npids; i++) {
-        unsigned long ppid = 0; char st = 'R', cmd[64];
-        ps_read_proc(pids[i], &ppid, &st, cmd, sizeof(cmd));
-        printf("%6lu %6lu %-5c %s\n", pids[i], ppid, st, cmd);
-    }
-    return ferror(stdout) ? 1 : 0;
 }

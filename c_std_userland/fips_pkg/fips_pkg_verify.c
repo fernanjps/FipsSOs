@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.19.0 - fips_pkg_verify.c
+ * FipSOs v10.19.1 - fips_pkg_verify.c
  * Gzip member inflater (CRC32 + ISIZE verified) and .apk digest verifier
  * supporting SHA-256 (sha256:<hex>, 64-hex, Q2<b64>) and Alpine v2 Q1<b64>.
  */

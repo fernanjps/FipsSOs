@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_objects::HandleId;
-use ostd::sync::SpinLock;
+use ostd::sync::{IoMutex, SpinLock};
 use super::pty::PtyEndpoint;
 use super::{KernelPipe, FD_STDIN};
 
@@ -23,6 +23,7 @@ pub struct VfsDeviceNode {
     pub fat_file: Option<Arc<crate::fat32::OpenFile>>,
     pub path: String,
     pub ram_ino: Option<u64>,
+    pub(crate) net_snapshot: Option<Arc<super::network_files::NetSnapshot>>,
     pub handle: HandleId,
     pub file_size: usize,
     pub is_device: bool,
@@ -47,7 +48,7 @@ pub struct VfsDeviceNode {
     pub perf_id: Option<u64>,
     pub unix_sock_id: Option<u64>,
     pub pty: Option<PtyEndpoint>,
-    pub dir_snapshot: Option<Arc<SpinLock<Option<alloc::vec::Vec<super::DirEntryInfo>>>>>,
+    pub dir_snapshot: Option<Arc<IoMutex<Option<alloc::vec::Vec<super::DirEntryInfo>>>>>,
 }
 
 impl core::fmt::Debug for VfsDeviceNode {
@@ -85,12 +86,6 @@ impl VfsDeviceNode {
     pub fn position(&self) -> usize { self.cursor.load(Ordering::Relaxed) }
     pub fn seek_to(&self, offset: usize) { self.cursor.store(offset, Ordering::Relaxed); }
     pub fn advance(&self, bytes: usize) { self.cursor.fetch_add(bytes, Ordering::Relaxed); }
-    pub fn reset_dir_snapshot(&self) {
-        if let Some(ref snap) = self.dir_snapshot {
-            *snap.lock() = None;
-        }
-    }
-
     // pread/pwrite operate on a private cursor and never modify the shared file description.
     pub fn positional_io(&mut self, offset: usize) {
         self.cursor = Arc::new(core::sync::atomic::AtomicUsize::new(offset));
@@ -173,6 +168,7 @@ impl VfsDeviceNode {
             unix_sock_id: None,
             pty: None,
             ram_ino: None,
+            net_snapshot: None,
             dir_snapshot: None,
         }
     }
@@ -208,7 +204,8 @@ impl VfsDeviceNode {
             unix_sock_id: None,
             pty: None,
             ram_ino: None,
-            dir_snapshot: Some(Arc::new(SpinLock::new(None))),
+            net_snapshot: None,
+            dir_snapshot: Some(Arc::new(IoMutex::new(None))),
         }
     }
 
@@ -243,6 +240,7 @@ impl VfsDeviceNode {
             unix_sock_id: None,
             pty: None,
             ram_ino: None,
+            net_snapshot: None,
             dir_snapshot: None,
         }
     }
@@ -278,6 +276,7 @@ impl VfsDeviceNode {
             unix_sock_id: None,
             pty: None,
             ram_ino: None,
+            net_snapshot: None,
             dir_snapshot: None,
         }
     }
@@ -313,6 +312,7 @@ impl VfsDeviceNode {
             unix_sock_id: None,
             pty: None,
             ram_ino: None,
+            net_snapshot: None,
             dir_snapshot: None,
         }
     }
@@ -348,6 +348,7 @@ impl VfsDeviceNode {
             unix_sock_id: Some(unix_sock_id),
             pty: None,
             ram_ino: None,
+            net_snapshot: None,
             dir_snapshot: None,
         }
     }
@@ -383,6 +384,7 @@ impl VfsDeviceNode {
             unix_sock_id: None,
             pty: Some(pty),
             ram_ino: None,
+            net_snapshot: None,
             dir_snapshot: None,
         }
     }
@@ -418,6 +420,7 @@ impl VfsDeviceNode {
             unix_sock_id: None,
             pty: None,
             ram_ino: None,
+            net_snapshot: None,
             dir_snapshot: None,
         }
     }
@@ -453,6 +456,7 @@ impl VfsDeviceNode {
             unix_sock_id: None,
             pty: None,
             ram_ino: None,
+            net_snapshot: None,
             dir_snapshot: None,
         }
     }

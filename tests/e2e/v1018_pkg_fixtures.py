@@ -1,4 +1,4 @@
-"""Fixtures for FipSOs v10.19.0 Userland Shell & /bin/fips_pkg E2E Suite:
+"""Fixtures for FipSOs v10.19.1 Userland Shell & /bin/fips_pkg E2E Suite:
   - Compiles real x86_64 CLI binary (`fips_hello`) and real Wayland GUI client (`wl_demo`)
   - Packages them into genuine multi-member gzip+tar Alpine `.apk` archives + `APKINDEX.tar.gz`
   - Includes a direct `D:` dependency package (`fips-data`), a SHA-256-tampered package (`bad-sha`),

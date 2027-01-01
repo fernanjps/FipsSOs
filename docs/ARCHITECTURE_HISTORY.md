@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.19.0)
+# FipSOs Architecture & Phase History (v0.1 – v10.19.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -1759,6 +1759,24 @@ Corrige tres defectos reales detectados en pruebas en vivo sobre VirtualBox mant
   3. `tests/e2e/test_v1017_desktop_daily.py`: 3 streams HDA + mute WAV (`14w/20w/9w`), atajos de volumen, Explorer RO/USB, portapapeles bidireccional Firefox 160 ↔ Terminal, 0 escrituras internas, `UsedFr delta = +0`.
   4. `tests/e2e/test_v104_firefox_sandbox.py`: Firefox 160 Sandbox Level 4, TSYNC, 29 SIGSYS del broker, `xdg_popup` + Escape, `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0` y `e2fsck -fn` limpio.
 - **Distribución (`make -j4 PROFILE=release usb-slim`):** generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticas de **33 435 648 bytes** (SHA-256 `c7a8fe6be51b4f3033f3ede11090d7808af3c68876fe989b23472173345a9679`), `initramfs.tar` de 25 088 000 bytes (31 binarios en `/bin`, **0 binarios QA**). `desktop_ui.elf` mantiene su último `PT_LOAD` en `0x5FBD40` (17 088 bytes de margen bajo `0x600000`, W^X estricto). `build/v102_firefox_disk.img` conservó intacto su SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+
+### v10.19.1 — Revisión de concurrencia, memoria y semántica POSIX sobre v10.19.0
+
+| Área | Hallazgo y corrección | Prueba de regresión |
+| --- | --- | --- |
+| DNS y hosts en Live RO | Un cierre concurrente podía retirar el handle antes de una lectura en curso. Cada apertura conserva una referencia al VMO de solo lectura y los metadatos ext2. Los duplicados comparten posición y el último usuario libera la referencia. Las lecturas de la instantánea omiten la caché del archivo físico. | La sonda de Ring 3 abre ambos archivos con `openat`, reemplaza otro FD con `dup2`, ejecuta `fork` y `execve` con `O_CLOEXEC`, y termina un hijo con `SIGKILL` y 64 FD de overlay abiertos. `UsedFr` vuelve a su valor inicial. |
+| Rutas y offsets | `O_RDONLY` con `O_TRUNC` devolvía `EACCES` antes de consultar el montaje. Las modificaciones reciben `EROFS` y un archivo usado como directorio devuelve `ENOTDIR`. `pread64` en `OFF_MAX` devuelve EOF. Ambas rutas de `lseek` usan suma comprobada. | `test_v1019_host.rs` cubre componentes, prefijos, límites de longitud, dos IPv4 de 15 caracteres y salto de línea. La sonda compara `stat`, `statx` y `fstat` y cambia DNS mientras mantiene abierto el FD anterior. |
+| `/proc` e ioctl | El estado dependía del primer slot y `Threads` era constante. La agrupación por PID usa el líder para la identidad y prioriza los hilos ejecutables para el estado. `getdents64` serializa la captura y el cursor por descripción abierta. El ioctl emite filas completas y valida en una sola copia el texto y el NUL. | El host simula 66 slots del mismo PID y más de 300 procesos. Dos lectores en QEMU comparten el directorio, verifican cada `d_off` y comprueban `Threads`. Una página `PROT_NONE` justo en el terminador comprueba `EFAULT` sin copia parcial. |
+| `ps` y shell | El límite fijo de 256 PID truncaba listados y `ENOENT` producía filas ficticias. `ps` ordena y deduplica una lista dinámica, omite los PID desaparecidos y descarta las continuaciones de líneas largas. Las pruebas de `cat` reciben entrada finita. | `test_v1019_host.c` genera 300 entradas numéricas más duplicados y nombres inválidos. Valida el orden, una desaparición y un nombre largo con falso campo `State`. |
+| Audio y teclado | Un fallo de `GET_VOL` permitía escribir un valor obsoleto. Un objeto C++ de ámbito local cierra `/dev/audio` en todas las salidas. Los cambios requieren una lectura válida y limitan el volumen a 0–100. PS/2 y USB HID reconocen teclas de volumen ya pulsadas al activar Super y limpian el estado al soltarlo, incluso tras rollover USB. | La suite C++ simula FD 0 y fallos de apertura, lectura, escritura y datos inválidos en 12 288 operaciones. Rust comprueba ambos Super, los códigos multimedia, la liberación y una pulsación independiente posterior. |
+
+#### Verificación y distribución de v10.19.1
+
+- `make -j4 qa-fast` completó las 38 suites host. `cargo check` en debug y release con `-D warnings` y la compilación C11/C++20 con `-Werror` terminaron sin errores ni advertencias. `tools/static_audit.py` comprobó 896 archivos, con 0 infracciones y 0 avisos. Los 224 archivos Rust fuera de `ostd/` cumplen la directiva de la primera línea.
+- `make v1018_host_san` y `make v1019_host_san` pasaron también por separado. Ambos binarios C terminaron con `stdin` conectado a una tubería cuyo escritor permaneció abierto sin enviar datos ni EOF.
+- Las cuatro suites QEMU release con `-smp 4` se ejecutaron de una en una. `test_v1019_live_ro_dns.py` usó la ISO Live de QA con `WITH_PROBES=1` y ejecutó `v10191_overlay_probe.elf`. `test_v1018_userland_pkg.py` verificó `fips_pkg` en dos arranques. `test_v1017_desktop_daily.py` comprobó el WAV de tres flujos y el portapapeles bidireccional con Firefox 160. Live RO registró 0 bytes escritos en SATA y NVMe y conservó ambos hashes. `test_v104_firefox_sandbox.py` usó una copia desechable RW y verificó el nivel 4, TSYNC, 29 señales SIGSYS atendidas, `xdg_popup`, Escape, salida 0 y `e2fsck -fn` limpio.
+- `make -j4 PROFILE=release usb-slim` generó ISO y USB idénticas de 33 441 792 bytes, SHA-256 `7b3169d1286f6830ac54456065c04c1e54fb4d83686e2217bb660e516ae5f873`. El `initramfs` extraído de la ISO contiene `fips_pkg` y 0 binarios QA. `desktop_ui.elf` tiene tres segmentos `PT_LOAD`, cumple W^X por página y termina en `0x5fbd40`, bajo `0x600000`. El disco de Firefox conservó el SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+- Sobre la ISO slim se ejecutaron además `test_v10151_audio_smp.py` con los 16 flujos HDA y `test_v1014_shmem_stress.py` con 2100 ciclos sin errores, asignación diferida y 16 384 KiB recuperados por `madvise`. Los controles de memoria cerraron con `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

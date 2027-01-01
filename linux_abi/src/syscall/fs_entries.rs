@@ -224,25 +224,12 @@ pub fn sys_getdents64(fd: u64, dirp_addr: u64, count: usize) -> i64 {
         return written as i64;
     }
 
-    // 2. Non-ext2 directories: immutable per-FD snapshot taken on first read / lseek(0).
+    // Serialize snapshot creation, copy and cursor commit for dup/fork peers.
+    // Take this per-description lock before GLOBAL_VFS, just like lseek.
+    let Some(snapshot) = &pnode.dir_snapshot else { return -9 };
+    let mut snapshot = snapshot.lock();
     let offset = pnode.position();
-    let entries = if let Some(ref snap_lock) = pnode.dir_snapshot {
-        let existing = if offset == 0 {
-            None
-        } else {
-            snap_lock.lock().clone()
-        };
-        match existing {
-            Some(v) => v,
-            None => {
-                let fresh = GLOBAL_VFS.lock().list_directory(&pnode.path);
-                *snap_lock.lock() = Some(fresh.clone());
-                fresh
-            }
-        }
-    } else {
-        GLOBAL_VFS.lock().list_directory(&pnode.path)
-    };
+    let entries = snapshot.get_or_insert_with(|| GLOBAL_VFS.lock().list_directory(&pnode.path));
 
     if offset >= entries.len() {
         return 0; // EOF

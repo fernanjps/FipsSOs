@@ -8,6 +8,25 @@ pub use super::network_overlay::{
 };
 use super::{CapabilityVfs, VfsDeviceNode};
 
+/// Pin the immutable open-time image through in-flight reads, even if another
+/// CPU concurrently closes or replaces the last descriptor in the handle table.
+pub(crate) struct NetSnapshot {
+    pub vmo: alloc::sync::Arc<kernel_objects::Vmo>,
+    pub stat: Option<crate::ext2::Ext2Stat>,
+}
+
+impl NetSnapshot {
+    pub(super) fn read(&self, node: &VfsDeviceNode, dst: &mut [u8]) -> Result<usize, i64> {
+        let start = node.position();
+        let n = super::file_offsets::read_len(node.file_size, start, dst.len());
+        if n != 0 {
+            self.vmo.read(start, &mut dst[..n]).map_err(|_| -22i64)?;
+            node.advance(n);
+        }
+        Ok(n)
+    }
+}
+
 pub(super) fn network_file_text(cfg: ostd::net::NetConfig) -> (NetFileText, NetFileText) {
     format_net_files(cfg.dns, cfg.dns2, cfg.gateway)
 }

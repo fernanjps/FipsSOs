@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! FipSOs v10.19.0 Host Unit Tests (`#![forbid(unsafe_code)]`):
+//! FipSOs v10.19.1 Host Unit Tests (`#![forbid(unsafe_code)]`):
 //!   1. Live RO `ext2` container RAM overlay policy for `/etc/resolv.conf` and `/etc/hosts`
 //!      (host view + active chroot view, dynamic DNS updates, negative cases, `-EROFS` guard).
 //!   2. Exact PS/2 Set 1 and USB HID scancode/usage mapping for `Super+F1` (`MUTE`),
@@ -258,4 +258,113 @@ fn usb_hid_super_f1_f2_f3_and_media_keys() {
         assert_eq!(k.pop_gui_or_byte(), Some(expected));
     }
     assert_eq!(k.pop_gui_or_byte(), None);
+}
+
+#[allow(dead_code)]
+#[path = "../../linux_abi/src/vfs/paths.rs"]
+mod paths;
+#[path = "../../linux_abi/src/vfs/file_offsets.rs"]
+mod file_offsets;
+
+#[test]
+fn overlay_boundaries_and_checked_offsets() {
+    let root = "/mnt/ext2/containers/c";
+    for raw in ["//etc/resolv.conf", "/etc/./resolv.conf", "/etc/../etc//resolv.conf"] {
+        let path = paths::normalize_path(&format!("{root}{raw}"));
+        assert_eq!(match_container_net_overlay_path(&path, root, true), Some(ContainerNetOverlay::ResolvConf));
+    }
+    for prefix in ["containers_fake", "containers1", "Containers", "container"] {
+        let path = format!("/mnt/ext2/{prefix}/c/etc/resolv.conf");
+        assert_eq!(match_container_net_overlay_path(&path, "/", true), None);
+    }
+    for len in [64, 65] {
+        let path = format!("/mnt/ext2/containers/{}/etc/hosts", "c".repeat(len));
+        assert_eq!(match_container_net_overlay_path(&path, "/", true).is_some(), len == 64);
+    }
+    for flags in [1, 2, 0x40, 0x200, 0xc0, 0x80200, 0x10041] {
+        assert!(paths::mutating_open(flags));
+        assert_eq!(validate_overlay_open(flags, true), Err(-30));
+    }
+    let (dns, hosts) = format_net_files([254; 4], [253; 4], [252; 4]);
+    assert_eq!(dns.as_bytes(), b"nameserver 254.254.254.254\nnameserver 253.253.253.253\n");
+    assert_eq!(hosts.as_bytes(), b"127.0.0.1 localhost\n252.252.252.252 host\n");
+    assert_eq!(format_net_files([0; 4], [1; 4], [0; 4]).0.as_bytes(), b"nameserver 1.1.1.1\n");
+    let size = dns.len;
+    use file_offsets::{read_len, seek};
+    assert_eq!(seek(2, size, 0, 2), Ok(size));
+    assert_eq!(seek(2, size, 20, 2), Ok(size + 20));
+    assert_eq!(seek(2, size, -(size as i64) - 1, 2), Err(-22));
+    assert_eq!(seek(2, size, i64::MAX, 2), Err(-75));
+    assert_eq!(seek(i64::MAX as usize, size, 1, 1), Err(-75));
+    assert_eq!(seek(2, size, 0, 4), Err(-22));
+    assert_eq!(read_len(size, size - 1, usize::MAX), 1);
+    for pos in [size, size + 1, i64::MAX as usize, usize::MAX] {
+        assert_eq!(read_len(size, pos, usize::MAX), 0);
+    }
+}
+
+extern crate self as ostd;
+pub mod scheduler {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TaskSlotState { Free, Exited, Zombie, Blocked, Starting, Ready, Running }
+    #[derive(Clone, Copy)]
+    pub struct ProcessSlotDescriptor {
+        pub slot: u64, pub pid: u64, pub ppid: u64, pub is_thread: bool, pub state: TaskSlotState,
+    }
+    impl ProcessSlotDescriptor {
+        pub fn name_str(&self) -> &str { if self.is_thread { "worker" } else { "firefox" } }
+    }
+}
+#[path = "../../linux_abi/src/vfs/proc_groups.rs"]
+mod proc_groups;
+
+#[test]
+fn process_rows_are_sorted_unique_and_bounded() {
+    use scheduler::{ProcessSlotDescriptor as Slot, TaskSlotState::*};
+    let leader = Slot { slot: 70, pid: 7, ppid: 2, is_thread: false, state: Blocked };
+    let mut slots: Vec<_> = (1..=65).map(|slot| Slot { slot, is_thread: true, ..leader }).collect();
+    slots[0].state = Ready;
+    slots[1].state = Exited;
+    slots.push(leader);
+    slots.push(Slot { pid: 8, state: Zombie, ..leader });
+    assert_eq!(proc_groups::summary(&slots, 7, None), (Ready, 65));
+    assert_eq!(proc_groups::summary(&slots, 7, Some(70)), (Blocked, 65));
+    assert_eq!(proc_groups::summary(&slots, 8, None), (Zombie, 1));
+    let rows = proc_groups::ioctl_table(&mut slots, Some(7));
+    let text = std::str::from_utf8(&rows[..rows.len()-1]).unwrap();
+    assert_eq!(text.lines().count(), 3);
+    assert!(text.contains("     7      2 R     firefox\n"));
+    assert!(text.contains("     8      2 Z     firefox\n"));
+    slots.extend((9..=320).rev().map(|pid| Slot { pid, ..leader }));
+    let pids: Vec<_> = proc_groups::groups(&mut slots).map(|g| g[0].pid).collect();
+    assert_eq!(pids, (7..=320).collect::<Vec<_>>());
+    let rows = proc_groups::ioctl_table(&mut slots, Some(450));
+    assert!(rows.len() <= 4096 && rows.len() > 4000 && rows.ends_with(b"\n\0"));
+    assert!(!rows[..rows.len()-1].contains(&0));
+}
+
+#[test]
+fn held_keys_rollover_dual_super_and_fresh_taps() {
+    let mut k = KeyboardState::new();
+    for code in [0xe0, 0x20, 0xe0, 0x5b, 0xe0, 0x5c, 0xe0, 0xa0, 0xe0, 0xdb, 0xe0, 0xdc,
+                 0xe0, 0xdc, 0xe0, 0x5b, 0xe0, 0xdb, 0x1e] {
+        k.handle_scancode(code);
+    }
+    for event in [GUI_EV_VOL_MUTE, GUI_EV_SUPER_TAP, b'a' as u16] {
+        assert_eq!(k.pop_gui_or_byte(), Some(event));
+    }
+    assert_eq!(k.pop_gui_or_byte(), None);
+    let mut pipe = xhci_enum::HidPipe { prev_kbd_mod: 0, prev_kbd_keys: [0;6],
+        super_combo_used: false, caps_lock: false, num_lock: true };
+    let mut keys = [(0,0,false,false); 8];
+    let mut events = [0u16; 8];
+    let (mut kc, mut ec) = (0,0);
+    for (m, key) in [(0,0x80), (8,0x80), (0,0), (8,0), (0x88,0x3b), (0x80,0x3b),
+                     (0,1), (0,0), (8,0), (0,0x81), (0,0), (8,0), (0,0)] {
+        hid::handle_hid_kbd_report(&mut pipe, &[m,0,key,0,0,0,0,0], &mut keys, &mut kc, &mut events, &mut ec);
+        if m == 0 { assert!(!pipe.super_combo_used); }
+    }
+    assert_eq!(&events[..ec], &[GUI_EV_VOL_DOWN, GUI_EV_SUPER_TAP]);
+    assert_eq!(kc, 2);
+    assert_eq!((keys[0].1, keys[1].1), (0x80,0x81));
 }

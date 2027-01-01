@@ -18,6 +18,12 @@ pub(super) fn lookup_fd(fd: u64) -> Option<VfsDeviceNode> {
 /// per-process FD (`0..RLIMIT_NOFILE_MAX`) in `PROCESS_FD_MAP`.
 pub(super) fn open_resolved_path_mode(resolved: &str, flags: u64, mode: u64) -> i64 {
     if flags & 3 == 3 { return -22; }
+    // A read-only mount rejects even O_RDONLY | O_TRUNC before access-mode checks.
+    if flags & (3 | O_CREAT | 0x200) != 0 && crate::ext2::split_ext2_path(resolved).is_some()
+        && crate::vfs::live_ro_container_net_file(resolved).is_some()
+    {
+        return -30;
+    }
     if let Err(e) = super::sandbox::check_open_sandbox(resolved, flags) {
         return e;
     }

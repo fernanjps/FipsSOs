@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.19.0 - sh_exec.c
+ * FipSOs v10.19.1 - sh_exec.c
  * POSIX command-list (;, &&, ||), multi-stage pipeline (|), redirection (<, >, >>, 2>, 2>>, 2>&1),
  * quoting, $VAR / $? expansion, background (&) and process execution engine.
  */

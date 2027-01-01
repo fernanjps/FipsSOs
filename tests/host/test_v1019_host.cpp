@@ -1,4 +1,4 @@
-// FipSOs v10.19.0 ASan/UBSan Host Unit Tests (tests/host/test_v1019_host.cpp):
+// FipSOs v10.19.1 ASan/UBSan Host Unit Tests (tests/host/test_v1019_host.cpp):
 //   Verifies exact volume shortcut sequence (`Super+F1` mute, `Super+F2` -5%, `Super+F3` +5%),
 //   strict monotonicity (`Super+F2` never raises volume), clamping at [0, 100], immediate
 //   `last_action` & Split Dock dirty-rect invalidation (including 800x600 and open tray popup).
@@ -7,11 +7,45 @@
 #include "cpp_userland/ui_wm.hpp"
 #include "cpp_userland/wayland/wl_server.hpp"
 #include <cassert>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 
 namespace fipsos::ui {
 CompositorState g_ui{};
+namespace audio_io {
+enum class Fault { None, Open, Get, BadVolume, BadMute, Set, BadResult };
+static Fault fault;
+static int opened, closed, writes;
+static int live_volume = -1;
+int64_t sys_open(const char* path, uint64_t mode) noexcept {
+    assert(!std::strcmp(path, "/dev/audio") && (mode == O_RDWR || mode == O_RDONLY));
+    assert(opened == closed);
+    if (fault == Fault::Open) return -24;
+    ++opened;
+    return 0; // fd 0 is valid
+}
+int64_t sys_ioctl(uint64_t fd, uint64_t req, uint64_t arg) noexcept {
+    assert(!fd && opened == closed + 1);
+    if (req == FIPSOS_IOCTL_AUDIO_GET_VOL) {
+        if (fault == Fault::Get) return -5;
+        auto* state = reinterpret_cast<uint8_t*>(arg);
+        state[0] = fault == Fault::BadVolume ? 101 : (live_volume < 0 ? g_ui.audio_volume : live_volume);
+        state[1] = fault == Fault::BadMute ? 2 : g_ui.audio_muted;
+        return 0;
+    }
+    ++writes;
+    assert(req == FIPSOS_IOCTL_AUDIO_SET_VOL || req == FIPSOS_IOCTL_AUDIO_SET_MUTE);
+    assert(arg <= (req == FIPSOS_IOCTL_AUDIO_SET_VOL ? 100U : 1U));
+    if (fault == Fault::Set) return -5;
+    return fault == Fault::BadResult ? 255 : static_cast<int64_t>(arg);
+}
+int64_t sys_close(uint64_t fd) noexcept {
+    assert(!fd && opened == closed + 1);
+    ++closed;
+    return 0;
+}
+}
 bool quick_carousel_is_open() noexcept { return false; }
 void quick_carousel_close() noexcept {}
 bool pty_term_is_active() noexcept { return false; }
@@ -97,6 +131,27 @@ int main() {
     assert(dispatch_window_shortcut(GUI_EV_VOL_UP));
     assert(g_ui.dirty.full_redraw);
 
-    std::puts("[PASS] v10.19.0 host C++ ASan/UBSan: Super+F1/F2/F3 volume sequence, monotonicity & Split Dock dirty-rect");
+    using namespace audio_io;
+    init_ui(800, 600);
+    live_volume = 37;
+    assert(audio_ctl_step_volume(-5) && g_ui.audio_volume == 32);
+    live_volume = -1;
+    const Fault faults[] = {Fault::Open, Fault::Get, Fault::BadVolume, Fault::BadMute, Fault::Set, Fault::BadResult};
+    for (Fault f : faults) {
+        fault = f;
+        const int before = writes;
+        for (int i = 0; i < 1024; ++i) {
+            assert(!audio_ctl_step_volume(i % 2 ? INT_MIN : INT_MAX));
+            assert(!audio_ctl_toggle_mute());
+            assert(g_ui.audio_volume == 32 && !g_ui.audio_muted && opened == closed);
+        }
+        assert(writes - before == ((f == Fault::Set || f == Fault::BadResult) ? 2048 : 0));
+    }
+    fault = Fault::None;
+    assert(audio_ctl_step_volume(INT_MAX) && g_ui.audio_volume == 100);
+    assert(audio_ctl_step_volume(INT_MIN) && !g_ui.audio_volume);
+    assert(audio_ctl_toggle_mute() && g_ui.audio_muted && opened == closed);
+
+    std::puts("[PASS] v10.19.1 host C++ ASan/UBSan: Super+F1/F2/F3 volume sequence, monotonicity & Split Dock dirty-rect");
     return 0;
 }

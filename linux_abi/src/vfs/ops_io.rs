@@ -38,6 +38,9 @@ impl CapabilityVfs {
         if !node.is_device && (node.flags & 3) == 1 {
             return Err(-9i64); // -EBADF (O_WRONLY)
         }
+        if let Some(snapshot) = &node.net_snapshot {
+            return snapshot.read(node, dst);
+        }
         if let Some(res) = super::ext2_io::try_read_virtual_char_dev(&node.path, dst) {
             return res;
         }
@@ -72,12 +75,8 @@ impl CapabilityVfs {
 
         let size = self.shared_vmo_state.get(&node.handle.raw())
             .map_or(node.file_size, |(size, _)| *size);
-        if node.position() >= size {
-            return Ok(0); // EOF
-        }
-        let available = size - node.position();
         let start_off = node.position();
-        let to_read = dst.len().min(available);
+        let to_read = super::file_offsets::read_len(size, start_off, dst.len());
         if to_read > 0 {
             vmo.read(start_off, &mut dst[..to_read]).map_err(|_| -22i64)?;
             super::page_cache::overlay_read(&node.path, start_off, &mut dst[..to_read]);
@@ -221,9 +220,6 @@ impl CapabilityVfs {
         if (node.is_device && target_opt.is_none()) || node.pipe.is_some() {
             return Err(-29i64); // -ESPIPE
         }
-        const SEEK_SET: u64 = 0;
-        const SEEK_CUR: u64 = 1;
-        const SEEK_END: u64 = 2;
         let end_size = target_opt
             .map(|t| t.size_bytes() as i64)
             .unwrap_or_else(|| {
@@ -236,17 +232,9 @@ impl CapabilityVfs {
                 }
             });
 
-        let new_offset = match whence {
-            SEEK_SET => offset,
-            SEEK_CUR => (node.position() as i64).saturating_add(offset),
-            SEEK_END => end_size.saturating_add(offset),
-            _ => return Err(-22i64),
-        };
-        if new_offset < 0 {
-            return Err(-22i64);
-        }
-        node.seek_to(new_offset as usize);
-        Ok(node.position() as u64)
+        let next = super::file_offsets::seek(node.position(), end_size as usize, offset, whence)?;
+        node.seek_to(next);
+        Ok(next as u64)
     }
 
     /// Returns the underlying TCP socket ID for `fd`, if it is a socket descriptor.

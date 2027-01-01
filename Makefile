@@ -58,6 +58,7 @@ V1032_PROBE_ELF := $(BUILD_DIR)/v1032_stability_probe.elf
 V105_PROBE_ELF := $(BUILD_DIR)/v105_security_lab.elf
 V1011_PROBE_ELF := $(BUILD_DIR)/v1011_redteam_probe.elf
 V10131_PROBE_ELF := $(BUILD_DIR)/v10131_fat_probe.elf
+V10191_PROBE_ELF := $(BUILD_DIR)/v10191_overlay_probe.elf
 V104_PROBE_ELF := $(BUILD_DIR)/v104_seccomp_probe.elf
 V102_PROBE_ELF := $(BUILD_DIR)/v102_private_probe.elf
 V101_PROBE_ELF := $(BUILD_DIR)/v101_wayland_client_probe.elf
@@ -375,6 +376,7 @@ ifeq ($(WITH_PROBES),1)
 	$(CC) $(CFLAGS) -Werror tests/probes/v100_ipc_modern_probe.c -o $(V100_PROBE_ELF)
 	$(CC) $(CFLAGS) tests/probes/v1032_stability_probe.c -o $(V1032_PROBE_ELF)
 	$(CC) $(CFLAGS) tests/probes/v10131_fat_probe.c -o $(V10131_PROBE_ELF)
+	$(CC) $(CFLAGS) -pthread tests/probes/v10191_overlay_probe.c -o $(V10191_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -pthread tests/probes/v104_seccomp_probe.c tests/probes/v104_boundary_checks.c -o $(V104_PROBE_ELF)
 	$(CC) $(CFLAGS) -Werror -pthread tests/probes/v1011_redteam_probe.c tests/probes/v1011_redteam_cd.c -o $(V1011_PROBE_ELF)
 	$(CC) $(CFLAGS) tests/probes/v102_private_probe.c tests/probes/v1023_ipc.c -o $(V102_PROBE_ELF)
@@ -418,7 +420,7 @@ INITRAMFS_CORE_ENTRIES := home etc/motd.txt etc/fipsos/apps.conf etc/ssl/certs/c
 	bin/fips_emu.elf bin/fips_install.elf bin/fips_installer_ui.elf bin/fips_netsurf.elf bin/fips_firefox bin/fips_pkg bin/fips_sec_audit \
 	bin/goose_audit bin/fips_ai bin/lua bin/tcc bin/busybox usr
 
-INITRAMFS_PROBE_ENTRIES := bin/c_std_app.elf bin/sandbox_probe \
+INITRAMFS_PROBE_ENTRIES := bin/v10191_overlay_probe.elf bin/c_std_app.elf bin/sandbox_probe \
 	bin/vm_cow_probe bin/smp_thread_probe bin/io_net_probe bin/cache_gpt_epoll_probe \
 	bin/ext2_pc_perf_probe bin/avx_smp_probe bin/v71_soundness_probe \
 	bin/v77_caps_probe.elf bin/v84_pty_probe.elf bin/v86_thread_net_probe.elf bin/v871_sendfile_probe.elf \
@@ -431,8 +433,8 @@ INITRAMFS_TAR_ENTRIES := $(INITRAMFS_CORE_ENTRIES) $(if $(filter 1 lab,$(WITH_PR
 initramfs: build cpp_user c_user goose_user tcc_user build/busybox_bin/busybox $(LIMINE_DIR)/.ready
 	rm -rf $(INITRAMFS_ROOT)
 	mkdir -p $(INITRAMFS_ROOT)/home/user $(INITRAMFS_ROOT)/etc/fipsos $(INITRAMFS_ROOT)/etc/ssl/certs $(INITRAMFS_ROOT)/models $(INITRAMFS_ROOT)/bin $(INITRAMFS_ROOT)/lib $(INITRAMFS_ROOT)/usr/include/sys $(INITRAMFS_ROOT)/usr/include/fipsos $(INITRAMFS_ROOT)/usr/lib $(INITRAMFS_ROOT)/usr/share/roms $(INITRAMFS_ROOT)/usr/share/examples $(INITRAMFS_ROOT)/usr/share/boot
-	printf "Bienvenido a FipSOs v10.19.0\nSuper+T Terminal, Super+F Firefox, Alt+Tab cambia de ventana. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
-	printf "[MOTD] Bienvenido a FipSOs v10.19.0 Framekernel (x86_64 SMP | Wayland Compositor | fips_pkg | POSIX Shell)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
+	printf "Bienvenido a FipSOs v10.19.1\nSuper+T Terminal, Super+F Firefox, Alt+Tab cambia de ventana. Super+L alterna teclado US/ES.\n" > $(INITRAMFS_ROOT)/home/user/bienvenida.txt
+	printf "[MOTD] Bienvenido a FipSOs v10.19.1 Framekernel (x86_64 SMP | Wayland Compositor | fips_pkg | POSIX Shell)\n" > $(INITRAMFS_ROOT)/etc/motd.txt
 	python3 tools/build_homebrew_gb.py $(FIPS_PONG_GB)
 	cp -v $(FIPS_PONG_GB) $(INITRAMFS_ROOT)/usr/share/roms/fips_pong.gb
 	cp etc/fipsos/apps.conf $(INITRAMFS_ROOT)/etc/fipsos/apps.conf
@@ -501,6 +503,7 @@ ifeq ($(WITH_PROBES),1)
 	cp -v $(V1032_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v1032_stability_probe.elf
 	cp -v $(V1011_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v1011_redteam_probe.elf
 	cp -v $(V10131_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v10131_fat_probe.elf
+	cp -v $(V10191_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v10191_overlay_probe.elf
 	cp -v $(V104_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v104_seccomp_probe.elf
 	cp -v $(V102_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v102_private_probe.elf
 	cp -v $(V101_PROBE_ELF) $(INITRAMFS_ROOT)/bin/v101_wayland_client_probe.elf

@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.19.0 - fips_pkg_store.c
+ * FipSOs v10.19.1 - fips_pkg_store.c
  * Live-RO safe root selection (/mnt/usb0/fips_apps RW vs /tmp/fips_apps RAM),
  * installed DB (<root>/db/installed.idx), per-package file manifests, desktop
  * apps.conf generation, list and clean remove.

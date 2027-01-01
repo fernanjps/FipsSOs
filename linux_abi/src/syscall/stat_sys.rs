@@ -120,7 +120,22 @@ fn node_stat_fields(node: &crate::vfs::VfsDeviceNode) -> Result<StatMeta, i64> {
     Ok(other_node_stat(node))
 }
 
+fn overlay_stat(path: &str, size: usize, disk: Option<crate::ext2::Ext2Stat>) -> StatMeta {
+    if let Some(st) = disk {
+        StatMeta {
+            dev: DEV_EXT2, mode: 0o100644, size: size as i64, ino: u64::from(st.ino),
+            rdev: 0, nlink: u64::from(st.nlink).max(1), uid: st.uid, gid: st.gid,
+            atime: st.atime, mtime: st.mtime, ctime: st.ctime,
+        }
+    } else {
+        StatMeta::basic(DEV_EXT2, 0o100644, size as i64, crate::vfs::links::path_inode(path), 0, 1)
+    }
+}
+
 fn other_node_stat(node: &crate::vfs::VfsDeviceNode) -> StatMeta {
+    if let Some(snapshot) = &node.net_snapshot {
+        return overlay_stat(&node.path, node.file_size, snapshot.stat);
+    }
     if let Some(ep) = node.pty {
         let (mode, rdev, dev) = if ep.is_master {
             (0o020666, (5u64 << 8) | 2, DEV_DEVFS)
@@ -299,25 +314,9 @@ pub(super) fn query_stat_resolved(resolved: &str, follow_final: bool) -> Result<
 
     if crate::ext2::split_ext2_path(resolved).is_some() {
         if let Some((_, text)) = crate::vfs::live_ro_container_net_file(resolved) {
-            if let Ok(st) = crate::ext2::stat_path(resolved) {
-                if follow_final || (st.mode & 0xF000) != 0xA000 {
-                    return Ok(StatMeta {
-                        dev: DEV_EXT2,
-                        mode: 0o100644,
-                        size: text.len as i64,
-                        ino: u64::from(st.ino),
-                        rdev: 0,
-                        nlink: u64::from(st.nlink).max(1),
-                        uid: st.uid,
-                        gid: st.gid,
-                        atime: st.atime,
-                        mtime: st.mtime,
-                        ctime: st.ctime,
-                    });
-                }
-            } else {
-                let ino = crate::vfs::links::path_inode(resolved);
-                return Ok(StatMeta::basic(DEV_EXT2, 0o100644, text.len as i64, ino, 0, 1));
+            let disk = crate::ext2::stat_path(resolved).ok();
+            if follow_final || !disk.is_some_and(|st| (st.mode & 0xF000) == 0xA000) {
+                return Ok(overlay_stat(resolved, text.len, disk));
             }
         }
         let st = crate::ext2::stat_path(resolved)?;

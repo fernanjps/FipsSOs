@@ -346,6 +346,7 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
         return -29; // -ESPIPE (console/tty/null/etc.)
     }
 
+    let mut snapshot = node.dir_snapshot.as_ref().map(|lock| lock.lock());
     let vfs = GLOBAL_VFS.lock();
     let end_size = node
         .memfd
@@ -363,23 +364,13 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
         .or_else(|| vfs.network_file_size(&node))
         .or_else(|| vfs.shared_vmo_state.get(&node.handle.raw()).map(|(sz, _)| *sz))
         .unwrap_or(node.file_size);
-    let new_offset = match whence {
-        SEEK_SET => offset,
-        SEEK_CUR => match (node.position() as i64).checked_add(offset) {
-                Some(pos) => pos, None => return -75,
-            },
-        SEEK_END => match (end_size as i64).checked_add(offset) {
-            Some(pos) => pos, None => return -75,
-        },
-        _ => return -22,
+    let next = match crate::vfs::file_offsets::seek(node.position(), end_size, offset, whence) {
+        Ok(pos) => pos,
+        Err(e) => return e,
     };
-    if new_offset < 0 {
-        return -22;
+    if next == 0 {
+        if let Some(guard) = &mut snapshot { **guard = None; }
     }
-    if node.is_dir && new_offset == 0 {
-        node.reset_dir_snapshot();
-    }
-    node.seek_to(new_offset as usize);
-    update_process_node(slot, fd, node);
-    new_offset
+    node.seek_to(next);
+    next as i64
 }

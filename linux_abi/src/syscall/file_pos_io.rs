@@ -28,11 +28,15 @@ fn is_non_seekable(node: &VfsDeviceNode) -> bool {
 }
 
 fn lookup_positional_node(fd: u64, offset: i64, count: usize) -> Result<VfsDeviceNode, i64> {
-    if offset < 0 || i64::try_from(count).ok().and_then(|n| offset.checked_add(n)).is_none() {
+    if offset < 0 {
         return Err(-22); // -EINVAL
     }
     let slot = ostd::scheduler::active_slot();
     let node = get_process_node(slot, fd).ok_or(-9i64)?; // -EBADF
+    // A read even at OFF_MAX is EOF for the bounded, read-only network image.
+    if node.net_snapshot.is_none() && i64::try_from(count).ok().and_then(|n| offset.checked_add(n)).is_none() {
+        return Err(-22);
+    }
     if node.is_dir {
         return Err(-21); // -EISDIR
     }

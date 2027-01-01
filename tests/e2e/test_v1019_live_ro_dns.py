@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.19.0 End-to-End Live RO Container DNS Overlay, `ps` Pipelines & Volume Hotkeys Suite
+FipSOs v10.19.1 End-to-End Live RO Container DNS Overlay, `ps` Pipelines & Volume Hotkeys Suite
 (QEMU SMP -smp 4, PROFILE=release, Live RO + USB FAT32 RW + Intel HDA):
-  1. Verifies `10.19.0-FipSOs` on 4 CPUs with `/mnt/ext2` mounted Live RO and `/mnt/usb0` RW.
+  1. Verifies `10.19.1-FipSOs` on 4 CPUs with `/mnt/ext2` mounted Live RO and `/mnt/usb0` RW.
+     Runs the QA descriptor lifecycle, /proc cursor and ioctl probe on WITH_PROBES=1 media.
   2. Live RO container `/etc/resolv.conf` & `/etc/hosts` RAM overlay:
      - Updates DNS live via `netcfg static ... 192.168.100.181 200.63.105.194`.
      - Verifies host path `/mnt/ext2/containers/alpine_firefox-rootfs/etc/resolv.conf` AND
        active container chroot `/etc/resolv.conf` & `/etc/hosts` reflect the new DNS immediately
-       with exact `st_size` (51 bytes) and NO stale `10.0.2.3`.
+       with exact `st_size` (53 bytes) and NO stale `10.0.2.3`.
      - Verifies write attempts to container `/etc/resolv.conf` fail cleanly (`-EROFS`) on Live RO.
-     - Hot-switches DNS again to `1.1.1.1` + `9.9.9.9` and verifies instant reflection (`st_size` 39)
+     - Hot-switches DNS again to `1.1.1.1` + `9.9.9.9` and verifies instant reflection (`st_size` 38)
        inside a new container chroot with 0 bytes written to internal SATA/NVMe (QMP + SHA-256).
   3. Verifies `ps` emits structured `PID PPID STAT COMMAND` on `stdout` (`fd 1`) in POSIX pipelines:
      `ps | head -n 1`, `ps | grep fips | wc -l >= 1`, `ps | grep fipsos_sh | wc -l >= 1`,
@@ -36,7 +37,7 @@ from test_v102_firefox_wayland import base, v72, v73
 from test_v106_baremetal_readiness import digest, no_internal_writes
 from test_v1013_daily_firefox import create_fat32_usb_128m
 
-EXPECTED_VERSION = "10.19.0-FipSOs"
+EXPECTED_VERSION = "10.19.1-FipSOs"
 FF_ROOT = "/mnt/ext2/containers/alpine_firefox-rootfs"
 FF_RESOLV = f"{FF_ROOT}/etc/resolv.conf"
 
@@ -98,7 +99,7 @@ def run_suite(iso: str) -> None:
             cli("uname -a", EXPECTED_VERSION)
             mounts = cli("cat /proc/mounts", "/mnt/usb0 vfat rw")
             assert "/dev/nvme0n1p2 /mnt/ext2 ext2 ro" in mounts, mounts
-            print("[PASS] Booted 10.19.0-FipSOs SMP 4 in Live RO mode (/mnt/ext2 ro, /mnt/usb0 rw)")
+            print("[PASS] Booted 10.19.1-FipSOs SMP 4 in Live RO mode (/mnt/ext2 ro, /mnt/usb0 rw)")
 
             # Warm up ext2 container chroot + desktop_ui once before steady-state UsedFr baseline.
             cli(f"docker run --name warm1019 {FF_ROOT} /bin/sh -c 'cat /etc/resolv.conf'")
@@ -125,6 +126,15 @@ def run_suite(iso: str) -> None:
                 assert ok2, f"Missing prompt after {marker!r}:\n{base.read_serial()[off:][-1200:]}"
                 return base.strip_ansi(base.read_serial()[off:])
 
+            # The release QA ISO contains the syscall probe. Slim media can still run
+            # the shell/desktop checks by setting FIPSOS_LIVE_SLIM=1.
+            if os.environ.get("FIPSOS_LIVE_SLIM") != "1":
+                probe = cli("/bin/v10191_overlay_probe.elf", t=90.0)
+                assert "V10191_OVERLAY PASS" in probe, probe[-1600:]
+                delta = v73.parse_used_frames(qmp) - used_base
+                assert delta == 0, f"overlay FD lifecycle leaked {delta:+d} frames"
+                print("[PASS] overlay openat/statx/pread/dup/fork/exec/SIGKILL, /proc and ioctl, UsedFr +0")
+
             # 1. Live RO dynamic DNS/hosts RAM overlay (host view + chroot view + -EROFS + hot update)
             cli("netcfg static 10.0.2.15 255.255.255.0 10.0.2.2 192.168.100.181 200.63.105.194")
             host_resolv = base.strip_ansi(cli(f"cat {FF_RESOLV}"))
@@ -146,7 +156,7 @@ def run_suite(iso: str) -> None:
 
             # Verify Live RO rejects mutating opens on container /etc/resolv.conf (-EROFS)
             ro_host = base.strip_ansi(cli(f"echo hacked > {FF_RESOLV}; echo HOST_RC=$?"))
-            assert "HOST_RC=1" in ro_host or "HOST_RC=0" not in ro_host, ro_host
+            assert "HOST_RC=1" in ro_host, ro_host
             ro_ctr = run_ctr(
                 f"docker run --name d2 {FF_ROOT} /bin/sh -c "
                 "'echo hacked > /etc/resolv.conf 2>&1; echo CTR_RC=$?'",
@@ -155,7 +165,7 @@ def run_suite(iso: str) -> None:
             assert "CTR_RC=1" in ro_ctr or "CTR_RC=2" in ro_ctr, ro_ctr
             cli("docker rm -f d2")
 
-            # Second hot DNS switch -> must reflect immediately inside chroot with exact new st_size (39)
+            # Second hot DNS switch -> must reflect immediately inside chroot with exact new st_size (38)
             cli("netcfg static 10.0.2.15 255.255.255.0 10.0.2.2 1.1.1.1 9.9.9.9")
             ctr2 = run_ctr(
                 f"docker run --name d3 {FF_ROOT} /bin/sh -c "
@@ -242,14 +252,14 @@ def run_suite(iso: str) -> None:
 
         assert digest(Path(nvme_img)) == nvme_sha0, "NVMe image SHA-256 changed in Live RO!"
         assert digest(Path(sata_img)) == sata_sha0, "SATA image SHA-256 changed in Live RO!"
-        print("[PASS] NVMe & SATA SHA-256 bit-identical after full v10.19.0 E2E run")
+        print("[PASS] NVMe & SATA SHA-256 bit-identical after full v10.19.1 E2E run")
 
 
 def main() -> int:
-    print("=== FipSOs v10.19.0 Live RO DNS Overlay, `ps` Pipelines & Volume Hotkeys E2E Suite (SMP 4) ===")
+    print("=== FipSOs v10.19.1 Live RO DNS Overlay, `ps` Pipelines & Volume Hotkeys E2E Suite (SMP 4) ===")
     iso = os.environ.get("FIPSOS_LIVE_ISO", base.ISO_PATH)
     run_suite(iso)
-    print("=== ALL FipSOs v10.19.0 LIVE RO DNS, PS & VOLUME E2E TESTS PASSED ===")
+    print("=== ALL FipSOs v10.19.1 LIVE RO DNS, PS & VOLUME E2E TESTS PASSED ===")
     return 0
 
 

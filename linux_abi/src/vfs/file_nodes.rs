@@ -451,6 +451,9 @@ impl CapabilityVfs {
         if !node.is_device && (node.flags & 3) == 1 {
             return Err(-9i64); // -EBADF (O_WRONLY)
         }
+        if let Some(snapshot) = &node.net_snapshot {
+            return snapshot.read(node, dst);
+        }
         if node.path == super::devfs_sysfs::PATH_AUDIO || node.path == super::audio_dev::PATH_DSP {
             if node.flags & 3 == 1 { return Err(-9); }
             return super::audio_dev::read_dsp(dst);
@@ -476,11 +479,8 @@ impl CapabilityVfs {
                 .get(&node.handle.raw())
                 .map_or(node.file_size, |(size, _)| *size)
         });
-        if node.position() >= total_sz {
-            return Ok(0);
-        }
         let start_off = node.position();
-        let to_read = dst.len().min(total_sz - start_off);
+        let to_read = super::file_offsets::read_len(total_sz, start_off, dst.len());
         if to_read > 0 {
             vmo.read(start_off, &mut dst[..to_read]).map_err(|_| -22i64)?;
             super::page_cache::overlay_read(&node.path, start_off, &mut dst[..to_read]);

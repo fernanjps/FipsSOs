@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.19.0 End-to-End POSIX Shell & /bin/fips_pkg Ecosystem Suite
+FipSOs v10.19.1 End-to-End POSIX Shell & /bin/fips_pkg Ecosystem Suite
 (QEMU SMP -smp 4, PROFILE=release, Live RO + USB FAT32 RW, 2 sequential boots):
   - Boot 1:
     1. Verifies new POSIX shell pipelines, redirections, conditionals, and commands:
@@ -38,7 +38,7 @@ from test_v106_baremetal_readiness import digest, no_internal_writes
 from test_v1013_daily_firefox import create_fat32_usb_128m
 from v1018_pkg_fixtures import build_apk_repo, start_repo_server
 
-EXPECTED_VERSION = "10.19.0-FipSOs"
+EXPECTED_VERSION = "10.19.1-FipSOs"
 
 
 def launch_live_usb_qemu(iso: str, usb_img: str, sata_img: str, nvme_img: str,
@@ -270,7 +270,7 @@ def run_boot2(iso: str, usb_img: str, sata_img: str, nvme_img: str, repo_url: st
 
 
 def main() -> int:
-    print("=== FipSOs v10.19.0 Userland Shell & /bin/fips_pkg E2E Suite (Live RO + USB RW + SMP 4) ===")
+    print("=== FipSOs v10.19.1 Userland Shell & /bin/fips_pkg E2E Suite (Live RO + USB RW + SMP 4) ===")
     iso = os.environ.get("FIPSOS_LIVE_ISO", base.ISO_PATH)
     assert os.path.isfile(iso), f"Missing Live ISO: {iso}"
     assert os.path.isfile(ff.NVME_IMG), f"Missing NVMe disk: {ff.NVME_IMG}"
@@ -301,7 +301,7 @@ def main() -> int:
         finally:
             srv.shutdown()
 
-    print("=== ALL FipSOs v10.19.0 USERLAND SHELL & FIPS_PKG E2E TESTS PASSED ===")
+    print("=== ALL FipSOs v10.19.1 USERLAND SHELL & FIPS_PKG E2E TESTS PASSED ===")
     return 0
 
 

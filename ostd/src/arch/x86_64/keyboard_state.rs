@@ -76,6 +76,7 @@ pub(super) struct KeyboardState {
     left_super: bool,
     right_super: bool,
     super_combo_used: bool,
+    volume_keys: u8,
     caps_lock: bool,
     extended: bool,
     pub(super) waker: Option<Waker>,
@@ -99,6 +100,7 @@ impl KeyboardState {
             left_super: false,
             right_super: false,
             super_combo_used: false,
+            volume_keys: 0,
             caps_lock: false,
             extended: false,
             waker: None,
@@ -172,6 +174,17 @@ impl KeyboardState {
             return None;
         }
 
+        // Track held keys even when the make code precedes Super.
+        let volume_bit = match (self.extended, scancode & 0x7F) {
+            (false, code @ 0x3B..=0x3D) => 1 << (code - 0x3B),
+            (true, 0x20) => 8,
+            (true, 0x2E) => 16,
+            (true, 0x30) => 32,
+            _ => 0,
+        };
+        if scancode & 0x80 != 0 { self.volume_keys &= !volume_bit; }
+        else { self.volume_keys |= volume_bit; }
+
         if self.extended {
             self.extended = false;
             // Handle break codes for extended keys
@@ -202,14 +215,14 @@ impl KeyboardState {
             }
             if scancode == 0x5B {
                 if !self.left_super && !self.right_super {
-                    self.super_combo_used = false;
+                    self.super_combo_used = self.volume_keys != 0;
                 }
                 self.left_super = true;
                 return None;
             }
             if scancode == 0x5C {
                 if !self.left_super && !self.right_super {
-                    self.super_combo_used = false;
+                    self.super_combo_used = self.volume_keys != 0;
                 }
                 self.right_super = true;
                 return None;

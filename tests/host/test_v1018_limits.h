@@ -390,11 +390,11 @@ static void test_shell_limits(const char *tmp) {
     read_text_file("empty", buf, sizeof(buf));
     assert(!*buf);
     fail_pipe = 2;
-    assert(sh_exec_line("cat | cat | cat") == 1 && !fail_pipe);
+    assert(sh_exec_line("cat < empty | cat | cat") == 1 && !fail_pipe);
     fail_fork = 2;
     assert(sh_exec_line("sleep 60 | cat | cat") == 1 && !fail_fork);
     assert(sh_exec_line("true | /bin/sh -c 'kill -TERM $$'") == 143);
-    assert(sh_exec_line("cat | ./empty") == 126);
+    assert(sh_exec_line("cat < empty | ./empty") == 126);
     assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
     assert(!sh_exec_line("echo 'x&' > output"));
     read_text_file("output", buf, sizeof(buf));

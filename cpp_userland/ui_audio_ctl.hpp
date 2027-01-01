@@ -38,104 +38,69 @@ inline bool audio_ctl_apply_readback(int64_t rc, const uint8_t* state) noexcept 
     return changed;
 }
 
-inline bool audio_ctl_read_fd(int64_t fd) noexcept {
-#ifdef FIPSOS_WL_HOST_TEST
-    (void)fd;
-    return false;
-#else
-    if (fd < 0) return false;
-    uint8_t vbuf[4]{100U, 0U, 0U, 0U};
-    const int64_t rc = fipsos::sys_ioctl(
-        static_cast<uint64_t>(fd), fipsos::FIPSOS_IOCTL_AUDIO_GET_VOL, reinterpret_cast<uint64_t>(vbuf)
-    );
-    return audio_ctl_apply_readback(rc, vbuf);
-#endif
+namespace audio_io {
+#if defined(FIPSOS_AUDIO_MOCK_IO)
+int64_t sys_open(const char*, uint64_t) noexcept;
+int64_t sys_ioctl(uint64_t, uint64_t, uint64_t) noexcept;
+int64_t sys_close(uint64_t) noexcept;
+#elif defined(FIPSOS_WL_HOST_TEST)
+inline int64_t sys_open(const char*, uint64_t) noexcept { return 0; }
+inline int64_t sys_ioctl(uint64_t, uint64_t req, uint64_t arg) noexcept {
+    if (req != FIPSOS_IOCTL_AUDIO_GET_VOL) return static_cast<int64_t>(arg);
+    auto* state = reinterpret_cast<uint8_t*>(arg);
+    state[0] = g_ui.audio_volume;
+    state[1] = g_ui.audio_muted;
+    return 0;
 }
+inline int64_t sys_close(uint64_t) noexcept { return 0; }
+#else
+using fipsos::sys_open;
+using fipsos::sys_ioctl;
+using fipsos::sys_close;
+#endif
+
+class Device {
+    const int64_t fd;
+public:
+    explicit Device(uint64_t mode) noexcept : fd(sys_open("/dev/audio", mode)) {}
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+    ~Device() { if (fd >= 0) sys_close(static_cast<uint64_t>(fd)); }
+
+    int64_t control(uint64_t request, uint64_t arg) const noexcept {
+        return fd < 0 ? fd : sys_ioctl(static_cast<uint64_t>(fd), request, arg);
+    }
+
+    bool refresh() const noexcept {
+        uint8_t state[4]{255U, 255U, 0U, 0U};
+        const int64_t rc = control(FIPSOS_IOCTL_AUDIO_GET_VOL, reinterpret_cast<uint64_t>(state));
+        return audio_ctl_apply_readback(rc, state);
+    }
+};
+} // namespace audio_io
 
 inline bool audio_ctl_refresh() noexcept {
-#ifdef FIPSOS_WL_HOST_TEST
-    return false;
-#else
-    const int64_t fd = fipsos::sys_open("/dev/audio", fipsos::O_RDONLY);
-    if (fd < 0) {
-        const bool chg = g_ui.audio_present;
-        g_ui.audio_present = false;
-        return chg;
-    }
-    const bool chg = audio_ctl_read_fd(fd);
-    fipsos::sys_close(static_cast<uint64_t>(fd));
-    return chg;
-#endif
+    return audio_io::Device(O_RDONLY).refresh();
 }
 
-inline bool audio_ctl_set_volume(int target) noexcept {
-    const uint8_t next = static_cast<uint8_t>(clamp_i(target, 0, 100));
-#ifdef FIPSOS_WL_HOST_TEST
-    g_ui.audio_present = true;
-    g_ui.audio_volume = next;
-    update_audio_last_action();
-    return true;
-#else
-    const int64_t fd = fipsos::sys_open("/dev/audio", fipsos::O_RDWR);
-    if (fd < 0) return false;
-    const int64_t rc = fipsos::sys_ioctl(
-        static_cast<uint64_t>(fd), fipsos::FIPSOS_IOCTL_AUDIO_SET_VOL, static_cast<uint64_t>(next)
-    );
-    fipsos::sys_close(static_cast<uint64_t>(fd));
-    if (rc < 0) return false;
-    g_ui.audio_present = true;
-    g_ui.audio_volume = static_cast<uint8_t>(rc <= 100 ? rc : 100);
+inline bool audio_ctl_change(int delta, bool toggle) noexcept {
+    const audio_io::Device device(O_RDWR);
+    device.refresh(); // The return value indicates change, not validity.
+    if (!g_ui.audio_present) return false;
+    const int next = clamp_i(static_cast<int>(g_ui.audio_volume) + clamp_i(delta, -100, 100), 0, 100);
+    const int64_t rc = toggle
+        ? device.control(FIPSOS_IOCTL_AUDIO_SET_MUTE, g_ui.audio_muted ? 0U : 1U)
+        : device.control(FIPSOS_IOCTL_AUDIO_SET_VOL, static_cast<uint64_t>(next));
+    if (rc < 0 || rc > (toggle ? 1 : 100)) return false;
+    if (toggle) g_ui.audio_muted = rc != 0;
+    else g_ui.audio_volume = static_cast<uint8_t>(rc);
     update_audio_last_action();
     log_audio_ctl_state();
     return true;
-#endif
 }
 
-inline bool audio_ctl_step_volume(int delta) noexcept {
-    const int step = clamp_i(delta, -100, 100);
-#ifdef FIPSOS_WL_HOST_TEST
-    return audio_ctl_set_volume(static_cast<int>(g_ui.audio_volume) + step);
-#else
-    const int64_t fd = fipsos::sys_open("/dev/audio", fipsos::O_RDWR);
-    if (fd < 0) return false;
-    audio_ctl_read_fd(fd);
-    const uint8_t next = static_cast<uint8_t>(clamp_i(static_cast<int>(g_ui.audio_volume) + step, 0, 100));
-    const int64_t rc = fipsos::sys_ioctl(
-        static_cast<uint64_t>(fd), fipsos::FIPSOS_IOCTL_AUDIO_SET_VOL, static_cast<uint64_t>(next)
-    );
-    fipsos::sys_close(static_cast<uint64_t>(fd));
-    if (rc < 0) return false;
-    g_ui.audio_present = true;
-    g_ui.audio_volume = static_cast<uint8_t>(rc <= 100 ? rc : 100);
-    update_audio_last_action();
-    log_audio_ctl_state();
-    return true;
-#endif
-}
-
-inline bool audio_ctl_toggle_mute() noexcept {
-#ifdef FIPSOS_WL_HOST_TEST
-    g_ui.audio_present = true;
-    g_ui.audio_muted = !g_ui.audio_muted;
-    update_audio_last_action();
-    return true;
-#else
-    const int64_t fd = fipsos::sys_open("/dev/audio", fipsos::O_RDWR);
-    if (fd < 0) return false;
-    audio_ctl_read_fd(fd);
-    const bool next = !g_ui.audio_muted;
-    const int64_t rc = fipsos::sys_ioctl(
-        static_cast<uint64_t>(fd), fipsos::FIPSOS_IOCTL_AUDIO_SET_MUTE, next ? 1ULL : 0ULL
-    );
-    fipsos::sys_close(static_cast<uint64_t>(fd));
-    if (rc < 0) return false;
-    g_ui.audio_present = true;
-    g_ui.audio_muted = (rc != 0);
-    update_audio_last_action();
-    log_audio_ctl_state();
-    return true;
-#endif
-}
+inline bool audio_ctl_step_volume(int delta) noexcept { return audio_ctl_change(delta, false); }
+inline bool audio_ctl_toggle_mute() noexcept { return audio_ctl_change(0, true); }
 
 inline void draw_speaker_glyph(int x, int y, uint8_t vol, bool muted, uint32_t fg) noexcept {
     const uint32_t cone = muted ? 0xF87171U : fg;
