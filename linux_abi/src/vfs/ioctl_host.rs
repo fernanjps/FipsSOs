@@ -63,7 +63,7 @@ impl CapabilityVfs {
             return Some(Ok(self.devices.len() as u64));
         }
         if request == VFS_IOCTL_LIST_PROCESSES {
-            return Some(Ok(Self::list_processes_ioctl()));
+            return Some(Self::list_processes_ioctl(arg));
         }
         if request == 0xC010_5303 {
             return Some(Self::bg_httpd_info_ioctl(arg));
@@ -95,7 +95,34 @@ impl CapabilityVfs {
         Some(Err(-25i64))
     }
 
-    fn list_processes_ioctl() -> u64 {
+    fn list_processes_ioctl(arg: u64) -> Result<u64, i64> {
+        if arg != 0 {
+            use core::fmt::Write as _;
+            let mut text = alloc::string::String::from("   PID   PPID STAT  COMMAND\n");
+            let mut seen = alloc::vec::Vec::new();
+            for s in ostd::scheduler::occupied_slots_snapshot() {
+                if s.pid == 0 || seen.contains(&s.pid) {
+                    continue;
+                }
+                seen.push(s.pid);
+                let st = match s.state {
+                    ostd::scheduler::TaskSlotState::Blocked => 'S',
+                    ostd::scheduler::TaskSlotState::Zombie => 'Z',
+                    ostd::scheduler::TaskSlotState::Exited | ostd::scheduler::TaskSlotState::Free => 'X',
+                    _ => 'R',
+                };
+                let _ = writeln!(text, "{:>6} {:>6} {:<5} {}", s.pid, s.ppid, st, s.name_str());
+            }
+            let (bg_active, bg_pid, _) = ostd::scheduler::bg_httpd_status();
+            if bg_active && !seen.contains(&bg_pid) {
+                let _ = writeln!(text, "{:>6} {:>6} {:<5} fipsos_httpd", bg_pid, 0, 'S');
+            }
+            let write_len = text.len().min(4095);
+            let nul_addr = arg.checked_add(write_len as u64).ok_or(-14i64)?;
+            ostd::mm::write_user_bytes(arg, &text.as_bytes()[..write_len]).map_err(|_| -14i64)?;
+            ostd::mm::write_user_bytes(nul_addr, &[0u8]).map_err(|_| -14i64)?;
+            return Ok(write_len as u64);
+        }
         let mut count = SchedulerRegistry::print_ps_table();
         let (bg_active, bg_pid, bg_port) = ostd::scheduler::bg_httpd_status();
         if bg_active {
@@ -113,7 +140,7 @@ impl CapabilityVfs {
             );
             count += 1;
         }
-        count as u64
+        Ok(count as u64)
     }
 
     fn bg_httpd_info_ioctl(arg: u64) -> Result<u64, i64> {
@@ -138,7 +165,7 @@ impl CapabilityVfs {
         ostd::storage::flush_all_caches().map_err(|_| -5i64)?;
         let ahci = ostd::storage::ahci_snapshot();
         let note_text = alloc::format!(
-            "[DiskFS] Nota persistente de usuario FipSOs v10.18.1\n\
+            "[DiskFS] Nota persistente de usuario FipSOs v10.19.0\n\
              Timestamp IRQ0: {} ticks\n\
              Dispositivo: Intel ICH9 SATA AHCI 00:1f.2 (Port {})\n\
              LBA Lecturas: {} sectores | LBA Escrituras: {} sectores\n\

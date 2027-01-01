@@ -280,6 +280,7 @@ impl CapabilityVfs {
             || super::pty::is_active_pts_path(&norm)
             || super::links::is_symlink(&norm)
             || (crate::fat32::is_fat32_path(&norm) && crate::fat32::stat_path(&norm).is_some())
+            || super::network_files::live_ro_container_net_file(&norm).is_some()
             || (crate::ext2::split_ext2_path(&norm).is_some() && crate::ext2::stat_path(&norm).is_ok())
         {
             return true;

@@ -19,6 +19,7 @@ int sh_cmd_unset(int argc, char **argv);
 int sh_cmd_which(int argc, char **argv);
 int sh_cmd_df(int argc, char **argv);
 int sh_cmd_free(int argc, char **argv);
+int sh_cmd_ps(int argc, char **argv);
 int sh_cmd_chmod(int argc, char **argv);
 
 /* Helper for path resolution shared with shell executor and which */

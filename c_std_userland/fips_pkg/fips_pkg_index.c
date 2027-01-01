@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.1 - fips_pkg_index.c
+ * FipSOs v10.19.0 - fips_pkg_index.c
  * Alpine APKINDEX.tar.gz fetcher/parser, package search, direct D: dependency
  * resolver, SHA-256 verified download and clean installation into USB RW / RAM.
  */
@@ -62,7 +62,7 @@ static int http_fetch_buf(const char *url, const char *ca_path,
     req.https_only = !strncmp(url, "https://", 8);
     req.timeout_ms = 10000;
     req.max_response_bytes = max_bytes;
-    req.user_agent = "FipSOs-fips_pkg/10.18.1";
+    req.user_agent = "FipSOs-fips_pkg/10.19.0";
 
     int status = 0, tls_err = 0;
     int rc = fips_http_stream(&req, mem_sink_cb, &sink, &status, &tls_err);

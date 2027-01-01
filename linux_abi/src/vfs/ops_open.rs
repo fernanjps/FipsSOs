@@ -165,6 +165,42 @@ impl CapabilityVfs {
         if super::paths::mutating_open(flags) {
             super::block_dev::reject_live_ro(&path)?;
         }
+        if let Some((_, text)) = super::network_files::live_ro_container_net_file(&path) {
+            const O_NOFOLLOW: u64 = 0x20000;
+            super::network_files::validate_overlay_open(flags, true)?;
+            if (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                return Err(-17);
+            }
+            let disk_stat = crate::ext2::stat_path(&path).ok();
+            if (flags & O_NOFOLLOW) != 0
+                && disk_stat.is_some_and(|st| (st.mode & 0xF000) == 0xA000)
+            {
+                return Err(-40); // -ELOOP
+            }
+            let bytes = text.as_bytes();
+            let snap_len = bytes.len();
+            let vmo = Vmo::new(snap_len.max(1), VmoUsage::InitramfsFile).map_err(|_| -12i64)?;
+            if snap_len > 0 {
+                vmo.write(0, bytes).map_err(|_| -5i64)?;
+            }
+            let handle = self
+                .handle_table
+                .try_insert(
+                    vmo as Arc<dyn KernelObject>,
+                    Rights::READ | Rights::MAP | Rights::TRANSFER,
+                )
+                .map_err(|_| -24i64)?;
+            let fd = self.alloc_fd();
+            let mut node = VfsDeviceNode::new_vmo(fd, path.clone(), handle, snap_len, false);
+            node.flags = flags;
+            node.ram_ino = Some(
+                disk_stat
+                    .map(|st| u64::from(st.ino))
+                    .unwrap_or_else(|| super::links::path_inode(&path)),
+            );
+            self.devices.insert(fd, node);
+            return Ok(fd);
+        }
         if crate::ext2::split_ext2_path(&path).is_some() && path != "/mnt/ext2" {
             return super::ext2_io::open_ext2_direct(self, &path, flags, mode);
         }

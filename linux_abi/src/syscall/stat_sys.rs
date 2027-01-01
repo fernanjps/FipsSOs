@@ -181,7 +181,7 @@ fn other_node_stat(node: &crate::vfs::VfsDeviceNode) -> StatMeta {
     let dev = dev_id_for_path(&node.path);
     let (mode, size) = if node.is_dir {
         (ram_dir_mode(&node.path), 4096i64)
-    } else if node.path == "/etc/hosts" || node.path.ends_with("/etc/resolv.conf") {
+    } else if node.path.ends_with("/etc/hosts") || node.path.ends_with("/etc/resolv.conf") {
         let vfs = GLOBAL_VFS.lock();
         let mode = vfs.registered_files.get(&node.path).map_or(0o100644u32, |m| u32::from(m.mode));
         let sz = vfs.network_file_size(node).unwrap_or(node.file_size) as i64;
@@ -195,7 +195,11 @@ fn other_node_stat(node: &crate::vfs::VfsDeviceNode) -> StatMeta {
         (mode, sz)
     };
     let ino = node.ram_ino.unwrap_or_else(|| crate::vfs::links::path_inode(&node.path));
-    let nlink = crate::vfs::links::open_link_count(ino, &node.path, node.is_dir);
+    let nlink = if dev == DEV_EXT2 && node.ext2_inode.is_none() {
+        1
+    } else {
+        crate::vfs::links::open_link_count(ino, &node.path, node.is_dir)
+    };
     StatMeta::basic(dev, mode, size, ino, 0, nlink)
 }
 
@@ -294,6 +298,28 @@ pub(super) fn query_stat_resolved(resolved: &str, follow_final: bool) -> Result<
     }
 
     if crate::ext2::split_ext2_path(resolved).is_some() {
+        if let Some((_, text)) = crate::vfs::live_ro_container_net_file(resolved) {
+            if let Ok(st) = crate::ext2::stat_path(resolved) {
+                if follow_final || (st.mode & 0xF000) != 0xA000 {
+                    return Ok(StatMeta {
+                        dev: DEV_EXT2,
+                        mode: 0o100644,
+                        size: text.len as i64,
+                        ino: u64::from(st.ino),
+                        rdev: 0,
+                        nlink: u64::from(st.nlink).max(1),
+                        uid: st.uid,
+                        gid: st.gid,
+                        atime: st.atime,
+                        mtime: st.mtime,
+                        ctime: st.ctime,
+                    });
+                }
+            } else {
+                let ino = crate::vfs::links::path_inode(resolved);
+                return Ok(StatMeta::basic(DEV_EXT2, 0o100644, text.len as i64, ino, 0, 1));
+            }
+        }
         let st = crate::ext2::stat_path(resolved)?;
         return Ok(StatMeta {
             dev: DEV_EXT2,

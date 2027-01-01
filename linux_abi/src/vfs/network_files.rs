@@ -1,52 +1,39 @@
 #![forbid(unsafe_code)]
 
-use core::fmt::{self, Write};
-use core::net::Ipv4Addr;
 use kernel_objects::Rights;
 
+pub use super::network_overlay::{
+    format_net_files, match_container_net_overlay_path, validate_overlay_open, ContainerNetOverlay,
+    NetFileText,
+};
 use super::{CapabilityVfs, VfsDeviceNode};
 
-// Holds /etc/resolv.conf (up to 2 nameservers) or /etc/hosts.
-pub(super) struct NetFileText {
-    pub(super) bytes: [u8; 96],
-    pub(super) len: usize,
-}
-
-impl NetFileText {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; 96],
-            len: 0,
-        }
-    }
-}
-
-impl Write for NetFileText {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        let end = self.len + text.len();
-        let target = self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?;
-        target.copy_from_slice(text.as_bytes());
-        self.len = end;
-        Ok(())
-    }
-}
-
 pub(super) fn network_file_text(cfg: ostd::net::NetConfig) -> (NetFileText, NetFileText) {
-    let mut resolv = NetFileText::new();
-    let mut hosts = NetFileText::new();
-    if cfg.dns != [0; 4] {
-        writeln!(resolv, "nameserver {}", Ipv4Addr::from(cfg.dns))
-            .expect("resolv.conf excede buffer");
+    format_net_files(cfg.dns, cfg.dns2, cfg.gateway)
+}
+
+/// Resolves live RAM content for `/etc/resolv.conf` or `/etc/hosts` inside a Live RO `ext2`
+/// container without writing a single byte to disk.
+pub fn live_ro_container_net_file(path: &str) -> Option<(ContainerNetOverlay, NetFileText)> {
+    if !crate::ext2::is_mounted() || !crate::ext2::is_read_only() {
+        return None;
     }
-    if cfg.dns2 != [0; 4] && cfg.dns2 != cfg.dns {
-        writeln!(resolv, "nameserver {}", Ipv4Addr::from(cfg.dns2))
-            .expect("resolv.conf excede buffer");
+    let norm = super::dir::normalize_path(path);
+    let root = super::get_process_root(ostd::scheduler::active_slot());
+    let kind = match_container_net_overlay_path(&norm, &root, true)?;
+    let parent = super::dir::path_parent(&norm);
+    if !crate::ext2::is_dir(parent) {
+        return None;
     }
-    writeln!(hosts, "127.0.0.1 localhost").expect("hosts excede buffer");
-    if cfg.gateway != [0; 4] {
-        writeln!(hosts, "{} host", Ipv4Addr::from(cfg.gateway)).expect("hosts excede buffer");
+    if crate::ext2::stat_path(&norm).is_ok_and(|st| (st.mode & 0xF000) == 0x4000) {
+        return None;
     }
-    (resolv, hosts)
+    let (resolv, hosts) = network_file_text(ostd::net::current_config());
+    let text = match kind {
+        ContainerNetOverlay::ResolvConf => resolv,
+        ContainerNetOverlay::Hosts => hosts,
+    };
+    Some((kind, text))
 }
 
 impl CapabilityVfs {

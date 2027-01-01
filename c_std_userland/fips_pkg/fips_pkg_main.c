@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.1 - fips_pkg_main.c
+ * FipSOs v10.19.0 - fips_pkg_main.c
  * Real x86_64 musl / Alpine .apk package manager (/bin/fips_pkg)
  * Respects Live RO: installs to /mnt/usb0/fips_apps (USB RW) or /tmp/fips_apps (RAM).
  */
@@ -10,7 +10,7 @@
 #include <string.h>
 
 static void print_usage(void) {
-    printf("FipSOs v10.18.1 - Gestor de paquetes musl/Alpine (/bin/fips_pkg)\n");
+    printf("FipSOs v10.19.0 - Gestor de paquetes musl/Alpine (/bin/fips_pkg)\n");
     printf("Uso:\n");
     printf("  fips_pkg update [--repo <url>] [--ephemeral] [--ca <pem>]\n");
     printf("  fips_pkg search <termino> [--ephemeral]\n");

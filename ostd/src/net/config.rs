@@ -175,12 +175,13 @@ pub(super) fn apply_config_if_current(cfg: NetConfig, expected_epoch: Option<u64
     true
 }
 
-/// Validates and applies a static IPv4 configuration.
-pub fn validate_static_config(
+/// Validates a static IPv4 configuration with an optional secondary DNS server (`dns2 = [0; 4]` if unused).
+pub fn validate_static_config_with_dns2(
     ip: [u8; 4],
     netmask: [u8; 4],
     gateway: [u8; 4],
     dns: [u8; 4],
+    dns2: [u8; 4],
 ) -> Result<NetConfig, &'static str> {
     if !is_valid_netmask(netmask) {
         return Err("Mascara de subred IPv4 invalida");
@@ -198,16 +199,47 @@ pub fn validate_static_config(
     if !is_valid_unicast_ip(effective_dns) {
         return Err("Servidor DNS IPv4 invalido");
     }
+    let effective_dns2 = if dns2 == [0, 0, 0, 0] || dns2 == effective_dns {
+        [0, 0, 0, 0]
+    } else {
+        if !is_valid_unicast_ip(dns2) {
+            return Err("Servidor DNS secundario IPv4 invalido");
+        }
+        dns2
+    };
     Ok(NetConfig {
         ip,
         netmask,
         gateway,
         dns: effective_dns,
-        dns2: [0, 0, 0, 0],
+        dns2: effective_dns2,
         dhcp_server: [0, 0, 0, 0],
         lease_secs: 0,
         mode: NetMode::Static,
     })
+}
+
+/// Validates and applies a static IPv4 configuration.
+pub fn validate_static_config(
+    ip: [u8; 4],
+    netmask: [u8; 4],
+    gateway: [u8; 4],
+    dns: [u8; 4],
+) -> Result<NetConfig, &'static str> {
+    validate_static_config_with_dns2(ip, netmask, gateway, dns, [0, 0, 0, 0])
+}
+
+/// Validates and applies a static IPv4 configuration with optional secondary DNS immediately.
+pub fn apply_static_config_with_dns2(
+    ip: [u8; 4],
+    netmask: [u8; 4],
+    gateway: [u8; 4],
+    dns: [u8; 4],
+    dns2: [u8; 4],
+) -> Result<NetConfig, &'static str> {
+    let cfg = validate_static_config_with_dns2(ip, netmask, gateway, dns, dns2)?;
+    apply_config(cfg);
+    Ok(cfg)
 }
 
 /// Validates and applies a static IPv4 configuration immediately.
@@ -217,9 +249,7 @@ pub fn apply_static_config(
     gateway: [u8; 4],
     dns: [u8; 4],
 ) -> Result<NetConfig, &'static str> {
-    let cfg = validate_static_config(ip, netmask, gateway, dns)?;
-    apply_config(cfg);
-    Ok(cfg)
+    apply_static_config_with_dns2(ip, netmask, gateway, dns, [0, 0, 0, 0])
 }
 
 /// Returns `true` if `dst_ip` is the limited broadcast (`255.255.255.255`) or subnet directed broadcast.

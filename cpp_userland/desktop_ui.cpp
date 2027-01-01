@@ -495,7 +495,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     quick_carousel_init();
     compose_all_to_backbuf();
     flip_full();
-    print_literal("[desktop_ui.elf] FipSOs v10.18.1 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
+    print_literal("[desktop_ui.elf] FipSOs v10.19.0 Split Dock Window Server Compositor (Wayland | FipSBrowser | DirtyRects | PTY | HDA) activo!\n");
 
     uint64_t last_tel_tick  = g_ui.sys_tel.irq0_ticks;
     uint64_t last_live_tick = g_ui.sys_tel.irq0_ticks;
@@ -555,7 +555,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
                 refresh_live_containers();
                 if (++g_ui.audio_poll_div >= 4U) { g_ui.audio_poll_div = 0U; audio_ctl_refresh(); }
                 push_spark_sample(static_cast<uint8_t>(10U + ((g_ui.sys_tel.daemon_switches * 5U) % 24U)));
-                repaint_and_flip(Rect{12, g_ui.taskbar_y, (g_ui.screen_w / 2) - 24, g_ui.taskbar_h});
+                repaint_and_flip(Rect{0, g_ui.taskbar_y, g_ui.screen_w, g_ui.taskbar_h});
             }
         }
     }
@@ -575,7 +575,7 @@ extern "C" void desktop_main(int argc, const char* const* argv) noexcept {
     if (g_ui.ctl_fd >= 0)   sys_close(static_cast<uint64_t>(g_ui.ctl_fd));
     sys_close(static_cast<uint64_t>(g_ui.fb_fd));
 
-    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.18.1:/$\n");
+    print_literal("[desktop_ui.elf] Sesion grafica finalizada limpiamente. Retornando a TTY fipsos@v10.19.0:/$\n");
     sys_exit(0);
 }
 

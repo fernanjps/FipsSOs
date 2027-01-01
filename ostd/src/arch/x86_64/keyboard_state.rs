@@ -215,10 +215,23 @@ impl KeyboardState {
                 return None;
             }
             return match scancode {
-                // Multimedia volume keys (PS/2 Set 1 E0-prefixed)
-                0x20 => { self.push_gui_ev(GUI_EV_VOL_MUTE); None }
-                0x2E => { self.push_gui_ev(GUI_EV_VOL_DOWN); None }
-                0x30 => { self.push_gui_ev(GUI_EV_VOL_UP); None }
+                // Multimedia volume keys (PS/2 Set 1 E0-prefixed).
+                // Mark super_combo_used if Super is held so releasing Super does not open Start Menu.
+                0x20 => {
+                    if self.left_super || self.right_super { self.super_combo_used = true; }
+                    self.push_gui_ev(GUI_EV_VOL_MUTE);
+                    None
+                }
+                0x2E => {
+                    if self.left_super || self.right_super { self.super_combo_used = true; }
+                    self.push_gui_ev(GUI_EV_VOL_DOWN);
+                    None
+                }
+                0x30 => {
+                    if self.left_super || self.right_super { self.super_combo_used = true; }
+                    self.push_gui_ev(GUI_EV_VOL_UP);
+                    None
+                }
                 // Page Up / Page Down -> Scroll console history
                 0x49 => { self.scroll = Scroll::Back; None }
                 0x51 => { self.scroll = Scroll::Forward; None }

@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.1 - ASan / UBSan Host Unit Test Suite (tests/host/test_v1018_host.c)
+ * FipSOs v10.19.0 - ASan / UBSan Host Unit Test Suite (tests/host/test_v1018_host.c)
  * Covers:
  *  1. fips_pkg: APKINDEX stanza parsing, dependency provider lookup, Live-RO guards,
  *     multi-member gzip+tar .apk SHA-256 verification (accept valid / reject tampered),
@@ -455,6 +455,6 @@ int main(void) {
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", tmp);
     assert(system(rm_cmd) == 0);
 
-    puts("[PASS] v10.18.1 host ASan/UBSan: fips_pkg (APKINDEX, deps, SHA-256, traversal/symlink reject, install/remove) + POSIX shell (pipes, redirs, &&/||/$?, grep/head/tail/wc/find/sort/cut/chmod/env)");
+    puts("[PASS] v10.19.0 host ASan/UBSan: fips_pkg (APKINDEX, deps, SHA-256, traversal/symlink reject, install/remove) + POSIX shell (pipes, redirs, &&/||/$?, grep/head/tail/wc/find/sort/cut/chmod/env)");
     return 0;
 }

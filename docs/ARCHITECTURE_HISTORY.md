@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.18.1)
+# FipSOs Architecture & Phase History (v0.1 – v10.19.0)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -1731,6 +1731,34 @@ Las pruebas de host se integran en `make v1018_host_san`. Las inyecciones de fal
 #### Distribución verificada
 
 `make -j4 PROFILE=release usb-slim` generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticas de 33 425 408 bytes, con SHA-256 `d2e5a2a42f2b3631d0773b2266dc54bf00e86793c5e13bf8eed6b35db0237ab7`. Se cotejaron el kernel de release, Limine Live RO y el `initramfs.tar` de 25 088 000 bytes extraídos de la ISO. El inventario de `/bin` coincide con las 31 entradas de distribución y contiene 0 binarios QA. El último segmento `PT_LOAD` de `desktop_ui.elf` termina en `0x5FBD40`, con W^X y 17 088 bytes de margen hasta `0x600000`. El SHA-256 de `build/v102_firefox_disk.img` se mantuvo en `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+
+### v10.19.0 — Overlay RAM DNS Live RO para contenedores, `ps` en tuberías POSIX y atajos de volumen `Super+F1/F2/F3`
+
+Corrige tres defectos reales detectados en pruebas en vivo sobre VirtualBox manteniendo intactos la política Live RO (`0` bytes en discos internos), el presupuesto `< 0x600000` de `desktop_ui.elf`, el sandbox nivel 4 de Firefox 160 y el balance `UsedFr delta = +0`:
+
+#### Causas raíz y correcciones
+
+1. **DNS congelado en contenedores `ext2` bajo `Live RO`:**
+   - **Causa raíz:** `sync_single_ext2_container_resolv()` y `sync_ext2_container_resolv_conf()` en `linux_abi/src/vfs/network_files.rs` retornaban inmediatamente al detectar `crate::ext2::is_read_only()`, mientras `ops_open.rs` y `stat_sys.rs` despachaban `/mnt/ext2/containers/<name>/etc/resolv.conf` directamente al volumen `ext2` de solo lectura (dejando `nameserver 10.0.2.3` congelado incluso tras recibir DNS reales por DHCP/estático).
+   - **Solución:** se añadió la política pura `#![forbid(unsafe_code)]` en `linux_abi/src/vfs/network_overlay.rs` integrada en `network_files.rs`, `ops_open.rs`, `fs_open.rs`, `stat_sys.rs`, `ops_io.rs`, `file_nodes.rs` y `page_cache/overlay.rs`. En modo Live RO se interceptan `open`/`openat`, `stat`/`lstat`/`fstatat`/`statx`, `access`/`faccessat`, `read`, `pread64` y `lseek` para `/etc/resolv.conf` y `/etc/hosts` tanto desde ruta host (`/mnt/ext2/containers/<name>/etc/...`) como desde cualquier `chroot` activo bajo `/mnt/ext2/...`, sirviendo dinámicamente en un `Vmo` aislado por FD (liberado al cerrar) el contenido vivo de `ostd::net::current_config()` con `st_size` exacto, rechazando escrituras/creaciones/truncados con `-EROFS` (`-30`) y preservando `ext2` RW intacto para `e2fsck -fn`. Se habilitó además `dns2` opcional en `netcfg static` (`ostd/src/net/config.rs`, `netcfg_ctl.rs`, `sh_netcfg.c`).
+
+2. **`ps` vacío en tuberías POSIX (`ps | grep fips | wc -l == 0`):**
+   - **Causa raíz:** el builtin `cmd_ps()` en `c_std_userland/sh/sh_builtins.c` invocaba `VFS_IOCTL_LIST_PROCESSES` (`arg = 0`), que imprimía la tabla directamente al UART serial y framebuffer del kernel (`SchedulerRegistry::print_ps_table`) escribiendo `0` bytes en `stdout` (`fd 1`). Además, `/proc` listaba entradas duplicadas por hilo y reportaba siempre estado `R`.
+   - **Solución:** se implementó `sh_cmd_ps()` en `c_std_userland/sh/sh_sys_cmds.c` conectado al builtin `ps` de `sh_builtins.c`, enumerando `/proc`, deduplicando y ordenando PIDs y emitiendo siempre `PID PPID STAT COMMAND` a `stdout` (`fd 1`) desde `/proc/<pid>/status` y `/proc/<pid>/comm`. En `linux_abi/src/vfs/procfs_pid.rs` se deduplicaron los PIDs en `/proc` y se reportó el estado real de `TaskSlotState`, y en `ioctl_host.rs` `list_processes_ioctl(arg)` rellena un buffer de usuario cuando `arg != 0`.
+
+3. **Atajos de volumen `Super+F1/F2/F3` (`ostd` + compositor Split Dock):**
+   - **Causa raíz:** `audio_ctl_step_volume()` y `audio_ctl_toggle_mute()` en `cpp_userland/ui_audio_ctl.hpp` calculaban el siguiente volumen/silencio a partir de la caché local `g_ui.audio_volume`/`g_ui.audio_muted` (refrescada solo cada ~2 s), permitiendo saltos anómalos hacia arriba al pulsar `Super+F2` cuando el estado real de `/dev/audio` difería. Adicionalmente, en `ostd/src/arch/x86_64/keyboard_state.rs` las teclas multimedia PS/2 `E0 20`/`2E`/`30` no marcaban `super_combo_used` al pulsarse con `Super` (disparando Menú Inicio al soltar `Super` en teclados con FnLock), en `ostd/src/bus/usb/hid.rs` faltaban `Super+F1/F2/F3` en `decode_hid_boot_keycode_with_locks` y `0x7F/0x80/0x81` bajo `now_gui`, y el dirty-rect de `ui_shortcuts.cpp` no cubría el ancho completo en resoluciones estrechas ni repintaba `tray_popup` abierto.
+   - **Solución:** `audio_ctl_step_volume()` y `audio_ctl_toggle_mute()` sincronizan ahora el estado vivo de `/dev/audio` (`FIPSOS_IOCTL_AUDIO_GET_VOL`) sobre el mismo descriptor `O_RDWR` antes de aplicar `-5%`, `+5%` o `!muted`; se completó el mapeo explícito `Super+F1` (`MUTE`), `Super+F2` (`-5%`) y `Super+F3` (`+5%`) en PS/2 y USB HID sin fuga de `GUI_EV_SUPER_TAP`, y se amplió la invalidación de `ui_shortcuts.cpp` / `ui_split_dock.cpp` / `desktop_ui.cpp` a toda la barra Split Dock (`Rect{0, taskbar_y, screen_w, taskbar_h}`) y `mark_full()` si el popup de bandeja está abierto.
+
+#### Verificación y distribución de v10.19.0
+
+- **`make -j4 qa-fast`:** 0 errores y 0 advertencias en `cargo check` debug y `--release` (`-D warnings`), `tools/static_audit.py` con **0 infracciones y 0 avisos** (892 archivos comprobados, 222 `.rs` fuera de `ostd/` con `#![forbid(unsafe_code)]` en línea 1), y **38/38** suites host ASan/UBSan + Rust aprobadas, incluidas `v1018_host_san` y la nueva `v1019_host_san` (`tests/host/test_v1019_host.{rs,c,cpp}`).
+- **Suites E2E en QEMU SMP (`-smp 4`, `PROFILE=release`, ejecutadas secuencialmente):**
+  1. `tests/e2e/test_v1019_live_ro_dns.py`: Live RO DNS/hosts overlay en host y dentro del `chroot` de Firefox (`192.168.100.181` + `200.63.105.194` `st_size=53` y cambio en caliente a `1.1.1.1` + `9.9.9.9` `st_size=38`, rechazo `-EROFS` en escritura), `ps | grep fips | wc -l` (`3`), `ps | grep desktop | wc -l` (`1`), secuencia exacta `100% -> Super+F2 (95%) -> Super+F2 (90%) -> Super+F3 (95%) -> Super+F1 (MUTE)`, 0 escrituras internas (QMP + SHA-256), `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0`.
+  2. `tests/e2e/test_v1018_userland_pkg.py`: 2 arranques completos (shell POSIX, `fips_pkg` USB RW + Wayland GUI + `--ephemeral` RAM + `/bin/tcc`), 0 escrituras internas, `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0`.
+  3. `tests/e2e/test_v1017_desktop_daily.py`: 3 streams HDA + mute WAV (`14w/20w/9w`), atajos de volumen, Explorer RO/USB, portapapeles bidireccional Firefox 160 ↔ Terminal, 0 escrituras internas, `UsedFr delta = +0`.
+  4. `tests/e2e/test_v104_firefox_sandbox.py`: Firefox 160 Sandbox Level 4, TSYNC, 29 SIGSYS del broker, `xdg_popup` + Escape, `UsedFr delta = +0`, `QuarantinedFr = 0`, `TlbTimeouts = 0` y `e2fsck -fn` limpio.
+- **Distribución (`make -j4 PROFILE=release usb-slim`):** generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticas de **33 435 648 bytes** (SHA-256 `c7a8fe6be51b4f3033f3ede11090d7808af3c68876fe989b23472173345a9679`), `initramfs.tar` de 25 088 000 bytes (31 binarios en `/bin`, **0 binarios QA**). `desktop_ui.elf` mantiene su último `PT_LOAD` en `0x5FBD40` (17 088 bytes de margen bajo `0x600000`, W^X estricto). `build/v102_firefox_disk.img` conservó intacto su SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

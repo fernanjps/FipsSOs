@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.1 - fips_pkg_tar.c
+ * FipSOs v10.19.0 - fips_pkg_tar.c
  * Two-pass ustar/PAX tar reader/extractor for multi-member .apk and .tar.gz archives.
  * Strictly rejects path traversal (..), absolute paths, device nodes, and symlink escapes.
  */

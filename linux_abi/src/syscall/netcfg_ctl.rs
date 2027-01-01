@@ -3,7 +3,9 @@
 //! Network configuration ioctl (`FIPSOS_IOCTL_NETCFG_CTL`) and VFS resolver synchronization.
 
 use ostd::mm::{read_user_bytes, write_user_bytes};
-use ostd::net::{apply_static_config, current_config, dhcp, snapshot, active_driver_name};
+use ostd::net::{
+    active_driver_name, apply_static_config_with_dns2, current_config, dhcp, snapshot,
+};
 
 use super::GLOBAL_VFS;
 
@@ -66,7 +68,8 @@ pub fn handle_netcfg_ioctl(user_arg: u64) -> Result<u64, i64> {
             let mask = [buf[20], buf[21], buf[22], buf[23]];
             let gw = [buf[24], buf[25], buf[26], buf[27]];
             let dns = [buf[28], buf[29], buf[30], buf[31]];
-            apply_static_config(ip, mask, gw, dns).map_err(|_| -22i64)?; // -EINVAL
+            let dns2 = [buf[32], buf[33], buf[34], buf[35]];
+            apply_static_config_with_dns2(ip, mask, gw, dns, dns2).map_err(|_| -22i64)?; // -EINVAL
             sync_network_vfs();
             fill_status_buf(&mut buf, op);
             write_user_bytes(user_arg, &buf).map_err(|_| -14i64)?;

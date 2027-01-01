@@ -59,7 +59,6 @@ struct VmoRingHeader {
     uint32_t reserved[6];
 };
 
-#define VFS_IOCTL_LIST_PROCESSES      0xC0105001
 #define VFS_IOCTL_HWMON_REPORT        0xC0105002
 #define FIPSOS_IOCTL_MSR_GP_TEST      0xC0105306
 #define NET_IOCTL_PING_GATEWAY        0xC0104E01
@@ -268,35 +267,6 @@ int sh_ctl_ioctl(unsigned long req, void *arg) {
     close(fd);
     errno = saved_errno;
     return rc;
-}
-
-static int cmd_ps(void) {
-    if (sh_ctl_ioctl(VFS_IOCTL_LIST_PROCESSES, 0) >= 0) {
-        return 0;
-    }
-    DIR* proc = opendir("/proc");
-    if (!proc) {
-        fprintf(stderr, "ps: no se puede consultar el planificador de procesos\n");
-        return 1;
-    }
-    printf("%6s  %s\n", "PID", "CMD");
-    struct dirent* ent;
-    while ((ent = readdir(proc)) != NULL) {
-        if (!isdigit((unsigned char)ent->d_name[0])) continue;
-        char cpath[280], comm[64] = "?";
-        snprintf(cpath, sizeof(cpath), "/proc/%s/comm", ent->d_name);
-        FILE* fp = fopen(cpath, "r");
-        if (fp) {
-            if (fgets(comm, sizeof(comm), fp)) {
-                size_t l = strlen(comm);
-                while (l > 0 && (comm[l - 1] == '\n' || comm[l - 1] == '\r')) comm[--l] = '\0';
-            }
-            fclose(fp);
-        }
-        printf("%6s  %s\n", ent->d_name, comm);
-    }
-    closedir(proc);
-    return 0;
 }
 
 static void cmd_msr_test(void) {
@@ -540,7 +510,7 @@ int handle_builtin(int argc, char** argv, int* exit_code) {
     if (strcmp(cmd, "rmdir") == 0) { *exit_code = cmd_rmdir(argc > 1 ? argv[1] : ""); return 1; }
     if (strcmp(cmd, "echo") == 0) { *exit_code = cmd_echo(argc, argv); return 1; }
     if (strcmp(cmd, "uname") == 0) { cmd_uname(argc > 1 && strcmp(argv[1], "-r") == 0); return 1; }
-    if (strcmp(cmd, "ps") == 0) { *exit_code = cmd_ps(); return 1; }
+    if (strcmp(cmd, "ps") == 0) { *exit_code = sh_cmd_ps(argc, argv); return 1; }
     if (strcmp(cmd, "kill") == 0) { *exit_code = cmd_kill(argc, argv); return 1; }
     if (strcmp(cmd, "grep") == 0) { *exit_code = sh_cmd_grep(argc, argv); return 1; }
     if (strcmp(cmd, "head") == 0) { *exit_code = sh_cmd_head(argc, argv); return 1; }

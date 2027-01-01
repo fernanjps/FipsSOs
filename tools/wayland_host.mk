@@ -81,6 +81,18 @@ v1018_host_san:
 		tests/host/test_v1018_manifest.cpp cpp_userland/ui_renderer.cpp -o $(BUILD_DIR)/test_v1018_manifest
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1018_manifest
 
+v1019_host_san:
+	mkdir -p $(BUILD_DIR)
+	rustc --edition=2021 -D warnings --test tests/host/test_v1019_host.rs -o $(BUILD_DIR)/test_v1019_rust
+	$(BUILD_DIR)/test_v1019_rust --test-threads=1
+	$(CC) -std=c11 -D_DEFAULT_SOURCE $(V103_SAN) -Ilibs/libfips_c -Ic_std_userland/sh \
+		tests/host/test_v1019_host.c $(SH_POSIX_SRCS) $(LIBFIPS_C_SRCS) \
+		-ffunction-sections -fdata-sections -Wl,--gc-sections -o $(BUILD_DIR)/test_v1019_c
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1019_c
+	$(CXX) -std=c++20 -DFIPSOS_WL_HOST_TEST $(V103_SAN) -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx \
+		tests/host/test_v1019_host.cpp cpp_userland/ui_shortcuts.cpp cpp_userland/ui_renderer.cpp $(WAYLAND_SRCS) -o $(BUILD_DIR)/test_v1019_cpp
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1019_cpp
+
 v102_host_san:
 	mkdir -p $(BUILD_DIR)
 	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-omit-frame-pointer -I. -c tests/host/test_v102_host.c -o $(BUILD_DIR)/v102_host.o

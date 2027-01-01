@@ -206,9 +206,24 @@ pub(super) fn same_process(seg: &str, slot: u64, pid: u64) -> bool {
     seg == "self" || resolve_visible_pid(seg).is_some_and(|(s, p, _, _)| s == slot && p == pid)
 }
 
+fn slot_state_labels(target_slot: u64) -> (&'static str, char) {
+    use ostd::scheduler::TaskSlotState;
+    match ostd::scheduler::occupied_slots_snapshot()
+        .into_iter()
+        .find(|s| s.slot == target_slot)
+        .map(|s| s.state)
+    {
+        Some(TaskSlotState::Blocked) => ("S (sleeping)", 'S'),
+        Some(TaskSlotState::Zombie) => ("Z (zombie)", 'Z'),
+        Some(TaskSlotState::Exited | TaskSlotState::Free) => ("X (dead)", 'X'),
+        _ => ("R (running)", 'R'),
+    }
+}
+
 pub(super) fn build_pid_status(target_slot: u64, pid: u64, ppid: u64, name: &str) -> String {
     let comm = name.rsplit('/').next().unwrap_or(name);
     let comm = if comm.is_empty() { "fipsos" } else { comm };
+    let (state_str, _) = slot_state_labels(target_slot);
     let cr3s = ostd::scheduler::snapshot_slot_vm_spaces();
     let rss_pages = cr3s
         .get(target_slot as usize)
@@ -222,7 +237,7 @@ pub(super) fn build_pid_status(target_slot: u64, pid: u64, ppid: u64, name: &str
     let (cap_inh, cap_prm, cap_eff, cap_bnd, cap_amb) = crate::seccomp::ns::cap_status_words(target_slot);
     let mut out = String::new();
     let _ = writeln!(out, "Name:\t{}", comm);
-    let _ = writeln!(out, "State:\tR (running)");
+    let _ = writeln!(out, "State:\t{}", state_str);
     let _ = writeln!(out, "Tgid:\t{}", pid);
     let _ = writeln!(out, "Pid:\t{}", pid);
     let _ = writeln!(out, "PPid:\t{}", ppid);
@@ -247,6 +262,7 @@ pub(super) fn build_pid_status(target_slot: u64, pid: u64, ppid: u64, name: &str
 pub(super) fn build_pid_stat(target_slot: u64, pid: u64, ppid: u64, name: &str) -> String {
     let comm = name.rsplit('/').next().unwrap_or(name);
     let comm = if comm.is_empty() { "fipsos" } else { comm };
+    let (_, state_ch) = slot_state_labels(target_slot);
     let cr3s = ostd::scheduler::snapshot_slot_vm_spaces();
     let rss_pages = cr3s
         .get(target_slot as usize)
@@ -254,8 +270,8 @@ pub(super) fn build_pid_stat(target_slot: u64, pid: u64, ppid: u64, name: &str) 
         .map_or(0, |t| ostd::mm::count_user_pages(*t));
     let vsize = rss_pages * 4096;
     format!(
-        "{} ({}) R {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-        pid, comm, ppid, pid, pid, vsize, rss_pages
+        "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+        pid, comm, state_ch, ppid, pid, pid, vsize, rss_pages
     )
 }
 
@@ -422,13 +438,15 @@ pub fn list_proc_directory(phys_path: &str) -> Option<Vec<DirEntryInfo>> {
         push_dir(&mut out, "fipsos", 124);
         push_dir(&mut out, "self", 121);
         let caller_cid = get_process_container_id(ostd::scheduler::active_slot());
+        let mut seen_pids: Vec<u64> = Vec::new();
         for s in ostd::scheduler::occupied_slots_snapshot() {
-            if s.pid == 0 {
+            if s.pid == 0 || seen_pids.contains(&s.pid) {
                 continue;
             }
             if caller_cid != 0 && get_process_container_id(s.slot) != caller_cid {
                 continue;
             }
+            seen_pids.push(s.pid);
             push_dir(&mut out, &format!("{}", s.pid), 1000 + s.pid);
         }
         return Some(out);

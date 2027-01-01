@@ -90,7 +90,7 @@ static int is_zero_or_broadcast(const uint8_t ip[4]) {
 }
 
 static void print_netcfg_usage(void) {
-    printf("Uso: netcfg <status | dhcp | static <ip> <mask> <gw> [dns] | diag [dominio] [puerto] | save>\n");
+    printf("Uso: netcfg <status | dhcp | static <ip> <mask> <gw> [dns] [dns2] | diag [dominio] [puerto] | save>\n");
 }
 
 static void print_netcfg_state(const struct NetCfgIoctl *c) {
@@ -145,13 +145,14 @@ void cmd_netcfg(int argc, char **argv) {
     }
 
     if (strcmp(argv[1], "static") == 0) {
-        if (argc < 5 || argc > 6) {
+        if (argc < 5 || argc > 7) {
             printf("\033[1;31m[netcfg]\033[0m Error: argumentos invalidos.\n");
             print_netcfg_usage();
             return;
         }
-        uint8_t ip[4], mask[4], gw[4], dns[4];
+        uint8_t ip[4], mask[4], gw[4], dns[4], dns2[4];
         memset(dns, 0, sizeof(dns));
+        memset(dns2, 0, sizeof(dns2));
         if (!parse_ipv4_strict(argv[2], ip)
             || !parse_ipv4_strict(argv[3], mask)
             || !parse_ipv4_strict(argv[4], gw)
@@ -161,7 +162,7 @@ void cmd_netcfg(int argc, char **argv) {
             printf("\033[1;31m[netcfg]\033[0m Error: direccion IPv4 o mascara invalida.\n");
             return;
         }
-        if (argc == 6) {
+        if (argc >= 6) {
             if (!parse_ipv4_strict(argv[5], dns) || is_zero_or_broadcast(dns)) {
                 printf("\033[1;31m[netcfg]\033[0m Error: servidor DNS invalido.\n");
                 return;
@@ -169,12 +170,19 @@ void cmd_netcfg(int argc, char **argv) {
         } else {
             memcpy(dns, gw, sizeof(dns));
         }
+        if (argc == 7) {
+            if (!parse_ipv4_strict(argv[6], dns2) || is_zero_or_broadcast(dns2)) {
+                printf("\033[1;31m[netcfg]\033[0m Error: servidor DNS secundario invalido.\n");
+                return;
+            }
+        }
 
         ctl.op = NETCFG_OP_STATIC;
         memcpy(ctl.ip, ip, sizeof(ip));
         memcpy(ctl.netmask, mask, sizeof(mask));
         memcpy(ctl.gateway, gw, sizeof(gw));
         memcpy(ctl.dns, dns, sizeof(dns));
+        memcpy(ctl.dhcp_server, dns2, sizeof(dns2));
 
         if (sh_ctl_ioctl(FIPSOS_IOCTL_NETCFG_CTL, &ctl) < 0) {
             printf("\033[1;31m[netcfg]\033[0m Error: configuracion estatica rechazada por el kernel.\n");

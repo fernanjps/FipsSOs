@@ -10,6 +10,9 @@ fn resolve_cache_identity(file_path: &str) -> Option<(u32, u64, Option<u64>)> {
         return Some((dev_id, inode_id, None));
     }
     if crate::ext2::split_ext2_path(file_path).is_some() && file_path != "/mnt/ext2" {
+        if crate::vfs::network_files::live_ro_container_net_file(file_path).is_some() {
+            return None;
+        }
         if let Ok(st) = crate::ext2::stat_path(file_path) {
             return Some((DEV_EXT2, u64::from(st.ino), Some(0)));
         }

@@ -276,6 +276,9 @@ impl CapabilityVfs {
             return Some(0);
         }
         if crate::ext2::split_ext2_path(&norm).is_some() {
+            if let Some((_, text)) = super::network_files::live_ro_container_net_file(&norm) {
+                return Some(text.len);
+            }
             return crate::ext2::stat_path(&norm).ok().map(|st| st.size as usize);
         }
         if crate::fat32::is_fat32_path(&norm) {
@@ -294,6 +297,9 @@ impl CapabilityVfs {
     pub fn read_all_by_path(&self, path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
         let norm = normalize_path(path);
         if crate::ext2::split_ext2_path(&norm).is_some() && norm != "/mnt/ext2" {
+            if let Some((_, text)) = super::network_files::live_ro_container_net_file(&norm) {
+                return Ok(text.as_bytes().to_vec());
+            }
             let mut data = crate::ext2::read_file_all(&norm)?;
             super::page_cache::overlay_read(&norm, 0, &mut data);
             return Ok(data);

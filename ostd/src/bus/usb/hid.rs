@@ -85,6 +85,15 @@ pub fn decode_hid_boot_keycode_with_locks(modifier: u8, keycode: u8, caps_lock: 
         crate::arch::x86_64::keyboard::push_gui_event(0x90);
         return;
     }
+    if (modifier & 0x88) != 0 && matches!(keycode, 0x3A | 0x3B | 0x3C) {
+        use crate::arch::x86_64::keyboard::{GUI_EV_VOL_DOWN, GUI_EV_VOL_MUTE, GUI_EV_VOL_UP, push_gui_event};
+        push_gui_event(match keycode {
+            0x3A => GUI_EV_VOL_MUTE,
+            0x3B => GUI_EV_VOL_DOWN,
+            _ => GUI_EV_VOL_UP,
+        });
+        return;
+    }
     if has_ctrl && has_shift && (keycode == 0x06 || keycode == 0x19) {
         use crate::arch::x86_64::keyboard::{GUI_EV_CTRL_SHIFT_C, GUI_EV_CTRL_SHIFT_V, push_gui_event};
         push_gui_event(if keycode == 0x06 { GUI_EV_CTRL_SHIFT_C } else { GUI_EV_CTRL_SHIFT_V });
@@ -173,9 +182,9 @@ pub fn handle_hid_kbd_report(
         }
         if now_gui {
             let ev = match k {
-                0x3A => Some(GUI_EV_VOL_MUTE),
-                0x3B => Some(GUI_EV_VOL_DOWN),
-                0x3C => Some(GUI_EV_VOL_UP),
+                0x3A | 0x7F => Some(GUI_EV_VOL_MUTE),
+                0x3B | 0x81 => Some(GUI_EV_VOL_DOWN),
+                0x3C | 0x80 => Some(GUI_EV_VOL_UP),
                 0x04..=0x1D => Some(GUI_EV_SUPER_COMBO_BASE | ((b'a' + (k - 0x04)) as u16)),
                 0x1E..=0x26 => Some(GUI_EV_SUPER_COMBO_BASE | ((b'1' + (k - 0x1E)) as u16)),
                 0x27 => Some(GUI_EV_SUPER_COMBO_BASE | (b'0' as u16)),

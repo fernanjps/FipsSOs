@@ -30,9 +30,10 @@ pub mod udp;
 
 pub use arp_ipv4::*;
 pub use config::{
-    apply_config, apply_static_config, config_epoch, config_snapshot, current_config, current_dns_ipv4,
-    current_gateway_ipv4, current_ipv4, current_netmask_ipv4, next_hop_ipv4,
-    validate_static_config, NetConfig, NetMode,
+    apply_config, apply_static_config, apply_static_config_with_dns2, config_epoch,
+    config_snapshot, current_config, current_dns_ipv4, current_gateway_ipv4, current_ipv4,
+    current_netmask_ipv4, next_hop_ipv4, validate_static_config, validate_static_config_with_dns2,
+    NetConfig, NetMode,
 };
 pub use route::{arp_stats, resolve_next_hop};
 pub use remote_shell::*;

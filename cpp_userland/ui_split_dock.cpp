@@ -499,7 +499,7 @@ bool split_dock_handle_wheel(int mx, int my, int32_t wheel_delta) noexcept {
     if (!pt_in_rect(mx, my, vx, vy, vw, vh)) return false;
     const int step = (wheel_delta > 0) ? 5 : -5;
     if (audio_ctl_step_volume(step)) {
-        repaint_and_flip(Rect{12, g_ui.taskbar_y, (g_ui.screen_w / 2) - 24, g_ui.taskbar_h});
+        repaint_and_flip(Rect{0, g_ui.taskbar_y, g_ui.screen_w, g_ui.taskbar_h});
     }
     return true;
 }

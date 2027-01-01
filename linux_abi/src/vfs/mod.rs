@@ -36,6 +36,7 @@ pub mod mount;
 mod mount_pseudo;
 mod mount_storage;
 mod network_files;
+pub(crate) mod network_overlay;
 mod node;
 pub mod ops_io;
 pub mod ops_open;
@@ -63,7 +64,9 @@ pub use devfs_sysfs::*;
 pub use dir::*;
 pub use fb_dev::{FBIOGET_FSCREENINFO, FB_IOCTL_MAP_BACKBUF};
 pub use fd_table::*;
-pub use network_files::{sync_ext2_container_resolv_conf, sync_single_ext2_container_resolv};
+pub use network_files::{
+    live_ro_container_net_file, sync_ext2_container_resolv_conf, sync_single_ext2_container_resolv,
+};
 pub use pipe::*;
 pub use telemetry::*;
 

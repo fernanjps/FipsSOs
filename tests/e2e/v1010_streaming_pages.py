@@ -3,7 +3,7 @@
 
 def make_tab1_html(port_b: int, port_c: int) -> bytes:
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.18.1 Tab1</title>"
+        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.19.0 Tab1</title>"
         "<style>"
         "html,body{margin:0;padding:0;width:100%;height:100vh;background:#00cc66;font-family:'DejaVu Sans',sans-serif;}"
         "#hdr{background:#ff9900;color:#000;padding:10px;font-size:20px;font-weight:bold;text-align:center;}"
@@ -11,7 +11,7 @@ def make_tab1_html(port_b: int, port_c: int) -> bytes:
         "video{display:block;margin:6px auto;width:320px;height:240px;background:#111;}"
         "iframe{display:block;margin:4px auto;width:320px;height:48px;border:1px solid #004422;}"
         "</style></head><body>"
-        "<div id='hdr'>FipSOs v10.18.1 H.264 + 44.1kHz/48kHz Dual Audio + WASM</div>"
+        "<div id='hdr'>FipSOs v10.19.0 H.264 + 44.1kHz/48kHz Dual Audio + WASM</div>"
         "<div id='status'>INIT</div>"
         "<video id='vid' preload='auto' playsinline></video>"
         "<div id='frameHost'></div>"
@@ -139,7 +139,7 @@ def make_tab1_html(port_b: int, port_c: int) -> bytes:
 def make_tab2_html(port_a: int, port_b: int, port_c: int, avc1_codec: str, frag_count: int) -> bytes:
     mime = f'video/mp4; codecs="{avc1_codec}, mp4a.40.2"'
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.18.1 Tab2 fMP4 MSE</title>"
+        "<!doctype html><html><head><meta charset='utf-8'><title>FipSOs v10.19.0 Tab2 fMP4 MSE</title>"
         "<style>html,body{margin:0;width:100%;height:100vh;background:#102030;color:#fff;font-family:'DejaVu Sans',sans-serif;text-align:center;}"
         "video{display:block;margin:12px auto;width:320px;height:240px;background:#000;}</style></head><body>"
         "<h3>Tab 2: Concurrent Unmuted 48kHz fMP4/MSE H.264 Main + 660Hz AAC</h3>"

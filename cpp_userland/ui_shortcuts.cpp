@@ -154,7 +154,8 @@ bool dispatch_window_shortcut(uint32_t event) noexcept {
         if (event == GUI_EV_VOL_MUTE)      audio_ctl_toggle_mute();
         else if (event == GUI_EV_VOL_DOWN) audio_ctl_step_volume(-5);
         else                               audio_ctl_step_volume(5);
-        mark_dirty(Rect{12, g_ui.taskbar_y, (g_ui.screen_w / 2) - 24, g_ui.taskbar_h});
+        if (g_ui.tray_open) g_ui.dirty.mark_full();
+        else                mark_dirty(Rect{0, g_ui.taskbar_y, g_ui.screen_w, g_ui.taskbar_h});
         return true;
     }
     const bool super = (event & 0xff00U) == GUI_EV_SUPER_COMBO_BASE;
