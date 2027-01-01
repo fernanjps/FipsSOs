@@ -139,16 +139,21 @@ static int build_replacement(
 
     if (user_quote && memchr(raw, user_quote, rlen)) return 0;
     int wrap = !user_quote && strcspn(raw, " \t'\"|>&") < rlen;
+    if (strpbrk(raw, "$\\;#<") && user_quote != '\'') {
+        if (user_quote || strchr(raw, '\'')) return 0;
+        wrap = 1;
+        user_quote = '\'';
+    }
     if (wrap && memchr(raw, '"', rlen)) return 0;
     int close_quote = wrap && is_final && (rlen == 0 || raw[rlen - 1] != '/');
     size_t need = rlen + (size_t)wrap + (size_t)close_quote;
     if (need >= cap) return 0;
 
     size_t pos = 0;
-    if (wrap) out[pos++] = '"';
+    if (wrap) out[pos++] = user_quote ? user_quote : '"';
     memcpy(out + pos, raw, rlen);
     pos += rlen;
-    if (close_quote) out[pos++] = '"';
+    if (close_quote) out[pos++] = user_quote ? user_quote : '"';
     out[pos] = 0;
     return 1;
 }
@@ -173,8 +178,8 @@ static int apply_span(char *buf, size_t cap, size_t start, size_t end, const cha
  *     * Subsequent Tabs: rotate inline through matches (m[0] -> m[1] -> ... -> m[0]) leaving
  *       cursor at end of the candidate ready for Enter. */
 int shell_complete_cycle(char *buf, size_t cap, size_t *cursor, struct tab_cycle *cycle) {
-    size_t end = *cursor;
-    if (!buf || !cursor || end >= cap || end >= CMD_HISTORY_LINE_LEN || end > strlen(buf)) {
+    size_t end = cursor ? *cursor : 0;
+    if (!buf || !cursor || end >= cap || end >= CMD_HISTORY_LINE_LEN || !memchr(buf, 0, cap) || end > strlen(buf)) {
         tab_cycle_reset(cycle);
         return 0;
     }

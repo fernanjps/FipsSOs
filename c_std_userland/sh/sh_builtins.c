@@ -127,20 +127,13 @@ static int cmd_ls(const char* path) {
 }
 
 static int cmd_cat(int argc, char** argv) {
-    if (argc < 2) {
-        char buf[512];
-        size_t n;
-        clearerr(stdin);
-        while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {
-            fwrite(buf, 1, n, stdout);
-        }
-        clearerr(stdin);
-        return 0;
-    }
+    char *from_stdin[] = {"cat", "-", NULL};
+    if (argc < 2) { argc = 2; argv = from_stdin; }
     int rc = 0;
     for (int i = 1; i < argc; i++) {
         const char* path = argv[i];
         int use_stdin = (strcmp(path, "-") == 0);
+        if (use_stdin) clearerr(stdin);
         FILE* fp = use_stdin ? stdin : fopen(path, "r");
         if (!fp) {
             fprintf(stderr, "cat: '%s': No existe el archivo o error de lectura\n", path);
@@ -150,8 +143,9 @@ static int cmd_cat(int argc, char** argv) {
         char buf[512];
         size_t n;
         while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
-            fwrite(buf, 1, n, stdout);
+            if (fwrite(buf, 1, n, stdout) != n) { rc = 1; break; }
         }
+        if (ferror(fp)) rc = 1;
         if (!use_stdin) fclose(fp);
         else clearerr(stdin);
     }
@@ -379,20 +373,16 @@ static void cmd_sync(void) {
     }
 }
 
-static void cmd_ringtest(void) {
-    printf("[ringtest] Abriendo canal IPC Zero-Syscall (/dev/shm/io_ring)...\n");
-    int fd = open("/dev/shm/io_ring", O_RDWR);
-    if (fd < 0) fd = open("/dev/ipc/ring0", O_RDWR);
-    if (fd < 0) { perror("[ringtest] open"); return; }
-
+static int run_ringtest(int fd) {
     void* mem = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (mem == MAP_FAILED) { perror("[ringtest] mmap"); close(fd); return; }
+    close(fd);
+    if (mem == MAP_FAILED) { perror("[ringtest] mmap"); return 1; }
 
     volatile struct VmoRingHeader* hdr = (volatile struct VmoRingHeader*)mem;
     if (hdr->magic != VMO_RING_MAGIC) {
         fprintf(stderr, "[ringtest] Error: Magic invalido (0x%08X)\n", hdr->magic);
-        close(fd);
-        return;
+        munmap(mem, 65536);
+        return 1;
     }
 
     volatile struct VmoSqEntry* sqes = (volatile struct VmoSqEntry*)((char*)mem + 64);
@@ -436,7 +426,15 @@ static void cmd_ringtest(void) {
     if (completed == 3) {
         printf("\033[1;32m[ringtest] Exito: 3 transacciones Zero-Syscall completadas!\033[0m\n");
     }
-    close(fd);
+    return munmap(mem, 65536) != 0 || completed != 3;
+}
+
+static int cmd_ringtest(void) {
+    printf("[ringtest] Abriendo canal IPC Zero-Syscall (/dev/shm/io_ring)...\n");
+    int fd = open("/dev/shm/io_ring", O_RDWR);
+    if (fd < 0) fd = open("/dev/ipc/ring0", O_RDWR);
+    if (fd < 0) { perror("[ringtest] open"); return 1; }
+    return run_ringtest(fd);
 }
 
 static void cmd_pkg(int argc, char** argv) {
@@ -452,11 +450,12 @@ static void cmd_pkg(int argc, char** argv) {
     char path[256] = "";
     const char* p = (strncmp(raw_url, "http://", 7) == 0) ? raw_url + 7 : raw_url;
     const char* slash = strchr(p, '/');
+    if (strpbrk(p, "\r\n") || strlen(slash ? slash : p) >= sizeof(path) - 1) return;
     if (slash) {
         snprintf(path, sizeof(path), "%s", slash);
         char host_port[128];
         size_t hlen = slash - p;
-        if (hlen >= sizeof(host_port)) hlen = sizeof(host_port) - 1;
+        if (hlen >= sizeof(host_port)) return;
         strncpy(host_port, p, hlen);
         host_port[hlen] = '\0';
         char* colon = strchr(host_port, ':');
@@ -473,7 +472,7 @@ static void cmd_pkg(int argc, char** argv) {
     mkdir("/disk", 0755);
     mkdir("/disk/bin", 0755);
     char dest_path[256];
-    snprintf(dest_path, sizeof(dest_path), "/disk/bin/%s", filename);
+    if ((size_t)snprintf(dest_path, sizeof(dest_path), "/disk/bin/%s", filename) >= sizeof(dest_path)) return;
 
     printf("\033[1;36m[pkg]\033[0m Conectando a %s:%d para \"%s\"...\n", host, port, path);
     int sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -495,19 +494,23 @@ static void cmd_pkg(int argc, char** argv) {
     send(sock, req, strlen(req), 0);
 
     char recv_buf[4096];
-    ssize_t n = recv(sock, recv_buf, sizeof(recv_buf), 0);
-    if (n <= 0) { close(sock); return; }
-
-    char* header_end = strstr(recv_buf, "\r\n\r\n");
-    header_end = header_end ? header_end + 4 : recv_buf;
+    size_t used = 0, body = 0;
+    ssize_t n;
+    while (!body && used < sizeof(recv_buf)) {
+        n = recv(sock, recv_buf+used, sizeof(recv_buf)-used, 0);
+        if (n <= 0) { close(sock); return; }
+        used += (size_t)n;
+        body = sh_http_body_offset(recv_buf, used);
+    }
+    if (!body) { close(sock); return; }
 
     int dest_fd = open(dest_path, O_CREAT | O_WRONLY | O_TRUNC, 0755);
     if (dest_fd < 0) { perror("[pkg] open"); close(sock); return; }
 
-    size_t first_len = n - (header_end - recv_buf);
+    size_t first_len = used - body;
     size_t total = 0;
     if (first_len > 0) {
-        ssize_t w = write(dest_fd, header_end, first_len);
+        ssize_t w = write(dest_fd, recv_buf + body, first_len);
         if (w > 0) total += (size_t)w;
     }
     while ((n = recv(sock, recv_buf, sizeof(recv_buf), 0)) > 0) {
@@ -570,7 +573,7 @@ int handle_builtin(int argc, char** argv, int* exit_code) {
     if (strcmp(cmd, "sync") == 0 || strcmp(cmd, "disk") == 0) { cmd_sync(); return 1; }
     if (strcmp(cmd, "pkg") == 0) { cmd_pkg(argc, argv); return 1; }
     if (strcmp(cmd, "lsblk") == 0) { char* a[] = { "cat", "/proc/partitions", NULL }; *exit_code = cmd_cat(2, a); return 1; }
-    if (strcmp(cmd, "ringtest") == 0) { cmd_ringtest(); return 1; }
+    if (strcmp(cmd, "ringtest") == 0) { *exit_code = cmd_ringtest(); return 1; }
     if (strcmp(cmd, "clear") == 0) { printf("\033[2J\033[H"); return 1; }
     if (strcmp(cmd, "poweroff") == 0 || strcmp(cmd, "shutdown") == 0 || strcmp(cmd, "reboot") == 0) {
         const int restarting = cmd[0] == 'r';

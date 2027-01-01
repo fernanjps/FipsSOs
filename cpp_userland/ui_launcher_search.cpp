@@ -100,16 +100,6 @@ void log_filter_trace(int match_count) noexcept {
     fipsos::sys_write(fipsos::FD_STDOUT, msg, p);
 }
 
-bool is_pkg_app_path(const char* p) noexcept {
-    constexpr const char kUsb[] = "/mnt/usb0/fips_apps/";
-    constexpr const char kRam[] = "/tmp/fips_apps/";
-    size_t i = 0;
-    for (; kUsb[i] != '\0' && p[i] == kUsb[i]; ++i) {}
-    if (kUsb[i] == '\0') return true;
-    for (i = 0; kRam[i] != '\0' && p[i] == kRam[i]; ++i) {}
-    return kRam[i] == '\0';
-}
-
 void launch_app_entry(int app_idx) noexcept {
     if (app_idx < 0 || app_idx >= app_manifest_count()) return;
     g_ui.start_open = false;
@@ -250,7 +240,7 @@ void launcher_draw() noexcept {
     }
 
     fill_rect(sx + 16, sy + sh - 48, sw - 32, 1, t.divider);
-    draw_text("FipSOs v10.18.0", sx + 18, sy + sh - 30, t.accent_text);
+    draw_text("FipSOs v10.18.1", sx + 18, sy + sh - 30, t.accent_text);
     if (n > kMaxShowItems) {
         const int py = sy + sh - 39;
         const bool hover_prev = pt_in_rect(g_ui.mouse_x, g_ui.mouse_y, sx + 146, py, 34, 27);

@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.0 - ASan / UBSan Host Unit Test Suite (tests/host/test_v1018_host.c)
+ * FipSOs v10.18.1 - ASan / UBSan Host Unit Test Suite (tests/host/test_v1018_host.c)
  * Covers:
  *  1. fips_pkg: APKINDEX stanza parsing, dependency provider lookup, Live-RO guards,
  *     multi-member gzip+tar .apk SHA-256 verification (accept valid / reject tampered),
@@ -303,6 +303,10 @@ static void test_fips_pkg_apk_security_and_lifecycle(const char *tmp) {
         { "usr/bin/../../outside", '0', NULL },
         { "usr/bin/bad_sym", '2', "../../../etc/passwd" },
         { "usr/bin/abs_sym", '2', "/bin/sh" },
+        { "usr/bin/unsafe", '1', "../outside" },
+        { "usr/bin/unsafe", '1', "/etc/passwd" },
+        { "db/installed.idx", '0', NULL },
+        { "APPS.CONF", '0', NULL },
         { "usr/bin/devnode", '3', NULL },
     };
     for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
@@ -325,31 +329,12 @@ static void test_fips_pkg_apk_security_and_lifecycle(const char *tmp) {
     }
 }
 
+/* Exercise production cat/echo and the mmap lifecycle without a guest device. */
+#include "c_std_userland/sh/sh_builtins.c"
+
 static int host_test_builtins(int argc, char **argv, int *exit_code) {
-    *exit_code = 0;
-    if (strcmp(argv[0], "echo") == 0) {
-        int no_nl = (argc > 1 && strcmp(argv[1], "-n") == 0);
-        for (int i = no_nl ? 2 : 1; i < argc; i++) printf("%s%s", argv[i], (i + 1 < argc) ? " " : "");
-        if (!no_nl) putchar('\n');
-        return 1;
-    }
-    if (strcmp(argv[0], "cat") == 0) {
-        if (argc < 2) {
-            char b[256]; size_t n;
-            clearerr(stdin);
-            while ((n = fread(b, 1, sizeof(b), stdin)) > 0) fwrite(b, 1, n, stdout);
-            clearerr(stdin);
-            return 1;
-        }
-        for (int i = 1; i < argc; i++) {
-            FILE *fp = fopen(argv[i], "r");
-            if (!fp) { fprintf(stderr, "cat: %s: missing\n", argv[i]); *exit_code = 1; continue; }
-            char b[256]; size_t n;
-            while ((n = fread(b, 1, sizeof(b), fp)) > 0) fwrite(b, 1, n, stdout);
-            fclose(fp);
-        }
-        return 1;
-    }
+    if (!strcmp(argv[0], "echo")) { *exit_code = cmd_echo(argc, argv); return 1; }
+    if (!strcmp(argv[0], "cat")) { *exit_code = cmd_cat(argc, argv); return 1; }
     if (strcmp(argv[0], "true") == 0) { *exit_code = 0; return 1; }
     if (strcmp(argv[0], "false") == 0) { *exit_code = 1; return 1; }
     if (strcmp(argv[0], "grep") == 0) { *exit_code = sh_cmd_grep(argc, argv); return 1; }
@@ -427,7 +412,7 @@ static void test_shell_pipelines_and_posix_cmds(const char *tmp) {
     snprintf(cmd, sizeof(cmd), "cat %s/nope_xyz 2> %s", tmp, f_err);
     assert(sh_exec_line(cmd) == 1);
     read_text_file(f_err, out, sizeof(out));
-    assert(strstr(out, "missing") != NULL);
+    assert(strstr(out, "nope_xyz") != NULL);
 
     /* 5. export / $VAR / single-quote literal / unset / chmod / wc -lwc */
     snprintf(cmd, sizeof(cmd), "export FIPS_V1018=ok_env && echo $FIPS_V1018 '$FIPS_V1018' > %s && unset FIPS_V1018", f_out);
@@ -451,18 +436,25 @@ static void test_shell_pipelines_and_posix_cmds(const char *tmp) {
     assert(fd_after == fd_base && close(fd_after) == 0);
 }
 
+#include "test_v1018_limits.h"
+
 int main(void) {
+    setvbuf(stdin, NULL, _IONBF, 0);
     char tmp[] = "/tmp/fips_v1018_host.XXXXXX";
     assert(mkdtemp(tmp) != NULL);
 
     test_fips_pkg_index_and_ro(tmp);
     test_fips_pkg_apk_security_and_lifecycle(tmp);
     test_shell_pipelines_and_posix_cmds(tmp);
+    test_archive_limits(tmp);
+    test_index_transactions(tmp);
+    test_run_limits(tmp);
+    test_shell_limits(tmp);
 
     char rm_cmd[256];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", tmp);
     assert(system(rm_cmd) == 0);
 
-    puts("[PASS] v10.18.0 host ASan/UBSan: fips_pkg (APKINDEX, deps, SHA-256, traversal/symlink reject, install/remove) + POSIX shell (pipes, redirs, &&/||/$?, grep/head/tail/wc/find/sort/cut/chmod/env)");
+    puts("[PASS] v10.18.1 host ASan/UBSan: fips_pkg (APKINDEX, deps, SHA-256, traversal/symlink reject, install/remove) + POSIX shell (pipes, redirs, &&/||/$?, grep/head/tail/wc/find/sort/cut/chmod/env)");
     return 0;
 }

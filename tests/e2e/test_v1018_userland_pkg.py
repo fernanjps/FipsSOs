@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.18.0 End-to-End POSIX Shell & /bin/fips_pkg Ecosystem Suite
+FipSOs v10.18.1 End-to-End POSIX Shell & /bin/fips_pkg Ecosystem Suite
 (QEMU SMP -smp 4, PROFILE=release, Live RO + USB FAT32 RW, 2 sequential boots):
   - Boot 1:
     1. Verifies new POSIX shell pipelines, redirections, conditionals, and commands:
@@ -38,7 +38,7 @@ from test_v106_baremetal_readiness import digest, no_internal_writes
 from test_v1013_daily_firefox import create_fat32_usb_128m
 from v1018_pkg_fixtures import build_apk_repo, start_repo_server
 
-EXPECTED_VERSION = "10.18.0-FipSOs"
+EXPECTED_VERSION = "10.18.1-FipSOs"
 
 
 def launch_live_usb_qemu(iso: str, usb_img: str, sata_img: str, nvme_img: str,
@@ -246,8 +246,13 @@ def run_boot2(iso: str, usb_img: str, sata_img: str, nvme_img: str, repo_url: st
         assert "FIPS_HELLO_CLI_OK arg=ram_ok dep=FIPS_DEP_DATA_1018" in eph_run, eph_run
         cli("fips_pkg remove --ephemeral fips-hello", "Eliminado 'fips-hello'")
         cli("fips_pkg remove --ephemeral fips-data", "Eliminado 'fips-data'")
-        cli("rm /tmp/fips_apps/db/APKINDEX && rm /tmp/fips_apps/db/repo.url && rm /tmp/fips_apps/db/installed.idx && rm /tmp/fips_apps/apps.conf")
-        cli("rmdir /tmp/fips_apps/db/files; rmdir /tmp/fips_apps/db; rmdir /tmp/fips_apps/usr/bin; rmdir /tmp/fips_apps/usr/lib; rmdir /tmp/fips_apps/usr; rmdir /tmp/fips_apps")
+        # A wrapped input line redraws the prompt before the command runs.
+        # Keep each cleanup command short and verify its own completion.
+        for name in ("db/APKINDEX", "db/repo.url", "db/installed.idx", "apps.conf"):
+            cli(f"rm /tmp/fips_apps/{name}", "eliminado correctamente")
+        # remove already prunes the empty usr/bin after removing fips_hello.
+        for suffix in ("/db/files", "/db", "/usr/lib", "/usr", ""):
+            cli(f"rmdir /tmp/fips_apps{suffix}", "eliminado correctamente")
         print("[PASS] Boot 2: --ephemeral install/list/run/remove in RAM verified")
 
         cli("sync")
@@ -265,7 +270,7 @@ def run_boot2(iso: str, usb_img: str, sata_img: str, nvme_img: str, repo_url: st
 
 
 def main() -> int:
-    print("=== FipSOs v10.18.0 Userland Shell & /bin/fips_pkg E2E Suite (Live RO + USB RW + SMP 4) ===")
+    print("=== FipSOs v10.18.1 Userland Shell & /bin/fips_pkg E2E Suite (Live RO + USB RW + SMP 4) ===")
     iso = os.environ.get("FIPSOS_LIVE_ISO", base.ISO_PATH)
     assert os.path.isfile(iso), f"Missing Live ISO: {iso}"
     assert os.path.isfile(ff.NVME_IMG), f"Missing NVMe disk: {ff.NVME_IMG}"
@@ -296,7 +301,7 @@ def main() -> int:
         finally:
             srv.shutdown()
 
-    print("=== ALL FipSOs v10.18.0 USERLAND SHELL & FIPS_PKG E2E TESTS PASSED ===")
+    print("=== ALL FipSOs v10.18.1 USERLAND SHELL & FIPS_PKG E2E TESTS PASSED ===")
     return 0
 
 

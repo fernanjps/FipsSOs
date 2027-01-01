@@ -56,6 +56,7 @@ static void init_default_env(void) {
 }
 
 int main(int argc, char** argv) {
+    setvbuf(stdin, NULL, _IONBF, 0); /* Redirected head must not retain bytes from the old fd. */
     init_default_env();
     sh_set_builtin_handler(handle_builtin);
 
@@ -75,7 +76,7 @@ int main(int argc, char** argv) {
     if (pty_mode) {
         signal(SIGINT, sh_on_sigint);
         signal(SIGWINCH, sh_on_sigwinch);
-        printf("FipSOs v10.18.0 PTY Terminal Ready\n");
+        printf("FipSOs v10.18.1 PTY Terminal Ready\n");
         fflush(stdout);
     } else {
         if (argc == 2 && strcmp(argv[1], "--boot-desktop") == 0) {

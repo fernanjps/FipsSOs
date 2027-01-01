@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.0 - fips_pkg_verify.c
+ * FipSOs v10.18.1 - fips_pkg_verify.c
  * Gzip member inflater (CRC32 + ISIZE verified) and .apk digest verifier
  * supporting SHA-256 (sha256:<hex>, 64-hex, Q2<b64>) and Alpine v2 Q1<b64>.
  */
@@ -97,6 +97,9 @@ static int b64_decode(const char *src, uint8_t *dst, size_t cap, size_t *out_len
         int c = (src[i + 2] == '=') ? -2 : b64_val(src[i + 2]);
         int d = (src[i + 3] == '=') ? -2 : b64_val(src[i + 3]);
         if (a < 0 || b < 0 || c == -1 || d == -1) return -1;
+        if ((c == -2 || d == -2) && i + 4 != slen) return -1;
+        if (c == -2 && (d != -2 || (b & 15))) return -1;
+        if (c >= 0 && d == -2 && (c & 3)) return -1;
         if (pos >= cap) return -1;
         dst[pos++] = (uint8_t)((a << 2) | (b >> 4));
         if (c != -2) {
@@ -141,7 +144,11 @@ static void sha256_hex(const uint8_t d[32], char hex[65]) {
 int fips_pkg_inflate_gzip_member(const uint8_t *src, size_t src_len,
                                  uint8_t **out_buf, size_t *out_len,
                                  size_t *consumed, size_t max_out) {
-    if (src_len < 18U || src[0] != 0x1FU || src[1] != 0x8BU || src[2] != 8U) {
+    if (!out_buf || !out_len || !consumed) return FIPS_PKG_ERR_ARG;
+    *out_buf = NULL;
+    *out_len = *consumed = 0;
+    if (max_out > FIPS_PKG_MAX_MEMBER_BYTES) max_out = FIPS_PKG_MAX_MEMBER_BYTES;
+    if (!src || !max_out || src_len < 18U || src[0] != 0x1FU || src[1] != 0x8BU || src[2] != 8U) {
         return FIPS_PKG_ERR_FORMAT;
     }
     uint8_t flg = src[3];
@@ -179,8 +186,12 @@ int fips_pkg_inflate_gzip_member(const uint8_t *src, size_t src_len,
             free(buf);
             return FIPS_PKG_ERR_FORMAT;
         }
+        if (!def_used || def_used > trailer - pos || dec_len > cap ||
+            (dec_len > 65536 && (dec_len - 1) / 512 >= def_used)) {
+            free(buf);
+            return FIPS_PKG_ERR_FORMAT;
+        }
         size_t tr = pos + def_used;
-        if (tr + 8U > src_len) { free(buf); return FIPS_PKG_ERR_FORMAT; }
         if (crc32_calc(buf, dec_len) != le32(src + tr) ||
             (uint32_t)(dec_len & 0xFFFFFFFFU) != le32(src + tr + 4U)) {
             free(buf);
@@ -193,13 +204,43 @@ int fips_pkg_inflate_gzip_member(const uint8_t *src, size_t src_len,
     }
 }
 
+/* A Q1 authenticates the compressed control member. Its .PKGINFO must bind
+   the entire following compressed data stream, including any trailing bytes. */
+static int control_hash(const uint8_t *tar, size_t len, uint8_t hash[32]) {
+    size_t off = 0;
+    int rc, found = 0;
+    fips_tar_entry_t e;
+    while ((rc = fips_tar_next(tar, len, &off, &e)) > 0) {
+        if (e.type != '0') return -1;
+        if (strcmp(e.path, ".PKGINFO")) {
+            if (strncmp(e.path, ".pre-", 5) && strncmp(e.path, ".post-", 6) &&
+                strcmp(e.path, ".trigger")) return -1;
+            continue;
+        }
+        if (found || memchr(e.data, 0, e.size)) return -1;
+        for (size_t i = 0; i < e.size;) {
+            const uint8_t *nl = memchr(e.data+i, '\n', e.size-i);
+            size_t end = nl ? (size_t)(nl-e.data) : e.size;
+            if (end-i >= 11 && !memcmp(e.data+i, "datahash = ", 11)) {
+                if (found || end-i != 75) return -1;
+                char hex[65] = {0};
+                memcpy(hex, e.data+i+11, 64);
+                if (hex_decode_32(hex, hash)) return -1;
+                found = 1;
+            }
+            i = end + 1;
+        }
+    }
+    return !rc && found ? 0 : -1;
+}
+
 int fips_pkg_verify_apk_digest(const uint8_t *apk, size_t apk_len,
                                const char *expected_checksum, uint64_t expected_size,
                                char out_sha256_hex[65]) {
-    if (!apk || apk_len < 18U || !expected_checksum || !*expected_checksum) {
+    if (!apk || !out_sha256_hex || apk_len > FIPS_PKG_MAX_APK_BYTES || apk_len < 18U || !expected_checksum || !*expected_checksum) {
         return FIPS_PKG_ERR_DIGEST;
     }
-    if (expected_size > 0 && apk_len != (size_t)expected_size) {
+    if (expected_size > 0 && apk_len != expected_size) {
         return FIPS_PKG_ERR_DIGEST;
     }
     uint8_t full_sha[32];
@@ -228,19 +269,30 @@ int fips_pkg_verify_apk_digest(const uint8_t *apk, size_t apk_len,
             return FIPS_PKG_ERR_DIGEST;
         }
         size_t off = 0;
-        while (off < apk_len) {
+        for (int i = 0; i < 2 && off < apk_len; ++i) {
             uint8_t *dec = NULL;
             size_t dlen = 0, used = 0;
             if (fips_pkg_inflate_gzip_member(apk + off, apk_len - off, &dec, &dlen, &used,
                                              FIPS_PKG_MAX_MEMBER_BYTES) != FIPS_PKG_OK) {
                 return FIPS_PKG_ERR_DIGEST;
             }
-            int is_sig = (dlen >= 512U && strncmp((const char *)dec, ".SIGN.", 6) == 0);
-            free(dec);
-            if (!is_sig) {
-                uint8_t got[20];
+            if (!i && dlen >= 512 && !memcmp(dec, ".SIGN.", 6)) {
+                size_t pos = 0;
+                fips_tar_entry_t e;
+                int more;
+                while ((more = fips_tar_next(dec, dlen, &pos, &e)) > 0)
+                    if (e.type != '0' || strncmp(e.path, ".SIGN.", 6)) { more = -1; break; }
+                free(dec);
+                if (more) return FIPS_PKG_ERR_DIGEST;
+            } else {
+                uint8_t got[20], want_data[32], got_data[32];
                 sha1_calc(apk + off, used, got);
-                return fips_ct_memcmp(got, exp, 20) == 0 ? FIPS_PKG_OK : FIPS_PKG_ERR_DIGEST;
+                int bad = fips_ct_memcmp(got, exp, 20) || control_hash(dec, dlen, want_data);
+                free(dec);
+                off += used;
+                if (bad || off >= apk_len) return FIPS_PKG_ERR_DIGEST;
+                fips_sha256(apk + off, apk_len - off, got_data);
+                return fips_ct_memcmp(got_data, want_data, 32) ? FIPS_PKG_ERR_DIGEST : 0;
             }
             off += used;
         }

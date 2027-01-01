@@ -69,14 +69,17 @@ v103_host_san:
 	build/test_v1032_host
 
 SH_POSIX_SRCS := c_std_userland/sh/sh_exec.c c_std_userland/sh/sh_text_cmds.c c_std_userland/sh/sh_filter_cmds.c c_std_userland/sh/sh_sys_cmds.c
-FIPS_PKG_SRCS := c_std_userland/fips_pkg/fips_pkg_store.c c_std_userland/fips_pkg/fips_pkg_verify.c c_std_userland/fips_pkg/fips_pkg_tar.c c_std_userland/fips_pkg/fips_pkg_index.c c_std_userland/fips_pkg/fips_pkg_run.c
+FIPS_PKG_SRCS := c_std_userland/fips_pkg/fips_pkg_txn.c c_std_userland/fips_pkg/fips_pkg_archive.c c_std_userland/fips_pkg/fips_pkg_store.c c_std_userland/fips_pkg/fips_pkg_verify.c c_std_userland/fips_pkg/fips_pkg_tar.c c_std_userland/fips_pkg/fips_pkg_index.c c_std_userland/fips_pkg/fips_pkg_run.c
 
 v1018_host_san:
 	mkdir -p $(BUILD_DIR)
 	$(CC) -std=c11 -D_DEFAULT_SOURCE $(V103_SAN) -Ilibs/libfips_c -Ilibs/libfips_net -Ilibs/libfips_tls -Ilibs/libfips_gfx -Ic_std_userland/fips_pkg -Ic_std_userland/sh \
 		tests/host/test_v1018_host.c $(FIPS_PKG_SRCS) $(SH_POSIX_SRCS) $(LIBFIPS_C_SRCS) $(LIBFIPS_NET_SRCS) $(TLS13_SRCS) libs/libfips_gfx/fips_inflate.c \
-		-o $(BUILD_DIR)/test_v1018_host
+		-ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=fork,--wrap=pipe,--wrap=write,--wrap=fips_http_stream,--wrap=rename -o $(BUILD_DIR)/test_v1018_host
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1018_host
+	$(CXX) -std=c++20 $(V103_SAN) -ffunction-sections -fdata-sections -Wl,--gc-sections -Ilibs/libfipsos -Ilibs/libfips_gfx \
+		tests/host/test_v1018_manifest.cpp cpp_userland/ui_renderer.cpp -o $(BUILD_DIR)/test_v1018_manifest
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 $(BUILD_DIR)/test_v1018_manifest
 
 v102_host_san:
 	mkdir -p $(BUILD_DIR)

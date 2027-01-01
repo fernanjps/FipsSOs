@@ -1,6 +1,16 @@
 #ifndef FIPSOS_SH_BUILTINS_H
 #define FIPSOS_SH_BUILTINS_H
 
+#include <stddef.h>
+#include <string.h>
+
+/* recv() supplies a byte count, and may split the delimiter between reads. */
+static inline size_t sh_http_body_offset(const char *data, size_t length) {
+    for (size_t i = 4; i <= length; ++i)
+        if (memcmp(data + i - 4, "\r\n\r\n", 4) == 0) return i;
+    return 0;
+}
+
 int handle_builtin(int argc, char** argv, int* exit_code);
 void cmd_help(void);
 void print_banner(void);

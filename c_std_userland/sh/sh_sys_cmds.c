@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.0 - sh_sys_cmds.c
+ * FipSOs v10.18.1 - sh_sys_cmds.c
  * POSIX filesystem, process & environment utilities:
  * find (-name, -type), env, export, unset, which, df, free, chmod.
  */
@@ -73,11 +73,11 @@ static const char *path_basename(const char *path) {
     return slash + 1;
 }
 
-static void find_walk(const char *path, const char *name_pat, char type_filter, int depth) {
+static int find_walk(const char *path, const char *name_pat, char type_filter, int depth) {
     struct stat st;
     if (lstat(path, &st) != 0) {
         fprintf(stderr, "find: '%s': %s\n", path, strerror(errno));
-        return;
+        return 1;
     }
     int type_ok = 1;
     if (type_filter == 'f') type_ok = S_ISREG(st.st_mode);
@@ -89,22 +89,31 @@ static void find_walk(const char *path, const char *name_pat, char type_filter, 
         printf("%s\n", path);
     }
 
-    if (!S_ISDIR(st.st_mode) || depth >= FIND_MAX_DEPTH) return;
+    if (!S_ISDIR(st.st_mode)) return 0;
+    if (depth >= FIND_MAX_DEPTH) {
+        fprintf(stderr, "find: limite de profundidad en '%s'\n", path);
+        return 1;
+    }
 
     DIR *d = opendir(path);
-    if (!d) return;
+    if (!d) { perror(path); return 1; }
+    int rc = 0;
     struct dirent *ent;
     size_t plen = strlen(path);
     int trailing_slash = (plen > 0 && path[plen - 1] == '/');
-    while ((ent = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(d);
+        if (!ent) { if (errno) rc = 1; break; }
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         char child[512];
         int n = snprintf(child, sizeof(child), "%s%s%s",
                          path, trailing_slash ? "" : "/", ent->d_name);
-        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
-        find_walk(child, name_pat, type_filter, depth + 1);
+        if (n <= 0 || (size_t)n >= sizeof(child)) { rc = 1; continue; }
+        rc |= find_walk(child, name_pat, type_filter, depth + 1);
     }
-    closedir(d);
+    if (closedir(d)) rc = 1;
+    return rc;
 }
 
 int sh_cmd_find(int argc, char **argv) {
@@ -115,7 +124,8 @@ int sh_cmd_find(int argc, char **argv) {
 
     int i = 1;
     while (i < argc && argv[i][0] != '-') {
-        if (nroots < 16) roots[nroots++] = argv[i];
+        if (nroots == 16) return 1;
+        roots[nroots++] = argv[i];
         i++;
     }
     if (nroots == 0) roots[nroots++] = ".";
@@ -138,10 +148,9 @@ int sh_cmd_find(int argc, char **argv) {
         }
     }
 
-    for (int r = 0; r < nroots; r++) {
-        find_walk(roots[r], name_pat, type_filter, 0);
-    }
-    return 0;
+    int rc = 0;
+    for (int r = 0; r < nroots; r++) rc |= find_walk(roots[r], name_pat, type_filter, 0);
+    return rc;
 }
 
 static int valid_env_name(const char *s, size_t len) {

@@ -100,7 +100,7 @@ void add_external_app(
     e.profile_valid = profile_valid;
 }
 
-void parse_manifest_line(const char* line, bool truncated) noexcept {
+void parse_manifest_line(const char* line, bool truncated, const char* root) noexcept {
     while (*line == ' ' || *line == '\t') ++line;
     if (*line == '\0' || *line == '#') return;
 
@@ -149,10 +149,18 @@ void parse_manifest_line(const char* line, bool truncated) noexcept {
     uint64_t cap_mask = 0;
     const bool has_cap_mask = count == 5;
     const bool profile_valid = !malformed && (!has_cap_mask || parse_cap_list(caps_str, cap_mask));
+    if (root) {
+        constexpr uint64_t allowed = fipsos::CAP_GUI | fipsos::CAP_FS_RO |
+                                     fipsos::CAP_FS_RW | fipsos::CAP_SPAWN;
+        if (!profile_valid || !has_cap_mask || (cap_mask & ~allowed) ||
+            !within_package_root(path, root)) return;
+        for (int i = 0; i < g_app_count; ++i)
+            if (str_eq(g_apps[i].exec_path, path)) return;
+    }
     add_external_app(title, path, icon, keywords, cap_mask, has_cap_mask, profile_valid);
 }
 
-void parse_manifest_file(const char* path) noexcept {
+void parse_manifest_file(const char* path, const char* root = nullptr) noexcept {
     const int64_t fd = fipsos::sys_open(path, fipsos::O_RDONLY);
     if (fd < 0) return;
     char buf[512];
@@ -162,7 +170,7 @@ void parse_manifest_file(const char* path) noexcept {
     auto finish_line = [&]() {
         if (lp > 0 && line[lp - 1] == '\r') --lp;
         line[lp] = '\0';
-        parse_manifest_line(line, discard);
+        parse_manifest_line(line, discard, root);
         lp = 0;
         discard = false;
     };
@@ -170,7 +178,9 @@ void parse_manifest_file(const char* path) noexcept {
         const size_t limit = kMaxManifestBytes + 1U - bytes;
         const size_t request = limit < sizeof(buf) ? limit : sizeof(buf);
         const int64_t n = fipsos::sys_read(static_cast<uint64_t>(fd), buf, request);
-        if (n == 0) finish_line();
+        // Package manifests are newline-terminated. A short final write can
+        // end on a valid capability token while still missing the rest.
+        if (n == 0 && !root) finish_line();
         if (n <= 0 || static_cast<uint64_t>(n) > request) break;
         for (int64_t i = 0; i < n && bytes < kMaxManifestBytes; ++i, ++bytes) {
             const char c = buf[i];
@@ -207,8 +217,8 @@ void app_manifest_load() noexcept {
     parse_manifest_file("/etc/fipsos/apps.conf");
     parse_manifest_file("/mnt/ext2/etc/fipsos/apps.conf");
     parse_manifest_file("/disk/apps.conf");
-    parse_manifest_file("/mnt/usb0/fips_apps/apps.conf");
-    parse_manifest_file("/tmp/fips_apps/apps.conf");
+    parse_manifest_file("/mnt/usb0/fips_apps/apps.conf", "/mnt/usb0/fips_apps/");
+    parse_manifest_file("/tmp/fips_apps/apps.conf", "/tmp/fips_apps/");
 
     const int ext_cnt = g_app_count - native_cnt;
     char log[112]{};

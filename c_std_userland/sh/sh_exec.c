@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.0 - sh_exec.c
+ * FipSOs v10.18.1 - sh_exec.c
  * POSIX command-list (;, &&, ||), multi-stage pipeline (|), redirection (<, >, >>, 2>, 2>>, 2>&1),
  * quoting, $VAR / $? expansion, background (&) and process execution engine.
  */
@@ -15,8 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -39,12 +37,9 @@ enum list_op { OP_START = 0, OP_SEQ, OP_AND, OP_OR };
 typedef struct {
     char *argv[SH_MAX_ARGS];
     int   argc;
-    char *in_file;
+    struct { int kind; char *path; } redirs[SH_MAX_ARGS];
+    int nredirs;
     char *out_file;
-    int   out_append;
-    char *err_file;
-    int   err_append;
-    int   err_to_out;
     int   is_bg;
     char  arena[2048];
 } sh_stage_t;
@@ -66,7 +61,7 @@ static const char *expand_var(const char *p, char *arena, size_t *pos, size_t ca
     if (*p == '?') {
         char num[16];
         snprintf(num, sizeof(num), "%d", g_last_status);
-        (void)arena_push_str(arena, pos, cap, num);
+        if (arena_push_str(arena, pos, cap, num)) return NULL;
         return p + 1;
     }
     int braced = (*p == '{');
@@ -74,18 +69,18 @@ static const char *expand_var(const char *p, char *arena, size_t *pos, size_t ca
     const char *start = p;
     while (*p && (isalnum((unsigned char)*p) || *p == '_')) p++;
     size_t nlen = (size_t)(p - start);
-    if (braced && *p == '}') p++;
+    if (braced && (*p != '}' || !nlen)) return NULL;
+    if (braced) p++;
     if (nlen == 0) {
-        (void)arena_push(arena, pos, cap, '$');
+        if (arena_push(arena, pos, cap, '$')) return NULL;
         return start;
     }
-    if (nlen < 128) {
-        char name[128];
-        memcpy(name, start, nlen);
-        name[nlen] = '\0';
-        const char *val = getenv(name);
-        if (val) (void)arena_push_str(arena, pos, cap, val);
-    }
+    char name[128];
+    if (nlen >= sizeof(name)) return NULL;
+    memcpy(name, start, nlen);
+    name[nlen] = '\0';
+    const char *val = getenv(name);
+    if (val && arena_push_str(arena, pos, cap, val)) return NULL;
     return p;
 }
 
@@ -97,7 +92,7 @@ static int read_word(const char **pp, char *arena, size_t *pos, size_t cap, char
     int sq = 0, dq = 0, saw_any = 0;
     while (*p) {
         if (!sq && !dq) {
-            if (*p == ' ' || *p == '\t' || *p == '<' || *p == '>') break;
+            if (*p == '&' || *p == ' ' || *p == '\t' || *p == '<' || *p == '>') break;
             if (*p == '2' && p[1] == '>' && !saw_any) break;
         }
         saw_any = 1;
@@ -110,6 +105,7 @@ static int read_word(const char **pp, char *arena, size_t *pos, size_t cap, char
         }
         if (*p == '$' && !sq) {
             p = expand_var(p + 1, arena, pos, cap);
+            if (!p) return -1;
             continue;
         }
         if (arena_push(arena, pos, cap, *p++) != 0) return -1;
@@ -142,22 +138,29 @@ static int parse_stage(const char *seg, sh_stage_t *st) {
                 else if (*p == '>') { kind = 5; p++; }
                 else kind = 4;
             }
-            if (kind == 6) {
-                st->err_to_out = 1;
-                continue;
-            }
+            if (st->nredirs == SH_MAX_ARGS) return -1;
+            int idx = st->nredirs++;
+            st->redirs[idx].kind = kind;
+            if (kind == 6) continue;
             char *target = NULL;
             int wr = read_word(&p, st->arena, &pos, sizeof(st->arena), &target);
             if (wr <= 0 || !target || !*target) {
                 fprintf(stderr, "fipsos: error de sintaxis en redireccion\n");
                 return -1;
             }
-            if (kind == 1) st->in_file = target;
-            else if (kind == 2 || kind == 3) { st->out_file = target; st->out_append = (kind == 3); }
-            else { st->err_file = target; st->err_append = (kind == 5); st->err_to_out = 0; }
+            st->redirs[idx].path = target;
+            if (kind == 2 || kind == 3) st->out_file = target;
             continue;
         }
-
+        /* The desktop also emits "command & > /dev/tty0". After '&'
+           accept only redirections, never another argument or marker. */
+        if (st->is_bg) return -1;
+        if (*p == '&') {
+            if (!st->argc) return -1;
+            ++p;
+            st->is_bg = 1;
+            continue;
+        }
         char *word = NULL;
         int wr = read_word(&p, st->arena, &pos, sizeof(st->arena), &word);
         if (wr < 0) {
@@ -165,59 +168,46 @@ static int parse_stage(const char *seg, sh_stage_t *st) {
             return -1;
         }
         if (wr == 0) break;
-        if (strcmp(word, "&") == 0) {
-            st->is_bg = 1;
-            continue;
-        }
-        size_t wlen = strlen(word);
-        if (wlen > 1 && word[wlen - 1] == '&') {
-            word[wlen - 1] = '\0';
-            st->is_bg = 1;
-        }
-        if (st->argc < SH_MAX_ARGS - 1) {
-            st->argv[st->argc++] = word;
-        }
+        if (st->argc >= SH_MAX_ARGS - 1) return -1;
+        st->argv[st->argc++] = word;
     }
     st->argv[st->argc] = NULL;
     return 0;
 }
 
+/* Keep saved descriptors above stdio, even when the caller closed 0, 1 or 2. */
+static int above_stdio(int fd) {
+    if (fd < 0 || fd > 2) return fd;
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    close(fd);
+    return copy;
+}
+
 static int apply_redirs(const sh_stage_t *st, int saved[3]) {
-    if (saved) { saved[0] = saved[1] = saved[2] = -1; }
-    if (st->in_file) {
-        int fd = open(st->in_file, O_RDONLY);
+    for (int i = 0; i < st->nredirs; ++i) {
+        int kind = st->redirs[i].kind;
+        int dst = kind == 1 ? 0 : kind <= 3 ? 1 : 2;
+        if (saved && saved[dst] == -1) {
+            int copy = fcntl(dst, F_DUPFD_CLOEXEC, 3);
+            if (copy < 0 && errno != EBADF) return -1;
+            saved[dst] = copy < 0 ? -2 : copy;
+        }
+        if (kind == 6) {
+            if (dup2(1, 2) < 0) return -1;
+            continue;
+        }
+        int flags = kind == 1 ? O_RDONLY : O_WRONLY | O_CREAT |
+                    ((kind == 3 || kind == 5) ? O_APPEND : O_TRUNC);
+        int fd = open(st->redirs[i].path, flags, 0644);
         if (fd < 0) {
-            fprintf(stderr, "fipsos: error al abrir '%s': %s\n", st->in_file, strerror(errno));
+            fprintf(stderr, "fipsos: error al abrir '%s': %s\n", st->redirs[i].path, strerror(errno));
             return -1;
         }
-        if (saved) saved[0] = dup(0);
-        if (dup2(fd, 0) < 0) { close(fd); return -1; }
-        close(fd);
-    }
-    if (st->out_file) {
-        int flags = O_WRONLY | O_CREAT | (st->out_append ? O_APPEND : O_TRUNC);
-        int fd = open(st->out_file, flags, 0644);
-        if (fd < 0) {
-            fprintf(stderr, "fipsos: error al abrir '%s' para redireccion\n", st->out_file);
-            return -1;
+        if (fd != dst) {
+            int rc = dup2(fd, dst);
+            close(fd);
+            if (rc < 0) return -1;
         }
-        if (saved) saved[1] = dup(1);
-        if (dup2(fd, 1) < 0) { close(fd); return -1; }
-        close(fd);
-    }
-    if (st->err_to_out) {
-        if (saved) saved[2] = dup(2);
-        if (dup2(1, 2) < 0) return -1;
-    } else if (st->err_file) {
-        int flags = O_WRONLY | O_CREAT | (st->err_append ? O_APPEND : O_TRUNC);
-        int fd = open(st->err_file, flags, 0644);
-        if (fd < 0) {
-            fprintf(stderr, "fipsos: error al abrir '%s' para stderr\n", st->err_file);
-            return -1;
-        }
-        if (saved) saved[2] = dup(2);
-        if (dup2(fd, 2) < 0) { close(fd); return -1; }
-        close(fd);
     }
     return 0;
 }
@@ -226,6 +216,7 @@ static void restore_redirs(int saved[3]) {
     fflush(stdout);
     fflush(stderr);
     for (int fd = 0; fd < 3; fd++) {
+        if (saved[fd] == -2) close(fd);
         if (saved[fd] >= 0) {
             (void)dup2(saved[fd], fd);
             close(saved[fd]);
@@ -233,6 +224,8 @@ static void restore_redirs(int saved[3]) {
         }
     }
     clearerr(stdin);
+    clearerr(stdout);
+    clearerr(stderr);
 }
 
 static void exec_external_child(int argc, char **argv, int is_bg) {
@@ -269,12 +262,12 @@ static void exec_external_child(int argc, char **argv, int is_bg) {
 #endif
 
     const char *cmd = argv[0];
+    if (!*cmd || strlen(cmd) >= 256) _exit(127);
     if (strcmp(cmd, "sleep") == 0 && argc == 2 && argv[1][0] >= '0' && argv[1][0] <= '9') {
         char *end = NULL;
         errno = 0;
         unsigned long secs = strtoul(argv[1], &end, 10);
         if (!errno && end && !*end && secs <= UINT_MAX) {
-            signal(SIGINT, SIG_DFL);
             while (secs) secs = sleep((unsigned int)secs);
             _exit(0);
         }
@@ -318,14 +311,11 @@ static void exec_external_child(int argc, char **argv, int is_bg) {
     } else if (sh_find_in_path(cmd, binary_path, sizeof(binary_path)) == 0) {
         resolved = 1;
     } else {
-        snprintf(binary_path, sizeof(binary_path), "/bin/%s", cmd);
+        if ((size_t)snprintf(binary_path, sizeof(binary_path), "/bin/%s", cmd) >= sizeof(binary_path)) _exit(127);
     }
 
     char *fallback_env[] = { NULL };
     char **envp = environ ? environ : fallback_env;
-    signal(SIGINT, SIG_DFL);
-    signal(SIGPIPE, SIG_DFL);
-
     execve(binary_path, argv, envp);
     /* If a binary inside fips_apps failed with ENOENT (dynamic musl PT_INTERP), bridge via /bin/fips_pkg run. */
     if (errno == ENOENT &&
@@ -340,39 +330,45 @@ static void exec_external_child(int argc, char **argv, int is_bg) {
         pkg_argv[k] = NULL;
         execve("/bin/fips_pkg", pkg_argv, envp);
     }
+    int denied = errno != ENOENT && errno != ENOTDIR;
     if (!resolved && !strchr(cmd, '/') && cmd[0] != '.') {
         static const char *const fmts[] = {
             "/usr/bin/%s", "/disk/bin/%s", "/bin/%s.elf", "/disk/bin/%s.elf", "/disk/%s", NULL
         };
         for (int i = 0; fmts[i]; i++) {
             char alt[256];
-            snprintf(alt, sizeof(alt), fmts[i], cmd);
+            if ((size_t)snprintf(alt, sizeof(alt), fmts[i], cmd) >= sizeof(alt)) continue;
             execve(alt, argv, envp);
+            if (errno != ENOENT && errno != ENOTDIR) denied = 1;
         }
     }
     fprintf(stderr, "fipsos: comando no encontrado: '%s' (intente 'help')\n", cmd);
-    _exit(127);
+    _exit(denied ? 126 : 127);
 }
 
-static int status_from_wait(int wstatus) {
+static int wait_stage(pid_t pid) {
+    int wstatus;
+    while (waitpid(pid, &wstatus, 0) < 0) if (errno != EINTR) return 1;
     if (WIFEXITED(wstatus)) return WEXITSTATUS(wstatus);
     if (WIFSIGNALED(wstatus)) return 128 + WTERMSIG(wstatus);
     return 1;
 }
 
 static int run_single_stage(const sh_stage_t *st) {
-    if (st->argc == 0 || !st->argv[0] || !*st->argv[0]) return 0;
+    if (st->argc && !*st->argv[0]) return 127;
 
     int saved[3] = { -1, -1, -1 };
-    int has_redir = (st->in_file || st->out_file || st->err_file || st->err_to_out);
+    int has_redir = st->nredirs;
+    if (has_redir) { fflush(stdout); fflush(stderr); }
     if (has_redir && apply_redirs(st, saved) != 0) {
         restore_redirs(saved);
         return 1;
     }
 
     int rc = 0;
-    int handled = 0;
-    if (!st->is_bg && g_builtin_fn) {
+    pid_t bg_pid = 0;
+    int handled = !st->argc;
+    if (!handled && !st->is_bg && g_builtin_fn) {
         handled = g_builtin_fn(st->argc, (char **)st->argv, &rc);
     }
 
@@ -390,22 +386,22 @@ static int run_single_stage(const sh_stage_t *st) {
             perror("fork");
             rc = 1;
         } else if (pid == 0) {
+            for (int j = 0; j < 3; j++) if (saved[j] >= 0) close(saved[j]);
+            signal(SIGINT, SIG_DFL);
+            signal(SIGPIPE, SIG_DFL);
             if (g_builtin_fn) {
                 int brc = 0;
                 if (g_builtin_fn(st->argc, (char **)st->argv, &brc)) {
-                    fflush(stdout);
+                    if (fflush(stdout) || ferror(stdout)) brc = 1;
                     fflush(stderr);
                     _exit(brc);
                 }
             }
             exec_external_child(st->argc, (char **)st->argv, st->is_bg);
         } else if (st->is_bg) {
-            printf("[bg] PID=%d\n", (int)pid);
-            rc = 0;
+            bg_pid = pid;
         } else {
-            int wstatus = 0;
-            while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
-            rc = status_from_wait(wstatus);
+            rc = wait_stage(pid);
             if (strcmp(st->argv[0], "gui") == 0 || strcmp(st->argv[0], "desktop") == 0) {
                 printf("\n\033[1;32m[fipsos_sh]\033[0m Sesion de escritorio cerrada. Consola TTY 1280x800 restaurada OK.\n");
             }
@@ -413,11 +409,13 @@ static int run_single_stage(const sh_stage_t *st) {
     }
 
     if (has_redir) {
+        if (fflush(stdout) || ferror(stdout)) rc = 1;
         restore_redirs(saved);
         if (st->out_file && g_interactive && !st->is_bg) {
             printf("fipsos: salida redirigida a '%s'\n", st->out_file);
         }
     }
+    if (bg_pid) printf("[bg] PID=%d\n", (int)bg_pid);
     return rc;
 }
 
@@ -460,15 +458,19 @@ static int run_pipeline_str(char *pipe_str) {
     }
 
     int pipes[SH_MAX_STAGES - 1][2];
-    int created = 0;
     for (int i = 0; i < nsegs - 1; i++) {
-        if (pipe(pipes[i]) < 0) {
+        pipes[i][0] = pipes[i][1] = -1;
+        if (pipe(pipes[i]) < 0 ||
+            (pipes[i][0] = above_stdio(pipes[i][0])) < 0 ||
+            (pipes[i][1] = above_stdio(pipes[i][1])) < 0) {
             perror("pipe");
-            for (int j = 0; j < created; j++) { close(pipes[j][0]); close(pipes[j][1]); }
+            for (int j = 0; j <= i; j++) {
+                if (pipes[j][0] >= 0) close(pipes[j][0]);
+                if (pipes[j][1] >= 0) close(pipes[j][1]);
+            }
             free(stages);
             return 1;
         }
-        created++;
     }
 
     pid_t pids[SH_MAX_STAGES];
@@ -485,9 +487,11 @@ static int run_pipeline_str(char *pipe_str) {
             break;
         }
         if (pid == 0) {
+            signal(SIGINT, SIG_DFL);
+            signal(SIGPIPE, SIG_DFL);
             if (i > 0 && dup2(pipes[i - 1][0], 0) < 0) _exit(1);
             if (i < nsegs - 1 && dup2(pipes[i][1], 1) < 0) _exit(1);
-            for (int j = 0; j < created; j++) {
+            for (int j = 0; j < nsegs - 1; j++) {
                 close(pipes[j][0]);
                 close(pipes[j][1]);
             }
@@ -495,7 +499,7 @@ static int run_pipeline_str(char *pipe_str) {
             if (g_builtin_fn) {
                 int brc = 0;
                 if (g_builtin_fn(stages[i].argc, stages[i].argv, &brc)) {
-                    fflush(stdout);
+                    if (fflush(stdout) || ferror(stdout)) brc = 1;
                     fflush(stderr);
                     _exit(brc);
                 }
@@ -505,18 +509,19 @@ static int run_pipeline_str(char *pipe_str) {
         pids[i] = pid;
     }
 
-    for (int j = 0; j < created; j++) {
+    for (int j = 0; j < nsegs - 1; j++) {
         close(pipes[j][0]);
         close(pipes[j][1]);
     }
 
-    int last_rc = fork_err ? 1 : 0;
+    if (fork_err) {
+        for (int i = 0; i < nsegs; i++) if (pids[i] > 0) kill(pids[i], SIGKILL);
+    }
+    int last_rc = 1;
     for (int i = 0; i < nsegs; i++) {
-        if (pids[i] > 0) {
-            int wstatus = 0;
-            while (waitpid(pids[i], &wstatus, 0) < 0 && errno == EINTR) {}
-            if (i == nsegs - 1 && !fork_err) last_rc = status_from_wait(wstatus);
-        }
+        if (pids[i] <= 0) continue;
+        int rc = wait_stage(pids[i]);
+        if (i == nsegs - 1) last_rc = rc;
     }
 
     if (!fork_err && stages[nsegs - 1].out_file && g_interactive) {
@@ -530,7 +535,7 @@ int sh_exec_line(const char *line) {
     if (!line) return 0;
     size_t len = strlen(line);
     char *buf = malloc(len + 1);
-    if (!buf) return 1;
+    if (!buf) return g_last_status = 1;
     memcpy(buf, line, len + 1);
 
     char *items[SH_MAX_LIST];
@@ -557,27 +562,25 @@ int sh_exec_line(const char *line) {
         else if (*p == '|' && p[1] == '|') { found = OP_OR; advance = 2; }
 
         if (found != OP_START) {
-            if (nitems < SH_MAX_LIST) {
-                *p = '\0';
-                items[nitems] = cur;
-                ops[nitems] = next_op;
-                nitems++;
-            }
+            if (nitems >= SH_MAX_LIST - 1) { free(buf); return g_last_status = 2; }
+            *p = '\0';
+            items[nitems] = cur;
+            ops[nitems++] = next_op;
             p += (advance - 1);
             cur = p + 1;
             next_op = found;
         }
     }
-    if (nitems < SH_MAX_LIST) {
-        items[nitems] = cur;
-        ops[nitems] = next_op;
-        nitems++;
-    }
+    items[nitems] = cur;
+    ops[nitems++] = next_op;
 
     for (int i = 0; i < nitems; i++) {
         char *s = items[i];
         while (*s == ' ' || *s == '\t') s++;
-        if (!*s) continue;
+        if (!*s) {
+            if (i + 1 < nitems || ops[i] == OP_AND || ops[i] == OP_OR) g_last_status = 2;
+            break;
+        }
         if (ops[i] == OP_AND && g_last_status != 0) continue;
         if (ops[i] == OP_OR && g_last_status == 0) continue;
         g_last_status = run_pipeline_str(s);

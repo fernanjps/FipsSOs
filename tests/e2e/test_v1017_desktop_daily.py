@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-FipSOs v10.18.0 End-to-End Daily Desktop Polish Suite (QEMU SMP -smp 4, PROFILE=release, Live RO + USB FAT32 RW):
+FipSOs v10.18.1 End-to-End Daily Desktop Polish Suite (QEMU SMP -smp 4, PROFILE=release, Live RO + USB FAT32 RW):
   1. Verifies `/proc/fipsos/audio` read-only metadata (`volume=100`, `mute=0`, `stream_ring_frames=8192`,
      `mix_high_water_bytes=20480`, `mix_low_water_bytes=12288`) and `/dev/audio` volume/mute ioctls.
   2. Plays 3 simultaneous `/dev/audio` streams (440 + 660 + 880 Hz) at 100%, then mutes via `SET_MUTE(1)`
@@ -34,7 +34,7 @@ from test_v102_firefox_wayland import base, v72, v73
 from test_v106_baremetal_readiness import digest, no_internal_writes
 from test_v1013_daily_firefox import create_fat32_usb_128m
 
-EXPECTED_VERSION = "10.18.0-FipSOs"
+EXPECTED_VERSION = "10.18.1-FipSOs"
 
 AUDIO_PROBE_C = r"""
 #include <errno.h>
@@ -148,7 +148,7 @@ int main(void) {
 """
 
 CLIP_PAGE = b"""<!doctype html><meta charset="utf-8"><body style="min-height:100vh;background:#102030;color:#fff">
-<h3>FipSOs v10.18.0 Clipboard Test</h3>
+<h3>FipSOs v10.18.1 Clipboard Test</h3>
 <textarea id="box" style="width:400px;height:120px">FIPS1017_UTF8_OK</textarea>
 <script>
 const imgs = [];
@@ -181,25 +181,55 @@ def analyze_wav_3stream_and_mute(wav_path: str) -> tuple[int, int, int]:
             }
             windows.append((peak, mags[440], mags[660], mags[880]))
 
-    triple_idx = [i for i, (_, m4, m6, m8) in enumerate(windows) if m4 > 400 and m6 > 400 and m8 > 400]
-    assert len(triple_idx) >= 5, f"Expected >=5 simultaneous 440+660+880 Hz windows, got {len(triple_idx)}"
-    p1_end = max(triple_idx)
+    return verify_audio_phases(windows)
 
-    # Phase 3: 660 Hz solo return AFTER Phase 1 + mute gap.
-    p3_idx = [i for i, (_, m4, m6, m8) in enumerate(windows) if i > p1_end + 4 and m6 > 600 and m4 < 250 and m8 < 250]
-    assert len(p3_idx) >= 5, f"Expected >=5 unmuted 660 Hz return windows after mute, got {len(p3_idx)}"
-    p3_start = min(p3_idx)
 
-    # Phase 2: silent valley (peak <= 8) strictly between Phase 1 and Phase 3!
-    silent_valley = [i for i in range(p1_end + 1, p3_start) if windows[i][0] <= 8]
-    assert len(silent_valley) >= 6, (
-        f"Expected >=6 silent windows during mute=1 between {p1_end} and {p3_start}, got {len(silent_valley)}"
-    )
-    return len(triple_idx), len(silent_valley), len(p3_idx)
+def verify_audio_phases(windows: list[tuple[float, float, float, float]]) -> tuple[int, int, int]:
+    # A transition can have energy in every bin for a single window.
+    # Identify each phase by sustained signal, keeping the same amplitude limits.
+    def runs(indices: list[int], minimum: int) -> list[range]:
+        result = []
+        start = 0
+        for j, i in enumerate(indices):
+            if j + 1 == len(indices) or indices[j + 1] != i + 1:
+                if j + 1 - start >= minimum:
+                    result.append(range(indices[start], i + 1))
+                start = j + 1
+        return result
+
+    triple = runs([i for i, (_, a, b, c) in enumerate(windows) if min(a, b, c) > 400], 5)
+    assert triple, "Expected >=5 consecutive simultaneous 440+660+880 Hz windows"
+    end = triple[-1].stop
+    solo = runs([i for i, (_, a, b, c) in enumerate(windows)
+                 if i >= end and b > 600 and max(a, c) < 250], 5)
+    assert solo, "Expected >=5 consecutive unmuted 660 Hz return windows"
+    start = solo[0].start
+    silence = runs([i for i in range(end, start) if windows[i][0] <= 8], 6)
+    assert silence, f"Expected >=6 consecutive silent windows during mute=1 in [{end}, {start})"
+    return len(triple[-1]), max(map(len, silence)), len(solo[0])
+
+
+def check_phase_detection() -> None:
+    triple = [(18000, 6000, 6000, 6000)]
+    quiet = [(0, 0, 0, 0)]
+    solo = [(12000, 0, 12000, 0)]
+    transition = [(15000, 550, 8000, 500)]
+    assert verify_audio_phases(triple * 12 + quiet * 20 + transition + solo * 9) == (12, 20, 9)
+    for invalid in (triple * 4 + quiet * 20 + solo * 9,
+                    triple * 12 + quiet * 5 + solo * 9,
+                    triple * 12 + quiet * 20 + solo * 4,
+                    quiet * 12 + triple * 12 + solo * 9,
+                    triple * 12 + (quiet + transition) * 10 + solo * 9):
+        try:
+            verify_audio_phases(invalid)
+        except AssertionError:
+            continue
+        raise AssertionError("Accepted an incomplete or out-of-order audio sequence")
 
 
 def main() -> int:
-    print("=== FipSOs v10.18.0 Daily Desktop Polish E2E Suite (Live RO + USB RW + SMP 4) ===")
+    check_phase_detection()
+    print("=== FipSOs v10.18.1 Daily Desktop Polish E2E Suite (Live RO + USB RW + SMP 4) ===")
     iso = os.environ.get("FIPSOS_LIVE_ISO", base.ISO_PATH)
     assert os.path.isfile(iso), f"Missing Live ISO: {iso}"
     assert os.path.isfile(ff.NVME_IMG), f"Missing NVMe disk: {ff.NVME_IMG}"
@@ -469,7 +499,7 @@ def main() -> int:
         assert digest(Path(sata_img)) == sata_sha0, "Live RO modified SATA!"
         print("[PASS] Internal NVMe & SATA SHA-256 unchanged (0 bytes written)")
 
-    print("=== ALL FipSOs v10.18.0 DAILY DESKTOP POLISH E2E TESTS PASSED ===")
+    print("=== ALL FipSOs v10.18.1 DAILY DESKTOP POLISH E2E TESTS PASSED ===")
     return 0
 
 

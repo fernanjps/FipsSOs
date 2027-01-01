@@ -16,6 +16,25 @@ struct StartAppEntry {
     bool     profile_valid;
 };
 
+inline bool within_package_root(const char* path, const char* prefix) noexcept {
+    while (*prefix) if (*prefix++ != *path++) return false;
+    const char* start = path;
+    for (;;) {
+        if (*path == '\\' || *path == ':') return false;
+        if (*path == '/' || !*path) {
+            if (path == start || (start[0] == '.' &&
+                (path - start == 1 || (path - start == 2 && start[1] == '.')))) return false;
+            if (!*path) return true;
+            start = path + 1;
+        }
+        ++path;
+    }
+}
+
+inline bool is_pkg_app_path(const char* path) noexcept {
+    return within_package_root(path, "/mnt/usb0/fips_apps/") ||
+           within_package_root(path, "/tmp/fips_apps/");
+}
 void app_manifest_load() noexcept;
 void app_manifest_reload() noexcept;
 int  app_manifest_count() noexcept;

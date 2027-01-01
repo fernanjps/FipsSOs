@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.0 - fips_pkg_tar.c
+ * FipSOs v10.18.1 - fips_pkg_tar.c
  * Two-pass ustar/PAX tar reader/extractor for multi-member .apk and .tar.gz archives.
  * Strictly rejects path traversal (..), absolute paths, device nodes, and symlink escapes.
  */
@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -45,86 +46,32 @@ int fips_pkg_validate_relpath(const char *raw, char *clean, size_t cap) {
     return out > 0 ? FIPS_PKG_OK : FIPS_PKG_ERR_TRAVERSAL;
 }
 
+/* Resolve only leading ".." segments. A later ".." could cross a symlink. */
+static int resolve_link(const char *rel, const char *target, char out[240]) {
+    if (!rel || !target || !*target || *target == '/') return FIPS_PKG_ERR_TRAVERSAL;
+    const char *slash = strrchr(rel, '/');
+    size_t parent = slash ? (size_t)(slash - rel) : 0;
+    while (*target) {
+        size_t n = strcspn(target, "/");
+        if (n == 2 && !memcmp(target, "..", 2)) {
+            if (!parent) return FIPS_PKG_ERR_TRAVERSAL;
+            while (parent && rel[parent-1] != '/') --parent;
+            if (parent) --parent;
+        } else if (n != 1 || target[0] != '.') break;
+        target += n;
+        while (*target == '/') ++target;
+    }
+    char combined[512];
+    if (parent >= 240 || (size_t)snprintf(combined, sizeof(combined), "%.*s%s%s",
+        (int)parent, rel, parent ? "/" : "", target) >= sizeof(combined) ||
+        fips_pkg_validate_relpath(combined, out, 240) || !fips_pkg_payload_path(out))
+        return FIPS_PKG_ERR_TRAVERSAL;
+    return 0;
+}
+
 int fips_pkg_validate_link_target(const char *entry_rel, const char *target) {
-    if (!entry_rel || !target || !*target) return FIPS_PKG_ERR_TRAVERSAL;
-    if (target[0] == '/') return FIPS_PKG_ERR_TRAVERSAL;
-    int depth = 0;
-    for (const char *s = entry_rel; *s; s++) {
-        if (*s == '/') depth++;
-    }
-    const char *p = target;
-    while (*p) {
-        while (*p == '/') p++;
-        if (!*p) break;
-        const char *seg = p;
-        while (*p && *p != '/') {
-            unsigned char c = (unsigned char)*p;
-            if (c < 0x20U || c == 0x7FU || c == '\\') return FIPS_PKG_ERR_TRAVERSAL;
-            p++;
-        }
-        size_t slen = (size_t)(p - seg);
-        if (slen == 1 && seg[0] == '.') continue;
-        if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
-            depth--;
-            if (depth < 0) return FIPS_PKG_ERR_TRAVERSAL;
-        } else {
-            depth++;
-        }
-    }
-    return FIPS_PKG_OK;
-}
-
-static int tar_is_zero_block(const uint8_t blk[512]) {
-    for (int i = 0; i < 512; i++) if (blk[i] != 0) return 0;
-    return 1;
-}
-
-static void tar_parse_octal(const uint8_t *field, size_t len, uint64_t *out) {
-    uint64_t v = 0;
-    size_t i = 0;
-    while (i < len && (field[i] == ' ' || field[i] == '\0')) i++;
-    while (i < len && field[i] >= '0' && field[i] <= '7') {
-        v = (v << 3) | (uint64_t)(field[i] - '0');
-        i++;
-    }
-    *out = v;
-}
-
-static int tar_verify_checksum(const uint8_t hdr[512]) {
-    uint64_t stored = 0;
-    tar_parse_octal(hdr + 148, 8, &stored);
-    uint64_t usum = 0;
-    for (int i = 0; i < 512; i++) {
-        usum += (i >= 148 && i < 156) ? (uint64_t)' ' : (uint64_t)hdr[i];
-    }
-    return usum == stored ? 0 : -1;
-}
-
-static void parse_pax_records(const uint8_t *data, size_t len,
-                              char *pax_path, size_t pcap,
-                              char *pax_link, size_t lcap) {
-    size_t pos = 0;
-    while (pos < len) {
-        size_t rlen = 0, start = pos;
-        while (pos < len && data[pos] >= '0' && data[pos] <= '9') {
-            rlen = rlen * 10U + (size_t)(data[pos] - '0');
-            pos++;
-        }
-        if (rlen == 0 || start + rlen > len || pos >= len || data[pos] != ' ') break;
-        pos++;
-        size_t end = start + rlen;
-        if (end > pos && data[end - 1] == '\n') end--;
-        const char *rec = (const char *)(data + pos);
-        size_t klen = end - pos;
-        if (klen > 5 && strncmp(rec, "path=", 5) == 0 && (klen - 5) < pcap) {
-            memcpy(pax_path, rec + 5, klen - 5);
-            pax_path[klen - 5] = '\0';
-        } else if (klen > 9 && strncmp(rec, "linkpath=", 9) == 0 && (klen - 9) < lcap) {
-            memcpy(pax_link, rec + 9, klen - 9);
-            pax_link[klen - 9] = '\0';
-        }
-        pos = start + rlen;
-    }
+    char out[240];
+    return resolve_link(entry_rel, target, out);
 }
 
 static int is_apk_meta_entry(const char *rel) {
@@ -139,6 +86,8 @@ void fips_pkg_extract_res_free(fips_pkg_extract_res_t *res) {
     if (!res) return;
     for (size_t i = 0; i < res->file_count; i++) free(res->files[i]);
     free(res->files);
+    for (size_t i = 0; i < res->dir_count; ++i) free(res->created_dirs[i]);
+    free(res->created_dirs);
     memset(res, 0, sizeof(*res));
 }
 
@@ -161,6 +110,7 @@ static int res_push_file(fips_pkg_extract_res_t *res, const char *rel) {
 
 static void parse_desktop_meta(const uint8_t *data, size_t len, const char *root_dir,
                                fips_pkg_extract_res_t *res) {
+    if (len > 65536 || memchr(data, 0, len) || memchr(data, '|', len)) return;
     char *txt = malloc(len + 1);
     if (!txt) return;
     memcpy(txt, data, len);
@@ -185,12 +135,14 @@ static void parse_desktop_meta(const uint8_t *data, size_t len, const char *root
                 char clean_bin[80];
                 const char *rel_in = (bin[0] == '/') ? (bin + 1) : bin;
                 if (fips_pkg_validate_relpath(rel_in, clean_bin, sizeof(clean_bin)) == FIPS_PKG_OK) {
+                    int written;
                     if (bin[0] == '/') {
-                        snprintf(res->gui_exec, sizeof(res->gui_exec), "%s/%s", root_dir, clean_bin);
+                        written = snprintf(res->gui_exec, sizeof(res->gui_exec), "%s/%s", root_dir, clean_bin);
                     } else {
-                        snprintf(res->gui_exec, sizeof(res->gui_exec), "%s/usr/bin/%s", root_dir, clean_bin);
+                        written = snprintf(res->gui_exec, sizeof(res->gui_exec), "%s/usr/bin/%s", root_dir, clean_bin);
                     }
-                    res->is_gui = 1;
+                    if (written < 0 || written >= 64) res->gui_exec[0] = 0;
+                    else res->is_gui = 1;
                 }
             }
         } else if (strncmp(cur, "Keywords=", 9) == 0 && cur[9]) {
@@ -204,197 +156,205 @@ static void parse_desktop_meta(const uint8_t *data, size_t len, const char *root
 }
 
 static int write_extracted_file(const char *root_dir, const char *rel,
-                                const uint8_t *data, size_t len, unsigned mode) {
+                                const uint8_t *data, size_t len, unsigned mode,
+                                fips_pkg_extract_res_t *res) {
     char full[384];
     int n = snprintf(full, sizeof(full), "%s/%s", root_dir, rel);
     if (n <= 0 || (size_t)n >= sizeof(full)) return FIPS_PKG_ERR_IO;
     char *slash = strrchr(full, '/');
     if (slash && slash > full) {
         *slash = '\0';
-        if (fips_pkg_mkdir_p(full, 0755) != 0) return FIPS_PKG_ERR_IO;
+        if (pkg_make_payload_dirs(full, res) != 0) return FIPS_PKG_ERR_IO;
         *slash = '/';
     }
     mode_t eff_mode = (mode_t)(mode ? (mode & 0777) : 0644);
-    int fd = open(full, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, eff_mode);
+    int fd = open(full, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, eff_mode);
     if (fd < 0) return FIPS_PKG_ERR_IO;
     size_t off = 0;
     while (off < len) {
         ssize_t w = write(fd, data + off, len - off);
         if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) { close(fd); return FIPS_PKG_ERR_IO; }
+        if (w <= 0) { close(fd); unlink(full); return FIPS_PKG_ERR_IO; }
         off += (size_t)w;
     }
-    if (close(fd) != 0) return FIPS_PKG_ERR_IO;
+    if (close(fd) != 0) { unlink(full); return FIPS_PKG_ERR_IO; }
     (void)chmod(full, eff_mode);
     return FIPS_PKG_OK;
 }
 
-static int process_tar_buffer(const uint8_t *tar, size_t tar_len, const char *root_dir,
-                              int do_extract, fips_pkg_extract_res_t *res, size_t *total_entries) {
-    char pax_path[256] = {0}, pax_link[256] = {0};
-    size_t off = 0;
-    while (off + 512U <= tar_len) {
-        const uint8_t *hdr = tar + off;
-        if (tar_is_zero_block(hdr)) break;
-        if (tar_verify_checksum(hdr) != 0) return FIPS_PKG_ERR_FORMAT;
+/* Keep package data separate from installer state, including on case-insensitive FAT. */
+int fips_pkg_payload_path(const char *rel) {
+    size_t n = strcspn(rel, "/");
+    if ((n == 2 && !strncasecmp(rel, "db", 2)) ||
+        (n == 9 && !strncasecmp(rel, "apps.conf", 9))) return 0;
+    for (const char *p = rel; *p; ++p)
+        if (*p == ':' || *p == '|' || ((*p == '.' || *p == ' ') && (!p[1] || p[1] == '/'))) return 0;
+    return 1;
+}
 
-        uint64_t fsize = 0, fmode = 0;
-        tar_parse_octal(hdr + 124, 12, &fsize);
-        tar_parse_octal(hdr + 100, 8, &fmode);
-        size_t data_off = off + 512U;
-        if (fsize > tar_len - data_off) return FIPS_PKG_ERR_FORMAT;
-        size_t padded = ((size_t)fsize + 511U) & ~511U;
-        if (padded > tar_len - data_off) return FIPS_PKG_ERR_FORMAT;
+static int ancestor(const char *a, const char *b) {
+    size_t n = strlen(a);
+    return !strncmp(a, b, n) && b[n] == '/';
+}
 
-        char type = (char)hdr[156];
-        if (type == 'x') {
-            parse_pax_records(tar + data_off, (size_t)fsize,
-                              pax_path, sizeof(pax_path), pax_link, sizeof(pax_link));
-            off = data_off + padded;
-            continue;
-        }
-        if (type == 'g') { off = data_off + padded; continue; }
+typedef struct {
+    char rel[240];
+    char type;
+    char *target;
+} planned_t;
 
-        char raw_name[260];
-        if (pax_path[0]) {
-            fips_strlcpy(raw_name, pax_path, sizeof(raw_name));
-        } else {
-            char name_part[101], pref_part[156];
-            memcpy(name_part, hdr, 100); name_part[100] = '\0';
-            memcpy(pref_part, hdr + 345, 155); pref_part[155] = '\0';
-            if (pref_part[0]) snprintf(raw_name, sizeof(raw_name), "%s/%s", pref_part, name_part);
-            else snprintf(raw_name, sizeof(raw_name), "%s", name_part);
-        }
-
-        char raw_link[260];
-        if (pax_link[0]) {
-            fips_strlcpy(raw_link, pax_link, sizeof(raw_link));
-        } else {
-            memcpy(raw_link, hdr + 157, 100);
-            raw_link[100] = '\0';
-        }
-        pax_path[0] = '\0';
-        pax_link[0] = '\0';
-
-        if (type == '3' || type == '4' || type == '6') return FIPS_PKG_ERR_TRAVERSAL;
-
-        if (strcmp(raw_name, ".") == 0 || strcmp(raw_name, "./") == 0) {
-            off = data_off + padded;
-            continue;
-        }
-        char rel[240];
-        if (fips_pkg_validate_relpath(raw_name, rel, sizeof(rel)) != FIPS_PKG_OK) {
-            return FIPS_PKG_ERR_TRAVERSAL;
-        }
-        if (type == '2' || type == '1') {
-            if (fips_pkg_validate_link_target(rel, raw_link) != FIPS_PKG_OK) {
+/* Test targets against the entire plan, including subsequent gzip members.
+   Links may point to ordinary files, never through another link. */
+static int check_targets(const char *root, const planned_t *plan, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const char *target = plan[i].target;
+        if (!target) continue;
+        char path[384];
+        if ((size_t)snprintf(path, sizeof(path), "%s/%s", root, target) >= sizeof(path) ||
+            fips_pkg_check_parents(path)) return FIPS_PKG_ERR_TRAVERSAL;
+        struct stat st;
+        if (!lstat(path, &st)) {
+            if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return FIPS_PKG_ERR_TRAVERSAL;
+        } else if (errno != ENOENT) return FIPS_PKG_ERR_IO;
+        for (size_t j = 0; j < count; ++j) {
+            if (plan[j].type == '2' &&
+                (!strcmp(plan[j].rel, target) || ancestor(plan[j].rel, target)))
                 return FIPS_PKG_ERR_TRAVERSAL;
-            }
         }
-        if (++(*total_entries) > FIPS_PKG_MAX_FILES) return FIPS_PKG_ERR_FORMAT;
-
-        if (do_extract && !is_apk_meta_entry(rel)) {
-            if (type == '5') {
-                char dpath[384];
-                snprintf(dpath, sizeof(dpath), "%s/%s", root_dir, rel);
-                if (fips_pkg_mkdir_p(dpath, 0755) != 0) return FIPS_PKG_ERR_IO;
-            } else if (type == '0' || type == '\0') {
-                int wrc = write_extracted_file(root_dir, rel, tar + data_off,
-                                               (size_t)fsize, (unsigned)fmode);
-                if (wrc != FIPS_PKG_OK) return wrc;
-                if (res_push_file(res, rel) != 0) return FIPS_PKG_ERR_IO;
-                size_t rlen = strlen(rel);
-                if (strncmp(rel, "usr/share/applications/", 23) == 0 &&
-                    rlen > 8 && strcmp(rel + rlen - 8, ".desktop") == 0) {
-                    parse_desktop_meta(tar + data_off, (size_t)fsize, root_dir, res);
-                }
-            } else if (type == '2') {
-                char lfull[384];
-                snprintf(lfull, sizeof(lfull), "%s/%s", root_dir, rel);
-                char *sl = strrchr(lfull, '/');
-                if (sl && sl > lfull) { *sl = '\0'; (void)fips_pkg_mkdir_p(lfull, 0755); *sl = '/'; }
-                (void)unlink(lfull);
-                if (symlink(raw_link, lfull) == 0) {
-                    if (res_push_file(res, rel) != 0) return FIPS_PKG_ERR_IO;
-                }
-            }
-        }
-        off = data_off + padded;
     }
-    return FIPS_PKG_OK;
+    return 0;
 }
 
-int fips_pkg_extract_apk(const uint8_t *apk, size_t apk_len, const char *root_dir,
+static int process_tar(const uint8_t *tar, size_t len, const char *root, planned_t *plan,
+                       size_t *count, fips_pkg_extract_res_t *res) {
+    fips_tar_entry_t e;
+    size_t pos = 0;
+    int rc;
+    while ((rc = fips_tar_next(tar, len, &pos, &e)) > 0) {
+        /* Hardlinks are archive-root relative, never symlink-relative. Fail closed on
+           filesystems without hardlink support instead of dropping the entry. */
+        if (e.type != '0' && e.type != '5' && e.type != '2') return FIPS_PKG_ERR_TRAVERSAL;
+        if (e.type == '5' && (!strcmp(e.path, ".") || !strcmp(e.path, "./"))) continue;
+        char rel[240], full[384], target[240];
+        if (fips_pkg_validate_relpath(e.path, rel, sizeof(rel)) || !fips_pkg_payload_path(rel) ||
+            (e.type == '2' && resolve_link(rel, e.link, target)))
+            return FIPS_PKG_ERR_TRAVERSAL;
+        if (*count >= FIPS_PKG_MAX_FILES) return FIPS_PKG_ERR_FORMAT;
+        size_t idx = (*count)++;
+        if (is_apk_meta_entry(rel)) continue;
+        if ((size_t)snprintf(full, sizeof(full), "%s/%s", root, rel) >= sizeof(full))
+            return FIPS_PKG_ERR_TRAVERSAL;
+        if (!res) {
+            if (fips_pkg_check_parents(full)) return FIPS_PKG_ERR_TRAVERSAL;
+            struct stat st;
+            if (lstat(full, &st) == 0) {
+                if (e.type != '5' || !S_ISDIR(st.st_mode)) return FIPS_PKG_ERR_TRAVERSAL;
+            } else if (errno != ENOENT) return FIPS_PKG_ERR_IO;
+            for (size_t i = 0; i < idx; ++i) {
+                if (!plan[i].type) continue;
+                if ((!strcmp(plan[i].rel, rel) && (e.type != '5' || plan[i].type != '5')) ||
+                    (plan[i].type != '5' && ancestor(plan[i].rel, rel)) ||
+                    (e.type != '5' && ancestor(rel, plan[i].rel))) return FIPS_PKG_ERR_TRAVERSAL;
+            }
+            strcpy(plan[idx].rel, rel);
+            plan[idx].type = e.type;
+            if (e.type == '2' && !(plan[idx].target = strdup(target))) return FIPS_PKG_ERR_IO;
+            continue;
+        }
+        if (e.type == '5') {
+            if (pkg_make_payload_dirs(full, res)) return FIPS_PKG_ERR_IO;
+            continue;
+        }
+        if (e.type == '2') {
+            char *sl = strrchr(full, '/');
+            *sl = 0;
+            if (pkg_make_payload_dirs(full, res)) return FIPS_PKG_ERR_IO;
+            *sl = '/';
+            if (symlink(e.link, full)) return FIPS_PKG_ERR_IO;
+        } else {
+            if (write_extracted_file(root, rel, e.data, e.size, e.mode, res)) return FIPS_PKG_ERR_IO;
+            size_t n = strlen(rel);
+            if (!strncmp(rel, "usr/share/applications/", 23) && !strcmp(rel+n-8, ".desktop"))
+                parse_desktop_meta(e.data, e.size, root, res);
+        }
+        if (res_push_file(res, rel)) { unlink(full); return FIPS_PKG_ERR_IO; }
+    }
+    return rc ? FIPS_PKG_ERR_FORMAT : 0;
+}
+
+static int next_member(const uint8_t *apk, size_t len, size_t *off, size_t *budget,
+                       uint8_t **tar, size_t *size) {
+    size_t used = 0;
+    if (!*budget) return FIPS_PKG_ERR_FORMAT;
+    int rc = fips_pkg_inflate_gzip_member(apk + *off, len - *off, tar, size, &used, *budget);
+    if (rc) return rc;
+    *budget -= *size;
+    *off += used;
+    return 0;
+}
+
+int fips_pkg_extract_apk(const uint8_t *apk, size_t len, const char *root,
                          fips_pkg_extract_res_t *res) {
-    if (!apk || apk_len < 18U || !root_dir || !res) return FIPS_PKG_ERR_ARG;
+    if (!res) return FIPS_PKG_ERR_ARG;
     memset(res, 0, sizeof(*res));
-
-    /* Two-pass extraction: Pass 0 validates every gzip member & tar entry with zero disk writes. */
-    for (int pass = 0; pass < 2; pass++) {
-        size_t off = 0, total_entries = 0;
-        while (off < apk_len) {
+    if (!apk || len < 18 || len > FIPS_PKG_MAX_APK_BYTES || !root || !*root)
+        return FIPS_PKG_ERR_ARG;
+    planned_t *plan = calloc(FIPS_PKG_MAX_FILES, sizeof(*plan));
+    if (!plan) return FIPS_PKG_ERR_IO;
+    int rc = 0;
+    for (int pass = 0; pass < 2 && !rc; ++pass) {
+        size_t off = 0, count = 0, members = 0, budget = FIPS_PKG_MAX_MEMBER_BYTES;
+        while (off < len && !rc) {
             uint8_t *tar = NULL;
-            size_t tar_len = 0, used = 0;
-            int irc = fips_pkg_inflate_gzip_member(apk + off, apk_len - off, &tar, &tar_len, &used,
-                                                   FIPS_PKG_MAX_MEMBER_BYTES);
-            if (irc != FIPS_PKG_OK) {
-                fips_pkg_extract_res_free(res);
-                return irc;
-            }
-            int trc = process_tar_buffer(tar, tar_len, root_dir, pass == 1, res, &total_entries);
+            size_t size = 0;
+            if (++members > 8) { rc = FIPS_PKG_ERR_FORMAT; break; }
+            rc = next_member(apk, len, &off, &budget, &tar, &size);
+            if (!rc) rc = process_tar(tar, size, root, plan, &count, pass ? res : NULL);
             free(tar);
-            if (trc != FIPS_PKG_OK) {
-                fips_pkg_extract_res_free(res);
-                return trc;
-            }
-            off += used;
+        }
+        if (!count && !rc) rc = FIPS_PKG_ERR_FORMAT;
+        if (!pass) {
+            if (!rc) rc = check_targets(root, plan, count);
+            for (size_t i = 0; i < count; ++i) free(plan[i].target);
         }
     }
-    return FIPS_PKG_OK;
+    free(plan);
+    if (rc) {
+        fips_pkg_rollback(root, res);
+        fips_pkg_extract_res_free(res);
+    }
+    return rc;
 }
 
-int fips_pkg_extract_targz_member(const uint8_t *tgz, size_t tgz_len, const char *target_name,
-                                  uint8_t **out_data, size_t *out_len, size_t max_bytes) {
-    if (!tgz || !target_name || !out_data || !out_len) return FIPS_PKG_ERR_ARG;
-    *out_data = NULL;
-    *out_len = 0;
-    size_t off = 0;
-    while (off < tgz_len) {
+int fips_pkg_extract_targz_member(const uint8_t *tgz, size_t len, const char *target,
+                                  uint8_t **data, size_t *size, size_t budget) {
+    if (!tgz || !target || !data || !size) return FIPS_PKG_ERR_ARG;
+    *data = NULL;
+    *size = 0;
+    size_t off = 0, members = 0;
+    int rc = 0;
+    while (off < len && !rc) {
+        if (++members > 8) { rc = FIPS_PKG_ERR_FORMAT; break; }
         uint8_t *tar = NULL;
-        size_t tar_len = 0, used = 0;
-        int irc = fips_pkg_inflate_gzip_member(tgz + off, tgz_len - off, &tar, &tar_len, &used, max_bytes);
-        if (irc != FIPS_PKG_OK) return irc;
-
-        size_t toff = 0;
-        while (toff + 512U <= tar_len) {
-            const uint8_t *hdr = tar + toff;
-            if (tar_is_zero_block(hdr)) break;
-            if (tar_verify_checksum(hdr) != 0) { free(tar); return FIPS_PKG_ERR_FORMAT; }
-            uint64_t fsize = 0;
-            tar_parse_octal(hdr + 124, 12, &fsize);
-            size_t doff = toff + 512U;
-            if (fsize > tar_len - doff) { free(tar); return FIPS_PKG_ERR_FORMAT; }
-            size_t padded = ((size_t)fsize + 511U) & ~511U;
-            if (padded > tar_len - doff) { free(tar); return FIPS_PKG_ERR_FORMAT; }
-
-            char name[101];
-            memcpy(name, hdr, 100);
-            name[100] = '\0';
-            const char *clean = (strncmp(name, "./", 2) == 0) ? (name + 2) : name;
-            if (strcmp(clean, target_name) == 0) {
-                uint8_t *copy = malloc((size_t)fsize + 1U);
-                if (!copy) { free(tar); return FIPS_PKG_ERR_IO; }
-                memcpy(copy, tar + doff, (size_t)fsize);
-                copy[fsize] = '\0';
-                *out_data = copy;
-                *out_len = (size_t)fsize;
-                free(tar);
-                return FIPS_PKG_OK;
-            }
-            toff = doff + padded;
+        size_t bytes = 0, pos = 0;
+        rc = next_member(tgz, len, &off, &budget, &tar, &bytes);
+        if (rc) break;
+        fips_tar_entry_t e;
+        int more;
+        while ((more = fips_tar_next(tar, bytes, &pos, &e)) > 0) {
+            char rel[260];
+            if (fips_pkg_validate_relpath(e.path, rel, sizeof(rel))) { rc = FIPS_PKG_ERR_FORMAT; break; }
+            if (strcmp(rel, target)) continue;
+            if (*data || e.type != '0' || memchr(e.data, 0, e.size)) { rc = FIPS_PKG_ERR_FORMAT; break; }
+            *data = malloc(e.size + 1);
+            if (!*data) { rc = FIPS_PKG_ERR_IO; break; }
+            memcpy(*data, e.data, e.size);
+            (*data)[e.size] = 0;
+            *size = e.size;
         }
+        if (more < 0) rc = FIPS_PKG_ERR_FORMAT;
         free(tar);
-        off += used;
     }
-    return FIPS_PKG_ERR_NOTFOUND;
+    if (rc) { free(*data); *data = NULL; *size = 0; return rc; }
+    return *data ? 0 : FIPS_PKG_ERR_NOTFOUND;
 }

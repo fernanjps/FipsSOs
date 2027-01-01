@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.0 - sh_filter_cmds.c
+ * FipSOs v10.18.1 - sh_filter_cmds.c
  * POSIX stream filtering utilities: sort (-r, -u) and cut (-d, -f).
  */
 
@@ -7,12 +7,13 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define SORT_MAX_LINES 65536
-#define CUT_MAX_FIELDS 256
+#define CUT_MAX_RANGES 256
 
 static int cmp_str_asc(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
@@ -33,7 +34,7 @@ static int sort_append_stream(FILE *fp, char ***arr, size_t *cnt, size_t *cap) {
             return -1;
         }
         size_t len = (size_t)nread;
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
+        if (len && line[len - 1] == '\n') len--;
         line[len] = '\0';
         if (*cnt == *cap) {
             size_t next = (*cap == 0) ? 64 : (*cap * 2);
@@ -49,7 +50,7 @@ static int sort_append_stream(FILE *fp, char ***arr, size_t *cnt, size_t *cap) {
         (*arr)[(*cnt)++] = copy;
     }
     free(line);
-    return ferror(fp) ? -1 : 0;
+    return ferror(fp) || !feof(fp) ? -1 : 0;
 }
 
 int sh_cmd_sort(int argc, char **argv) {
@@ -88,78 +89,74 @@ int sh_cmd_sort(int argc, char **argv) {
             else clearerr(stdin);
         }
     }
-    if (cnt > 1) qsort(lines, cnt, sizeof(char *), rev ? cmp_str_desc : cmp_str_asc);
-    for (size_t k = 0; k < cnt; k++) {
+    if (!rc && cnt > 1) qsort(lines, cnt, sizeof(char *), rev ? cmp_str_desc : cmp_str_asc);
+    for (size_t k = 0; !rc && k < cnt; k++) {
         if (uniq && k > 0 && strcmp(lines[k], lines[k - 1]) == 0) continue;
-        printf("%s\n", lines[k]);
+        if (puts(lines[k]) == EOF) rc = 1;
     }
     for (size_t k = 0; k < cnt; k++) free(lines[k]);
     free(lines);
     return rc;
 }
 
-static int parse_cut_fields(const char *spec, unsigned char sel[CUT_MAX_FIELDS + 1]) {
-    if (!spec || !*spec) return -1;
-    memset(sel, 0, CUT_MAX_FIELDS + 1);
-    const char *p = spec;
-    while (*p) {
-        long start = 1, end = CUT_MAX_FIELDS;
-        if (*p == '-') {
-            p++;
-            if (!isdigit((unsigned char)*p)) return -1;
-            char *ep = NULL;
-            end = strtol(p, &ep, 10);
-            p = ep;
-        } else if (isdigit((unsigned char)*p)) {
-            char *ep = NULL;
-            start = strtol(p, &ep, 10);
-            p = ep;
-            if (*p == '-') {
-                p++;
-                if (isdigit((unsigned char)*p)) {
-                    end = strtol(p, &ep, 10);
-                    p = ep;
-                } else {
-                    end = CUT_MAX_FIELDS;
-                }
-            } else {
-                end = start;
-            }
-        } else {
-            return -1;
-        }
-        if (start < 1 || end < start) return -1;
-        if (start <= CUT_MAX_FIELDS) {
-            if (end > CUT_MAX_FIELDS) end = CUT_MAX_FIELDS;
-            for (long k = start; k <= end; k++) sel[k] = 1;
-        }
-        if (*p == ',') p++;
-        else if (*p != '\0') return -1;
-    }
+typedef struct {
+    unsigned long first, last;
+} cut_range_t;
+
+/* -N is the POSIX open lower bound. No bitmap indexed by untrusted field numbers. */
+static int cut_number(const char **pp, unsigned long *v) {
+    char *end;
+    if (!isdigit((unsigned char)**pp)) return -1;
+    errno = 0;
+    *v = strtoul(*pp, &end, 10);
+    if (errno || !*v) return -1;
+    *pp = end;
     return 0;
 }
 
-static int cut_stream(FILE *fp, char delim, const unsigned char sel[CUT_MAX_FIELDS + 1]) {
+static int parse_cut_fields(const char *p, cut_range_t *ranges) {
+    int n = 0;
+    if (!p || !*p) return -1;
+    for (;;) {
+        if (n == CUT_MAX_RANGES) return -1;
+        cut_range_t r = {1, ULONG_MAX};
+        int lower = *p != '-';
+        if (lower && cut_number(&p, &r.first)) return -1;
+        if (*p == '-') {
+            ++p;
+            if ((!lower || isdigit((unsigned char)*p)) && cut_number(&p, &r.last)) return -1;
+        } else r.last = r.first;
+        if (r.last < r.first) return -1;
+        ranges[n++] = r;
+        if (!*p) return n;
+        if (*p++ != ',' || !*p) return -1;
+    }
+}
+
+static int cut_stream(FILE *fp, char delim, const cut_range_t *ranges, int nr) {
     char *line = NULL;
     size_t cap = 0;
     ssize_t nread;
     while ((nread = getline(&line, &cap, fp)) >= 0) {
         size_t len = (size_t)nread;
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
+        if (len && line[len - 1] == '\n') len--;
         line[len] = '\0';
         if (!strchr(line, delim)) {
             printf("%s\n", line);
             continue;
         }
-        int field = 1, printed = 0;
+        unsigned long field = 1;
+        int printed = 0;
         const char *p = line;
         for (;;) {
             const char *sep = strchr(p, delim);
             size_t flen = sep ? (size_t)(sep - p) : strlen(p);
-            if (field <= CUT_MAX_FIELDS && sel[field]) {
+            for (int j = 0; j < nr; ++j) {
+                if (field < ranges[j].first || field > ranges[j].last) continue;
                 if (printed) putchar(delim);
                 fwrite(p, 1, flen, stdout);
                 printed = 1;
+                break;
             }
             if (!sep) break;
             p = sep + 1;
@@ -168,7 +165,7 @@ static int cut_stream(FILE *fp, char delim, const unsigned char sel[CUT_MAX_FIEL
         putchar('\n');
     }
     free(line);
-    return ferror(fp) ? -1 : 0;
+    return ferror(fp) || !feof(fp) || ferror(stdout) ? -1 : 0;
 }
 
 int sh_cmd_cut(int argc, char **argv) {
@@ -206,15 +203,16 @@ int sh_cmd_cut(int argc, char **argv) {
             return 1;
         }
     }
-    unsigned char sel[CUT_MAX_FIELDS + 1];
-    if (!fspec || parse_cut_fields(fspec, sel) != 0) {
+    cut_range_t sel[CUT_MAX_RANGES];
+    int nr = parse_cut_fields(fspec, sel);
+    if (nr < 0) {
         fprintf(stderr, "Uso: cut [-d delim] -f campos [archivo...]\n");
         return 1;
     }
     int rc = 0;
     if (i == argc) {
         clearerr(stdin);
-        if (cut_stream(stdin, delim, sel) != 0) rc = 1;
+        if (cut_stream(stdin, delim, sel, nr) != 0) rc = 1;
         clearerr(stdin);
         return rc;
     }
@@ -226,7 +224,7 @@ int sh_cmd_cut(int argc, char **argv) {
             rc = 1;
             continue;
         }
-        if (cut_stream(fp, delim, sel) != 0) rc = 1;
+        if (cut_stream(fp, delim, sel, nr) != 0) rc = 1;
         if (!use_stdin) fclose(fp);
         else clearerr(stdin);
     }

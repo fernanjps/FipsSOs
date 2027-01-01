@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.0 - fips_pkg_main.c
+ * FipSOs v10.18.1 - fips_pkg_main.c
  * Real x86_64 musl / Alpine .apk package manager (/bin/fips_pkg)
  * Respects Live RO: installs to /mnt/usb0/fips_apps (USB RW) or /tmp/fips_apps (RAM).
  */
@@ -10,7 +10,7 @@
 #include <string.h>
 
 static void print_usage(void) {
-    printf("FipSOs v10.18.0 - Gestor de paquetes musl/Alpine (/bin/fips_pkg)\n");
+    printf("FipSOs v10.18.1 - Gestor de paquetes musl/Alpine (/bin/fips_pkg)\n");
     printf("Uso:\n");
     printf("  fips_pkg update [--repo <url>] [--ephemeral] [--ca <pem>]\n");
     printf("  fips_pkg search <termino> [--ephemeral]\n");
@@ -42,9 +42,11 @@ int main(int argc, char **argv) {
         while (idx < argc) {
             if (strcmp(argv[idx], "--ephemeral") == 0) { ephemeral = 1; idx++; }
             else if (strcmp(argv[idx], "--root") == 0 && idx + 1 < argc) { override_root = argv[idx + 1]; idx += 2; }
+            else if (!strcmp(argv[idx], "--")) { ++idx; break; }
+            else if (argv[idx][0] == '-') return 1;
             else break;
         }
-        if (idx >= argc) {
+        if ((override_root && !*override_root) || idx >= argc) {
             print_usage();
             return 1;
         }
@@ -66,9 +68,10 @@ int main(int argc, char **argv) {
             return 1;
         } else if (!pos_arg) {
             pos_arg = argv[i];
-        }
+        } else return 1;
     }
 
+    if (override_root && !*override_root) return 1;
     if (strcmp(sub, "update") == 0) {
         return fips_pkg_cmd_update(ephemeral, override_root, repo_url, ca_path);
     }

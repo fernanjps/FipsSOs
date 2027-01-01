@@ -1,4 +1,4 @@
-# FipSOs Architecture & Phase History (v0.1 – v10.18.0)
+# FipSOs Architecture & Phase History (v0.1 – v10.18.1)
 
 ## 1. Framekernel Architecture (Layers 0 – 4)
 
@@ -1696,6 +1696,41 @@ Abre la fase de capa de usuario y ecosistema de aplicaciones sobre `v10.17.1`, s
   3. `tests/e2e/test_v1010_firefox_streaming.py`: fases `persistent_rw` (`e2fsck -fn` limpio, 79w duales 440+660 Hz) y `live_ro` (93w duales, 0 escrituras internas), W^X en dos fases y `UsedFr delta = +0`.
   4. `tests/e2e/test_v104_firefox_sandbox.py`: Firefox 160 Sandbox Level 4, TSYNC, 29 SIGSYS del broker, `xdg_popup` + Escape, `UsedFr delta = +0` y `e2fsck -fn` limpio.
 - `make -j4 PROFILE=release usb-slim`: generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticas de **33 404 928 bytes** (SHA-256 `280460ab52b2f1e405932ee120945049dc13951cbf885755ddf918001495e79c`), `initramfs.tar` de 25 067 520 bytes (31 binarios en `/bin`, incluyendo `fips_pkg`, `fips_firefox` y `fips_sec_audit`, más `lib/fips_pcm.so`, con **0 binarios QA**). `build/v102_firefox_disk.img` conservó intacto su SHA-256 `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
+
+### v10.18.1 — Revisión C11, memoria y comportamiento POSIX
+
+La revisión parte de `v10.18.0` y sincroniza `10.18.1-FipSOs` en `uname`, el arranque, la shell, el escritorio, el Panel Web, los medios Limine y las expectativas de las pruebas. Se conservan el ABI del kernel y las rutas de instalación USB y RAM.
+
+#### Hallazgos y correcciones
+
+| Área | Qué se corrigió | Cómo se comprueba |
+| --- | --- | --- |
+| Shell | Las redirecciones se aplican en orden. Las copias de descriptores quedan por encima de 2 y se restaura también el estado de los que estaban cerrados. Si falla `fork`, el padre cierra los extremos, cancela las etapas ya iniciadas y las recoge. `waitpid` reintenta tras `EINTR`. | Tuberías de 2 a 16 etapas, fallos inducidos de `pipe` y `fork`, redirecciones fallidas, EOF y recuento de descriptores e hijos. La última etapa determina `$?`, incluidos 126, 127 y 128 más la señal. |
+| Comandos | `head` evita arrastrar datos entre redirecciones. `tail -n 0` retorna sin reservar un anillo. `cut` valida rangos sin indexar una tabla por número de campo. `find` usa `lstat` y limita la profundidad. `ringtest` libera su mapeo incluso si la cabecera es inválida. | Líneas de 8197 bytes sin LF, entrada vacía, lecturas fallidas, campo 301, desbordamientos, bucle por enlace, árbol profundo y consulta de los mapeos del proceso. |
+| Tar y gzip | El iterador común verifica suma de cabecera, octales, tamaño redondeado y extensiones USTAR, PAX y GNU. El plan completo se valida antes de escribir. Se rechazan enlaces duros, tipos especiales, destinos reservados y rutas que atraviesen enlaces. | Archivos truncados, cabeceras inválidas con suma recalculada, enlaces preexistentes o declarados después, CRC32, ISIZE y límite acumulado de 24 MiB en hasta ocho miembros. Para Q1, se verifica también el `datahash` del contenido. |
+| Índice e instalación | Se descartan registros incompletos, se comprueban campos y conversiones numéricas, y se detectan ciclos de dependencias y proveedores. Los cambios de metadatos se preparan en `db/.txn`. El registro de movimientos permite deshacer errores de escritura o renombrado. | Fallos inducidos de E/S en instalación y retirada, restauración de ficheros, base y manifiesto, y reversión de dependencias en orden inverso. La extracción conserva los directorios preexistentes y retira los nuevos al fallar. |
+| Ejecución y escritorio | `run` comprueba la raíz, las rutas, los límites de ELF, el entorno y los argumentos antes de `execve`. El lector de manifiestos de paquetes admite solo entradas completas de la raíz correspondiente, con perfil explícito y acotado. | Se comprueban `PATH`, `LD_LIBRARY_PATH`, el estado 37 del ejecutable, rutas ajenas, duplicados, NUL, falta de LF, exceso de campos y el límite de 24 entradas del lanzador. |
+
+La shell conserva la sintaxis del terminal de escritorio `comando & > /dev/tty0` además de `comando > /dev/tty0 &`. Tras el marcador de segundo plano solo se permiten redirecciones. El padre restaura sus descriptores antes de imprimir el PID para que el aviso quede fuera de la salida del hijo.
+
+Las pruebas de host se integran en `make v1018_host_san`. Las inyecciones de fallos se enlazan únicamente en el ejecutable de prueba. La reversión cubre los fallos detectados durante el proceso. No se garantiza recuperación automática después de perder alimentación. El lector rechaza los enlaces duros incluso si apuntan dentro del paquete para mantener el mismo comportamiento en FAT32 y RAM.
+
+#### Regresiones de la verificación
+
+- La limpieza del segundo arranque enviaba líneas tan largas que el editor redibujaba el prompt antes de ejecutar la orden. Se dividió la limpieza y se exige confirmación de cada retirada antes de leer `/proc/meminfo`.
+- El analizador WAV situaba el fin de la mezcla en la última ventana con energía en las tres frecuencias. Un transitorio al salir del silencio podía ocultar todo el periodo silenciado. Con los mismos umbrales de amplitud se exigen ahora 5, 6 y 5 ventanas **consecutivas** de mezcla, silencio y retorno, respectivamente. La prueba incluye un transitorio aislado y cinco secuencias negativas.
+
+#### Resultados de v10.18.1
+
+- `make -j4 qa-fast` completó las 37 suites de host y ambos perfiles de `cargo check` con `-D warnings`. La auditoría comprobó 887 archivos, incluidos 220 archivos Rust fuera de `ostd`, con 0 infracciones y 0 avisos. `make v1017_host_san` y `make v1018_host_san` también pasaron por separado con ASan, UBSan y detección de fugas.
+- En QEMU SMP de cuatro CPU con `PROFILE=release`, `test_v1018_userland_pkg.py` verificó persistencia entre dos arranques, ejecución CLI y Wayland, retirada y uso temporal en RAM. `test_v1017_desktop_daily.py` comprobó el portapapeles Firefox ↔ Terminal, el volumen maestro y 14/20/9 ventanas de 50 ms en la captura HDA. En ambos casos se conservaron los SHA-256 de SATA y NVMe y los contadores de escritura internos quedaron en cero.
+- `test_v1010_firefox_streaming.py` verificó 90 ventanas de audio simultáneo en la copia persistente y 102 en Live RO. La primera ejecución Live RO avanzó solo 0,768 s en la segunda pestaña y el primer reintento agotó el plazo de inicio de reproducción. La repetición de esa fase con `FIPSOS_ONLY_PHASE=live_ro` pasó usando ISO idéntica y archivos de trabajo locales de WSL, sin cambiar umbrales ni tiempos de espera. QMP y SHA-256 confirmaron cero escrituras internas en Live RO.
+- `test_v104_firefox_sandbox.py` verificó Firefox 160 con sandbox de nivel 4, TSYNC, 29 señales SIGSYS atendidas por el intermediario y el menú contextual Wayland con Escape. `e2fsck -fn` terminó limpio en las copias ext2 de ambas suites de Firefox.
+- `test_v1014_shmem_stress.py` añadió 2100 ciclos de memoria compartida y 2624 MiB transferidos. Se comprobaron 0 KiB de asignación anticipada y 16 384 KiB recuperados con `madvise`. Los frames usados se mantuvieron en 9398. Las ejecuciones finales fueron secuenciales, con `UsedFr delta = +0`, `QuarantinedFr = 0` y `TlbTimeouts = 0`.
+
+#### Distribución verificada
+
+`make -j4 PROFILE=release usb-slim` generó `build/fipsos-x86_64.iso` y `build/fipsos-baremetal-usb.img` idénticas de 33 425 408 bytes, con SHA-256 `d2e5a2a42f2b3631d0773b2266dc54bf00e86793c5e13bf8eed6b35db0237ab7`. Se cotejaron el kernel de release, Limine Live RO y el `initramfs.tar` de 25 088 000 bytes extraídos de la ISO. El inventario de `/bin` coincide con las 31 entradas de distribución y contiene 0 binarios QA. El último segmento `PT_LOAD` de `desktop_ui.elf` termina en `0x5FBD40`, con W^X y 17 088 bytes de margen hasta `0x600000`. El SHA-256 de `build/v102_firefox_disk.img` se mantuvo en `91a48bd8eb074fa2e5c2df0e1ebbc4a540c2b084574149ac59f3982a19770f56`.
 
 ## 4. Documented Hardware & ABI Limitations (Layers 0–4)
 

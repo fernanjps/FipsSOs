@@ -1,5 +1,5 @@
 /*
- * FipSOs v10.18.0 - sh_text_cmds.c
+ * FipSOs v10.18.1 - sh_text_cmds.c
  * POSIX text utilities: grep (-i -n -v -c), head (-n), tail (-n),
  * wc (-l -w -c), sort (-r -u), cut (-d -f).
  */
@@ -59,7 +59,6 @@ static int grep_stream(FILE *fp, const char *label, int show_name, const char *p
         size_t len = (size_t)nread;
         int has_nl = (len > 0 && line[len - 1] == '\n');
         size_t cmp_len = has_nl ? (len - 1) : len;
-        if (cmp_len > 0 && line[cmp_len - 1] == '\r') cmp_len--;
         int m = substr_match(line, cmp_len, pat, icase);
         if (invert) m = !m;
         if (m) {
@@ -78,7 +77,7 @@ static int grep_stream(FILE *fp, const char *label, int show_name, const char *p
         if (show_name) printf("%s:", label);
         printf("%lu\n", count);
     }
-    return ferror(fp) ? -1 : 0;
+    return ferror(fp) || !feof(fp) || ferror(stdout) ? -1 : 0;
 }
 
 int sh_cmd_grep(int argc, char **argv) {
@@ -142,7 +141,7 @@ static int head_stream(FILE *fp, long nlines) {
         count++;
     }
     free(line);
-    return ferror(fp) ? -1 : 0;
+    return ferror(fp) || (count < nlines && !feof(fp)) || ferror(stdout) ? -1 : 0;
 }
 
 int sh_cmd_head(int argc, char **argv) {
@@ -201,13 +200,12 @@ static int tail_stream(FILE *fp, long nlines) {
     char *line = NULL;
     size_t cap = 0;
     ssize_t nread;
-    if (nlines <= 0) {
-        while (getline(&line, &cap, fp) >= 0) {}
-        free(line);
-        return ferror(fp) ? -1 : 0;
+    if (nlines == 0) return 0;
+    if (nlines > TAIL_MAX_LINES) {
+        fprintf(stderr, "tail: limite de lineas excedido\n");
+        return -1;
     }
     size_t keep = (size_t)nlines;
-    if (keep > TAIL_MAX_LINES) keep = TAIL_MAX_LINES;
     char **ring = calloc(keep, sizeof(char *));
     size_t *lens = calloc(keep, sizeof(size_t));
     if (!ring || !lens) {
@@ -242,7 +240,7 @@ static int tail_stream(FILE *fp, long nlines) {
     for (size_t k = 0; k < keep; k++) free(ring[k]);
     free(ring);
     free(lens);
-    return ferror(fp) ? -1 : 0;
+    return ferror(fp) || !feof(fp) || ferror(stdout) ? -1 : 0;
 }
 
 int sh_cmd_tail(int argc, char **argv) {
@@ -317,7 +315,7 @@ static int wc_stream(FILE *fp, unsigned long *lines, unsigned long *words, unsig
             }
         }
     }
-    return ferror(fp) ? -1 : 0;
+    return ferror(fp) || ferror(stdout) ? -1 : 0;
 }
 
 static void wc_print(unsigned long l, unsigned long w, unsigned long c,

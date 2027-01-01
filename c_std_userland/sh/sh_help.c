@@ -4,7 +4,7 @@
 void print_banner(void) {
     static const char banner_msg[] =
         "\n\033[1;36m======================================================================\033[0m\n"
-        "\033[1;32m  FipSOs v10.18.0 Framekernel (x86_64 SMP | Wayland Compositor | fips_pkg | POSIX Shell | /proc)\033[0m\n"
+        "\033[1;32m  FipSOs v10.18.1 Framekernel (x86_64 SMP | Wayland Compositor | fips_pkg | POSIX Shell | /proc)\033[0m\n"
         "\033[1;33m  Polyglot Kernel: ASM + C11 + Rust + C++20 | System V ABI | Modular Shell\033[0m\n"
         "\033[1;35m  Boot: UEFI/BIOS Hybrid Bare-Metal Ready\033[0m\n"
         "\033[1;36m======================================================================\033[0m\n"
@@ -14,7 +14,7 @@ void print_banner(void) {
 
 void cmd_help(void) {
     static const char help_msg[] =
-        "\n\033[1;32mFipSOs Shell v10.18.0 - Comandos Disponibles:\033[0m\n"
+        "\n\033[1;32mFipSOs Shell v10.18.1 - Comandos Disponibles:\033[0m\n"
         "  \033[1;37mhelp / clear / exit\033[0m  - Ayuda, limpiar consola o salir\n"
         "  \033[1;37mpwd / cd / ls / cat\033[0m  - Navegacion y lectura de archivos\n"
         "  \033[1;37mtouch / mkdir / rm / rmdir / chmod\033[0m - Gestion de archivos y permisos\n"

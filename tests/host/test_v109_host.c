@@ -299,10 +299,19 @@ int main(void) {
     assert(baseline >= 0 && !close(baseline));
     persistence();
     completion();
+    fixture("dir/cmd;other", "", 0600);
+    char quoted[64] = "cat dir/cmd";
+    size_t pos = strlen(quoted);
+    shell_complete(quoted, sizeof(quoted), &pos, 0);
+    assert(!strcmp(quoted, "cat 'dir/cmd;other'") && !unlink("dir/cmd;other"));
+    char small[4] = {'x','x','x','x'};
+    size_t cur = 2;
+    assert(!shell_complete(small, sizeof(small), NULL, 0));
+    assert(!shell_complete(small, sizeof(small), &cur, 0));
     pty_interactive_tab_and_history(dir);
     assert(dup(0) == baseline && !close(baseline));
     assert(!unlink("proc/mounts") && !unlink("mnt/ext2/root/.fips_history") && !rmdir("mnt/ext2/root"));
     while (n) assert(!rmdir(dirs[--n]));
     assert(!chdir("/") && !rmdir(dir));
-    puts("[PASS] v10.18.0 editor, cyclic PTY Tab/history, history x256, >64/PATH_MAX/Ctrl+C/BS, RW/RO, completion and FD balance");
+    puts("[PASS] v10.18.1 editor, cyclic PTY Tab/history, history x256, >64/PATH_MAX/Ctrl+C/BS, RW/RO, completion and FD balance");
 }

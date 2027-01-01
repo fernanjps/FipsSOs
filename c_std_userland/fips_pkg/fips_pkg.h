@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define FIPS_PKG_DEFAULT_REPO      "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64"
 #define FIPS_PKG_USB_MOUNT         "/mnt/usb0"
@@ -58,11 +59,29 @@ typedef struct {
     char  **files;
     size_t  file_count;
     size_t  file_cap;
+    char  **created_dirs;
+    size_t  dir_count;
+    size_t  dir_cap;
     char    gui_title[32];
     char    gui_exec[96];
     char    gui_kw[96];
     int     is_gui;
 } fips_pkg_extract_res_t;
+
+/* A writer holds an exclusive staging directory on the target filesystem. */
+typedef struct {
+    const char *root;
+    char stage[160];
+    char **moved;
+    size_t count, capacity;
+} pkg_txn_t;
+int pkg_txn_begin(pkg_txn_t *tx, const char *root);
+int pkg_txn_move(pkg_txn_t *tx, const char *rel, int publish);
+int pkg_txn_end(pkg_txn_t *tx, int commit);
+int pkg_txn_store(pkg_txn_t *tx, const fips_pkg_inst_t *items, size_t n);
+int pkg_write_new(const char *path, const void *data, size_t len);
+int pkg_decimal(const char *s, uint64_t *value);
+FILE *pkg_open_record(const char *path);
 
 /* fips_pkg_store.c */
 int  fips_pkg_valid_name(const char *name);
@@ -71,6 +90,7 @@ int  fips_pkg_usb_mount_line(const char *line);
 int  fips_pkg_select_root(int ephemeral, const char *override_root, fips_pkg_root_t *out);
 int  fips_pkg_ensure_layout(const fips_pkg_root_t *root);
 int  fips_pkg_mkdir_p(const char *path, unsigned mode);
+int  pkg_make_payload_dirs(const char *path, fips_pkg_extract_res_t *res);
 void fips_pkg_sync_if_usb(const fips_pkg_root_t *root);
 int  fips_pkg_db_load(const char *root_path, fips_pkg_inst_t *items, size_t cap, size_t *out_count);
 int  fips_pkg_db_save(const char *root_path, const fips_pkg_inst_t *items, size_t count);
@@ -87,6 +107,18 @@ int  fips_pkg_inflate_gzip_member(const uint8_t *src, size_t src_len,
 int  fips_pkg_verify_apk_digest(const uint8_t *apk, size_t apk_len,
                                 const char *expected_checksum, uint64_t expected_size,
                                 char out_sha256_hex[65]);
+
+/* One checked iterator shared by APK extraction, APKINDEX and control metadata. */
+typedef struct {
+    char path[260], link[260], type;
+    const uint8_t *data;
+    size_t size;
+    unsigned mode;
+} fips_tar_entry_t;
+int fips_tar_next(const uint8_t *tar, size_t len, size_t *off, fips_tar_entry_t *e);
+int fips_pkg_check_parents(const char *path);
+int fips_pkg_payload_path(const char *rel);
+void fips_pkg_rollback(const char *root, const fips_pkg_extract_res_t *res);
 
 /* fips_pkg_tar.c */
 void fips_pkg_extract_res_free(fips_pkg_extract_res_t *res);
